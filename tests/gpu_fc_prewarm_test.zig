@@ -257,6 +257,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_gdn.gdn_unified.stepVerTreeBundle(tl));
         }
         _ = try turbonax_qsa.prewarmPoolKPrepWithTail(ctx.dev, &pcache, 4, @min(@as(u32, 128), cfg.rotaryDims()));
+        _ = try turbonax_qsa.prewarmPoolKPrepWithTailDyn(ctx.dev, &pcache, 4, @min(@as(u32, 128), cfg.rotaryDims()));
         _ = try pcache.getOrCompileBundle(ctx.dev, turbonax_qsa.qsa_unified.PREP_DIRECT_KV_KRAW_IDXQ_BUNDLE);
         for ([_]u32{ 64, 65 }) |ns| {
             _ = try turbonax_qsa.prewarmDecodeMergeGate(ctx.dev, &pcache, .fwht256_rot, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, .raw_exact_exp, ns);
@@ -280,9 +281,9 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h8, pcache.count());
         // Derive expected HINT8 prewarm count from serving policy helpers (non-policy base + MoE Form 2 + QSA gate epi):
-        // base = 238 (240 with k32), MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
+        // base = 239 (241 with k32; incl. turbonax#264 QsaPoolKPrepWithTailDyn), MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
         // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
-        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 240 else 238;
+        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 241 else 239;
         const expected_h8: usize = h8_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -420,7 +421,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h4l, pcache.count());
         // Derive expected HINT4L prewarm count from serving policy helpers (2 fewer legacy hint8_moe tasks than HINT8 base).
-        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 238 else 236;
+        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 239 else 237;
         const expected_h4l: usize = h4l_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -539,6 +540,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
         _ = try turbonax_qsa.prewarmPoolKPrepWithTail(ctx.dev, &pcache, 4, @min(@as(u32, 128), oq_cfg.rotaryDims()));
+        _ = try turbonax_qsa.prewarmPoolKPrepWithTailDyn(ctx.dev, &pcache, 4, @min(@as(u32, 128), oq_cfg.rotaryDims()));
         for ([_]u32{ 64, 65 }) |ns| {
             _ = try turbonax_qsa.prewarmDecodeMergeGate(ctx.dev, &pcache, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, ns);
         }
@@ -561,16 +563,16 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_oq, pcache.count());
         // Derive expected oQ4e prewarm count from single-owner lists and serving policy helpers:
-        // non-q8_single non-HC-L2 base = 36 (2 q4_moe + 2 q8_group4_m1 + 1 qsa_decode_parts
+        // non-q8_single non-HC-L2 base = 37 (2 q4_moe + 2 q8_group4_m1 + 1 qsa_decode_parts
         // + 1 qsa_prefill_nax_i8_paired + 1 qsa_prep_idx_q + 4 qsa_select_packed
-        // + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 16 hc_l1_unified),
+        // + 2 gdn_norm_gate_u_bf16 + 8 other qsa_unified incl. turbonax#264 PoolKPrepWithTailDyn + 16 hc_l1_unified),
         // q8_single = Q8G64_KERNEL_ROWS.len (=6 for {1, 2, 4, 5, 6, 7} after turbonax#255),
         // HC L2 .q8g64 = 2 (unspecialized x 2 inj after turbonax#243),
         // MoE Form 1 = expected_oq_moe (=9, incl. #250 Router-in-S1 & both _m4 GateUp PSOs),
         // QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
         const q8_single_count: usize = turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len;
         const hc_l2_q8_count: usize = 2;
-        const expected_oq: usize = 36 + q8_single_count + hc_l2_q8_count +
+        const expected_oq: usize = 37 + q8_single_count + hc_l2_q8_count +
             @as(usize, expected_oq_moe) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;
         try testing.expectEqual(expected_oq, n_oq);
@@ -1307,8 +1309,8 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             enc.end();
         }
         const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        // single Q8G64_KERNEL_ROWS + Group4 M=1 + QsaPoolKPrepWithTail
-        try testing.expectEqual(turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len + 2, n_warmed);
+        // single Q8G64_KERNEL_ROWS + Group4 M=1 + QsaPoolKPrepWithTail + QsaPoolKPrepWithTailDyn
+        try testing.expectEqual(turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len + 3, n_warmed);
         const count_after_warm = fc_cache.count();
 
         {
@@ -3089,7 +3091,7 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
     const rt_warm0 = runtimeCompileCount(ctx.dev);
     const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
     const rt_warm1 = runtimeCompileCount(ctx.dev);
-    try testing.expectEqual(turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len + 2, n_warmed);
+    try testing.expectEqual(turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len + 3, n_warmed);
     if (served_aot.enabled) try testing.expectEqual(rt_warm0, rt_warm1);
 
     // 3. Served `fc_dispatch.encodeQ8G64` across M=1,2,4,5,6,7,8 (and padded/2-pass 3,9,10,12,16)

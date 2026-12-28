@@ -34,6 +34,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/mtp_oq4e_prep_qk.qkh.hpp",
     "groups/qwen4_model/kernels/mtp_lazy_verdict.qkh.hpp",
     "groups/qwen4_model/kernels/qsa_q_norm_rope_dev.qkh.hpp",
+    "groups/qwen4_model/kernels/spec_verify_greedy.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -1138,6 +1139,30 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-mtp-lazy-parity", "Run oQ4e sparse lazy MTP pre-draft GPU parity, boundary & gated overlap tests").dependOn(&run_mtp_lazy_parity.step);
     b.step("gpu-mtp-lazy-compile", "Compile-check oQ4e sparse lazy MTP pre-draft GPU parity tests").dependOn(&b.addInstallArtifact(mtp_lazy_parity_test, .{}).step);
 
+    // Issue #207 item 2 Part 2: Single-sync greedy DFlash2 GPU parity, abort zero-write, ToolGate, and NaN contracts.
+    const df2_1sync_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-df2-1sync-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_df2_1sync_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_df2_1sync_parity = b.addRunArtifact(df2_1sync_parity_test);
+    run_df2_1sync_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_df2_1sync_parity.step);
+    b.step("gpu-df2-1sync-parity", "Run Issue #207 Part 2 single-sync greedy DFlash2 GPU parity & contract tests").dependOn(&run_df2_1sync_parity.step);
+    b.step("gpu-df2-1sync-compile", "Compile-check Issue #207 Part 2 single-sync greedy DFlash2 GPU parity tests").dependOn(&b.addInstallArtifact(df2_1sync_parity_test, .{}).step);
+
     // Issue #146: PleGateSigCore F8 sigmoid parity (65536 BF16), PleDecodeQ4G32Store F12 NaN + vectorized parity,
     // and DenseSdpaTreeD256Core O4 NaN propagation + vectorized 0-ULP parity.
     const issue146_model_kernels_test = b.addTest(.{
@@ -1263,6 +1288,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(mtp_lazy_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(df2_1sync_parity_test, .{}).step);
     b.step("gpu-rdna-producer-domain-compile", "Build gpu-rdna-producer-domain without running it").dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     b.step("gpu-rdna-row-invariance-compile", "Build gpu-rdna-row-invariance without running it").dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);

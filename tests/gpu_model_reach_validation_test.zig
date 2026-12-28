@@ -274,6 +274,51 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts 
             .eps = 1e-6,
             .rope_theta = 10_000_000.0,
         });
-        try finishClean("contracts_33_to_39", &cb, &enc);
+        _ = try d.encodeKvPathGatherAppendDyn(dev, pc, &enc, .{
+            .cand_k = try p.t(&.{ 1, 2, 5, 64 }, .bfloat16),
+            .cand_v = try p.t(&.{ 1, 2, 5, 64 }, .bfloat16),
+            .cand_kraw = try p.t(&.{ 5, 32 }, .bfloat16),
+            .path = try p.fill(&.{5}, .int32, i32, 4),
+            .n_path = try p.fill(&.{1}, .int32, i32, 3),
+            .kv_k_dst = try p.t(&.{ 1, 2, 9, 64 }, .bfloat16),
+            .kv_v_dst = try p.t(&.{ 1, 2, 9, 64 }, .bfloat16),
+            .kraw_dst = try p.t(&.{ 5, 32 }, .bfloat16),
+            .max_k_commit = 5,
+            .hkv = 2,
+            .hd = 64,
+            .qsa_hd = 32,
+            .active_len = 5,
+            .ctx_win = 9,
+            .base_pos = 4,
+        });
+        _ = try d.encodeSpecVerifyGreedy(dev, pc, &enc, .{
+            .verify_in_i32 = try p.t(&.{80}, .int32),
+            .verify_argmax = try p.fill(&.{8}, .int32, i32, 7),
+            .verify_nonfinite = try p.t(&.{1}, .uint32),
+            .out_path = try p.t(&.{8}, .int32),
+            .out_n_path = try p.t(&.{1}, .int32),
+            .out_conv_rows = try p.t(&.{3}, .int32),
+            .out_ple_rows = try p.t(&.{6}, .int32),
+            .out_df2_pos = try p.t(&.{2}, .int32),
+            .out_df2_draft_ids = try p.t(&.{8}, .int32),
+            .out_df2_q_pos = try p.t(&.{1}, .int32),
+            .out_df2_attn_meta = try p.t(&.{5}, .int32),
+            .out_meta = try p.t(&.{16}, .uint32),
+            .active_len = 8,
+            .vocab_size = 128,
+            .n_eos = 2,
+            .rem_budget = 16,
+            .max_tokens_rem = 16,
+            .base_pos = 0,
+            .ple_state_len = 6,
+            .df2_head = 0,
+            .df2_ctx_len = 16,
+            .df2_base_pos = 0,
+            .df2_ring_cap = 512,
+            .df2_sliding_window = 512,
+            .df2_q_len = 8,
+            .df2_attn_want = 64,
+        });
+        try finishClean("contracts_33_to_41", &cb, &enc);
     }
 }

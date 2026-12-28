@@ -1639,6 +1639,96 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 std.debug.print("served_capture: encodeQsaPoolKPrep failed: {s}\n", .{@errorName(err)});
                 return err;
             };
+            // Capture device-driven single-sync DFlash2 verify+commit KGDAGs (`rt_jit == 0`).
+            const dyn_path_t = try sc_arena.allocTensor(&.{8}, .int32);
+            @memset(dyn_path_t.hostSlice(i32).?, 0);
+            const dyn_n_path = try sc_arena.allocTensor(&.{1}, .int32);
+            dyn_n_path.hostSlice(i32).?[0] = 2;
+            const dyn_kraw_dst = try sc_arena.allocTensor(&.{ 8, 128 }, .bfloat16);
+            _ = qwen4_model.dispatch.encodeKvPathGatherAppendDyn(ctx.dev, &ctx.pipelines, &c_enc, .{
+                .cand_k = ck_cap,
+                .cand_v = cv_cap,
+                .cand_kraw = kr_cap,
+                .path = dyn_path_t,
+                .n_path = dyn_n_path,
+                .kv_k_dst = kvk[0],
+                .kv_v_dst = kvv[0],
+                .kraw_dst = dyn_kraw_dst,
+                .max_k_commit = 8,
+                .hkv = 2,
+                .hd = 256,
+                .qsa_hd = 128,
+                .active_len = 8,
+                .ctx_win = @intCast(kvk[0].shape[2]),
+                .base_pos = 0,
+            }) catch |err| {
+                std.debug.print("served_capture: encodeKvPathGatherAppendDyn failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            const dyn_raw_tail = try sc_arena.allocTensor(&.{ 4, 128 }, .bfloat16);
+            _ = turbonax_qsa.encodePoolKPrepWithTailDyn(ctx.dev, &ctx.pipelines, &c_enc, .{
+                .raw_tail = dyn_raw_tail,
+                .k_raw = dyn_kraw_dst,
+                .norm_w = qsa_prep_nw,
+                .n_path = dyn_n_path,
+                .k_pool = qsa_prep_pool,
+                .t_len = 0,
+                .active_len = 8,
+                .ratio = 4,
+                .nb_cached = 0,
+                .pool_cap = 8,
+                .rope_dims = 64,
+                .pos_base = 0,
+                .eps = cfg.rms_norm_eps,
+                .rope_theta = cfg.rope_theta,
+            }) catch |err| {
+                std.debug.print("served_capture: encodePoolKPrepWithTailDyn failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            const sv_in = try sc_arena.allocTensor(&.{80}, .int32);
+            @memset(sv_in.hostSlice(i32).?, 0);
+            const sv_am = try sc_arena.allocTensor(&.{8}, .int32);
+            const sv_nf = try sc_arena.allocTensor(&.{1}, .uint32);
+            const sv_out_path = try sc_arena.allocTensor(&.{8}, .int32);
+            const sv_out_np = try sc_arena.allocTensor(&.{1}, .int32);
+            const sv_out_cr = try sc_arena.allocTensor(&.{3}, .int32);
+            const sv_out_pr = try sc_arena.allocTensor(&.{6}, .int32);
+            const sv_out_dp = try sc_arena.allocTensor(&.{2}, .int32);
+            const sv_out_di = try sc_arena.allocTensor(&.{8}, .int32);
+            const sv_out_qp = try sc_arena.allocTensor(&.{1}, .int32);
+            const sv_out_am = try sc_arena.allocTensor(&.{5}, .int32);
+            const sv_out_meta = try sc_arena.allocTensor(&.{16}, .uint32);
+            _ = qwen4_model.dispatch.encodeSpecVerifyGreedy(ctx.dev, &ctx.pipelines, &c_enc, .{
+                .verify_in_i32 = sv_in,
+                .verify_argmax = sv_am,
+                .verify_nonfinite = sv_nf,
+                .out_path = sv_out_path,
+                .out_n_path = sv_out_np,
+                .out_conv_rows = sv_out_cr,
+                .out_ple_rows = sv_out_pr,
+                .out_df2_pos = sv_out_dp,
+                .out_df2_draft_ids = sv_out_di,
+                .out_df2_q_pos = sv_out_qp,
+                .out_df2_attn_meta = sv_out_am,
+                .out_meta = sv_out_meta,
+                .active_len = 8,
+                .vocab_size = 1024,
+                .n_eos = 0,
+                .rem_budget = 16,
+                .max_tokens_rem = 16,
+                .base_pos = 0,
+                .ple_state_len = 6,
+                .df2_head = 0,
+                .df2_ctx_len = 16,
+                .df2_base_pos = 0,
+                .df2_ring_cap = 512,
+                .df2_sliding_window = 512,
+                .df2_q_len = 8,
+                .df2_attn_want = drafter_dflash2.defaultAttnSplitWant(),
+            }) catch |err| {
+                std.debug.print("served_capture: encodeSpecVerifyGreedy failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
             var mtp_obs = mtp_st;
             mtp_obs.reset();
             const mtp_cap_host_small: drafter_mtp.MtpHostScratch = .{
@@ -3343,6 +3433,7 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and all 55 surv
         "qs_fus__qsa_dense_sdpa_u_p1_combine_rot_bf16",
         "qs_fus__qsa_dense_sdpa_u_p2_combine_bf16",
         "qs_fus__qsa_pool_k_prep_with_tail_bf16",
+        "qs_fus__qsa_pool_k_prep_with_tail_dyn_bf16",
         "qs_fus__qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
         // HC unified
         "qs_fus__hc_unified_l1_hint8_noinj",
