@@ -411,89 +411,105 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
 
     var sp_pipe: [8]u32 = @splat(0);
     var sp_sync: [8]u32 = @splat(0);
-    // Live GPU overlap proof (#246): enqueue a ~10-20 ms serialized AOT compute CB (`pace_cb`,
-    // holding only its own disjoint `pace_arena`) onto the same Metal FIFO queue immediately before
-    // `submitPlainGreedyFirst` so step 0 stays in flight even in `-Odebug` on a small 4-layer model.
-    // With two alternating M=1 plain scratch arenas (`plain_scratch_arenas[0/1]`),
-    // `submitPlainGreedyNext` resets the idle `buf_idx ^ 1` arena and MUST return while step 0's
-    // arena STILL holds an active GPU hold (`!isIdle()`) and with `encode_ms < pace_gpu_ms`.
-    // Under the old shared-`scratch_arena` bug, `reset()` -> `waitForReuse()` blocks until `pace_cb`
-    // and step 0 complete (`isIdle() == true` and `encode_ms >= pace_gpu_ms`).
+    // Deterministic, timing-independent GPU overlap proof (#246):
+    // Gate the shared Metal FIFO queue with a `SharedEvent` CB (`gate_cb`) before step 0 so step 0
+    // CANNOT complete on the GPU until the test signals `gate_ev.signalCpu(1)` AFTER
+    // `submitPlainGreedyNext` returns. A 10 s watchdog breaks any deadlock if `submitPlainGreedyNext`
+    // blocks waiting on step 0's arena hold (e.g. under the old shared-`scratch_arena` design).
     try testing.expect(exec.plain_scratch_arenas[0] != null and exec.plain_scratch_arenas[1] != null);
-    var pace_arena = try exec.ctx.createArena(68 * 1024 * 1024);
-    defer pace_arena.deinit();
-    const pace_rows: i32 = 2048;
-    const pace_width: i32 = 8192;
-    const pace_src = try pace_arena.allocTensor(&.{ pace_rows, pace_width }, .bfloat16);
-    const pace_dst = try pace_arena.allocTensor(&.{ pace_rows, pace_width }, .bfloat16);
-    const pace_idx = try pace_arena.allocTensor(&.{pace_rows}, .int32);
-    for (pace_idx.hostSlice(i32).?, 0..) |*v, i| v.* = @intCast(i);
-    @memset(pace_src.hostSlice(u16).?, 0);
-    @memset(pace_dst.hostSlice(u16).?, 0);
+    {
+        const Watchdog = struct {
+            extern "c" fn usleep(usec: c_uint) c_int;
+            ev: qs.Event,
+            returned: *std.atomic.Value(bool),
+            fired: *std.atomic.Value(bool),
 
-    var pace_cb = try exec.ctx.beginCommandBuffer(true);
-    var pace_cb_committed = false;
-    var pace_cb_waited = false;
-    defer {
-        if (pace_cb_committed and !pace_cb_waited) {
-            _ = pace_cb.wait() catch {};
-        } else if (!pace_cb_committed) {
-            pace_cb.release();
+            fn run(self: @This()) void {
+                var waited_ms: usize = 0;
+                while (waited_ms < 10_000) : (waited_ms += 10) {
+                    if (self.returned.load(.acquire)) return;
+                    _ = usleep(10_000);
+                }
+                if (!self.returned.load(.acquire)) {
+                    self.fired.store(true, .release);
+                    self.ev.signalCpu(1);
+                }
+            }
+        };
+
+        var gate_ev = try exec.ctx.dev.createSharedEvent();
+        defer gate_ev.deinit();
+
+        var gate_cb = try exec.ctx.beginCommandBuffer(true);
+        var gate_committed = false;
+        var gate_waited = false;
+        var gate_signaled = false;
+        defer {
+            if (!gate_signaled) {
+                gate_ev.signalCpu(1);
+                gate_signaled = true;
+            }
+            if (gate_committed and !gate_waited) {
+                _ = gate_cb.wait() catch {};
+            } else if (!gate_committed) {
+                gate_cb.release();
+            }
         }
-    }
-    {
-        var pace_enc = try pace_cb.beginComputeConcurrent();
-        for (0..128) |pi| {
-            _ = try qwen4_model.dispatch.encodeRowGatherBf16(exec.ctx.dev, &exec.ctx.pipelines, &pace_enc, .{
-                .src = if ((pi & 1) == 0) pace_src else pace_dst,
-                .row_idx = pace_idx,
-                .dst = if ((pi & 1) == 0) pace_dst else pace_src,
-                .src_rows = @intCast(pace_rows),
-                .n_rows = @intCast(pace_rows),
-                .width = @intCast(pace_width),
-            });
-            pace_enc.memoryBarrierBuffers();
-        }
-        pace_enc.end();
-    }
-    var step0_still_running = false;
-    var next_encode_ms: f64 = 0.0;
-    var pace_gpu_ms: f64 = 0.0;
-    var step0_gpu_ms: f64 = 0.0;
-    {
+        try gate_cb.waitSharedEvent(gate_ev, 1);
+        try gate_cb.commitAsync();
+        gate_committed = true;
+
+        var returned: std.atomic.Value(bool) = .init(false);
+        var watchdog_fired: std.atomic.Value(bool) = .init(false);
+        const wd_thread = try std.Thread.spawn(.{}, Watchdog.run, .{Watchdog{
+            .ev = gate_ev,
+            .returned = &returned,
+            .fired = &watchdog_fired,
+        }});
+        var wd_joined = false;
+        defer if (!wd_joined) {
+            returned.store(true, .release);
+            wd_thread.join();
+        };
+
         defer exec.discardPendingPlainGreedyForSlot(0);
-        try pace_cb.commitAsync();
-        pace_cb_committed = true;
+        defer if (!gate_signaled) {
+            gate_ev.signalCpu(1);
+            gate_signaled = true;
+        };
+
         try exec.submitPlainGreedyFirst(0, first_tok, false, &ple_nh, &tel);
         const buf_0 = exec.pending_plain[0].?.buf_idx;
         try exec.submitPlainGreedyNext(0, false, &ple_nh, &tel);
-        try testing.expect(exec.pending_plain[0].?.step.scratch != exec.pending_plain[1].?.step.scratch);
-        const arena_0 = &exec.plain_scratch_arenas[buf_0].?;
-        if (arena_0.ownerHold()) |h0| {
-            step0_still_running = !h0.isIdle();
-        }
-        next_encode_ms = exec.pending_plain[1].?.encode_ms;
+        returned.store(true, .release);
 
-        const pace_tm = try pace_cb.wait();
-        pace_cb_waited = true;
-        pace_gpu_ms = pace_tm.elapsedMs();
+        const wd_fired = watchdog_fired.load(.acquire);
+        const disjoint_scratch = exec.pending_plain[0].?.step.scratch != exec.pending_plain[1].?.step.scratch;
+        const step0_still_running = if (exec.plain_scratch_arenas[buf_0].?.ownerHold()) |h0| !h0.isIdle() else false;
+        const next_encode_ms = exec.pending_plain[1].?.encode_ms;
 
-        sp_pipe[0] = try exec.finishPlainGreedyStep(0, &ple_nh, &tel);
-        if (exec.last_receipt) |rcpt| step0_gpu_ms = rcpt.gpu_elapsed_ms;
-        for (1..sp_pipe.len) |si| {
-            if (si + 1 < sp_pipe.len) {
+        gate_ev.signalCpu(1);
+        gate_signaled = true;
+        wd_thread.join();
+        wd_joined = true;
+        _ = try gate_cb.wait();
+        gate_waited = true;
+
+        std.debug.print(
+            "[plain-1ahead-overlap] gated step0_still_running={} watchdog_fired={} disjoint_scratch={} next_encode_ms={d:.3}\n",
+            .{ step0_still_running, wd_fired, disjoint_scratch, next_encode_ms },
+        );
+        try testing.expect(!wd_fired);
+        try testing.expect(disjoint_scratch);
+        try testing.expect(step0_still_running);
+
+        for (0..sp_pipe.len) |si| {
+            if (si >= 1 and si + 1 < sp_pipe.len) {
                 try exec.submitPlainGreedyNext(0, false, &ple_nh, &tel);
             }
             sp_pipe[si] = try exec.finishPlainGreedyStep(0, &ple_nh, &tel);
         }
     }
-    std.debug.print(
-        "[plain-1ahead-overlap] step0_still_running={} next_encode_ms={d:.3} pace_gpu_ms={d:.3} step0_gpu_ms={d:.3}\n",
-        .{ step0_still_running, next_encode_ms, pace_gpu_ms, step0_gpu_ms },
-    );
-    try testing.expect(step0_still_running);
-    try testing.expect(pace_gpu_ms > 2.0);
-    try testing.expect(next_encode_ms < pace_gpu_ms);
     try runSyncGreedy(&exec, 1, first_tok, sp_sync.len, &ple_nh, &sp_sync, &tel);
     try testing.expectEqualSlices(u32, &sp_sync, &sp_pipe);
     try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
