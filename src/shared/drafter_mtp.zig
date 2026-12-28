@@ -219,7 +219,7 @@ fn allocQsaAppendScratch(
 /// host-staged `[>= n_new_clamped] i32` tensor (never inside a rewound/overlaid `ScratchCursor`).
 pub fn encodeQsaAppendRawKeys(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
     idx_k_norm: qs.Tensor,
@@ -232,7 +232,6 @@ pub fn encodeQsaAppendRawKeys(
     pos_base: u32,
     cfg: config.Config,
     offs_host: ?qs.Tensor,
-    require_fc: bool,
 ) MtpError!void {
     if (n_rows == 0) return;
     const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
@@ -242,12 +241,12 @@ pub fn encodeQsaAppendRawKeys(
     const pool_cap: u32 = @intCast(k_pool.shape[0]);
     const n_new_clamped: u32 = if (nb_cached.* < pool_cap) @min(n_new, pool_cap - nb_cached.*) else 0;
     const sc = try allocQsaAppendScratch(scratch, cfg, n_rows, t_len, n_new_clamped);
-    try encodeQsaAppendRawKeysWithScratch(dev, pcache, enc, sc, idx_k_norm, k_raw, k_pool, raw_tail, nb_cached, tail_len, n_rows, pos_base, cfg, offs_host, require_fc);
+    try encodeQsaAppendRawKeysWithScratch(dev, pcache, enc, sc, idx_k_norm, k_raw, k_pool, raw_tail, nb_cached, tail_len, n_rows, pos_base, cfg, offs_host);
 }
 
 fn encodeQsaAppendRawKeysWithScratch(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: QsaAppendScratch,
     idx_k_norm: qs.Tensor,
@@ -260,7 +259,6 @@ fn encodeQsaAppendRawKeysWithScratch(
     pos_base: u32,
     cfg: config.Config,
     offs_host: ?qs.Tensor,
-    require_fc: bool,
 ) MtpError!void {
     if (n_rows == 0) return;
     const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
@@ -281,7 +279,7 @@ fn encodeQsaAppendRawKeysWithScratch(
             const k_raw_2d = try viewAs(k_raw, &.{ @intCast(n_rows), @intCast(qsa_hd) }, .bfloat16);
             const tail_off_b: usize = @as(usize, t_len) * @as(usize, qsa_hd) * 2;
             const tail_dst = try viewAs(try raw_tail.advanceBytes(tail_off_b), &.{ @intCast(n_rows), @intCast(qsa_hd) }, .bfloat16);
-            try qs_ops.ops.copyStrided(dev, pcache, enc, k_raw_2d, tail_dst);
+            try qs_ops.ops.copyStrided(dev, pcache.raw, enc, k_raw_2d, tail_dst);
             enc.memoryBarrierBuffers();
         }
         tail_len.* = rem;
@@ -310,7 +308,7 @@ fn encodeQsaAppendRawKeysWithScratch(
             .pos_base = pos_base,
             .eps = cfg.rms_norm_eps,
             .rope_theta = cfg.rope_theta,
-        }, require_fc);
+        });
         enc.memoryBarrierBuffers();
         nb_cached.* += n_new_clamped;
         tail_len.* = rem;
@@ -321,14 +319,14 @@ fn encodeQsaAppendRawKeysWithScratch(
     if (t_len > 0) {
         const tail_src = try viewAs(raw_tail, &.{ @intCast(t_len), @intCast(qsa_hd) }, .bfloat16);
         const cat_buf = sc.cat_buf.?;
-        try qs_ops.ops.concatAxis2(dev, pcache, enc, tail_src, cat_k_view, cat_buf, 1, t_len, n_rows, qsa_hd);
+        try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, tail_src, cat_k_view, cat_buf, 1, t_len, n_rows, qsa_hd);
         enc.memoryBarrierBuffers();
         cat_k_view = cat_buf;
     }
 
     if (n_new_clamped > 0) {
         if (qsa_hd == 128 and (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128)) {
-            _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
+            _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache.raw, enc, .{
                 .k_cat = cat_k_view,
                 .norm_w = idx_k_norm,
                 .k_pool = k_pool,
@@ -352,19 +350,19 @@ fn encodeQsaAppendRawKeysWithScratch(
             const norm_bf16 = fb.norm_bf16;
             const rot_bf16 = fb.rot_bf16;
 
-            try qs_ops.ops.cast(dev, pcache, enc, full_k_3d, in_f32);
+            try qs_ops.ops.cast(dev, pcache.raw, enc, full_k_3d, in_f32);
             enc.memoryBarrierBuffers();
-            try qs_ops.ops.reduceAxis(dev, pcache, enc, in_f32, mean_f32, 1, .mean, .mlx);
+            try qs_ops.ops.reduceAxis(dev, pcache.raw, enc, in_f32, mean_f32, 1, .mean, .mlx);
             enc.memoryBarrierBuffers();
-            try qs_ops.ops.cast(dev, pcache, enc, mean_f32, mean_bf16);
+            try qs_ops.ops.cast(dev, pcache.raw, enc, mean_f32, mean_bf16);
             enc.memoryBarrierBuffers();
-            try qs_ops.ops.rmsNorm(dev, pcache, enc, mean_bf16, idx_k_norm, norm_bf16, cfg.rms_norm_eps, .fast_lossless);
+            try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, mean_bf16, idx_k_norm, norm_bf16, cfg.rms_norm_eps, .fast_lossless);
             enc.memoryBarrierBuffers();
 
             if (pos_base == 0) {
                 try qs_ops.ops.rope(
                     dev,
-                    pcache,
+                    pcache.raw,
                     enc,
                     try viewAs(norm_bf16, &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16),
                     try viewAs(rot_bf16, &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16),
@@ -379,7 +377,7 @@ fn encodeQsaAppendRawKeysWithScratch(
                 const abs_blk: i32 = @intCast(pos_base + nb_cached.* * ratio);
                 try qs_ops.ops.rope(
                     dev,
-                    pcache,
+                    pcache.raw,
                     enc,
                     try viewAs(norm_bf16, &.{ 1, 1, 1, @intCast(qsa_hd) }, .bfloat16),
                     try viewAs(rot_bf16, &.{ 1, 1, 1, @intCast(qsa_hd) }, .bfloat16),
@@ -399,7 +397,7 @@ fn encodeQsaAppendRawKeysWithScratch(
                 }
                 try qs_ops.ops.ropeDynamic(
                     dev,
-                    pcache,
+                    pcache.raw,
                     enc,
                     try viewAs(norm_bf16, &.{ nn, 1, 1, @intCast(qsa_hd) }, .bfloat16),
                     offs,
@@ -415,7 +413,7 @@ fn encodeQsaAppendRawKeysWithScratch(
 
             const dst_off_b: usize = @as(usize, nb_cached.*) * @as(usize, qsa_hd) * 2;
             const dst_slice = try viewAs(try k_pool.advanceBytes(dst_off_b), &.{ nn, @intCast(qsa_hd) }, .bfloat16);
-            try qs_ops.ops.copyStrided(dev, pcache, enc, rot_bf16, dst_slice);
+            try qs_ops.ops.copyStrided(dev, pcache.raw, enc, rot_bf16, dst_slice);
             enc.memoryBarrierBuffers();
             nb_cached.* += n_new_clamped;
         }
@@ -425,7 +423,7 @@ fn encodeQsaAppendRawKeysWithScratch(
         const src_off_b: usize = @as(usize, n_new * ratio) * @as(usize, qsa_hd) * 2;
         const rem_src = try viewAs(try cat_k_view.advanceBytes(src_off_b), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
         const tail_dst = try viewAs(raw_tail, &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
-        try qs_ops.ops.copyStrided(dev, pcache, enc, rem_src, tail_dst);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, rem_src, tail_dst);
         enc.memoryBarrierBuffers();
     }
     tail_len.* = rem;
@@ -454,7 +452,6 @@ fn allocInputMixScratch(
     m: i32,
     fc_hid_flat: bool,
     mtp_splitk: ?qs.Tensor,
-    require_fc: bool,
 ) qs.Error!InputMixScratch {
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
@@ -471,7 +468,6 @@ fn allocInputMixScratch(
         .quant_i8 = try scratch.allocTensor(&.{ m, h }, .int8),
         .quant_s = try scratch.allocTensor(&.{ n_blks_h, m }, .float32),
         .affine_splitk_scratch = mtp_splitk,
-        .require_fc = require_fc,
     };
 
     if (fc_hid_flat) {
@@ -489,7 +485,6 @@ fn allocInputMixScratch(
                     .quant_i8 = try scratch.allocTensor(&.{ m, kh }, .int8),
                     .quant_s = try scratch.allocTensor(&.{ n_blks_kh, m }, .float32),
                     .affine_splitk_scratch = mtp_splitk,
-                    .require_fc = require_fc,
                 },
             },
             .per_stream = null,
@@ -510,7 +505,6 @@ fn allocInputMixScratch(
                     .quant_i8 = try scratch.allocTensor(&.{ m_hc, h }, .int8),
                     .quant_s = try scratch.allocTensor(&.{ n_blks_h, m_hc }, .float32),
                     .affine_splitk_scratch = mtp_splitk,
-                    .require_fc = require_fc,
                 },
             },
         };
@@ -524,7 +518,7 @@ fn allocInputMixScratch(
 /// Takes pre-allocated `sc: InputMixScratch` so planning and runtime share ONE allocator.
 fn encodeMtpInputMix(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: InputMixScratch,
     weights: *const model_weights.LoadedQwen4Weights,
@@ -539,11 +533,11 @@ fn encodeMtpInputMix(
     const h: i32 = @intCast(cfg.hidden_size);
     const kh: i32 = hc * h;
 
-    try linear_dispatch.encodeEmbedTake(dev, pcache, enc, weights, tok_ids_host, sc.emb_raw);
+    try linear_dispatch.encodeEmbedTake(dev, pcache.raw, enc, weights, tok_ids_host, sc.emb_raw);
     enc.memoryBarrierBuffers();
 
-    try qs_ops.ops.rmsNorm(dev, pcache, enc, sc.emb_raw, mtp_w.pre_norm_emb, sc.en, cfg.rms_norm_eps, .fast_lossless);
-    try qs_ops.ops.rmsNorm(dev, pcache, enc, try viewAs(stream_prev, &.{ m, kh }, .bfloat16), mtp_w.pre_norm_hid, sc.hn, cfg.rms_norm_eps, .fast_lossless);
+    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, sc.emb_raw, mtp_w.pre_norm_emb, sc.en, cfg.rms_norm_eps, .fast_lossless);
+    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(stream_prev, &.{ m, kh }, .bfloat16), mtp_w.pre_norm_hid, sc.hn, cfg.rms_norm_eps, .fast_lossless);
     enc.memoryBarrierBuffers();
 
     var emb_cache: linear_dispatch.ActCache = .{};
@@ -555,11 +549,11 @@ fn encodeMtpInputMix(
         try linear_dispatch.encodeLinear(dev, pcache, enc, sc.en, mtp_w.fc_emb, sc.ep, &emb_cache, sc.lin_sc_h);
         try linear_dispatch.encodeLinear(dev, pcache, enc, sc.hn, mtp_w.fc_hid, fl.hp_flat, &hid_cache, fl.lin_sc_kh);
         enc.memoryBarrierBuffers();
-        try qs_ops.ops.elemwiseBf16(dev, pcache, enc, fl.hp_flat, sc.ep, fl.sum_h, .add);
+        try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, fl.hp_flat, sc.ep, fl.sum_h, .add);
         enc.memoryBarrierBuffers();
         var sum_bcast = try viewAs(fl.sum_h, &.{ m, hc, h }, .bfloat16);
         sum_bcast.strides = .{ @as(i64, h), 0, 1, 0, 0, 0, 0, 0 };
-        try qs_ops.ops.copyStrided(dev, pcache, enc, sum_bcast, h_out);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, sum_bcast, h_out);
     } else {
         const ps = sc.per_stream.?;
         const m_hc: i32 = m * hc;
@@ -569,7 +563,7 @@ fn encodeMtpInputMix(
         enc.memoryBarrierBuffers();
         try qs_ops.ops.elemwiseBroadcast(
             dev,
-            pcache,
+            pcache.raw,
             enc,
             try viewAs(ps.hp, &.{ m, hc, h }, .bfloat16),
             try viewAs(sc.ep, &.{ m, 1, h }, .bfloat16),
@@ -591,7 +585,6 @@ fn allocHcScratch(
     mtp_splitk: ?qs.Tensor,
     is_oq4e: bool,
     sigtab_bf16: ?qs.Tensor,
-    require_fc: bool,
 ) qs.Error!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
@@ -621,14 +614,12 @@ fn allocHcScratch(
             .quant_i8 = try scratch.allocTensor(&.{ m, kh }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_kh, m }, .float32),
             .affine_splitk_scratch = mtp_splitk,
-            .require_fc = require_fc,
         },
         .lin_scratch_lr = .{
             .rot_bf16 = try scratch.allocTensor(&.{ m, lr }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ m, lr }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_lr, m }, .float32),
             .affine_splitk_scratch = mtp_splitk,
-            .require_fc = require_fc,
         },
         .down_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 256 }, .float32) else null,
         .inj_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 4 }, .float32) else null,
@@ -642,7 +633,6 @@ fn allocHcScratch(
         .inj_part_pf_f32 = if (use_pf_fused) try scratch.allocTensor(&.{ 4, m, 4 }, .float32) else null,
         .act_q_i8 = if (use_pf_fused) try scratch.allocTensor(&.{ m, 256 }, .int8) else null,
         .act_s_f32 = if (use_pf_fused) try scratch.allocTensor(&.{m}, .float32) else null,
-        .require_fc = require_fc,
     };
 }
 
@@ -681,7 +671,6 @@ fn allocObservePairScratch(
     sigtab_bf16: ?qs.Tensor,
     qsa_tail_len: u32,
     qsa_n_new_clamped: u32,
-    require_fc: bool,
 ) qs.Error!ObservePairScratch {
     const s_i32: i32 = @intCast(s_u32);
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
@@ -700,9 +689,9 @@ fn allocObservePairScratch(
         try scratch.allocTensor(&.{linear_dispatch.MTP_SPLITK_FLOATS}, .float32)
     else
         null;
-    const input_mix = try allocInputMixScratch(scratch, cfg, s_i32, fc_hid_flat, mtp_splitk, require_fc);
+    const input_mix = try allocInputMixScratch(scratch, cfg, s_i32, fc_hid_flat, mtp_splitk);
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, is_oq4e, sigtab_bf16, require_fc);
+    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, is_oq4e, sigtab_bf16);
 
     const k_raw = try scratch.allocTensor(&.{ s_i32, @intCast(hkv), @intCast(hd) }, .bfloat16);
     const k_norm = try scratch.allocTensor(&.{ s_i32, @intCast(hkv), @intCast(hd) }, .bfloat16);
@@ -716,7 +705,6 @@ fn allocObservePairScratch(
         .quant_i8 = try scratch.allocTensor(&.{ s_i32, h }, .int8),
         .quant_s = try scratch.allocTensor(&.{ n_blks_h, s_i32 }, .float32),
         .affine_splitk_scratch = mtp_splitk,
-        .require_fc = require_fc,
     };
     const qsa_append = try allocQsaAppendScratch(scratch, cfg, s_u32, qsa_tail_len, qsa_n_new_clamped);
     return .{
@@ -741,7 +729,7 @@ fn allocObservePairScratch(
 /// `ones_lr_host`, `two_s_host` outside any overlaid/rewound `ScratchCursor`).
 pub fn encodeMtpObservePairs(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
     weights: *const model_weights.LoadedQwen4Weights,
@@ -798,7 +786,6 @@ pub fn encodeMtpObservePairs(
         weights.sigtab_bf16,
         cur.qsa_tail_len,
         n_new_clamped,
-        weights.fc_pipelines_prewarmed,
     );
 
     try encodeMtpInputMix(dev, pcache, enc, obs.input_mix, weights, mtp_w, cfg, stream_prev, tok_ids_host, obs.h_cur);
@@ -815,20 +802,20 @@ pub fn encodeMtpObservePairs(
     }
     enc.memoryBarrierBuffers();
 
-    try qs_ops.ops.rmsNorm(dev, pcache, enc, try viewAs(obs.k_raw, &.{ s_i32 * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), mtp_w.self_attn.k_norm, try viewAs(obs.k_norm, &.{ s_i32 * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(obs.k_raw, &.{ s_i32 * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), mtp_w.self_attn.k_norm, try viewAs(obs.k_norm, &.{ s_i32 * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
     if (!use_idx_k_direct) {
-        try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, obs.qsa_qk_opt.?, obs.qsa_k, s_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+        try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, obs.qsa_qk_opt.?, obs.qsa_k, s_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
     }
-    try qs_ops.ops.copyStrided(dev, pcache, enc, viewBhsdFromMhd(obs.v_raw, s_i32, @intCast(hkv), @intCast(hd)), obs.v_bhsd);
+    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, viewBhsdFromMhd(obs.v_raw, s_i32, @intCast(hkv), @intCast(hd)), obs.v_bhsd);
     enc.memoryBarrierBuffers();
 
-    try qs_ops.ops.rope(dev, pcache, enc, viewBhsdFromMhd(obs.k_norm, s_i32, @intCast(hkv), @intCast(hd)), obs.k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos_offset), .mlx);
+    try qs_ops.ops.rope(dev, pcache.raw, enc, viewBhsdFromMhd(obs.k_norm, s_i32, @intCast(hkv), @intCast(hd)), obs.k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos_offset), .mlx);
     enc.memoryBarrierBuffers();
 
     // `kvAppendPairBf16` writes only `(k_cache, v_cache)` while `encodeQsaAppendRawKeysWithScratch`
     // reads already-synced `qsa_k` and writes `(qsa_k_pool, qsa_k_raw_tail)` — disjoint buffers, so
     // no barrier is needed between them (#67 item 4).
-    try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, obs.k_rot, obs.v_bhsd, mtp_st.k_cache, mtp_st.v_cache, cur.head_seq_offset);
+    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, obs.k_rot, obs.v_bhsd, mtp_st.k_cache, mtp_st.v_cache, cur.head_seq_offset);
 
     try encodeQsaAppendRawKeysWithScratch(
         dev,
@@ -845,7 +832,6 @@ pub fn encodeMtpObservePairs(
         @intCast(cur.head_pos_base),
         cfg,
         offs_host,
-        weights.fc_pipelines_prewarmed,
     );
     cur.head_seq_offset += s_u32;
 }
@@ -858,7 +844,7 @@ pub fn encodeMtpObservePairs(
 /// overlay or `ScratchCursor` rewind), preventing any open-CB CPU-before-GPU clobbering across chunks.
 pub fn encodeObserveTrunk(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
     host: MtpHostScratch,
@@ -959,7 +945,7 @@ pub fn encodeObserveTrunk(
 
     const last_off_b: usize = @as(usize, m_u32 - 1) * @as(usize, @intCast(kh)) * 2;
     const last_row = try viewAs(try h_stream.advanceBytes(last_off_b), &.{ 1, kh }, .bfloat16);
-    try qs_ops.ops.copyStrided(dev, pcache, enc, last_row, mtp_st.last_stream);
+    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, last_row, mtp_st.last_stream);
     enc.memoryBarrierBuffers();
     cur.last_pos = pos_offset + m_u32 - 1;
     cur.has_last_stream = true;
@@ -1165,7 +1151,6 @@ const DraftStepScratchCfg = struct {
     q2_k_dim: u32,
     q2_vocab: u32,
     lm_direct_f32: bool,
-    require_fc: bool = false,
 };
 
 /// Single-owner per-step scratch allocator for `encodeMtpDraftChain`, shared verbatim by
@@ -1197,17 +1182,16 @@ fn allocDraftStepScratch(
 
     const h_cur = try scratch.allocTensor(&.{ 1, hc, h }, .bfloat16);
     const h_nxt = try scratch.allocTensor(&.{ 1, hc, h }, .bfloat16);
-    const input_mix = try allocInputMixScratch(scratch, cfg, 1, sc_cfg.fc_hid_flat, null, sc_cfg.require_fc);
+    const input_mix = try allocInputMixScratch(scratch, cfg, 1, sc_cfg.fc_hid_flat, null);
     const mixed = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
     const br_out = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
     const inj_a = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
     const inj_m = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, ones_lr_host, two_s_host, null, sc_cfg.is_oq4e, sigtab_bf16, sc_cfg.require_fc);
+    const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, ones_lr_host, two_s_host, null, sc_cfg.is_oq4e, sigtab_bf16);
     const lin_sc_h: linear_dispatch.LinearScratch = .{
         .rot_bf16 = try scratch.allocTensor(&.{ 1, h }, .bfloat16),
         .quant_i8 = try scratch.allocTensor(&.{ 1, h }, .int8),
         .quant_s = try scratch.allocTensor(&.{ n_blks_h, 1 }, .float32),
-        .require_fc = sc_cfg.require_fc,
     };
 
     const q_rot = try scratch.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
@@ -1233,7 +1217,7 @@ fn allocDraftStepScratch(
     var qkvi_buf_opt: ?qs.Tensor = null;
     var unjoined: ?DraftStepScratch.Unjoined = null;
     var attn_sdpa: ?qs.Tensor = null;
-    var lin_sc_attn: linear_dispatch.LinearScratch = .{ .require_fc = sc_cfg.require_fc };
+    var lin_sc_attn: linear_dispatch.LinearScratch = .{};
     var out_gate_fallback: ?DraftStepScratch.OutGateFallback = null;
 
     if (sc_cfg.can_oq4e_fused_attn) {
@@ -1296,8 +1280,7 @@ fn allocDraftStepScratch(
             .rot_bf16 = try scratch.allocTensor(&.{ 1, q_tot }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ 1, q_tot }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_q, 1 }, .float32),
-            .require_fc = sc_cfg.require_fc,
-        } else .{ .require_fc = sc_cfg.require_fc };
+        } else .{};
         out_gate_fallback = if (sc_cfg.can_joined_prep and sc_cfg.o_proj_hint8) null else .{
             .attn_mhd = try scratch.allocTensor(&.{ 1, @intCast(hq), @intCast(hd) }, .bfloat16),
             .attn_gated = try scratch.allocTensor(&.{ 1, q_tot }, .bfloat16),
@@ -1431,15 +1414,15 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
         for ([_]u32{ obs_rows, @min(obs_rows, 16) }) |r_obs| {
             const obs_new_worst: u32 = (qsa_tail_worst + r_obs) / ratio;
             var cur = ScratchCursor.initPlan();
-            _ = allocObservePairScratch(&cur, cfg, is_oq4e, r_obs, fc_flat, false, null, null, null, qsa_tail_worst, obs_new_worst, false) catch unreachable;
+            _ = allocObservePairScratch(&cur, cfg, is_oq4e, r_obs, fc_flat, false, null, null, null, qsa_tail_worst, obs_new_worst) catch unreachable;
             peak = @max(peak, cur.high_water);
         }
 
         // 3. `encodeMtpCommit` worst case: 1 row (pos 0) + `MAX_DRAFT_TOKENS` rows without intermediate rewind.
         var cm = ScratchCursor.initPlan();
         const cm_d: u32 = spec_decode.MAX_DRAFT_TOKENS;
-        _ = allocObservePairScratch(&cm, cfg, is_oq4e, 1, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + 1) / ratio, false) catch unreachable;
-        _ = allocObservePairScratch(&cm, cfg, is_oq4e, cm_d, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + cm_d) / ratio, false) catch unreachable;
+        _ = allocObservePairScratch(&cm, cfg, is_oq4e, 1, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + 1) / ratio) catch unreachable;
+        _ = allocObservePairScratch(&cm, cfg, is_oq4e, cm_d, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + cm_d) / ratio) catch unreachable;
         peak = @max(peak, cm.high_water);
     }
 
@@ -1494,8 +1477,8 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
             }
             _ = w1.allocTensor(&.{ max_v, kh_i }, .bfloat16) catch unreachable; // optional gathered verify_h_stream
             const cm_d: u32 = spec_decode.MAX_DRAFT_TOKENS;
-            _ = allocObservePairScratch(&w1, cfg, is_oq4e, 1, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + 1) / ratio, false) catch unreachable;
-            _ = allocObservePairScratch(&w1, cfg, is_oq4e, cm_d, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + cm_d) / ratio, false) catch unreachable;
+            _ = allocObservePairScratch(&w1, cfg, is_oq4e, 1, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + 1) / ratio) catch unreachable;
+            _ = allocObservePairScratch(&w1, cfg, is_oq4e, cm_d, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + cm_d) / ratio) catch unreachable;
             peak = @max(peak, host_cur.high_water + w1.high_water);
         }
     }
@@ -1555,7 +1538,7 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
 /// via `encodeArgmaxFiniteF32` (accumulating NaN/Inf into `host.nonfinite_flag`).
 pub fn encodeMtpDraftChain(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
     host: MtpDraftChainHost,
@@ -1683,7 +1666,6 @@ pub fn encodeMtpDraftChain(
             .q2_k_dim = if (use_q2_lm) weights.lm_head_q2.?.k_dim else cfg.hidden_size,
             .q2_vocab = if (use_q2_lm) weights.lm_head_q2.?.vocab else cfg.vocab_size,
             .lm_direct_f32 = lm_direct_f32,
-            .require_fc = weights.fc_pipelines_prewarmed,
         }, host.ones_lr, host.two_s, weights.sigtab_bf16);
 
         var h_cur = ds.h_cur;
@@ -1720,10 +1702,10 @@ pub fn encodeMtpDraftChain(
                 .y1 = of.k_raw_2d,
                 .y2 = of.v_raw_2d,
                 .y3 = of.qsa_qk,
-            }, weights.fc_pipelines_prewarmed);
+            });
             enc.memoryBarrierBuffers();
 
-            _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQk(dev, pcache, enc, .{
+            _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQk(dev, pcache.raw, enc, .{
                 .q_proj = of.q_full,
                 .k_proj = of.k_raw_2d,
                 .v_proj = of.v_raw_2d,
@@ -1739,10 +1721,10 @@ pub fn encodeMtpDraftChain(
                 .eps = cfg.rms_norm_eps,
             });
             if (need_draft_overlay) {
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, of.qsa_qk, draft_kraw_dst, 1, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, of.qsa_qk, draft_kraw_dst, 1, qsa_nh + 1, qsa_nh, 1, qsa_hd);
             }
             if (use_sparse) {
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, of.qsa_qk, of.qsa_q_raw.?, 1, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, of.qsa_qk, of.qsa_q_raw.?, 1, qsa_nh + 1, 0, qsa_nh, qsa_hd);
             }
             enc.memoryBarrierBuffers();
 
@@ -1756,7 +1738,7 @@ pub fn encodeMtpDraftChain(
                     k_row.shape[2] = 1;
                     var v_row = try mtp_st.v_cache.advanceBytes(@as(usize, live_len + d_idx) * @as(usize, hd) * 2);
                     v_row.shape[2] = 1;
-                    try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, k_row, v_row, mtp_st.draft_k, mtp_st.draft_v, d_idx);
+                    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, k_row, v_row, mtp_st.draft_k, mtp_st.draft_v, d_idx);
                 }
 
                 _ = try fc_dispatch.encodeQsaDenseSdpaUnified(dev, pcache, enc, .{
@@ -1775,18 +1757,18 @@ pub fn encodeMtpDraftChain(
                         .p1_outs = od.p1_outs,
                         .p2_partials = od.p2_partials,
                     },
-                }, weights.fc_pipelines_prewarmed);
+                });
                 enc.memoryBarrierBuffers();
             } else {
                 const qsa_q_norm = of.qsa_q_norm.?;
-                try qs_ops.ops.rmsNorm(dev, pcache, enc, try viewAs(of.qsa_q_raw.?, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(of.qsa_q_raw.?, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
                 enc.memoryBarrierBuffers();
-                try qs_ops.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm, 1, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, @min(rotary_dim, qsa_hd), false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
+                try qs_ops.ops.rope(dev, pcache.raw, enc, viewBhsdFromMhd(qsa_q_norm, 1, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, @min(rotary_dim, qsa_hd), false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
                 enc.memoryBarrierBuffers();
 
                 const sp = ds.sparse_attn.?;
                 if (n_extra_blk == 0) {
-                    _ = try turbonax_qsa.encodeScoreDecode(dev, pcache, enc, .{
+                    _ = try turbonax_qsa.encodeScoreDecode(dev, pcache.raw, enc, .{
                         .q = qsa_q_rot,
                         .pool = try viewAs(mtp_st.qsa_k_pool, &.{ 1, @intCast(nb_hist), 128 }, .bfloat16),
                         .out = sp.scores_f32,
@@ -1794,7 +1776,7 @@ pub fn encodeMtpDraftChain(
                 } else {
                     const gids = try viewAs(host.mtp_gids, &.{@intCast(n_extra_blk * qsa_blk_sz)}, .int32);
                     const vflags = try viewAs(host.mtp_vflags, &.{@intCast(n_extra_blk)}, .int32);
-                    _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache, enc, .{
+                    _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache.raw, enc, .{
                         .q = qsa_q_rot,
                         .pool = try viewAs(mtp_st.qsa_k_pool, &.{ 1, @intCast(nb_hist), 128 }, .bfloat16),
                         .tail = try viewAs(mtp_st.qsa_k_raw_tail, &.{ 1, @intCast(@max(mtp_st.qsa_tail_len, 1)), 128 }, .bfloat16),
@@ -1822,13 +1804,13 @@ pub fn encodeMtpDraftChain(
                     .q_offset = @intCast(total_kv - 1),
                     .ratio = qsa_blk_sz,
                     .policy = .f32_t512_k512_d11,
-                }, weights.fc_pipelines_prewarmed);
+                });
                 enc.memoryBarrierBuffers();
 
                 const ancb_1 = try viewAs(try host.mtp_ancb.advanceBytes(di * 4), &.{1}, .uint32);
                 const tree_plan = tree_plan_opt.?;
 
-                _ = try turbonax_qsa.encodeDecodePartsTree(dev, pcache, enc, .{
+                _ = try turbonax_qsa.encodeDecodePartsTree(dev, pcache.raw, enc, .{
                     .q = q_rot,
                     .k = mtp_st.k_cache,
                     .v = mtp_st.v_cache,
@@ -1849,7 +1831,7 @@ pub fn encodeMtpDraftChain(
                     .out = of.attn_gated,
                     .epilogue = .bf16,
                     .gate_mode = .pre_sigmoid_bf16,
-                }, weights.fc_pipelines_prewarmed);
+                });
                 enc.memoryBarrierBuffers();
             }
 
@@ -1859,7 +1841,7 @@ pub fn encodeMtpDraftChain(
                 .scales = f.o_proj.affine.scales,
                 .biases = f.o_proj.affine.biases,
                 .y_out = br_out,
-            }, weights.fc_pipelines_prewarmed);
+            });
             enc.memoryBarrierBuffers();
         } else {
             const k_rot = ds.k_rot.?;
@@ -1888,14 +1870,14 @@ pub fn encodeMtpDraftChain(
                     .oq_idx = qsa_q_rot,
                     .kv_write_off = if (!use_sparse) live_len + d_idx else d_idx,
                     .eps = cfg.rms_norm_eps,
-                }, weights.fc_pipelines_prewarmed);
+                });
                 enc.memoryBarrierBuffers();
                 if (!use_sparse and need_draft_overlay) {
                     var k_row = try mtp_st.k_cache.advanceBytes(@as(usize, live_len + d_idx) * @as(usize, hd) * 2);
                     k_row.shape[2] = 1;
                     var v_row = try mtp_st.v_cache.advanceBytes(@as(usize, live_len + d_idx) * @as(usize, hd) * 2);
                     v_row.shape[2] = 1;
-                    try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, k_row, v_row, mtp_st.draft_k, mtp_st.draft_v, d_idx);
+                    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, k_row, v_row, mtp_st.draft_k, mtp_st.draft_v, d_idx);
                 }
             } else {
                 const uj = ds.unjoined.?;
@@ -1926,7 +1908,7 @@ pub fn encodeMtpDraftChain(
                         .y1 = try viewAs(k_raw, &.{ 1, kv_tot }, .bfloat16),
                         .y2 = try viewAs(v_raw, &.{ 1, kv_tot }, .bfloat16),
                         .y3 = qsa_qk,
-                    }, weights.fc_pipelines_prewarmed);
+                    });
                 } else {
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, q_full, &attn_cache, lin_sc_h);
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(k_raw, &.{ 1, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
@@ -1935,21 +1917,21 @@ pub fn encodeMtpDraftChain(
                 }
                 enc.memoryBarrierBuffers();
 
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, q_full, q_raw, hq, 2, 0, 1, hd);
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, q_full, q_gate, hq, 2, 1, 1, hd);
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk, qsa_q_raw, 1, qsa_nh + 1, 0, qsa_nh, qsa_hd);
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk, qsa_k_raw, 1, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, q_full, q_raw, hq, 2, 0, 1, hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, q_full, q_gate, hq, 2, 1, 1, hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk, qsa_q_raw, 1, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk, qsa_k_raw, 1, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                 enc.memoryBarrierBuffers();
 
-                try qs_ops.ops.rmsNorm(dev, pcache, enc, try viewAs(q_raw, &.{ @intCast(hq), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(q_norm, &.{ @intCast(hq), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
-                try qs_ops.ops.rmsNorm(dev, pcache, enc, try viewAs(k_raw, &.{ @intCast(hkv), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(k_norm, &.{ @intCast(hkv), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
-                try qs_ops.ops.rmsNorm(dev, pcache, enc, try viewAs(qsa_q_raw, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(q_raw, &.{ @intCast(hq), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(q_norm, &.{ @intCast(hq), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(k_raw, &.{ @intCast(hkv), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(k_norm, &.{ @intCast(hkv), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(qsa_q_raw, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
                 enc.memoryBarrierBuffers();
 
-                try qs_ops.ops.rope(dev, pcache, enc, viewBhsdFromMhd(q_norm, 1, @intCast(hq), @intCast(hd)), q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
-                try qs_ops.ops.rope(dev, pcache, enc, viewBhsdFromMhd(k_norm, 1, @intCast(hkv), @intCast(hd)), k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
-                try qs_ops.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm, 1, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, @min(rotary_dim, qsa_hd), false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
-                try qs_ops.ops.copyStrided(dev, pcache, enc, viewBhsdFromMhd(v_raw, 1, @intCast(hkv), @intCast(hd)), v_bhsd);
+                try qs_ops.ops.rope(dev, pcache.raw, enc, viewBhsdFromMhd(q_norm, 1, @intCast(hq), @intCast(hd)), q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
+                try qs_ops.ops.rope(dev, pcache.raw, enc, viewBhsdFromMhd(k_norm, 1, @intCast(hkv), @intCast(hd)), k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
+                try qs_ops.ops.rope(dev, pcache.raw, enc, viewBhsdFromMhd(qsa_q_norm, 1, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, @min(rotary_dim, qsa_hd), false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
+                try qs_ops.ops.copyStrided(dev, pcache.raw, enc, viewBhsdFromMhd(v_raw, 1, @intCast(hkv), @intCast(hd)), v_bhsd);
                 enc.memoryBarrierBuffers();
             }
 
@@ -1958,14 +1940,14 @@ pub fn encodeMtpDraftChain(
                     // Zero-copy dense KV: write into dead suffix `mtp_st.{k,v}_cache[live_len + d_idx]`
                     // (never mutates `0..live_len-1` or `head_seq_offset`) and mirror `d_idx` to `draft_{k,v,kraw}`
                     // only when needed by `encodeMtpCommit` (`d_idx == 0`) or a later sparse step.
-                    try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, k_rot, v_bhsd, mtp_st.k_cache, mtp_st.v_cache, live_len + d_idx);
+                    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, k_rot, v_bhsd, mtp_st.k_cache, mtp_st.v_cache, live_len + d_idx);
                     if (need_draft_overlay) {
-                        try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, k_rot, v_bhsd, mtp_st.draft_k, mtp_st.draft_v, d_idx);
-                        try qs_ops.ops.copyStrided(dev, pcache, enc, qsa_k_raw, draft_kraw_dst);
+                        try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, k_rot, v_bhsd, mtp_st.draft_k, mtp_st.draft_v, d_idx);
+                        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, qsa_k_raw, draft_kraw_dst);
                     }
                 } else {
-                    try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, k_rot, v_bhsd, mtp_st.draft_k, mtp_st.draft_v, d_idx);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, qsa_k_raw, draft_kraw_dst);
+                    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, k_rot, v_bhsd, mtp_st.draft_k, mtp_st.draft_v, d_idx);
+                    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, qsa_k_raw, draft_kraw_dst);
                 }
                 enc.memoryBarrierBuffers();
             }
@@ -1974,7 +1956,7 @@ pub fn encodeMtpDraftChain(
             if (use_sparse) {
                 const sp = ds.sparse_attn.?;
                 if (n_extra_blk == 0) {
-                    _ = try turbonax_qsa.encodeScoreDecode(dev, pcache, enc, .{
+                    _ = try turbonax_qsa.encodeScoreDecode(dev, pcache.raw, enc, .{
                         .q = qsa_q_rot,
                         .pool = try viewAs(mtp_st.qsa_k_pool, &.{ 1, @intCast(nb_hist), 128 }, .bfloat16),
                         .out = sp.scores_f32,
@@ -1982,7 +1964,7 @@ pub fn encodeMtpDraftChain(
                 } else {
                     const gids = try viewAs(host.mtp_gids, &.{@intCast(n_extra_blk * qsa_blk_sz)}, .int32);
                     const vflags = try viewAs(host.mtp_vflags, &.{@intCast(n_extra_blk)}, .int32);
-                    _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache, enc, .{
+                    _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache.raw, enc, .{
                         .q = qsa_q_rot,
                         .pool = try viewAs(mtp_st.qsa_k_pool, &.{ 1, @intCast(nb_hist), 128 }, .bfloat16),
                         .tail = try viewAs(mtp_st.qsa_k_raw_tail, &.{ 1, @intCast(@max(mtp_st.qsa_tail_len, 1)), 128 }, .bfloat16),
@@ -2010,13 +1992,13 @@ pub fn encodeMtpDraftChain(
                     .q_offset = @intCast(total_kv - 1),
                     .ratio = qsa_blk_sz,
                     .policy = .f32_t512_k512_d11,
-                }, weights.fc_pipelines_prewarmed);
+                });
                 enc.memoryBarrierBuffers();
 
                 const ancb_1 = try viewAs(try host.mtp_ancb.advanceBytes(di * 4), &.{1}, .uint32);
                 const tree_plan = tree_plan_opt.?;
 
-                _ = try turbonax_qsa.encodeDecodePartsTree(dev, pcache, enc, .{
+                _ = try turbonax_qsa.encodeDecodePartsTree(dev, pcache.raw, enc, .{
                     .q = q_rot,
                     .k = mtp_st.k_cache,
                     .v = mtp_st.v_cache,
@@ -2038,7 +2020,7 @@ pub fn encodeMtpDraftChain(
                     tree_plan.kb,
                     tree_plan.ratio,
                 );
-                _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache, enc, .{
+                _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
                     .pacc = try viewAs(sp.pacc, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
                     .pml = try viewAs(sp.pml, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
                     .out = attn_sdpa,
@@ -2049,7 +2031,7 @@ pub fn encodeMtpDraftChain(
                 k_act.shape[2] = @intCast(total_kv);
                 var v_act = mtp_st.v_cache;
                 v_act.shape[2] = @intCast(total_kv);
-                try qs_ops.ops.sdpa(dev, pcache, enc, q_rot, k_act, v_act, attn_sdpa, sdpa_scale, true, total_kv - 1, .mlx);
+                try qs_ops.ops.sdpa(dev, pcache.raw, enc, q_rot, k_act, v_act, attn_sdpa, sdpa_scale, true, total_kv - 1, .mlx);
             }
             enc.memoryBarrierBuffers();
 
@@ -2062,7 +2044,7 @@ pub fn encodeMtpDraftChain(
                     .x_rot = x_rot,
                     .epilogue = .fwht256_rot,
                     .gate_mode = .raw_exact_exp,
-                }, weights.fc_pipelines_prewarmed);
+                });
                 enc.memoryBarrierBuffers();
                 var o_cache: linear_dispatch.ActCache = .{ .x_rot_bf16 = x_rot };
                 try linear_dispatch.encodeLinear(dev, pcache, enc, x_rot, f.o_proj, br_out, &o_cache, lin_sc_attn);
@@ -2073,7 +2055,7 @@ pub fn encodeMtpDraftChain(
                 if (can_joined_prep) {
                     try qs_ops.ops.stridedSliceCopyBf16(
                         dev,
-                        pcache,
+                        pcache.raw,
                         enc,
                         try viewAs(qkvi_buf_opt.?, &.{ 16 * 2, 256 }, .bfloat16),
                         try viewAs(q_gate, &.{ 16, 256 }, .bfloat16),
@@ -2084,12 +2066,12 @@ pub fn encodeMtpDraftChain(
                         256,
                     );
                 }
-                try qs_ops.ops.copyStrided(dev, pcache, enc, viewMhdFromBhsd(attn_sdpa, 1, @intCast(hq), @intCast(hd)), attn_mhd);
+                try qs_ops.ops.copyStrided(dev, pcache.raw, enc, viewMhdFromBhsd(attn_sdpa, 1, @intCast(hq), @intCast(hd)), attn_mhd);
                 enc.memoryBarrierBuffers();
                 const attn_2d = try viewAs(attn_mhd, &.{ 1, q_tot }, .bfloat16);
                 const gate_2d = try viewAs(q_gate, &.{ 1, q_tot }, .bfloat16);
                 if (active_route == .oq4e and weights.sigtab_bf16 != null) {
-                    _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache, enc, .{
+                    _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache.raw, enc, .{
                         .x = attn_2d,
                         .gate = gate_2d,
                         .sigtab = weights.sigtab_bf16.?,
@@ -2098,9 +2080,9 @@ pub fn encodeMtpDraftChain(
                     });
                 } else {
                     const sig_g = og.sig_g.?;
-                    try qs_ops.ops.sigmoid(dev, pcache, enc, gate_2d, sig_g, .mlx);
+                    try qs_ops.ops.sigmoid(dev, pcache.raw, enc, gate_2d, sig_g, .mlx);
                     enc.memoryBarrierBuffers();
-                    try qs_ops.ops.elemwiseBf16(dev, pcache, enc, attn_2d, sig_g, attn_gated, .mul);
+                    try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, attn_2d, sig_g, attn_gated, .mul);
                 }
                 enc.memoryBarrierBuffers();
                 if (active_route == .oq4e and model_weights.isAffineQ8G64(f.o_proj) and q_tot >= 256 and @mod(q_tot, 256) == 0) {
@@ -2110,7 +2092,7 @@ pub fn encodeMtpDraftChain(
                         .scales = f.o_proj.affine.scales,
                         .biases = f.o_proj.affine.biases,
                         .y_out = br_out,
-                    }, weights.fc_pipelines_prewarmed);
+                    });
                 } else {
                     var o_cache: linear_dispatch.ActCache = .{};
                     try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
@@ -2154,7 +2136,7 @@ pub fn encodeMtpDraftChain(
         // Save next stream `[1, hc*h]` into `mtp_st.draft_stream` concurrently with the LM-head
         // (disjoint buffers, 0 added latency; preserves the #67 post-draft `draft_stream` contract
         // for both `n_draft == 1` commit callers and multi-step draft parity checks).
-        try qs_ops.ops.copyStrided(dev, pcache, enc, try viewAs(h_nxt, &.{ 1, kh }, .bfloat16), mtp_st.draft_stream);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, try viewAs(h_nxt, &.{ 1, kh }, .bfloat16), mtp_st.draft_stream);
 
         // 6 & 7. Shared trunk LM head + greedy argmax -> writes drafted token directly to `draft_ids_gpu[d_idx + 1]`!
         if (use_hint8_q2_lm) {
@@ -2179,7 +2161,6 @@ pub fn encodeMtpDraftChain(
                     .top_lps = lq2.top_lps.?,
                     .part_val = host.part_val,
                     .part_idx = host.part_idx,
-                    .require_fc = weights.fc_pipelines_prewarmed,
                 },
             );
             enc.memoryBarrierBuffers();
@@ -2202,7 +2183,6 @@ pub fn encodeMtpDraftChain(
                     .out_i = lq2.out_i,
                     .part_val = host.part_val,
                     .part_idx = host.part_idx,
-                    .require_fc = weights.fc_pipelines_prewarmed,
                 },
             );
             enc.memoryBarrierBuffers();
@@ -2212,18 +2192,18 @@ pub fn encodeMtpDraftChain(
             }
             var lm_cache: linear_dispatch.ActCache = .{};
             if (oq4e_q6_direct_f32) {
-                try forward_dataflow.encodeOq4eLmHeadDecode(dev, pcache, enc, mixed, weights.lm_head, logits_f32_row0);
+                try forward_dataflow.encodeOq4eLmHeadDecode(dev, pcache.raw, enc, mixed, weights.lm_head, logits_f32_row0);
             } else if (lm_direct_f32) {
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, weights.lm_head, logits_f32_row0, &lm_cache, lin_sc_h);
             } else {
                 const logits_bf16 = ds.lm_logits_bf16.?;
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, weights.lm_head, logits_bf16, &lm_cache, lin_sc_h);
                 enc.memoryBarrierBuffers();
-                try qs_ops.ops.cast(dev, pcache, enc, logits_bf16, logits_f32_row0);
+                try qs_ops.ops.cast(dev, pcache.raw, enc, logits_bf16, logits_f32_row0);
             }
             enc.memoryBarrierBuffers();
 
-            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache, enc, .{
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache.raw, enc, .{
                 .logits = logits_f32_row0,
                 .part_val = host.part_val,
                 .part_idx = host.part_idx,
@@ -2241,7 +2221,7 @@ pub fn encodeMtpDraftChain(
 /// Drafts `max_draft` (`1..MAX_DRAFT_TOKENS`) candidate tokens greedily in ONE CommandBuffer
 /// using the MTP head + GPU argmax/finite check, strictly READ-ONLY on live slot state.
 pub fn runMtpDraftStep(
-    ctx: *qs.Context,
+    fc_ctx: fc_dispatch.FcContext,
     scratch: *qs.Arena,
     weights: *const model_weights.LoadedQwen4Weights,
     mtp_w: *const model_weights.MtpTensorBlock,
@@ -2253,6 +2233,7 @@ pub fn runMtpDraftStep(
     max_draft: u32,
     out_draft_tokens: []u32,
 ) MtpError!u32 {
+    const ctx = fc_ctx.ctx;
     if (!mtp_st.has_last_stream) return 0;
     const n_draft: u32 = @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, @as(u32, @intCast(out_draft_tokens.len))));
     if (n_draft == 0) return 0;
@@ -2270,7 +2251,7 @@ pub fn runMtpDraftStep(
     var sc_cur = ScratchCursor.fromArena(scratch);
     try encodeMtpDraftChain(
         ctx.dev,
-        &ctx.pipelines,
+        fc_ctx.cache(),
         &enc,
         &sc_cur,
         host,
@@ -2306,7 +2287,7 @@ pub fn runMtpDraftStep(
 ///   - Copies `verify_h_stream[accepted]` -> `mtp_st.last_stream` and records updated `last_pos`.
 pub fn encodeMtpCommit(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
     host: MtpHostScratch,
@@ -2342,7 +2323,7 @@ pub fn encodeMtpCommit(
         var v0 = mtp_st.draft_v;
         v0.shape[2] = 1;
         const kr0 = try viewAs(mtp_st.draft_kraw, &.{ 1, @intCast(qsa_hd) }, .bfloat16);
-        try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, k0, v0, mtp_st.k_cache, mtp_st.v_cache, cur.head_seq_offset);
+        try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, k0, v0, mtp_st.k_cache, mtp_st.v_cache, cur.head_seq_offset);
         const nb_before = cur.qsa_nb_cached;
         try encodeQsaAppendRawKeys(
             dev,
@@ -2359,7 +2340,6 @@ pub fn encodeMtpCommit(
             pos_base,
             cfg,
             try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32),
-            weights.fc_pipelines_prewarmed,
         );
         qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
         cur.head_seq_offset += 1;
@@ -2419,7 +2399,7 @@ pub fn encodeMtpCommit(
     // 3. Save `verify_h_stream[accepted]` as the new `mtp_st.last_stream` at `base_pos + accepted`.
     const last_off_b: usize = @as(usize, accepted) * @as(usize, @intCast(kh)) * 2;
     const last_row = try viewAs(try verify_h_stream.advanceBytes(last_off_b), &.{ 1, kh }, .bfloat16);
-    try qs_ops.ops.copyStrided(dev, pcache, enc, last_row, mtp_st.last_stream);
+    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, last_row, mtp_st.last_stream);
     enc.memoryBarrierBuffers();
     cur.last_pos = base_pos + accepted;
     cur.has_last_stream = true;
@@ -2497,14 +2477,14 @@ test "drafter_mtp: encodeObserveTrunk and encodeMtpCommit never mutate MtpSlotSt
     const mtp_st_ro: *const spec_decode.MtpSlotState = &mtp_st;
     try testing.expectError(
         error.ArenaOutOfMemory,
-        encodeObserveTrunk(dev, &pcache, &enc, &sc_cur, host, &weights, &mtp_w, cfg, .hint8, mtp_st_ro, h_stream, &toks, 0),
+        encodeObserveTrunk(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, .hint8, mtp_st_ro, h_stream, &toks, 0),
     );
     try testing.expectEqual(before, mtp_st.cursorState());
 
     // Position gap error in `encodeMtpCommit` (when draft_k0_valid doesn't match base_pos) also leaves `mtp_st` untouched.
     try testing.expectError(
         error.MtpPositionGap,
-        encodeMtpCommit(dev, &pcache, &enc, &sc_cur, host, &weights, &mtp_w, cfg, mtp_st_ro, 0, toks[0..1], h_stream, 99),
+        encodeMtpCommit(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, mtp_st_ro, 0, toks[0..1], h_stream, 99),
     );
     try testing.expectEqual(before, mtp_st.cursorState());
 
@@ -2644,7 +2624,7 @@ test "drafter_mtp #144: encodeMtpDraftChain fails closed if dense zero-copy suff
 
     try testing.expectError(
         error.InvalidShape,
-        encodeMtpDraftChain(dev, &pcache, &enc, &sc_cur, host, &weights, &mtp_w, cfg, .oq4e, &mtp_st, logits_row0, 4),
+        encodeMtpDraftChain(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, .oq4e, &mtp_st, logits_row0, 4),
     );
     try testing.expectEqual(@as(u32, 14), mtp_st.head_seq_offset);
 }
@@ -2684,7 +2664,7 @@ test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper 
             for ([_]bool{ false, true }) |fc_flat| {
                 for ([_]u32{ 1, 64, 65, @min(chunk, MAX_OBSERVE_ROWS) }) |s_rows| {
                     var obs_cur = ScratchCursor.initPlan();
-                    _ = try allocObservePairScratch(&obs_cur, cfg, rt == .oq4e, s_rows, fc_flat, false, null, null, null, 3, (3 + s_rows) / 4, false);
+                    _ = try allocObservePairScratch(&obs_cur, cfg, rt == .oq4e, s_rows, fc_flat, false, null, null, null, 3, (3 + s_rows) / 4);
                     try testing.expect(obs_cur.high_water <= planned);
                 }
             }

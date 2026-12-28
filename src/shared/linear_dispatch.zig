@@ -99,9 +99,6 @@ pub const LinearScratch = struct {
     q4_force_row_inv: bool = false,
     /// Optional split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`).
     affine_splitk_scratch: ?qs.Tensor = null,
-    /// When `true` (set on loaded Metal models after load-time FC prewarm), dispatch proven
-    /// model-fixed kernels through fail-closed `encode*Fc` (`requireBundleFc` + `bindSpecialized`).
-    require_fc: bool = false,
 };
 
 /// Single-owner GPU token embedding gather (`[M] -> [M, H] BF16`), supporting both plain BF16
@@ -199,7 +196,7 @@ pub fn encodeEmbedTakeTile(
 /// Populates `act_cache` on demand so sibling projections sharing `x` skip redundant H256/quant.
 pub fn encodeLinear(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     x: qs.Tensor,
     weight: model_weights.LinearTensor,
@@ -215,17 +212,17 @@ pub fn encodeLinear(
             const split_floats = if (dev.info.supportsNax()) qs_ops.mlx_nax_gemm.splitKScratchElemsFor(@intCast(m), @intCast(w.shape[0]), @intCast(w.shape[1]), true) else 0;
             if (split_floats > 0) if (scratch.affine_splitk_scratch) |sk| {
                 // Stock MLX splits K at these row counts, which rounds differently from one pass.
-                try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w, y_out, sk, true, .mlx);
+                try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(dev, cache.raw, enc, x, w, y_out, sk, true, .mlx);
                 enc.memoryBarrierBuffers();
                 return;
             };
-            try qs_ops.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .mlx);
+            try qs_ops.ops.bf16GemmNt(dev, cache.raw, enc, x, w, y_out, .mlx);
         },
         .affine => |af| {
             const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = af.bits, .group_size = af.group_size };
             const plan = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(
                 &dev,
-                cache,
+                cache.raw,
                 enc,
                 fmt,
                 x,
@@ -247,7 +244,7 @@ pub fn encodeLinear(
                     .biases = q4.biases,
                     .y_out = y_out,
                 };
-                _ = try fc_dispatch.encodeQ4RowInv(dev, cache, enc, q4_spec, scratch.require_fc);
+                _ = try fc_dispatch.encodeQ4RowInv(dev, cache, enc, q4_spec);
             } else if (m <= 16) {
                 const m_u32: u32 = @intCast(m);
                 const n_u32: u32 = @intCast(q4.w_q.shape[0]);
@@ -268,7 +265,7 @@ pub fn encodeLinear(
                 if (can_mlx_qmm) {
                     // Row-reusing MLX Q4-G64 GEMM (`affine_qmv_nax` for M=4..16, N>=512, K>=1024;
                     // `qmv_wide` for M=2..3) — loads weights ONCE across all M rows instead of M times.
-                    try qs_ops.ops.q4G64Gemm(dev, cache, enc, x, q4.w_q, q4.scales, q4.biases, y_out, .mlx);
+                    try qs_ops.ops.q4G64Gemm(dev, cache.raw, enc, x, q4.w_q, q4.scales, q4.biases, y_out, .mlx);
                 } else {
                     if (!scratch.q4_force_row_inv) {
                         try fallback_guard.guardSlowFallbackRaw(.q4_g64_row_inv_fallback, @max(n_u32, k_u32) >= 2048, null, m_u32, "q4_g64", "q4_row_inv_unaligned");
@@ -280,12 +277,12 @@ pub fn encodeLinear(
                         .biases = q4.biases,
                         .y_out = y_out,
                     };
-                    _ = try fc_dispatch.encodeQ4RowInv(dev, cache, enc, q4_spec, scratch.require_fc);
+                    _ = try fc_dispatch.encodeQ4RowInv(dev, cache, enc, q4_spec);
                 }
             } else {
                 _ = try turbonax_nax_bf16.dispatch.encode(
                     dev,
-                    cache,
+                    cache.raw,
                     enc,
                     x,
                     .{ .mlx_q4_g64 = .{ .qweight = q4.w_q, .scales = q4.scales, .biases = q4.biases } },
@@ -315,7 +312,7 @@ pub fn encodeLinear(
                         .x = x,
                         .x_rot = dst,
                     };
-                    _ = try fc_dispatch.encodeHint8Rot(dev, cache, enc, rot_spec, scratch.require_fc);
+                    _ = try fc_dispatch.encodeHint8Rot(dev, cache, enc, rot_spec);
                     enc.memoryBarrierBuffers();
                     act_cache.x_rot_bf16 = dst;
                     break :blk dst;
@@ -331,7 +328,7 @@ pub fn encodeLinear(
                             .w_s = h8.w_s,
                             .y_out = y_out,
                         };
-                        _ = try fc_dispatch.encodeGemv(dev, cache, enc, gemv_spec, scratch.require_fc);
+                        _ = try fc_dispatch.encodeGemv(dev, cache, enc, gemv_spec);
                     } else {
                         const x_row_bytes: usize = @as(usize, k_u32) * x_rot.dtype.byteSize();
                         const y_row_bytes: usize = @as(usize, n_u32) * y_out.dtype.byteSize();
@@ -356,7 +353,7 @@ pub fn encodeLinear(
                                 .w_s = h8.w_s,
                                 .y_out = y_sub,
                             };
-                            _ = try fc_dispatch.encodeGemv(dev, cache, enc, sub_spec, scratch.require_fc);
+                            _ = try fc_dispatch.encodeGemv(dev, cache, enc, sub_spec);
                             row += chunk;
                         }
                     }
@@ -364,7 +361,7 @@ pub fn encodeLinear(
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_gemv, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_gemv");
                     _ = try turbonax_nax_int8.generic_dispatch.encodeGemv(
                         dev,
-                        cache,
+                        cache.raw,
                         enc,
                         x_rot,
                         .{ .i8_b256f = .{ .w_q = h8.w_q, .w_s = h8.w_s } },
@@ -394,7 +391,7 @@ pub fn encodeLinear(
                             .variant = .auto,
                             .floor_s = 1e-20,
                         };
-                    _ = try fc_dispatch.encodeQuantB256(dev, cache, enc, q_spec, scratch.require_fc);
+                    _ = try fc_dispatch.encodeQuantB256(dev, cache, enc, q_spec);
                     enc.memoryBarrierBuffers();
                     act_cache.x_q = dst_q;
                     act_cache.x_s = dst_s;
@@ -409,7 +406,7 @@ pub fn encodeLinear(
                     m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
                     turbonax_dense_int8.dense_fold.isSupportedShape(n_u32, k_u32);
                 if (use_v2_narrow) {
-                    _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache, enc, .{
+                    _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, .{
                         .xq = act.x_q,
                         .wq = h8.w_q,
                         .xs = act.x_scales,
@@ -418,7 +415,7 @@ pub fn encodeLinear(
                         .xs_blk_major = true,
                     });
                 } else if (use_v2_fold) {
-                    _ = try turbonax_dense_int8.encodeDenseFold(dev, cache, enc, .{
+                    _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, .{
                         .x = act.x_q,
                         .w = h8.w_q,
                         .xs = act.x_scales,
@@ -430,7 +427,7 @@ pub fn encodeLinear(
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
                     _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
                         dev,
-                        cache,
+                        cache.raw,
                         enc,
                         denseCoreFor(m_u32, n_u32),
                         act,

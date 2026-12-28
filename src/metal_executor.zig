@@ -1758,6 +1758,10 @@ pub const MetalExecutor = struct {
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
     slot_states: []SlotGpuState,
+    /// Single owner of load-time FC prewarm state for this executor's `ctx.pipelines` (`qwen4#208`).
+    /// Set once after `warmModelFixedFcPipelines` completes on Metal; every served dispatcher
+    /// receives `self.fcCache()` or `self.fcCtx()` with zero per-call `require_fc` booleans.
+    fc_pipelines_prewarmed: bool = false,
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
     fused_commit_draft_rounds: u64 = 0,
@@ -2946,8 +2950,7 @@ pub const MetalExecutor = struct {
             &weights,
             if (dflash2_opt) |*dw| dw else null,
         );
-        weights.fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
-        if (dflash2_opt) |*dw| dw.fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
+        const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
@@ -3153,10 +3156,23 @@ pub const MetalExecutor = struct {
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
             .slot_states = slot_states,
+            .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
             .planned_drafter_chained_scratch = open_plan.drafter_chained_scratch_bytes,
         };
+    }
+
+    /// Returns the single-owner FC cache handle binding `&self.ctx.pipelines` to this executor's
+    /// prewarmed state.
+    pub inline fn fcCache(self: *MetalExecutor) fc_dispatch.FcCache {
+        return .fromOwner(&self.ctx.pipelines, self.fc_pipelines_prewarmed);
+    }
+
+    /// Returns the single-owner FC context handle binding `&self.ctx` to this executor's
+    /// prewarmed state.
+    pub inline fn fcCtx(self: *MetalExecutor) fc_dispatch.FcContext {
+        return .fromOwner(&self.ctx, self.fc_pipelines_prewarmed);
     }
 
     pub const MtpChainedScratchStats = struct {
@@ -3517,7 +3533,7 @@ pub const MetalExecutor = struct {
         errdefer enc.end();
         _ = try drafter_dflash2.encodeAppendContext(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             &enc,
             &sc_cur,
             prep.pos_arr,
@@ -3667,7 +3683,7 @@ pub const MetalExecutor = struct {
         } else null;
 
         const rcpt = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
-            &self.ctx,
+            self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
             self.cfg,
@@ -3718,7 +3734,7 @@ pub const MetalExecutor = struct {
             errdefer enc.end();
             var plan = try drafter_dflash2.encodeAppendContext(
                 self.ctx.dev,
-                &self.ctx.pipelines,
+                self.fcCache(),
                 &enc,
                 &sc_cur,
                 pos_arr,
@@ -4043,7 +4059,7 @@ pub const MetalExecutor = struct {
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
         const rcpt = try forward_dataflow.executePrefillAllLogits(
-            &self.ctx,
+            self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
             self.cfg,
@@ -4177,7 +4193,7 @@ pub const MetalExecutor = struct {
         errdefer step.abort();
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             &step.enc,
             &self.ctx,
             &step,
@@ -4664,7 +4680,7 @@ pub const MetalExecutor = struct {
             const avail = self.context_window -| (sl.kv_pos + 1);
             if (avail == 0) return 0;
             return drafter_mtp.runMtpDraftStep(
-                &self.ctx,
+                self.fcCtx(),
                 &self.scratch_arena,
                 &self.weights,
                 &self.weights.mtp.?,
@@ -4678,7 +4694,7 @@ pub const MetalExecutor = struct {
             );
         }
         return drafter_mtp.runMtpDraftStep(
-            &self.ctx,
+            self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
             &self.weights.mtp.?,
@@ -4903,7 +4919,7 @@ pub const MetalExecutor = struct {
                 var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
                 try drafter_mtp.encodeMtpDraftChain(
                     self.ctx.dev,
-                    &self.ctx.pipelines,
+                    self.fcCache(),
                     enc,
                     &draft_sc,
                     mtp_host_opt.?,
@@ -4928,7 +4944,7 @@ pub const MetalExecutor = struct {
                 if (df2_pending_opt) |pp| {
                     _ = try drafter_dflash2.encodeAppendContext(
                         self.ctx.dev,
-                        &self.ctx.pipelines,
+                        self.fcCache(),
                         enc,
                         &draft_sc,
                         pp.pos_arr,
@@ -4941,7 +4957,7 @@ pub const MetalExecutor = struct {
                 }
                 try drafter_dflash2.encodeDraftBlock(
                     self.ctx.dev,
-                    &self.ctx.pipelines,
+                    self.fcCache(),
                     enc,
                     &draft_sc,
                     df2_q_pos_opt.?,
@@ -4972,7 +4988,7 @@ pub const MetalExecutor = struct {
         // strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`, 0 drains, 0-ULP bit-exact).
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             enc,
             &self.ctx,
             &step,
@@ -5132,7 +5148,7 @@ pub const MetalExecutor = struct {
         if (pending_opt) |pp| {
             _ = try drafter_dflash2.encodeAppendContext(
                 self.ctx.dev,
-                &self.ctx.pipelines,
+                self.fcCache(),
                 &step.enc,
                 &draft_sc,
                 pp.pos_arr,
@@ -5146,7 +5162,7 @@ pub const MetalExecutor = struct {
 
         try drafter_dflash2.encodeDraftSelector(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             &step.enc,
             &draft_sc,
             q_pos,
@@ -5397,7 +5413,7 @@ pub const MetalExecutor = struct {
 
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             enc,
             &self.ctx,
             &step,
@@ -6511,11 +6527,12 @@ pub const MetalExecutor = struct {
             break :blk_upt true;
         };
 
+        const fc_cache = self.fcCache();
         if (use_unified_qsa_pool_tail) {
             for (0..n_full) |idx_f| {
                 const t_len = qsa_tlen_list[idx_f];
                 if (forward_dataflow.QsaServingPolicy.usePoolKWithTail(qsa_nnew_list[idx_f])) {
-                    _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
+                    _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, fc_cache, enc, .{
                         .raw_tail = sl.qsa_k_raw_tails[idx_f],
                         .k_raw = kraw_list[idx_f],
                         .norm_w = full_layers[idx_f].idx_k_norm,
@@ -6528,7 +6545,7 @@ pub const MetalExecutor = struct {
                         .pos_base = 0,
                         .eps = self.cfg.rms_norm_eps,
                         .rope_theta = self.cfg.rope_theta,
-                    }, self.weights.fc_pipelines_prewarmed);
+                    });
                 } else {
                     // Tail-only commit (`t_len + k_commit < ratio`, `n_new == 0`): copy `k_raw` directly
                     // into `raw_tail[t_len .. t_len + k_commit]` via `copyStrided` (exact `main` launch).
@@ -6666,7 +6683,7 @@ pub const MetalExecutor = struct {
             const mtp_commit_mark = sc_cur.offset;
             mtp_commit_cursor_opt = try drafter_mtp.encodeMtpCommit(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 &sc_cur,
                 mh,
@@ -6687,7 +6704,7 @@ pub const MetalExecutor = struct {
             const ds = &self.dflash2_slots[slot];
             df2_commit_plan_opt = try drafter_dflash2.encodeAppendContext(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 &sc_cur,
                 df2_pos,
@@ -6726,7 +6743,7 @@ pub const MetalExecutor = struct {
                 const normed_out = try sc_cur.allocTensor(&.{ @intCast(sn.q_len), h_dim_i }, .bfloat16);
                 const h_draft = try drafter_dflash2.encodeDraftHidden(
                     dev,
-                    pcache,
+                    fc_cache,
                     enc,
                     &sc_cur,
                     sn.q_pos,
@@ -6743,7 +6760,7 @@ pub const MetalExecutor = struct {
                 enc = &step.enc;
                 try drafter_dflash2.encodeDraftSelectorHead(
                     dev,
-                    pcache,
+                    fc_cache,
                     enc,
                     &sc_cur,
                     &self.weights,
@@ -6759,7 +6776,7 @@ pub const MetalExecutor = struct {
             } else {
                 try drafter_dflash2.encodeDraftSelector(
                     dev,
-                    pcache,
+                    fc_cache,
                     enc,
                     &sc_cur,
                     sn.q_pos,
@@ -6796,7 +6813,7 @@ pub const MetalExecutor = struct {
             logits_row0.owner = sl.logits_f32.owner;
             try drafter_mtp.encodeMtpDraftChain(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 &draft_sc,
                 sm.host,
@@ -6834,7 +6851,7 @@ pub const MetalExecutor = struct {
             logits_row0.owner = sl.logits_f32.owner;
             try drafter_mtp.encodeMtpDraftChain(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 &draft_sc,
                 smv.host,
@@ -6864,7 +6881,7 @@ pub const MetalExecutor = struct {
             const m_verify: u32 = 1 + smv.n_draft;
             verify_meta_opt = try forward_dataflow.encodeForwardStepIntoEncoder(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 if (prof_mode == .phases) null else &self.ctx,
                 if (prof_mode == .phases) null else &step,
