@@ -69,14 +69,16 @@ Drafts make the output faster. The engine checks each drafted token and keeps on
 
 ### Memory and speed
 
-Measured on the commit of this release: M5 Ultra with 512 GB, prefill chunk 18,432 tokens (set by its recipe), prompts of 16K tokens, 1,024 output tokens, greedy sampling (`temperature` 0), mean of three prompts. On other Macs, the engine reads the prompt in chunks of 512 tokens, its default, so prompts take longer to read. These Macs are not measured yet.
+Measured with the public files of the table in [Get a model pack](#get-a-model-pack) and the draft model at revision `162f0a55`, on commit `b371d9e7`: M5 Ultra with 512 GB, prefill chunk 18,432 tokens (set by its recipe), prompts of 16K tokens, 1,024 output tokens, greedy sampling (`temperature` 0), mean of three prompts. Decode shows the lowest and highest prompt in parentheses. On all three prompts, the text was the same with and without drafts, for both packs.
 
 | Pack | Drafts | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| HINT4L | none | | | | | - | |
-| HINT4L | DFlash2 | | | | | | |
-| HINT8 | none | | | | | - | |
-| HINT8 | DFlash2 | | | | | | |
+| HINT4L | none | 19,801 | 151.7 (151.1-152.1) | 0.90 | 7.64 | - | 35.9 |
+| HINT4L | DFlash2 | 19,800 | 262.4 (249.1-283.0) | 0.90 | 4.81 | 58.3 | 36.4 |
+| HINT8 | none | 20,387 | 139.2 (139.1-139.5) | 0.87 | 8.22 | - | 50.0 |
+| HINT8 | DFlash2 | 20,389 | 276.5 (261.3-301.5) | 0.87 | 4.59 | 61.7 | 50.5 |
+
+On other Macs, the engine reads the prompt in chunks of 512 tokens, its default, so prompts take longer to read. These Macs are not measured yet.
 
 Smaller Macs: the engine can leave the n-gram table on disk and read only the rows that a prompt needs. With HINT4L, this takes about 24 GiB instead of about 36. It reads long prompts more slowly. By default the engine keeps the table in memory only if it fits. To leave it on disk in any case, add `--engine-options '{"ple_mode":"cached"}'` (see `ple_mode` in [Engine Options](#engine-options-serveengine_options----engine-options)).
 
