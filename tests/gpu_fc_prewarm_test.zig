@@ -3289,8 +3289,26 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
         fill.bfSlice(&seed, psc);
         fill.bfSlice(&seed, pbi);
 
+        const n_u: usize = @intCast(sh.n);
         const k_u: usize = @intCast(sh.k);
         const half_k: usize = k_u / 2;
+        // Mirror each weight row's second half from its first half so canceling rows
+        // (x[r, k/2..k] == -x[r, 0..k/2]) have exact dot product 0 for every output,
+        // making the output sensitive purely to K-reduction order between FC and runtime.
+        const wq_row_words: usize = k_u / 4;
+        const half_wq_words: usize = wq_row_words / 2;
+        const grp_row: usize = k_u / 64;
+        const half_grp: usize = grp_row / 2;
+        const pwq_s = pwq.hostSlice(u32).?;
+        const psc_s = psc.hostSlice(u16).?;
+        const pbi_s = pbi.hostSlice(u16).?;
+        for (0..n_u) |r| {
+            const wbase = r * wq_row_words;
+            @memcpy(pwq_s[wbase + half_wq_words .. wbase + wq_row_words], pwq_s[wbase .. wbase + half_wq_words]);
+            const gbase = r * grp_row;
+            @memcpy(psc_s[gbase + half_grp .. gbase + grp_row], psc_s[gbase .. gbase + half_grp]);
+            @memcpy(pbi_s[gbase + half_grp .. gbase + grp_row], pbi_s[gbase .. gbase + half_grp]);
+        }
 
         var m_rows: u32 = 1;
         while (m_rows <= 16) : (m_rows += 1) {
