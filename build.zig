@@ -61,6 +61,7 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = precompile_metal,
     });
     const qs_mod = qs_dep.module("quicksilver");
+    const catalog_mod = qs_dep.module("quickgroup_catalog");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
     const ops_host_mod = qs_dep.module("quickgroup_ops_host");
     const metal_cli_mod = qs_dep.module("metal_cli");
@@ -125,6 +126,7 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = false,
     });
     const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
+    const catalog_host_mod = qs_host_dep.module("quickgroup_catalog");
     const metal_cli_host_mod = qs_host_dep.module("metal_cli");
     const metal_verify_record_host_mod = qs_host_dep.module("metal_verify_record");
 
@@ -197,6 +199,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_catalog", .module = catalog_mod },
                 .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "fsopen", .module = fsopen_mod },
                 .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
@@ -220,6 +223,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = .Debug,
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "quickgroup_catalog", .module = catalog_mod },
                     .{ .name = "served_capture", .module = served_capture_mod },
                     .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                     .{ .name = "metal_cli", .module = metal_cli_mod },
@@ -294,6 +298,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = catalog_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
@@ -465,6 +470,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = aot_tool_stub_mod },
+                .{ .name = "quickgroup_catalog", .module = aot_tool_stub_mod },
                 .{ .name = "served_capture", .module = aot_tool_stub_mod },
                 .{ .name = "quickengine_abi", .module = aot_abi_stub_mod },
                 .{ .name = "metal_cli", .module = metal_cli_host_mod },
@@ -646,6 +652,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_catalog", .module = catalog_mod },
                 .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
@@ -926,6 +933,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_catalog", .module = catalog_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
@@ -1117,6 +1125,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
@@ -1203,7 +1212,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/rdna_export_argmax.zig"),
             .target = host_target,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") }},
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") },
+                .{ .name = "quickgroup_catalog", .module = catalog_host_mod },
+            },
         }),
     });
     const run_rdna_export_argmax = b.addRunArtifact(rdna_export_argmax_exe);

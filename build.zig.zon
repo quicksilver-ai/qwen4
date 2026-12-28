@@ -18,17 +18,18 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Single unified Quicksilver pin (main d430a27c, aligned 1:1 with turbonax Batch 15 #240).
+        // Single unified Quicksilver pin (main 913b4822: Batches 45-51 incl. #1905 quickgroup_catalog,
+        // #2017 op_contract element-size alignment, #2031 Passage copy; aligned 1:1 with turbonax Batch 19 #260).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#d430a27ce666aa0f5d4a937a037c6ed3dd2aec98",
-            .hash = "quicksilver-0.1.0-v3PSM2cmAQNBwpnAYwOtxHmYXWC8x8E0G8NkZtfSNaRy",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/913b4822ecdbef6cf9b0723df7ab985fb3aa82b6.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM19EBANTwnvocedzBrPMOG5gC6pz_Kq1YUm_H6o6",
         },
-        // Merged davidtai/turbonax Batch 17 on batch/17 (68f72a0a5bd828171d60324bfdc8d9a000e7c690:
-        // Batch 16 cd7bdd94 + #246 oQ4e `_m4` multi-row GateUp MoE decode + #248 `ROWS=5..8`
-        // row-exact Q8/Q6/Group4/BF16 router kernels; aligned 1:1 with quicksilver d430a27c).
+        // Merged davidtai/turbonax Batch 18/19 (b8498fe894beacbcd425afc51b65791cf59e4566:
+        // #250 Cross-Pack Router-in-S1, #252 oQ4e QSA prep kv_write_pos, #255 row-exact QMV measured
+        // row table, #260 quicksilver 913b4822).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#68f72a0a5bd828171d60324bfdc8d9a000e7c690",
-            .hash = "turbonax-0.1.0-1X9VxIy5pAHLqnx4Pqsr5v-o6pF4Jty1DwRuCfZVUgCo",
+            .url = "https://github.com/davidtai/turbonax/archive/b8498fe894beacbcd425afc51b65791cf59e4566.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxKaApwEtIAGnenNyPvIujjZ5r6iGVSqrKbIUlmHv",
         },
     },
 }

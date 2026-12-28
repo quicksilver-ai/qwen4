@@ -7,7 +7,7 @@
 //!      - `M = 1, 2, 3, 4, 8`: Q2 coarse shortlist + exact Q6-G64 Top-32 rescore matches full-vocab
 //!        `encodeOq4eLmHeadDecode` argmax (0-ULP on rescored rows), preserves strict lowest-index
 //!        tie-breaking, respects `suppress_mask`, and catches `NaN` via `nonfinite_flag`.
-//!   2. `qwen4_mtp_oq4e_prep_qk_bf16` (decoupled `rope_pos != kv_write_pos`):
+//!   2. `turbonax_qsa.encodeOq4ePrepQk` with decoupled `kv_pos != kv_write_pos` (#252):
 //!      - Matches `turbonax_qsa.encodeOq4ePrepQk` 0-ULP bit-for-bit across `queries`, `k_cache`,
 //!        `v_cache`, and `gate_sig`.
 //!   3. Zero-copy dense MTP draft KV (`live_len + d_idx` dead suffix + `encodeDenseSdpaUnified`)
@@ -439,7 +439,7 @@ test "qwen4 #144 GPU parity: Q6-G64 -> Q2-G64 quantizer + Top-32 exact Q6-G64 re
     }
 }
 
-test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4ePrepQk + zero-copy dense SDPA Plan 1 & Plan 2" {
+test "qwen4 #144 GPU parity: encodeOq4ePrepQk decoupled kv_pos/kv_write_pos vs reference + zero-copy dense SDPA Plan 1 & Plan 2" {
     var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -541,8 +541,8 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
             .kv_pos = rope_pos,
             .eps = 1e-6,
         });
-        // New: `encodeMtpOq4ePrepQk` with decoupled `rope_pos = live_len + 1` and `kv_write_pos = live_len`.
-        _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
+        // New: `turbonax_qsa.encodeOq4ePrepQk` with decoupled `kv_pos = live_len + 1` and `kv_write_pos = live_len`.
+        _ = try turbonax_qsa.encodeOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
             .q_proj = q_proj,
             .k_proj = k_proj,
             .v_proj = v_proj,
@@ -553,7 +553,7 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
             .kv_k_cache = k_cache_zc,
             .kv_v_cache = v_cache_zc,
             .gate_sig = gate_mtp,
-            .rope_pos = rope_pos,
+            .kv_pos = rope_pos,
             .kv_write_pos = live_len,
             .eps = 1e-6,
         });
