@@ -5,7 +5,7 @@
 //! `zig build test` sets `QWEN4_HOST_TEST` for its runs, so host tests can run beside GPU work. Only
 //! there does the engine work without a GPU: `load_bytes` plans without a device profile, and `open`
 //! gives a handle without an executor. Everywhere else a Metal pack needs a GPU with neural
-//! accelerators, and `load_bytes` and `open` refuse any other GPU by name.
+//! accelerators and a new enough macOS. `load_bytes` and `open` refuse any other machine and say why.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,9 +15,16 @@ const Refusal = @import("metal_weights.zig").Refusal;
 const Allocator = std.mem.Allocator;
 
 pub const needs_gpu = "qwen4 needs an M5 GPU (Metal 4 neural accelerators)";
+/// The minimum macOS of the package (`macos_min` in `scripts/package-qwen4.sh`).
+pub const min_macos = "27.2";
+pub const needs_macos = "qwen4 needs macOS " ++ min_macos ++ " or later";
 
-/// The GPU that a host test pretends to have, to test how it is judged. It cannot be opened.
-pub var host_test_gpu: ?qs.DeviceInfo = null;
+pub const MachineError = error{ MetalNaxUnavailable, UnsupportedMacos };
+
+pub const HostTestMachine = struct { gpu: qs.DeviceInfo, macos: []const u8 };
+
+/// The machine that a host test pretends to have, to test how it is judged. Its GPU cannot be opened.
+pub var host_test_machine: ?HostTestMachine = null;
 
 /// Always false outside test builds, so the variable cannot turn off the GPU of a served engine.
 fn isHostTest() bool {
@@ -27,24 +34,56 @@ fn isHostTest() bool {
 
 /// True only in a host test that pretends no GPU: a handle without an executor is allowed.
 pub fn isHostTestWithoutGpu() bool {
-    return isHostTest() and host_test_gpu == null;
+    return isHostTest() and host_test_machine == null;
 }
 
-/// Every kernel of the Metal routes needs the neural accelerators of the GPU.
-fn requireAccelerators(info: *const qs.DeviceInfo, refusal_out: ?*Refusal) error{MetalNaxUnavailable}!void {
-    if (info.backend == .metal and info.supportsNax()) return;
-    Refusal.setOpt(refusal_out, needs_gpu ++ "; this machine has {s}", .{if (info.name().len > 0) info.name() else "another GPU"});
+fn macosVersion(buf: []u8) []const u8 {
+    if (comptime builtin.os.tag == .macos) {
+        var len: usize = buf.len;
+        if (std.c.sysctlbyname("kern.osproductversion", buf.ptr, &len, null, 0) == 0) return std.mem.sliceTo(buf[0..len], 0);
+    }
+    return "(unknown version)";
+}
+
+/// Compares major and minor. A version that cannot be read is not new enough.
+fn isNewEnough(version: []const u8) bool {
+    var have = std.mem.splitScalar(u8, version, '.');
+    var need = std.mem.splitScalar(u8, min_macos, '.');
+    while (need.next()) |n| {
+        const want = std.fmt.parseInt(u32, n, 10) catch unreachable;
+        const got = std.fmt.parseInt(u32, have.next() orelse "0", 10) catch return false;
+        if (got != want) return got > want;
+    }
+    return true;
+}
+
+/// Every kernel of the Metal routes needs the neural accelerators of the GPU, and the package is
+/// built for `min_macos`. A GPU that no macOS update helps is refused for the GPU.
+fn requireMachine(info: *const qs.DeviceInfo, macos: []const u8, refusal_out: ?*Refusal) MachineError!void {
+    const name = if (info.name().len > 0) info.name() else "another GPU";
+    if (info.backend == .metal) {
+        // quicksilver reports no accelerators on a macOS before 26.2, also on an M5.
+        var on_new_macos = info.observation;
+        on_new_macos.os_at_least_macos_26_2 = 1;
+        if ((info.supportsNax() or qs.capability.naxEligible(on_new_macos)) and !isNewEnough(macos)) {
+            Refusal.setOpt(refusal_out, needs_macos ++ "; this Mac has macOS {s} (GPU {s})", .{ macos, name });
+            return error.UnsupportedMacos;
+        }
+        if (info.supportsNax()) return;
+    }
+    Refusal.setOpt(refusal_out, needs_gpu ++ "; this machine has {s}", .{name});
     return error.MetalNaxUnavailable;
 }
 
-pub fn openMetalContext(allocator: Allocator, refusal_out: ?*Refusal) (qs.Error || error{ MetalNaxUnavailable, HostTestWithoutGpu })!qs.Context {
+pub fn openMetalContext(allocator: Allocator, refusal_out: ?*Refusal) (qs.Error || MachineError || error{HostTestWithoutGpu})!qs.Context {
     if (isHostTest()) {
-        if (host_test_gpu) |*info| try requireAccelerators(info, refusal_out);
+        if (host_test_machine) |*m| try requireMachine(&m.gpu, m.macos, refusal_out);
         return error.HostTestWithoutGpu;
     }
     var ctx = try qs.Context.init(allocator);
     errdefer ctx.deinit();
-    try requireAccelerators(&ctx.dev.info, refusal_out);
+    var buf: [64]u8 = undefined;
+    try requireMachine(&ctx.dev.info, macosVersion(&buf), refusal_out);
     return ctx;
 }
 
@@ -54,14 +93,15 @@ pub fn openRdnaContext(allocator: Allocator) error{RdnaHsaUnavailable}!qs.Contex
 }
 
 /// The default device of a Metal route, for its profile only. Null if there is none.
-pub fn openDefaultDevice(refusal_out: ?*Refusal) error{MetalNaxUnavailable}!?qs.Device {
+pub fn openDefaultDevice(refusal_out: ?*Refusal) MachineError!?qs.Device {
     if (isHostTest()) {
-        if (host_test_gpu) |*info| try requireAccelerators(info, refusal_out);
+        if (host_test_machine) |*m| try requireMachine(&m.gpu, m.macos, refusal_out);
         return null;
     }
     var dev = qs.Device.initDefault() catch return null;
     errdefer dev.deinit();
-    try requireAccelerators(&dev.info, refusal_out);
+    var buf: [64]u8 = undefined;
+    try requireMachine(&dev.info, macosVersion(&buf), refusal_out);
     return dev;
 }
 

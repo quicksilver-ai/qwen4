@@ -1001,6 +1001,7 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     /// The arenas do not have the planned size. The refusal names the part.
     MemoryPlanMismatch,
     MetalNaxUnavailable,
+    UnsupportedMacos,
     HostTestWithoutGpu,
     InvalidSlot,
     InvalidTokenSpan,

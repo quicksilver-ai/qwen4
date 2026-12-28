@@ -1127,19 +1127,35 @@ test "vtable: a GPU without neural accelerators, and a folder without weights, a
         }
     };
 
-    var gpu: std.meta.Child(@TypeOf(qwen4.gpu_device.host_test_gpu)) = .{ .matrix_accel = .apple_simdgroup };
-    const name = "Apple M3 Max";
-    @memcpy(gpu.name_buf[0..name.len], name);
-    gpu.name_len = name.len;
-    qwen4.gpu_device.host_test_gpu = gpu;
-    defer qwen4.gpu_device.host_test_gpu = null;
+    const machine = @import("host_no_device_test.zig").machine;
+    defer qwen4.gpu_device.host_test_machine = null;
+    for ([_]struct { arch: []const u8, name: []const u8, macos: []const u8, why: []const u8 }{
+        .{
+            .arch = "applegpu_g15s",
+            .name = "Apple M3 Max",
+            .macos = "27.2",
+            .why = "qwen4 needs an M5 GPU (Metal 4 neural accelerators); this machine has Apple M3 Max",
+        },
+        .{
+            .arch = "applegpu_g17s",
+            .name = "Apple M5 Max",
+            .macos = "26.1",
+            .why = "qwen4 needs macOS 27.2 or later; this Mac has macOS 26.1 (GPU Apple M5 Max)",
+        },
+    }) |tc| {
+        qwen4.gpu_device.host_test_machine = machine(tc.arch, tc.name, tc.macos);
+        try Case.refused(vt, &open_args, .unsupported, tc.why);
+        var bytes: u64 = 0;
+        const loaded = vt.load_bytes.?(&open_args, &bytes);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, loaded.code);
+        try testing.expectEqualStrings(tc.why, loaded.whySlice());
+    }
 
-    const why = "qwen4 needs an M5 GPU (Metal 4 neural accelerators); this machine has Apple M3 Max";
-    try Case.refused(vt, &open_args, .unsupported, why);
-    var bytes: u64 = 0;
-    const loaded = vt.load_bytes.?(&open_args, &bytes);
-    try testing.expectEqual(vt_mod.Verdict.Code.unsupported, loaded.code);
-    try testing.expectEqualStrings(why, loaded.whySlice());
+    qwen4.gpu_device.host_test_machine = machine("applegpu_g17s", "Apple M5 Max", "27.2");
+    var info: vt_mod.QsModelInfo = .{};
+    var verdict: vt_mod.Verdict = .{};
+    const h = vt.open.?(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;
+    vt.close.?(h);
 
     try tmp.dir.deleteFile(io, "model.safetensors");
     try Case.refused(vt, &open_args, .failed, "the model folder has no weights");
