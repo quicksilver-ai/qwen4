@@ -299,6 +299,7 @@ const SlowPaths = struct {
 };
 
 test "#80: prompt reuse takes no slow path that the same request without it does not take" {
+    var failed: usize = 0;
     for ([_]Pack{ .hint8, .hint4l }) |pack| {
         SlowPaths.reused = 0;
         try withPackOptions(pack, "{\"route\":\"hint8\",\"draft_model\":\"\",\"prompt_reuse\":false}", struct {
@@ -332,8 +333,9 @@ test "#80: prompt reuse takes no slow path that the same request without it does
         }
         std.debug.print("[#80 slow] {s}: {d} requests, {d} reused a turn; worse with reuse: {d} in turn 1, {d} in turn 2; scalar GDN without reuse in {d}\n", .{ @tagName(pack), SlowPaths.REQUESTS, SlowPaths.reused, worse[0], worse[1], without });
         try testing.expect(SlowPaths.reused > 0);
-        try testing.expectEqual([2]usize{ 0, 0 }, worse);
+        failed += worse[0] + worse[1];
     }
+    try testing.expectEqual(@as(usize, 0), failed);
 }
 
 /// 600 to 603: every remainder of the 4-token attention blocks. Attention turns sparse above 2051
