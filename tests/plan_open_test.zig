@@ -650,6 +650,42 @@ fn writeVerifyReadyHint4lHeaderDirOpts(a: std.mem.Allocator, dir: std.Io.Dir, io
 
 const HINT8_EXPERTS_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
 
+const HINT4L_EXPERTS_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"trunk_layout\":\"I8-H256-B256F\",\"expert_layout\":\"L4G16-H256-B256F\",\"block_size\":256,\"hadamard\":256}";
+
+test "planOpen: a HINT4L pack that no MoE step can run is refused at open and says why" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cases = [_]struct { few_experts: bool, topk: u32, why: ?[]const u8 }{
+        .{ .few_experts = false, .topk = 8, .why = null },
+        .{ .few_experts = true, .topk = 8, .why = "num_experts 256" },
+        .{ .few_experts = false, .topk = 4, .why = "num_experts_per_tok 8" },
+    };
+    for (cases, 0..) |c, ci| {
+        errdefer std.debug.print("case {d}\n", .{ci});
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const json = if (c.few_experts)
+            try writeVerifyReadyHintHeaderDirCustom(a, tmp.dir, io, 8, HINT4L_EXPERTS_SECTION, .hint4l)
+        else
+            try writeVerifyReadyHintHeaderDirCustom(a, tmp.dir, io, 256, HINT4L_EXPERTS_SECTION, .hint4l);
+        var cfg = try qwen4.config.parseConfigJson(a, json);
+        cfg.num_experts_per_tok = c.topk;
+        var r: mw.Refusal = .{};
+        if (exec_mod.MetalExecutor.planOpen(testing.allocator, try tmp.dir.realPathFileAlloc(io, ".", a), cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &r)) |opened| {
+            var plan = opened;
+            plan.deinit();
+            try testing.expect(c.why == null);
+        } else |err| {
+            const why = c.why orelse return err;
+            try testing.expectEqual(error.UnsupportedLinearLayout, err);
+            try testing.expect(std.mem.indexOf(u8, r.slice(), "layer 0: ") != null);
+            try testing.expect(std.mem.indexOf(u8, r.slice(), why) != null);
+        }
+    }
+}
+
 fn writeVerifyReadyHintHeaderDirCustom(
     a: std.mem.Allocator,
     dir: std.Io.Dir,
@@ -2402,8 +2438,8 @@ test "planOpen (#98): HINT4L, HINT8 with section, HINT8 without section, and exp
             a,
             tmp.dir,
             io,
-            8,
-            "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"trunk_layout\":\"I8-H256-B256F\",\"expert_layout\":\"L4G16-H256-B256F\",\"block_size\":256,\"hadamard\":256},\"mtp_splice\":{\"expert_format\":\"hint8\"}",
+            256,
+            HINT4L_EXPERTS_SECTION ++ ",\"mtp_splice\":{\"expert_format\":\"hint8\"}",
             .hint4l,
         );
         const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
