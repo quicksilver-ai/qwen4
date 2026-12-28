@@ -6,7 +6,7 @@ This engine runs the model Qwen4-35B-A3B in `qsrv`, the OpenAI-compatible server
 
 ### What you need
 
-- A Mac with an M5-family chip and macOS 27.2 or newer. It needs an M5-family Mac. On other Macs it refuses to start and says so.
+- A Mac with an M5-family chip and macOS 27.2 or newer. On other Macs, and on an older macOS, the engine refuses to start and says why.
 - Enough memory for the pack (see [Memory and speed](#memory-and-speed)) and enough disk space for its files (see [Get a model pack](#get-a-model-pack)).
 
 Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (host tests and build). Other M5 Macs are not tested.
@@ -77,10 +77,12 @@ Measured with the public files of the table in [Get a model pack](#get-a-model-p
 | HINT4L | DFlash2 | 19,800 | 262.4 (249.1-283.0) | 0.90 | 4.81 | 58.3 | 36.4 |
 | HINT8 | none | 20,387 | 139.2 (139.1-139.5) | 0.87 | 8.22 | - | 50.0 |
 | HINT8 | DFlash2 | 20,389 | 276.5 (261.3-301.5) | 0.87 | 4.59 | 61.7 | 50.5 |
+| HINT4L, table on disk | none | 16,053 | 142.8 | 1.11 | 8.27 | - | 24.6 |
+| HINT4L, table on disk | DFlash2 | 16,075 | 256.3 | 1.10 | 5.10 | 58.6 | 25.1 |
 
 On other Macs, the engine reads the prompt in chunks of 512 tokens, its default, so prompts take longer to read. These Macs are not measured yet.
 
-Smaller Macs: the engine can leave the n-gram table on disk and read only the rows that a prompt needs. With HINT4L, this takes about 24 GiB instead of about 36. It reads long prompts more slowly. By default the engine keeps the table in memory only if it fits. To leave it on disk in any case, add `--engine-options '{"ple_mode":"cached"}'` (see `ple_mode` in [Engine Options](#engine-options-serveengine_options----engine-options)).
+Smaller Macs: the engine can leave the n-gram table on disk and read only the rows that a prompt needs. With HINT4L, this takes about 25 GiB instead of about 36. It reads prompts about 19 % more slowly, and it writes about 6 % more slowly without drafts and about 2 % more slowly with them (rows "table on disk"). The engine reads the table through the file cache of macOS. On the measured Mac, with 512 GB, most of the 12 GB table probably stayed in that cache. A Mac with less memory reads more of it from its SSD and can be slower than these rows. The peak memory in the table does not count the file cache. By default the engine keeps the table in memory only if it fits. To leave it on disk in any case, add `--engine-options '{"ple_mode":"cached"}'` (see `ple_mode` in [Engine Options](#engine-options-serveengine_options----engine-options)).
 
 ## Architecture
 
