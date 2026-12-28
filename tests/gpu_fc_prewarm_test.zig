@@ -275,11 +275,12 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_hc);
             }
         }
+        _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h8, pcache.count());
         // Derive expected HINT8 prewarm count from serving policy helpers (non-policy base + MoE Form 2 + QSA gate epi):
-        // base = 237 (239 with k32), MoE = 1 + 2 * maxUnifiedM(.hint8) (=9, dropping 24 unused M=5..16 pipelines),
+        // base = 238 (240 with k32), MoE = 1 + 2 * maxUnifiedM(.hint8) (=9, dropping 24 unused M=5..16 pipelines),
         // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
-        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 239 else 237;
+        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 240 else 238;
         const expected_h8: usize = h8_base +
             @as(usize, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -410,9 +411,10 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_hc);
             }
         }
+        _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h4l, pcache.count());
         // Derive expected HINT4L prewarm count from serving policy helpers (2 fewer legacy hint8_moe tasks than HINT8 base).
-        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 237 else 235;
+        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 238 else 236;
         const expected_h4l: usize = h4l_base +
             @as(usize, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -535,12 +537,13 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .q8g64, wi, m_hc);
             }
         }
+        _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_oq, pcache.count());
         // Derive expected oQ4e prewarm count from serving policy helpers:
-        // base = 44 (2 q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts + 1 qsa_prep_idx_q
-        // + 4 qsa_select_packed + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 22 hc_unified),
+        // base = 45 (2 q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts + 1 qsa_prefill_nax_i8_paired
+        // + 1 qsa_prep_idx_q + 4 qsa_select_packed + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 22 hc_unified),
         // MoE Form 1 = 2 * maxUnifiedM(.oq4e) + 4 (=6), QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
-        const expected_oq: usize = 44 +
+        const expected_oq: usize = 45 +
             @as(usize, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 4) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;
         try testing.expectEqual(expected_oq, n_oq);
@@ -1697,6 +1700,47 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         for (sc_f16.hostSlice(u16).?) |*v| v.* = @bitCast(@as(f16, @floatCast((@as(f32, @floatFromInt(fill.u(&seed) & 0xFFFF)) / 32768.0 - 1.0) * 8.0)));
         fill.f32Slice(&seed, sc_f32);
 
+        // Rank 11: QsaPrefillNaxI8PairedCore tensors (`q_len=8`, `offset=2048`, `k_len=2056`, `kb=512`).
+        const pf_q_len: i32 = 8;
+        const pf_k_len: u32 = 2056;
+        const pf_l_pad: i32 = 2056;
+        const pf_qq = try arena.allocTensor(&.{ 1, 16, pf_q_len, 256 }, .int8);
+        const pf_qs = try arena.allocTensor(&.{ 16 * pf_q_len }, .float32);
+        const pf_kq = try arena.allocTensor(&.{ 1, 2, pf_l_pad, 256 }, .int8);
+        const pf_ks = try arena.allocTensor(&.{ 2 * pf_l_pad }, .float32);
+        const pf_vq = try arena.allocTensor(&.{ 1, 2, pf_l_pad, 256 }, .int8);
+        const pf_vm = try arena.allocTensor(&.{ 1, 2, 256 }, .float32);
+        const pf_bl = try arena.allocTensor(&.{ 1, pf_q_len, 512 }, .int32);
+        const pf_out_rt = try arena.allocTensor(&.{ 1, 16, pf_q_len, 256 }, .bfloat16);
+        const pf_out_fc = try arena.allocTensor(&.{ 1, 16, pf_q_len, 256 }, .bfloat16);
+        for (pf_qq.hostSlice(i8).?) |*v| v.* = @as(i8, @intCast(@as(i32, @intCast(fill.u(&seed) & 63)) - 32));
+        for (pf_kq.hostSlice(i8).?) |*v| v.* = @as(i8, @intCast(@as(i32, @intCast(fill.u(&seed) & 63)) - 32));
+        for (pf_vq.hostSlice(i8).?) |*v| v.* = @as(i8, @intCast(@as(i32, @intCast(fill.u(&seed) & 63)) - 32));
+        for (pf_qs.hostSlice(f32).?) |*v| v.* = 0.02 + @as(f32, @floatFromInt(fill.u(&seed) & 15)) * 0.002;
+        for (pf_ks.hostSlice(f32).?) |*v| v.* = 0.02 + @as(f32, @floatFromInt(fill.u(&seed) & 15)) * 0.002;
+        fill.f32Slice(&seed, pf_vm);
+        {
+            const bl = pf_bl.hostSlice(i32).?;
+            var r: usize = 0;
+            while (r < @as(usize, @intCast(pf_q_len))) : (r += 1) {
+                var bi: usize = 0;
+                while (bi < 512) : (bi += 1) bl[r * 512 + bi] = @intCast(bi);
+            }
+        }
+        const pf_spec_rt: turbonax_qsa.prefill.PrefillNaxI8PairedSpec = .{
+            .q_q = pf_qq,
+            .q_s = pf_qs,
+            .k_q = pf_kq,
+            .k_s = pf_ks,
+            .v_q = pf_vq,
+            .vm = pf_vm,
+            .blocks = pf_bl,
+            .out = pf_out_rt,
+            .offset = 2048,
+            .k_len = pf_k_len,
+            .scale = 1.0 / 16.0,
+        };
+
         const sq0_rt: turbonax_hc.silu_quant_rf_part.HcSiluQuantRfPartSpec = .{
             .down_part = down_part,
             .inj_part = null,
@@ -1729,6 +1773,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             try testing.expectError(error.PipelineNotPrepared, turbonax_hc.encodeHcSiluQuantRfPartFc(ctx.dev, &hc_cache, &enc, sq0_rt));
             try testing.expectError(error.PipelineNotPrepared, turbonax_hc.encodeHcSiluQuantRfPartFc(ctx.dev, &hc_cache, &enc, sq1_rt));
             try testing.expectError(error.PipelineNotPrepared, turbonax_qsa.encodePrepIdxQFc(ctx.dev, &hc_cache, &enc, iq_spec_rt));
+            try testing.expectError(error.PipelineNotPrepared, turbonax_qsa.encodePrefillNaxI8PairedFc(ctx.dev, &hc_cache, &enc, pf_spec_rt));
             try testing.expectError(error.PipelineNotPrepared, turbonax_qsa.encodeSelectPackedFc(ctx.dev, &hc_cache, &enc, .{
                 .scores = sc_f16,
                 .ids = ids_fc,
@@ -1739,7 +1784,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             enc.end();
         }
 
-        // 2. Unprewarmed `fc_dispatch` triggers late specialization (7 distinct PSOs: 2 HC + 1 PrepIdxQ + 4 SelectPacked)
+        // 2. Unprewarmed `fc_dispatch` triggers late specialization (8 distinct PSOs: 2 HC + 1 PrepIdxQ + 1 PrefillNaxI8Paired + 4 SelectPacked)
         //    with `rt_jit == 0` and 0-ULP bit-exact parity vs runtime.
         const late_w0 = fc_dispatch.lateFcSpecializations();
         const rt_w0 = runtimeCompileCount(ctx.dev);
@@ -1753,6 +1798,8 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             sq1_fc.inj = ij1_fc;
             var iq_spec_fc = iq_spec_rt;
             iq_spec_fc.out = iq_fc;
+            var pf_spec_fc = pf_spec_rt;
+            pf_spec_fc.out = pf_out_fc;
 
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
@@ -1760,19 +1807,22 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, sq0_rt, false);
             _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, sq1_rt, false);
             _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &ctx.pipelines, &enc, iq_spec_rt, false);
+            _ = try fc_dispatch.encodeQsaPrefillNaxI8Paired(ctx.dev, &ctx.pipelines, &enc, pf_spec_rt, false);
             _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq0_fc, true);
             _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq1_fc, true);
             _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &hc_cache, &enc, iq_spec_fc, true);
+            _ = try fc_dispatch.encodeQsaPrefillNaxI8Paired(ctx.dev, &hc_cache, &enc, pf_spec_fc, true);
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try testing.expectEqual(@as(u64, 3), fc_dispatch.lateFcSpecializations() - late_w0);
+        try testing.expectEqual(@as(u64, 4), fc_dispatch.lateFcSpecializations() - late_w0);
         try testing.expectEqualSlices(i8, aq0_rt.hostSlice(i8).?, aq0_fc.hostSlice(i8).?);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(as0_rt.hostSlice(f32).?), std.mem.sliceAsBytes(as0_fc.hostSlice(f32).?));
         try testing.expectEqualSlices(i8, aq1_rt.hostSlice(i8).?, aq1_fc.hostSlice(i8).?);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(as1_rt.hostSlice(f32).?), std.mem.sliceAsBytes(as1_fc.hostSlice(f32).?));
         try testing.expectEqualSlices(u16, ij1_rt.hostSlice(u16).?, ij1_fc.hostSlice(u16).?);
         try testing.expectEqualSlices(u16, iq_rt.hostSlice(u16).?, iq_fc.hostSlice(u16).?);
+        try testing.expectEqualSlices(u16, pf_out_rt.hostSlice(u16).?, pf_out_fc.hostSlice(u16).?);
 
         for ([_]turbonax_qsa.SelectPackedPolicy{
             .f16_t512_k512_d8,
@@ -1813,7 +1863,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             try testing.expectEqualSlices(i32, ids_rt.hostSlice(i32).?, ids_fc.hostSlice(i32).?);
             try testing.expectEqualSlices(i32, ids_rt.hostSlice(i32).?, ids_auto_fc.hostSlice(i32).?);
         }
-        try testing.expectEqual(@as(u64, 7), fc_dispatch.lateFcSpecializations() - late_w0);
+        try testing.expectEqual(@as(u64, 8), fc_dispatch.lateFcSpecializations() - late_w0);
         if (served_aot.enabled) try testing.expectEqual(rt_w0, runtimeCompileCount(ctx.dev));
 
         // 3. Re-running against the now-warm cache hits 0 late specializations and 0 new PSOs.
@@ -1826,6 +1876,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq0_rt, true);
             _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq1_rt, true);
             _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &hc_cache, &enc, iq_spec_rt, true);
+            _ = try fc_dispatch.encodeQsaPrefillNaxI8Paired(ctx.dev, &hc_cache, &enc, pf_spec_rt, true);
             _ = try fc_dispatch.encodeQsaSelectAuto(ctx.dev, &hc_cache, &enc, .{
                 .scores = sc_f32,
                 .ids = ids_auto_fc,
@@ -2507,10 +2558,10 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 const df2_commit = [_]u32{ 23, out.df2_draft[0] };
                 try ex.commitSpeculativeRound(0, 1, &df2_commit, null, &tel);
 
-                // 5. Sparse prefill M=66 (prefill_1a m=65 > HC_DEC_MAX_M=64, kv_pos=2052 >= budget+ratio) + sparse decode M=1
-                //    + sparse verify M=4 & M=5 (across HINT8 MoE 4/5 boundary in sparse QSA regime):
+                // 5. Sparse prefill M=16 (prompt tail) + M=66 (prefill_1a m=65 > HC_DEC_MAX_M=64, kv_pos=2052 >= budget+ratio)
+                //    + sparse decode M=1 + sparse verify M=4 & M=5 (across HINT8 MoE 4/5 boundary in sparse QSA regime):
                 //    exercises HcSiluQuantRfPartCore (both with_inj=true & with_inj=false),
-                //    QsaPrepIdxQCore (qk_s1=640, pos_s0=1), QsaSelectPackedCore, and QsaDecodeMergeGate.
+                //    QsaPrepIdxQCore (qk_s1=640, pos_s0=1), QsaSelectPackedCore, QsaPrefillNaxI8PairedCore, and QsaDecodeMergeGate.
                 ex.dflash2 = null;
                 ex.dflash2_slots = &.{};
                 ex.resetSlotStateForce(0);
@@ -2521,6 +2572,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 ex.slot_states[0].qsa_nb_cached[0] = 2052 / 4;
                 var toks66: [66]u32 = undefined;
                 for (&toks66, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % SERVED_TEST_VOCAB);
+                _ = try ex.runForwardStep(0, toks66[0..16], .prefill, true, null, &tel);
                 _ = try ex.runForwardStep(0, &toks66, .prefill, true, null, &tel);
                 _ = try ex.verifyLinearChain(0, 29, verify_draft[0..3], null, &tel); // M=4 sparse verify
                 _ = try ex.verifyLinearChain(0, 29, verify_draft[0..4], null, &tel); // M=5 sparse verify
@@ -2695,8 +2747,8 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 const r_p2 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..OQ_VOCAB];
                 @memcpy(&out.logits_plan2, r_p2);
 
-                // 4. oQ4e sparse prefill M=66 (kv_pos=2052 >= budget+ratio) + sparse decode M=1:
-                //    exercises QsaPrepIdxQ, QsaSelectPacked, QsaDecodeParts, QsaDecodeMergeGate(.bf16),
+                // 4. oQ4e sparse prefill M=16 + M=66 (kv_pos=2052 >= budget+ratio) + sparse decode M=1:
+                //    exercises QsaPrepIdxQ, QsaSelectPacked, QsaPrefillNaxI8Paired, QsaDecodeParts, QsaDecodeMergeGate(.bf16),
                 //    QsaAttnGateEpilogue(.bf16), and HcAffineQ8G64PrefillNorm/UpMix.
                 ex.resetSlotStateForce(0);
                 @memset(ex.slot_states[0].kv_k_caches[0].hostSlice(u16).?, 0);
@@ -2708,6 +2760,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 ex.slot_states[0].qsa_k_tail_lens[0] = 0;
                 var toks66: [66]u32 = undefined;
                 for (&toks66, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % OQ_VOCAB);
+                _ = try ex.runForwardStep(0, toks66[0..16], .prefill, true, ng, &tel);
                 _ = try ex.runForwardStep(0, &toks66, .prefill, true, ng, &tel);
                 _ = try ex.runForwardStep(0, &.{29}, .decode_batch, true, ng, &tel);
                 const r_sp = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..OQ_VOCAB];

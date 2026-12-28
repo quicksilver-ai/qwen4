@@ -1443,13 +1443,62 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
         peak = @max(peak, cm.high_water);
     }
 
-    // 4. `stageMtpDraftChainHost` + `draftAndVerifySingleCb` host suffix (`verify_argmax_gpu` +
-    //    `ple_prev_hist`) + `encodeMtpDraftChain` (dense & sparse, joined & unjoined, o_proj hint8 & non-hint8,
-    //    Q2 & full LM head) + M=1 MoE.
+    // 4. `stageMtpDraftChainHost` + `draftAndVerifySingleCb` / `commitAndDraftVerifyNextMtp` host
+    //    prefix (`mtp_host` + commit replay/path staging + `verify_argmax_gpu` + `verify_nonfinite_flag`
+    //    + `ple_prev_hist`) + commit Wave-1 transient OR `encodeMtpDraftChain` (dense & sparse, joined
+    //    & unjoined, o_proj hint8 & non-hint8, Q2 & full LM head) + M=1 MoE.
     var host_cur = ScratchCursor.initPlan();
+    const max_v: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
+    const lr_i: i32 = @intCast(@max(cfg.hc_lowrank, 1));
+    const max_offs_i: i32 = @intCast(@max((spec_decode.MAX_VERIFY_TOKENS + ratio) / ratio + 1, 2));
+    // Commit-phase host-staged buffers (present when fusing commit + draft + verify in 1 StepScope).
+    _ = host_cur.allocTensor(&.{max_v}, .int32) catch unreachable; // path_t
+    _ = host_cur.allocTensor(&.{1}, .int32) catch unreachable; // n_path_t
+    _ = host_cur.allocTensor(&.{3}, .int32) catch unreachable; // conv_rows_t
+    _ = host_cur.allocTensor(&.{@intCast(@max(cfg.ple_conv_kernel, 2) * @max(cfg.ple.ngram_size, 1))}, .int32) catch unreachable; // ple_rows_t
+    _ = host_cur.allocTensor(&.{max_v}, .int32) catch unreachable; // mtp_host.tok_ids
+    _ = host_cur.allocTensor(&.{max_offs_i}, .int32) catch unreachable; // mtp_host.qsa_offs
+    _ = host_cur.allocTensor(&.{ max_v, lr_i }, .bfloat16) catch unreachable; // mtp_host.ones_lr
+    _ = host_cur.allocTensor(&.{1}, .bfloat16) catch unreachable; // mtp_host.two_s
     _ = allocDraftChainHostTensors(&host_cur, cfg, spec_decode.MAX_DRAFT_TOKENS, spec_decode.MAX_VERIFY_TOKENS) catch unreachable;
-    _ = host_cur.allocTensor(&.{@intCast(spec_decode.MAX_VERIFY_TOKENS)}, .int32) catch unreachable; // verify_argmax_gpu
+    _ = host_cur.allocTensor(&.{max_v}, .int32) catch unreachable; // verify_argmax_gpu
+    _ = host_cur.allocTensor(&.{1}, .uint32) catch unreachable; // verify_nonfinite_flag
     _ = host_cur.allocTensor(&.{ 1, @intCast(@max(cfg.ple.ngram_size, 2)) }, .uint32) catch unreachable; // ple_prev_hist
+
+    // Fused commit Wave 1 (per-GDN-layer replay dummy_out on oQ4e + optional gather / QSA concat)
+    // + `encodeMtpCommit` transient scratch running at `prep.sc.persistent_end` BEFORE rewinding
+    // for `encodeMtpDraftChain`.
+    {
+        var n_gdn: usize = 0;
+        var n_full: usize = 0;
+        for (0..cfg.num_hidden_layers) |li| {
+            if (cfg.isFullAttnLayer(@intCast(li))) {
+                n_full += 1;
+            } else {
+                n_gdn += 1;
+            }
+        }
+        const kh_i: i32 = @intCast(hc * h);
+        const qsa_hd_i: i32 = @intCast(@max(cfg.qsa.head_dim, 128));
+        const max_cat_i: i32 = @intCast(qsa_tail_worst + spec_decode.MAX_VERIFY_TOKENS);
+        for (flat_opts) |fc_flat| {
+            var w1 = ScratchCursor.initPlan();
+            if (is_oq4e) {
+                for (0..n_gdn) |_| {
+                    _ = w1.allocTensor(&.{ max_v, 4096 }, .bfloat16) catch unreachable;
+                }
+            }
+            for (0..n_full) |_| {
+                _ = w1.allocTensor(&.{ max_v, qsa_hd_i }, .bfloat16) catch unreachable; // optional kraw_contig
+                _ = w1.allocTensor(&.{ max_cat_i, qsa_hd_i }, .bfloat16) catch unreachable; // optional qsa cat_buf
+            }
+            _ = w1.allocTensor(&.{ max_v, kh_i }, .bfloat16) catch unreachable; // optional gathered verify_h_stream
+            const cm_d: u32 = spec_decode.MAX_DRAFT_TOKENS;
+            _ = allocObservePairScratch(&w1, cfg, is_oq4e, 1, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + 1) / ratio, false) catch unreachable;
+            _ = allocObservePairScratch(&w1, cfg, is_oq4e, cm_d, fc_flat, false, null, null, null, qsa_tail_worst, (qsa_tail_worst + cm_d) / ratio, false) catch unreachable;
+            peak = @max(peak, host_cur.high_water + w1.high_water);
+        }
+    }
     const moe_m1_bytes: u64 = forward_dataflow.maxMoeM1ScratchBytes(cfg, sh_inter);
     const nb_tot_worst: u32 = @max((spec.context_window + ratio - 1) / ratio + 2, 1);
     const sparse_n_splits: u32 = maxMtpSparseNSplits(cfg, spec.active_route, spec.context_window);
