@@ -37,6 +37,7 @@ pub const quickweights = @import("shared/quickweights.zig");
 pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
 pub const gguf_weights = @import("shared/gguf_weights.zig");
 pub const basalt_pack = @import("shared/basalt_pack.zig");
+pub const basalt_cubin = @import("shared/basalt_cubin.zig");
 pub const metal_executor = @import("metal_executor.zig");
 pub const rdna_dflash2 = @import("rdna_dflash2.zig");
 pub const rdna_executor = @import("rdna_executor.zig");
@@ -84,6 +85,7 @@ test {
     _ = qwen4_math_ref;
     _ = gguf_weights;
     _ = basalt_pack;
+    _ = basalt_cubin;
     _ = metal_executor;
     _ = rdna_hsaco_abi;
     _ = rdna_dflash2;

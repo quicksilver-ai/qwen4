@@ -86,6 +86,21 @@ pub const ExpertLayer = struct { offset: u64, blob_bytes: u64 };
 
 pub const Table = std.StringHashMapUnmanaged(Tensor);
 
+pub const PleConsts = struct {
+    mult: [3]u64 = @splat(0),
+    vocab: [16]u64 = @splat(0),
+    offset: [16]u64 = @splat(0),
+    eos: i32 = 248044,
+    present: bool = false,
+};
+
+pub const MtpPack = struct {
+    dense: Range,
+    tensors: Table = .empty,
+    experts: Range,
+    draft_vocab: ?Range = null,
+};
+
 pub const Pack = struct {
     arena: std.heap.ArenaAllocator,
     sections: std.StringHashMapUnmanaged(Range) = .empty,
@@ -93,6 +108,8 @@ pub const Pack = struct {
     int8: Table = .empty,
     experts: []const ExpertLayer = &.{},
     experts_per_layer: u32 = 0,
+    ple: PleConsts = .{},
+    mtp: ?MtpPack = null,
 
     pub fn deinit(self: *Pack) void {
         self.arena.deinit();
@@ -108,6 +125,7 @@ pub const Pack = struct {
         try pack.readDense(source, why);
         try pack.readExperts(source, why);
         try pack.readMeta(source, why);
+        try pack.readMtp(source, why);
         return pack;
     }
 
@@ -213,10 +231,17 @@ pub const Pack = struct {
         const I8 = struct { offset: u64, in: u64, out: u64, scales_offset: u64 };
         const Fp8 = struct { rows: u64, cols: u64, codes: u64, scales: u64 };
         const Gguf = struct { type_id: u32, shape: []const u64, bytes: u64, offset: u64 };
+        const GgufKv = struct {
+            @"qwen4exp.ple.layer_multipliers": ?[]const u64 = null,
+            @"qwen4exp.ple.head_vocab_sizes": ?[]const u64 = null,
+            @"qwen4exp.ple.head_offsets": ?[]const u64 = null,
+            @"qwen4exp.ple.eos_token_id": ?i64 = null,
+        };
         dense_i8: struct { tensors: std.json.ArrayHashMap(I8) },
         hc_fp8: struct { tensors: std.json.ArrayHashMap(Fp8) },
         head_i8: struct { in: u64, out: u64, scales_offset: u64 },
         tensors: std.json.ArrayHashMap(Gguf),
+        gguf_kv: ?GgufKv = null,
     };
 
     fn readMeta(self: *Pack, source: anytype, why: *Why) Error!void {
@@ -251,6 +276,63 @@ pub const Pack = struct {
             if (t.shape.len != 2) return why.unsupported("tensor '{s}' has {d} dimensions", .{ e.key_ptr.*, t.shape.len });
             try self.add(&self.tensors, e.key_ptr.*, form, t.shape[0], t.shape[1], gguf, t.offset, t.bytes, null, why);
         }
+        if (meta.gguf_kv) |kv| {
+            if (kv.@"qwen4exp.ple.layer_multipliers") |m| {
+                if (kv.@"qwen4exp.ple.head_vocab_sizes") |v| {
+                    if (kv.@"qwen4exp.ple.head_offsets") |o| {
+                        if (m.len == 3 and v.len == 16 and o.len == 16) {
+                            @memcpy(&self.ple.mult, m[0..3]);
+                            @memcpy(&self.ple.vocab, v[0..16]);
+                            @memcpy(&self.ple.offset, o[0..16]);
+                            if (kv.@"qwen4exp.ple.eos_token_id") |eos| self.ple.eos = @intCast(eos);
+                            self.ple.present = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn readMtp(self: *Pack, source: anytype, why: *Why) Error!void {
+        const dense = self.sections.get("mtp/dense") orelse return;
+        const experts = try self.section("mtp/experts", why);
+        const index = try self.text(source, "mtp/dense.index", 1 << 20, why);
+        var mtp: MtpPack = .{
+            .dense = dense,
+            .experts = experts,
+            .draft_vocab = self.sections.get("mtp/draft_vocab"),
+        };
+        if (mtp.draft_vocab) |dv| {
+            if (dv.bytes == 0 or dv.bytes % 4 != 0)
+                return why.invalid("section 'mtp/draft_vocab' has {d} bytes (not a non-empty multiple of 4)", .{dv.bytes});
+        }
+        var lines = std.mem.tokenizeAny(u8, index, "\r\n\x00");
+        while (lines.next()) |line| {
+            if (line[0] == '#') continue;
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            const name = words.next() orelse continue;
+            const kind_str = words.next() orelse return why.invalid("mtp dense index row '{s}'", .{name});
+            const form: Form = if (std.mem.eql(u8, kind_str, "q8_0"))
+                .q8_0
+            else if (std.mem.eql(u8, kind_str, "f32"))
+                .f32
+            else if (std.mem.eql(u8, kind_str, "bf16"))
+                .bf16
+            else if (std.mem.eql(u8, kind_str, "f16"))
+                .f16
+            else
+                return why.unsupported("mtp tensor '{s}' has kind '{s}'", .{ name, kind_str });
+            const rows = std.fmt.parseInt(u64, words.next() orelse "", 10) catch
+                return why.invalid("mtp dense index row '{s}'", .{name});
+            const cols = std.fmt.parseInt(u64, words.next() orelse "", 10) catch
+                return why.invalid("mtp dense index row '{s}'", .{name});
+            const off = std.fmt.parseInt(u64, words.next() orelse "", 10) catch
+                return why.invalid("mtp dense index row '{s}'", .{name});
+            const bytes = std.fmt.parseInt(u64, words.next() orelse "", 10) catch
+                return why.invalid("mtp dense index row '{s}'", .{name});
+            try self.add(&mtp.tensors, name, form, cols, @max(rows, 1), dense, off, bytes, null, why);
+        }
+        self.mtp = mtp;
     }
 
     /// `offset` and `scales` are relative to `pool`. `stored` is the size the pack states, if it states one.
@@ -454,6 +536,10 @@ test "basalt_pack: the published Qwen4 35B pack has every tensor of its 40 layer
     try std.testing.expect(pack.int8.contains("output.weight"));
     try std.testing.expectEqual(Form.iq4_nl, pack.tensors.get("per_layer_token_embd.weight").?.form);
     try std.testing.expectEqual(@as(u32, 30), gdn);
+    const mtp = pack.mtp orelse return error.TestUnexpectedResult;
+    try std.testing.expect(mtp.tensors.contains("fc_embedding.weight"));
+    try std.testing.expect(mtp.tensors.contains("self_attn.q_proj.weight"));
+    try std.testing.expect(mtp.draft_vocab != null);
 }
 
 fn expectTensor(table: *const Table, layer: usize, name: []const u8) !void {
