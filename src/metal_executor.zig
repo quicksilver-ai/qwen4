@@ -395,6 +395,8 @@ pub fn warmModelFixedFcPipelines(
             if (ple.joined_kv) |jkv| try st.addLinear(jkv);
             try st.addLinear(ple.key_proj);
             try st.addLinear(ple.value_proj);
+            try st.addQ8(ple.key_proj);
+            try st.addQ8(ple.value_proj);
         }
         if (lw.moe.shared_gate_up) |sgu| try st.addLinear(sgu);
         try st.addLinear(lw.moe.shared_gate);
@@ -9392,4 +9394,133 @@ test "metal_executor: registerArchiveForApiVersion relabels compatible metal3.2 
     Rec.count = 0;
     try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0);
     try testing.expectEqual(@as(usize, 0), Rec.count);
+}
+
+test "metal_executor: warmModelFixedFcPipelines prewarms Q8-G64 PLE key_proj and value_proj shapes" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const MockMetal = struct {
+        var dev_tok: u8 = 1;
+        var kern_tok: u8 = 2;
+
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&kern_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&kern_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+        fn release(_: *anyopaque) void {}
+    };
+
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .metal;
+    vt.kernelCompile = MockMetal.compile;
+    vt.kernelCompileFc = MockMetal.compileFc;
+    vt.kernelRelease = MockMetal.release;
+    const mock_dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&MockMetal.dev_tok),
+        .info = std.mem.zeroes(qs.backend.DeviceInfo),
+        .env = undefined,
+    };
+
+    const dummyTensor = struct {
+        fn make(shape: []const i32, dt: qs.DType) qs.Tensor {
+            return qs.Tensor.initContiguous(null, 0, null, shape, dt) catch unreachable;
+        }
+    }.make;
+    const q8Lin = struct {
+        fn make(n: i32, k: i32) model_weights.LinearTensor {
+            return .{ .affine = .{
+                .w_q = dummyTensor(&.{ n, @divExact(k, 4) }, .uint32),
+                .scales = dummyTensor(&.{ n, @divExact(k, 64) }, .bfloat16),
+                .biases = dummyTensor(&.{ n, @divExact(k, 64) }, .bfloat16),
+                .bits = 8,
+                .group_size = 64,
+            } };
+        }
+    }.make;
+    const bfLin = struct {
+        fn make(n: i32, k: i32) model_weights.LinearTensor {
+            return .{ .bf16 = dummyTensor(&.{ n, k }, .bfloat16) };
+        }
+    }.make;
+
+    inline for (.{ @as(i32, 2048), @as(i32, 512) }) |ple_k| {
+        var pcache = qs.PipelineCache.init(alloc);
+        defer pcache.deinit();
+
+        const bf_hc: model_weights.HcTensorBlock = .{
+            .hc_norm = dummyTensor(&.{2048}, .bfloat16),
+            .down = bfLin(256, 8192),
+            .up = bfLin(8192, 256),
+        };
+        var cfg: config.Config = .{};
+        cfg.hidden_size = 2048;
+        cfg.rms_norm_eps = 1e-6;
+        var layers = [_]model_weights.LayerTensors{.{
+            .hc_attn = bf_hc,
+            .hc_mlp = bf_hc,
+            .attn = .{ .linear = .{
+                .in_proj_qkv = bfLin(8192, 2048),
+                .in_proj_z = bfLin(4096, 2048),
+                .in_proj_a = bfLin(32, 2048),
+                .in_proj_b = bfLin(32, 2048),
+                .out_proj = bfLin(2048, 4096),
+                .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
+                .a_log = dummyTensor(&.{32}, .float32),
+                .dt_bias = dummyTensor(&.{32}, .bfloat16),
+                .norm_w = dummyTensor(&.{128}, .bfloat16),
+            } },
+            .moe = .{
+                .router = bfLin(256, 2048),
+                .experts = .{ .bf16 = .{
+                    .gu_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16),
+                    .dn_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16),
+                } },
+                .shared_gate = bfLin(512, 2048),
+                .shared_up = bfLin(512, 2048),
+                .shared_down = bfLin(2048, 512),
+                .shared_expert_gate = bfLin(1, 2048),
+            },
+            .ple = .{
+                .key_proj = q8Lin(8192, ple_k),
+                .value_proj = q8Lin(2048, ple_k),
+                .norm_key = dummyTensor(&.{128}, .bfloat16),
+                .norm_query = dummyTensor(&.{128}, .bfloat16),
+                .norm_conv = dummyTensor(&.{128}, .bfloat16),
+                .conv_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
+            },
+        }};
+        var w: model_weights.LoadedQwen4Weights = undefined;
+        w.final_mixer = bf_hc;
+        w.layers = &layers;
+        w.mtp = null;
+        w.lm_head = bfLin(4, 4);
+        w.lm_head_q2 = null;
+
+        const n_warmed = try warmModelFixedFcPipelines(mock_dev, &pcache, cfg, &w, null);
+        // Expect 2 GDN norm-gate BF16 + 2 * Q8G64_KERNEL_ROWS (for ple.key_proj and ple.value_proj).
+        try testing.expectEqual(@as(usize, 2 + 2 * turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len), n_warmed);
+
+        const count_after = pcache.count();
+        for (turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |m_rep| {
+            _ = try turbonax_nax_bf16.prewarmQ8G64Fc(mock_dev, &pcache, m_rep, 8192, @intCast(ple_k));
+            _ = try turbonax_nax_bf16.prewarmQ8G64Fc(mock_dev, &pcache, m_rep, 2048, @intCast(ple_k));
+        }
+        try testing.expectEqual(count_after, pcache.count());
+    }
 }
