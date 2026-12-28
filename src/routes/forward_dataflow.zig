@@ -2611,6 +2611,32 @@ pub const StepScratchPlan = struct {
     }
 };
 
+/// Single-owner gate for the 32 MiB `affine_splitk_scratch` F32 accumulator in `PHASE_PERSISTENT`.
+/// At `M == 1`, both `mlx_nax_gemm.splitKScratchElemsFor(1, N, K, true)` (thin NAX) and
+/// `turbonax_nax_bf16.affine_matmul.planAffineMatmul(..., m=1, ...)` (`qmv_fast`/`qmv_general`,
+/// since `getQmvBatchLimit >= 10` and `mid_rows` requires `m >= 8`) require 0 split-K scratch
+/// bytes across every shape and Apple Silicon SKU. Gating `M == 1` off saves 32 MiB per
+/// alternating plain-decode arena (`64 MiB` total across both arenas) on `routes/oq4e`.
+pub fn needsAffineSplitkScratch(active_route: route.ActiveRoute, tokens_in_step: u32) bool {
+    return active_route == .oq4e and tokens_in_step > 1;
+}
+
+/// Fail-closed validation for the 8 prefill INT8 KV/Q scratch buffers consumed by
+/// `encodeKvStatsPart`, `encodeKvStatsMerge`, `encodeKvPrep256`, and `encodeQsaPrefillNaxI8Paired`.
+pub fn validateTnxQsaPrefillScratch(sc: *const StepScratchTensors) DataflowError!void {
+    if (sc.qsa_kv_part == null or
+        sc.qsa_k_mu == null or
+        sc.qsa_vm == null or
+        sc.qsa_kv_kq == null or
+        sc.qsa_kv_vq == null or
+        sc.qsa_kv_ks == null or
+        sc.qsa_attn_qq == null or
+        sc.qsa_attn_qs == null)
+    {
+        return error.MissingActScratch;
+    }
+}
+
 /// Single-owner `quickweights.BufferPlan` for `executeForwardStep`.
 /// Drives ALL THREE of `exactStepScratchBytes`, `dryRunVerifyScratch`, and
 /// `executeForwardStep` from one declarative list of `BufferSpec` entries so sizing,
@@ -2642,7 +2668,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_splits: u32 = @max(turbonax_qsa.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
     const has_tnx_gdn = hasTurbonaxGdnPrefill(spec.tokens_in_step, spec.gdn_hk, spec.gdn_hv, spec.gdn_dk);
     const has_tnx_qsa = hasTurbonaxQsa(spec.cfg);
-    const has_tnx_qsa_pre = has_tnx_qsa and spec.tokens_in_step > 1;
+    const has_tnx_qsa_pre = QsaServingPolicy.usesTnxQsaPrefillScratch(spec.cfg, spec.regime, spec.tokens_in_step);
     const use_tnx_qsa_scores_f16 = m > 1 and has_tnx_qsa and spec.fast_caps.nax_qsa and
         qsa_nb >= @as(i32, @intCast(turbonax_qsa.graphs.PREFILL_TOPK_CAP)) and
         spec.cfg.qsa.budget == turbonax_qsa.graphs.PREFILL_TOPK_CAP * turbonax_qsa.graphs.RATIO_SERVED and
@@ -2750,8 +2776,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const embed_tok_u32 = plan.addInPhase("embed_tok_u32", &.{m}, .uint32, spec.fast_caps.affine_embed, PHASE_PERSISTENT) catch unreachable;
     const use_gpu_bf16_embed = !spec.fast_caps.affine_embed and spec.tokens_in_step >= GPU_EMBED_TAKE_MIN_M;
     const embed_tok_i32 = plan.addInPhase("embed_tok_i32", &.{m}, .int32, use_gpu_bf16_embed, PHASE_PERSISTENT) catch unreachable;
-    // 32 MiB split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e` only; 0 bytes on `routes/hint8`).
-    const affine_splitk_scratch = plan.addInPhase("affine_splitk_scratch", &.{linear_dispatch.TRUNK_SPLITK_FLOATS}, .float32, spec.active_route == .oq4e, PHASE_PERSISTENT) catch unreachable;
+    // 32 MiB split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`
+    // with `M >= 2` only; 0 bytes on `M == 1` decode and on `routes/hint8`).
+    const affine_splitk_scratch = plan.addInPhase("affine_splitk_scratch", &.{linear_dispatch.TRUNK_SPLITK_FLOATS}, .float32, needsAffineSplitkScratch(spec.active_route, spec.tokens_in_step), PHASE_PERSISTENT) catch unreachable;
     const is_verify_step = spec.regime == .tree_verify and spec.tokens_in_step <= spec_decode.MAX_VERIFY_TOKENS;
     const verify_tree_rope_angles = plan.addInPhase("verify_tree_rope_angles", &.{ m, 64 }, .float32, is_verify_step and has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_rope_depths = plan.addInPhase("verify_tree_rope_depths", &.{m}, .int32, is_verify_step and has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
@@ -3935,6 +3962,19 @@ pub const QsaServingPolicy = struct {
             (cfg.qsa.budget / blk_sz) >= turbonax_qsa.graphs.PREFILL_TOPK_CAP and
             qsa_rope_dim == 64 and
             supports_nax;
+    }
+
+    /// Single-owner scratch gate for `QsaPrefillNaxI8PairedCore` + `encodeAttnPrefillQkvPrepQuant`
+    /// (`qsa_kv_part`, `qsa_k_mu`, `qsa_vm`, `qsa_kv_kq`, `qsa_kv_vq`, `qsa_kv_ks`, `qsa_attn_qq`,
+    /// `qsa_attn_qs`). Read-only `.tree_verify` takes its own batched/tree decode path and never
+    /// runs prefill INT8 KV quantization, eliminating `~16.4 MiB` @ 16K (`~129.3 MiB` @ 128K) of
+    /// dead scratch from `PHASE_ATTN` so `verify_qsa_pacc` stays hot in SLC.
+    pub fn usesTnxQsaPrefillScratch(
+        cfg: config.Config,
+        regime: forward_plan.ExecRegime,
+        tokens_in_step: u32,
+    ) bool {
+        return hasTurbonaxQsa(cfg) and regime != .tree_verify and tokens_in_step > 1;
     }
 };
 
@@ -9250,6 +9290,7 @@ fn encodeBlockFullAttn(
                     }
 
                     if (m_u32 > 1) {
+                        try validateTnxQsaPrefillScratch(&sc);
                         const kv_splits = try turbonax_qsa.planKvStatsSplits(total_kv_u32);
                         const part_act = try viewAs(qsa_kv_part.?, &.{ 2, 2, @intCast(kv_splits), 256 }, .float32);
                         const kq_act = try viewAs(qsa_kv_kq.?, &.{ 1, 2, @intCast(l_pad), 256 }, .int8);
@@ -13222,6 +13263,194 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
         cfg.qsa.compress_ratio = 8;
         cfg.qsa.budget = 4096;
         try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+}
+
+test "forward_dataflow: StepScratchPlan eliminates dead QSA prefill KV & M=1 split-K scratch across oQ4e/HINT8/HINT4L" {
+    const testing = std.testing;
+    const cfg: config.Config = .{
+        .hidden_size = 2048,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .partial_rotary_factor = 0.25,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .vocab_size = 248320,
+        .qsa = .{
+            .n_heads = 4,
+            .head_dim = 128,
+            .compress_ratio = 4,
+            .budget = 2048,
+        },
+        .ple = .{ .ngram_size = 3 },
+    };
+    const pack_cases = [_]struct {
+        name: []const u8,
+        active_route: route.ActiveRoute,
+        fast_caps: FastWeightCaps,
+    }{
+        .{
+            .name = "oQ4e",
+            .active_route = .oq4e,
+            .fast_caps = .{
+                .nax_qsa = true,
+                .affine_embed = true,
+                .affine_q8_hc = true,
+                .oq4e_compact_moe = true,
+            },
+        },
+        .{
+            .name = "HINT8",
+            .active_route = .hint8,
+            .fast_caps = .{
+                .nax_qsa = true,
+                .joined_hc = true,
+                .joined_gdn = true,
+                .joined_qkvi = true,
+                .hint8_o_proj = true,
+                .joined_shared_gu = true,
+                .coop_moe = true,
+            },
+        },
+        .{
+            .name = "HINT4L",
+            .active_route = .hint8,
+            .fast_caps = .{
+                .nax_qsa = true,
+                .joined_hc = true,
+                .joined_gdn = true,
+                .joined_qkvi = true,
+                .hint8_o_proj = true,
+                .joined_shared_gu = true,
+                .coop_moe = true,
+                .transient_hint4l_unpack = true,
+            },
+        },
+    };
+
+    const prefill_qsa_slot_ids = struct {
+        fn bytes(sp: *const StepScratchPlan) u64 {
+            const ids = [_]usize{
+                sp.qsa_kv_part,
+                sp.qsa_k_mu,
+                sp.qsa_vm,
+                sp.qsa_kv_kq,
+                sp.qsa_kv_vq,
+                sp.qsa_kv_ks,
+                sp.qsa_attn_qq,
+                sp.qsa_attn_qs,
+            };
+            var sum: u64 = 0;
+            for (ids) |id| {
+                if (sp.plan.slots[id].enabled) sum += sp.plan.slots[id].elemBytes();
+            }
+            return sum;
+        }
+    };
+
+    for (pack_cases) |pc| {
+        const base_spec: StepScratchSpec = .{
+            .cfg = cfg,
+            .active_route = pc.active_route,
+            .regime = .decode_batch,
+            .tokens_in_step = 1,
+            .qsa_nb = 4096, // 16K context
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 512,
+            .ple_k_size = 4,
+            .has_ple = true,
+            .ple_n_heads = 8,
+            .ple_ngram_size = 3,
+            .emit_logits = true,
+            .fast_caps = pc.fast_caps,
+            .has_persistent_qsa_pool_q = true,
+        };
+
+        // 1. M=1 decode: 0 bytes for all 8 QSA prefill KV slots AND 0 bytes for affine_splitk_scratch.
+        {
+            const sp1 = buildScratchBufferPlan(base_spec);
+            try testing.expectEqual(@as(u64, 0), prefill_qsa_slot_ids.bytes(&sp1));
+            try testing.expect(!sp1.plan.slots[sp1.affine_splitk_scratch].enabled);
+        }
+
+        // 2. M=2..16 read-only tree_verify: 0 bytes for all 8 QSA prefill KV slots across 16K & 128K;
+        //    affine_splitk_scratch enabled iff oQ4e (M >= 2).
+        for ([_]u32{ 4096, 32768 }) |nb_ctx| {
+            var m_v: u32 = 2;
+            while (m_v <= 16) : (m_v += 1) {
+                var v_spec = base_spec;
+                v_spec.regime = .tree_verify;
+                v_spec.tokens_in_step = m_v;
+                v_spec.qsa_nb = nb_ctx;
+                const spv = buildScratchBufferPlan(v_spec);
+                try testing.expectEqual(@as(u64, 0), prefill_qsa_slot_ids.bytes(&spv));
+                const sk_slot = spv.plan.slots[spv.affine_splitk_scratch];
+                try testing.expectEqual(pc.active_route == .oq4e, sk_slot.enabled);
+                if (pc.active_route == .oq4e) {
+                    try testing.expectEqual(
+                        @as(u64, @intCast(linear_dispatch.TRUNK_SPLITK_FLOATS)) * @sizeOf(f32),
+                        sk_slot.elemBytes(),
+                    );
+                }
+            }
+        }
+
+        // 3. Prefill (M=64, 512, 2048): all 8 QSA prefill KV slots enabled with exact byte counts,
+        //    and affine_splitk_scratch enabled iff oQ4e.
+        for ([_]u32{ 64, 512, 2048 }) |m_p| {
+            var p_spec = base_spec;
+            p_spec.regime = .prefill;
+            p_spec.tokens_in_step = m_p;
+            const spp = buildScratchBufferPlan(p_spec);
+            const l_pad: u64 = @as(u64, p_spec.qsa_nb) * 4;
+            const expected_qsa_bytes: u64 =
+                (2 * 2 * 64 * 256 * 4) + // qsa_kv_part
+                (2 * 256 * 4) + // qsa_k_mu
+                (2 * 256 * 4) + // qsa_vm
+                (2 * l_pad * 256) + // qsa_kv_kq
+                (2 * l_pad * 256) + // qsa_kv_vq
+                (2 * l_pad * 4) + // qsa_kv_ks
+                (16 * @as(u64, m_p) * 256) + // qsa_attn_qq
+                (16 * @as(u64, m_p) * 4); // qsa_attn_qs
+            try testing.expectEqual(expected_qsa_bytes, prefill_qsa_slot_ids.bytes(&spp));
+            try testing.expectEqual(pc.active_route == .oq4e, spp.plan.slots[spp.affine_splitk_scratch].enabled);
+        }
+    }
+
+    // 4. Fail-closed negative check: dropping ANY of the 8 prefill QSA scratch slots returns MissingActScratch.
+    const dummy_t: qs.Tensor = .{};
+    var full_sc: StepScratchTensors = undefined;
+    full_sc.qsa_kv_part = dummy_t;
+    full_sc.qsa_k_mu = dummy_t;
+    full_sc.qsa_vm = dummy_t;
+    full_sc.qsa_kv_kq = dummy_t;
+    full_sc.qsa_kv_vq = dummy_t;
+    full_sc.qsa_kv_ks = dummy_t;
+    full_sc.qsa_attn_qq = dummy_t;
+    full_sc.qsa_attn_qs = dummy_t;
+    try validateTnxQsaPrefillScratch(&full_sc);
+
+    for (0..8) |drop_i| {
+        var broken = full_sc;
+        switch (drop_i) {
+            0 => broken.qsa_kv_part = null,
+            1 => broken.qsa_k_mu = null,
+            2 => broken.qsa_vm = null,
+            3 => broken.qsa_kv_kq = null,
+            4 => broken.qsa_kv_vq = null,
+            5 => broken.qsa_kv_ks = null,
+            6 => broken.qsa_attn_qq = null,
+            7 => broken.qsa_attn_qs = null,
+            else => unreachable,
+        }
+        try testing.expectError(error.MissingActScratch, validateTnxQsaPrefillScratch(&broken));
     }
 }
 
