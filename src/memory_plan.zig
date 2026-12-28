@@ -10,10 +10,14 @@ pub const quickplan = qs.quickplan;
 pub const Error = quickplan.Error;
 pub const Stats = quickplan.Stats;
 
+/// The longest context the engine sizes its caches and scratch for. Later code converts sizes that grow with it to `i32` unchecked.
+pub const MAX_CONTEXT: u32 = 1 << 20;
+
 /// The context length of a model (#177): the requested one, or quickplan's default if `requested` is 0, but never more than the model
 /// allows. `load_bytes`, `context_for` and `open` all use it, and so does the prefill chunk.
-pub fn contextLength(cfg: config.Config, requested: u32) u32 {
-    return quickplan.contextLength(requested, cfg.max_position_embeddings);
+pub fn contextLength(cfg: config.Config, requested: u32) error{ContextTooLong}!u32 {
+    const context = quickplan.contextLength(requested, cfg.max_position_embeddings);
+    return if (context > MAX_CONTEXT) error.ContextTooLong else context;
 }
 
 pub const Part = enum(u8) {
