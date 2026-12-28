@@ -680,12 +680,14 @@ fn runGdnNgqCheck(ctx: *qs.Context, m_tot: i32) !void {
     var cb = try ctx.beginCommandBuffer(false);
     defer cb.release();
     var enc = try cb.beginComputeConcurrent();
-    _ = try turbonax_gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-        .y = y,
+    _ = try turbonax_gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc, .{
+        .y_in = y,
         .z_buf = z_buf,
         .norm_w = norm_w,
-        .xq = xq_big,
-        .xs = xs_big,
+        .xq_out = xq_big,
+        .xs_out = xs_big,
+        .z_off = 8192,
+        .eps = 1e-6,
     });
     enc.end();
     _ = try cb.commitAndWait();
@@ -703,12 +705,14 @@ fn runGdnNgqCheck(ctx: *qs.Context, m_tot: i32) !void {
         const z_sl = try viewAt(z_buf, ru * 12288 * 2, &.{ bm, 12288 }, .bfloat16);
         const xq_sl = try viewAt(xq_ref, ru * 4096, &.{ bm, 4096 }, .int8);
         const xs_sl = try viewAt(xs_ref_t, 0, &.{ 16, bm }, .float32);
-        _ = try turbonax_gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc_t, .{
-            .y = y_sl,
+        _ = try turbonax_gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc_t, .{
+            .y_in = y_sl,
             .z_buf = z_sl,
             .norm_w = norm_w,
-            .xq = xq_sl,
-            .xs = xs_sl,
+            .xq_out = xq_sl,
+            .xs_out = xs_sl,
+            .z_off = 8192,
+            .eps = 1e-6,
         });
         enc_t.end();
         _ = try cb_t.commitAndWait();
@@ -1084,7 +1088,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
     const kvv_a = try arena.allocTensor(&.{ 1, 2, m_tot, 256 }, .bfloat16);
     const sdpa_a = try arena.allocTensor(&.{ 1, 16, m_tot, 256 }, .bfloat16);
 
-    // Path B: Tiled M=32 (`encodeAttnPrepJoinedKrawIdxQ` + `kvAppendPairBf16` + `mlx_sdpa_stock.dispatchFull`)
+    // Path B: Tiled M=32 (`encodeAttnPrepJoinedDirectKv` + `mlx_sdpa_stock.dispatchFull`)
     const probe = try arena.allocTensor(&.{ 1, 1, 32, 64 }, .float32);
     {
         const dst = probe.hostSlice(f32).?;
@@ -1095,8 +1099,6 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
     }
     const angles = try arena.allocTensor(&.{ 32, 64 }, .float32);
     const q_rot_b = try arena.allocTensor(&.{ 1, 16, 32, 256 }, .bfloat16);
-    const k_rot_b = try arena.allocTensor(&.{ 1, 2, 32, 256 }, .bfloat16);
-    const v_b = try arena.allocTensor(&.{ 1, 2, 32, 256 }, .bfloat16);
     const qsa_k_b = try arena.allocTensor(&.{ 32, 128 }, .bfloat16);
     const qsa_q_b = try arena.allocTensor(&.{ 1, 4, 32, 128 }, .bfloat16);
     const kvk_b = try arena.allocTensor(&.{ 1, 2, m_tot, 256 }, .bfloat16);
@@ -1146,25 +1148,22 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
         enc.memoryBarrierBuffers();
         const j_sl = try viewAt(qkvi, ru * 9856 * 2, &.{ bm, 9856 }, .bfloat16);
         const oq_sl = try viewAt(q_rot_b, 0, &.{ 1, 16, bm, 256 }, .bfloat16);
-        const ok_sl = try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16);
-        const ov_sl = try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16);
         const okr_sl = try viewAt(qsa_k_b, 0, &.{ bm, 128 }, .bfloat16);
         const oqi_sl = try viewAt(qsa_q_b, 0, &.{ 1, 4, bm, 128 }, .bfloat16);
-        _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeAttnPrepJoinedDirectKv(ctx.dev, &ctx.pipelines, &enc, .{
             .j_all = j_sl,
             .qw = qn,
             .kw = kn,
             .angles = an_sl,
             .iqw = iqn,
             .oq = oq_sl,
-            .ok = ok_sl,
-            .ov = ov_sl,
+            .kv_k_cache = kvk_b,
+            .kv_v_cache = kvv_b,
             .ok_raw = okr_sl,
             .oq_idx = oqi_sl,
+            .kv_write_off = @intCast(row),
             .eps = 1e-6,
         });
-        enc.memoryBarrierBuffers();
-        try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ok_sl, ov_sl, kvk_b, kvv_b, @intCast(row));
         enc.memoryBarrierBuffers();
 
         var k_act = kvk_b;
@@ -1223,21 +1222,20 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
             // Intentional defect: RoPE position offset reset to 0 on every chunk!
             try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc_b, pr_sl, try viewAt(an_sl, 0, &.{ 1, 1, bm, 64 }, .float32), 64, false, 10_000_000.0, 1.0, 0, .mlx);
             enc_b.memoryBarrierBuffers();
-            _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc_b, .{
+            _ = try turbonax_qsa.encodeAttnPrepJoinedDirectKv(ctx.dev, &ctx.pipelines, &enc_b, .{
                 .j_all = try viewAt(qkvi, ru * 9856 * 2, &.{ bm, 9856 }, .bfloat16),
                 .qw = qn,
                 .kw = kn,
                 .angles = an_sl,
                 .iqw = iqn,
                 .oq = try viewAt(q_rot_b, 0, &.{ 1, 16, bm, 256 }, .bfloat16),
-                .ok = try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16),
-                .ov = try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16),
+                .kv_k_cache = kvk_bug,
+                .kv_v_cache = kvv_b,
                 .ok_raw = try viewAt(qsa_k_b, 0, &.{ bm, 128 }, .bfloat16),
                 .oq_idx = try viewAt(qsa_q_b, 0, &.{ 1, 4, bm, 128 }, .bfloat16),
+                .kv_write_off = @intCast(rb),
                 .eps = 1e-6,
             });
-            enc_b.memoryBarrierBuffers();
-            try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc_b, try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), kvk_bug, kvv_b, @intCast(rb));
             enc_b.memoryBarrierBuffers();
             rb += bm;
         }
@@ -1978,6 +1976,10 @@ fn encodeHybridH4lRange(
     dn_w: qs.Tensor,
     dn_m: qs.Tensor,
     dn_s_enb: qs.Tensor,
+    sgu_w: qs.Tensor,
+    sgu_s: qs.Tensor,
+    sdn_w: qs.Tensor,
+    sdn_s: qs.Tensor,
     out_sl: qs.Tensor,
     hyb_ae_buf: qs.Tensor,
     hyb_eo_buf: qs.Tensor,
@@ -1989,6 +1991,8 @@ fn encodeHybridH4lRange(
     y1_buf: qs.Tensor,
     mid_buf: qs.Tensor,
     y2_buf: qs.Tensor,
+    u_sw_buf: qs.Tensor,
+    u_act_buf: qs.Tensor,
 ) !void {
     const ta: i32 = m * 8;
     const ta_u32: u32 = @intCast(ta);
@@ -2004,47 +2008,75 @@ fn encodeHybridH4lRange(
     const y2 = try viewAt(y2_buf, 0, &.{ ta, 2048 }, .bfloat16);
 
     if (m <= 16) {
-        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, enc, .{
-            .inds = inds_sl,
-            .active_exp = hyb_ae,
-            .exp_off = hyb_eo,
-            .num_active = hyb_na,
-            .sorted_pair = hyb_sp,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.hint4l_moe_grouped.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, enc, .{
-            .x_rot = x_rot_sl,
-            .w = gu_w,
-            .ms = gu_m,
-            .ws = gu_s_enb,
-            .active_exp = hyb_ae,
-            .exp_off = hyb_eo,
-            .num_active = hyb_na,
-            .sorted_pair = hyb_sp,
-            .y = y1,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(ctx.dev, &ctx.pipelines, enc, .{ .y1 = y1, .act_rot = mid });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.hint4l_moe_grouped.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, enc, .{
-            .x_rot = mid,
-            .w = dn_w,
-            .ms = dn_m,
-            .ws = dn_s_enb,
-            .active_exp = hyb_ae,
-            .exp_off = hyb_eo,
-            .num_active = hyb_na,
-            .sorted_pair = hyb_sp,
-            .scores = scores_2d_sl,
-            .y = y2,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.sum_topk_shared.encodeSumTopkShared(ctx.dev, &ctx.pipelines, enc, .{
-            .y_pairs = y2,
-            .shared = sh_down_sl,
-            .gate = sg_sl,
-            .out = out_sl,
-        });
+        const m_u32: u32 = @intCast(m);
+        const sw_elems: i32 = @intCast(turbonax_nax_int8.moe_unified.verifySwScratchElems(.hint4l, m_u32, 512, 512));
+        const act_elems: i32 = @intCast(turbonax_nax_int8.moe_unified.verifyActScratchElems(.hint4l, m_u32, 512, 512));
+        const sw_sl = try viewAt(u_sw_buf, 0, &.{sw_elems}, .float32);
+        const act_sl = try viewAt(u_act_buf, 0, &.{act_elems}, .bfloat16);
+        const scores_1d = try viewAt(scores_2d_sl, 0, &.{ta}, .bfloat16);
+        if (m_u32 == 1) {
+            _ = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .k_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 256,
+                .x_in = x_rot_sl,
+                .inds = inds_sl,
+                .w_q = gu_w,
+                .w_ms = gu_m,
+                .w_s = gu_s_enb,
+                .w_sgu = sgu_w,
+                .ws_sgu = sgu_s,
+                .sw_scratch_f32 = sw_sl,
+                .act_out = act_sl,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try turbonax_nax_int8.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .h_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 256,
+                .act_in = act_sl,
+                .inds = inds_sl,
+                .scores = scores_1d,
+                .gate = sg_sl,
+                .w_q = dn_w,
+                .w_ms = dn_m,
+                .w_s = dn_s_enb,
+                .w_sdn = sdn_w,
+                .ws_sdn = sdn_s,
+                .out = out_sl,
+            });
+        } else {
+            _ = try turbonax_nax_int8.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .m_rows = m_u32,
+                .k_dim = 2048,
+                .h_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 256,
+                .x_in = x_rot_sl,
+                .inds = inds_sl,
+                .scores = scores_1d,
+                .gate = sg_sl,
+                .w_gu_q = gu_w,
+                .w_gu_ms = gu_m,
+                .w_gu_s = gu_s_enb,
+                .w_sgu = sgu_w,
+                .ws_sgu = sgu_s,
+                .w_dn_q = dn_w,
+                .w_dn_ms = dn_m,
+                .w_dn_s = dn_s_enb,
+                .w_sdn = sdn_w,
+                .ws_sdn = sdn_s,
+                .sw_scratch_f32 = sw_sl,
+                .act_scratch = act_sl,
+                .out = out_sl,
+            });
+        }
         enc.memoryBarrierBuffers();
     } else {
         _ = try turbonax_nax_int8.moe_route_gate.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, enc, .{
@@ -2121,7 +2153,8 @@ fn encodeHybridH4lRange(
 
 fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
     // Allocate 256 COMPLETELY DISTINCT HINT4L experts (varied weights + microscales + block scales)
-    // and test M = 64, 81, 82, 128 Hybrid vs BOTH tiled M = 32 Hybrid AND tiled M = 16 Grouped!
+    // plus real HINT8 shared expert weights, and test M = 64, 81, 82, 128 Hybrid vs BOTH tiled
+    // M = 32 Hybrid AND tiled M = 1..16 Form-2 Unified HINT4L (`encodeMoeUnifiedVerify`/`Decode`).
     var arena = try ctx.createArena(768 * 1024 * 1024);
     defer arena.deinit();
 
@@ -2131,12 +2164,20 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
     const dn_w = try arena.allocTensor(&.{ 256, 2048, 256 }, .uint8);
     const dn_m = try arena.allocTensor(&.{ 256, 2048, 2 }, .uint64);
     const dn_s_enb = try arena.allocTensor(&.{ 256, 2048, 2 }, .float32);
+    const sgu_w = try arena.allocTensor(&.{ 1024, 2048 }, .int8);
+    const sgu_s = try arena.allocTensor(&.{ 8, 1024 }, .float32);
+    const sdn_w = try arena.allocTensor(&.{ 2048, 512 }, .int8);
+    const sdn_s = try arena.allocTensor(&.{ 2, 2048 }, .float32);
     fillU8(gu_w, 0xB301);
     fillU64MicroscalesVaried(gu_m, 0xB302);
     fillF32Varied(gu_s_enb, 0xB303, 0.0015, 0.0007);
     fillU8(dn_w, 0xB304);
     fillU64MicroscalesVaried(dn_m, 0xB305);
     fillF32Varied(dn_s_enb, 0xB306, 0.0015, 0.0007);
+    fillI8(sgu_w, 0xB307);
+    fillF32Varied(sgu_s, 0xB308, 0.0015, 0.0005);
+    fillI8(sdn_w, 0xB309);
+    fillF32Varied(sdn_s, 0xB30A, 0.0015, 0.0005);
 
     const max_m: i32 = 128;
     const max_ta: i32 = max_m * 8;
@@ -2144,12 +2185,52 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
     const inds_all = try arena.allocTensor(&.{max_ta}, .uint32);
     const scores_all = try arena.allocTensor(&.{ max_m, 8 }, .bfloat16);
     const sg_all = try arena.allocTensor(&.{max_m}, .bfloat16);
+    const sh_gu_all = try arena.allocTensor(&.{ max_m, 1024 }, .bfloat16);
+    const sh_act_all = try arena.allocTensor(&.{ max_m, 512 }, .bfloat16);
     const sh_down_all = try arena.allocTensor(&.{ max_m, 2048 }, .bfloat16);
     fillBf16(x_rot_all.hostSlice(u16).?, 0xB310, 0.5);
     fillHotColdInds(inds_all.hostSlice(u32).?, @intCast(max_m), 0xB311);
     fillBf16Varied(scores_all, 0xB312, 0.125, 0.08);
     fillBf16(sg_all.hostSlice(u16).?, 0xB313, 1.0);
-    fillBf16(sh_down_all.hostSlice(u16).?, 0xB314, 0.3);
+    // Compute `sh_down_all` once from `(sgu_w, sgu_s, sdn_w, sdn_s)` so Hybrid (`SumTopkSharedInv`)
+    // and Form-2 Unified (`encodeMoeUnifiedVerify`) evaluate identical shared-expert outputs.
+    {
+        var sh_cb = try ctx.beginCommandBuffer(false);
+        defer sh_cb.release();
+        var sh_enc = try sh_cb.beginComputeConcurrent();
+        var r_sh: i32 = 0;
+        while (r_sh < max_m) {
+            const bm: i32 = @min(8, max_m - r_sh);
+            const ru: usize = @intCast(r_sh);
+            _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &sh_enc, .{
+                .x_in = try viewAt(x_rot_all, ru * 2048 * 2, &.{ bm, 2048 }, .bfloat16),
+                .w_q = sgu_w,
+                .w_s = sgu_s,
+                .y_out = try viewAt(sh_gu_all, ru * 1024 * 2, &.{ bm, 1024 }, .bfloat16),
+            });
+            r_sh += bm;
+        }
+        sh_enc.memoryBarrierBuffers();
+        _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(ctx.dev, &ctx.pipelines, &sh_enc, .{
+            .y1 = sh_gu_all,
+            .act_rot = sh_act_all,
+        });
+        sh_enc.memoryBarrierBuffers();
+        r_sh = 0;
+        while (r_sh < max_m) {
+            const bm: i32 = @min(8, max_m - r_sh);
+            const ru: usize = @intCast(r_sh);
+            _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &sh_enc, .{
+                .x_in = try viewAt(sh_act_all, ru * 512 * 2, &.{ bm, 512 }, .bfloat16),
+                .w_q = sdn_w,
+                .w_s = sdn_s,
+                .y_out = try viewAt(sh_down_all, ru * 2048 * 2, &.{ bm, 2048 }, .bfloat16),
+            });
+            r_sh += bm;
+        }
+        sh_enc.end();
+        _ = try sh_cb.commitAndWait();
+    }
 
     const out_big = try arena.allocTensor(&.{ max_m, 2048 }, .bfloat16);
     const out_ref32 = try arena.allocTensor(&.{ max_m, 2048 }, .bfloat16);
@@ -2166,6 +2247,8 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
     const y1_buf = try arena.allocTensor(&.{ max_ta, 1024 }, .bfloat16);
     const mid_buf = try arena.allocTensor(&.{ max_ta, 512 }, .bfloat16);
     const y2_buf = try arena.allocTensor(&.{ max_ta, 2048 }, .bfloat16);
+    const u_sw_buf = try arena.allocTensor(&.{@intCast(turbonax_nax_int8.moe_unified.verifySwScratchElems(.hint4l, 16, 512, 512))}, .float32);
+    const u_act_buf = try arena.allocTensor(&.{@intCast(turbonax_nax_int8.moe_unified.verifyActScratchElems(.hint4l, 16, 512, 512))}, .bfloat16);
 
     for ([_]i32{ 64, 81, 82, 128 }) |m_tot| {
         var cb = try ctx.beginCommandBuffer(false);
@@ -2186,6 +2269,10 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
             dn_w,
             dn_m,
             dn_s_enb,
+            sgu_w,
+            sgu_s,
+            sdn_w,
+            sdn_s,
             try viewAt(out_big, 0, &.{ m_tot, 2048 }, .bfloat16),
             hyb_ae_buf,
             hyb_eo_buf,
@@ -2197,20 +2284,18 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
             y1_buf,
             mid_buf,
             y2_buf,
+            u_sw_buf,
+            u_act_buf,
         );
 
-        for ([_]struct { tile: i32, dst: qs.Tensor, keep_grouped_min: bool }{
-            .{ .tile = 32, .dst = out_ref32, .keep_grouped_min = false },
-            .{ .tile = 16, .dst = out_ref16, .keep_grouped_min = true },
+        for ([_]struct { tile: i32, dst: qs.Tensor }{
+            .{ .tile = 32, .dst = out_ref32 },
+            .{ .tile = 16, .dst = out_ref16 },
         }) |ref_cfg| {
             var row: i32 = 0;
             while (row < m_tot) {
                 const rem = m_tot - row;
-                // Keep every ref16 tile inside HINT4L Grouped's [13, 16] contract domain.
-                const bm: i32 = if (ref_cfg.keep_grouped_min and rem > 16 and rem < 29)
-                    @divTrunc(rem, 2)
-                else
-                    @min(ref_cfg.tile, rem);
+                const bm: i32 = @min(ref_cfg.tile, rem);
                 const ru: usize = @intCast(row);
                 try encodeHybridH4lRange(
                     ctx,
@@ -2227,6 +2312,10 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
                     dn_w,
                     dn_m,
                     dn_s_enb,
+                    sgu_w,
+                    sgu_s,
+                    sdn_w,
+                    sdn_s,
                     try viewAt(ref_cfg.dst, ru * 2048 * 2, &.{ bm, 2048 }, .bfloat16),
                     hyb_ae_buf,
                     hyb_eo_buf,
@@ -2238,6 +2327,8 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
                     y1_buf,
                     mid_buf,
                     y2_buf,
+                    u_sw_buf,
+                    u_act_buf,
                 );
                 row += bm;
             }
@@ -2245,8 +2336,8 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
         enc.end();
         _ = try cb.commitAndWait();
 
-        // Derived relative bound for HINT4L Hybrid vs tiled M=32 Hybrid and M=13..16 Grouped:
-        // Hot tiles (>=4 tokens/expert) use 4-row NAX accumulation order vs per-row Cold/Grouped
+        // Derived relative bound for HINT4L Hybrid vs tiled M=32 Hybrid and M=1..16 Form-2 Unified:
+        // Hot tiles (>=4 tokens/expert) use 4-row NAX accumulation order vs per-row Cold/Unified
         // accumulation before BF16 cast -> <= 3 BF16 ULPs of peak output magnitude.
         const out_big_v = try viewAt(out_big, 0, &.{ m_tot, 2048 }, .bfloat16);
         const out_ref32_v = try viewAt(out_ref32, 0, &.{ m_tot, 2048 }, .bfloat16);
@@ -2256,7 +2347,7 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
         const mag = @max(maxMagBf16(out_ref32_v), 1e-3);
         const bound = 3.0 * BF16_ULP * mag;
         var lbl: [112]u8 = undefined;
-        const s = std.fmt.bufPrint(&lbl, "MOE_HYBRID_H4L M={d} (vs32={d:.5} vs16grp={d:.5} mag={d:.3})", .{ m_tot, d32, d16, mag }) catch "MOE_HYBRID_H4L";
+        const s = std.fmt.bufPrint(&lbl, "MOE_HYBRID_H4L M={d} (vs32={d:.5} vs16uni={d:.5} mag={d:.3})", .{ m_tot, d32, d16, mag }) catch "MOE_HYBRID_H4L";
         try expectClose(s, @max(d32, d16), bound, true);
 
         // Inline defect-rejection proof (once, on M=82):
@@ -2284,6 +2375,10 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
                 dn_w,
                 dn_m,
                 dn_s_enb,
+                sgu_w,
+                sgu_s,
+                sdn_w,
+                sdn_s,
                 out_bug,
                 hyb_ae_buf,
                 hyb_eo_buf,
@@ -2295,6 +2390,8 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
                 y1_buf,
                 mid_buf,
                 y2_buf,
+                u_sw_buf,
+                u_act_buf,
             );
             enc_b.end();
             _ = try cb_b.commitAndWait();
@@ -2470,10 +2567,11 @@ const ModelSuiteOpts = struct {
     ple_idx: u32,
     is_hint4l: bool,
     ref_chunk: usize = 32,
-    chunks_82: []const usize,
-    chunks_128: []const usize,
+    chunks_82: []const usize = &.{},
+    chunks_128: []const usize = &.{},
     test_p160_c80: bool = false,
     test_boundary_defect: bool = false,
+    ple_cont_golden: ?*const PleContGolden = null,
 };
 
 fn derivedModelBound(n_layers: u32, ref_mag: f32, same_regime: bool) f32 {
@@ -2825,11 +2923,12 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
     defer weights.deinit();
 
     const fast_caps = qwen4.routes.forward_dataflow.FastWeightCaps.fromWeights(&weights, true);
+    const max_chunk: u32 = if (opts.ple_cont_golden != null) 216 else 128;
     const scratch_bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytesWithCaps(
         cfg,
         .hint8,
         ctx_win,
-        128,
+        max_chunk,
         8,
         32,
         16,
@@ -2848,6 +2947,21 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
 
     var slot_b = try SlotN.init(&state_arena, n_gdn, n_full, has_ple, ctx_win, vocab);
     const ple_nh_opt: ?*const qwen4.ple_hash.NgramHash = if (has_ple) &ple_nh else null;
+
+    if (opts.ple_cont_golden) |golden| {
+        return runPleContinuationChecks(
+            label_prefix,
+            alloc,
+            &ctx,
+            &sc_arena,
+            &weights,
+            cfg,
+            ple_nh_opt,
+            &slot_b,
+            vocab,
+            golden,
+        );
+    }
 
     var prompt160: [160]u32 = undefined;
     for (&prompt160, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % vocab);
@@ -3106,5 +3220,534 @@ test "issue1 model: 8L HINT8 2-CB flush P=82 (16,32,64,82 vs 32) & P=128 (32,64,
         .chunks_128 = &.{ 32, 64, 128 },
         .test_p160_c80 = false,
         .test_boundary_defect = false,
+    });
+}
+
+// ============================================================================
+// 3. PLE Multi-Chunk Continuation (M > 64, 2 chunks & 3 chunks, HINT8 & HINT4L)
+// ============================================================================
+
+const PleCaseHash = struct {
+    logits_sha256: *const [64]u8,
+    ple_state_sha256: *const [64]u8,
+};
+
+/// Trunk (`77a2dba9`) 0-ULP bit-exact SHA-256 hashes for `P = 216` across 1-chunk (`1x216`),
+/// 2-chunk (`2x108`), and 3-chunk (`3x72`) prefill (`M > 64` per chunk, direct & `tail_decode_one`).
+/// Pinning both `logits_f32` and final `ple_conv_state` catches any 1-ULP continuation drift
+/// (such as non-exact head repair on rows `0..8`) or chunk-boundary state loss immediately.
+const PleContGolden = struct {
+    c1_dir: PleCaseHash,
+    c1_t1: PleCaseHash,
+    c2_dir: PleCaseHash,
+    c2_t1: PleCaseHash,
+    c3_dir: PleCaseHash,
+    c3_t1: PleCaseHash,
+};
+
+const TRUNK_GOLDEN_4L_HINT8: PleContGolden = .{
+    .c1_dir = .{
+        .logits_sha256 = "86987255b29ef0ecfd09262354c61ba1e81f3e4102a4b67c2cca03389ac25ade",
+        .ple_state_sha256 = "425441cdf0367769d5bf8f520679aeda40da24caddc4263ac0d98085f4791a30",
+    },
+    .c1_t1 = .{
+        .logits_sha256 = "ccefc8858fd6725d022c3b6ce1b774b5fa17d611807531569ab7bbe34f43005a",
+        .ple_state_sha256 = "03fa3dacb3d6bd003ec1cd077329a8161e00b6b57d2be3e84d639ef157f9ae5c",
+    },
+    .c2_dir = .{
+        .logits_sha256 = "929d7fc2bf2b7fb63df8f6e5b81d913bc10c3d881c1a59ed0222d40d2fcceb46",
+        .ple_state_sha256 = "3b7d0a3b5b126bfc7ce706bf8941fdad63e3b2aa1260f6910caee13bcc6a3663",
+    },
+    .c2_t1 = .{
+        .logits_sha256 = "835210cfe985763a98a96e0e00a55c1794595882a79a1ec126940f88cad70939",
+        .ple_state_sha256 = "cfaf41be38fcf96c82e4cae9db2cc6cfec35da0fadc02e63e6c4a07ef1861e94",
+    },
+    .c3_dir = .{
+        .logits_sha256 = "d048c7b78787f3fe28aad1aa11406ef420e59577ef6ab31828b106591391b3a5",
+        .ple_state_sha256 = "713aad439f23cf884432f0c7efb88e6823c1752358784e844e92de441cb8bd99",
+    },
+    .c3_t1 = .{
+        .logits_sha256 = "7219435fefa9ac9c14ea80ded36aaa707c0c55c7aaa068f479d46fdefdb73087",
+        .ple_state_sha256 = "cd02b2879cbcf9221bdd1b062814f6bc00f1ae4a69a36e3c53de4c402d560129",
+    },
+};
+
+const TRUNK_GOLDEN_4L_HINT4L: PleContGolden = .{
+    .c1_dir = .{
+        .logits_sha256 = "e38d1bec90a8a7967efc71c8e29c4eb318528ba3904955a285cbdc4c39e9a244",
+        .ple_state_sha256 = "11a16d2eee091125ad0c54b0589785a599fd732062fdfb4603c3adfc3e98a5af",
+    },
+    .c1_t1 = .{
+        .logits_sha256 = "1aabee9fed04b635b611c4f1fc681eb0e5a8d2e55504183c3ef95f635e24ee66",
+        .ple_state_sha256 = "1d97697568b08a8f5c28bfaf025f2297bd574eb1a0790bab29117e577623c11f",
+    },
+    .c2_dir = .{
+        .logits_sha256 = "90acc4ec06d02fc1ad69af1394a48da214aaeedb0741337095bdb34f3b842d24",
+        .ple_state_sha256 = "702e0607dd74162400902bdf7bf6da62d04f2354cc3ef7552a0249ca27e53617",
+    },
+    .c2_t1 = .{
+        .logits_sha256 = "2252e673870570d6ff0ec124cb4882d423b891b0fd3ce30ce3eb0330f07aae45",
+        .ple_state_sha256 = "6d871b39c13dd9070666cd16c0267835614e5e756c5ecd342c75f6ab61db7599",
+    },
+    .c3_dir = .{
+        .logits_sha256 = "4b151e17cb92ad1dead7d0e78e50ec0a04b1ec8a5d14800fa55dfe904fac70cd",
+        .ple_state_sha256 = "9adb24488a0ca387e5a3fbc845ffd5a99a8ec967dbe25d123a6905b695177c7d",
+    },
+    .c3_t1 = .{
+        .logits_sha256 = "10f1146ebd6580cf4da8e2b57b5c0990bf8a8bf5a1a3822ebd8a9774d9ed98f0",
+        .ple_state_sha256 = "fcc7ea12d887c76235022ff5b41d1565753df20b6bf8fad323ab8f2cff2c13e8",
+    },
+};
+
+fn sha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const hex = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        out[i * 2] = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0x0F];
+    }
+    return out;
+}
+
+fn expectBitExactU16Slice(label: []const u8, a: []const u16, b: []const u16) !void {
+    if (a.len != b.len) return error.LengthMismatch;
+    var mismatches: usize = 0;
+    var max_abs: f32 = 0.0;
+    for (a, b) |av, bv| {
+        if (av != bv) {
+            mismatches += 1;
+            const d = @abs(qs.bf16ToF32(av) - qs.bf16ToF32(bv));
+            if (d > max_abs) max_abs = d;
+        }
+    }
+    if (mismatches != 0) {
+        std.debug.print("FAIL bit-exact BF16 slice [{s}]: mismatches={d}/{d} max_abs={d:.6}\n", .{ label, mismatches, a.len, max_abs });
+        return error.NotBitExact;
+    }
+}
+
+fn maxAbsU16Slice(a: []const u16, b: []const u16) struct { max_abs: f32, mismatches: usize } {
+    var m: f32 = 0.0;
+    var mm: usize = 0;
+    for (a, b) |av, bv| {
+        if (av != bv) {
+            mm += 1;
+            const d = @abs(qs.bf16ToF32(av) - qs.bf16ToF32(bv));
+            if (std.math.isNan(d) or std.math.isInf(d)) return .{ .max_abs = d, .mismatches = mm };
+            if (d > m) m = d;
+        }
+    }
+    return .{ .max_abs = m, .mismatches = mm };
+}
+
+fn maxMagU16Slice(vals: []const u16) f32 {
+    var m: f32 = 0.0;
+    for (vals) |v| {
+        const a = @abs(qs.bf16ToF32(v));
+        if (a > m) m = a;
+    }
+    return m;
+}
+
+fn runPromptChunkedWithPle(
+    ctx: *qs.Context,
+    sc_arena: *qs.Arena,
+    weights: *const qwen4.model_weights.LoadedQwen4Weights,
+    cfg: qwen4.config.Config,
+    ple_nh: ?*const qwen4.ple_hash.NgramHash,
+    slot_b: *SlotN,
+    prompt: []const u32,
+    chunk_sz: usize,
+    tail_decode_one: bool,
+    drop_ple_before_chunk: ?usize,
+    out_logits: []f32,
+    out_ple_state: []u16,
+) !void {
+    var slot = slot_b.reset();
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    const prefix_len: usize = if (tail_decode_one and prompt.len > 1) prompt.len - 1 else prompt.len;
+    var pos: usize = 0;
+    var chunk_idx: usize = 0;
+    while (pos < prefix_len) {
+        if (drop_ple_before_chunk) |drop_idx| {
+            if (chunk_idx == drop_idx) {
+                if (slot.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
+                slot.ple_conv_valid = false;
+            }
+        }
+        const end = @min(pos + chunk_sz, prefix_len);
+        const is_last = (!tail_decode_one) and (end == prefix_len);
+        try sc_arena.reset();
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+            ctx,
+            sc_arena,
+            weights,
+            cfg,
+            .hint8,
+            .prefill,
+            prompt[pos..end],
+            &slot,
+            is_last,
+            null,
+            ple_nh,
+            &tel,
+        );
+        pos = end;
+        chunk_idx += 1;
+    }
+    if (tail_decode_one and prompt.len > 1) {
+        try sc_arena.reset();
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+            ctx,
+            sc_arena,
+            weights,
+            cfg,
+            .hint8,
+            .decode_batch,
+            prompt[prompt.len - 1 .. prompt.len],
+            &slot,
+            true,
+            null,
+            ple_nh,
+            &tel,
+        );
+    }
+    @memcpy(out_logits, slot.logits_f32.hostSlice(f32).?[0..out_logits.len]);
+    @memcpy(out_ple_state, slot.ple_conv_state.?.hostSlice(u16).?[0..out_ple_state.len]);
+}
+
+/// Direct PLE continuation kernel 0-ULP proof (`encodePleConv` with `has_prev = true`, `M > 64`):
+/// Verifies 1x216 vs 2x108 and 3x72 warm continuation produce bit-exact (0-ULP) output rows
+/// and final `ple_conv_state`, and rejects planted `has_prev = false` drops at both chunk boundaries.
+fn runPleConvContinuationKernelCheck(ctx: *qs.Context) !void {
+    const m_tot: i32 = 216;
+    const kh: i32 = 8192;
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const prev_init = try arena.allocTensor(&.{ 1, 9, kh }, .bfloat16);
+    const gvn = try arena.allocTensor(&.{ 1, m_tot, kh }, .bfloat16);
+    const gv = try arena.allocTensor(&.{ 1, m_tot, kh }, .bfloat16);
+    const stream_in = try arena.allocTensor(&.{ 1, m_tot, kh }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ kh, 4 }, .bfloat16);
+    fillBf16(prev_init.hostSlice(u16).?, 0xE101, 0.45);
+    fillBf16(gvn.hostSlice(u16).?, 0xE102, 0.45);
+    fillBf16(gv.hostSlice(u16).?, 0xE103, 0.35);
+    fillBf16(stream_in.hostSlice(u16).?, 0xE104, 0.40);
+    fillBf16(conv_w.hostSlice(u16).?, 0xE105, 0.25);
+
+    const out_1 = try arena.allocTensor(&.{ 1, m_tot, kh }, .bfloat16);
+    const st_1 = try arena.allocTensor(&.{ 1, 9, kh }, .bfloat16);
+    const out_2 = try arena.allocTensor(&.{ 1, m_tot, kh }, .bfloat16);
+    const st_2a = try arena.allocTensor(&.{ 1, 9, kh }, .bfloat16);
+    const st_2b = try arena.allocTensor(&.{ 1, 9, kh }, .bfloat16);
+    const out_3 = try arena.allocTensor(&.{ 1, m_tot, kh }, .bfloat16);
+    const st_3a = try arena.allocTensor(&.{ 1, 9, kh }, .bfloat16);
+    const st_3b = try arena.allocTensor(&.{ 1, 9, kh }, .bfloat16);
+    const out_bug2 = try arena.allocTensor(&.{ 1, m_tot, kh }, .bfloat16);
+    const out_bug3 = try arena.allocTensor(&.{ 1, m_tot, kh }, .bfloat16);
+    const st_tmp = try arena.allocTensor(&.{ 1, 9, kh }, .bfloat16);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+
+    // 1 chunk: 1 x 216 (warm)
+    _ = try turbonax_hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+        .gvn_in = gvn,
+        .prev_state = prev_init,
+        .conv_w = conv_w,
+        .gv_in = gv,
+        .stream_in = stream_in,
+        .out = out_1,
+        .next_state = st_1,
+        .dilation = 3,
+        .has_prev = true,
+    });
+    enc.memoryBarrierBuffers();
+
+    // 2 chunks > 64: 108 + 108 (warm -> warm)
+    {
+        var row: i32 = 0;
+        var st_in = prev_init;
+        var st_out = st_2a;
+        var st_alt = st_2b;
+        while (row < m_tot) : (row += 108) {
+            const ru: usize = @intCast(row);
+            _ = try turbonax_hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+                .gvn_in = try viewAt(gvn, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 108, kh }, .bfloat16),
+                .prev_state = st_in,
+                .conv_w = conv_w,
+                .gv_in = try viewAt(gv, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 108, kh }, .bfloat16),
+                .stream_in = try viewAt(stream_in, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 108, kh }, .bfloat16),
+                .out = try viewAt(out_2, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 108, kh }, .bfloat16),
+                .next_state = st_out,
+                .dilation = 3,
+                .has_prev = true,
+            });
+            enc.memoryBarrierBuffers();
+            st_in = st_out;
+            std.mem.swap(qs.Tensor, &st_out, &st_alt);
+        }
+    }
+
+    // 3 chunks > 64: 72 + 72 + 72 (warm -> warm -> warm)
+    {
+        var row: i32 = 0;
+        var st_in = prev_init;
+        var st_out = st_3a;
+        var st_alt = st_3b;
+        while (row < m_tot) : (row += 72) {
+            const ru: usize = @intCast(row);
+            _ = try turbonax_hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+                .gvn_in = try viewAt(gvn, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 72, kh }, .bfloat16),
+                .prev_state = st_in,
+                .conv_w = conv_w,
+                .gv_in = try viewAt(gv, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 72, kh }, .bfloat16),
+                .stream_in = try viewAt(stream_in, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 72, kh }, .bfloat16),
+                .out = try viewAt(out_3, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 72, kh }, .bfloat16),
+                .next_state = st_out,
+                .dilation = 3,
+                .has_prev = true,
+            });
+            enc.memoryBarrierBuffers();
+            st_in = st_out;
+            std.mem.swap(qs.Tensor, &st_out, &st_alt);
+        }
+    }
+
+    // Defect A: 2x108 with has_prev=false on chunk 1
+    _ = try turbonax_hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+        .gvn_in = try viewAt(gvn, 0, &.{ 1, 108, kh }, .bfloat16),
+        .prev_state = prev_init,
+        .conv_w = conv_w,
+        .gv_in = try viewAt(gv, 0, &.{ 1, 108, kh }, .bfloat16),
+        .stream_in = try viewAt(stream_in, 0, &.{ 1, 108, kh }, .bfloat16),
+        .out = try viewAt(out_bug2, 0, &.{ 1, 108, kh }, .bfloat16),
+        .next_state = st_tmp,
+        .dilation = 3,
+        .has_prev = true,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+        .gvn_in = try viewAt(gvn, 108 * @as(usize, @intCast(kh)) * 2, &.{ 1, 108, kh }, .bfloat16),
+        .prev_state = st_tmp,
+        .conv_w = conv_w,
+        .gv_in = try viewAt(gv, 108 * @as(usize, @intCast(kh)) * 2, &.{ 1, 108, kh }, .bfloat16),
+        .stream_in = try viewAt(stream_in, 108 * @as(usize, @intCast(kh)) * 2, &.{ 1, 108, kh }, .bfloat16),
+        .out = try viewAt(out_bug2, 108 * @as(usize, @intCast(kh)) * 2, &.{ 1, 108, kh }, .bfloat16),
+        .next_state = st_2a,
+        .dilation = 3,
+        .has_prev = false,
+    });
+    enc.memoryBarrierBuffers();
+
+    // Defect B: 3x72 with has_prev=false on chunk 2
+    {
+        var row: i32 = 0;
+        var st_in = prev_init;
+        var st_out = st_tmp;
+        var st_alt = st_2a;
+        var ci: usize = 0;
+        while (row < m_tot) : ({
+            row += 72;
+            ci += 1;
+        }) {
+            const ru: usize = @intCast(row);
+            _ = try turbonax_hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+                .gvn_in = try viewAt(gvn, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 72, kh }, .bfloat16),
+                .prev_state = st_in,
+                .conv_w = conv_w,
+                .gv_in = try viewAt(gv, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 72, kh }, .bfloat16),
+                .stream_in = try viewAt(stream_in, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 72, kh }, .bfloat16),
+                .out = try viewAt(out_bug3, ru * @as(usize, @intCast(kh)) * 2, &.{ 1, 72, kh }, .bfloat16),
+                .next_state = st_out,
+                .dilation = 3,
+                .has_prev = ci != 2,
+            });
+            enc.memoryBarrierBuffers();
+            st_in = st_out;
+            std.mem.swap(qs.Tensor, &st_out, &st_alt);
+        }
+    }
+
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // 2x108 writes final state to st_2b (chunk 0 -> st_2a, chunk 1 -> st_2b);
+    // 3x72 writes final state to st_3a (chunk 0 -> st_3a, chunk 1 -> st_3b, chunk 2 -> st_3a).
+    try expectBitExactBf16("PLE_CONV_CONT_2x108_vs_1x216_OUT", out_2, out_1);
+    try expectBitExactBf16("PLE_CONV_CONT_2x108_vs_1x216_ST", st_2b, st_1);
+    try expectBitExactBf16("PLE_CONV_CONT_3x72_vs_1x216_OUT", out_3, out_1);
+    try expectBitExactBf16("PLE_CONV_CONT_3x72_vs_1x216_ST", st_3a, st_1);
+
+    try expectDefectRejected("PLE_CONV_CONT_DROP_C01", maxAbsBf16(out_bug2, out_1), BF16_ULP, 5.0);
+    try expectDefectRejected("PLE_CONV_CONT_DROP_C12", maxAbsBf16(out_bug3, out_1), BF16_ULP, 5.0);
+}
+
+fn runPleContinuationChecks(
+    comptime label_prefix: []const u8,
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    sc_arena: *qs.Arena,
+    weights: *const qwen4.model_weights.LoadedQwen4Weights,
+    cfg: qwen4.config.Config,
+    ple_nh_opt: ?*const qwen4.ple_hash.NgramHash,
+    slot_b: *SlotN,
+    vocab: usize,
+    golden: *const PleContGolden,
+) !void {
+    const prompt_len: usize = 216;
+    var prompt216: [prompt_len]u32 = undefined;
+    for (&prompt216, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % vocab);
+
+    const ple_st_elems: usize = 9 * 8192;
+    const ref_dir_logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(ref_dir_logits);
+    const ref_dir_ple = try alloc.alloc(u16, ple_st_elems);
+    defer alloc.free(ref_dir_ple);
+    const ref_t1_logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(ref_t1_logits);
+    const ref_t1_ple = try alloc.alloc(u16, ple_st_elems);
+    defer alloc.free(ref_t1_ple);
+
+    const c2_dir_logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(c2_dir_logits);
+    const c2_dir_ple = try alloc.alloc(u16, ple_st_elems);
+    defer alloc.free(c2_dir_ple);
+    const c2_t1_logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(c2_t1_logits);
+    const c2_t1_ple = try alloc.alloc(u16, ple_st_elems);
+    defer alloc.free(c2_t1_ple);
+
+    const c3_dir_logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(c3_dir_logits);
+    const c3_dir_ple = try alloc.alloc(u16, ple_st_elems);
+    defer alloc.free(c3_dir_ple);
+    const c3_t1_logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(c3_t1_logits);
+    const c3_t1_ple = try alloc.alloc(u16, ple_st_elems);
+    defer alloc.free(c3_t1_ple);
+
+    const tmp_logits = try alloc.alloc(f32, vocab);
+    defer alloc.free(tmp_logits);
+    const tmp_ple = try alloc.alloc(u16, ple_st_elems);
+    defer alloc.free(tmp_ple);
+
+    // 1) 1-chunk reference: 1 x 216 (direct) and 215 + 1 (tail_decode_one)
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 216, false, null, ref_dir_logits, ref_dir_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 216, true, null, ref_t1_logits, ref_t1_ple);
+
+    // 2) 2 chunks > 64: 2 x 108 (direct) and 108 + 107 + 1 (tail_decode_one)
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, null, c2_dir_logits, c2_dir_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, true, null, c2_t1_logits, c2_t1_ple);
+
+    // 3) 3 chunks > 64: 3 x 72 (direct) and 72 + 72 + 71 + 1 (tail_decode_one)
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, null, c3_dir_logits, c3_dir_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, true, null, c3_t1_logits, c3_t1_ple);
+
+    const cases = .{
+        .{ "1x216_dir", ref_dir_logits, ref_dir_ple, ref_dir_logits, ref_dir_ple, golden.c1_dir },
+        .{ "1x216_t1 ", ref_t1_logits, ref_t1_ple, ref_t1_logits, ref_t1_ple, golden.c1_t1 },
+        .{ "2x108_dir", c2_dir_logits, c2_dir_ple, ref_dir_logits, ref_dir_ple, golden.c2_dir },
+        .{ "2x108_t1 ", c2_t1_logits, c2_t1_ple, ref_t1_logits, ref_t1_ple, golden.c2_t1 },
+        .{ "3x72_dir ", c3_dir_logits, c3_dir_ple, ref_dir_logits, ref_dir_ple, golden.c3_dir },
+        .{ "3x72_t1  ", c3_t1_logits, c3_t1_ple, ref_t1_logits, ref_t1_ple, golden.c3_t1 },
+    };
+
+    var first_err: ?anyerror = null;
+    inline for (cases) |cs| {
+        const tag = cs[0];
+        const lgt = cs[1];
+        const pst = cs[2];
+        const rlgt = cs[3];
+        const rpst = cs[4];
+        const exp = cs[5];
+        const l_sha = sha256Hex(std.mem.sliceAsBytes(lgt));
+        const p_sha = sha256Hex(std.mem.sliceAsBytes(pst));
+        const l_diff = maxAbsF32(lgt, rlgt);
+        const l_mag = maxAbsSlice(rlgt);
+        const p_stat = maxAbsU16Slice(pst, rpst);
+        const p_mag = @max(maxMagU16Slice(rpst), 1e-3);
+        const top_eq = argmaxSlice(lgt).idx == argmaxSlice(rlgt).idx;
+        const l_tol = derivedModelBound(cfg.num_hidden_layers, l_mag, true);
+        const p_tol = 6.0 * BF16_ULP * p_mag;
+        std.debug.print(
+            "ple-cont[{s} {s}]: l_diff={d:.6} (bound={d:.6}) top_eq={} p_diff={d:.6} (mm={d}/{d} bound={d:.6}) l_sha={s} p_sha={s}\n",
+            .{ label_prefix, tag, l_diff, l_tol, top_eq, p_stat.max_abs, p_stat.mismatches, ple_st_elems, p_tol, l_sha[0..], p_sha[0..] },
+        );
+        expectClose(label_prefix ++ "_" ++ tag ++ "_logits", l_diff, l_tol, top_eq) catch |e| {
+            if (first_err == null) first_err = e;
+        };
+        expectClose(label_prefix ++ "_" ++ tag ++ "_ple_state", p_stat.max_abs, p_tol, true) catch |e| {
+            if (first_err == null) first_err = e;
+        };
+        std.testing.expectEqualStrings(exp.logits_sha256, &l_sha) catch |e| {
+            std.debug.print("FAIL trunk 0-ULP logits SHA-256 [{s} {s}]: got={s} exp={s}\n", .{ label_prefix, tag, l_sha[0..], exp.logits_sha256[0..] });
+            if (first_err == null) first_err = e;
+        };
+        std.testing.expectEqualStrings(exp.ple_state_sha256, &p_sha) catch |e| {
+            std.debug.print("FAIL trunk 0-ULP ple_state SHA-256 [{s} {s}]: got={s} exp={s}\n", .{ label_prefix, tag, p_sha[0..], exp.ple_state_sha256[0..] });
+            if (first_err == null) first_err = e;
+        };
+    }
+
+    // 4) Strict 0-ULP repeatability on both 2x108 and 3x72 (logits AND ple_conv_state)
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, null, tmp_logits, tmp_ple);
+    try expectBitExactF32(label_prefix ++ "_2x108_dir_repeat_logits", tmp_logits, c2_dir_logits);
+    try expectBitExactU16Slice(label_prefix ++ "_2x108_dir_repeat_ple_state", tmp_ple, c2_dir_ple);
+
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, null, tmp_logits, tmp_ple);
+    try expectBitExactF32(label_prefix ++ "_3x72_dir_repeat_logits", tmp_logits, c3_dir_logits);
+    try expectBitExactU16Slice(label_prefix ++ "_3x72_dir_repeat_ple_state", tmp_ple, c3_dir_ple);
+
+    // 5) Planted PLE-state-only drop defect rejections (GDN & KV caches untouched!):
+    //    - Defect A: drop ple_conv_state between chunk 0 and chunk 1 in 2x108
+    //    - Defect B: drop ple_conv_state between chunk 1 and chunk 2 in 3x72
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, 1, tmp_logits, tmp_ple);
+    const def_c01 = maxAbsF32(tmp_logits, c2_dir_logits);
+    const def_c01_sha = sha256Hex(std.mem.sliceAsBytes(tmp_logits));
+    std.debug.print("ple-cont[{s} defect_drop_ple_c01]: l_diff={d:.6} sha_changed={}\n", .{ label_prefix, def_c01, !std.mem.eql(u8, &def_c01_sha, golden.c2_dir.logits_sha256) });
+    if (!(def_c01 >= 0.005) or std.mem.eql(u8, &def_c01_sha, golden.c2_dir.logits_sha256)) return error.PleDropC01Undetected;
+
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, 2, tmp_logits, tmp_ple);
+    const def_c12 = maxAbsF32(tmp_logits, c3_dir_logits);
+    const def_c12_sha = sha256Hex(std.mem.sliceAsBytes(tmp_logits));
+    std.debug.print("ple-cont[{s} defect_drop_ple_c12]: l_diff={d:.6} sha_changed={}\n", .{ label_prefix, def_c12, !std.mem.eql(u8, &def_c12_sha, golden.c3_dir.logits_sha256) });
+    if (!(def_c12 >= 0.005) or std.mem.eql(u8, &def_c12_sha, golden.c3_dir.logits_sha256)) return error.PleDropC12Undetected;
+
+    if (first_err) |e| return e;
+}
+
+test "ple-continuation: kernel 0-ULP (1x216 vs 2x108 & 3x72, M>64 warm) + defect proofs" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    try runPleConvContinuationKernelCheck(&ctx);
+}
+
+test "ple-continuation: 4L HINT8 P=216 (1x216 vs 2x108 & 3x72, M>64 dir+t1, 0-ULP trunk)" {
+    try runModelSuite("4L_HINT8", .{
+        .n_layers = 4,
+        .full_interval = 4,
+        .has_ple = true,
+        .ple_idx = 2,
+        .is_hint4l = false,
+        .ple_cont_golden = &TRUNK_GOLDEN_4L_HINT8,
+    });
+}
+
+test "ple-continuation: 4L HINT4L P=216 (1x216 vs 2x108 & 3x72, M>64 dir+t1, 0-ULP trunk)" {
+    try runModelSuite("4L_HINT4L", .{
+        .n_layers = 4,
+        .full_interval = 4,
+        .has_ple = true,
+        .ple_idx = 2,
+        .is_hint4l = true,
+        .ple_cont_golden = &TRUNK_GOLDEN_4L_HINT4L,
     });
 }

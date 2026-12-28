@@ -157,10 +157,18 @@ pub fn auditAirIr(
         summary.lines += 1;
 
         if (parseDefinedFnName(line)) |fn_name| {
-            in_fn = true;
             if (std.mem.eql(u8, fn_name, expected_fn_name)) {
+                in_fn = true;
                 summary.found_kernel_entry = true;
+            } else if (std.mem.startsWith(u8, fn_name, "_GLOBAL__sub_I_") and
+                std.mem.indexOf(u8, line, "section \"air.static_init\"") != null)
+            {
+                // Metal 4.0 emits a compiler-generated `_GLOBAL__sub_I_*` static-init stub
+                // in `section "air.static_init"` whenever `[[function_constant]]` globals
+                // exist in the TU; it runs once at library specialization, not per thread.
+                in_fn = false;
             } else {
+                in_fn = true;
                 summary.outlined_count += 1;
                 if (verbose_errors) {
                     std.debug.print(

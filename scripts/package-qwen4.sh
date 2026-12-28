@@ -70,7 +70,7 @@ case "$target" in
       echo "package-qwen4: darwin-arm64-metal-apple10 requires a Darwin-arm64 host (got $(uname -s)-$(uname -m))" >&2
       exit 2
     fi
-    macos_min="26.2"
+    macos_min="27.2"
     triple="${triple_override:-aarch64-macos.${macos_min}}"
     ;;
   *)
@@ -240,7 +240,8 @@ if [[ "$current_id" != "$expected_id" ]]; then
   codesign --force --sign - "$staged_dylib"
 fi
 
-# 3. Verify LC_ID_DYLIB, system-only otool -L (no `..`), minos <= 26.2, LC_RPATH, LC_CODE_SIGNATURE.
+# 3. Verify LC_ID_DYLIB, system-only otool -L (no `..`), minos and kernel archives at macos_min, LC_RPATH,
+#    LC_CODE_SIGNATURE.
 actual_id="$(otool -D "$staged_dylib" | sed -n '2p' | awk '{print $1}')"
 if [[ "$actual_id" != "$expected_id" ]] || has_dotdot_segment "$actual_id"; then
   echo "package-qwen4: LC_ID_DYLIB is '${actual_id:-missing}', expected '$expected_id'" >&2
@@ -273,31 +274,42 @@ echo "qwen4: otool -L clean (system libs/frameworks only)"
 
 otool_l_out="$(otool -l "$staged_dylib")"
 minos="$(awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }' <<< "$otool_l_out")"
-if [[ -z "$minos" ]] || [[ ! "$minos" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
-  echo "package-qwen4: invalid or missing LC_BUILD_VERSION minos '${minos:-missing}'" >&2
+if [[ "$minos" != "$macos_min" ]]; then
+  echo "package-qwen4: LC_BUILD_VERSION minos is '${minos:-missing}', expected '$macos_min'" >&2
   exit 1
 fi
-if ! awk -v got="$minos" -v want="$macos_min" '
-  BEGIN {
-    ng = split(got, g, ".")
-    nw = split(want, w, ".")
-    for (i = 1; i <= 3; i++) {
-      gv = (i <= ng) ? g[i] + 0 : 0
-      wv = (i <= nw) ? w[i] + 0 : 0
-      if (gv < wv) exit 0
-      if (gv > wv) exit 1
-    }
-    exit 0
-  }
-'; then
-  echo "package-qwen4: LC_BUILD_VERSION minos is '$minos', exceeds min_os '$macos_min'" >&2
-  exit 1
-fi
-echo "qwen4: minos $minos (<= $macos_min)"
+echo "qwen4: minos $minos"
+
+# An older macOS cannot load the Metal kernel archives in the library, so min_os must be their macOS version.
+# Temporary: quicksilver's metal_cli owns this header check. Remove this reader once the build uses it.
+python3 - "$staged_dylib" "$macos_min" <<'PY'
+import struct, sys
+
+data, want = open(sys.argv[1], "rb").read(), sys.argv[2]
+found = []
+pos = data.find(b"MTLB")
+while pos >= 0:
+    if pos + 88 <= len(data):
+        platform = data[pos + 11] & 0x7f
+        major, minor, _patch, size, function_list_offset = struct.unpack_from("<HBBQQ", data, pos + 12)
+        # A real header, not the four letters in other data: macOS, function list right behind the header.
+        if platform == 1 and function_list_offset == 88 <= size <= len(data) - pos:
+            found.append(f"{major}.{minor}")
+    pos = data.find(b"MTLB", pos + 4)
+if set(found) != {want}:
+    print(f"package-qwen4: the embedded kernel archives are for macOS {sorted(set(found))}, expected ['{want}']", file=sys.stderr)
+    sys.exit(1)
+print(f"qwen4: {len(found)} embedded kernel archive(s) for macOS {want}")
+PY
 
 bad_rpaths=0
 while IFS= read -r rpath_val; do
   [[ -z "$rpath_val" ]] && continue
+  if has_dotdot_segment "$rpath_val"; then
+    echo "package-qwen4: forbidden LC_RPATH entry: $rpath_val" >&2
+    bad_rpaths=1
+    continue
+  fi
   case "$rpath_val" in
     @loader_path|@loader_path/*|@executable_path|@executable_path/*) ;;
     *)

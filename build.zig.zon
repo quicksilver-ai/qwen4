@@ -18,18 +18,19 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Single unified Quicksilver pin (Batches 28-37 main dfdc76d5: runtime, op_contract,
+        // Single unified Quicksilver pin (Batches 28-41 main 1ba9d4ff: runtime, op_contract,
         // quickgroup_fusion, quickgroup_ops_host, quickgroup_llm, quickdraft, quickcache,
-        // qslifecycle, quickpack, fsopen, qs_nonfinite.h, and Engine/Model ABI; aligned 1:1 with turbonax).
+        // qslifecycle, quickpack, fsopen, qs_nonfinite.h, Engine/Model ABI, plus #1933
+        // k_gemv_q8_b8_exact and #1952 hc_comb_norm barrier; aligned 1:1 with turbonax#214).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#dfdc76d5dcfe71237c0ac21aea6ef2c1a730307f",
-            .hash = "quicksilver-0.1.0-v3PSM-Z5ywLhcdY-VOqzWZNo3c9k7mtcwwwr0BUSFD6-",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1ba9d4ffaf8955fcb8f2413dfec87e16fa5e8de2",
+            .hash = "quicksilver-0.1.0-v3PSM2Sq1AJeHhPzlIsDX5d_Vk3S19EFFGQYrQXqfE_l",
         },
-        // Single pinned TurboNAX main (aligned with unified quicksilver dfdc76d5; includes Batches 1-4:
-        // #116, #131, #168, #174, #175, #180, #182, #183, #188, #191, #193, #194, #196, #198, #200).
+        // Merged davidtai/turbonax#214 on main (0b4ec703af94f750539f3e1627ed6882d5ca546a,
+        // Epic #208 unified KGDAGs + 95 deleted legacy kernels; aligned 1:1 with quicksilver 1ba9d4ff).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#3c8fe2d9134e1ddb2e6e66094c4e1fd3b54f5e51",
-            .hash = "turbonax-0.1.0-1X9VxLdZoAEINMnpARAsLwi3HEwIgVwFd4a6fNsiLhJt",
+            .url = "git+https://github.com/davidtai/turbonax.git#0b4ec703af94f750539f3e1627ed6882d5ca546a",
+            .hash = "turbonax-0.1.0-1X9VxPqZpgFEVTU5-ZO9gz_Bu9ufFGUeOI64iWjT00O0",
         },
     },
 }

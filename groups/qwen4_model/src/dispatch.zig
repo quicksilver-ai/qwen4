@@ -1281,7 +1281,40 @@ pub const Q4G64MoeDecodeS1SwigluSpec = struct {
     act_out: qs.Tensor,
 };
 
-pub fn encodeQ4G64MoeDecodeS1Swiglu(
+pub fn buildQ4G64MoeDecodeS1FnConstants(e_dim: u32, i_dim: u32, h_dim: u32, topk: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qwen4_q4_g64_moe_decode_s1_swiglu.single;
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "e_dim", &fc, e_dim);
+    try fusion.params.putFnConst(root, "i_dim", &fc, i_dim);
+    try fusion.params.putFnConst(root, "h_dim", &fc, h_dim);
+    try fusion.params.putFnConst(root, "topk", &fc, topk);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(e_dim, i_dim, h_dim, topk)`-specialized
+/// `Q4G64MoeDecodeS1SwigluCore` Metal pipeline at model load.
+pub fn prewarmQ4G64MoeDecodeS1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    e_dim: u32,
+    i_dim: u32,
+    h_dim: u32,
+    topk: u32,
+) DispatchError!qs.Pipeline {
+    if (e_dim == 0 or i_dim == 0 or h_dim < 64 or (h_dim % 64) != 0 or topk == 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_fn,
+        .msl_source = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_msl,
+        .math_mode = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_math_mode,
+    };
+    const fc = try buildQ4G64MoeDecodeS1FnConstants(e_dim, i_dim, h_dim, topk);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    return pso;
+}
+
+fn encodeQ4G64MoeDecodeS1SwigluImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -1297,13 +1330,11 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
     });
     const val = try op_contract.validate(&contracts.Q4_G64_MOE_DECODE_S1_CONTRACT, .metal, &facts, {});
     const root = graphs.graph_qwen4_q4_g64_moe_decode_s1_swiglu.single;
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const bundle: qs.KernelBundle = .{
         .fn_name_z = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_fn,
         .msl_source = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_msl,
         .math_mode = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_math_mode,
-    });
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
-
+    };
     const p: graphs.Q4G64MoeDecodeS1Params = .{
         .e_dim = val.dims.e_dim,
         .i_dim = val.dims.i_dim,
@@ -1313,16 +1344,47 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
     const grid = [3]u32{ ceilDiv(val.dims.i_dim, 8), val.dims.topk, 1 };
     const tg = [3]u32{ 64, 1, 1 };
     const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildQ4G64MoeDecodeS1FnConstants(p.e_dim, p.i_dim, p.h_dim, p.topk);
+        const pso_fc = try cache.requireBundleFc(dev, bundle, &fc);
+        if (pso_fc.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try fusion.params.bindSpecialized(root, enc, ticket, pso_fc, &p);
+        break :blk pso_fc;
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        if (pso_rt.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try enc.bindPipeline(ticket, pso_rt);
+        try enc.setValue(graphs.Q4G64MoeDecodeS1Params, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
     try enc.setTensorReadOnly(spec.biases, comptime bufSlot(root, "biases"));
     try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
     try enc.setTensor(spec.act_out, comptime bufSlot(root, "act_out"));
-    try enc.setValue(graphs.Q4G64MoeDecodeS1Params, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub fn encodeQ4G64MoeDecodeS1Swiglu(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4G64MoeDecodeS1SwigluSpec,
+) DispatchError!DispatchResult {
+    return encodeQ4G64MoeDecodeS1SwigluImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed specialized M=1 Q4-G64 MoE Stage-1 dispatch. Requires `prewarmQ4G64MoeDecodeS1Fc`
+/// to have been called at model load; never falls back to runtime Params or compiles at request time.
+pub fn encodeQ4G64MoeDecodeS1SwigluFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4G64MoeDecodeS1SwigluSpec,
+) DispatchError!DispatchResult {
+    return encodeQ4G64MoeDecodeS1SwigluImpl(true, dev, cache, enc, spec);
 }
 
 pub const Q4G64MoeDecodeS2SumSharedSpec = struct {
@@ -1346,7 +1408,40 @@ pub const Q4G64MoeDecodeS2SumSharedSpec = struct {
     y_out: qs.Tensor,
 };
 
-pub fn encodeQ4G64MoeDecodeS2SumShared(
+pub fn buildQ4G64MoeDecodeS2FnConstants(e_dim: u32, h_dim: u32, i_dim: u32, topk: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single;
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "e_dim", &fc, e_dim);
+    try fusion.params.putFnConst(root, "h_dim", &fc, h_dim);
+    try fusion.params.putFnConst(root, "i_dim", &fc, i_dim);
+    try fusion.params.putFnConst(root, "topk", &fc, topk);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(e_dim, h_dim, i_dim, topk)`-specialized
+/// `Q4G64MoeDecodeS2SumSharedCore` Metal pipeline at model load.
+pub fn prewarmQ4G64MoeDecodeS2Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    e_dim: u32,
+    h_dim: u32,
+    i_dim: u32,
+    topk: u32,
+) DispatchError!qs.Pipeline {
+    if (e_dim == 0 or h_dim == 0 or i_dim < 64 or (i_dim % 64) != 0 or topk == 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_fn,
+        .msl_source = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_msl,
+        .math_mode = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_math_mode,
+    };
+    const fc = try buildQ4G64MoeDecodeS2FnConstants(e_dim, h_dim, i_dim, topk);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    return pso;
+}
+
+fn encodeQ4G64MoeDecodeS2SumSharedImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -1365,13 +1460,11 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
     });
     const val = try op_contract.validate(&contracts.Q4_G64_MOE_DECODE_S2_CONTRACT, .metal, &facts, {});
     const root = graphs.graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single;
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const bundle: qs.KernelBundle = .{
         .fn_name_z = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_fn,
         .msl_source = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_msl,
         .math_mode = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_math_mode,
-    });
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
-
+    };
     const p: graphs.Q4G64MoeDecodeS2Params = .{
         .e_dim = val.dims.e_dim,
         .h_dim = val.dims.h_dim,
@@ -1381,7 +1474,19 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
     const grid = [3]u32{ ceilDiv(val.dims.h_dim, 8), 1, 1 };
     const tg = [3]u32{ 64, 1, 1 };
     const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildQ4G64MoeDecodeS2FnConstants(p.e_dim, p.h_dim, p.i_dim, p.topk);
+        const pso_fc = try cache.requireBundleFc(dev, bundle, &fc);
+        if (pso_fc.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try fusion.params.bindSpecialized(root, enc, ticket, pso_fc, &p);
+        break :blk pso_fc;
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        if (pso_rt.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try enc.bindPipeline(ticket, pso_rt);
+        try enc.setValue(graphs.Q4G64MoeDecodeS2Params, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
@@ -1391,9 +1496,28 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
     try enc.setTensorReadOnly(spec.sh_down, comptime bufSlot(root, "sh_down"));
     try enc.setTensorReadOnly(spec.sg_logit, comptime bufSlot(root, "sg_logit"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
-    try enc.setValue(graphs.Q4G64MoeDecodeS2Params, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub fn encodeQ4G64MoeDecodeS2SumShared(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4G64MoeDecodeS2SumSharedSpec,
+) DispatchError!DispatchResult {
+    return encodeQ4G64MoeDecodeS2SumSharedImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed specialized M=1 Q4-G64 MoE Stage-2 dispatch. Requires `prewarmQ4G64MoeDecodeS2Fc`
+/// to have been called at model load; never falls back to runtime Params or compiles at request time.
+pub fn encodeQ4G64MoeDecodeS2SumSharedFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4G64MoeDecodeS2SumSharedSpec,
+) DispatchError!DispatchResult {
+    return encodeQ4G64MoeDecodeS2SumSharedImpl(true, dev, cache, enc, spec);
 }
 
 // ── 12. Two-Stage Deterministic F32 Argmax + Non-Finite Detector ─────────────
@@ -1690,7 +1814,40 @@ pub const Hint8MoeDecodeS1Spec = struct {
     y_out: qs.Tensor,
 };
 
-pub fn encodeHint8MoeDecodeS1(
+pub fn buildHint8MoeDecodeS1FnConstants(e_dim: u32, n_dim: u32, k_dim: u32, topk: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qwen4_hint8_moe_decode_s1.single;
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "e_dim", &fc, e_dim);
+    try fusion.params.putFnConst(root, "n_dim", &fc, n_dim);
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    try fusion.params.putFnConst(root, "topk", &fc, topk);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(e_dim, n_dim, k_dim, topk)`-specialized `Hint8MoeDecodeS1Core`
+/// Metal pipeline at model load (covers all `M >= 1` decode and verify widths).
+pub fn prewarmHint8MoeDecodeS1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    e_dim: u32,
+    n_dim: u32,
+    k_dim: u32,
+    topk: u32,
+) DispatchError!qs.Pipeline {
+    if (e_dim == 0 or n_dim == 0 or k_dim < 256 or (k_dim % 256) != 0 or topk == 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s1_metal_fn,
+        .msl_source = fusion_gen.qwen4_hint8_moe_decode_s1_metal_msl,
+        .math_mode = fusion_gen.qwen4_hint8_moe_decode_s1_metal_math_mode,
+    };
+    const fc = try buildHint8MoeDecodeS1FnConstants(e_dim, n_dim, k_dim, topk);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    return pso;
+}
+
+fn encodeHint8MoeDecodeS1Impl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -1705,13 +1862,11 @@ pub fn encodeHint8MoeDecodeS1(
     });
     const val = try op_contract.validate(&contracts.HINT8_MOE_DECODE_S1_CONTRACT, .metal, &facts, {});
     const root = graphs.graph_qwen4_hint8_moe_decode_s1.single;
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const bundle: qs.KernelBundle = .{
         .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s1_metal_fn,
         .msl_source = fusion_gen.qwen4_hint8_moe_decode_s1_metal_msl,
         .math_mode = fusion_gen.qwen4_hint8_moe_decode_s1_metal_math_mode,
-    });
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
-
+    };
     const p: graphs.Hint8MoeDecodeS1Params = .{
         .e_dim = val.dims.e_dim,
         .n_dim = val.dims.n_dim,
@@ -1721,15 +1876,46 @@ pub fn encodeHint8MoeDecodeS1(
     const grid = [3]u32{ ceilDiv(val.dims.n_dim, 8), val.dims.topk, val.dims.m_dim };
     const tg = [3]u32{ 64, 1, 1 };
     const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildHint8MoeDecodeS1FnConstants(p.e_dim, p.n_dim, p.k_dim, p.topk);
+        const pso_fc = try cache.requireBundleFc(dev, bundle, &fc);
+        if (pso_fc.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try fusion.params.bindSpecialized(root, enc, ticket, pso_fc, &p);
+        break :blk pso_fc;
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        if (pso_rt.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try enc.bindPipeline(ticket, pso_rt);
+        try enc.setValue(graphs.Hint8MoeDecodeS1Params, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
     try enc.setTensorReadOnly(spec.w_s, comptime bufSlot(root, "w_s"));
     try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
-    try enc.setValue(graphs.Hint8MoeDecodeS1Params, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub fn encodeHint8MoeDecodeS1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint8MoeDecodeS1Spec,
+) DispatchError!DispatchResult {
+    return encodeHint8MoeDecodeS1Impl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed specialized HINT8 MoE Stage-1 dispatch. Requires `prewarmHint8MoeDecodeS1Fc`
+/// at model load; never falls back to runtime Params or compiles at request time.
+pub fn encodeHint8MoeDecodeS1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint8MoeDecodeS1Spec,
+) DispatchError!DispatchResult {
+    return encodeHint8MoeDecodeS1Impl(true, dev, cache, enc, spec);
 }
 
 pub const Hint8MoeDecodeS2WsumSharedSpec = struct {
@@ -1751,7 +1937,40 @@ pub const Hint8MoeDecodeS2WsumSharedSpec = struct {
     y_out: qs.Tensor,
 };
 
-pub fn encodeHint8MoeDecodeS2WsumShared(
+pub fn buildHint8MoeDecodeS2FnConstants(e_dim: u32, h_dim: u32, i_dim: u32, topk: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qwen4_hint8_moe_decode_s2_wsum_shared.single;
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "e_dim", &fc, e_dim);
+    try fusion.params.putFnConst(root, "h_dim", &fc, h_dim);
+    try fusion.params.putFnConst(root, "i_dim", &fc, i_dim);
+    try fusion.params.putFnConst(root, "topk", &fc, topk);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(e_dim, h_dim, i_dim, topk)`-specialized
+/// `Hint8MoeDecodeS2WsumSharedCore` Metal pipeline at model load (covers all `M >= 1` widths).
+pub fn prewarmHint8MoeDecodeS2Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    e_dim: u32,
+    h_dim: u32,
+    i_dim: u32,
+    topk: u32,
+) DispatchError!qs.Pipeline {
+    if (e_dim == 0 or h_dim == 0 or i_dim < 256 or (i_dim % 256) != 0 or topk == 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_fn,
+        .msl_source = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_msl,
+        .math_mode = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_math_mode,
+    };
+    const fc = try buildHint8MoeDecodeS2FnConstants(e_dim, h_dim, i_dim, topk);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
+    return pso;
+}
+
+fn encodeHint8MoeDecodeS2WsumSharedImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -1769,13 +1988,11 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
     });
     const val = try op_contract.validate(&contracts.HINT8_MOE_DECODE_S2_CONTRACT, .metal, &facts, {});
     const root = graphs.graph_qwen4_hint8_moe_decode_s2_wsum_shared.single;
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const bundle: qs.KernelBundle = .{
         .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_fn,
         .msl_source = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_msl,
         .math_mode = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_math_mode,
-    });
-    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
-
+    };
     const p: graphs.Hint8MoeDecodeS2Params = .{
         .e_dim = val.dims.e_dim,
         .h_dim = val.dims.h_dim,
@@ -1785,7 +2002,19 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
     const grid = [3]u32{ ceilDiv(val.dims.h_dim, 4), val.dims.m_dim, 1 };
     const tg = [3]u32{ 32, 1, 1 };
     const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildHint8MoeDecodeS2FnConstants(p.e_dim, p.h_dim, p.i_dim, p.topk);
+        const pso_fc = try cache.requireBundleFc(dev, bundle, &fc);
+        if (pso_fc.max_tg_threads < 32) return error.OccupancyFloorViolated;
+        try fusion.params.bindSpecialized(root, enc, ticket, pso_fc, &p);
+        break :blk pso_fc;
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        if (pso_rt.max_tg_threads < 32) return error.OccupancyFloorViolated;
+        try enc.bindPipeline(ticket, pso_rt);
+        try enc.setValue(graphs.Hint8MoeDecodeS2Params, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.act_rot, comptime bufSlot(root, "act_rot"));
     try enc.setTensorReadOnly(spec.w_s, comptime bufSlot(root, "w_s"));
@@ -1794,9 +2023,28 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
     try enc.setTensorReadOnly(spec.sh_down, comptime bufSlot(root, "sh_down"));
     try enc.setTensorReadOnly(spec.sg_logit, comptime bufSlot(root, "sg_logit"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
-    try enc.setValue(graphs.Hint8MoeDecodeS2Params, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub fn encodeHint8MoeDecodeS2WsumShared(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint8MoeDecodeS2WsumSharedSpec,
+) DispatchError!DispatchResult {
+    return encodeHint8MoeDecodeS2WsumSharedImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed specialized HINT8 MoE Stage-2 dispatch. Requires `prewarmHint8MoeDecodeS2Fc`
+/// at model load; never falls back to runtime Params or compiles at request time.
+pub fn encodeHint8MoeDecodeS2WsumSharedFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint8MoeDecodeS2WsumSharedSpec,
+) DispatchError!DispatchResult {
+    return encodeHint8MoeDecodeS2WsumSharedImpl(true, dev, cache, enc, spec);
 }
 
 pub const PleTreeConvAddSpec = struct {

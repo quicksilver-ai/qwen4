@@ -608,7 +608,9 @@ fn bestToken(logits: []const f32) u32 {
 /// Random drafts with random accepted paths, through the executor's own check and commit, next to plain decode of the
 /// accepted tokens. After every commit the two slots must hold the same state, bit for bit. A different sum order in one
 /// kernel shows in about one of a hundred rounds only, so the rounds must be many and their tokens random.
-fn runCommits(kind: Experts) !void {
+/// `reuse`: after each start, a draft round is left without its commit, the slot is reset, and a second request with a
+/// prompt of 9 to 16 rows runs in it.
+fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     var owner = &ctx; // the executor takes the context over below
@@ -630,7 +632,7 @@ fn runCommits(kind: Experts) !void {
     var weights = try parts.loaded(alloc, 2, try pleTable(&s_arena, r, &nh));
     defer weights.deinit();
     const caps = fd.FastWeightCaps.fromWeights(&weights, true);
-    const bytes = fd.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 8, 8, 32, 16, 128, 512, PLE_EMB, 4, true, nh.n_heads, caps);
+    const bytes = fd.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 16, 16, 32, 16, 128, 512, PLE_EMB, 4, true, nh.n_heads, caps);
     var scratch_arena = try ctx.createArena(@intCast(bytes));
     defer scratch_arena.deinit();
 
@@ -662,14 +664,33 @@ fn runCommits(kind: Experts) !void {
     var commits: usize = 0;
     var branched: usize = 0;
     var partial: usize = 0;
-    for ([_]u32{ 100, 2030, 4097, 17786 }) |pos| {
+    for (starts, 0..) |pos, si| {
         var slots = [_]fd.SlotDataflowState{ plain_slot.state(&pristine, pos, true, false), draft_slot.state(&pristine, pos, true, true) };
         exec.slot_states = &slots;
         const plain = &slots[0];
         const drafted = &slots[1];
-        for (0..ROUNDS) |round| {
+        for (0..if (reuse) 2 * ROUNDS else ROUNDS) |round| {
             var tel: qwen4.call_telemetry.CallTelemetry = .{};
-            const most = @min(exec.maxDraftAt(drafted.kv_pos), mostRows(kind) - 1);
+            if (round == ROUNDS) {
+                const left = try qwen4.spec_tree.SpecTree.fromNodes(tokens[0..6], EDGE_TREES[si % EDGE_TREES.len][0..6]);
+                var none: [8]u32 = undefined;
+                _ = try exec.verifySpeculativeTree(1, &left, &none, &nh, &tel);
+                // The other slot gets NaN in all its buffers, so a read of old contents shows.
+                for (plain_slot.live()) |t| @memset(t.hostSlice(u16).?, 0x7FC0);
+                for (&slots, 0..) |*s, i| {
+                    exec.resetSlotStateForce(@intCast(i));
+                    var t: qwen4.call_telemetry.CallTelemetry = .{};
+                    var prompt: [16]u32 = undefined;
+                    for (&prompt, 0..) |*x, xi| x.* = @intCast((xi * 37 + si * 5 + 11) % VOCAB);
+                    _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .prefill, prompt[0 .. 9 + si % 8], s, true, null, &nh, &t);
+                }
+                for (compareStates(plain, drafted)) |d| {
+                    if (d.bad == 0) continue;
+                    failed = true;
+                    std.debug.print("[commit state] {s}, a second request after one at {d} tokens, prompt of {d} rows: {s}: {d} values differ\n", .{ @tagName(kind), pos, 9 + si % 8, d.name, d.bad });
+                }
+            }
+            const most = @min(exec.maxDraftAt(drafted.kv_pos), if (reuse) 7 else mostRows(kind) - 1);
             if (most == 0) {
                 const tok = [_]u32{r.uintLessThan(u32, VOCAB)};
                 for (&slots) |*s| {
@@ -738,11 +759,21 @@ fn runCommits(kind: Experts) !void {
 }
 
 test "commit state: check and commit against plain decode, HINT8 experts" {
-    try runCommits(.hint8);
+    try runCommits(.hint8, &.{ 100, 2030, 4097, 17786 }, false);
 }
 
 test "commit state: check and commit against plain decode, HINT4L experts" {
-    try runCommits(.hint4l);
+    try runCommits(.hint4l, &.{ 100, 2030, 4097, 17786 }, false);
+}
+
+const COMMIT_EDGES = [_]u32{ 760, 790, 985, 1010, 1990, 2020, 4060, 4085 };
+
+test "edges: commits over every kernel limit, a cancelled round, and a second request in the slot, HINT8 experts" {
+    try runCommits(.hint8, &COMMIT_EDGES, true);
+}
+
+test "edges: commits over every kernel limit, a cancelled round, and a second request in the slot, HINT4L experts" {
+    try runCommits(.hint4l, &COMMIT_EDGES, true);
 }
 
 test "step row invariance: verify step against plain decode, HINT8 experts" {
@@ -751,4 +782,301 @@ test "step row invariance: verify step against plain decode, HINT8 experts" {
 
 test "step row invariance: verify step against plain decode, HINT4L experts" {
     try runAll(.hint4l);
+}
+
+// Edges of the serving rules (#208): the tests above start at a few token counts and use one tree. These start on both
+// sides of every limit at which a step changes its kernels, and compare every node of many trees.
+
+const EDGE_TREES = [_][8]i16{
+    .{ -1, 0, 1, 2, 3, 4, 5, 6 }, // a line
+    .{ -1, 0, 0, 0, 0, 0, 0, 0 }, // seven drafts of one token
+    .{ -1, 0, 1, 1, 1, 1, 1, 1 }, // one draft, then six next to each other
+    .{ -1, 0, 1, 2, 3, 4, 5, 0 }, // a line, and a late second first draft
+    .{ -1, 0, 1, 0, 3, 0, 5, 0 }, // pairs
+    .{ -1, 0, 0, 1, 2, 3, 4, 5 }, // two lines in turns
+    .{ -1, 0, 0, 0, 3, 4, 5, 6 }, // the last of three first drafts goes on
+};
+
+/// 800: dense attention changes its kernel for 2 to 4 rows. 1024: it needs a second pass. 2052: sparse attention starts.
+const EDGE_STARTS = [_]u32{
+    1,    3,    8,    255,  256,  791,  792,  795,  796,  797,  798,  799,  800,  801,  1016, 1017, 1020, 1021, 1022, 1023,
+    1024, 1025, 1027, 2040, 2043, 2047, 2048, 2049, 2052, 2053, 4088, 4091, 4092, 4093, 4094, 4095, 4096, 8191, 8192,
+};
+
+const Edge = struct {
+    ctx: qs.Context,
+    w_arena: qs.Arena,
+    s_arena: qs.Arena,
+    sc: qs.Arena,
+    cfg: qwen4.config.Config,
+    nh: qwen4.ple_hash.NgramHash,
+    weights: mw.LoadedQwen4Weights,
+    pristine: Slot,
+    a: Slot,
+    b: Slot,
+
+    /// `chunk`: the most rows of one prompt step.
+    fn init(self: *Edge, alloc: std.mem.Allocator, kind: Experts, chunk: u32) !void {
+        self.ctx = try qs.Context.init(alloc);
+        errdefer self.ctx.deinit();
+        if (self.ctx.dev.vt.kind != .metal or !self.ctx.dev.info.supportsNax()) return error.SkipZigTest;
+        try qwen4.metal_executor.registerServedMetallib(self.ctx.dev);
+        self.w_arena = try self.ctx.createArena(if (kind == .hint8) 1400 * 1024 * 1024 else 1000 * 1024 * 1024);
+        errdefer self.w_arena.deinit();
+        self.s_arena = try self.ctx.createArena(384 * 1024 * 1024);
+        errdefer self.s_arena.deinit();
+        var prng = std.Random.DefaultPrng.init(0x208_1000);
+        const m: Model = .{ .a = &self.w_arena, .r = prng.random() };
+        const parts = try Parts.init(m, &self.ctx, kind);
+        self.pristine = try Slot.init(&self.s_arena);
+        for (self.pristine.live()) |t| fillBf16(t, m.r, 0, 0.3);
+        self.a = try Slot.init(&self.s_arena);
+        self.b = try Slot.init(&self.s_arena);
+        self.cfg = configFor(2, true);
+        self.nh = try qwen4.ple_hash.NgramHash.init(self.cfg.vocab_size, 3, 4, 1024, 512, 10007, 0, self.cfg.ngram_eos);
+        self.weights = try parts.loaded(alloc, 2, try pleTable(&self.s_arena, m.r, &self.nh));
+        errdefer self.weights.deinit();
+        const caps = fd.FastWeightCaps.fromWeights(&self.weights, true);
+        const bytes = fd.computeExecutorScratchBytesWithCaps(self.cfg, .hint8, CTX_WIN, chunk, 16, 32, 16, 128, 512, PLE_EMB, 4, true, self.nh.n_heads, caps);
+        self.sc = try self.ctx.createArena(@intCast(bytes));
+    }
+
+    fn deinit(self: *Edge) void {
+        self.sc.deinit();
+        self.weights.deinit();
+        self.s_arena.deinit();
+        self.w_arena.deinit();
+        self.ctx.deinit();
+    }
+
+    fn step(self: *Edge, st: *fd.SlotDataflowState, comptime kind: @TypeOf(.decode_batch), toks: []const u32) !void {
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try fd.executeForwardStep(&self.ctx, &self.sc, &self.weights, self.cfg, .hint8, kind, toks, st, true, null, &self.nh, &tel);
+    }
+
+    fn check(self: *Edge, st: *fd.SlotDataflowState, tree: *const qwen4.spec_tree.SpecTree, toks: []const u32) !void {
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try fd.executeForwardStepTree(&self.ctx, &self.sc, &self.weights, self.cfg, .hint8, .tree_verify, toks, tree, st, true, null, &self.nh, &tel);
+    }
+};
+
+fn firstRow(st: *const fd.SlotDataflowState) []const f32 {
+    return st.logits_f32.hostSlice(f32).?[0..VOCAB];
+}
+
+/// Everything a later step can read, and the logits of the last row.
+fn hashState(st: *const fd.SlotDataflowState) u64 {
+    const Hasher = struct {
+        w: std.hash.Wyhash = .init(0),
+        fn add(self: *@This(), t: qs.Tensor, first: usize, rows: usize, width: usize) void {
+            self.w.update(std.mem.sliceAsBytes(t.hostSlice(u16).?[first * width ..][0 .. rows * width]));
+        }
+    };
+    var h: Hasher = .{};
+    const alt = st.gdnBufIdx(0) == 1;
+    const pos: usize = st.kv_pos;
+    h.add(if (alt) st.gdn_states_alt.?[0].raw else st.gdn_states[0].raw, 0, 32 * 128, 128);
+    h.add(if (alt) st.gdn_conv_states_alt.?[0] else st.gdn_conv_states[0], 0, 3, 8192);
+    for ([_]qs.Tensor{ st.kv_k_caches[0], st.kv_v_caches[0] }) |t| {
+        h.add(t, 0, pos, 256);
+        h.add(t, CTX_WIN, pos, 256);
+    }
+    h.add(st.qsa_k_pools[0], 0, st.qsa_nb_cached[0], 128);
+    h.add(st.qsa_k_raw_tails[0], 0, st.qsa_k_tail_lens[0], 128);
+    h.add(st.ple_conv_state.?, 0, 9, 8192);
+    h.w.update(std.mem.sliceAsBytes(firstRow(st)));
+    return h.w.final();
+}
+
+/// A check step from the state in `from`, every node against plain decode of its path. Returns the wrong rows.
+fn compareNodes(e: *Edge, from: *const Slot, pos: u32, nodes: usize, parents: []const i16, label: []const u8) !usize {
+    const tree = try qwen4.spec_tree.SpecTree.fromNodes(tokens[0..nodes], parents[0..nodes]);
+    var drafted = e.b.state(from, pos, true, true);
+    if (pos + 1 < SPARSE_FROM and pos + tree.max_depth + 1 >= SPARSE_FROM) {
+        try std.testing.expectError(error.VerifyUnsupported, e.check(&drafted, &tree, tokens[0..nodes]));
+        return 0;
+    }
+    try e.check(&drafted, &tree, tokens[0..nodes]);
+    var got: [8 * VOCAB]f32 = undefined;
+    @memcpy(got[0 .. nodes * VOCAB], drafted.logits_f32.hostSlice(f32).?[0 .. nodes * VOCAB]);
+
+    var wrong: usize = 0;
+    var seen: [8]bool = @splat(false);
+    for (0..nodes) |back| {
+        const leaf = nodes - 1 - back;
+        if (seen[leaf]) continue;
+        var path: [8]usize = undefined;
+        const depth: usize = tree.depths[leaf];
+        var node = leaf;
+        for (0..depth + 1) |i| {
+            path[depth - i] = node;
+            if (i < depth) node = @intCast(parents[node]);
+        }
+        var plain = e.a.state(from, pos, true, false);
+        for (path[0 .. depth + 1]) |n| {
+            try e.step(&plain, .decode_batch, tokens[n..][0..1]);
+            if (seen[n]) continue;
+            seen[n] = true;
+            var bad: usize = 0;
+            for (firstRow(&plain), got[n * VOCAB ..][0..VOCAB]) |x, y| {
+                try std.testing.expect(std.math.isFinite(x));
+                bad += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
+            }
+            if (bad == 0) continue;
+            wrong += 1;
+            std.debug.print("[edges] {s}, at {d} tokens, parents {any}, row {d}: {d} of {d} logits differ from plain decode\n", .{ label, pos, parents[0..nodes], n, bad, VOCAB });
+        }
+    }
+    return wrong;
+}
+
+fn runEdges(kind: Experts) !void {
+    var e: Edge = undefined;
+    try e.init(std.testing.allocator, kind, 16);
+    defer e.deinit();
+    var wrong: usize = 0;
+    var steps: usize = 0;
+    for (EDGE_STARTS) |pos| {
+        for (EDGE_TREES, 0..) |parents, ti| {
+            for (2..9) |n| {
+                // The line in every length, the other trees with 5 and 8 rows.
+                if (ti > 0 and n != 8 and n != 5) continue;
+                wrong += try compareNodes(&e, &e.pristine, pos, n, &parents, @tagName(kind));
+                steps += 1;
+            }
+        }
+    }
+    std.debug.print("[edges] {s}: {d} check steps, {d} wrong rows\n", .{ @tagName(kind), steps, wrong });
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+/// Whole prompts as they are served: all tokens but the last in prompt steps of at most 2048 rows, the last one as a
+/// decode step. Then four decode steps, and check steps from that state. All values must be finite. The printed sums
+/// cover the state and the logits after every step; the same sums on two builds mean the same bits.
+fn runPrompts(kind: Experts) !void {
+    const CHUNK = 2048;
+    var e: Edge = undefined;
+    try e.init(std.testing.allocator, kind, CHUNK);
+    defer e.deinit();
+    // A new slot: the state is zero, and what is never read is NaN.
+    var empty = try Slot.init(&e.s_arena);
+    for (empty.live()) |t| @memset(t.hostSlice(u16).?, 0x7FC0);
+    for ([_]qs.Tensor{ empty.st[0].raw, empty.cv[0], empty.ple_cs }) |t| @memset(t.hostSlice(u16).?, 0);
+    var after = try Slot.init(&e.s_arena);
+    var r = std.Random.DefaultPrng.init(0x208_4000);
+    var toks: [4100]u32 = undefined;
+    for (&toks) |*t| t.* = r.random().uintLessThan(u32, VOCAB);
+
+    var wrong: usize = 0;
+    for ([_]u32{ 17, 33, 62, 63, 64, 65, 66, 127, 128, 129, 130, 511, 512, 513, 514, 1024, 1025, 2047, 2048, 2049, 2050, 2052, 2053, 2114, 4096 }) |n| {
+        var st = after.state(&empty, 0, true, false);
+        st.ple_conv_valid = false;
+        st.ple_prev_valid = false;
+        st.ple_prev_toks = @splat(0);
+        var pos: u32 = 0;
+        while (pos < n - 1) {
+            const m = @min(n - 1 - pos, CHUNK);
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            _ = try fd.executeForwardStep(&e.ctx, &e.sc, &e.weights, e.cfg, .hint8, .prefill, toks[pos..][0..m], &st, false, null, &e.nh, &tel);
+            pos += m;
+        }
+        var sums: [5]u64 = undefined;
+        for (&sums, 0..) |*s, i| {
+            try e.step(&st, .decode_batch, toks[pos + i ..][0..1]);
+            s.* = hashState(&st);
+            var bad: usize = 0;
+            for (firstRow(&st)) |x| bad += @intFromBool(!std.math.isFinite(x));
+            const gdn = if (st.gdnBufIdx(0) == 1) after.st_alt[0].raw else after.st[0].raw;
+            for (gdn.hostSlice(u16).?) |x| bad += @intFromBool(!std.math.isFinite(qs.bf16ToF32(x)));
+            if (bad == 0) continue;
+            wrong += 1;
+            std.debug.print("[prompts] {s}, {d} tokens, decode step {d}: {d} logits or GDN state values are not finite\n", .{ @tagName(kind), n, i, bad });
+        }
+        std.debug.print("[prompts] {s}, {d} tokens: {x:0>16} {x:0>16}\n", .{ @tagName(kind), n, sums[0], sums[4] });
+        if (st.gdnBufIdx(0) == 1) {
+            @memcpy(after.st[0].raw.hostSlice(u16).?, after.st_alt[0].raw.hostSlice(u16).?);
+            @memcpy(after.cv[0].hostSlice(u16).?, after.cv_alt[0].hostSlice(u16).?);
+        }
+        for ([_]usize{ 0, 5 }) |ti| for ([_]usize{ 4, 5, 8 }) |rows| {
+            wrong += try compareNodes(&e, &after, st.kv_pos, rows, &EDGE_TREES[ti], "after a prompt");
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "edges: prompt sizes around every step size, then decode and check steps, HINT8 experts" {
+    try runPrompts(.hint8);
+}
+
+test "edges: prompt sizes around every step size, then decode and check steps, HINT4L experts" {
+    try runPrompts(.hint4l);
+}
+
+fn runTails(kind: Experts) !void {
+    var e: Edge = undefined;
+    try e.init(std.testing.allocator, kind, 16);
+    defer e.deinit();
+    var after = try Slot.init(&e.s_arena);
+    var r = std.Random.DefaultPrng.init(0x208_2000);
+    var toks: [16]u32 = undefined;
+    for (&toks) |*t| t.* = r.random().uintLessThan(u32, VOCAB);
+
+    var wrong: usize = 0;
+    var sums: [17]u64 = @splat(0);
+    for ([_]u32{ 8, 100, 784, 790, 799, 800, 1010, 1023, 1024, 2035, 2036, 2040, 2047, 2048, 2052, 4085, 4095, 4096 }) |pos| {
+        for (7..17) |m| {
+            var st = after.state(&e.pristine, pos, true, false);
+            try e.step(&st, .prefill, toks[0..m]);
+            const hash = hashState(&st);
+
+            var again = e.b.state(&e.pristine, pos, true, false);
+            try e.step(&again, .prefill, toks[0..m]);
+            if (hashState(&again) != hash) {
+                wrong += 1;
+                std.debug.print("[tails] {s}, {d} rows at {d} tokens: the second run differs\n", .{ @tagName(kind), m, pos });
+            }
+
+            // Row by row runs other kernels, so the logits are only close.
+            var slow = e.a.state(&e.pristine, pos, true, false);
+            for (0..m) |i| try e.step(&slow, .decode_batch, toks[i..][0..1]);
+            var far: f32 = 0;
+            var top: f32 = 0;
+            for (firstRow(&slow), firstRow(&st)) |x, y| {
+                try std.testing.expect(std.math.isFinite(x) and std.math.isFinite(y));
+                far = @max(far, @abs(x - y));
+                top = @max(top, @abs(x));
+            }
+            if (far > top / 2) {
+                wrong += 1;
+                std.debug.print("[tails] {s}, {d} rows at {d} tokens: {d:.4} away from plain decode, largest logit {d:.4}\n", .{ @tagName(kind), m, pos, far, top });
+            }
+            sums[m] = std.hash.Wyhash.hash(sums[m], std.mem.asBytes(&hash));
+
+            // Drafts from the state that the tail left. `Slot.state` reads the first of the two GDN buffers.
+            if (st.gdnBufIdx(0) == 1) {
+                @memcpy(after.st[0].raw.hostSlice(u16).?, after.st_alt[0].raw.hostSlice(u16).?);
+                @memcpy(after.cv[0].hostSlice(u16).?, after.cv_alt[0].hostSlice(u16).?);
+            }
+            for ([_]usize{ 0, 5 }) |ti| wrong += try compareNodes(&e, &after, st.kv_pos, 6, &EDGE_TREES[ti], "after a tail");
+        }
+    }
+    // The same sums on two builds mean the same bits.
+    for (sums[7..], 7..) |s, m| std.debug.print("[tails] {s}, {d} rows: {x:0>16}\n", .{ @tagName(kind), m, s });
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "edges: check steps on both sides of every kernel limit, all nodes of odd trees, HINT8 experts" {
+    try runEdges(.hint8);
+}
+
+test "edges: check steps on both sides of every kernel limit, all nodes of odd trees, HINT4L experts" {
+    try runEdges(.hint4l);
+}
+
+test "edges: prompt tails of 7 to 16 rows, then drafts, HINT8 experts" {
+    try runTails(.hint8);
+}
+
+test "edges: prompt tails of 7 to 16 rows, then drafts, HINT4L experts" {
+    try runTails(.hint4l);
 }

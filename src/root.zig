@@ -29,6 +29,7 @@ pub const gpu_device = @import("shared/gpu_device.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");
+pub const fc_dispatch = @import("shared/fc_dispatch.zig");
 pub const linear_dispatch = @import("shared/linear_dispatch.zig");
 pub const quickweights = @import("shared/quickweights.zig");
 pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
@@ -37,6 +38,7 @@ pub const metal_executor = @import("metal_executor.zig");
 pub const rdna_dflash2 = @import("rdna_dflash2.zig");
 pub const rdna_executor = @import("rdna_executor.zig");
 pub const rdna_contracts = @import("rdna_contracts.zig");
+pub const rdna_hsaco_abi = @import("rdna_hsaco_abi.zig");
 pub const served_capture = @import("shared/served_capture.zig");
 
 comptime {
@@ -71,11 +73,13 @@ test {
     _ = checkpoint_loader;
     _ = metal_weights;
     _ = model_weights;
+    _ = fc_dispatch;
     _ = linear_dispatch;
     _ = quickweights;
     _ = qwen4_math_ref;
     _ = gguf_weights;
     _ = metal_executor;
+    _ = rdna_hsaco_abi;
     _ = rdna_dflash2;
     _ = rdna_executor;
     _ = rdna_contracts;
