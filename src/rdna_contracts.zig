@@ -19,6 +19,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const kg_llm = @import("quickgroup_llm");
+const rdna_attn = @import("quickgroup_rdna_attn");
 const rdna_plan = @import("routes/rdna/plan.zig");
 
 const op_contract = qs.op_contract;
@@ -1381,7 +1382,7 @@ const QSA_SCORE_CONTRACT: op_contract.OpContract(QsaScoreArg, RdnaRoute, QsaScor
     .dims = validateQsaScoreDims,
 };
 
-fn validateQsaScore(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+fn validateQsaScore(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32, is_gfx1151: bool) op_contract.Error!ValidatedDispatch {
     try requireArity(slots, 7);
     const biq = try readBufSlot(slots, 0);
     const bip = try readBufSlot(slots, 1);
@@ -1393,7 +1394,7 @@ fn validateQsaScore(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, gri
     if (nrows == 0 or nv_max == 0 or score_stride < nv_max) return error.InvalidShape;
     const end_pos = std.math.add(u32, pos0, nrows) catch return error.InvalidShape;
     if ((end_pos >> 2) > nv_max) return error.InvalidShape;
-    const expected_grid = (std.math.add(u32, nv_max, 127) catch return error.InvalidShape) / 128;
+    const expected_grid = rdna_attn.qsaScoreGridX(is_gfx1151, nrows, nv_max) catch return error.InvalidShape;
     if (grid_x != expected_grid) return error.InvalidShape;
     const iq_b = try op_contract.checkedMulU64(nrows, 512 * 4);
     const ip_b = try op_contract.checkedMulU64(nv_max, 128 * 2);
@@ -4355,14 +4356,39 @@ pub fn validateDispatch(
     grid_x: u32,
     wg_x: u32,
 ) op_contract.Error!ValidatedDispatch {
+    return validateDispatchForArch(kernel_name, false, arenas, slots, grid_x, wg_x);
+}
+
+/// Architecture-aware variant of `validateDispatch` (`is_gfx1151` selects the single-owner
+/// `quickgroup_rdna_attn.qsaScoreGridX` batched vs flat launch grid rule for `k_qsa_score`).
+pub fn validateDispatchForArch(
+    kernel_name: []const u8,
+    is_gfx1151: bool,
+    arenas: ArenaBounds,
+    slots: *const [MAX_SLOTS]BoundSlot,
+    grid_x: u32,
+    wg_x: u32,
+) op_contract.Error!ValidatedDispatch {
     const kid = KERNEL_MAP.get(kernel_name) orelse return error.InvalidShape;
-    return validateDispatchById(kid, arenas, slots, grid_x, wg_x);
+    return validateDispatchByIdForArch(kid, is_gfx1151, arenas, slots, grid_x, wg_x);
 }
 
 /// O(1) enum-dispatched contract validation for pre-resolved `KernelId` handles (zero per-dispatch
 /// string hashing; identical fail-closed contract checks to `validateDispatch`).
 pub fn validateDispatchById(
     kid: KernelId,
+    arenas: ArenaBounds,
+    slots: *const [MAX_SLOTS]BoundSlot,
+    grid_x: u32,
+    wg_x: u32,
+) op_contract.Error!ValidatedDispatch {
+    return validateDispatchByIdForArch(kid, false, arenas, slots, grid_x, wg_x);
+}
+
+/// Architecture-aware O(1) enum-dispatched contract validation.
+pub fn validateDispatchByIdForArch(
+    kid: KernelId,
+    is_gfx1151: bool,
     arenas: ArenaBounds,
     slots: *const [MAX_SLOTS]BoundSlot,
     grid_x: u32,
@@ -4410,7 +4436,7 @@ pub fn validateDispatchById(
         .pf_gdn_scan => validatePfGdnScan(arenas, slots, grid_x),
         .k_delta128_b8_fast => validateDelta128B8Fast(arenas, slots, grid_x),
         .k_delta128_cb => validateDelta128Cb(arenas, slots, grid_x),
-        .k_qsa_score => validateQsaScore(arenas, slots, grid_x),
+        .k_qsa_score => validateQsaScore(arenas, slots, grid_x, is_gfx1151),
         .k_qsa_topk => validateQsaTopk(arenas, slots, grid_x),
         .k_qsa_attn => validateQsaAttn(arenas, slots, grid_x),
         .k_qsa_combine => validateQsaCombine(arenas, slots, grid_x),
@@ -5264,5 +5290,71 @@ test "rdna_contracts (#199): DFlash-2 drafter arenas enforce read-only df_weight
         try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fus__llm_greedy_argmax_f32", df_arenas, &slots, 8, 256));
         slots[2] = slots[1]; // alias out_val with out_idx
         try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fus__llm_greedy_argmax_f32", df_arenas, &slots, 7, 256));
+    }
+}
+
+test "rdna_contracts: k_qsa_score single-owner qsaScoreGridX rule on gfx1151 vs gfx1201" {
+    const arenas = testArenas(4096, 16 * 1024 * 1024, 64 * 1024 * 1024);
+    const pos0: u32 = 2048;
+    const nv_max: u32 = 600;
+    const score_stride: u32 = 640;
+    const flat_grid: u32 = (nv_max + 127) / 128; // 5
+    const batched_grid: u32 = flat_grid * 64; // 320
+
+    // 1. nrows = 8 (<= 8): BOTH gfx1151 and gfx1201 require flat grid; batched grid fails closed.
+    {
+        const nrows: u32 = 8;
+        var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
+        slots[0] = BoundSlot.buffer(.scratch, 0, @as(u64, nrows) * 512 * 4);
+        slots[1] = BoundSlot.buffer(.state, 0, @as(u64, nv_max) * 128 * 2);
+        slots[2] = BoundSlot.buffer(.scratch, 65536, @as(u64, nrows) * score_stride * 4);
+        slots[3] = BoundSlot.value(u32, &pos0);
+        slots[4] = BoundSlot.value(u32, &nrows);
+        slots[5] = BoundSlot.value(u32, &score_stride);
+        slots[6] = BoundSlot.value(u32, &nv_max);
+
+        _ = try validateDispatchByIdForArch(.k_qsa_score, true, arenas, &slots, flat_grid, 128);
+        _ = try validateDispatchByIdForArch(.k_qsa_score, false, arenas, &slots, flat_grid, 128);
+        try std.testing.expectError(error.InvalidShape, validateDispatchByIdForArch(.k_qsa_score, true, arenas, &slots, batched_grid, 128));
+    }
+
+    // 2. nrows = 16 (> 8, <= 512): gfx1151 MUST use batched grid (`qsaScoreGridX(true, 16, 600) == 320`)
+    //    and REFUSE old flat grid (`5`); gfx1201 (`QSA_SCORE_FLAT`) MUST use flat grid (`5`) and REFUSE batched.
+    {
+        const nrows: u32 = 16;
+        var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
+        slots[0] = BoundSlot.buffer(.scratch, 0, @as(u64, nrows) * 512 * 4);
+        slots[1] = BoundSlot.buffer(.state, 0, @as(u64, nv_max) * 128 * 2);
+        slots[2] = BoundSlot.buffer(.scratch, 65536, @as(u64, nrows) * score_stride * 4);
+        slots[3] = BoundSlot.value(u32, &pos0);
+        slots[4] = BoundSlot.value(u32, &nrows);
+        slots[5] = BoundSlot.value(u32, &score_stride);
+        slots[6] = BoundSlot.value(u32, &nv_max);
+
+        try std.testing.expectError(error.InvalidShape, validateDispatchByIdForArch(.k_qsa_score, true, arenas, &slots, flat_grid, 128));
+        const val11 = try validateDispatchByIdForArch(.k_qsa_score, true, arenas, &slots, try rdna_attn.qsaScoreGridX(true, nrows, nv_max), 128);
+        try op_contract.checkBind(val11.ticket(), op_contract.kernelId("k_qsa_score"));
+
+        const val12 = try validateDispatchByIdForArch(.k_qsa_score, false, arenas, &slots, try rdna_attn.qsaScoreGridX(false, nrows, nv_max), 128);
+        try op_contract.checkBind(val12.ticket(), op_contract.kernelId("k_qsa_score"));
+        try std.testing.expectError(error.InvalidShape, validateDispatchByIdForArch(.k_qsa_score, false, arenas, &slots, batched_grid, 128));
+    }
+
+    // 3. nrows = 513 (> QSA_SCORE_BATCHED_MAX_ROWS): gfx1151 fails closed (`RowsOverflow` -> `InvalidShape`).
+    {
+        const nrows: u32 = 513;
+        const nv_big: u32 = 700;
+        const stride_big: u32 = 768;
+        var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
+        slots[0] = BoundSlot.buffer(.scratch, 0, @as(u64, nrows) * 512 * 4);
+        slots[1] = BoundSlot.buffer(.state, 0, @as(u64, nv_big) * 128 * 2);
+        slots[2] = BoundSlot.buffer(.scratch, 4 * 1024 * 1024, @as(u64, nrows) * stride_big * 4);
+        slots[3] = BoundSlot.value(u32, &pos0);
+        slots[4] = BoundSlot.value(u32, &nrows);
+        slots[5] = BoundSlot.value(u32, &stride_big);
+        slots[6] = BoundSlot.value(u32, &nv_big);
+
+        try std.testing.expectError(error.InvalidShape, validateDispatchByIdForArch(.k_qsa_score, true, arenas, &slots, ((nv_big + 127) / 128) * 64, 128));
+        _ = try validateDispatchByIdForArch(.k_qsa_score, false, arenas, &slots, (nv_big + 127) / 128, 128);
     }
 }
