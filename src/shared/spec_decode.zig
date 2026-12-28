@@ -618,7 +618,7 @@ pub const QuickDraftSession = struct {
         _: *const QuickDraftSession,
         packed_round: *const PackedRound,
         target_argmax: []const u32,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         max_emit_tokens: ?usize,
     ) quickdraft.VerifyError!VerifiedRound {
         if (packed_round.len == 0 or packed_round.len > MAX_VERIFY_TOKENS) return quickdraft.VerifyError.InvalidShape;
@@ -626,7 +626,7 @@ pub const QuickDraftSession = struct {
             &packed_round.tree,
             packed_round.tokens_u32[0..packed_round.len],
             target_argmax,
-            eos_tokens,
+            end_tokens,
             max_emit_tokens,
         );
     }
@@ -651,13 +651,13 @@ pub const QuickDraftSession = struct {
         self: *QuickDraftSession,
         root_token: u32,
         next_token: u32,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         max_emit_tokens: ?usize,
     ) !quickdraft.SlotKvOp {
         const tree = quickdraft.TreeDraft.initRoot(@intCast(root_token));
         const pr = try self.packPreparedTree(&tree);
         errdefer self.abortRound(pr.round);
-        const vr = try self.verifyGreedy(&pr, &.{next_token}, eos_tokens, max_emit_tokens);
+        const vr = try self.verifyGreedy(&pr, &.{next_token}, end_tokens, max_emit_tokens);
         return self.commitRound(pr.round, &vr, 0);
     }
 };
@@ -737,13 +737,20 @@ test "spec_decode: QuickDraftSession drives quickdraft BatchDraftPool + MtpContr
     }
 }
 
-/// Single private helper converting host `u32` argmax/EOS slices into `quickdraft.verifyGreedyWithOptions`
+/// Whether `token` ends the text. A request has one list of end tokens, and every stop on the host is decided on it:
+/// here, or in `quickdraft` for a round of drafts.
+pub fn isEndToken(end_tokens: []const i32, token: u32) bool {
+    const t = std.math.cast(i32, token) orelse return false;
+    return std.mem.indexOfScalar(i32, end_tokens, t) != null;
+}
+
+/// Single private helper converting the host `u32` argmax slice into `quickdraft.verifyGreedyWithOptions`
 /// and building `VerifiedRound`, shared by `QuickDraftSession.verifyGreedy` and `verifyLinearGreedy`.
 fn verifyTreeGreedyCore(
     tree: *const quickdraft.TreeDraft,
     node_tokens_u32: []const u32,
     target_argmax: []const u32,
-    eos_tokens: []const u32,
+    end_tokens: []const i32,
     max_emit_tokens: ?usize,
 ) quickdraft.VerifyError!VerifiedRound {
     const m_len = node_tokens_u32.len;
@@ -754,27 +761,11 @@ fn verifyTreeGreedyCore(
     var tgt_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
     for (0..m_len) |i| tgt_i32[i] = @intCast(target_argmax[i]);
 
-    // Check the request's entire `eos_tokens` slice with zero cap or truncation:
-    // `quickdraft.verifyGreedyWithOptions` only queries EOS membership for `target_argmax[0..m_len]`
-    // (`<= MAX_VERIFY_TOKENS`), so projecting matching EOS IDs into `[MAX_VERIFY_TOKENS]i32`
-    // handles arbitrarily large EOS lists with zero allocation and zero truncation.
-    var matched_eos: [MAX_VERIFY_TOKENS]i32 = @splat(0);
-    var n_eos: usize = 0;
-    for (target_argmax[0..m_len]) |tok| {
-        if (std.mem.indexOfScalar(u32, eos_tokens, tok) != null) {
-            const tok_i32: i32 = @intCast(tok);
-            if (std.mem.indexOfScalar(i32, matched_eos[0..n_eos], tok_i32) == null) {
-                matched_eos[n_eos] = tok_i32;
-                n_eos += 1;
-            }
-        }
-    }
-
     const vr = try quickdraft.verifyGreedyWithOptions(
         tree,
         tgt_i32[0..m_len],
         .{
-            .eos_tokens = matched_eos[0..n_eos],
+            .eos_tokens = end_tokens,
             .max_emit_tokens = max_emit_tokens,
         },
     );
@@ -803,7 +794,7 @@ pub fn verifyLinearGreedy(
     root_token: u32,
     draft_tokens: []const u32,
     target_argmax: []const u32,
-    eos_tokens: []const u32,
+    end_tokens: []const i32,
 ) quickdraft.VerifyError!VerifiedRound {
     const m_len: usize = 1 + draft_tokens.len;
     if (draft_tokens.len == 0 or m_len > MAX_VERIFY_TOKENS or target_argmax.len < m_len) {
@@ -818,7 +809,7 @@ pub fn verifyLinearGreedy(
     }
     const tree = quickdraft.TreeDraft.fromLinearDraft(@intCast(root_token), d_i32[0..draft_tokens.len]) catch
         return quickdraft.VerifyError.InvalidShape;
-    return verifyTreeGreedyCore(&tree, node_u32[0..m_len], target_argmax, eos_tokens, null);
+    return verifyTreeGreedyCore(&tree, node_u32[0..m_len], target_argmax, end_tokens, null);
 }
 
 test "spec_decode: DFlash2TapSpec capturesLayer honors layer_shift (+1 default vs 0)" {
@@ -988,9 +979,12 @@ test "spec_decode: verifyGreedy honors EOS tokens past index 64 with zero trunca
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    var eos_100: [100]u32 = undefined;
+    var eos_100: [100]i32 = undefined;
     for (0..100) |i| eos_100[i] = @intCast(1000 + i);
-    const target_eos = eos_100[75]; // index >= 64
+    const target_eos: u32 = 1075; // index >= 64
+    try testing.expect(isEndToken(&eos_100, target_eos));
+    try testing.expect(!isEndToken(&eos_100, 999));
+    try testing.expect(!isEndToken(&.{-1}, std.math.maxInt(u32)));
 
     const sess = try QuickDraftSession.createMtp(alloc, 10, 16, 10, 3);
     defer sess.destroy();

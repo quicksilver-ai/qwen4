@@ -2219,3 +2219,163 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
     after_ctx.deinit();
     try std.testing.expectEqual(rt_before, rt_after);
 }
+
+// End tokens: every path of the engine reads the whole list.
+
+const DRAFT_LADDER = "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,11,11.5,12";
+const COPY_LADDER = "10;10,10.2,10.4,10.6,10.8,11,11.2,11.4,11.6,11.8,12,12.2,12.4,12.6,12.8,13;500,500,500,500,500";
+
+const EndTokenEngine = struct {
+    eng: qwen4.engine_entry.Engine,
+    eh: *anyopaque,
+    next_id: u64 = 1,
+
+    var ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&ctx), .log = noopLog, .wake = noopWake };
+
+    fn open(model_dir: []const u8, cfg_json: []const u8, ladder: [*:0]const u8) !EndTokenEngine {
+        _ = setenv("MLX_SERVE_QWEN4_ROUND_LADDER", ladder, 1);
+        const eng = qwen4.engine_entry.loadEngineV2();
+        var info: qwen4.engine_entry.Info = .{};
+        var v: qwen4.engine_entry.Verdict = .{};
+        const eh = eng.open.?(&.{
+            .model_dir = qwen4.vtable.Str.of(model_dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 4400,
+            .max_concurrent = 1,
+            .memory_budget = 16 * 1024 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+            .host = &host,
+        }, &info, &v) orelse {
+            std.debug.print("open failed: {s}\n", .{v.whySlice()});
+            return error.TestUnexpectedResult;
+        };
+        return .{ .eng = eng, .eh = eh };
+    }
+
+    fn close(self: *EndTokenEngine) void {
+        self.eng.close.?(self.eh);
+    }
+
+    fn run(self: *EndTokenEngine, prompt: []const u32, gate: ?*const qwen4.engine_entry.ToolGate, eos: []const u32, drafts: bool) !EdgeRequest {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var r: EdgeRequest = .{};
+        try std.testing.expect(self.eng.submit.?(self.eh, self.next_id, &.{
+            .prompt = qwen4.vtable.Span(u32).of(prompt),
+            .max_tokens = EDGE_TEXT,
+            .no_drafts = !drafts,
+            .tool_gate = gate,
+            .eos = qwen4.vtable.Span(u32).of(eos),
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(&r), .event = EdgeRequest.onEvent }).isOk());
+        self.next_id += 1;
+        r.mu.lockUncancelable(io);
+        while (!r.done) r.cond.waitUncancelable(io, &r.mu);
+        r.mu.unlock(io);
+        return r;
+    }
+};
+
+test "end tokens: a request stops at any token of a long list, on every path" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = try qs.Context.init(alloc);
+    const has_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+    const depth = SavedEnv.save("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer depth.restore();
+    const ladder = SavedEnv.save("MLX_SERVE_QWEN4_ROUND_LADDER");
+    defer ladder.restore();
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "4", 1);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    defer alloc.free(cfg_json);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(model_dir);
+
+    // The gate forces a text that is also in the prompt, so that the first free round copies from there.
+    var opener: [18]u32 = undefined;
+    for (&opener, 0..) |*t, i| t.* = @intCast(100 + i);
+    const gate: qwen4.engine_entry.ToolGate = .{
+        .opener = qwen4.vtable.Span(u32).of(&opener),
+        .names = .{},
+        .think_end = qwen4.engine_entry.no_token,
+    };
+    var prompt: [2060]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+    const copy_prompt = opener ++ [_]u32{ 118, 119, 120, 121, 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    const Case = struct { name: []const u8, ladder: [*:0]const u8, prompt: []const u32, gate: ?*const qwen4.engine_entry.ToolGate, stops: usize };
+    const cases = [_]Case{
+        .{ .name = "draft rounds", .ladder = DRAFT_LADDER, .prompt = prompt[0..700], .gate = null, .stops = 12 },
+        .{ .name = "rounds drafted ahead", .ladder = DRAFT_LADDER, .prompt = &prompt, .gate = null, .stops = 12 },
+        .{ .name = "copy round", .ladder = COPY_LADDER, .prompt = &copy_prompt, .gate = &gate, .stops = 1 },
+    };
+    var wrong: usize = 0;
+    for (cases) |c| {
+        var at_buf: [12]usize = undefined;
+        var n_at: usize = 0;
+        var text: EdgeRequest = undefined;
+        var own: [70]u32 = undefined;
+        {
+            var e = try EndTokenEngine.open(model_dir, cfg_json, c.ladder);
+            defer e.close();
+            text = try e.run(c.prompt, c.gate, &.{}, false);
+            try std.testing.expectEqual(qwen4.engine_entry.Reason.length, text.reason);
+
+            // The end tokens to try: tokens at their first place in the text. A plain step between two rounds stops right
+            // today, so one place alone could pass by luck.
+            const from: usize = if (c.gate != null) opener.len else 3;
+            for (from..text.len) |i| {
+                if (n_at == c.stops) break;
+                if (std.mem.indexOfScalar(u32, text.toks[0..i], text.toks[i]) != null) continue;
+                at_buf[n_at] = i;
+                n_at += 1;
+            }
+            try std.testing.expect(n_at > 0);
+            if (c.gate != null) try std.testing.expectEqual(opener.len, at_buf[0]); // the copy round itself
+            var id: u32 = 0;
+            for (&own) |*t| {
+                while (std.mem.indexOfScalar(u32, text.toks[0..text.len], id) != null) id += 1;
+                t.* = id;
+                id += 1;
+            }
+
+            for (at_buf[0..n_at]) |at| {
+                var list = own;
+                list[65] = text.toks[at];
+                for ([_]bool{ false, true }) |drafts| {
+                    const r = try e.run(c.prompt, c.gate, &list, drafts);
+                    if (drafts) try std.testing.expect(r.drafted > 0);
+                    if (r.reason == .stop and r.len == at) continue;
+                    wrong += 1;
+                    std.debug.print("[end tokens] {s}, {s}, own token at index 65: must stop after {d} tokens, ended after {d} with {s}\n", .{ c.name, if (drafts) "with drafts" else "plain", at, r.len, @tagName(r.reason) });
+                }
+            }
+        }
+        // The model's own end token, behind 64 of the request that never come.
+        for (at_buf[0..@min(n_at, 3)]) |at| {
+            var buf: [64]u8 = undefined;
+            const f = try tmp.dir.createFile(io, "generation_config.json", .{ .truncate = true });
+            try f.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "{{\"eos_token_id\":{d}}}", .{text.toks[at]}));
+            f.close(io);
+            defer tmp.dir.deleteFile(io, "generation_config.json") catch {};
+            var e = try EndTokenEngine.open(model_dir, cfg_json, c.ladder);
+            defer e.close();
+            for ([_]bool{ false, true }) |drafts| {
+                const r = try e.run(c.prompt, c.gate, own[0..64], drafts);
+                if (r.reason == .stop and r.len == at) continue;
+                wrong += 1;
+                std.debug.print("[end tokens] {s}, {s}, the model's token after 64 own: must stop after {d} tokens, ended after {d} with {s}\n", .{ c.name, if (drafts) "with drafts" else "plain", at, r.len, @tagName(r.reason) });
+            }
+        }
+        std.debug.print("[end tokens] {s}: {d} places tried, {d} wrong ends so far\n", .{ c.name, n_at, wrong });
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}

@@ -331,12 +331,8 @@ pub fn expandBestFirstTree(
     top_k: usize,
     budget: TreeBudget,
     calib: EdgeCalibration,
-    stop_tokens: []const u32,
+    end_tokens: []const i32,
 ) SpecTree {
-    var stops_i32: [16]i32 = @splat(0);
-    const n_stops = @min(stop_tokens.len, stops_i32.len);
-    for (0..n_stops) |i| stops_i32[i] = @intCast(stop_tokens[i]);
-
     const eff_depth_cap: usize = if (top_k > 0)
         @min(depth_cap, @min(cands.len / top_k, probs.len / (top_k * top_k)))
     else
@@ -353,7 +349,7 @@ pub fn expandBestFirstTree(
         top_k,
         eff_budget,
         calib,
-        stops_i32[0..n_stops],
+        end_tokens,
         &qd_tree,
     ) catch {
         return SpecTree.fromLinearChain(anchor_token, &.{}) catch unreachable;
@@ -486,7 +482,7 @@ test "spec_tree: expandBestFirstTree branching, max_children, sibling dedup, sto
         4,
         .{ .max_nodes = 8, .max_children = 2, .min_nodes = 2, .step_cost_ms = 0.0, .base_cost_ms = 7.5 },
         .{},
-        &.{999},
+        &(@as([20]i32, @splat(5000)) ++ [_]i32{999}), // a list of any length is read to its end
     );
     // Insertion order:
     //   0: anchor 7 (parent=-1, d=0, anc=0b00001)

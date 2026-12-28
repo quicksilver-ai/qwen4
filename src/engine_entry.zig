@@ -82,9 +82,9 @@ const QueuedReq = struct {
     id: u64,
     sink: Sink,
     prompt: []u32,
-    /// Every token that ends the text: those of the request and those of the model. Plain decode
-    /// and drafting both use this list.
-    eos: []u32,
+    /// Every token that ends the text, from `endTokenList`. It is built once, at submit; every place that decides a
+    /// stop reads this list, and none keeps a copy.
+    end_tokens: []const i32,
     tool_gate_opener: []u32 = &.{},
     tool_gate_think_end: u32 = no_token,
     max_tokens: u32,
@@ -96,6 +96,19 @@ const QueuedReq = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     running: bool = false,
 };
+
+/// The end tokens of a request, then those of the model that it does not name itself. `submit` has checked the
+/// request's. A model's that does not fit `i32` is left out: no step can produce it.
+fn endTokenList(allocator: std.mem.Allocator, own: []const u32, model: []const u32) error{OutOfMemory}![]const i32 {
+    var list = try std.ArrayList(i32).initCapacity(allocator, own.len + model.len);
+    errdefer list.deinit(allocator);
+    for (own) |t| list.appendAssumeCapacity(@intCast(t));
+    for (model) |t| {
+        const id = std.math.cast(i32, t) orelse continue;
+        if (!spec_decode.isEndToken(list.items, t)) list.appendAssumeCapacity(id);
+    }
+    return list.toOwnedSlice(allocator);
+}
 
 /// Per-request decode-time `Request.tool_gate` state machine (#87).
 /// Forces `opener[0..opener.len]` starting at token 0 when `think_end == no_token`,
@@ -556,14 +569,14 @@ pub const Qwen4EngineRuntime = struct {
             self.allocator.destroy(req);
             return Verdict.refuse(.failed, "out of memory");
         };
-        const eos_dup = std.mem.concat(self.allocator, u32, &.{ r.eos.slice(), self.model_info.eosSlice() }) catch {
+        const end_tokens = endTokenList(self.allocator, r.eos.slice(), self.model_info.eosSlice()) catch {
             self.allocator.free(prompt_dup);
             self.allocator.destroy(req);
             return Verdict.refuse(.failed, "out of memory");
         };
         const opener_dup: []u32 = if (opener_src.len > 0)
             self.allocator.dupe(u32, opener_src) catch {
-                self.allocator.free(eos_dup);
+                self.allocator.free(end_tokens);
                 self.allocator.free(prompt_dup);
                 self.allocator.destroy(req);
                 return Verdict.refuse(.failed, "out of memory");
@@ -574,7 +587,7 @@ pub const Qwen4EngineRuntime = struct {
             .id = id,
             .sink = sink,
             .prompt = prompt_dup,
-            .eos = eos_dup,
+            .end_tokens = end_tokens,
             .tool_gate_opener = opener_dup,
             .tool_gate_think_end = think_end,
             .max_tokens = r.max_tokens,
@@ -644,7 +657,7 @@ pub const Qwen4EngineRuntime = struct {
 
     fn freeReq(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         self.allocator.free(req.prompt);
-        self.allocator.free(req.eos);
+        self.allocator.free(req.end_tokens);
         if (req.tool_gate_opener.len > 0) self.allocator.free(req.tool_gate_opener);
         self.allocator.destroy(req);
     }
@@ -711,7 +724,7 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn shouldStopBeforeEmit(_: *const Qwen4EngineRuntime, req: *const QueuedReq, tok: u32) bool {
-        return sliceContainsU32(req.eos, tok);
+        return spec_decode.isEndToken(req.end_tokens, tok);
     }
 
     fn noSamplingPenalties(sampling: Sampling) bool {
@@ -1188,7 +1201,7 @@ pub const Qwen4EngineRuntime = struct {
         row_logits: []const ?[]const f32,
         sampling: Sampling,
         request_seed: u64,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         max_emit_tokens: ?usize,
         bias_mutant_delta: f64,
     ) spec_decode.VerifiedRound {
@@ -1199,7 +1212,7 @@ pub const Qwen4EngineRuntime = struct {
             .{ .full = row_logits },
             sampling,
             request_seed,
-            eos_tokens,
+            end_tokens,
             max_emit_tokens,
             bias_mutant_delta,
         );
@@ -1212,7 +1225,7 @@ pub const Qwen4EngineRuntime = struct {
         source: RowLogitSource,
         sampling: Sampling,
         request_seed: u64,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         max_emit_tokens: ?usize,
         bias_mutant_delta: f64,
     ) spec_decode.VerifiedRound {
@@ -1224,7 +1237,7 @@ pub const Qwen4EngineRuntime = struct {
             sampling,
             .{},
             request_seed,
-            eos_tokens,
+            end_tokens,
             max_emit_tokens,
             bias_mutant_delta,
         );
@@ -1238,7 +1251,7 @@ pub const Qwen4EngineRuntime = struct {
         sampling: Sampling,
         masks: suppress.SuppressMaskPair,
         request_seed: u64,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         max_emit_tokens: ?usize,
         bias_mutant_delta: f64,
     ) spec_decode.VerifiedRound {
@@ -1308,7 +1321,7 @@ pub const Qwen4EngineRuntime = struct {
 
                 if (accepted_child) |child| {
                     const tok_u: u32 = @intCast(packed_round.tree.nodes[child].token_id);
-                    if (sliceContainsU32(eos_tokens, tok_u)) {
+                    if (spec_decode.isEndToken(end_tokens, tok_u)) {
                         raw.bonus_token = @intCast(tok_u);
                         raw.emitted_tokens[raw.emitted_len] = @intCast(tok_u);
                         raw.emitted_len += 1;
@@ -1327,7 +1340,7 @@ pub const Qwen4EngineRuntime = struct {
                     raw.bonus_token = @intCast(bonus);
                     raw.emitted_tokens[raw.emitted_len] = @intCast(bonus);
                     raw.emitted_len += 1;
-                    raw.stopped_on_eos = sliceContainsU32(eos_tokens, bonus);
+                    raw.stopped_on_eos = spec_decode.isEndToken(end_tokens, bonus);
                     break;
                 }
             }
@@ -1559,8 +1572,6 @@ pub const Qwen4EngineRuntime = struct {
         qd_sess: *spec_decode.QuickDraftSession,
         round_sess_opt: *?spec_decode.quickdraft.RoundSession,
         cur_root: u32,
-        eos_tokens: []const u32,
-        eos_i32: []const i32,
         rem: u32,
         forced_tok: ?u32,
         rng: *std.Random.DefaultPrng,
@@ -1607,13 +1618,13 @@ pub const Qwen4EngineRuntime = struct {
         if (round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
-        _ = qd_sess.advancePlainStep(cur_root, t1, eos_tokens, rem) catch {
+        _ = qd_sess.advancePlainStep(cur_root, t1, req.end_tokens, rem) catch {
             if (!clear_pending_plan) {
                 if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
             }
             return .{ .failed = Verdict.refuse(.failed, "quickdraft advancePlainStep failed") };
         };
-        if (round_sess_opt.*) |*rs| _ = rs.commitPlain(@intCast(t1), eos_i32) catch {};
+        if (round_sess_opt.*) |*rs| _ = rs.commitPlain(@intCast(t1), req.end_tokens) catch {};
         if (self.shouldStopBeforeEmit(req, t1)) {
             return .{ .stopped = .stop };
         }
@@ -1946,8 +1957,6 @@ pub const Qwen4EngineRuntime = struct {
                     };
                     defer qd_sess.destroy();
 
-                    const eos_i32: []const i32 = @ptrCast(req.eos);
-
                     // Single-owner `quickdraft.RoundSession` for linear MTP rounds: uses the measured
                     // `RoundLadder` + empirical per-position acceptance to choose `.plain`, `.copy(k)`
                     // (via `CopyRule.mtp_lookup` up to `copy_max_drafts`), or `.draft(k)` (up to `native_block`).
@@ -1960,7 +1969,7 @@ pub const Qwen4EngineRuntime = struct {
                             .context_window = self.model_info.context_window,
                             .raw_block = self.internal_max_draft_tokens + 1,
                             .first_token = @intCast(next_tok),
-                            .eos_tokens = eos_i32,
+                            .eos_tokens = req.end_tokens,
                             .sampling = .{
                                 .temperature = req.sampling.temperature,
                                 .top_k = req.sampling.top_k,
@@ -2081,7 +2090,7 @@ pub const Qwen4EngineRuntime = struct {
                             const had_pre_plan = next_rs_plan_opt != null;
                             next_rs_plan_opt = null;
                             const forced_t = tg_state.apply(0);
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, forced_t, &rng, &stats, &kv_pos, &emitted, had_pre_plan)) {
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, forced_t, &rng, &stats, &kv_pos, &emitted, had_pre_plan)) {
                                 .continued => |t1| {
                                     cur_root = t1;
                                     continue;
@@ -2144,7 +2153,7 @@ pub const Qwen4EngineRuntime = struct {
                                 .plain => {
                                     next_mtp_draft_opt = null;
                                     next_mtp_verified_opt = null;
-                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
+                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
                                         .continued => |t1| {
                                             _ = tg_state.apply(t1);
                                             cur_root = t1;
@@ -2181,7 +2190,7 @@ pub const Qwen4EngineRuntime = struct {
                                         }
                                     }
                                     if (!copy_ok) {
-                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                             .continued => |t1| {
                                                 _ = tg_state.apply(t1);
                                                 cur_root = t1;
@@ -2278,7 +2287,7 @@ pub const Qwen4EngineRuntime = struct {
                                     slot,
                                     cur_root,
                                     d_lim,
-                                    req.eos,
+                                    req.end_tokens,
                                     &cur_tree,
                                 );
                                 tot_draft_ns += nowNs() -| t_dr0;
@@ -2294,7 +2303,7 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2337,7 +2346,7 @@ pub const Qwen4EngineRuntime = struct {
                                     self.model_handle,
                                     slot,
                                     &cur_tree,
-                                    req.eos.len,
+                                    req.end_tokens.len,
                                     host_has_model_mask,
                                 );
                             if (can_df2_1sync) {
@@ -2363,7 +2372,7 @@ pub const Qwen4EngineRuntime = struct {
                                     self.model_handle,
                                     slot,
                                     &cur_tree,
-                                    req.eos,
+                                    req.end_tokens,
                                     rem,
                                     req.max_tokens - emitted,
                                     think_end_arg,
@@ -2446,7 +2455,7 @@ pub const Qwen4EngineRuntime = struct {
                             next_mtp_verified_opt = null;
                             n_draft = @min(pre_draft.len, d_lim);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2521,7 +2530,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2554,7 +2563,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2652,7 +2661,7 @@ pub const Qwen4EngineRuntime = struct {
                                 req.sampling,
                                 .{ .model = self.model_suppress_mask },
                                 req_seed,
-                                req.eos,
+                                req.end_tokens,
                                 rem,
                                 0.0,
                             );
@@ -2663,7 +2672,7 @@ pub const Qwen4EngineRuntime = struct {
                             break :blk_sv v;
                         } else blk_gv: {
                             const t_gv0 = nowNs();
-                            const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.eos, rem) catch {
+                            const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.end_tokens, rem) catch {
                                 qd_sess.abortRound(packed_round.round);
                                 emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed"));
                                 return;
@@ -2782,7 +2791,7 @@ pub const Qwen4EngineRuntime = struct {
                                     var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
                                     const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
                                     for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
-                                    _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, eos_i32) catch {
+                                    _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens) catch {
                                         rs.clearPendingPlan();
                                     };
                                     rs_committed_early = true;
@@ -2845,7 +2854,7 @@ pub const Qwen4EngineRuntime = struct {
                                 verdict.acceptedPathSlice(),
                                 next_root,
                                 next_d_lim,
-                                req.eos,
+                                req.end_tokens,
                                 &next_tree,
                             );
                             if (v.isOk()) {
@@ -2868,7 +2877,7 @@ pub const Qwen4EngineRuntime = struct {
                                 verdict.acceptedPathSlice(),
                                 next_root,
                                 next_mtp_cap,
-                                req.eos,
+                                req.end_tokens,
                                 allow_lazy_predraft,
                                 next_mtp_buf[0..next_mtp_cap],
                                 next_ver_buf[0 .. 1 + next_mtp_cap],
@@ -2987,7 +2996,7 @@ pub const Qwen4EngineRuntime = struct {
                                     var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
                                     const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
                                     for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
-                                    _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, eos_i32) catch {
+                                    _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens) catch {
                                         rs.clearPendingPlan();
                                     };
                                 }
@@ -3822,7 +3831,7 @@ test "engine_entry: EOS token stops generation before emitting .tokens (matches 
         .id = 1,
         .sink = undefined,
         .prompt = &.{},
-        .eos = &model_eos,
+        .end_tokens = &.{ 248046, 248044 },
         .max_tokens = 16,
         .sampling = .{},
         .cache = .{},
@@ -4188,7 +4197,7 @@ test "engine_entry: [review-fix] cancel and close signal a running request poppe
         .id = 42,
         .sink = .{ .ctx = @ptrCast(&dummy_ctx), .event = DummySink.event },
         .prompt = &.{},
-        .eos = &.{},
+        .end_tokens = &.{},
         .max_tokens = 16,
         .sampling = .{},
         .cache = .{},
@@ -4198,7 +4207,7 @@ test "engine_entry: [review-fix] cancel and close signal a running request poppe
         .id = 99,
         .sink = .{ .ctx = @ptrCast(&dummy_ctx), .event = DummySink.event },
         .prompt = &.{},
-        .eos = &.{},
+        .end_tokens = &.{},
         .max_tokens = 16,
         .sampling = .{},
         .cache = .{},
@@ -4668,17 +4677,16 @@ test "engine_entry: a queued request holds every end token, its own and the mode
         rt.queue.deinit(alloc);
     }
 
-    // More than 64, the length of the list that drafting once had for itself.
+    // More than 64, the length of a list that drafting once had for itself.
     var own: [70]u32 = undefined;
     for (&own, 100..) |*t, id| t.* = @intCast(id);
+    own[69] = model_eos[0]; // named by both: once in the list
     const prompt = [_]u32{ 1, 2, 3 };
     const v = rt.submit(1, &.{ .prompt = Span(u32).of(&prompt), .eos = Span(u32).of(&own), .max_tokens = 2 }, .{ .ctx = @ptrCast(&dummy), .event = Dummy.onEvent });
     try testing.expect(v.isOk());
     const req = rt.queue.items[0];
-    for (own ++ model_eos) |t| {
-        try testing.expect(Qwen4EngineRuntime.sliceContainsU32(req.eos, t));
-        try testing.expect(rt.shouldStopBeforeEmit(req, t));
-    }
+    try testing.expectEqual(@as(usize, 71), req.end_tokens.len);
+    for (own ++ model_eos) |t| try testing.expect(rt.shouldStopBeforeEmit(req, t));
     try testing.expect(!rt.shouldStopBeforeEmit(req, 5));
 }
 
@@ -4979,7 +4987,7 @@ test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 par
         .id = 1,
         .sink = .{ .ctx = @ptrCast(&rec1), .event = Rec.onEvent },
         .prompt = @constCast(&prompt1),
-        .eos = &.{},
+        .end_tokens = &.{},
         .max_tokens = 1,
         .logprobs = 1,
         .prompt_logprobs = true,
@@ -5016,7 +5024,7 @@ test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 par
         .id = 2,
         .sink = .{ .ctx = @ptrCast(&rec2), .event = Rec.onEvent },
         .prompt = @constCast(&prompt1),
-        .eos = &.{},
+        .end_tokens = &.{},
         .max_tokens = 1,
         .logprobs = 1,
         .prompt_logprobs = true,
@@ -5034,7 +5042,7 @@ test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 par
         .id = 3,
         .sink = .{ .ctx = @ptrCast(&rec3), .event = Rec.onEvent },
         .prompt = @constCast(&prompt1),
-        .eos = &.{},
+        .end_tokens = &.{},
         .max_tokens = 1,
         .logprobs = 1,
         .prompt_logprobs = true,
@@ -5073,7 +5081,7 @@ test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 par
         .id = 4,
         .sink = undefined,
         .prompt = @constCast(&prompt1),
-        .eos = &.{},
+        .end_tokens = &.{},
         .max_tokens = 4,
         .logprobs = 1,
         .prompt_logprobs = true,
@@ -5147,7 +5155,7 @@ test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 par
             .id = 5,
             .sink = .{ .ctx = @ptrCast(&rec_s), .event = Rec.onEvent },
             .prompt = @constCast(&prompt19),
-            .eos = &.{},
+            .end_tokens = &.{},
             .max_tokens = 1,
             .logprobs = 1,
             .prompt_logprobs = true,

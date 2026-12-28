@@ -2035,8 +2035,8 @@ pub const MetalExecutor = struct {
         n_full: usize,
         pending_nb: [128]u32,
         pending_tl: [128]u32,
-        eos_buf: [spec_decode.MAX_LAZY_EOS_IDS]u32,
-        n_eos: u32,
+        /// The request's list, which outlives the round.
+        end_tokens: []const i32,
         ple_conv_committed: bool,
         mtp_commit_cursor: spec_decode.MtpCursorState,
         verify_meta: forward_dataflow.EncodedForwardMeta,
@@ -2123,7 +2123,8 @@ pub const MetalExecutor = struct {
         df2_plan: ?drafter_dflash2.DFlash2OpenPlan = null,
         verify_ready: bool,
         state_spec: SlotStateSpec,
-        drafter_standalone_scratch_bytes: u64,
+        /// The largest step, without the room that the arena has above it.
+        scratch_need_bytes: u64,
         drafter_chained_scratch_bytes: u64,
 
         pub fn deinit(self: *OpenPlan) void {
@@ -2621,22 +2622,27 @@ pub const MetalExecutor = struct {
 
         var fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
         fast_caps.ple_host_rows = ple_mode == .cached and has_ple_layer;
-        var drafter_standalone_scratch: u64 = 0;
+        // The two pipelines that queue a step ahead read the PLE rows on the GPU. They refuse a cached table, so it gets no arenas for them.
+        const has_step_ahead = !fast_caps.ple_host_rows;
+        const has_mtp_lazy_pipeline = has_step_ahead and state_spec.has_mtp and active_route == .oq4e;
         var drafter_chained_scratch: u64 = 0;
-        var df2_1sync_stage_bytes: u64 = 0;
+        var scratch_extras: forward_dataflow.ScratchExtras = .{};
         if (df2_plan_opt) |dp| {
-            const max_append_rows = @min(dp.config.sliding_window, @max(resolved_chunk, MAX_STEP_TOKENS));
-            const app_b = drafter_dflash2.maxAppendScratchBytes(dp.config, active_route, max_append_rows);
-            const drf_b = drafter_dflash2.maxDraftScratchBytes(dp.config, active_route, drafter_dflash2.MAX_BLOCK_SIZE);
-            df2_1sync_stage_bytes = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
-            const wave1_gather_b = planDf21SyncWave1GatherBytes(
-                counts.full_attn_layers,
-                @max(resolved_cfg.qsa.head_dim, 128),
-                dp.config.num_target_layers,
-                dp.config.hidden_size,
+            const stage = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
+            // A commit keeps what it gathers until the accepted rows are in the context.
+            const commit = planDFlash2CommitBytes(resolved_cfg, active_route, counts.gdn_layers, counts.full_attn_layers, dp.config) +
+                drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, spec_decode.MAX_VERIFY_TOKENS);
+            // The context rows go first and give their buffers back to the draft.
+            drafter_chained_scratch = @max(
+                commit,
+                drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
+                drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size),
             );
-            drafter_standalone_scratch = @max(app_b + wave1_gather_b, drf_b) + df2_1sync_stage_bytes;
-            drafter_chained_scratch = app_b + drf_b;
+            scratch_extras = .{
+                .alone = stage + drafter_chained_scratch,
+                .before_verify = stage,
+                .after_verify = drafter_chained_scratch,
+            };
         } else if (state_spec.has_mtp) {
             drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
                 .cfg = resolved_cfg,
@@ -2645,35 +2651,14 @@ pub const MetalExecutor = struct {
                 .context_window = context_window,
                 .sh_inter = sh_inter,
             });
+            const keep_commit: u64 = if (has_mtp_lazy_pipeline) planLazyKeepCommitScratchBytes(resolved_cfg, counts.gdn_layers) else 0;
+            scratch_extras = .{
+                .before_verify = drafter_mtp.hostStageBytes(resolved_cfg),
+                .after_verify = @max(drafter_chained_scratch, keep_commit),
+                .after_prefill = drafter_chained_scratch,
+            };
         }
 
-        try memory.add(.scratch, forward_dataflow.computeExecutorScratchBytesFullWithVerifyStage(
-            resolved_cfg,
-            active_route,
-            context_window,
-            resolved_chunk,
-            MAX_STEP_TOKENS,
-            gdn_hv,
-            gdn_hk,
-            gdn_dk,
-            sh_inter,
-            ple_emb_dim,
-            ple_k_size,
-            has_ple_layer,
-            ple_n_heads,
-            fast_caps,
-            drafter_standalone_scratch,
-            drafter_chained_scratch,
-            prefill_router,
-            df2_1sync_stage_bytes,
-        ));
-        // The two pipelines that queue a step ahead read the PLE rows on the GPU. They refuse a cached table, so it gets no arenas for them.
-        const has_step_ahead = !fast_caps.ple_host_rows;
-        const has_mtp_lazy_pipeline = has_step_ahead and state_spec.has_mtp and active_route == .oq4e;
-        const lazy_keep_commit_bytes: u64 = if (has_mtp_lazy_pipeline)
-            planLazyKeepCommitScratchBytes(resolved_cfg, counts.gdn_layers)
-        else
-            0;
         const prefill_spec: forward_dataflow.StepScratchSpec = .{
             .cfg = resolved_cfg,
             .active_route = active_route,
@@ -2693,38 +2678,13 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
         };
-        var verify8_spec = prefill_spec;
-        verify8_spec.regime = .tree_verify;
-        verify8_spec.tokens_in_step = @min(MAX_STEP_TOKENS, 8);
-        var decode_spec = prefill_spec;
-        decode_spec.regime = .decode_batch;
-        decode_spec.tokens_in_step = 1;
+        var scratch_peak = forward_dataflow.ScratchPeak.init(prefill_spec, MAX_STEP_TOKENS, scratch_extras);
+        scratch_peak.extendPrefill(resolved_chunk);
+        try memory.add(.scratch, scratch_peak.arenaBytes());
 
-        const plain_scratch_one_raw: u64 = if (!has_step_ahead) 0 else forward_dataflow.computeExecutorScratchBytesFull(
-            resolved_cfg,
-            active_route,
-            context_window,
-            1,
-            1,
-            gdn_hv,
-            gdn_hk,
-            gdn_dk,
-            sh_inter,
-            ple_emb_dim,
-            ple_k_size,
-            has_ple_layer,
-            ple_n_heads,
-            fast_caps,
-            0,
-            0,
-            prefill_router,
-        );
-        for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, plain_scratch_one_raw);
-        const plain_scratch_one_bytes = memory.bytes(.plain_scratch) / PLAIN_SCRATCH_ARENAS;
-        const keep_commit_exact: u64 = if (has_mtp_lazy_pipeline)
-            alignUp(forward_dataflow.exactStepPersistentBytes(verify8_spec) + lazy_keep_commit_bytes, 4096)
-        else
-            0;
+        // A queued plain step is one decode row.
+        const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
+        for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, if (has_step_ahead) plain_peak.arenaBytes() else 0);
         const mtp_draft_one_raw: u64 = if (has_mtp_lazy_pipeline)
             drafter_mtp.requiredLazyDraftScratchBytes(.{
                 .cfg = resolved_cfg,
@@ -2736,56 +2696,6 @@ pub const MetalExecutor = struct {
         else
             0;
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
-
-        // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
-        // covers every step regime AND drafter standalone/chained scratch (P27, P31, NB3).
-        {
-            var verify_spec = prefill_spec;
-            verify_spec.regime = .tree_verify;
-            verify_spec.tokens_in_step = MAX_STEP_TOKENS;
-            var sub_unpack_spec = prefill_spec;
-            sub_unpack_spec.regime = .prefill;
-            sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
-            var router_splitk_bytes: u64 = 0;
-            if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
-                var splitk_spec = prefill_spec;
-                splitk_spec.regime = .prefill;
-                splitk_spec.tokens_in_step = @min(resolved_chunk, 1023);
-                router_splitk_bytes = forward_dataflow.exactStepScratchBytes(splitk_spec);
-            }
-
-            const verify8_chained = alignUp(
-                forward_dataflow.exactStepPersistentBytes(verify8_spec) + drafter_chained_scratch,
-                4096,
-            );
-            const prefill_mtp_observe: u64 = if (drafter_standalone_scratch == 0 and drafter_chained_scratch > 0)
-                @max(
-                    alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096),
-                    alignUp(forward_dataflow.exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_scratch, 4096),
-                )
-            else
-                0;
-            const df2_1sync_needed: u64 = if (df2_1sync_stage_bytes > 0)
-                alignUp(df2_1sync_stage_bytes + forward_dataflow.exactStepScratchBytes(verify8_spec), 4096)
-            else
-                0;
-            const needed_scratch = @max(
-                @max(forward_dataflow.exactStepScratchBytes(prefill_spec), forward_dataflow.exactStepScratchBytes(verify_spec)),
-                @max(
-                    @max(forward_dataflow.exactStepScratchBytes(decode_spec), @max(forward_dataflow.exactStepScratchBytes(sub_unpack_spec), router_splitk_bytes)),
-                    @max(
-                        @max(@max(verify8_chained, keep_commit_exact), alignUp(drafter_standalone_scratch, 4096)),
-                        @max(prefill_mtp_observe, df2_1sync_needed),
-                    ),
-                ),
-            );
-            const scratch_bytes = memory.bytes(.scratch);
-            std.debug.assert(scratch_bytes >= needed_scratch);
-            if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
-            const needed_plain_scratch: u64 = if (has_step_ahead) forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN else 0;
-            std.debug.assert(plain_scratch_one_bytes >= needed_plain_scratch);
-            if (plain_scratch_one_bytes < needed_plain_scratch) return error.ArenaOutOfMemory;
-        }
 
         return .{
             .allocator = allocator,
@@ -2826,7 +2736,7 @@ pub const MetalExecutor = struct {
             .df2_plan = df2_plan_opt,
             .verify_ready = is_verify_ready,
             .state_spec = state_spec,
-            .drafter_standalone_scratch_bytes = drafter_standalone_scratch,
+            .scratch_need_bytes = scratch_peak.bytes,
             .drafter_chained_scratch_bytes = drafter_chained_scratch,
         };
     }
@@ -3014,20 +2924,11 @@ pub const MetalExecutor = struct {
         }
         const t_after_ple = gpu_step.monotonicNowNs();
 
-        const gdn_hv = open_plan.gdn_hv;
-        const gdn_hk = open_plan.gdn_hk;
-        const gdn_dk = open_plan.gdn_dk;
-        const sh_inter = open_plan.sh_inter;
         const ple_emb_dim = open_plan.ple_emb_dim;
-        const ple_k_size = open_plan.ple_k_size;
-        const has_ple_layer = open_plan.has_ple_layer;
-        const ple_n_heads = open_plan.ple_n_heads;
-        const qsa_pool_blocks = open_plan.qsa_pool_blocks;
         const df2_tap_mode = open_plan.df2_tap_mode;
         const df2_layer_shift = open_plan.df2_layer_shift;
         const is_verify_ready = open_plan.verify_ready;
         const state_spec = open_plan.state_spec;
-        const fast_caps = open_plan.fast_caps;
         const scratch_bytes = memory.bytes(.scratch);
 
         var state_arena = try ctx.createArena(@intCast(memory.bytes(.slot_state)));
@@ -3044,48 +2945,8 @@ pub const MetalExecutor = struct {
         errdefer scratch_arena.deinit();
         _ = scratch_arena.buf.wire();
 
-        // Startup invariant check: `planOpen` already proved `scratch_bytes` covers every regime
-        // and drafter scratch before weights were read; dry-run assert on the live arena.
-        const prefill_spec: forward_dataflow.StepScratchSpec = .{
-            .cfg = resolved_cfg,
-            .active_route = active_route,
-            .regime = .prefill,
-            .tokens_in_step = resolved_chunk,
-            .qsa_nb = qsa_pool_blocks,
-            .gdn_hv = gdn_hv,
-            .gdn_hk = gdn_hk,
-            .gdn_dk = gdn_dk,
-            .sh_inter = sh_inter,
-            .ple_emb_dim = ple_emb_dim,
-            .ple_k_size = ple_k_size,
-            .has_ple = has_ple_layer,
-            .ple_n_heads = ple_n_heads,
-            .ple_ngram_size = @max(resolved_cfg.ple.ngram_size, 2),
-            .emit_logits = true,
-            .fast_caps = fast_caps,
-            .prefill_router = prefill_router,
-        };
-        const mtp_prefill_extra: u64 = if (open_plan.drafter_standalone_scratch_bytes == 0) open_plan.drafter_chained_scratch_bytes else 0;
-        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, prefill_spec, mtp_prefill_extra) catch unreachable;
-        if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
-            var splitk_spec = prefill_spec;
-            splitk_spec.regime = .prefill;
-            splitk_spec.tokens_in_step = @min(resolved_chunk, 1023);
-            _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, splitk_spec) catch unreachable;
-        }
-        var verify_spec = prefill_spec;
-        verify_spec.regime = .tree_verify;
-        verify_spec.tokens_in_step = MAX_STEP_TOKENS;
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, verify_spec) catch unreachable;
-        var verify8_spec = prefill_spec;
-        verify8_spec.regime = .tree_verify;
-        verify8_spec.tokens_in_step = @min(MAX_STEP_TOKENS, 8);
-        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, verify8_spec, open_plan.drafter_chained_scratch_bytes) catch unreachable;
-        std.debug.assert(open_plan.drafter_standalone_scratch_bytes <= scratch_arena.capacity());
-        var decode_spec = prefill_spec;
-        decode_spec.regime = .decode_batch;
-        decode_spec.tokens_in_step = 1;
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, decode_spec) catch unreachable;
+        // `planOpen` sized every step. Nothing here sizes one again.
+        if (scratch_arena.capacity() < open_plan.scratch_need_bytes) return error.ArenaOutOfMemory;
         var plain_scratch_arenas: [PLAIN_SCRATCH_ARENAS]?qs.Arena = @splat(null);
         errdefer {
             for (&plain_scratch_arenas) |*pa_opt| {
@@ -3097,7 +2958,6 @@ pub const MetalExecutor = struct {
                 var pa = try ctx.createArena(@intCast(memory.bytes(.plain_scratch) / PLAIN_SCRATCH_ARENAS));
                 errdefer pa.deinit();
                 _ = pa.buf.wire();
-                _ = forward_dataflow.dryRunVerifyScratch(&pa, decode_spec) catch unreachable;
                 pa_opt.* = pa;
             }
         }
@@ -3116,10 +2976,6 @@ pub const MetalExecutor = struct {
                 ma_opt.* = ma;
             }
         }
-        var sub_unpack_spec = prefill_spec;
-        sub_unpack_spec.regime = .prefill;
-        sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
-        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, sub_unpack_spec, mtp_prefill_extra) catch unreachable;
         const t_after_alloc = gpu_step.monotonicNowNs();
 
         // Load-time GPU pre-quantization of MoE routers (staged through `scratch_arena` instead of
@@ -4110,7 +3966,8 @@ pub const MetalExecutor = struct {
         chunk_len: usize,
         rem_after_chunk: usize,
     ) DFlash2TapPolicy {
-        const df2_win = self.dflash2SlidingWindow();
+        // The plan sizes the arena for this many waiting rows.
+        const df2_win: u32 = if (self.dflash2) |dw| dw.config.maxWaitingRows() else 0;
         if (df2_win == 0) return .{};
         if (rem_after_chunk >= df2_win) return .{ .allow_tap = false };
         if (slot >= self.dflash2_slots.len) return .{};
@@ -5476,7 +5333,7 @@ pub const MetalExecutor = struct {
         slot: u32,
         root_token: u32,
         max_draft: u32,
-        stop_tokens: []const u32,
+        end_tokens: []const i32,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
         self.discardPendingMtpLazyForSlot(slot);
@@ -5595,7 +5452,7 @@ pub const MetalExecutor = struct {
             @intCast(k_sel),
             eff_budget,
             sel_cfg.calib,
-            stop_tokens,
+            end_tokens,
         );
 
         const rcpt: gpu_step.StepReceipt = .{
@@ -6054,16 +5911,27 @@ pub const MetalExecutor = struct {
         return cur.high_water;
     }
 
-    /// Plan-mode calculation of Wave 1 gather buffers (`n_full` `kraw_contig` + `num_taps` `g_tap`)
-    /// allocated ahead of `encodeAppendContext` in `verifyCommitAndDraftNextTree`.
-    pub fn planDf21SyncWave1GatherBytes(n_full: u32, qsa_hd: u32, num_taps: usize, hidden_size: u32) u64 {
+    /// What a DFlash2 commit holds in the scratch arena when it appends the accepted rows, in `verifyCommitAndDraftNextTree`
+    /// and in `executeCommitFastPath`: the replay on oQ4e, the gathered index keys and taps, and the pooling of the keys.
+    pub fn planDFlash2CommitBytes(cfg: config.Config, active_route: route.ActiveRoute, gdn_layers: u32, full_layers: u32, df2_cfg: drafter_dflash2.DFlash2Config) u64 {
         var cur = drafter_dflash2.ScratchCursor.initPlan();
-        const active_i: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
-        for (0..n_full) |_| {
-            _ = cur.allocTensor(&.{ active_i, @intCast(qsa_hd) }, .bfloat16) catch unreachable;
+        const rows: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
+        const hd: i32 = @intCast(@max(cfg.qsa.head_dim, 128));
+        const ratio: i32 = @intCast(@max(cfg.qsa.compress_ratio, 1));
+        const blocks: i32 = @max(@divTrunc(ratio - 1 + rows, ratio), 1);
+        if (active_route == .oq4e) for (0..gdn_layers) |_| {
+            _ = cur.allocTensor(&.{ rows, 4096 }, .bfloat16) catch unreachable;
+        };
+        for (0..full_layers) |_| {
+            _ = cur.allocTensor(&.{ rows, hd }, .bfloat16) catch unreachable; // gathered keys
+            _ = cur.allocTensor(&.{ ratio - 1 + rows, hd }, .bfloat16) catch unreachable; // with the tail in front
+            // The pooling without the joined kernel.
+            _ = cur.allocTensor(&.{ blocks, ratio, hd }, .float32) catch unreachable;
+            _ = cur.allocTensor(&.{ blocks, hd }, .float32) catch unreachable;
+            for (0..3) |_| _ = cur.allocTensor(&.{ blocks, hd }, .bfloat16) catch unreachable;
         }
-        for (0..num_taps) |_| {
-            _ = cur.allocTensor(&.{ active_i, @intCast(hidden_size) }, .bfloat16) catch unreachable;
+        for (0..df2_cfg.num_target_layers) |_| {
+            _ = cur.allocTensor(&.{ rows, @intCast(df2_cfg.hidden_size) }, .bfloat16) catch unreachable;
         }
         return cur.high_water;
     }
@@ -6106,13 +5974,13 @@ pub const MetalExecutor = struct {
         self: *const MetalExecutor,
         slot: u32,
         tree: *const spec_tree.SpecTree,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         rem_budget: u32,
         max_tokens_rem: u32,
         host_has_model_mask: bool,
     ) ExecutorError!void {
         if (rem_budget == 0 or max_tokens_rem == 0) return error.InvalidShape;
-        if (!self.canVerifyCommitAndDraftNextTree(slot, tree, eos_tokens.len, host_has_model_mask)) {
+        if (!self.canVerifyCommitAndDraftNextTree(slot, tree, end_tokens.len, host_has_model_mask)) {
             return error.VerifyUnsupported;
         }
     }
@@ -6126,7 +5994,7 @@ pub const MetalExecutor = struct {
         self: *MetalExecutor,
         slot: u32,
         tree: *const spec_tree.SpecTree,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         rem_budget: u32,
         max_tokens_rem: u32,
         think_end_tok: u32,
@@ -6140,7 +6008,7 @@ pub const MetalExecutor = struct {
         try self.validateVerifyCommitAndDraftNextTree(
             slot,
             tree,
-            eos_tokens,
+            end_tokens,
             rem_budget,
             max_tokens_rem,
             host_has_model_mask,
@@ -6210,9 +6078,7 @@ pub const MetalExecutor = struct {
             vis[i] = @intCast(tree.tokens[i]);
             vis[8 + i] = @intCast(tree.parents[i]);
         }
-        for (eos_tokens, 0..) |et, ei| {
-            vis[16 + ei] = @intCast(et);
-        }
+        @memcpy(vis[16..][0..end_tokens.len], end_tokens);
 
         const verify_nonfinite = try scratch.allocTensor(&.{1}, .uint32);
         verify_nonfinite.hostSlice(u32).?[0] = 0;
@@ -6328,7 +6194,7 @@ pub const MetalExecutor = struct {
             .out_meta = out_meta,
             .active_len = m_verify,
             .vocab_size = self.cfg.vocab_size,
-            .n_eos = @intCast(eos_tokens.len),
+            .n_eos = @intCast(end_tokens.len),
             .rem_budget = rem_budget,
             .max_tokens_rem = max_tokens_rem,
             .think_end_tok = think_end_tok,
@@ -6639,7 +6505,7 @@ pub const MetalExecutor = struct {
                     @intCast(k_sel),
                     eff_budget,
                     sel_cfg.calib,
-                    eos_tokens,
+                    end_tokens,
                 );
                 self.fused_commit_draft_rounds += 1;
             }
@@ -6672,7 +6538,7 @@ pub const MetalExecutor = struct {
         accepted_path_opt: ?[]const u32,
         next_root_token: u32,
         next_max_draft: u32,
-        stop_tokens: []const u32,
+        end_tokens: []const i32,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
@@ -6683,7 +6549,7 @@ pub const MetalExecutor = struct {
 
         if (vc.dflash2_num_taps == 0) {
             try self.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path_opt, ple_ngram, telemetry);
-            return self.draftSpeculativeTree(slot, next_root_token, next_max_draft, stop_tokens, telemetry);
+            return self.draftSpeculativeTree(slot, next_root_token, next_max_draft, end_tokens, telemetry);
         }
 
         const k_commit: u32 = accepted + 1;
@@ -6710,7 +6576,7 @@ pub const MetalExecutor = struct {
             .{ .dflash2_tree = .{
                 .root_token = next_root_token,
                 .max_draft = next_max_draft,
-                .stop_tokens = stop_tokens,
+                .end_tokens = end_tokens,
             } },
             ple_ngram,
             telemetry,
@@ -7025,7 +6891,7 @@ pub const MetalExecutor = struct {
         accepted_path_opt: ?[]const u32,
         next_root_token: u32,
         next_max_draft: u32,
-        eos_ids: []const u32,
+        end_tokens: []const i32,
         allow_lazy_predraft: bool,
         out_next_draft_len: usize,
         out_next_verify_argmax_len: usize,
@@ -7154,10 +7020,12 @@ pub const MetalExecutor = struct {
         var preview_mtp = ms_live.*;
         preview_mtp.applyCursorState(pred_mtp_cur);
 
-        const next_lazy_eligible = allow_lazy_predraft and
+        // The GPU decides on the whole list of end tokens, or the round is not drafted ahead.
+        const draft_ahead = allow_lazy_predraft and end_tokens.len <= spec_decode.MAX_LAZY_EOS_IDS;
+        const next_lazy_eligible = draft_ahead and
             drafter_mtp.canUseSparseLazyMtpPreDraft(self.cfg, self.active_route, &self.weights, &preview_mtp, m_verify, cap);
         if (!matches_pending and !next_lazy_eligible) {
-            if (allow_lazy_predraft and preview_mtp.head_seq_offset >= self.cfg.qsa.budget + ratio) {
+            if (draft_ahead and preview_mtp.head_seq_offset >= self.cfg.qsa.budget + ratio) {
                 self.mtp_lazy_boundary_refused += 1;
             }
             self.discardPendingMtpLazyAll();
@@ -7452,9 +7320,7 @@ pub const MetalExecutor = struct {
             next_mtp.applyCursorState(mtp_commit_cursor);
             const draft_arena = &self.mtp_draft_arenas[cur_bank_idx].?;
             try draft_arena.reset();
-            const n_eos: u32 = @intCast(@min(eos_ids.len, spec_decode.MAX_LAZY_EOS_IDS));
-            const eos_dst = cur_bank.eos_ids.hostSlice(u32).?;
-            for (0..n_eos) |ei| eos_dst[ei] = eos_ids[ei];
+            @memcpy(cur_bank.eos_ids.hostSlice(u32).?[0..end_tokens.len], @as([]const u32, @ptrCast(end_tokens)));
             cur_bank.draft_nonfinite.hostSlice(u32).?[0] = 0;
 
             var d_step = try gpu_step.StepScope.begin(&self.ctx, draft_arena);
@@ -7500,7 +7366,7 @@ pub const MetalExecutor = struct {
                 src_bank.draft_ids,
                 cur_bank.verify_argmax,
                 cur_bank.verify_nonfinite,
-                n_eos,
+                @intCast(end_tokens.len),
                 m_verify,
                 cap,
                 logits_row0,
@@ -7520,14 +7386,10 @@ pub const MetalExecutor = struct {
                 .p0_at_submit = next_mtp.head_seq_offset,
                 .base_pos_at_submit = next_kv_pos,
             };
-        } else if (allow_lazy_predraft and preview_mtp.head_seq_offset >= self.cfg.qsa.budget + ratio) {
+        } else if (draft_ahead and preview_mtp.head_seq_offset >= self.cfg.qsa.budget + ratio) {
             self.mtp_lazy_boundary_refused += 1;
         }
         if (is_keep) self.mtp_lazy_kept += 1;
-
-        var sub_eos_buf: [spec_decode.MAX_LAZY_EOS_IDS]u32 = @splat(0);
-        const sub_n_eos: u32 = @intCast(@min(eos_ids.len, spec_decode.MAX_LAZY_EOS_IDS));
-        for (0..sub_n_eos) |ei| sub_eos_buf[ei] = eos_ids[ei];
 
         return .{
             .slot = slot,
@@ -7542,8 +7404,7 @@ pub const MetalExecutor = struct {
             .n_full = n_full,
             .pending_nb = pending_nb,
             .pending_tl = pending_tl,
-            .eos_buf = sub_eos_buf,
-            .n_eos = sub_n_eos,
+            .end_tokens = end_tokens,
             .ple_conv_committed = ple_conv_committed,
             .mtp_commit_cursor = mtp_commit_cursor,
             .verify_meta = verify_meta,
@@ -7669,7 +7530,7 @@ pub const MetalExecutor = struct {
                 sub.root_token,
                 out_next_draft[0..sub.n_draft],
                 out_next_verify_argmax[0..m_verify],
-                sub.eos_buf[0..sub.n_eos],
+                sub.end_tokens,
             )) |exp_v| {
                 nl.has_expected_verdict = true;
                 nl.expected_accepted = exp_v.accepted;
@@ -7714,7 +7575,7 @@ pub const MetalExecutor = struct {
         accepted_path_opt: ?[]const u32,
         next_root_token: u32,
         next_max_draft: u32,
-        eos_ids: []const u32,
+        end_tokens: []const i32,
         allow_lazy_predraft: bool,
         out_next_draft: []u32,
         out_next_verify_argmax: []u32,
@@ -7728,7 +7589,7 @@ pub const MetalExecutor = struct {
             accepted_path_opt,
             next_root_token,
             next_max_draft,
-            eos_ids,
+            end_tokens,
             allow_lazy_predraft,
             out_next_draft.len,
             out_next_verify_argmax.len,
@@ -7762,7 +7623,7 @@ pub const MetalExecutor = struct {
         dflash2_tree: struct {
             root_token: u32,
             max_draft: u32,
-            stop_tokens: []const u32,
+            end_tokens: []const i32,
         },
         mtp_chain: struct {
             root_token: u32,
@@ -8919,7 +8780,7 @@ pub const MetalExecutor = struct {
                         @intCast(sn.k_sel),
                         eff_budget,
                         sel_cfg.calib,
-                        dt.stop_tokens,
+                        dt.end_tokens,
                     );
                     const t_tree1_ns = gpu_step.monotonicNowNs();
                     const cpu_tree_ms = gpu_step.elapsedMs(t_tree0_ns, t_tree1_ns);
