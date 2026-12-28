@@ -1534,8 +1534,16 @@ pub const Qwen4EngineRuntime = struct {
         }
         stats.rounds += 1;
         var d_logits: ?[]const f32 = null;
+        var best_val: [1]f32 = undefined;
+        var best_id: [1]i32 = undefined;
+        // As in plain decode: for a greedy token the GPU picks it, and no logits come to the host.
+        const on_gpu = vtable_mod.supportsGpuTopK(self.model_handle) and
+            gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size) == 1;
         const t_plain0 = nowNs();
-        const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
+        const dv = if (on_gpu)
+            vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, 1, &best_val, &best_id)
+        else
+            vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
         if (!dv.isOk()) {
             if (!clear_pending_plan) {
                 if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
@@ -1549,7 +1557,7 @@ pub const Qwen4EngineRuntime = struct {
             }
             return .{ .stopped = .cancelled };
         }
-        const t1 = forced_tok orelse self.sampleNextToken(d_logits, req.sampling, rng);
+        const t1: u32 = forced_tok orelse if (on_gpu) @intCast(best_id[0]) else self.sampleNextToken(d_logits, req.sampling, rng);
         if (round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
@@ -1926,7 +1934,7 @@ pub const Qwen4EngineRuntime = struct {
                     var depth_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                     var tot_draft_ns: u64 = 0;
                     var tot_verify_ns: u64 = 0;
-                    var tot_verify_gpu_ns: u64 = 0;
+                    var tot_verify_gpu_ms: f64 = 0;
                     var tot_verify_cpu_ns: u64 = 0;
                     var tot_vis_rows: u64 = 0;
                     var tot_chain_ns: u64 = 0;
@@ -1981,6 +1989,7 @@ pub const Qwen4EngineRuntime = struct {
                         len: u32 = 0,
                         root_token: u32 = 0,
                     };
+                    const ple_wait_before = vtable_mod.pleCacheStats(self.model_handle).wait_ns;
                     const lazy_before = vtable_mod.mtpLazyStats(self.model_handle);
                     defer vtable_mod.discardPendingMtpLazyForSlot(self.model_handle, slot);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
@@ -2164,58 +2173,28 @@ pub const Qwen4EngineRuntime = struct {
                                 emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft packLinearRound failed"));
                                 return;
                             };
-                            if (use_chained_greedy) {
-                                const t_vr0 = nowNs();
-                                const vv = vtable_mod.verifySpeculativeTree(
-                                    self.model_handle,
-                                    slot,
-                                    &cur_tree,
-                                    &target_argmax,
-                                );
-                                const vr_dt = nowNs() -| t_vr0;
-                                copy_verify_ns = vr_dt;
-                                tot_verify_ns += vr_dt;
-                                tot_verify_gpu_ns += vr_dt;
-                                if (!vv.isOk()) {
-                                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                    qd_sess.abortRound(packed_round.round);
-                                    emitFinished(req.sink, req.id, .failed, &stats, vv);
-                                    return;
-                                }
-                                if (req.cancelled.load(.acquire)) {
-                                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                    qd_sess.abortRound(packed_round.round);
-                                    finish_reason = .cancelled;
-                                    break;
-                                }
-                            } else {
-                                var v_logits: [spec_decode.MAX_VERIFY_TOKENS]?[]const f32 = @splat(null);
-                                const t_vr0 = nowNs();
-                                const vv = vtable_mod.verifyLinearSlice(
-                                    self.model_handle,
-                                    slot,
-                                    cur_root,
-                                    Span(u32).of(draft_buf[0..n_draft]),
-                                    &v_logits,
-                                );
-                                const vr_dt = nowNs() -| t_vr0;
-                                copy_verify_ns = vr_dt;
-                                tot_verify_ns += vr_dt;
-                                if (!vv.isOk()) {
-                                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                    qd_sess.abortRound(packed_round.round);
-                                    emitFinished(req.sink, req.id, .failed, &stats, vv);
-                                    return;
-                                }
-                                if (req.cancelled.load(.acquire)) {
-                                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
-                                    qd_sess.abortRound(packed_round.round);
-                                    finish_reason = .cancelled;
-                                    break;
-                                }
-                                for (0..packed_round.len) |vi| {
-                                    target_argmax[vi] = self.sampleNextToken(v_logits[vi], req.sampling, &rng);
-                                }
+                            const t_vr0 = nowNs();
+                            const vv = vtable_mod.verifySpeculativeTree(
+                                self.model_handle,
+                                slot,
+                                &cur_tree,
+                                &target_argmax,
+                            );
+                            const vr_dt = nowNs() -| t_vr0;
+                            copy_verify_ns = vr_dt;
+                            tot_verify_ns += vr_dt;
+                            if (!vv.isOk()) {
+                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                                qd_sess.abortRound(packed_round.round);
+                                emitFinished(req.sink, req.id, .failed, &stats, vv);
+                                return;
+                            }
+                            tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
+                            if (req.cancelled.load(.acquire)) {
+                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                                qd_sess.abortRound(packed_round.round);
+                                finish_reason = .cancelled;
+                                break;
                             }
                             copy_rounds += 1;
                         } else if (use_selector_tree) {
@@ -2298,7 +2277,7 @@ pub const Qwen4EngineRuntime = struct {
                                 );
                             const vr_dt = nowNs() -| t_vr0;
                             tot_verify_ns += vr_dt;
-                            tot_verify_gpu_ns += vr_dt;
+                            tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
                             if (!vv.isOk()) {
                                 qd_sess.abortRound(packed_round.round);
                                 emitFinished(req.sink, req.id, .failed, &stats, vv);
@@ -2356,62 +2335,33 @@ pub const Qwen4EngineRuntime = struct {
                                 emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft packTrees failed"));
                                 return;
                             };
-                            if (use_chained_greedy) {
-                                cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
-                                    qd_sess.abortRound(packed_round.round);
-                                    emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "SpecTree.fromLinearChain failed"));
-                                    return;
-                                };
-                                has_cur_tree = true;
-                                const t_vr0 = nowNs();
-                                const vv = vtable_mod.verifySpeculativeTree(
-                                    self.model_handle,
-                                    slot,
-                                    &cur_tree,
-                                    &target_argmax,
-                                );
-                                const vr_dt = nowNs() -| t_vr0;
-                                tot_verify_ns += vr_dt;
-                                tot_verify_gpu_ns += vr_dt;
-                                if (!vv.isOk()) {
-                                    qd_sess.abortRound(packed_round.round);
-                                    emitFinished(req.sink, req.id, .failed, &stats, vv);
-                                    return;
-                                }
-                                if (req.cancelled.load(.acquire)) {
-                                    qd_sess.abortRound(packed_round.round);
-                                    finish_reason = .cancelled;
-                                    break;
-                                }
-                            } else {
-                                var v_logits: [spec_decode.MAX_VERIFY_TOKENS]?[]const f32 = @splat(null);
-                                const t_vr0 = nowNs();
-                                const vv = vtable_mod.verifyLinearSlice(
-                                    self.model_handle,
-                                    slot,
-                                    cur_root,
-                                    Span(u32).of(draft_buf[0..n_draft]),
-                                    &v_logits,
-                                );
-                                const vr_dt = nowNs() -| t_vr0;
-                                tot_verify_ns += vr_dt;
-                                tot_verify_gpu_ns += vr_dt;
-                                if (!vv.isOk()) {
-                                    qd_sess.abortRound(packed_round.round);
-                                    emitFinished(req.sink, req.id, .failed, &stats, vv);
-                                    return;
-                                }
-                                if (req.cancelled.load(.acquire)) {
-                                    qd_sess.abortRound(packed_round.round);
-                                    finish_reason = .cancelled;
-                                    break;
-                                }
-                                for (0..packed_round.len) |vi| {
-                                    target_argmax[vi] = self.sampleNextToken(v_logits[vi], req.sampling, &rng);
-                                }
-                                if (n_draft == pre_draft.len) {
-                                    vtable_mod.observeMtpRound(self.model_handle, kv_pos, n_draft, pre_draft.commit_ms + msSince(t_vr0));
-                                }
+                            cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
+                                qd_sess.abortRound(packed_round.round);
+                                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "SpecTree.fromLinearChain failed"));
+                                return;
+                            };
+                            has_cur_tree = true;
+                            const t_vr0 = nowNs();
+                            const vv = vtable_mod.verifySpeculativeTree(
+                                self.model_handle,
+                                slot,
+                                &cur_tree,
+                                &target_argmax,
+                            );
+                            tot_verify_ns += nowNs() -| t_vr0;
+                            if (!vv.isOk()) {
+                                qd_sess.abortRound(packed_round.round);
+                                emitFinished(req.sink, req.id, .failed, &stats, vv);
+                                return;
+                            }
+                            tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
+                            if (n_draft == pre_draft.len) {
+                                vtable_mod.observeMtpRound(self.model_handle, kv_pos, n_draft, pre_draft.commit_ms + msSince(t_vr0));
+                            }
+                            if (req.cancelled.load(.acquire)) {
+                                qd_sess.abortRound(packed_round.round);
+                                finish_reason = .cancelled;
+                                break;
                             }
                         } else if (use_chained_greedy) {
                             // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
@@ -2494,14 +2444,18 @@ pub const Qwen4EngineRuntime = struct {
                                 return;
                             };
 
-                            var v_logits: [spec_decode.MAX_VERIFY_TOKENS]?[]const f32 = @splat(null);
+                            cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
+                                qd_sess.abortRound(packed_round.round);
+                                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "SpecTree.fromLinearChain failed"));
+                                return;
+                            };
+                            has_cur_tree = true;
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.verifyLinearSlice(
+                            const vv = vtable_mod.verifySpeculativeTree(
                                 self.model_handle,
                                 slot,
-                                cur_root,
-                                Span(u32).of(draft_buf[0..n_draft]),
-                                &v_logits,
+                                &cur_tree,
+                                &target_argmax,
                             );
                             tot_verify_ns += nowNs() -| t_vr0;
                             if (!vv.isOk()) {
@@ -2509,14 +2463,11 @@ pub const Qwen4EngineRuntime = struct {
                                 emitFinished(req.sink, req.id, .failed, &stats, vv);
                                 return;
                             }
+                            tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
                             if (req.cancelled.load(.acquire)) {
                                 qd_sess.abortRound(packed_round.round);
                                 finish_reason = .cancelled;
                                 break;
-                            }
-
-                            for (0..packed_round.len) |vi| {
-                                target_argmax[vi] = self.sampleNextToken(v_logits[vi], req.sampling, &rng);
                             }
                         }
                         var eval_target = target_argmax;
@@ -2884,7 +2835,7 @@ pub const Qwen4EngineRuntime = struct {
                         const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
                         const avg_draft_ms = @as(f64, @floatFromInt(tot_draft_ns)) / 1.0e6 / denom;
                         const avg_verify_ms = @as(f64, @floatFromInt(tot_verify_ns)) / 1.0e6 / denom;
-                        const avg_ver_gpu_ms = @as(f64, @floatFromInt(tot_verify_gpu_ns)) / 1.0e6 / denom;
+                        const avg_ver_gpu_ms = tot_verify_gpu_ms / denom;
                         const avg_ver_cpu_ms = @as(f64, @floatFromInt(tot_verify_cpu_ns)) / 1.0e6 / denom;
                         const avg_vis_rows = @as(f64, @floatFromInt(tot_vis_rows)) / denom;
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
@@ -2907,7 +2858,7 @@ pub const Qwen4EngineRuntime = struct {
                             .{ depth_hist[0], depth_hist[1], depth_hist[2], depth_hist[3], depth_hist[4], depth_hist[5], depth_hist[6], depth_hist[7] },
                         ) catch "";
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} copy_rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d} depth_hist=[{s}] lazy_built={d} lazy_kept={d} lazy_kept_pct={d:.1} lazy_refused={d}\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} copy_rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d} avg_ple_wait_ms={d:.2} depth_hist=[{s}] lazy_built={d} lazy_kept={d} lazy_kept_pct={d:.1} lazy_refused={d}\n",
                             .{
                                 stats.specModeSlice(),
                                 stats.rounds,
@@ -2934,6 +2885,7 @@ pub const Qwen4EngineRuntime = struct {
                                 acc_hist[7],
                                 ple_now.hits -| ple_before.hits,
                                 ple_now.misses -| ple_before.misses,
+                                @as(f64, @floatFromInt(ple_now.wait_ns -| ple_wait_before)) / 1.0e6 / denom,
                                 depth_s,
                                 req_lazy_built,
                                 req_lazy_kept,

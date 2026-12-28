@@ -533,6 +533,13 @@ pub fn pleCacheStats(model: *anyopaque) ple_storage.PleCacheStats {
     return if (h.gpu) |*g| g.pleCacheStats() else .{};
 }
 
+/// The GPU time of the last step, for the round summary.
+pub fn lastStepGpuMs(model: *anyopaque) f64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return 0;
+    return if (gpu.last_receipt) |r| r.gpu_elapsed_ms else 0;
+}
+
 /// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits` / `prefillAllLogits`).
 pub fn supportsPromptLogprobs(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
