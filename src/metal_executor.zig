@@ -4713,6 +4713,22 @@ pub const MetalExecutor = struct {
             self.resetSlotState(slot);
             _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
             var root: u32 = 10 % vocab_mod;
+            if (self.usesCachedPle()) {
+                // The host reads the PLE rows of the drafts, so the server checks them in a second command buffer.
+                if (try self.draftStep(slot, root, @intCast(k), d_buf[0..k]) != k) return error.VerifyUnsupported;
+                _ = try self.verifyLinearChain(slot, root, d_buf[0..k], ple_ngram, &tel);
+                for (0..REPS + 1) |rep| {
+                    const committed = [_]u32{root};
+                    root = d_buf[0];
+                    const t0 = gpu_step.monotonicNowNs();
+                    const n = try self.commitAndDraftNextMtp(slot, 0, &committed, null, root, @intCast(k), d_buf[0..k], ple_ngram, &tel);
+                    if (n != k) return error.VerifyUnsupported;
+                    _ = try self.verifyLinearChain(slot, root, d_buf[0..k], ple_ngram, &tel);
+                    const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+                    if (rep > 0 and std.math.isFinite(ms) and ms > 0) drafts[k] = @min(drafts[k], ms);
+                }
+                continue;
+            }
             const first = try self.runGreedySpeculativeRound(slot, root, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel);
             if (first.n_draft != k) return error.VerifyUnsupported;
             for (0..REPS + 1) |rep| {

@@ -1956,6 +1956,8 @@ pub const Qwen4EngineRuntime = struct {
                         tokens: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0),
                         len: u32 = 0,
                         root_token: u32 = 0,
+                        /// The time of the commit that made these drafts, a part of their round.
+                        commit_ms: f32 = 0,
                     };
                     const PendingMtpVerified = struct {
                         tokens: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0),
@@ -2389,6 +2391,9 @@ pub const Qwen4EngineRuntime = struct {
                                 for (0..packed_round.len) |vi| {
                                     target_argmax[vi] = self.sampleNextToken(v_logits[vi], req.sampling, &rng);
                                 }
+                                if (n_draft == pre_draft.len) {
+                                    vtable_mod.observeMtpRound(self.model_handle, kv_pos, n_draft, pre_draft.commit_ms + msSince(t_vr0));
+                                }
                             }
                         } else if (use_chained_greedy) {
                             // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
@@ -2768,6 +2773,7 @@ pub const Qwen4EngineRuntime = struct {
                                     .tokens = next_mtp_buf,
                                     .len = next_mtp_n,
                                     .root_token = next_root,
+                                    .commit_ms = msSince(t_cm0),
                                 };
                                 fused_commit_draft_rounds += 1;
                             } else {
