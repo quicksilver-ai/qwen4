@@ -3456,6 +3456,48 @@ pub fn computeExecutorScratchBytesFull(
     drafter_chained_bytes: u64,
     prefill_router: route.PrefillRouter,
 ) u64 {
+    return computeExecutorScratchBytesFullWithVerifyStage(
+        cfg,
+        active_route,
+        context_window,
+        max_prefill_chunk,
+        max_step_tokens,
+        gdn_hv,
+        gdn_hk,
+        gdn_dk,
+        sh_inter,
+        ple_emb_dim,
+        ple_k_size,
+        has_ple,
+        ple_n_heads,
+        fast_caps,
+        drafter_standalone_bytes,
+        drafter_chained_bytes,
+        prefill_router,
+        0,
+    );
+}
+
+pub fn computeExecutorScratchBytesFullWithVerifyStage(
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    context_window: u32,
+    max_prefill_chunk: u32,
+    max_step_tokens: u32,
+    gdn_hv: u32,
+    gdn_hk: u32,
+    gdn_dk: u32,
+    sh_inter: u32,
+    ple_emb_dim: u32,
+    ple_k_size: u32,
+    has_ple: bool,
+    ple_n_heads: u32,
+    fast_caps: FastWeightCaps,
+    drafter_standalone_bytes: u64,
+    drafter_chained_bytes: u64,
+    prefill_router: route.PrefillRouter,
+    verify_stage_bytes: u64,
+) u64 {
     const kv_cap: u32 = @max(context_window, max_prefill_chunk);
     const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
     const qsa_nb: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, 16);
@@ -3515,8 +3557,18 @@ pub fn computeExecutorScratchBytesFull(
         @max(prefill_bytes, verify_bytes),
         @max(@max(decode_bytes, verify8_bytes), @max(sub_unpack_bytes, router_splitk_bytes)),
     );
+    const verify8_with_stage_bytes: u64 = if (verify_stage_bytes > 0)
+        alignUp4096(verify_stage_bytes + verify8_bytes)
+    else
+        0;
     const mtp_obs_peak = @max(prefill_mtp_observe_bytes, sub_unpack_mtp_observe_bytes);
-    const peak_bytes = @max(trunk_peak, @max(@max(alignUp4096(drafter_standalone_bytes), verify8_chained_bytes), mtp_obs_peak));
+    const peak_bytes = @max(
+        trunk_peak,
+        @max(
+            @max(alignUp4096(drafter_standalone_bytes), verify8_chained_bytes),
+            @max(mtp_obs_peak, verify8_with_stage_bytes),
+        ),
+    );
     return alignUp4096(peak_bytes + 16 * 1024 * 1024);
 }
 

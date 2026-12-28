@@ -214,6 +214,8 @@ pub const Qwen4EngineRuntime = struct {
     last_fused_commit_draft_rounds: std.atomic.Value(u64) = .init(0),
     last_fused_mtp_verify_consumed_rounds: std.atomic.Value(u64) = .init(0),
     last_copy_rounds: std.atomic.Value(u64) = .init(0),
+    last_df2_1sync_rounds: std.atomic.Value(u64) = .init(0),
+    disable_df2_1sync_for_test: std.atomic.Value(bool) = .init(false),
     last_plain_pipelined_steps: std.atomic.Value(u64) = .init(0),
     last_plain_discarded_steps: std.atomic.Value(u64) = .init(0),
     test_before_commit_hook: ?TestBeforeCommitHook = null,
@@ -1988,6 +1990,7 @@ pub const Qwen4EngineRuntime = struct {
                     var fused_commit_draft_rounds: u64 = 0;
                     var fused_mtp_verify_consumed_rounds: u64 = 0;
                     var copy_rounds: u64 = 0;
+                    var df2_1sync_rounds: u64 = 0;
                     var spec_rounds: u64 = 0;
                     const trace_rounds = blk_tr: {
                         const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_ROUND_TRACE") orelse break :blk_tr false;
@@ -2200,6 +2203,7 @@ pub const Qwen4EngineRuntime = struct {
                         var stoch_topk_vals: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]f32 = undefined;
                         var stoch_topk_ids: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]i32 = undefined;
                         var copy_verify_ns: u64 = 0;
+                        var df2_1sync_res_opt: ?vtable_mod.VerifyCommitAndDraftTreeResult = null;
 
                         if (is_copy_round) {
                             // Zero-draft-cost prompt-lookup `.copy` verify path: packs the linear
@@ -2282,7 +2286,7 @@ pub const Qwen4EngineRuntime = struct {
                         } else if (use_selector_tree) {
                             // Branching-tree DFlash2 selector path:
                             // Round 0 runs standalone `draftSpeculativeTree`; Round N+1 consumes the tree
-                            // already drafted inside Round N's fused `commitAndDraftNextTree` CB (2 CBs/round).
+                            // already drafted inside Round N's fused commit+draft or 1-sync round.
                             if (next_tree_opt) |nt| {
                                 cur_tree = nt;
                                 next_tree_opt = null;
@@ -2333,42 +2337,107 @@ pub const Qwen4EngineRuntime = struct {
                                 emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft packTreeRound failed"));
                                 return;
                             };
-                            const t_vr0 = nowNs();
-                            const vv = if (use_gpu_topk_spec)
-                                vtable_mod.verifySpeculativeTreeTopK(
+                            const has_before_commit_hook: bool = if (comptime @import("builtin").is_test) blk_hk: {
+                                self.mu.lockUncancelable(io);
+                                const hk = self.test_before_commit_hook != null;
+                                self.mu.unlock(io);
+                                break :blk_hk hk;
+                            } else false;
+                            const host_has_model_mask = self.model_suppress_mask != null;
+                            const can_df2_1sync =
+                                !is_stochastic_spec and
+                                !use_gpu_topk_spec and
+                                forced_toks.items.len == 0 and
+                                !tg_state.isForcing() and
+                                !has_before_commit_hook and
+                                !req.cancelled.load(.acquire) and
+                                !self.disable_df2_1sync_for_test.load(.acquire) and
+                                vtable_mod.supportsVerifyCommitAndDraftNextTree(
                                     self.model_handle,
                                     slot,
                                     &cur_tree,
-                                    req.sampling.top_k,
-                                    &stoch_topk_vals,
-                                    &stoch_topk_ids,
-                                )
-                            else if (is_stochastic_spec)
-                                vtable_mod.verifySpeculativeTreeLogits(
-                                    self.model_handle,
-                                    slot,
-                                    &cur_tree,
-                                    &stoch_v_logits,
-                                )
-                            else
-                                vtable_mod.verifySpeculativeTree(
-                                    self.model_handle,
-                                    slot,
-                                    &cur_tree,
-                                    &target_argmax,
+                                    req.eos.len,
+                                    host_has_model_mask,
                                 );
-                            const vr_dt = nowNs() -| t_vr0;
-                            tot_verify_ns += vr_dt;
-                            tot_verify_gpu_ns += vr_dt;
-                            if (!vv.isOk()) {
-                                qd_sess.abortRound(packed_round.round);
-                                emitFinished(req.sink, req.id, .failed, &stats, vv);
-                                return;
-                            }
-                            if (req.cancelled.load(.acquire)) {
-                                qd_sess.abortRound(packed_round.round);
-                                finish_reason = .cancelled;
-                                break;
+                            if (can_df2_1sync) {
+                                const max_possible_kv: u32 = kv_pos + @as(u32, cur_tree.len);
+                                const df2_cap = vtable_mod.dflash2DraftCount(self.model_handle);
+                                const min_next_d_lim = nextSpecDraftLimit(
+                                    emitted + @as(u32, cur_tree.len),
+                                    req.max_tokens,
+                                    max_possible_kv,
+                                    ctx_win,
+                                    self.maxDraftAt(max_possible_kv),
+                                );
+                                const next_max_draft_1sync: u32 = if (df2_cap > 0 and
+                                    min_next_d_lim >= df2_cap and
+                                    self.maxDraftAt(kv_pos + 1) == self.maxDraftAt(max_possible_kv))
+                                    df2_cap
+                                else
+                                    0;
+                                const think_end_arg: u32 = if (tg_state.waitingForThinkEnd()) tg_state.think_end else no_token;
+                                var vcd_res: vtable_mod.VerifyCommitAndDraftTreeResult = undefined;
+                                const t_vr0 = nowNs();
+                                const vv = vtable_mod.verifyCommitAndDraftNextTree(
+                                    self.model_handle,
+                                    slot,
+                                    &cur_tree,
+                                    req.eos,
+                                    rem,
+                                    req.max_tokens - emitted,
+                                    think_end_arg,
+                                    next_max_draft_1sync,
+                                    host_has_model_mask,
+                                    &vcd_res,
+                                );
+                                const vr_dt = nowNs() -| t_vr0;
+                                tot_verify_ns += vr_dt;
+                                tot_verify_gpu_ns += vr_dt;
+                                if (!vv.isOk()) {
+                                    qd_sess.abortRound(packed_round.round);
+                                    emitFinished(req.sink, req.id, .failed, &stats, vv);
+                                    return;
+                                }
+                                @memcpy(target_argmax[0..packed_round.len], vcd_res.verify_argmax[0..packed_round.len]);
+                                df2_1sync_res_opt = vcd_res;
+                            } else {
+                                const t_vr0 = nowNs();
+                                const vv = if (use_gpu_topk_spec)
+                                    vtable_mod.verifySpeculativeTreeTopK(
+                                        self.model_handle,
+                                        slot,
+                                        &cur_tree,
+                                        req.sampling.top_k,
+                                        &stoch_topk_vals,
+                                        &stoch_topk_ids,
+                                    )
+                                else if (is_stochastic_spec)
+                                    vtable_mod.verifySpeculativeTreeLogits(
+                                        self.model_handle,
+                                        slot,
+                                        &cur_tree,
+                                        &stoch_v_logits,
+                                    )
+                                else
+                                    vtable_mod.verifySpeculativeTree(
+                                        self.model_handle,
+                                        slot,
+                                        &cur_tree,
+                                        &target_argmax,
+                                    );
+                                const vr_dt = nowNs() -| t_vr0;
+                                tot_verify_ns += vr_dt;
+                                tot_verify_gpu_ns += vr_dt;
+                                if (!vv.isOk()) {
+                                    qd_sess.abortRound(packed_round.round);
+                                    emitFinished(req.sink, req.id, .failed, &stats, vv);
+                                    return;
+                                }
+                                if (req.cancelled.load(.acquire)) {
+                                    qd_sess.abortRound(packed_round.round);
+                                    finish_reason = .cancelled;
+                                    break;
+                                }
                             }
                         } else if (next_mtp_verified_opt != null and
                             next_mtp_verified_opt.?.root_token == cur_root and
@@ -2735,7 +2804,7 @@ pub const Qwen4EngineRuntime = struct {
                             self.mu.unlock(io);
                             if (hook) |fn_ptr| fn_ptr(hctx, req.id);
                         }
-                        if (req.cancelled.load(.acquire)) {
+                        if (df2_1sync_res_opt == null and req.cancelled.load(.acquire)) {
                             if (round_sess_opt) |*rs| rs.clearPendingPlan();
                             qd_sess.abortRound(packed_round.round);
                             next_tree_opt = null;
@@ -2774,11 +2843,41 @@ pub const Qwen4EngineRuntime = struct {
                         }
 
                         // Commit GPU 4 subsystems atomically first (fusing Round N+1 DFlash2 tree, or
-                        // 1-sync greedy MTP draft+verify, or sampled/cached-PLE MTP draft), then commit
+                        // consuming an already-committed 1-sync greedy DFlash2 result, or 1-sync greedy
+                        // MTP draft+verify, or sampled/cached-PLE MTP draft), then commit
                         // `quickdraft.BatchDraftPool`.
                         var copy_round_ms: f32 = 0.0;
                         const t_cm0 = nowNs();
-                        const cv = if (will_continue_tree) blk_cm: {
+                        const cv = if (df2_1sync_res_opt) |vcd| blk_cm: {
+                            next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
+                            const gpu_cpu_ok =
+                                vcd.k_commit == verdict.k_commit and
+                                vcd.bonus_token == verdict.bonus_token and
+                                vcd.stopped_on_eos == verdict.stopped_on_eos and
+                                vcd.emitted_len == verdict.emitted_len and
+                                std.mem.eql(u32, verdict.acceptedPathSlice(), vcd.accepted_path[0..vcd.k_commit]);
+                            if (!gpu_cpu_ok) {
+                                next_tree_opt = null;
+                                break :blk_cm Verdict.refuse(.failed, "df2 1sync gpu/cpu verdict mismatch");
+                            }
+                            df2_1sync_rounds += 1;
+                            if (will_continue_tree) {
+                                if (vcd.next_tree) |nt| {
+                                    if (nt.len >= 2 and nt.len - 1 <= next_d_lim) {
+                                        next_tree_opt = nt;
+                                        fused_commit_draft_rounds += 1;
+                                    } else {
+                                        next_tree_opt = null;
+                                    }
+                                } else {
+                                    next_tree_opt = null;
+                                }
+                            } else {
+                                next_tree_opt = null;
+                            }
+                            break :blk_cm Verdict.ok;
+                        } else if (will_continue_tree) blk_cm: {
                             next_mtp_draft_opt = null;
                             next_mtp_verified_opt = null;
                             var next_tree: spec_tree.SpecTree = undefined;
@@ -2953,6 +3052,12 @@ pub const Qwen4EngineRuntime = struct {
                         acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
                         depth_hist[@min(n_draft, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
 
+                        if (df2_1sync_res_opt != null and req.cancelled.load(.acquire)) {
+                            next_tree_opt = null;
+                            finish_reason = .cancelled;
+                            break;
+                        }
+
                         if (emit_cnt > 0) {
                             const act = emitTokens(req.sink, req.id, verdict.emitted[0..emit_cnt], &.{});
                             emitted += @intCast(emit_cnt);
@@ -2978,6 +3083,7 @@ pub const Qwen4EngineRuntime = struct {
                     self.last_fused_commit_draft_rounds.store(fused_commit_draft_rounds, .release);
                     self.last_fused_mtp_verify_consumed_rounds.store(fused_mtp_verify_consumed_rounds, .release);
                     self.last_copy_rounds.store(copy_rounds, .release);
+                    self.last_df2_1sync_rounds.store(df2_1sync_rounds, .release);
                     if (stats.drafted > 0) {
                         const hit_pct = 100.0 * @as(f64, @floatFromInt(stats.accepted)) / @as(f64, @floatFromInt(stats.drafted));
                         const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
@@ -3419,6 +3525,20 @@ pub fn lastCopyRoundsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
     defer EngineHandles.releaseLive(rt);
     return rt.last_copy_rounds.load(.acquire);
+}
+
+/// Returns the count of 1-sync greedy DFlash2 rounds executed by the most recent request.
+pub fn lastDf21SyncRoundsForTest(handle: *anyopaque) u64 {
+    const rt = EngineHandles.acquireLive(handle) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.last_df2_1sync_rounds.load(.acquire);
+}
+
+/// Test-only toggle to disable the 1-sync DFlash2 path for exact 1-sync vs 2-sync A/B parity tests.
+pub fn setDisableDf21SyncForTest(handle: *anyopaque, disable: bool) void {
+    const rt = EngineHandles.acquireLive(handle) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.disable_df2_1sync_for_test.store(disable, .release);
 }
 
 /// Returns the count of pipelined 1-token-ahead plain greedy steps executed by the most recent request.

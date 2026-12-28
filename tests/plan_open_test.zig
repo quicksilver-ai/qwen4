@@ -3423,6 +3423,69 @@ test "planOpen (#262): oQ4e lazy MTP memory budget across 4K, 16K, 128K, 1M (pla
     }
 }
 
+test "planOpen (#274 B1): DFlash2 1-sync stage bytes are planned at small chunk (16) and default chunk (512)" {
+    const fd = qwen4.routes.forward_dataflow;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const stage_bytes = exec_mod.MetalExecutor.planDf21SyncStageBytes(4, qwen4.drafter_dflash2.MAX_BLOCK_SIZE, 16);
+    try testing.expect(stage_bytes > 0);
+
+    for ([_]u32{ 16, 512 }) |chunk| {
+        var plan = try exec_mod.MetalExecutor.planOpen(
+            testing.allocator,
+            model_dir,
+            cfg,
+            .hint8,
+            1024,
+            chunk,
+            1,
+            0,
+            null,
+            null,
+            true,
+            df2_dir,
+            null,
+        );
+        defer plan.deinit();
+
+        const ver8_spec: fd.StepScratchSpec = .{
+            .cfg = plan.resolved_cfg,
+            .active_route = plan.active_route,
+            .regime = .tree_verify,
+            .tokens_in_step = 8,
+            .qsa_nb = plan.qsa_pool_blocks,
+            .gdn_hv = plan.gdn_hv,
+            .gdn_hk = plan.gdn_hk,
+            .gdn_dk = plan.gdn_dk,
+            .sh_inter = plan.sh_inter,
+            .ple_emb_dim = plan.ple_emb_dim,
+            .ple_k_size = plan.ple_k_size,
+            .has_ple = plan.has_ple_layer,
+            .ple_n_heads = plan.ple_n_heads,
+            .ple_ngram_size = @max(plan.resolved_cfg.ple.ngram_size, 2),
+            .emit_logits = true,
+            .fast_caps = plan.fast_caps,
+            .prefill_router = .bf16,
+        };
+        const ver8_need = std.mem.alignForward(u64, stage_bytes + fd.exactStepScratchBytes(ver8_spec), 4096);
+        try testing.expect(plan.memory.bytes(.scratch) >= ver8_need);
+    }
+}
+
 
 
 

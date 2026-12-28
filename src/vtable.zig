@@ -2091,6 +2091,72 @@ pub fn commitSpeculativeTree(
     return Verdict.ok;
 }
 
+pub const VerifyCommitAndDraftTreeResult = metal_exec.MetalExecutor.VerifyCommitAndDraftTreeResult;
+
+pub fn dflash2DraftCount(model: *anyopaque) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.dflash2DraftCount();
+    return 0;
+}
+
+pub fn supportsVerifyCommitAndDraftNextTree(
+    model: *anyopaque,
+    slot: u32,
+    tree: *const spec_tree.SpecTree,
+    eos_len: usize,
+    host_has_model_mask: bool,
+) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.canVerifyCommitAndDraftNextTree(slot, tree, eos_len, host_has_model_mask);
+    return false;
+}
+
+/// Single-sync greedy DFlash2 round (`verify + accept + commit + append + optional next draft`).
+pub fn verifyCommitAndDraftNextTree(
+    model: *anyopaque,
+    slot: u32,
+    tree: *const spec_tree.SpecTree,
+    eos_tokens: []const u32,
+    rem_budget: u32,
+    max_tokens_rem: u32,
+    think_end_tok: u32,
+    next_max_draft: u32,
+    host_has_model_mask: bool,
+    out_res: *VerifyCommitAndDraftTreeResult,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    h.engine.checkStep(slot, null, tree.len) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.validateVerifyCommitAndDraftNextTree(slot, tree, eos_tokens, rem_budget, max_tokens_rem, host_has_model_mask) catch |err| {
+        return verdictFromPreGpuError(err);
+    };
+    h.engine.beginStep(slot, null, tree.len) catch |err| return verdictFromSlotError(err);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const cap = @min(next_max_draft, gpu.maxDraftTokens());
+    out_res.* = gpu.verifyCommitAndDraftNextTree(
+        slot,
+        tree,
+        eos_tokens,
+        rem_budget,
+        max_tokens_rem,
+        think_end_tok,
+        cap,
+        host_has_model_mask,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal verifyCommitAndDraftNextTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    _ = h.engine.commitStep(slot, out_res.k_commit) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
 /// Fused 1-CB 4-subsystem atomic commit PLUS Round `N+1` DFlash2 selector tree draft.
 pub fn commitAndDraftNextTree(
     model: *anyopaque,
