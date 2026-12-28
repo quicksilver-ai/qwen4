@@ -133,7 +133,7 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
             slots[2] = rdna_contracts.BoundSlot.buffer(.scratch, xt_off, x_rb);
             slots[3] = rdna_contracts.BoundSlot.value(u32, &sh.m);
             slots[4] = rdna_contracts.BoundSlot.value(u32, &sh.k);
-            const val = try rdna_contracts.validateDispatchById(.k_gemv_q8, arenas, &slots, sh.m / 2, 32);
+            const val = try rdna_contracts.validateDispatchById(.k_gemv_q8, exec.arch.toTargetChip(), arenas, &slots, sh.m / 2, 32);
             var enc = try cb.beginCompute();
             try enc.setBuffer(s_arena.buf.raw, yt_off, 0);
             try enc.setBuffer(w_arena.buf.raw, 0, 1);
@@ -154,7 +154,7 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
             slots[4] = rdna_contracts.BoundSlot.value(u32, &sh.k);
             slots[5] = rdna_contracts.BoundSlot.value(u32, &y_stride);
             slots[6] = rdna_contracts.BoundSlot.value(u32, &x_stride);
-            const val = try rdna_contracts.validateDispatchById(.k_gemv_q8_b8_exact, arenas, &slots, sh.m, 32);
+            const val = try rdna_contracts.validateDispatchById(.k_gemv_q8_b8_exact, exec.arch.toTargetChip(), arenas, &slots, sh.m, 32);
             var enc = try cb.beginCompute();
             try enc.setBuffer(s_arena.buf.raw, y_ex_off, 0);
             try enc.setBuffer(w_arena.buf.raw, 0, 1);

@@ -2595,7 +2595,7 @@ pub const RdnaExecutor = struct {
         wg_x: u32,
         dispatches: *u32,
     ) RdnaExecutorError!void {
-        const val = try rdna_contracts.validateDispatchForArch(name, exec.arch == .gfx1151, exec.arenaBounds(), slots, grid_x, wg_x);
+        const val = try rdna_contracts.validateDispatch(name, exec.arch.toTargetChip(), exec.arenaBounds(), slots, grid_x, wg_x);
         const ticket = val.ticket();
         try enc.bindPipeline(ticket, p);
         try enc.launchThreadgroups(ticket, .{ grid_x, 1, 1 }, .{ wg_x, 1, 1 });
@@ -2788,7 +2788,7 @@ pub const RdnaExecutor = struct {
             pub fn launchId(self: *Enc, kid: rdna_contracts.KernelId, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
                 const exec = self.sink.exec;
                 const p = exec.pipelines_by_id.get(kid) orelse return error.KernelSymbolMissing;
-                const val = rdna_contracts.validateDispatchByIdForArch(kid, exec.arch == .gfx1151, exec.arenaBounds(), &self.slots, grid_x, wg_x) catch |err| {
+                const val = rdna_contracts.validateDispatchById(kid, exec.arch.toTargetChip(), exec.arenaBounds(), &self.slots, grid_x, wg_x) catch |err| {
                     std.log.err("rdna launchId contract fail kid={s} grid={d} wg={d} err={s}", .{ @tagName(kid), grid_x, wg_x, @errorName(err) });
                     return err;
                 };
@@ -4771,7 +4771,7 @@ fn encodeQ8GemvWith(
             try enc.setVal(u32, &k, 4);
             try enc.setVal(u32, &y_stride, 5);
             try enc.setVal(u32, &eff_xs0, 6);
-            try enc.launchId(.k_gemv_q4_0_b4_fast, grid_x, rdna_contracts.kernelWgXForArch(.k_gemv_q4_0_b4_fast, arch == .gfx1151));
+            try enc.launchId(.k_gemv_q4_0_b4_fast, grid_x, rdna_contracts.kernelWgXForArch(.k_gemv_q4_0_b4_fast, arch.toTargetChip()));
         }
         if (b > 4) {
             const y_off_hi: u64 = y_off + 4 * @as(u64, y_stride);
@@ -4785,7 +4785,7 @@ fn encodeQ8GemvWith(
             try enc.setVal(u32, &k, 4);
             try enc.setVal(u32, &y_stride, 5);
             try enc.setVal(u32, &eff_xs1, 6);
-            try enc.launchId(.k_gemv_q4_0_b4_fast, grid_x, rdna_contracts.kernelWgXForArch(.k_gemv_q4_0_b4_fast, arch == .gfx1151));
+            try enc.launchId(.k_gemv_q4_0_b4_fast, grid_x, rdna_contracts.kernelWgXForArch(.k_gemv_q4_0_b4_fast, arch.toTargetChip()));
         }
         return;
     }
@@ -8543,7 +8543,7 @@ const RecordingSink = struct {
             }
             if (!found) return error.KernelSymbolMissing;
 
-            const val = try rdna_contracts.validateDispatchForArch(name, self.sink.dctx.arch == .gfx1151, self.sink.arenas, &self.slots, grid_x, wg_x);
+            const val = try rdna_contracts.validateDispatch(name, self.sink.dctx.arch.toTargetChip(), self.sink.arenas, &self.slots, grid_x, wg_x);
             try op_contract.checkBind(val.ticket(), op_contract.pipelineKernelId(name));
 
             var rec: RecordedDispatch = .{
@@ -8578,7 +8578,7 @@ const RecordingSink = struct {
 
         pub fn launchId(self: *Enc, kid: rdna_contracts.KernelId, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
             const name = @tagName(kid);
-            const val = try rdna_contracts.validateDispatchByIdForArch(kid, self.sink.dctx.arch == .gfx1151, self.sink.arenas, &self.slots, grid_x, wg_x);
+            const val = try rdna_contracts.validateDispatchById(kid, self.sink.dctx.arch.toTargetChip(), self.sink.arenas, &self.slots, grid_x, wg_x);
             try op_contract.checkBind(val.ticket(), op_contract.pipelineKernelId(name));
             var rec: RecordedDispatch = .{
                 .kernel = name,
@@ -10490,7 +10490,7 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         slots[5] = rdna_contracts.BoundSlot.value(u32, &mode0);
         try std.testing.expectError(
             error.InvalidShape,
-            rdna_contracts.validateDispatchById(.pf_conv_c, fx.arenas(), &slots, 8, 256),
+            rdna_contracts.validateDispatchById(.pf_conv_c, .gfx1151, fx.arenas(), &slots, 8, 256),
         );
     }
     {
@@ -10509,7 +10509,7 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         slots[8] = rdna_contracts.BoundSlot.value(f32, &scale);
         try std.testing.expectError(
             error.InvalidShape,
-            rdna_contracts.validateDispatchById(.k_qsa_attn_kv16, fx.arenas(), &slots, 65 * 2 * QSA_SPLIT_CHUNKS, 256),
+            rdna_contracts.validateDispatchById(.k_qsa_attn_kv16, .gfx1151, fx.arenas(), &slots, 65 * 2 * QSA_SPLIT_CHUNKS, 256),
         );
     }
     {
@@ -10530,7 +10530,7 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         slots[9] = rdna_contracts.BoundSlot.value(u32, &one32);
         try std.testing.expectError(
             error.InvalidShape,
-            rdna_contracts.validateDispatchById(.pf_qsa_fattn_kv16, fx.arenas(), &slots, 1, 128),
+            rdna_contracts.validateDispatchById(.pf_qsa_fattn_kv16, .gfx1151, fx.arenas(), &slots, 1, 128),
         );
     }
 }
@@ -10815,11 +10815,11 @@ test "rdna_executor (Wave 1.5 gfx1151): PF_C=2048 + PF_MOE_C=8192 piece loop, F3
         s_tk[1] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_moe_w_off, 17 * 32);
         s_tk[2] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_moe_logits_off, 17 * 256 * 4);
         s_tk[3] = rdna_contracts.BoundSlot.value(u32, &c17);
-        try std.testing.expectError(error.InvalidShape, rdna_contracts.validateDispatchById(.pf_moe_topk, arenas, &s_tk, 2, 256));
+        try std.testing.expectError(error.InvalidShape, rdna_contracts.validateDispatchById(.pf_moe_topk, .gfx1151, arenas, &s_tk, 2, 256));
         // C = 16385 (> 16384 max) -> InvalidShape
         const c_oob: u32 = 16385;
         s_tk[3] = rdna_contracts.BoundSlot.value(u32, &c_oob);
-        try std.testing.expectError(error.InvalidShape, rdna_contracts.validateDispatchById(.pf_moe_topk, arenas, &s_tk, (c_oob + 7) / 8, 256));
+        try std.testing.expectError(error.InvalidShape, rdna_contracts.validateDispatchById(.pf_moe_topk, .gfx1151, arenas, &s_tk, (c_oob + 7) / 8, 256));
 
         // pf_moe_group grid != 1 -> InvalidShape, and C > 16384 -> InvalidShape
         var s_mg: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
@@ -10831,11 +10831,11 @@ test "rdna_executor (Wave 1.5 gfx1151): PF_C=2048 + PF_MOE_C=8192 piece loop, F3
         s_mg[4] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_moe_meta_off, 64 * 32);
         s_mg[5] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_moe_meta_off + 64 * 32, 64 * 32);
         s_mg[6] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_moe_meta_off + 64 * 64, 64 * 32);
-        try std.testing.expectError(error.InvalidShape, rdna_contracts.validateDispatchById(.pf_moe_group, arenas, &s_mg, 2, 1024));
+        try std.testing.expectError(error.InvalidShape, rdna_contracts.validateDispatchById(.pf_moe_group, .gfx1151, arenas, &s_mg, 2, 1024));
         // Wrong wg_x (256 instead of 1024) -> InvalidShape
-        try std.testing.expectError(error.InvalidShape, rdna_contracts.validateDispatchById(.pf_moe_group, arenas, &s_mg, 1, 256));
+        try std.testing.expectError(error.InvalidShape, rdna_contracts.validateDispatchById(.pf_moe_group, .gfx1151, arenas, &s_mg, 1, 256));
         // Valid dispatch succeeds!
-        _ = try rdna_contracts.validateDispatchById(.pf_moe_group, arenas, &s_mg, 1, 1024);
+        _ = try rdna_contracts.validateDispatchById(.pf_moe_group, .gfx1151, arenas, &s_mg, 1, 1024);
     }
 }
 

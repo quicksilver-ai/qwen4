@@ -5819,8 +5819,8 @@ pub fn kernelWgX(kid: KernelId) u32 {
 }
 
 /// Architecture-aware authoritative workgroup size (`k_gemv_q4_0_b4_fast` is `wg_x = 128` on `gfx1151`, `64` on `gfx1201`).
-pub fn kernelWgXForArch(kid: KernelId, is_gfx1151: bool) u32 {
-    if (kid == .k_gemv_q4_0_b4_fast) return if (is_gfx1151) 128 else 64;
+pub fn kernelWgXForArch(kid: KernelId, chip: rdna_plan.TargetChip) u32 {
+    if (kid == .k_gemv_q4_0_b4_fast) return if (chip == .gfx1151) 128 else 64;
     return KERNEL_SPECS.get(kid).wg_x;
 }
 
@@ -5830,57 +5830,36 @@ pub fn kernelWgXByName(kernel_name: []const u8) ?u32 {
 }
 
 /// Validates every bound buffer view region, byte extent, alignment, writeability, overlap,
-/// launch geometry (`grid_x`, `wg_x`), index width, and scalar precondition for `kernel_name`,
-/// returning an `op_contract.Validated` authorized exclusively for `kernel_name`.
+/// launch geometry (`grid_x`, `wg_x`), index width, and scalar precondition for `kernel_name`
+/// on explicit `chip` (mandatory so no caller can silently fall back to another chip's grid/WG
+/// rules such as `quickgroup_rdna_attn.qsaScoreGridX` or `k_gemv_q4_0_b4_fast` `wg_x`).
+/// Returns an `op_contract.Validated` authorized exclusively for `kernel_name`.
 /// Fails closed on any unknown kernel.
 pub fn validateDispatch(
     kernel_name: []const u8,
-    arenas: ArenaBounds,
-    slots: *const [MAX_SLOTS]BoundSlot,
-    grid_x: u32,
-    wg_x: u32,
-) op_contract.Error!ValidatedDispatch {
-    return validateDispatchForArch(kernel_name, false, arenas, slots, grid_x, wg_x);
-}
-
-/// Architecture-aware variant of `validateDispatch` (`is_gfx1151` selects single-owner arch rules
-/// such as `quickgroup_rdna_attn.qsaScoreGridX` and `k_gemv_q4_0_b4_fast` `wg_x = 128` vs `64`).
-pub fn validateDispatchForArch(
-    kernel_name: []const u8,
-    is_gfx1151: bool,
+    chip: rdna_plan.TargetChip,
     arenas: ArenaBounds,
     slots: *const [MAX_SLOTS]BoundSlot,
     grid_x: u32,
     wg_x: u32,
 ) op_contract.Error!ValidatedDispatch {
     const kid = KERNEL_MAP.get(kernel_name) orelse return error.InvalidShape;
-    return validateDispatchByIdForArch(kid, is_gfx1151, arenas, slots, grid_x, wg_x);
+    return validateDispatchById(kid, chip, arenas, slots, grid_x, wg_x);
 }
 
-/// O(1) enum-dispatched contract validation for pre-resolved `KernelId` handles (zero per-dispatch
-/// string hashing; identical fail-closed contract checks to `validateDispatch`).
+/// O(1) enum-dispatched contract validation for pre-resolved `KernelId` handles on explicit
+/// `chip` (zero per-dispatch string hashing; identical fail-closed checks to `validateDispatch`).
 pub fn validateDispatchById(
     kid: KernelId,
-    arenas: ArenaBounds,
-    slots: *const [MAX_SLOTS]BoundSlot,
-    grid_x: u32,
-    wg_x: u32,
-) op_contract.Error!ValidatedDispatch {
-    return validateDispatchByIdForArch(kid, false, arenas, slots, grid_x, wg_x);
-}
-
-/// Architecture-aware O(1) enum-dispatched contract validation.
-pub fn validateDispatchByIdForArch(
-    kid: KernelId,
-    is_gfx1151: bool,
+    chip: rdna_plan.TargetChip,
     arenas: ArenaBounds,
     slots: *const [MAX_SLOTS]BoundSlot,
     grid_x: u32,
     wg_x: u32,
 ) op_contract.Error!ValidatedDispatch {
     if (grid_x == 0 or wg_x == 0) return error.InvalidShape;
-    const spec = KERNEL_SPECS.get(kid);
-    const expected_wg: u32 = if (kid == .k_gemv_q4_0_b4_fast) (if (is_gfx1151) 128 else 64) else spec.wg_x;
+    const is_gfx1151 = chip == .gfx1151;
+    const expected_wg: u32 = kernelWgXForArch(kid, chip);
     if (kid != .k_dec_router_dedup and wg_x != expected_wg) return error.InvalidShape;
     return switch (kid) {
         .pf_gemm_gdn_in_c512 => validatePf1(&PF_GDN_IN_CONTRACT, arenas, slots, grid_x, 1536, (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES, ggmlMatrixBytes(GDN_QKVZ_ROW_ELEMS, HIDDEN, Q4_0_ELEMS, Q4_0_BYTES), GDN_QKVZ_ROW_ELEMS * 4, GDN_QKVZ_ROW_ELEMS * 4, 2),
@@ -6074,9 +6053,9 @@ test "rdna_contracts: exhaustiveness covers all 143 dispatched trunk + Wave 1/1.
     try std.testing.expectEqual(@as(usize, 7), n_u32_kv64);
     try std.testing.expectEqual(@as(usize, 27), n_u64);
     const empty_slots: [MAX_SLOTS]BoundSlot = @splat(.{});
-    try std.testing.expectError(error.InvalidShape, validateDispatch("not_a_real_kernel", testArenas(1 << 20, 1 << 20, 1 << 20), &empty_slots, 1, 64));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("not_a_real_kernel", .gfx1201, testArenas(1 << 20, 1 << 20, 1 << 20), &empty_slots, 1, 64));
     // Contracted DFlash-2 kernel with empty slots still fails closed (no wildcard fallback).
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_causal_gqa", testArenas(1 << 20, 1 << 20, 1 << 20), &empty_slots, 1024, 32));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_causal_gqa", .gfx1201, testArenas(1 << 20, 1 << 20, 1 << 20), &empty_slots, 1024, 32));
 }
 
 test "rdna_contracts: k_qsa_samp_topk positive and fail-closed negative contracts" {
@@ -6093,29 +6072,29 @@ test "rdna_contracts: k_qsa_samp_topk positive and fail-closed negative contract
     slots[4] = BoundSlot.value(u32, &z0);
     slots[5] = BoundSlot.value(u32, &z1);
     const arenas = testArenas(4096, 4096, lg_bytes + 4096);
-    const val = try validateDispatchById(.k_qsa_samp_topk, arenas, &slots, 1, 1024);
+    const val = try validateDispatchById(.k_qsa_samp_topk, .gfx1201, arenas, &slots, 1, 1024);
     try op_contract.checkBind(val.ticket(), op_contract.kernelId("k_qsa_samp_topk"));
     // Wrong wg_x or grid_x fails closed.
-    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, arenas, &slots, 1, 256));
-    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, arenas, &slots, 2, 1024));
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, .gfx1201, arenas, &slots, 1, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, .gfx1201, arenas, &slots, 2, 1024));
     // Unpadded non-multiple-of-4 vocab (V=257 needs 260*4=1040 bytes for b128 load) fails closed at 257*4=1028.
     const v_odd: u32 = 257;
     var odd_slots = slots;
     odd_slots[0] = BoundSlot.buffer(.scratch, 0, 257 * 4);
     odd_slots[1] = BoundSlot.buffer(.scratch, 4096, 4096);
     odd_slots[2] = BoundSlot.value(u32, &v_odd);
-    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, testArenas(4096, 4096, 8192), &odd_slots, 1, 1024));
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, .gfx1201, testArenas(4096, 4096, 8192), &odd_slots, 1, 1024));
     odd_slots[0] = BoundSlot.buffer(.scratch, 0, 260 * 4);
-    _ = try validateDispatchById(.k_qsa_samp_topk, testArenas(4096, 4096, 8192), &odd_slots, 1, 1024);
+    _ = try validateDispatchById(.k_qsa_samp_topk, .gfx1201, testArenas(4096, 4096, 8192), &odd_slots, 1, 1024);
     // Overlapping logits and out_buf fails closed.
     var ov_slots = slots;
     ov_slots[1] = BoundSlot.buffer(.scratch, 0, 4096);
-    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, arenas, &ov_slots, 1, 1024));
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, .gfx1201, arenas, &ov_slots, 1, 1024));
     // Non-zero reserved word fails closed.
     const bad_res: u32 = 1;
     var res_slots = slots;
     res_slots[4] = BoundSlot.value(u32, &bad_res);
-    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, arenas, &res_slots, 1, 1024));
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, .gfx1201, arenas, &res_slots, 1, 1024));
 }
 
 test "rdna_contracts: narrow ticket authorizes ONLY the validated kernel" {
@@ -6124,13 +6103,13 @@ test "rdna_contracts: narrow ticket authorizes ONLY the validated kernel" {
     slots[0] = BoundSlot.buffer(.scratch, 0, 65536);
     slots[1] = BoundSlot.buffer(.scratch, 65536, 16384);
     slots[2] = BoundSlot.value(InitHcParams, &p);
-    const val = try validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 131072), &slots, 16, 256);
+    const val = try validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 131072), &slots, 16, 256);
     const ticket = val.ticket();
     try op_contract.checkBind(ticket, op_contract.kernelId("qs_fusion_init_hc_f32"));
     try std.testing.expectError(error.UnvalidatedDispatch, op_contract.checkBind(ticket, op_contract.kernelId("pf_gemm_out_c512")));
     // Zero grid or wg fails closed.
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 131072), &slots, 0, 256));
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 131072), &slots, 16, 0));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 131072), &slots, 0, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 131072), &slots, 16, 0));
 }
 
 test "rdna_contracts: rule 1 - view region & arena extent boundaries (exact fit passes, 1 byte short fails closed)" {
@@ -6140,15 +6119,15 @@ test "rdna_contracts: rule 1 - view region & arena extent boundaries (exact fit 
     slots[0] = BoundSlot.buffer(.scratch, 0, 32768);
     slots[1] = BoundSlot.buffer(.scratch, 32768, 8192);
     slots[2] = BoundSlot.value(InitHcParams, &p);
-    _ = try validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 40960), &slots, 8, 256);
+    _ = try validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 40960), &slots, 8, 256);
     // 1 byte short on arena cap fails closed.
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 40959), &slots, 8, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 40959), &slots, 8, 256));
     // 1 byte short on view region_len fails closed EVEN inside a huge 1 MiB arena!
     slots[1] = BoundSlot.buffer(.scratch, 32768, 8191);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 1 << 20), &slots, 8, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 1 << 20), &slots, 8, 256));
     // u64 offset + len overflow fails closed.
     slots[1] = BoundSlot.buffer(.scratch, std.math.maxInt(u64) - 4, 8192);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, std.math.maxInt(u64)), &slots, 8, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, std.math.maxInt(u64)), &slots, 8, 256));
 }
 
 test "rdna_contracts: rule 2 - read-only weights arena refuses any written slot" {
@@ -6157,7 +6136,7 @@ test "rdna_contracts: rule 2 - read-only weights arena refuses any written slot"
     slots[0] = BoundSlot.buffer(.weights, 0, 32768); // illegal write to .weights
     slots[1] = BoundSlot.buffer(.scratch, 0, 8192);
     slots[2] = BoundSlot.value(InitHcParams, &p);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(1 << 20, 4096, 1 << 20), &slots, 8, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(1 << 20, 4096, 1 << 20), &slots, 8, 256));
 }
 
 test "rdna_contracts: rule 3 - alignment check refuses misaligned f32 (4 B) and f16/quant (2 B) offsets" {
@@ -6167,18 +6146,18 @@ test "rdna_contracts: rule 3 - alignment check refuses misaligned f32 (4 B) and 
     slots[1] = BoundSlot.buffer(.state, 4096, 2048);
     slots[2] = BoundSlot.buffer(.weights, 0, 512);
     slots[3] = BoundSlot.value(QsaPoolF16Params, &p);
-    _ = try validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128);
+    _ = try validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128);
     // Odd offset on f16 output fails closed.
     slots[0] = BoundSlot.buffer(.state, 1, 256);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128));
     // 2-byte-only offset on f32 input fails closed.
     slots[0] = BoundSlot.buffer(.state, 0, 256);
     slots[1] = BoundSlot.buffer(.state, 4098, 2048);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128));
     // 2-byte-only offset on f32 k_norm weight fails closed.
     slots[1] = BoundSlot.buffer(.state, 4096, 2048);
     slots[2] = BoundSlot.buffer(.weights, 2, 512);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128));
 }
 
 test "rdna_contracts: rule 4 - b8 GEMV covers all 8 batch rows and refuses undersized stride or last row" {
@@ -6198,18 +6177,18 @@ test "rdna_contracts: rule 4 - b8 GEMV covers all 8 batch rows and refuses under
     slots[5] = BoundSlot.value(u32, &ys);
     slots[6] = BoundSlot.value(u32, &xs);
     // Exact fit passes.
-    _ = try validateDispatch("k_gemv_q4_0_b8_fast", testArenas(w_need, 4096, y_need + x_need), &slots, m, 64);
+    _ = try validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, testArenas(w_need, 4096, y_need + x_need), &slots, m, 64);
     // 1 byte short on last batch row (row 7) fails closed.
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", testArenas(w_need, 4096, y_need + x_need - 1), &slots, m, 64));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, testArenas(w_need, 4096, y_need + x_need - 1), &slots, m, 64));
     // 1 byte short on weights fails closed.
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", testArenas(w_need - 1, 4096, y_need + x_need), &slots, m, 64));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, testArenas(w_need - 1, 4096, y_need + x_need), &slots, m, 64));
     // Undersized y_stride (< M * 4) fails closed.
     const bad_ys: u32 = ys - 4;
     slots[5] = BoundSlot.value(u32, &bad_ys);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", testArenas(w_need, 4096, y_need + x_need), &slots, m, 64));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, testArenas(w_need, 4096, y_need + x_need), &slots, m, 64));
     // Fixed-K kernel refuses wrong K.
     slots[5] = BoundSlot.value(u32, &ys);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_k512", testArenas(w_need, 4096, y_need + x_need), &slots, m / 2, 32));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_k512", .gfx1201, testArenas(w_need, 4096, y_need + x_need), &slots, m / 2, 32));
 }
 
 test "rdna_contracts: rule 5 - MoE expert table extent covers last expert read (matching Metal #118 item 1)" {
@@ -6227,12 +6206,12 @@ test "rdna_contracts: rule 5 - MoE expert table extent covers last expert read (
     slots[6] = BoundSlot.buffer(.scratch, 131584, 256); // uniq_slots (256)
     slots[7] = BoundSlot.value(u32, &k);
     slots[8] = BoundSlot.value(u32, &good_stride);
-    _ = try validateDispatch("k_moe_gu_q4k_b8_sr_q8", testArenas(2 * w_one, 4096, 262144), &slots, 64 * 16, 256);
+    _ = try validateDispatch("k_moe_gu_q4k_b8_sr_q8", .gfx1201, testArenas(2 * w_one, 4096, 262144), &slots, 64 * 16, 256);
     // 1 byte short on weights arena (last expert's last byte) fails closed.
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_gu_q4k_b8_sr_q8", testArenas(2 * w_one - 1, 4096, 262144), &slots, 64 * 16, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_gu_q4k_b8_sr_q8", .gfx1201, testArenas(2 * w_one - 1, 4096, 262144), &slots, 64 * 16, 256));
     // exp_stride 1 byte too small for Q4_K fails closed (catches IQ4_XS stride passed to Q4_K kernel).
     slots[8] = BoundSlot.value(u32, &bad_stride);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_gu_q4k_b8_sr_q8", testArenas(2 * w_one, 4096, 262144), &slots, 64 * 16, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_gu_q4k_b8_sr_q8", .gfx1201, testArenas(2 * w_one, 4096, 262144), &slots, 64 * 16, 256));
 }
 
 test "rdna_contracts: rule 6 - written-buffer aliasing fails closed except explicit in-place ops" {
@@ -6243,7 +6222,7 @@ test "rdna_contracts: rule 6 - written-buffer aliasing fails closed except expli
         slots[0] = BoundSlot.buffer(.scratch, 0, 32768);
         slots[1] = BoundSlot.buffer(.scratch, 4096, 8192); // overlaps [0, 32768)
         slots[2] = BoundSlot.value(InitHcParams, &p);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 65536), &slots, 8, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 65536), &slots, 8, 256));
     }
     // Explicit in-place op (`qs_fusion_conv4_silu_f32`): exact-same state_in == state_out passes when write_checkpoints == 0,
     // partial overlap fails closed, and checkpoints == 1 with same base fails closed (different extent).
@@ -6257,15 +6236,15 @@ test "rdna_contracts: rule 6 - written-buffer aliasing fails closed except expli
         slots[3] = BoundSlot.buffer(.weights, 0, 4 * 8192 * 4);
         slots[4] = BoundSlot.buffer(.state, 0, st_one); // exact in-place
         slots[5] = BoundSlot.value(Conv4SiluParams, &p);
-        _ = try validateDispatch("qs_fusion_conv4_silu_f32", testArenas(1 << 20, 4 * st_one, 4 << 20), &slots, 32, 256);
+        _ = try validateDispatch("qs_fusion_conv4_silu_f32", .gfx1201, testArenas(1 << 20, 4 * st_one, 4 << 20), &slots, 32, 256);
         // Partial overlap fails closed.
         slots[4] = BoundSlot.buffer(.state, 4096, st_one);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_conv4_silu_f32", testArenas(1 << 20, 4 * st_one, 4 << 20), &slots, 32, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_conv4_silu_f32", .gfx1201, testArenas(1 << 20, 4 * st_one, 4 << 20), &slots, 32, 256));
         // write_checkpoints == 1 overwriting state_in fails closed (not exact same view).
         p.write_checkpoints = 1;
         slots[4] = BoundSlot.buffer(.state, 0, 2 * st_one);
         slots[5] = BoundSlot.value(Conv4SiluParams, &p);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_conv4_silu_f32", testArenas(1 << 20, 4 * st_one, 4 << 20), &slots, 32, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_conv4_silu_f32", .gfx1201, testArenas(1 << 20, 4 * st_one, 4 << 20), &slots, 32, 256));
     }
 }
 
@@ -6278,17 +6257,17 @@ test "rdna_contracts: rule 7 - u32 wrap checks on QSA positions and pool blocks 
         slots[1] = BoundSlot.buffer(.state, 1 << 37, 1 << 38);
         slots[2] = BoundSlot.buffer(.weights, 0, 512);
         slots[3] = BoundSlot.value(QsaPoolF16Params, &p);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 1 << 40, 4096), &slots, 1, 128));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 1 << 40, 4096), &slots, 1, 128));
 
         const bad_theta: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = 0.0, .eps = 1.0e-6 };
         slots[0] = BoundSlot.buffer(.state, 0, 256);
         slots[1] = BoundSlot.buffer(.state, 4096, 2048);
         slots[3] = BoundSlot.value(QsaPoolF16Params, &bad_theta);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128));
 
         const bad_eps: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = 10_000_000.0, .eps = std.math.nan(f32) };
         slots[3] = BoundSlot.value(QsaPoolF16Params, &bad_eps);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", .gfx1201, testArenas(4096, 8192, 4096), &slots, 1, 128));
     }
     // QSA attn u32 pos0 + nrows wrap -> fail closed.
     {
@@ -6305,7 +6284,7 @@ test "rdna_contracts: rule 7 - u32 wrap checks on QSA positions and pool blocks 
         slots[6] = BoundSlot.value(u32, &pos0);
         slots[7] = BoundSlot.value(u32, &nrows);
         slots[8] = BoundSlot.value(f32, &scale);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_attn", testArenas(4096, 1 << 36, 32 << 20), &slots, 66, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_attn", .gfx1201, testArenas(4096, 1 << 36, 32 << 20), &slots, 66, 256));
     }
     // 1M context KV cache (`pos0 + nrows = 1,048,576`, `kv_b = 2 GiB > maxInt(i32)`) succeeds with exact 2D factoring!
     {
@@ -6323,9 +6302,9 @@ test "rdna_contracts: rule 7 - u32 wrap checks on QSA positions and pool blocks 
         slots[6] = BoundSlot.value(u32, &pos0);
         slots[7] = BoundSlot.value(u32, &nrows);
         slots[8] = BoundSlot.value(f32, &scale);
-        _ = try validateDispatch("k_qsa_attn", testArenas(4096, 2 * kv_2gib, 32 << 20), &slots, 66, 256);
+        _ = try validateDispatch("k_qsa_attn", .gfx1201, testArenas(4096, 2 * kv_2gib, 32 << 20), &slots, 66, 256);
         // 1 byte short of 4 GiB total state fails closed!
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_attn", testArenas(4096, 2 * kv_2gib - 1, 32 << 20), &slots, 66, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_attn", .gfx1201, testArenas(4096, 2 * kv_2gib - 1, 32 << 20), &slots, 66, 256));
     }
 }
 
@@ -6336,10 +6315,10 @@ test "rdna_contracts: rule 8 - slot arity, kind mismatch, interleaved indexer +2
         const p: InitHcParams = .{ .B = 1, .dim = 2048 };
         slots[0] = BoundSlot.buffer(.scratch, 0, 32768);
         slots[1] = BoundSlot.buffer(.scratch, 32768, 8192);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 65536), &slots, 8, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 65536), &slots, 8, 256));
         slots[2] = BoundSlot.value(InitHcParams, &p);
         slots[3] = BoundSlot.value(u32, &p.B);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", testArenas(4096, 4096, 65536), &slots, 8, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_init_hc_f32", .gfx1201, testArenas(4096, 4096, 65536), &slots, 8, 256));
     }
     // `pf_gemm_bf16_indexer_c512` refuses yk != yq + 2048.
     {
@@ -6351,9 +6330,9 @@ test "rdna_contracts: rule 8 - slot arity, kind mismatch, interleaved indexer +2
         slots[3] = BoundSlot.buffer(.scratch, 65536, 4 * 2560);
         slots[4] = BoundSlot.buffer(.weights, 4 << 20, 128 * 2048 * 2);
         slots[5] = BoundSlot.buffer(.scratch, 65536 + 2048, 4 * 2560 - 2048);
-        _ = try validateDispatch("pf_gemm_bf16_indexer_c512", testArenas(8 << 20, 4096, 1 << 20), &slots, 160, 128);
+        _ = try validateDispatch("pf_gemm_bf16_indexer_c512", .gfx1201, testArenas(8 << 20, 4096, 1 << 20), &slots, 160, 128);
         slots[5] = BoundSlot.buffer(.scratch, 65536 + 2052, 4 * 2560 - 2052);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_bf16_indexer_c512", testArenas(8 << 20, 4096, 1 << 20), &slots, 160, 128));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_bf16_indexer_c512", .gfx1201, testArenas(8 << 20, 4096, 1 << 20), &slots, 160, 128));
     }
     // `k_delta128_cb` refuses partial overlap between per-slot GDN state buffers and invalid grid_x.
     {
@@ -6370,25 +6349,25 @@ test "rdna_contracts: rule 8 - slot arity, kind mismatch, interleaved indexer +2
         slots[9] = BoundSlot.buffer(.state, GDN_STATE_BYTES, GDN_STATE_BYTES);
         slots[10] = BoundSlot.buffer(.state, 0, GDN_STATE_BYTES);
         slots[11] = BoundSlot.buffer(.state, 0, GDN_STATE_BYTES);
-        _ = try validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 512, 32);
+        _ = try validateDispatch("k_delta128_cb", .gfx1201, testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 512, 32);
         // Partial overlap on slot 9 fails closed.
         slots[9] = BoundSlot.buffer(.state, 4096, GDN_STATE_BYTES);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 512, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", .gfx1201, testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 512, 32));
         // Duplicate state base across two ACTIVE rows (`sub_b = 2`: slots 8 and 9 share base 0) fails closed.
         slots[9] = BoundSlot.buffer(.state, 0, GDN_STATE_BYTES);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 512, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", .gfx1201, testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 512, 32));
         // Duplicate state base on active row 2 (`sub_b = 3`: slot 10 repeats slot 8) fails closed.
         slots[9] = BoundSlot.buffer(.state, GDN_STATE_BYTES, GDN_STATE_BYTES);
         slots[10] = BoundSlot.buffer(.state, 0, GDN_STATE_BYTES);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 768, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", .gfx1201, testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 768, 32));
         // Duplicate state base ONLY on inactive padding rows (`sub_b = 1`: slots 9..11 repeat slot 8) succeeds.
         slots[9] = BoundSlot.buffer(.state, 0, GDN_STATE_BYTES);
         slots[10] = BoundSlot.buffer(.state, 0, GDN_STATE_BYTES);
         slots[11] = BoundSlot.buffer(.state, 0, GDN_STATE_BYTES);
-        _ = try validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 256, 32);
+        _ = try validateDispatch("k_delta128_cb", .gfx1201, testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 256, 32);
         // Invalid grid_x (not 1..4 * 256) fails closed.
         slots[9] = BoundSlot.buffer(.state, GDN_STATE_BYTES, GDN_STATE_BYTES);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 5 * 256, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", .gfx1201, testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 5 * 256, 32));
     }
     // `rangesOverlap` fails closed on u64 addition overflow instead of wrapping, and `EINFO_BYTES` has one owner.
     {
@@ -6422,12 +6401,12 @@ test "rdna_contracts: rule 9 - conditional shexp extents, PLE B<=8 bound, and GD
         slots[6] = BoundSlot.buffer(.scratch, 114688, 65536); // out_xn (65536)
         slots[7] = BoundSlot.buffer(.scratch, 180224, 20480); // out_xn_q8 (20480)
         slots[8] = BoundSlot.value(HcCombNormQ8Params, &p);
-        _ = try validateDispatch("qs_fusion_hc_comb_norm_q8_f32", testArenas(32768, 4096, 200704), &slots, 8, 256);
+        _ = try validateDispatch("qs_fusion_hc_comb_norm_q8_f32", .gfx1201, testArenas(32768, 4096, 200704), &slots, 8, 256);
         slots[3] = BoundSlot.buffer(.scratch, 200704 - 16380, 16380); // 4 bytes short for B=2 shexp_out
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_hc_comb_norm_q8_f32", testArenas(32768, 4096, 200704), &slots, 8, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_hc_comb_norm_q8_f32", .gfx1201, testArenas(32768, 4096, 200704), &slots, 8, 256));
         p.has_shexp = 0;
         slots[8] = BoundSlot.value(HcCombNormQ8Params, &p);
-        _ = try validateDispatch("qs_fusion_hc_comb_norm_q8_f32", testArenas(32768, 4096, 200704), &slots, 8, 256);
+        _ = try validateDispatch("qs_fusion_hc_comb_norm_q8_f32", .gfx1201, testArenas(32768, 4096, 200704), &slots, 8, 256);
     }
     // `qs_fusion_ple_conv_add_f32`: B > 8 fails closed.
     {
@@ -6440,7 +6419,7 @@ test "rdna_contracts: rule 9 - conditional shexp extents, PLE B<=8 bound, and GD
         slots[4] = BoundSlot.buffer(.weights, 0, 4 * 8192 * 2);
         slots[5] = BoundSlot.buffer(.state, 0, 9 * 8192 * 4);
         slots[6] = BoundSlot.value(PleConvAddParams, &p);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_ple_conv_add_f32", testArenas(1 << 20, 4 << 20, 4 << 20), &slots, 32, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_ple_conv_add_f32", .gfx1201, testArenas(1 << 20, 4 << 20, 4 << 20), &slots, 32, 256));
     }
     // `qs_fusion_gdn_norm_gate_q8_f32`: out_row_stride_elems < out_offset_elems + v_heads*128 fails closed.
     {
@@ -6460,7 +6439,7 @@ test "rdna_contracts: rule 9 - conditional shexp extents, PLE B<=8 bound, and GD
         slots[2] = BoundSlot.buffer(.scratch, 1 << 20, 1 << 20);
         slots[3] = BoundSlot.buffer(.scratch, 2 << 20, 1 << 20);
         slots[4] = BoundSlot.value(GdnNormGateQ8Params, &p);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_gdn_norm_gate_q8_f32", testArenas(4096, 4096, 4 << 20), &slots, 64, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_gdn_norm_gate_q8_f32", .gfx1201, testArenas(4096, 4096, 4 << 20), &slots, 64, 32));
     }
 }
 
@@ -6480,11 +6459,11 @@ test "rdna_contracts (#108 gap 1): pf_gdn_scan qkv_conv refuses region shorter t
     slots[6] = BoundSlot.buffer(.weights, 4096, 128);
     slots[7] = BoundSlot.buffer(.weights, 8192, 512);
     slots[8] = BoundSlot.value(u32, &c);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gdn_scan", testArenas(16384, GDN_STATE_BYTES, big_scratch), &slots, 64, 64));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gdn_scan", .gfx1201, testArenas(16384, GDN_STATE_BYTES, big_scratch), &slots, 64, 64));
     slots[1] = BoundSlot.buffer(.scratch, 1 << 20, exact_need - 1);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gdn_scan", testArenas(16384, GDN_STATE_BYTES, big_scratch), &slots, 64, 64));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gdn_scan", .gfx1201, testArenas(16384, GDN_STATE_BYTES, big_scratch), &slots, 64, 64));
     slots[1] = BoundSlot.buffer(.scratch, 1 << 20, exact_need);
-    _ = try validateDispatch("pf_gdn_scan", testArenas(16384, GDN_STATE_BYTES, big_scratch), &slots, 64, 64);
+    _ = try validateDispatch("pf_gdn_scan", .gfx1201, testArenas(16384, GDN_STATE_BYTES, big_scratch), &slots, 64, 64);
 }
 
 test "rdna_contracts (#108 gap 2): k_qsa_combine part_ml refuses region shorter than nrows * 4224 + 248" {
@@ -6504,11 +6483,11 @@ test "rdna_contracts (#108 gap 2): k_qsa_combine part_ml refuses region shorter 
     slots[3] = BoundSlot.buffer(.scratch, 384 << 20, logical_len); // 248 B short of real reach!
     slots[4] = BoundSlot.value(u32, &pos0);
     slots[5] = BoundSlot.value(u32, &nrows);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_combine", testArenas(4096, 4096, big_scratch), &slots, nrows * 16, 32));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_combine", .gfx1201, testArenas(4096, 4096, big_scratch), &slots, nrows * 16, 32));
     slots[3] = BoundSlot.buffer(.scratch, 384 << 20, exact_need - 1);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_combine", testArenas(4096, 4096, big_scratch), &slots, nrows * 16, 32));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_combine", .gfx1201, testArenas(4096, 4096, big_scratch), &slots, nrows * 16, 32));
     slots[3] = BoundSlot.buffer(.scratch, 384 << 20, exact_need);
-    _ = try validateDispatch("k_qsa_combine", testArenas(4096, 4096, big_scratch), &slots, nrows * 16, 32);
+    _ = try validateDispatch("k_qsa_combine", .gfx1201, testArenas(4096, 4096, big_scratch), &slots, nrows * 16, 32);
 }
 
 test "rdna_contracts (#108 gap 3): k_qsa_topk scores refuses region shorter than roundup4(nv_max) * 4 and untied nv_b > nv_max" {
@@ -6527,20 +6506,20 @@ test "rdna_contracts (#108 gap 3): k_qsa_topk scores refuses region shorter than
     slots[4] = BoundSlot.value(u32, &stride);
     slots[5] = BoundSlot.value(u32, &nv_max);
     // Stride 1025 < roundup4(1025)=1028 fails closed.
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", testArenas(4096, 4096, big_scratch), &slots, 1, 1024));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", .gfx1201, testArenas(4096, 4096, big_scratch), &slots, 1, 1024));
     // Stride 1028 with region_len 4100 (< 4112) still fails closed inside a 16 MiB arena!
     stride = 1028;
     slots[4] = BoundSlot.value(u32, &stride);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", testArenas(4096, 4096, big_scratch), &slots, 1, 1024));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", .gfx1201, testArenas(4096, 4096, big_scratch), &slots, 1, 1024));
     // Exact 4112 passes.
     slots[0] = BoundSlot.buffer(.scratch, 65536, exact_need);
-    _ = try validateDispatch("k_qsa_topk", testArenas(4096, 4096, big_scratch), &slots, 1, 1024);
+    _ = try validateDispatch("k_qsa_topk", .gfx1201, testArenas(4096, 4096, big_scratch), &slots, 1, 1024);
     // Untied nv_b > nv_max (pos0=2051 -> nv_b=513 > nv_max=1) fails closed.
     const pos_untied: u32 = 2051;
     const tiny_nv: u32 = 1;
     slots[2] = BoundSlot.value(u32, &pos_untied);
     slots[5] = BoundSlot.value(u32, &tiny_nv);
-    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", testArenas(4096, 4096, big_scratch), &slots, 1, 1024));
+    try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", .gfx1201, testArenas(4096, 4096, big_scratch), &slots, 1, 1024));
 }
 
 test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across all 7 kernel families" {
@@ -6554,9 +6533,9 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         slots[1] = BoundSlot.value(u32, &c);
         slots[2] = BoundSlot.buffer(.weights, 0, 256 * 2048 * 2);
         slots[3] = BoundSlot.buffer(.scratch, 65536, c * 1024);
-        _ = try validateDispatch("pf_gemm_bf16_router_c512", big, &slots, 64, 128);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_bf16_router_c512", big, &slots, 65, 128));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_bf16_router_c512", big, &slots, 64, 129));
+        _ = try validateDispatch("pf_gemm_bf16_router_c512", .gfx1201, big, &slots, 64, 128);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_bf16_router_c512", .gfx1201, big, &slots, 65, 128));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_bf16_router_c512", .gfx1201, big, &slots, 64, 129));
     }
 
     // 2. Prefill MoE family (`pf_gemm_moe_gu_q5k_c512` tiles_16 vs tiles_32, `pf_gemm_moe_combine` wg=256)
@@ -6572,16 +6551,16 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         slots[5] = BoundSlot.buffer(.scratch, 8 << 20, EINFO_BYTES);
         slots[6] = BoundSlot.buffer(.scratch, 10 << 20, c * 8 * 4);
         // Q5_K requires tiles_16 grid = 511*8; #120 tiles_32 grid (383*8) or wrong wg fails closed!
-        _ = try validateDispatch("pf_gemm_moe_gu_q5k_c512", big, &slots, 511 * 8, 128);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_moe_gu_q5k_c512", big, &slots, 383 * 8, 128));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_moe_gu_q5k_c512", big, &slots, 511 * 8, 256));
+        _ = try validateDispatch("pf_gemm_moe_gu_q5k_c512", .gfx1201, big, &slots, 511 * 8, 128);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_moe_gu_q5k_c512", .gfx1201, big, &slots, 383 * 8, 128));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_moe_gu_q5k_c512", .gfx1201, big, &slots, 511 * 8, 256));
 
         var cslots: [MAX_SLOTS]BoundSlot = @splat(.{});
         cslots[0] = BoundSlot.buffer(.scratch, 0, 8192);
         cslots[1] = BoundSlot.buffer(.scratch, 65536, 65536);
         cslots[2] = BoundSlot.buffer(.scratch, 131072, 32);
-        _ = try validateDispatch("pf_gemm_moe_combine", big, &cslots, 1, 256);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_moe_combine", big, &cslots, 1, 257));
+        _ = try validateDispatch("pf_gemm_moe_combine", .gfx1201, big, &cslots, 1, 256);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gemm_moe_combine", .gfx1201, big, &cslots, 1, 257));
     }
 
     // 3. Decode MoE family (`k_moe_gu_q4k_b8_sr_q8`: wg=256, grid<=1024; `k_moe_dn_q5k_b8_pipe`: wg=32, grid=2048)
@@ -6599,8 +6578,8 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         slots[6] = BoundSlot.buffer(.scratch, 131584, 256);
         slots[7] = BoundSlot.value(u32, &k);
         slots[8] = BoundSlot.value(u32, &st);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_gu_q4k_b8_sr_q8", big, &slots, 1025, 256));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_gu_q4k_b8_sr_q8", big, &slots, 1024, 288));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_gu_q4k_b8_sr_q8", .gfx1201, big, &slots, 1025, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_gu_q4k_b8_sr_q8", .gfx1201, big, &slots, 1024, 288));
 
         var dslots: [MAX_SLOTS]BoundSlot = @splat(.{});
         const dst: u32 = @intCast(EXP_DN_Q5_K_BYTES);
@@ -6614,9 +6593,9 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         dslots[6] = BoundSlot.buffer(.scratch, 266752, 256);
         dslots[7] = BoundSlot.value(u32, &dst);
         dslots[8] = BoundSlot.value(u32, &zero);
-        _ = try validateDispatch("k_moe_dn_q5k_b8_pipe", big, &dslots, 2048, 32);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_dn_q5k_b8_pipe", big, &dslots, 2049, 32));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_dn_q5k_b8_pipe", big, &dslots, 2048, 64));
+        _ = try validateDispatch("k_moe_dn_q5k_b8_pipe", .gfx1201, big, &dslots, 2048, 32);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_dn_q5k_b8_pipe", .gfx1201, big, &dslots, 2049, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_moe_dn_q5k_b8_pipe", .gfx1201, big, &dslots, 2048, 64));
     }
 
     // 4. Decode matmul / _b8 GEMV family (row count from grid_x, k%2048==0 for _fast, m/2 for k512, hc_up/shexp)
@@ -6634,48 +6613,48 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         slots[5] = BoundSlot.value(u32, &ys);
         slots[6] = BoundSlot.value(u32, &xs);
         // grid_x != m fails closed (prevents _b8 GEMV writing past y/w row m).
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", big, &slots, m + 1, 64));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", big, &slots, m, 128));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, big, &slots, m + 1, 64));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, big, &slots, m, 128));
         // k=32 (< 2048) and k=2080 (not multiple of 2048) fail closed on both q4_0 and q8 _fast.
         k = 32;
         xs = (k / 32) * 40;
         slots[4] = BoundSlot.value(u32, &k);
         slots[6] = BoundSlot.value(u32, &xs);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", big, &slots, m, 64));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_fast", big, &slots, m, 64));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, big, &slots, m, 64));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_fast", .gfx1201, big, &slots, m, 64));
         k = 2080;
         xs = (k / 32) * 40;
         slots[4] = BoundSlot.value(u32, &k);
         slots[6] = BoundSlot.value(u32, &xs);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", big, &slots, m, 64));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, big, &slots, m, 64));
         // k_gemv_q4_0_b8_k512 requires grid_x == m / 2, wg_x == 32.
         k = 512;
         xs = (k / 32) * 40;
         slots[4] = BoundSlot.value(u32, &k);
         slots[6] = BoundSlot.value(u32, &xs);
-        _ = try validateDispatch("k_gemv_q4_0_b8_k512", big, &slots, m / 2, 32);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_k512", big, &slots, m, 32));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_k512", big, &slots, m / 2, 64));
+        _ = try validateDispatch("k_gemv_q4_0_b8_k512", .gfx1201, big, &slots, m / 2, 32);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_k512", .gfx1201, big, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_k512", .gfx1201, big, &slots, m / 2, 64));
         // k_gemv_q8_b8_exact requires grid_x == m, wg_x == 32, k >= 256 and k % 256 == 0 (#204).
         for ([_]u32{ 256, 512, 2048, 4096, 8192 }) |k_ok| {
             k = k_ok;
             xs = (k / 32) * 40;
             slots[4] = BoundSlot.value(u32, &k);
             slots[6] = BoundSlot.value(u32, &xs);
-            _ = try validateDispatch("k_gemv_q8_b8_exact", big, &slots, m, 32);
+            _ = try validateDispatch("k_gemv_q8_b8_exact", .gfx1201, big, &slots, m, 32);
         }
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", big, &slots, m + 1, 32));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", big, &slots, m, 64));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", .gfx1201, big, &slots, m + 1, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", .gfx1201, big, &slots, m, 64));
         k = 32;
         xs = (k / 32) * 40;
         slots[4] = BoundSlot.value(u32, &k);
         slots[6] = BoundSlot.value(u32, &xs);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", big, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", .gfx1201, big, &slots, m, 32));
         k = 288;
         xs = (k / 32) * 40;
         slots[4] = BoundSlot.value(u32, &k);
         slots[6] = BoundSlot.value(u32, &xs);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", big, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", .gfx1201, big, &slots, m, 32));
     }
 
     // 5. Recurrent GDN family (`pf_gdn_scan`: grid=64, wg=64; `k_delta128_b8_fast`: grid=256, wg=32)
@@ -6691,9 +6670,9 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         slots[6] = BoundSlot.buffer(.weights, 4096, 128);
         slots[7] = BoundSlot.buffer(.weights, 8192, 512);
         slots[8] = BoundSlot.value(u32, &c);
-        _ = try validateDispatch("pf_gdn_scan", big, &slots, 64, 64);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gdn_scan", big, &slots, 65, 64));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gdn_scan", big, &slots, 64, 128));
+        _ = try validateDispatch("pf_gdn_scan", .gfx1201, big, &slots, 64, 64);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gdn_scan", .gfx1201, big, &slots, 65, 64));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("pf_gdn_scan", .gfx1201, big, &slots, 64, 128));
     }
 
     // 6. QSA sparse attention family (`k_qsa_topk`: grid=nrows, wg=1024; `k_qsa_combine`: grid=nrows*16, wg=32)
@@ -6709,8 +6688,8 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         slots[3] = BoundSlot.value(u32, &nrows);
         slots[4] = BoundSlot.value(u32, &stride);
         slots[5] = BoundSlot.value(u32, &nv_max);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", big, &slots, 2, 1024));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", big, &slots, 1, 512));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", .gfx1201, big, &slots, 2, 1024));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_qsa_topk", .gfx1201, big, &slots, 1, 512));
     }
 
     // 7. Form A portable family (`qs_fmt_quant_q8_1_f32`: wg=32, grid=n/32; `qs_fusion_moe_dedup_u32`: wg=32, grid=1)
@@ -6720,9 +6699,9 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         slots[0] = BoundSlot.buffer(.scratch, 0, n * 4);
         slots[1] = BoundSlot.buffer(.scratch, 4096, (n / 32) * 40);
         slots[2] = BoundSlot.value(u32, &n);
-        _ = try validateDispatch("qs_fmt_quant_q8_1_f32", big, &slots, 2, 32);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fmt_quant_q8_1_f32", big, &slots, 2, 64));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fmt_quant_q8_1_f32", big, &slots, 3, 32));
+        _ = try validateDispatch("qs_fmt_quant_q8_1_f32", .gfx1201, big, &slots, 2, 32);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fmt_quant_q8_1_f32", .gfx1201, big, &slots, 2, 64));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fmt_quant_q8_1_f32", .gfx1201, big, &slots, 3, 32));
     }
 }
 
@@ -6744,7 +6723,7 @@ test "rdna_contracts (#108): 32-bit index limits enforce u32 ceiling on asm kern
         slots[4] = BoundSlot.value(u32, &k);
         slots[5] = BoundSlot.value(u32, &ys);
         slots[6] = BoundSlot.value(u32, &xs);
-        try std.testing.expectError(error.ElementLimitExceeded, validateDispatch("k_gemv_q4_0_b8_fast", huge, &slots, m, 64));
+        try std.testing.expectError(error.ElementLimitExceeded, validateDispatch("k_gemv_q4_0_b8_fast", .gfx1201, huge, &slots, m, 64));
     }
     // `k_qsa_attn` part_o exceeding 32-bit offset ceiling (`nrows = 8000` -> 4.32 GiB > 2^32) fails closed
     // with ElementLimitExceeded even though K/V supports 64-bit 2 GiB+ offsets.
@@ -6762,7 +6741,7 @@ test "rdna_contracts (#108): 32-bit index limits enforce u32 ceiling on asm kern
         slots[6] = BoundSlot.value(u32, &pos0);
         slots[7] = BoundSlot.value(u32, &nrows);
         slots[8] = BoundSlot.value(f32, &scale);
-        try std.testing.expectError(error.ElementLimitExceeded, validateDispatch("k_qsa_attn", huge, &slots, nrows * 66, 256));
+        try std.testing.expectError(error.ElementLimitExceeded, validateDispatch("k_qsa_attn", .gfx1201, huge, &slots, nrows * 66, 256));
     }
 }
 
@@ -6797,21 +6776,21 @@ test "rdna_contracts (#199): DFlash-2 drafter arenas enforce read-only df_weight
         slots[5] = BoundSlot.value(u32, &ys);
         slots[6] = BoundSlot.value(u32, &xs);
         slots[7] = BoundSlot.value(u64, &zero);
-        const val = try validateDispatch("k_df_gemv_q8_b8", df_arenas, &slots, m, 32);
+        const val = try validateDispatch("k_df_gemv_q8_b8", .gfx1201, df_arenas, &slots, m, 32);
         try op_contract.checkBind(val.ticket(), op_contract.kernelId("k_df_gemv_q8_b8"));
         // Missing df arenas fails closed.
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", no_df, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", .gfx1201, no_df, &slots, m, 32));
         // Writing output into read-only df_weights fails closed.
         slots[0] = BoundSlot.buffer(.df_weights, 0, 8 * @as(u64, ys));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", df_arenas, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", .gfx1201, df_arenas, &slots, m, 32));
         // 1 byte short sub-region fails closed.
         slots[0] = BoundSlot.buffer(.df_scratch, 0, 8 * @as(u64, ys) - 1);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", df_arenas, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", .gfx1201, df_arenas, &slots, m, 32));
         // Non-zero bias_ptr fails closed.
         slots[0] = BoundSlot.buffer(.df_scratch, 0, 8 * @as(u64, ys));
         const bad_bias: u64 = 0x1000;
         slots[7] = BoundSlot.value(u64, &bad_bias);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", df_arenas, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", .gfx1201, df_arenas, &slots, m, 32));
     }
 
     // 2. `qs_fus__llm_greedy_argmax_f32`: valid passes, bad grid fails closed, aliased outputs fail closed.
@@ -6822,11 +6801,11 @@ test "rdna_contracts (#199): DFlash-2 drafter arenas enforce read-only df_weight
         slots[1] = BoundSlot.buffer(.df_scratch, 0, 32);
         slots[2] = BoundSlot.buffer(.df_scratch, 4096, 32);
         slots[3] = BoundSlot.value(QsArgmaxParams, &p);
-        const val = try validateDispatch("qs_fus__llm_greedy_argmax_f32", df_arenas, &slots, 7, 256);
+        const val = try validateDispatch("qs_fus__llm_greedy_argmax_f32", .gfx1201, df_arenas, &slots, 7, 256);
         try op_contract.checkBind(val.ticket(), op_contract.kernelId("qs_fus__llm_greedy_argmax_f32"));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fus__llm_greedy_argmax_f32", df_arenas, &slots, 8, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fus__llm_greedy_argmax_f32", .gfx1201, df_arenas, &slots, 8, 256));
         slots[2] = slots[1]; // alias out_val with out_idx
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fus__llm_greedy_argmax_f32", df_arenas, &slots, 7, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fus__llm_greedy_argmax_f32", .gfx1201, df_arenas, &slots, 7, 256));
     }
 }
 
@@ -6849,21 +6828,21 @@ test "rdna_contracts (Wave 2N-2Q): positive & fail-closed negative contracts for
         slots[5] = BoundSlot.value(u32, &ys);
         slots[6] = BoundSlot.value(u32, &xs);
         slots[7] = BoundSlot.value(u32, &n_tok);
-        _ = try validateDispatch("k_gemv_q5k_b4", big, &slots, m, 32);
+        _ = try validateDispatch("k_gemv_q5k_b4", .gfx1201, big, &slots, m, 32);
         n_tok = 1;
         slots[7] = BoundSlot.value(u32, &n_tok);
-        _ = try validateDispatch("k_gemv_q5k_b4", big, &slots, m, 32);
+        _ = try validateDispatch("k_gemv_q5k_b4", .gfx1201, big, &slots, m, 32);
         n_tok = 0;
         slots[7] = BoundSlot.value(u32, &n_tok);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q5k_b4", big, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q5k_b4", .gfx1201, big, &slots, m, 32));
         n_tok = 5;
         slots[7] = BoundSlot.value(u32, &n_tok);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q5k_b4", big, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q5k_b4", .gfx1201, big, &slots, m, 32));
         n_tok = 4;
         slots[7] = BoundSlot.value(u32, &n_tok);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q5k_b4", big, &slots, m, 64));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q5k_b4", .gfx1201, big, &slots, m, 64));
         slots[0] = BoundSlot.buffer(.scratch, 0, 4 * @as(u64, ys) - 1);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q5k_b4", big, &slots, m, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q5k_b4", .gfx1201, big, &slots, m, 32));
     }
 
     // 2. `k_gemv_bf16_b4_fast`: positive (B=1 zero-stride & B=4 strided), negative (K % 1024 != 0, bad grid, wrong wg_x).
@@ -6881,13 +6860,13 @@ test "rdna_contracts (Wave 2N-2Q): positive & fail-closed negative contracts for
         slots[4] = BoundSlot.value(u32, &k);
         slots[5] = BoundSlot.value(u32, &ys);
         slots[6] = BoundSlot.value(u32, &xs);
-        _ = try validateDispatch("k_gemv_bf16_b4_fast", big, &slots, m, 128);
+        _ = try validateDispatch("k_gemv_bf16_b4_fast", .gfx1201, big, &slots, m, 128);
         slots[5] = BoundSlot.value(u32, &zero);
         slots[6] = BoundSlot.value(u32, &zero);
-        _ = try validateDispatch("k_gemv_bf16_b4_fast", big, &slots, m, 128);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_bf16_b4_fast", big, &slots, m, 64));
+        _ = try validateDispatch("k_gemv_bf16_b4_fast", .gfx1201, big, &slots, m, 128);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_bf16_b4_fast", .gfx1201, big, &slots, m, 64));
         k = 512;
         slots[4] = BoundSlot.value(u32, &k);
-        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_bf16_b4_fast", big, &slots, m, 128));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_bf16_b4_fast", .gfx1201, big, &slots, m, 128));
     }
 }
