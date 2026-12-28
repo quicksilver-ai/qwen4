@@ -1868,6 +1868,13 @@ pub const MetalExecutor = struct {
     dflash2_slots: []drafter_dflash2.DFlash2SlotState = &.{},
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
+    /// Per-executor env snapshots populated ONCE in `MetalExecutor.init()` (null on struct-literal
+    /// test executors, which fall back to live env parsing so tests that mutate env vars work).
+    dflash2_selector_cfg: ?drafter_dflash2.SelectorConfig = null,
+    dflash2_max_draft: ?u32 = null,
+    hint4l_thresholds: ?forward_dataflow.Hint4lThresholds = null,
+    verify_profile_enabled: bool = false,
+    commit_profile_mode: CommitProfileMode = .off,
     slot_states: []SlotGpuState,
     /// Single owner of load-time FC prewarm state for this executor's `ctx.pipelines` (`qwen4#208`).
     /// Set once after `warmModelFixedFcPipelines` completes on Metal; every served dispatcher
@@ -3144,6 +3151,11 @@ pub const MetalExecutor = struct {
             .dflash2_slots = dflash2_slots,
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
+            .dflash2_selector_cfg = drafter_dflash2.configuredSelector(),
+            .dflash2_max_draft = if (dflash2_opt) |dw| drafter_dflash2.configuredMaxDraft(dw.config.draftCount()) else null,
+            .hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv(),
+            .verify_profile_enabled = readVerifyProfileEnabled(),
+            .commit_profile_mode = readCommitProfileMode(),
             .slot_states = slot_states,
             .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
             .last_runtime_compile_count = rt_after_init,
@@ -3206,7 +3218,7 @@ pub const MetalExecutor = struct {
         const df2_tag: []const u8 = if (dflash2_opt) |dw|
             std.fmt.bufPrint(&df2_tag_buf, "dflash2(L={d},W={d},q4={},tap={s},shift={d},mb={d:.1})", .{
                 dw.config.num_hidden_layers,
-                drafter_dflash2.configuredMaxDraft(dw.config.draftCount()) + 1,
+                (exec.dflash2_max_draft orelse drafter_dflash2.configuredMaxDraft(dw.config.draftCount())) + 1,
                 dw.quantized_q4,
                 @tagName(df2_tap_mode),
                 df2_layer_shift,
@@ -3772,6 +3784,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             telemetry,
             self.willLogStepTiming(tokens.len),
+            self.hint4l_thresholds,
         );
 
         if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
@@ -4258,6 +4271,7 @@ pub const MetalExecutor = struct {
             sl_view,
             pp,
             ple_ngram,
+            self.hint4l_thresholds,
         );
 
         var step = try gpu_step.StepScope.begin(&self.ctx, plain_scratch);
@@ -4568,9 +4582,13 @@ pub const MetalExecutor = struct {
     /// Configured speculative draft depth (`0` = OFF by default on non-oQ4e routes; opt-in via
     /// `serve.engine_options.draft_model` or `MLX_SERVE_QWEN4_MTP_DEPTH`; on `routes/oq4e` with
     /// MTP weights loaded, defaults to `OQ4E_MAX_DRAFTS` unless overridden by `MLX_SERVE_QWEN4_MTP_DEPTH`).
+    fn dflash2SelectorConfig(self: *const MetalExecutor) drafter_dflash2.SelectorConfig {
+        return self.dflash2_selector_cfg orelse drafter_dflash2.configuredSelector();
+    }
+
     pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
         if (!self.verify_ready) return 0;
-        if (self.dflash2) |dw| return drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
+        if (self.dflash2) |dw| return self.dflash2_max_draft orelse drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
         if (self.weights.mtp == null) return 0;
         return configuredMtpDepthForRoute(self.active_route);
     }
@@ -4955,7 +4973,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.prepareForwardStep(
+        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -4964,10 +4982,13 @@ pub const MetalExecutor = struct {
             .tree_verify,
             null,
             dev_in,
+            null,
             sl,
             true,
             null,
+            null,
             ple_ngram,
+            self.hint4l_thresholds,
         );
 
         // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
@@ -5233,7 +5254,8 @@ pub const MetalExecutor = struct {
             step.enc.memoryBarrierBuffers();
         }
 
-        try drafter_dflash2.encodeDraftSelector(
+        const sel_cfg = self.dflash2SelectorConfig();
+        try drafter_dflash2.encodeDraftSelectorWithConfig(
             self.ctx.dev,
             self.fcCache(),
             &step.enc,
@@ -5250,6 +5272,7 @@ pub const MetalExecutor = struct {
             out_cands_i32,
             out_probs_f32,
             nonfinite_flag,
+            sel_cfg,
         );
         if (draft_sc.high_water > self.scratch_arena.offset) {
             self.scratch_arena.offset = draft_sc.high_water;
@@ -5272,7 +5295,6 @@ pub const MetalExecutor = struct {
             ds.pending_append_first_pos = 0;
         }
 
-        const sel_cfg = drafter_dflash2.configuredSelector();
         var eff_budget = sel_cfg.budget;
         eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(max_draft_clamped + 1)));
         eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
@@ -5468,10 +5490,11 @@ pub const MetalExecutor = struct {
             null,
             cached_ple_opt,
             ple_ngram,
+            self.hint4l_thresholds,
         );
 
         const do_verify_prof = blk_vp: {
-            if (!verifyProfileEnabled()) break :blk_vp false;
+            if (!self.verify_profile_enabled) break :blk_vp false;
             const c = self.verify_profile_calls;
             self.verify_profile_calls +%= 1;
             break :blk_vp (c >= 3 and c < 13);
@@ -5945,33 +5968,20 @@ pub const MetalExecutor = struct {
         out_verify_argmax: []u32,
     };
 
-    const CommitProfileMode = enum(u8) { off = 1, summary = 2, phases = 3 };
+    pub const CommitProfileMode = enum { off, summary, phases };
 
-    var g_verify_profile_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
-    var g_commit_profile_mode: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=summary, 3=phases
-
-    fn verifyProfileEnabled() bool {
-        const cached = g_verify_profile_flag.load(.monotonic);
-        if (cached != 0) return cached == 2;
-        const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_VERIFY_PROFILE")) |raw| blk: {
-            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            break :blk s.len > 0 and !std.mem.eql(u8, s, "0");
-        } else false;
-        g_verify_profile_flag.store(if (enabled) 2 else 1, .monotonic);
-        return enabled;
+    fn readVerifyProfileEnabled() bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_VERIFY_PROFILE") orelse return false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        return s.len > 0 and !std.mem.eql(u8, s, "0");
     }
 
-    fn commitProfileMode() CommitProfileMode {
-        const cached = g_commit_profile_mode.load(.monotonic);
-        if (cached != 0) return @enumFromInt(cached);
-        const mode: CommitProfileMode = if (std.c.getenv("MLX_SERVE_QWEN4_COMMIT_PROFILE")) |raw| blk: {
-            const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            if (val.len == 0 or std.mem.eql(u8, val, "0")) break :blk .off;
-            if (std.mem.eql(u8, val, "summary")) break :blk .summary;
-            break :blk .phases;
-        } else .off;
-        g_commit_profile_mode.store(@intFromEnum(mode), .monotonic);
-        return mode;
+    fn readCommitProfileMode() CommitProfileMode {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_COMMIT_PROFILE") orelse return .off;
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (val.len == 0 or std.mem.eql(u8, val, "0")) return .off;
+        if (std.mem.eql(u8, val, "summary")) return .summary;
+        return .phases;
     }
 
     const PhaseSplitTiming = struct {
@@ -6026,7 +6036,7 @@ pub const MetalExecutor = struct {
         if (self.dflash2 != null and slot < self.dflash2_slots.len and self.dflash2_slots[slot].pending_append_rows > 0) {
             try self.flushPendingDFlash2AppendSync(slot);
         }
-        const prof_mode = commitProfileMode();
+        const prof_mode = self.commit_profile_mode;
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
 
@@ -6322,7 +6332,7 @@ pub const MetalExecutor = struct {
                                 .ids_i32 = dh.draft_ids_gpu,
                                 .ple_prev_hist = ple_prev_hist_opt,
                             };
-                            const prep = try forward_dataflow.prepareForwardStep(
+                            const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
                                 dev,
                                 scratch,
                                 &self.weights,
@@ -6331,10 +6341,13 @@ pub const MetalExecutor = struct {
                                 .tree_verify,
                                 null,
                                 dev_in,
+                                null,
                                 &preview_sl,
                                 true,
                                 null,
+                                null,
                                 ple_ngram,
+                                self.hint4l_thresholds,
                             );
                             staged_next_mtp_verify_opt = .{
                                 .n_draft = cap,
@@ -6828,6 +6841,7 @@ pub const MetalExecutor = struct {
             }
             sc_cur.rewind(post_stage_off);
             const dw = &self.dflash2.?;
+            const sel_cfg = self.dflash2SelectorConfig();
             if (prof_mode == .phases) {
                 const h_dim_i: i32 = @intCast(dw.config.hidden_size);
                 const normed_out = try sc_cur.allocTensor(&.{ @intCast(sn.q_len), h_dim_i }, .bfloat16);
@@ -6848,7 +6862,7 @@ pub const MetalExecutor = struct {
                 );
                 try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_5l, true);
                 enc = &step.enc;
-                try drafter_dflash2.encodeDraftSelectorHead(
+                try drafter_dflash2.encodeDraftSelectorHeadWithConfig(
                     dev,
                     fc_cache,
                     enc,
@@ -6862,9 +6876,10 @@ pub const MetalExecutor = struct {
                     sn.out_cands_i32,
                     sn.out_probs_f32,
                     sn.nonfinite_flag,
+                    sel_cfg,
                 );
             } else {
-                try drafter_dflash2.encodeDraftSelector(
+                try drafter_dflash2.encodeDraftSelectorWithConfig(
                     dev,
                     fc_cache,
                     enc,
@@ -6881,6 +6896,7 @@ pub const MetalExecutor = struct {
                     sn.out_cands_i32,
                     sn.out_probs_f32,
                     sn.nonfinite_flag,
+                    sel_cfg,
                 );
             }
         } else if (staged_next_mtp_opt) |sm| {
@@ -7095,7 +7111,7 @@ pub const MetalExecutor = struct {
         if (next_draft_opt) |nd| switch (nd) {
             .dflash2_tree => |dt| {
                 if (staged_next_opt) |sn| {
-                    const sel_cfg = drafter_dflash2.configuredSelector();
+                    const sel_cfg = self.dflash2SelectorConfig();
                     var eff_budget = sel_cfg.budget;
                     eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(sn.max_draft_clamped + 1)));
                     eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);

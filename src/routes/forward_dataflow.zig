@@ -1571,6 +1571,7 @@ pub const StepScratchSpec = struct {
     fast_caps: FastWeightCaps = .{},
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     has_persistent_qsa_pool_q: bool = false,
+    hint4l_thresholds: ?Hint4lThresholds = null,
 };
 
 fn alignUp4096(v: u64) u64 {
@@ -1781,22 +1782,28 @@ pub fn encodeQsaScoreSelectTiledBf16Fallback(
 /// avoids unpacking all 256 experts x 40 layers (~30.72 GiB writes) on short prompts like `s66`.
 pub const HINT4L_UNPACK_MIN_M: u32 = 512;
 
-const ENV_U32_UNINIT: u64 = std.math.maxInt(u64);
-var g_unpack_min_m_env: std.atomic.Value(u64) = .init(ENV_U32_UNINIT);
-var g_inline_s1_max_m_env: std.atomic.Value(u64) = .init(ENV_U32_UNINIT);
-var g_inline_s2_max_m_env: std.atomic.Value(u64) = .init(ENV_U32_UNINIT);
+/// Per-executor snapshot of HINT4L MoE unpack / inline-kernel thresholds (read once in
+/// `MetalExecutor.init()` so decode/verify hot paths perform zero `getenv` calls and zero
+/// process-wide global caching).
+pub const Hint4lThresholds = struct {
+    unpack_min_m: u32 = HINT4L_UNPACK_MIN_M,
+    inline_s1_max_m: u32 = HINT4L_INLINE_S1_MAX_M,
+    inline_s2_max_m: u32 = HINT4L_INLINE_S2_MAX_M,
+
+    pub fn fromEnv() Hint4lThresholds {
+        return .{
+            .unpack_min_m = configuredUnpackMinM(),
+            .inline_s1_max_m = configuredInlineS1MaxM(),
+            .inline_s2_max_m = configuredInlineS2MaxM(),
+        };
+    }
+};
 
 pub fn configuredUnpackMinM() u32 {
-    const cached = g_unpack_min_m_env.load(.monotonic);
-    if (cached != ENV_U32_UNINIT) return @intCast(cached);
-    const val: u32 = blk: {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M") orelse break :blk HINT4L_UNPACK_MIN_M;
-        const s = std.mem.sliceTo(raw, 0);
-        if (s.len == 0) break :blk HINT4L_UNPACK_MIN_M;
-        break :blk std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M;
-    };
-    g_unpack_min_m_env.store(val, .monotonic);
-    return val;
+    const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M") orelse return HINT4L_UNPACK_MIN_M;
+    const s = std.mem.sliceTo(raw, 0);
+    if (s.len == 0) return HINT4L_UNPACK_MIN_M;
+    return std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M;
 }
 
 /// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-1 (`turbonax` #82 K-outer
@@ -1805,17 +1812,11 @@ pub fn configuredUnpackMinM() u32 {
 pub const HINT4L_INLINE_S1_MAX_M: u32 = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m;
 
 pub fn configuredInlineS1MaxM() u32 {
-    const cached = g_inline_s1_max_m_env.load(.monotonic);
-    if (cached != ENV_U32_UNINIT) return @intCast(cached);
-    const val: u32 = blk: {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M") orelse break :blk HINT4L_INLINE_S1_MAX_M;
-        const s = std.mem.sliceTo(raw, 0);
-        if (s.len == 0) break :blk HINT4L_INLINE_S1_MAX_M;
-        const parsed = std.fmt.parseInt(u32, s, 10) catch break :blk HINT4L_INLINE_S1_MAX_M;
-        break :blk @min(parsed, turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m);
-    };
-    g_inline_s1_max_m_env.store(val, .monotonic);
-    return val;
+    const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M") orelse return HINT4L_INLINE_S1_MAX_M;
+    const s = std.mem.sliceTo(raw, 0);
+    if (s.len == 0) return HINT4L_INLINE_S1_MAX_M;
+    const parsed = std.fmt.parseInt(u32, s, 10) catch return HINT4L_INLINE_S1_MAX_M;
+    return @min(parsed, turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m);
 }
 
 pub fn shouldUseInlineHint4lStage1(m_u32: u32, cfg: config.Config, inline_max_m: u32) bool {
@@ -1837,17 +1838,11 @@ pub const HINT4L_INLINE_S2_MAX_M: u32 = turbonax_nax_int8.STAGE2_HINT4L_BM64_DOM
 pub const HINT4L_INLINE_S2_BM32_MAX_M: u32 = 1004;
 
 pub fn configuredInlineS2MaxM() u32 {
-    const cached = g_inline_s2_max_m_env.load(.monotonic);
-    if (cached != ENV_U32_UNINIT) return @intCast(cached);
-    const val: u32 = blk: {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M") orelse break :blk HINT4L_INLINE_S2_MAX_M;
-        const s = std.mem.sliceTo(raw, 0);
-        if (s.len == 0) break :blk HINT4L_INLINE_S2_MAX_M;
-        const parsed = std.fmt.parseInt(u32, s, 10) catch break :blk HINT4L_INLINE_S2_MAX_M;
-        break :blk @min(parsed, turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.max_m);
-    };
-    g_inline_s2_max_m_env.store(val, .monotonic);
-    return val;
+    const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S2_MAX_M") orelse return HINT4L_INLINE_S2_MAX_M;
+    const s = std.mem.sliceTo(raw, 0);
+    if (s.len == 0) return HINT4L_INLINE_S2_MAX_M;
+    const parsed = std.fmt.parseInt(u32, s, 10) catch return HINT4L_INLINE_S2_MAX_M;
+    return @min(parsed, turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.max_m);
 }
 
 pub fn shouldUseInlineHint4lStage2(m_u32: u32, cfg: config.Config, inline_max_m: u32) bool {
@@ -2766,8 +2761,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.tokens_in_step <= turbonax_nax_int8.moe_dense_stage1.MAX_M and
         spec.cfg.hidden_size == turbonax_nax_int8.moe_dense_stage1.K_DIM and
         spec.sh_inter == turbonax_nax_int8.moe_dense_stage1.INTER_DIM;
+    const unpack_min_m = if (spec.hint4l_thresholds) |t| t.unpack_min_m else configuredUnpackMinM();
     const has_coop = hasCoopB256Moe(spec.active_route, spec.tokens_in_step, spec.cfg) and
-        (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= configuredUnpackMinM());
+        (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= unpack_min_m);
     const fast_coop = has_coop and spec.fast_caps.coop_moe;
     const has_oq4e_compact_moe = hasOq4eCompactMoe(spec.active_route, spec.tokens_in_step, spec.cfg);
     const fast_oq4e_compact_moe = has_oq4e_compact_moe and spec.fast_caps.oq4e_compact_moe;
@@ -5876,6 +5872,7 @@ pub const PreparedForwardStep = struct {
     tree_qsa_vflags: ?qs.Tensor = null,
     tree_qsa_tail_len: u32 = 0,
     tree_qsa_n_new: u32 = 0,
+    hint4l_thresholds: Hint4lThresholds = .{},
 };
 
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
@@ -6010,6 +6007,7 @@ pub fn prepareForwardStepTree(
         ple_opt,
         null,
         ple_ngram,
+        null,
     );
 }
 
@@ -6090,6 +6088,7 @@ pub fn preparePlainPipelinedStep(
     slot_state: *const SlotDataflowState,
     plain_pipe: *const PlainPipeBuffers,
     ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedForwardStep {
     return prepareForwardStepImpl(
         dev,
@@ -6107,6 +6106,7 @@ pub fn preparePlainPipelinedStep(
         null,
         plain_pipe,
         ple_ngram,
+        hint4l_thresholds_opt,
     );
 }
 
@@ -6125,6 +6125,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
     ple_opt: ?gpu_step.PleStepBinding,
     cached_ple_opt: ?PleCachedStepInput,
     ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedForwardStep {
     return prepareForwardStepImpl(
         dev,
@@ -6142,6 +6143,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
         cached_ple_opt,
         null,
         ple_ngram,
+        hint4l_thresholds_opt,
     );
 }
 
@@ -6161,6 +6163,7 @@ fn prepareForwardStepImpl(
     cached_ple_opt: ?PleCachedStepInput,
     plain_pipe_opt: ?*const PlainPipeBuffers,
     ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedForwardStep {
     const m_u32: u32 = if (verify_tree_opt) |vt|
         vt.len
@@ -6232,6 +6235,8 @@ fn prepareForwardStepImpl(
     var fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax());
     fast_caps.ple_host_rows = use_cached_ple;
 
+    const hint4l_thresholds = hint4l_thresholds_opt orelse Hint4lThresholds.fromEnv();
+
     // ── Single-owner scratch allocation via `quickweights.BufferPlan` ────────
     const step_scratch_plan = buildScratchBufferPlan(.{
         .cfg = cfg,
@@ -6252,6 +6257,7 @@ fn prepareForwardStepImpl(
         .fast_caps = fast_caps,
         .prefill_router = weights.prefill_router,
         .has_persistent_qsa_pool_q = slot_state.qsa_k_pool_q.len > 0 and slot_state.qsa_k_pool_s.len > 0 and slot_state.qsa_k_pool_q_len.len > 0,
+        .hint4l_thresholds = hint4l_thresholds,
     });
     var sc = try step_scratch_plan.allocTensors(scratch);
     if (plain_pipe_opt) |pp| {
@@ -6567,6 +6573,7 @@ fn prepareForwardStepImpl(
         .tree_qsa_vflags = tree_qsa_vflags,
         .tree_qsa_tail_len = tree_qsa_tail_len,
         .tree_qsa_n_new = tree_qsa_n_new,
+        .hint4l_thresholds = hint4l_thresholds,
     };
 }
 
@@ -6828,9 +6835,9 @@ pub fn encodeForwardStepIntoEncoder(
         .total_kv = total_kv,
         .sdpa_scale = sdpa_scale,
         .rotary_dim = rotary_dim,
-        .unpack_min_m = configuredUnpackMinM(),
-        .inline_s1_eligible = shouldUseInlineHint4lStage1(m_u32, cfg, configuredInlineS1MaxM()),
-        .inline_s2_eligible = shouldUseInlineHint4lStage2(m_u32, cfg, configuredInlineS2MaxM()),
+        .unpack_min_m = prep.hint4l_thresholds.unpack_min_m,
+        .inline_s1_eligible = shouldUseInlineHint4lStage1(m_u32, cfg, prep.hint4l_thresholds.inline_s1_max_m),
+        .inline_s2_eligible = shouldUseInlineHint4lStage2(m_u32, cfg, prep.hint4l_thresholds.inline_s2_max_m),
         .ple_gather_hoisted = ple_gather_hoisted,
     };
     var st: BlockLoopState = .{
@@ -9040,7 +9047,7 @@ fn encodeBlockFullAttn(
                 });
                 telemetry.record(.kv_append);
                 try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, qsa_qk_raw, m_u32, 77, 72, 5, 128);
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, qsa_k_raw, m_u32, 77, 76, 1, 128);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, k_raw_dst, m_u32, 77, 76, 1, 128);
                 enc.memoryBarrierBuffers();
                 did_prequant_q = true;
             } else if (use_prefill_qkv_prep_bf16) {
@@ -9067,7 +9074,7 @@ fn encodeBlockFullAttn(
                     .kv_write_off = slot_state.kv_pos,
                 });
                 telemetry.record(.kv_append);
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, qsa_k_raw, m_u32, 77, 76, 1, 128);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, k_raw_dst, m_u32, 77, 76, 1, 128);
                 enc.memoryBarrierBuffers();
             } else {
                 const attn_q_raw_t = attn_q_raw.?;
@@ -11090,6 +11097,7 @@ pub fn executePrefillAllLogits(
         ple_opt,
         cached_ple_opt,
         ple_ngram,
+        null,
     );
 
     // 1. Run the exact serving trunk (layers 0..L-1) without Section 7 LM-head;
@@ -11389,6 +11397,7 @@ pub fn executeForwardStepTreeWithTopK(
         ple_ngram,
         telemetry,
         track_inflight,
+        null,
     );
 }
 
@@ -11410,6 +11419,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
     track_inflight: bool,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!gpu_step.StepReceipt {
     const ctx = fc_ctx.ctx;
     const t_step_start_ns = gpu_step.monotonicNowNs();
@@ -11452,6 +11462,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         ple_opt,
         cached_ple_opt,
         ple_ngram,
+        hint4l_thresholds_opt,
     );
 
     // ── Encode ENTIRE forward pass into ONE single CommandBuffer (0 drains!) ─

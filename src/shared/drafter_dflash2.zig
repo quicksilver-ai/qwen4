@@ -63,23 +63,14 @@ pub fn configuredQ4() bool {
     return true;
 }
 
-var g_dflash2_max_draft_env: std.atomic.Value(u32) = .init(0); // 0=unset, 1=absent/zero, >=2 => parsed + 1
-
 /// Configured max draft tokens per DFlash2 round (`MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT`, clamped `1..MAX_DRAFT_TOKENS`).
 pub fn configuredMaxDraft(default_drafts: u32) u32 {
     const def_clamped = @max(@as(u32, 1), @min(default_drafts, spec_decode.MAX_DRAFT_TOKENS));
-    var cached = g_dflash2_max_draft_env.load(.monotonic);
-    if (cached == 0) {
-        cached = blk: {
-            const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT") orelse break :blk 1;
-            const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            const parsed = std.fmt.parseInt(u32, val, 10) catch break :blk 1;
-            if (parsed == 0) break :blk 1;
-            break :blk @max(@as(u32, 1), @min(parsed, spec_decode.MAX_DRAFT_TOKENS)) + 1;
-        };
-        g_dflash2_max_draft_env.store(cached, .monotonic);
-    }
-    return if (cached == 1) def_clamped else cached - 1;
+    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT") orelse return def_clamped;
+    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    const parsed = std.fmt.parseInt(u32, val, 10) catch return def_clamped;
+    if (parsed == 0) return def_clamped;
+    return @max(@as(u32, 1), @min(parsed, spec_decode.MAX_DRAFT_TOKENS));
 }
 
 pub const SelectorConfig = struct {
@@ -113,35 +104,23 @@ fn parseEnvF32Clamped(name: [*:0]const u8, default_val: f32, min_val: f32, max_v
     return std.math.clamp(parsed, min_val, max_val);
 }
 
-var g_selector_cfg_state: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=initing, 2=ready
-var g_selector_cfg_cached: SelectorConfig = .{};
-
 /// Parses DFlash2 candidate-selector & best-first EV tree configuration from `MLX_SERVE_QWEN4_DFLASH2_*`
-/// environment variables (100% compatible with `qwen4_hint4l.env`), cached once per process.
+/// environment variables (100% compatible with `qwen4_hint4l.env`).
 pub fn configuredSelector() SelectorConfig {
-    if (g_selector_cfg_state.load(.acquire) == 2) return g_selector_cfg_cached;
-    if (g_selector_cfg_state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
-        g_selector_cfg_cached = .{
-            .budget = .{
-                .max_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 8, 2, MAX_BLOCK_SIZE)),
-                .max_children = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_MAX_CH", 3, 1, MAX_BLOCK_SIZE)),
-                .min_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W", 3, 2, MAX_BLOCK_SIZE)),
-                .step_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_STEP_MS", 1.40, 0.0, 40.0),
-                .base_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_BASE_MS", 7.5, 1.0, 40.0),
-            },
-            .calib = .{
-                .slope = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_SLOPE", 1.0, 0.1, 2.0),
-                .decay = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_DECAY", 1.0, 0.1, 1.2),
-                .true_mass = parseEnvBool("MLX_SERVE_QWEN4_DFLASH2_TRUE_MASS", false),
-            },
-        };
-        g_selector_cfg_state.store(2, .release);
-        return g_selector_cfg_cached;
-    }
-    while (g_selector_cfg_state.load(.acquire) != 2) {
-        std.atomic.spinLoopHint();
-    }
-    return g_selector_cfg_cached;
+    return .{
+        .budget = .{
+            .max_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 8, 2, MAX_BLOCK_SIZE)),
+            .max_children = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_MAX_CH", 3, 1, MAX_BLOCK_SIZE)),
+            .min_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W", 3, 2, MAX_BLOCK_SIZE)),
+            .step_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_STEP_MS", 1.40, 0.0, 40.0),
+            .base_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_BASE_MS", 7.5, 1.0, 40.0),
+        },
+        .calib = .{
+            .slope = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_SLOPE", 1.0, 0.1, 2.0),
+            .decay = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_DECAY", 1.0, 0.1, 1.2),
+            .true_mass = parseEnvBool("MLX_SERVE_QWEN4_DFLASH2_TRUE_MASS", false),
+        },
+    };
 }
 
 /// Returns true iff `w` carries `candidate_selector` weights.
@@ -1908,6 +1887,40 @@ pub fn encodeDraftSelectorHead(
     out_probs_f32: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
 ) DFlash2Error!void {
+    return encodeDraftSelectorHeadWithConfig(
+        dev,
+        pcache,
+        enc,
+        sc,
+        weights,
+        w,
+        trunk_cfg,
+        draft_ids_gpu,
+        h_draft,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        configuredSelector(),
+    );
+}
+
+pub fn encodeDraftSelectorHeadWithConfig(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    draft_ids_gpu: qs.Tensor,
+    h_draft: qs.Tensor,
+    q_len: u32,
+    out_cands_i32: qs.Tensor,
+    out_probs_f32: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
+) DFlash2Error!void {
     const sel = w.selector orelse return error.UnsupportedDFlash2Geometry;
     if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
     const cfg = &w.config;
@@ -1982,7 +1995,7 @@ pub fn encodeDraftSelectorHead(
             .r = n_draft,
             .k_sel = k_sel,
             .vocab_size = trunk_cfg.vocab_size,
-            .true_mass = configuredSelector().calib.true_mass,
+            .true_mass = selector_cfg.calib.true_mass,
         },
         cands_1d,
         unary_1d,
@@ -2011,6 +2024,46 @@ pub fn encodeDraftSelector(
     out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
     out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
     nonfinite_flag: ?qs.Tensor,
+) DFlash2Error!void {
+    return encodeDraftSelectorWithConfig(
+        dev,
+        pcache,
+        enc,
+        sc,
+        host_q_pos,
+        host_attn_meta,
+        attn_plan,
+        weights,
+        w,
+        trunk_cfg,
+        slot,
+        draft_ids_gpu,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        configuredSelector(),
+    );
+}
+
+pub fn encodeDraftSelectorWithConfig(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    host_q_pos: qs.Tensor,
+    host_attn_meta: qs.Tensor,
+    attn_plan: DraftAttnPlan,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    slot: *const DFlash2SlotState,
+    draft_ids_gpu: qs.Tensor, // [q_len] i32: row 0 = anchor, rows 1..q_len-1 = mask_token_id
+    q_len: u32,
+    out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
+    out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
 ) DFlash2Error!void {
     if (w.selector == null) return error.UnsupportedDFlash2Geometry;
     if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
@@ -2044,7 +2097,7 @@ pub fn encodeDraftSelector(
         normed_out,
     );
 
-    try encodeDraftSelectorHead(
+    try encodeDraftSelectorHeadWithConfig(
         dev,
         pcache,
         enc,
@@ -2058,6 +2111,7 @@ pub fn encodeDraftSelector(
         out_cands_i32,
         out_probs_f32,
         nonfinite_flag,
+        selector_cfg,
     );
 }
 
