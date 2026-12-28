@@ -514,6 +514,18 @@ pub fn encodeMoeUnifiedDecodeS1(
     return res;
 }
 
+pub fn encodeMoeUnifiedDecodeS1FusedRouter(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.MoeUnifiedS1RouterSpec,
+) !turbonax_nax_int8.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1FusedRouter(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_unified_decode_s1_router");
+    return res;
+}
+
 pub fn encodeMoeUnifiedDecodeS2(
     dev: qs.Device,
     cache: FcCache,

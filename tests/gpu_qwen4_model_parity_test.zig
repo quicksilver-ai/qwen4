@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_qsa = @import("turbonax_qsa");
@@ -4012,7 +4013,7 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
     const rt_before: u64 = if (@hasDecl(qs.Device, "runtimeCompileCount")) ctx.dev.runtimeCompileCount() else 0;
-    const misses_before: u64 = qs.precompiled_catalog.missCount();
+    const misses_before: u64 = catalog.precompiled_catalog.missCount();
     const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
     const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e);
     try std.testing.expect(w_h8 > 0 and w_o4 > 0);
@@ -4089,10 +4090,10 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
             return error.UnexpectedRuntimeJitCompile;
         }
     }
-    try std.testing.expectEqual(misses_before, qs.precompiled_catalog.missCount());
+    try std.testing.expectEqual(misses_before, catalog.precompiled_catalog.missCount());
     std.debug.print(
         "[qwen4 Stage 2 AOT served metallib] PASS units={d} archives={d} warmed_h8={d} warmed_oq4e={d} misses={d}\n",
-        .{ aot.unit_count, aot.archives.len, w_h8, w_o4, qs.precompiled_catalog.missCount() - misses_before },
+        .{ aot.unit_count, aot.archives.len, w_h8, w_o4, catalog.precompiled_catalog.missCount() - misses_before },
     );
 }
 
@@ -9698,8 +9699,10 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
     return buildOq4ePackWithTable(dir, null, gate_form);
 }
 
-/// With `table_dir`, the PLE table and its scale go to a folder of their own.
-fn buildOq4ePackWithTable(dir: []const u8, table_dir: ?[]const u8, gate_form: GateForm) ![]const u8 {
+const TableFolder = struct { dir: []const u8, with_scale: bool = true };
+
+/// With `table_folder`, the PLE table goes to a folder of its own, with or without its scale.
+fn buildOq4ePackWithTable(dir: []const u8, table_folder: ?TableFolder, gate_form: GateForm) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -9771,12 +9774,15 @@ fn buildOq4ePackWithTable(dir: []const u8, table_dir: ?[]const u8, gate_form: Ga
     const f = try cwd.createFile(io, try std.fs.path.join(a, &.{ dir, "config.json" }), .{ .truncate = true });
     try f.writeStreamingAll(io, pack.config_json);
     f.close(io);
-    if (table_dir) |td| {
+    if (table_folder) |tf| {
         var table: std.ArrayList(SynthTensor) = .empty;
         var rest: std.ArrayList(SynthTensor) = .empty;
-        for (out.items) |t| try (if (std.mem.indexOf(u8, t.name, ".ngram_embedding.") != null) &table else &rest).append(a, t);
-        try cwd.createDirPath(io, td);
-        try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ td, "model.safetensors" }), table.items);
+        for (out.items) |t| {
+            const moves = std.mem.indexOf(u8, t.name, ".ngram_embedding.") != null and (tf.with_scale or !std.mem.endsWith(u8, t.name, ".weight_scale"));
+            try (if (moves) &table else &rest).append(a, t);
+        }
+        try cwd.createDirPath(io, tf.dir);
+        try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ tf.dir, "model.safetensors" }), table.items);
         out = rest;
     }
     try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ dir, "model.safetensors" }), out.items);
@@ -9801,14 +9807,14 @@ test "qwen4 #256: a PLE table with a scale of 0.5 gives the same logits in the c
     const VOCAB = 1024;
     const PROMPT = 65;
     const vt = qwen4.vtable.loadVtableV3();
-    // The last row of the prompt, then one decode step. Run 0: the table in the checkpoint.
-    var logits: [3][2][VOCAB]f32 = undefined;
-    for (&logits, [_][]const u8{ "resident", "resident", "cached" }, 0..) |*view, mode, run| {
+    // The last row of the prompt, then one decode step. Run 0: the table in the checkpoint. Run 3: only its scale.
+    var logits: [4][2][VOCAB]f32 = undefined;
+    for (&logits, [_][]const u8{ "resident", "resident", "cached", "resident" }, 0..) |*view, mode, run| {
         const dir = ".zig-cache/test-qwen4-table-scale";
         const table_dir = ".zig-cache/test-qwen4-table-scale-ngram";
         defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
         defer std.Io.Dir.cwd().deleteTree(io, table_dir) catch {};
-        const cfg_json = try buildOq4ePackWithTable(dir, if (run == 0) null else table_dir, .quantized);
+        const cfg_json = try buildOq4ePackWithTable(dir, if (run == 0) null else .{ .dir = table_dir, .with_scale = run != 3 }, .quantized);
         defer alloc.free(cfg_json);
         if (run > 0) _ = env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", table_dir, 1);
 
@@ -10493,7 +10499,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         const df2_cfg_path = try std.fs.path.join(alloc, &.{ df2_dir, "config.json" });
         defer alloc.free(df2_cfg_path);
         const df2_cfg_json =
-            \\{"hidden_size":2048,"vocab_size":512,"num_hidden_layers":1,"num_attention_heads":16,
+            \\{"hidden_size":2048,"vocab_size":1024,"num_hidden_layers":1,"num_attention_heads":16,
             \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
             \\"block_size":8,"mask_token_id":1,"dflash_config":{"target_layer_ids":[0,1,2]}}
         ;

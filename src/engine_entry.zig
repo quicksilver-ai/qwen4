@@ -192,6 +192,7 @@ pub const Qwen4EngineRuntime = struct {
     model_info: vtable_mod.QsModelInfo,
     model_suppress_mask: ?[]const bool = null,
     internal_max_draft_tokens: u32 = 0,
+    internal_max_copy_draft_tokens: u32 = 0,
     host: Host,
     caps: Caps,
 
@@ -209,8 +210,10 @@ pub const Qwen4EngineRuntime = struct {
     sampler_scratch: SamplerScratch = .{},
     prompt_logits_dump_path: ?[]u8 = null,
     dump_poisoned: bool = false,
+    copy_trace: bool = false,
     last_fused_commit_draft_rounds: std.atomic.Value(u64) = .init(0),
     last_fused_mtp_verify_consumed_rounds: std.atomic.Value(u64) = .init(0),
+    last_copy_rounds: std.atomic.Value(u64) = .init(0),
     last_plain_pipelined_steps: std.atomic.Value(u64) = .init(0),
     last_plain_discarded_steps: std.atomic.Value(u64) = .init(0),
     test_before_commit_hook: ?TestBeforeCommitHook = null,
@@ -314,6 +317,7 @@ pub const Qwen4EngineRuntime = struct {
         };
         const dump_path_opt = parsed_opts.prompt_logits_dump;
         parsed_opts.prompt_logits_dump = null;
+        const copy_trace_enabled = parsed_opts.copy_trace;
         parsed_opts.deinit(alloc);
 
         if (dump_path_opt) |dp| {
@@ -339,6 +343,7 @@ pub const Qwen4EngineRuntime = struct {
             return null;
         };
         const internal_max_draft = vtable_mod.internalMaxDraftTokens(mh);
+        const internal_max_copy_draft = vtable_mod.internalMaxCopyDraftTokens(mh);
         // Calibrate the MTP RoundLadder once during engine open (on idle slot 0, before serving
         // traffic) so request #1 incurs zero TTFT calibration latency.
         if (internal_max_draft > 0 and
@@ -371,9 +376,11 @@ pub const Qwen4EngineRuntime = struct {
             .model_info = minfo,
             .model_suppress_mask = vtable_mod.modelSuppressMask(mh),
             .internal_max_draft_tokens = internal_max_draft,
+            .internal_max_copy_draft_tokens = internal_max_copy_draft,
             .host = o.host.*,
             .caps = caps,
             .prompt_logits_dump_path = dump_path_opt,
+            .copy_trace = copy_trace_enabled,
         };
         rt.queue.ensureTotalCapacity(alloc, MAX_WAITING_REQUESTS) catch {
             if (rt.prompt_logits_dump_path) |dp| alloc.free(dp);
@@ -1488,6 +1495,43 @@ pub const Qwen4EngineRuntime = struct {
         return @min(self.internal_max_draft_tokens, vtable_mod.maxDraftAt(self.model_handle, kv_pos));
     }
 
+    /// Formats one diagnostic prompt-copy trace line containing strictly numeric metrics
+    /// (zero token IDs, zero decoded text). Emitted only when engine option `copy_trace=true`.
+    pub fn formatCopyTraceLine(
+        buf: []u8,
+        round: u64,
+        suffix: u32,
+        drafted: u32,
+        accepted: u32,
+        streak: bool,
+        copy_ms: f32,
+    ) []const u8 {
+        return std.fmt.bufPrint(
+            buf,
+            "qwen4[copy_trace]: round={d} suffix={d} drafted={d} accepted={d} streak={d} copy_ms={d:.2}\n",
+            .{ round, suffix, drafted, accepted, @intFromBool(streak), copy_ms },
+        ) catch "";
+    }
+
+    /// Computes `.copy -> .draft` transition billing: subtracts steady-state drafted round ms from
+    /// the fused cold lazy-bootstrap CB latency so any bootstrap excess is attributed to the `.copy`
+    /// round rather than polluting `observeMtpRound(drafts[k])`.
+    pub fn computeCopyTransitionMs(copy_verify_ns: u64, fused_cm_ms: f32, steady_draft_ms: ?f32) f32 {
+        const base_ms: f32 = if (steady_draft_ms) |sd|
+            (if (std.math.isFinite(sd) and sd > 0) sd else fused_cm_ms)
+        else
+            fused_cm_ms;
+        const boot_extra_ms: f32 = @max(@as(f32, 0.0), fused_cm_ms - base_ms);
+        return (@as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6) + boot_extra_ms;
+    }
+
+    /// The longest `.copy` draft at `kv_pos`: verify's decoupled copy cap, cut where plain decode
+    /// changes to sparse attention (#84).
+    fn maxCopyDraftAt(self: *const Qwen4EngineRuntime, kv_pos: u32) u32 {
+        const cap = @max(self.internal_max_draft_tokens, self.internal_max_copy_draft_tokens);
+        return @min(cap, vtable_mod.maxDraftAt(self.model_handle, kv_pos));
+    }
+
     /// Plans the next MTP round with the round times that hold at its position.
     fn planMtpRound(self: *const Qwen4EngineRuntime, rs: *spec_decode.quickdraft.RoundSession) spec_decode.quickdraft.RoundPlan {
         if (rs.policy == .controlled) {
@@ -1583,6 +1627,9 @@ pub const Qwen4EngineRuntime = struct {
     fn runOneRequest(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         self.last_fused_commit_draft_rounds.store(0, .release);
         self.last_fused_mtp_verify_consumed_rounds.store(0, .release);
+        self.last_copy_rounds.store(0, .release);
+        self.last_plain_pipelined_steps.store(0, .release);
+        self.last_plain_discarded_steps.store(0, .release);
         var stats: Stats = .{};
         if (req.cancelled.load(.acquire)) {
             emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
@@ -1883,12 +1930,13 @@ pub const Qwen4EngineRuntime = struct {
                                 };
                             }
                         }
+                        const mtp_pool_cap = @max(self.internal_max_draft_tokens, self.internal_max_copy_draft_tokens);
                         break :blk_qd spec_decode.QuickDraftSession.createMtp(
                             self.allocator,
                             @intCast(req.prompt.len),
                             req.max_tokens -| emitted,
                             next_tok,
-                            self.internal_max_draft_tokens,
+                            mtp_pool_cap,
                         ) catch {
                             emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft session init failed"));
                             return;
@@ -1899,9 +1947,10 @@ pub const Qwen4EngineRuntime = struct {
                     const eos_i32: []const i32 = @ptrCast(req.eos);
 
                     // Single-owner `quickdraft.RoundSession` for linear MTP rounds: uses the measured
-                    // `RoundLadder` + empirical per-position acceptance to choose `.plain` vs `.draft(k)`
-                    // dynamically so drafting is never slower than plain decode on any prompt.
+                    // `RoundLadder` + empirical per-position acceptance to choose `.plain`, `.copy(k)`
+                    // (via `CopyRule.mtp_lookup` up to `copy_max_drafts`), or `.draft(k)` (up to `native_block`).
                     const use_round_session = (drafter_kind == .mtp and !has_df2_tree);
+                    const effective_copy_max = @max(self.internal_max_draft_tokens, self.internal_max_copy_draft_tokens);
                     var round_sess_opt: ?spec_decode.quickdraft.RoundSession = if (use_round_session)
                         spec_decode.quickdraft.RoundSession.init(self.allocator, .{
                             .prompt_len = @intCast(req.prompt.len),
@@ -1920,8 +1969,13 @@ pub const Qwen4EngineRuntime = struct {
                             .every_round = false,
                             .depth_bounds = .{
                                 .min = 1,
-                                .max = self.internal_max_draft_tokens,
+                                // Leave `max = 0` so `RoundSession` applies `native_block` (`raw_block - 1`)
+                                // to `.draft` rounds and `copy_max_drafts` to `.copy` rounds independently.
+                                .max = 0,
                             },
+                            .copy_rule = .mtp_lookup,
+                            .copy_min_suffix = spec_decode.quickdraft.lookup.STRONG_SUFFIX,
+                            .copy_max_drafts = effective_copy_max,
                             .prompt_tokens = req.prompt,
                             .defer_prompt_index = true,
                         }) catch null
@@ -2074,8 +2128,10 @@ pub const Qwen4EngineRuntime = struct {
                         var rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
                         var is_copy_round = false;
                         var copy_n_draft: u32 = 0;
+                        var copy_suffix_len: u32 = 0;
                         var copy_draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
                         var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxDraftAt(kv_pos));
+                        const copy_d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxCopyDraftAt(kv_pos));
                         if (round_sess_opt) |*rs| {
                             const rplan = if (next_rs_plan_opt) |pre_plan| blk_pre: {
                                 next_rs_plan_opt = null;
@@ -2109,7 +2165,7 @@ pub const Qwen4EngineRuntime = struct {
                                     next_mtp_draft_opt = null;
                                     next_mtp_verified_opt = null;
                                     const tree_drafts: u32 = @intCast(cp.tree.len -| 1);
-                                    const clamped: u32 = @min(@min(cp.drafts, tree_drafts), @min(d_lim, spec_decode.MAX_DRAFT_TOKENS));
+                                    const clamped: u32 = @min(@min(cp.drafts, tree_drafts), @min(copy_d_lim, spec_decode.MAX_DRAFT_TOKENS));
                                     var copy_ok = (clamped > 0 and cp.tree.nodes[0].token_id == @as(i32, @intCast(cur_root)));
                                     if (copy_ok) {
                                         for (0..clamped) |ci| {
@@ -2141,6 +2197,7 @@ pub const Qwen4EngineRuntime = struct {
                                     rs_plan_opt = rplan;
                                     is_copy_round = true;
                                     copy_n_draft = clamped;
+                                    copy_suffix_len = cp.suffix;
                                 },
                             }
                         }
@@ -2173,6 +2230,12 @@ pub const Qwen4EngineRuntime = struct {
                                 emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft packLinearRound failed"));
                                 return;
                             };
+                            if (packed_round.len != 1 + n_draft) {
+                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                                qd_sess.abortRound(packed_round.round);
+                                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft copy packLinearRound truncated"));
+                                return;
+                            }
                             const t_vr0 = nowNs();
                             const vv = vtable_mod.verifySpeculativeTree(
                                 self.model_handle,
@@ -2669,6 +2732,7 @@ pub const Qwen4EngineRuntime = struct {
                         // Commit GPU 4 subsystems atomically first (fusing Round N+1 DFlash2 tree, or
                         // 1-sync greedy MTP draft+verify, or sampled/cached-PLE MTP draft), then commit
                         // `quickdraft.BatchDraftPool`.
+                        var copy_round_ms: f32 = 0.0;
                         const t_cm0 = nowNs();
                         const cv = if (will_continue_tree) blk_cm: {
                             next_mtp_draft_opt = null;
@@ -2711,8 +2775,24 @@ pub const Qwen4EngineRuntime = struct {
                                 next_ver_buf[0 .. 1 + next_mtp_cap],
                                 &next_mtp_n,
                             );
+                            const cm_ms = msSince(t_cm0);
                             if (v.isOk() and next_mtp_n > 0) {
-                                vtable_mod.observeMtpRound(self.model_handle, next_kv_pos, next_mtp_n, msSince(t_cm0));
+                                if (is_copy_round) {
+                                    // Fix (A1 + A2): `.copy -> .draft` runs cold lazy bootstrap
+                                    // (`pending_mtp_lazy == null`). Never pollute `drafts[next_mtp_n]`
+                                    // with bootstrap latency; attribute excess above steady `drafts[next_mtp_n]`
+                                    // to this `.copy` round via `observeMtpCopyRound`.
+                                    const steady_ms: ?f32 = if (vtable_mod.mtpRoundLadderAt(self.model_handle, next_kv_pos)) |lad|
+                                        lad.drafts[next_mtp_n]
+                                    else
+                                        null;
+                                    copy_round_ms = computeCopyTransitionMs(copy_verify_ns, cm_ms, steady_ms);
+                                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                                        vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
+                                    }
+                                } else {
+                                    vtable_mod.observeMtpRound(self.model_handle, next_kv_pos, next_mtp_n, cm_ms);
+                                }
                                 next_mtp_verified_opt = .{
                                     .tokens = next_mtp_buf,
                                     .verify_argmax = next_ver_buf,
@@ -2721,6 +2801,12 @@ pub const Qwen4EngineRuntime = struct {
                                 };
                                 fused_commit_draft_rounds += 1;
                             } else {
+                                if (is_copy_round and v.isOk()) {
+                                    copy_round_ms = (@as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6) + cm_ms;
+                                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                                        vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
+                                    }
+                                }
                                 next_mtp_verified_opt = null;
                             }
                             break :blk_cm v;
@@ -2740,6 +2826,13 @@ pub const Qwen4EngineRuntime = struct {
                                 next_mtp_buf[0..next_mtp_cap],
                                 &next_mtp_n,
                             );
+                            if (is_copy_round and v.isOk()) {
+                                // The commit counts for the next round, as for rounds with drafts (`commit_ms`).
+                                copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6;
+                                if (round_sess_opt != null and forced_toks.items.len == 0 and next_mtp_n > 0) {
+                                    vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
+                                }
+                            }
                             if (v.isOk() and next_mtp_n > 0) {
                                 next_mtp_draft_opt = .{
                                     .tokens = next_mtp_buf,
@@ -2763,10 +2856,12 @@ pub const Qwen4EngineRuntime = struct {
                                 verdict.committed_tokens[0..verdict.k_commit],
                                 verdict.acceptedPathSlice(),
                             );
-                            if (is_copy_round and v.isOk() and round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                            if (is_copy_round and v.isOk()) {
                                 const copy_cm_ns = nowNs() -| t_cm0;
-                                const copy_ms: f32 = @as(f32, @floatFromInt(copy_verify_ns + copy_cm_ns)) / 1.0e6;
-                                vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_ms);
+                                copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns + copy_cm_ns)) / 1.0e6;
+                                if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                                    vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
+                                }
                             }
                             break :blk_cm v;
                         };
@@ -2801,6 +2896,19 @@ pub const Qwen4EngineRuntime = struct {
 
                         stats.rounds += 1;
                         spec_rounds += 1;
+                        if (self.copy_trace and is_copy_round) {
+                            var trace_buf: [160]u8 = undefined;
+                            const line = formatCopyTraceLine(
+                                &trace_buf,
+                                stats.rounds,
+                                copy_suffix_len,
+                                n_draft,
+                                verdict.accepted,
+                                n_draft > 0 and verdict.accepted == n_draft,
+                                copy_round_ms,
+                            );
+                            if (line.len > 0) std.debug.print("{s}", .{line});
+                        }
                         stats.drafted += effective_drafted;
                         stats.accepted += verdict.accepted;
                         acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
@@ -2830,6 +2938,7 @@ pub const Qwen4EngineRuntime = struct {
                     }
                     self.last_fused_commit_draft_rounds.store(fused_commit_draft_rounds, .release);
                     self.last_fused_mtp_verify_consumed_rounds.store(fused_mtp_verify_consumed_rounds, .release);
+                    self.last_copy_rounds.store(copy_rounds, .release);
                     if (stats.drafted > 0) {
                         const hit_pct = 100.0 * @as(f64, @floatFromInt(stats.accepted)) / @as(f64, @floatFromInt(stats.drafted));
                         const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
@@ -2849,6 +2958,7 @@ pub const Qwen4EngineRuntime = struct {
                             100.0 * @as(f64, @floatFromInt(req_lazy_kept)) / @as(f64, @floatFromInt(req_lazy_built))
                         else
                             0.0;
+                        const plain_pipe_now = self.last_plain_pipelined_steps.load(.acquire);
                         // Index 0 counts the plain steps between drafted rounds.
                         depth_hist[0] = @intCast(stats.rounds -| spec_rounds);
                         var depth_buf: [128]u8 = undefined;
@@ -2858,11 +2968,12 @@ pub const Qwen4EngineRuntime = struct {
                             .{ depth_hist[0], depth_hist[1], depth_hist[2], depth_hist[3], depth_hist[4], depth_hist[5], depth_hist[6], depth_hist[7] },
                         ) catch "";
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} copy_rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d} avg_ple_wait_ms={d:.2} depth_hist=[{s}] lazy_built={d} lazy_kept={d} lazy_kept_pct={d:.1} lazy_refused={d}\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} copy_rounds={d} plain_pipelined_steps={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d} avg_ple_wait_ms={d:.2} depth_hist=[{s}] lazy_built={d} lazy_kept={d} lazy_kept_pct={d:.1} lazy_refused={d}\n",
                             .{
                                 stats.specModeSlice(),
                                 stats.rounds,
                                 copy_rounds,
+                                plain_pipe_now,
                                 stats.drafted,
                                 stats.accepted,
                                 hit_pct,
@@ -3070,8 +3181,8 @@ pub const Qwen4EngineRuntime = struct {
                 const ac = @as(f64, @floatFromInt(plain_sample_cpu_ns)) / 1.0e6 / d_s;
                 const ple_now = vtable_mod.pleCacheStats(self.model_handle);
                 std.debug.print(
-                    "qwen4[plain_sample_summary]: steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3} ple_hits={d} ple_misses={d}\n",
-                    .{ plain_steps, ag, ac, ag + ac, ple_now.hits -| ple_before.hits, ple_now.misses -| ple_before.misses },
+                    "qwen4[plain_sample_summary]: steps={d} plain_pipelined_steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3} ple_hits={d} ple_misses={d}\n",
+                    .{ plain_steps, plain_pipelined_steps, ag, ac, ag + ac, ple_now.hits -| ple_before.hits, ple_now.misses -| ple_before.misses },
                 );
                 logged_ple_summary = true;
             }
@@ -3092,13 +3203,15 @@ pub const Qwen4EngineRuntime = struct {
             const dm = ple_now.misses -| ple_before.misses;
             if (dh + dm > 0) {
                 std.debug.print(
-                    "qwen4[req_summary]: req={d} prompt={d} gen={d} prefill_ms={d:.2} decode_ms={d:.2} ple_hits={d} ple_misses={d}\n",
+                    "qwen4[req_summary]: req={d} prompt={d} gen={d} prefill_ms={d:.2} decode_ms={d:.2} copy_rounds={d} plain_pipelined_steps={d} ple_hits={d} ple_misses={d}\n",
                     .{
                         req.id,
                         req.prompt.len,
                         emitted,
                         @as(f64, @floatFromInt(stats.prefill_ns)) / 1.0e6,
                         @as(f64, @floatFromInt(stats.decode_ns)) / 1.0e6,
+                        self.last_copy_rounds.load(.acquire),
+                        self.last_plain_pipelined_steps.load(.acquire),
                         dh,
                         dm,
                     },
@@ -3261,6 +3374,13 @@ pub fn mtpLazyStatsForTest(handle: *anyopaque) @import("metal_executor.zig").Met
     const rt = EngineHandles.acquireLive(handle) orelse return .{};
     defer EngineHandles.releaseLive(rt);
     return vtable_mod.mtpLazyStats(rt.model_handle);
+}
+
+/// Returns the count of `.copy` prompt-lookup rounds executed by the most recent request.
+pub fn lastCopyRoundsForTest(handle: *anyopaque) u64 {
+    const rt = EngineHandles.acquireLive(handle) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.last_copy_rounds.load(.acquire);
 }
 
 /// Returns the count of pipelined 1-token-ahead plain greedy steps executed by the most recent request.
@@ -3490,6 +3610,11 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqualStrings("\"\"", dump_opt.default_json);
     try std.testing.expectEqual(@as(usize, 0), dump_opt.applies_to.len);
 
+    const copy_trace_opt = schema.find("copy_trace") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.boolean, copy_trace_opt.kind);
+    try std.testing.expectEqualStrings("false", copy_trace_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 0), copy_trace_opt.applies_to.len);
+
     const pp_opt = schema.find("prefill_precision") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, pp_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", pp_opt.default_json);
@@ -3508,7 +3633,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(@as(usize, 3), dp_opt.choices.len);
 
     // 3. Host-side validateOptionsJson agrees with direct open() refusal on unknown key, wrong type, invalid choice.
-    try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}", &diag);
+    try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"prompt_logits_dump\":\"/tmp/kld.bin\",\"copy_trace\":true}", &diag);
     try std.testing.expectError(error.InvalidOptions, os.validateOptionsJson(alloc, &schema, "{\"bad_flag\":1}", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "bad_flag") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_chunk") != null);
@@ -3535,6 +3660,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
         .{ .json = "{\"ple_cache_mb\":-1}", .expect_key = "ple_cache_mb", .expect_allowed = "at least 0" },
         .{ .json = "{\"draft_model\":123}", .expect_key = "draft_model", .expect_allowed = "path string" },
         .{ .json = "{\"prompt_logits_dump\":\"\"}", .expect_key = "prompt_logits_dump", .expect_allowed = "non-empty" },
+        .{ .json = "{\"copy_trace\":\"true\"}", .expect_key = "copy_trace", .expect_allowed = "true or false" },
         .{ .json = "{\"prefill_chunk\":[[1]]}", .expect_key = "prefill_chunk", .expect_allowed = "at least 1" },
         // #105: the refusal writes the value back, so a deep one must not end the process.
         .{ .json = "{\"prefill_chunk\":" ++ open_300 ++ "1" ++ close_300 ++ "}", .expect_key = "engine options", .expect_allowed = "nesting depth", .code = .failed },
@@ -5276,4 +5402,64 @@ test "engine_entry: close blocks while a live reader holds KillableRef and drain
         while (shared.released.load(.acquire) < i + 1) std.atomic.spinLoopHint();
     }
     try testing.expectEqual(iters, shared.released.load(.acquire));
+}
+
+test "engine_entry: copy_trace format prints strictly numeric fields (no IDs or text) and transition billing attributes bootstrap excess" {
+    const testing = std.testing;
+
+    // Default option is off.
+    const default_opts: route_mod.EngineOptions = .{};
+    try testing.expect(!default_opts.copy_trace);
+
+    // Format check: exact prefix, fixed keys, and strictly numeric values (digits and '.' only).
+    var buf1: [160]u8 = undefined;
+    const line1 = Qwen4EngineRuntime.formatCopyTraceLine(&buf1, 42, 16, 7, 7, true, 12.84);
+    try testing.expectEqualStrings(
+        "qwen4[copy_trace]: round=42 suffix=16 drafted=7 accepted=7 streak=1 copy_ms=12.84\n",
+        line1,
+    );
+    var buf0: [160]u8 = undefined;
+    const line0 = Qwen4EngineRuntime.formatCopyTraceLine(&buf0, 9, 8, 4, 1, false, 10.25);
+    try testing.expectEqualStrings(
+        "qwen4[copy_trace]: round=9 suffix=8 drafted=4 accepted=1 streak=0 copy_ms=10.25\n",
+        line0,
+    );
+
+    const expected_keys = [_][]const u8{ "round", "suffix", "drafted", "accepted", "streak", "copy_ms" };
+    for ([_][]const u8{ line1, line0 }) |ln| {
+        try testing.expect(std.mem.startsWith(u8, ln, "qwen4[copy_trace]: "));
+        try testing.expect(std.mem.endsWith(u8, ln, "\n"));
+        const body = ln["qwen4[copy_trace]: ".len .. ln.len - 1];
+        var tok_it = std.mem.splitScalar(u8, body, ' ');
+        var idx: usize = 0;
+        while (tok_it.next()) |kv| : (idx += 1) {
+            try testing.expect(idx < expected_keys.len);
+            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(expected_keys[idx], kv[0..eq]);
+            const val = kv[eq + 1 ..];
+            try testing.expect(val.len > 0);
+            for (val) |ch| {
+                try testing.expect((ch >= '0' and ch <= '9') or ch == '.');
+            }
+        }
+        try testing.expectEqual(expected_keys.len, idx);
+    }
+
+    // Fix (A1 + A2): `.copy -> .draft` cold bootstrap excess (`15.2 - 12.0 = 3.2 ms`) is billed
+    // onto `copy_verify_ns` (`10.5 ms`) -> `13.7 ms`; negative excess clamps at `0.0`.
+    try testing.expectApproxEqAbs(
+        @as(f32, 13.7),
+        Qwen4EngineRuntime.computeCopyTransitionMs(10_500_000, 15.2, 12.0),
+        1e-3,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f32, 10.5),
+        Qwen4EngineRuntime.computeCopyTransitionMs(10_500_000, 11.4, 12.0),
+        1e-3,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f32, 10.5),
+        Qwen4EngineRuntime.computeCopyTransitionMs(10_500_000, 15.2, null),
+        1e-3,
+    );
 }

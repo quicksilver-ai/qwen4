@@ -2395,6 +2395,10 @@ pub const MetalExecutor = struct {
         var gdn_dims: ?GdnDims = null;
         for (weights.layers, 0..) |lw, li| {
             sh_inter = linearOutDim(lw.moe.shared_gate);
+            if (forward_dataflow.unifiedMoePackFault(&lw.moe, resolved_cfg, @intCast(sh_inter))) |why| {
+                model_weights.Refusal.setOpt(refusal_out, "layer {d}: {s}", .{ li, why });
+                return error.UnsupportedLinearLayout;
+            }
             if (lw.ple) |pw| {
                 has_ple_layer = true;
                 ple_k_size = @intCast(pw.conv_w.shape[1]);
@@ -2509,7 +2513,7 @@ pub const MetalExecutor = struct {
                         return refuseDraftModel(refusal_out, df2_dir, err);
                     dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
-                    dcfg.validateMaskToken(resolved_cfg.vocab_size, refusal_out) catch |err|
+                    dcfg.validateVocab(resolved_cfg.vocab_size, refusal_out) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
                     var rbuf: [256]u8 = undefined;
                     const reason: []const u8 = if (!is_verify_ready)
@@ -4797,6 +4801,18 @@ pub const MetalExecutor = struct {
         return configuredMtpDepthForRoute(self.active_route);
     }
 
+    /// Maximum copied drafts supported by verify for `.copy` prompt-lookup rounds
+    /// (decoupled from MTP's `OQ4E_MAX_DRAFTS = 4` so `k = 5..7` / `M = 6..8` rows are
+    /// timed at startup and served via the row-exact 5..8 kernels).
+    pub fn maxCopyDraftTokens(self: *const MetalExecutor) u32 {
+        if (!self.verify_ready) return 0;
+        if (self.activeDrafterKind() != .mtp) return 0;
+        return @min(
+            spec_decode.MAX_DRAFT_TOKENS,
+            @min(spec_decode.quickdraft.rounds.MAX_DRAFTS, spec_decode.quickdraft.lookup.MAX_DRAFT_STRONG),
+        );
+    }
+
     /// The drafted tokens that a check step at `kv_pos` may hold (`step_kernels.maxDraft`).
     pub fn maxDraftAt(self: *const MetalExecutor, kv_pos: u32) u32 {
         return step_kernels.maxDraft(forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio), kv_pos);
@@ -4828,7 +4844,7 @@ pub const MetalExecutor = struct {
         if (self.mtp_round_costs) |*costs| costs.observe(self.attentionAt(kv_pos), drafts, ms);
     }
 
-    /// Records the time of a served `.copy` round at `kv_pos` (`1..block` copied drafts).
+    /// Records the time of a served `.copy` round at `kv_pos` (`1..maxCopyDraftTokens()` copied drafts).
     pub fn observeMtpCopyRound(self: *MetalExecutor, kv_pos: u32, drafts: u32, ms: f32) void {
         if (self.mtp_round_costs) |*costs| costs.observeCopy(self.attentionAt(kv_pos), drafts, ms);
     }
@@ -4853,12 +4869,13 @@ pub const MetalExecutor = struct {
             std.debug.print("qwen4[round_ladder]: timing failed ({s}), requests run without drafts\n", .{@errorName(err)});
             return;
         };
-        self.mtp_round_costs = .{ .startup = lad };
+        const copy_block = @max(lad.block, self.maxCopyDraftTokens());
+        self.mtp_round_costs = round_costs.RoundCosts.init(lad, copy_block);
         const c = &lad.copies;
         const d = &lad.drafts;
         std.debug.print(
-            "qwen4[round_ladder]: route={s} plain_ms={d:.2} copy_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
-            .{ @tagName(self.active_route), lad.plain, c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[1], d[2], d[3], d[4], d[5], d[6], d[7], lad.block },
+            "qwen4[round_ladder]: route={s} plain_ms={d:.2} copy_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d} copy_block={d}\n",
+            .{ @tagName(self.active_route), lad.plain, c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[1], d[2], d[3], d[4], d[5], d[6], d[7], lad.block, copy_block },
         );
     }
 
@@ -4870,6 +4887,7 @@ pub const MetalExecutor = struct {
         var tel: telemetry_mod.CallTelemetry = .{};
         const max_d: u32 = @min(self.maxDraftTokens(), spec_decode.MAX_DRAFT_TOKENS);
         if (max_d == 0) return error.VerifyUnsupported;
+        const max_copy_d: u32 = @max(max_d, self.maxCopyDraftTokens());
         var plain: f32 = inf;
         var copies: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(inf);
         var drafts: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(inf);
@@ -4892,8 +4910,9 @@ pub const MetalExecutor = struct {
         var a_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
 
         // 2) Prompt-lookup `.copy` round latency (`verifySpeculativeTree` on `k+1` rows + atomic
-        //    commit, zero MTP draft): fastest of `REPS` steady rounds after 1 warmup, `k = 1..max_d`.
-        for (1..max_d + 1) |k| {
+        //    commit, zero MTP draft): fastest of `REPS` steady rounds after 1 warmup, `k = 1..max_copy_d`
+        //    (covering `M = 2..8` verify rows decoupled from MTP's `OQ4E_MAX_DRAFTS = 4`).
+        for (1..max_copy_d + 1) |k| {
             self.resetSlotState(slot);
             _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
             var copy_drafts: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
@@ -4948,7 +4967,7 @@ pub const MetalExecutor = struct {
             }
         }
 
-        return round_costs.buildLadder(plain, copies, drafts, max_d) orelse error.VerifyUnsupported;
+        return round_costs.buildLadderWithCopy(plain, copies, drafts, max_d, max_copy_d) orelse error.VerifyUnsupported;
     }
 
     pub fn activeDrafterKind(self: *const MetalExecutor) ?spec_decode.DrafterKind {

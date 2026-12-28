@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
@@ -226,17 +227,19 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         };
 
         const rt0 = runtimeCompileCount(ctx.dev);
+        const miss0 = catalog.precompiled_catalog.missCount();
         const t0 = gpu_step.monotonicNowNs();
         const n_h8 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
-        // Verify every active unified HINT8 graph across MoE (policy-derived max_m=4: 9), GDN (19), QSA (9), and HC (L1+L2 M=1..8)
+        const miss1 = catalog.precompiled_catalog.missCount();
+        // Verify every active unified HINT8 graph across MoE (policy-derived max_m=4: 13 incl. #250 Router-in-S1), GDN (19), QSA (9), and HC (L1+L2 M=1..8)
         // is ALREADY cached with zero additional PSO creations.
         const count_after_h8 = pcache.count();
         var moe_spec_h8 = moe_spec;
         moe_spec_h8.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8);
         const h8_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint8, moe_spec_h8);
-        try testing.expectEqual(@as(u32, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)), h8_moe_warmed);
+        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)), h8_moe_warmed);
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
@@ -277,16 +280,19 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h8, pcache.count());
         // Derive expected HINT8 prewarm count from serving policy helpers (non-policy base + MoE Form 2 + QSA gate epi):
-        // base = 238 (240 with k32), MoE = 1 + 2 * maxUnifiedM(.hint8) (=9, dropping 24 unused M=5..16 pipelines),
+        // base = 238 (240 with k32), MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
         // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
         const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 240 else 238;
         const expected_h8: usize = h8_base +
-            @as(usize, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
+            @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h8, n_h8);
-        if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-208-warm] HINT8: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
-            n_h8, moe_spec_h8.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        if (served_aot.enabled) {
+            try testing.expectEqual(rt0, rt1);
+            try testing.expectEqual(miss0, miss1);
+        }
+        std.debug.print("[qwen4-208-warm] HINT8: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
+            n_h8, moe_spec_h8.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
         });
     }
 
@@ -391,15 +397,17 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         };
 
         const rt0 = runtimeCompileCount(ctx.dev);
+        const miss0 = catalog.precompiled_catalog.missCount();
         const t0 = gpu_step.monotonicNowNs();
         const n_h4l = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
+        const miss1 = catalog.precompiled_catalog.missCount();
         const count_after_h4l = pcache.count();
         var moe_spec_h4l = moe_spec;
         moe_spec_h4l.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l);
         const h4l_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4l, moe_spec_h4l);
-        try testing.expectEqual(@as(u32, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)), h4l_moe_warmed);
+        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)), h4l_moe_warmed);
         var m_hc: u32 = 1;
         while (m_hc <= 8) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
@@ -414,12 +422,15 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // Derive expected HINT4L prewarm count from serving policy helpers (2 fewer legacy hint8_moe tasks than HINT8 base).
         const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 238 else 236;
         const expected_h4l: usize = h4l_base +
-            @as(usize, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
+            @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h4l, n_h4l);
-        if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-208-warm] HINT4L: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
-            n_h4l, moe_spec_h4l.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        if (served_aot.enabled) {
+            try testing.expectEqual(rt0, rt1);
+            try testing.expectEqual(miss0, miss1);
+        }
+        std.debug.print("[qwen4-208-warm] HINT4L: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
+            n_h4l, moe_spec_h4l.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
         });
     }
 
@@ -501,11 +512,13 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         w.lm_head_q2 = null;
 
         const rt0 = runtimeCompileCount(ctx.dev);
+        const miss0 = catalog.precompiled_catalog.missCount();
         const t0 = gpu_step.monotonicNowNs();
         const n_oq = try warmModelFixedFcPipelines(ctx.dev, &pcache, oq_cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
-        // Verify every active unified oQ4e graph across MoE (8, incl. _m4 GateUp PSOs), GDN (2), QSA (9),
+        const miss1 = catalog.precompiled_catalog.missCount();
+        // Verify every active unified oQ4e graph across MoE (9, incl. #250 Router-in-S1 & _m4 GateUp PSOs), GDN (2), QSA (9),
         // and HC (L1+L2 .q8g64 M=1..8) is ALREADY cached with zero additional PSO creations.
         const count_after_oq = pcache.count();
         const expected_oq_moe: u32 = comptime blk: {
@@ -515,7 +528,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             }
             break :blk n;
         };
-        try testing.expectEqual(@as(u32, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 6), expected_oq_moe);
+        try testing.expectEqual(@as(u32, 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 6), expected_oq_moe);
         var moe_spec_oq = moe_spec;
         moe_spec_oq.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e);
         const oq_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .oq4e, moe_spec_oq);
@@ -551,9 +564,9 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // non-q8_single non-HC-L2 base = 36 (2 q4_moe + 2 q8_group4_m1 + 1 qsa_decode_parts
         // + 1 qsa_prefill_nax_i8_paired + 1 qsa_prep_idx_q + 4 qsa_select_packed
         // + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 16 hc_l1_unified),
-        // q8_single = Q8G64_KERNEL_ROWS.len (=7 for {1, 2, 4, 5, 6, 7, 8}),
+        // q8_single = Q8G64_KERNEL_ROWS.len (=6 for {1, 2, 4, 5, 6, 7} after turbonax#255),
         // HC L2 .q8g64 = 2 (unspecialized x 2 inj after turbonax#243),
-        // MoE Form 1 = expected_oq_moe (=8, incl. both _m4 GateUp PSOs),
+        // MoE Form 1 = expected_oq_moe (=9, incl. #250 Router-in-S1 & both _m4 GateUp PSOs),
         // QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
         const q8_single_count: usize = turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len;
         const hc_l2_q8_count: usize = 2;
@@ -561,9 +574,12 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             @as(usize, expected_oq_moe) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;
         try testing.expectEqual(expected_oq, n_oq);
-        if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-208-warm] oQ4e: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
-            n_oq, moe_spec_oq.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        if (served_aot.enabled) {
+            try testing.expectEqual(rt0, rt1);
+            try testing.expectEqual(miss0, miss1);
+        }
+        std.debug.print("[qwen4-208-warm] oQ4e: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
+            n_oq, moe_spec_oq.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
         });
     }
     _ = q4Lin;
@@ -3082,6 +3098,7 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
     const count_after_warm = fc_cache.count();
     const late0 = fc_dispatch.lateFcSpecializations();
     const rt0 = runtimeCompileCount(ctx.dev);
+    const miss0 = catalog.precompiled_catalog.missCount();
     for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16 }) |m_rows| {
         const mi: i32 = @intCast(m_rows);
         const x = try arena.allocTensor(&.{ mi, k_q8 }, .bfloat16);
@@ -3123,13 +3140,18 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
     }
     const late1 = fc_dispatch.lateFcSpecializations();
     const rt1 = runtimeCompileCount(ctx.dev);
+    const miss1 = catalog.precompiled_catalog.missCount();
     try testing.expectEqual(late0, late1);
     try testing.expectEqual(count_after_warm, fc_cache.count());
-    if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-    std.debug.print("[qwen4-248-q8g64] M=1..16 (Q8G64_KERNEL_ROWS len={d}): prewarm_late_fc={d} cache_delta={d} rt_jit={d} parity_0ulp=true\n", .{
+    if (served_aot.enabled) {
+        try testing.expectEqual(rt0, rt1);
+        try testing.expectEqual(miss0, miss1);
+    }
+    std.debug.print("[qwen4-248-q8g64] M=1..16 (Q8G64_KERNEL_ROWS len={d}): prewarm_late_fc={d} cache_delta={d} rt_jit={d} catalog_miss_count={d} parity_0ulp=true\n", .{
         turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len,
         late1 - late0,
         fc_cache.count() - count_after_warm,
         rt1 -| rt0,
+        miss1 -| miss0,
     });
 }

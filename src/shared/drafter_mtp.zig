@@ -1816,7 +1816,7 @@ pub fn encodeMtpDraftChain(
             });
             enc.memoryBarrierBuffers();
 
-            _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQk(dev, pcache.raw, enc, .{
+            _ = try turbonax_qsa.encodeOq4ePrepQk(dev, pcache.raw, enc, .{
                 .q_proj = of.q_full,
                 .k_proj = of.k_raw_2d,
                 .v_proj = of.v_raw_2d,
@@ -1827,7 +1827,7 @@ pub fn encodeMtpDraftChain(
                 .kv_k_cache = if (!use_sparse) mtp_st.k_cache else mtp_st.draft_k,
                 .kv_v_cache = if (!use_sparse) mtp_st.v_cache else mtp_st.draft_v,
                 .gate_sig = of.gate_sig,
-                .rope_pos = abs_pos,
+                .kv_pos = abs_pos,
                 .kv_write_pos = if (!use_sparse) live_len + d_idx else d_idx,
                 .eps = cfg.rms_norm_eps,
             });

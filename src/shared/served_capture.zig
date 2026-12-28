@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_hc = @import("turbonax_hc");
@@ -187,7 +188,7 @@ const MockVTable = struct {
         const st = g_state orelse return qs.Error.PipelineCompileFailed;
         if (lang == .msl) {
             if (st.captured) |list| {
-                const sha = qs.metal_units.sourceSha256(source);
+                const sha = catalog.metal_units.sourceSha256(source);
                 var exists = false;
                 for (list.items) |it| {
                     if (it.math_mode == math_mode and
@@ -2180,6 +2181,27 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
     }
 
+    // 4b. Capture & warm ALL 10 unified MoE bundles (`decode_s1`, `decode_s1_router`, `decode_s2`,
+    //     `mid_fwht256`) with valid `[[function_constant]]` values so both build-time AOT capture
+    //     and live `warmServedPipelines` / `prewarmMoeUnifiedPack` hit 100% AOT (`rt_jit == 0`, `missCount == 0`).
+    {
+        const moe_cap_spec: turbonax_nax_int8.MoeUnifiedPrewarmSpec = .{
+            .k_dim = 2048,
+            .h_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+            .max_m = 1,
+        };
+        if (filter_route == null or filter_route.? == .hint8) {
+            _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint8, moe_cap_spec);
+            _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint4l, moe_cap_spec);
+        }
+        if (filter_route == null or filter_route.? == .oq4e) {
+            _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .oq4e, moe_cap_spec);
+        }
+    }
+
     // 5. Capture & warm EVERY served `turbonax_nax_bf16` bundle (Q8-G64, Q8-G128, Q6-G64, Q4-G32
     //    affine matmul + KGDAG embed_gather + splitk_accum) AND all 18 affine Q8-G64 2-launch HC
     //    bundles so `routes/oq4e` runs with `rt_jit == 0` across every decode/verify width M=1..16.
@@ -2285,7 +2307,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
         // Capture oQ4e MTP P0 kernels (#144): load-time affine Q6-G64 -> Q2-G64 quantizer,
         // Q2 Pass-1 (lse0 GEMV M=1..3 + NAX SmallM M=4..8) + exact Q6-G64 Top-32 rescore,
-        // and fused decoupled-position `encodeMtpOq4ePrepQk` so `rt_jit == 0`.
+        // and decoupled-position `turbonax_qsa.encodeOq4ePrepQk` (#252) so `rt_jit == 0`.
         {
             var oq2_arena = try ctx.createArena(16 * 1024 * 1024);
             defer oq2_arena.deinit();
@@ -2365,7 +2387,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 );
                 oq2_enc.memoryBarrierBuffers();
             }
-            _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQk(ctx.dev, &ctx.pipelines, &oq2_enc, .{
+            _ = try turbonax_qsa.encodeOq4ePrepQk(ctx.dev, &ctx.pipelines, &oq2_enc, .{
                 .q_proj = mp_qp,
                 .k_proj = mp_kp,
                 .v_proj = mp_vp,
@@ -2376,7 +2398,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .kv_k_cache = mp_kc,
                 .kv_v_cache = mp_vc,
                 .gate_sig = mp_gs,
-                .rope_pos = 1,
+                .kv_pos = 1,
                 .kv_write_pos = 0,
                 .eps = 1e-6,
             });
@@ -2989,15 +3011,15 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         );
     }
 
-    var saw_dec_s1 = false;
+    var saw_dec_s1_router = false;
     var saw_dec_s2 = false;
     var saw_mid_fwht = false;
     for (list.items) |it| {
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_decode_s1_hint8_bf16")) saw_dec_s1 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_decode_s1_router_hint8_bf16")) saw_dec_s1_router = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_decode_s2_hint8_bf16")) saw_dec_s2 = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16")) saw_mid_fwht = true;
     }
-    try std.testing.expect(saw_dec_s1);
+    try std.testing.expect(saw_dec_s1_router);
     try std.testing.expect(saw_dec_s2);
     try std.testing.expect(saw_mid_fwht);
 
@@ -3267,18 +3289,21 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
     try std.testing.expect(has_cast_f32_bf16);
 }
 
-test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving unified KGDAG graphs" {
+test "served_capture: captures #208/#250 unified dense tree SDPA and all 55 surviving unified KGDAG graphs" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
     defer freeCaptured(alloc, &captured);
     const expected = [_][]const u8{
-        // MoE unified (7 surviving graphs: Form 2 HINT8/HINT4L M=1..16 + Form 1 oQ4e M=1)
+        // MoE unified (10 surviving graphs: Form 2 HINT8/HINT4L M=1..16 + Form 1 oQ4e M=1 incl. #250 Router-in-S1)
         "qs_fus__nax_int8_moe_unified_decode_s1_hint8_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s1_router_hint8_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s2_hint8_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s1_hint4l_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4l_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s2_hint4l_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s1_oq4e_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s1_router_oq4e_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s2_oq4e_bf16",
         "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16",
         // GDN unified (19 graphs)

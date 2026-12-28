@@ -337,7 +337,7 @@ pub const LoadedQwen4Weights = struct {
 
     /// Takes over a PLE table with its sizes, format and scale (#256). Every table goes through here, from the
     /// checkpoint or from a folder of its own. `resident` keeps `res.table`; without it the rows are read from disk.
-    /// `scale_from` lists where the scale may be, the place of the table first.
+    /// `scale_from` lists where the scale may be, the place of the table first. Two different scales are refused.
     pub fn takePleTable(self: *LoadedQwen4Weights, sink: *WeightSink, res: mw.WrappedPleResult, resident: bool, scale_from: []const PleSource) LoadModelError!void {
         self.ple_table = if (resident) res.table else null;
         self.ple_has_table = true;
@@ -350,19 +350,41 @@ pub const LoadedQwen4Weights = struct {
             self.loaded_tensors += res.shard_count;
             self.resident_bytes += res.table.nbytes();
         }
-        self.ple_scale = for (scale_from) |from| {
+        self.ple_scale = null;
+        var taken: ?struct { idx: *const ckpt.CheckpointIndex, rec: ckpt.IndexedTensor } = null;
+        for (scale_from) |from| {
             var nb: [320]u8 = undefined;
             const name = try joinName(&nb, from.layer_base, ".ple.ple_embedding.ngram_embedding.weight_scale");
-            if (from.idx.get(name) != null) break try self.loadPleScale(sink, from.idx, name);
-        } else null;
+            const rec = from.idx.get(name) orelse continue;
+            try requireOnePleNumber(sink, rec, name);
+            if (taken) |first| {
+                const in_table = try readPleScale(first.idx, first.rec);
+                const in_checkpoint = try readPleScale(from.idx, rec);
+                if (in_table == in_checkpoint) continue;
+                sink.setRefusalFmt("{s} is {d} in the checkpoint, but {d} in the folder of the PLE table", .{ name, bf16ToF32(in_checkpoint), bf16ToF32(in_table) });
+                return error.UnexpectedPleTensors;
+            }
+            self.ple_scale = try self.loadPleScale(sink, from.idx, name);
+            taken = .{ .idx = from.idx, .rec = rec };
+        }
+    }
+
+    fn requireOnePleNumber(sink: *const WeightSink, rec: ckpt.IndexedTensor, name: []const u8) LoadModelError!void {
+        const is_bf16 = std.mem.eql(u8, rec.entry.dtype, "BF16");
+        if (is_bf16 and rec.entry.byteLen() == 2) return;
+        sink.setRefusalFmt("{s}: must be one BF16 number", .{name});
+        return if (is_bf16) error.InvalidDimensions else error.UnsupportedSafetensorsDType;
+    }
+
+    /// Reads the two bytes of the scale from the file, also while planning.
+    fn readPleScale(idx: *const ckpt.CheckpointIndex, rec: ckpt.IndexedTensor) LoadModelError!u16 {
+        var bytes: [2]u8 = undefined;
+        try idx.readShard(rec.shard_index, rec.file_offset, &bytes);
+        return std.mem.readInt(u16, &bytes, .little);
     }
 
     fn loadPleScale(self: *LoadedQwen4Weights, sink: *WeightSink, idx: *const ckpt.CheckpointIndex, name: []const u8) LoadModelError!?qs.Tensor {
         var t = try sink.loadTensor(idx, name);
-        if (t.dtype != .bfloat16 or t.elemCount() != 1) {
-            sink.setRefusalFmt("{s}: must be one BF16 number", .{name});
-            return if (t.dtype != .bfloat16) error.UnsupportedSafetensorsDType else error.InvalidDimensions;
-        }
         self.loaded_tensors += 1;
         self.resident_bytes += t.nbytes();
         if (t.hostSlice(u16)) |s| if (bf16ToF32(s[0]) == 1.0) return null;
