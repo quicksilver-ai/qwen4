@@ -754,15 +754,27 @@ fn verifyTreeGreedyCore(
     var tgt_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
     for (0..m_len) |i| tgt_i32[i] = @intCast(target_argmax[i]);
 
-    var eos_buf: [64]i32 = @splat(0);
-    const n_eos = @min(eos_tokens.len, eos_buf.len);
-    for (0..n_eos) |i| eos_buf[i] = @intCast(eos_tokens[i]);
+    // Check the request's entire `eos_tokens` slice with zero cap or truncation:
+    // `quickdraft.verifyGreedyWithOptions` only queries EOS membership for `target_argmax[0..m_len]`
+    // (`<= MAX_VERIFY_TOKENS`), so projecting matching EOS IDs into `[MAX_VERIFY_TOKENS]i32`
+    // handles arbitrarily large EOS lists with zero allocation and zero truncation.
+    var matched_eos: [MAX_VERIFY_TOKENS]i32 = @splat(0);
+    var n_eos: usize = 0;
+    for (target_argmax[0..m_len]) |tok| {
+        if (std.mem.indexOfScalar(u32, eos_tokens, tok) != null) {
+            const tok_i32: i32 = @intCast(tok);
+            if (std.mem.indexOfScalar(i32, matched_eos[0..n_eos], tok_i32) == null) {
+                matched_eos[n_eos] = tok_i32;
+                n_eos += 1;
+            }
+        }
+    }
 
     const vr = try quickdraft.verifyGreedyWithOptions(
         tree,
         tgt_i32[0..m_len],
         .{
-            .eos_tokens = eos_buf[0..n_eos],
+            .eos_tokens = matched_eos[0..n_eos],
             .max_emit_tokens = max_emit_tokens,
         },
     );
@@ -970,4 +982,27 @@ test "spec_decode: #33 advancePlainStep keeps MTP and DFlash2 QuickDraftSession 
         try testing.expectEqual(@as(u32, 19), op_tree.kv_new_pos);
         try testing.expectEqual(@as(u32, 2), op_tree.cond_evicted_this_round);
     }
+}
+
+test "spec_decode: verifyGreedy honors EOS tokens past index 64 with zero truncation" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var eos_100: [100]u32 = undefined;
+    for (0..100) |i| eos_100[i] = @intCast(1000 + i);
+    const target_eos = eos_100[75]; // index >= 64
+
+    const sess = try QuickDraftSession.createMtp(alloc, 10, 16, 10, 3);
+    defer sess.destroy();
+    const r = try sess.packLinearRound(10, &.{ 20, target_eos, 30 });
+    const v = try sess.verifyGreedy(&r, &.{ 20, target_eos, 30, 40 }, &eos_100, 16);
+    try testing.expect(v.stopped_on_eos);
+    try testing.expectEqual(@as(u32, 1), v.accepted);
+    try testing.expectEqual(target_eos, v.bonus_token);
+    try testing.expectEqualSlices(u32, &.{ 20, target_eos }, v.emitted[0..v.emitted_len]);
+
+    const v_lin = try verifyLinearGreedy(10, &.{ 20, target_eos, 30 }, &.{ 20, target_eos, 30, 40 }, &eos_100);
+    try testing.expect(v_lin.stopped_on_eos);
+    try testing.expectEqual(@as(u32, 1), v_lin.accepted);
+    try testing.expectEqual(target_eos, v_lin.bonus_token);
 }

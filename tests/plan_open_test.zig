@@ -3423,6 +3423,208 @@ test "planOpen (#262): oQ4e lazy MTP memory budget across 4K, 16K, 128K, 1M (pla
     }
 }
 
+test "planOpen (#274 B1): DFlash2 1-sync stage bytes are planned at small chunk (16) and default chunk (512)" {
+    const fd = qwen4.routes.forward_dataflow;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const stage_bytes = exec_mod.MetalExecutor.planDf21SyncStageBytes(4, qwen4.drafter_dflash2.MAX_BLOCK_SIZE, 16);
+    try testing.expect(stage_bytes > 0);
+
+    for ([_]u32{ 16, 512 }) |chunk| {
+        var plan = try exec_mod.MetalExecutor.planOpen(
+            testing.allocator,
+            model_dir,
+            cfg,
+            .hint8,
+            1024,
+            chunk,
+            1,
+            0,
+            null,
+            null,
+            true,
+            df2_dir,
+            null,
+        );
+        defer plan.deinit();
+
+        const ver8_spec: fd.StepScratchSpec = .{
+            .cfg = plan.resolved_cfg,
+            .active_route = plan.active_route,
+            .regime = .tree_verify,
+            .tokens_in_step = 8,
+            .qsa_nb = plan.qsa_pool_blocks,
+            .gdn_hv = plan.gdn_hv,
+            .gdn_hk = plan.gdn_hk,
+            .gdn_dk = plan.gdn_dk,
+            .sh_inter = plan.sh_inter,
+            .ple_emb_dim = plan.ple_emb_dim,
+            .ple_k_size = plan.ple_k_size,
+            .has_ple = plan.has_ple_layer,
+            .ple_n_heads = plan.ple_n_heads,
+            .ple_ngram_size = @max(plan.resolved_cfg.ple.ngram_size, 2),
+            .emit_logits = true,
+            .fast_caps = plan.fast_caps,
+            .prefill_router = .bf16,
+        };
+        const ver8_need = std.mem.alignForward(u64, stage_bytes + fd.exactStepScratchBytes(ver8_spec), 4096);
+        try testing.expect(plan.memory.bytes(.scratch) >= ver8_need);
+    }
+}
+
+test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HINT4L) and context (4K, 16K, 128K, 1M)" {
+    const fd = qwen4.routes.forward_dataflow;
+    const df2 = qwen4.drafter_dflash2;
+
+    const cfg: qwen4.config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .has_ple = true,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        .gdn_state_f32 = false,
+    };
+    const dcfg: df2.DFlash2Config = .{};
+    const stage_bytes = exec_mod.MetalExecutor.planDf21SyncStageBytes(4, df2.MAX_BLOCK_SIZE, 16);
+    const wave1_gather_bytes = exec_mod.MetalExecutor.planDf21SyncWave1GatherBytes(
+        10,
+        @max(cfg.qsa.head_dim, 128),
+        dcfg.num_target_layers,
+        dcfg.hidden_size,
+    );
+    try testing.expectEqual(@as(u64, 15_376), stage_bytes);
+    try testing.expectEqual(@as(u64, 184_320), wave1_gather_bytes);
+
+    const Case = struct {
+        label: []const u8,
+        route: qwen4.route.ActiveRoute,
+        fast_caps: fd.FastWeightCaps,
+    };
+    const hint8_caps: fd.FastWeightCaps = .{
+        .joined_hc = true,
+        .joined_gdn = true,
+        .joined_qkvi = true,
+        .hint8_o_proj = true,
+        .joined_shared_gu = true,
+        .coop_moe = true,
+        .nax_qsa = true,
+        .ple_scale = true,
+    };
+    var hint4l_caps = hint8_caps;
+    hint4l_caps.transient_hint4l_unpack = true;
+    const packs = [_]Case{
+        .{ .label = "HINT8", .route = .hint8, .fast_caps = hint8_caps },
+        .{ .label = "HINT4L", .route = .hint8, .fast_caps = hint4l_caps },
+    };
+    const contexts = [_]u32{ 4096, 16384, 131072, 1048576 };
+
+    for (packs) |pk| {
+        const drf_b = df2.maxDraftScratchBytes(dcfg, pk.route, df2.MAX_BLOCK_SIZE);
+        for (contexts) |ctx| {
+            const chunks = [_]u32{ 512, @min(ctx, 18432) };
+            for (chunks) |chunk| {
+                const max_append_rows = @min(dcfg.sliding_window, @max(chunk, exec_mod.MAX_STEP_TOKENS));
+                const app_b = df2.maxAppendScratchBytes(dcfg, pk.route, max_append_rows);
+                const chained_b = app_b + drf_b;
+                const standalone_before = app_b;
+                const standalone_after = @max(app_b + wave1_gather_bytes, drf_b) + stage_bytes;
+
+                const sc_before = fd.computeExecutorScratchBytesFull(
+                    cfg,
+                    pk.route,
+                    ctx,
+                    chunk,
+                    64,
+                    32,
+                    16,
+                    128,
+                    512,
+                    1024,
+                    2,
+                    true,
+                    16,
+                    pk.fast_caps,
+                    standalone_before,
+                    chained_b,
+                    .bf16,
+                );
+                const sc_after = fd.computeExecutorScratchBytesFullWithVerifyStage(
+                    cfg,
+                    pk.route,
+                    ctx,
+                    chunk,
+                    64,
+                    32,
+                    16,
+                    128,
+                    512,
+                    1024,
+                    2,
+                    true,
+                    16,
+                    pk.fast_caps,
+                    standalone_after,
+                    chained_b,
+                    .bf16,
+                    stage_bytes,
+                );
+                try testing.expect(sc_after >= sc_before);
+                try testing.expect(sc_after >= standalone_after);
+                const qsa_nb: u32 = @max((@max(ctx, chunk) + 3) / 4, 16);
+                const ver8_spec: fd.StepScratchSpec = .{
+                    .cfg = cfg,
+                    .active_route = pk.route,
+                    .regime = .tree_verify,
+                    .tokens_in_step = 8,
+                    .qsa_nb = qsa_nb,
+                    .gdn_hv = 32,
+                    .gdn_hk = 16,
+                    .gdn_dk = 128,
+                    .sh_inter = 512,
+                    .ple_emb_dim = 1024,
+                    .ple_k_size = 2,
+                    .has_ple = true,
+                    .ple_n_heads = 16,
+                    .ple_ngram_size = 2,
+                    .emit_logits = true,
+                    .fast_caps = pk.fast_caps,
+                    .prefill_router = .bf16,
+                };
+                const ver8_need = std.mem.alignForward(u64, stage_bytes + fd.exactStepScratchBytes(ver8_spec), 4096);
+                try testing.expect(sc_after >= ver8_need);
+
+                std.debug.print(
+                    "[plan-274] pack={s} ctx={d} chunk={d} standalone_before={d} standalone_after={d} sc_before={d} sc_after={d} delta={d}\n",
+                    .{ pk.label, ctx, chunk, standalone_before, standalone_after, sc_before, sc_after, sc_after - sc_before },
+                );
+            }
+        }
+    }
+}
+
 
 
 

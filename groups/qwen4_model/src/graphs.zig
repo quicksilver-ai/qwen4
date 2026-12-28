@@ -70,6 +70,13 @@ const CONSTRAINTS_12: c.OperandConstraints = .{
     .max_buffers = 12,
 };
 
+const CONSTRAINTS_16: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 16,
+};
+
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_F16: c.ValueType = .{ .dtype = .float16 };
@@ -4996,6 +5003,226 @@ pub const graph_qwen4_qsa_q_norm_rope_dev_bf16: tree.Graph = .{
     },
 };
 
+// ── Device-Driven Speculative Commit & Greedy Tree Verify KGDAGs (#207 item 2) ─
+
+pub const node_kv_path_gather_dyn_loader: tree.KernelNode = tree.KernelNode.init(
+    "kv_path_gather_dyn_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "cand_k", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "cand_v", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "cand_kraw", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "path", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "n_path", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "active_len", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_KV_PATH_GATHER,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "KvPathGatherDynLoader",
+        .cpp_header = "qwen4_model/spec_commit_gather.qkh.hpp",
+    },
+    makeRefFn("kv_path_gather_dyn_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qwen4_kv_path_gather_append_dyn_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_kv_path_gather_append_dyn_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &KV_PATH_GATHER_APPEND_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "KvPathGatherAppendCore",
+                .cpp_header = "qwen4_model/spec_commit_gather.qkh.hpp",
+            },
+            CONSTRAINTS_10,
+            0,
+            makeRefFn("kv_path_gather_append_dyn_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_kv_path_gather_dyn_loader, .store = &node_kv_cache_append_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_spec_verify_greedy_loader: tree.KernelNode = tree.KernelNode.init(
+    "spec_verify_greedy_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "verify_in_i32", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "verify_argmax", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "verify_nonfinite", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "SpecVerifyGreedyLoader",
+        .cpp_header = "qwen4_model/spec_verify_greedy.qkh.hpp",
+    },
+    makeRefFn("spec_verify_greedy_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_spec_verify_greedy_store: tree.KernelNode = tree.KernelNode.init(
+    "spec_verify_greedy_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_meta", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "SpecVerifyGreedyStore",
+        .cpp_header = "qwen4_model/spec_verify_greedy.qkh.hpp",
+    },
+    makeRefFn("spec_verify_greedy_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const SPEC_VERIFY_GREEDY_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "out_path", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+    .{ .name = "out_n_path", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "out_conv_rows", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "out_ple_rows", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "out_df2_pos", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "out_df2_draft_ids", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "out_df2_q_pos", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "out_df2_attn_meta", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "active_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "vocab_size", .spec = .scalar_u32, .required = true },
+    .{ .name = "n_eos", .spec = .scalar_u32, .required = true },
+    .{ .name = "rem_budget", .spec = .scalar_u32, .required = true },
+    .{ .name = "max_tokens_rem", .spec = .scalar_u32, .required = true },
+    .{ .name = "think_end_tok", .spec = .scalar_u32, .required = true },
+    .{ .name = "base_pos", .spec = .scalar_u32, .required = true },
+    .{ .name = "ple_state_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "df2_head", .spec = .scalar_u32, .required = true },
+    .{ .name = "df2_ctx_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "df2_base_pos", .spec = .scalar_u32, .required = true },
+    .{ .name = "df2_ring_cap", .spec = .scalar_u32, .required = true },
+    .{ .name = "df2_sliding_window", .spec = .scalar_u32, .required = true },
+    .{ .name = "df2_q_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "df2_attn_want", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_spec_verify_greedy: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_spec_verify_greedy",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &SPEC_VERIFY_GREEDY_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "SpecVerifyGreedyCore",
+                .cpp_header = "qwen4_model/spec_verify_greedy.qkh.hpp",
+            },
+            CONSTRAINTS_16,
+            0,
+            makeRefFn("spec_verify_greedy_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_spec_verify_greedy_loader, .store = &node_spec_verify_greedy_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_16,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_16,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -5033,8 +5260,10 @@ pub const MtpOq4ePrepQkDynParams = params.HostParamsType(graph_qwen4_mtp_oq4e_pr
 pub const CastBf16ToF16Params = params.HostParamsType(graph_qwen4_cast_bf16_to_f16.single);
 pub const MtpLazyVerdictParams = params.HostParamsType(graph_qwen4_mtp_lazy_verdict.single);
 pub const QsaQNormRopeDevParams = params.HostParamsType(graph_qwen4_qsa_q_norm_rope_dev_bf16.single);
+pub const KvPathGatherAppendDynParams = params.HostParamsType(graph_qwen4_kv_path_gather_append_dyn_bf16.single);
+pub const SpecVerifyGreedyParams = params.HostParamsType(graph_qwen4_spec_verify_greedy.single);
 
-// ── Complete Graph Catalog (52 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (54 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -5089,6 +5318,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_cast_bf16_to_f16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_mtp_lazy_verdict, .math_mode = "precise" },
     .{ .graph = graph_qwen4_qsa_q_norm_rope_dev_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qwen4_kv_path_gather_append_dyn_bf16 },
+    .{ .graph = graph_qwen4_spec_verify_greedy, .math_mode = "precise" },
 };
 
 comptime {
@@ -5130,4 +5361,6 @@ comptime {
     if (@sizeOf(CastBf16ToF16Params) != 4) @compileError("CastBf16ToF16Params must be 1 u32 word (4 bytes)");
     if (@sizeOf(MtpLazyVerdictParams) != 32) @compileError("MtpLazyVerdictParams must be 8 u32 words (32 bytes)");
     if (@sizeOf(QsaQNormRopeDevParams) != 20) @compileError("QsaQNormRopeDevParams must be 5 u32 words (20 bytes)");
+    if (@sizeOf(KvPathGatherAppendDynParams) != 28) @compileError("KvPathGatherAppendDynParams must be 7 u32 words (28 bytes)");
+    if (@sizeOf(SpecVerifyGreedyParams) != 60) @compileError("SpecVerifyGreedyParams must be 15 u32 words (60 bytes)");
 }

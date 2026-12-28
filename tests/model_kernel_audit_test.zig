@@ -535,3 +535,101 @@ test "qwen4 #208: red-first mutants catch per-call require_fc, duplicate owner, 
     try auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "try encodeQsaAppendRawKeys(dev, pcache, enc);");
     try auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/metal_executor.zig", "return .fromOwner(&self.ctx.pipelines, self.fc_pipelines_prewarmed);");
 }
+
+/// Outside `src/shared/fc_dispatch.zig`, production `src/` MUST route all Q8-G64 single and
+/// Group4 dispatches through `fc_dispatch.encodeQ8G64` / `fc_dispatch.encodeGroup4Q8G64` so
+/// load-time FC specialization and `lateFcSpecializations()` tracking are never bypassed.
+/// Matches `encodeQ8G64(` and `encodeGroup4Q8G64(` on ANY receiver other than `fc_dispatch.`
+/// (catching module/alias receivers like `rq.encodeQ8G64(` and bare aliased calls), while
+/// allowing `fn encodeQ8G64(` declarations and `src/shared/fc_dispatch.zig` itself.
+fn auditNoDirectQ8G64EncodeInSrc(allocator: std.mem.Allocator, rel_path: []const u8, src: []const u8) !void {
+    if (isAllowedFcWrapperFile(rel_path)) return;
+    const code = try stripZigLineComments(allocator, src);
+    defer allocator.free(code);
+    const prod = if (isTrailingTestMockFile(rel_path)) prodPrefixForTrailingTestFile(code) else code;
+
+    for ([_][]const u8{
+        "encodeQ8G64(",
+        "encodeGroup4Q8G64(",
+    }) |needle| {
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, prod, pos, needle)) |idx| {
+            pos = idx + needle.len;
+            const before_ok = idx == 0 or !(std.ascii.isAlphanumeric(prod[idx - 1]) or prod[idx - 1] == '_');
+            if (!before_ok) continue;
+
+            // Walk backwards past whitespace to find either `.` (method/member call) or `fn` (declaration).
+            var back = idx;
+            while (back > 0 and std.ascii.isWhitespace(prod[back - 1])) : (back -= 1) {}
+            if (back > 0 and prod[back - 1] == '.') {
+                var recv_end = back - 1;
+                while (recv_end > 0 and std.ascii.isWhitespace(prod[recv_end - 1])) : (recv_end -= 1) {}
+                var recv_start = recv_end;
+                while (recv_start > 0 and (std.ascii.isAlphanumeric(prod[recv_start - 1]) or prod[recv_start - 1] == '_')) : (recv_start -= 1) {}
+                const receiver = prod[recv_start..recv_end];
+                if (!std.mem.eql(u8, receiver, "fc_dispatch")) {
+                    return error.DirectQ8G64EncodeOutsideWrapperDetected;
+                }
+            } else {
+                var kw_start = back;
+                while (kw_start > 0 and (std.ascii.isAlphanumeric(prod[kw_start - 1]) or prod[kw_start - 1] == '_')) : (kw_start -= 1) {}
+                const prev_word = prod[kw_start..back];
+                if (!std.mem.eql(u8, prev_word, "fn")) {
+                    return error.DirectQ8G64EncodeOutsideWrapperDetected;
+                }
+            }
+        }
+    }
+}
+
+test "qwen4: production src/ routes 100% of Q8-G64 row_exact_qmv dispatches through src/shared/fc_dispatch.zig" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    var scanned: usize = 0;
+
+    var dir = try cwd.openDir(io, "src", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const rel = try std.fs.path.join(testing.allocator, &.{ "src", entry.path });
+        defer testing.allocator.free(rel);
+        const bytes = try cwd.readFileAlloc(io, rel, testing.allocator, .limited(4 * 1024 * 1024));
+        defer testing.allocator.free(bytes);
+        auditNoDirectQ8G64EncodeInSrc(testing.allocator, rel, bytes) catch |err| {
+            std.debug.print("[qwen4-q8-fc-audit] FAIL in {s}: {s}\n", .{ rel, @errorName(err) });
+            return err;
+        };
+        scanned += 1;
+    }
+    try testing.expect(scanned >= 15);
+}
+
+test "qwen4: red-first mutants catch direct row_exact_qmv Q8-G64 dispatch outside src/shared/fc_dispatch.zig" {
+    const p = "src/routes/forward_dataflow.zig";
+    try testing.expectError(
+        error.DirectQ8G64EncodeOutsideWrapperDetected,
+        auditNoDirectQ8G64EncodeInSrc(testing.allocator, p, "_ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache.raw, enc, spec);"),
+    );
+    try testing.expectError(
+        error.DirectQ8G64EncodeOutsideWrapperDetected,
+        auditNoDirectQ8G64EncodeInSrc(testing.allocator, p, "_ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache.raw, enc, spec);"),
+    );
+    try testing.expectError(
+        error.DirectQ8G64EncodeOutsideWrapperDetected,
+        auditNoDirectQ8G64EncodeInSrc(testing.allocator, p, "const rq = turbonax_nax_bf16.row_exact_qmv; _ = rq.encodeQ8G64(dev, pcache.raw, enc, spec);"),
+    );
+    try testing.expectError(
+        error.DirectQ8G64EncodeOutsideWrapperDetected,
+        auditNoDirectQ8G64EncodeInSrc(testing.allocator, p, "const rq = turbonax_nax_bf16.row_exact_qmv; _ = rq.encodeGroup4Q8G64(dev, pcache.raw, enc, spec);"),
+    );
+    try testing.expectError(
+        error.DirectQ8G64EncodeOutsideWrapperDetected,
+        auditNoDirectQ8G64EncodeInSrc(testing.allocator, p, "_ = try encodeQ8G64(dev, pcache.raw, enc, spec);"),
+    );
+    try auditNoDirectQ8G64EncodeInSrc(testing.allocator, "src/shared/fc_dispatch.zig", "_ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, cache.raw, enc, spec);");
+    try auditNoDirectQ8G64EncodeInSrc(testing.allocator, p, "_ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, spec);");
+    try auditNoDirectQ8G64EncodeInSrc(testing.allocator, p, "_ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, spec);");
+    try auditNoDirectQ8G64EncodeInSrc(testing.allocator, p, "pub fn encodeQ8G64(x: u32) void { _ = x; }");
+}
