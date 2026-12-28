@@ -10408,7 +10408,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         const df2_cfg_path = try std.fs.path.join(alloc, &.{ df2_dir, "config.json" });
         defer alloc.free(df2_cfg_path);
         const df2_cfg_json =
-            \\{"hidden_size":2048,"vocab_size":512,"num_hidden_layers":1,"num_attention_heads":16,
+            \\{"hidden_size":2048,"vocab_size":1024,"num_hidden_layers":1,"num_attention_heads":16,
             \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
             \\"block_size":8,"mask_token_id":1,"dflash_config":{"target_layer_ids":[0,1,2]}}
         ;
