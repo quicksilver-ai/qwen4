@@ -630,9 +630,8 @@ test "round_costs: V1 (min_suffix=16) refuses 15-token suffix, starts 7-draft .c
     // 1. 15-token suffix (< STRONG_SUFFIX=16) must NOT start a copy under V1.
     const prompt15 = [_]u32{
         500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514,
-        100, 101, 102, 103, 104, 105, 106, 107,
-        900, 901, 902, 903,
-        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513,
+        100, 101, 102, 103, 104, 105, 106, 107, 900, 901, 902, 903, 500, 501, 502,
+        503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513,
     };
     var rs15 = try quickdraft.RoundSession.init(testing.allocator, .{
         .prompt_len = prompt15.len,
@@ -656,8 +655,8 @@ test "round_costs: V1 (min_suffix=16) refuses 15-token suffix, starts 7-draft .c
     const prompt16 = [_]u32{
         500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515,
         100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 102, 111, 112, 113, 114, 115,
-        900, 901, 902, 903,
-        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514,
+        900, 901, 902, 903, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511,
+        512, 513, 514,
     };
     var rs16 = try quickdraft.RoundSession.init(testing.allocator, .{
         .prompt_len = prompt16.len,
@@ -690,4 +689,144 @@ test "round_costs: V1 (min_suffix=16) refuses 15-token suffix, starts 7-draft .c
     try testing.expectEqual(@as(i32, 108), p3.copy.tree.nodes[2].token_id);
     try testing.expectEqual(@as(i32, 109), p3.copy.tree.nodes[3].token_id);
     try testing.expectEqual(@as(i32, 888), p3.copy.tree.nodes[4].token_id);
+}
+
+test "round_costs: RoundSession DraftShape.tree V1 STRONG_SUFFIX=16, Passage rename tracking, gate hurdle, and 7/7 sparse prior" {
+    const spec_decode = @import("spec_decode.zig");
+    // 1. `draft_block = 7, copy_block = 7` `RoundCosts` sparse prior has `row_ratio = (k + 1) / 8 <= 1.0`.
+    var drafts7: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (drafts7[1..8], [_]f32{ 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0 }) |*d, ms| d.* = ms;
+    var copies7: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (copies7[0..8], [_]f32{ 7.5, 7.8, 8.1, 8.4, 8.7, 9.0, 9.3, 9.6 }) |*c, ms| c.* = ms;
+
+    var rc7 = RoundCosts.init(buildLadderWithCopy(7.5, copies7, drafts7, 7, 7).?, 7);
+    try testing.expectEqual(@as(u32, 7), rc7.startup.block);
+    try testing.expectEqual(@as(u32, 7), rc7.maxCopyDrafts());
+    // Push sparse draft shift by +4.0 ms; unobserved sparse `copies[k]` scales with `row_ratio = (k+1)/8 <= 1.0`.
+    for (0..200) |_| rc7.observe(.sparse, 7, 18.0);
+    const sp7 = rc7.ladder(.sparse).?;
+    try testing.expectEqual(@as(f32, 7.5), sp7.plain);
+    const exact_shift = sp7.drafts[1] - 11.0; // depth 1 has 0 observations, so `sp7.drafts[1] - startup.drafts[1] == draft_shift`.
+    try testing.expect(exact_shift > 3.5 and exact_shift < 4.0);
+    for (1..8) |k| {
+        const row_ratio: f32 = @as(f32, @floatFromInt(k + 1)) / 8.0;
+        try testing.expect(row_ratio <= 1.0);
+        const want = copies7[k] + exact_shift * row_ratio + RoundCosts.SPARSE_COPY_TRANSITION_MS + RoundCosts.SPARSE_COPY_ROW_SLOPE_MS * @as(f32, @floatFromInt(k));
+        try testing.expectApproxEqAbs(want, sp7.copies[k], 1e-4);
+    }
+
+    const lad = rc7.ladder(.dense).?;
+
+    // 2. 15-token suffix (< STRONG_SUFFIX=16) plans `.draft(7)` (not `.copy`); `deferPrompt` stays deferred until `planRound`.
+    const prompt15 = [_]u32{
+        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514,
+        100, 101, 102, 103, 104, 105, 106, 107, 900, 901, 902, 903, 500, 501, 502,
+        503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513,
+    };
+    var rs15 = try quickdraft.RoundSession.init(testing.allocator, .{
+        .prompt_len = prompt15.len,
+        .max_tokens = 64,
+        .context_window = 4096,
+        .raw_block = 8,
+        .first_token = 514,
+        .ladder = lad,
+        .depth_bounds = .{ .min = 1, .max = 0 },
+        .draft_tie = 0.0,
+        .copy_rule = .mtp_lookup,
+        .draft_shape = .tree,
+        .copy_min_suffix = quickdraft.lookup.STRONG_SUFFIX,
+        .copy_max_drafts = spec_decode.MAX_DRAFT_TOKENS,
+        .prompt_tokens = &prompt15,
+        .defer_prompt_index = true,
+    });
+    defer rs15.deinit();
+    try testing.expect(rs15.lookup.hasDeferredPrompt());
+    const p15 = try rs15.planRound();
+    try testing.expect(!rs15.lookup.hasDeferredPrompt());
+    try testing.expect(p15 == .draft);
+    try testing.expectEqual(@as(u32, 7), p15.draft.cap);
+
+    // 3. 16-token suffix (== STRONG_SUFFIX) fires 7-draft `.copy` and keeps `Passage` 1-token rename tracking.
+    const prompt16 = [_]u32{
+        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515,
+        100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 102, 111, 112, 113, 114, 115,
+        900, 901, 902, 903, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511,
+        512, 513, 514,
+    };
+    var rs16 = try quickdraft.RoundSession.init(testing.allocator, .{
+        .prompt_len = prompt16.len,
+        .max_tokens = 64,
+        .context_window = 4096,
+        .raw_block = 8,
+        .first_token = 515,
+        .ladder = lad,
+        .depth_bounds = .{ .min = 1, .max = 0 },
+        .draft_tie = 0.0,
+        .copy_rule = .mtp_lookup,
+        .draft_shape = .tree,
+        .copy_min_suffix = quickdraft.lookup.STRONG_SUFFIX,
+        .copy_max_drafts = spec_decode.MAX_DRAFT_TOKENS,
+        .prompt_tokens = &prompt16,
+        .defer_prompt_index = true,
+    });
+    defer rs16.deinit();
+    try testing.expect(rs16.lookup.hasDeferredPrompt());
+    const p1 = try rs16.planRound();
+    try testing.expect(p1 == .copy);
+    try testing.expectEqual(@as(u32, 7), p1.copy.drafts);
+    try testing.expectEqual(@as(u32, 16), p1.copy.suffix);
+    try testing.expectEqual(@as(i32, 100), p1.copy.tree.nodes[1].token_id);
+    try testing.expectEqual(@as(i32, 106), p1.copy.tree.nodes[7].token_id);
+
+    // Partial accept with 1-token rename `102 -> 888`: `515` + `{100, 101}` committed, next anchor `888`.
+    _ = try rs16.commitSpec(&p1, &.{ 100, 101 }, 888, 7, &.{});
+    try testing.expectEqual(@as(u64, 1), rs16.copy_rounds);
+    try testing.expect(!rs16.lookup_streak);
+    // `Passage` is not sure yet (`agreed < SURE == 2`), so next round falls back to `.draft(7)`.
+    const p2 = try rs16.planRound();
+    try testing.expect(p2 == .draft);
+    try testing.expectEqual(@as(u32, 7), p2.draft.cap);
+    // DFlash2 commits `888` + `{103, 104, 105}` -> `Passage` confirms `102 -> 888` (`SURE = 2`).
+    _ = try rs16.commitSpec(&p2, &.{ 103, 104, 105 }, 106, 7, &.{});
+    // Plain step commits `106` -> next anchor `107`, keeping `SuffixIndex` + `Passage` locked to `kv_pos`.
+    _ = try rs16.commitPlain(107, &.{});
+    const p3 = try rs16.planRound();
+    try testing.expect(p3 == .copy);
+    try testing.expectEqual(@as(i32, 108), p3.copy.tree.nodes[1].token_id);
+    try testing.expectEqual(@as(i32, 109), p3.copy.tree.nodes[2].token_id);
+    try testing.expectEqual(@as(i32, 888), p3.copy.tree.nodes[3].token_id); // renamed `102 -> 888`!
+    try testing.expectEqual(@as(i32, 111), p3.copy.tree.nodes[4].token_id);
+
+    // 4. `lookup.gate` vs `mtp_ema / drafts[7]` hurdle: when DFlash2 acceptance is high and `.copy` is
+    //    slower than DFlash2's tokens/ms rate, `.copy` is refused and `.draft(7)` runs; when `.copy` beats the hurdle, it fires.
+    var rs_gate = try quickdraft.RoundSession.init(testing.allocator, .{
+        .prompt_len = prompt16.len,
+        .max_tokens = 64,
+        .context_window = 4096,
+        .raw_block = 8,
+        .first_token = 515,
+        .ladder = lad,
+        .depth_bounds = .{ .min = 1, .max = 0 },
+        .draft_tie = 0.0,
+        .copy_rule = .mtp_lookup,
+        .draft_shape = .tree,
+        .copy_min_suffix = quickdraft.lookup.STRONG_SUFFIX,
+        .copy_max_drafts = spec_decode.MAX_DRAFT_TOKENS,
+        .prompt_tokens = &prompt16,
+        .defer_prompt_index = true,
+    });
+    defer rs_gate.deinit();
+    rs_gate.mtp_ema = 6.5;
+    rs_gate.lookup_ema = 2.0;
+    rs_gate.lookup_streak = false;
+    // `(2 + 1) / copies[4]=8.7 = 0.345 <= (6.5 + 1) / drafts[7]=14.0 = 0.536` -> `.draft(7)`!
+    const pg_refuse = try rs_gate.planRound();
+    try testing.expect(pg_refuse == .draft);
+    try testing.expectEqual(@as(u32, 7), pg_refuse.draft.cap);
+    rs_gate.clearPendingPlan();
+    // With high `lookup_ema = 7.0`, `(7 + 1) / copies[7]=9.6 = 0.833 > 0.536` -> `.copy(7)`!
+    rs_gate.lookup_ema = 7.0;
+    const pg_win = try rs_gate.planRound();
+    try testing.expect(pg_win == .copy);
+    try testing.expectEqual(@as(u32, 7), pg_win.copy.drafts);
 }

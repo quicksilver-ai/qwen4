@@ -4809,10 +4809,12 @@ pub const MetalExecutor = struct {
 
     /// Maximum copied drafts supported by verify for `.copy` prompt-lookup rounds
     /// (decoupled from MTP's `OQ4E_MAX_DRAFTS = 4` so `k = 5..7` / `M = 6..8` rows are
-    /// timed at startup and served via the row-exact 5..8 kernels).
+    /// timed at startup and served via the row-exact 5..8 kernels; also enabled on
+    /// HINT8/HINT4L DFlash2 selector-tree routes).
     pub fn maxCopyDraftTokens(self: *const MetalExecutor) u32 {
         if (!self.verify_ready) return 0;
-        if (self.activeDrafterKind() != .mtp) return 0;
+        const kind = self.activeDrafterKind() orelse return 0;
+        if (kind != .mtp and !(kind == .dflash2 and self.usesDFlash2SelectorTree())) return 0;
         return @min(
             spec_decode.MAX_DRAFT_TOKENS,
             @min(spec_decode.quickdraft.rounds.MAX_DRAFTS, spec_decode.quickdraft.lookup.MAX_DRAFT_STRONG),
@@ -4855,11 +4857,13 @@ pub const MetalExecutor = struct {
         if (self.mtp_round_costs) |*costs| costs.observeCopy(self.attentionAt(kv_pos), drafts, ms);
     }
 
-    /// Times the MTP rounds once (or takes the ladder of the environment) on slot 0 before real traffic.
-    /// Slot 0 is reset cleanly afterward.
+    /// Times the MTP or DFlash2 selector-tree rounds once (or takes the ladder of the environment)
+    /// on slot 0 before real traffic. Slot 0 is reset cleanly afterward.
     pub fn calibrateMtpRounds(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) void {
         if (self.mtp_round_costs != null) return;
-        if (!self.verify_ready or self.activeDrafterKind() != .mtp) return;
+        const kind = self.activeDrafterKind() orelse return;
+        const is_df2_sel = (kind == .dflash2 and self.usesDFlash2SelectorTree());
+        if (!self.verify_ready or (kind != .mtp and !is_df2_sel)) return;
         if (std.c.getenv("MLX_SERVE_QWEN4_ROUND_LADDER")) |raw| {
             const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
             if (s.len > 0) {
@@ -4871,18 +4875,124 @@ pub const MetalExecutor = struct {
         }
         // Only an idle slot: the timing runs before the first prefill, so no request state is touched.
         if (slot >= self.slot_states.len or self.slot_states[slot].kv_pos != 0) return;
-        const lad = self.timeMtpRounds(slot, ple_ngram) catch |err| {
-            std.debug.print("qwen4[round_ladder]: timing failed ({s}), requests run without drafts\n", .{@errorName(err)});
+        const t_cal0 = gpu_step.monotonicNowNs();
+        const lad = (if (is_df2_sel)
+            self.timeDFlash2Rounds(slot, ple_ngram)
+        else
+            self.timeMtpRounds(slot, ple_ngram)) catch |err| {
+            if (is_df2_sel) {
+                std.debug.print("qwen4[round_ladder]: dflash2 timing failed ({s}), prompt-copy disabled\n", .{@errorName(err)});
+            } else {
+                std.debug.print("qwen4[round_ladder]: timing failed ({s}), requests run without drafts\n", .{@errorName(err)});
+            }
             return;
         };
+        const cal_ms = gpu_step.elapsedMs(t_cal0, gpu_step.monotonicNowNs());
         const copy_block = @max(lad.block, self.maxCopyDraftTokens());
         self.mtp_round_costs = round_costs.RoundCosts.init(lad, copy_block);
         const c = &lad.copies;
         const d = &lad.drafts;
         std.debug.print(
-            "qwen4[round_ladder]: route={s} plain_ms={d:.2} copy_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d} copy_block={d}\n",
-            .{ @tagName(self.active_route), lad.plain, c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[1], d[2], d[3], d[4], d[5], d[6], d[7], lad.block, copy_block },
+            "qwen4[round_ladder]: route={s} cal_ms={d:.1} plain_ms={d:.2} copy_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d} copy_block={d}\n",
+            .{ @tagName(self.active_route), cal_ms, lad.plain, c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[1], d[2], d[3], d[4], d[5], d[6], d[7], lad.block, copy_block },
         );
+    }
+
+    /// Times plain decode, `.copy` rounds (`1..7`), and DFlash2 selector-tree `.draft` rounds
+    /// (`1..df2_cap`) once at startup on idle slot `slot`. Uses 1-sync `verifyCommitAndDraftNextTree`
+    /// when eligible (`next_max_draft = 0` for `.copy`, `df2_cap` for `.draft`), else 2-sync
+    /// `verifySpeculativeTree + commitSpeculativeTree / commitAndDraftNextTree` (e.g. cached PLE).
+    fn timeDFlash2Rounds(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) ExecutorError!spec_decode.quickdraft.RoundLadder {
+        const REPS = spec_decode.quickdraft.rounds.Timing.REPS;
+        const inf = std.math.inf(f32);
+        const seed_toks = [_]u32{ 1, 2, 3, 4 };
+        var tel: telemetry_mod.CallTelemetry = .{};
+        const df2_cap: u32 = @min(self.maxDraftTokens(), @min(self.dflash2DraftCount(), spec_decode.MAX_DRAFT_TOKENS));
+        if (df2_cap == 0) return error.VerifyUnsupported;
+        const max_copy_d: u32 = @max(df2_cap, self.maxCopyDraftTokens());
+        var plain: f32 = inf;
+        var copies: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(inf);
+        var drafts: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(inf);
+        const vocab_mod: u32 = @max(self.cfg.vocab_size, 1);
+        const saved_fused = self.fused_commit_draft_rounds;
+        defer {
+            self.fused_commit_draft_rounds = saved_fused;
+            self.resetSlotState(slot);
+        }
+
+        // 1) Plain M=1 decode latency: fastest of `REPS` steady steps after 1 warmup.
+        self.resetSlotState(slot);
+        _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
+        for (0..REPS + 1) |rep| {
+            const one = [_]u32{@intCast((5 + rep) % vocab_mod)};
+            const t0 = gpu_step.monotonicNowNs();
+            _ = try self.runForwardStep(slot, &one, .decode_batch, true, ple_ngram, &tel);
+            const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+            if (rep > 0 and std.math.isFinite(ms) and ms > 0) plain = @min(plain, ms);
+        }
+        copies[0] = plain;
+
+        var a_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+        const no_think_end: u32 = std.math.maxInt(u32);
+
+        // 2) Time `.copy` (`next_max_draft = 0`) and `.draft` (`next_max_draft = df2_cap`) through
+        //    one shared calibration loop so 1-sync and 2-sync paths stay identical.
+        const TimingPass = struct {
+            max_k: u32,
+            next_max_draft: u32,
+            out: *[spec_decode.quickdraft.rounds.MAX_ROWS]f32,
+        };
+        const passes = [_]TimingPass{
+            .{ .max_k = max_copy_d, .next_max_draft = 0, .out = &copies },
+            .{ .max_k = df2_cap, .next_max_draft = df2_cap, .out = &drafts },
+        };
+        for (passes) |pass| {
+            for (1..pass.max_k + 1) |k| {
+                self.resetSlotState(slot);
+                _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
+                var copy_drafts: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+                for (0..k) |di| copy_drafts[di] = (@as(u32, @intCast(11 + di))) % vocab_mod;
+                var root: u32 = 10 % vocab_mod;
+                for (0..REPS + 1) |rep| {
+                    const tree = spec_tree.SpecTree.fromLinearChain(root, copy_drafts[0..k]) catch return error.VerifyUnsupported;
+                    if (self.canVerifyCommitAndDraftNextTree(slot, &tree, 0, false)) {
+                        const rem_cap: u32 = @min(@as(u32, 32), self.context_window -| self.slot_states[slot].kv_pos);
+                        if (rem_cap < k + 1) return error.VerifyUnsupported;
+                        const t0 = gpu_step.monotonicNowNs();
+                        const res = try self.verifyCommitAndDraftNextTree(
+                            slot,
+                            &tree,
+                            &.{},
+                            rem_cap,
+                            rem_cap,
+                            no_think_end,
+                            pass.next_max_draft,
+                            false,
+                            ple_ngram,
+                            &tel,
+                        );
+                        const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+                        if (rep > 0 and std.math.isFinite(ms) and ms > 0) pass.out[k] = @min(pass.out[k], ms);
+                        root = res.bonus_token % vocab_mod;
+                    } else {
+                        const t0 = gpu_step.monotonicNowNs();
+                        _ = try self.verifySpeculativeTree(slot, &tree, a_buf[0 .. k + 1], ple_ngram, &tel);
+                        const committed = [_]u32{root};
+                        const next_root = a_buf[0] % vocab_mod;
+                        if (pass.next_max_draft == 0) {
+                            try self.commitSpeculativeTree(slot, 0, &committed, null, ple_ngram, &tel);
+                        } else {
+                            _ = try self.commitAndDraftNextTree(slot, 0, &committed, null, next_root, pass.next_max_draft, &.{}, ple_ngram, &tel);
+                        }
+                        const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+                        if (rep > 0 and std.math.isFinite(ms) and ms > 0) pass.out[k] = @min(pass.out[k], ms);
+                        root = next_root;
+                    }
+                }
+            }
+        }
+
+        return round_costs.buildLadderWithCopy(plain, copies, drafts, df2_cap, max_copy_d) orelse error.VerifyUnsupported;
     }
 
     /// The fastest of `REPS` steady rounds for each number of drafts, after one that is not counted.
