@@ -6273,6 +6273,25 @@ pub const LmHeadOutputMode = enum {
     f32_host,
 };
 
+/// Single-owner LM-head output-mode selector (`emit_logits == true`).
+/// Keeps `main`'s FP32 path (`RowExactStoreF32` + `encodeTopKFiniteF32`) for oQ4e affine Q6-G64
+/// multi-row sampled TopK (`lm_rows >= 2`, `topk_k > 1`), while keeping `M = 1` Q6 TopK, all
+/// argmax / `k_req == 1` paths, and all HINT8 paths on direct `.bf16_only`.
+pub fn selectLmHeadOutputMode(
+    lm_head: model_weights.LinearTensor,
+    lm_rows: u32,
+    need_host_f32: bool,
+    topk_k_opt: ?u32,
+) LmHeadOutputMode {
+    if (need_host_f32) return .f32_host;
+    if (model_weights.isAffineQ6G64(lm_head) and lm_rows >= 2) {
+        if (topk_k_opt) |k_req| {
+            if (k_req > 1) return .f32_host;
+        }
+    }
+    return .bf16_only;
+}
+
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
 /// `MetalExecutor.runGreedySpeculativeRound`) can finalize slot/capture state after `commitAndWait`.
 pub const EncodedForwardMeta = struct {
@@ -12028,12 +12047,16 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
     var step = try gpu_step.StepScope.begin(ctx, scratch);
     step.track_inflight = track_inflight;
     errdefer step.abort();
+    const lm_rows_u32: u32 = if (regime == .tree_verify) m_u32 else 1;
     const lm_mode: LmHeadOutputMode = if (!emit_logits)
         .none
-    else if (topk_out_opt != null)
-        .bf16_only
     else
-        .f32_host;
+        selectLmHeadOutputMode(
+            weights.lm_head,
+            lm_rows_u32,
+            topk_out_opt == null,
+            if (topk_out_opt) |tk| tk.k_req else null,
+        );
     const meta = try encodeForwardStepIntoEncoder(
         ctx.dev,
         fc_ctx.cache(),
@@ -12055,17 +12078,38 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
 
     if (topk_out_opt) |tk| {
         step.enc.memoryBarrierBuffers();
-        const logits_bf16 = meta.logits_bf16 orelse return error.InvalidShape;
-        _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &step.enc, .{
-            .logits = logits_bf16,
-            .part_val = tk_part_val.?,
-            .part_idx = tk_part_idx.?,
-            .out_val = tk_out_val.?,
-            .out_idx = tk_out_idx.?,
-            .nonfinite_flag = tk_nonfinite.?,
-            .k_req = tk.k_req,
-            .suppress_mask = weights.suppressMaskGpuOpt(),
-        });
+        if (lm_mode == .bf16_only) {
+            const logits_bf16 = meta.logits_bf16 orelse return error.InvalidShape;
+            _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &step.enc, .{
+                .logits = logits_bf16,
+                .part_val = tk_part_val.?,
+                .part_idx = tk_part_idx.?,
+                .out_val = tk_out_val.?,
+                .out_idx = tk_out_idx.?,
+                .nonfinite_flag = tk_nonfinite.?,
+                .k_req = tk.k_req,
+                .suppress_mask = weights.suppressMaskGpuOpt(),
+            });
+        } else {
+            var logits_m = try qs.Tensor.initContiguous(
+                slot_state.logits_f32.mtlBuf(),
+                slot_state.logits_f32.byteOffset(),
+                slot_state.logits_f32.hostPtr(),
+                &.{ meta.lm_rows, vocab },
+                .float32,
+            );
+            logits_m.owner = slot_state.logits_f32.owner;
+            _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &step.enc, .{
+                .logits = logits_m,
+                .part_val = tk_part_val.?,
+                .part_idx = tk_part_idx.?,
+                .out_val = tk_out_val.?,
+                .out_idx = tk_out_idx.?,
+                .nonfinite_flag = tk_nonfinite.?,
+                .k_req = tk.k_req,
+                .suppress_mask = weights.suppressMaskGpuOpt(),
+            });
+        }
     }
 
     var ple_prefetch_submitted = false;
@@ -14339,6 +14383,48 @@ test "forward_dataflow: Wave-0 PLE gather hoist phase & SlotDataflowState PLE co
     sl.ple_conv_state_alt = null;
     try testing.expectEqual(@as(usize, 0x1000), sl.activePleConvState().?.byteOffset());
     try testing.expect(sl.nextPleConvState() == null);
+}
+
+test "forward_dataflow: selectLmHeadOutputMode pins Q6 sampled TopK M>=2 to f32_host and keeps M=1, k1, argmax, HINT8 on bf16_only" {
+    const testing = std.testing;
+    const q6_lm: model_weights.LinearTensor = .{
+        .affine = .{ .w_q = .{}, .scales = .{}, .biases = .{}, .bits = 6, .group_size = 64 },
+    };
+    const hint8_lm: model_weights.LinearTensor = .{
+        .hint8 = .{ .w_q = .{}, .w_s = .{} },
+    };
+    const bf16_lm: model_weights.LinearTensor = .{ .bf16 = .{} };
+
+    // Q6-G64 sampled TopK (`k > 1`): M=1 stays direct BF16; M=2..16 stay on main's FP32 path.
+    for ([_]u32{ 2, 8, 20, 64 }) |k| {
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, selectLmHeadOutputMode(q6_lm, 1, false, k));
+        var m: u32 = 2;
+        while (m <= 16) : (m += 1) {
+            try testing.expectEqual(LmHeadOutputMode.f32_host, selectLmHeadOutputMode(q6_lm, m, false, k));
+        }
+    }
+    // Q6-G64 argmax (`null`) and greedy TopK (`k == 1`): direct BF16 across all row counts.
+    var m: u32 = 1;
+    while (m <= 16) : (m += 1) {
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, selectLmHeadOutputMode(q6_lm, m, false, null));
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, selectLmHeadOutputMode(q6_lm, m, false, 1));
+    }
+    // HINT8 and BF16 LM heads: direct BF16 across all row counts and TopK widths when host F32 is not requested.
+    for ([_]model_weights.LinearTensor{ hint8_lm, bf16_lm }) |lm| {
+        var r: u32 = 1;
+        while (r <= 16) : (r += 1) {
+            try testing.expectEqual(LmHeadOutputMode.bf16_only, selectLmHeadOutputMode(lm, r, false, null));
+            try testing.expectEqual(LmHeadOutputMode.bf16_only, selectLmHeadOutputMode(lm, r, false, 1));
+            try testing.expectEqual(LmHeadOutputMode.bf16_only, selectLmHeadOutputMode(lm, r, false, 8));
+            try testing.expectEqual(LmHeadOutputMode.bf16_only, selectLmHeadOutputMode(lm, r, false, 64));
+        }
+    }
+    // Explicit host FP32 logit request always forces `.f32_host`.
+    for ([_]model_weights.LinearTensor{ q6_lm, hint8_lm, bf16_lm }) |lm| {
+        try testing.expectEqual(LmHeadOutputMode.f32_host, selectLmHeadOutputMode(lm, 1, true, null));
+        try testing.expectEqual(LmHeadOutputMode.f32_host, selectLmHeadOutputMode(lm, 1, true, 1));
+        try testing.expectEqual(LmHeadOutputMode.f32_host, selectLmHeadOutputMode(lm, 4, true, 8));
+    }
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

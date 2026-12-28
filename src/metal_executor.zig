@@ -5646,7 +5646,12 @@ pub const MetalExecutor = struct {
         errdefer step.abort();
         var enc = &step.enc;
 
-        const lm_mode: forward_dataflow.LmHeadOutputMode = if (out_verify_logits != null) .f32_host else .bf16_only;
+        const lm_mode = forward_dataflow.selectLmHeadOutputMode(
+            self.weights.lm_head,
+            m_verify,
+            out_verify_logits != null,
+            if (out_verify_topk) |tk| tk.k_req else null,
+        );
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             self.fcCache(),
