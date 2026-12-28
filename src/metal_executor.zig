@@ -4355,6 +4355,7 @@ pub const MetalExecutor = struct {
         step.track_inflight = self.willLogStepTiming(1);
         step.disable_async_flush = true;
         errdefer step.abort();
+        const plain_lm_mode = try forward_dataflow.requireBf16LmHeadOutputMode(self.weights.lm_head, 1, 1);
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             self.fcCache(),
@@ -4370,7 +4371,7 @@ pub const MetalExecutor = struct {
             .decode_batch,
             null,
             sl_view,
-            .bf16_only,
+            plain_lm_mode,
             telemetry,
         );
 
@@ -5226,6 +5227,7 @@ pub const MetalExecutor = struct {
         // Passes `&self.ctx, &step` (with `prof_lm_split = false`) so `shouldFlushLayerAsync`
         // kicks the GPU asynchronously after L0 and mid-trunk (L19 on 40L -> 3 CBs total,
         // strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`, 0 drains, 0-ULP bit-exact).
+        const chained_lm_mode = try forward_dataflow.requireBf16LmHeadOutputMode(self.weights.lm_head, m_verify, null);
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             self.fcCache(),
@@ -5241,7 +5243,7 @@ pub const MetalExecutor = struct {
             .tree_verify,
             null,
             sl,
-            .bf16_only,
+            chained_lm_mode,
             telemetry,
         );
         // 3c. GPU Argmax + NaN/Inf check directly over exact BF16 verify logit rows (`uint4` scan).
@@ -6168,6 +6170,7 @@ pub const MetalExecutor = struct {
         const enc = &step.enc;
 
         // ── Wave 0: Read-only target tree verify + full-vocab TopK(k=1) + SpecVerifyGreedyCore ──
+        const df2_lm_mode = try forward_dataflow.requireBf16LmHeadOutputMode(self.weights.lm_head, m_verify, 1);
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             dev,
             fc_cache,
@@ -6183,7 +6186,7 @@ pub const MetalExecutor = struct {
             .tree_verify,
             tree.tokens[0..m_verify],
             sl,
-            .bf16_only,
+            df2_lm_mode,
             telemetry,
         );
         if (!meta.vc_gdn_replay_valid) return error.NoActiveVerifyCapture;
@@ -7290,6 +7293,7 @@ pub const MetalExecutor = struct {
 
         // Target verify `V_{N+1}` directly consuming `src_bank.draft_ids[0..1+cap]`.
         var verify_tel: telemetry_mod.CallTelemetry = .{};
+        const lazy_lm_mode = try forward_dataflow.requireBf16LmHeadOutputMode(self.weights.lm_head, m_verify, null);
         const verify_meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             dev,
             fc_cache,
@@ -7305,7 +7309,7 @@ pub const MetalExecutor = struct {
             .tree_verify,
             null,
             &preview_sl,
-            .bf16_only,
+            lazy_lm_mode,
             &verify_tel,
         );
         try prep.plan.expected_calls.verify(&verify_tel);
@@ -8658,6 +8662,7 @@ pub const MetalExecutor = struct {
 
             // Read-only target verify of Round `N+1` (`[1 + smv.n_draft]` rows) directly consuming
             // `smv.host.draft_ids_gpu` on GPU against exact post-commit cursors in `preview_sl`.
+            const next_lm_mode = try forward_dataflow.requireBf16LmHeadOutputMode(self.weights.lm_head, 1 + smv.n_draft, null);
             verify_meta_opt = try forward_dataflow.encodeForwardStepIntoEncoder(
                 dev,
                 fc_cache,
@@ -8673,7 +8678,7 @@ pub const MetalExecutor = struct {
                 .tree_verify,
                 null,
                 &preview_sl,
-                .bf16_only,
+                next_lm_mode,
                 telemetry,
             );
             enc.memoryBarrierBuffers();

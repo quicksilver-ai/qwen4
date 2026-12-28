@@ -82,6 +82,7 @@ pub const DataflowError = qs.Error ||
         PlePrefetchMismatch,
         PleRowsMissing,
         PromptLogitsSinkFailed,
+        UnsupportedLmHeadOutputMode,
     };
 
 pub const VerifyRefusalKind = enum {
@@ -6290,6 +6291,19 @@ pub fn selectLmHeadOutputMode(
         }
     }
     return .bf16_only;
+}
+
+/// Enforces that `selectLmHeadOutputMode` chooses `.bf16_only` for callers whose downstream
+/// consumer (`encodeArgmaxFiniteBf16` / `encodeTopKFiniteBf16`) reads only BF16 logits.
+/// Fails closed with `error.UnsupportedLmHeadOutputMode` if the selector returns any other mode.
+pub fn requireBf16LmHeadOutputMode(
+    lm_head: model_weights.LinearTensor,
+    lm_rows: u32,
+    topk_k_opt: ?u32,
+) error{UnsupportedLmHeadOutputMode}!LmHeadOutputMode {
+    const mode = selectLmHeadOutputMode(lm_head, lm_rows, false, topk_k_opt);
+    if (mode != .bf16_only) return error.UnsupportedLmHeadOutputMode;
+    return mode;
 }
 
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
@@ -14424,6 +14438,23 @@ test "forward_dataflow: selectLmHeadOutputMode pins Q6 sampled TopK M>=2 to f32_
         try testing.expectEqual(LmHeadOutputMode.f32_host, selectLmHeadOutputMode(lm, 1, true, null));
         try testing.expectEqual(LmHeadOutputMode.f32_host, selectLmHeadOutputMode(lm, 1, true, 1));
         try testing.expectEqual(LmHeadOutputMode.f32_host, selectLmHeadOutputMode(lm, 4, true, 8));
+    }
+    // `requireBf16LmHeadOutputMode` fails closed with `error.UnsupportedLmHeadOutputMode` when
+    // the selector chooses `.f32_host`, and accepts every `.bf16_only` case.
+    for ([_]u32{ 2, 8, 20, 64 }) |k| {
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(q6_lm, 1, k));
+        var r: u32 = 2;
+        while (r <= 16) : (r += 1) {
+            try testing.expectError(error.UnsupportedLmHeadOutputMode, requireBf16LmHeadOutputMode(q6_lm, r, k));
+        }
+    }
+    var r: u32 = 1;
+    while (r <= 16) : (r += 1) {
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(q6_lm, r, null));
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(q6_lm, r, 1));
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(hint8_lm, r, null));
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(hint8_lm, r, 1));
+        try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(hint8_lm, r, 8));
     }
 }
 
