@@ -2333,6 +2333,7 @@ pub fn encodeMtpCommit(
     if (host.ones_lr) |ol| @memset(ol.hostSlice(u16).?, qs.f32ToBf16(1.0));
     if (host.two_s) |ts| ts.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
     var qsa_offs_cursor: usize = 0;
+    const commit_mark = scratch.save();
 
     // 1. Commit position `base_pos` (`verified_tokens[0]`): reuse draft step 0's cached K/V/kraw if valid!
     if (cur.draft_k0_valid and cur.draft_pos0 == base_pos) {
@@ -2384,6 +2385,10 @@ pub fn encodeMtpCommit(
         );
         qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
     }
+    // Synchronize Step 1's reads of `mtp_st.last_stream` and writes to `mtp_st.qsa_k_raw_tail` /
+    // `mtp_st.qsa_k_pool` before Step 2 (`accepted >= 1`) or Step 3 (`last_stream` overwrite).
+    enc.memoryBarrierBuffers();
+    scratch.rewind(commit_mark);
 
     // 2. Commit positions `base_pos + 1 .. base_pos + accepted` (when `accepted >= 1`).
     if (accepted >= 1) {
@@ -2408,6 +2413,7 @@ pub fn encodeMtpCommit(
             host.ones_lr,
             host.two_s,
         );
+        enc.memoryBarrierBuffers();
     }
 
     // 3. Save `verify_h_stream[accepted]` as the new `mtp_st.last_stream` at `base_pos + accepted`.
