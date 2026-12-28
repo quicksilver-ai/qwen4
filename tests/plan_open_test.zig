@@ -1086,6 +1086,65 @@ test "vtable (#45): weights that cannot be read refuse load_bytes and open, inst
     try testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "cannot be read") != null);
 }
 
+test "vtable: a GPU without neural accelerators, and a folder without weights, are refused at open" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Only the headers of the weights are there: a refusal after the first weight read would name them.
+    const cfg_json = try writeVerifyReadyHint4lHeaderDir(a, tmp.dir, io);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const Host = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = Host.log, .wake = Host.wake };
+    const open_args: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(cfg_json),
+        .context = 8192,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    const vt = vt_mod.loadVtableV3();
+    const Case = struct {
+        fn refused(table: anytype, args: *const vt_mod.Open, code: vt_mod.Verdict.Code, why: []const u8) !void {
+            var info: vt_mod.QsModelInfo = .{};
+            var verdict: vt_mod.Verdict = .{};
+            const h = table.open.?(args, &info, &verdict);
+            defer if (h) |p| table.close.?(p);
+            try testing.expect(h == null);
+            try testing.expectEqual(code, verdict.code);
+            try testing.expectEqualStrings(why, verdict.whySlice());
+        }
+    };
+
+    var gpu: std.meta.Child(@TypeOf(qwen4.gpu_device.host_test_gpu)) = .{ .matrix_accel = .apple_simdgroup };
+    const name = "Apple M3 Max";
+    @memcpy(gpu.name_buf[0..name.len], name);
+    gpu.name_len = name.len;
+    qwen4.gpu_device.host_test_gpu = gpu;
+    defer qwen4.gpu_device.host_test_gpu = null;
+
+    const why = "qwen4 needs an M5 GPU (Metal 4 neural accelerators); this machine has Apple M3 Max";
+    try Case.refused(vt, &open_args, .unsupported, why);
+    var bytes: u64 = 0;
+    const loaded = vt.load_bytes.?(&open_args, &bytes);
+    try testing.expectEqual(vt_mod.Verdict.Code.unsupported, loaded.code);
+    try testing.expectEqualStrings(why, loaded.whySlice());
+
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try Case.refused(vt, &open_args, .failed, "the model folder has no weights");
+}
+
 test "planOpen (#44): GDN projection sizes that do not fit together, or differ between layers, are refused" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1777,7 +1836,7 @@ test "vtable (#177): load_bytes, context_for and open use one context length, ne
         try testing.expect(vt.load_bytes.?(&o, &bytes).isOk());
         try testing.expectEqual(plan.memory.loadBytes(), bytes);
 
-        // `open` without weights needs no GPU.
+        // In a host test, `open` without weights gives a handle without an executor.
         o.model_dir = vt_mod.Str.of(cfg_only_dir);
         var info: vt_mod.QsModelInfo = .{};
         var verdict: vt_mod.Verdict = .{};
