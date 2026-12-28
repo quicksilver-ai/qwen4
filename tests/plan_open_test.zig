@@ -917,12 +917,16 @@ fn writeHintHeaderDir(
 }
 
 fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidden_size: u32, num_layers: u32, omit_key: ?[]const u8) !void {
+    return writeDFlash2HeaderDirTaps(a, dir, io, hidden_size, num_layers, omit_key, "0,1,2", 3);
+}
+
+fn writeDFlash2HeaderDirTaps(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidden_size: u32, num_layers: u32, omit_key: ?[]const u8, taps: []const u8, num_taps: u64) !void {
     const cfg_json = try std.fmt.allocPrint(a,
         \\{{"hidden_size":{d},"vocab_size":512,"num_hidden_layers":{d},"num_attention_heads":16,
         \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
         \\"block_size":8,"mask_token_id":1,"conv_kernel_size":0,"selector_rank":256,
-        \\"dflash_config":{{"target_layer_ids":[0,1,2]}}}}
-    , .{ hidden_size, num_layers });
+        \\"dflash_config":{{"target_layer_ids":[{s}]}}}}
+    , .{ hidden_size, num_layers, taps });
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
     var entries: std.ArrayList(HdrEntry) = .empty;
     const maybeAdd = struct {
@@ -931,7 +935,7 @@ fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidd
             try list.append(al, .{ .name = name, .dtype = "BF16", .shape = shape });
         }
     }.run;
-    try maybeAdd(a, &entries, omit_key, "fc.weight", &.{ 2048, 6144 });
+    try maybeAdd(a, &entries, omit_key, "fc.weight", try a.dupe(u64, &.{ 2048, num_taps * 2048 }));
     try maybeAdd(a, &entries, omit_key, "hidden_norm.weight", &.{2048});
     try maybeAdd(a, &entries, omit_key, "norm.weight", &.{2048});
     for (0..num_layers) |li| {
@@ -1563,6 +1567,52 @@ test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots Loa
     try testing.expect(plan.resolved_cfg.norm_convention != .unknown);
     try testing.expectEqual(plan.resolved_cfg.norm_convention, plan.load_opts.norm_convention_override);
     try testing.expect(plan.memory.bytes(.weights) > 0);
+}
+
+test "planOpen: the scratch arena holds a full DFlash2 window of prompt rows for every chunk" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    // Five taps, like the drafter we ship. This small trunk has only four layers, so one is named three times.
+    try writeDFlash2HeaderDirTaps(a, df2_tmp.dir, io, 2048, 2, null, "0,1,2,2,2", 5);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var failed: u32 = 0;
+    for ([_]SynthExpertKind{ .hint8, .hint4l }) |kind| {
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const section = if (kind == .hint8) HINT8_EXPERTS_SECTION else "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
+        const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHintHeaderDirCustom(a, model_tmp.dir, io, 8, section, kind));
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        for ([_]u32{ 4096, 32768 }) |context| for ([_]u32{ 64, 256, 512, 2048 }) |chunk| {
+            var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, context, chunk, 1, 0, null, null, true, df2_dir, null);
+            defer plan.deinit();
+
+            // The prompt rows wait until the first draft, up to the window. `encodeAppendContext` then takes these
+            // buffers, with one layer at a time as its smallest form. BF16 weights become Q4, which needs no more.
+            const dc = plan.df2_plan.?.config;
+            const rows: i32 = @intCast(dc.sliding_window);
+            const h: i32 = @intCast(dc.hidden_size);
+            var cur = qwen4.drafter_dflash2.ScratchCursor.initPlan();
+            _ = try cur.allocTensor(&.{2}, .int32); // the positions
+            _ = try cur.allocTensor(&.{ rows, @as(i32, @intCast(dc.num_target_layers)) * h }, .bfloat16); // the taps side by side
+            _ = try cur.allocTensor(&.{ rows, h }, .bfloat16); // fc
+            _ = try cur.allocTensor(&.{ rows, h }, .bfloat16); // hidden_norm
+            _ = try cur.allocTensor(&.{ rows, @intCast(2 * dc.num_key_value_heads * dc.head_dim) }, .bfloat16); // K and V
+
+            const arena_bytes = plan.memory.bytes(.scratch);
+            if (cur.high_water > arena_bytes) {
+                std.debug.print("{t} context {d} chunk {d}: the arena has {d} KiB, {d} waiting rows need {d} KiB\n", .{ kind, context, chunk, arena_bytes / 1024, dc.sliding_window, cur.high_water / 1024 });
+                failed += 1;
+            }
+        };
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
 }
 
 test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with route and rows" {
@@ -3624,7 +3674,3 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
         }
     }
 }
-
-
-
-
