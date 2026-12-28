@@ -1431,26 +1431,17 @@ fn loadFromGgufPack(
     };
 
     // 10. Tokenizer-derived stop IDs (`llama.cpp` `special_eog_ids` rule; NEVER reads `ple.eos_token_id`).
-    const addEosWarn = struct {
-        fn put(c: *config.Config, id: u32, shard: []const u8, d: *PackConfigDiag) void {
-            if (!c.addEosChecked(id)) {
-                d.addWarningFmt("{s}: eos_token_ids capacity ({d}) exceeded; dropping EOG token id {d}", .{
-                    shard, c.eos_token_ids.len, id,
-                });
-            }
-        }
-    }.put;
     const tok_eos = resolveU32WithWarn(&merged, primary_shard, "tokenizer.ggml.eos_token_id", null, GGUF_REPLACEMENTS.DEFAULT_TOK_EOS_TOKEN_ID, GGUF_REPLACEMENTS.tok_eos_token_id, diag);
-    addEosWarn(&cfg, tok_eos, primary_shard, diag);
-    if (readU32Key(&merged, "tokenizer.ggml.eot_token_id", diag)) |eot| addEosWarn(&cfg, eot, primary_shard, diag);
-    if (readU32Key(&merged, "tokenizer.ggml.eom_token_id", diag)) |eom| addEosWarn(&cfg, eom, primary_shard, diag);
+    try cfg.addEos(tok_eos);
+    if (readU32Key(&merged, "tokenizer.ggml.eot_token_id", diag)) |eot| try cfg.addEos(eot);
+    if (readU32Key(&merged, "tokenizer.ggml.eom_token_id", diag)) |eom| try cfg.addEos(eom);
     if (tok_arr_opt) |ta| {
         if (ta.stringIterator()) |it_init| {
             var it = it_init;
             var tid: u32 = 0;
             while (it.next() catch null) |tok_str| : (tid += 1) {
                 if (isSpecialEogLiteral(tok_str)) {
-                    addEosWarn(&cfg, tid, primary_shard, diag);
+                    try cfg.addEos(tid);
                 }
             }
         } else |_| {}

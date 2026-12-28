@@ -105,7 +105,7 @@ test "GPU unit parity: qwen4_spec_verify_greedy, qwen4_kv_path_gather_append_dyn
             name: []const u8,
             argmax: [8]i32,
             nf: u32 = 0,
-            eos: []const u32 = &.{},
+            eos: []const i32 = &.{},
             rem_budget: u32 = 16,
             max_tokens_rem: u32 = 16,
             think_end: u32 = qwen4.engine_entry.no_token,
@@ -146,7 +146,7 @@ test "GPU unit parity: qwen4_spec_verify_greedy, qwen4_kv_path_gather_append_dyn
                 vis[i] = @intCast(tokens[i]);
                 vis[8 + i] = @intCast(parents[i]);
             }
-            for (tc.eos, 0..) |e, ei| vis[16 + ei] = @intCast(e);
+            for (tc.eos, 0..) |e, ei| vis[16 + ei] = e;
 
             const am = try arena.allocTensor(&.{8}, .int32);
             @memcpy(am.hostSlice(i32).?, &tc.argmax);
@@ -1263,7 +1263,7 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
         // Probe next target argmax on slot 1 (read-only) to plant EOS & `think_end` at emitted[0].
         var probe_am: [8]u32 = @splat(0);
         _ = try exec.verifySpeculativeTree(1, &tree1, probe_am[0..tree1.len], &ple_nh, &tel);
-        const eos_arr = [_]u32{probe_am[0]};
+        const eos_arr = [_]i32{@intCast(probe_am[0])};
 
         const res_eos = try exec.verifyCommitAndDraftNextTree(
             0,
@@ -1405,9 +1405,9 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
         var am_e: [8]u32 = @splat(0);
         _ = try exec.verifySpeculativeTree(0, &t_e, am_e[0..t_e.len], &ple_nh, &tel);
 
-        var eos_65: [65]u32 = undefined;
+        var eos_65: [65]i32 = undefined;
         for (0..64) |i| eos_65[i] = @intCast(5000 + i);
-        eos_65[64] = am_e[0]; // real EOS sits past GPU kernel's 64-entry table!
+        eos_65[64] = @intCast(am_e[0]); // real EOS sits past GPU kernel's 64-entry table!
 
         try testing.expect(!exec.canVerifyCommitAndDraftNextTree(0, &t_e, eos_65.len, false));
         try testing.expectError(

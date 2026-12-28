@@ -2035,8 +2035,8 @@ pub const MetalExecutor = struct {
         n_full: usize,
         pending_nb: [128]u32,
         pending_tl: [128]u32,
-        eos_buf: [spec_decode.MAX_LAZY_EOS_IDS]u32,
-        n_eos: u32,
+        /// The request's list, which outlives the round.
+        end_tokens: []const i32,
         ple_conv_committed: bool,
         mtp_commit_cursor: spec_decode.MtpCursorState,
         verify_meta: forward_dataflow.EncodedForwardMeta,
@@ -5476,7 +5476,7 @@ pub const MetalExecutor = struct {
         slot: u32,
         root_token: u32,
         max_draft: u32,
-        stop_tokens: []const u32,
+        end_tokens: []const i32,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
         self.discardPendingMtpLazyForSlot(slot);
@@ -5595,7 +5595,7 @@ pub const MetalExecutor = struct {
             @intCast(k_sel),
             eff_budget,
             sel_cfg.calib,
-            stop_tokens,
+            end_tokens,
         );
 
         const rcpt: gpu_step.StepReceipt = .{
@@ -6106,13 +6106,13 @@ pub const MetalExecutor = struct {
         self: *const MetalExecutor,
         slot: u32,
         tree: *const spec_tree.SpecTree,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         rem_budget: u32,
         max_tokens_rem: u32,
         host_has_model_mask: bool,
     ) ExecutorError!void {
         if (rem_budget == 0 or max_tokens_rem == 0) return error.InvalidShape;
-        if (!self.canVerifyCommitAndDraftNextTree(slot, tree, eos_tokens.len, host_has_model_mask)) {
+        if (!self.canVerifyCommitAndDraftNextTree(slot, tree, end_tokens.len, host_has_model_mask)) {
             return error.VerifyUnsupported;
         }
     }
@@ -6126,7 +6126,7 @@ pub const MetalExecutor = struct {
         self: *MetalExecutor,
         slot: u32,
         tree: *const spec_tree.SpecTree,
-        eos_tokens: []const u32,
+        end_tokens: []const i32,
         rem_budget: u32,
         max_tokens_rem: u32,
         think_end_tok: u32,
@@ -6140,7 +6140,7 @@ pub const MetalExecutor = struct {
         try self.validateVerifyCommitAndDraftNextTree(
             slot,
             tree,
-            eos_tokens,
+            end_tokens,
             rem_budget,
             max_tokens_rem,
             host_has_model_mask,
@@ -6210,9 +6210,7 @@ pub const MetalExecutor = struct {
             vis[i] = @intCast(tree.tokens[i]);
             vis[8 + i] = @intCast(tree.parents[i]);
         }
-        for (eos_tokens, 0..) |et, ei| {
-            vis[16 + ei] = @intCast(et);
-        }
+        @memcpy(vis[16..][0..end_tokens.len], end_tokens);
 
         const verify_nonfinite = try scratch.allocTensor(&.{1}, .uint32);
         verify_nonfinite.hostSlice(u32).?[0] = 0;
@@ -6328,7 +6326,7 @@ pub const MetalExecutor = struct {
             .out_meta = out_meta,
             .active_len = m_verify,
             .vocab_size = self.cfg.vocab_size,
-            .n_eos = @intCast(eos_tokens.len),
+            .n_eos = @intCast(end_tokens.len),
             .rem_budget = rem_budget,
             .max_tokens_rem = max_tokens_rem,
             .think_end_tok = think_end_tok,
@@ -6639,7 +6637,7 @@ pub const MetalExecutor = struct {
                     @intCast(k_sel),
                     eff_budget,
                     sel_cfg.calib,
-                    eos_tokens,
+                    end_tokens,
                 );
                 self.fused_commit_draft_rounds += 1;
             }
@@ -6672,7 +6670,7 @@ pub const MetalExecutor = struct {
         accepted_path_opt: ?[]const u32,
         next_root_token: u32,
         next_max_draft: u32,
-        stop_tokens: []const u32,
+        end_tokens: []const i32,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
@@ -6683,7 +6681,7 @@ pub const MetalExecutor = struct {
 
         if (vc.dflash2_num_taps == 0) {
             try self.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path_opt, ple_ngram, telemetry);
-            return self.draftSpeculativeTree(slot, next_root_token, next_max_draft, stop_tokens, telemetry);
+            return self.draftSpeculativeTree(slot, next_root_token, next_max_draft, end_tokens, telemetry);
         }
 
         const k_commit: u32 = accepted + 1;
@@ -6710,7 +6708,7 @@ pub const MetalExecutor = struct {
             .{ .dflash2_tree = .{
                 .root_token = next_root_token,
                 .max_draft = next_max_draft,
-                .stop_tokens = stop_tokens,
+                .end_tokens = end_tokens,
             } },
             ple_ngram,
             telemetry,
@@ -7025,7 +7023,7 @@ pub const MetalExecutor = struct {
         accepted_path_opt: ?[]const u32,
         next_root_token: u32,
         next_max_draft: u32,
-        eos_ids: []const u32,
+        end_tokens: []const i32,
         allow_lazy_predraft: bool,
         out_next_draft_len: usize,
         out_next_verify_argmax_len: usize,
@@ -7154,10 +7152,12 @@ pub const MetalExecutor = struct {
         var preview_mtp = ms_live.*;
         preview_mtp.applyCursorState(pred_mtp_cur);
 
-        const next_lazy_eligible = allow_lazy_predraft and
+        // The GPU decides on the whole list of end tokens, or the round is not drafted ahead.
+        const draft_ahead = allow_lazy_predraft and end_tokens.len <= spec_decode.MAX_LAZY_EOS_IDS;
+        const next_lazy_eligible = draft_ahead and
             drafter_mtp.canUseSparseLazyMtpPreDraft(self.cfg, self.active_route, &self.weights, &preview_mtp, m_verify, cap);
         if (!matches_pending and !next_lazy_eligible) {
-            if (allow_lazy_predraft and preview_mtp.head_seq_offset >= self.cfg.qsa.budget + ratio) {
+            if (draft_ahead and preview_mtp.head_seq_offset >= self.cfg.qsa.budget + ratio) {
                 self.mtp_lazy_boundary_refused += 1;
             }
             self.discardPendingMtpLazyAll();
@@ -7452,9 +7452,7 @@ pub const MetalExecutor = struct {
             next_mtp.applyCursorState(mtp_commit_cursor);
             const draft_arena = &self.mtp_draft_arenas[cur_bank_idx].?;
             try draft_arena.reset();
-            const n_eos: u32 = @intCast(@min(eos_ids.len, spec_decode.MAX_LAZY_EOS_IDS));
-            const eos_dst = cur_bank.eos_ids.hostSlice(u32).?;
-            for (0..n_eos) |ei| eos_dst[ei] = eos_ids[ei];
+            @memcpy(cur_bank.eos_ids.hostSlice(u32).?[0..end_tokens.len], @as([]const u32, @ptrCast(end_tokens)));
             cur_bank.draft_nonfinite.hostSlice(u32).?[0] = 0;
 
             var d_step = try gpu_step.StepScope.begin(&self.ctx, draft_arena);
@@ -7500,7 +7498,7 @@ pub const MetalExecutor = struct {
                 src_bank.draft_ids,
                 cur_bank.verify_argmax,
                 cur_bank.verify_nonfinite,
-                n_eos,
+                @intCast(end_tokens.len),
                 m_verify,
                 cap,
                 logits_row0,
@@ -7520,14 +7518,10 @@ pub const MetalExecutor = struct {
                 .p0_at_submit = next_mtp.head_seq_offset,
                 .base_pos_at_submit = next_kv_pos,
             };
-        } else if (allow_lazy_predraft and preview_mtp.head_seq_offset >= self.cfg.qsa.budget + ratio) {
+        } else if (draft_ahead and preview_mtp.head_seq_offset >= self.cfg.qsa.budget + ratio) {
             self.mtp_lazy_boundary_refused += 1;
         }
         if (is_keep) self.mtp_lazy_kept += 1;
-
-        var sub_eos_buf: [spec_decode.MAX_LAZY_EOS_IDS]u32 = @splat(0);
-        const sub_n_eos: u32 = @intCast(@min(eos_ids.len, spec_decode.MAX_LAZY_EOS_IDS));
-        for (0..sub_n_eos) |ei| sub_eos_buf[ei] = eos_ids[ei];
 
         return .{
             .slot = slot,
@@ -7542,8 +7536,7 @@ pub const MetalExecutor = struct {
             .n_full = n_full,
             .pending_nb = pending_nb,
             .pending_tl = pending_tl,
-            .eos_buf = sub_eos_buf,
-            .n_eos = sub_n_eos,
+            .end_tokens = end_tokens,
             .ple_conv_committed = ple_conv_committed,
             .mtp_commit_cursor = mtp_commit_cursor,
             .verify_meta = verify_meta,
@@ -7669,7 +7662,7 @@ pub const MetalExecutor = struct {
                 sub.root_token,
                 out_next_draft[0..sub.n_draft],
                 out_next_verify_argmax[0..m_verify],
-                sub.eos_buf[0..sub.n_eos],
+                sub.end_tokens,
             )) |exp_v| {
                 nl.has_expected_verdict = true;
                 nl.expected_accepted = exp_v.accepted;
@@ -7714,7 +7707,7 @@ pub const MetalExecutor = struct {
         accepted_path_opt: ?[]const u32,
         next_root_token: u32,
         next_max_draft: u32,
-        eos_ids: []const u32,
+        end_tokens: []const i32,
         allow_lazy_predraft: bool,
         out_next_draft: []u32,
         out_next_verify_argmax: []u32,
@@ -7728,7 +7721,7 @@ pub const MetalExecutor = struct {
             accepted_path_opt,
             next_root_token,
             next_max_draft,
-            eos_ids,
+            end_tokens,
             allow_lazy_predraft,
             out_next_draft.len,
             out_next_verify_argmax.len,
@@ -7762,7 +7755,7 @@ pub const MetalExecutor = struct {
         dflash2_tree: struct {
             root_token: u32,
             max_draft: u32,
-            stop_tokens: []const u32,
+            end_tokens: []const i32,
         },
         mtp_chain: struct {
             root_token: u32,
@@ -8919,7 +8912,7 @@ pub const MetalExecutor = struct {
                         @intCast(sn.k_sel),
                         eff_budget,
                         sel_cfg.calib,
-                        dt.stop_tokens,
+                        dt.end_tokens,
                     );
                     const t_tree1_ns = gpu_step.monotonicNowNs();
                     const cpu_tree_ms = gpu_step.elapsedMs(t_tree0_ns, t_tree1_ns);
