@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Served draft rounds against plain decode, on a real pack. Both tests skip without `QWEN4_REAL_PACK`.
+//! Served draft rounds against plain decode, on a real pack. Both tests fail without a pack and prompts.
 //!
 //! - `QWEN4_REAL_PACK`: the model folder.
 //! - `QWEN4_REAL_OPTIONS`: the engine options as JSON, as a server passes them (route, draft_model). Default `{}`.
@@ -31,7 +31,11 @@ const Setup = struct {
     }
 
     fn read() !Setup {
-        const pack = env("QWEN4_REAL_PACK") orelse return error.SkipZigTest;
+        // Not a skip: this step runs only on purpose, and a lost setting must not look like a pass.
+        const pack = env("QWEN4_REAL_PACK") orelse {
+            std.debug.print("[real pack] QWEN4_REAL_PACK is not set\n", .{});
+            return error.NoPack;
+        };
         const files = env("QWEN4_REAL_PROMPTS") orelse {
             std.debug.print("[real pack] QWEN4_REAL_PROMPTS is not set\n", .{});
             return error.NoPrompts;
@@ -148,9 +152,16 @@ const Answer = struct {
             defer self.mu.unlock(io);
             while (!self.done) self.cond.waitUncancelable(io, &self.mu);
         }
-        // No stop token is given, so every answer has its full length.
-        try std.testing.expectEqual(entry.Reason.length, self.reason);
-        try std.testing.expectEqual(self.toks.len, self.len);
+        // The engine always stops at the model's own end tokens, so an answer may be shorter than asked for.
+        if (self.reason != .length and self.reason != .stop) {
+            std.debug.print("[real pack] the request ended with {s}\n", .{@tagName(self.reason)});
+            return error.RequestFailed;
+        }
+        try std.testing.expect(self.len > 0 and self.len <= self.toks.len);
+    }
+
+    fn text(self: *const Answer) []const u32 {
+        return self.toks[0..self.len];
     }
 };
 
@@ -178,12 +189,16 @@ test "real pack: greedy answers with drafts are the answers without" {
             var drafted: Answer = .{ .toks = try a.alloc(u32, s.n_tokens) };
             try drafted.run(eng, eh, 10 * pi + 2 + n, prompt, true);
             drafts += drafted.drafted;
-            const diff = std.mem.indexOfDiff(u32, plain.toks, drafted.toks);
-            wrong += @intFromBool(diff != null);
+            // A shorter answer differs at the length of the shorter one.
+            const diff = std.mem.indexOfDiff(u32, plain.text(), drafted.text());
+            const same = diff == null and plain.reason == drafted.reason;
+            wrong += @intFromBool(!same);
             std.debug.print("[real pack] answer: prompt {d} of {d} tokens, run {d}: {d} of {d} drafts accepted, ", .{ pi, prompt.len, n, drafted.accepted, drafted.drafted });
-            if (diff) |at| {
-                std.debug.print("DIFFERENT from token {d} of {d} on\n", .{ at, s.n_tokens });
-            } else std.debug.print("all {d} tokens equal\n", .{s.n_tokens});
+            if (same) {
+                std.debug.print("all {d} tokens equal, both ended with {s}\n", .{ plain.len, @tagName(plain.reason) });
+            } else std.debug.print("DIFFERENT from token {d} on: plain {d} tokens, ended with {s}, with drafts {d} tokens, ended with {s}\n", .{
+                diff orelse plain.len, plain.len, @tagName(plain.reason), drafted.len, @tagName(drafted.reason),
+            });
         }
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
@@ -246,6 +261,7 @@ const Model = struct {
     }
 
     fn finish(self: *Model) void {
+        vt.discardPendingMtpLazyForSlot(self.h, self.slot);
         vt.vtable.free_slot.?(self.h, self.slot, 0, 0);
     }
 
@@ -375,7 +391,8 @@ fn chainRounds(m: *Model, prompt_len: usize, p: *const Plain, c: *Counts) !void 
         // Runs of four rounds of each kind, so that fused checks also follow each other.
         checked = next > 0 and c.rounds % 8 >= 4;
         if (checked) {
-            try ok(vt.commitAndDraftVerifyNextMtp(m.h, m.slot, @intCast(k - 1), toks, path[0..k], root, next, drafts[0..next], best[0 .. next + 1], &n_draft), "commit, draft and check");
+            // As greedy requests are served: while this check runs, the round after it may be drafted already.
+            try ok(vt.commitAndDraftVerifyNextMtpLazy(m.h, m.slot, @intCast(k - 1), toks, path[0..k], root, next, &.{}, at + 1 < n, drafts[0..next], best[0 .. next + 1], &n_draft), "commit, draft and check");
             checked = n_draft > 0;
         } else if (next > 0) {
             try ok(vt.commitAndDraftNextMtp(m.h, m.slot, @intCast(k - 1), toks, path[0..k], root, next, drafts[0..next], &n_draft), "commit and draft");
@@ -427,6 +444,7 @@ test "real pack: every checked row has the bits of plain decode" {
             }
         }
         var c: Counts = .{};
+        const ahead = vt.mtpLazyStats(h);
         {
             const first = try m.begin(prompt, true);
             defer m.finish();
@@ -438,6 +456,8 @@ test "real pack: every checked row has the bits of plain decode" {
         std.debug.print("[real pack] rows: {s}, prompt {d} of {d} tokens: {d} rounds ({d} branched), {d} plain steps, {d} of {d} drafts accepted; {d} rows compared, {d} of them by the best token only: {d} with other bits, {d} with another best token\n", .{
             @tagName(kind), pi, prompt.len, c.rounds, c.branched, c.plain_steps, c.accepted, c.drafted, c.rows, c.best_only, c.wrong_rows, c.wrong_best,
         });
+        const ahead_now = vt.mtpLazyStats(h);
+        if (ahead_now.built > ahead.built) std.debug.print("[real pack] rows: prompt {d}: {d} rounds drafted ahead, {d} of them used\n", .{ pi, ahead_now.built - ahead.built, ahead_now.kept - ahead.kept });
         try std.testing.expectEqual(@as(usize, s.n_tokens), c.rows);
         accepted += c.accepted;
         wrong += c.wrong_rows + c.wrong_best;
