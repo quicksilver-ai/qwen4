@@ -8,6 +8,12 @@
 
 const std = @import("std");
 
+/// turbonax kernel files whose cores and hooks the kernels below use.
+const turbonax_kernel_units = [_][]const u8{
+    "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp",
+};
+
 const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/ple_gather.qkh.hpp",
     "groups/qwen4_model/kernels/ple_gate_sig.qkh.hpp",
@@ -90,6 +96,7 @@ pub fn build(b: *std.Build) void {
     const fsopen_mod = qs_mod.import_table.get("fsopen").?;
     const quickformats_mod = qs_mod.import_table.get("quickformats").?;
     const quickgroup_llm_mod = qs_dep.module("quickgroup_llm");
+    const quickgroup_rdna_attn_mod = qs_dep.module("quickgroup_rdna_attn");
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
@@ -174,6 +181,7 @@ pub fn build(b: *std.Build) void {
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("qwen4_fusion_generated");
     gen_cmd.addFileArg(qs_dep.namedLazyPath("qs_kernel_h"));
     gen_cmd.addFileArg(turbonax_dep.path("groups/nax_int8/kernels/nax_int8_luts.qkh.hpp"));
+    for (turbonax_kernel_units) |rel| gen_cmd.addFileArg(turbonax_dep.path(rel));
     for (qwen4_model_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
 
     const fusion_gen_mod = b.createModule(.{
@@ -321,6 +329,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
+            .{ .name = "quickgroup_rdna_attn", .module = quickgroup_rdna_attn_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
@@ -1258,6 +1267,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "quickgroup_fusion", .module = fusion_mod },
                 .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
+                .{ .name = "quickgroup_rdna_attn", .module = quickgroup_rdna_attn_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),

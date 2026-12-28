@@ -18,17 +18,15 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Single unified Quicksilver pin (main 913b4822: Batches 45-51 incl. #1905 quickgroup_catalog,
-        // #2017 op_contract element-size alignment, #2031 Passage copy; aligned 1:1 with turbonax Batch 19 #260).
+        // One quicksilver for this package and turbonax: main b2d487b9, batches 45 to 56.
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/913b4822ecdbef6cf9b0723df7ab985fb3aa82b6.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM19EBANTwnvocedzBrPMOG5gC6pz_Kq1YUm_H6o6",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/b2d487b9ab6b856be4d64ecba57e14f450575339.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM77FHQMs0Zw7ZYxdona3R9mVlmy_G8UqDNriLKxi",
         },
-        // Merged davidtai/turbonax Batch 21 (1ce3e7032f41cffd37db7b166a05f1345d7f5673, tree of ede67151:
-        // Batch 20 + #266 HINT4L S1 1 KiB threadgroup SMEM LUT staging).
+        // turbonax batch 26 (quicksilver pin b2d487b9): kernels as in batch 22, more reference tests.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/1ce3e7032f41cffd37db7b166a05f1345d7f5673.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxCuyqAFpohvkC1GytHSLv8zgoIrvuxvhc3zx8Q05",
+            .url = "https://github.com/davidtai/turbonax/archive/de5616287ebaacc534dde95aa52c93c2187f8c2e.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxKWqqQHbdK6aER0l0Z3XmRk4sEPeJ7WSAG7_XdsR",
         },
     },
 }

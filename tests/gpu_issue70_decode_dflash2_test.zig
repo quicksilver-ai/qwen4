@@ -480,7 +480,7 @@ fn buildSynthExecutorOpts(
         0,
         fast_caps,
     );
-    const df2_scratch = df2.maxDraftScratchBytes(df2_cfg, .hint8, df2.MAX_BLOCK_SIZE) + 32 * 1024 * 1024;
+    const df2_scratch = df2.maxDraftScratchBytes(df2_cfg, .of(&df2_w), cfg.vocab_size) + 32 * 1024 * 1024;
     var state_arena = try ctx.createArena(128 * 1024 * 1024);
     const scratch_arena = try ctx.createArena(@intCast(@max(base_scratch, df2_scratch)));
 

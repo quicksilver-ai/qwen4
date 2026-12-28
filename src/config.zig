@@ -183,6 +183,9 @@ const MAX_ROW_WIDTH: u64 = 1 << 24;
 /// Published models have 10 million.
 const MAX_NGRAM_VOCAB: u64 = std.math.maxInt(u32);
 
+/// The most end tokens a model may have; the interface to the server has room for the same number.
+pub const MAX_END_TOKENS: usize = 32;
+
 pub const Config = struct {
     model_type: []const u8 = "",
     pack_format: route.PackFormat = .unknown,
@@ -207,7 +210,7 @@ pub const Config = struct {
 
     // Token IDs (Qwen4 default EOS/BOS = 248044)
     bos_token_id: ?u32 = null,
-    eos_token_ids: [8]u32 = @splat(0),
+    eos_token_ids: [MAX_END_TOKENS]u32 = @splat(0),
     num_eos_tokens: u32 = 0,
     ngram_eos: u32 = 248044,
 
@@ -247,31 +250,23 @@ pub const Config = struct {
         return ((layer + 1) % self.full_attention_interval) == 0;
     }
 
-    /// Adds an EOG/stop token ID if not already present. Returns `true` if present or added,
-    /// or `false` if the fixed 8-entry table is full and `id` had to be dropped (#111 review c).
-    pub fn addEosChecked(self: *Config, id: u32) bool {
-        if (std.mem.indexOfScalar(u32, self.eos_token_ids[0..self.num_eos_tokens], id) != null) {
-            return true;
-        }
-        if (self.num_eos_tokens < self.eos_token_ids.len) {
-            self.eos_token_ids[self.num_eos_tokens] = id;
-            self.num_eos_tokens += 1;
-            return true;
-        }
-        return false;
+    /// Adds an end token if the list does not have it yet. Refuses one that has no room: without it the
+    /// model's answers would run past their end.
+    pub fn addEos(self: *Config, id: u32) error{TooManyEndTokens}!void {
+        if (std.mem.indexOfScalar(u32, self.eos_token_ids[0..self.num_eos_tokens], id) != null) return;
+        if (self.num_eos_tokens == self.eos_token_ids.len) return error.TooManyEndTokens;
+        self.eos_token_ids[self.num_eos_tokens] = id;
+        self.num_eos_tokens += 1;
     }
 
-    pub fn addEos(self: *Config, id: u32) void {
-        if (!self.addEosChecked(id)) {
-            std.log.warn("qwen4: eos_token_ids capacity ({d}) exceeded; dropping stop token id {d}", .{
-                self.eos_token_ids.len, id,
-            });
-        }
+    /// The model's end tokens.
+    pub fn endTokens(self: *const Config) []const u32 {
+        if (self.num_eos_tokens == 0) return (&self.ngram_eos)[0..1];
+        return self.eos_token_ids[0..self.num_eos_tokens];
     }
 
     pub fn isEos(self: *const Config, id: u32) bool {
-        if (self.num_eos_tokens == 0) return id == self.ngram_eos;
-        return std.mem.indexOfScalar(u32, self.eos_token_ids[0..self.num_eos_tokens], id) != null;
+        return std.mem.indexOfScalar(u32, self.endTokens(), id) != null;
     }
 
     pub fn isMoe(self: Config) bool {
@@ -341,6 +336,8 @@ pub const ParseError = error{
     UnsupportedModelType,
     MissingRequiredField,
     InvalidGeometry,
+    /// The model has more than `MAX_END_TOKENS` end tokens.
+    TooManyEndTokens,
     UnsupportedQuantMode,
     /// `hint4l_quant.expert_format` is missing, non-string, unsupported, or contradictory.
     InvalidExpertFormat,
@@ -592,13 +589,13 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         .integer => |i| if (i >= 0) {
             const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
             cfg.ngram_eos = id;
-            cfg.addEos(id);
+            try cfg.addEos(id);
         },
         .array => |arr| for (arr.items, 0..) |item, idx| {
             if (item == .integer and item.integer >= 0) {
                 const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
                 if (idx == 0) cfg.ngram_eos = id;
-                cfg.addEos(id);
+                try cfg.addEos(id);
             }
         },
         else => {},
@@ -607,13 +604,13 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         .integer => |i| if (i >= 0) {
             const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
             if (cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
-            cfg.addEos(id);
+            try cfg.addEos(id);
         },
         .array => |arr| for (arr.items) |item| {
             if (item == .integer and item.integer >= 0) {
                 const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
                 if (cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
-                cfg.addEos(id);
+                try cfg.addEos(id);
             }
         },
         else => {},
@@ -757,12 +754,12 @@ pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []cons
     if (root.get("eos_token_id")) |ev| switch (ev) {
         .integer => |i| if (i >= 0) {
             const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
-            cfg.addEos(id);
+            try cfg.addEos(id);
         },
         .array => |arr| for (arr.items) |item| {
             if (item == .integer and item.integer >= 0) {
                 const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
-                cfg.addEos(id);
+                try cfg.addEos(id);
             }
         },
         else => {},
@@ -936,6 +933,27 @@ test "config: mergeGenerationConfigJson adds <|im_end|> stop id without changing
     try testing.expect(cfg.isEos(248044));
     try testing.expectEqual(@as(u32, 248044), cfg.ngram_eos);
     try testing.expectEqual(@as(u8, 2), cfg.num_eos_tokens);
+}
+
+test "config: a model has up to 32 end tokens, and one with more is refused" {
+    const testing = std.testing;
+    var cfg: Config = .{};
+    try testing.expectEqualSlices(u32, &.{cfg.ngram_eos}, cfg.endTokens());
+
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("{\"eos_token_id\":[100");
+    for (101..100 + MAX_END_TOKENS) |id| try w.print(",{d}", .{id});
+    const len = w.end;
+    try w.writeAll(",100]}"); // the first one again takes no room
+    try mergeGenerationConfigJson(testing.allocator, &cfg, w.buffered());
+    try testing.expectEqual(MAX_END_TOKENS, cfg.endTokens().len);
+    for (cfg.endTokens(), 100..) |t, id| try testing.expectEqual(@as(u32, @intCast(id)), t);
+
+    w.end = len;
+    try w.writeAll(",99]}");
+    var more: Config = .{};
+    try testing.expectError(error.TooManyEndTokens, mergeGenerationConfigJson(testing.allocator, &more, w.buffered()));
 }
 
 test "config (#98): expert_format and GDN state precision come from stated fields, never section presence" {

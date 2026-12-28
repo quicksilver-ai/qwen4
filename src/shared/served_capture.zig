@@ -1211,8 +1211,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .conv_kernel_size = 2,
             .conv_group_size = 16,
         };
-        const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, v.active_route, 2048);
-        const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, v.active_route, drafter_dflash2.MAX_BLOCK_SIZE);
+        const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, .all_hint8, 2048);
+        const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, .all_hint8, cfg.vocab_size);
         const scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
             cfg,
             v.active_route,
@@ -2402,12 +2402,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             };
         }
         // Capture unified oQ4e Dense SDPA Plan 2 (`>= 1024` keys), standalone BF16 gate epilogue,
-        // and HC L1 Q8-G64 no-write/no-inj (used by MTP final mixer) so `rt_jit == 0`.
+        // and the HC Q8-G64 kernels of every row count that the engine loads, so `rt_jit == 0`.
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &ctx.pipelines, .plan2, false, false);
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &ctx.pipelines, .plan2, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16);
         _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &ctx.pipelines, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, 1);
         _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &ctx.pipelines, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, 8);
-        _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &ctx.pipelines, .q8g64, false, false, 1);
+        for (1..turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS + 1) |m| {
+            for ([_]bool{ false, true }) |with_inj| {
+                for ([_]bool{ false, true }) |with_write| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &ctx.pipelines, .q8g64, with_write, with_inj, @intCast(m));
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, .q8g64, with_inj, @intCast(m));
+            }
+        }
         // Pre-warm sparse QSA verify + MTP sparse draft bundles for `routes/oq4e` (`rt_jit == 0` past 2K).
         for ([_]qs.KernelBundle{
             turbonax_qsa.verify_score_decode.SCORE_DECODE_BUNDLE,
@@ -2922,8 +2929,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         .kv_positions = &.{0},
     };
     var cfg = makeConfig(v.ple_k4);
-    // Match served HINT8+DFlash2 BF16 GDN state so `M=1` uses `use_gdn_1disp` and `M=13..16`
-    // uses `use_gdn_small_pre` with zero GDN fallback; below we also sweep ALL `M=1..16` on
+    // Match served HINT8+DFlash2 BF16 GDN state, so every `M=1..16` has a fast GDN path; below we also sweep `M=1..16` on
     // full-attention layers so every integer `1 <= M <= 16` is proven zero-fallback through MoE.
     cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
     const ple_nh = try ple_hash.NgramHash.init(
@@ -3011,8 +3017,8 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
 
     const tok_ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     // 1. Real hybrid (3 GDN + 1 FullAttn) HINT8 trunk: plain decode (M=1), read-only verify (M=2..8),
-    //    and short prefill (M=13..16) all execute with zero SLOW_FALLBACK under `.strict` mode.
-    for ([_]usize{ 1, 13, 14, 15, 16 }) |m| {
+    //    and prompt pieces (M=2..16) all execute with zero SLOW_FALLBACK under `.strict` mode.
+    for (1..17) |m| {
         var slot: forward_dataflow.SlotDataflowState = .{
             .gdn_states = &gdn_states,
             .gdn_conv_states = &gdn_convs,
@@ -3423,7 +3429,28 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
     try std.testing.expect(has_cast_f32_bf16);
 }
 
-test "served_capture: captures #208/#250 unified dense tree SDPA and all 55 surviving unified KGDAG graphs" {
+test "served_capture: captures every unified HC kernel in turbonax's tables" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    const hc = turbonax_hc.hc_unified;
+    var want: [hc.L1_TABLE.len + hc.L2_TABLE.len][]const u8 = undefined;
+    for (hc.L1_TABLE, want[0..hc.L1_TABLE.len]) |row, *w| w.* = row.bundle.fn_name_z;
+    for (hc.L2_TABLE, want[hc.L1_TABLE.len..]) |row, *w| w.* = row.bundle.fn_name_z;
+    var missing: usize = 0;
+    for (want) |name| {
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, name)) break;
+        } else {
+            std.debug.print("served_capture: missing HC kernel {s}\n", .{name});
+            missing += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
+}
+
+test "served_capture: captures #208/#250 unified dense tree SDPA and the unified MoE, GDN and QSA graphs" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
@@ -3479,19 +3506,6 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and all 55 surv
         "qs_fus__qsa_pool_k_prep_with_tail_bf16",
         "qs_fus__qsa_pool_k_prep_with_tail_dyn_bf16",
         "qs_fus__qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
-        // HC unified
-        "qs_fus__hc_unified_l1_hint8_noinj",
-        "qs_fus__hc_unified_l1_hint8_inj",
-        "qs_fus__hc_unified_l1_hint8_write_noinj",
-        "qs_fus__hc_unified_l1_hint8_write_inj",
-        "qs_fus__hc_unified_l2_hint8_noinj",
-        "qs_fus__hc_unified_l2_hint8_inj",
-        "qs_fus__hc_unified_l1_q8g64_noinj",
-        "qs_fus__hc_unified_l1_q8g64_inj",
-        "qs_fus__hc_unified_l1_q8g64_write_noinj",
-        "qs_fus__hc_unified_l1_q8g64_write_inj",
-        "qs_fus__hc_unified_l2_q8g64_noinj",
-        "qs_fus__hc_unified_l2_q8g64_inj",
         // Batch 15 (#212) oQ4e wins + unified F32 GDN gate across M=1..16, M=17..63, M>=64
         "qs_fus__nax_bf16_row_exact_bf16_r1_rps1_bf16",
         "qs_fus__gdn_oq4e_decode_step_s1_f32",

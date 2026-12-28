@@ -1085,6 +1085,41 @@ test "edges: prompt tails of 7 to 16 rows, then drafts, HINT8 experts" {
 test "edges: prompt tails of 7 to 16 rows, then drafts, HINT4L experts" {
     try runTails(.hint4l);
 }
+
+// The keys and values of layer 1 depend on every output row of the GDN layer before it. The logits come after the
+// attention kernels, which differ from decode's in a prompt step, so they are not compared. In strict mode every entry
+// into a slow path fails the step.
+test "edges: the state after a prompt piece of 2 to 12 rows is that of plain decode" {
+    var e: Edge = undefined;
+    try e.init(std.testing.allocator, .hint4l, 16);
+    defer e.deinit();
+    fd.setFallbackDebugModeForTest(.strict);
+    defer fd.setFallbackDebugModeForTest(null);
+    var r = std.Random.DefaultPrng.init(0x306_1000);
+    var toks: [24]u32 = undefined;
+    for (&toks) |*t| t.* = r.random().uintLessThan(u32, VOCAB);
+
+    var wrong: usize = 0;
+    for ([_]u32{ 0, 100, 799, 2052, 4095 }) |pos| {
+        for (2..13) |first| {
+            var piece = e.a.state(&e.pristine, pos, true, false);
+            var plain = e.b.state(&e.pristine, pos, true, false);
+            // Up to 8 rows leave the state in the other buffer pair. Every size of 9 to 12 also starts from that pair.
+            const second = if (first <= 8) 9 + first % 4 else first - 7;
+            for ([_]usize{ first, second }, 0..) |m, round| {
+                const part = toks[round * first ..][0..m];
+                try e.step(&piece, .prefill, part);
+                for (part) |*t| try e.step(&plain, .decode_batch, t[0..1]);
+                for (compareStates(&plain, &piece)) |d| {
+                    if (d.bad == 0) continue;
+                    wrong += 1;
+                    std.debug.print("[pieces] {d} rows after {d}, from {d} tokens: {s}: {d} values differ\n", .{ m, round * first, pos, d.name, d.bad });
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
@@ -1199,7 +1234,7 @@ fn runSelectorTrees(kind: Experts) !void {
     weights.lm_head_q2 = try q2Head(&w_arena, &ctx, weights.lm_head);
     const caps = fd.FastWeightCaps.fromWeights(&weights, true);
     const trunk_bytes = fd.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 16, 16, 32, 16, 128, 512, PLE_EMB, 4, true, nh.n_heads, caps);
-    const draft_bytes = df2.maxDraftScratchBytes(df2_weights.config, .hint8, df2.MAX_BLOCK_SIZE) + 32 * 1024 * 1024;
+    const draft_bytes = df2.maxDraftScratchBytes(df2_weights.config, .of(&df2_weights), cfg.vocab_size) + 32 * 1024 * 1024;
     var scratch_arena = try ctx.createArena(@intCast(@max(trunk_bytes, draft_bytes)));
     defer scratch_arena.deinit();
 

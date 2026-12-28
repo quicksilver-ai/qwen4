@@ -20,7 +20,12 @@ const params = fusion.params;
 pub const GraphEntry = struct {
     graph: tree.Graph,
     math_mode: []const u8 = "mlx_safe",
+    /// Header that the graph's own headers use, emitted in front of them.
+    base_header: ?[]const u8 = null,
 };
+
+const TURBONAX_OQ4E_PREP_HDR = "qsa/qsa_oq4e_attn_decode_core.qkh.hpp";
+const TURBONAX_ROW_EXACT_QMV_HDR = "nax_bf16/nax_bf16_row_exact_qmv_core.qkh.hpp";
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .int32, .uint32, .int64, .uint64 };
 const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16 };
@@ -4833,8 +4838,8 @@ pub const node_mtp_oq4e_prep_qk_store: tree.KernelNode = tree.KernelNode.init(
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 1,
-        .cpp_symbol = "MtpOq4ePrepQkStore",
-        .cpp_header = "qwen4_model/mtp_oq4e_prep_qk.qkh.hpp",
+        .cpp_symbol = "AttnOq4ePrepQkStore",
+        .cpp_header = TURBONAX_OQ4E_PREP_HDR,
     },
     makeRefFn("mtp_oq4e_prep_qk_store"),
     METAL_ONLY_BACKEND,
@@ -4847,7 +4852,7 @@ const MTP_OQ4E_PREP_QK_ROOT_OPERANDS = [_]c.OperandDecl{
     .{ .name = "rope_pos", .spec = .scalar_u32, .required = true },
     .{ .name = "kv_write_pos", .spec = .scalar_u32, .required = true },
     .{ .name = "kv_max_seq", .spec = .scalar_u32, .required = true },
-    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+    .{ .name = "eps", .spec = .scalar_f32, .required = true },
 };
 
 // ── 25. Vectorized BF16 -> FP16 Cast for oQ4e Q2 LM-Head Pass 1 (1 graph) ───
@@ -5015,8 +5020,8 @@ pub const graph_qwen4_mtp_oq4e_prep_qk_dyn_bf16: tree.Graph = .{
                 .load_schedule = .default,
                 .block_m = 1,
                 .block_k = 1,
-                .cpp_symbol = "MtpOq4ePrepQkCore",
-                .cpp_header = "qwen4_model/mtp_oq4e_prep_qk.qkh.hpp",
+                .cpp_symbol = "AttnOq4ePrepQkCore",
+                .cpp_header = TURBONAX_OQ4E_PREP_HDR,
             },
             CONSTRAINTS_12,
             656,
@@ -5634,7 +5639,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_rope_inv_freq_f32, .math_mode = "precise" },
     .{ .graph = graph_qwen4_dense_sdpa_tree_d256_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_q6_g64_to_q2_g64, .math_mode = "precise" },
-    .{ .graph = graph_qwen4_q2_top32_rerank_q6_g64, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qwen4_q2_top32_rerank_q6_g64, .math_mode = "mlx_safe", .base_header = TURBONAX_ROW_EXACT_QMV_HDR },
     .{ .graph = graph_qwen4_mtp_oq4e_prep_qk_dyn_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_cast_bf16_to_f16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_mtp_lazy_verdict, .math_mode = "precise" },
@@ -5680,7 +5685,7 @@ comptime {
     if (@sizeOf(DenseSdpaTreeD256Params) != 28) @compileError("DenseSdpaTreeD256Params must be 7 u32 words (28 bytes)");
     if (@sizeOf(Q6G64ToQ2G64Params) != 8) @compileError("Q6G64ToQ2G64Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(Q2Top32RerankQ6G64Params) != 16) @compileError("Q2Top32RerankQ6G64Params must be 4 u32 words (16 bytes)");
-    if (@sizeOf(MtpOq4ePrepQkDynParams) != 20) @compileError("MtpOq4ePrepQkDynParams must be 5 u32 words (20 bytes)");
+    if (@sizeOf(MtpOq4ePrepQkDynParams) != 20) @compileError("MtpOq4ePrepQkDynParams must be 5 words (20 bytes)");
     if (@sizeOf(CastBf16ToF16Params) != 4) @compileError("CastBf16ToF16Params must be 1 u32 word (4 bytes)");
     if (@sizeOf(MtpLazyVerdictParams) != 32) @compileError("MtpLazyVerdictParams must be 8 u32 words (32 bytes)");
     if (@sizeOf(QsaQNormRopeDevParams) != 20) @compileError("QsaQNormRopeDevParams must be 5 u32 words (20 bytes)");
