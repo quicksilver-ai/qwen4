@@ -99,8 +99,8 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DecodePrecision.auto)}),
         .choices = enumChoiceNames(DecodePrecision),
-        .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Asserts the pack's wired decode/attention precision path (checked fail-closed alias of auto; never switches a pack to unsupported kernels).",
+        .applies_to = &.{ "hint8", "oq4e", "rdna_gguf" },
+        .help = "Decode/attention precision path (auto/bf16/int8 on Metal; auto or q4_0 dense repack on rdna_gguf).",
     },
     .{
         .name = "prompt_logits_dump",
@@ -244,11 +244,13 @@ pub const DecodePrecision = enum {
     auto,
     bf16,
     int8,
+    q4_0,
 
     pub fn parse(s: []const u8) ?DecodePrecision {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "bf16")) return .bf16;
         if (std.mem.eql(u8, s, "int8")) return .int8;
+        if (std.mem.eql(u8, s, "q4_0")) return .q4_0;
         return null;
     }
 
@@ -257,6 +259,7 @@ pub const DecodePrecision = enum {
             .auto => "auto",
             .bf16 => "bf16",
             .int8 => "int8",
+            .q4_0 => "q4_0",
         };
     }
 };

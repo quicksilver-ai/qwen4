@@ -3696,7 +3696,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const dp_opt = schema.find("decode_precision") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, dp_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", dp_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 3), dp_opt.choices.len);
+    try std.testing.expectEqual(@as(usize, 4), dp_opt.choices.len);
 
     // 3. Host-side validateOptionsJson agrees with direct open() refusal on unknown key, wrong type, invalid choice.
     try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"prompt_logits_dump\":\"/tmp/kld.bin\",\"copy_trace\":true}", &diag);

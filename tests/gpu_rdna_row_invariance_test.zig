@@ -321,6 +321,7 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
         1,
         @as(u64, 112080) * 1024 * 1024,
         eng.draft_model,
+        eng.decode_precision == .q4_0,
         eng.suppress_mask,
     );
     defer exec.deinit();
@@ -535,6 +536,7 @@ test "gpu rdna suppress mask (#243): plain decodeStepTopK vs DFlash-2 greedy dra
         1,
         @as(u64, 112080) * 1024 * 1024,
         eng.draft_model,
+        eng.decode_precision == .q4_0,
         eng.suppress_mask,
     );
     defer exec.deinit();

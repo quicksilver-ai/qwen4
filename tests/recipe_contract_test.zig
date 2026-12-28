@@ -44,7 +44,7 @@ const RDNA_RECIPE_SPECS = [_]struct {
     expected_prefill_chunk: ?u32,
 }{
     .{ .stem = "default", .path = "recipes/rdna4/default.yaml", .parent = null, .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
-    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
+    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 8192 },
     .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
 };
 
