@@ -1744,6 +1744,10 @@ pub const MetalExecutor = struct {
     ple_table_bytes: u64 = 0,
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
+    /// Two dedicated `M = 1` decode scratch arenas alternated by `buf_idx` (`0`/`1`) for
+    /// 1-token-ahead plain greedy pipelining (`qwen4#3`) so `submitPlainGreedyNext` resets
+    /// `buf_idx ^ 1` (already idle from step `t - 1`) without blocking on step `t`'s arena hold.
+    plain_scratch_arenas: [2]?qs.Arena = .{ null, null },
     weights: model_weights.LoadedQwen4Weights,
     dflash2: ?drafter_dflash2.DFlash2Weights = null,
     dflash2_path: ?[]u8 = null,
@@ -1850,6 +1854,9 @@ pub const MetalExecutor = struct {
         state_spec: SlotStateSpec,
         state_arena_bytes: u64,
         scratch_arena_bytes: u64,
+        /// Per-arena capacity for each of the two `M = 1` plain-decode scratch arenas
+        /// (`plain_scratch_arenas[2]`); total GPU bytes across both arenas is `* 2`.
+        plain_scratch_arena_bytes: u64 = 0,
         drafter_standalone_scratch_bytes: u64,
         drafter_chained_scratch_bytes: u64,
         total_gpu_bytes: u64,
@@ -2023,8 +2030,8 @@ pub const MetalExecutor = struct {
         if (memory_budget_bytes > 0 and plan.total_load_bytes > memory_budget_bytes) {
             model_weights.Refusal.setOpt(
                 refusal_out,
-                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} ple_cache={d} ple_prefetch={d} state={d} scratch={d} drafter={d}) > budget={d}",
-                .{ context_window, plan.resolved_chunk, plan.total_load_bytes, plan.weights_arena_bytes, plan.ple_arena_bytes, plan.ple_cache_bytes, plan.ple_prefetch_bytes, plan.state_arena_bytes, plan.scratch_arena_bytes, plan.dflash2_arena_bytes, memory_budget_bytes },
+                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} ple_cache={d} ple_prefetch={d} state={d} scratch={d} plain_scratch={d} drafter={d}) > budget={d}",
+                .{ context_window, plan.resolved_chunk, plan.total_load_bytes, plan.weights_arena_bytes, plan.ple_arena_bytes, plan.ple_cache_bytes, plan.ple_prefetch_bytes, plan.state_arena_bytes, plan.scratch_arena_bytes, plan.plain_scratch_arena_bytes * 2, plan.dflash2_arena_bytes, memory_budget_bytes },
             );
             return error.MemoryBudgetExceeded;
         }
@@ -2382,6 +2389,25 @@ pub const MetalExecutor = struct {
             drafter_chained_scratch,
             prefill_router,
         ));
+        const plain_scratch_one_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
+            resolved_cfg,
+            active_route,
+            context_window,
+            1,
+            1,
+            gdn_hv,
+            gdn_hk,
+            gdn_dk,
+            sh_inter,
+            ple_emb_dim,
+            ple_k_size,
+            has_ple_layer,
+            ple_n_heads,
+            fast_caps,
+            0,
+            0,
+            prefill_router,
+        ));
 
         // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
         // covers every step regime AND drafter standalone/chained scratch (P27, P31, NB3).
@@ -2445,10 +2471,13 @@ pub const MetalExecutor = struct {
             );
             std.debug.assert(scratch_bytes >= needed_scratch);
             if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
+            const needed_plain_scratch = forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN;
+            std.debug.assert(plain_scratch_one_bytes >= needed_plain_scratch);
+            if (plain_scratch_one_bytes < needed_plain_scratch) return error.ArenaOutOfMemory;
         }
 
         // 8. Total load bytes; `planOpenWithOptions` checks them against the memory budget.
-        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + df2_arena_bytes;
+        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + plain_scratch_one_bytes * 2 + df2_arena_bytes;
         const total_load_bytes: u64 = total_gpu_bytes + ple_cache_bytes + ple_prefetch_bytes;
 
         return .{
@@ -2496,6 +2525,7 @@ pub const MetalExecutor = struct {
             .state_spec = state_spec,
             .state_arena_bytes = total_state_bytes,
             .scratch_arena_bytes = scratch_bytes,
+            .plain_scratch_arena_bytes = plain_scratch_one_bytes,
             .drafter_standalone_scratch_bytes = drafter_standalone_scratch,
             .drafter_chained_scratch_bytes = drafter_chained_scratch,
             .total_gpu_bytes = total_gpu_bytes,
@@ -2780,6 +2810,19 @@ pub const MetalExecutor = struct {
         decode_spec.regime = .decode_batch;
         decode_spec.tokens_in_step = 1;
         _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, decode_spec) catch unreachable;
+        var plain_scratch_arenas: [2]?qs.Arena = .{ null, null };
+        errdefer {
+            for (&plain_scratch_arenas) |*pa_opt| {
+                if (pa_opt.*) |*pa| pa.deinit();
+            }
+        }
+        for (&plain_scratch_arenas) |*pa_opt| {
+            var pa = try ctx.createArena(@intCast(open_plan.plain_scratch_arena_bytes));
+            errdefer pa.deinit();
+            _ = pa.buf.wire();
+            _ = forward_dataflow.dryRunVerifyScratch(&pa, decode_spec) catch unreachable;
+            pa_opt.* = pa;
+        }
         var sub_unpack_spec = prefill_spec;
         sub_unpack_spec.regime = .prefill;
         sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
@@ -3086,6 +3129,7 @@ pub const MetalExecutor = struct {
             .ple_table_bytes = open_plan.ple_table_bytes,
             .state_arena = state_arena,
             .scratch_arena = scratch_arena,
+            .plain_scratch_arenas = plain_scratch_arenas,
             .weights = weights,
             .dflash2 = dflash2_opt,
             .dflash2_path = dflash2_path_owned,
@@ -3141,6 +3185,9 @@ pub const MetalExecutor = struct {
         var total: u64 = self.weights_arena.capacity() +
             self.state_arena.capacity() +
             self.scratch_arena.capacity();
+        for (self.plain_scratch_arenas) |pa_opt| {
+            if (pa_opt) |pa| total += pa.capacity();
+        }
         if (self.ple_arena) |pa| total += pa.capacity();
         if (self.dflash2) |dw| {
             if (dw.arena) |da| total += da.capacity();
@@ -3178,6 +3225,12 @@ pub const MetalExecutor = struct {
         for (self.slot_states) |*sl| freeSlotStateSlices(self.allocator, sl);
         self.allocator.free(self.slot_states);
         self.weights.deinit();
+        for (&self.plain_scratch_arenas) |*pa_opt| {
+            if (pa_opt.*) |*pa| {
+                pa.deinit();
+                pa_opt.* = null;
+            }
+        }
         self.scratch_arena.deinit();
         self.state_arena.deinit();
         if (self.ple_arena) |*pa| pa.deinit();
@@ -4037,6 +4090,7 @@ pub const MetalExecutor = struct {
     /// Single-owner eligibility predicate for 1-token-ahead plain greedy decode (`qwen4#3`, R1/R3/R4/R6/R7).
     pub fn canPipelinePlainGreedy(self: *const MetalExecutor, slot: u32, host_has_model_mask: bool) bool {
         if (slot >= self.slot_states.len) return false;
+        if (self.plain_scratch_arenas[0] == null or self.plain_scratch_arenas[1] == null) return false;
         const sl = &self.slot_states[slot];
         if (sl.plain_pipe == null or sl.plain_pipe_discarded) return false;
         if (sl.dflash2_tap_enabled or sl.dflash2_tap != null) return false;
@@ -4079,12 +4133,13 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!PendingPlainStep {
         const pp = &self.slot_states[slot].plain_pipe.?;
+        const plain_scratch = &(self.plain_scratch_arenas[buf_idx] orelse return error.InvalidSlot);
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
 
-        try self.scratch_arena.reset();
-        const tk_part_val = try self.scratch_arena.allocTensor(&.{ 1, 64 }, .float32);
-        const tk_part_idx = try self.scratch_arena.allocTensor(&.{ 1, 64 }, .int32);
+        try plain_scratch.reset();
+        const tk_part_val = try plain_scratch.allocTensor(&.{ 1, 64 }, .float32);
+        const tk_part_idx = try plain_scratch.allocTensor(&.{ 1, 64 }, .int32);
         pp.nonfinite[buf_idx].hostSlice(u32).?[0] = 0;
 
         const dev_in: forward_dataflow.DeviceVerifyInput = .{
@@ -4093,7 +4148,7 @@ pub const MetalExecutor = struct {
         };
         const prep = try forward_dataflow.preparePlainPipelinedStep(
             self.ctx.dev,
-            &self.scratch_arena,
+            plain_scratch,
             &self.weights,
             self.cfg,
             self.active_route,
@@ -4103,7 +4158,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
         );
 
-        var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        var step = try gpu_step.StepScope.begin(&self.ctx, plain_scratch);
         step.track_inflight = self.willLogStepTiming(1);
         errdefer step.abort();
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
@@ -4113,7 +4168,7 @@ pub const MetalExecutor = struct {
             &self.ctx,
             &step,
             false,
-            &self.scratch_arena,
+            plain_scratch,
             &prep,
             &self.weights,
             self.cfg,

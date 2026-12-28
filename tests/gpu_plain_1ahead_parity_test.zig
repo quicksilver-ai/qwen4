@@ -277,6 +277,35 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
     );
     defer exec.deinit();
 
+    // Verify `planOpen == allocated` byte-for-byte including the two `M = 1` plain-decode scratch arenas.
+    {
+        var open_plan = try qwen4.metal_executor.MetalExecutor.planOpenWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .oq4e,
+            .resident,
+            null,
+            CTX_WIN,
+            2048,
+            qwen4.route.DEFAULT_PREFILL_ROUTER,
+            2,
+            0,
+            0,
+            &ple_nh,
+            .fromDevice(&exec.ctx.dev),
+            exec.ctx.dev.info.supportsNax(),
+            null,
+            null,
+        );
+        defer open_plan.deinit();
+        try testing.expect(open_plan.plain_scratch_arena_bytes > 0);
+        try testing.expectEqual(open_plan.plain_scratch_arena_bytes, exec.plain_scratch_arenas[0].?.capacity());
+        try testing.expectEqual(open_plan.plain_scratch_arena_bytes, exec.plain_scratch_arenas[1].?.capacity());
+        try testing.expectEqual(open_plan.total_gpu_bytes, exec.allocatedGpuArenaBytes());
+        try testing.expectEqual(open_plan.total_load_bytes, exec.allocatedLoadBytes());
+    }
+
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
 
     // ── 1a. Dense (`plen = 24`) 0-ULP parity: pipelined (slot 0) vs sync (slot 1) ──
@@ -380,10 +409,44 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
     _ = try exec.runForwardStep(0, sp_prompt, .prefill, true, &ple_nh, &tel);
     _ = try exec.runForwardStep(1, sp_prompt, .prefill, true, &ple_nh, &tel);
 
-    var sp_pipe: [8]u32 = @splat(0);
-    var sp_sync: [8]u32 = @splat(0);
-    try runPipelinedGreedy(&exec, 0, first_tok, 8, false, &ple_nh, &sp_pipe, &tel);
-    try runSyncGreedy(&exec, 1, first_tok, 8, &ple_nh, &sp_sync, &tel);
+    var sp_pipe: [16]u32 = @splat(0);
+    var sp_sync: [16]u32 = @splat(0);
+    // Live GPU overlap proof (#246): with two alternating M=1 plain scratch arenas
+    // (`plain_scratch_arenas[0/1]`), `submitPlainGreedyNext` resets the idle `buf_idx ^ 1`
+    // arena and returns while step `t`'s arena STILL holds an active GPU hold (`!isIdle()`).
+    // If step `t` and `t+1` ever shared `scratch_arena`, `reset()` -> `waitForReuse()` would
+    // block until step `t` finished (`isIdle() == true`) and `overlap_hits` would be 0.
+    try testing.expect(exec.plain_scratch_arenas[0] != null and exec.plain_scratch_arenas[1] != null);
+    var overlap_hits: usize = 0;
+    var max_next_encode_ms: f64 = 0.0;
+    var max_step_gpu_ms: f64 = 0.0;
+    {
+        defer exec.discardPendingPlainGreedyForSlot(0);
+        try exec.submitPlainGreedyFirst(0, first_tok, false, &ple_nh, &tel);
+        for (0..sp_pipe.len) |si| {
+            if (si + 1 < sp_pipe.len) {
+                const buf_t = exec.pending_plain[0].?.buf_idx;
+                try exec.submitPlainGreedyNext(0, false, &ple_nh, &tel);
+                try testing.expect(exec.pending_plain[0].?.step.scratch != exec.pending_plain[1].?.step.scratch);
+                const arena_t = &exec.plain_scratch_arenas[buf_t].?;
+                if (arena_t.ownerHold()) |h_t| {
+                    if (!h_t.isIdle()) overlap_hits += 1;
+                }
+                const enc_next = exec.pending_plain[1].?.encode_ms;
+                if (enc_next > max_next_encode_ms) max_next_encode_ms = enc_next;
+            }
+            sp_pipe[si] = try exec.finishPlainGreedyStep(0, &ple_nh, &tel);
+            if (exec.last_receipt) |rcpt| {
+                if (rcpt.gpu_elapsed_ms > max_step_gpu_ms) max_step_gpu_ms = rcpt.gpu_elapsed_ms;
+            }
+        }
+    }
+    std.debug.print(
+        "[plain-1ahead-overlap] sparse overlap_hits={d}/{d} max_next_encode_ms={d:.3} max_step_gpu_ms={d:.3}\n",
+        .{ overlap_hits, sp_pipe.len - 1, max_next_encode_ms, max_step_gpu_ms },
+    );
+    try testing.expect(overlap_hits > 0);
+    try runSyncGreedy(&exec, 1, first_tok, sp_sync.len, &ple_nh, &sp_sync, &tel);
     try testing.expectEqualSlices(u32, &sp_sync, &sp_pipe);
     try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
     try testing.expectEqualSlices(u32, &exec.slot_states[1].ple_prev_toks, &exec.slot_states[0].ple_prev_toks);
