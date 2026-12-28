@@ -418,6 +418,8 @@ pub const SlotDataflowState = struct {
     mtp_observe_enabled: bool = true,
     /// Optional per-slot host-visible buffers for 1-token-ahead plain greedy decode (`qwen4#3`).
     plain_pipe: ?PlainPipeBuffers = null,
+    /// Optional per-slot double-buffered GPU tensors for sparse oQ4e lazy MTP pre-draft.
+    mtp_lazy: ?spec_decode.MtpLazyBuffers = null,
     /// True after a speculative plain-greedy `t+1` step was drained and discarded on this slot;
     /// fails closed on any further decode/verify/noop-rewind until `resetSlotState` clears it.
     plain_pipe_discarded: bool = false,

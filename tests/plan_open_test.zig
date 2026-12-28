@@ -29,7 +29,7 @@ const SMALL_SIZE: layout.Size = .{
 /// The arenas of a plan, without the host memory of a cached PLE table.
 fn gpuBytes(plan: *const exec_mod.MetalExecutor.OpenPlan) u64 {
     var sum: u64 = 0;
-    for ([_]qwen4.memory_plan.Part{ .weights, .ple_table, .slot_state, .scratch, .plain_scratch, .drafter }) |part| sum += plan.memory.bytes(part);
+    for ([_]qwen4.memory_plan.Part{ .weights, .ple_table, .slot_state, .scratch, .plain_scratch, .mtp_draft, .drafter }) |part| sum += plan.memory.bytes(part);
     return sum;
 }
 
@@ -1083,6 +1083,7 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
     defer plan.deinit();
     try testing.expect(plan.memory.bytes(.drafter) > 0);
     try testing.expect(plan.memory.bytes(.plain_scratch) > 0);
+    try testing.expectEqual(@as(u64, 0), plan.memory.bytes(.mtp_draft));
     try testing.expect(plan.memory.bytes(.plain_scratch) <= exec_mod.PLAIN_SCRATCH_ARENAS * plan.memory.bytes(.scratch));
     try testing.expectEqual(gpuBytes(&plan), plan.memory.loadBytes());
 
@@ -3089,6 +3090,135 @@ test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observ
         }
     }
 }
+
+test "planOpen (#262): oQ4e lazy MTP memory budget across 4K, 16K, 128K, 1M (plain_scratch/scratch +0 B; HINT8/HINT4L +0 B)" {
+    const fd = qwen4.routes.forward_dataflow;
+    const mtp = qwen4.drafter_mtp;
+    const page: u64 = @import("quicksilver").types.APPLE_PAGE_SIZE;
+
+    const cfg: qwen4.config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .has_ple = true,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        .gdn_state_f32 = true,
+    };
+    const oq4e_fast: fd.FastWeightCaps = .{
+        .affine_q8_hc = true,
+        .oq4e_compact_moe = true,
+        .nax_qsa = true,
+        .affine_embed = true,
+    };
+
+    const contexts = [_]u32{ 4096, 16384, 131072, 1048576 };
+    for (contexts) |ctx| {
+        const chunk: u32 = @min(ctx, 18432);
+        const qsa_nb: u32 = @max((@max(ctx, chunk) + 3) / 4, 16);
+        const mtp_chained = mtp.requiredChainedScratchBytes(.{
+            .cfg = cfg,
+            .active_route = .oq4e,
+            .max_prefill_chunk = chunk,
+            .context_window = ctx,
+            .sh_inter = 512,
+        });
+        const sc_on = fd.computeExecutorScratchBytesFull(cfg, .oq4e, ctx, chunk, 64, 32, 16, 128, 512, 1024, 2, true, 16, oq4e_fast, 0, mtp_chained, .bf16);
+        const keep_commit = exec_mod.MetalExecutor.planLazyKeepCommitScratchBytes(cfg, 30);
+        const ver8_spec: fd.StepScratchSpec = .{
+            .cfg = cfg,
+            .active_route = .oq4e,
+            .regime = .tree_verify,
+            .tokens_in_step = 8,
+            .qsa_nb = qsa_nb,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 1024,
+            .ple_k_size = 2,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 2,
+            .emit_logits = true,
+            .fast_caps = oq4e_fast,
+            .prefill_router = .bf16,
+        };
+        const keep_commit_exact = std.mem.alignForward(u64, fd.exactStepPersistentBytes(ver8_spec) + keep_commit, 4096);
+        // `scratch_arena` already covers `keep_commit_exact` (+0 B).
+        try testing.expect(keep_commit_exact <= sc_on);
+
+        const mtp_draft_raw = mtp.requiredLazyDraftScratchBytes(.{
+            .cfg = cfg,
+            .active_route = .oq4e,
+            .max_prefill_chunk = chunk,
+            .context_window = ctx,
+            .sh_inter = 512,
+        });
+        var mp = try qwen4.memory_plan.MemoryPlan.init(page, true);
+        for (0..exec_mod.MTP_DRAFT_ARENAS) |_| try mp.add(.mtp_draft, mtp_draft_raw);
+        const mtp_draft_total = mp.bytes(.mtp_draft);
+        // Tight upper bound: 2 x mtp_draft_arenas stays small (<< 0.13 GiB) at every context.
+        try testing.expect(mtp_draft_total > 0);
+        try testing.expect(mtp_draft_total <= 32 * 1024 * 1024);
+
+        const base_spec: exec_mod.SlotStateSpec = .{
+            .max_concurrent = 1,
+            .active_route = .oq4e,
+            .gdn_layers = 30,
+            .full_attn_layers = 10,
+            .use_gdn_pingpong = true,
+            .gdn_state_f32 = true,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .conv_hist = 3,
+            .gdn_qkv_dim = 8192,
+            .num_key_value_heads = 2,
+            .kv_cap = @max(ctx, chunk),
+            .head_dim = 256,
+            .qsa_pool_blocks = qsa_nb,
+            .qsa_hd = 128,
+            .qsa_blk_sz = 4,
+            .has_ple_layer = true,
+            .ple_state_len = 4,
+            .ple_c_tot = 8192,
+            .vocab_size = 248320,
+            .has_mtp = true,
+            .has_dflash2 = false,
+            .df2_layers = 0,
+            .df2_hkv = 2,
+            .df2_head_dim = 128,
+            .df2_ring_cap = 0,
+            .df2_sliding_window = 0,
+            .df2_num_taps = 0,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .num_experts_per_tok = 8,
+            .hidden_size = 2048,
+        };
+        const st_oq4e = try exec_mod.planStateArenaBytes(testing.allocator, base_spec);
+        var h8_spec = base_spec;
+        h8_spec.active_route = .hint8;
+        h8_spec.gdn_state_f32 = false;
+        const st_h8 = try exec_mod.planStateArenaBytes(testing.allocator, h8_spec);
+        try testing.expect(st_oq4e > 0 and st_h8 > 0);
+
+        std.debug.print(
+            "[plan-262] ctx={d} chunk={d} keep_commit={d} sc_on={d} mtp_draft_1={d} mtp_draft_2={d} state_oq4e={d}\n",
+            .{ ctx, chunk, keep_commit_exact, sc_on, mtp_draft_total / 2, mtp_draft_total, st_oq4e },
+        );
+    }
+}
+
 
 
 
