@@ -7512,14 +7512,14 @@ fn encodeBlockPle(
                         model_weights.isAffineQ8G64(pw.key_proj) and
                         model_weights.isAffineQ8G64(pw.value_proj))
                     {
-                        _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache.raw, enc, .{
+                        _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
                             .x_in = ple_emb,
                             .w_q = pw.key_proj.affine.w_q,
                             .scales = pw.key_proj.affine.scales,
                             .biases = pw.key_proj.affine.biases,
                             .y_out = ple_key_raw_2d,
                         });
-                        _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache.raw, enc, .{
+                        _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
                             .x_in = ple_emb,
                             .w_q = pw.value_proj.affine.w_q,
                             .scales = pw.value_proj.affine.scales,
