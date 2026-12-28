@@ -4746,6 +4746,7 @@ pub const MetalExecutor = struct {
         try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len));
     }
 
+    /// Captures no DFlash2 taps: DFlash2 drafts are checked by `verifySpeculativeTree` or inside `runGreedySpeculativeRound`.
     pub fn verifyLinearChain(
         self: *MetalExecutor,
         slot: u32,
