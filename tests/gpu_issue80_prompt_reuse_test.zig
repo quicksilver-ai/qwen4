@@ -31,8 +31,12 @@ const Answer = struct {
     done: bool = false,
     reason: abi.Reason = .failed,
     cached: u32 = 0,
-    tokens: [MAX_TOKENS]u32 = @splat(0),
+    tokens: [32]u32 = @splat(0),
     len: usize = 0,
+    drafted: u64 = 0,
+    accepted: u64 = 0,
+    /// Filled after the prefill, on the thread of the worker.
+    state: ?*DrafterState = null,
     /// Cancels the request after the prefill, when the copy is made, or at its third token. Or stops it
     /// there, as a host does at a stop word.
     cancel_on: ?*Model = null,
@@ -55,7 +59,12 @@ const Answer = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         switch (ev.kind) {
-            .prefilled => self.cached = ev.cached,
+            .prefilled => {
+                self.cached = ev.cached;
+                if (self.state) |state| state.read(abi.modelForTest(self.cancel_on.?.handle).?) catch |err| {
+                    state.failed = err;
+                };
+            },
             .tokens => for (ev.tokensSlice()) |t| {
                 if (self.len < self.tokens.len) {
                     self.tokens[self.len] = t;
@@ -65,6 +74,10 @@ const Answer = struct {
             .finished => {
                 self.done = true;
                 self.reason = ev.reason;
+                if (ev.has_stats != 0) {
+                    self.drafted = ev.stats.drafted;
+                    self.accepted = ev.stats.accepted;
+                }
                 self.cond.broadcast(io);
             },
             else => {},
@@ -87,16 +100,16 @@ const Model = struct {
         return answer;
     }
 
-    const RunOptions = struct { no_drafts: bool = false, cancel: Answer.Cancel = .no };
+    const RunOptions = struct { no_drafts: bool = false, cancel: Answer.Cancel = .no, max_tokens: u32 = MAX_TOKENS, state: ?*DrafterState = null };
 
     fn run(self: *Model, prompt: []const u32, cache: qwen4.vtable.CacheHint, options: RunOptions) !Answer {
         const io = std.Io.Threaded.global_single_threaded.io();
-        var answer: Answer = .{ .cancel_on = self, .cancel_at = options.cancel };
+        var answer: Answer = .{ .cancel_on = self, .cancel_at = options.cancel, .state = options.state };
         const id = self.next_id;
         self.next_id += 1;
         const verdict = self.engine.submit.?(self.handle, id, &.{
             .prompt = qwen4.vtable.Span(u32).of(prompt),
-            .max_tokens = MAX_TOKENS,
+            .max_tokens = options.max_tokens,
             .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
             .cache = cache,
             .no_drafts = options.no_drafts,
@@ -313,6 +326,161 @@ test "#80: a third turn reuses what the second one added" {
             try testing.expectEqual(@as(u32, 690), warm.cached);
         }
     }.run);
+}
+
+/// The state of the slot after the prefill: all that the main model and its MTP drafter read later, and
+/// the first drafts that come from it.
+const DrafterState = struct {
+    a: std.mem.Allocator,
+    parts: std.ArrayList(Part) = .empty,
+    kv_pos: u32 = 0,
+    cursor: qwen4.spec_decode.MtpCursorState = .{},
+    drafts: [4]u32 = @splat(0),
+    n_drafts: u32 = 0,
+    failed: ?anyerror = null,
+
+    const Part = struct { name: []const u8, drafter: bool, bf16: bool, bytes: []const u8 };
+
+    fn read(self: *DrafterState, model: *anyopaque) !void {
+        const sl = &qwen4.vtable.executorForTest(model).slot_states[0];
+        const ms = &sl.mtp.?;
+        self.kv_pos = sl.kv_pos;
+        self.cursor = ms.cursorState();
+        try self.rows("logits", false, sl.logits_f32, 0, 1);
+        for (sl.gdn_states, sl.gdn_conv_states, 0..) |state, conv, gi| {
+            const alt = sl.gdnBufIdx(gi) == 1;
+            try self.whole("gdn", false, if (alt) sl.gdn_states_alt.?[gi].raw else state.raw);
+            try self.whole("gdn conv", false, if (alt) sl.gdn_conv_states_alt.?[gi] else conv);
+        }
+        if (sl.activePleConvState()) |t| try self.whole("ple", false, t);
+        for (sl.kv_k_caches, sl.kv_v_caches, sl.qsa_k_pools, sl.qsa_k_raw_tails, sl.qsa_nb_cached, sl.qsa_k_tail_lens) |k, v, pool, tail, nb, tail_len| {
+            try self.kv("kv k", false, k, sl.kv_pos);
+            try self.kv("kv v", false, v, sl.kv_pos);
+            try self.rows("qsa pool", false, pool, 0, nb);
+            try self.rows("qsa tail", false, tail, 0, tail_len);
+        }
+        try self.kv("mtp k", true, ms.k_cache, ms.head_seq_offset);
+        try self.kv("mtp v", true, ms.v_cache, ms.head_seq_offset);
+        try self.rows("mtp qsa pool", true, ms.qsa_k_pool, 0, ms.qsa_nb_cached);
+        try self.rows("mtp qsa tail", true, ms.qsa_k_raw_tail, 0, ms.qsa_tail_len);
+        try self.whole("mtp last stream", true, ms.last_stream);
+
+        const logits: []const f32 = sl.logits_f32.hostSlice(f32).?[0..VOCAB];
+        const root: u32 = @intCast(std.mem.indexOfMax(f32, logits));
+        try testing.expect(qwen4.vtable.draftLinearStep(model, 0, root, 4, &self.drafts, null, &self.n_drafts).isOk());
+    }
+
+    fn add(self: *DrafterState, name: []const u8, drafter: bool, bf16: bool, bytes: []const u8) !void {
+        try self.parts.append(self.a, .{ .name = name, .drafter = drafter, .bf16 = bf16, .bytes = try self.a.dupe(u8, bytes) });
+    }
+
+    fn whole(self: *DrafterState, name: []const u8, drafter: bool, t: qs.Tensor) !void {
+        try self.add(name, drafter, t.dtype == .bfloat16, t.hostSlice(u8).?);
+    }
+
+    /// `n` rows of a tensor whose first dimension is the row.
+    fn rows(self: *DrafterState, name: []const u8, drafter: bool, t: qs.Tensor, from: usize, n: usize) !void {
+        const bytes = t.hostSlice(u8).?;
+        const row = bytes.len / @as(usize, @intCast(t.shape[0]));
+        try self.add(name, drafter, t.dtype == .bfloat16, bytes[from * row ..][0 .. n * row]);
+    }
+
+    /// The first `n` positions of a KV cache `[1, heads, positions, width]`, one part for each head.
+    fn kv(self: *DrafterState, name: []const u8, drafter: bool, t: qs.Tensor, n: usize) !void {
+        const bytes = t.hostSlice(u8).?;
+        const heads: usize = @intCast(t.shape[1]);
+        const row = bytes.len / heads / @as(usize, @intCast(t.shape[2]));
+        for (0..heads) |h| try self.add(name, drafter, true, bytes[h * bytes.len / heads ..][0 .. n * row]);
+    }
+
+    /// The number of parts that differ in a bit, and the largest relative error of a part of the drafter.
+    /// Prints the size of each difference.
+    fn differences(self: *const DrafterState, other: *const DrafterState, what: []const u8) !struct { model: usize, drafter: usize, drafter_error: f64 } {
+        try testing.expectEqual(self.parts.items.len, other.parts.items.len);
+        var drafter_error: f64 = 0;
+        var model: usize = 0;
+        var drafter: usize = 0;
+        for (self.parts.items, other.parts.items) |x, y| {
+            try testing.expectEqual(x.bytes.len, y.bytes.len);
+            if (std.mem.eql(u8, x.bytes, y.bytes)) continue;
+            if (x.drafter) drafter += 1 else model += 1;
+            if (!x.bf16) continue;
+            const p: []align(1) const u16 = std.mem.bytesAsSlice(u16, x.bytes);
+            const q: []align(1) const u16 = std.mem.bytesAsSlice(u16, y.bytes);
+            var first: ?usize = null;
+            var err: f64 = 0;
+            var sum: f64 = 0;
+            for (p, q, 0..) |b, c, i| {
+                const v: f64 = @as(f32, @bitCast(@as(u32, b) << 16));
+                const d: f64 = v - @as(f32, @bitCast(@as(u32, c) << 16));
+                if (b != c and first == null) first = i;
+                err += d * d;
+                sum += v * v;
+            }
+            const relative = @sqrt(err / @max(sum, 1e-30));
+            if (x.drafter) drafter_error = @max(drafter_error, relative);
+            std.debug.print("[#80 drafter] {s}: {s} differs from value {d} of {d} on, relative error {d:.6}\n", .{ what, x.name, first.?, p.len, relative });
+        }
+        return .{ .model = model, .drafter = drafter, .drafter_error = drafter_error };
+    }
+};
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "#80: the MTP drafter of a resumed turn has the bits of a cold run with the same cuts" {
+    // Fixed round times, so that every round drafts.
+    const ladder = "MLX_SERVE_QWEN4_ROUND_LADDER";
+    _ = setenv(ladder, "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,10.6,10.7,10.8,10.9,11", 1);
+    defer _ = unsetenv(ladder);
+    // HINT packs draft with DFlash2; the test of its rings does the same for them.
+    for ([_]Pack{ .oq4e, .oq4e_ple_cached }) |pack| {
+        errdefer std.debug.print("pack {s}\n", .{@tagName(pack)});
+        try withPack(pack, struct {
+            fn run(a: std.mem.Allocator, model: *Model) !void {
+                // The first cut is a chunk border too, so a cold run has both cuts. The second one is 5 tokens
+                // before the end, as an opener is.
+                for ([_]u32{ 512, 2560 }) |history| {
+                    const talk = try Conversation.init(a, history, 264);
+                    const hint: qwen4.vtable.CacheHint = .{ .history_len = history + 259 };
+                    var cold_hint = hint;
+                    cold_hint.cold = true;
+                    var states: [3]DrafterState = @splat(.{ .a = a });
+
+                    _ = try model.run(talk.turn1, .{ .cold = true, .history_len = history }, .{ .max_tokens = 32 });
+                    const warm = try model.run(talk.turn2, hint, .{ .max_tokens = 32, .state = &states[0] });
+                    const split = try model.run(talk.turn2, cold_hint, .{ .max_tokens = 32, .state = &states[1] });
+                    // As with `prompt_reuse` false: no cut, and the last token is a step of its own.
+                    const whole = try model.run(talk.turn2, .{ .cold = true, .keep = false }, .{ .max_tokens = 32, .state = &states[2] });
+                    for (&states) |*s| if (s.failed) |err| return err;
+                    try testing.expectEqual([_]u32{ history, 0, 0 }, [_]u32{ warm.cached, split.cached, whole.cached });
+
+                    const same_cut = try states[0].differences(&states[1], "resumed, cold with the same cuts");
+                    const no_cut = try states[0].differences(&states[2], "resumed, cold without a cut");
+                    std.debug.print("[#80 drafter] {s}, history {d}: against the same cuts {d} model and {d} drafter parts differ, 32 tokens equal {}; without a cut {d} and {d}, 32 tokens equal {}; first drafts {any} {any} {any}\n", .{
+                        @tagName(model.pack),                                history, same_cut.model,  same_cut.drafter,
+                        std.mem.eql(u32, &warm.tokens, &split.tokens),       no_cut.model, no_cut.drafter, std.mem.eql(u32, &warm.tokens, &whole.tokens),
+                        states[0].drafts[0..states[0].n_drafts], states[1].drafts[0..states[1].n_drafts], states[2].drafts[0..states[2].n_drafts],
+                    });
+                    try testing.expectEqual(@as(usize, 32), warm.len);
+                    try testing.expectEqualSlices(u32, &split.tokens, &warm.tokens);
+                    try testing.expectEqual(@as(usize, 0), same_cut.model + same_cut.drafter);
+                    try testing.expect(states[0].n_drafts > 0);
+                    try testing.expectEqual(states[1].drafts, states[0].drafts);
+                    try testing.expect(warm.drafted > 0);
+                    try testing.expectEqual([_]u64{ split.drafted, split.accepted }, [_]u64{ warm.drafted, warm.accepted });
+                    // Other cuts only round differently. A wrong input of the drafter would give an error near 1.
+                    try testing.expect(no_cut.drafter_error < 0.2);
+                    // The drafter has seen every token, whatever the cuts are.
+                    for (&states) |*s| {
+                        try testing.expectEqual(states[0].cursor, s.cursor);
+                        try testing.expectEqual(s.kv_pos, s.cursor.last_pos + 1);
+                        try testing.expectEqual(s.kv_pos, s.cursor.head_seq_offset + 1);
+                    }
+                }
+            }
+        }.run);
+    }
 }
 
 fn fillRandom(r: std.Random, t: qs.Tensor) void {

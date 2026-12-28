@@ -3536,6 +3536,13 @@ fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
 }
 
+/// The model of an open engine, for a test that reads its state in an event of a running request.
+pub fn modelForTest(e: *anyopaque) ?*anyopaque {
+    const rt = EngineHandles.acquireLive(e) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    return rt.model_handle;
+}
+
 /// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
 pub fn mtpChainedScratchStatsForTest(e: *anyopaque) ?vtable_mod.MtpChainedScratchStats {
     const rt = EngineHandles.acquireLive(e) orelse return null;
