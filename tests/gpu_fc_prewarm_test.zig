@@ -2349,7 +2349,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             0,
             fast_caps,
         );
-        const df2_scratch = df2.maxDraftScratchBytes(df2_cfg, .hint8, df2.MAX_BLOCK_SIZE) + 32 * 1024 * 1024;
+        const df2_scratch = df2.maxDraftScratchBytes(df2_cfg, .of(&df2_w), cfg.vocab_size) + 32 * 1024 * 1024;
         const mtp_scratch = qwen4.drafter_mtp.requiredChainedScratchBytes(.{
             .cfg = cfg,
             .active_route = .hint8,
