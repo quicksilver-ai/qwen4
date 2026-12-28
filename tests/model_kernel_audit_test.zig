@@ -9,25 +9,8 @@
 const std = @import("std");
 const testing = std.testing;
 
-const MODEL_KERNEL_UNITS = [_][]const u8{
-    "groups/qwen4_model/kernels/ple_gather.qkh.hpp",
-    "groups/qwen4_model/kernels/ple_gate_sig.qkh.hpp",
-    "groups/qwen4_model/kernels/ple_tree_conv_add.qkh.hpp",
-    "groups/qwen4_model/kernels/dflash2_dyn_conv.qkh.hpp",
-    "groups/qwen4_model/kernels/dflash2_target_tap.qkh.hpp",
-    "groups/qwen4_model/kernels/moe_route_sort.qkh.hpp",
-    "groups/qwen4_model/kernels/moe_router_topk_mlx.qkh.hpp",
-    "groups/qwen4_model/kernels/gdn_prep.qkh.hpp",
-    "groups/qwen4_model/kernels/qkvi_split.qkh.hpp",
-    "groups/qwen4_model/kernels/quant_bf16_to_q4_g64.qkh.hpp",
-    "groups/qwen4_model/kernels/q4_g64_moe_decode.qkh.hpp",
-    "groups/qwen4_model/kernels/argmax_finite_f32.qkh.hpp",
-    "groups/qwen4_model/kernels/spec_commit_gather.qkh.hpp",
-    "groups/qwen4_model/kernels/dense_sdpa_tree.qkh.hpp",
-    "groups/qwen4_model/kernels/q6_g64_to_q2_g64.qkh.hpp",
-    "groups/qwen4_model/kernels/q2_top32_rerank_q6_g64.qkh.hpp",
-    "groups/qwen4_model/kernels/mtp_oq4e_prep_qk.qkh.hpp",
-};
+/// The kernel files that build.zig compiles.
+const MODEL_KERNEL_UNITS = @import("kernel_units").kernel_units;
 
 fn auditCoresInSource(src: []const u8) !usize {
     var count: usize = 0;
@@ -81,7 +64,8 @@ test "qwen4_model: 100% of model kernel cores invoke real Binding:: hooks and ha
         try testing.expect(n > 0);
         total_cores += n;
     }
-    try testing.expectEqual(@as(usize, 24), total_cores); // PleGatherCore, PleGateSigCore, PleTreeConvAddCore, Dflash2DynConvCore, Dflash2DynConvRmsNormCore, Dflash2TargetTapCore, MoeRouteSortCore, GdnConvQkNormCore, GdnDecayBetaCore, GdnStockLinearCore, QkviSplitCore, QuantBf16ToQ4G64Core, Q4G64MoeDecodeS1SwigluCore, Q4G64MoeDecodeS2SumSharedCore, ArgmaxFiniteF32Stage1Core, ArgmaxFiniteF32Stage2Core, RowGather2dCore, KvPathGatherAppendCore, MoeRouterTopkMlxCore, DenseSdpaTreeD256Core, Q6G64ToQ2G64Core, CastBf16ToF16Core, Q2Top32RerankQ6G64Core, MtpOq4ePrepQkCore
+    // A lower limit, so that an empty list fails. A new kernel does not have to change it.
+    try testing.expect(total_cores >= 33);
 }
 
 test "qwen4_model: red-first mutant catches stub core omitting Binding::" {

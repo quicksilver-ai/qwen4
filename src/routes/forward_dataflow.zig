@@ -72,6 +72,7 @@ pub const DataflowError = qs.Error ||
         ContextOverflow,
         NonFiniteLogits,
         MtpWeightsMissing,
+        MissingJoinedM1Scratch,
         MtpPositionGap,
         InvalidDraftDepth,
         SlowFallbackRefused,
@@ -991,10 +992,105 @@ pub const Oq4eGdnDecodeScratch = struct {
     /// `copyStrided(conv_next -> conv_state_io)` (caller flips `gdn_buf_idx` via `markGdnWroteAlt`).
     conv_out_alt: ?qs.Tensor = null,
     state_out_alt: ?qs.Tensor = null,
+    /// Optional contiguous `[1, 12352]` BF16 buffer for zero-split joined `M = 1` Q8-G64 `r1_rps4`
+    /// (`qkv[0..8192] | z[8192..12288] | a[12288..12320] | b[12320..12352]`).
+    qkvab_joined: ?qs.Tensor = null,
+};
+
+/// Single owner for the oQ4e `M = 1` zero-copy joined Q8-G64 (`r1_rps4`) policy across
+/// load-time prewarm (`warmModelFixedFcPipelines`), scratch planning (`FastWeightCaps` /
+/// `buildScratchBufferPlan`), and runtime dispatch (`encodeOq4eGdnDecodeBlock`,
+/// `encodeOq4eFullAttnPrep`), plus the single view-slicing helper for both joined outputs.
+pub const Oq4eJoinedM1Policy = struct {
+    pub const GDN_QKV_ROWS: i32 = 8192;
+    pub const GDN_Z_ROWS: i32 = 4096;
+    pub const GDN_A_ROWS: i32 = 32;
+    pub const GDN_B_ROWS: i32 = 32;
+    pub const GDN_TOTAL_ROWS: i32 = GDN_QKV_ROWS + GDN_Z_ROWS + GDN_A_ROWS + GDN_B_ROWS;
+
+    pub const ATTN_Q_ROWS: i32 = 8192;
+    pub const ATTN_K_ROWS: i32 = 512;
+    pub const ATTN_V_ROWS: i32 = 512;
+    pub const ATTN_IDX_QK_ROWS: i32 = 640;
+    pub const ATTN_TOTAL_ROWS: i32 = ATTN_Q_ROWS + ATTN_K_ROWS + ATTN_V_ROWS + ATTN_IDX_QK_ROWS;
+
+    pub const GdnViews = struct {
+        qkv: qs.Tensor,
+        z: qs.Tensor,
+        a: qs.Tensor,
+        b: qs.Tensor,
+    };
+
+    pub const AttnViews = struct {
+        q_full: qs.Tensor,
+        k_raw: qs.Tensor,
+        v_raw: qs.Tensor,
+        idx_qk_raw: qs.Tensor,
+    };
+
+    fn matchesQ8G64Joined(lin_opt: ?model_weights.LinearTensor, expected_rows: i32) bool {
+        const lin = lin_opt orelse return false;
+        if (!model_weights.isAffineQ8G64(lin)) return false;
+        const af = lin.affine;
+        const k_pack = af.w_q.shape[1];
+        if (af.w_q.shape[0] != expected_rows or k_pack <= 0) return false;
+        return (@as(u64, @intCast(k_pack)) * 4) % 256 == 0;
+    }
+
+    pub fn supportsGdn(g: model_weights.GdnTensorBlock) bool {
+        return matchesQ8G64Joined(g.in_proj_qkvab, GDN_TOTAL_ROWS) and
+            model_weights.isAffineQ8G64(g.in_proj_qkv) and g.in_proj_qkv.affine.w_q.shape[0] == GDN_QKV_ROWS and
+            model_weights.isAffineQ8G64(g.in_proj_z) and g.in_proj_z.affine.w_q.shape[0] == GDN_Z_ROWS and
+            model_weights.isAffineQ8G64(g.in_proj_a) and g.in_proj_a.affine.w_q.shape[0] == GDN_A_ROWS and
+            model_weights.isAffineQ8G64(g.in_proj_b) and g.in_proj_b.affine.w_q.shape[0] == GDN_B_ROWS;
+    }
+
+    pub fn supportsAttn(f: model_weights.FullAttnTensorBlock) bool {
+        return matchesQ8G64Joined(f.joined_qkvi_q8, ATTN_TOTAL_ROWS) and
+            model_weights.isAffineQ8G64(f.q_proj) and f.q_proj.affine.w_q.shape[0] == ATTN_Q_ROWS and
+            model_weights.isAffineQ8G64(f.k_proj) and f.k_proj.affine.w_q.shape[0] == ATTN_K_ROWS and
+            model_weights.isAffineQ8G64(f.v_proj) and f.v_proj.affine.w_q.shape[0] == ATTN_V_ROWS and
+            model_weights.isAffineQ8G64(f.idx_qk) and f.idx_qk.affine.w_q.shape[0] == ATTN_IDX_QK_ROWS;
+    }
+
+    pub fn sliceGdnOutput(joined: qs.Tensor) DataflowError!GdnViews {
+        if (joined.ndim != 2 or joined.shape[0] != 1 or joined.shape[1] != GDN_TOTAL_ROWS or joined.dtype != .bfloat16) {
+            return error.InvalidShape;
+        }
+        const eb: usize = @intCast(joined.dtype.byteSize());
+        const off_z: usize = @as(usize, @intCast(GDN_QKV_ROWS)) * eb;
+        const off_a: usize = off_z + @as(usize, @intCast(GDN_Z_ROWS)) * eb;
+        const off_b: usize = off_a + @as(usize, @intCast(GDN_A_ROWS)) * eb;
+        return .{
+            .qkv = try viewAs(joined, &.{ 1, GDN_QKV_ROWS }, .bfloat16),
+            .z = try viewAs(try joined.advanceBytes(off_z), &.{ 1, GDN_Z_ROWS }, .bfloat16),
+            .a = try viewAs(try joined.advanceBytes(off_a), &.{ 1, GDN_A_ROWS }, .bfloat16),
+            .b = try viewAs(try joined.advanceBytes(off_b), &.{ 1, GDN_B_ROWS }, .bfloat16),
+        };
+    }
+
+    pub fn sliceAttnOutput(joined: qs.Tensor) DataflowError!AttnViews {
+        if (joined.ndim != 2 or joined.shape[0] != 1 or joined.shape[1] != ATTN_TOTAL_ROWS or joined.dtype != .bfloat16) {
+            return error.InvalidShape;
+        }
+        const eb: usize = @intCast(joined.dtype.byteSize());
+        const off_k: usize = @as(usize, @intCast(ATTN_Q_ROWS)) * eb;
+        const off_v: usize = off_k + @as(usize, @intCast(ATTN_K_ROWS)) * eb;
+        const off_idx: usize = off_v + @as(usize, @intCast(ATTN_V_ROWS)) * eb;
+        return .{
+            .q_full = try viewAs(joined, &.{ 1, ATTN_Q_ROWS }, .bfloat16),
+            .k_raw = try viewAs(try joined.advanceBytes(off_k), &.{ 1, ATTN_K_ROWS }, .bfloat16),
+            .v_raw = try viewAs(try joined.advanceBytes(off_v), &.{ 1, ATTN_V_ROWS }, .bfloat16),
+            .idx_qk_raw = try viewAs(try joined.advanceBytes(off_idx), &.{ 1, ATTN_IDX_QK_ROWS }, .bfloat16),
+        };
+    }
 };
 
 /// Fused oQ4e GDN decode block (`1..16` rows), bit-exact with Stock MLX 0.33.0.
-/// - At `M = 1`: 4 concurrent Stock MLX `affine_qmv_fast` dispatches (trunk exact, NEVER Group4 at M=1).
+/// - At `M = 1` with `Oq4eJoinedM1Policy.supportsGdn(g)`: 1× `fc_dispatch.encodeQ8G64` (`r1_rps4`)
+///   into `sc.qkvab_joined` (fail-closed `error.MissingJoinedM1Scratch` if absent) with zero-split
+///   views from `Oq4eJoinedM1Policy.sliceGdnOutput`.
+/// - At `M = 1` without joined weights: 4 concurrent Stock MLX `affine_qmv_fast` dispatches (trunk exact).
 /// - At `M = 2..16`: 1× `fc_dispatch.encodeGroup4Q8G64` (runtime `r2_rps4`/`r4_rps4`).
 /// - When `sc.conv_out_alt != null and sc.state_out_alt != null`: writes updated conv + recurrent state directly
 ///   into `alt` buffers (eliminating 30× `copyStrided(conv_next -> conv_state_io)` per token!).
@@ -1010,7 +1106,26 @@ pub fn encodeOq4eGdnDecodeBlock(
     br_out: qs.Tensor,
     eps: f32,
 ) DataflowError!void {
-    if (x_in.shape[0] == 1) {
+    var qkv_t = sc.qkv;
+    var z_t = sc.z;
+    var b_t = sc.b;
+    var a_t = sc.a;
+    if (x_in.shape[0] == 1 and Oq4eJoinedM1Policy.supportsGdn(g)) {
+        const jb = sc.qkvab_joined orelse return error.MissingJoinedM1Scratch;
+        const views = try Oq4eJoinedM1Policy.sliceGdnOutput(jb);
+        const af = g.in_proj_qkvab.?.affine;
+        _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
+            .x_in = x_in,
+            .w_q = af.w_q,
+            .scales = af.scales,
+            .biases = af.biases,
+            .y_out = jb,
+        });
+        qkv_t = views.qkv;
+        z_t = views.z;
+        a_t = views.a;
+        b_t = views.b;
+    } else if (x_in.shape[0] == 1) {
         const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = 8, .group_size = 64 };
         _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&dev, pcache.raw, enc, fmt, x_in, g.in_proj_qkv.affine.w_q, g.in_proj_qkv.affine.scales, g.in_proj_qkv.affine.biases, sc.qkv, null);
         _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&dev, pcache.raw, enc, fmt, x_in, g.in_proj_z.affine.w_q, g.in_proj_z.affine.scales, g.in_proj_z.affine.biases, sc.z, null);
@@ -1039,10 +1154,10 @@ pub fn encodeOq4eGdnDecodeBlock(
         sc.conv_next;
     const state_out_dst = if (use_alt_pingpong) sc.state_out_alt.? else state_io;
     _ = try turbonax_gdn.encodeOq4eDecodeStep(dev, pcache.raw, enc, .{
-        .qkv = sc.qkv,
-        .z_in = sc.z,
-        .b_in = sc.b,
-        .a_in = sc.a,
+        .qkv = qkv_t,
+        .z_in = z_t,
+        .b_in = b_t,
+        .a_in = a_t,
         .conv_state = conv_state_io,
         .conv_w = g.conv1d_w,
         .a_log = g.a_log_bf16.?,
@@ -1082,6 +1197,10 @@ pub const Oq4eFullAttnPrepScratch = struct {
     idx_qk_raw: qs.Tensor,
     q_rot: qs.Tensor,
     gate_sig: qs.Tensor,
+    /// Optional contiguous `[1, ATTN_TOTAL_ROWS]` BF16 buffer for zero-split joined `M = 1` Q8-G64
+    /// `r1_rps4`. Sliced internally via `Oq4eJoinedM1Policy.sliceAttnOutput`; required (fail-closed
+    /// `error.MissingJoinedM1Scratch`) when `x_in.shape[0] == 1 and Oq4eJoinedM1Policy.supportsAttn(f)`.
+    qkvi_joined: ?qs.Tensor = null,
 };
 pub const Oq4eFullAttnDecodeScratch = struct {
     q_full: qs.Tensor,
@@ -1098,6 +1217,8 @@ pub const Oq4eFullAttnDecodeScratch = struct {
 };
 
 /// Fused oQ4e full-attention Q/K/V/idx_qk projection + F32 `(1+w)` norm + MRoPE + KV append + BF16 gate sigmoid.
+/// Returns the `idx_qk_raw` tensor written by the projection (either the view inside `sc.qkvi_joined`
+/// on the joined `M = 1` path, or `sc.idx_qk_raw` on the Group4 path).
 pub fn encodeOq4eFullAttnPrep(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -1110,25 +1231,46 @@ pub fn encodeOq4eFullAttnPrep(
     kv_pos: u32,
     eps: f32,
     sc: Oq4eFullAttnPrepScratch,
-) DataflowError!void {
-    const g4_spec: turbonax_nax_bf16.row_exact_qmv.Group4Spec = .{
-        .x_in = x_in,
-        .m0 = .{ .w_q = f.q_proj.affine.w_q, .scales = f.q_proj.affine.scales, .biases = f.q_proj.affine.biases },
-        .m1 = .{ .w_q = f.k_proj.affine.w_q, .scales = f.k_proj.affine.scales, .biases = f.k_proj.affine.biases },
-        .m2 = .{ .w_q = f.v_proj.affine.w_q, .scales = f.v_proj.affine.scales, .biases = f.v_proj.affine.biases },
-        .m3 = .{ .w_q = f.idx_qk.affine.w_q, .scales = f.idx_qk.affine.scales, .biases = f.idx_qk.affine.biases },
-        .y0 = sc.q_full,
-        .y1 = sc.k_raw,
-        .y2 = sc.v_raw,
-        .y3 = sc.idx_qk_raw,
-    };
-    _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, g4_spec);
+) DataflowError!qs.Tensor {
+    var q_full_t = sc.q_full;
+    var k_raw_t = sc.k_raw;
+    var v_raw_t = sc.v_raw;
+    var idx_qk_t = sc.idx_qk_raw;
+    if (x_in.shape[0] == 1 and Oq4eJoinedM1Policy.supportsAttn(f)) {
+        const jb = sc.qkvi_joined orelse return error.MissingJoinedM1Scratch;
+        const views = try Oq4eJoinedM1Policy.sliceAttnOutput(jb);
+        const af = f.joined_qkvi_q8.?.affine;
+        _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
+            .x_in = x_in,
+            .w_q = af.w_q,
+            .scales = af.scales,
+            .biases = af.biases,
+            .y_out = jb,
+        });
+        q_full_t = views.q_full;
+        k_raw_t = views.k_raw;
+        v_raw_t = views.v_raw;
+        idx_qk_t = views.idx_qk_raw;
+    } else {
+        const g4_spec: turbonax_nax_bf16.row_exact_qmv.Group4Spec = .{
+            .x_in = x_in,
+            .m0 = .{ .w_q = f.q_proj.affine.w_q, .scales = f.q_proj.affine.scales, .biases = f.q_proj.affine.biases },
+            .m1 = .{ .w_q = f.k_proj.affine.w_q, .scales = f.k_proj.affine.scales, .biases = f.k_proj.affine.biases },
+            .m2 = .{ .w_q = f.v_proj.affine.w_q, .scales = f.v_proj.affine.scales, .biases = f.v_proj.affine.biases },
+            .m3 = .{ .w_q = f.idx_qk.affine.w_q, .scales = f.idx_qk.affine.scales, .biases = f.idx_qk.affine.biases },
+            .y0 = sc.q_full,
+            .y1 = sc.k_raw,
+            .y2 = sc.v_raw,
+            .y3 = sc.idx_qk_raw,
+        };
+        _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, g4_spec);
+    }
     enc.memoryBarrierBuffers();
 
     _ = try turbonax_qsa.encodeOq4ePrepQk(dev, pcache.raw, enc, .{
-        .q_proj = sc.q_full,
-        .k_proj = sc.k_raw,
-        .v_proj = sc.v_raw,
+        .q_proj = q_full_t,
+        .k_proj = k_raw_t,
+        .v_proj = v_raw_t,
         .q_scale = f.q_norm_f32.?,
         .k_scale = f.k_norm_f32.?,
         .inv_freq = inv_freq,
@@ -1139,6 +1281,7 @@ pub fn encodeOq4eFullAttnPrep(
         .kv_pos = kv_pos,
         .eps = eps,
     });
+    return idx_qk_t;
 }
 
 /// Fused oQ4e dense full-attention SDPA + gate multiply + row-exact `o_proj` (`1..16` rows, Plan 1 or Plan 2).
@@ -1470,6 +1613,9 @@ pub const FastWeightCaps = struct {
     ple_host_rows: bool = false,
     /// MTP head has non-HINT8 HC weights (e.g. BF16/Q4-G64), requiring `mtp_ones_lr`/`mtp_two_s`.
     mtp_legacy_hc: bool = false,
+    /// Loaded weights carry Q8-G64 zero-copy joined M=1 inputs (`Oq4eJoinedM1Policy.supports{Gdn,Attn}`).
+    oq4e_joined_gdn_m1: bool = false,
+    oq4e_joined_attn_m1: bool = false,
 
     pub const all_fast: FastWeightCaps = .{
         .joined_hc = true,
@@ -1523,10 +1669,12 @@ pub const FastWeightCaps = struct {
             switch (lw.attn) {
                 .linear => |g| {
                     if (g.in_proj_qkvz == null or g.in_proj_ab == null) caps.joined_gdn = false;
+                    if (Oq4eJoinedM1Policy.supportsGdn(g)) caps.oq4e_joined_gdn_m1 = true;
                 },
                 .full => |f| {
                     if (f.joined_qkvi == null) caps.joined_qkvi = false;
                     if (f.o_proj != .hint8) caps.hint8_o_proj = false;
+                    if (Oq4eJoinedM1Policy.supportsAttn(f)) caps.oq4e_joined_attn_m1 = true;
                 },
             }
 
@@ -2053,6 +2201,7 @@ pub const StepScratchTensors = struct {
     gdn_gated: ?qs.Tensor,
     gdn_qkvz: ?qs.Tensor,
     gdn_ab: ?qs.Tensor,
+    gdn_qkvab_m1: ?qs.Tensor,
     gdn_wy_w: ?qs.Tensor,
     gdn_wy_u: ?qs.Tensor,
     gdn_wy_a: ?qs.Tensor,
@@ -2064,6 +2213,7 @@ pub const StepScratchTensors = struct {
     gdn_state_next_bf16: ?qs.Tensor,
     attn_q_full: ?qs.Tensor,
     attn_qkvi: ?qs.Tensor,
+    attn_qkvi_m1: ?qs.Tensor,
     attn_rope_angles: ?qs.Tensor,
     attn_rope_probe: ?qs.Tensor,
     attn_q_raw: ?qs.Tensor,
@@ -2256,6 +2406,7 @@ pub const StepScratchPlan = struct {
     gdn_gated: usize,
     gdn_qkvz: usize,
     gdn_ab: usize,
+    gdn_qkvab_m1: usize,
     gdn_wy_w: usize,
     gdn_wy_u: usize,
     gdn_wy_a: usize,
@@ -2267,6 +2418,7 @@ pub const StepScratchPlan = struct {
     gdn_state_next_bf16: usize,
     attn_q_full: usize,
     attn_qkvi: usize,
+    attn_qkvi_m1: usize,
     attn_rope_angles: usize,
     attn_rope_probe: usize,
     attn_q_raw: usize,
@@ -2506,6 +2658,7 @@ pub const StepScratchPlan = struct {
             .gdn_gated = slots[self.gdn_gated],
             .gdn_qkvz = slots[self.gdn_qkvz],
             .gdn_ab = slots[self.gdn_ab],
+            .gdn_qkvab_m1 = slots[self.gdn_qkvab_m1],
             .gdn_wy_w = slots[self.gdn_wy_w],
             .gdn_wy_u = slots[self.gdn_wy_u],
             .gdn_wy_a = slots[self.gdn_wy_a],
@@ -2517,6 +2670,7 @@ pub const StepScratchPlan = struct {
             .gdn_state_next_bf16 = slots[self.gdn_state_next_bf16],
             .attn_q_full = slots[self.attn_q_full],
             .attn_qkvi = slots[self.attn_qkvi],
+            .attn_qkvi_m1 = slots[self.attn_qkvi_m1],
             .attn_rope_angles = slots[self.attn_rope_angles],
             .attn_rope_probe = slots[self.attn_rope_probe],
             .attn_q_raw = attn_q_raw,
@@ -2878,6 +3032,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const gdn_gated = plan.addInPhase("gdn_gated", &.{ m, val_dim }, .bfloat16, need_gdn_bf16_gate, PHASE_GDN) catch unreachable;
     const gdn_qkvz = plan.addInPhase("gdn_qkvz", &.{ m, 12288 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_tnx_gdn_small_pre, PHASE_GDN) catch unreachable;
     const gdn_ab = plan.addInPhase("gdn_ab", &.{ m, 64 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_small_pre, PHASE_GDN) catch unreachable;
+    const gdn_qkvab_m1 = plan.addInPhase("gdn_qkvab_m1", &.{ 1, Oq4eJoinedM1Policy.GDN_TOTAL_ROWS }, .bfloat16, spec.tokens_in_step == 1 and spec.fast_caps.oq4e_joined_gdn_m1, PHASE_GDN) catch unreachable;
     const gdn_wy_w = plan.addInPhase("gdn_wy_w", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
     const gdn_wy_u = plan.addInPhase("gdn_wy_u", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
     const gdn_wy_a = plan.addInPhase("gdn_wy_a", &.{ 1, 32, gdn_nc, 64, 64 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
@@ -2895,6 +3050,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const lin_attn = addLinearScratchInPhase(&plan, m, q_tot, m, need_lin_rot, true, PHASE_ATTN);
     const attn_q_full = plan.addInPhase("attn_q_full", &.{ m, q_tot * 2 }, .bfloat16, !fast_qkvi, PHASE_ATTN) catch unreachable;
     const attn_qkvi = plan.addInPhase("attn_qkvi", &.{ m, 9856 }, .bfloat16, has_joined_qkvi, PHASE_ATTN) catch unreachable;
+    const attn_qkvi_m1 = plan.addInPhase("attn_qkvi_m1", &.{ 1, Oq4eJoinedM1Policy.ATTN_TOTAL_ROWS }, .bfloat16, spec.tokens_in_step == 1 and spec.fast_caps.oq4e_joined_attn_m1, PHASE_ATTN) catch unreachable;
     const attn_q_raw = plan.addInPhase("attn_q_raw", &.{ m, hq, hd }, .bfloat16, need_legacy_attn_qkv, PHASE_ATTN) catch unreachable;
     const attn_q_gate = plan.addInPhase("attn_q_gate", &.{ m, hq, hd }, .bfloat16, need_legacy_attn_qkv, PHASE_ATTN) catch unreachable;
     const attn_q_norm = plan.addInPhase("attn_q_norm", &.{ m, hq, hd }, .bfloat16, need_legacy_attn_qkv, PHASE_ATTN) catch unreachable;
@@ -3166,6 +3322,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .gdn_gated = gdn_gated,
         .gdn_qkvz = gdn_qkvz,
         .gdn_ab = gdn_ab,
+        .gdn_qkvab_m1 = gdn_qkvab_m1,
         .gdn_wy_w = gdn_wy_w,
         .gdn_wy_u = gdn_wy_u,
         .gdn_wy_a = gdn_wy_a,
@@ -3177,6 +3334,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .gdn_state_next_bf16 = gdn_state_next_bf16,
         .attn_q_full = attn_q_full,
         .attn_qkvi = attn_qkvi,
+        .attn_qkvi_m1 = attn_qkvi_m1,
         .attn_rope_angles = attn_rope_angles,
         .attn_rope_probe = attn_rope_probe,
         .attn_q_raw = attn_q_raw,
@@ -8345,6 +8503,7 @@ fn encodeBlockGdn(
                         .gated = gdn_gated.?,
                         .conv_out_alt = if (oq4e_pingpong) gdn_conv_alt_opt else null,
                         .state_out_alt = if (oq4e_pingpong) gdn_st_alt_opt else null,
+                        .qkvab_joined = sc.gdn_qkvab_m1,
                     }, br_out, cfg.rms_norm_eps);
                     if (oq4e_pingpong) {
                         markGdnWroteAlt(&st.gdn_wrote_alt, gdn_idx);
@@ -8685,20 +8844,21 @@ fn encodeBlockFullAttn(
                     }
                 }
 
-                try encodeOq4eFullAttnPrep(dev, pcache, enc, mixed, f, weights.attn_rope_inv_freq_f32.?, kv_k_dst, kv_v_dst, slot_state.kv_pos, cfg.rms_norm_eps, .{
+                const idx_qk_v = try encodeOq4eFullAttnPrep(dev, pcache, enc, mixed, f, weights.attn_rope_inv_freq_f32.?, kv_k_dst, kv_v_dst, slot_state.kv_pos, cfg.rms_norm_eps, .{
                     .q_full = attn_q_full.?,
                     .k_raw = k_raw_2d,
                     .v_raw = v_raw_2d,
                     .idx_qk_raw = qsa_qk_raw,
                     .q_rot = attn_q_rot.?,
                     .gate_sig = gate_sig_2d,
+                    .qkvi_joined = sc.attn_qkvi_m1,
                 });
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, cand_kraw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, idx_qk_v, cand_kraw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                 if (use_sparse_qsa_v) {
-                    // `encodeOq4eFullAttnPrep` already synced `qsa_qk_raw`; run `encodePrepIdxQ`
+                    // `encodeOq4eFullAttnPrep` already synced `idx_qk_v`; run `encodePrepIdxQ`
                     // concurrently with `encodeOq4ePrepQk` and `cand_kraw` slice (disjoint outputs).
                     _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
-                        .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
+                        .qk = try viewAs(idx_qk_v, &.{ 1, m, qsa_qk_dim }, .bfloat16),
                         .q_norm = f.idx_q_norm,
                         .pos = qsa_pos_i32.?,
                         .out = qsa_q_rot,
@@ -9083,6 +9243,7 @@ fn encodeBlockFullAttn(
                 model_weights.isAffineQ8G64(f.o_proj);
             var did_oq4e_prep_qk = false;
             var did_oq4e_dense_sdpa = false;
+            var qsa_qk_src = qsa_qk_raw;
 
             // Resolve QSA pool-K dispatch up front so `.tail_copy_only` (`n_new == 0`, 75% of M=1
             // decode tokens) writes raw indexer K directly into `slot_state.qsa_k_raw_tails[full_idx]`
@@ -9105,26 +9266,29 @@ fn encodeBlockFullAttn(
 
             if (use_oq4e_attn_dec) {
                 // Fused oQ4e full-attention decode (1..16 rows):
-                // 1) Group4 Q8-G64 (`q/k/v/idx_qk` in 1 launch),
+                // 1) At `M = 1` with `Oq4eJoinedM1Policy.supportsAttn(f)`: single-launch Q8-G64 `r1_rps4`
+                //    into `sc.attn_qkvi_m1` sliced via `Oq4eJoinedM1Policy.sliceAttnOutput`; else Group4 Q8-G64.
                 // 2) `encodeOq4ePrepQk` (F32 (1+w) Q/K norm + MRoPE + KV append + BF16 gate sigmoid)
                 //    overlapped with `idx_qk` split for QSA pool maintenance.
                 const k_raw_2d = try viewAs(attn_k_raw.?, &.{ m, kv_tot }, .bfloat16);
                 const v_raw_2d = try viewAs(attn_v_raw.?, &.{ m, kv_tot }, .bfloat16);
                 const gate_sig_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
-                try encodeOq4eFullAttnPrep(dev, pcache, enc, mixed, f, weights.attn_rope_inv_freq_f32.?, kv_k_dst, kv_v_dst, slot_state.kv_pos, cfg.rms_norm_eps, .{
+                const idx_qk_src = try encodeOq4eFullAttnPrep(dev, pcache, enc, mixed, f, weights.attn_rope_inv_freq_f32.?, kv_k_dst, kv_v_dst, slot_state.kv_pos, cfg.rms_norm_eps, .{
                     .q_full = attn_q_full.?,
                     .k_raw = k_raw_2d,
                     .v_raw = v_raw_2d,
                     .idx_qk_raw = qsa_qk_raw,
                     .q_rot = attn_q_rot.?,
                     .gate_sig = gate_sig_2d,
+                    .qkvi_joined = sc.attn_qkvi_m1,
                 });
+                qsa_qk_src = idx_qk_src;
                 if (use_sparse_qsa and use_tnx_qsa_fast and qsa_pos_i32 != null) {
-                    // `encodeOq4eFullAttnPrep` already synced `qsa_qk_raw`; hoist `encodeQsaPrepIdxQ`
+                    // `encodeOq4eFullAttnPrep` already synced `idx_qk_src`; hoist `encodeQsaPrepIdxQ`
                     // concurrently with `encodeOq4ePrepQk` and `qsa_k_raw` slice (disjoint outputs),
                     // matching verify's concurrent launch and eliminating 10 serial barriers/tok @ >=16K.
                     _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
-                        .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
+                        .qk = try viewAs(idx_qk_src, &.{ 1, m, qsa_qk_dim }, .bfloat16),
                         .q_norm = f.idx_q_norm,
                         .pos = qsa_pos_i32.?,
                         .out = qsa_q_rot,
@@ -9137,10 +9301,10 @@ fn encodeBlockFullAttn(
                     did_prep_idx_q = true;
                 } else if (use_sparse_qsa and !use_tnx_qsa_fast) {
                     if (qsa_q_raw) |qqr| {
-                        try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                        try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, idx_qk_src, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                     }
                 }
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, k_raw_dst, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, idx_qk_src, k_raw_dst, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                 telemetry.record(.kv_append);
                 enc.memoryBarrierBuffers();
                 did_oq4e_prep_qk = true;
@@ -9424,7 +9588,7 @@ fn encodeBlockFullAttn(
                     .q_full = attn_q_full.?,
                     .k_raw = k_raw_2d,
                     .v_raw = v_raw_2d,
-                    .idx_qk_raw = qsa_qk_raw,
+                    .idx_qk_raw = qsa_qk_src,
                     .q_rot = attn_q_rot.?,
                     .gate_sig = gate_sig_2d,
                     .sdpa_out = oq4e_out_2d,
@@ -9466,7 +9630,7 @@ fn encodeBlockFullAttn(
 
                     if (!did_prep_idx_q) {
                         _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
-                            .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
+                            .qk = try viewAs(qsa_qk_src, &.{ 1, m, qsa_qk_dim }, .bfloat16),
                             .q_norm = f.idx_q_norm,
                             .pos = qsa_pos_i32.?,
                             .out = qsa_q_rot,
@@ -13611,6 +13775,8 @@ test "forward_dataflow: StepScratchPlan eliminates dead QSA prefill KV & M=1 spl
                 .affine_embed = true,
                 .affine_q8_hc = true,
                 .oq4e_compact_moe = true,
+                .oq4e_joined_gdn_m1 = true,
+                .oq4e_joined_attn_m1 = true,
             },
         },
         .{
@@ -13683,15 +13849,35 @@ test "forward_dataflow: StepScratchPlan eliminates dead QSA prefill KV & M=1 spl
             .has_persistent_qsa_pool_q = true,
         };
 
-        // 1. M=1 decode: 0 bytes for all 8 QSA prefill KV slots AND 0 bytes for affine_splitk_scratch.
+        // 1. M=1 decode: 0 bytes for all 8 QSA prefill KV slots AND 0 bytes for affine_splitk_scratch;
+        //    M=1 joined Q8 output buffers (`gdn_qkvab_m1` [1,12352], `attn_qkvi_m1` [1,9856]) enabled iff
+        //    loaded weights advertise `fast_caps.oq4e_joined_{gdn,attn}_m1`.
         {
             const sp1 = buildScratchBufferPlan(base_spec);
             try testing.expectEqual(@as(u64, 0), prefill_qsa_slot_ids.bytes(&sp1));
             try testing.expect(!sp1.plan.slots[sp1.affine_splitk_scratch].enabled);
+            try testing.expectEqual(pc.fast_caps.oq4e_joined_gdn_m1, sp1.plan.slots[sp1.gdn_qkvab_m1].enabled);
+            try testing.expectEqual(pc.fast_caps.oq4e_joined_attn_m1, sp1.plan.slots[sp1.attn_qkvi_m1].enabled);
+            if (pc.fast_caps.oq4e_joined_gdn_m1) {
+                try testing.expectEqual(@as(u64, Oq4eJoinedM1Policy.GDN_TOTAL_ROWS * 2), sp1.plan.slots[sp1.gdn_qkvab_m1].elemBytes());
+                try testing.expectEqual(PHASE_GDN, sp1.plan.slots[sp1.gdn_qkvab_m1].phase);
+            }
+            if (pc.fast_caps.oq4e_joined_attn_m1) {
+                try testing.expectEqual(@as(u64, Oq4eJoinedM1Policy.ATTN_TOTAL_ROWS * 2), sp1.plan.slots[sp1.attn_qkvi_m1].elemBytes());
+                try testing.expectEqual(PHASE_ATTN, sp1.plan.slots[sp1.attn_qkvi_m1].phase);
+            }
+            if (pc.active_route == .oq4e) {
+                var unjoined_spec = base_spec;
+                unjoined_spec.fast_caps.oq4e_joined_gdn_m1 = false;
+                unjoined_spec.fast_caps.oq4e_joined_attn_m1 = false;
+                const sp_unjoined = buildScratchBufferPlan(unjoined_spec);
+                try testing.expect(!sp_unjoined.plan.slots[sp_unjoined.gdn_qkvab_m1].enabled);
+                try testing.expect(!sp_unjoined.plan.slots[sp_unjoined.attn_qkvi_m1].enabled);
+            }
         }
 
         // 2. M=2..16 read-only tree_verify: 0 bytes for all 8 QSA prefill KV slots across 16K & 128K;
-        //    affine_splitk_scratch enabled iff oQ4e (M >= 2).
+        //    affine_splitk_scratch enabled iff oQ4e (M >= 2); M=1 joined buffers always disabled for M >= 2.
         for ([_]u32{ 4096, 32768 }) |nb_ctx| {
             var m_v: u32 = 2;
             while (m_v <= 16) : (m_v += 1) {
@@ -13701,6 +13887,8 @@ test "forward_dataflow: StepScratchPlan eliminates dead QSA prefill KV & M=1 spl
                 v_spec.qsa_nb = nb_ctx;
                 const spv = buildScratchBufferPlan(v_spec);
                 try testing.expectEqual(@as(u64, 0), prefill_qsa_slot_ids.bytes(&spv));
+                try testing.expect(!spv.plan.slots[spv.gdn_qkvab_m1].enabled);
+                try testing.expect(!spv.plan.slots[spv.attn_qkvi_m1].enabled);
                 const sk_slot = spv.plan.slots[spv.affine_splitk_scratch];
                 try testing.expectEqual(pc.active_route == .oq4e, sk_slot.enabled);
                 if (pc.active_route == .oq4e) {

@@ -329,7 +329,7 @@ test "row invariance: dense attention, one row with .mlx against a linear verify
             };
         }
     }
-    same_order.finish() catch {};
+    try same_order.finish();
     try served.finish();
 }
 
