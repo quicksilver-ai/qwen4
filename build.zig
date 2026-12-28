@@ -1233,6 +1233,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(mtp_lazy_parity_test, .{}).step);
     b.step("gpu-rdna-producer-domain-compile", "Build gpu-rdna-producer-domain without running it").dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     b.step("gpu-rdna-row-invariance-compile", "Build gpu-rdna-row-invariance without running it").dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);

@@ -763,6 +763,53 @@ test "spec_decode: QuickDraftSession drives quickdraft BatchDraftPool + MtpContr
     }
 }
 
+/// Single-owner stateless linear greedy verification wrapping `quickdraft.verifyGreedyWithOptions`.
+/// Used by `MetalExecutor` (to check host vs GPU verdict agreement before keeping a lazy draft)
+/// and tests, ensuring one owner for the greedy accept/EOS/bonus rule.
+pub fn verifyLinearGreedy(
+    root_token: u32,
+    draft_tokens: []const u32,
+    target_argmax: []const u32,
+    eos_tokens: []const u32,
+) quickdraft.VerifyError!VerifiedRound {
+    const m_len: usize = 1 + draft_tokens.len;
+    if (draft_tokens.len == 0 or m_len > MAX_VERIFY_TOKENS or target_argmax.len < m_len) {
+        return quickdraft.VerifyError.InvalidShape;
+    }
+    var d_i32: [MAX_DRAFT_TOKENS]i32 = @splat(0);
+    for (draft_tokens, 0..) |t, i| d_i32[i] = @intCast(t);
+    const tree = quickdraft.TreeDraft.fromLinearDraft(@intCast(root_token), d_i32[0..draft_tokens.len]) catch
+        return quickdraft.VerifyError.InvalidShape;
+
+    var tgt_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
+    for (0..m_len) |i| tgt_i32[i] = @intCast(target_argmax[i]);
+    var eos_buf: [64]i32 = @splat(0);
+    const n_eos = @min(eos_tokens.len, eos_buf.len);
+    for (0..n_eos) |i| eos_buf[i] = @intCast(eos_tokens[i]);
+
+    const vr = try quickdraft.verifyGreedyWithOptions(
+        &tree,
+        tgt_i32[0..m_len],
+        .{ .eos_tokens = eos_buf[0..n_eos] },
+    );
+    var out: VerifiedRound = .{
+        .raw = vr,
+        .accepted = @intCast(vr.draftAcceptedCount()),
+        .k_commit = @intCast(vr.kvCommitLen()),
+        .bonus_token = @intCast(vr.bonus_token),
+        .stopped_on_eos = vr.stopped_on_eos,
+        .emitted_len = vr.emitted_len,
+    };
+    for (vr.acceptedNodes(), 0..) |node_idx, i| {
+        out.accepted_path[i] = node_idx;
+        out.committed_tokens[i] = if (node_idx == 0) root_token else draft_tokens[node_idx - 1];
+    }
+    for (0..vr.emitted_len) |i| {
+        out.emitted[i] = @intCast(vr.emitted_tokens[i]);
+    }
+    return out;
+}
+
 test "spec_decode: DFlash2TapSpec capturesLayer honors layer_shift (+1 default vs 0)" {
     const testing = std.testing;
     var tap: DFlash2TapSpec = .{

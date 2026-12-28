@@ -3034,7 +3034,6 @@ pub fn encodeMtpCommitFromLazy(
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
     offs_host: ?qs.Tensor,
-    weights: *const model_weights.LoadedQwen4Weights,
     mtp_w: *const model_weights.MtpTensorBlock,
     cfg: config.Config,
     mtp_st: *const spec_decode.MtpSlotState,
@@ -3042,7 +3041,6 @@ pub fn encodeMtpCommitFromLazy(
     accepted: u32,
     base_pos: u32,
 ) MtpError!spec_decode.MtpCursorState {
-    _ = weights;
     var cur = mtp_st.cursorState();
     const k_commit: u32 = accepted + 1;
     const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);

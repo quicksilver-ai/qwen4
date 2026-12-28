@@ -1979,7 +1979,7 @@ fn validateQsaQNormRopeDevDims(
     s: QsaQNormRopeDevScalars,
 ) op_contract.Error!op_contract.Need(QsaQNormRopeDevArg, void) {
     if (s.n_heads == 0 or s.n_heads > 16) return error.InvalidShape;
-    if (s.rope_dims != 0 and s.rope_dims != 64 and s.rope_dims != 128) return error.InvalidShape;
+    if (s.rope_dims != 64) return error.InvalidShape;
     if (!std.math.isFinite(s.eps) or s.eps < 0.0) return error.InvalidShape;
     if (!std.math.isFinite(s.rope_theta) or s.rope_theta <= 0.0) return error.InvalidShape;
     const q_elems = try op_contract.checkedMulU64(s.n_heads, 128);
@@ -3069,6 +3069,10 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
 
         var bad_rd = sc_ok;
         bad_rd.rope_dims = 32;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_Q_NORM_ROPE_DEV_CONTRACT, .metal, &facts_ok, bad_rd));
+        bad_rd.rope_dims = 0;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_Q_NORM_ROPE_DEV_CONTRACT, .metal, &facts_ok, bad_rd));
+        bad_rd.rope_dims = 128;
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_Q_NORM_ROPE_DEV_CONTRACT, .metal, &facts_ok, bad_rd));
 
         var bad_alias = facts_ok;
