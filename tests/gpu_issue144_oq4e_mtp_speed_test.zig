@@ -1229,6 +1229,20 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
 }
 
 test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity, stop-token, and cancel safety" {
+    try runFusedMtpEngineE2e(.resident);
+}
+
+test "GPU E2E: MTP drafts with a cached PLE table give the plain text, with stop-token and cancel safety" {
+    try runFusedMtpEngineE2e(.cached);
+}
+
+fn runFusedMtpEngineE2e(ple_mode: qwen4.ple_storage.PleMode) !void {
+    // A cached table needs the drafts on the host, so its rounds check them in a second command buffer.
+    const one_sync = ple_mode == .resident;
+    const options_json: []const u8 = switch (ple_mode) {
+        .resident => "{\"route\":\"oq4e\",\"prefill_chunk\":512,\"ple_mode\":\"resident\"}",
+        .cached => "{\"route\":\"oq4e\",\"prefill_chunk\":512,\"ple_mode\":\"cached\",\"ple_cache_mb\":1}",
+    };
     const io = std.Io.Threaded.global_single_threaded.io();
     var probe_ctx = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
@@ -1277,7 +1291,7 @@ test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity
         .max_concurrent = 1,
         .memory_budget = 4 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":512}"),
+        .options_json = qwen4.vtable.Str.of(options_json),
         .host = &host,
     };
 
@@ -1355,7 +1369,7 @@ test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity
     try testing.expectEqual(@as(usize, 12), c_spec.len);
     try testing.expect(c_spec.drafted > 0);
     try testing.expect(qwen4.engine_entry.lastFusedCommitDraftRoundsForTest(eh) > 0);
-    try testing.expect(qwen4.engine_entry.lastFusedMtpVerifyConsumedRoundsForTest(eh) > 0);
+    try testing.expectEqual(one_sync, qwen4.engine_entry.lastFusedMtpVerifyConsumedRoundsForTest(eh) > 0);
     try testing.expectEqualSlices(u32, c_plain.toks[0..12], c_spec.toks[0..12]);
 
     // 2b. Sparse (> 2051) prompt (`plen = 2060`): proves #150 lifted cap + fused `commitAndDraftNextMtp`
@@ -1391,7 +1405,7 @@ test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity
     try testing.expectEqual(@as(usize, 12), c_sp_spec.len);
     try testing.expect(c_sp_spec.drafted > 0);
     try testing.expect(qwen4.engine_entry.lastFusedCommitDraftRoundsForTest(eh) > 0);
-    try testing.expect(qwen4.engine_entry.lastFusedMtpVerifyConsumedRoundsForTest(eh) > 0);
+    try testing.expectEqual(one_sync, qwen4.engine_entry.lastFusedMtpVerifyConsumedRoundsForTest(eh) > 0);
     try testing.expectEqualSlices(u32, c_sp_plain.toks[0..12], c_sp_spec.toks[0..12]);
     if (qwen4.engine_entry.mtpChainedScratchStatsForTest(eh)) |sc_stats| {
         try testing.expect(sc_stats.observed_high_water > 0);
@@ -1464,7 +1478,7 @@ test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity
     try testing.expectEqual(qwen4.engine_entry.Reason.length, c_after.reason);
     try testing.expectEqual(@as(usize, 12), c_after.len);
     try testing.expect(qwen4.engine_entry.lastFusedCommitDraftRoundsForTest(eh) > 0);
-    try testing.expect(qwen4.engine_entry.lastFusedMtpVerifyConsumedRoundsForTest(eh) > 0);
+    try testing.expectEqual(one_sync, qwen4.engine_entry.lastFusedMtpVerifyConsumedRoundsForTest(eh) > 0);
     try testing.expectEqualSlices(u32, c_plain.toks[0..12], c_after.toks[0..12]);
 }
 
