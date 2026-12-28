@@ -2262,6 +2262,10 @@ pub const MetalExecutor = struct {
         var gdn_dims: ?GdnDims = null;
         for (weights.layers, 0..) |lw, li| {
             sh_inter = linearOutDim(lw.moe.shared_gate);
+            if (forward_dataflow.unifiedMoePackFault(&lw.moe, resolved_cfg, @intCast(sh_inter))) |why| {
+                model_weights.Refusal.setOpt(refusal_out, "layer {d}: {s}", .{ li, why });
+                return error.UnsupportedLinearLayout;
+            }
             if (lw.ple) |pw| {
                 has_ple_layer = true;
                 ple_k_size = @intCast(pw.conv_w.shape[1]);
