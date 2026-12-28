@@ -82,7 +82,7 @@ Measured with the public files of the table in [Get a model pack](#get-a-model-p
 
 On other Macs, the engine reads the prompt in chunks of 512 tokens, its default, so prompts take longer to read. These Macs are not measured yet.
 
-Smaller Macs: the engine can leave the n-gram table on disk and read only the rows that a prompt needs. With HINT4L, this takes about 25 GiB instead of about 36. It reads prompts about 19 % more slowly, and it writes about 6 % more slowly without drafts and about 2 % more slowly with them (rows "table on disk"). By default the engine keeps the table in memory only if it fits. To leave it on disk in any case, add `--engine-options '{"ple_mode":"cached"}'` (see `ple_mode` in [Engine Options](#engine-options-serveengine_options----engine-options)).
+Smaller Macs: the engine can leave the n-gram table on disk and read only the rows that a prompt needs. With HINT4L, this takes about 25 GiB instead of about 36. It reads prompts about 19 % more slowly, and it writes about 6 % more slowly without drafts and about 2 % more slowly with them (rows "table on disk"). The engine reads the table through the file cache of macOS. On the measured Mac, with 512 GB, most of the 12 GB table probably stayed in that cache. A Mac with less memory reads more of it from its SSD and can be slower than these rows. The peak memory in the table does not count the file cache. By default the engine keeps the table in memory only if it fits. To leave it on disk in any case, add `--engine-options '{"ple_mode":"cached"}'` (see `ple_mode` in [Engine Options](#engine-options-serveengine_options----engine-options)).
 
 ## Architecture
 
