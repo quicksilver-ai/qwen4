@@ -16,6 +16,7 @@ const route_mod = @import("route.zig");
 const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const round_costs = @import("shared/round_costs.zig");
 const suppress = @import("shared/suppress.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const pack_fs = @import("shared/pack_fs.zig");
@@ -1975,6 +1976,7 @@ pub const Qwen4EngineRuntime = struct {
                                 // to `.draft` rounds and `copy_max_drafts` to `.copy` rounds independently.
                                 .max = 0,
                             },
+                            .draft_tie = round_costs.DRAFT_TIE,
                             .copy_rule = .mtp_lookup,
                             .copy_min_suffix = spec_decode.quickdraft.lookup.STRONG_SUFFIX,
                             .copy_max_drafts = effective_copy_max,

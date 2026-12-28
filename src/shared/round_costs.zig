@@ -15,6 +15,10 @@ const MAX_DRAFTS = quickdraft.rounds.MAX_DRAFTS;
 
 pub const Attention = enum { dense, sparse };
 
+/// The `draft_tie` of MTP requests: the number of drafts with the best rate, without quickdraft's 2 % in favor
+/// of fewer drafts. That margin is for startup times alone, and here served rounds correct them.
+pub const DRAFT_TIE: f32 = 0;
+
 /// Builds a `RoundLadder` via `quickdraft.rounds.Timing.ladder()`, delegating `drafts[0]`
 /// derivation (`copies[0] + max(min_k(drafts[k] - copies[k]), 0)`) and non-finite refusal to
 /// `quickdraft` as single owner. Supports decoupled `copy_block >= draft_block` so prompt-copy
@@ -616,6 +620,30 @@ test "round_costs: CopyRule.mtp_lookup selects 7-draft .copy above MTP block=4, 
     const p_mtp = try rs_nomatch.planRound();
     try testing.expect(p_mtp == .draft);
     try testing.expect(p_mtp.draft.cap <= 4);
+}
+
+test "round_costs: DRAFT_TIE takes the fourth draft when it is 1 % faster, quickdraft's default does not" {
+    // At the prior of 0.9, 4 drafts give 4.0951 tokens in 11.79 ms and 3 drafts 3.439 in 10 ms.
+    var drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (drafts[1..5], [_]f32{ 8, 9, 10, 11.79 }) |*d, ms| d.* = ms;
+    var copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (copies[0..5], [_]f32{ 6, 7, 8, 9, 10.1 }) |*c, ms| c.* = ms;
+
+    for ([_]f32{ DRAFT_TIE, quickdraft.rounds.ROW_TIE }, [_]u32{ 4, 3 }) |tie, want| {
+        var rs = try quickdraft.RoundSession.init(testing.allocator, .{
+            .prompt_len = 4,
+            .max_tokens = 64,
+            .context_window = 256,
+            .raw_block = 5,
+            .first_token = 7,
+            .ladder = buildLadder(6, copies, drafts, 4).?,
+            .copy_rule = .mtp_lookup,
+            .draft_tie = tie,
+        });
+        defer rs.deinit();
+        const plan = try rs.planRound();
+        try testing.expectEqual(want, plan.draft.cap);
+    }
 }
 
 test "round_costs: V1 (min_suffix=16) refuses 15-token suffix, starts 7-draft .copy at 16, and keeps Passage rename tracking" {
