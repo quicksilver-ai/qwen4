@@ -463,7 +463,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
                     .prefill,
                     tok_buf[0..m_usize],
                     &slot,
-                    false,
+                    .none,
                     &tel,
                 );
                 _ = try step.commitAndWait();
@@ -567,7 +567,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
                     .prefill,
                     tok_buf[0..m_usize],
                     &slot,
-                    false,
+                    .none,
                     &tel,
                 );
                 _ = try step.commitAndWait();

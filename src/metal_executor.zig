@@ -501,12 +501,14 @@ pub fn warmModelFixedFcPipelines(
     if (weights.lm_head == .hint8) {
         const n_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[0]);
         const k_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[1]);
-        if (turbonax_nax_int8.dispatch.isServedLmHeadPair(1, n_lm, k_lm, .bfloat16)) {
-            try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = 1, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
-        }
-        // F32 GEMV (`bm9..bm12`) is retired (`#201`); `linear_dispatch` chunks F32 rows at `<= 8`.
+        // Single-owner `isServedLmHeadPair` drives both `.bfloat16` and `.float32` LM-head prewarm
+        // (`bm=1..MAX_COMPILED_F32_BM`). F32 GEMV (`bm9..bm12`) is retired (`#201`); `linear_dispatch`
+        // chunks large-N LM-head rows at `<= 8`.
         var bm: u32 = 1;
-        while (bm <= 8) : (bm += 1) {
+        while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM) : (bm += 1) {
+            if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .bfloat16)) {
+                try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
+            }
             if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .float32)) {
                 try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .float32 } });
             }
@@ -4206,16 +4208,15 @@ pub const MetalExecutor = struct {
             .decode_batch,
             null,
             sl_view,
-            true,
+            .bf16_only,
             telemetry,
         );
 
         step.enc.memoryBarrierBuffers();
-        const vocab: i32 = @intCast(self.cfg.vocab_size);
-        const logits_m = try forward_dataflow.viewAs(sl_view.logits_f32, &.{ meta.lm_rows, vocab }, .float32);
+        const logits_bf16 = meta.logits_bf16 orelse return error.InvalidShape;
         const out_idx_2d = try forward_dataflow.viewAs(pp.tok_id[buf_idx], &.{ 1, 1 }, .int32);
-        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(self.ctx.dev, &self.ctx.pipelines, &step.enc, .{
-            .logits = logits_m,
+        _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(self.ctx.dev, &self.ctx.pipelines, &step.enc, .{
+            .logits = logits_bf16,
             .part_val = tk_part_val,
             .part_idx = tk_part_idx,
             .out_val = pp.tok_val[buf_idx],
@@ -5001,21 +5002,14 @@ pub const MetalExecutor = struct {
             .tree_verify,
             null,
             sl,
-            true,
+            .bf16_only,
             telemetry,
         );
-        // 3c. GPU Argmax + NaN/Inf check across all `1 + cap` BF16-rounded verify logit rows.
+        // 3c. GPU Argmax + NaN/Inf check directly over exact BF16 verify logit rows (`uint4` scan).
         enc.memoryBarrierBuffers();
-        var logits_m = try qs.Tensor.initContiguous(
-            sl.logits_f32.mtlBuf(),
-            sl.logits_f32.byteOffset(),
-            sl.logits_f32.hostPtr(),
-            &.{ @intCast(m_verify), vocab },
-            .float32,
-        );
-        logits_m.owner = sl.logits_f32.owner;
-        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-            .logits = logits_m,
+        const logits_bf16 = meta.logits_bf16 orelse return error.InvalidShape;
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteBf16(self.ctx.dev, &self.ctx.pipelines, enc, .{
+            .logits = logits_bf16,
             .part_val = part_val,
             .part_idx = part_idx,
             .out_ids = verify_argmax_gpu,
@@ -5411,6 +5405,7 @@ pub const MetalExecutor = struct {
         errdefer step.abort();
         var enc = &step.enc;
 
+        const lm_mode: forward_dataflow.LmHeadOutputMode = if (out_verify_logits != null) .f32_host else .bf16_only;
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             self.fcCache(),
@@ -5426,41 +5421,67 @@ pub const MetalExecutor = struct {
             .tree_verify,
             tree.tokens[0..m_verify],
             sl,
-            true,
+            lm_mode,
             telemetry,
         );
         if (meta.prof_split_active) enc = &step.enc;
 
         if (!meta.prof_split_active) enc.memoryBarrierBuffers();
-        var logits_m = try qs.Tensor.initContiguous(
-            sl.logits_f32.mtlBuf(),
-            sl.logits_f32.byteOffset(),
-            sl.logits_f32.hostPtr(),
-            &.{ @intCast(m_verify), vocab },
-            .float32,
-        );
-        logits_m.owner = sl.logits_f32.owner;
-        if (out_verify_topk) |tk| {
-            _ = try qwen4_model.dispatch.encodeTopKFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                .logits = logits_m,
-                .part_val = part_val.?,
-                .part_idx = part_idx.?,
-                .out_val = tk_out_val.?,
-                .out_idx = tk_out_idx.?,
-                .nonfinite_flag = nonfinite_flag,
-                .k_req = tk.k_req,
-                .suppress_mask = self.weights.suppressMaskGpuOpt(),
-            });
+        if (lm_mode == .bf16_only) {
+            const logits_bf16 = meta.logits_bf16 orelse return error.InvalidShape;
+            if (out_verify_topk) |tk| {
+                _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .logits = logits_bf16,
+                    .part_val = part_val.?,
+                    .part_idx = part_idx.?,
+                    .out_val = tk_out_val.?,
+                    .out_idx = tk_out_idx.?,
+                    .nonfinite_flag = nonfinite_flag,
+                    .k_req = tk.k_req,
+                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
+                });
+            } else {
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteBf16(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .logits = logits_bf16,
+                    .part_val = part_val.?,
+                    .part_idx = part_idx.?,
+                    .out_ids = verify_argmax_gpu.?,
+                    .nonfinite_flag = nonfinite_flag,
+                    .dst_offset = 0,
+                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
+                });
+            }
         } else {
-            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                .logits = logits_m,
-                .part_val = part_val.?,
-                .part_idx = part_idx.?,
-                .out_ids = verify_argmax_gpu.?,
-                .nonfinite_flag = nonfinite_flag,
-                .dst_offset = 0,
-                .suppress_mask = self.weights.suppressMaskGpuOpt(),
-            });
+            var logits_m = try qs.Tensor.initContiguous(
+                sl.logits_f32.mtlBuf(),
+                sl.logits_f32.byteOffset(),
+                sl.logits_f32.hostPtr(),
+                &.{ @intCast(m_verify), vocab },
+                .float32,
+            );
+            logits_m.owner = sl.logits_f32.owner;
+            if (out_verify_topk) |tk| {
+                _ = try qwen4_model.dispatch.encodeTopKFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .logits = logits_m,
+                    .part_val = part_val.?,
+                    .part_idx = part_idx.?,
+                    .out_val = tk_out_val.?,
+                    .out_idx = tk_out_idx.?,
+                    .nonfinite_flag = nonfinite_flag,
+                    .k_req = tk.k_req,
+                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
+                });
+            } else {
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .logits = logits_m,
+                    .part_val = part_val.?,
+                    .part_idx = part_idx.?,
+                    .out_ids = verify_argmax_gpu.?,
+                    .nonfinite_flag = nonfinite_flag,
+                    .dst_offset = 0,
+                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
+                });
+            }
         }
 
         const t_before_commit_ns = gpu_step.monotonicNowNs();
@@ -6878,7 +6899,6 @@ pub const MetalExecutor = struct {
 
             // Read-only target verify of Round `N+1` (`[1 + smv.n_draft]` rows) directly consuming
             // `smv.host.draft_ids_gpu` on GPU against exact post-commit cursors in `preview_sl`.
-            const m_verify: u32 = 1 + smv.n_draft;
             verify_meta_opt = try forward_dataflow.encodeForwardStepIntoEncoder(
                 dev,
                 fc_cache,
@@ -6894,20 +6914,13 @@ pub const MetalExecutor = struct {
                 .tree_verify,
                 null,
                 &preview_sl,
-                true,
+                .bf16_only,
                 telemetry,
             );
             enc.memoryBarrierBuffers();
-            var logits_m = try qs.Tensor.initContiguous(
-                sl.logits_f32.mtlBuf(),
-                sl.logits_f32.byteOffset(),
-                sl.logits_f32.hostPtr(),
-                &.{ @intCast(m_verify), vocab },
-                .float32,
-            );
-            logits_m.owner = sl.logits_f32.owner;
-            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache, enc, .{
-                .logits = logits_m,
+            const logits_bf16 = verify_meta_opt.?.logits_bf16 orelse return error.InvalidShape;
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteBf16(dev, pcache, enc, .{
+                .logits = logits_bf16,
                 .part_val = smv.host.part_val,
                 .part_idx = smv.host.part_idx,
                 .out_ids = smv.verify_argmax_gpu,

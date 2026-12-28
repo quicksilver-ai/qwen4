@@ -1156,21 +1156,22 @@ pub fn encodeOq4eFullAttnDenseSdpaAndOProj(
     _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, q8_spec);
 }
 
-/// Fused oQ4e Q6-G64 LM head (`1..16` rows) directly emitting BF16-rounded FP32 logits.
+/// Fused oQ4e Q6-G64 LM head (`1..16` rows) directly emitting either BF16 logits
+/// (`RowExactStoreBf16`) or BF16-rounded FP32 logits (`RowExactStoreF32`).
 pub fn encodeOq4eLmHeadDecode(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
     enc: *qs.Encoder,
     x_in: qs.Tensor,
     lm_head: model_weights.LinearTensor,
-    dst_logits_f32: qs.Tensor,
+    dst_logits: qs.Tensor,
 ) DataflowError!void {
     _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ6G64(dev, pcache, enc, .{
         .x_in = x_in,
         .w_q = lm_head.affine.w_q,
         .scales = lm_head.affine.scales,
         .biases = lm_head.affine.biases,
-        .y_out = dst_logits_f32,
+        .y_out = dst_logits,
     });
 }
 
@@ -5768,6 +5769,25 @@ pub fn encodeQ2LmHeadTopK(
     }
 }
 
+/// Encodes the served HINT8 direct-F32 LM head (`lm_rows > 1`) rounded into `logits_bf16`
+/// (`f32 -> bf16`) for GPU-only `.bf16_only` consumers (`encodeArgmaxFiniteBf16` /
+/// `encodeTopKFiniteBf16`), skipping the redundant `bf16 -> f32` cast and barrier.
+pub fn encodeHint8LmHeadDirectF32ToBf16(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    x: qs.Tensor,
+    lm_head: model_weights.LinearTensor,
+    scratch_logits_f32: qs.Tensor,
+    logits_bf16: qs.Tensor,
+    act_cache: *linear_dispatch.ActCache,
+    lin_ctx: linear_dispatch.LinearScratch,
+) DataflowError!void {
+    try linear_dispatch.encodeLinear(dev, pcache, enc, x, lm_head, scratch_logits_f32, act_cache, lin_ctx);
+    enc.memoryBarrierBuffers();
+    try qs_ops.ops.cast(dev, pcache.raw, enc, scratch_logits_f32, logits_bf16);
+}
+
 /// Encodes the served HINT8 direct-F32 LM head (`lm_rows > 1`) with BF16 logit rounding
 /// (`f32 -> bf16 -> f32`) so `M >= 2` matches `M = 1` plain decode (`bf16 -> f32`) bit-for-bit
 /// under one rounding rule across all row counts (`#84`).
@@ -5782,9 +5802,7 @@ pub fn encodeHint8LmHeadDirectF32Rounded(
     act_cache: *linear_dispatch.ActCache,
     lin_ctx: linear_dispatch.LinearScratch,
 ) DataflowError!void {
-    try linear_dispatch.encodeLinear(dev, pcache, enc, x, lm_head, dst_logits, act_cache, lin_ctx);
-    enc.memoryBarrierBuffers();
-    try qs_ops.ops.cast(dev, pcache.raw, enc, dst_logits, logits_bf16);
+    try encodeHint8LmHeadDirectF32ToBf16(dev, pcache, enc, x, lm_head, dst_logits, logits_bf16, act_cache, lin_ctx);
     enc.memoryBarrierBuffers();
     try qs_ops.ops.cast(dev, pcache.raw, enc, logits_bf16, dst_logits);
 }
@@ -5833,6 +5851,18 @@ pub const PreparedForwardStep = struct {
     tree_qsa_n_new: u32 = 0,
 };
 
+/// Selects which logit output buffer `encodeForwardStepIntoEncoder` / `encodeFinalLmHead` writes.
+/// - `.none`: skip Section 7 LM head (`emit_logits == false`).
+/// - `.bf16_only`: write exact BF16 logits into `prep.sc.logits_bf16` (exposed as `meta.logits_bf16`)
+///   for GPU-only consumers (`encodeArgmaxFiniteBf16` / `encodeTopKFiniteBf16`), eliminating
+///   redundant `bf16 -> f32` full-vocab casts with 0-ULP bit-exact parity.
+/// - `.f32_host`: write BF16-rounded FP32 logits into `slot_state.logits_f32` for host consumers.
+pub const LmHeadOutputMode = enum {
+    none,
+    bf16_only,
+    f32_host,
+};
+
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
 /// `MetalExecutor.runGreedySpeculativeRound`) can finalize slot/capture state after `commitAndWait`.
 pub const EncodedForwardMeta = struct {
@@ -5849,6 +5879,8 @@ pub const EncodedForwardMeta = struct {
     pending_qsa_q_len: [128]u32 = @splat(0),
     full_idx: usize = 0,
     lm_rows: i32 = 0,
+    /// Exact BF16 logits `[lm_rows, vocab]` from `prep.sc.logits_bf16` when `lm_mode == .bf16_only`.
+    logits_bf16: ?qs.Tensor = null,
     prof_split_active: bool = false,
     prof_trunk_gpu_ms: f64 = 0.0,
     prof_lm_gpu_ms: f64 = 0.0,
@@ -6560,9 +6592,10 @@ pub fn encodeForwardStepIntoEncoder(
     regime: forward_plan.ExecRegime,
     tokens_opt: ?[]const u32,
     slot_state: *SlotDataflowState,
-    emit_logits: bool,
+    lm_mode: LmHeadOutputMode,
     telemetry: *telemetry_mod.CallTelemetry,
 ) DataflowError!EncodedForwardMeta {
+    const emit_logits = lm_mode != .none;
     // Async CB pipelining (`flushAsync`) and LM-split profiling replace `step_opt.enc` in place,
     // so `enc` MUST alias `&step_opt.enc` whenever `step_opt` is provided.
     if (step_opt) |stp| {
@@ -6807,9 +6840,9 @@ pub fn encodeForwardStepIntoEncoder(
         }
     }
 
-    // 7. Final Hyper-Connection Mixer + LM Head (`emit_logits == true`).
+    // 7. Final Hyper-Connection Mixer + LM Head (`lm_mode != .none`).
     const lm_res: FinalLmHeadResult = if (emit_logits)
-        try encodeFinalLmHead(&bctx, &st, ctx_opt, step_opt, prof_lm_split)
+        try encodeFinalLmHead(&bctx, &st, ctx_opt, step_opt, prof_lm_split, lm_mode)
     else
         .{};
 
@@ -6873,6 +6906,7 @@ pub fn encodeForwardStepIntoEncoder(
         .pending_qsa_q_len = st.pending_qsa_q_len,
         .full_idx = st.full_idx,
         .lm_rows = lm_rows,
+        .logits_bf16 = lm_res.logits_bf16,
         .prof_split_active = lm_res.prof_split_active,
         .prof_trunk_gpu_ms = lm_res.prof_trunk_gpu_ms,
         .prof_lm_gpu_ms = lm_res.prof_lm_gpu_ms,
@@ -6982,6 +7016,7 @@ const LayerUnpackOverlap = struct {
 };
 
 const FinalLmHeadResult = struct {
+    logits_bf16: ?qs.Tensor = null,
     prof_split_active: bool = false,
     prof_trunk_gpu_ms: f64 = 0.0,
     prof_lm_gpu_ms: f64 = 0.0,
@@ -10748,7 +10783,9 @@ fn encodeFinalLmHead(
     ctx_opt: ?*qs.Context,
     step_opt: ?*gpu_step.StepScope,
     prof_lm_split: bool,
+    lm_mode: LmHeadOutputMode,
 ) DataflowError!FinalLmHeadResult {
+    if (lm_mode == .none) return error.InvalidShape;
     const dev = bctx.dev;
     const pcache = bctx.pcache;
     const enc = bctx.enc;
@@ -10853,26 +10890,66 @@ fn encodeFinalLmHead(
     }
     {
         var lm_cache: linear_dispatch.ActCache = .{};
-        const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-        // Match `M = 1` BF16 logit rounding across every `M >= 2` step (`#84`): direct F32
-        // served HINT8 LM-head rounds through `bfloat16` (`f32 -> bf16 -> f32`) with no Q2 path.
-        const lm_direct_f32 = lm_rows > 1 and
-            weights.lm_head == .hint8 and
-            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
-            turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
-        const oq4e_q6_direct_f32 = profile.lm_head_kind == .oq4e_q6_g64 and
+        const logits_bf16_t = logits_bf16 orelse return error.InvalidShape;
+        const n_lm: u32 = @intCast(vocab);
+        const lm_rows_u32: u32 = @intCast(lm_rows);
+        const lm_chunk_m: u32 = @min(lm_rows_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM);
+        const oq4e_q6_direct = profile.lm_head_kind == .oq4e_q6_g64 and
             lm_rows >= 1 and lm_rows <= 16 and
             model_weights.isAffineQ6G64(weights.lm_head) and
             h_u32 >= 256 and @mod(h_u32, 256) == 0;
-        res.prof_lm_direct_f32 = lm_direct_f32 or oq4e_q6_direct_f32;
-        if (oq4e_q6_direct_f32) {
-            try encodeOq4eLmHeadDecode(dev, pcache.raw, lm_enc, mix_final, weights.lm_head, dst_logits);
-        } else if (lm_direct_f32) {
-            try encodeHint8LmHeadDirectF32Rounded(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16.?, &lm_cache, lin_final);
-        } else {
-            try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
-            lm_enc.memoryBarrierBuffers();
-            try qs_ops.ops.cast(dev, pcache.raw, lm_enc, logits_bf16.?, dst_logits);
+        // Single-owner `isServedLmHeadPair(..., .bfloat16)` governs direct BF16 HINT8/HINT4L LM head:
+        // active for `M=1` on trunk today and lights up `M=1..8` (+ chunked `9..12`) automatically
+        // once `turbonax` widens `isServedLmHeadPair(..., .bfloat16)`.
+        const hint8_bf16_served = weights.lm_head == .hint8 and
+            lm_rows >= 1 and
+            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
+            turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .bfloat16);
+        const hint8_f32_served = !hint8_bf16_served and
+            lm_rows > 1 and
+            weights.lm_head == .hint8 and
+            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
+            turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32);
+
+        switch (lm_mode) {
+            .bf16_only => {
+                if (oq4e_q6_direct) {
+                    try encodeOq4eLmHeadDecode(dev, pcache.raw, lm_enc, mix_final, weights.lm_head, logits_bf16_t);
+                    res.prof_lm_direct_f32 = false;
+                } else if (hint8_bf16_served) {
+                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
+                    res.prof_lm_direct_f32 = false;
+                } else if (hint8_f32_served) {
+                    const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
+                    try encodeHint8LmHeadDirectF32ToBf16(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
+                    res.prof_lm_direct_f32 = true;
+                } else {
+                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
+                    res.prof_lm_direct_f32 = false;
+                }
+                res.logits_bf16 = logits_bf16_t;
+            },
+            .f32_host => {
+                const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
+                if (oq4e_q6_direct) {
+                    try encodeOq4eLmHeadDecode(dev, pcache.raw, lm_enc, mix_final, weights.lm_head, dst_logits);
+                    res.prof_lm_direct_f32 = true;
+                } else if (hint8_bf16_served) {
+                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
+                    lm_enc.memoryBarrierBuffers();
+                    try qs_ops.ops.cast(dev, pcache.raw, lm_enc, logits_bf16_t, dst_logits);
+                    res.prof_lm_direct_f32 = false;
+                } else if (hint8_f32_served) {
+                    try encodeHint8LmHeadDirectF32Rounded(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
+                    res.prof_lm_direct_f32 = true;
+                } else {
+                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
+                    lm_enc.memoryBarrierBuffers();
+                    try qs_ops.ops.cast(dev, pcache.raw, lm_enc, logits_bf16_t, dst_logits);
+                    res.prof_lm_direct_f32 = false;
+                }
+            },
+            .none => return error.InvalidShape,
         }
     }
     if (do_lm_split) {
@@ -10961,7 +11038,7 @@ pub fn executePrefillAllLogits(
         .prefill,
         tokens,
         slot_state,
-        false,
+        .none,
         telemetry,
     );
     const t_before_commit_ns = gpu_step.monotonicNowNs();
@@ -11307,6 +11384,12 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
     var step = try gpu_step.StepScope.begin(ctx, scratch);
     step.track_inflight = track_inflight;
     errdefer step.abort();
+    const lm_mode: LmHeadOutputMode = if (!emit_logits)
+        .none
+    else if (topk_out_opt != null)
+        .bf16_only
+    else
+        .f32_host;
     const meta = try encodeForwardStepIntoEncoder(
         ctx.dev,
         fc_ctx.cache(),
@@ -11322,22 +11405,15 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         regime,
         eff_tokens,
         slot_state,
-        emit_logits,
+        lm_mode,
         telemetry,
     );
 
     if (topk_out_opt) |tk| {
         step.enc.memoryBarrierBuffers();
-        var logits_m = try qs.Tensor.initContiguous(
-            slot_state.logits_f32.mtlBuf(),
-            slot_state.logits_f32.byteOffset(),
-            slot_state.logits_f32.hostPtr(),
-            &.{ meta.lm_rows, vocab },
-            .float32,
-        );
-        logits_m.owner = slot_state.logits_f32.owner;
-        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &step.enc, .{
-            .logits = logits_m,
+        const logits_bf16 = meta.logits_bf16 orelse return error.InvalidShape;
+        _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &step.enc, .{
+            .logits = logits_bf16,
             .part_val = tk_part_val.?,
             .part_idx = tk_part_idx.?,
             .out_val = tk_out_val.?,
