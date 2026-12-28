@@ -319,7 +319,7 @@ fn fillRandom(r: std.Random, t: qs.Tensor) void {
     r.bytes(t.hostSlice(u8).?);
 }
 
-/// The buffers of `sl` and `ds` that a turn must get back, with the active GDN buffers.
+/// The buffers of `sl` and `ds` that a turn must get back, with the active GDN and PLE buffers.
 fn copiedBuffers(a: std.mem.Allocator, sl: *const exec.SlotGpuState, ds: *const drafter_dflash2.DFlash2SlotState) ![]const qs.Tensor {
     var out: std.ArrayList(qs.Tensor) = .empty;
     for (sl.gdn_states, 0..) |st, gi| {
@@ -328,7 +328,7 @@ fn copiedBuffers(a: std.mem.Allocator, sl: *const exec.SlotGpuState, ds: *const 
         try out.append(a, if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi]);
     }
     try out.appendSlice(a, sl.qsa_k_raw_tails);
-    try out.append(a, sl.ple_conv_state.?);
+    try out.append(a, sl.activePleConvState().?);
     try out.append(a, sl.mtp.?.last_stream);
     try out.append(a, sl.mtp.?.qsa_k_raw_tail);
     try out.appendSlice(a, ds.k_rings);
@@ -403,8 +403,9 @@ test "#80: the copy holds every buffer and length of a slot" {
 
     var rng = std.Random.DefaultPrng.init(80);
     const r = rng.random();
-    // Layers 0 and 2 have their state in the first buffer, layer 1 in the other one.
+    // Layers 0 and 2 have their state in the first buffer, layer 1 and the PLE history in the other one.
     sl.gdn_buf_idx[1] = 1;
+    sl.ple_conv_buf_idx = 1;
     sl.kv_pos = 23;
     @memcpy(sl.qsa_k_tail_lens, &[_]u32{ 3, 3 });
     @memcpy(sl.qsa_nb_cached, &[_]u32{ 5, 5 });
@@ -522,6 +523,12 @@ const Slots = struct {
         return a.dupe(u8, std.mem.sliceAsBytes(row.?));
     }
 
+    fn memory(self: *Slots) qwen4.vtable.Memory {
+        var out: qwen4.vtable.Memory = .{};
+        self.vt.memory_stats.?(self.handle, &out);
+        return out;
+    }
+
     fn end(self: *Slots, turn: Turn, keep: bool) void {
         self.vt.free_slot.?(self.handle, turn.slot, @intFromBool(keep), 0);
     }
@@ -619,14 +626,24 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
             try testing.expect(last_state.dirty);
             // `trim` frees nothing while a turn runs, then the kept copy, once.
             const trim = on.vt.trim.?;
+            const kept_bytes = qwen4.vtable.executorForTest(on.handle).memory.bytes(.kept_turn);
+            try testing.expect(kept_bytes > 0);
             try testing.expectEqual(@as(u64, 0), trim(on.handle, 0));
+            try testing.expectEqual(kept_bytes, on.memory().cache);
             on.end(last, true);
             try testing.expect(!last_state.dirty and last_state.kv_pos == 0);
+            const held = on.memory();
             try testing.expect(trim(on.handle, 0) > H * @sizeOf(u32));
             try testing.expectEqual(@as(u64, 0), trim(on.handle, 0));
+            // The memory of the copy is gone from the statistics too, until the next copy.
+            try testing.expectEqual(@as(u64, 0), on.memory().cache);
+            try testing.expectEqual(held.active, on.memory().active);
+            try testing.expectEqual(on.load_bytes - kept_bytes, qwen4.vtable.allocatedGpuArenaBytesForTest(on.handle).?);
             const missed = try on.begin(talk.turn2, hint);
             try testing.expectEqual(@as(u32, 0), missed.cached);
             try testing.expectEqualSlices(u8, want, try on.prefill(a, missed, talk.turn2));
+            try testing.expectEqual(held, on.memory());
+            try testing.expectEqual(on.load_bytes, qwen4.vtable.allocatedGpuArenaBytesForTest(on.handle).?);
             on.end(missed, false);
         }
 

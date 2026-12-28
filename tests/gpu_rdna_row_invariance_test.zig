@@ -305,7 +305,6 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
         .options_json = opts_json,
         .context_window = 32768,
         .max_concurrent = 1,
-        .memory_budget_bytes = @as(u64, 112080) * 1024 * 1024,
     }, &cfg_diag);
     defer eng.close();
 

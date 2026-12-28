@@ -18,17 +18,18 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Single unified Quicksilver pin (main d430a27c, aligned 1:1 with turbonax Batch 15 #240).
+        // Single unified Quicksilver pin (main 913b4822: Batches 45-51 incl. #1905 quickgroup_catalog,
+        // #2017 op_contract element-size alignment, #2031 Passage copy; aligned 1:1 with turbonax Batch 19 #260).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#d430a27ce666aa0f5d4a937a037c6ed3dd2aec98",
-            .hash = "quicksilver-0.1.0-v3PSM2cmAQNBwpnAYwOtxHmYXWC8x8E0G8NkZtfSNaRy",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/913b4822ecdbef6cf9b0723df7ab985fb3aa82b6.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM19EBANTwnvocedzBrPMOG5gC6pz_Kq1YUm_H6o6",
         },
-        // Merged davidtai/turbonax Batch 16 on main (cd7bdd94509621e1983e08ba0e1a81ed5510ff2f:
-        // Batch 15 #240 [#212 oQ4e wins + F32 GDN gate, #237, Batch 14 #235/#236] + #243 HcL2 q8g64
-        // 4736 B SMEM / TG=256; aligned 1:1 with quicksilver d430a27c).
+        // Merged davidtai/turbonax Batch 20 (703a79f5cf24b6c16ec4be80475b96112bf17e49, tree of 20d0574a:
+        // #262 Q8-G64 M=1 r1_rps4, #263 direct BF16 LM-head GEMV BM in {1,4..8},
+        // #264 QsaPoolKPrepWithTailCore device-k_commit mode + dflash2 DEFAULT_ATTN_SPLIT_WANT).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#cd7bdd94509621e1983e08ba0e1a81ed5510ff2f",
-            .hash = "turbonax-0.1.0-1X9VxPtqowGmttn4tz256-HTZtOB3fsC7gphkGZsKoVc",
+            .url = "https://github.com/davidtai/turbonax/archive/703a79f5cf24b6c16ec4be80475b96112bf17e49.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxO6pqAEuyV-bDqdeRDxOj1_KZsTsCVfloyanvzC-",
         },
     },
 }

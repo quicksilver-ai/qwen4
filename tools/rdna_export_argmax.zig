@@ -5,7 +5,7 @@
 //! on hosts without `zig` installed.
 
 const std = @import("std");
-const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const out_path = args[1];
-    const unit = qs.metal_units.getFusion("qs_fus__llm_greedy_argmax_f32");
+    const unit = catalog.metal_units.getFusion("qs_fus__llm_greedy_argmax_f32");
     if (std.fs.path.dirname(out_path)) |dir| {
         if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(init.io, dir);
     }

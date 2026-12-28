@@ -105,11 +105,12 @@ qwen4/
 ├── src/
 │   ├── config.zig                     # Dual-pack config.json parser
 │   ├── route.zig                      # Fail-closed route resolver (auto / hint8 / oq4e)
-│   ├── engine.zig                     # Engine lifecycle, slot pool & memory budget enforcement
+│   ├── engine.zig                     # Engine lifecycle & slot pool
+│   ├── memory_plan.zig                # One list of all memory: load_bytes, budget check, arena sizes, memory_stats, context length
 │   ├── engine_entry.zig               # Exported `qs_engine_plugin_init_v2` own-thread runtime + quickdraft loop
 │   ├── metal_executor.zig             # Single-CB live Metal 4.0 executor, prefault & atomic 4-subsystem commit
 │   ├── vtable.zig                     # Exported copy-out C-ABI QsModelVtable (`qs_model_vtable_v3`)
-│   ├── kv_cache.zig                   # Exact per-slot KV / GDN / QSA byte accounting
+│   ├── kv_cache.zig                   # Counts of the GDN and full-attention layers
 │   ├── routes/
 │   │   ├── hint8/plan.zig             # HINT8 / HINT4L composable KGDAG layer bindings
 │   │   ├── oq4e/plan.zig              # BF16 affine composable KGDAG layer bindings

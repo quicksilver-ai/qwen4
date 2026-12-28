@@ -32,6 +32,9 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/q6_g64_to_q2_g64.qkh.hpp",
     "groups/qwen4_model/kernels/q2_top32_rerank_q6_g64.qkh.hpp",
     "groups/qwen4_model/kernels/mtp_oq4e_prep_qk.qkh.hpp",
+    "groups/qwen4_model/kernels/mtp_lazy_verdict.qkh.hpp",
+    "groups/qwen4_model/kernels/qsa_q_norm_rope_dev.qkh.hpp",
+    "groups/qwen4_model/kernels/spec_verify_greedy.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -59,6 +62,7 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = precompile_metal,
     });
     const qs_mod = qs_dep.module("quicksilver");
+    const catalog_mod = qs_dep.module("quickgroup_catalog");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
     const ops_host_mod = qs_dep.module("quickgroup_ops_host");
     const metal_cli_mod = qs_dep.module("metal_cli");
@@ -124,6 +128,7 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = false,
     });
     const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
+    const catalog_host_mod = qs_host_dep.module("quickgroup_catalog");
     const metal_cli_host_mod = qs_host_dep.module("metal_cli");
     const metal_verify_record_host_mod = qs_host_dep.module("metal_verify_record");
 
@@ -196,6 +201,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_catalog", .module = catalog_mod },
                 .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "fsopen", .module = fsopen_mod },
                 .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
@@ -219,6 +225,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = .Debug,
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "quickgroup_catalog", .module = catalog_mod },
                     .{ .name = "served_capture", .module = served_capture_mod },
                     .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                     .{ .name = "metal_cli", .module = metal_cli_mod },
@@ -293,6 +300,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_catalog", .module = catalog_mod },
             .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
@@ -465,6 +473,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = aot_tool_stub_mod },
+                .{ .name = "quickgroup_catalog", .module = aot_tool_stub_mod },
                 .{ .name = "served_capture", .module = aot_tool_stub_mod },
                 .{ .name = "quickengine_abi", .module = aot_abi_stub_mod },
                 .{ .name = "metal_cli", .module = metal_cli_host_mod },
@@ -646,6 +655,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_catalog", .module = catalog_mod },
                 .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
@@ -741,6 +751,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
             },
         }),
@@ -945,6 +956,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_catalog", .module = catalog_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
@@ -1126,6 +1138,53 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-plain-1ahead-parity", "Run Issue #3 plain greedy decode 1-token-ahead GPU parity & contract tests").dependOn(&run_plain_1ahead_parity.step);
     b.step("gpu-plain-1ahead-compile", "Compile-check Issue #3 plain greedy decode 1-token-ahead GPU parity tests").dependOn(&b.addInstallArtifact(plain_1ahead_parity_test, .{}).step);
 
+    // Issue #207: oQ4e sparse lazy MTP pre-draft GPU parity, boundary, discard & deterministic overlap tests.
+    const mtp_lazy_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-mtp-lazy-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_mtp_lazy_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_mtp_lazy_parity = b.addRunArtifact(mtp_lazy_parity_test);
+    run_mtp_lazy_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_mtp_lazy_parity.step);
+    b.step("gpu-mtp-lazy-parity", "Run oQ4e sparse lazy MTP pre-draft GPU parity, boundary & gated overlap tests").dependOn(&run_mtp_lazy_parity.step);
+    b.step("gpu-mtp-lazy-compile", "Compile-check oQ4e sparse lazy MTP pre-draft GPU parity tests").dependOn(&b.addInstallArtifact(mtp_lazy_parity_test, .{}).step);
+
+    // Issue #207 item 2 Part 2: Single-sync greedy DFlash2 GPU parity, abort zero-write, ToolGate, and NaN contracts.
+    const df2_1sync_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-df2-1sync-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_df2_1sync_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_df2_1sync_parity = b.addRunArtifact(df2_1sync_parity_test);
+    run_df2_1sync_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_df2_1sync_parity.step);
+    b.step("gpu-df2-1sync-parity", "Run Issue #207 Part 2 single-sync greedy DFlash2 GPU parity & contract tests").dependOn(&run_df2_1sync_parity.step);
+    b.step("gpu-df2-1sync-compile", "Compile-check Issue #207 Part 2 single-sync greedy DFlash2 GPU parity tests").dependOn(&b.addInstallArtifact(df2_1sync_parity_test, .{}).step);
+
     // Issue #146: PleGateSigCore F8 sigmoid parity (65536 BF16), PleDecodeQ4G32Store F12 NaN + vectorized parity,
     // and DenseSdpaTreeD256Core O4 NaN propagation + vectorized 0-ULP parity.
     const issue146_model_kernels_test = b.addTest(.{
@@ -1200,7 +1259,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/rdna_export_argmax.zig"),
             .target = host_target,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") }},
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") },
+                .{ .name = "quickgroup_catalog", .module = catalog_host_mod },
+            },
         }),
     });
     const run_rdna_export_argmax = b.addRunArtifact(rdna_export_argmax_exe);
@@ -1226,10 +1288,29 @@ pub fn build(b: *std.Build) void {
     run_rdna_row_invariance.setCwd(b.path("."));
     b.step("gpu-rdna-row-invariance", "Run AMD RDNA M=1 vs M=2..8 row-invariance GPU test (#204)").dependOn(&run_rdna_row_invariance.step);
 
+    // Served draft rounds against plain decode on a real pack; needs QWEN4_REAL_PACK, so it is not in gpu-test.
+    const real_pack_rounds_test = b.addTest(.{
+        .name = "qwen4-gpu-real-pack-rounds-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_real_pack_rounds_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "qwen4", .module = qwen4_mod }},
+        }),
+        .filters = filters,
+    });
+    const run_real_pack_rounds = b.addRunArtifact(real_pack_rounds_test);
+    run_real_pack_rounds.has_side_effects = true; // the pack comes from the environment, so an old result is no result
+    b.step("gpu-real-pack-rounds", "Compare served draft rounds with plain decode on the pack in QWEN4_REAL_PACK").dependOn(&run_real_pack_rounds.step);
+    b.step("gpu-real-pack-rounds-compile", "Build gpu-real-pack-rounds without running it").dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    gpu_compile_step.dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(mtp_lazy_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(df2_1sync_parity_test, .{}).step);
     b.step("gpu-rdna-producer-domain-compile", "Build gpu-rdna-producer-domain without running it").dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     b.step("gpu-rdna-row-invariance-compile", "Build gpu-rdna-row-invariance without running it").dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
@@ -1259,6 +1340,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue144_oq4e_mtp_speed_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(plain_1ahead_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);

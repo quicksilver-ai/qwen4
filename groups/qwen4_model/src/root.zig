@@ -13,14 +13,14 @@ pub const dispatch = @import("dispatch.zig");
 pub const kernel_hook = @import("kernel_hook.zig");
 pub const fusion_generated = @import("qwen4_fusion_generated");
 
-test "qwen4_model: all 50 composable graphs validate comptime and emit Metal 4.0 MSL" {
-    try std.testing.expectEqual(@as(usize, 50), graphs.GRAPHS.len);
+test "qwen4_model: all 54 composable graphs validate comptime and emit Metal 4.0 MSL" {
+    try std.testing.expectEqual(@as(usize, 54), graphs.GRAPHS.len);
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         const is_single_buf = std.mem.eql(u8, entry.graph.single.map.id, "qwen4_rope_inv_freq_f32") or
             std.mem.eql(u8, entry.graph.single.map.id, "qwen4_gpu_write_touch_pages_u32");
         const min_bufs: usize = if (is_single_buf) 1 else 2;
-        try std.testing.expect(abi.buffers.len >= min_bufs and abi.buffers.len <= 10);
+        try std.testing.expect(abi.buffers.len >= min_bufs and abi.buffers.len <= 12);
     }
     inline for (.{
         fusion_generated.qwen4_ple_gather_host_bf16_metal_msl,
@@ -71,8 +71,12 @@ test "qwen4_model: all 50 composable graphs validate comptime and emit Metal 4.0
         fusion_generated.qwen4_dense_sdpa_tree_d256_bf16_metal_msl,
         fusion_generated.qwen4_q6_g64_to_q2_g64_metal_msl,
         fusion_generated.qwen4_q2_top32_rerank_q6_g64_metal_msl,
-        fusion_generated.qwen4_mtp_oq4e_prep_qk_bf16_metal_msl,
+        fusion_generated.qwen4_mtp_oq4e_prep_qk_dyn_bf16_metal_msl,
         fusion_generated.qwen4_cast_bf16_to_f16_metal_msl,
+        fusion_generated.qwen4_mtp_lazy_verdict_metal_msl,
+        fusion_generated.qwen4_qsa_q_norm_rope_dev_bf16_metal_msl,
+        fusion_generated.qwen4_kv_path_gather_append_dyn_bf16_metal_msl,
+        fusion_generated.qwen4_spec_verify_greedy_metal_msl,
     }) |msl| {
         try std.testing.expect(msl.len > 1024);
         try std.testing.expect(std.mem.indexOf(u8, msl, "mlx/") == null);

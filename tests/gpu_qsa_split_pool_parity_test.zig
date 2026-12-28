@@ -456,6 +456,7 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
         .prefill_chunk = chunk,
         .max_concurrent = 1,
         .ctx = ctx,
+        .memory = try .init(16384, true),
         .weights_arena = w_arena,
         .ple_arena = null,
         .state_arena = state_arena,

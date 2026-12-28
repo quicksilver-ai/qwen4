@@ -7,7 +7,7 @@
 //!      - `M = 1, 2, 3, 4, 8`: Q2 coarse shortlist + exact Q6-G64 Top-32 rescore matches full-vocab
 //!        `encodeOq4eLmHeadDecode` argmax (0-ULP on rescored rows), preserves strict lowest-index
 //!        tie-breaking, respects `suppress_mask`, and catches `NaN` via `nonfinite_flag`.
-//!   2. `qwen4_mtp_oq4e_prep_qk_bf16` (decoupled `rope_pos != kv_write_pos`):
+//!   2. `turbonax_qsa.encodeOq4ePrepQk` with decoupled `kv_pos != kv_write_pos` (#252):
 //!      - Matches `turbonax_qsa.encodeOq4ePrepQk` 0-ULP bit-for-bit across `queries`, `k_cache`,
 //!        `v_cache`, and `gate_sig`.
 //!   3. Zero-copy dense MTP draft KV (`live_len + d_idx` dead suffix + `encodeDenseSdpaUnified`)
@@ -329,7 +329,7 @@ test "qwen4 #144 GPU parity: Q6-G64 -> Q2-G64 quantizer + Top-32 exact Q6-G64 re
         enc.memoryBarrierBuffers();
         try qwen4.routes.forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             xv,
             lm_af,
@@ -374,7 +374,7 @@ test "qwen4 #144 GPU parity: Q6-G64 -> Q2-G64 quantizer + Top-32 exact Q6-G64 re
         var enc = try cb.beginComputeConcurrent();
         try qwen4.routes.forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             xv1,
             lm_af,
@@ -413,7 +413,7 @@ test "qwen4 #144 GPU parity: Q6-G64 -> Q2-G64 quantizer + Top-32 exact Q6-G64 re
         var enc = try cb.beginComputeConcurrent();
         try qwen4.routes.forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             xv1,
             lm_af,
@@ -439,7 +439,7 @@ test "qwen4 #144 GPU parity: Q6-G64 -> Q2-G64 quantizer + Top-32 exact Q6-G64 re
     }
 }
 
-test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4ePrepQk + zero-copy dense SDPA Plan 1 & Plan 2" {
+test "qwen4 #144 GPU parity: encodeOq4ePrepQk decoupled kv_pos/kv_write_pos vs reference + zero-copy dense SDPA Plan 1 & Plan 2" {
     var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -541,8 +541,8 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
             .kv_pos = rope_pos,
             .eps = 1e-6,
         });
-        // New: `encodeMtpOq4ePrepQk` with decoupled `rope_pos = live_len + 1` and `kv_write_pos = live_len`.
-        _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
+        // New: `turbonax_qsa.encodeOq4ePrepQk` with decoupled `kv_pos = live_len + 1` and `kv_write_pos = live_len`.
+        _ = try turbonax_qsa.encodeOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
             .q_proj = q_proj,
             .k_proj = k_proj,
             .v_proj = v_proj,
@@ -553,7 +553,7 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
             .kv_k_cache = k_cache_zc,
             .kv_v_cache = v_cache_zc,
             .gate_sig = gate_mtp,
-            .rope_pos = rope_pos,
+            .kv_pos = rope_pos,
             .kv_write_pos = live_len,
             .eps = 1e-6,
         });
@@ -1092,8 +1092,8 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
         var cur_tok: u32 = 77;
         var prev_d0: [4]u32 = @splat(0);
         var prev_d1: [4]u32 = @splat(0);
-        try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(&exec.ctx, &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st0, exec.slot_states[0].logits_f32, cur_tok, 4, &prev_d0));
-        try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(&exec.ctx, &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st1, exec.slot_states[1].logits_f32, cur_tok, 4, &prev_d1));
+        try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st0, exec.slot_states[0].logits_f32, cur_tok, 4, &prev_d0));
+        try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st1, exec.slot_states[1].logits_f32, cur_tok, 4, &prev_d1));
         try testing.expectEqualSlices(u32, &prev_d1, &prev_d0);
 
         for ([_]u32{ 0, 2, 4 }, 0..) |acc, ri| {
@@ -1125,7 +1125,7 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
                 errdefer enc.end();
                 var next_c = try qwen4.drafter_mtp.encodeMtpCommit(
                     exec.ctx.dev,
-                    &exec.ctx.pipelines,
+                    exec.fcCache(),
                     &enc,
                     &sc_cur,
                     cm_host,
@@ -1153,7 +1153,7 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
                 logits_row0.owner = exec.slot_states[0].logits_f32.owner;
                 try qwen4.drafter_mtp.encodeMtpDraftChain(
                     exec.ctx.dev,
-                    &exec.ctx.pipelines,
+                    exec.fcCache(),
                     &enc,
                     &sc_cur,
                     dh,
@@ -1191,7 +1191,7 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
                 errdefer enc.end();
                 const next_c = try qwen4.drafter_mtp.encodeMtpCommit(
                     exec.ctx.dev,
-                    &exec.ctx.pipelines,
+                    exec.fcCache(),
                     &enc,
                     &sc_cur,
                     cm_host,
@@ -1207,7 +1207,7 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
                 enc.end();
                 _ = try cb.commitAndWait();
                 st1.applyCursorState(next_c);
-                try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(&exec.ctx, &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st1, exec.slot_states[1].logits_f32, next_root, 4, &unfused_d));
+                try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st1, exec.slot_states[1].logits_f32, next_root, 4, &unfused_d));
             }
 
             // Bit-exact sparse draft tokens + exact cursors + 0-ULP streams/overlay!

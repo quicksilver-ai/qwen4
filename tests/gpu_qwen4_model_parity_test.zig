@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_qsa = @import("turbonax_qsa");
@@ -1696,7 +1697,7 @@ test "qwen4 forward_dataflow live GPU parity: encodeHcRead + encodeHcWrite vs f6
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qwen4.routes.forward_dataflow.encodeHcRead(ctx.dev, &ctx.pipelines, &enc, h_in, .{
+    try qwen4.routes.forward_dataflow.encodeHcRead(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, h_in, .{
         .hc_norm = hc_norm,
         .down = .{ .bf16 = w_down_gpu },
         .up = .{ .bf16 = w_up_gpu },
@@ -2045,7 +2046,7 @@ test "qwen4 forward_dataflow live GPU: multi-chunk prefill crossing QSA sparse t
         const end = @min(pos + 512, prompt.len);
         const is_last = (end == prompt.len);
         _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-            &ctx,
+            qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
             &fx.scratch_arena,
             &fx.weights,
             fx.cfg,
@@ -2068,7 +2069,7 @@ test "qwen4 forward_dataflow live GPU: multi-chunk prefill crossing QSA sparse t
     const pf_top = fx.argmaxLastLogits(512);
     const dec_tok = [_]u32{pf_top};
     _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &fx.scratch_arena,
         &fx.weights,
         fx.cfg,
@@ -2118,7 +2119,7 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits matches serving p
     var tel_all: qwen4.call_telemetry.CallTelemetry = .{};
     var c1: CollectCtx = .{ .dst = all_rows, .base_row = 0 };
     _ = try qwen4.routes.forward_dataflow.executePrefillAllLogits(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &fx_all.scratch_arena,
         &fx_all.weights,
         fx_all.cfg,
@@ -2135,7 +2136,7 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits matches serving p
 
     var c2: CollectCtx = .{ .dst = all_rows, .base_row = 6 };
     _ = try qwen4.routes.forward_dataflow.executePrefillAllLogits(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &fx_all.scratch_arena,
         &fx_all.weights,
         fx_all.cfg,
@@ -2155,8 +2156,8 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits matches serving p
     var fx_ref = try TinyQwen4Fixture.init(&ctx, alloc);
     defer fx_ref.deinit(alloc);
     var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
-    _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &fx_ref.scratch_arena, &fx_ref.weights, fx_ref.cfg, .hint8, .prefill, prompt[0..6], &fx_ref.slot, false, null, null, &tel_ref);
-    _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &fx_ref.scratch_arena, &fx_ref.weights, fx_ref.cfg, .hint8, .prefill, prompt[6..10], &fx_ref.slot, true, null, null, &tel_ref);
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &fx_ref.scratch_arena, &fx_ref.weights, fx_ref.cfg, .hint8, .prefill, prompt[0..6], &fx_ref.slot, false, null, null, &tel_ref);
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &fx_ref.scratch_arena, &fx_ref.weights, fx_ref.cfg, .hint8, .prefill, prompt[6..10], &fx_ref.slot, true, null, null, &tel_ref);
     const ref_last = fx_ref.slot.logits_f32.hostSlice(f32).?[0..vocab];
     const all_last = all_rows[9 * vocab .. 10 * vocab];
     for (all_last, ref_last) |g, w| {
@@ -2170,7 +2171,7 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits matches serving p
     var worst_diff: f32 = 0.0;
     for (prompt, 0..) |tok, pos| {
         const one = [_]u32{tok};
-        _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &fx_step.scratch_arena, &fx_step.weights, fx_step.cfg, .hint8, .decode_batch, &one, &fx_step.slot, true, null, null, &tel_step);
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &fx_step.scratch_arena, &fx_step.weights, fx_step.cfg, .hint8, .decode_batch, &one, &fx_step.slot, true, null, null, &tel_step);
         const step_row = fx_step.slot.logits_f32.hostSlice(f32).?[0..vocab];
         const all_row = all_rows[pos * vocab .. (pos + 1) * vocab];
         for (all_row, step_row) |g, w| {
@@ -2250,7 +2251,7 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-UL
             exec.resetSlotState(0);
             var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
             _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-                &exec.ctx,
+                exec.fcCtx(),
                 &exec.scratch_arena,
                 &exec.weights,
                 exec.cfg,
@@ -2271,7 +2272,7 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-UL
             var cctx: CollectCtx = .{ .dst = all_buf[0 .. k * vocab], .vocab = vocab };
             var tel_all: qwen4.call_telemetry.CallTelemetry = .{};
             _ = try qwen4.routes.forward_dataflow.executePrefillAllLogits(
-                &exec.ctx,
+                exec.fcCtx(),
                 &exec.scratch_arena,
                 &exec.weights,
                 exec.cfg,
@@ -2365,7 +2366,7 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-UL
             exec.resetSlotState(0);
             var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
             _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-                &exec.ctx,
+                exec.fcCtx(),
                 &exec.scratch_arena,
                 &exec.weights,
                 exec.cfg,
@@ -2386,7 +2387,7 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-UL
             var cctx: CollectCtx = .{ .dst = all_buf[0 .. k * vocab], .vocab = vocab };
             var tel_all: qwen4.call_telemetry.CallTelemetry = .{};
             _ = try qwen4.routes.forward_dataflow.executePrefillAllLogits(
-                &exec.ctx,
+                exec.fcCtx(),
                 &exec.scratch_arena,
                 &exec.weights,
                 exec.cfg,
@@ -2491,7 +2492,7 @@ test "qwen4 forward_dataflow live GPU: failed prefill and bad idx_qk shape fail 
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
     const bad_toks = [_]u32{ 1, 2, 3, 4 };
     try std.testing.expectError(error.InvalidShape, qwen4.routes.forward_dataflow.executeForwardStep(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &fx.scratch_arena,
         &fx.weights,
         fx.cfg,
@@ -2513,7 +2514,7 @@ test "qwen4 forward_dataflow live GPU: failed prefill and bad idx_qk shape fail 
     fx.weights.layers[1].attn.full.o_proj = .{ .bf16 = bad_w };
 
     const fail_res = qwen4.routes.forward_dataflow.executeForwardStep(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &fx.scratch_arena,
         &fx.weights,
         fx.cfg,
@@ -2533,7 +2534,7 @@ test "qwen4 forward_dataflow live GPU: failed prefill and bad idx_qk shape fail 
     fx.resetSlot();
     const good_toks = [_]u32{ 5, 6, 7, 8 };
     _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &fx.scratch_arena,
         &fx.weights,
         fx.cfg,
@@ -3219,7 +3220,7 @@ test "qwen4 Step 4 live GPU parity: linear_dispatch hint8 uses turbonax_nax_int8
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, lin, y_got, &act_cache, lin_sc);
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x, lin, y_got, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
         // Direct turbonax_nax_int8.encodeGemv reference on the same H256-rotated activation
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{
@@ -3289,7 +3290,7 @@ test "qwen4#174: a HINT8 linear with a partial column tile writes every column, 
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, lin, y, &act_cache, lin_sc);
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x, lin, y, &act_cache, lin_sc);
         _ = try turbonax_nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, c.ref, .{
             .x_q = act_cache.x_q.?,
             .x_scales = act_cache.x_s.?,
@@ -3560,7 +3561,7 @@ test "qwen4 Stage 2: NaN-poisoned unused KV/QSA caches produce bit-exact logits 
         const end = @min(pos + 512, prompt.len);
         const is_last = (end == prompt.len);
         _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-            &ctx,
+            qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
             &fx_clean.scratch_arena,
             &fx_clean.weights,
             fx_clean.cfg,
@@ -3574,7 +3575,7 @@ test "qwen4 Stage 2: NaN-poisoned unused KV/QSA caches produce bit-exact logits 
             &tel_clean,
         );
         _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-            &ctx,
+            qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
             &fx_nan.scratch_arena,
             &fx_nan.weights,
             fx_nan.cfg,
@@ -3600,7 +3601,7 @@ test "qwen4 Stage 2: NaN-poisoned unused KV/QSA caches produce bit-exact logits 
     // Sparse QSA decode step (m = 1, kv_pos = 2317) while unused KV/QSA tail remains NaN-poisoned.
     const tok = [_]u32{fx_clean.argmaxLastLogits(512)};
     _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &fx_clean.scratch_arena,
         &fx_clean.weights,
         fx_clean.cfg,
@@ -3614,7 +3615,7 @@ test "qwen4 Stage 2: NaN-poisoned unused KV/QSA caches produce bit-exact logits 
         &tel_clean,
     );
     _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &fx_nan.scratch_arena,
         &fx_nan.weights,
         fx_nan.cfg,
@@ -3656,7 +3657,7 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
     const rt_before: u64 = if (@hasDecl(qs.Device, "runtimeCompileCount")) ctx.dev.runtimeCompileCount() else 0;
-    const misses_before: u64 = qs.precompiled_catalog.missCount();
+    const misses_before: u64 = catalog.precompiled_catalog.missCount();
     const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
     const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e);
     try std.testing.expect(w_h8 > 0 and w_o4 > 0);
@@ -3733,10 +3734,10 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
             return error.UnexpectedRuntimeJitCompile;
         }
     }
-    try std.testing.expectEqual(misses_before, qs.precompiled_catalog.missCount());
+    try std.testing.expectEqual(misses_before, catalog.precompiled_catalog.missCount());
     std.debug.print(
         "[qwen4 Stage 2 AOT served metallib] PASS units={d} archives={d} warmed_h8={d} warmed_oq4e={d} misses={d}\n",
-        .{ aot.unit_count, aot.archives.len, w_h8, w_o4, qs.precompiled_catalog.missCount() - misses_before },
+        .{ aot.unit_count, aot.archives.len, w_h8, w_o4, catalog.precompiled_catalog.missCount() - misses_before },
     );
 }
 
@@ -4374,7 +4375,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     const enc = &s.enc;
     try qwen4.routes.forward_dataflow.encodeHcReadFused(
         ctx.dev,
-        &ctx.pipelines,
+        qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
         enc,
         h_in,
         hc_blk,
@@ -4393,7 +4394,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
         const ij_row = try qs.Tensor.initContiguous(inj_ref.mtlBuf(), inj_ref.byteOffset() + row * 4 * 2, null, &.{ 1, 4 }, .bfloat16);
         try qwen4.routes.forward_dataflow.encodeHcReadFused(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             enc,
             h_row,
             hc_blk,
@@ -5512,6 +5513,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         .prefill_chunk = chunk,
         .max_concurrent = 1,
         .ctx = ctx,
+        .memory = try .init(16384, true),
         .weights_arena = w_arena,
         .ple_arena = null,
         .state_arena = state_arena,
@@ -6650,7 +6652,7 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
         var enc = try cb.beginComputeConcurrent();
         // Full-vocab HINT8 reference
         var ac: qwen4.linear_dispatch.ActCache = .{};
-        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, xv, h8_lin, rl_bf16, &ac, .{
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xv, h8_lin, rl_bf16, &ac, .{
             .rot_bf16 = r_rot,
             .quant_i8 = r_q,
             .quant_s = r_s,
@@ -6661,7 +6663,7 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
         // Q2-G64 + Top-16 HINT8 rerank + concurrent Stage-1 finite guard
         try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             xv,
             h8_lin.hint8,
@@ -6707,7 +6709,7 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
         var enc = try cb.beginComputeConcurrent();
         try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             xv,
             h8_lin.hint8,
@@ -7245,7 +7247,7 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
     fillBf16(qk_norm.hostSlice(u16).?, 0xDF11, 1.0);
     const conv_base = try w_arena.allocTensor(&.{ 2, 2, h }, .bfloat16);
     fillBf16(conv_base.hostSlice(u16).?, 0xDF12, 0.15);
-    const conv_proj = try w_arena.allocTensor(&.{ 64, h }, .bfloat16);
+    const conv_proj = try w_arena.allocTensor(&.{ 512, h }, .bfloat16); // 2 * conv_kernel_size * (h / conv_group_size), as the loader demands
     fillBf16(conv_proj.hostSlice(u16).?, 0xDF13, 0.05);
 
     var q4_layers = [_]qwen4.drafter_dflash2.DFlash2LayerWeights{.{
@@ -7304,7 +7306,7 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
         var enc = try cb.beginComputeConcurrent();
         const plan = try qwen4.drafter_dflash2.encodeAppendContext(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             &sc_cur,
             pos_arr,
@@ -7346,7 +7348,7 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
         var enc = try cb.beginComputeConcurrent();
         try qwen4.drafter_dflash2.encodeDraftBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             &sc_cur,
             q_pos,
@@ -7417,7 +7419,7 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
         var enc = try cb.beginComputeConcurrent();
         try qwen4.drafter_dflash2.encodeDraftBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             &sc_cur,
             q_pos,
@@ -8426,8 +8428,8 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
 
     const prompt = [_]u32{ 11, 22, 33, 44 };
     var tel_pf: qwen4.call_telemetry.CallTelemetry = .{};
-    _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .prefill, &prompt, &slot_seq, true, null, &ple_nh, &tel_pf);
-    _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .prefill, &prompt, &slot_tree, true, null, &ple_nh, &tel_pf);
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc_arena, &weights, cfg, .hint8, .prefill, &prompt, &slot_seq, true, null, &ple_nh, &tel_pf);
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc_arena, &weights, cfg, .hint8, .prefill, &prompt, &slot_tree, true, null, &ple_nh, &tel_pf);
     try std.testing.expectEqual(@as(u32, 4), slot_seq.kv_pos);
     try std.testing.expectEqual(@as(u32, 4), slot_tree.kv_pos);
     // Identical prefill logits bit-for-bit across the two slots
@@ -8441,7 +8443,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
     const gdn_idx_pre = slot_tree.gdn_buf_idx;
     var tel_tree: qwen4.call_telemetry.CallTelemetry = .{};
     _ = try qwen4.routes.forward_dataflow.executeForwardStepTree(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &sc_arena,
         &weights,
         cfg,
@@ -8464,7 +8466,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
     for (path, 0..) |node, pi| {
         const one_tok = [_]u32{tree.tokens[node]};
         var tel_sq: qwen4.call_telemetry.CallTelemetry = .{};
-        _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .decode_batch, &one_tok, &slot_seq, true, null, &ple_nh, &tel_sq);
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc_arena, &weights, cfg, .hint8, .decode_batch, &one_tok, &slot_seq, true, null, &ple_nh, &tel_sq);
         @memcpy(&seq_logits[pi], slot_seq.logits_f32.hostSlice(f32).?[0..vocab]);
     }
 
@@ -8591,8 +8593,8 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
     // Run follow-up 1-token `.decode_batch` step `[450]` on BOTH slots to prove committed state parity!
     const next_tok = [_]u32{450};
     var tel_post: qwen4.call_telemetry.CallTelemetry = .{};
-    _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .decode_batch, &next_tok, &slot_seq, true, null, &ple_nh, &tel_post);
-    _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .decode_batch, &next_tok, &slot_tree, true, null, &ple_nh, &tel_post);
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc_arena, &weights, cfg, .hint8, .decode_batch, &next_tok, &slot_seq, true, null, &ple_nh, &tel_post);
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc_arena, &weights, cfg, .hint8, .decode_batch, &next_tok, &slot_tree, true, null, &ple_nh, &tel_post);
     var post_max_abs: f32 = 0.0;
     {
         const seq_post = slot_seq.logits_f32.hostSlice(f32).?[0..vocab];
@@ -8755,7 +8757,7 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
     fillBf16(qk_norm.hostSlice(u16).?, 0x5E11, 1.0);
     const conv_base = try w_arena.allocTensor(&.{ 2, 2, h }, .bfloat16);
     fillBf16(conv_base.hostSlice(u16).?, 0x5E12, 0.15);
-    const conv_proj = try w_arena.allocTensor(&.{ 64, h }, .bfloat16);
+    const conv_proj = try w_arena.allocTensor(&.{ 512, h }, .bfloat16); // 2 * conv_kernel_size * (h / conv_group_size), as the loader demands
     fillBf16(conv_proj.hostSlice(u16).?, 0x5E13, 0.05);
 
     const sel_hp = try w_arena.allocTensor(&.{ rank, h }, .bfloat16);
@@ -8821,7 +8823,7 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
         var enc = try cb.beginComputeConcurrent();
         const plan = try qwen4.drafter_dflash2.encodeAppendContext(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             &sc_cur,
             pos_arr,
@@ -8863,7 +8865,7 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
         var enc = try cb.beginComputeConcurrent();
         try qwen4.drafter_dflash2.encodeDraftSelector(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             &sc_cur,
             q_pos,
@@ -9011,7 +9013,7 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs_ops.ops.q4G64Gemm(.mlx) vs q4_row_inv (dfl
     var v_rings: [NUM_LAYERS]qs.Tensor = undefined;
     const conv_base = try w_arena.allocTensor(&.{ 2, 2, H }, .bfloat16);
     fillBf16(conv_base.hostSlice(u16).?, 0xC001, 0.05);
-    const conv_proj_w = try w_arena.allocTensor(&.{ 64, H }, .bfloat16);
+    const conv_proj_w = try w_arena.allocTensor(&.{ 512, H }, .bfloat16); // 2 * conv_kernel_size * (H / conv_group_size), as the loader demands
     fillBf16(conv_proj_w.hostSlice(u16).?, 0xC002, 0.02);
     const ln_w = try w_arena.allocTensor(&.{H}, .bfloat16);
     for (ln_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(1.0);
@@ -9102,10 +9104,10 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs_ops.ops.q4G64Gemm(.mlx) vs q4_row_inv (dfl
             var ac: qwen4.linear_dispatch.ActCache = .{};
             const lsc: qwen4.linear_dispatch.LinearScratch = .{ .q4_force_row_inv = force_old };
             for (layers) |lw| {
-                try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.qkv_proj, y_qkv, &ac, lsc);
-                try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.o_proj, y_o, &ac, lsc);
-                try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.gate_up_proj, y_gu, &ac, lsc);
-                try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_i, lw.mlp_down, y_dn, &ac, lsc);
+                try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_h, lw.qkv_proj, y_qkv, &ac, lsc);
+                try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_h, lw.o_proj, y_o, &ac, lsc);
+                try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_h, lw.gate_up_proj, y_gu, &ac, lsc);
+                try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_i, lw.mlp_down, y_dn, &ac, lsc);
                 enc.memoryBarrierBuffers();
             }
             enc.end();
@@ -9165,7 +9167,7 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs_ops.ops.q4G64Gemm(.mlx) vs q4_row_inv (dfl
             var enc = try cb.beginComputeConcurrent();
             _ = try qwen4.drafter_dflash2.encodeDraftHiddenWithQ4Mode(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 &sc_cur,
                 q_pos,
@@ -9300,8 +9302,8 @@ test "qwen4 oq4e shared gate: Q8-G64 [1, 2048] logits have stock MLX 0.33.0 bits
         var enc = try cb.beginCompute();
         var cache: qwen4.linear_dispatch.ActCache = .{};
         const gate: qwen4.model_weights.LinearTensor = .{ .affine = .{ .w_q = w, .scales = s, .biases = b, .bits = 8, .group_size = 64 } };
-        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, gate, y, &cache, .{ .affine_splitk_scratch = splitk });
-        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, .{ .bf16 = deq }, y_deq, &cache, .{});
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x, gate, y, &cache, .{ .affine_splitk_scratch = splitk });
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x, .{ .bf16 = deq }, y_deq, &cache, .{});
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -9338,6 +9340,13 @@ const GateForm = enum { quantized, same_in_bf16, other_in_bf16 };
 /// weights: every name, format and matrix shape comes from the committed layout, with a smaller
 /// vocabulary, expert count and PLE table.
 fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
+    return buildOq4ePackWithTable(dir, null, gate_form);
+}
+
+const TableFolder = struct { dir: []const u8, with_scale: bool = true };
+
+/// With `table_folder`, the PLE table goes to a folder of its own, with or without its scale.
+fn buildOq4ePackWithTable(dir: []const u8, table_folder: ?TableFolder, gate_form: GateForm) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -9409,8 +9418,91 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
     const f = try cwd.createFile(io, try std.fs.path.join(a, &.{ dir, "config.json" }), .{ .truncate = true });
     try f.writeStreamingAll(io, pack.config_json);
     f.close(io);
+    if (table_folder) |tf| {
+        var table: std.ArrayList(SynthTensor) = .empty;
+        var rest: std.ArrayList(SynthTensor) = .empty;
+        for (out.items) |t| {
+            const moves = std.mem.indexOf(u8, t.name, ".ngram_embedding.") != null and (tf.with_scale or !std.mem.endsWith(u8, t.name, ".weight_scale"));
+            try (if (moves) &table else &rest).append(a, t);
+        }
+        try cwd.createDirPath(io, tf.dir);
+        try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ tf.dir, "model.safetensors" }), table.items);
+        out = rest;
+    }
     try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ dir, "model.safetensors" }), out.items);
     return std.testing.allocator.dupe(u8, pack.config_json);
+}
+
+test "qwen4 #256: a PLE table with a scale of 0.5 gives the same logits in the checkpoint and in its own folder" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const env = struct {
+        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    _ = env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "0", 1);
+    defer _ = env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer _ = env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+    const VOCAB = 1024;
+    const PROMPT = 65;
+    const vt = qwen4.vtable.loadVtableV3();
+    // The last row of the prompt, then one decode step. Run 0: the table in the checkpoint. Run 3: only its scale.
+    var logits: [4][2][VOCAB]f32 = undefined;
+    for (&logits, [_][]const u8{ "resident", "resident", "cached", "resident" }, 0..) |*view, mode, run| {
+        const dir = ".zig-cache/test-qwen4-table-scale";
+        const table_dir = ".zig-cache/test-qwen4-table-scale-ngram";
+        defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(io, table_dir) catch {};
+        const cfg_json = try buildOq4ePackWithTable(dir, if (run == 0) null else .{ .dir = table_dir, .with_scale = run != 3 }, .quantized);
+        defer alloc.free(cfg_json);
+        if (run > 0) _ = env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", table_dir, 1);
+
+        var options_buf: [96]u8 = undefined;
+        var dummy_ctx: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+        const open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 16 * 1024 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of(try std.fmt.bufPrint(&options_buf, "{{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"ple_mode\":\"{s}\"}}", .{mode})),
+            .host = &host,
+        };
+        var info: qwen4.vtable.QsModelInfo = .{};
+        var ov: qwen4.vtable.Verdict = .{};
+        const handle = vt.open.?(&open_req, &info, &ov) orelse {
+            std.debug.print("[table-scale] run {d}: open failed: {s}\n", .{ run, ov.whySlice() });
+            return error.TestUnexpectedResult;
+        };
+        defer vt.close.?(handle);
+        var prompt: [PROMPT]u32 = undefined;
+        for (&prompt, 0..) |*p, i| p.* = @intCast(splitmix64(i) % VOCAB);
+        const toks = qwen4.vtable.Span(u32).of(&prompt);
+        var slot: u64 = 99;
+        var cached: u32 = 99;
+        const hint: qwen4.vtable.CacheHint = .{};
+        try std.testing.expect(vt.alloc_slot.?(handle, 1, toks, &hint, &slot, &cached).isOk());
+        defer vt.free_slot.?(handle, slot, 0, 0);
+        var n: usize = 0;
+        try std.testing.expect(vt.prefill.?(handle, slot, toks, 0, true, &view[0], VOCAB, &n).isOk());
+        const slots = [_]u64{slot};
+        const next = [_]u32{77};
+        try std.testing.expect(vt.decode_step.?(handle, qwen4.vtable.Span(u64).of(&slots), qwen4.vtable.Span(u32).of(&next), &view[1], VOCAB, &n).isOk());
+    }
+    for (logits[1..], 1..) |*view, run| for (0..2) |step| {
+        var wrong: usize = 0;
+        for (view[step], logits[0][step]) |got, want| wrong += @intFromBool(@as(u32, @bitCast(got)) != @as(u32, @bitCast(want)));
+        std.debug.print("[table-scale] run {d} step {d}: {d} of {d} logits differ\n", .{ run, step, wrong, VOCAB });
+        try std.testing.expectEqual(@as(usize, 0), wrong);
+    };
 }
 
 test "qwen4 oq4e routing: experts, order and scores of stock MLX 0.33.0 (synthetic routers at every step size, rows with ties)" {
@@ -9460,7 +9552,7 @@ test "qwen4 oq4e routing: experts, order and scores of stock MLX 0.33.0 (synthet
         moe.shared_expert_gate = .{ .bf16 = gate };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qwen4.routes.forward_dataflow.encodeStockRouting(ctx.dev, &ctx.pipelines, &enc, x, &moe, logits, inds, scores, sg, TOPK, .{ .affine_splitk_scratch = try arena.allocTensor(&.{qwen4.linear_dispatch.MTP_SPLITK_FLOATS}, .float32) });
+        try qwen4.routes.forward_dataflow.encodeStockRouting(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x, &moe, logits, inds, scores, sg, TOPK, .{ .affine_splitk_scratch = try arena.allocTensor(&.{qwen4.linear_dispatch.MTP_SPLITK_FLOATS}, .float32) });
         enc.end();
         _ = try cb.commitAndWait();
         for ([_][]const u8{ logits.hostSlice(u8).?[0..logits.nbytes()], inds.hostSlice(u8).?[0..inds.nbytes()], scores.hostSlice(u8).?[0..scores.nbytes()] }, [_][]const u8{ "logits", "experts", "scores" }) |got, what| {
@@ -10051,7 +10143,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         const df2_cfg_path = try std.fs.path.join(alloc, &.{ df2_dir, "config.json" });
         defer alloc.free(df2_cfg_path);
         const df2_cfg_json =
-            \\{"hidden_size":2048,"vocab_size":512,"num_hidden_layers":1,"num_attention_heads":16,
+            \\{"hidden_size":2048,"vocab_size":1024,"num_hidden_layers":1,"num_attention_heads":16,
             \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
             \\"block_size":8,"mask_token_id":1,"dflash_config":{"target_layer_ids":[0,1,2]}}
         ;
@@ -10653,7 +10745,7 @@ test "qwen4 #11 regression (RED on pre-fix): oQ4e M=1 decode past 2051 tokens us
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
         for (fixtures) |fx| {
             _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-                &ctx,
+                qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
                 &fx.scratch_arena,
                 &fx.weights,
                 fx.cfg,
@@ -10839,7 +10931,7 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
             var enc = try cb.beginCompute();
             try fd.encodeQsaScoreSelectTiledBf16Fallback(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 q_rot,
                 q_staging,
@@ -10857,7 +10949,7 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
             );
             try fd.encodeQsaScoreSelectTiledBf16Fallback(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 q_rot,
                 q_staging,
@@ -10929,7 +11021,7 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
             enc.memoryBarrierBuffers();
             try fd.encodeQsaScoreSelectTiledNax(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 q_q,
                 q_s,
@@ -10942,11 +11034,10 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
                 nb_after,
                 block_topk,
                 kv_pos,
-                false,
             );
             try fd.encodeQsaScoreSelectTiledNax(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 q_q,
                 q_s,
@@ -10959,7 +11050,6 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
                 nb_after,
                 block_topk,
                 kv_pos,
-                false,
             );
             enc.end();
             _ = try cb.commitAndWait();
@@ -11149,7 +11239,7 @@ test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Arg
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginComputeConcurrent();
-            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_unmasked, dst_greedy, nf_flag, q2_sc);
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xv, h8_lm, q2_unmasked, dst_greedy, nf_flag, q2_sc);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -11165,7 +11255,7 @@ test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Arg
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginComputeConcurrent();
-            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -11178,7 +11268,7 @@ test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Arg
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginComputeConcurrent();
-            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -11191,7 +11281,7 @@ test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Arg
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginComputeConcurrent();
-            try qwen4.routes.forward_dataflow.encodeQ2LmHeadTopK(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_masked, 8, dst_topk_i, dst_topk_lp, nf_flag, q2_sc);
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadTopK(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xv, h8_lm, q2_masked, 8, dst_topk_i, dst_topk_lp, nf_flag, q2_sc);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -11216,7 +11306,7 @@ test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Arg
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginComputeConcurrent();
-            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -11491,7 +11581,6 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             .options_json = "{\"route\":\"hint8\"}",
             .context_window = 256,
             .max_concurrent = 1,
-            .memory_budget_bytes = 2 * 1024 * 1024 * 1024,
         });
         defer eng_dir.close();
         const host_mask = eng_dir.suppress_mask orelse return error.TestUnexpectedResult;
@@ -12619,7 +12708,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
         const meta_ref = try qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
             exec.ctx.dev,
-            &exec.ctx.pipelines,
+            exec.fcCache(),
             &step_ref.enc,
             null,
             null,
@@ -12669,7 +12758,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
             var tel_fl: qwen4.call_telemetry.CallTelemetry = .{};
             const meta_fl = try qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
                 exec.ctx.dev,
-                &exec.ctx.pipelines,
+                exec.fcCache(),
                 &step_fl.enc,
                 &exec.ctx,
                 &step_fl,
@@ -12741,7 +12830,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
     var tel_neg: qwen4.call_telemetry.CallTelemetry = .{};
     try std.testing.expectError(error.InvalidShape, qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
         exec.ctx.dev,
-        &exec.ctx.pipelines,
+        exec.fcCache(),
         &copy_enc,
         &exec.ctx,
         &step_neg,
@@ -12960,7 +13049,7 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
             var enc = try cb.beginComputeConcurrent();
             try qwen4.routes.forward_dataflow.encodeHint8SmallMMoe(
                 c.dev,
-                &c.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&c.pipelines),
                 &enc,
                 moe,
                 wr_t,
@@ -13007,13 +13096,12 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
             .quant_s = try s_arena.allocTensor(&.{ H / 256, 1 }, .float32),
         };
         var dummy_weights: qwen4.model_weights.LoadedQwen4Weights = undefined;
-        dummy_weights.fc_pipelines_prewarmed = false;
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
         try qwen4.routes.forward_dataflow.encodeMoeM1(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             &s_arena,
             &dummy_weights,
@@ -13766,6 +13854,9 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
         try std.testing.expectEqual(@as(u64, 0), qwen4.vtable.pleCacheStats(h_0).allocated_bytes);
         try std.testing.expectEqual(mem_0.active + ple_c_bytes, mem_c.active);
         try std.testing.expectEqual(mem_0.peak + ple_c_bytes, mem_c.peak);
+        // `load_bytes`, `memory_stats` and the memory that is really reserved are one number (#176).
+        try std.testing.expectEqual(lb_c, mem_c.active + mem_c.cache);
+        try std.testing.expectEqual(lb_0, mem_0.active + mem_0.cache);
 
         var jbuf: [1024]u8 = undefined;
         const pn = vt.report_json.?(h_c, .props, &jbuf, jbuf.len);
@@ -15026,7 +15117,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             // Reference: single 512-row observe chunk
             try qwen4.drafter_mtp.encodeMtpObservePairs(
                 exec.ctx.dev,
-                &exec.ctx.pipelines,
+                exec.fcCache(),
                 &enc,
                 &sc,
                 &exec.weights,
@@ -15054,7 +15145,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             const ones_256 = try viewT(ones_all, 0, &.{ 256, lr }, .bfloat16);
             try qwen4.drafter_mtp.encodeMtpObservePairs(
                 exec.ctx.dev,
-                &exec.ctx.pipelines,
+                exec.fcCache(),
                 &enc,
                 &sc,
                 &exec.weights,
@@ -15073,7 +15164,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             sc.rewind(sc_base);
             try qwen4.drafter_mtp.encodeMtpObservePairs(
                 exec.ctx.dev,
-                &exec.ctx.pipelines,
+                exec.fcCache(),
                 &enc,
                 &sc,
                 &exec.weights,

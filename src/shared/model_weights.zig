@@ -293,13 +293,9 @@ pub const LoadedQwen4Weights = struct {
     ple_raw_bytes: u64 = 0,
     ple_format: mw.WrappedPleFormat = .bf16,
     ple_row_bytes: u64 = 0,
-    /// `[1, 1]` bf16 `ngram_embedding.weight_scale` of an MLX affine PLE table: stock multiplies every
-    /// decoded row by it. Null when the pack has none or it is 1.
+    /// `[1, 1]` bf16 `ngram_embedding.weight_scale` of the PLE table: stock multiplies every row by it,
+    /// for every table format. Null when the pack has none or it is 1.
     ple_scale: ?qs.Tensor = null,
-    /// Set to `true` by `MetalExecutor.open` after `warmModelFixedFcPipelines` succeeds on Metal.
-    /// Request-path dispatchers enforce fail-closed `encode*Fc` (`requireBundleFc` + `bindSpecialized`,
-    /// zero silent fallback) whenever this is `true`.
-    fc_pipelines_prewarmed: bool = false,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
 
@@ -339,11 +335,75 @@ pub const LoadedQwen4Weights = struct {
         }
     }
 
+    /// Takes over a PLE table with its sizes, format and scale (#256). Every table goes through here, from the
+    /// checkpoint or from a folder of its own. `resident` keeps `res.table`; without it the rows are read from disk.
+    /// `scale_from` lists where the scale may be, the place of the table first. Two different scales are refused.
+    pub fn takePleTable(self: *LoadedQwen4Weights, sink: *WeightSink, res: mw.WrappedPleResult, resident: bool, scale_from: []const PleSource) LoadModelError!void {
+        self.ple_table = if (resident) res.table else null;
+        self.ple_has_table = true;
+        self.ple_table_bytes = res.table.nbytes();
+        self.ple_total_rows = res.total_rows;
+        self.ple_raw_bytes = res.raw_bytes;
+        self.ple_format = res.format;
+        self.ple_row_bytes = res.row_bytes;
+        if (resident) {
+            self.loaded_tensors += res.shard_count;
+            self.resident_bytes += res.table.nbytes();
+        }
+        self.ple_scale = null;
+        var taken: ?struct { idx: *const ckpt.CheckpointIndex, rec: ckpt.IndexedTensor } = null;
+        for (scale_from) |from| {
+            var nb: [320]u8 = undefined;
+            const name = try joinName(&nb, from.layer_base, ".ple.ple_embedding.ngram_embedding.weight_scale");
+            const rec = from.idx.get(name) orelse continue;
+            try requireOnePleNumber(sink, rec, name);
+            if (taken) |first| {
+                const in_table = try readPleScale(first.idx, first.rec);
+                const in_checkpoint = try readPleScale(from.idx, rec);
+                if (in_table == in_checkpoint) continue;
+                sink.setRefusalFmt("{s} is {d} in the checkpoint, but {d} in the folder of the PLE table", .{ name, bf16ToF32(in_checkpoint), bf16ToF32(in_table) });
+                return error.UnexpectedPleTensors;
+            }
+            self.ple_scale = try self.loadPleScale(sink, from.idx, name);
+            taken = .{ .idx = from.idx, .rec = rec };
+        }
+    }
+
+    fn requireOnePleNumber(sink: *const WeightSink, rec: ckpt.IndexedTensor, name: []const u8) LoadModelError!void {
+        const is_bf16 = std.mem.eql(u8, rec.entry.dtype, "BF16");
+        if (is_bf16 and rec.entry.byteLen() == 2) return;
+        sink.setRefusalFmt("{s}: must be one BF16 number", .{name});
+        return if (is_bf16) error.InvalidDimensions else error.UnsupportedSafetensorsDType;
+    }
+
+    /// Reads the two bytes of the scale from the file, also while planning.
+    fn readPleScale(idx: *const ckpt.CheckpointIndex, rec: ckpt.IndexedTensor) LoadModelError!u16 {
+        var bytes: [2]u8 = undefined;
+        try idx.readShard(rec.shard_index, rec.file_offset, &bytes);
+        return std.mem.readInt(u16, &bytes, .little);
+    }
+
+    fn loadPleScale(self: *LoadedQwen4Weights, sink: *WeightSink, idx: *const ckpt.CheckpointIndex, name: []const u8) LoadModelError!?qs.Tensor {
+        var t = try sink.loadTensor(idx, name);
+        self.loaded_tensors += 1;
+        self.resident_bytes += t.nbytes();
+        if (t.hostSlice(u16)) |s| if (bf16ToF32(s[0]) == 1.0) return null;
+        t.ndim = 2;
+        t.shape[0] = 1;
+        t.shape[1] = 1;
+        t.strides[0] = 1;
+        t.strides[1] = 1;
+        return t;
+    }
+
     pub fn deinit(self: *LoadedQwen4Weights) void {
         self.allocator.free(self.layers);
         self.layers = &.{};
     }
 };
+
+/// The layer `layer_base` of an index, as a place of PLE tensors.
+pub const PleSource = struct { idx: *const ckpt.CheckpointIndex, layer_base: []const u8 };
 
 pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.ParseError || error{
     MissingModelPrefix,
@@ -705,6 +765,11 @@ pub const WeightSink = struct {
 
     pub fn forPlan(refusal_out: ?*Refusal) WeightSink {
         return .{ .mode = .{ .plan = .{} }, .refusal = refusal_out };
+    }
+
+    /// Goes on with a plan that has `offset` bytes.
+    pub fn forPlanFrom(offset: u64, refusal_out: ?*Refusal) WeightSink {
+        return .{ .mode = .{ .plan = .{ .offset = offset } }, .refusal = refusal_out };
     }
 
     pub fn forLoad(arena: *qs.Arena, refusal_out: ?*Refusal) WeightSink {
@@ -3670,24 +3735,6 @@ fn loadEmbedTokens(
     return .{ .bf16 = dst };
 }
 
-fn loadPleScale(sink: *WeightSink, idx: *const ckpt.CheckpointIndex, layer_base: []const u8, count: *u32, bytes: *u64) LoadModelError!?qs.Tensor {
-    var nb: [320]u8 = undefined;
-    const name = try joinName(&nb, layer_base, ".ple.ple_embedding.ngram_embedding.weight_scale");
-    if (idx.get(name) == null) return null;
-    var t = try sink.loadTensor(idx, name);
-    if (t.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
-    if (t.elemCount() != 1) return error.InvalidDimensions;
-    count.* += 1;
-    bytes.* += t.nbytes();
-    if (t.hostSlice(u16)) |s| if (bf16ToF32(s[0]) == 1.0) return null;
-    t.ndim = 2;
-    t.shape[0] = 1;
-    t.shape[1] = 1;
-    t.strides[0] = 1;
-    t.strides[1] = 1;
-    return t;
-}
-
 fn loadModelWeightsWithSink(
     allocator: Allocator,
     sink: *WeightSink,
@@ -3943,48 +3990,7 @@ fn loadModelWeightsWithSink(
     }
     bytes += gdn_q_scale.nbytes() + gdn_k_scale.nbytes();
 
-    var ple_table_opt: ?qs.Tensor = null;
-    var ple_has_table: bool = false;
-    var ple_table_bytes: u64 = 0;
-    var ple_total_rows: u64 = 0;
-    var ple_raw_bytes: u64 = 0;
-    var ple_fmt: mw.WrappedPleFormat = .bf16;
-    var ple_rb: u64 = 0;
-    var ple_scale_opt: ?qs.Tensor = null;
-    if (cfg.has_ple) {
-        const ple_li: u32 = cfg.ple_layer_idx orelse 1;
-        var pb: [320]u8 = undefined;
-        if (std.fmt.bufPrint(&pb, "{s}.layers.{d}", .{ prefix, ple_li })) |lbase| {
-            if (opts.load_ple_table_resident) {
-                if (try sink.loadWrappedPleTableAny(idx, lbase)) |res| {
-                    ple_table_opt = res.table;
-                    ple_has_table = true;
-                    ple_table_bytes = res.table.nbytes();
-                    ple_total_rows = res.total_rows;
-                    ple_raw_bytes = res.raw_bytes;
-                    ple_fmt = res.format;
-                    ple_rb = res.row_bytes;
-                    count += res.shard_count;
-                    bytes += res.table.nbytes();
-                    if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
-                }
-            } else {
-                // `.cached` mode (#53): validate PLE table metadata fail-closed without allocating
-                // wired GPU bytes in `weights_arena`; keep tiny 2-byte `ple_scale` when present.
-                if (try mw.planWrappedPleTableAnyWithRefusal(idx, lbase, opts.refusal)) |res| {
-                    ple_has_table = true;
-                    ple_table_bytes = res.table.nbytes();
-                    ple_total_rows = res.total_rows;
-                    ple_raw_bytes = res.raw_bytes;
-                    ple_fmt = res.format;
-                    ple_rb = res.row_bytes;
-                    if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
-                }
-            }
-        } else |_| {}
-    }
-
-    return .{
+    var loaded: LoadedQwen4Weights = .{
         .allocator = allocator,
         .prefix = prefix,
         .active_route = active_route,
@@ -4003,17 +4009,21 @@ fn loadModelWeightsWithSink(
         .attn_rope_inv_freq_f32 = attn_rope_inv_freq_opt,
         .gdn_q_scale_bf16 = gdn_q_scale,
         .gdn_k_scale_bf16 = gdn_k_scale,
-        .ple_table = ple_table_opt,
-        .ple_has_table = ple_has_table,
-        .ple_table_bytes = ple_table_bytes,
-        .ple_total_rows = ple_total_rows,
-        .ple_raw_bytes = ple_raw_bytes,
-        .ple_format = ple_fmt,
-        .ple_row_bytes = ple_rb,
-        .ple_scale = ple_scale_opt,
         .loaded_tensors = count,
         .resident_bytes = bytes,
     };
+    if (cfg.has_ple) {
+        var pb: [320]u8 = undefined;
+        if (std.fmt.bufPrint(&pb, "{s}.layers.{d}", .{ prefix, cfg.ple_layer_idx orelse 1 })) |lbase| {
+            // `.cached` mode (#53) checks the metadata of the table and allocates only its scale.
+            const found = if (opts.load_ple_table_resident)
+                try sink.loadWrappedPleTableAny(idx, lbase)
+            else
+                try mw.planWrappedPleTableAnyWithRefusal(idx, lbase, opts.refusal);
+            if (found) |res| try loaded.takePleTable(sink, res, opts.load_ple_table_resident, &.{.{ .idx = idx, .layer_base = lbase }});
+        } else |_| {}
+    }
+    return loaded;
 }
 
 /// Applies checkpoint PLE hash table overrides (`layer_multipliers`, `ngram_heads_offsets`,

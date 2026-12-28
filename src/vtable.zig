@@ -16,6 +16,7 @@ const engine_mod = @import("engine.zig");
 const route_mod = @import("route.zig");
 const config_mod = @import("config.zig");
 const routes_mod = @import("routes/root.zig");
+const memory_plan = @import("memory_plan.zig");
 const metal_exec = @import("metal_executor.zig");
 const rdna_exec = @import("rdna_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
@@ -27,7 +28,6 @@ const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
-const TurnState = @import("turn_state.zig").TurnState;
 const TurnSnapshot = @import("quickcache").TurnSnapshot;
 
 pub const model_abi_version = model_vtable.model_abi_version;
@@ -206,25 +206,22 @@ const Handle = struct {
         return if (self.gpu) |*g| g.ple_mode.name() else self.engine.ple_mode.name();
     }
 
+    /// The memory plan of the open executor. Null for a model without weights, which holds no memory of its own.
+    fn memoryPlan(self: *const Handle) ?*const memory_plan.MemoryPlan {
+        if (self.gpu) |*g| return &g.memory;
+        if (self.rdna_gpu) |*r| return &r.memory;
+        return null;
+    }
+
     fn publishSnapshots(self: *Handle) void {
-        const ple_host_b: u64 = if (self.gpu) |*g| g.pleHostBytes() else 0;
-        const per_slot: u64 = if (self.rdna_gpu) |*r|
-            r.mem_plan.per_slot_total_bytes
-        else
-            self.engine.summary.slot_budget.totalBytes();
-        const w_bytes: u64 = if (self.gpu) |*g|
-            g.weightsResidentBytes()
-        else if (self.rdna_gpu) |*r|
-            r.nonSlotMemoryBytes()
-        else
-            0;
+        // All memory is reserved at open. Only the kept turn can go, by `trim`, and come back with the next copy.
+        const turn_held = if (self.gpu) |*g| g.turn != null else false;
+        const mem: memory_plan.Stats = if (self.memoryPlan()) |plan| plan.stats(turn_held) else .{ .active = 0, .cache = 0, .peak = 0 };
+        self.mem_snap.publish(mem.active, mem.cache, mem.peak);
         var active_slots: u64 = 0;
         for (self.engine.slots) |sl| {
             if (sl.in_use) active_slots += 1;
         }
-        const active = w_bytes +| ple_host_b +| (per_slot * active_slots);
-        const cap = w_bytes +| ple_host_b +| (per_slot * @as(u64, self.engine.slots.len));
-        self.mem_snap.publish(active, cap - active, cap);
 
         const total_calls: u64 = self.engine.telemetry.total();
         const cmd_bufs: u64 = if (self.gpu) |*g|
@@ -267,6 +264,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
+        error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
         error.InvalidPromptReuseValue => withDetail(.unsupported, "invalid options_json value for 'prompt_reuse'", detail),
         error.InvalidPrefillPrecisionValue => withDetail(.unsupported, "invalid options_json value for 'prefill_precision'", detail),
@@ -380,7 +378,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const ple_mode = ple_storage.pleModeForRoute(opts.ple_mode, active) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
-    const ctx_win: u32 = if (o.context > 0) o.context else 32768;
+    const ctx_win = memory_plan.contextLength(cfg, o.context);
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
     const raw_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
     const resolved_chunk = if (active == .rdna_gguf) @min(raw_chunk, routes_mod.rdna.MAX_PREFILL_CHUNK) else raw_chunk;
@@ -388,7 +386,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     // Single-owner RDNA GGUF byte plan (#69): validate config + GGUF weights and compute exact
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
     if (active == .rdna_gguf) {
-        _ = routes_mod.validateAndSummarizeRoute(active, cfg, ctx_win, 0) catch |err| {
+        _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
             return verdictFromRdnaError(err, &refusal);
         };
         _ = rdna_exec.validateConcurrency(conc) catch |err| {
@@ -403,9 +401,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             };
             return Verdict.ok;
         }
-        const plan = rdna_exec.computeRdnaMemoryPlan(cfg, ctx_win, resolved_chunk, conc);
-        bytes.* = plan.totalNonWeightBytes(conc);
-        return Verdict.ok;
+        return sizeUnknown();
     }
 
     // Single-owner `planOpen` for real checkpoints (P11): query the real device profile + NAX
@@ -450,79 +446,20 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         };
         defer plan.deinit();
-        bytes.* = plan.total_load_bytes;
+        bytes.* = plan.memory.loadBytes();
         return Verdict.ok;
     }
 
-    // Config-only mock directory (no SafeTensors files): compute state + scratch via the same
-    // `SlotStateSpec` and `BufferPlan` owners without a separate formula.
-    const summary = routes_mod.validateAndSummarizeRoute(active, cfg, ctx_win, 0) catch |err| {
+    // A folder without weights. Refuse what `open` refuses, for its own reason.
+    _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
-    const gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
-    const gdn_hk: u32 = @max(gdn_hv / 2, 2);
-    const gdn_dk: u32 = @min(cfg.head_dim, 128);
-    const sh_inter: u32 = @max(cfg.shared_expert_intermediate_size, cfg.moe_intermediate_size);
-    const ple_n_heads: u32 = @max(cfg.ple.heads_per_ngram * @max(cfg.ple.ngram_size -| 1, 1), 1);
-    const kv_cap: u32 = @max(ctx_win, resolved_chunk);
-    const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-    const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, 16);
-    const ple_k_size: u32 = @max(cfg.ple_conv_kernel, 2);
-    const ple_state_len: u32 = @max((ple_k_size -| 1) * @max(cfg.ple.ngram_size, 1), 1);
-    const state_spec: metal_exec.SlotStateSpec = .{
-        .max_concurrent = conc,
-        .gdn_layers = summary.slot_budget.gdn_layers,
-        .full_attn_layers = summary.slot_budget.full_attn_layers,
-        .use_gdn_pingpong = (active == .hint8 or active == .oq4e) and gdn_hv == 32 and gdn_dk == 128,
-        .gdn_state_f32 = cfg.gdn_state_f32,
-        .gdn_hv = gdn_hv,
-        .gdn_hk = gdn_hk,
-        .gdn_dk = gdn_dk,
-        .conv_hist = 3,
-        .gdn_qkv_dim = (2 * gdn_hk + gdn_hv) * gdn_dk,
-        .num_key_value_heads = cfg.num_key_value_heads,
-        .kv_cap = kv_cap,
-        .head_dim = cfg.head_dim,
-        .qsa_pool_blocks = qsa_pool_blocks,
-        .qsa_hd = @max(cfg.qsa.head_dim, 128),
-        .qsa_blk_sz = qsa_blk_sz,
-        .has_ple_layer = cfg.has_ple,
-        .ple_state_len = ple_state_len,
-        .ple_c_tot = @max(cfg.hc_count, 1) * cfg.hidden_size,
-        .vocab_size = cfg.vocab_size,
-        .hc_count = cfg.hc_count,
-        .hidden_size = cfg.hidden_size,
-    };
-    const state_bytes = std.mem.alignForward(u64, metal_exec.planStateArenaBytes(alloc, state_spec) catch |err| {
-        return verdictFromOpenError(err, &refusal);
-    }, 4096);
-    const scratch_bytes = routes_mod.forward_dataflow.computeExecutorScratchBytesFull(
-        cfg,
-        active,
-        ctx_win,
-        resolved_chunk,
-        metal_exec.MAX_STEP_TOKENS,
-        gdn_hv,
-        gdn_hk,
-        gdn_dk,
-        sh_inter,
-        cfg.hidden_size,
-        ple_k_size,
-        cfg.has_ple,
-        ple_n_heads,
-        .{},
-        0,
-        0,
-        opts.effectivePrefillRouter(),
-    );
-    const turn_bytes: u64 = if (opts.prompt_reuse)
-        std.mem.alignForward(u64, TurnState.planBytes(alloc, state_spec) catch |err| {
-            return verdictFromOpenError(err, &refusal);
-        }, 4096)
-    else
-        0;
-    bytes.* = state_bytes + turn_bytes + scratch_bytes;
-    return Verdict.ok;
+    return sizeUnknown();
+}
+
+/// `load_bytes` for a folder without weights: only the weights say how large the model is.
+fn sizeUnknown() Verdict {
+    return Verdict.refuse(.failed, "the model folder has no weights, so its memory size is unknown");
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
@@ -534,10 +471,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
         return verdictFromOpenError(err, &refusal);
     };
     defer loaded.deinit(alloc);
-    const cfg = loaded.cfg;
-    const max_pos: u32 = if (cfg.max_position_embeddings > 0) cfg.max_position_embeddings else 32768;
-    const req: u32 = if (o.context > 0) o.context else 32768;
-    out.* = @min(req, max_pos);
+    out.* = memory_plan.contextLength(loaded.cfg, o.context);
     return Verdict.ok;
 }
 
@@ -734,7 +668,6 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
         return error.UnsupportedSettings;
     }
-    const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
 
     var opt_diag: route_mod.options_schema.OptionsDiagnostic = .{};
@@ -757,9 +690,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .model_dir = o.model_dir.slice(),
         .host_config_json = o.config_json.slice(),
         .options_json = o.options_json.slice(),
-        .context_window = ctx_win,
+        .context_window = o.context,
         .max_concurrent = conc,
-        .memory_budget_bytes = o.memory_budget,
     }, &cfg_diag) catch |err| {
         if (cfg_diag.refusal().len > 0) refusal.setFmt("{s}", .{cfg_diag.refusal()});
         var msg_buf: [512]u8 = undefined;
@@ -1363,7 +1295,9 @@ pub fn dflash2NeedsChunk(model: *anyopaque, slot: u32, start: usize, end: usize,
 pub fn trimLastTurn(model: *anyopaque) u64 {
     const h: *Handle = @ptrCast(@alignCast(model));
     const g = if (h.gpu) |*g| g else return 0;
-    return g.trimTurnState() + h.turn.trim();
+    const freed = g.trimTurnState() + h.turn.trim();
+    h.publishSnapshots();
+    return freed;
 }
 
 pub fn executorForTest(model: *anyopaque) *metal_exec.MetalExecutor {
@@ -1765,7 +1699,7 @@ pub fn verifyLinearSlice(
         return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    const max_d = gpu.maxDraftTokens();
+    const max_d = @max(gpu.maxDraftTokens(), gpu.maxCopyDraftTokens());
     if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, max_d)) |refusal| {
         return refusal;
     }
@@ -1866,11 +1800,18 @@ pub fn observeMtpRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) voi
     gpu.observeMtpRound(kv_pos, drafts, ms);
 }
 
-/// Records the time of a served `.copy` round at `kv_pos` (`1..block` copied drafts).
+/// Records the time of a served `.copy` round at `kv_pos` (`1..internalMaxCopyDraftTokens()` copied drafts).
 pub fn observeMtpCopyRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return;
     gpu.observeMtpCopyRound(kv_pos, drafts, ms);
+}
+
+/// Maximum copied drafts supported by verify for `.copy` prompt-lookup rounds (decoupled from MTP depth).
+pub fn internalMaxCopyDraftTokens(model: *anyopaque) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.maxCopyDraftTokens();
+    return 0;
 }
 
 /// The drafted tokens that a check step at `kv_pos` may hold.
@@ -2311,6 +2252,72 @@ pub fn commitSpeculativeTree(
     return Verdict.ok;
 }
 
+pub const VerifyCommitAndDraftTreeResult = metal_exec.MetalExecutor.VerifyCommitAndDraftTreeResult;
+
+pub fn dflash2DraftCount(model: *anyopaque) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.dflash2DraftCount();
+    return 0;
+}
+
+pub fn supportsVerifyCommitAndDraftNextTree(
+    model: *anyopaque,
+    slot: u32,
+    tree: *const spec_tree.SpecTree,
+    eos_len: usize,
+    host_has_model_mask: bool,
+) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.canVerifyCommitAndDraftNextTree(slot, tree, eos_len, host_has_model_mask);
+    return false;
+}
+
+/// Single-sync greedy DFlash2 round (`verify + accept + commit + append + optional next draft`).
+pub fn verifyCommitAndDraftNextTree(
+    model: *anyopaque,
+    slot: u32,
+    tree: *const spec_tree.SpecTree,
+    eos_tokens: []const u32,
+    rem_budget: u32,
+    max_tokens_rem: u32,
+    think_end_tok: u32,
+    next_max_draft: u32,
+    host_has_model_mask: bool,
+    out_res: *VerifyCommitAndDraftTreeResult,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    h.engine.checkStep(slot, null, tree.len) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.validateVerifyCommitAndDraftNextTree(slot, tree, eos_tokens, rem_budget, max_tokens_rem, host_has_model_mask) catch |err| {
+        return verdictFromPreGpuError(err);
+    };
+    h.engine.beginStep(slot, null, tree.len) catch |err| return verdictFromSlotError(err);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const cap = @min(next_max_draft, gpu.maxDraftTokens());
+    out_res.* = gpu.verifyCommitAndDraftNextTree(
+        slot,
+        tree,
+        eos_tokens,
+        rem_budget,
+        max_tokens_rem,
+        think_end_tok,
+        cap,
+        host_has_model_mask,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal verifyCommitAndDraftNextTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    _ = h.engine.commitStep(slot, out_res.k_commit) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
 /// Fused 1-CB 4-subsystem atomic commit PLUS Round `N+1` DFlash2 selector tree draft.
 pub fn commitAndDraftNextTree(
     model: *anyopaque,
@@ -2451,6 +2458,78 @@ pub fn commitAndDraftVerifyNextMtp(
     };
     h.publishSnapshots();
     return Verdict.ok;
+}
+
+/// Pipelined sparse oQ4e 1-round-ahead lazy MTP pre-draft entry point.
+/// Falls back cleanly to `commitAndDraftVerifyNextMtp` when not sparse-eligible.
+pub fn commitAndDraftVerifyNextMtpLazy(
+    model: *anyopaque,
+    slot: u32,
+    accepted: u32,
+    verified_tokens: []const u32,
+    accepted_path: []const u32,
+    next_root_token: u32,
+    next_max_draft: u32,
+    eos_ids: []const u32,
+    allow_lazy_predraft: bool,
+    out_next_draft: []u32,
+    out_next_verify_argmax: []u32,
+    out_next_n_draft: *u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const delta: u32 = accepted + 1;
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const cap = @min(next_max_draft, gpu.maxDraftTokens());
+    gpu.validateCommitAndDraftVerifyNextMtp(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        cap,
+        out_next_draft.len,
+        out_next_verify_argmax.len,
+    ) catch |err| return verdictFromPreGpuError(err);
+    h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const res = gpu.commitAndDraftVerifyNextMtpLazy(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        next_root_token,
+        cap,
+        eos_ids,
+        allow_lazy_predraft,
+        out_next_draft,
+        out_next_verify_argmax,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal commitAndDraftVerifyNextMtpLazy failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    out_next_n_draft.* = res.n_draft;
+    _ = h.engine.commitStep(slot, delta) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+/// Drains and discards any in-flight lazy MTP pre-draft on `slot` (mandatory before every exit).
+pub fn discardPendingMtpLazyForSlot(model: *anyopaque, slot: u32) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| g.discardPendingMtpLazyForSlot(slot);
+}
+
+/// Cumulative lazy MTP pre-draft counters on this model handle.
+pub fn mtpLazyStats(model: *anyopaque) metal_exec.MetalExecutor.MtpLazyStats {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.mtpLazyStats();
+    return .{ .built = 0, .kept = 0, .boundary_refused = 0 };
 }
 
 fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
@@ -2808,7 +2887,7 @@ test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-c
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown engine option") == null);
 }
 
-test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, computes exact load_bytes, and refuses truncated GGUF" {
+test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, and load_bytes refuses missing weights and a truncated GGUF" {
     const testing = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -2851,29 +2930,19 @@ test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, computes exact load_b
     try testing.expect(verdict.isOk());
     try testing.expectEqual(@as(u32, rdna_exec.MAX_PREFILL_CHUNK), info.prefill_chunk_size);
 
-    // 2. cLoadBytes matches computeRdnaMemoryPlan exact footprint (#69 P0-3).
-    const parsed_cfg = try config_mod.parseConfigJson(testing.allocator, rdna_cfg_json);
-    const expected_plan = rdna_exec.computeRdnaMemoryPlan(parsed_cfg, 4096, rdna_exec.MAX_PREFILL_CHUNK, 2);
+    // 2. Without weights there is no size to report (#176).
     var out_bytes: u64 = 0;
     const lv = vt.load_bytes.?(&open_args, &out_bytes);
-    try testing.expect(lv.isOk());
-    try testing.expectEqual(expected_plan.totalNonWeightBytes(2), out_bytes);
+    try testing.expectEqual(Verdict.Code.failed, lv.code);
+    try testing.expect(std.mem.indexOf(u8, lv.whySlice(), "no weights") != null);
 
-    // 3. Budget refusal enforces exact RDNA F32/checkpoint per-slot size (not 3x smaller Metal BF16 estimate).
-    var tight_open = open_args;
-    tight_open.memory_budget = expected_plan.per_slot_total_bytes; // enough for 1 slot, too small for 2 slots!
-    var tight_info: QsModelInfo = .{};
-    var tight_verdict: Verdict = .{};
-    try testing.expect(vt.open.?(&tight_open, &tight_info, &tight_verdict) == null);
-    try testing.expectEqual(Verdict.Code.too_large, tight_verdict.code);
-
-    // 4. Adding a truncated .gguf shard causes cLoadBytes to inspect GGUF weights and refuse fail-closed (#69 P0-3/P0-6).
+    // 3. Adding a truncated .gguf shard causes cLoadBytes to inspect GGUF weights and refuse fail-closed (#69 P0-3/P0-6).
     try tmp.dir.writeFile(io, .{ .sub_path = "broken.gguf", .data = "GGUF\x03\x00\x00\x00" });
     var bad_bytes: u64 = 0;
     const lv_bad = vt.load_bytes.?(&open_args, &bad_bytes);
     try testing.expect(!lv_bad.isOk());
 
-    // 5. #69 P0-4 / B4: rdna_gpu C ABI verify_step refuses all draft counts fail-closed (V07).
+    // 4. #69 P0-4 / B4: rdna_gpu C ABI verify_step refuses all draft counts fail-closed (V07).
     for ([_]usize{ 0, 1, 3, 8 }) |n_d| {
         const rv = rdnaVerifyStepRefusal(n_d);
         try testing.expect(!rv.isOk());

@@ -301,11 +301,10 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
             null,
         );
         defer open_plan.deinit();
-        try testing.expect(open_plan.plain_scratch_arena_bytes > 0);
-        try testing.expectEqual(open_plan.plain_scratch_arena_bytes, exec.plain_scratch_arenas[0].?.capacity());
-        try testing.expectEqual(open_plan.plain_scratch_arena_bytes, exec.plain_scratch_arenas[1].?.capacity());
-        try testing.expectEqual(open_plan.total_gpu_bytes, exec.allocatedGpuArenaBytes());
-        try testing.expectEqual(open_plan.total_load_bytes, exec.allocatedLoadBytes());
+        const plain_bytes = open_plan.memory.bytes(.plain_scratch) / qwen4.metal_executor.PLAIN_SCRATCH_ARENAS;
+        try testing.expect(plain_bytes > 0);
+        for (exec.plain_scratch_arenas) |a| try testing.expectEqual(plain_bytes, a.?.capacity());
+        try testing.expectEqual(open_plan.memory.loadBytes(), exec.allocatedLoadBytes());
     }
 
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
@@ -354,6 +353,7 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
     const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     const late_before = qwen4.fc_dispatch.lateFcSpecializations();
     try runPipelinedGreedy(&exec, 0, first_tok, 10, false, &ple_nh, &pipe_toks, &tel);
+    try testing.expectEqual(@as(u32, 1), exec.last_receipt.?.command_buffers);
     try runSyncGreedy(&exec, 1, first_tok, 10, &ple_nh, &sync_toks, &tel);
     try testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
     if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
@@ -363,6 +363,7 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
     try testing.expectEqualSlices(u32, &sync_toks, &pipe_toks);
     try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
     try testing.expectEqualSlices(u1, &exec.slot_states[1].gdn_buf_idx, &exec.slot_states[0].gdn_buf_idx);
+    try testing.expectEqual(exec.slot_states[1].ple_conv_buf_idx, exec.slot_states[0].ple_conv_buf_idx);
     try testing.expectEqualSlices(u32, exec.slot_states[1].qsa_nb_cached, exec.slot_states[0].qsa_nb_cached);
     try testing.expectEqualSlices(u32, exec.slot_states[1].qsa_k_tail_lens, exec.slot_states[0].qsa_k_tail_lens);
     try testing.expectEqualSlices(u32, exec.slot_states[1].qsa_k_pool_q_len, exec.slot_states[0].qsa_k_pool_q_len);

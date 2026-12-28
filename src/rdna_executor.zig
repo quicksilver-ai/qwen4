@@ -40,6 +40,7 @@ const pack_fs = @import("shared/pack_fs.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const rdna_dflash2 = @import("rdna_dflash2.zig");
+const memory_plan = @import("memory_plan.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 const route_types = @import("routes/types.zig");
 const forward_dataflow = @import("routes/forward_dataflow.zig");
@@ -100,7 +101,25 @@ pub const PrefillLaunchSpec = struct {
     pub const moe_combine_wg: u32 = 256; // 256 threads x 8 floats = 2048 hidden dims (`E2`)
 };
 
-pub const RdnaExecutorError = qs.Error || gguf.ParseError || rdna_dflash2.RdnaDFlash2Error || route_types.ValidationError || error{
+pub const Wave1PrefillLaunchSpec = struct {
+    pub const hc_dn_grid: u32 = 640;
+    pub const hc_upmix_grid: u32 = 4096;
+    pub const qsa_in_grid: u32 = 1152;
+    pub const indexer_grid: u32 = 640;
+    pub const out_grid: u32 = 256;
+    pub const gdn_in_grid: u32 = 1536;
+    pub const gdn_ba_grid: u32 = 32;
+    pub const ple_grid: u32 = 10240;
+    pub const router_grid: u32 = 256;
+    pub const shexp_gu_grid: u32 = 128;
+    pub const shexp_dn_grid: u32 = 256;
+    pub const moe_hgu_grid: u32 = 2048;
+    pub const moe_hdn_grid: u32 = 4096;
+    pub const gemm_wg: u32 = 128;
+};
+
+pub const RdnaExecutorError = qs.Error || gguf.ParseError || rdna_dflash2.RdnaDFlash2Error || route_types.ValidationError || memory_plan.Error || error{
+    MemoryPlanMismatch,
     RdnaHsaUnavailable,
     UnsupportedTargetChip,
     InvalidRoute,
@@ -144,10 +163,15 @@ pub const RdnaArch = enum {
         };
     }
 
-    /// Per ROCm/plasm PR #104: gfx1151 uses split-KV (`k_qsa_attn` + `k_qsa_combine`) during prefill,
-    /// while gfx1201 uses single-pass `k_qsa_attn_pf`.
-    pub fn usesSinglePassQsaPrefill(self: RdnaArch) bool {
-        return self == .gfx1201;
+    pub fn toTargetChip(self: RdnaArch) rdna_plan.TargetChip {
+        return switch (self) {
+            .gfx1151 => .gfx1151,
+            .gfx1201 => .gfx1201,
+        };
+    }
+
+    pub fn usesWave1Prefill(self: RdnaArch) bool {
+        return rdna_plan.usesWave1Prefill(self.toTargetChip());
     }
 };
 
@@ -200,9 +224,11 @@ pub const RdnaMemoryPlan = struct {
     scratch_hc_lo_off: u64,
     scratch_hc_lo_q8_off: u64,
     scratch_hc_gate_off: u64,
-    // GDN scratch (`[c][12288]` QKVZ and `[c][8192]` post-conv QKV)
+    scratch_hc_rstd_off: u64,
+    // GDN scratch (`[c][12288]` QKVZ and `[c][8192]` post-conv QKV + Wave 1B 512 KiB scan scratch)
     scratch_qkv_off: u64,
     scratch_qkv_conv_off: u64,
+    scratch_gdn_scan_off: u64,
     scratch_ba_off: u64,
     scratch_mix_q8_off: u64,
     scratch_block_out_off: u64,
@@ -213,11 +239,15 @@ pub const RdnaMemoryPlan = struct {
     scratch_qsa_q_off: u64,
     scratch_qsa_gate_off: u64,
     scratch_qsa_iqk_off: u64,
+    scratch_qsa_iq_q_off: u64,
+    scratch_qsa_iq_k_off: u64,
     scratch_qsa_iq_off: u64,
     scratch_qsa_scores_off: u64,
     scratch_qsa_topk_off: u64,
     scratch_qsa_part_o_off: u64,
     scratch_qsa_part_ml_off: u64,
+    scratch_qsa_ks_off: u64,
+    scratch_qsa_vs_off: u64,
     // Non-overlapping PLE scratch (`scratch_ple_emb_off` -> `pf_gemm_bf16_ple_c512` -> `key`, `val`, `key_n`, `query_n`, `gated`, `normed`)
     scratch_ple_emb_off: u64,
     scratch_ple_val_off: u64,
@@ -247,10 +277,6 @@ pub const RdnaMemoryPlan = struct {
 
     pub fn stateZeroRowOffset(self: RdnaMemoryPlan, max_concurrent: u32) u64 {
         return self.per_slot_total_bytes * @as(u64, max_concurrent);
-    }
-
-    pub fn totalNonWeightBytes(self: RdnaMemoryPlan, max_concurrent: u32) u64 {
-        return self.stateArenaBytes(max_concurrent) + self.scratch_bytes + self.logits_host_bytes;
     }
 
     pub fn scratchRegionCount() comptime_int {
@@ -305,6 +331,16 @@ pub fn computeRdnaMemoryPlan(
     prefill_chunk: u32,
     max_concurrent: u32,
 ) RdnaMemoryPlan {
+    return computeRdnaMemoryPlanForArch(.gfx1201, cfg, context_window, prefill_chunk, max_concurrent);
+}
+
+pub fn computeRdnaMemoryPlanForArch(
+    arch: RdnaArch,
+    cfg: config.Config,
+    context_window: u32,
+    prefill_chunk: u32,
+    max_concurrent: u32,
+) RdnaMemoryPlan {
     _ = max_concurrent;
     const chunk: u64 = @min(@max(prefill_chunk, 1), MAX_PREFILL_CHUNK);
     const ctx: u64 = @max(context_window, 1);
@@ -313,7 +349,7 @@ pub fn computeRdnaMemoryPlan(
     const head_dim: u64 = @max(cfg.head_dim, 128);
 
     // Single-owner per-slot state layout lives in `routes/rdna/plan.zig` (#69 B1).
-    const slot_layout = rdna_plan.computeRdnaSlotLayout(cfg, context_window);
+    const slot_layout = rdna_plan.computeRdnaSlotLayoutForChip(arch.toTargetChip(), cfg, context_window);
     const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
     const per_slot_kv = slot_layout.kv_bytes;
     const per_slot_qsa_ik = slot_layout.qsa_ik_bytes;
@@ -342,16 +378,20 @@ pub fn computeRdnaMemoryPlan(
     const cur_q8_off = cur;
     cur = alignUp(cur + padded_chunk * (hidden / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES, 4096);
     const hc_lo_off = cur;
-    cur = alignUp(cur + padded_chunk * 512 * @sizeOf(f32), 4096); // [256 lo | 4 inject] in 512-float stride
+    cur = alignUp(cur + padded_chunk * 512 * @sizeOf(f32), 4096); // [256 lo | 4 inject] in 512-float or 260-float stride
     const hc_lo_q8_off = cur;
     cur = alignUp(cur + padded_chunk * (256 / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES, 4096);
     const hc_gate_off = cur;
     cur = alignUp(cur + padded_chunk * 4 * hidden * @sizeOf(f32), 4096);
+    const hc_rstd_off = cur;
+    cur = alignUp(cur + padded_chunk * 4 * @sizeOf(f32), 4096);
     const qkv_off = cur;
     cur = alignUp(cur + padded_chunk * GDN_QKVZ_ROW_BYTES, 4096);
     // Single-owner contract reach sizing for `qkv_conv` (`pf_gdn_scan` ceil16 rows, #108).
     const qkv_conv_off = cur;
     cur = alignUp(cur + (rdna_contracts.pfGdnScanQkvConvReachBytes(padded_chunk) catch unreachable), 4096);
+    const gdn_scan_off = cur;
+    cur = alignUp(cur + rdna_contracts.PF_GDN_SCAN_H_SCRATCH_BYTES, 4096);
     const ba_off = cur;
     cur = alignUp(cur + padded_chunk * 256, 4096);
     const mix_q8_off = cur;
@@ -371,6 +411,10 @@ pub fn computeRdnaMemoryPlan(
     cur = alignUp(cur + padded_chunk * 16 * 256 * @sizeOf(f32), 4096);
     const qsa_iqk_off = cur;
     cur = alignUp(cur + padded_chunk * INDEXER_ROW_ELEMS * @sizeOf(f32), 4096);
+    const qsa_iq_q_off = cur;
+    cur = alignUp(cur + padded_chunk * 512 * @sizeOf(f32), 4096);
+    const qsa_iq_k_off = cur;
+    cur = alignUp(cur + padded_chunk * 128 * @sizeOf(f32), 4096);
     const qsa_iq_off = cur;
     cur = alignUp(cur + padded_chunk * 4 * 128 * @sizeOf(f32), 4096);
     // Single-owner contract reach sizing for `qsa_scores` and `qsa_part_ml` (#108).
@@ -383,6 +427,11 @@ pub fn computeRdnaMemoryPlan(
     cur = alignUp(cur + padded_chunk * 16 * QSA_SPLIT_CHUNKS * head_dim * @sizeOf(f32), 4096);
     const qsa_part_ml_off = cur;
     cur = alignUp(cur + (rdna_contracts.qsaCombinePartMlReachBytes(padded_chunk) catch unreachable), 4096);
+    const qsa_ks_bytes: u64 = if (arch.usesWave1Prefill()) n_blocks * 4096 * @sizeOf(u16) else 0;
+    const qsa_ks_off = cur;
+    cur = alignUp(cur + qsa_ks_bytes, 4096);
+    const qsa_vs_off = cur;
+    cur = alignUp(cur + qsa_ks_bytes, 4096);
     const ple_emb_off = cur;
     cur = alignUp(cur + padded_chunk * hidden * @sizeOf(f32), 4096);
     const ple_val_off = cur;
@@ -404,13 +453,16 @@ pub fn computeRdnaMemoryPlan(
     const moe_einfo_off = cur;
     cur = alignUp(cur + EINFO_BYTES, 4096);
     const moe_h_q8_off = cur;
-    cur = alignUp(cur + padded_chunk * MOE_TOPK * (512 / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES, 4096);
+    // Sized for max(Q8_1 640 B, Wave 1A f16 sigma_col 1024 B) per routed slot.
+    const moe_h_slot_bytes: u64 = @max((512 / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES, 512 * @sizeOf(u16));
+    cur = alignUp(cur + padded_chunk * MOE_TOPK * moe_h_slot_bytes, 4096);
     const moe_ypair_off = cur;
     cur = alignUp(cur + padded_chunk * MOE_TOPK * hidden * @sizeOf(f32), 4096);
     const moe_meta_off = cur;
     cur = alignUp(cur + padded_chunk * MOE_TOPK * 16 + 4096, 4096);
     const shexp_q8_off = cur;
-    cur = alignUp(cur + padded_chunk * (512 / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES, 4096);
+    // Sized for max(Q8_1 640 B, Wave 1A f16 sigma_col 1024 B) per row.
+    cur = alignUp(cur + padded_chunk * moe_h_slot_bytes, 4096);
     const shexp_out_off = cur;
     cur = alignUp(cur + padded_chunk * hidden * @sizeOf(f32), 4096);
     const shexp_up_off = cur;
@@ -445,8 +497,10 @@ pub fn computeRdnaMemoryPlan(
         .scratch_hc_lo_off = hc_lo_off,
         .scratch_hc_lo_q8_off = hc_lo_q8_off,
         .scratch_hc_gate_off = hc_gate_off,
+        .scratch_hc_rstd_off = hc_rstd_off,
         .scratch_qkv_off = qkv_off,
         .scratch_qkv_conv_off = qkv_conv_off,
+        .scratch_gdn_scan_off = gdn_scan_off,
         .scratch_ba_off = ba_off,
         .scratch_mix_q8_off = mix_q8_off,
         .scratch_block_out_off = block_out_off,
@@ -456,11 +510,15 @@ pub fn computeRdnaMemoryPlan(
         .scratch_qsa_q_off = qsa_q_off,
         .scratch_qsa_gate_off = qsa_gate_off,
         .scratch_qsa_iqk_off = qsa_iqk_off,
+        .scratch_qsa_iq_q_off = qsa_iq_q_off,
+        .scratch_qsa_iq_k_off = qsa_iq_k_off,
         .scratch_qsa_iq_off = qsa_iq_off,
         .scratch_qsa_scores_off = qsa_scores_off,
         .scratch_qsa_topk_off = qsa_topk_off,
         .scratch_qsa_part_o_off = qsa_part_o_off,
         .scratch_qsa_part_ml_off = qsa_part_ml_off,
+        .scratch_qsa_ks_off = qsa_ks_off,
+        .scratch_qsa_vs_off = qsa_vs_off,
         .scratch_ple_emb_off = ple_emb_off,
         .scratch_ple_val_off = ple_val_off,
         .scratch_ple_key_off = ple_key_off,
@@ -592,8 +650,6 @@ pub const LayerKernelBinding = struct {
     pf_in_proj_grid: u32,
     pf_core: [:0]const u8,
     pf_core_id: rdna_contracts.KernelId,
-    pf_core_epilogue: ?[:0]const u8,
-    pf_core_epilogue_id: ?rdna_contracts.KernelId,
     pf_out_proj: [:0]const u8,
     pf_out_proj_id: rdna_contracts.KernelId,
     pf_out_proj_grid: u32,
@@ -711,12 +767,16 @@ pub fn resolveLayerKernels(
     const sh_gu_pair = try resolveRoleCheckedForArch(arch, .shexp_gu, t.shexp_gu);
     const sh_dn_pair = try resolveRoleCheckedForArch(arch, .shexp_dn, t.shexp_dn);
 
-    const pf_core: [:0]const u8 = if (is_full)
-        (if (arch.usesSinglePassQsaPrefill()) "k_qsa_attn_pf" else "k_qsa_attn")
+    const pf_core: [:0]const u8 = if (arch.usesWave1Prefill())
+        (if (is_full) "pf_qsa_fattn_kv16" else "pf_gdn_scan_h")
+    else if (is_full)
+        "k_qsa_attn_pf"
     else
         "pf_gdn_scan";
-    const pf_core_ep: ?[:0]const u8 = if (is_full and !arch.usesSinglePassQsaPrefill()) "k_qsa_combine" else null;
-    const dec_core: [:0]const u8 = if (is_full) "k_qsa_attn" else "k_delta128_cb";
+    const dec_core: [:0]const u8 = if (is_full)
+        (if (arch.usesWave1Prefill()) "k_qsa_attn_kv16" else "k_qsa_attn")
+    else
+        "k_delta128_cb";
 
     return .{
         .layer_idx = layer_idx,
@@ -745,8 +805,6 @@ pub fn resolveLayerKernels(
         .pf_in_proj_grid = in_pair.pf_grid_wg,
         .pf_core = pf_core,
         .pf_core_id = try mustKernelId(pf_core),
-        .pf_core_epilogue = pf_core_ep,
-        .pf_core_epilogue_id = if (pf_core_ep) |ep| try mustKernelId(ep) else null,
         .pf_out_proj = out_pair.prefill,
         .pf_out_proj_id = try mustKernelId(out_pair.prefill),
         .pf_out_proj_grid = out_pair.pf_grid_wg,
@@ -967,9 +1025,62 @@ pub const REQUIRED_HSACO_KERNELS = [_][:0]const u8{
     "qs_fus__llm_greedy_argmax_f32",
 };
 
+/// Wave 1A + 1B `ROCm/plasm` `63fd4bb` `gfx1151` HSACO kernels (32 kernels).
+pub const WAVE1_GFX1151_HSACO_KERNELS = [_][:0]const u8{
+    // Wave 1A: FP16-WMMA dense / HC / BF16 prefill (`rdna_matmul`, 16)
+    "pf_gemm_h16o_gdn_in_c2048",
+    "pf_gemm_h16o_gdn_in_q8_c2048",
+    "pf_gemm_h16_qsa_in_c2048",
+    "pf_gemm_h16_qsa_in_q8_c2048",
+    "pf_gemm_h16_out_c2048",
+    "pf_gemm_h16_out_q8_c2048",
+    "pf_gemm_h16_shexp_gu_c2048",
+    "pf_gemm_h16_shexp_gu_q8_c2048",
+    "pf_gemm_h16a_shexp_dn_c2048",
+    "pf_gemm_h16a_shexp_dn_q8_c2048",
+    "pf_gemm_ba_c2048",
+    "pf_gemm_hc_dn_c2048",
+    "pf_gemm_hc_upmix_c2048",
+    "pf_gemm_bf16_router_c2048",
+    "pf_gemm_bf16_ple_c2048",
+    "pf_gemm_bf16_indexer_c2048",
+    // Wave 1A: FP16-WMMA MoE prefill (`rdna_moe`, 5)
+    "pf_gemm_moe_hgu_iq4xs_c2048",
+    "pf_gemm_moe_hgu_q4k_c2048",
+    "pf_gemm_moe_hgu_q5k_c2048",
+    "pf_gemm_moe_hdn_q5k_y16_c2048",
+    "pf_gemm_moe_hdn_q6k_y16_c2048",
+    // Wave 1B: auxiliary prefill & KV16 QSA (`rdna_recurrent` + `rdna_attn`, 11)
+    "pf_gdn_scan_h",
+    "pf_conv_c",
+    "pf_hc_cn",
+    "pf_hc_silu",
+    "pf_misc_ple_gate",
+    "pf_misc_ple_conv",
+    "pf_misc_rowdot",
+    "pf_misc_rowcopy",
+    "pf_qsa_fattn_kv16",
+    "k_qsa_qk_rope_kv16",
+    "k_qsa_attn_kv16",
+};
+
+pub const REQUIRED_HSACO_KERNELS_GFX1151 = REQUIRED_HSACO_KERNELS ++ WAVE1_GFX1151_HSACO_KERNELS;
+
+pub fn requiredHsacoKernelsForArch(arch: RdnaArch) []const [:0]const u8 {
+    return if (arch.usesWave1Prefill()) &REQUIRED_HSACO_KERNELS_GFX1151 else &REQUIRED_HSACO_KERNELS;
+}
+
+pub fn requiredHsacoAbiForArch(arch: RdnaArch) []const rdna_hsaco_abi.KernelAbiExpectation {
+    return if (arch.usesWave1Prefill()) &rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI_GFX1151 else &rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI;
+}
+
 comptime {
     std.debug.assert(REQUIRED_HSACO_KERNELS.len == rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI.len);
     for (REQUIRED_HSACO_KERNELS, rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI) |kname, abi| {
+        std.debug.assert(std.mem.eql(u8, kname, abi.name));
+    }
+    std.debug.assert(WAVE1_GFX1151_HSACO_KERNELS.len == rdna_hsaco_abi.WAVE1_GFX1151_HSACO_KERNEL_ABI.len);
+    for (WAVE1_GFX1151_HSACO_KERNELS, rdna_hsaco_abi.WAVE1_GFX1151_HSACO_KERNEL_ABI) |kname, abi| {
         std.debug.assert(std.mem.eql(u8, kname, abi.name));
     }
 }
@@ -1397,13 +1508,15 @@ pub fn formatRouteAuditLine(
 pub const LoadSizing = struct {
     resolved_chunk: u32,
     conc: u32,
+    /// Where each region lies inside the state and scratch arenas.
     plan: RdnaMemoryPlan,
-    weight_bytes: u64,
-    df_est_bytes: u64,
-    total_bytes: u64,
+    /// Every size that `init` allocates, and the answer of `load_bytes`.
+    memory: memory_plan.MemoryPlan,
 };
 
-pub fn computeLoadSizing(
+pub fn computeLoadSizingForArch(
+    page: u64,
+    arch: RdnaArch,
     idx: *const gguf.GgufIndex,
     cfg: config.Config,
     ple_ngram: ?ple_hash.NgramHash,
@@ -1415,23 +1528,20 @@ pub fn computeLoadSizing(
     const resolved_chunk = @min(route.resolvePrefillChunk(prefill_chunk, context_window), MAX_PREFILL_CHUNK);
     const conc = try validateConcurrency(max_concurrent);
     try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram);
-    const plan = computeRdnaMemoryPlan(cfg, context_window, resolved_chunk, conc);
+    const plan = computeRdnaMemoryPlanForArch(arch, cfg, context_window, resolved_chunk, conc);
+    // No part of this route is `host_budget`, so it does not matter here whether the GPU uses the memory of the host.
+    var memory: memory_plan.MemoryPlan = try .init(page, false);
     const aligned_weights = try idx.alignedDeviceWeightBytes(256);
-    const weight_bytes = alignUp(@max(aligned_weights, 65_536), 65_536);
-    const df_est_bytes: u64 = if (include_dflash2)
-        std.math.add(u64, rdna_dflash2.computeWeightLayout().total_bytes, rdna_dflash2.computeScratchPlan().total_bytes) catch return error.IntegerOverflow
-    else
-        0;
-    const base_bytes = std.math.add(u64, weight_bytes, plan.totalNonWeightBytes(conc)) catch return error.IntegerOverflow;
-    const total_bytes = std.math.add(u64, base_bytes, df_est_bytes) catch return error.IntegerOverflow;
-    return .{
-        .resolved_chunk = resolved_chunk,
-        .conc = conc,
-        .plan = plan,
-        .weight_bytes = weight_bytes,
-        .df_est_bytes = df_est_bytes,
-        .total_bytes = total_bytes,
-    };
+    try memory.add(.weights, std.mem.alignForward(u64, @max(aligned_weights, 65_536), 65_536));
+    try memory.add(.slot_state, plan.stateArenaBytes(conc));
+    try memory.add(.scratch, plan.scratch_bytes);
+    if (include_dflash2) {
+        try memory.add(.drafter, rdna_dflash2.computeWeightLayout().total_bytes);
+        try memory.add(.drafter, rdna_dflash2.computeScratchPlan().total_bytes);
+    }
+    try memory.add(.staging, plan.logits_host_bytes);
+    try memory.add(.staging, embStageBufElems(resolved_chunk, cfg.hidden_size) * @sizeOf(f32));
+    return .{ .resolved_chunk = resolved_chunk, .conc = conc, .plan = plan, .memory = memory };
 }
 
 pub const RdnaExecutor = struct {
@@ -1444,6 +1554,8 @@ pub const RdnaExecutor = struct {
     max_concurrent: u32,
     mem_plan: RdnaMemoryPlan,
     ctx: qs.Context,
+    /// The memory of this model. The arenas below have exactly the planned sizes.
+    memory: memory_plan.MemoryPlan,
     weights_arena: qs.Arena,
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
@@ -1466,7 +1578,9 @@ pub const RdnaExecutor = struct {
         return try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
     }
 
-    /// Single-owner exact byte planner for `cLoadBytes` and `RdnaExecutor.init` (#69 P0-3 / B1).
+    /// Single-owner load-time byte planner for `cLoadBytes` and `RdnaExecutor.init` (#69 P0-3 / B1).
+    /// Probes the active AMD chip when ROCr HSA is available (exact F16 KV on `gfx1151`, F32 KV on
+    /// `gfx1201`), and falls back to the conservative `gfx1201` F32-KV upper bound on hosts without a GPU.
     pub fn planLoadBytes(
         allocator: Allocator,
         model_dir: []const u8,
@@ -1477,13 +1591,22 @@ pub const RdnaExecutor = struct {
         max_concurrent: u32,
         draft_model_path: ?[]const u8,
     ) RdnaExecutorError!u64 {
-        _ = try rdna_plan.validateAndSummarize(cfg, context_window, 0);
+        _ = try rdna_plan.validateAndSummarize(cfg);
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         defer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
-        const sizing = try computeLoadSizing(&idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
-        return sizing.total_bytes;
+        var probed_arch: RdnaArch = .gfx1201;
+        var page: u64 = std.heap.pageSize();
+        if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
+            var ctx = ctx_val;
+            defer ctx.deinit();
+            var arch_buf: [64]u8 = @splat(0);
+            if (RdnaArch.fromArchName(ctx.dev.archName(&arch_buf))) |a| probed_arch = a;
+            if (ctx.dev.pageSize()) |ps| page = ps else |_| {}
+        } else |_| {}
+        const sizing = try computeLoadSizingForArch(page, probed_arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
+        return sizing.memory.loadBytes();
     }
 
     pub fn init(
@@ -1500,7 +1623,7 @@ pub const RdnaExecutor = struct {
     ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
-        _ = try rdna_plan.validateAndSummarize(cfg, context_window, 0);
+        _ = try rdna_plan.validateAndSummarize(cfg);
 
         var ctx = try gpu_device.openRdnaContext(allocator);
         errdefer ctx.deinit();
@@ -1508,19 +1631,21 @@ pub const RdnaExecutor = struct {
         var arch_buf: [64]u8 = @splat(0);
         const arch_str = ctx.dev.archName(&arch_buf);
         const arch = RdnaArch.fromArchName(arch_str) orelse return error.UnsupportedTargetChip;
+        if (arch.usesWave1Prefill() and !rdna_plan.isWave1RopeThetaSupported(cfg.rope_theta)) {
+            setRefusal("gfx1151 Wave 1 QSA KV16 requires rope_theta == 10000000.0 (got {d})", .{cfg.rope_theta});
+            return error.InvalidLayerGeometry;
+        }
 
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         errdefer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
-        const sizing = try computeLoadSizing(&idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
+        const sizing = try computeLoadSizingForArch(try ctx.dev.pageSize(), arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
         const resolved_chunk = sizing.resolved_chunk;
         const conc = sizing.conc;
         const plan = sizing.plan;
-        const weight_bytes = sizing.weight_bytes;
-        if (memory_budget_bytes > 0 and sizing.total_bytes > memory_budget_bytes) {
-            return error.MemoryBudgetExceeded;
-        }
+        const memory = sizing.memory;
+        if (!memory.fits(memory_budget_bytes)) return error.MemoryBudgetExceeded;
 
         // Load precompiled AOT HSACO bundle (fail-closed, rt_jit == 0) via `pack_fs`:
         // 1. Sibling to `libqwen4.so` (deployed `qsrv` layout)
@@ -1564,7 +1689,7 @@ pub const RdnaExecutor = struct {
         rdna_hsaco_abi.verifyKernargSizes(
             allocator,
             hsaco_slice,
-            &rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI,
+            requiredHsacoAbiForArch(arch),
             &abi_mismatch,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1594,7 +1719,7 @@ pub const RdnaExecutor = struct {
             pipelines.deinit(allocator);
         }
         var pipelines_by_id: std.enums.EnumArray(rdna_contracts.KernelId, ?qs.Pipeline) = .initFill(null);
-        for (REQUIRED_HSACO_KERNELS) |kname| {
+        for (requiredHsacoKernelsForArch(arch)) |kname| {
             var p = ctx.dev.compileKernel(.hsaco, hsaco_slice, kname, .fast) catch {
                 setRefusal("HSACO bundle {s} rejected for symbol {s} (wrong chip or invalid bundle)", .{ hsaco_path_owned orelse arch.hsacoBundleFileName(), kname });
                 return error.KernelSymbolMissing;
@@ -1606,11 +1731,11 @@ pub const RdnaExecutor = struct {
             }
         }
 
-        var weights_arena = try ctx.createArena(@intCast(weight_bytes));
+        var weights_arena = try ctx.createArena(@intCast(memory.bytes(.weights)));
         errdefer weights_arena.deinit();
-        var state_arena = try ctx.createArena(@intCast(plan.stateArenaBytes(conc)));
+        var state_arena = try ctx.createArena(@intCast(memory.bytes(.slot_state)));
         errdefer state_arena.deinit();
-        var scratch_arena = try ctx.createArena(@intCast(plan.scratch_bytes));
+        var scratch_arena = try ctx.createArena(@intCast(memory.bytes(.scratch)));
         errdefer scratch_arena.deinit();
 
         // Initialize the permanent 4 KiB zero row at the tail of `state_arena` once for GPU zeroing (#69 P1-7).
@@ -1725,6 +1850,21 @@ pub const RdnaExecutor = struct {
             dflash2_state = try rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx);
         }
 
+        // Every arena exists now. The model must not hold other memory than `load_bytes` promised.
+        var reserved = memory.count();
+        try reserved.add(.weights, weights_arena.capacity());
+        try reserved.add(.slot_state, state_arena.capacity());
+        try reserved.add(.scratch, scratch_arena.capacity());
+        if (dflash2_state) |*df| {
+            try reserved.add(.drafter, df.weights_arena.capacity());
+            try reserved.add(.drafter, df.scratch_arena.capacity());
+        }
+        if (memory.verify(&reserved)) |m| {
+            var msg: memory_plan.quickplan.MessageBuffer = undefined;
+            setRefusal("{s}", .{m.message(&msg)});
+            return error.MemoryPlanMismatch;
+        }
+
         var audit_buf: [256]u8 = undefined;
         std.debug.print(
             "{s}\n",
@@ -1741,13 +1881,14 @@ pub const RdnaExecutor = struct {
             .max_concurrent = conc,
             .mem_plan = plan,
             .ctx = ctx,
+            .memory = memory,
             .weights_arena = weights_arena,
             .state_arena = state_arena,
             .scratch_arena = scratch_arena,
             .tensor_offsets = tensor_offsets,
             .pipelines = pipelines,
             .pipelines_by_id = pipelines_by_id,
-            .slot_layout = rdna_plan.computeRdnaSlotLayout(cfg, context_window),
+            .slot_layout = rdna_plan.computeRdnaSlotLayoutForChip(arch.toTargetChip(), cfg, context_window),
             .logits_buf = logits_buf,
             .emb_stage_buf = emb_stage_buf,
             .gguf_index = idx,
@@ -2070,8 +2211,7 @@ pub const RdnaExecutor = struct {
         const dctx = self.dispatchContext();
         var sink: LiveHsaSink = .{ .exec = self, .dctx = &dctx, .cb = &cb, .dispatches = &dispatches };
         defer sink.deinit();
-        const layout = rdna_plan.computeRdnaSlotLayout(self.cfg, self.context_window);
-        if (try encodeZeroSlotStatesWith(self.mem_plan, layout, self.max_concurrent, &sink, sl)) {
+        if (try encodeZeroSlotStatesWith(self.mem_plan, self.slot_layout, self.max_concurrent, &sink, sl)) {
             _ = try cb.commitAndWait();
         }
     }
@@ -2196,17 +2336,6 @@ pub const RdnaExecutor = struct {
         sl.ple_prev_tokens = sl.ple_verify_prev[@intCast(keep_k)];
         sl.verify_len = 0;
         sl.pos = new_len;
-    }
-
-    /// Fixed non-slot memory footprint (weights + permanent zero row + scratch + DFlash-2 + logits)
-    /// so `publishSnapshots` computes `active = nonSlotMemoryBytes + active_slots * per_slot_total_bytes`
-    /// with zero double-counting (#69 P0-3).
-    pub fn nonSlotMemoryBytes(self: *const RdnaExecutor) u64 {
-        return @as(u64, self.weights_arena.capacity()) +
-            STATE_ZERO_ROW_BYTES +
-            @as(u64, self.scratch_arena.capacity()) +
-            (if (self.dflash2) |*df| df.totalArenaBytes() else 0) +
-            self.mem_plan.logits_host_bytes;
     }
 
     pub fn maxDraftTokens(self: *const RdnaExecutor) u32 {
@@ -3257,6 +3386,648 @@ fn encodeQsaIndexPrepAndPoolWith(
     return blk_end;
 }
 
+fn encodeWave1HcPreMixWith(
+    dctx: *const DispatchContext,
+    sink: anytype,
+    c: u32,
+    skip_norm: bool,
+    norm_w: TensorRegion,
+    dn_w_opt: ?TensorRegion,
+    up_w_opt: ?TensorRegion,
+    dn_kernel_id: rdna_contracts.KernelId,
+    up_kernel_id: rdna_contracts.KernelId,
+) RdnaExecutorError!void {
+    const mp = dctx.mem_plan;
+    const zero_u64: u64 = 0;
+    const zero_u32: u32 = 0;
+
+    if (!skip_norm) {
+        var enc = try sink.begin();
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
+        try enc.setVal(u64, &zero_u64, 1); // block_out = NULL (norm-only)
+        try enc.setVal(u64, &zero_u64, 2); // inject = NULL
+        try enc.setVal(u64, &zero_u64, 3); // shexp_out = NULL
+        try enc.setVal(u64, &zero_u64, 4); // shexp_gate = NULL
+        try enc.setWeight(norm_w, 5);
+        try enc.setVal(u64, &zero_u64, 6); // out_xn = NULL
+        try enc.setBuf(.scratch, @intCast(mp.scratch_q8_off), 7);
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_rstd_off), 8);
+        try enc.setVal(u32, &zero_u32, 9); // inj_stride = 0
+        try enc.setVal(u64, &zero_u64, 10); // ypair = NULL
+        try enc.setVal(u64, &zero_u64, 11); // tok_slot = NULL
+        try enc.launchId(.pf_hc_cn, c * 4, rdna_contracts.kernelWgX(.pf_hc_cn));
+    }
+
+    const dn_w = dn_w_opt orelse return error.TensorAddressMissing;
+    const up_w = up_w_opt orelse return error.TensorAddressMissing;
+
+    {
+        var enc = try sink.begin();
+        try enc.setBuf(.scratch, @intCast(mp.scratch_q8_off), 0);
+        try enc.setVal(u32, &c, 1);
+        try enc.setWeight(dn_w, 2);
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_lo_off), 3);
+        try enc.launchId(dn_kernel_id, Wave1PrefillLaunchSpec.hc_dn_grid, Wave1PrefillLaunchSpec.gemm_wg);
+    }
+    {
+        var enc = try sink.begin();
+        const in_stride: u32 = rdna_contracts.PF_HC_LO_PACK_STRIDE_BYTES;
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_lo_q8_off), 0);
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_lo_off), 1);
+        try enc.setVal(u32, &in_stride, 2);
+        try enc.launchId(.pf_hc_silu, c, rdna_contracts.kernelWgX(.pf_hc_silu));
+    }
+    {
+        var enc = try sink.begin();
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_lo_q8_off), 0);
+        try enc.setVal(u32, &c, 1);
+        try enc.setWeight(up_w, 2);
+        try enc.setBuf(.scratch, @intCast(mp.scratch_cur_off), 3);
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 4);
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_rstd_off), 5);
+        try enc.setWeight(norm_w, 6);
+        try enc.setBuf(.scratch, @intCast(mp.scratch_cur_q8_off), 7);
+        try enc.launchId(up_kernel_id, Wave1PrefillLaunchSpec.hc_upmix_grid, Wave1PrefillLaunchSpec.gemm_wg);
+    }
+}
+
+fn encodeWave1PrefillWith(
+    dctx: *const DispatchContext,
+    sink: anytype,
+    slot: u32,
+    c: u32,
+    pos_offset: u32,
+    emit_logits: bool,
+) RdnaExecutorError!void {
+    if (!rdna_plan.isWave1RopeThetaSupported(dctx.cfg.rope_theta)) return error.InvalidLayerGeometry;
+
+    const sl = dctx.slots[slot];
+    const mp = dctx.mem_plan;
+    const h = dctx.cfg.hidden_size;
+    const ple_channels: u32 = 4 * h;
+    const one_gdn_state: usize = @intCast(dctx.slot_layout.one_gdn_state_bytes);
+    const one_conv_state: usize = @intCast(dctx.slot_layout.one_conv_state_bytes);
+    const one_ple_state: usize = @intCast(dctx.slot_layout.one_ple_state_bytes);
+    const one_kv_plane: usize = @intCast(dctx.slot_layout.one_kv_plane_bytes);
+    const one_kv_layer: usize = one_kv_plane * 2;
+    const one_qsa_ik: usize = @intCast(dctx.slot_layout.one_qsa_ik_bytes);
+    const n_blocks_cap: u32 = (dctx.context_window + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
+    const one_qsa_ip: usize = @intCast(dctx.slot_layout.one_qsa_idx_bytes);
+    const score_stride: u32 = @intCast(rdna_contracts.qsaScoresRowStride(n_blocks_cap));
+    const tile_offs = DispatchGeometry.moeTileListOffsets(mp);
+    const zero_u64: u64 = 0;
+    const zero_u32: u32 = 0;
+    const inj_stride_bytes: u32 = rdna_contracts.PF_HC_LO_PACK_STRIDE_BYTES;
+
+    // 0. Broadcast token embeddings [c, H] -> 4 HC streams [c, 4, H]
+    {
+        var enc = try sink.begin();
+        const p_init: InitHcParams = .{ .B = c, .dim = h };
+        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
+        try enc.setBuf(.scratch, @intCast(mp.scratch_emb_off), 1);
+        try enc.setVal(InitHcParams, &p_init, 2);
+        try enc.launchId(.qs_fusion_init_hc_f32, (c * h + 255) / 256, 256);
+    }
+
+    var hc_norm_ready = false;
+    for (dctx.layer_bindings) |*lb| {
+        const l = lb.layer_idx;
+
+        // 0.5. Optional Layer-1 PLE / Engram BEFORE pre-attention HC mix
+        if (lb.is_ple and dctx.cfg.has_ple) {
+            if (resolveLayerWOpt(lb, lb.weights.ple_key, dctx, "blk.{d}.ple_key.weight", .{l})) |ple_k_w| {
+                {
+                    var enc = try sink.begin();
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_emb_off), 0);
+                    try enc.setVal(u32, &c, 1);
+                    try enc.setWeight(ple_k_w, 2);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_key_off), 3);
+                    try enc.setWeight(try resolveLayerW(lb, lb.weights.ple_value, dctx, "blk.{d}.ple_value.weight", .{l}), 4);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_val_off), 5);
+                    try enc.launchId(lb.pf_ple_id, Wave1PrefillLaunchSpec.ple_grid, Wave1PrefillLaunchSpec.gemm_wg);
+                }
+                const ple_key_in_off: u64 = if (resolveLayerWOpt(lb, lb.weights.ple_norm_key, dctx, "blk.{d}.ple_norm_key.weight", .{l})) |nk_w| blk: {
+                    var enc = try sink.begin();
+                    const p_nk: HcNormQ8Params = .{ .B = c, .dim = h, .write_q8 = 0, .eps = dctx.cfg.rms_norm_eps };
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_normed_off), 0);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_key_off), 1);
+                    try enc.setWeight(nk_w, 2);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_q8_off), 3);
+                    try enc.setVal(HcNormQ8Params, &p_nk, 4);
+                    try enc.launchId(.qs_fusion_hc_norm_q8_f32, c * 4, 256);
+                    break :blk mp.scratch_ple_normed_off;
+                } else mp.scratch_ple_key_off;
+
+                const ple_query_in_off: u64 = if (resolveLayerWOpt(lb, lb.weights.ple_norm_query, dctx, "blk.{d}.ple_norm_query.weight", .{l})) |nq_w| blk: {
+                    var enc = try sink.begin();
+                    const p_nq: HcNormQ8Params = .{ .B = c, .dim = h, .write_q8 = 0, .eps = dctx.cfg.rms_norm_eps };
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_query_n_off), 0);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 1);
+                    try enc.setWeight(nq_w, 2);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_q8_off), 3);
+                    try enc.setVal(HcNormQ8Params, &p_nq, 4);
+                    try enc.launchId(.qs_fusion_hc_norm_q8_f32, c * 4, 256);
+                    break :blk mp.scratch_ple_query_n_off;
+                } else mp.scratch_hc_off;
+
+                {
+                    var enc = try sink.begin();
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_gated_off), 0);
+                    try enc.setBuf(.scratch, @intCast(ple_key_in_off), 1);
+                    try enc.setBuf(.scratch, @intCast(ple_query_in_off), 2);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_val_off), 3);
+                    try enc.launchId(.pf_misc_ple_gate, c * 4, rdna_contracts.kernelWgX(.pf_misc_ple_gate));
+                }
+
+                const ple_conv_in_off: u64 = if (resolveLayerWOpt(lb, lb.weights.ple_norm_conv, dctx, "blk.{d}.ple_norm_conv.weight", .{l})) |nc_w| blk: {
+                    var enc = try sink.begin();
+                    const p_nc: HcNormQ8Params = .{ .B = c, .dim = h, .write_q8 = 0, .eps = dctx.cfg.rms_norm_eps };
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_normed_off), 0);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_ple_gated_off), 1);
+                    try enc.setWeight(nc_w, 2);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_q8_off), 3);
+                    try enc.setVal(HcNormQ8Params, &p_nc, 4);
+                    try enc.launchId(.qs_fusion_hc_norm_q8_f32, c * 4, 256);
+                    break :blk mp.scratch_ple_normed_off;
+                } else mp.scratch_ple_gated_off;
+
+                if (resolveLayerWOpt(lb, lb.weights.ple_conv1d, dctx, "blk.{d}.ple_conv1d.weight", .{l})) |ple_cw| {
+                    const ple_st_off: usize = @intCast(sl.ple_state_base_offset + @as(u64, lb.ple_idx) * one_ple_state);
+                    const mode0: u32 = 0;
+                    const mode1: u32 = 1;
+                    {
+                        var enc = try sink.begin();
+                        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
+                        try enc.setBuf(.scratch, @intCast(mp.scratch_ple_gated_off), 1);
+                        try enc.setBuf(.scratch, @intCast(ple_conv_in_off), 2);
+                        try enc.setBuf(.state, ple_st_off, 3);
+                        try enc.setWeight(ple_cw, 4);
+                        try enc.setVal(u32, &c, 5);
+                        try enc.setVal(u32, &mode0, 6);
+                        try enc.launchId(.pf_misc_ple_conv, c * 8, rdna_contracts.kernelWgX(.pf_misc_ple_conv));
+                    }
+                    {
+                        var enc = try sink.begin();
+                        try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
+                        try enc.setBuf(.scratch, @intCast(mp.scratch_ple_gated_off), 1);
+                        try enc.setBuf(.scratch, @intCast(ple_conv_in_off), 2);
+                        try enc.setBuf(.state, ple_st_off, 3);
+                        try enc.setWeight(ple_cw, 4);
+                        try enc.setVal(u32, &c, 5);
+                        try enc.setVal(u32, &mode1, 6);
+                        try enc.launchId(.pf_misc_ple_conv, 8, rdna_contracts.kernelWgX(.pf_misc_ple_conv));
+                    }
+                    hc_norm_ready = false;
+                }
+            }
+        }
+        _ = ple_channels;
+
+        // A. Pre-attention/GDN Wave 1 HC mix -> `cur` & `cur_q8`
+        try encodeWave1HcPreMixWith(
+            dctx,
+            sink,
+            c,
+            hc_norm_ready,
+            try resolveLayerW(lb, lb.weights.hc_attn_norm, dctx, "blk.{d}.hc_attn_norm.weight", .{l}),
+            resolveLayerWOpt(lb, lb.weights.hc_attn_dn, dctx, "blk.{d}.hc_attn_down_inject.weight", .{l}),
+            resolveLayerWOpt(lb, lb.weights.hc_attn_up, dctx, "blk.{d}.hc_attn_up.weight", .{l}),
+            lb.pf_hc_attn_dn_id,
+            lb.pf_hc_attn_up_id,
+        );
+
+        // Optional DFlash-2 target tap capture (`cur` -> `taps_pf`).
+        if (sl.df_tap_enabled) {
+            if (dctx.df_info) |df| {
+                if (df.tapColForTrunkLayer(l)) |tap_col| {
+                    var enc = try sink.begin();
+                    const p_cp: CopyStridedParams = .{ .B = c, .cols = h, .src_stride = h, .dst_stride = rdna_dflash2.DF_TAPS_DIM };
+                    const dst_off: usize = @intCast(df.sp.taps_pf_off + @as(u64, tap_col) * @as(u64, h) * @sizeOf(f32));
+                    try enc.setDfBuf(.df_scratch, dst_off, 0);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_cur_off), 1);
+                    try enc.setVal(CopyStridedParams, &p_cp, 2);
+                    try enc.launch("qs_fusion_copy_strided_f32", c * ((h + 255) / 256), 256);
+                }
+            }
+        }
+
+        if (lb.is_full_attn) {
+            // B1. QSA Q/K/V FP16-WMMA projection (`pf_gemm_h16_qsa_in{_q8}_c2048`)
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_cur_q8_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.attn_q, dctx, "blk.{d}.attn_q.weight", .{l}), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_qfull_off), 3);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.attn_k, dctx, "blk.{d}.attn_k.weight", .{l}), 4);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_k_off), 5);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.attn_v, dctx, "blk.{d}.attn_v.weight", .{l}), 6);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_v_off), 7);
+                try enc.launchId(lb.pf_in_proj_id, lb.pf_in_proj_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+
+            // B2. Q/gate split + QK RMSNorm + partial NeoX RoPE (1e7) + F16 KV cache store
+            const kv_off: usize = @intCast(sl.kv_base_offset + @as(u64, lb.sub_idx) * one_kv_layer);
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_q_off), 0);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_gate_off), 1);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_qfull_off), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_k_off), 3);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_v_off), 4);
+                try enc.setBuf(.state, kv_off, 5);
+                try enc.setBuf(.state, kv_off + one_kv_plane, 6);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.attn_q_norm, dctx, "blk.{d}.attn_q_norm.weight", .{l}), 7);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.attn_k_norm, dctx, "blk.{d}.attn_k_norm.weight", .{l}), 8);
+                try enc.setVal(u32, &pos_offset, 9);
+                try enc.setVal(u32, &c, 10);
+                try enc.launchId(.k_qsa_qk_rope_kv16, c * 18, rdna_contracts.kernelWgX(.k_qsa_qk_rope_kv16));
+            }
+
+            // B3. QSA Indexer GEMM (`c2048` disjoint Q/K -> 2x `pf_misc_rowcopy` -> interleaved `[c][640]`) + iprep + pool + score + topk
+            const ik_off: usize = @intCast(sl.qsa_ik_base_offset + @as(u64, lb.sub_idx) * one_qsa_ik);
+            const ip_off: usize = @intCast(sl.qsa_idx_base_offset + @as(u64, lb.sub_idx) * one_qsa_ip);
+            if (resolveLayerWOpt(lb, lb.weights.indexer_q, dctx, "blk.{d}.indexer.q_proj.weight", .{l})) |idx_q_w| {
+                {
+                    var enc = try sink.beginNoBarrier();
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_cur_off), 0);
+                    try enc.setVal(u32, &c, 1);
+                    try enc.setWeight(idx_q_w, 2);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iq_q_off), 3);
+                    try enc.setWeight(try resolveLayerW(lb, lb.weights.indexer_k, dctx, "blk.{d}.indexer.k_proj.weight", .{l}), 4);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iq_k_off), 5);
+                    try enc.launchId(lb.pf_indexer_id, Wave1PrefillLaunchSpec.indexer_grid, Wave1PrefillLaunchSpec.gemm_wg);
+                }
+                {
+                    const ds: u32 = INDEXER_ROW_ELEMS * @sizeOf(f32);
+                    const ss_q: u32 = 512 * @sizeOf(f32);
+                    const n16_q: u32 = ss_q / 16;
+                    var enc = try sink.begin();
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iqk_off), 0);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iq_q_off), 1);
+                    try enc.setVal(u32, &ds, 2);
+                    try enc.setVal(u32, &ss_q, 3);
+                    try enc.setVal(u32, &n16_q, 4);
+                    try enc.launchId(.pf_misc_rowcopy, c, rdna_contracts.kernelWgX(.pf_misc_rowcopy));
+                }
+                {
+                    const ds: u32 = INDEXER_ROW_ELEMS * @sizeOf(f32);
+                    const ss_k: u32 = 128 * @sizeOf(f32);
+                    const n16_k: u32 = ss_k / 16;
+                    var enc = try sink.beginNoBarrier();
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iqk_off + INDEXER_K_BYTE_OFF), 0);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iq_k_off), 1);
+                    try enc.setVal(u32, &ds, 2);
+                    try enc.setVal(u32, &ss_k, 3);
+                    try enc.setVal(u32, &n16_k, 4);
+                    try enc.launchId(.pf_misc_rowcopy, c, rdna_contracts.kernelWgX(.pf_misc_rowcopy));
+                }
+                const nv_max = try encodeQsaIndexPrepAndPoolWith(
+                    sink,
+                    @intCast(mp.scratch_qsa_iqk_off),
+                    @intCast(mp.scratch_qsa_iq_off),
+                    ik_off,
+                    ip_off,
+                    try resolveLayerW(lb, lb.weights.indexer_q_norm, dctx, "blk.{d}.indexer.q_norm.weight", .{l}),
+                    try resolveLayerW(lb, lb.weights.indexer_k_norm, dctx, "blk.{d}.indexer.k_norm.weight", .{l}),
+                    pos_offset,
+                    c,
+                    dctx.cfg.rope_theta,
+                    dctx.cfg.rms_norm_eps,
+                    false,
+                );
+                if (nv_max > QSA_KEEP_BLOCKS) {
+                    {
+                        var enc = try sink.begin();
+                        try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iq_off), 0);
+                        try enc.setBuf(.state, ip_off, 1);
+                        try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_scores_off), 2);
+                        try enc.setVal(u32, &pos_offset, 3);
+                        try enc.setVal(u32, &c, 4);
+                        try enc.setVal(u32, &score_stride, 5);
+                        try enc.setVal(u32, &nv_max, 6);
+                        try enc.launchId(.k_qsa_score, (nv_max + 127) / 128, 128);
+                    }
+                    {
+                        var enc = try sink.begin();
+                        try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_scores_off), 0);
+                        try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_topk_off), 1);
+                        try enc.setVal(u32, &pos_offset, 2);
+                        try enc.setVal(u32, &c, 3);
+                        try enc.setVal(u32, &score_stride, 4);
+                        try enc.setVal(u32, &nv_max, 5);
+                        try enc.launchId(.k_qsa_topk, c, 1024);
+                    }
+                }
+            }
+
+            // B4. Wave 1B `pf_qsa_fattn_kv16`: mode 1 F16 K/V -> hi/lo split (whole 4-token blocks [0..n_blocks)), then mode 0 gathered 3-WMMA flash attention
+            const split_n_blocks: u32 = (pos_offset + c + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
+            {
+                const mode1: u32 = 1;
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_ks_off), 0);
+                try enc.setBuf(.state, kv_off, 1);
+                try enc.setBuf(.state, kv_off + one_kv_plane, 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_vs_off), 3);
+                try enc.setVal(u64, &zero_u64, 4);
+                try enc.setVal(u64, &zero_u64, 5);
+                try enc.setVal(u32, &zero_u32, 6); // first_block = 0
+                try enc.setVal(u32, &split_n_blocks, 7);
+                try enc.setVal(u32, &zero_u32, 8);
+                try enc.setVal(u32, &mode1, 9);
+                try enc.launchId(.pf_qsa_fattn_kv16, split_n_blocks, rdna_contracts.kernelWgX(.pf_qsa_fattn_kv16));
+            }
+            {
+                const scale: f32 = QSA_ATTN_SCALE;
+                const mode0: u32 = 0;
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_q_off), 0);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_ks_off), 1);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_vs_off), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_topk_off), 3);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 4);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_gate_off), 5);
+                try enc.setVal(u32, &pos_offset, 6);
+                try enc.setVal(u32, &c, 7);
+                try enc.setVal(f32, &scale, 8);
+                try enc.setVal(u32, &mode0, 9);
+                try enc.launchId(lb.pf_core_id, ((c + 1) / 2) * 2, rdna_contracts.kernelWgX(.pf_qsa_fattn_kv16));
+            }
+
+            // B5. Quantize attn output [c, 4096] -> Q8_1
+            {
+                var enc = try sink.begin();
+                const q8_num_elems: u32 = c * 4096;
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_mix_q8_off), 1);
+                try enc.setVal(u32, &q8_num_elems, 2);
+                try enc.launchId(.qs_fmt_quant_q8_1_f32, q8_num_elems / 32, 32);
+            }
+
+            // B6. QSA out-projection (`pf_gemm_h16_out{_q8}_c2048`)
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_mix_q8_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.attn_output, dctx, "blk.{d}.attn_output.weight", .{l}), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_block_out_off), 3);
+                try enc.launchId(lb.pf_out_proj_id, lb.pf_out_proj_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+        } else {
+            // B1. GDN in-proj (`pf_gemm_h16o_gdn_in{_q8}_c2048` -> f16 QKVZ) + concurrent beta/alpha (`pf_gemm_ba_c2048`)
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_cur_q8_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.attn_qkv_gate, dctx, "blk.{d}.attn_qkv_gate.weight", .{l}), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_off), 3);
+                try enc.launchId(lb.pf_in_proj_id, lb.pf_in_proj_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+            {
+                var enc = try sink.beginNoBarrier();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_cur_q8_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ssm_beta_alpha, dctx, "blk.{d}.ssm_beta_alpha.weight", .{l}), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_ba_off), 3);
+                try enc.launchId(lb.pf_gdn_ba_id, Wave1PrefillLaunchSpec.gdn_ba_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+
+            // B2. Fused Wave 1B `pf_gdn_scan_h`: conv4 + SiLU + GDN scan + norm + sigmoid(z) + Q8_1
+            const conv_off: usize = @intCast(sl.conv_state_base_offset + @as(u64, lb.sub_idx) * one_conv_state);
+            const gdn_st_off: usize = @intCast(sl.gdn_state_base_offset + @as(u64, lb.sub_idx) * one_gdn_state);
+            const conv_w = try resolveLayerW(lb, lb.weights.ssm_conv1d, dctx, "blk.{d}.ssm_conv1d.weight", .{l});
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_mix_q8_off), 0);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_off), 1);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_off + GDN_CONV_CHANNELS * @sizeOf(u16)), 2); // f16 Z at +16384 B
+                try enc.setBuf(.scratch, @intCast(mp.scratch_ba_off), 3);
+                try enc.setBuf(.state, gdn_st_off, 4);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ssm_dt_bias, dctx, "blk.{d}.ssm_dt.bias", .{l}), 5);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ssm_a, dctx, "blk.{d}.ssm_a", .{l}), 6);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ssm_norm, dctx, "blk.{d}.ssm_norm.weight", .{l}), 7);
+                try enc.setVal(u32, &c, 8);
+                try enc.setBuf(.state, conv_off, 9);
+                try enc.setWeight(conv_w, 10);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_gdn_scan_off), 11);
+                try enc.launchId(lb.pf_core_id, 32, rdna_contracts.kernelWgX(.pf_gdn_scan_h));
+            }
+
+            // B3. `pf_conv_c` mode 2 (f16 QKVZ -> f32 conv_state carry) + concurrent GDN out-proj (`pf_gemm_h16_out{_q8}_c2048`)
+            {
+                const mode2: u32 = 2;
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0); // unused in mode 2
+                try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_off), 1);
+                try enc.setBuf(.state, conv_off, 2);
+                try enc.setWeight(conv_w, 3);
+                try enc.setVal(u32, &c, 4);
+                try enc.setVal(u32, &mode2, 5);
+                try enc.launchId(.pf_conv_c, 8, rdna_contracts.kernelWgX(.pf_conv_c));
+            }
+            {
+                var enc = try sink.beginNoBarrier();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_mix_q8_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ssm_out, dctx, "blk.{d}.ssm_out.weight", .{l}), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_block_out_off), 3);
+                try enc.launchId(lb.pf_out_proj_id, lb.pf_out_proj_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+        }
+
+        // D. Post-Attention/GDN HC Combine + Pre-FFN Grouped RMSNorm (`pf_hc_cn`)
+        const hc_ffn_norm_w = try resolveLayerW(lb, lb.weights.hc_ffn_norm, dctx, "blk.{d}.hc_ffn_norm.weight", .{l});
+        {
+            var enc = try sink.begin();
+            try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
+            try enc.setBuf(.scratch, @intCast(mp.scratch_block_out_off), 1);
+            try enc.setBuf(.scratch, @intCast(mp.scratch_hc_lo_off + 256 * @sizeOf(f32)), 2);
+            try enc.setVal(u64, &zero_u64, 3); // shexp_out = NULL
+            try enc.setVal(u64, &zero_u64, 4); // shexp_gate = NULL
+            try enc.setWeight(hc_ffn_norm_w, 5);
+            try enc.setVal(u64, &zero_u64, 6); // out_xn = NULL
+            try enc.setBuf(.scratch, @intCast(mp.scratch_q8_off), 7);
+            try enc.setBuf(.scratch, @intCast(mp.scratch_hc_rstd_off), 8);
+            try enc.setVal(u32, &inj_stride_bytes, 9);
+            try enc.setVal(u64, &zero_u64, 10); // ypair = NULL
+            try enc.setVal(u64, &zero_u64, 11); // tok_slot = NULL
+            try enc.launchId(.pf_hc_cn, c * 4, rdna_contracts.kernelWgX(.pf_hc_cn));
+        }
+
+        // E. MoE + Shared Expert sub-block
+        if (dctx.cfg.isMoe()) {
+            try encodeWave1HcPreMixWith(
+                dctx,
+                sink,
+                c,
+                true,
+                hc_ffn_norm_w,
+                resolveLayerWOpt(lb, lb.weights.hc_ffn_dn, dctx, "blk.{d}.hc_ffn_down_inject.weight", .{l}),
+                resolveLayerWOpt(lb, lb.weights.hc_ffn_up, dctx, "blk.{d}.hc_ffn_up.weight", .{l}),
+                lb.pf_hc_ffn_dn_id,
+                lb.pf_hc_ffn_up_id,
+            );
+
+            const slot_tok_off: usize = @intCast(mp.scratch_moe_meta_off);
+            const slot_w_off: usize = @intCast(mp.scratch_moe_meta_off + @as(u64, c) * MOE_TOPK * 4);
+            const tok_slot_off: usize = @intCast(mp.scratch_moe_meta_off + @as(u64, c) * MOE_TOPK * 8);
+
+            // E1. Router GEMM + top-8 + MoE grouping (`einfo[256]`)
+            const router_w = try resolveLayerW(lb, lb.weights.ffn_gate_inp, dctx, "blk.{d}.ffn_gate_inp.weight", .{l});
+            if (lb.pf_router_id == .qs_fusion_gemv_f32_f32) {
+                var enc = try sink.begin();
+                const p_rg: GemvBf16Params = .{ .B = c, .M = MOE_EXPERTS, .K = h, .y_stride_elems = MOE_EXPERTS, .x_stride_elems = h };
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_logits_off), 0);
+                try enc.setWeight(router_w, 1);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_cur_off), 2);
+                try enc.setVal(GemvBf16Params, &p_rg, 3);
+                try enc.launchId(lb.pf_router_id, MOE_EXPERTS, 32);
+            } else {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_cur_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(router_w, 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_logits_off), 3);
+                try enc.launchId(lb.pf_router_id, Wave1PrefillLaunchSpec.router_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+            {
+                var enc = try sink.begin();
+                const p_rt: MoeRouterParams = .{ .B = c };
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_ids_off), 0);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_w_off), 1);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_logits_off), 2);
+                try enc.setVal(MoeRouterParams, &p_rt, 3);
+                try enc.launchId(.qs_fusion_moe_router_f32, c, 256);
+            }
+            {
+                var enc = try sink.begin();
+                const p_mg: MoeGroupParams = .{ .C = c, .K = MOE_TOPK, .E = MOE_EXPERTS, ._pad = 0 };
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_ids_off), 0);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_w_off), 1);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_einfo_off), 2);
+                try enc.setBuf(.scratch, slot_tok_off, 3);
+                try enc.setBuf(.scratch, slot_w_off, 4);
+                try enc.setBuf(.scratch, tok_slot_off, 5);
+                try enc.setBuf(.scratch, @intCast(tile_offs.tile_counts), 6);
+                try enc.setBuf(.scratch, @intCast(tile_offs.tiles_16), 7);
+                try enc.setBuf(.scratch, @intCast(tile_offs.tiles_32), 8);
+                try enc.setVal(MoeGroupParams, &p_mg, 9);
+                try enc.launchId(.qs_fusion_pf_gemm_moe_group_u32, 1, 256);
+            }
+
+            // E2. Phase 1 (concurrent): MoE HGU (`c2048` -> f16 `H`) + Shared Expert GU (`c2048` -> f16) + `pf_misc_rowdot`
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_cur_q8_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ffn_gate_exps, dctx, "blk.{d}.ffn_gate_exps.weight", .{l}), 2);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ffn_up_exps, dctx, "blk.{d}.ffn_up_exps.weight", .{l}), 3);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_h_q8_off), 4);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_einfo_off), 5);
+                try enc.setBuf(.scratch, slot_tok_off, 6);
+                try enc.launchId(lb.pf_moe_gu_id, Wave1PrefillLaunchSpec.moe_hgu_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+            const sg_w_opt = resolveLayerWOpt(lb, lb.weights.ffn_gate_shexp, dctx, "blk.{d}.ffn_gate_shexp.weight", .{l});
+            const has_shexp = sg_w_opt != null;
+            if (sg_w_opt) |sg_w| {
+                {
+                    var enc = try sink.beginNoBarrier();
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_cur_q8_off), 0);
+                    try enc.setVal(u32, &c, 1);
+                    try enc.setWeight(sg_w, 2);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_q8_off), 3);
+                    try enc.setWeight(try resolveLayerW(lb, lb.weights.ffn_up_shexp, dctx, "blk.{d}.ffn_up_shexp.weight", .{l}), 4);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_q8_off), 5);
+                    try enc.launchId(lb.pf_shexp_gu_id, lb.pf_shexp_gu_grid, Wave1PrefillLaunchSpec.gemm_wg);
+                }
+                {
+                    var enc = try sink.beginNoBarrier();
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_gate_off), 0);
+                    try enc.setWeight(try resolveLayerW(lb, lb.weights.ffn_gate_inp_shexp, dctx, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}), 1);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_cur_off), 2);
+                    try enc.launchId(.pf_misc_rowdot, c, rdna_contracts.kernelWgX(.pf_misc_rowdot));
+                }
+            }
+
+            // E3. Phase 2 (concurrent): MoE HDN (`y16_c2048` -> f16 `Ypair`) + Shared Expert DN (`h16a_shexp_dn`)
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_h_q8_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ffn_down_exps, dctx, "blk.{d}.ffn_down_exps.weight", .{l}), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_ypair_off), 3);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_einfo_off), 4);
+                try enc.setBuf(.scratch, slot_w_off, 5);
+                try enc.launchId(lb.pf_moe_dn_id, Wave1PrefillLaunchSpec.moe_hdn_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+            if (has_shexp) {
+                var enc = try sink.beginNoBarrier();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_q8_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.ffn_down_shexp, dctx, "blk.{d}.ffn_down_shexp.weight", .{l}), 2);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_out_off), 3);
+                try enc.launchId(lb.pf_shexp_dn_id, lb.pf_shexp_dn_grid, Wave1PrefillLaunchSpec.gemm_wg);
+            }
+
+            // E4. Fused MoE Ypair F16 combine + Shared Expert + HC combine + optional next-layer norm (`pf_hc_cn`).
+            // Skip pre-norm when the next layer is PLE (which mutates `res_hc` first) or on the final layer
+            // (where `encodeFinalLmHeadWith` normalizes only row `c - 1` and needs `scratch_xn_off`).
+            const fuse_next_norm = (l + 1 < dctx.cfg.num_hidden_layers) and !(dctx.layer_bindings[l + 1].is_ple and dctx.cfg.has_ple);
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_block_out_off), 1); // non-null combine flag (ypair != 0 selects fused MoE sum)
+                try enc.setBuf(.scratch, @intCast(mp.scratch_hc_lo_off + 256 * @sizeOf(f32)), 2);
+                if (has_shexp) {
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_out_off), 3);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_gate_off), 4);
+                } else {
+                    try enc.setVal(u64, &zero_u64, 3);
+                    try enc.setVal(u64, &zero_u64, 4);
+                }
+                if (fuse_next_norm) {
+                    const next_norm_w = try resolveLayerW(&dctx.layer_bindings[l + 1], dctx.layer_bindings[l + 1].weights.hc_attn_norm, dctx, "blk.{d}.hc_attn_norm.weight", .{l + 1});
+                    try enc.setWeight(next_norm_w, 5);
+                } else {
+                    try enc.setVal(u64, &zero_u64, 5);
+                }
+                try enc.setVal(u64, &zero_u64, 6); // out_xn = NULL
+                try enc.setBuf(.scratch, @intCast(mp.scratch_q8_off), 7);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_hc_rstd_off), 8);
+                try enc.setVal(u32, &inj_stride_bytes, 9);
+                try enc.setBuf(.scratch, @intCast(mp.scratch_moe_ypair_off), 10);
+                try enc.setBuf(.scratch, tok_slot_off, 11);
+                try enc.launchId(.pf_hc_cn, c * 4, rdna_contracts.kernelWgX(.pf_hc_cn));
+            }
+            hc_norm_ready = fuse_next_norm;
+        } else {
+            hc_norm_ready = false;
+        }
+    }
+
+    if (emit_logits) {
+        try encodeFinalLmHeadWith(dctx, sink, c - 1, 1, false);
+    }
+
+    if (sl.df_tap_enabled) {
+        if (dctx.df_info) |df| {
+            try rdna_dflash2.encodeAbsorbTapsWith(
+                sink,
+                df.wl,
+                df.sp,
+                sl.dflash2_ring_offset,
+                .df_scratch,
+                df.sp.taps_pf_off,
+                c,
+                pos_offset,
+                df.rope_theta,
+                df.eps,
+            );
+        }
+    }
+}
+
 pub fn encodeChunkedForwardWith(
     dctx: *const DispatchContext,
     sink: anytype,
@@ -3273,6 +4044,13 @@ pub fn encodeChunkedForwardWith(
     // Refuse QSA sparse budget > 2048 before any launch of the step (#108).
     if (dctx.cfg.qsa.budget > rdna_plan.MAX_QSA_SPARSE_BUDGET) return error.InvalidShape;
 
+    if (dctx.arch.usesWave1Prefill()) {
+        // Wave 1 prefill (`gfx1151`) is prefill-only; speculative verification always runs via
+        // `encodeVerifyChainWith` (fast B<=8 decode kernels with per-token checkpoints + F16 KV).
+        if (is_verify) return error.InvalidRoute;
+        return encodeWave1PrefillWith(dctx, sink, slot, c, pos_offset, emit_logits);
+    }
+
     const sl = dctx.slots[slot];
     const mp = dctx.mem_plan;
     const h = dctx.cfg.hidden_size;
@@ -3280,7 +4058,8 @@ pub fn encodeChunkedForwardWith(
     const one_gdn_state: usize = @intCast(@as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32));
     const one_conv_state: usize = @intCast(@as(u64, GDN_CONV_HISTORY) * GDN_CONV_CHANNELS * @sizeOf(f32));
     const one_ple_state: usize = @intCast(@as(u64, PLE_CONV_HISTORY) * ple_channels * @sizeOf(f32));
-    const one_kv_layer: usize = @intCast(2 * @as(u64, dctx.context_window) * @as(u64, dctx.cfg.num_key_value_heads) * @as(u64, dctx.cfg.head_dim) * @sizeOf(f32));
+    const one_kv_plane: usize = @intCast(dctx.slot_layout.one_kv_plane_bytes);
+    const one_kv_layer: usize = one_kv_plane * 2;
     const one_qsa_ik: usize = @intCast(@as(u64, dctx.context_window) * 128 * @sizeOf(f32));
     const n_blocks_cap: u32 = (dctx.context_window + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
     const one_qsa_ip: usize = @intCast(@as(u64, n_blocks_cap) * 128 * @sizeOf(u16));
@@ -3522,33 +4301,9 @@ pub fn encodeChunkedForwardWith(
                 }
             }
 
-            // B4. QSA Attention (split-KV + combine on gfx1151, single-pass pf on gfx1201)
+            // B4. QSA Attention (single-pass `k_qsa_attn_pf` on `gfx1201`; `gfx1151` exits earlier via Wave 1)
             const scale: f32 = QSA_ATTN_SCALE;
-            if (lb.pf_core_epilogue_id) |ep_id| {
-                {
-                    var enc = try sink.begin();
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_q_off), 0);
-                    try enc.setBuf(.state, kv_off, 1);
-                    try enc.setBuf(.state, kv_off + one_kv_layer / 2, 2);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_topk_off), 3);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_part_o_off), 4);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_part_ml_off), 5);
-                    try enc.setVal(u32, &pos_offset, 6);
-                    try enc.setVal(u32, &c, 7);
-                    try enc.setVal(f32, &scale, 8);
-                    try enc.launchId(lb.pf_core_id, c * 2 * QSA_SPLIT_CHUNKS, 256);
-                }
-                {
-                    var enc = try sink.begin();
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_gate_off), 1);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_part_o_off), 2);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_part_ml_off), 3);
-                    try enc.setVal(u32, &pos_offset, 4);
-                    try enc.setVal(u32, &c, 5);
-                    try enc.launchId(ep_id, c * 16, 32);
-                }
-            } else {
+            {
                 var enc = try sink.begin();
                 try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_q_off), 1);
@@ -3970,10 +4725,14 @@ fn encodeFastB8StepWith(
     const one_gdn_state: usize = @intCast(@as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32));
     const one_conv_state: usize = @intCast(@as(u64, GDN_CONV_HISTORY) * GDN_CONV_CHANNELS * @sizeOf(f32));
     const one_ple_state: usize = @intCast(@as(u64, PLE_CONV_HISTORY) * ple_channels * @sizeOf(f32));
+    if (dctx.arch.usesWave1Prefill() and !rdna_plan.isWave1RopeThetaSupported(dctx.cfg.rope_theta)) {
+        return error.InvalidLayerGeometry;
+    }
     const gdn_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_gdn_state;
     const conv_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_conv_state;
     const ple_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_ple_state;
-    const one_kv_layer: usize = @intCast(2 * @as(u64, dctx.context_window) * @as(u64, dctx.cfg.num_key_value_heads) * @as(u64, dctx.cfg.head_dim) * @sizeOf(f32));
+    const one_kv_plane: usize = @intCast(dctx.slot_layout.one_kv_plane_bytes);
+    const one_kv_layer: usize = one_kv_plane * 2;
     const one_qsa_ik: usize = @intCast(@as(u64, dctx.context_window) * 128 * @sizeOf(f32));
     const n_blocks_cap: u32 = (dctx.context_window + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
     const one_qsa_ip: usize = @intCast(@as(u64, n_blocks_cap) * 128 * @sizeOf(u16));
@@ -4229,7 +4988,21 @@ fn encodeFastB8StepWith(
                 const out_row_off: usize = @intCast(mp.scratch_qkv_conv_off + @as(u64, si) * 4096 * @sizeOf(f32));
                 const topk_row_off: usize = @intCast(mp.scratch_qsa_topk_off + @as(u64, si) * 1024 * @sizeOf(u32));
 
-                {
+                if (dctx.arch.usesWave1Prefill()) {
+                    var enc = try sink.begin();
+                    try enc.setBuf(.scratch, q_row_off, 0);
+                    try enc.setBuf(.scratch, g_row_off, 1);
+                    try enc.setBuf(.scratch, qf_row_off, 2);
+                    try enc.setBuf(.scratch, k_row_off, 3);
+                    try enc.setBuf(.scratch, v_row_off, 4);
+                    try enc.setBuf(.state, kv_off, 5);
+                    try enc.setBuf(.state, kv_off + one_kv_plane, 6);
+                    try enc.setWeight(qn_w, 7);
+                    try enc.setWeight(kn_w, 8);
+                    try enc.setVal(u32, &tok_pos, 9);
+                    try enc.setVal(u32, &one_tok, 10);
+                    try enc.launchId(.k_qsa_qk_rope_kv16, 18, rdna_contracts.kernelWgX(.k_qsa_qk_rope_kv16));
+                } else {
                     var enc = try sink.begin();
                     const p_qr: QsaQkRopeParams = .{ .B = 1, .pos0 = tok_pos, .rope_theta = dctx.cfg.rope_theta, .eps = dctx.cfg.rms_norm_eps };
                     try enc.setBuf(.scratch, q_row_off, 0);
@@ -4238,7 +5011,7 @@ fn encodeFastB8StepWith(
                     try enc.setBuf(.scratch, k_row_off, 3);
                     try enc.setBuf(.scratch, v_row_off, 4);
                     try enc.setBuf(.state, kv_off, 5);
-                    try enc.setBuf(.state, kv_off + one_kv_layer / 2, 6);
+                    try enc.setBuf(.state, kv_off + one_kv_plane, 6);
                     try enc.setWeight(qn_w, 7);
                     try enc.setWeight(kn_w, 8);
                     try enc.setVal(QsaQkRopeParams, &p_qr, 9);
@@ -4836,9 +5609,9 @@ const RecordingSink = struct {
         }
 
         pub fn launch(self: *Enc, name: []const u8, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
-            // Every dispatched kernel name MUST be in REQUIRED_HSACO_KERNELS.
+            // Every dispatched kernel name MUST be in requiredHsacoKernelsForArch(arch).
             var found = false;
-            for (REQUIRED_HSACO_KERNELS) |req| {
+            for (requiredHsacoKernelsForArch(self.sink.dctx.arch)) |req| {
                 if (std.mem.eql(u8, req, name)) {
                     found = true;
                     break;
@@ -4969,7 +5742,7 @@ fn buildSyntheticDispatchFixture(
             .context_window = 4096,
             .prefill_chunk = 512,
             .mem_plan = self.mp,
-            .slot_layout = rdna_plan.computeRdnaSlotLayout(self.cfg, 4096),
+            .slot_layout = rdna_plan.computeRdnaSlotLayoutForChip(self.arch.toTargetChip(), self.cfg, 4096),
             .tensor_offsets = &self.offsets,
             .gguf_index = &self.idx,
             .layer_bindings = self.bindings,
@@ -4993,7 +5766,7 @@ fn buildSyntheticDispatchFixture(
         .full_attention_interval = 2, // l=0 GDN, l=1 Full-Attn QSA + PLE
         .has_ple = true,
     };
-    const mp = computeRdnaMemoryPlan(cfg, 4096, 512, n_slots);
+    const mp = computeRdnaMemoryPlanForArch(arch, cfg, 4096, 512, n_slots);
 
     var idx: gguf.GgufIndex = .{
         .allocator = allocator,
@@ -5115,6 +5888,8 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     };
 
     try std.testing.expectEqual(@as(usize, 78), REQUIRED_HSACO_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 32), WAVE1_GFX1151_HSACO_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 110), REQUIRED_HSACO_KERNELS_GFX1151.len);
     const plan = computeRdnaMemoryPlan(cfg, 32768, 512, 2);
 
     // X1: concurrency cap matches MAX_DECODE_BATCH = 8 (refuses > 8 at open).
@@ -5137,15 +5912,26 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     try std.testing.expect(test_slots[0].active);
 
     // X3 & E10-E11: every weight-consuming role resolves strictly from GGUF tensor types and fails closed.
+    // gfx1151 selects Wave 1A c2048 FP16-WMMA prefill + k_gemv_q8_b8_exact decode; gfx1201 keeps legacy c512.
     const l0_q5k = try resolveLayerKernels(cfg, .gfx1151, 0, 0, .{ .moe_gu = .q5_k, .moe_dn = .q6_k });
-    try std.testing.expectEqualStrings("pf_gemm_moe_gu_q5k_c512", l0_q5k.pf_moe_gu);
-    try std.testing.expectEqualStrings("pf_gemm_moe_dn_q6k_c512", l0_q5k.pf_moe_dn);
+    try std.testing.expectEqualStrings("pf_gemm_moe_hgu_q5k_c2048", l0_q5k.pf_moe_gu);
+    try std.testing.expectEqualStrings("pf_gemm_moe_hdn_q6k_y16_c2048", l0_q5k.pf_moe_dn);
+    try std.testing.expectEqualStrings("pf_gdn_scan_h", l0_q5k.pf_core);
     try std.testing.expectEqualStrings("k_gemv_q8_b8_exact", l0_q5k.dec_gdn_ba);
     const l0_g12 = try resolveLayerKernels(cfg, .gfx1201, 0, 0, .{ .moe_gu = .q5_k, .moe_dn = .q6_k });
+    try std.testing.expectEqualStrings("pf_gemm_moe_gu_q5k_c512", l0_g12.pf_moe_gu);
+    try std.testing.expectEqualStrings("pf_gemm_moe_dn_q6k_c512", l0_g12.pf_moe_dn);
+    try std.testing.expectEqualStrings("pf_gdn_scan", l0_g12.pf_core);
     try std.testing.expectEqualStrings("k_gemv_q8_b8_fast", l0_g12.dec_gdn_ba);
     const l20_iq4 = try resolveLayerKernels(cfg, .gfx1151, 20, 0, .{ .moe_gu = .iq4_xs, .moe_dn = .q5_k });
-    try std.testing.expectEqualStrings("pf_gemm_moe_gu_iq4xs_c512", l20_iq4.pf_moe_gu);
-    try std.testing.expectEqualStrings("pf_gemm_moe_dn_q5k_c512", l20_iq4.pf_moe_dn);
+    try std.testing.expectEqualStrings("pf_gemm_moe_hgu_iq4xs_c2048", l20_iq4.pf_moe_gu);
+    try std.testing.expectEqualStrings("pf_gemm_moe_hdn_q5k_y16_c2048", l20_iq4.pf_moe_dn);
+    const l3_qsa11 = try resolveLayerKernels(cfg, .gfx1151, 3, 0, .{});
+    try std.testing.expectEqualStrings("pf_qsa_fattn_kv16", l3_qsa11.pf_core);
+    try std.testing.expectEqualStrings("k_qsa_attn_kv16", l3_qsa11.dec_core);
+    const l3_qsa12 = try resolveLayerKernels(cfg, .gfx1201, 3, 0, .{});
+    try std.testing.expectEqualStrings("k_qsa_attn_pf", l3_qsa12.pf_core);
+    try std.testing.expectEqualStrings("k_qsa_attn", l3_qsa12.dec_core);
 
     try std.testing.expectError(error.UnsupportedGgmlType, resolveLayerKernels(cfg, .gfx1151, 0, 0, .{ .gdn_ba = .bf16 }));
     try std.testing.expectError(error.UnsupportedGgmlType, resolveLayerKernels(cfg, .gfx1151, 3, 0, .{ .in_proj = .q5_k }));
@@ -5165,9 +5951,9 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     try std.testing.expectError(error.RewindOutOfVerifyWindow, DispatchGeometry.validateRewindTarget(sl_ver, 9));
 }
 
-test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micro-chunks, verify c=4, and decode B=2/B=5" {
+test "rdna_executor: X4 recording encoder proves legacy gfx1201 c512 prefill/verify and decode B=2/B=5" {
     const a = std.testing.allocator;
-    var fx = try buildSyntheticDispatchFixture(a, .gfx1151, 5);
+    var fx = try buildSyntheticDispatchFixture(a, .gfx1201, 5);
     defer fx.deinit(a);
     const mp = fx.mp;
 
@@ -5342,7 +6128,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
                 if (n_conv == 0) conv_st0 = r.buf_slots[2].?.off else conv_st1 = r.buf_slots[2].?.off;
                 n_conv += 1;
             }
-            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_exact")) saw_ba_q8 = true;
+            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_fast")) saw_ba_q8 = true;
             if (std.mem.eql(u8, r.kernel, "k_gemv_q4_0_b8_k512")) {
                 saw_shexp_dn = true;
                 try std.testing.expectEqual(@as(u32, 1024), r.grid_x);
@@ -5464,7 +6250,7 @@ test "rdna_executor: native Q8_0 trunk + F32 router + PLE norms & barrier pins (
     fx.bindings[1].ple_idx = 0;
     fx.final_binding = try resolveFinalKernels(.gfx1151, .q8_0, .q8_0, .q8_0);
 
-    // 1. Prefill uses exact Q8_0 prefill GEMM grids, F32 router, and all 3 PLE norms before ple_gate/ple_conv_add.
+    // 1. Prefill on gfx1151 uses Wave 1 Q8_0 FP16-WMMA c2048 GEMMs, F32 router, and all 3 PLE norms before pf_misc_ple_gate/pf_misc_ple_conv.
     {
         const dctx = fx.dctx();
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
@@ -5480,27 +6266,29 @@ test "rdna_executor: native Q8_0 trunk + F32 router + PLE norms & barrier pins (
         var saw_ple_norm_k = false;
         var saw_ple_norm_q = false;
         var saw_ple_norm_c = false;
-        var saw_ple_conv: usize = 0;
+        var saw_ple_gate = false;
+        var saw_ple_conv_m0 = false;
+        var saw_ple_conv_m1 = false;
         for (sink.records.items) |*r| {
-            if (std.mem.eql(u8, r.kernel, "pf_gemm_gdn_in_q8_c512")) {
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16o_gdn_in_q8_c2048")) {
                 saw_gdn_q8 = true;
-                try std.testing.expectEqual(@as(u32, 3072), r.grid_x);
+                try std.testing.expectEqual(@as(u32, 1536), r.grid_x);
             }
-            if (std.mem.eql(u8, r.kernel, "pf_gemm_qsa_in_q8_c512")) {
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16_qsa_in_q8_c2048")) {
                 saw_qsa_q8 = true;
-                try std.testing.expectEqual(@as(u32, 2304), r.grid_x);
+                try std.testing.expectEqual(@as(u32, 1152), r.grid_x);
             }
-            if (std.mem.eql(u8, r.kernel, "pf_gemm_out_q8_c512")) {
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16_out_q8_c2048")) {
                 saw_out_q8 += 1;
-                try std.testing.expectEqual(@as(u32, 512), r.grid_x);
-            }
-            if (std.mem.eql(u8, r.kernel, "pf_gemm_shexp_gu_q8_c512")) {
-                saw_sh_gu_q8 += 1;
                 try std.testing.expectEqual(@as(u32, 256), r.grid_x);
             }
-            if (std.mem.eql(u8, r.kernel, "pf_gemm_shexp_dn_q8_c512")) {
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16_shexp_gu_q8_c2048")) {
+                saw_sh_gu_q8 += 1;
+                try std.testing.expectEqual(@as(u32, 128), r.grid_x);
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16a_shexp_dn_q8_c2048")) {
                 saw_sh_dn_q8 += 1;
-                try std.testing.expectEqual(@as(u32, 512), r.grid_x);
+                try std.testing.expectEqual(@as(u32, 256), r.grid_x);
             }
             if (std.mem.eql(u8, r.kernel, "qs_fusion_gemv_f32_f32")) {
                 saw_f32_router += 1;
@@ -5513,17 +6301,25 @@ test "rdna_executor: native Q8_0 trunk + F32 router + PLE norms & barrier pins (
                 if (w_off == fx.offsets.get("blk.1.ple_norm_query.weight").?) saw_ple_norm_q = true;
                 if (w_off == fx.offsets.get("blk.1.ple_norm_conv.weight").?) saw_ple_norm_c = true;
             }
-            if (std.mem.eql(u8, r.kernel, "qs_fusion_ple_gate_f32")) {
+            if (std.mem.eql(u8, r.kernel, "pf_misc_ple_gate")) {
+                saw_ple_gate = true;
+                try std.testing.expectEqual(@as(u32, 12 * 4), r.grid_x);
                 try std.testing.expectEqual(@as(usize, @intCast(fx.mp.scratch_ple_normed_off)), r.buf_slots[1].?.off);
                 try std.testing.expectEqual(@as(usize, @intCast(fx.mp.scratch_ple_query_n_off)), r.buf_slots[2].?.off);
             }
-            if (std.mem.eql(u8, r.kernel, "qs_fusion_ple_conv_add_f32")) {
-                const expected_shift: usize = saw_ple_conv * 8 * 8192 * @sizeOf(f32);
-                try std.testing.expectEqual(@as(usize, @intCast(fx.mp.scratch_ple_normed_off)) + expected_shift, r.buf_slots[2].?.off);
-                saw_ple_conv += 1;
+            if (std.mem.eql(u8, r.kernel, "pf_misc_ple_conv")) {
+                try std.testing.expectEqual(@as(usize, @intCast(fx.mp.scratch_ple_normed_off)), r.buf_slots[2].?.off);
+                const mode_arg = r.readU32(44);
+                if (mode_arg == 0) {
+                    saw_ple_conv_m0 = true;
+                    try std.testing.expectEqual(@as(u32, 12 * 8), r.grid_x);
+                } else if (mode_arg == 1) {
+                    saw_ple_conv_m1 = true;
+                    try std.testing.expectEqual(@as(u32, 8), r.grid_x);
+                }
             }
         }
-        try std.testing.expectEqual(@as(usize, 2), saw_ple_conv);
+        try std.testing.expect(saw_ple_gate and saw_ple_conv_m0 and saw_ple_conv_m1);
         try std.testing.expect(saw_gdn_q8);
         try std.testing.expect(saw_qsa_q8);
         try std.testing.expectEqual(@as(usize, 2), saw_out_q8);
@@ -5963,9 +6759,9 @@ test "rdna_executor: #120 Q5_K gate/up grid walks tiles_16 with zero dropped or 
         for (slot_hits) |h| try std.testing.expectEqual(@as(u8, 1), h);
     }
 
-    // 3. End-to-end RecordingSink check at c=512: l=0 (iq4_xs) launches 383*8, l=1 (q5_k) launches 511*8,
-    //    and a second pass with l=1 (q4_k) launches 383*8.
-    var fx = try buildSyntheticDispatchFixture(a, .gfx1151, 2);
+    // 3. End-to-end RecordingSink check at c=512 on gfx1201 (c512 tile-list path):
+    //    l=0 (iq4_xs) launches 383*8, l=1 (q5_k) launches 511*8, and l=1 (q4_k) launches 383*8.
+    var fx = try buildSyntheticDispatchFixture(a, .gfx1201, 2);
     defer fx.deinit(a);
     // Re-size l=1 gate/up weight views to exact Q5_K tensor sizes (non-overlapping) when binding Q5_K.
     const q5k_bytes: u64 = 256 * 720_896;
@@ -5981,7 +6777,7 @@ test "rdna_executor: #120 Q5_K gate/up grid walks tiles_16 with zero dropped or 
     fx.idx.tensors.getPtr("blk.1.ffn_gate_exps.weight").?.byte_len = q5k_bytes;
     fx.idx.tensors.getPtr("blk.1.ffn_up_exps.weight").?.byte_len = q5k_bytes;
 
-    fx.bindings[1] = try resolveLayerKernels(fx.cfg, .gfx1151, 1, 0, .{
+    fx.bindings[1] = try resolveLayerKernels(fx.cfg, .gfx1201, 1, 0, .{
         .moe_gu = .q5_k,
         .moe_dn = .q6_k,
     });
@@ -6003,7 +6799,7 @@ test "rdna_executor: #120 Q5_K gate/up grid walks tiles_16 with zero dropped or 
     fx.offsets.getPtr("blk.1.ffn_up_exps.weight").?.* = saved_up_off;
     fx.idx.tensors.getPtr("blk.1.ffn_gate_exps.weight").?.byte_len = saved_gate_len;
     fx.idx.tensors.getPtr("blk.1.ffn_up_exps.weight").?.byte_len = saved_up_len;
-    fx.bindings[1] = try resolveLayerKernels(fx.cfg, .gfx1151, 1, 0, .{
+    fx.bindings[1] = try resolveLayerKernels(fx.cfg, .gfx1201, 1, 0, .{
         .moe_gu = .q4_k,
         .moe_dn = .q6_k,
     });
@@ -6082,22 +6878,26 @@ test "rdna_executor: #108 scratch region sizing fits c=512 part_ml with zero ble
         try std.testing.expect(bounds[i] < bounds[i + 1]);
     }
 
-    // 2. Single-owner planner sizing fits c=512 k_qsa_combine part_ml strictly before scratch_ple_emb_off.
-    const part_ml_region = mp.scratch_ple_emb_off - mp.scratch_qsa_part_ml_off;
+    // 2. Single-owner planner sizing fits c=512 k_qsa_combine part_ml strictly before scratch_qsa_ks_off.
+    const part_ml_region = mp.scratch_qsa_ks_off - mp.scratch_qsa_part_ml_off;
     try std.testing.expect(part_ml_region >= try rdna_contracts.qsaCombinePartMlReachBytes(512));
     try std.testing.expectEqual(part_ml_region, mp.scratchRegionRemaining(mp.scratch_qsa_part_ml_off));
 
-    // 3. Full c=512 prefill passes every view-region contract (including k_qsa_combine at c=512).
+    // 3. Full c=512 prefill passes every view-region contract (Wave 1 pf_qsa_fattn_kv16 on gfx1151).
     {
         const dctx = fx.dctx();
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
         defer sink.deinit();
         try encodeChunkedForwardWith(&dctx, &sink, 0, 512, 0, false, false);
-        var saw_combine = false;
+        var saw_fattn_m0 = false;
+        var saw_fattn_m1 = false;
         for (sink.records.items) |*r| {
-            if (std.mem.eql(u8, r.kernel, "k_qsa_combine")) saw_combine = true;
+            if (std.mem.eql(u8, r.kernel, "pf_qsa_fattn_kv16")) {
+                if (r.readU32(60) == 0) saw_fattn_m0 = true;
+                if (r.readU32(60) == 1) saw_fattn_m1 = true;
+            }
         }
-        try std.testing.expect(saw_combine);
+        try std.testing.expect(saw_fattn_m0 and saw_fattn_m1);
     }
 
     // 4. QSA sparse budget > 2048 is refused BEFORE launch 0 in both prefill and decode encoders.
@@ -6413,4 +7213,332 @@ test "rdna_executor (Point 2): encodeSampTopkWith contract, pre-resolved weights
     try std.testing.expectEqual(@as(u32, 2), ple_conv_seen);
     try std.testing.expectEqual(@as(u32, 2), rowdot_after_gu);
     try std.testing.expectEqual(@as(u32, 2), shexp_dn_after_moe_dn);
+}
+
+test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2/5 & verify, F16 KV savings, and fail-closed guards" {
+    const a = std.testing.allocator;
+    var fx = try buildSyntheticDispatchFixture(a, .gfx1151, 5);
+    defer fx.deinit(a);
+    const mp = fx.mp;
+
+    // 1. F16 KV cache on gfx1151 is half of gfx1201 F32 KV cache, padded to whole 4-token blocks,
+    //    and gfx1201 reserves 0 bytes for Wave 1 `scratch_qsa_ks`/`scratch_qsa_vs` (B2).
+    const layout11_4096 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1151, fx.cfg, 4096);
+    const layout12_4096 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1201, fx.cfg, 4096);
+    try std.testing.expectEqual(layout12_4096.one_kv_plane_bytes / 2, layout11_4096.one_kv_plane_bytes);
+    const layout11_4097 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1151, fx.cfg, 4097);
+    try std.testing.expectEqual(@as(u64, 4100 * 512 * 2), layout11_4097.one_kv_plane_bytes);
+    const mp12_16k = computeRdnaMemoryPlanForArch(.gfx1201, fx.cfg, 16384, 512, 1);
+    const mp11_16k = computeRdnaMemoryPlanForArch(.gfx1151, fx.cfg, 16384, 512, 1);
+    try std.testing.expectEqual(mp12_16k.scratch_qsa_ks_off, mp12_16k.scratch_qsa_vs_off);
+    try std.testing.expectEqual(mp12_16k.scratch_qsa_vs_off, mp12_16k.scratch_ple_emb_off);
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), mp11_16k.scratch_qsa_vs_off - mp11_16k.scratch_qsa_ks_off);
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), mp11_16k.scratch_ple_emb_off - mp11_16k.scratch_qsa_vs_off);
+
+    // 2. Full Wave 1 prefill (c=13, non-multiple-of-4 boundary) launches all expected Wave 1A + 1B kernels,
+    //    zero legacy c512 kernels, and exact barrier/overlap ordering (B6).
+    {
+        const dctx = fx.dctx();
+        var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
+        defer sink.deinit();
+        try encodeChunkedForwardWith(&dctx, &sink, 0, 13, 2050, true, false);
+
+        const expected = [_][]const u8{
+            "pf_hc_cn",
+            "pf_gemm_hc_dn_c2048",
+            "pf_hc_silu",
+            "pf_gemm_hc_upmix_c2048",
+            "pf_gemm_h16o_gdn_in_c2048",
+            "pf_gemm_ba_c2048",
+            "pf_gdn_scan_h",
+            "pf_conv_c",
+            "pf_gemm_h16_out_c2048",
+            "pf_gemm_bf16_router_c2048",
+            "pf_gemm_moe_hgu_iq4xs_c2048",
+            "pf_gemm_moe_hdn_q5k_y16_c2048",
+            "pf_gemm_h16_shexp_gu_c2048",
+            "pf_gemm_h16a_shexp_dn_c2048",
+            "pf_misc_rowdot",
+            "pf_gemm_bf16_ple_c2048",
+            "pf_misc_ple_gate",
+            "pf_misc_ple_conv",
+            "pf_gemm_h16_qsa_in_c2048",
+            "k_qsa_qk_rope_kv16",
+            "pf_gemm_bf16_indexer_c2048",
+            "pf_misc_rowcopy",
+            "pf_qsa_fattn_kv16",
+            "pf_gemm_moe_hgu_q4k_c2048",
+            "pf_gemm_moe_hdn_q6k_y16_c2048",
+        };
+        for (expected) |want| {
+            var found = false;
+            for (sink.records.items) |*r| {
+                if (std.mem.eql(u8, r.kernel, want)) {
+                    found = true;
+                    break;
+                }
+            }
+            try std.testing.expect(found);
+        }
+
+        // Verify zero legacy c512 / F32-KV prefill kernels were dispatched on gfx1151.
+        for (sink.records.items) |*r| {
+            try std.testing.expect(!std.mem.endsWith(u8, r.kernel, "_c512"));
+            try std.testing.expect(!std.mem.eql(u8, r.kernel, "pf_gdn_scan"));
+            try std.testing.expect(!std.mem.eql(u8, r.kernel, "qs_fusion_qsa_qk_rope_f32"));
+            try std.testing.expect(!std.mem.eql(u8, r.kernel, "k_qsa_attn"));
+            try std.testing.expect(!std.mem.eql(u8, r.kernel, "k_qsa_attn_pf"));
+        }
+
+        // Verify pf_qsa_fattn_kv16 mode 1/0 geometry AND strict barrier vs concurrent-overlap ordering (B6).
+        var saw_m1_blocks: ?u32 = null;
+        var saw_m0_grid: ?u32 = null;
+        var rowcopy_n: usize = 0;
+        var gdn_scan_idx: ?usize = null;
+        var conv_c_idx: ?usize = null;
+        var fattn_m1_idx: ?usize = null;
+        var fattn_m0_idx: ?usize = null;
+        var shexp_gu_overlap: usize = 0;
+        var rowdot_overlap: usize = 0;
+        var shexp_dn_overlap: usize = 0;
+        var ba_overlap: usize = 0;
+        var indexer_overlap: usize = 0;
+        var gdn_out_overlap: usize = 0;
+        for (sink.records.items, 0..) |*r, idx| {
+            if (std.mem.eql(u8, r.kernel, "pf_gdn_scan_h")) {
+                try std.testing.expect(r.barrier_before);
+                gdn_scan_idx = idx;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_conv_c")) {
+                try std.testing.expect(r.barrier_before);
+                conv_c_idx = idx;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_hc_cn")) {
+                try std.testing.expect(r.barrier_before);
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_qsa_fattn_kv16")) {
+                try std.testing.expect(r.barrier_before);
+                if (r.readU32(60) == 1) {
+                    saw_m1_blocks = r.grid_x;
+                    fattn_m1_idx = idx;
+                }
+                if (r.readU32(60) == 0) {
+                    saw_m0_grid = r.grid_x;
+                    fattn_m0_idx = idx;
+                }
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_ba_c2048")) {
+                try std.testing.expect(!r.barrier_before);
+                ba_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_bf16_indexer_c2048")) {
+                try std.testing.expect(!r.barrier_before);
+                indexer_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_misc_rowcopy")) {
+                try std.testing.expectEqual(rowcopy_n == 0, r.barrier_before);
+                rowcopy_n += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16_shexp_gu_c2048")) {
+                try std.testing.expect(!r.barrier_before);
+                shexp_gu_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_misc_rowdot")) {
+                try std.testing.expect(!r.barrier_before);
+                rowdot_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16a_shexp_dn_c2048")) {
+                try std.testing.expect(!r.barrier_before);
+                shexp_dn_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16_out_c2048") and idx > 0 and std.mem.eql(u8, sink.records.items[idx - 1].kernel, "pf_conv_c")) {
+                try std.testing.expect(!r.barrier_before);
+                gdn_out_overlap += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(?u32, (2050 + 13 + 3) / 4), saw_m1_blocks);
+        try std.testing.expectEqual(@as(?u32, ((13 + 1) / 2) * 2), saw_m0_grid);
+        try std.testing.expectEqual(@as(usize, 2), rowcopy_n);
+        try std.testing.expect(gdn_scan_idx.? < conv_c_idx.?);
+        try std.testing.expect(fattn_m1_idx.? < fattn_m0_idx.?);
+        try std.testing.expectEqual(@as(usize, 1), ba_overlap);
+        try std.testing.expectEqual(@as(usize, 1), indexer_overlap);
+        try std.testing.expectEqual(@as(usize, 1), gdn_out_overlap);
+        try std.testing.expectEqual(@as(usize, 2), shexp_gu_overlap);
+        try std.testing.expectEqual(@as(usize, 2), rowdot_overlap);
+        try std.testing.expectEqual(@as(usize, 2), shexp_dn_overlap);
+    }
+
+    // 3. Decode B=1, B=2, B=5 on gfx1151 dispatch k_qsa_qk_rope_kv16 + k_qsa_attn_kv16 (nrows=1)
+    //    + k_qsa_combine with distinct per-slot KV offsets and zero F32-KV QSA kernels (B5).
+    {
+        for (fx.slots, 0..) |*s, si| s.pos = 2060 + @as(u32, @intCast(si));
+        const dctx = fx.dctx();
+        for ([_][]const u32{ &.{0}, &.{ 0, 1 }, &.{ 0, 1, 2, 3, 4 } }) |sids| {
+            var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
+            defer sink.deinit();
+            try encodeDecodeStepWith(&dctx, &sink, sids);
+
+            var rope_kv_offs: [5]usize = @splat(0);
+            var attn_kv_offs: [5]usize = @splat(0);
+            var rope_n: usize = 0;
+            var attn_n: usize = 0;
+            var combine_n: usize = 0;
+            for (sink.records.items) |*r| {
+                if (std.mem.eql(u8, r.kernel, "k_qsa_qk_rope_kv16")) {
+                    try std.testing.expectEqual(@as(u32, 18), r.grid_x);
+                    try std.testing.expectEqual(@as(u32, 32), r.wg_x);
+                    rope_kv_offs[rope_n] = r.buf_slots[5].?.off;
+                    rope_n += 1;
+                }
+                if (std.mem.eql(u8, r.kernel, "k_qsa_attn_kv16")) {
+                    try std.testing.expectEqual(@as(u32, 2 * QSA_SPLIT_CHUNKS), r.grid_x);
+                    try std.testing.expectEqual(@as(u32, 256), r.wg_x);
+                    attn_kv_offs[attn_n] = r.buf_slots[1].?.off;
+                    attn_n += 1;
+                }
+                if (std.mem.eql(u8, r.kernel, "k_qsa_combine")) combine_n += 1;
+                try std.testing.expect(!std.mem.eql(u8, r.kernel, "qs_fusion_qsa_qk_rope_f32"));
+                try std.testing.expect(!std.mem.eql(u8, r.kernel, "k_qsa_attn"));
+            }
+            try std.testing.expectEqual(sids.len, rope_n);
+            try std.testing.expectEqual(sids.len, attn_n);
+            try std.testing.expectEqual(sids.len, combine_n);
+            for (sids, 0..) |sid, si| {
+                const want_kv: usize = @intCast(fx.slots[sid].kv_base_offset);
+                try std.testing.expectEqual(want_kv, rope_kv_offs[si]);
+                try std.testing.expectEqual(want_kv, attn_kv_offs[si]);
+                for (0..si) |pj| {
+                    try std.testing.expect(rope_kv_offs[si] != rope_kv_offs[pj]);
+                }
+            }
+        }
+    }
+
+    // 3b. Speculative verify chain past 2,048 tokens on gfx1151 (`pos=2060`, `b=4`) dispatches
+    //     F16-KV QSA (`k_qsa_qk_rope_kv16` -> `k_qsa_score` -> `k_qsa_topk` -> `k_qsa_attn_kv16`
+    //     -> `k_qsa_combine`) + `k_delta128_b8_fast` with zero F32-KV kernels (B5).
+    {
+        fx.slots[0].pos = 2060;
+        const dctx = fx.dctx();
+        var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
+        defer sink.deinit();
+        try encodeVerifyChainWith(&dctx, &sink, 0, 4, false);
+
+        var rope_n: usize = 0;
+        var score_n: usize = 0;
+        var topk_n: usize = 0;
+        var attn_n: usize = 0;
+        var combine_n: usize = 0;
+        var delta_n: usize = 0;
+        for (sink.records.items) |*r| {
+            if (std.mem.eql(u8, r.kernel, "k_qsa_qk_rope_kv16")) rope_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_score")) score_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_topk")) topk_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_attn_kv16")) attn_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_combine")) combine_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_delta128_b8_fast")) delta_n += 1;
+            try std.testing.expect(!std.mem.eql(u8, r.kernel, "qs_fusion_qsa_qk_rope_f32"));
+            try std.testing.expect(!std.mem.eql(u8, r.kernel, "k_qsa_attn"));
+        }
+        try std.testing.expectEqual(@as(usize, 4), rope_n);
+        try std.testing.expectEqual(@as(usize, 4), score_n);
+        try std.testing.expectEqual(@as(usize, 4), topk_n);
+        try std.testing.expectEqual(@as(usize, 4), attn_n);
+        try std.testing.expectEqual(@as(usize, 4), combine_n);
+        try std.testing.expectEqual(@as(usize, 1), delta_n);
+    }
+
+    // 4. gfx1201 launches ZERO Wave 1 kernels in prefill or decode.
+    {
+        var fx12 = try buildSyntheticDispatchFixture(a, .gfx1201, 1);
+        defer fx12.deinit(a);
+        const dctx12 = fx12.dctx();
+        var sink12: RecordingSink = .{ .allocator = a, .dctx = &dctx12, .arenas = fx12.arenas() };
+        defer sink12.deinit();
+        try encodeChunkedForwardWith(&dctx12, &sink12, 0, 4, 0, true, false);
+        try encodeDecodeStepWith(&dctx12, &sink12, &.{0});
+        for (sink12.records.items) |*r| {
+            for (WAVE1_GFX1151_HSACO_KERNELS) |w1| {
+                try std.testing.expect(!std.mem.eql(u8, r.kernel, w1));
+            }
+        }
+    }
+
+    // 5. Fail-closed guards on gfx1151:
+    //    - is_verify=true via encodeChunkedForwardWith refused (verify must go through encodeVerifyChainWith)
+    //    - non-1e7 rope_theta (including +-1 off 1e7, B8) refused in both prefill and decode
+    //    - pf_conv_c mode 0 refused by op_contract (B3)
+    //    - k_qsa_attn_kv16 nrows=65 refused by op_contract
+    //    - pf_qsa_fattn_kv16 mode 1 with unpadded KV plane (3 tokens instead of 4-token block) refused by op_contract
+    {
+        try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(9_999_999.0));
+        try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(10_000_001.0));
+        try std.testing.expect(rdna_plan.isWave1RopeThetaSupported(10_000_000.0));
+
+        const dctx = fx.dctx();
+        var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
+        defer sink.deinit();
+        try std.testing.expectError(error.InvalidRoute, encodeChunkedForwardWith(&dctx, &sink, 0, 4, 0, true, true));
+
+        var bad_dctx = dctx;
+        bad_dctx.cfg.rope_theta = 10_000_001.0;
+        try std.testing.expectError(error.InvalidLayerGeometry, encodeChunkedForwardWith(&bad_dctx, &sink, 0, 4, 0, false, false));
+        try std.testing.expectError(error.InvalidLayerGeometry, encodeDecodeStepWith(&bad_dctx, &sink, &.{0}));
+    }
+    {
+        var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+        const n4: u32 = 4;
+        const mode0: u32 = 0;
+        slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qkv_conv_off, 4 * 8192 * 4);
+        slots[1] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qkv_off, 4 * 12288 * 4);
+        slots[2] = rdna_contracts.BoundSlot.buffer(.state, fx.slots[0].conv_state_base_offset, 3 * 8192 * 4);
+        slots[3] = rdna_contracts.BoundSlot.buffer(.weights, 0, 8192 * 4 * 4);
+        slots[4] = rdna_contracts.BoundSlot.value(u32, &n4);
+        slots[5] = rdna_contracts.BoundSlot.value(u32, &mode0);
+        try std.testing.expectError(
+            error.InvalidShape,
+            rdna_contracts.validateDispatchById(.pf_conv_c, fx.arenas(), &slots, 8, 256),
+        );
+    }
+    {
+        var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+        const pos0: u32 = 0;
+        const nrows65: u32 = 65;
+        const scale: f32 = QSA_ATTN_SCALE;
+        slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qsa_q_off, 65 * 4096 * 4);
+        slots[1] = rdna_contracts.BoundSlot.buffer(.state, fx.slots[0].kv_base_offset, layout11_4096.one_kv_plane_bytes);
+        slots[2] = rdna_contracts.BoundSlot.buffer(.state, fx.slots[0].kv_base_offset + layout11_4096.one_kv_plane_bytes, layout11_4096.one_kv_plane_bytes);
+        slots[3] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qsa_topk_off, 65 * 1024 * 4);
+        slots[4] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qsa_part_o_off, 65 * 16 * QSA_SPLIT_CHUNKS * 256 * 4);
+        slots[5] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qsa_part_ml_off, 65 * 16 * QSA_SPLIT_CHUNKS * 2 * 4);
+        slots[6] = rdna_contracts.BoundSlot.value(u32, &pos0);
+        slots[7] = rdna_contracts.BoundSlot.value(u32, &nrows65);
+        slots[8] = rdna_contracts.BoundSlot.value(f32, &scale);
+        try std.testing.expectError(
+            error.InvalidShape,
+            rdna_contracts.validateDispatchById(.k_qsa_attn_kv16, fx.arenas(), &slots, 65 * 2 * QSA_SPLIT_CHUNKS, 256),
+        );
+    }
+    {
+        var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+        const zero64: u64 = 0;
+        const zero32: u32 = 0;
+        const one32: u32 = 1;
+        slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qsa_ks_off, 4096 * 2);
+        // Only 3 F16 tokens (3072 B) instead of whole 4-token block (4096 B) -> must fail closed!
+        slots[1] = rdna_contracts.BoundSlot.buffer(.state, fx.slots[0].kv_base_offset, 3 * 512 * 2);
+        slots[2] = rdna_contracts.BoundSlot.buffer(.state, fx.slots[0].kv_base_offset + layout11_4096.one_kv_plane_bytes, 3 * 512 * 2);
+        slots[3] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qsa_vs_off, 4096 * 2);
+        slots[4] = rdna_contracts.BoundSlot.value(u64, &zero64);
+        slots[5] = rdna_contracts.BoundSlot.value(u64, &zero64);
+        slots[6] = rdna_contracts.BoundSlot.value(u32, &zero32);
+        slots[7] = rdna_contracts.BoundSlot.value(u32, &one32);
+        slots[8] = rdna_contracts.BoundSlot.value(u32, &zero32);
+        slots[9] = rdna_contracts.BoundSlot.value(u32, &one32);
+        try std.testing.expectError(
+            error.InvalidShape,
+            rdna_contracts.validateDispatchById(.pf_qsa_fattn_kv16, fx.arenas(), &slots, 1, 128),
+        );
+    }
 }

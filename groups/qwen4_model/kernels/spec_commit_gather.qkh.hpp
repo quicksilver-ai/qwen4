@@ -60,9 +60,37 @@ struct ContigRowF32Store {
 };
 
 struct KvPathGatherLoader {
+    QS_STATIC_CONSTEXPR bool use_device_k_commit = false;
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u32 apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 node = (qs_u32)ctx.qs__op_path[ctx.row_idx];
+        const qs_u32 kv_elems = ctx.row_len;
+        if (ctx.col_idx < kv_elems) {
+            const qs_u32 hd = ctx.head_idx;
+            const qs_u32 h = ctx.col_idx / hd;
+            const qs_u32 d = ctx.col_idx - h * hd;
+            const qs_u64 off = ((qs_u64)h * (qs_u64)ctx.qs__op_active_len + (qs_u64)node) * (qs_u64)hd + (qs_u64)d;
+            const qs_bf16 kv = ctx.qs__op_cand_k[off];
+            const qs_bf16 vv = ctx.qs__op_cand_v[off];
+            return (qs_u32)kv.bits | ((qs_u32)vv.bits << 16u);
+        }
+        const qs_u32 d = ctx.col_idx - kv_elems;
+        const qs_u64 off = (qs_u64)node * (qs_u64)ctx.group_idx + (qs_u64)d;
+        const qs_bf16 rv = ctx.qs__op_cand_kraw[off];
+        return (qs_u32)rv.bits;
+    }
+};
+
+/// Device-driven `k_commit` variant of `KvPathGatherLoader` (`qwen4_kv_path_gather_append_dyn_bf16`):
+/// reads `k_commit = n_path[0]` from device memory and clamps against `p.qs__op_k_commit` (`active_len`).
+struct KvPathGatherDynLoader {
+    QS_STATIC_CONSTEXPR bool use_device_k_commit = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 raw_node = (qs_u32)ctx.qs__op_path[ctx.row_idx];
+        const qs_u32 node = (raw_node < ctx.qs__op_active_len) ? raw_node : 0u;
         const qs_u32 kv_elems = ctx.row_len;
         if (ctx.col_idx < kv_elems) {
             const qs_u32 hd = ctx.head_idx;
@@ -153,7 +181,14 @@ struct KvPathGatherAppendCore {
         const qs_u32 elem = qs_tgid3.x * 256u + (QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID());
         const qs_u32 kv_elems = p.qs__op_hkv * p.qs__op_hd;
         const qs_u32 total_elems = kv_elems + p.qs__op_qsa_hd;
-        if (pi >= p.qs__op_k_commit || elem >= total_elems) return;
+        if constexpr (Binding::in_t::use_device_k_commit) {
+            const qs_i32 kc_raw = b.qs__op_n_path[0];
+            if (kc_raw <= 0) return;
+            const qs_u32 k_lim = ((qs_u32)kc_raw < p.qs__op_k_commit) ? (qs_u32)kc_raw : p.qs__op_k_commit;
+            if (pi >= k_lim || elem >= total_elems) return;
+        } else {
+            if (pi >= p.qs__op_k_commit || elem >= total_elems) return;
+        }
 
         typename Binding::Coord coord{};
         coord.row_idx = pi;

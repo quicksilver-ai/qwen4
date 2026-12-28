@@ -4,13 +4,13 @@
 //!
 //! Designed to plug directly into `quickengine`'s `QsModelVtable` C ABI with zero MLX,
 //! zero hidden GPU allocations, and strict fail-closed validation on `options_json`,
-//! `config.json`, pack format, and `memory_budget_bytes`.
+//! `config.json` and pack format. The executors check the memory budget (`memory_plan.zig`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const route = @import("route.zig");
-const kv_cache = @import("kv_cache.zig");
+const memory_plan = @import("memory_plan.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
@@ -22,9 +22,9 @@ pub const OpenParams = struct {
     model_dir: []const u8,
     host_config_json: []const u8 = "",
     options_json: []const u8 = "",
-    context_window: u32 = 16384,
+    /// The requested length, or 0. `Engine.context_window` is the one in use.
+    context_window: u32 = 0,
     max_concurrent: u32 = 1,
-    memory_budget_bytes: u64 = 0,
 };
 
 pub const SlotState = struct {
@@ -47,7 +47,6 @@ pub const ProbeResult = struct {
 
 pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || error{
     InvalidConcurrency,
-    InvalidContextWindow,
     InvalidQwen4NgramSize,
     InvalidQwen4NgramHeads,
     InvalidQwen4NgramVocab,
@@ -113,7 +112,6 @@ pub const Engine = struct {
 
     pub fn openFromDirWithDiag(allocator: Allocator, params: OpenParams, diag: *pack_config.PackConfigDiag) OpenError!Engine {
         if (params.max_concurrent == 0) return error.InvalidConcurrency;
-        if (params.context_window == 0) return error.InvalidContextWindow;
 
         var opts = try route.parseOptionsJson(allocator, params.options_json);
         defer opts.deinit(allocator);
@@ -130,23 +128,14 @@ pub const Engine = struct {
             return err;
         };
         const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
-        // Clamp requested context window to model's max_position_embeddings (matches cContextFor, #111 review a).
-        const resolved_context: u32 = if (cfg.max_position_embeddings > 0)
-            @min(params.context_window, cfg.max_position_embeddings)
-        else
-            params.context_window;
+        const resolved_context = memory_plan.contextLength(cfg, params.context_window);
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
         const resolved_chunk = if (active_route == .rdna_gguf)
             @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
         else
             raw_chunk;
 
-        // Enforce memory budget across ALL concurrent slots, not just 1 slot!
-        const per_slot_budget: u64 = if (params.memory_budget_bytes == 0)
-            0
-        else
-            params.memory_budget_bytes / @as(u64, params.max_concurrent);
-        const summary = try routes.validateAndSummarizeRoute(active_route, cfg, resolved_context, per_slot_budget);
+        const summary = try routes.validateAndSummarizeRoute(active_route, cfg);
 
         var suppress_built = try suppress.buildSuppressMaskFromModelDir(
             allocator,
@@ -330,7 +319,6 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
         .options_json = "",
         .context_window = 32768,
         .max_concurrent = 1,
-        .memory_budget_bytes = 0,
     });
     defer eng.close();
 
@@ -355,7 +343,6 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
         .options_json = "",
         .context_window = 65536,
         .max_concurrent = 1,
-        .memory_budget_bytes = 0,
     });
     defer eng_clamped.close();
     try testing.expectEqual(@as(u32, 8192), eng_clamped.context_window);

@@ -134,7 +134,7 @@ test "qwen4 #51 GPU: encodeQ2LmHeadGreedyArgmaxWithK checks x_rot_f16 bit-for-bi
         var enc = try cb.beginComputeConcurrent();
         try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             xv,
             h8_w,
@@ -427,7 +427,7 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
     var enc = try cb.beginComputeConcurrent();
     qwen4.routes.forward_dataflow.encodeMoeM1(
         ctx.dev,
-        &ctx.pipelines,
+        qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
         &enc,
         &sc_arena,
         &dummy_weights,

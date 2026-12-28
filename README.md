@@ -101,7 +101,7 @@ AMD gives each GPU chip a code name, for example `gfx1151`. The build script and
 | GPU | Chip | GPU memory | What was tested |
 | --- | --- | --- | --- |
 | AMD Strix Halo | `gfx1151` (RDNA 3.5) | Unified memory, shared with the CPU | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF (see [Model files](#model-files)) with `qsrv`. Greedy output was the same on repeated runs. The [GPU test](#run-the-amd-gpu-test) passes. |
-| AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | The [GPU test](#run-the-amd-gpu-test) passed with a kernel file built from a Quicksilver checkout that includes a fix for this chip ([quicksilver#1790](https://github.com/quicksilver-ai/quicksilver/pull/1790)). The Quicksilver commit that this repository pins does not include it. With a kernel file built from the pinned commit, the GPU test faults on this chip. Serving was not tested. Do not serve on this chip with the current pin. |
+| AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | The [GPU test](#run-the-amd-gpu-test) passed on this chip with an earlier kernel file and has not been repeated with the current pin. Serving has not yet been verified on this chip; do not serve on the R9700 until end-to-end serving has been tested there. |
 
 The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, it loads the `gfx1201` kernel file. If a `gfx12` chip cannot run that file, the engine refuses to open the model. On any other AMD chip, the engine opens in config-only mode (see [Run](#run)) and refuses every request. Only the two GPUs in the table were tested.
 
@@ -196,7 +196,7 @@ qsrv --engine ./zig-out/lib/libqwen4.so --model /path/to/model-dir \
   --context 32768 --max-concurrent 1 --port 8080 --served-model-name qwen4
 ```
 
-This command uses the context length of the Strix Halo recipe. The R9700 recipe uses `--context 16384` (see [Recipes](#recipes)). Do not serve on the R9700 with the current pin.
+This command uses the context length of the Strix Halo recipe. The R9700 recipe uses `--context 16384` (see [Recipes](#recipes)). Do not serve on the R9700 until end-to-end serving has been tested there.
 
 Check the start messages:
 

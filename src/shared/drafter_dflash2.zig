@@ -28,6 +28,7 @@ const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
 const pack_fs = @import("pack_fs.zig");
 const model_weights = @import("model_weights.zig");
+const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
@@ -172,8 +173,13 @@ pub const DFlash2Config = struct {
         }
     }
 
-    /// The mask token is a row of the trunk's embedding table, and the kernels take it as an i32.
-    pub fn validateMaskToken(self: *const DFlash2Config, trunk_vocab: u32, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+    /// The drafter works on tokens of the trunk, so it must know all of them. The mask token is a row of the
+    /// trunk's embedding table, and the kernels take it as an i32.
+    pub fn validateVocab(self: *const DFlash2Config, trunk_vocab: u32, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+        if (self.vocab_size < trunk_vocab) {
+            model_weights.Refusal.setOpt(refusal_out, "dflash2 vocab_size={d} is smaller than the model's ({d})", .{ self.vocab_size, trunk_vocab });
+            return error.InvalidDFlash2Config;
+        }
         if (self.mask_token_id < trunk_vocab and self.mask_token_id <= std.math.maxInt(i32)) return;
         model_weights.Refusal.setOpt(refusal_out, "dflash2 mask_token_id={d} is not a token of the model (vocab_size={d})", .{ self.mask_token_id, trunk_vocab });
         return error.InvalidDFlash2Config;
@@ -260,11 +266,11 @@ pub const DFlash2Config = struct {
                 cfg.rope_theta = try parseJsonF32(v);
             };
         };
-        if (root.get("rope_is_neox_style")) |v| if (v == .bool) {
-            cfg.rope_traditional = !v.bool;
+        if (root.get("rope_is_neox_style")) |v| if (v != .null) {
+            cfg.rope_traditional = !try parseJsonBool(v);
         };
-        if (root.get("is_causal")) |v| if (v == .bool) {
-            cfg.is_causal = v.bool;
+        if (root.get("is_causal")) |v| if (v != .null) {
+            cfg.is_causal = try parseJsonBool(v);
         };
 
         if (contractGet(dc_obj, root, "block_size")) |v| cfg.block_size = try parseJsonU32(v);
@@ -320,6 +326,10 @@ fn parseJsonU32(v: std.json.Value) DFlash2Error!u32 {
     };
 }
 
+fn parseJsonBool(v: std.json.Value) DFlash2Error!bool {
+    return if (v == .bool) v.bool else error.InvalidDFlash2Config;
+}
+
 fn parseJsonF32(v: std.json.Value) DFlash2Error!f32 {
     return switch (v) {
         .float => |fv| @floatCast(fv),
@@ -363,7 +373,6 @@ pub const DFlash2Weights = struct {
     norm: qs.Tensor,
     layers: []DFlash2LayerWeights,
     selector: ?CandidateSelectorWeights = null,
-    fc_pipelines_prewarmed: bool = false,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
 
@@ -616,6 +625,11 @@ pub fn loadWeightsWithSink(
     {
         return error.InvalidDFlash2Codebook;
     }
+    for ([_]struct { []const u8, qs.Tensor }{ .{ "predecessor", pred }, .{ "successor", succ } }) |codebook| {
+        if (codebook[1].shape[0] >= cfg.vocab_size) continue;
+        sink.setRefusalFmt("dflash2 candidate_selector.{s}_codebook has {d} rows, but vocab_size is {d}", .{ codebook[0], codebook[1].shape[0], cfg.vocab_size });
+        return error.InvalidDFlash2Codebook;
+    }
     const selector: ?CandidateSelectorWeights = .{
         .hidden_projection = hp,
         .predecessor_codebook = pred,
@@ -684,7 +698,25 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
         );
         return error.UnsupportedDFlash2Geometry;
     }
+    // Settings that change the drafts and that no kernel applies.
+    const unserved: ?[]const u8 = if (cfg.rope_traditional)
+        "rope_is_neox_style=false (expected true)"
+    else if (cfg.output_multiplier != 1.0)
+        "output_multiplier (expected 1)"
+    else if (cfg.logit_softcap != 0.0)
+        "final_logit_softcapping (expected none)"
+    else if (cfg.selector_top_k < 1 or cfg.selector_top_k > MAX_SELECTOR_TOP_K)
+        std.fmt.comptimePrint("selector_top_k (expected 1 to {d})", .{MAX_SELECTOR_TOP_K})
+    else
+        null;
+    if (unserved) |what| {
+        model_weights.Refusal.setOpt(refusal_out, "dflash2 unsupported setting: {s}", .{what});
+        return error.UnsupportedDFlash2Geometry;
+    }
 }
+
+/// The candidates per draft position that the draft and verify buffers have room for.
+const MAX_SELECTOR_TOP_K: u32 = 16;
 
 /// Refuses `name` if its header shape is not `dims`. An absent tensor is left to the loader, which
 /// knows the alternative names. The columns of an affine weight are packed, so only its rows count.
@@ -804,7 +836,7 @@ pub fn planFromDir(
         errdefer pack.deinit();
         const parsed = try readDrafterConfig(allocator, &pack, refusal_out);
         try parsed.validateTrunkLayers(trunk_layers, layer_shift);
-        try parsed.validateMaskToken(trunk_vocab, refusal_out);
+        try parsed.validateVocab(trunk_vocab, refusal_out);
         try validateGeometry(parsed, refusal_out);
         break :blk parsed;
     };
@@ -841,7 +873,8 @@ pub fn planWeightsMeta(
         }
     }
     const exact_bytes = sink.planOffset();
-    const arena_bytes: u64 = std.mem.alignForward(u64, @max(exact_bytes, 64 * 1024), qs.types.APPLE_PAGE_SIZE);
+    // Not in whole pages: the arena and the memory plan both round it.
+    const arena_bytes: u64 = @max(exact_bytes, 64 * 1024);
     return .{
         .config = cfg,
         .exact_bytes = exact_bytes,
@@ -1232,7 +1265,7 @@ pub const DFlash2HostStage = struct {
 /// and call `slot.commitAppendPlan(plan)` only after the enclosing CommandBuffer succeeds.
 pub fn encodeAppendContext(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_pos_arr: qs.Tensor,
@@ -1270,7 +1303,7 @@ pub fn encodeAppendContext(
     for (0..n_taps) |ti| {
         src_taps[ti] = try viewAs(try taps[ti].advanceBytes(src_row_off_b), &.{ m, h }, .bfloat16);
     }
-    try qs_ops.ops.concatAxis(dev, pcache, enc, src_taps[0..n_taps], cat_buf, 1);
+    try qs_ops.ops.concatAxis(dev, pcache.raw, enc, src_taps[0..n_taps], cat_buf, 1);
     enc.memoryBarrierBuffers();
 
     // 2. fc ([keep_in, 10240] -> [keep_in, 2048]) + hidden_norm -> ctx_hid [keep_in, 2048]
@@ -1281,11 +1314,10 @@ pub fn encodeAppendContext(
         .rot_bf16 = try sc.allocTensor(&.{ m, cat_cols }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, cat_cols }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(cat_cols, 256), m }, .float32),
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .require_fc = w.fc_pipelines_prewarmed };
+    } else .{};
     try linear_dispatch.encodeLinear(dev, pcache, enc, cat_buf, w.fc, fc_out, &fc_cache, fc_lin_sc);
     enc.memoryBarrierBuffers();
-    try qs_ops.ops.rmsNorm(dev, pcache, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
+    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
     enc.memoryBarrierBuffers();
 
     // 3. Per-layer kv_proj -> fused turbonax_dflash2.kv_norm_rope_ring (direct circular ring write).
@@ -1296,9 +1328,8 @@ pub fn encodeAppendContext(
         .rot_bf16 = try sc.allocTensor(&.{ m, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .require_fc = w.fc_pipelines_prewarmed };
-    const kv_rope_ring_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle);
+    } else .{};
+    const kv_rope_ring_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle);
 
     var ctx_cache: linear_dispatch.ActCache = .{};
     const n_layers = w.layers.len;
@@ -1365,6 +1396,59 @@ pub fn encodeAppendContext(
     return plan;
 }
 
+/// Single-owner default split-K target (`want`) matching `turbonax_dflash2.planAttnSplits` (`splits_cfg = 0`).
+pub fn defaultAttnSplitWant() u32 {
+    return turbonax_dflash2.DEFAULT_ATTN_SPLIT_WANT;
+}
+
+/// Exact host mirror of `SpecVerifyGreedyCore`'s post-append `out_df2_q_pos` + `out_df2_attn_meta[5]`
+/// calculation, used by unit tests to pin the GPU kernel formula to `planAppend` + `planDraftAttn`.
+const DeviceDraftAttnMeta = struct {
+    q_pos: i32,
+    meta: [5]i32,
+};
+
+fn computeDeviceDraftAttnMeta(
+    head: u32,
+    ctx_len: u32,
+    base_pos: u32,
+    ring_cap: u32,
+    sliding_window: u32,
+    q_len: u32,
+    k_commit: u32,
+    attn_want: u32,
+) DeviceDraftAttnMeta {
+    const keep_in = @min(k_commit, sliding_window);
+    const drop_in = k_commit - keep_in;
+    const total_after = ctx_len + keep_in;
+    const evict_old: u32 = if (total_after > sliding_window) total_after - sliding_window else 0;
+    const next_head: u32 = (head + evict_old) % ring_cap;
+    const next_ctx_len: u32 = @min(total_after, sliding_window);
+    const next_base_pos: u32 = base_pos + evict_old + drop_in;
+    const next_anchor: u32 = next_base_pos + next_ctx_len;
+
+    const win_start: u32 = if (next_anchor >= sliding_window - 1) next_anchor - (sliding_window - 1) else 0;
+    const skip: u32 = if (next_ctx_len > 0 and win_start > next_base_pos)
+        @min(next_ctx_len, win_start - next_base_pos)
+    else
+        0;
+    const eff_len: u32 = next_ctx_len - skip;
+    const ctx_start: u32 = if (eff_len > 0) (next_head + skip) % ring_cap else 0;
+    const total_keys: u32 = eff_len + q_len;
+    const per_want: u32 = (total_keys + attn_want - 1) / attn_want;
+    const kps: u32 = @max(@as(u32, 32), ((per_want + 15) / 16) * 16);
+    return .{
+        .q_pos = @intCast(next_anchor),
+        .meta = .{
+            @intCast(ctx_start),
+            @intCast(eff_len),
+            @intCast(ring_cap),
+            @intCast(kps),
+            @intCast(sliding_window),
+        },
+    };
+}
+
 /// Computes `meta[5]` and split-K count for `encodeDraftBlock` BEFORE opening the CommandBuffer.
 pub const DraftAttnPlan = struct {
     meta: [5]i32,
@@ -1407,7 +1491,7 @@ pub fn planDraftAttn(
 /// internal layer scratch, and returns the `[q_len - 1, 2048] bf16` draft-row slice (`rows 1..q_len`).
 pub fn encodeDraftHidden(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_q_pos: qs.Tensor,
@@ -1442,7 +1526,7 @@ pub fn encodeDraftHidden(
 /// `q4_row_inv` with `qs.ops.q4G64Gemm(..., .mlx)` for `q_len = 2..8`.
 pub fn encodeDraftHiddenWithQ4Mode(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_q_pos: qs.Tensor,
@@ -1501,23 +1585,21 @@ pub fn encodeDraftHiddenWithQ4Mode(
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
         .q4_force_row_inv = force_q4_row_inv,
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .q4_force_row_inv = force_q4_row_inv, .require_fc = w.fc_pipelines_prewarmed };
+    } else .{ .q4_force_row_inv = force_q4_row_inv };
     const lin_sc_i: linear_dispatch.LinearScratch = if (w.layers[0].mlp_down == .hint8) .{
         .rot_bf16 = try sc.allocTensor(&.{ m, inter }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, inter }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(inter, 256), m }, .float32),
         .q4_force_row_inv = force_q4_row_inv,
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .q4_force_row_inv = force_q4_row_inv, .require_fc = w.fc_pipelines_prewarmed };
+    } else .{ .q4_force_row_inv = force_q4_row_inv };
 
     // Resolve all AOT-compiled `turbonax_dflash2` PSOs once before the 5-layer loop.
-    const qkv_rope_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_bundle);
-    const swiglu_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.swiglu_bundle);
-    const attn_part_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.attn_part_bundle);
-    const attn_merge_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.attn_merge_bundle);
+    const qkv_rope_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_bundle);
+    const swiglu_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.swiglu_bundle);
+    const attn_part_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.attn_part_bundle);
+    const attn_merge_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.attn_merge_bundle);
     const conv_s0_pso = if (cfg.conv_kernel_size > 0)
-        try pcache.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(0, q_len))
+        try pcache.raw.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(0, q_len))
     else
         null;
     const can_fuse_dynconv_rmsnorm = cfg.hidden_size <= 4096 and
@@ -1525,21 +1607,21 @@ pub fn encodeDraftHiddenWithQ4Mode(
         cfg.conv_group_size > 0 and
         (cfg.hidden_size % cfg.conv_group_size) == 0;
     const conv_s1_pso = if (cfg.conv_kernel_size > 0 and !can_fuse_dynconv_rmsnorm)
-        try pcache.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(1, q_len))
+        try pcache.raw.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(1, q_len))
     else
         null;
 
-    try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, try viewAs(draft_ids_gpu, &.{m}, .int32), try viewAs(x_cur, &.{ m, 1, h }, .bfloat16), 1, null);
+    try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, try viewAs(draft_ids_gpu, &.{m}, .int32), try viewAs(x_cur, &.{ m, 1, h }, .bfloat16), 1, null);
     enc.memoryBarrierBuffers();
 
     // 2. Run 5 DFlash2 sliding-window GQA + DynConv + SwiGLU layers.
     // Prime `normed` with layer 0 `input_layernorm`; subsequent stage-1 DynConvs fuse
     // residual add + the next RMSNorm (`Dflash2DynConvRmsNormCore`, -10 dispatches / -10 barriers).
     if (w.layers.len > 0) {
-        try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
+        try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
         enc.memoryBarrierBuffers();
     } else {
-        try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
+        try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
         enc.memoryBarrierBuffers();
     }
     for (w.layers, 0..) |lw, li| {
@@ -1615,7 +1697,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
         enc.memoryBarrierBuffers();
         if (lw.attention_conv) |ac| {
             if (can_fuse_dynconv_rmsnorm) {
-                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache.raw, enc, .{
                     .x_in = o_out,
                     .base_w = ac.base_kernel,
                     .dyn_flat = dyn_flat.?,
@@ -1646,14 +1728,14 @@ pub fn encodeDraftHiddenWithQ4Mode(
                 );
                 enc.memoryBarrierBuffers();
                 std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-                try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
                 enc.memoryBarrierBuffers();
             }
         } else {
-            try qs_ops.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, x_cur, o_out, x_nxt, .add);
             enc.memoryBarrierBuffers();
             std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-            try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+            try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
             enc.memoryBarrierBuffers();
         }
 
@@ -1690,7 +1772,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
         const next_norm_w = if (li + 1 < w.layers.len) w.layers[li + 1].input_layernorm else w.norm;
         if (lw.mlp_conv) |mc| {
             if (can_fuse_dynconv_rmsnorm) {
-                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache.raw, enc, .{
                     .x_in = o_out,
                     .base_w = mc.base_kernel,
                     .dyn_flat = dyn_flat.?,
@@ -1721,14 +1803,14 @@ pub fn encodeDraftHiddenWithQ4Mode(
                 );
                 enc.memoryBarrierBuffers();
                 std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-                try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
                 enc.memoryBarrierBuffers();
             }
         } else {
-            try qs_ops.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, x_cur, o_out, x_nxt, .add);
             enc.memoryBarrierBuffers();
             std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-            try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+            try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
             enc.memoryBarrierBuffers();
         }
     }
@@ -1743,7 +1825,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
 /// Strictly READ-ONLY on `slot` (`k_rings`, `v_rings`) and trunk state!
 pub fn encodeDraftBlock(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_q_pos: qs.Tensor,
@@ -1800,7 +1882,6 @@ pub fn encodeDraftBlock(
             .top_lps = try sc.allocTensor(&.{n_draft_i32}, .float32),
             .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
             .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
-            .require_fc = weights.fc_pipelines_prewarmed,
         };
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -1851,16 +1932,15 @@ pub fn encodeDraftBlock(
             .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
             .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
             .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-            .require_fc = weights.fc_pipelines_prewarmed,
-        } else .{ .require_fc = weights.fc_pipelines_prewarmed };
+        } else .{};
         try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, lm_bf16, &lm_cache, lm_sc);
         enc.memoryBarrierBuffers();
-        try qs_ops.ops.cast(dev, pcache, enc, lm_bf16, lm_f32);
+        try qs_ops.ops.cast(dev, pcache.raw, enc, lm_bf16, lm_f32);
         enc.memoryBarrierBuffers();
         const part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32);
         const part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32);
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
-        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache, enc, .{
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache.raw, enc, .{
             .logits = lm_f32,
             .part_val = part_val,
             .part_idx = part_idx,
@@ -1884,7 +1964,7 @@ pub fn encodeDraftBlock(
 /// `edges_probs`) given `[q_len - 1, H] bf16` `h_draft` from `encodeDraftHidden`.
 pub fn encodeDraftSelectorHead(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     weights: *const model_weights.LoadedQwen4Weights,
@@ -1896,6 +1976,40 @@ pub fn encodeDraftSelectorHead(
     out_cands_i32: qs.Tensor,
     out_probs_f32: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
+) DFlash2Error!void {
+    return encodeDraftSelectorHeadWithConfig(
+        dev,
+        pcache,
+        enc,
+        sc,
+        weights,
+        w,
+        trunk_cfg,
+        draft_ids_gpu,
+        h_draft,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        configuredSelector(),
+    );
+}
+
+pub fn encodeDraftSelectorHeadWithConfig(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    draft_ids_gpu: qs.Tensor,
+    h_draft: qs.Tensor,
+    q_len: u32,
+    out_cands_i32: qs.Tensor,
+    out_probs_f32: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
 ) DFlash2Error!void {
     const sel = w.selector orelse return error.UnsupportedDFlash2Geometry;
     if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
@@ -1924,8 +2038,7 @@ pub fn encodeDraftSelectorHead(
         .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .require_fc = w.fc_pipelines_prewarmed };
+    } else .{};
 
     const q2 = &weights.lm_head_q2.?;
     const max_tgs: i32 = @intCast(@max(
@@ -1941,7 +2054,6 @@ pub fn encodeDraftSelectorHead(
         .top_lps = null,
         .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
         .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
-        .require_fc = weights.fc_pipelines_prewarmed,
     };
 
     // Concurrent wave: both `hidden_projection` and 248K Q2-G64 Top-K LM-Head read `h_draft`
@@ -1965,7 +2077,7 @@ pub fn encodeDraftSelectorHead(
     );
     enc.memoryBarrierBuffers();
 
-    const ep_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.edges_probs_bundle);
+    const ep_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.edges_probs_bundle);
     try turbonax_dflash2.encodeEdgesProbsWithPso(
         enc,
         ep_pso,
@@ -1973,7 +2085,7 @@ pub fn encodeDraftSelectorHead(
             .r = n_draft,
             .k_sel = k_sel,
             .vocab_size = trunk_cfg.vocab_size,
-            .true_mass = configuredSelector().calib.true_mass,
+            .true_mass = selector_cfg.calib.true_mass,
         },
         cands_1d,
         unary_1d,
@@ -1987,7 +2099,7 @@ pub fn encodeDraftSelectorHead(
 
 pub fn encodeDraftSelector(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_q_pos: qs.Tensor,
@@ -2002,6 +2114,46 @@ pub fn encodeDraftSelector(
     out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
     out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
     nonfinite_flag: ?qs.Tensor,
+) DFlash2Error!void {
+    return encodeDraftSelectorWithConfig(
+        dev,
+        pcache,
+        enc,
+        sc,
+        host_q_pos,
+        host_attn_meta,
+        attn_plan,
+        weights,
+        w,
+        trunk_cfg,
+        slot,
+        draft_ids_gpu,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        configuredSelector(),
+    );
+}
+
+pub fn encodeDraftSelectorWithConfig(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    host_q_pos: qs.Tensor,
+    host_attn_meta: qs.Tensor,
+    attn_plan: DraftAttnPlan,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    slot: *const DFlash2SlotState,
+    draft_ids_gpu: qs.Tensor, // [q_len] i32: row 0 = anchor, rows 1..q_len-1 = mask_token_id
+    q_len: u32,
+    out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
+    out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
 ) DFlash2Error!void {
     if (w.selector == null) return error.UnsupportedDFlash2Geometry;
     if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
@@ -2035,7 +2187,7 @@ pub fn encodeDraftSelector(
         normed_out,
     );
 
-    try encodeDraftSelectorHead(
+    try encodeDraftSelectorHeadWithConfig(
         dev,
         pcache,
         enc,
@@ -2049,6 +2201,7 @@ pub fn encodeDraftSelector(
         out_cands_i32,
         out_probs_f32,
         nonfinite_flag,
+        selector_cfg,
     );
 }
 
@@ -2253,4 +2406,62 @@ test "drafter_dflash2: loadFromDir accepts trunk_layers and layer_shift instead 
         error.DFlash2DirNotFound,
         loadFromDir(testing.allocator, &dummy_ctx, &dummy_scratch, "/nonexistent-dflash2-dir", .hint8, false, 40, 248320, 0),
     );
+}
+
+test "drafter_dflash2: device attn_meta formula matches planAppend + planDraftAttn across k_commit and ring states (#274 B2)" {
+    const testing = std.testing;
+    const want = defaultAttnSplitWant();
+    var dummy_ring: [1]qs.Tensor = .{undefined};
+
+    const RingCfg = struct { ring_cap: u32, sw: u32 };
+    const cfgs = [_]RingCfg{
+        .{ .ring_cap = 32, .sw = 32 },
+        .{ .ring_cap = 64, .sw = 64 },
+        .{ .ring_cap = 512, .sw = 512 },
+        .{ .ring_cap = 1024, .sw = 512 },
+        .{ .ring_cap = 2048, .sw = 2048 },
+        .{ .ring_cap = 4096, .sw = 4096 },
+    };
+
+    for (cfgs) |rc| {
+        const states = [_]struct { head: u32, ctx_len: u32, base_pos: u32 }{
+            .{ .head = 0, .ctx_len = 0, .base_pos = 0 }, // empty ring
+            .{ .head = 0, .ctx_len = 17, .base_pos = 0 }, // mid-fill, no skip
+            .{ .head = 0, .ctx_len = rc.sw - 3, .base_pos = 0 }, // crosses sliding_window wrap & skip
+            .{ .head = 0, .ctx_len = rc.sw, .base_pos = 0 }, // exact full, skip = 1
+            .{ .head = rc.ring_cap - 5, .ctx_len = rc.sw, .base_pos = 1000 }, // wrapped head + eviction + skip > 0
+            .{ .head = rc.ring_cap - 2, .ctx_len = rc.sw - 1, .base_pos = 4096 }, // wrapped head + boundary
+        };
+        for (states) |st| {
+            for ([_]u32{ 2, 5, 8 }) |q_len| {
+                for (1..9) |kc_us| {
+                    const kc: u32 = @intCast(kc_us);
+                    var ds: DFlash2SlotState = .{
+                        .k_rings = &dummy_ring,
+                        .v_rings = &dummy_ring,
+                        .ring_cap = rc.ring_cap,
+                        .sliding_window = rc.sw,
+                        .head = st.head,
+                        .ctx_len = st.ctx_len,
+                        .base_pos = st.base_pos,
+                    };
+                    const pl = try ds.planAppend(kc);
+                    ds.commitAppendPlan(pl);
+                    const expected = try planDraftAttn(&ds, ds.absLen(), q_len, rc.sw);
+                    const got = computeDeviceDraftAttnMeta(
+                        st.head,
+                        st.ctx_len,
+                        st.base_pos,
+                        rc.ring_cap,
+                        rc.sw,
+                        q_len,
+                        kc,
+                        want,
+                    );
+                    try testing.expectEqual(@as(i32, @intCast(ds.absLen())), got.q_pos);
+                    try testing.expectEqualSlices(i32, &expected.meta, &got.meta);
+                }
+            }
+        }
+    }
 }

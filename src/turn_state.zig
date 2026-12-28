@@ -126,7 +126,7 @@ pub const TurnState = struct {
         @memcpy(self.qsa_tail_lens, sl.qsa_k_tail_lens);
         @memcpy(self.qsa_nb, sl.qsa_nb_cached);
         @memcpy(self.qsa_q_len, sl.qsa_k_pool_q_len);
-        if (self.ple_conv) |dst| try copy(dst, sl.ple_conv_state orelse return error.InvalidShape);
+        if (self.ple_conv) |dst| try copy(dst, sl.activePleConvState() orelse return error.InvalidShape);
         self.ple_conv_valid = sl.ple_conv_valid;
         self.ple_prev_toks = sl.ple_prev_toks;
         self.ple_prev_valid = sl.ple_prev_valid;
@@ -181,6 +181,7 @@ pub const TurnState = struct {
         for (sl.qsa_k_raw_tails, self.qsa_tails) |dst, src| try copy(dst, src);
         sl.applyQsaCursors(.{ .nb_cached = self.qsa_nb, .tail_lens = self.qsa_tail_lens, .pool_q_len = self.qsa_q_len });
         if (self.ple_conv) |src| try copy(sl.ple_conv_state orelse return error.InvalidShape, src);
+        sl.ple_conv_buf_idx = 0;
         sl.ple_conv_valid = self.ple_conv_valid;
         sl.ple_prev_toks = self.ple_prev_toks;
         sl.ple_prev_valid = self.ple_prev_valid;
