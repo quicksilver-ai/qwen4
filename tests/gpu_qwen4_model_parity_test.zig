@@ -13997,6 +13997,116 @@ test "qwen4 #61 GPU E2E: cached PLE rows survive the layers before the PLE layer
     ));
 }
 
+test "qwen4 prefill chunk GPU E2E: open takes the chunk of the load plan, and 512 against one large chunk on a prompt over 2051 tokens" {
+    var probe_ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const route = qwen4.route;
+    const vt_mod = qwen4.vtable;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const CONTEXT: u32 = 8192;
+    const VOCAB: usize = 512;
+    const NGRAM_BASE: u32 = 4000;
+    const n_rows = (try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, NGRAM_BASE, 512, 10007, 0, 248044)).total_rows;
+    const cfg_json = try writeVerifyReadyNLayerMtpPack(alloc, io, dir_path, VOCAB, 2, true, 0x62, .{
+        .ngram_vocab_size_base = NGRAM_BASE,
+        .table_rows = @intCast(n_rows),
+    });
+    defer alloc.free(cfg_json);
+
+    // 1. `open` runs with the chunk that `load_bytes` counted: at the limit of 4096, and one byte below.
+    {
+        const NoopHost = struct {
+            fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        var host_ctx: u8 = 0;
+        const host: vt_mod.Host = .{ .ctx = @ptrCast(&host_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+        const vt = vt_mod.loadVtableV3();
+        var o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(dir_path),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(cfg_json),
+            .context = CONTEXT,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"ple_mode\":\"resident\",\"prefill_chunk\":4096}"),
+            .host = &host,
+        };
+        var set_bytes: u64 = 0;
+        try std.testing.expect(vt.load_bytes.?(&o, &set_bytes).isOk());
+        const limit = set_bytes + route.PREFILL_CHUNK_RESERVE_BYTES;
+        for ([_]struct { budget: u64, chunk: u32 }{
+            .{ .budget = limit, .chunk = 4096 },
+            .{ .budget = limit - 1, .chunk = 2048 },
+        }) |tc| {
+            o.memory_budget = tc.budget;
+            o.options_json = vt_mod.Str.of("{\"ple_mode\":\"resident\",\"prefill_chunk\":0}");
+            var info: vt_mod.QsModelInfo = .{};
+            var verdict: vt_mod.Verdict = .{};
+            const h = vt.open.?(&o, &info, &verdict) orelse return error.TestUnexpectedResult;
+            defer vt.close.?(h);
+            try std.testing.expectEqual(tc.chunk, info.prefill_chunk_size);
+            var picked_bytes: u64 = 0;
+            try std.testing.expect(vt.load_bytes.?(&o, &picked_bytes).isOk());
+            if (tc.chunk == 4096) try std.testing.expectEqual(set_bytes, picked_bytes) else try std.testing.expect(picked_bytes < set_bytes);
+        }
+    }
+
+    // 2. The same prompt in chunks of 512 and in one chunk. Up to 2051 tokens every chunk uses dense
+    //    attention. Above that, the first four chunks of 512 are dense, but the one large chunk is sparse.
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var nh = try pleE2eNgramHash(cfg);
+    var prompt: [6001]u32 = undefined;
+    for (&prompt, 0..) |*tk, i| tk.* = @intCast(splitmix64(0x62 +% @as(u64, i)) % 500);
+
+    const Exec = qwen4.metal_executor.MetalExecutor;
+    const Logits = [VOCAB]f32;
+    var exec = try Exec.initWithOptions(alloc, dir_path, cfg, .hint8, .resident, null, CONTEXT, CONTEXT, .bf16, 1, 0, &nh, null, null, null);
+    defer exec.deinit();
+    const run = struct {
+        fn promptLogits(ex: *Exec, chunk: u32, tokens: []const u32, hash: *const qwen4.ple_hash.NgramHash) !Logits {
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            ex.prefill_chunk = chunk;
+            ex.resetSlotState(0);
+            _ = try ex.runForwardStep(0, tokens, .prefill, true, hash, &tel);
+            const out = @as(*const Logits, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?))).*;
+            for (out) |v| try std.testing.expect(std.math.isFinite(v));
+            return out;
+        }
+    };
+    for ([_]usize{ 2001, 2101, 6001 }) |len| {
+        const small = try run.promptLogits(&exec, route.DEFAULT_PREFILL_CHUNK, prompt[0..len], &nh);
+        const large = try run.promptLogits(&exec, CONTEXT, prompt[0..len], &nh);
+        // The same chunk gives the same bits, also after a prompt with another chunk.
+        const small_again = try run.promptLogits(&exec, route.DEFAULT_PREFILL_CHUNK, prompt[0..len], &nh);
+        const large_again = try run.promptLogits(&exec, CONTEXT, prompt[0..len], &nh);
+        try std.testing.expectEqualSlices(u32, @ptrCast(&small), @ptrCast(&small_again));
+        try std.testing.expectEqualSlices(u32, @ptrCast(&large), @ptrCast(&large_again));
+
+        var differ: usize = 0;
+        var max_diff: f32 = 0;
+        var max_abs: f32 = 0;
+        for (small, large) |s, l| {
+            differ += @intFromBool(s != l);
+            max_diff = @max(max_diff, @abs(s - l));
+            max_abs = @max(max_abs, @abs(s));
+        }
+        std.debug.print("[qwen4 prefill chunk] prompt={d}, 512 against {d}: {d} of {d} logits differ, max difference {d:.4} (largest logit {d:.4}), top token {d} and {d}\n", .{
+            len, CONTEXT, differ, VOCAB, max_diff, max_abs, argmaxF32Slice(&small), argmaxF32Slice(&large),
+        });
+    }
+}
+
 test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-exact across multi-chunk lookahead prefill + decode and fails closed on read error" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());

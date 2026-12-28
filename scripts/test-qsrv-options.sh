@@ -99,8 +99,8 @@ refuse() {
   fi
 }
 refuse '{"prefil_chunk":1}' 'unknown engine option "prefil_chunk"; the engine accepts: route, prefill_chunk'
-refuse '{"prefill_chunk":0}' 'engine option "prefill_chunk" must be an integer, at least 1, at most 4294967295, got 0'
-refuse '{"prefill_chunk":"512"}' 'engine option "prefill_chunk" must be an integer, at least 1, at most 4294967295, got "512"'
+refuse '{"prefill_chunk":-1}' 'engine option "prefill_chunk" must be an integer, at least 0, at most 4294967295, got -1'
+refuse '{"prefill_chunk":"512"}' 'engine option "prefill_chunk" must be an integer, at least 0, at most 4294967295, got "512"'
 refuse '{"route":"fast"}' 'engine option "route" must be one of: auto, hint8, oq4e, rdna_gguf, got "fast"'
 
 # The same command with a valid option gets past the check and stops at the empty model folder.

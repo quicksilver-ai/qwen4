@@ -2088,7 +2088,11 @@ pub const MetalExecutor = struct {
         active_route: route.ActiveRoute,
         resolved_ple_mode: ple_storage.PleMode = .cached,
         ple_choice: ?ple_storage.PleChoice = null,
+        /// The prefill chunk that `memory` is sized for. `setChunk` is the only writer.
         resolved_chunk: u32,
+        /// The largest chunk whose row counts all have a kernel in this pack.
+        largest_served_chunk: u32,
+        context_window: u32,
         prefix: []const u8,
         load_opts: model_weights.LoadOptions,
         /// The PLE table folder outside the checkpoint, already open.
@@ -2101,6 +2105,10 @@ pub const MetalExecutor = struct {
         ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
         /// Every size that `init` allocates, and the answer of `load_bytes`.
         memory: memory_plan.MemoryPlan,
+        /// The parts of `memory` that are the same for every prefill chunk.
+        fixed_memory: memory_plan.MemoryPlan,
+        scratch_peak: forward_dataflow.ScratchPeak,
+        mtp_keep_commit_bytes: u64,
         gdn_hv: u32,
         gdn_hk: u32,
         gdn_dk: u32,
@@ -2133,6 +2141,66 @@ pub const MetalExecutor = struct {
             if (self.df2_path) |p| self.allocator.free(p);
             if (self.df2_missing_path) |p| self.allocator.free(p);
             if (self.df2_unsupported_reason) |r| self.allocator.free(r);
+        }
+
+        /// Everything that depends on the prefill chunk.
+        const ChunkSizes = struct {
+            chunk: u32,
+            memory: memory_plan.MemoryPlan,
+            scratch_need_bytes: u64,
+            drafter_chained_scratch_bytes: u64,
+        };
+
+        /// Sizes the scratch arena and the read-ahead buffer of a cached PLE table for `chunk`. Reads no file.
+        /// `scratch_peak` only grows, so ask for the smaller chunks first.
+        fn sizesFor(self: *OpenPlan, chunk: u32) ExecutorError!ChunkSizes {
+            std.debug.assert(chunk >= self.scratch_peak.prefill_rows);
+            var memory = self.fixed_memory;
+            if (self.resolved_ple_mode == .cached and self.resolved_cfg.has_ple) {
+                try memory.add(.ple_read_ahead, ple_storage.hostAllocBytes(@as(u64, chunk) * self.ple_emb_dim * @sizeOf(u16)));
+            }
+            // DFlash2 needs the same for every chunk. The MTP drafter reads the whole chunk behind the prompt step.
+            var chained = self.drafter_chained_scratch_bytes;
+            if (self.state_spec.has_mtp) {
+                chained = drafter_mtp.requiredChainedScratchBytes(.{
+                    .cfg = self.resolved_cfg,
+                    .active_route = self.active_route,
+                    .max_prefill_chunk = chunk,
+                    .context_window = self.context_window,
+                    .sh_inter = self.sh_inter,
+                });
+                self.scratch_peak.extras.after_verify = @max(chained, self.mtp_keep_commit_bytes);
+                self.scratch_peak.extras.after_prefill = chained;
+            }
+            self.scratch_peak.extendPrefill(chunk);
+            try memory.add(.scratch, self.scratch_peak.arenaBytes());
+            return .{
+                .chunk = chunk,
+                .memory = memory,
+                .scratch_need_bytes = self.scratch_peak.needBytes(),
+                .drafter_chained_scratch_bytes = chained,
+            };
+        }
+
+        fn setChunk(self: *OpenPlan, sizes: ChunkSizes) void {
+            self.resolved_chunk = sizes.chunk;
+            self.memory = sizes.memory;
+            self.scratch_need_bytes = sizes.scratch_need_bytes;
+            self.drafter_chained_scratch_bytes = sizes.drafter_chained_scratch_bytes;
+        }
+
+        /// Takes the largest size of `route.PREFILL_CHUNKS` that the pack can run and that fits `limit`
+        /// with `route.PREFILL_CHUNK_RESERVE_BYTES` to spare. If none does, the chunk stays as it is.
+        pub fn growChunk(self: *OpenPlan, limit: ple_storage.MemoryLimit) ExecutorError!void {
+            for (route.PREFILL_CHUNKS) |size| {
+                if (limit.bytes == 0 and size > route.PREFILL_CHUNK_WITHOUT_LIMIT) return;
+                const chunk = route.resolvePrefillChunk(size, self.context_window);
+                if (chunk <= self.resolved_chunk) continue;
+                if (chunk > self.largest_served_chunk) return;
+                const sizes = try self.sizesFor(chunk);
+                if (limit.bytes > 0 and sizes.memory.loadBytes() +| route.PREFILL_CHUNK_RESERVE_BYTES > limit.bytes) return;
+                self.setChunk(sizes);
+            }
         }
     };
 
@@ -2244,8 +2312,10 @@ pub const MetalExecutor = struct {
         );
     }
 
-    /// `planOpen` with every engine option. Without a memory budget, `ple_mode` `auto` measures the
-    /// plan against `device_memory_limit_bytes` (0 = not known); no plan is refused for that limit.
+    /// `planOpen` with every engine option. Without a memory budget, `ple_mode` `auto` and the prefill
+    /// chunk measure the plan against `device_memory_limit_bytes` (0 = not known); no plan is refused
+    /// for that limit. If `prefill_chunk` is null, the plan picks the chunk after the PLE mode, so a
+    /// large chunk never pushes the PLE table out of memory.
     pub fn planOpenWithOptions(
         allocator: Allocator,
         model_dir: []const u8,
@@ -2254,7 +2324,7 @@ pub const MetalExecutor = struct {
         ple_mode_opt: ple_storage.PleModeOption,
         ple_cache_mb_opt: ?u32,
         context_window: u32,
-        prefill_chunk: u32,
+        prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
         max_concurrent: u32,
         memory_budget_bytes: u64,
@@ -2268,26 +2338,24 @@ pub const MetalExecutor = struct {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
         const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
+        const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
         errdefer plan.deinit();
 
-        plan.ple_choice = .{ .mode = first, .table_bytes = plan.ple_table_bytes, .plan_bytes = plan.memory.loadBytes() };
+        var choice: ple_storage.PleChoice = .{ .mode = first, .table_bytes = plan.ple_table_bytes, .plan_bytes = undefined };
         if (requested == .auto and plan.ple_table_bytes > 0) {
             const resident_plan_bytes = plan.memory.loadBytes();
-            const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
-            const chosen = ple_storage.autoPleMode(resident_plan_bytes, limit);
-            if (chosen == .cached) {
+            choice.mode = ple_storage.autoPleMode(resident_plan_bytes, limit);
+            choice.auto = .{ .resident_plan_bytes = resident_plan_bytes, .limit = limit };
+            if (choice.mode == .cached) {
                 const cached_plan = try @call(.auto, planOpenForPleMode, .{ple_storage.PleMode.cached} ++ args);
                 plan.deinit();
                 plan = cached_plan;
             }
-            plan.ple_choice = .{
-                .mode = chosen,
-                .table_bytes = plan.ple_table_bytes,
-                .plan_bytes = plan.memory.loadBytes(),
-                .auto = .{ .resident_plan_bytes = resident_plan_bytes, .limit = limit },
-            };
         }
+        if (prefill_chunk == null) try plan.growChunk(limit);
+        choice.plan_bytes = plan.memory.loadBytes();
+        plan.ple_choice = choice;
 
         // The budget check includes the drafter and the PLE cache, and comes before any allocation
         // or weight read (P09, P10, R3).
@@ -2302,7 +2370,8 @@ pub const MetalExecutor = struct {
         return plan;
     }
 
-    /// The load plan for one PLE mode, without a memory check.
+    /// The load plan for one PLE mode, without a memory check. If `prefill_chunk` is null, it is
+    /// sized for the smallest chunk, and `OpenPlan.growChunk` may take a larger one.
     fn planOpenForPleMode(
         ple_mode: ple_storage.PleMode,
         allocator: Allocator,
@@ -2311,7 +2380,7 @@ pub const MetalExecutor = struct {
         active_route: route.ActiveRoute,
         ple_cache_mb_opt: ?u32,
         context_window: u32,
-        prefill_chunk: u32,
+        prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
         max_concurrent: u32,
         ple_ngram: ?*const ple_hash.NgramHash,
@@ -2320,7 +2389,7 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
-        const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
+        const first_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
@@ -2357,10 +2426,19 @@ pub const MetalExecutor = struct {
         // 3. Plan target weights + kernel servability + plain dtypes + embed shape + P30 + P32.
         var planned_w = try model_weights.planServableWeightsDetailed(allocator, &idx, resolved_cfg, active_route, null, .{
             .profile = profile,
-            .max_rows = @max(resolved_chunk, MAX_STEP_TOKENS),
+            .max_rows = @max(first_chunk, MAX_STEP_TOKENS),
         }, plan_load_opts);
         defer planned_w.deinit();
         const weights = &planned_w.weights;
+        // A larger chunk can have row counts without a kernel, or that need more split-K scratch than
+        // there is. Then the plan takes a smaller chunk; it does not refuse the pack.
+        var largest_served_chunk = first_chunk;
+        if (prefill_chunk == null) for (route.PREFILL_CHUNKS) |size| {
+            const chunk = route.resolvePrefillChunk(size, context_window);
+            if (chunk <= largest_served_chunk) continue;
+            if (!try model_weights.servesRows(weights, resolved_cfg, .{ .profile = profile, .max_rows = chunk })) break;
+            largest_served_chunk = chunk;
+        };
         // The Metal routes run only on Apple GPUs, which use the memory of the host.
         var memory: memory_plan.MemoryPlan = try .init(qs.types.APPLE_PAGE_SIZE, true);
 
@@ -2510,10 +2588,8 @@ pub const MetalExecutor = struct {
             );
         }
         try memory.add(.ple_cache, ple_cache_plan.allocated_bytes);
-        if (ple_mode == .cached and resolved_cfg.has_ple) {
-            try memory.add(.ple_read_ahead, ple_storage.hostAllocBytes(@as(u64, resolved_chunk) * ple_emb_dim * @sizeOf(u16)));
-        }
-        const kv_cap: u32 = @max(context_window, resolved_chunk);
+        // A chunk is never longer than the context, so the KV cache does not depend on it.
+        const kv_cap: u32 = @max(context_window, 1);
         const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
         const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, MIN_QSA_POOL_BLOCKS);
@@ -2626,6 +2702,7 @@ pub const MetalExecutor = struct {
         const has_step_ahead = !fast_caps.ple_host_rows;
         const has_mtp_lazy_pipeline = has_step_ahead and state_spec.has_mtp and active_route == .oq4e;
         var drafter_chained_scratch: u64 = 0;
+        var mtp_keep_commit: u64 = 0;
         var scratch_extras: forward_dataflow.ScratchExtras = .{};
         if (df2_plan_opt) |dp| {
             const stage = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
@@ -2644,26 +2721,16 @@ pub const MetalExecutor = struct {
                 .after_verify = drafter_chained_scratch,
             };
         } else if (state_spec.has_mtp) {
-            drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
-                .cfg = resolved_cfg,
-                .active_route = active_route,
-                .max_prefill_chunk = resolved_chunk,
-                .context_window = context_window,
-                .sh_inter = sh_inter,
-            });
-            const keep_commit: u64 = if (has_mtp_lazy_pipeline) planLazyKeepCommitScratchBytes(resolved_cfg, counts.gdn_layers) else 0;
-            scratch_extras = .{
-                .before_verify = drafter_mtp.hostStageBytes(resolved_cfg),
-                .after_verify = @max(drafter_chained_scratch, keep_commit),
-                .after_prefill = drafter_chained_scratch,
-            };
+            // `OpenPlan.sizesFor` adds the parts that depend on the chunk.
+            if (has_mtp_lazy_pipeline) mtp_keep_commit = planLazyKeepCommitScratchBytes(resolved_cfg, counts.gdn_layers);
+            scratch_extras = .{ .before_verify = drafter_mtp.hostStageBytes(resolved_cfg) };
         }
 
         const prefill_spec: forward_dataflow.StepScratchSpec = .{
             .cfg = resolved_cfg,
             .active_route = active_route,
             .regime = .prefill,
-            .tokens_in_step = resolved_chunk,
+            .tokens_in_step = first_chunk,
             .qsa_nb = qsa_pool_blocks,
             .gdn_hv = gdn_hv,
             .gdn_hk = gdn_hk,
@@ -2678,10 +2745,6 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
         };
-        var scratch_peak = forward_dataflow.ScratchPeak.init(prefill_spec, MAX_STEP_TOKENS, scratch_extras);
-        scratch_peak.extendPrefill(resolved_chunk);
-        try memory.add(.scratch, scratch_peak.arenaBytes());
-
         // A queued plain step is one decode row.
         const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
         for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, if (has_step_ahead) plain_peak.arenaBytes() else 0);
@@ -2689,7 +2752,7 @@ pub const MetalExecutor = struct {
             drafter_mtp.requiredLazyDraftScratchBytes(.{
                 .cfg = resolved_cfg,
                 .active_route = active_route,
-                .max_prefill_chunk = resolved_chunk,
+                .max_prefill_chunk = first_chunk,
                 .context_window = context_window,
                 .sh_inter = sh_inter,
             })
@@ -2697,18 +2760,23 @@ pub const MetalExecutor = struct {
             0;
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
-        return .{
+        var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
             .resolved_cfg = resolved_cfg,
             .active_route = active_route,
             .resolved_ple_mode = ple_mode,
-            .resolved_chunk = resolved_chunk,
+            .resolved_chunk = first_chunk,
+            .largest_served_chunk = largest_served_chunk,
+            .context_window = context_window,
             .prefix = prefix,
             .load_opts = load_opts,
             .ext_ple_index = ext_ple_index,
             .ext_ple_prefix = ext_ple_prefix,
             .memory = memory,
+            .fixed_memory = memory,
+            .scratch_peak = .init(prefill_spec, MAX_STEP_TOKENS, scratch_extras),
+            .mtp_keep_commit_bytes = mtp_keep_commit,
             .ple_table_bytes = ple_table_bytes,
             .ple_total_rows = ple_total_rows,
             .ple_raw_bytes = ple_raw_bytes,
@@ -2736,9 +2804,11 @@ pub const MetalExecutor = struct {
             .df2_plan = df2_plan_opt,
             .verify_ready = is_verify_ready,
             .state_spec = state_spec,
-            .scratch_need_bytes = scratch_peak.bytes,
+            .scratch_need_bytes = 0,
             .drafter_chained_scratch_bytes = drafter_chained_scratch,
         };
+        plan.setChunk(try plan.sizesFor(first_chunk));
+        return plan;
     }
 
     pub fn init(
@@ -2810,7 +2880,7 @@ pub const MetalExecutor = struct {
         ple_mode_opt: ple_storage.PleModeOption,
         ple_cache_mb_opt: ?u32,
         context_window: u32,
-        prefill_chunk: u32,
+        prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
         max_concurrent: u32,
         memory_budget_bytes: u64,
