@@ -14655,7 +14655,7 @@ test "qwen4 #87 GPU E2E: Request.tool_gate forces opener at token 0 and after th
 }
 
 test "qwen4 #127 GPU PLE gather > 32 GiB: host & device gathers read BF16 and Q4-G32 rows bit-exact on both sides of 32 GiB" {
-    var ctx = qwen4.gpu_device.openMetalContext(std.testing.allocator) catch return error.SkipZigTest;
+    var ctx = qwen4.gpu_device.openMetalContext(std.testing.allocator, null) catch return error.SkipZigTest;
     defer ctx.deinit();
 
     const GIB_32: u64 = 32 * 1024 * 1024 * 1024;

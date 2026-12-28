@@ -274,6 +274,9 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
         error.ContextTooLong => withDetail(.unsupported, std.fmt.comptimePrint("the context is too long: qwen4 supports at most {d} tokens", .{memory_plan.MAX_CONTEXT}), detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
+        error.MetalNaxUnavailable, error.NoMetalDevice => withDetail(.unsupported, gpu_device.needs_gpu, detail),
+        error.UnsupportedMacos => withDetail(.unsupported, gpu_device.needs_macos, detail),
+        error.ModelHasNoWeights => withDetail(.failed, "the model folder has no weights", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors on a layer that ple_layer_ids does not name", detail),
         error.InvalidPleHashOverride => withDetail(.unsupported, "qwen4 PLE hash override tensor has invalid dtype or length", detail),
@@ -414,13 +417,11 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     });
     if (has_weights) {
         var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
-        var supports_nax = true;
         var device_limit: u64 = 0;
-        if (gpu_device.openDefaultDevice()) |dev_val| {
+        if (gpu_device.openDefaultDevice(&refusal) catch |err| return verdictFromOpenError(err, &refusal)) |dev_val| {
             var dev = dev_val;
             defer dev.deinit();
             dev_profile = .fromDevice(&dev);
-            supports_nax = dev.info.supportsNax();
             device_limit = gpu_device.memoryLimitBytes(dev);
         }
         // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
@@ -442,7 +443,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             auto_limit.bytes,
             null,
             dev_profile,
-            supports_nax,
+            true, // openDefaultDevice refuses a GPU without neural accelerators
             opts.draft_model,
             &refusal,
         ) catch |err| {
@@ -740,7 +741,11 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 self.out_verdict.* = verdictFromOpenError(err, self.refusal);
                 return err;
             };
-            if (!has_weights) return null;
+            if (!has_weights) {
+                if (gpu_device.isHostTestWithoutGpu()) return null;
+                self.out_verdict.* = verdictFromOpenError(error.ModelHasNoWeights, self.refusal);
+                return error.ModelHasNoWeights;
+            }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
             return metal_exec.MetalExecutor.initWithOptions(
                 self.alloc,
@@ -760,7 +765,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 e.draft_model,
                 self.refusal,
             ) catch |err| switch (err) {
-                error.MetalNaxUnavailable => null,
+                error.HostTestWithoutGpu => null,
                 else => {
                     const v = verdictFromOpenError(err, self.refusal);
                     const why = v.whySlice();
@@ -768,7 +773,10 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                     const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
                     const log_msg = LogMsg.from(2, msg);
                     self.o.host.log(self.o.host.ctx, &log_msg);
-                    if (err != error.VerifyUnsupported) std.log.err("{s}", .{msg});
+                    switch (err) {
+                        error.VerifyUnsupported, error.MetalNaxUnavailable, error.UnsupportedMacos => {},
+                        else => std.log.err("{s}", .{msg}),
+                    }
                     self.out_verdict.* = v;
                     return err;
                 },

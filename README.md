@@ -1,4 +1,92 @@
-# `quicksilver-ai/qwen4` — Reference QuickPack (`qpk`) Model Runner
+# Qwen4 for Quicksilver
+
+This engine runs the model Qwen4-35B-A3B in `qsrv`, the OpenAI-compatible server of [Quicksilver](https://github.com/quicksilver-ai/quicksilver). It runs on Macs with an M5-family chip, and on AMD GPUs under Linux (see [AMD GPUs (Linux)](#amd-gpus-linux)).
+
+## Run it on a Mac
+
+### What you need
+
+- A Mac with an M5-family chip and macOS 27.2 or newer. On other Macs, and on an older macOS, the engine refuses to start and says why.
+- Enough memory for the pack (see [Memory and speed](#memory-and-speed)) and enough disk space for its files (see [Get a model pack](#get-a-model-pack)).
+
+Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (host tests and build). Other M5 Macs are not tested.
+
+### Install
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
+sh install-qpk.sh
+qpk install -g qsrv
+mkdir qwen4-serve && cd qwen4-serve
+qpk init
+qpk install github:quicksilver-ai/qwen4@0.1.0
+```
+
+The first two commands install `qpk`, the package manager of Quicksilver. The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` for your user. The last three commands make a project folder and install the engine into it. Write the version without a `v`: `@0.1.0` downloads the signed, ready-built release, while `@v0.1.0` clones the source and builds it with Zig.
+
+`qsrv` finds the engine only in the project folder, so start it in `qwen4-serve`.
+
+### Get a model pack
+
+A pack is a folder with the model weights, the tokenizer and the chat template. Two packs are ready to use. Each one has its own `--variant`. Both need the n-gram table, a third download:
+
+| Download | Hugging Face repository | Revision | Size | `--variant` |
+| --- | --- | --- | --- | --- |
+| HINT4L pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4L](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4L) | `08f5960bdca5fd8f0ee2e49b10ba281c8b7bdfcb` | 22.8 GB | `hint4l` |
+| HINT8 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8) | `4132d660c075b73da88725980f35269bf9a6d6a1` | 37.9 GB | `hint8` |
+| n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL) | `c0611f75563f85f6e96129dc9c73268026adf40a` | 12.2 GB | - |
+
+The n-gram table is the per-layer embedding table of the model. Neither pack holds it, so one copy serves both packs. Put it beside the pack, in the same parent folder, with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4XL`. The engine finds it there without options. Without the table, the engine does not open the pack.
+
+Download HINT4L and the table with the Hugging Face command `hf`:
+
+```sh
+hf download OpensourceWTF/Qwen4-35B-A3B-HINT4L --revision 08f5960bdca5fd8f0ee2e49b10ba281c8b7bdfcb \
+  --local-dir ~/models/Qwen4-35B-A3B-HINT4L
+hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL --revision c0611f75563f85f6e96129dc9c73268026adf40a \
+  --local-dir ~/models/Qwen4-35B-A3B-NGRAM-HINT4XL
+```
+
+The engine also has a route for oQ4e packs (`--variant oq4e`), and it is tested. The public pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) does not start yet, because its files have no chat template and no `tokenizer.json` ([quicksilver#2079](https://github.com/quicksilver-ai/quicksilver/issues/2079)).
+
+### Start the server
+
+Run this in the folder `qwen4-serve`:
+
+```sh
+qsrv --variant hint4l --model ~/models/Qwen4-35B-A3B-HINT4L --served-model-name qwen4
+```
+
+The recipe for M5 Macs sets a context of 32,768 tokens and one request at a time. The server listens on `127.0.0.1:8080`. Send a request from another terminal:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"temperature":0}'
+```
+
+Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. The `hint4l` and `hint8` variants use the DFlash2 draft model if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
+
+### Memory and speed
+
+Measured with the public files of the table in [Get a model pack](#get-a-model-pack) and the draft model at revision `162f0a55`, on commit `b371d9e7`: M5 Ultra with 512 GB, prefill chunk 18,432 tokens (set by its recipe), prompts of 16K tokens, 1,024 output tokens, greedy sampling (`temperature` 0), mean of three prompts. Decode shows the lowest and highest prompt in parentheses. On all three prompts, the text was the same with and without drafts, for both packs.
+
+| Pack | Drafts | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| HINT4L | none | 19,801 | 151.7 (151.1-152.1) | 0.90 | 7.64 | - | 35.9 |
+| HINT4L | DFlash2 | 19,800 | 262.4 (249.1-283.0) | 0.90 | 4.81 | 58.3 | 36.4 |
+| HINT8 | none | 20,387 | 139.2 (139.1-139.5) | 0.87 | 8.22 | - | 50.0 |
+| HINT8 | DFlash2 | 20,389 | 276.5 (261.3-301.5) | 0.87 | 4.59 | 61.7 | 50.5 |
+| HINT4L, table on disk | none | 16,053 | 142.8 | 1.11 | 8.27 | - | 24.6 |
+| HINT4L, table on disk | DFlash2 | 16,075 | 256.3 | 1.10 | 5.10 | 58.6 | 25.1 |
+
+On other Macs, the engine reads the prompt in chunks of 512 tokens, its default, so prompts take longer to read. These Macs are not measured yet.
+
+Smaller Macs: the engine can leave the n-gram table on disk and read only the rows that a prompt needs. With HINT4L, this takes about 25 GiB instead of about 36. It reads prompts about 19 % more slowly, and it writes about 6 % more slowly without drafts and about 2 % more slowly with them (rows "table on disk"). The engine reads the table through the file cache of macOS. On the measured Mac, with 512 GB, most of the 12 GB table probably stayed in that cache. A Mac with less memory reads more of it from its SSD and can be slower than these rows. The peak memory in the table does not count the file cache. By default the engine keeps the table in memory only if it fits. To leave it on disk in any case, add `--engine-options '{"ple_mode":"cached"}'` (see `ple_mode` in [Engine Options](#engine-options-serveengine_options----engine-options)).
+
+## Architecture
+
+The rest of this README is for developers.
 
 Canonical reference implementation of a standalone Quicksilver `qpk` model runner repository for **Qwen4 (`qwen4_moe`, `qwen4_moe_text`, `qwen4_dense`)** on Apple Silicon Metal 4 (NAX). On AMD GPUs under x86_64 Linux, it runs only the Qwen4-35B-A3B MoE model from GGUF files (see [AMD GPUs (Linux)](#amd-gpus-linux)).
 
@@ -85,7 +173,7 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 
 ## Usage
 
-You need the Quicksilver command `qsrv`. Today, build it from source as the [quickserve README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickserve/README.md#build-from-source) shows. `qpk install qsrv` fails with qpk 0.6.0 ([quicksilver#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. For the `qpk` project store below, first [install `qpk`](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install).
+You need `qpk` and `qsrv` (see [Install](#install)). `qpk install qsrv` needs qpk 0.7.0 or newer.
 
 From a local checkout (built with `zig build -Doptimize=ReleaseFast install`):
 
