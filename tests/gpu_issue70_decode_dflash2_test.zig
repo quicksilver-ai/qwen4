@@ -439,7 +439,7 @@ fn buildSynthExecutorOpts(
     const df2_ln = try m.bf16(&.{2048}, 1.0, 0.1);
     const df2_qk_n = try m.bf16(&.{128}, 1.0, 0.1);
     const df2_cbase = try m.bf16(&.{ 2, 2, 2048 }, 0, 0.1);
-    const df2_cproj = try m.bf16(&.{ 64, 2048 }, 0, 0.05);
+    const df2_cproj = try m.bf16(&.{ 512, 2048 }, 0, 0.05); // 2 * conv_kernel_size * (2048 / conv_group_size), as the loader demands
     const df2_layers = try alloc.alloc(df2.DFlash2LayerWeights, 1);
     df2_layers[0] = .{
         .input_layernorm = df2_ln,
