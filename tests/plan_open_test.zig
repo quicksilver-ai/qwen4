@@ -603,11 +603,14 @@ fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: s
     omit_ple_table: bool = false,
     omit_ple_key: bool = false,
     bad_ple_hash_i32: bool = false,
+    /// With `omit_ple_table`: the scale of the table stays in the checkpoint.
+    keep_ple_scale: bool = false,
 }) ![]const u8 {
     const pack = try layout.build(a, SMALL_SIZE);
     var entries: std.ArrayList(HdrEntry) = .empty;
     for (pack.tensors) |t| {
-        if (opts.omit_ple_table and std.mem.indexOf(u8, t.name, ".ple.ple_embedding.") != null) continue;
+        if (opts.omit_ple_table and std.mem.indexOf(u8, t.name, ".ple.ple_embedding.") != null and
+            !(opts.keep_ple_scale and std.mem.endsWith(u8, t.name, ".weight_scale"))) continue;
         if (opts.omit_ple_key and std.mem.indexOf(u8, t.name, ".ple.key_proj.") != null) continue;
         if (opts.bad_ple_hash_i32 and std.mem.endsWith(u8, t.name, ".ngram_heads_offsets")) {
             try entries.append(a, .{ .name = t.name, .dtype = "I32", .shape = t.shape });
@@ -857,6 +860,62 @@ test "planOpen P06: external Q4-G64 PLE table with 10000 rows uses exact planWra
     const expected_ple_bytes = expected_pages * 4096;
     try testing.expectEqual(@as(u64, expected_ple_bytes), plan.memory.bytes(.ple_table));
     try testing.expect(plan.memory.bytes(.ple_table) > 10000 * 72 + 64 * 1024);
+}
+
+test "planOpen (#256): the scale of a PLE table in its own folder is planned for every table format" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const base = "language_model.model.layers.1.ple.ple_embedding.";
+    const w: HdrEntry = .{ .name = base ++ "ngram_embedding.shards.0.weight", .dtype = "U32", .shape = &.{ 10000, 16 } };
+    const g32 = [_]HdrEntry{
+        w,
+        .{ .name = base ++ "ngram_embedding.shards.0.scales", .dtype = "BF16", .shape = &.{ 10000, 4 } },
+        .{ .name = base ++ "ngram_embedding.shards.0.biases", .dtype = "BF16", .shape = &.{ 10000, 4 } },
+    };
+    const g64 = [_]HdrEntry{
+        w,
+        .{ .name = base ++ "ngram_embedding.shards.0.scales", .dtype = "BF16", .shape = &.{ 10000, 2 } },
+        .{ .name = base ++ "ngram_embedding.shards.0.biases", .dtype = "BF16", .shape = &.{ 10000, 2 } },
+    };
+    const bf16 = [_]HdrEntry{.{ .name = base ++ "ngram_embedding.shard_0.weight", .dtype = "BF16", .shape = &.{ 10000, 128 } }};
+    const scale: HdrEntry = .{ .name = base ++ "ngram_embedding.weight_scale", .dtype = "BF16", .shape = &.{1} };
+    const cases = [_]struct { table: []const HdrEntry, scale: ?HdrEntry = null, in_checkpoint: bool = false, want: anyerror!bool }{
+        .{ .table = &g32, .want = false },
+        .{ .table = &g32, .scale = scale, .want = true },
+        .{ .table = &g64, .scale = scale, .want = true },
+        .{ .table = &bf16, .scale = scale, .want = true },
+        .{ .table = &g32, .in_checkpoint = true, .want = true },
+        .{ .table = &g32, .scale = .{ .name = scale.name, .dtype = "F32", .shape = &.{1} }, .want = error.UnsupportedSafetensorsDType },
+        .{ .table = &g32, .scale = .{ .name = scale.name, .dtype = "BF16", .shape = &.{2} }, .want = error.InvalidDimensions },
+    };
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+    for (cases, 0..) |c, ci| {
+        errdefer std.debug.print("case {d}\n", .{ci});
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const cfg = try qwen4.config.parseConfigJson(a, try writeOq4eHeaderDir(a, model_tmp.dir, io, .{ .omit_ple_table = true, .keep_ple_scale = c.in_checkpoint }));
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+        var ple_tmp = testing.tmpDir(.{});
+        defer ple_tmp.cleanup();
+        const entries = if (c.scale) |s| try std.mem.concat(a, HdrEntry, &.{ c.table, &.{s} }) else c.table;
+        try writeHeaderOnlySafetensors(a, ple_tmp.dir, io, "model.safetensors", entries);
+        const ple_dir_z = try std.fmt.allocPrintSentinel(a, "{s}", .{try ple_tmp.dir.realPathFileAlloc(io, ".", a)}, 0);
+        _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", ple_dir_z.ptr, 1);
+
+        for ([_]qwen4.ple_storage.PleModeOption{ .resident, .cached }) |mode| {
+            var r: mw.Refusal = .{};
+            if (exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, mode, null, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, &r)) |opened| {
+                var plan = opened;
+                defer plan.deinit();
+                try testing.expectEqual(try c.want, plan.fast_caps.ple_scale);
+            } else |err| {
+                if (c.want) |_| return err else |want| try testing.expectEqual(want, @as(anyerror, err));
+                try testing.expect(std.mem.indexOf(u8, r.slice(), "weight_scale") != null);
+            }
+        }
+    }
 }
 
 test "planOpen P07: pack with PLE layers and no PLE table is refused at open plan" {
