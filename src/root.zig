@@ -3,6 +3,7 @@
 
 pub const route = @import("route.zig");
 pub const config = @import("config.zig");
+pub const memory_plan = @import("memory_plan.zig");
 pub const kv_cache = @import("kv_cache.zig");
 pub const routes = @import("routes/root.zig");
 pub const engine = @import("engine.zig");
@@ -51,6 +52,7 @@ comptime {
 test {
     _ = route;
     _ = config;
+    _ = memory_plan;
     _ = kv_cache;
     _ = routes;
     _ = engine;

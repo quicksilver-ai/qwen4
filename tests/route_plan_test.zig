@@ -50,7 +50,7 @@ fn makeOq4eConfig() qwen4.config.Config {
 
 test "routes/hint8: validates HINT8/HINT4L pack, binds 100% KGDAG graphs, and refuses oQ4e/bad block sizes" {
     const cfg = makeHint8Config();
-    const sum = try qwen4.routes.hint8.validateAndSummarize(cfg, 16384, 0);
+    const sum = try qwen4.routes.hint8.validateAndSummarize(cfg);
     try testing.expectEqual(qwen4.route.ActiveRoute.hint8, sum.active_route);
     try testing.expectEqual(@as(u32, 40), sum.num_layers);
     try testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
@@ -82,19 +82,18 @@ test "routes/hint8: validates HINT8/HINT4L pack, binds 100% KGDAG graphs, and re
     try testing.expect(qwen4.routes.hint8.layerPlan(custom_ple, 5, false).has_ple);
 
     // Fail-closed refusals
-    try testing.expectError(error.RoutePackMismatch, qwen4.routes.hint8.validateAndSummarize(makeOq4eConfig(), 16384, 0));
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.hint8.validateAndSummarize(makeOq4eConfig()));
     var bad_bs = cfg;
     bad_bs.hint8.block_size = 128;
-    try testing.expectError(error.UnsupportedBlockSize, qwen4.routes.hint8.validateAndSummarize(bad_bs, 16384, 0));
+    try testing.expectError(error.UnsupportedBlockSize, qwen4.routes.hint8.validateAndSummarize(bad_bs));
     var bad_h = cfg;
     bad_h.hint8.hadamard = 128;
-    try testing.expectError(error.UnsupportedHadamard, qwen4.routes.hint8.validateAndSummarize(bad_h, 16384, 0));
-    try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.hint8.validateAndSummarize(cfg, 16384, 1024));
+    try testing.expectError(error.UnsupportedHadamard, qwen4.routes.hint8.validateAndSummarize(bad_h));
 }
 
 test "routes/oq4e: validates oQ4e BF16 affine pack, binds BF16/sigtab/row-inv KGDAG graphs, and refuses HINT8" {
     const cfg = makeOq4eConfig();
-    const sum = try qwen4.routes.oq4e.validateAndSummarize(cfg, 16384, 0);
+    const sum = try qwen4.routes.oq4e.validateAndSummarize(cfg);
     try testing.expectEqual(qwen4.route.ActiveRoute.oq4e, sum.active_route);
     try testing.expectEqual(@as(u32, 40), sum.num_layers);
     try testing.expect(!sum.uses_int8_activations);
@@ -126,19 +125,18 @@ test "routes/oq4e: validates oQ4e BF16 affine pack, binds BF16/sigtab/row-inv KG
         var ok_cfg = cfg;
         ok_cfg.affine.bits = ok_spec.b;
         ok_cfg.affine.group_size = ok_spec.gs;
-        const ok_sum = try qwen4.routes.oq4e.validateAndSummarize(ok_cfg, 16384, 0);
+        const ok_sum = try qwen4.routes.oq4e.validateAndSummarize(ok_cfg);
         try testing.expectEqual(qwen4.route.ActiveRoute.oq4e, ok_sum.active_route);
     }
 
     // Fail-closed refusals
-    try testing.expectError(error.RoutePackMismatch, qwen4.routes.oq4e.validateAndSummarize(makeHint8Config(), 16384, 0));
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.oq4e.validateAndSummarize(makeHint8Config()));
     var bad_bits = cfg;
     bad_bits.affine.bits = 3;
-    try testing.expectError(error.UnsupportedQuantBits, qwen4.routes.oq4e.validateAndSummarize(bad_bits, 16384, 0));
+    try testing.expectError(error.UnsupportedQuantBits, qwen4.routes.oq4e.validateAndSummarize(bad_bits));
     var bad_gs = cfg;
     bad_gs.affine.group_size = 16;
-    try testing.expectError(error.UnsupportedGroupSize, qwen4.routes.oq4e.validateAndSummarize(bad_gs, 16384, 0));
-    try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.oq4e.validateAndSummarize(cfg, 16384, 1024));
+    try testing.expectError(error.UnsupportedGroupSize, qwen4.routes.oq4e.validateAndSummarize(bad_gs));
 }
 
 test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and refuses Metal packs" {
@@ -146,7 +144,7 @@ test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and
     cfg.pack_format = .rdna_gguf;
     cfg.affine.enabled = false;
 
-    const sum = try qwen4.routes.rdna.validateAndSummarize(cfg, 16384, 0);
+    const sum = try qwen4.routes.rdna.validateAndSummarize(cfg);
     try testing.expectEqual(qwen4.route.ActiveRoute.rdna_gguf, sum.active_route);
     try testing.expectEqual(@as(u32, 40), sum.num_layers);
     try testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
@@ -206,24 +204,23 @@ test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and
     try testing.expect(qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .bf16) == null);
     try testing.expectEqualStrings("k_gemv_q8_b8_fast", qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .q8_0).?.decode);
 
-    try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeHint8Config(), 16384, 0));
-    try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeOq4eConfig(), 16384, 0));
-    try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.rdna.validateAndSummarize(cfg, 16384, 1024));
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeHint8Config()));
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeOq4eConfig()));
 
     // #69 P0-6: validateAndSummarize refuses non-MoE and unsupported fixed-kernel geometry fail-closed.
-    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(cfg_dense, 16384, 0));
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(cfg_dense));
     var bad_hidden = cfg;
     bad_hidden.hidden_size = 4096;
-    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_hidden, 16384, 0));
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_hidden));
     var bad_hd = cfg;
     bad_hd.head_dim = 128;
-    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_hd, 16384, 0));
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_hd));
     var bad_exp = cfg;
     bad_exp.num_experts = 64;
-    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_exp, 16384, 0));
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_exp));
     // #69 B3: ple_conv_kernel != 4 must fail closed when has_ple is true.
     var bad_ple_k = cfg;
     bad_ple_k.has_ple = true;
     bad_ple_k.ple_conv_kernel = 6;
-    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_ple_k, 16384, 0));
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_ple_k));
 }

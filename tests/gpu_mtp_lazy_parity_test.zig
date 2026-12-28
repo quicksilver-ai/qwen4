@@ -461,7 +461,10 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
         null,
     );
     defer open_plan.deinit();
-    try testing.expect(open_plan.mtp_draft_arena_bytes > 0);
+    const plain_one_bytes = open_plan.memory.bytes(.plain_scratch) / qwen4.metal_executor.PLAIN_SCRATCH_ARENAS;
+    const mtp_draft_one_bytes = open_plan.memory.bytes(.mtp_draft) / qwen4.metal_executor.MTP_DRAFT_ARENAS;
+    try testing.expect(plain_one_bytes > 0);
+    try testing.expect(mtp_draft_one_bytes > 0);
 
     var exec = qwen4.metal_executor.MetalExecutor.init(
         alloc,
@@ -480,9 +483,11 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
     };
     defer exec.deinit();
 
-    try testing.expectEqual(open_plan.total_gpu_bytes, exec.allocatedGpuArenaBytes());
-    try testing.expectEqual(open_plan.mtp_draft_arena_bytes, exec.mtp_draft_arenas[0].?.capacity());
-    try testing.expectEqual(open_plan.mtp_draft_arena_bytes, exec.mtp_draft_arenas[1].?.capacity());
+    try testing.expectEqual(open_plan.memory.loadBytes(), exec.allocatedLoadBytes());
+    try testing.expectEqual(plain_one_bytes, exec.plain_scratch_arenas[0].?.capacity());
+    try testing.expectEqual(plain_one_bytes, exec.plain_scratch_arenas[1].?.capacity());
+    try testing.expectEqual(mtp_draft_one_bytes, exec.mtp_draft_arenas[0].?.capacity());
+    try testing.expectEqual(mtp_draft_one_bytes, exec.mtp_draft_arenas[1].?.capacity());
 
     const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     const late_before = qwen4.fc_dispatch.lateFcSpecializations();
@@ -701,7 +706,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 // Synthesize `verify_argmax` that accepts exactly `forced_acc` drafts and emits `bonus_f`.
                 var synth_va: [5]u32 = .{ 5, 6, 7, 8, 9 };
                 for (0..forced_acc) |j| synth_va[j] = fd0[j];
-                const bonus_f: u32 = if (forced_acc < 4) (fd0[forced_acc] + 17) % VOCAB else (fd0[3] + 19) % VOCAB;
+                const bonus_f: u32 = @intCast(if (forced_acc < 4) (fd0[forced_acc] + 17) % VOCAB else (fd0[3] + 19) % VOCAB);
                 synth_va[forced_acc] = bonus_f;
                 const fv = try qwen4.spec_decode.verifyLinearGreedy(f_root, &fd0, &synth_va, &eos_f);
                 try testing.expectEqual(forced_acc, fv.accepted);
@@ -1213,7 +1218,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             //     `submitMtpLazyCommitAndNext` MUST discard `D_N` (does NOT keep; `kept` unchanged!).
             var act_m2: [5]u32 = .{ vm.bonus, dm_next[0], dm_next[1], dm_next[2], dm_next[3] };
             const vm2 = try greedyVerify(&act_m2, &am_next, &eos_ids);
-            const bad_root: u32 = (vm2.bonus + 1) % VOCAB;
+            const bad_root: u32 = @intCast((vm2.bonus + 1) % VOCAB);
             const kept_before_disc = exec.mtpLazyStats().kept;
             var out_dm: [4]u32 = @splat(0);
             var out_am: [5]u32 = @splat(0);
@@ -1270,14 +1275,21 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 cur_hw = v_hw.bonus;
             }
             try testing.expect(exec.mtpLazyStats().kept > kept_hw0);
-            try testing.expect(exec.plain_scratch_arenas[0].?.high_water > 0 or exec.plain_scratch_arenas[1].?.high_water > 0);
-            try testing.expect(exec.plain_scratch_arenas[0].?.high_water <= open_plan.plain_scratch_arena_bytes);
-            try testing.expect(exec.plain_scratch_arenas[1].?.high_water <= open_plan.plain_scratch_arena_bytes);
+            try testing.expect(exec.scratch_arena.high_water > 0);
+            try testing.expect(exec.scratch_arena.high_water <= open_plan.memory.bytes(.scratch));
             try testing.expect(exec.mtp_draft_arenas[0].?.high_water > 0);
-            try testing.expect(exec.mtp_draft_arenas[0].?.high_water <= open_plan.mtp_draft_arena_bytes);
-            try testing.expect(exec.mtp_draft_arenas[1].?.high_water <= open_plan.mtp_draft_arena_bytes);
+            try testing.expect(exec.mtp_draft_arenas[0].?.high_water <= mtp_draft_one_bytes);
+            try testing.expect(exec.mtp_draft_arenas[1].?.high_water <= mtp_draft_one_bytes);
 
             // ── 3f. Review Item 5: cross-slot submit drains other slot's pending draft & plain_in_flight refuses ──
+            // Seed a live pending lazy draft on Slot 0 (`d_next = 4` fits `n_htail + 8 + 4 <= 16`).
+            {
+                var act_seed: [8]u32 = .{ cur_hw, d_hw[0], d_hw[1], d_hw[2], d_hw[3], d_hw[4], d_hw[5], d_hw[6] };
+                const v_seed = try greedyVerify(&act_seed, &a_hw, &eos_ids);
+                var nd_seed: [4]u32 = @splat(0);
+                var na_seed: [5]u32 = @splat(0);
+                _ = try exec.commitAndDraftVerifyNextMtpLazy(0, v_seed.accepted, act_seed[0 .. v_seed.accepted + 1], null, v_seed.bonus, 4, &eos_ids, true, &nd_seed, &na_seed, &ple_nh, &tel);
+            }
             try testing.expect(exec.pending_mtp_lazy != null);
             try testing.expectEqual(@as(u32, 0), exec.pending_mtp_lazy.?.slot);
             exec.resetSlotStateForce(1);
@@ -1298,7 +1310,8 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             // While a plain-greedy step is in flight on Slot 0, `submitPlainGreedyFirst` drains Slot 1's
             // pending lazy draft, and `submitMtpLazyCommitAndNext` MUST return null (`pending_plain_len > 0`).
             exec.resetSlotStateForce(0);
-            exec.slot_states[0].mtp_observe_enabled = false;
+            exec.setSlotDFlash2TapEnabled(0, false);
+            exec.setSlotMtpObserveEnabled(0, false);
             _ = try exec.runForwardStep(0, p_hw[0..8], .prefill, true, &ple_nh, &tel);
             try exec.submitPlainGreedyFirst(0, 1, false, &ple_nh, &tel);
             try testing.expect(exec.pending_mtp_lazy == null);
@@ -1374,10 +1387,37 @@ const E2eCol = struct {
     }
 };
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 test "GPU E2E: sparse oQ4e lazy MTP pre-draft parity vs plain decode, EOS, cancel, and sampling fallback" {
     const alloc = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const VOCAB: u32 = 1024;
+
+    // Pin a timing-independent round ladder so synthetic zero-acceptance weights keep drafting
+    // deterministically under load (restore both set and unset states on every exit).
+    const env_name = "MLX_SERVE_QWEN4_ROUND_LADDER";
+    var prev_lad_buf: [256:0]u8 = @splat(0);
+    const has_prev_lad = if (std.c.getenv(env_name)) |p| blk_l: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_lad_buf.len - 1);
+        @memcpy(prev_lad_buf[0..n], s[0..n]);
+        prev_lad_buf[n] = 0;
+        break :blk_l true;
+    } else false;
+    defer {
+        if (has_prev_lad) {
+            _ = setenv(env_name, &prev_lad_buf, 1);
+        } else {
+            _ = unsetenv(env_name);
+        }
+    }
+    _ = setenv(
+        env_name,
+        "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,10.6,10.7,10.8,10.9,11",
+        1,
+    );
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -5868,6 +5868,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         .prefill_chunk = chunk,
         .max_concurrent = 1,
         .ctx = ctx,
+        .memory = try .init(16384, true),
         .weights_arena = w_arena,
         .ple_arena = null,
         .state_arena = state_arena,
@@ -11845,7 +11846,6 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             .options_json = "{\"route\":\"hint8\"}",
             .context_window = 256,
             .max_concurrent = 1,
-            .memory_budget_bytes = 2 * 1024 * 1024 * 1024,
         });
         defer eng_dir.close();
         const host_mask = eng_dir.suppress_mask orelse return error.TestUnexpectedResult;
@@ -14112,6 +14112,9 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
         try std.testing.expectEqual(@as(u64, 0), qwen4.vtable.pleCacheStats(h_0).allocated_bytes);
         try std.testing.expectEqual(mem_0.active + ple_c_bytes, mem_c.active);
         try std.testing.expectEqual(mem_0.peak + ple_c_bytes, mem_c.peak);
+        // `load_bytes`, `memory_stats` and the memory that is really reserved are one number (#176).
+        try std.testing.expectEqual(lb_c, mem_c.active + mem_c.cache);
+        try std.testing.expectEqual(lb_0, mem_0.active + mem_0.cache);
 
         var jbuf: [1024]u8 = undefined;
         const pn = vt.report_json.?(h_c, .props, &jbuf, jbuf.len);

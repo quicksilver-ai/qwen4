@@ -293,10 +293,6 @@ pub const BufferSpec = struct {
     }
 };
 
-fn alignUp(v: u64, alignment: u64) u64 {
-    return (v + alignment - 1) & ~(alignment - 1);
-}
-
 /// Single-owner GPU buffer slab planner built from `BufferSpec` entries.
 /// One descriptor list drives byte budgeting (`exactBytes`), startup dry-run checks
 /// (`dryRunVerify`), and per-step allocation (`allocAll`) so sizing can never drift.
@@ -319,22 +315,28 @@ pub fn BufferPlan(comptime max_slots: usize) type {
             return idx;
         }
 
-        /// Conservative total bytes with `slot_align` per enabled slot (`persistent + max(phase_1..N)`).
-        pub fn exactBytes(self: *const @This(), slot_align: u64) u64 {
-            var persistent: u64 = 0;
-            var phase_bytes: [MAX_PHASES]u64 = @splat(0);
+        /// The end of the enabled slots of `phase`, if they are placed from `base`. The offsets are those of `qs.Arena`.
+        fn phaseEnd(self: *const @This(), base: qs.quickplan.Layout, phase: usize) qs.quickplan.Layout {
+            var layout = base;
             for (self.slots[0..self.len]) |s| {
-                if (!s.enabled) continue;
-                const sz = alignUp(@max(s.elemBytes(), 16), slot_align);
-                if (s.phase == 0) {
-                    persistent += sz;
-                } else {
-                    phase_bytes[s.phase] += sz;
-                }
+                if (!s.enabled or s.phase != phase) continue;
+                // A plan that does not fit in 64 bits is larger than every arena and every budget.
+                _ = layout.place(s.elemBytes()) orelse return .{ .end = std.math.maxInt(u64) };
             }
-            var max_phase: u64 = 0;
-            for (phase_bytes[1..]) |pb| max_phase = @max(max_phase, pb);
-            return persistent + max_phase;
+            return layout;
+        }
+
+        /// The end of the persistent slots (phase 0).
+        pub fn persistentBytes(self: *const @This()) u64 {
+            return self.phaseEnd(.{}, 0).end;
+        }
+
+        /// The bytes that `allocAll` takes: the persistent slots, and the largest phase after them.
+        pub fn exactBytes(self: *const @This()) u64 {
+            const base = self.phaseEnd(.{}, 0);
+            var end = base.end;
+            for (1..MAX_PHASES) |phase| end = @max(end, self.phaseEnd(base, phase).end);
+            return end;
         }
 
         /// Allocates every enabled slot in `arena` into `out_slots[0..self.len]`.
@@ -370,10 +372,10 @@ pub fn BufferPlan(comptime max_slots: usize) type {
         }
 
         /// Resets `arena`, dry-run allocates all enabled slots across persistent + all transient
-        /// phases, verifies `peak <= exactBytes(4096)`, and resets `arena` cleanly.
+        /// phases, verifies `peak == exactBytes()`, and resets `arena` cleanly.
         pub fn dryRunVerify(self: *const @This(), arena: *qs.Arena) Error!u64 {
             try arena.reset();
-            const budget = self.exactBytes(4096);
+            const budget = self.exactBytes();
             if (budget > arena.capacity()) return error.ArenaOutOfMemory;
             for (self.slots[0..self.len]) |s| {
                 if (!s.enabled or s.phase != 0) continue;
@@ -390,7 +392,8 @@ pub fn BufferPlan(comptime max_slots: usize) type {
                 }
                 if (arena.offset > peak_end) peak_end = arena.offset;
             }
-            if (peak_end > budget) return error.ArenaOutOfMemory;
+            // The arena was empty, so the plan and the arena must end at the same byte.
+            if (peak_end != budget) return error.ArenaOutOfMemory;
             try arena.reset();
             return peak_end;
         }
@@ -459,11 +462,17 @@ test "quickweights: BufferPlan computes exactBytes deterministically with option
     try std.testing.expectEqual(@as(usize, 3), i_moe);
     try std.testing.expectEqual(@as(usize, 4), i_off);
 
-    const p0 = alignUp(64 * 4 * 2048 * 2, 4096);
-    const p1 = alignUp(32 * 64 * 128 * 2, 4096);
-    const p2 = alignUp(64 * 64 * 128 * 2, 4096);
-    const p3 = alignUp(16 * 64 * 128 * 2, 4096);
-    const expected: u64 = p0 + @max(p1, @max(p2, p3));
-    try std.testing.expectEqual(expected, plan.exactBytes(4096));
+    const p0: u64 = 64 * 4 * 2048 * 2;
+    const p2: u64 = 64 * 64 * 128 * 2; // the largest phase
+    try std.testing.expectEqual(p0, plan.persistentBytes());
+    try std.testing.expectEqual(p0 + p2, plan.exactBytes());
     try std.testing.expectEqual(@as(u64, 0), plan.slots[i_off].elemBytes());
+
+    // A slot of 3 bytes takes the smallest slot, and the next one starts at the arena's alignment.
+    _ = try plan.addInPhase("odd", &.{3}, .int8, true, 2);
+    _ = try plan.addInPhase("last", &.{5}, .int8, true, 2);
+    var layout: qs.quickplan.Layout = .{ .end = p0 + p2 };
+    _ = layout.place(3).?;
+    _ = layout.place(5).?;
+    try std.testing.expectEqual(layout.end, plan.exactBytes());
 }

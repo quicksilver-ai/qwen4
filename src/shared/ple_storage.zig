@@ -94,7 +94,7 @@ pub const MemoryLimit = struct {
 
 /// The `auto` rule: `resident` if the whole load plan with the table fits the limit.
 pub fn autoPleMode(resident_plan_bytes: u64, limit: MemoryLimit) PleMode {
-    return if (limit.bytes == 0 or resident_plan_bytes <= limit.bytes) .resident else .cached;
+    return if (qs.quickplan.fits(resident_plan_bytes, qs.quickplan.budgetFromOpen(limit.bytes))) .resident else .cached;
 }
 
 /// How `planOpen` came to the PLE mode, for the log at open.

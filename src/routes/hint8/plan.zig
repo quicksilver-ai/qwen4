@@ -30,11 +30,7 @@ pub const QWEN4_MODEL_GRAPHS = [_][]const u8{
 /// Validates that `cfg` is a legal HINT8 / HINT4L Qwen4 pack and produces its route summary.
 /// Refuses non-HINT8 packs (`error.RoutePackMismatch`), invalid block sizes (!= 256), and
 /// invalid Hadamard sizes (!= 256) fail-closed.
-pub fn validateAndSummarize(
-    cfg: config.Config,
-    context_window: u32,
-    memory_budget_bytes: u64,
-) types.ValidationError!types.RouteManifestSummary {
+pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
     if (cfg.pack_format != .hint8 or !cfg.hint8.enabled) {
         return error.RoutePackMismatch;
     }
@@ -47,20 +43,19 @@ pub fn validateAndSummarize(
     if (cfg.hidden_size == 0 or (cfg.hidden_size % 256) != 0) {
         return error.InvalidLayerGeometry;
     }
-    const slot_budget = try types.checkMemoryBudget(cfg, context_window, memory_budget_bytes);
+    const counts = try types.checkLayerCounts(cfg);
     return .{
         .active_route = .hint8,
         .pack_format = cfg.pack_format,
         .num_layers = cfg.num_hidden_layers,
-        .full_attn_layers = slot_budget.full_attn_layers,
-        .gdn_layers = slot_budget.gdn_layers,
+        .full_attn_layers = counts.full_attn_layers,
+        .gdn_layers = counts.gdn_layers,
         .uses_int8_activations = true,
         .uses_fwht256 = true,
         .uses_sigtab_bf16_gates = false,
         .uses_q4_row_invariant = true, // DFlash2 / Q4 draft head row-invariance
         .turbonax_groups = &TURBONAX_GROUPS,
         .qwen4_model_graphs = &QWEN4_MODEL_GRAPHS,
-        .slot_budget = slot_budget,
     };
 }
 

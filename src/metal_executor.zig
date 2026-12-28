@@ -25,6 +25,7 @@ const qwen4_model = @import("qwen4_model");
 const config = @import("config.zig");
 const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
+const memory_plan = @import("memory_plan.zig");
 const ckpt = @import("shared/checkpoint_loader.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const gpu_device = @import("shared/gpu_device.zig");
@@ -533,9 +534,9 @@ pub fn warmModelFixedFcPipelines(
         try pushTask(alloc, &tasks, .{ .q4_moe_s2 = m });
     }
 
-    // Tier-1 Rank 3a: RowExactAffineQmvCore single Q8-G64 (all 3 width kernels: r1_rps1, r2_rps2, r4_rps2).
+    // Tier-1 Rank 3a: RowExactAffineQmvCore single Q8-G64 (single-owner `Q8G64_KERNEL_ROWS`).
     for (st.q8_shapes.items) |s| {
-        for ([_]u32{ 1, 2, 4 }) |m_rep| {
+        for (turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |m_rep| {
             try pushTask(alloc, &tasks, .{ .q8_single = .{ .m_rep = m_rep, .n = s.n, .k = s.k } });
         }
     }
@@ -966,7 +967,9 @@ pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 
-pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || error{
+pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || memory_plan.Error || error{
+    /// The arenas do not have the planned size. The refusal names the part.
+    MemoryPlanMismatch,
     MetalNaxUnavailable,
     InvalidSlot,
     InvalidTokenSpan,
@@ -995,13 +998,6 @@ const MIN_QSA_POOL_BLOCKS: u32 = 16;
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
-}
-
-/// Exact GPU arena capacity rounded to `qs.Arena.init`'s page quantum (`qs.APPLE_PAGE_SIZE`, 16 KiB)
-/// so `planOpen.total_gpu_bytes` (`cLoadBytes`) matches `allocatedGpuArenaBytes()` byte-for-byte (P11).
-fn alignArenaCapacity(n: u64) u64 {
-    const page: u64 = qs.types.APPLE_PAGE_SIZE;
-    return alignUp(@max(n, page), page);
 }
 
 pub const SlotStateSpec = struct {
@@ -1787,6 +1783,123 @@ pub const GreedySpecRoundResult = struct {
     receipt: ?gpu_step.StepReceipt = null,
 };
 
+/// The arenas for plain decode: one for the running step, one for the step queued behind it.
+pub const PLAIN_SCRATCH_ARENAS: usize = 2;
+/// The arenas for sparse oQ4e lazy MTP pre-draft: one for the running draft, one for the next draft.
+pub const MTP_DRAFT_ARENAS: usize = 2;
+
+/// How many arenas a value of type `T` can own. A pointer or a slice only refers to an arena, so it counts as none.
+fn arenaCount(comptime T: type) usize {
+    @setEvalBranchQuota(100_000);
+    if (T == qs.Arena) return 1;
+    return switch (@typeInfo(T)) {
+        .optional => |o| arenaCount(o.child),
+        .array => |a| a.len * arenaCount(a.child),
+        .@"struct" => |s| blk: {
+            var n: usize = 0;
+            for (s.field_types) |F| n += arenaCount(F);
+            break :blk n;
+        },
+        else => 0,
+    };
+}
+
+/// The part of the memory plan for a field of `MetalExecutor` that owns arenas. A new one does not compile without its part.
+fn arenaPart(comptime field: []const u8) memory_plan.Part {
+    const parts = .{
+        .weights_arena = .weights,
+        .ple_arena = .ple_table,
+        .state_arena = .slot_state,
+        .scratch_arena = .scratch,
+        .plain_scratch_arenas = .plain_scratch,
+        .mtp_draft_arenas = .mtp_draft,
+        .dflash2 = .drafter,
+    };
+    if (!@hasField(@TypeOf(parts), field)) @compileError("MetalExecutor." ++ field ++ " owns an arena: add its part of the memory plan");
+    return @field(parts, field);
+}
+
+/// The arenas of an executor and their parts of the memory plan. The check at open, the startup line and the tests all read it.
+pub const GpuArenas = struct {
+    arenas: [arenaCount(MetalExecutor)]*const qs.Arena = undefined,
+    parts: [arenaCount(MetalExecutor)]memory_plan.Part = undefined,
+    len: usize = 0,
+
+    /// Adds every arena in `owner`, a pointer to a field of the executor.
+    fn addAll(self: *GpuArenas, part: memory_plan.Part, owner: anytype) void {
+        const T = @typeInfo(@TypeOf(owner)).pointer.child;
+        if (T == qs.Arena) {
+            self.arenas[self.len] = owner;
+            self.parts[self.len] = part;
+            self.len += 1;
+        } else switch (@typeInfo(T)) {
+            .optional => if (owner.*) |*value| self.addAll(part, value),
+            .array => for (owner) |*item| self.addAll(part, item),
+            .@"struct" => |s| inline for (s.field_names, s.field_types) |name, F| {
+                if (comptime arenaCount(F) > 0) self.addAll(part, &@field(owner, name));
+            },
+            else => comptime unreachable,
+        }
+    }
+
+    pub fn slice(self: *const GpuArenas) []const *const qs.Arena {
+        return self.arenas[0..self.len];
+    }
+
+    /// The first part whose arenas do not have the planned size, or null.
+    pub fn differsFrom(self: *const GpuArenas, plan: *const memory_plan.MemoryPlan) memory_plan.Error!?memory_plan.quickplan.Mismatch {
+        var reserved = plan.count();
+        for (self.slice(), self.parts[0..self.len]) |arena, part| try reserved.add(part, arena.capacity());
+        return plan.verify(&reserved);
+    }
+};
+
+test "metal_executor: the plan check sees every arena of the executor, also a plain decode arena that the plan misses" {
+    const testing = std.testing;
+    const page: u64 = qs.types.APPLE_PAGE_SIZE;
+    const arenaOf = struct {
+        fn get(pages: usize) qs.Arena {
+            var a: qs.Arena = undefined;
+            a.buf.len = pages * qs.types.APPLE_PAGE_SIZE;
+            return a;
+        }
+    }.get;
+    var drafter: drafter_dflash2.DFlash2Weights = undefined;
+    drafter.arena = arenaOf(7);
+    var exec: MetalExecutor = undefined;
+    exec.weights_arena = arenaOf(1);
+    exec.ple_arena = arenaOf(2);
+    exec.state_arena = arenaOf(3);
+    exec.scratch_arena = arenaOf(4);
+    exec.plain_scratch_arenas = .{ arenaOf(5), arenaOf(5) };
+    exec.mtp_draft_arenas = .{ arenaOf(6), arenaOf(6) };
+    exec.dflash2 = drafter;
+
+    var plan: memory_plan.MemoryPlan = try .init(page, true);
+    try plan.add(.weights, page);
+    try plan.add(.ple_table, 2 * page);
+    try plan.add(.slot_state, 3 * page);
+    try plan.add(.scratch, 4 * page);
+    try plan.add(.plain_scratch, 5 * page);
+    try plan.add(.mtp_draft, 6 * page);
+    try plan.add(.drafter, 7 * page);
+    const missing = (try exec.gpuArenas().differsFrom(&plan)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("plain_scratch", missing.part);
+
+    try plan.add(.plain_scratch, 5 * page);
+    const missing_mtp = (try exec.gpuArenas().differsFrom(&plan)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("mtp_draft", missing_mtp.part);
+
+    try plan.add(.mtp_draft, 6 * page);
+    try testing.expect(try exec.gpuArenas().differsFrom(&plan) == null);
+    try testing.expectEqual(plan.loadBytes(), exec.allocatedGpuArenaBytes());
+
+    exec.ple_arena = null;
+    exec.mtp_draft_arenas = @splat(null);
+    exec.dflash2 = null;
+    try testing.expectEqual(5, exec.gpuArenas().len);
+}
+
 pub const MetalExecutor = struct {
     allocator: Allocator,
     cfg: config.Config,
@@ -1795,6 +1908,8 @@ pub const MetalExecutor = struct {
     prefill_chunk: u32,
     max_concurrent: u32,
     ctx: qs.Context,
+    /// The memory of this model. The arenas below have exactly the planned sizes.
+    memory: memory_plan.MemoryPlan,
     weights_arena: qs.Arena,
     ple_arena: ?qs.Arena = null,
     ple_mode: ple_storage.PleMode = .cached,
@@ -1806,12 +1921,12 @@ pub const MetalExecutor = struct {
     ple_table_bytes: u64 = 0,
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
-    /// Two dedicated decode/verify scratch arenas alternated by `buf_idx` (`0`/`1`) for
-    /// 1-token-ahead plain greedy pipelining (`qwen4#3`) and sparse oQ4e lazy MTP pre-draft
-    /// (`C_N + V_{N+1}`) so the next step resets `buf_idx ^ 1` without blocking on the prior hold.
-    plain_scratch_arenas: [2]?qs.Arena = .{ null, null },
-    /// Two dedicated sparse oQ4e lazy MTP pre-draft arenas (`D_N`, ~14 MiB each; null on HINT8/HINT4L).
-    mtp_draft_arenas: [2]?qs.Arena = .{ null, null },
+    /// Two dedicated `M = 1` decode scratch arenas alternated by `buf_idx` (`0`/`1`) for
+    /// 1-token-ahead plain greedy pipelining (`qwen4#3`) so `submitPlainGreedyNext` resets
+    /// `buf_idx ^ 1` (already idle from step `t - 1`) without blocking on step `t`'s arena hold.
+    plain_scratch_arenas: [PLAIN_SCRATCH_ARENAS]?qs.Arena = @splat(null),
+    /// Two dedicated sparse oQ4e lazy MTP pre-draft arenas (`D_N`, null on HINT8/HINT4L).
+    mtp_draft_arenas: [MTP_DRAFT_ARENAS]?qs.Arena = @splat(null),
     weights: model_weights.LoadedQwen4Weights,
     dflash2: ?drafter_dflash2.DFlash2Weights = null,
     dflash2_path: ?[]u8 = null,
@@ -1934,16 +2049,13 @@ pub const MetalExecutor = struct {
         /// The PLE table folder outside the checkpoint, already open.
         ext_ple_index: ?ckpt.CheckpointIndex = null,
         ext_ple_prefix: ?[]const u8 = null,
-        ple_arena_bytes: u64 = 0,
         ple_table_bytes: u64 = 0,
         ple_total_rows: u64 = 0,
         ple_raw_bytes: u64 = 0,
         ple_cache_mb: u32 = 0,
         ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
-        ple_cache_bytes: u64 = 0,
-        /// Host buffer for the rows of the next chunk, read ahead in cached mode.
-        ple_prefetch_bytes: u64 = 0,
-        weights_arena_bytes: u64,
+        /// Every size that `init` allocates, and the answer of `load_bytes`.
+        memory: memory_plan.MemoryPlan,
         gdn_hv: u32,
         gdn_hk: u32,
         gdn_dk: u32,
@@ -1964,22 +2076,10 @@ pub const MetalExecutor = struct {
         df2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
         df2_layer_shift: i32 = 1,
         df2_plan: ?drafter_dflash2.DFlash2OpenPlan = null,
-        dflash2_arena_bytes: u64 = 0,
         verify_ready: bool,
         state_spec: SlotStateSpec,
-        state_arena_bytes: u64,
-        scratch_arena_bytes: u64,
-        /// Per-arena capacity for each of the two decode/verify scratch arenas
-        /// (`plain_scratch_arenas[2]`); total GPU bytes across both arenas is `* 2`.
-        plain_scratch_arena_bytes: u64 = 0,
-        /// Per-arena capacity for each of the two sparse oQ4e lazy MTP pre-draft arenas
-        /// (`mtp_draft_arenas[2]`; 0 on HINT8/HINT4L/non-MTP); total GPU bytes is `* 2`.
-        mtp_draft_arena_bytes: u64 = 0,
         drafter_standalone_scratch_bytes: u64,
         drafter_chained_scratch_bytes: u64,
-        total_gpu_bytes: u64,
-        /// Total load-time memory: GPU arenas, host PLE row cache and read-ahead buffer (`cLoadBytes` / `memory_budget`).
-        total_load_bytes: u64,
 
         pub fn deinit(self: *OpenPlan) void {
             if (self.ext_ple_index) |*ix| ix.deinit();
@@ -2125,9 +2225,9 @@ pub const MetalExecutor = struct {
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
         errdefer plan.deinit();
 
-        plan.ple_choice = .{ .mode = first, .table_bytes = plan.ple_table_bytes, .plan_bytes = plan.total_load_bytes };
+        plan.ple_choice = .{ .mode = first, .table_bytes = plan.ple_table_bytes, .plan_bytes = plan.memory.loadBytes() };
         if (requested == .auto and plan.ple_table_bytes > 0) {
-            const resident_plan_bytes = plan.total_load_bytes;
+            const resident_plan_bytes = plan.memory.loadBytes();
             const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
             const chosen = ple_storage.autoPleMode(resident_plan_bytes, limit);
             if (chosen == .cached) {
@@ -2138,18 +2238,18 @@ pub const MetalExecutor = struct {
             plan.ple_choice = .{
                 .mode = chosen,
                 .table_bytes = plan.ple_table_bytes,
-                .plan_bytes = plan.total_load_bytes,
+                .plan_bytes = plan.memory.loadBytes(),
                 .auto = .{ .resident_plan_bytes = resident_plan_bytes, .limit = limit },
             };
         }
 
         // The budget check includes the drafter and the PLE cache, and comes before any allocation
         // or weight read (P09, P10, R3).
-        if (memory_budget_bytes > 0 and plan.total_load_bytes > memory_budget_bytes) {
+        if (!plan.memory.fits(memory_budget_bytes)) {
             model_weights.Refusal.setOpt(
                 refusal_out,
-                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} ple_cache={d} ple_prefetch={d} state={d} scratch={d} plain_scratch={d} mtp_draft={d} drafter={d}) > budget={d}",
-                .{ context_window, plan.resolved_chunk, plan.total_load_bytes, plan.weights_arena_bytes, plan.ple_arena_bytes, plan.ple_cache_bytes, plan.ple_prefetch_bytes, plan.state_arena_bytes, plan.scratch_arena_bytes, plan.plain_scratch_arena_bytes * 2, plan.mtp_draft_arena_bytes * 2, plan.dflash2_arena_bytes, memory_budget_bytes },
+                "memory budget exceeded for ctx={d} chunk={d}: needed={d} ({f}) > budget={d}",
+                .{ context_window, plan.resolved_chunk, plan.memory.loadBytes(), plan.memory, memory_budget_bytes },
             );
             return error.MemoryBudgetExceeded;
         }
@@ -2215,7 +2315,9 @@ pub const MetalExecutor = struct {
         }, plan_load_opts);
         defer planned_w.deinit();
         const weights = &planned_w.weights;
-        const w_arena_bytes = alignArenaCapacity(planned_w.planned_bytes);
+        // The Metal routes run only on Apple GPUs, which use the memory of the host.
+        var memory: memory_plan.MemoryPlan = try .init(qs.types.APPLE_PAGE_SIZE, true);
+        try memory.add(.weights, planned_w.planned_bytes);
 
         // Single-owner GDN state precision from the recognised trunk format (#98).
         const detected_trunk = try model_weights.detectTrunkFormatFromWeights(weights, refusal_out);
@@ -2226,7 +2328,6 @@ pub const MetalExecutor = struct {
         var ext_ple_index: ?ckpt.CheckpointIndex = null;
         errdefer if (ext_ple_index) |*ix| ix.deinit();
         var ext_ple_prefix: ?[]const u8 = null;
-        var ple_arena_bytes: u64 = 0;
         var ple_table_bytes: u64 = weights.ple_table_bytes;
         var ple_total_rows: u64 = weights.ple_total_rows;
         var ple_raw_bytes: u64 = weights.ple_raw_bytes;
@@ -2247,7 +2348,7 @@ pub const MetalExecutor = struct {
                         ple_raw_bytes = res.raw_bytes;
                         ple_format = res.format;
                         ple_row_bytes = res.row_bytes;
-                        ple_arena_bytes = if (ple_mode == .resident) alignArenaCapacity(res.table.nbytes()) else 0;
+                        if (ple_mode == .resident) try memory.add(.ple_table, res.table.nbytes());
                         ext_ple_prefix = epfx;
                         has_ple_table = true;
                         break;
@@ -2319,12 +2420,12 @@ pub const MetalExecutor = struct {
             gdn_conv_k = d.conv_k;
         }
 
-        const budget = kv_cache.estimateSlotBudget(resolved_cfg, context_window);
-        if (budget.gdn_layers > forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS) {
+        const counts = kv_cache.countLayers(resolved_cfg);
+        if (counts.gdn_layers > forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS) {
             model_weights.Refusal.setOpt(
                 refusal_out,
                 "qwen4 checkpoint has {d} GDN layers (maximum supported: {d})",
-                .{ budget.gdn_layers, forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS },
+                .{ counts.gdn_layers, forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS },
             );
             return error.TooManyGdnLayers;
         }
@@ -2358,11 +2459,10 @@ pub const MetalExecutor = struct {
                 effective_ple_cache_mb,
             );
         }
-        const ple_cache_bytes: u64 = ple_cache_plan.allocated_bytes;
-        const ple_prefetch_bytes: u64 = if (ple_mode == .cached and resolved_cfg.has_ple)
-            ple_storage.hostAllocBytes(@as(u64, resolved_chunk) * ple_emb_dim * @sizeOf(u16))
-        else
-            0;
+        try memory.add(.ple_cache, ple_cache_plan.allocated_bytes);
+        if (ple_mode == .cached and resolved_cfg.has_ple) {
+            try memory.add(.ple_read_ahead, ple_storage.hostAllocBytes(@as(u64, resolved_chunk) * ple_emb_dim * @sizeOf(u16)));
+        }
         const kv_cap: u32 = @max(context_window, resolved_chunk);
         const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
@@ -2381,7 +2481,7 @@ pub const MetalExecutor = struct {
         //    - Unreadable folder, non-directory path, or broken config/weights: refuse at load,
         //      naming `<path>` (for both verifiable and non-verifiable formats).
         //    - Valid folder on a pack/route that cannot verify (e.g. `oQ4e` with the shared recipe):
-        //      start without DFlash2 (`dflash2_arena_bytes = 0`) and report the reason in the
+        //      start without DFlash2 (no drafter bytes in the plan) and report the reason in the
         //      startup line (`drafter=<active> (dflash2: <reason>)`).
         const vr = forward_dataflow.verifyReady(active_route, resolved_cfg, weights, qsa_pool_blocks);
         const is_verify_ready = (vr == .ready);
@@ -2430,14 +2530,14 @@ pub const MetalExecutor = struct {
             model_weights.Refusal.setOpt(refusal_out, "drafter configured but pack cannot verify: {s}", .{reason});
             return error.VerifyUnsupported;
         }
-        const df2_arena_bytes: u64 = if (df2_plan_opt) |dp| dp.arena_bytes else 0;
+        if (df2_plan_opt) |dp| try memory.add(.drafter, dp.arena_bytes);
 
         // 7. Compute exact state arena + scratch arena (including verify P31 + drafter P27).
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
             .active_route = active_route,
-            .gdn_layers = budget.gdn_layers,
-            .full_attn_layers = budget.full_attn_layers,
+            .gdn_layers = counts.gdn_layers,
+            .full_attn_layers = counts.full_attn_layers,
             .use_gdn_pingpong = use_gdn_pingpong,
             .gdn_state_f32 = resolved_cfg.gdn_state_f32,
             .gdn_hv = gdn_hv,
@@ -2468,7 +2568,7 @@ pub const MetalExecutor = struct {
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
             .hidden_size = resolved_cfg.hidden_size,
         };
-        const total_state_bytes = alignArenaCapacity(try planStateArenaBytes(allocator, state_spec));
+        try memory.add(.slot_state, try planStateArenaBytes(allocator, state_spec));
 
         var fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
         fast_caps.ple_host_rows = ple_mode == .cached and has_ple_layer;
@@ -2490,7 +2590,7 @@ pub const MetalExecutor = struct {
             });
         }
 
-        const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
+        try memory.add(.scratch, forward_dataflow.computeExecutorScratchBytesFull(
             resolved_cfg,
             active_route,
             context_window,
@@ -2511,7 +2611,7 @@ pub const MetalExecutor = struct {
         ));
         const has_mtp_lazy_pipeline = state_spec.has_mtp and active_route == .oq4e;
         const lazy_keep_commit_bytes: u64 = if (has_mtp_lazy_pipeline)
-            planLazyKeepCommitScratchBytes(resolved_cfg, budget.gdn_layers)
+            planLazyKeepCommitScratchBytes(resolved_cfg, counts.gdn_layers)
         else
             0;
         const prefill_spec: forward_dataflow.StepScratchSpec = .{
@@ -2540,7 +2640,7 @@ pub const MetalExecutor = struct {
         decode_spec.regime = .decode_batch;
         decode_spec.tokens_in_step = 1;
 
-        const plain_m1_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
+        const plain_scratch_one_raw = forward_dataflow.computeExecutorScratchBytesFull(
             resolved_cfg,
             active_route,
             context_window,
@@ -2558,29 +2658,24 @@ pub const MetalExecutor = struct {
             0,
             0,
             prefill_router,
-        ));
-        const verify8_exact: u64 = if (has_mtp_lazy_pipeline)
-            forward_dataflow.exactStepScratchBytes(verify8_spec) + qs.arena.ARENA_ALIGN
-        else
-            0;
+        );
+        for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, plain_scratch_one_raw);
+        const plain_scratch_one_bytes = memory.bytes(.plain_scratch) / PLAIN_SCRATCH_ARENAS;
         const keep_commit_exact: u64 = if (has_mtp_lazy_pipeline)
             alignUp(forward_dataflow.exactStepPersistentBytes(verify8_spec) + lazy_keep_commit_bytes, 4096)
         else
             0;
-        const plain_scratch_one_bytes: u64 = if (has_mtp_lazy_pipeline)
-            @max(plain_m1_bytes, alignArenaCapacity(@max(verify8_exact, keep_commit_exact)))
-        else
-            plain_m1_bytes;
-        const mtp_draft_one_bytes: u64 = if (has_mtp_lazy_pipeline)
-            alignArenaCapacity(drafter_mtp.requiredLazyDraftScratchBytes(.{
+        const mtp_draft_one_raw: u64 = if (has_mtp_lazy_pipeline)
+            drafter_mtp.requiredLazyDraftScratchBytes(.{
                 .cfg = resolved_cfg,
                 .active_route = active_route,
                 .max_prefill_chunk = resolved_chunk,
                 .context_window = context_window,
                 .sh_inter = sh_inter,
-            }))
+            })
         else
             0;
+        for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
         // covers every step regime AND drafter standalone/chained scratch (P27, P31, NB3).
@@ -2614,25 +2709,16 @@ pub const MetalExecutor = struct {
                 @max(forward_dataflow.exactStepScratchBytes(prefill_spec), forward_dataflow.exactStepScratchBytes(verify_spec)),
                 @max(
                     @max(forward_dataflow.exactStepScratchBytes(decode_spec), @max(forward_dataflow.exactStepScratchBytes(sub_unpack_spec), router_splitk_bytes)),
-                    @max(@max(verify8_chained, alignUp(drafter_standalone_scratch, 4096)), prefill_mtp_observe),
+                    @max(@max(@max(verify8_chained, keep_commit_exact), alignUp(drafter_standalone_scratch, 4096)), prefill_mtp_observe),
                 ),
             );
+            const scratch_bytes = memory.bytes(.scratch);
             std.debug.assert(scratch_bytes >= needed_scratch);
             if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
-            const needed_plain_scratch = if (has_mtp_lazy_pipeline)
-                @max(
-                    forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN,
-                    @max(verify8_exact, keep_commit_exact),
-                )
-            else
-                forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN;
+            const needed_plain_scratch = forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN;
             std.debug.assert(plain_scratch_one_bytes >= needed_plain_scratch);
             if (plain_scratch_one_bytes < needed_plain_scratch) return error.ArenaOutOfMemory;
         }
-
-        // 8. Total load bytes; `planOpenWithOptions` checks them against the memory budget.
-        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + plain_scratch_one_bytes * 2 + mtp_draft_one_bytes * 2 + df2_arena_bytes;
-        const total_load_bytes: u64 = total_gpu_bytes + ple_cache_bytes + ple_prefetch_bytes;
 
         return .{
             .allocator = allocator,
@@ -2645,15 +2731,12 @@ pub const MetalExecutor = struct {
             .load_opts = load_opts,
             .ext_ple_index = ext_ple_index,
             .ext_ple_prefix = ext_ple_prefix,
-            .ple_arena_bytes = ple_arena_bytes,
+            .memory = memory,
             .ple_table_bytes = ple_table_bytes,
             .ple_total_rows = ple_total_rows,
             .ple_raw_bytes = ple_raw_bytes,
             .ple_cache_mb = effective_ple_cache_mb,
             .ple_cache_plan = ple_cache_plan,
-            .ple_cache_bytes = ple_cache_bytes,
-            .ple_prefetch_bytes = ple_prefetch_bytes,
-            .weights_arena_bytes = w_arena_bytes,
             .gdn_hv = gdn_hv,
             .gdn_hk = gdn_hk,
             .gdn_dk = gdn_dk,
@@ -2674,17 +2757,10 @@ pub const MetalExecutor = struct {
             .df2_tap_mode = df2_tap_mode,
             .df2_layer_shift = df2_layer_shift,
             .df2_plan = df2_plan_opt,
-            .dflash2_arena_bytes = df2_arena_bytes,
             .verify_ready = is_verify_ready,
             .state_spec = state_spec,
-            .state_arena_bytes = total_state_bytes,
-            .scratch_arena_bytes = scratch_bytes,
-            .plain_scratch_arena_bytes = plain_scratch_one_bytes,
-            .mtp_draft_arena_bytes = mtp_draft_one_bytes,
             .drafter_standalone_scratch_bytes = drafter_standalone_scratch,
             .drafter_chained_scratch_bytes = drafter_chained_scratch,
-            .total_gpu_bytes = total_gpu_bytes,
-            .total_load_bytes = total_load_bytes,
         };
     }
 
@@ -2813,8 +2889,8 @@ pub const MetalExecutor = struct {
         // Reuse the single `CheckpointIndex` already built by `planOpen` (`qwen4#72`, zero double header scan).
         const idx = &open_plan.idx;
 
-        const w_arena_bytes = open_plan.weights_arena_bytes;
-        var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));
+        const memory = open_plan.memory;
+        var weights_arena = try ctx.createArena(@intCast(memory.bytes(.weights)));
         errdefer weights_arena.deinit();
         // Wire weights_arena into MTLResidencySet under MemoryLedger's wired_limit BEFORE the
         // first GPU command buffer (`prep_cb`); if the limit refuses, continue unwired and
@@ -2841,7 +2917,7 @@ pub const MetalExecutor = struct {
 
         if (open_plan.resolved_ple_mode == .resident) {
             if (open_plan.ext_ple_index) |*ext_idx| {
-                var pa = try ctx.createArena(@intCast(open_plan.ple_arena_bytes));
+                var pa = try ctx.createArena(@intCast(memory.bytes(.ple_table)));
                 errdefer pa.deinit();
                 var lb_ext: [256]u8 = undefined;
                 const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
@@ -2870,13 +2946,13 @@ pub const MetalExecutor = struct {
                 ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, idx, lbase, null, open_plan.ple_cache_plan);
             }
             const pd = ple_disk_opt.?;
-            if (pd.cacheBytes() != open_plan.ple_cache_bytes) return error.PleCachePlanMismatch;
+            if (pd.cacheBytes() != memory.bytes(.ple_cache)) return error.PleCachePlanMismatch;
             weights.ple_table = null;
             weights.ple_has_table = true;
             weights.ple_table_bytes = open_plan.ple_table_bytes;
             weights.ple_format = pd.format;
             weights.ple_row_bytes = pd.row_bytes;
-            ple_prefetch_buf = try allocator.alloc(u16, @intCast(open_plan.ple_prefetch_bytes / @sizeOf(u16)));
+            ple_prefetch_buf = try allocator.alloc(u16, @intCast(memory.bytes(.ple_read_ahead) / @sizeOf(u16)));
         }
 
         if (ple_ngram_mut) |nh| {
@@ -2905,11 +2981,10 @@ pub const MetalExecutor = struct {
         const df2_layer_shift = open_plan.df2_layer_shift;
         const is_verify_ready = open_plan.verify_ready;
         const state_spec = open_plan.state_spec;
-        const total_state_bytes = open_plan.state_arena_bytes;
         const fast_caps = open_plan.fast_caps;
-        const scratch_bytes = open_plan.scratch_arena_bytes;
+        const scratch_bytes = memory.bytes(.scratch);
 
-        var state_arena = try ctx.createArena(@intCast(total_state_bytes));
+        var state_arena = try ctx.createArena(@intCast(memory.bytes(.slot_state)));
         errdefer state_arena.deinit();
         _ = state_arena.buf.wire();
 
@@ -2965,31 +3040,29 @@ pub const MetalExecutor = struct {
         decode_spec.regime = .decode_batch;
         decode_spec.tokens_in_step = 1;
         _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, decode_spec) catch unreachable;
-        var plain_scratch_arenas: [2]?qs.Arena = .{ null, null };
+        var plain_scratch_arenas: [PLAIN_SCRATCH_ARENAS]?qs.Arena = @splat(null);
         errdefer {
             for (&plain_scratch_arenas) |*pa_opt| {
                 if (pa_opt.*) |*pa| pa.deinit();
             }
         }
         for (&plain_scratch_arenas) |*pa_opt| {
-            var pa = try ctx.createArena(@intCast(open_plan.plain_scratch_arena_bytes));
+            var pa = try ctx.createArena(@intCast(memory.bytes(.plain_scratch) / PLAIN_SCRATCH_ARENAS));
             errdefer pa.deinit();
             _ = pa.buf.wire();
             _ = forward_dataflow.dryRunVerifyScratch(&pa, decode_spec) catch unreachable;
-            if (open_plan.mtp_draft_arena_bytes > 0) {
-                _ = forward_dataflow.dryRunVerifyScratch(&pa, verify8_spec) catch unreachable;
-            }
             pa_opt.* = pa;
         }
-        var mtp_draft_arenas: [2]?qs.Arena = .{ null, null };
+        var mtp_draft_arenas: [MTP_DRAFT_ARENAS]?qs.Arena = @splat(null);
         errdefer {
             for (&mtp_draft_arenas) |*ma_opt| {
                 if (ma_opt.*) |*ma| ma.deinit();
             }
         }
-        if (open_plan.mtp_draft_arena_bytes > 0) {
+        if (memory.bytes(.mtp_draft) > 0) {
+            const mtp_draft_one_bytes = memory.bytes(.mtp_draft) / MTP_DRAFT_ARENAS;
             for (&mtp_draft_arenas) |*ma_opt| {
-                var ma = try ctx.createArena(@intCast(open_plan.mtp_draft_arena_bytes));
+                var ma = try ctx.createArena(@intCast(mtp_draft_one_bytes));
                 errdefer ma.deinit();
                 _ = ma.buf.wire();
                 ma_opt.* = ma;
@@ -3130,38 +3203,6 @@ pub const MetalExecutor = struct {
             if (dflash2_slots.len > 0) allocator.free(dflash2_slots);
         }
 
-        var live_arenas_buf: [9]*const qs.Arena = undefined;
-        var live_arenas_len: usize = 0;
-        live_arenas_buf[live_arenas_len] = &weights_arena;
-        live_arenas_len += 1;
-        if (ple_arena_opt) |*pa| {
-            live_arenas_buf[live_arenas_len] = pa;
-            live_arenas_len += 1;
-        }
-        if (dflash2_opt) |*dw| {
-            if (dw.arena) |*da| {
-                live_arenas_buf[live_arenas_len] = da;
-                live_arenas_len += 1;
-            }
-        }
-        live_arenas_buf[live_arenas_len] = &state_arena;
-        live_arenas_len += 1;
-        live_arenas_buf[live_arenas_len] = &scratch_arena;
-        live_arenas_len += 1;
-        for (&plain_scratch_arenas) |*pa_opt| {
-            if (pa_opt.*) |*pa| {
-                live_arenas_buf[live_arenas_len] = pa;
-                live_arenas_len += 1;
-            }
-        }
-        for (&mtp_draft_arenas) |*ma_opt| {
-            if (ma_opt.*) |*ma| {
-                live_arenas_buf[live_arenas_len] = ma;
-                live_arenas_len += 1;
-            }
-        }
-        const residency_audit = inspectArenaResidency(&ctx, live_arenas_buf[0..live_arenas_len]);
-
         // Load-time GPU prefault + residency flush AFTER every arena exists (`weights_arena`,
         // optional `ple_arena`, optional `dflash2.arena`, `state_arena`, `scratch_arena`).
         //   1. Read-only 1-word-per-16KiB-page GPU touch across `weights_arena`, `ple_arena`,
@@ -3224,6 +3265,57 @@ pub const MetalExecutor = struct {
 
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
         const t_init_done = gpu_step.monotonicNowNs();
+
+        const dflash2_path_owned: ?[]u8 = if (open_plan.df2_path) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (dflash2_path_owned) |p| allocator.free(p);
+        const dflash2_missing_owned: ?[]u8 = if (open_plan.df2_missing_path) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (dflash2_missing_owned) |p| allocator.free(p);
+        const dflash2_unsupported_owned: ?[]u8 = if (open_plan.df2_unsupported_reason) |r| try allocator.dupe(u8, r) else null;
+        errdefer if (dflash2_unsupported_owned) |r| allocator.free(r);
+
+        const exec: MetalExecutor = .{
+            .allocator = allocator,
+            .cfg = resolved_cfg,
+            .active_route = active_route,
+            .context_window = context_window,
+            .prefill_chunk = resolved_chunk,
+            .max_concurrent = max_concurrent,
+            .ctx = ctx,
+            .memory = memory,
+            .weights_arena = weights_arena,
+            .ple_arena = ple_arena_opt,
+            .ple_mode = open_plan.resolved_ple_mode,
+            .ple_disk = ple_disk_opt,
+            .ple_prefetch_buf = ple_prefetch_buf,
+            .ple_emb_dim = ple_emb_dim,
+            .ple_table_bytes = open_plan.ple_table_bytes,
+            .state_arena = state_arena,
+            .scratch_arena = scratch_arena,
+            .plain_scratch_arenas = plain_scratch_arenas,
+            .mtp_draft_arenas = mtp_draft_arenas,
+            .weights = weights,
+            .dflash2 = dflash2_opt,
+            .dflash2_path = dflash2_path_owned,
+            .dflash2_missing_path = dflash2_missing_owned,
+            .dflash2_unsupported_reason = dflash2_unsupported_owned,
+            .dflash2_slots = dflash2_slots,
+            .dflash2_tap_mode = df2_tap_mode,
+            .dflash2_layer_shift = df2_layer_shift,
+            .slot_states = slot_states,
+            .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
+            .last_runtime_compile_count = rt_after_init,
+            .verify_ready = is_verify_ready,
+            .planned_drafter_chained_scratch = open_plan.drafter_chained_scratch_bytes,
+        };
+        const arenas = exec.gpuArenas();
+        // The model must not hold other memory than `load_bytes` promised.
+        if (try arenas.differsFrom(&memory)) |m| {
+            var msg: memory_plan.quickplan.MessageBuffer = undefined;
+            model_weights.Refusal.setOpt(refusal_out, "{s}", .{m.message(&msg)});
+            return error.MemoryPlanMismatch;
+        }
+        const residency_audit = inspectArenaResidency(&exec.ctx, arenas.slice());
+
         const trunk_moe_tag: []const u8 = if (weights.layers.len > 0) @tagName(weights.layers[0].moe.experts) else "none";
         const mtp_moe_tag: []const u8 = if (weights.mtp) |mw_b| switch (mw_b.moe.experts) {
             .hint4l => "hint4l_fast_dec",
@@ -3294,50 +3386,11 @@ pub const MetalExecutor = struct {
                 rt_after_init -| rt_before_load,
                 open_plan.resolved_ple_mode.name(),
                 @as(f64, @floatFromInt(open_plan.ple_table_bytes)) / gib_div,
-                @as(f64, @floatFromInt(open_plan.ple_cache_bytes)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(memory.bytes(.ple_cache))) / (1024.0 * 1024.0),
             },
         );
 
-        const dflash2_path_owned: ?[]u8 = if (open_plan.df2_path) |p| try allocator.dupe(u8, p) else null;
-        errdefer if (dflash2_path_owned) |p| allocator.free(p);
-        const dflash2_missing_owned: ?[]u8 = if (open_plan.df2_missing_path) |p| try allocator.dupe(u8, p) else null;
-        errdefer if (dflash2_missing_owned) |p| allocator.free(p);
-        const dflash2_unsupported_owned: ?[]u8 = if (open_plan.df2_unsupported_reason) |r| try allocator.dupe(u8, r) else null;
-        errdefer if (dflash2_unsupported_owned) |r| allocator.free(r);
-
-        return .{
-            .allocator = allocator,
-            .cfg = resolved_cfg,
-            .active_route = active_route,
-            .context_window = context_window,
-            .prefill_chunk = resolved_chunk,
-            .max_concurrent = max_concurrent,
-            .ctx = ctx,
-            .weights_arena = weights_arena,
-            .ple_arena = ple_arena_opt,
-            .ple_mode = open_plan.resolved_ple_mode,
-            .ple_disk = ple_disk_opt,
-            .ple_prefetch_buf = ple_prefetch_buf,
-            .ple_emb_dim = ple_emb_dim,
-            .ple_table_bytes = open_plan.ple_table_bytes,
-            .state_arena = state_arena,
-            .scratch_arena = scratch_arena,
-            .plain_scratch_arenas = plain_scratch_arenas,
-            .mtp_draft_arenas = mtp_draft_arenas,
-            .weights = weights,
-            .dflash2 = dflash2_opt,
-            .dflash2_path = dflash2_path_owned,
-            .dflash2_missing_path = dflash2_missing_owned,
-            .dflash2_unsupported_reason = dflash2_unsupported_owned,
-            .dflash2_slots = dflash2_slots,
-            .dflash2_tap_mode = df2_tap_mode,
-            .dflash2_layer_shift = df2_layer_shift,
-            .slot_states = slot_states,
-            .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
-            .last_runtime_compile_count = rt_after_init,
-            .verify_ready = is_verify_ready,
-            .planned_drafter_chained_scratch = open_plan.drafter_chained_scratch_bytes,
-        };
+        return exec;
     }
 
     /// Returns the single-owner FC cache handle binding `&self.ctx.pipelines` to this executor's
@@ -3386,22 +3439,21 @@ pub const MetalExecutor = struct {
         return 0;
     }
 
-    /// Total GPU arena bytes actually allocated by `init` across weights, external PLE, slot state,
-    /// scratch, and optional DFlash2 drafter (matches `planOpen.total_gpu_bytes` / `cLoadBytes`, P11).
+    /// Every arena that this executor owns. The list points into `self`.
+    pub fn gpuArenas(self: *const MetalExecutor) GpuArenas {
+        var out: GpuArenas = .{};
+        const info = @typeInfo(MetalExecutor).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            if (comptime arenaCount(T) > 0) out.addAll(comptime arenaPart(name), &@field(self, name));
+        }
+        return out;
+    }
+
+    /// The GPU memory that the arenas really hold, for tests that compare it with the plan (P11).
     pub fn allocatedGpuArenaBytes(self: *const MetalExecutor) u64 {
-        var total: u64 = self.weights_arena.capacity() +
-            self.state_arena.capacity() +
-            self.scratch_arena.capacity();
-        for (self.plain_scratch_arenas) |pa_opt| {
-            if (pa_opt) |pa| total += pa.capacity();
-        }
-        for (self.mtp_draft_arenas) |ma_opt| {
-            if (ma_opt) |ma| total += ma.capacity();
-        }
-        if (self.ple_arena) |pa| total += pa.capacity();
-        if (self.dflash2) |dw| {
-            if (dw.arena) |da| total += da.capacity();
-        }
+        const arenas = self.gpuArenas();
+        var total: u64 = 0;
+        for (arenas.slice()) |a| total += a.capacity();
         return total;
     }
 
@@ -3410,7 +3462,7 @@ pub const MetalExecutor = struct {
         return self.pleCacheBytes() + self.ple_prefetch_buf.len * @sizeOf(u16);
     }
 
-    /// Total fixed-at-load memory across GPU arenas and `pleHostBytes` (matches `OpenPlan.total_load_bytes` / `cLoadBytes`).
+    /// The GPU arenas and `pleHostBytes`, for tests that compare them with `load_bytes`.
     pub fn allocatedLoadBytes(self: *const MetalExecutor) u64 {
         return self.allocatedGpuArenaBytes() + self.pleHostBytes();
     }
@@ -3556,10 +3608,6 @@ pub const MetalExecutor = struct {
         if (new_len == sl.kv_pos) return;
         if (new_len < sl.kv_pos) return error.UnsupportedPartialRewind;
         return error.InvalidRewindLength;
-    }
-
-    pub fn weightsResidentBytes(self: *const MetalExecutor) u64 {
-        return self.weights.resident_bytes;
     }
 
     /// Single source of truth for splitting a prefill-with-logits call into Phase 1A (prefix
@@ -6263,10 +6311,6 @@ pub const MetalExecutor = struct {
             self.discardPendingMtpLazyAll();
             return null;
         }
-        if (self.plain_scratch_arenas[0] == null or self.plain_scratch_arenas[1] == null) {
-            self.discardPendingMtpLazyAll();
-            return null;
-        }
         const vc = &sl.verify_capture.?;
         if (!vc.has_verify_h_stream) {
             self.discardPendingMtpLazyAll();
@@ -6385,10 +6429,10 @@ pub const MetalExecutor = struct {
         const lazy_bufs = &sl.mtp_lazy.?;
         const src_bank = &lazy_bufs.banks[src_bank_idx];
         const cur_bank = &lazy_bufs.banks[cur_bank_idx];
-        const verify_arena: *qs.Arena = if (is_keep)
-            &self.plain_scratch_arenas[cur_bank_idx].?
-        else
-            &self.scratch_arena;
+        // `finishMtpLazyVerify` already awaited the prior `verify_step`, so `self.scratch_arena`
+        // is idle here while `D_N` only holds `mtp_draft_arenas[src_bank_idx]`. Reusing
+        // `self.scratch_arena` avoids inflating `plain_scratch_arenas[2]` beyond `M = 1` (+0 B).
+        const verify_arena: *qs.Arena = &self.scratch_arena;
 
         const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
         const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
@@ -8737,11 +8781,11 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     try testing.expect(planned_w < raw_bytes + 850 * 1024 * 1024 + q2_extra + 16 * 1024 * 1024);
 
     // 2. State arena plan for real ctx=32768, chunk=18432, max_concurrent=1.
-    const budget = kv_cache.estimateSlotBudget(cfg, 32768);
+    const counts = kv_cache.countLayers(cfg);
     const state_spec: SlotStateSpec = .{
         .max_concurrent = 1,
-        .gdn_layers = budget.gdn_layers,
-        .full_attn_layers = budget.full_attn_layers,
+        .gdn_layers = counts.gdn_layers,
+        .full_attn_layers = counts.full_attn_layers,
         .use_gdn_pingpong = true,
         .gdn_state_f32 = cfg.gdn_state_f32,
         .gdn_hv = 32,
@@ -8963,8 +9007,6 @@ test "metal_executor: errdefer enc.end() closes encoder before cb.release() on e
     vt.deviceInitDefault = Trace.deviceInitDefault;
     vt.deviceRelease = Trace.noop1;
     vt.deviceArchName = Trace.archName;
-    if (@hasField(qs.backend.VTable, "captureStart")) vt.captureStart = null;
-    if (@hasField(qs.backend.VTable, "captureStop")) vt.captureStop = null;
     vt.streamCreate = Trace.streamCreate;
     vt.streamRelease = Trace.noop1;
     vt.residencyAdd = null;

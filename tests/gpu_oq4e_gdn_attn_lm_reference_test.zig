@@ -390,6 +390,9 @@ test "oq4e gdn + router: unified F32 gate across M=1..16 / M=17..63 / M>=64, apd
                 prev_cum = v_wy_cum;
                 try std.testing.expect(std.math.isFinite(v_mid));
                 try std.testing.expect(std.math.isFinite(v_wy_cum));
+                // `v_wy_cum` is an F32 cumulative prefix sum across rows (magnitude ~100 after row 3
+                // apd=100), so adjacent-row differences `v_wy_cum - prev_cum` incur ~1e-5 F32
+                // cancellation vs direct step `v_mid` (row 0 above is already checked 0-ULP bit-exact).
                 try std.testing.expect(@abs(v_mid - v_wy_step) <= 1e-4);
             }
             // Row 3, head 0: apd = 60 + 40 = 100.0, a_log = 0.0 -> g = -100.0 exact!

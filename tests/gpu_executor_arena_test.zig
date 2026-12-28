@@ -39,11 +39,11 @@ test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HIN
         .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
     };
-    const budget = kv_cache.estimateSlotBudget(cfg, 32768);
+    const counts = kv_cache.countLayers(cfg);
     const state_spec: metal_executor.SlotStateSpec = .{
         .max_concurrent = 1,
-        .gdn_layers = budget.gdn_layers,
-        .full_attn_layers = budget.full_attn_layers,
+        .gdn_layers = counts.gdn_layers,
+        .full_attn_layers = counts.full_attn_layers,
         .use_gdn_pingpong = true,
         .gdn_state_f32 = cfg.gdn_state_f32,
         .gdn_hv = 32,

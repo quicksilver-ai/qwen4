@@ -17,13 +17,11 @@ const route = @import("../route.zig");
 pub fn validateAndSummarizeRoute(
     active: route.ActiveRoute,
     cfg: config.Config,
-    context_window: u32,
-    memory_budget_bytes: u64,
 ) types.ValidationError!types.RouteManifestSummary {
     return switch (active) {
-        .hint8 => hint8.validateAndSummarize(cfg, context_window, memory_budget_bytes),
-        .oq4e => oq4e.validateAndSummarize(cfg, context_window, memory_budget_bytes),
-        .rdna_gguf => rdna.validateAndSummarize(cfg, context_window, memory_budget_bytes),
+        .hint8 => hint8.validateAndSummarize(cfg),
+        .oq4e => oq4e.validateAndSummarize(cfg),
+        .rdna_gguf => rdna.validateAndSummarize(cfg),
     };
 }
 
