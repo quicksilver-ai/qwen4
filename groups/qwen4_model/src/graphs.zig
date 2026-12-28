@@ -63,6 +63,13 @@ const CONSTRAINTS_10: c.OperandConstraints = .{
     .max_buffers = 10,
 };
 
+const CONSTRAINTS_12: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 12,
+};
+
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_F16: c.ValueType = .{ .dtype = .float16 };
@@ -4716,6 +4723,363 @@ pub const graph_qwen4_cast_bf16_to_f16: tree.Graph = .{
     },
 };
 
+// ── 26. Device-Position oQ4e MTP Q/K Prep + MRoPE + KV Append (1 graph) ──────
+
+pub const node_mtp_oq4e_prep_qk_dyn_loader: tree.KernelNode = tree.KernelNode.init(
+    "mtp_oq4e_prep_qk_dyn_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_proj", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "k_proj", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "v_proj", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "q_scale", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            .{ .name = "k_scale", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            .{ .name = "inv_freq", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            .{ .name = "pos_dev", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MtpOq4ePrepQkDynLoader",
+        .cpp_header = "qwen4_model/mtp_oq4e_prep_qk.qkh.hpp",
+    },
+    makeRefFn("mtp_oq4e_prep_qk_dyn_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qwen4_mtp_oq4e_prep_qk_dyn_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_mtp_oq4e_prep_qk_dyn_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &MTP_OQ4E_PREP_QK_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "MtpOq4ePrepQkCore",
+                .cpp_header = "qwen4_model/mtp_oq4e_prep_qk.qkh.hpp",
+            },
+            CONSTRAINTS_12,
+            656,
+            makeRefFn("mtp_oq4e_prep_qk_dyn_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_mtp_oq4e_prep_qk_dyn_loader, .store = &node_mtp_oq4e_prep_qk_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_12,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_12,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+// ── 27. Greedy Speculative Verdict + Lazy MTP Metadata (`MtpLazyVerdictCore`) ─
+
+pub const node_mtp_lazy_verdict_loader: tree.KernelNode = tree.KernelNode.init(
+    "mtp_lazy_verdict_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "verify_argmax", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "draft_ids_in", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "verify_nonfinite", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "eos_ids", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MtpLazyVerdictLoader",
+        .cpp_header = "qwen4_model/mtp_lazy_verdict.qkh.hpp",
+    },
+    makeRefFn("mtp_lazy_verdict_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_mtp_lazy_verdict_ancb_store: tree.KernelNode = tree.KernelNode.init(
+    "mtp_lazy_verdict_ancb_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_ancb", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MtpLazyVerdictAncbStore",
+        .cpp_header = "qwen4_model/mtp_lazy_verdict.qkh.hpp",
+    },
+    makeRefFn("mtp_lazy_verdict_ancb_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_mtp_lazy_verdict_store: tree.KernelNode = tree.KernelNode.init(
+    "mtp_lazy_verdict_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_next_draft_ids", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "out_ctrl", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "out_gids", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "out_vflags", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MtpLazyVerdictStore",
+        .cpp_header = "qwen4_model/mtp_lazy_verdict.qkh.hpp",
+    },
+    makeRefFn("mtp_lazy_verdict_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_mtp_lazy_verdict_ancb_store,
+);
+
+const MTP_LAZY_VERDICT_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "active_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "d_next", .spec = .scalar_u32, .required = true },
+    .{ .name = "p0", .spec = .scalar_u32, .required = true },
+    .{ .name = "pos_base", .spec = .scalar_u32, .required = true },
+    .{ .name = "n_htail", .spec = .scalar_u32, .required = true },
+    .{ .name = "n_extra_max", .spec = .scalar_u32, .required = true },
+    .{ .name = "n_eos", .spec = .scalar_u32, .required = true },
+    .{ .name = "vocab_size", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_mtp_lazy_verdict: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_mtp_lazy_verdict",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &MTP_LAZY_VERDICT_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "MtpLazyVerdictCore",
+                .cpp_header = "qwen4_model/mtp_lazy_verdict.qkh.hpp",
+            },
+            CONSTRAINTS_10,
+            0,
+            makeRefFn("mtp_lazy_verdict_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_mtp_lazy_verdict_loader, .store = &node_mtp_lazy_verdict_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{ .{ .in = VT_I32, .out = VT_I32 }, .{ .in = VT_I32, .out = VT_U32 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+// ── 28. Fused QSA Indexer Q RMSNorm + Device-Position NeoX RoPE (1 graph) ───
+
+pub const node_qsa_q_norm_rope_dev_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_q_norm_rope_dev_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "pos_dev", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Qwen4QsaQNormRopeDevLoader",
+        .cpp_header = "qwen4_model/qsa_q_norm_rope_dev.qkh.hpp",
+    },
+    makeRefFn("qsa_q_norm_rope_dev_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_q_norm_rope_dev_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_q_norm_rope_dev_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Qwen4QsaQNormRopeDevStore",
+        .cpp_header = "qwen4_model/qsa_q_norm_rope_dev.qkh.hpp",
+    },
+    makeRefFn("qsa_q_norm_rope_dev_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const QSA_Q_NORM_ROPE_DEV_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "norm_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+    .{ .name = "n_heads", .spec = .scalar_u32, .required = true },
+    .{ .name = "pos_delta", .spec = .scalar_u32, .required = true },
+    .{ .name = "rope_dims", .spec = .scalar_u32, .required = true },
+    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+    .{ .name = "log2_base_bits", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_qsa_q_norm_rope_dev_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_qsa_q_norm_rope_dev_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &QSA_Q_NORM_ROPE_DEV_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Qwen4QsaQNormRopeDevCore",
+                .cpp_header = "qwen4_model/qsa_q_norm_rope_dev.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("qsa_q_norm_rope_dev_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_q_norm_rope_dev_loader, .store = &node_qsa_q_norm_rope_dev_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -4750,9 +5114,12 @@ pub const DenseSdpaTreeD256Params = params.HostParamsType(graph_qwen4_dense_sdpa
 pub const Q6G64ToQ2G64Params = params.HostParamsType(graph_qwen4_q6_g64_to_q2_g64.single);
 pub const Q2Top32RerankQ6G64Params = params.HostParamsType(graph_qwen4_q2_top32_rerank_q6_g64.single);
 pub const MtpOq4ePrepQkParams = params.HostParamsType(graph_qwen4_mtp_oq4e_prep_qk_bf16.single);
+pub const MtpOq4ePrepQkDynParams = params.HostParamsType(graph_qwen4_mtp_oq4e_prep_qk_dyn_bf16.single);
 pub const CastBf16ToF16Params = params.HostParamsType(graph_qwen4_cast_bf16_to_f16.single);
+pub const MtpLazyVerdictParams = params.HostParamsType(graph_qwen4_mtp_lazy_verdict.single);
+pub const QsaQNormRopeDevParams = params.HostParamsType(graph_qwen4_qsa_q_norm_rope_dev_bf16.single);
 
-// ── Complete Graph Catalog (49 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (53 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -4804,7 +5171,10 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_q6_g64_to_q2_g64, .math_mode = "precise" },
     .{ .graph = graph_qwen4_q2_top32_rerank_q6_g64, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_mtp_oq4e_prep_qk_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qwen4_mtp_oq4e_prep_qk_dyn_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_cast_bf16_to_f16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qwen4_mtp_lazy_verdict, .math_mode = "precise" },
+    .{ .graph = graph_qwen4_qsa_q_norm_rope_dev_bf16, .math_mode = "mlx_safe" },
 };
 
 comptime {
@@ -4843,5 +5213,8 @@ comptime {
     if (@sizeOf(Q6G64ToQ2G64Params) != 8) @compileError("Q6G64ToQ2G64Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(Q2Top32RerankQ6G64Params) != 16) @compileError("Q2Top32RerankQ6G64Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(MtpOq4ePrepQkParams) != 20) @compileError("MtpOq4ePrepQkParams must be 5 u32 words (20 bytes)");
+    if (@sizeOf(MtpOq4ePrepQkDynParams) != 20) @compileError("MtpOq4ePrepQkDynParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(CastBf16ToF16Params) != 4) @compileError("CastBf16ToF16Params must be 1 u32 word (4 bytes)");
+    if (@sizeOf(MtpLazyVerdictParams) != 32) @compileError("MtpLazyVerdictParams must be 8 u32 words (32 bytes)");
+    if (@sizeOf(QsaQNormRopeDevParams) != 20) @compileError("QsaQNormRopeDevParams must be 5 u32 words (20 bytes)");
 }

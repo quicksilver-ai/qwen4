@@ -2225,6 +2225,78 @@ pub fn commitAndDraftVerifyNextMtp(
     return Verdict.ok;
 }
 
+/// Pipelined sparse oQ4e 1-round-ahead lazy MTP pre-draft entry point.
+/// Falls back cleanly to `commitAndDraftVerifyNextMtp` when not sparse-eligible.
+pub fn commitAndDraftVerifyNextMtpLazy(
+    model: *anyopaque,
+    slot: u32,
+    accepted: u32,
+    verified_tokens: []const u32,
+    accepted_path: []const u32,
+    next_root_token: u32,
+    next_max_draft: u32,
+    eos_ids: []const u32,
+    allow_lazy_predraft: bool,
+    out_next_draft: []u32,
+    out_next_verify_argmax: []u32,
+    out_next_n_draft: *u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const delta: u32 = accepted + 1;
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const cap = @min(next_max_draft, gpu.maxDraftTokens());
+    gpu.validateCommitAndDraftVerifyNextMtp(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        cap,
+        out_next_draft.len,
+        out_next_verify_argmax.len,
+    ) catch |err| return verdictFromPreGpuError(err);
+    h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const res = gpu.commitAndDraftVerifyNextMtpLazy(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        next_root_token,
+        cap,
+        eos_ids,
+        allow_lazy_predraft,
+        out_next_draft,
+        out_next_verify_argmax,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal commitAndDraftVerifyNextMtpLazy failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    out_next_n_draft.* = res.n_draft;
+    _ = h.engine.commitStep(slot, delta) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+/// Drains and discards any in-flight lazy MTP pre-draft on `slot` (mandatory before every exit).
+pub fn discardPendingMtpLazyForSlot(model: *anyopaque, slot: u32) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| g.discardPendingMtpLazyForSlot(slot);
+}
+
+/// Cumulative lazy MTP pre-draft counters on this model handle.
+pub fn mtpLazyStats(model: *anyopaque) metal_exec.MetalExecutor.MtpLazyStats {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.mtpLazyStats();
+    return .{ .built = 0, .kept = 0, .boundary_refused = 0 };
+}
+
 fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const snap = h.mem_snap.read();

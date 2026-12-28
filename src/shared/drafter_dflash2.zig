@@ -1887,6 +1887,40 @@ pub fn encodeDraftSelectorHead(
     out_probs_f32: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
 ) DFlash2Error!void {
+    return encodeDraftSelectorHeadWithConfig(
+        dev,
+        pcache,
+        enc,
+        sc,
+        weights,
+        w,
+        trunk_cfg,
+        draft_ids_gpu,
+        h_draft,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        configuredSelector(),
+    );
+}
+
+pub fn encodeDraftSelectorHeadWithConfig(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    draft_ids_gpu: qs.Tensor,
+    h_draft: qs.Tensor,
+    q_len: u32,
+    out_cands_i32: qs.Tensor,
+    out_probs_f32: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
+) DFlash2Error!void {
     const sel = w.selector orelse return error.UnsupportedDFlash2Geometry;
     if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
     const cfg = &w.config;
@@ -1961,7 +1995,7 @@ pub fn encodeDraftSelectorHead(
             .r = n_draft,
             .k_sel = k_sel,
             .vocab_size = trunk_cfg.vocab_size,
-            .true_mass = configuredSelector().calib.true_mass,
+            .true_mass = selector_cfg.calib.true_mass,
         },
         cands_1d,
         unary_1d,
@@ -1990,6 +2024,46 @@ pub fn encodeDraftSelector(
     out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
     out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
     nonfinite_flag: ?qs.Tensor,
+) DFlash2Error!void {
+    return encodeDraftSelectorWithConfig(
+        dev,
+        pcache,
+        enc,
+        sc,
+        host_q_pos,
+        host_attn_meta,
+        attn_plan,
+        weights,
+        w,
+        trunk_cfg,
+        slot,
+        draft_ids_gpu,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        configuredSelector(),
+    );
+}
+
+pub fn encodeDraftSelectorWithConfig(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    host_q_pos: qs.Tensor,
+    host_attn_meta: qs.Tensor,
+    attn_plan: DraftAttnPlan,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    slot: *const DFlash2SlotState,
+    draft_ids_gpu: qs.Tensor, // [q_len] i32: row 0 = anchor, rows 1..q_len-1 = mask_token_id
+    q_len: u32,
+    out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
+    out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
 ) DFlash2Error!void {
     if (w.selector == null) return error.UnsupportedDFlash2Geometry;
     if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
@@ -2023,7 +2097,7 @@ pub fn encodeDraftSelector(
         normed_out,
     );
 
-    try encodeDraftSelectorHead(
+    try encodeDraftSelectorHeadWithConfig(
         dev,
         pcache,
         enc,
@@ -2037,6 +2111,7 @@ pub fn encodeDraftSelector(
         out_cands_i32,
         out_probs_f32,
         nonfinite_flag,
+        selector_cfg,
     );
 }
 
