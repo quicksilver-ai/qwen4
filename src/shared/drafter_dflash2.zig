@@ -63,14 +63,23 @@ pub fn configuredQ4() bool {
     return true;
 }
 
+var g_dflash2_max_draft_env: std.atomic.Value(u32) = .init(0); // 0=unset, 1=absent/zero, >=2 => parsed + 1
+
 /// Configured max draft tokens per DFlash2 round (`MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT`, clamped `1..MAX_DRAFT_TOKENS`).
 pub fn configuredMaxDraft(default_drafts: u32) u32 {
     const def_clamped = @max(@as(u32, 1), @min(default_drafts, spec_decode.MAX_DRAFT_TOKENS));
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT") orelse return def_clamped;
-    const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    const parsed = std.fmt.parseInt(u32, val, 10) catch return def_clamped;
-    if (parsed == 0) return def_clamped;
-    return @max(@as(u32, 1), @min(parsed, spec_decode.MAX_DRAFT_TOKENS));
+    var cached = g_dflash2_max_draft_env.load(.monotonic);
+    if (cached == 0) {
+        cached = blk: {
+            const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_MAX_DRAFT") orelse break :blk 1;
+            const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            const parsed = std.fmt.parseInt(u32, val, 10) catch break :blk 1;
+            if (parsed == 0) break :blk 1;
+            break :blk @max(@as(u32, 1), @min(parsed, spec_decode.MAX_DRAFT_TOKENS)) + 1;
+        };
+        g_dflash2_max_draft_env.store(cached, .monotonic);
+    }
+    return if (cached == 1) def_clamped else cached - 1;
 }
 
 pub const SelectorConfig = struct {
@@ -104,23 +113,35 @@ fn parseEnvF32Clamped(name: [*:0]const u8, default_val: f32, min_val: f32, max_v
     return std.math.clamp(parsed, min_val, max_val);
 }
 
+var g_selector_cfg_state: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=initing, 2=ready
+var g_selector_cfg_cached: SelectorConfig = .{};
+
 /// Parses DFlash2 candidate-selector & best-first EV tree configuration from `MLX_SERVE_QWEN4_DFLASH2_*`
-/// environment variables (100% compatible with `qwen4_hint4l.env`).
+/// environment variables (100% compatible with `qwen4_hint4l.env`), cached once per process.
 pub fn configuredSelector() SelectorConfig {
-    return .{
-        .budget = .{
-            .max_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 8, 2, MAX_BLOCK_SIZE)),
-            .max_children = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_MAX_CH", 3, 1, MAX_BLOCK_SIZE)),
-            .min_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W", 3, 2, MAX_BLOCK_SIZE)),
-            .step_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_STEP_MS", 1.40, 0.0, 40.0),
-            .base_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_BASE_MS", 7.5, 1.0, 40.0),
-        },
-        .calib = .{
-            .slope = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_SLOPE", 1.0, 0.1, 2.0),
-            .decay = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_DECAY", 1.0, 0.1, 1.2),
-            .true_mass = parseEnvBool("MLX_SERVE_QWEN4_DFLASH2_TRUE_MASS", false),
-        },
-    };
+    if (g_selector_cfg_state.load(.acquire) == 2) return g_selector_cfg_cached;
+    if (g_selector_cfg_state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+        g_selector_cfg_cached = .{
+            .budget = .{
+                .max_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 8, 2, MAX_BLOCK_SIZE)),
+                .max_children = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_MAX_CH", 3, 1, MAX_BLOCK_SIZE)),
+                .min_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W", 3, 2, MAX_BLOCK_SIZE)),
+                .step_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_STEP_MS", 1.40, 0.0, 40.0),
+                .base_cost_ms = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_EV_BASE_MS", 7.5, 1.0, 40.0),
+            },
+            .calib = .{
+                .slope = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_SLOPE", 1.0, 0.1, 2.0),
+                .decay = parseEnvF32Clamped("MLX_SERVE_QWEN4_DFLASH2_CALIB_DECAY", 1.0, 0.1, 1.2),
+                .true_mass = parseEnvBool("MLX_SERVE_QWEN4_DFLASH2_TRUE_MASS", false),
+            },
+        };
+        g_selector_cfg_state.store(2, .release);
+        return g_selector_cfg_cached;
+    }
+    while (g_selector_cfg_state.load(.acquire) != 2) {
+        std.atomic.spinLoopHint();
+    }
+    return g_selector_cfg_cached;
 }
 
 /// Returns true iff `w` carries `candidate_selector` weights.

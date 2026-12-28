@@ -1150,10 +1150,14 @@ pub fn buildSlotStatesWithSink(
             kt.* = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
         }
         var ple_cs: ?qs.Tensor = null;
+        var ple_cs_alt: ?qs.Tensor = null;
         if (spec.has_ple_layer) {
             const pcs = try sink.allocTensor(&.{ 1, @intCast(spec.ple_state_len), @intCast(spec.ple_c_tot) }, .bfloat16);
             if (!sink.isPlan()) @memset(pcs.hostSlice(u16).?, 0);
             ple_cs = pcs;
+            const pcs_alt = try sink.allocTensor(&.{ 1, @intCast(spec.ple_state_len), @intCast(spec.ple_c_tot) }, .bfloat16);
+            if (!sink.isPlan()) @memset(pcs_alt.hostSlice(u16).?, 0);
+            ple_cs_alt = pcs_alt;
         }
         const logits_t = try sink.allocTensor(&.{ @intCast(MAX_STEP_TOKENS), @intCast(spec.vocab_size) }, .float32);
         if (!sink.isPlan()) @memset(logits_t.hostSlice(f32).?, 0.0);
@@ -1339,6 +1343,8 @@ pub fn buildSlotStatesWithSink(
             .qsa_k_tail_lens = qsa_tail_lens,
             .qsa_nb_cached = qsa_nb_arr,
             .ple_conv_state = ple_cs,
+            .ple_conv_state_alt = ple_cs_alt,
+            .ple_conv_buf_idx = 0,
             .ple_conv_valid = false,
             .ple_prev_toks = @splat(0),
             .ple_prev_valid = false,
@@ -3373,6 +3379,7 @@ pub const MetalExecutor = struct {
         // zero-fill avoids multi-millisecond host memset stalls on every request.
         sl.resetQsaCursors();
         if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
+        sl.ple_conv_buf_idx = 0;
         sl.ple_conv_valid = false;
         sl.ple_prev_toks = @splat(0);
         sl.ple_prev_valid = false;
@@ -4255,6 +4262,7 @@ pub const MetalExecutor = struct {
 
         var step = try gpu_step.StepScope.begin(&self.ctx, plain_scratch);
         step.track_inflight = self.willLogStepTiming(1);
+        step.disable_async_flush = true;
         errdefer step.abort();
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
@@ -5463,9 +5471,7 @@ pub const MetalExecutor = struct {
         );
 
         const do_verify_prof = blk_vp: {
-            const raw = std.c.getenv("MLX_SERVE_QWEN4_VERIFY_PROFILE") orelse break :blk_vp false;
-            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk_vp false;
+            if (!verifyProfileEnabled()) break :blk_vp false;
             const c = self.verify_profile_calls;
             self.verify_profile_calls +%= 1;
             break :blk_vp (c >= 3 and c < 13);
@@ -5939,14 +5945,33 @@ pub const MetalExecutor = struct {
         out_verify_argmax: []u32,
     };
 
-    const CommitProfileMode = enum { off, summary, phases };
+    const CommitProfileMode = enum(u8) { off = 1, summary = 2, phases = 3 };
+
+    var g_verify_profile_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+    var g_commit_profile_mode: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=summary, 3=phases
+
+    fn verifyProfileEnabled() bool {
+        const cached = g_verify_profile_flag.load(.monotonic);
+        if (cached != 0) return cached == 2;
+        const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_VERIFY_PROFILE")) |raw| blk: {
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            break :blk s.len > 0 and !std.mem.eql(u8, s, "0");
+        } else false;
+        g_verify_profile_flag.store(if (enabled) 2 else 1, .monotonic);
+        return enabled;
+    }
 
     fn commitProfileMode() CommitProfileMode {
-        const raw = std.c.getenv("MLX_SERVE_QWEN4_COMMIT_PROFILE") orelse return .off;
-        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (val.len == 0 or std.mem.eql(u8, val, "0")) return .off;
-        if (std.mem.eql(u8, val, "summary")) return .summary;
-        return .phases;
+        const cached = g_commit_profile_mode.load(.monotonic);
+        if (cached != 0) return @enumFromInt(cached);
+        const mode: CommitProfileMode = if (std.c.getenv("MLX_SERVE_QWEN4_COMMIT_PROFILE")) |raw| blk: {
+            const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (val.len == 0 or std.mem.eql(u8, val, "0")) break :blk .off;
+            if (std.mem.eql(u8, val, "summary")) break :blk .summary;
+            break :blk .phases;
+        } else .off;
+        g_commit_profile_mode.store(@intFromEnum(mode), .monotonic);
+        return mode;
     }
 
     const PhaseSplitTiming = struct {
@@ -6035,7 +6060,7 @@ pub const MetalExecutor = struct {
         }
         var ple_rows_t_opt: ?qs.Tensor = null;
         if (!is_seq_prefix) {
-            if (sl.ple_conv_state) |pcs| {
+            if (sl.activePleConvState()) |pcs| {
                 if (vc.ple_conv_cat != null) {
                     const state_len: usize = @intCast(pcs.shape[1]);
                     const ple_rows_t = try scratch.allocTensor(&.{@intCast(state_len)}, .int32);
@@ -6117,7 +6142,7 @@ pub const MetalExecutor = struct {
             if (rem > 0) any_qsa_rem = true;
             n_full += 1;
         }
-        const ple_conv_will_commit = (sl.ple_conv_state != null and vc.ple_conv_cat != null);
+        const ple_conv_will_commit = (sl.activePleConvState() != null and vc.ple_conv_cat != null);
 
         var staged_next_opt: ?StagedNextDraft = null;
         var staged_next_mtp_opt: ?StagedNextMtpDraft = null;
@@ -6499,7 +6524,7 @@ pub const MetalExecutor = struct {
 
         // 3. PLE rolling conv state (Layer 1) concurrently in Wave 1 (1 dispatch for both linear & branching!).
         var ple_conv_committed = false;
-        if (sl.ple_conv_state) |pcs| {
+        if (sl.activePleConvState()) |pcs| {
             if (vc.ple_conv_cat) |pcat| {
                 const state_len: usize = @intCast(pcs.shape[1]);
                 const c_tot: usize = @intCast(pcs.shape[2]);

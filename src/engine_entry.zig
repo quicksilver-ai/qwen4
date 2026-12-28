@@ -1920,9 +1920,17 @@ pub const Qwen4EngineRuntime = struct {
                     var copy_rounds: u64 = 0;
                     var spec_rounds: u64 = 0;
                     const trace_rounds = blk_tr: {
-                        const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_ROUND_TRACE") orelse break :blk_tr false;
-                        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-                        break :blk_tr s.len > 0 and !std.mem.eql(u8, s, "0");
+                        const S = struct {
+                            var flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+                        };
+                        const tr_cached = S.flag.load(.monotonic);
+                        if (tr_cached != 0) break :blk_tr tr_cached == 2;
+                        const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_ROUND_TRACE")) |raw| blk_parse: {
+                            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                            break :blk_parse s.len > 0 and !std.mem.eql(u8, s, "0");
+                        } else false;
+                        S.flag.store(if (enabled) 2 else 1, .monotonic);
+                        break :blk_tr enabled;
                     };
                     var forced_toks: std.ArrayList(u32) = .empty;
                     defer forced_toks.deinit(self.allocator);
