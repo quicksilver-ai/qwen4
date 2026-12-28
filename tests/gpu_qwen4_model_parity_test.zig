@@ -12497,6 +12497,13 @@ test "qwen4 quicksilver#1627 GPU E2E: a model opened after another one was close
         run.mu.unlock(io);
         try std.testing.expectEqual(qwen4.engine_entry.Reason.length, run.reason);
         try std.testing.expectEqual(@as(usize, N), run.len);
+        // The slot is freed after the finish event, and until then it counts as active memory.
+        var status: qwen4.engine_entry.Status = .{};
+        while (true) {
+            eng.status.?(h, &status);
+            if (status.running == 0) break;
+            try std.Thread.yield();
+        }
         eng.memory.?(h, &run.mem);
         try std.testing.expect(run.mem.active > 0);
     }
