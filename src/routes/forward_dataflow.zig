@@ -1782,6 +1782,7 @@ pub fn encodeQsaScoreSelectTiledBf16Fallback(
 /// Minimum token count for transient per-layer HINT4L -> INT8 unpack (`MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M=512`).
 /// Below 512 tokens, packed 4-bit HINT4L decode (`M <= 3`) or direct 4-bit HINT4L W4A16 MoE (`4 <= M < 512`)
 /// avoids unpacking all 256 experts x 40 layers (~30.72 GiB writes) on short prompts like `s66`.
+/// The variable is for tests: above 512, a step of 512 rows or more has no `lin_rot` buffer and takes a slower path.
 pub const HINT4L_UNPACK_MIN_M: u32 = 512;
 
 /// Per-executor snapshot of HINT4L MoE unpack / inline-kernel thresholds (read once in
@@ -3636,6 +3637,28 @@ fn isServedUnifiedRouterDims(cfg: config.Config) bool {
         cfg.num_experts_per_tok == turbonax_nax_int8.moe_unified.TOPK;
 }
 
+/// Says why the unified MoE kernels cannot run the experts of a HINT4L or HINT8 pack, or null. It looks only at the
+/// pack, so `planOpen` refuses with it before any weight is read, and every step asks it again.
+/// A HINT8 pack of another size than the served one has other kernels, so it has no fault here.
+pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config.Config, sh_inter: i32) ?[]const u8 {
+    switch (moe.experts) {
+        .bf16, .q4_g64 => return null,
+        .hint8 => if (!isServedUnifiedRouterDims(cfg)) return null,
+        .hint4l => |e| {
+            if (!isServedUnifiedRouterDims(cfg)) return "HINT4L experts need hidden_size 2048, num_experts 256 and num_experts_per_tok 8";
+            if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4L experts are missing";
+        },
+    }
+    if (moe.router != .bf16) return "mlp.gate must be BF16";
+    if (moe.shared_expert_gate != .bf16 or moe.shared_expert_gate.bf16.dtype != .bfloat16) return "mlp.shared_expert_gate must be BF16";
+    if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return "the projections of mlp.shared_expert must be INT8";
+    if (cfg.moe_intermediate_size == 0 or cfg.moe_intermediate_size % 256 != 0 or cfg.moe_intermediate_size > 16384)
+        return "moe_intermediate_size must be a multiple of 256, at most 16384";
+    if (sh_inter <= 0 or @mod(sh_inter, 256) != 0 or sh_inter > 16384)
+        return "the inner size of mlp.shared_expert must be a multiple of 256, at most 16384";
+    return null;
+}
+
 /// Single-owner unified MoE pack resolver + fail-closed validator used by BOTH `encodeMoeM1Impl`
 /// and `encodeBlockMoe`.
 ///
@@ -3670,26 +3693,7 @@ pub fn resolveValidatedUnifiedMoePack(
             if (ctx.r_scores_dtype != .bfloat16 or ctx.r_sg_dtype != .bfloat16) {
                 return error.UnifiedMoePreconditionFailed;
             }
-            if (pack == .hint4l) {
-                const e4 = moe.experts.hint4l;
-                if (e4.gu_s_enb == null or e4.dn_s_enb == null) return error.UnifiedMoePreconditionFailed;
-            }
-            if (moe.router != .bf16) return error.UnifiedMoePreconditionFailed;
-            if (moe.shared_expert_gate != .bf16 or moe.shared_expert_gate.bf16.dtype != .bfloat16) {
-                return error.UnifiedMoePreconditionFailed;
-            }
-            if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) {
-                return error.UnifiedMoePreconditionFailed;
-            }
-            if (!isServedUnifiedRouterDims(cfg)) {
-                return error.UnifiedMoePreconditionFailed;
-            }
-            if (cfg.moe_intermediate_size == 0 or (cfg.moe_intermediate_size % 256) != 0 or cfg.moe_intermediate_size > 16384) {
-                return error.UnifiedMoePreconditionFailed;
-            }
-            if (sh_inter <= 0 or @mod(sh_inter, 256) != 0 or sh_inter > 16384) {
-                return error.UnifiedMoePreconditionFailed;
-            }
+            if (unifiedMoePackFault(moe, cfg, sh_inter) != null) return error.UnifiedMoePreconditionFailed;
             if (moeUnifiedPack(moe, cfg, m_u32, sh_inter) != pack) {
                 return error.UnifiedMoePreconditionFailed;
             }
@@ -3761,6 +3765,7 @@ fn encodeMoeUnifiedM1Core(
     cfg: config.Config,
     sh_inter: u32,
     x_in: qs.Tensor,
+    r_logits: ?qs.Tensor,
     inds: qs.Tensor,
     scores: qs.Tensor,
     gate: qs.Tensor,
@@ -3776,21 +3781,41 @@ fn encodeMoeUnifiedM1Core(
             const e8 = moe.experts.hint8;
             const sgu = moe.shared_gate_up.?.hint8;
             const sdn = moe.shared_down.hint8;
-            _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
-                .pack = .hint8,
-                .k_dim = k_dim,
-                .inter = inter,
-                .ns = sh_inter,
-                .e_dim = e_dim,
-                .x_in = x_in,
-                .inds = inds,
-                .w_q = e8.gu_w,
-                .w_s = e8.gu_s,
-                .w_sgu = sgu.w_q,
-                .ws_sgu = sgu.w_s,
-                .sw_scratch_f32 = sw_scratch_f32.?,
-                .act_out = act_out,
-            });
+            if (r_logits) |rl| {
+                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, .{
+                    .pack = .hint8,
+                    .k_dim = k_dim,
+                    .inter = inter,
+                    .ns = sh_inter,
+                    .e_dim = e_dim,
+                    .x_in = x_in,
+                    .r_logits = rl,
+                    .inds = inds,
+                    .scores = scores,
+                    .w_q = e8.gu_w,
+                    .w_s = e8.gu_s,
+                    .w_sgu = sgu.w_q,
+                    .ws_sgu = sgu.w_s,
+                    .sw_scratch_f32 = sw_scratch_f32.?,
+                    .act_out = act_out,
+                });
+            } else {
+                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
+                    .pack = .hint8,
+                    .k_dim = k_dim,
+                    .inter = inter,
+                    .ns = sh_inter,
+                    .e_dim = e_dim,
+                    .x_in = x_in,
+                    .inds = inds,
+                    .w_q = e8.gu_w,
+                    .w_s = e8.gu_s,
+                    .w_sgu = sgu.w_q,
+                    .ws_sgu = sgu.w_s,
+                    .sw_scratch_f32 = sw_scratch_f32.?,
+                    .act_out = act_out,
+                });
+            }
             enc.memoryBarrierBuffers();
             _ = try fc_dispatch.encodeMoeUnifiedDecodeS2(dev, pcache, enc, .{
                 .pack = .hint8,
@@ -3813,22 +3838,43 @@ fn encodeMoeUnifiedM1Core(
             const e4 = moe.experts.hint4l;
             const sgu = moe.shared_gate_up.?.hint8;
             const sdn = moe.shared_down.hint8;
-            _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
-                .pack = .hint4l,
-                .k_dim = k_dim,
-                .inter = inter,
-                .ns = sh_inter,
-                .e_dim = e_dim,
-                .x_in = x_in,
-                .inds = inds,
-                .w_q = e4.gu_w,
-                .w_ms = e4.gu_m,
-                .w_s = e4.gu_s_enb.?,
-                .w_sgu = sgu.w_q,
-                .ws_sgu = sgu.w_s,
-                .sw_scratch_f32 = sw_scratch_f32.?,
-                .act_out = act_out,
-            });
+            if (r_logits) |rl| {
+                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, .{
+                    .pack = .hint4l,
+                    .k_dim = k_dim,
+                    .inter = inter,
+                    .ns = sh_inter,
+                    .e_dim = e_dim,
+                    .x_in = x_in,
+                    .r_logits = rl,
+                    .inds = inds,
+                    .scores = scores,
+                    .w_q = e4.gu_w,
+                    .w_ms = e4.gu_m,
+                    .w_s = e4.gu_s_enb.?,
+                    .w_sgu = sgu.w_q,
+                    .ws_sgu = sgu.w_s,
+                    .sw_scratch_f32 = sw_scratch_f32.?,
+                    .act_out = act_out,
+                });
+            } else {
+                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
+                    .pack = .hint4l,
+                    .k_dim = k_dim,
+                    .inter = inter,
+                    .ns = sh_inter,
+                    .e_dim = e_dim,
+                    .x_in = x_in,
+                    .inds = inds,
+                    .w_q = e4.gu_w,
+                    .w_ms = e4.gu_m,
+                    .w_s = e4.gu_s_enb.?,
+                    .w_sgu = sgu.w_q,
+                    .ws_sgu = sgu.w_s,
+                    .sw_scratch_f32 = sw_scratch_f32.?,
+                    .act_out = act_out,
+                });
+            }
             enc.memoryBarrierBuffers();
             _ = try fc_dispatch.encodeMoeUnifiedDecodeS2(dev, pcache, enc, .{
                 .pack = .hint4l,
@@ -3854,29 +3900,57 @@ fn encodeMoeUnifiedM1Core(
             const su = moe.shared_up.affine;
             const sd = moe.shared_down.affine;
             const g_af = moe.shared_expert_gate.affine;
-            _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
-                .pack = .oq4e,
-                .k_dim = k_dim,
-                .inter = inter,
-                .ns = sh_inter,
-                .e_dim = e_dim,
-                .x_in = x_in,
-                .inds = inds,
-                .w_q = q4.gu_w,
-                .w_scales = q4.gu_s,
-                .w_biases = q4.gu_b,
-                .sg_w_q = sg.w_q,
-                .sg_w_scales = sg.scales,
-                .sg_w_biases = sg.biases,
-                .su_w_q = su.w_q,
-                .su_w_scales = su.scales,
-                .su_w_biases = su.biases,
-                .g_w_q = g_af.w_q,
-                .g_w_scales = g_af.scales,
-                .g_w_biases = g_af.biases,
-                .gate_out = gate,
-                .act_out = act_out,
-            });
+            if (r_logits) |rl| {
+                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, .{
+                    .pack = .oq4e,
+                    .k_dim = k_dim,
+                    .inter = inter,
+                    .ns = sh_inter,
+                    .e_dim = e_dim,
+                    .x_in = x_in,
+                    .r_logits = rl,
+                    .inds = inds,
+                    .scores = scores,
+                    .w_q = q4.gu_w,
+                    .w_scales = q4.gu_s,
+                    .w_biases = q4.gu_b,
+                    .sg_w_q = sg.w_q,
+                    .sg_w_scales = sg.scales,
+                    .sg_w_biases = sg.biases,
+                    .su_w_q = su.w_q,
+                    .su_w_scales = su.scales,
+                    .su_w_biases = su.biases,
+                    .g_w_q = g_af.w_q,
+                    .g_w_scales = g_af.scales,
+                    .g_w_biases = g_af.biases,
+                    .gate_out = gate,
+                    .act_out = act_out,
+                });
+            } else {
+                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
+                    .pack = .oq4e,
+                    .k_dim = k_dim,
+                    .inter = inter,
+                    .ns = sh_inter,
+                    .e_dim = e_dim,
+                    .x_in = x_in,
+                    .inds = inds,
+                    .w_q = q4.gu_w,
+                    .w_scales = q4.gu_s,
+                    .w_biases = q4.gu_b,
+                    .sg_w_q = sg.w_q,
+                    .sg_w_scales = sg.scales,
+                    .sg_w_biases = sg.biases,
+                    .su_w_q = su.w_q,
+                    .su_w_scales = su.scales,
+                    .su_w_biases = su.biases,
+                    .g_w_q = g_af.w_q,
+                    .g_w_scales = g_af.scales,
+                    .g_w_biases = g_af.biases,
+                    .gate_out = gate,
+                    .act_out = act_out,
+                });
+            }
             enc.memoryBarrierBuffers();
             _ = try fc_dispatch.encodeMoeUnifiedDecodeS2(dev, pcache, enc, .{
                 .pack = .oq4e,
@@ -4039,6 +4113,7 @@ fn encodeMoeUnifiedVerifyCore(
     m_u32: u32,
     sh_inter: u32,
     x_in: qs.Tensor,
+    r_logits: ?qs.Tensor,
     inds: qs.Tensor,
     scores: qs.Tensor,
     gate: qs.Tensor,
@@ -4063,6 +4138,7 @@ fn encodeMoeUnifiedVerifyCore(
                 .ns = sh_inter,
                 .e_dim = e_dim,
                 .x_in = x_in,
+                .r_logits = r_logits,
                 .inds = inds,
                 .scores = scores,
                 .gate = gate,
@@ -4092,6 +4168,7 @@ fn encodeMoeUnifiedVerifyCore(
                 .ns = sh_inter,
                 .e_dim = e_dim,
                 .x_in = x_in,
+                .r_logits = r_logits,
                 .inds = inds,
                 .scores = scores,
                 .gate = gate,
@@ -4111,6 +4188,8 @@ fn encodeMoeUnifiedVerifyCore(
             });
         },
         .oq4e => {
+            // Form 1 (`M = 2..16`) uses verbatim `nax_bf16.moe_decode` with no inline router prologue.
+            if (r_logits != null) return error.UnifiedMoePreconditionFailed;
             const q4 = moe.experts.q4_g64;
             const sg = moe.shared_gate.affine;
             const su = moe.shared_up.affine;
@@ -4876,6 +4955,8 @@ fn encodeMoeM1Impl(
     })) |u_pack| {
         qwen4_model.kernel_hook.emit(.{ .kernel = "moe_unified_decode_s1+s2", .stage = "moe_m1", .m_rows = 1, .detail = @tagName(u_pack) });
         const ms = try allocMoeM1UnifiedScratch(scratch, cfg, sh_inter, u_pack);
+        const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, 1);
+        var fused_r_logits: ?qs.Tensor = null;
         const x_for_s1: qs.Tensor = switch (u_pack) {
             .oq4e => blk_oq: {
                 const w_ek = if (wr_t.ndim == 2 and wr_t.shape[0] == @as(i32, @intCast(num_e)) and wr_t.shape[1] == h)
@@ -4888,13 +4969,17 @@ fn encodeMoeM1Impl(
                     .y_out = ms.r_logits,
                 });
                 enc.memoryBarrierBuffers();
-                _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(dev, pcache.raw, enc, .{
-                    .logits = ms.r_logits,
-                    .inds = ms.r_inds,
-                    .scores = ms.r_scores,
-                    .topk = topk,
-                });
-                enc.memoryBarrierBuffers();
+                if (fuse_router_s1) {
+                    fused_r_logits = ms.r_logits;
+                } else {
+                    _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(dev, pcache.raw, enc, .{
+                        .logits = ms.r_logits,
+                        .inds = ms.r_inds,
+                        .scores = ms.r_scores,
+                        .topk = topk,
+                    });
+                    enc.memoryBarrierBuffers();
+                }
                 break :blk_oq mixed;
             },
             .hint8, .hint4l => blk_h: {
@@ -4914,12 +4999,16 @@ fn encodeMoeM1Impl(
                         .sg_logit = ms.r_sg,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
-                        .logits = ms.r_logits,
-                        .inds = try viewAs(ms.r_inds, &.{ 1, ta }, .uint32),
-                        .scores = try viewAs(ms.r_scores, &.{ 1, ta }, .bfloat16),
-                    });
-                    enc.memoryBarrierBuffers();
+                    if (fuse_router_s1) {
+                        fused_r_logits = ms.r_logits;
+                    } else {
+                        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
+                            .logits = ms.r_logits,
+                            .inds = try viewAs(ms.r_inds, &.{ 1, ta }, .uint32),
+                            .scores = try viewAs(ms.r_scores, &.{ 1, ta }, .bfloat16),
+                        });
+                        enc.memoryBarrierBuffers();
+                    }
                 } else {
                     try encodeStockRouting(dev, pcache, enc, mixed, moe, ms.r_logits, ms.r_inds, ms.r_scores, ms.r_sg, topk, lin_sc_h);
                     const rot_spec: turbonax_quant.hint8_rot.Hint8RotSpec = .{
@@ -4941,6 +5030,7 @@ fn encodeMoeM1Impl(
             cfg,
             @intCast(sh_inter),
             x_for_s1,
+            fused_r_logits,
             ms.r_inds,
             ms.r_scores,
             ms.r_sg,
@@ -9951,10 +10041,15 @@ fn encodeBlockMoe(
     });
 
     if (unified_moe_pack) |u_pack| {
-        // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208; `MoeServingPolicy`):
-        //   - Form 2: HINT4L `M = 1..16`, HINT8 `M = 1..4`: single-launch `S1 -> MidFwht256 -> S2` (3 launches, zero RoutePack, zero slicing);
-        //     HINT8 `M = 5..16` routes to `encodeHint8SmallMMoe` (`main`'s served HINT8 MoE kernels).
-        //   - Form 1 (oQ4e): `M = 1` unified `DecodeS1 -> DecodeS2` (2 launches); `M = 2..16` verbatim `nax_bf16.moe_decode` (2 launches).
+        // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208 + #250 Router-in-S1; `MoeServingPolicy`):
+        //   - Form 2: HINT4L `M = 1..16`, HINT8 `M = 1..4`: Router Softmax + Top-8 folded into S1 prologue
+        //     (`encodeMoeRotRouterGate -> barrier -> S1+Router -> MidFwht256 -> S2`, skipping standalone
+        //     `encodeMoeRouterSoftmax` + barrier); HINT8 `M = 5..16` routes to `encodeHint8SmallMMoe`.
+        //   - Form 1 (oQ4e): `M = 1` Router Top-8 folded into `DecodeS1FusedRouter -> DecodeS2` (skipping
+        //     standalone `encodeMoeRouterTopkMlx` + barrier); `M = 2..16` standalone `encodeMoeRouterTopkMlx`
+        //     -> verbatim `nax_bf16.moe_decode` (2 launches).
+        const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, m_u32);
+        var fused_r_logits: ?qs.Tensor = null;
         const x_for_moe: qs.Tensor = switch (u_pack) {
             .hint8, .hint4l => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
@@ -9967,13 +10062,17 @@ fn encodeBlockMoe(
                     .sg_logit = r_sg,
                 });
                 enc.memoryBarrierBuffers();
-                _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
-                    .logits = r_logits_bf16.?,
-                    .inds = try viewAs(r_inds, &.{ m, 8 }, .uint32),
-                    .scores = try viewAs(r_scores, &.{ m, 8 }, .bfloat16),
-                });
+                if (fuse_router_s1) {
+                    fused_r_logits = r_logits_bf16.?;
+                } else {
+                    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
+                        .logits = r_logits_bf16.?,
+                        .inds = try viewAs(r_inds, &.{ m, 8 }, .uint32),
+                        .scores = try viewAs(r_scores, &.{ m, 8 }, .bfloat16),
+                    });
+                    enc.memoryBarrierBuffers();
+                }
                 telemetry.record(.moe_router);
-                enc.memoryBarrierBuffers();
                 break :blk_hr x_rot_m;
             },
             .oq4e => blk_or: {
@@ -9987,14 +10086,18 @@ fn encodeBlockMoe(
                     .y_out = r_logits_mlx.?,
                 });
                 enc.memoryBarrierBuffers();
-                _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(dev, pcache.raw, enc, .{
-                    .logits = r_logits_mlx.?,
-                    .inds = r_inds,
-                    .scores = r_scores,
-                    .topk = topk,
-                });
+                if (fuse_router_s1) {
+                    fused_r_logits = r_logits_mlx.?;
+                } else {
+                    _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(dev, pcache.raw, enc, .{
+                        .logits = r_logits_mlx.?,
+                        .inds = r_inds,
+                        .scores = r_scores,
+                        .topk = topk,
+                    });
+                    enc.memoryBarrierBuffers();
+                }
                 telemetry.record(.moe_router);
-                enc.memoryBarrierBuffers();
                 break :blk_or mixed;
             },
         };
@@ -10011,6 +10114,7 @@ fn encodeBlockMoe(
                 cfg,
                 @intCast(sh_inter),
                 x_for_moe,
+                fused_r_logits,
                 r_inds_1d,
                 r_scores_1d,
                 r_sg_1d,
@@ -10029,6 +10133,7 @@ fn encodeBlockMoe(
                 m_u32,
                 @intCast(sh_inter),
                 x_for_moe,
+                fused_r_logits,
                 r_inds_1d,
                 r_scores_1d,
                 r_sg_1d,
@@ -12941,13 +13046,31 @@ test "forward_dataflow: MoeServingPolicy edge table (HINT8/HINT4L/oQ4e)" {
         try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, rows));
     }
 
-    // Explicit oQ4e edge points (1, 2, 16) + policy-derived prewarm `maxUnifiedM`.
+    // Explicit oQ4e edge points (1, 2, 16) + policy-derived prewarm `maxUnifiedM` + #250 Router-in-S1.
     try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, 1));
     try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, 2));
     try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, 16));
     try testing.expectEqual(@as(u32, 4), MoeServingPolicy.maxUnifiedM(.hint8));
     try testing.expectEqual(@as(u32, 16), MoeServingPolicy.maxUnifiedM(.hint4l));
     try testing.expectEqual(@as(u32, 1), MoeServingPolicy.maxUnifiedM(.oq4e));
+
+    // #250 Router-in-S1 edge table (restricted to timed rows; untimed rows keep standalone router):
+    //   - HINT8: M in {1, 2, 4} (`M=3` and `M=5..16` -> false)
+    //   - HINT4L: M in 1..8 (`M=9..16` -> false)
+    //   - oQ4e: M == 1 ONLY (`M=2..16` Form 1 -> false)
+    for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint8, .hint4l, .oq4e }) |pk| {
+        try testing.expect(!MoeServingPolicy.useFusedRouterInS1(pk, 0));
+        try testing.expect(!MoeServingPolicy.useFusedRouterInS1(pk, 17));
+    }
+    try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint8, 3));
+    try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint4l, 9));
+    try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint4l, 16));
+    rows = 1;
+    while (rows <= 16) : (rows += 1) {
+        try testing.expectEqual(rows == 1 or rows == 2 or rows == 4, MoeServingPolicy.useFusedRouterInS1(.hint8, rows));
+        try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(.hint4l, rows));
+        try testing.expectEqual(rows == 1, MoeServingPolicy.useFusedRouterInS1(.oq4e, rows));
+    }
 }
 
 test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M=1..16 and HINT8 M=1..4" {

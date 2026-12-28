@@ -228,21 +228,6 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts 
             .top_ids = try p.t(&.{3}, .int32),
             .nonfinite_flag = try p.t(&.{1}, .uint32),
         });
-        _ = try d.encodeMtpOq4ePrepQk(dev, pc, &enc, .{
-            .q_proj = try p.t(&.{ 1, 8192 }, .bfloat16),
-            .k_proj = try p.t(&.{ 1, 512 }, .bfloat16),
-            .v_proj = try p.t(&.{ 1, 512 }, .bfloat16),
-            .q_scale = try p.t(&.{256}, .float32),
-            .k_scale = try p.t(&.{256}, .float32),
-            .inv_freq = try p.t(&.{32}, .float32),
-            .queries = try p.t(&.{ 1, 16, 1, 256 }, .bfloat16),
-            .kv_k_cache = try p.t(&.{ 1, 2, 7, 256 }, .bfloat16),
-            .kv_v_cache = try p.t(&.{ 1, 2, 7, 256 }, .bfloat16),
-            .gate_sig = try p.t(&.{ 1, 4096 }, .bfloat16),
-            .rope_pos = 7,
-            .kv_write_pos = 6,
-            .eps = 1e-6,
-        });
         _ = try d.encodeMtpOq4ePrepQkDyn(dev, pc, &enc, .{
             .q_proj = try p.t(&.{ 1, 8192 }, .bfloat16),
             .k_proj = try p.t(&.{ 1, 512 }, .bfloat16),

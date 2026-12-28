@@ -173,8 +173,13 @@ pub const DFlash2Config = struct {
         }
     }
 
-    /// The mask token is a row of the trunk's embedding table, and the kernels take it as an i32.
-    pub fn validateMaskToken(self: *const DFlash2Config, trunk_vocab: u32, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+    /// The drafter works on tokens of the trunk, so it must know all of them. The mask token is a row of the
+    /// trunk's embedding table, and the kernels take it as an i32.
+    pub fn validateVocab(self: *const DFlash2Config, trunk_vocab: u32, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+        if (self.vocab_size < trunk_vocab) {
+            model_weights.Refusal.setOpt(refusal_out, "dflash2 vocab_size={d} is smaller than the model's ({d})", .{ self.vocab_size, trunk_vocab });
+            return error.InvalidDFlash2Config;
+        }
         if (self.mask_token_id < trunk_vocab and self.mask_token_id <= std.math.maxInt(i32)) return;
         model_weights.Refusal.setOpt(refusal_out, "dflash2 mask_token_id={d} is not a token of the model (vocab_size={d})", .{ self.mask_token_id, trunk_vocab });
         return error.InvalidDFlash2Config;
@@ -261,11 +266,11 @@ pub const DFlash2Config = struct {
                 cfg.rope_theta = try parseJsonF32(v);
             };
         };
-        if (root.get("rope_is_neox_style")) |v| if (v == .bool) {
-            cfg.rope_traditional = !v.bool;
+        if (root.get("rope_is_neox_style")) |v| if (v != .null) {
+            cfg.rope_traditional = !try parseJsonBool(v);
         };
-        if (root.get("is_causal")) |v| if (v == .bool) {
-            cfg.is_causal = v.bool;
+        if (root.get("is_causal")) |v| if (v != .null) {
+            cfg.is_causal = try parseJsonBool(v);
         };
 
         if (contractGet(dc_obj, root, "block_size")) |v| cfg.block_size = try parseJsonU32(v);
@@ -319,6 +324,10 @@ fn parseJsonU32(v: std.json.Value) DFlash2Error!u32 {
         .integer => |iv| if (iv >= 0 and iv <= std.math.maxInt(u32)) @intCast(iv) else error.InvalidDFlash2Config,
         else => error.InvalidDFlash2Config,
     };
+}
+
+fn parseJsonBool(v: std.json.Value) DFlash2Error!bool {
+    return if (v == .bool) v.bool else error.InvalidDFlash2Config;
 }
 
 fn parseJsonF32(v: std.json.Value) DFlash2Error!f32 {
@@ -616,6 +625,11 @@ pub fn loadWeightsWithSink(
     {
         return error.InvalidDFlash2Codebook;
     }
+    for ([_]struct { []const u8, qs.Tensor }{ .{ "predecessor", pred }, .{ "successor", succ } }) |codebook| {
+        if (codebook[1].shape[0] >= cfg.vocab_size) continue;
+        sink.setRefusalFmt("dflash2 candidate_selector.{s}_codebook has {d} rows, but vocab_size is {d}", .{ codebook[0], codebook[1].shape[0], cfg.vocab_size });
+        return error.InvalidDFlash2Codebook;
+    }
     const selector: ?CandidateSelectorWeights = .{
         .hidden_projection = hp,
         .predecessor_codebook = pred,
@@ -684,7 +698,25 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
         );
         return error.UnsupportedDFlash2Geometry;
     }
+    // Settings that change the drafts and that no kernel applies.
+    const unserved: ?[]const u8 = if (cfg.rope_traditional)
+        "rope_is_neox_style=false (expected true)"
+    else if (cfg.output_multiplier != 1.0)
+        "output_multiplier (expected 1)"
+    else if (cfg.logit_softcap != 0.0)
+        "final_logit_softcapping (expected none)"
+    else if (cfg.selector_top_k < 1 or cfg.selector_top_k > MAX_SELECTOR_TOP_K)
+        std.fmt.comptimePrint("selector_top_k (expected 1 to {d})", .{MAX_SELECTOR_TOP_K})
+    else
+        null;
+    if (unserved) |what| {
+        model_weights.Refusal.setOpt(refusal_out, "dflash2 unsupported setting: {s}", .{what});
+        return error.UnsupportedDFlash2Geometry;
+    }
 }
+
+/// The candidates per draft position that the draft and verify buffers have room for.
+const MAX_SELECTOR_TOP_K: u32 = 16;
 
 /// Refuses `name` if its header shape is not `dims`. An absent tensor is left to the loader, which
 /// knows the alternative names. The columns of an affine weight are packed, so only its rows count.
@@ -804,7 +836,7 @@ pub fn planFromDir(
         errdefer pack.deinit();
         const parsed = try readDrafterConfig(allocator, &pack, refusal_out);
         try parsed.validateTrunkLayers(trunk_layers, layer_shift);
-        try parsed.validateMaskToken(trunk_vocab, refusal_out);
+        try parsed.validateVocab(trunk_vocab, refusal_out);
         try validateGeometry(parsed, refusal_out);
         break :blk parsed;
     };

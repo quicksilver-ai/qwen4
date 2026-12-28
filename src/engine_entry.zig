@@ -280,6 +280,14 @@ pub const Qwen4EngineRuntime = struct {
         return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, combined);
     }
 
+    /// Why a loaded drafter never drafts, or null if it does.
+    fn draftsOffReason(kind: spec_decode.DrafterKind, selector_tree: bool, cached_ple: bool, round_times: bool) ?[]const u8 {
+        if (selector_tree) return null;
+        if (kind == .mtp and !round_times) return "qwen4: drafts are off, because timing the MTP rounds failed";
+        if (kind == .dflash2 and cached_ple) return "qwen4: drafts are off, because a DFlash2 drafter without a selector needs ple_mode=resident";
+        return null;
+    }
+
     fn open(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
         if (!g_model_slot.claim()) {
             out_verdict.* = Verdict.refuse(.failed, ModelSlot.refusal);
@@ -338,6 +346,14 @@ pub const Qwen4EngineRuntime = struct {
             !vtable_mod.usesDFlash2SelectorTree(mh))
         {
             vtable_mod.calibrateMtpRounds(mh, 0);
+        }
+        if (internal_max_draft > 0) {
+            if (vtable_mod.activeDrafterKind(mh)) |kind| {
+                if (draftsOffReason(kind, vtable_mod.usesDFlash2SelectorTree(mh), vtable_mod.usesCachedPle(mh), vtable_mod.mtpRoundLadderAt(mh, 0) != null)) |why| {
+                    const log_msg = LogMsg.from(1, why);
+                    o.host.log(o.host.ctx, &log_msg);
+                }
+            }
         }
         const caps: Caps = .{
             .logprobs = true,
@@ -4387,6 +4403,19 @@ test "engine_entry: #33 submit validates context bounds, Caps.penalties, samplin
     const v_ok2 = rt.submit(14, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 4, .options_json = Str.of(" {} ") }, sink);
     try testing.expect(v_ok2.isOk());
     try testing.expectEqual(@as(usize, 2), rt.queue.items.len);
+}
+
+test "engine_entry: a drafter that never drafts gives a reason for the log" {
+    const testing = std.testing;
+    const reason = Qwen4EngineRuntime.draftsOffReason;
+    const none: ?[]const u8 = null;
+    for ([_]bool{ false, true }) |cached| {
+        try testing.expectEqual(none, reason(.mtp, false, cached, true));
+        try testing.expect(std.mem.indexOf(u8, reason(.mtp, false, cached, false).?, "timing") != null);
+        try testing.expectEqual(none, reason(.dflash2, true, cached, false));
+    }
+    try testing.expectEqual(none, reason(.dflash2, false, false, false));
+    try testing.expect(std.mem.indexOf(u8, reason(.dflash2, false, true, false).?, "ple_mode=resident") != null);
 }
 
 test "engine_entry: #33 stepTokenBudget and nextSpecDraftLimit stop cleanly at context_window" {

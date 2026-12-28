@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const served_capture = @import("served_capture");
 const quickengine_abi = @import("quickengine_abi");
 const metal_cli = @import("metal_cli");
@@ -330,7 +331,7 @@ fn compileOneAir(
     const cwd = std.Io.Dir.cwd();
     try cwd.writeFile(io, .{ .sub_path = msl_path, .data = unit.source });
 
-    const unit_std = qs.metal_units.declaredMetalStd(unit.source) orelse .metal4_0;
+    const unit_std = catalog.metal_units.declaredMetalStd(unit.source) orelse .metal4_0;
     const co = qs.math_mode.metalCompileOptions(unit.math_mode, unit_std);
 
     const res = try metal_cli.runMetalCompile(allocator, io, .{
@@ -467,7 +468,7 @@ fn bucketExpectedMinOs(
     var best: ?[]const u8 = null;
     for (units, unit_bucket) |u, ub| {
         if (ub != bi) continue;
-        const unit_std = qs.metal_units.declaredMetalStd(u.source) orelse .metal4_0;
+        const unit_std = catalog.metal_units.declaredMetalStd(u.source) orelse .metal4_0;
         const mf = min_os_flags.forStd(unit_std) orelse continue;
         const ver = mf["-mmacosx-version-min=".len..];
         if (best) |cur| {
@@ -530,7 +531,7 @@ pub fn main(init: std.process.Init) !void {
     var num_buckets: usize = 1;
 
     for (captured.items) |k| {
-        if (qs.metal_units.expectsPrecompiled(k.source, k.math_mode)) continue;
+        if (catalog.metal_units.expectsPrecompiled(k.source, k.math_mode)) continue;
         var dup = false;
         for (units.items) |u| {
             if (u.math_mode == k.math_mode and std.mem.eql(u8, &u.sha256, &k.source_sha256)) {
@@ -579,7 +580,7 @@ pub fn main(init: std.process.Init) !void {
     var has_metal32 = false;
     var has_metal40 = false;
     for (units.items) |u| {
-        const unit_std = qs.metal_units.declaredMetalStd(u.source) orelse .metal4_0;
+        const unit_std = catalog.metal_units.declaredMetalStd(u.source) orelse .metal4_0;
         switch (unit_std) {
             .metal3_2 => has_metal32 = true,
             .metal4_0 => has_metal40 = true,
@@ -726,7 +727,7 @@ pub fn main(init: std.process.Init) !void {
         try w.print("const manifest_{d} = [_]Entry{{\n", .{bi});
         for (units.items, unit_bucket.items) |u, ub| {
             if (ub != bi) continue;
-            const unit_std = qs.metal_units.declaredMetalStd(u.source) orelse .metal4_0;
+            const unit_std = catalog.metal_units.declaredMetalStd(u.source) orelse .metal4_0;
             const lv = unit_std.langVer();
             try w.writeAll("    .{ .source_sha256 = .{");
             for (u.sha256, 0..) |b, byte_i| {
