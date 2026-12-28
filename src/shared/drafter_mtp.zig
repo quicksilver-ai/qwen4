@@ -511,6 +511,69 @@ fn allocInputMixScratch(
     }
 }
 
+/// Row-exact small-M linear projection helper for MTP observe & draft (`M <= 32` Q8-G64 on oQ4e).
+/// Dispatches `turbonax_nax_bf16.row_exact_qmv` (`fc_dispatch.encodeQ8G64`) so every row `0..M-1`
+/// produces 0-ULP bit-identical bits regardless of batch width `M` (matching `M=1` `qmv_fast` and
+/// `encodeGroup4Q8G64`), eliminating `qmv_fast` / `qmv_wide` / `qmv_nax` rounding drift between
+/// lazy observe (`M = active_len - 1`) and non-lazy commit (`M = accepted`).
+fn encodeMtpLinearRowExact(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    active_route: route.ActiveRoute,
+    x: qs.Tensor,
+    weight: model_weights.LinearTensor,
+    y_out: qs.Tensor,
+    act_cache: *linear_dispatch.ActCache,
+    scratch: linear_dispatch.LinearScratch,
+) MtpError!void {
+    const m: i32 = x.shape[0];
+    if (active_route == .oq4e and model_weights.isAffineQ8G64(weight) and m >= 1 and m <= 32) {
+        const af = weight.affine;
+        const k_u32: u32 = @intCast(@as(u64, @intCast(af.w_q.shape[1])) * 4);
+        const n_u32: u32 = @intCast(af.w_q.shape[0]);
+        if (k_u32 >= 256 and (k_u32 % 256) == 0 and
+            x.dtype == .bfloat16 and y_out.dtype == .bfloat16 and
+            (x.byteOffset() % 16) == 0 and (af.w_q.byteOffset() % 8) == 0 and (y_out.byteOffset() % 8) == 0)
+        {
+            const m_u32: u32 = @intCast(m);
+            if (m_u32 <= 16) {
+                _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
+                    .x_in = x,
+                    .w_q = af.w_q,
+                    .scales = af.scales,
+                    .biases = af.biases,
+                    .y_out = y_out,
+                });
+                return;
+            }
+            // Split `17..32` rows (e.g. per-stream `fc_hid` at `s_len = 5..8` -> `20..32` rows)
+            // into two row-exact `<= 16` dispatches; row 16 offset is `16 * K * 2` (>= 8 KiB aligned).
+            const x0 = try viewAs(x, &.{ 16, @intCast(k_u32) }, .bfloat16);
+            const y0 = try viewAs(y_out, &.{ 16, @intCast(n_u32) }, .bfloat16);
+            _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
+                .x_in = x0,
+                .w_q = af.w_q,
+                .scales = af.scales,
+                .biases = af.biases,
+                .y_out = y0,
+            });
+            const rem: u32 = m_u32 - 16;
+            const x1 = try viewAs(try x.advanceBytes(16 * @as(usize, k_u32) * 2), &.{ @intCast(rem), @intCast(k_u32) }, .bfloat16);
+            const y1 = try viewAs(try y_out.advanceBytes(16 * @as(usize, n_u32) * 2), &.{ @intCast(rem), @intCast(n_u32) }, .bfloat16);
+            _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
+                .x_in = x1,
+                .w_q = af.w_q,
+                .scales = af.scales,
+                .biases = af.biases,
+                .y_out = y1,
+            });
+            return;
+        }
+    }
+    try linear_dispatch.encodeLinear(dev, pcache, enc, x, weight, y_out, act_cache, scratch);
+}
+
 /// Computes the fused MTP input `h_out [m, hc, h]`:
 ///   `en = rmsNorm(embedTake(embed_tokens, tok_ids_host), pre_norm_emb)`, `ep = fc_emb(en)`
 ///   `hn = rmsNorm(stream_prev, pre_norm_hid)`, `hp = fc_hid(hn)`
@@ -546,8 +609,8 @@ fn encodeMtpInputMix(
     if (mtp_w.fc_hid_flat) {
         const fl = sc.flat.?;
         // Disjoint inputs (`en` vs `hn`), outputs (`ep` vs `hp_flat`), and scratch -> run concurrently!
-        try linear_dispatch.encodeLinear(dev, pcache, enc, sc.en, mtp_w.fc_emb, sc.ep, &emb_cache, sc.lin_sc_h);
-        try linear_dispatch.encodeLinear(dev, pcache, enc, sc.hn, mtp_w.fc_hid, fl.hp_flat, &hid_cache, fl.lin_sc_kh);
+        try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, sc.en, mtp_w.fc_emb, sc.ep, &emb_cache, sc.lin_sc_h);
+        try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, sc.hn, mtp_w.fc_hid, fl.hp_flat, &hid_cache, fl.lin_sc_kh);
         enc.memoryBarrierBuffers();
         try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, fl.hp_flat, sc.ep, fl.sum_h, .add);
         enc.memoryBarrierBuffers();
@@ -558,8 +621,8 @@ fn encodeMtpInputMix(
         const ps = sc.per_stream.?;
         const m_hc: i32 = m * hc;
         // Disjoint inputs (`en` vs `hn`), outputs (`ep` vs `hp`), and scratch -> run concurrently!
-        try linear_dispatch.encodeLinear(dev, pcache, enc, sc.en, mtp_w.fc_emb, sc.ep, &emb_cache, sc.lin_sc_h);
-        try linear_dispatch.encodeLinear(dev, pcache, enc, try viewAs(sc.hn, &.{ m_hc, h }, .bfloat16), mtp_w.fc_hid, ps.hp, &hid_cache, ps.lin_sc_mhc);
+        try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, sc.en, mtp_w.fc_emb, sc.ep, &emb_cache, sc.lin_sc_h);
+        try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, try viewAs(sc.hn, &.{ m_hc, h }, .bfloat16), mtp_w.fc_hid, ps.hp, &hid_cache, ps.lin_sc_mhc);
         enc.memoryBarrierBuffers();
         try qs_ops.ops.elemwiseBroadcast(
             dev,
@@ -793,12 +856,12 @@ pub fn encodeMtpObservePairs(
 
     // Project ONLY K, V, and idx_k (sharing one ActCache — skips Q and the 80% discarded idx_q rows!).
     var ac: linear_dispatch.ActCache = .{};
-    try linear_dispatch.encodeLinear(dev, pcache, enc, obs.mixed, mtp_w.self_attn.k_proj, try viewAs(obs.k_raw, &.{ s_i32, kv_tot }, .bfloat16), &ac, obs.lin_sc_h);
-    try linear_dispatch.encodeLinear(dev, pcache, enc, obs.mixed, mtp_w.self_attn.v_proj, try viewAs(obs.v_raw, &.{ s_i32, kv_tot }, .bfloat16), &ac, obs.lin_sc_h);
+    try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, obs.mixed, mtp_w.self_attn.k_proj, try viewAs(obs.k_raw, &.{ s_i32, kv_tot }, .bfloat16), &ac, obs.lin_sc_h);
+    try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, obs.mixed, mtp_w.self_attn.v_proj, try viewAs(obs.v_raw, &.{ s_i32, kv_tot }, .bfloat16), &ac, obs.lin_sc_h);
     if (use_idx_k_direct) {
-        try linear_dispatch.encodeLinear(dev, pcache, enc, obs.mixed, mtp_w.idx_k.?, obs.qsa_k, &ac, obs.lin_sc_h);
+        try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, obs.mixed, mtp_w.idx_k.?, obs.qsa_k, &ac, obs.lin_sc_h);
     } else {
-        try linear_dispatch.encodeLinear(dev, pcache, enc, obs.mixed, mtp_w.self_attn.idx_qk, obs.qsa_qk_opt.?, &ac, obs.lin_sc_h);
+        try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, obs.mixed, mtp_w.self_attn.idx_qk, obs.qsa_qk_opt.?, &ac, obs.lin_sc_h);
     }
     enc.memoryBarrierBuffers();
 
@@ -1527,6 +1590,54 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
         }
     }
 
+    return alignUp4096(peak);
+}
+
+/// Single-owner scratch requirement for the dedicated sparse oQ4e lazy pre-draft arenas
+/// (`mtp_draft_arenas[2]`), covering `encodeMtpObserveToLazyBufs` (`<= MAX_DRAFT_TOKENS` rows)
+/// rewound before `encodeMtpLazyPreDraftSparse` (`M=1` fused oQ4e sparse draft + M=1 MoE).
+/// Much smaller than `requiredChainedScratchBytes` (~14 MiB vs ~66 MiB) because it never runs
+/// 256-row prefill observe or 30-layer GDN replay.
+pub fn requiredLazyDraftScratchBytes(spec: MtpScratchSpec) u64 {
+    const cfg = spec.cfg;
+    const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
+    const sh_inter: u32 = if (spec.sh_inter > 0) spec.sh_inter else @max(cfg.shared_expert_intermediate_size, cfg.moe_intermediate_size);
+    const flat_opts: []const bool = if (spec.fc_hid_flat) |f| (if (f) &.{true} else &.{false}) else &.{ false, true };
+    const nb_tot_worst: u32 = @max((spec.context_window + ratio - 1) / ratio + 4, 1);
+    const sparse_n_splits: u32 = maxMtpSparseNSplits(cfg, .oq4e, spec.context_window);
+    const moe_m1_bytes: u64 = forward_dataflow.maxMoeM1ScratchBytes(cfg, sh_inter);
+
+    var peak: u64 = 0;
+    for (flat_opts) |fc_flat| {
+        // 1. Observe peak (`d_cur <= MAX_DRAFT_TOKENS`, rewound before draft chain).
+        var obs_cur = ScratchCursor.initPlan();
+        _ = allocObservePairScratch(&obs_cur, cfg, true, spec_decode.MAX_DRAFT_TOKENS, fc_flat, false, null, null, null, 0, 0) catch unreachable;
+        peak = @max(peak, obs_cur.high_water);
+
+        // 2. Sparse oQ4e draft step peak (`M = 1`, Q2 or full LM head) + M=1 MoE.
+        for ([_]bool{ false, true }) |use_q2| {
+            var dcur = ScratchCursor.initPlan();
+            _ = allocDraftStepScratch(&dcur, .{
+                .cfg = cfg,
+                .is_oq4e = true,
+                .fc_hid_flat = fc_flat,
+                .can_oq4e_fused_attn = true,
+                .oq4e_dense_is_plan1 = true,
+                .can_joined_prep = false,
+                .use_sparse = true,
+                .nb_tot = nb_tot_worst,
+                .sparse_n_splits = sparse_n_splits,
+                .o_proj_hint8 = false,
+                .use_sigtab_gate = true,
+                .use_q2_lm_head = use_q2,
+                .q2_need_lse = false,
+                .q2_k_dim = cfg.hidden_size,
+                .q2_vocab = cfg.vocab_size,
+                .lm_direct_f32 = false,
+            }, null, null, null) catch unreachable;
+            peak = @max(peak, dcur.high_water + moe_m1_bytes);
+        }
+    }
     return alignUp4096(peak);
 }
 
@@ -2407,6 +2518,572 @@ pub fn encodeMtpCommit(
     return cur;
 }
 
+/// Single-owner eligibility check for sparse oQ4e lazy MTP pre-draft (`D_N`).
+/// Refuses cleanly (returning `false`) whenever sparse QSA is not active or the tree loader
+/// limit (`n_htail + active_len + d_next <= MAX_TREE_NK_LEN == 16`) would be exceeded.
+pub fn canUseSparseLazyMtpPreDraft(
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    weights: *const model_weights.LoadedQwen4Weights,
+    mtp_st: *const spec_decode.MtpSlotState,
+    active_len: u32,
+    d_next: u32,
+) bool {
+    if (active_route != .oq4e) return false;
+    const mtp_w = weights.mtp orelse return false;
+    if (!canUseSparseMtpDraftConfig(cfg, active_route)) return false;
+    const hq = cfg.num_attention_heads;
+    const hkv = cfg.num_key_value_heads;
+    const hd = cfg.head_dim;
+    const rotary_dim = cfg.rotaryDims();
+    const h_u32 = cfg.hidden_size;
+    const f = mtp_w.self_attn;
+    const can_oq4e_fused_attn = f.joined_qkvi == null and
+        hq == turbonax_qsa.oq4e_attn_decode.HQ and
+        hkv == turbonax_qsa.oq4e_attn_decode.KH and
+        hd == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
+        rotary_dim == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
+        h_u32 >= 256 and (h_u32 % 256) == 0 and
+        f.q_norm_f32 != null and f.k_norm_f32 != null and
+        weights.attn_rope_inv_freq_f32 != null and
+        model_weights.isAffineQ8G64(f.q_proj) and
+        model_weights.isAffineQ8G64(f.k_proj) and
+        model_weights.isAffineQ8G64(f.v_proj) and
+        model_weights.isAffineQ8G64(f.idx_qk) and
+        model_weights.isAffineQ8G64(f.o_proj);
+    if (!can_oq4e_fused_attn) return false;
+    if (active_len < 2 or active_len > spec_decode.MAX_VERIFY_TOKENS) return false;
+    if (d_next < 1 or d_next > spec_decode.MAX_DRAFT_TOKENS) return false;
+    const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
+    const p0: u32 = mtp_st.head_seq_offset;
+    const block_topk: u32 = @max(cfg.qsa.budget / ratio, 1);
+    if (p0 < cfg.qsa.budget + ratio or mtp_st.qsa_nb_cached < block_topk) return false;
+    const n_htail: u32 = p0 % ratio;
+    if (mtp_st.qsa_tail_len != n_htail) return false;
+    if (n_htail + active_len + d_next > turbonax_qsa.decode.MAX_TREE_NK_LEN) return false;
+    if (active_len + d_next > spec_decode.MAX_LAZY_NK_LEN) return false;
+    return true;
+}
+
+/// Strictly read-only MTP observe pass into disjoint `lazy_bank.{nk,nv,kraw}[0..active_len)`.
+/// Row `0` copies `row0_{k,v,kraw}` (already computed during the prior draft step 0, 0-ULP identical
+/// to `encodeMtpCommit`); rows `1..active_len-1` run row-exact MTP observe (`encodeMtpLinearRowExact`)
+/// on `(verify_h_stream[0..active_len-1], draft_ids_in[1..active_len])` at `abs_pos = pos_base + p0 + 1`.
+/// Live `mtp_st` is NEVER written, so discarding the lazy draft requires zero rollback.
+pub fn encodeMtpObserveToLazyBufs(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    scratch: *ScratchCursor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    mtp_w: *const model_weights.MtpTensorBlock,
+    cfg: config.Config,
+    row0_k: qs.Tensor, // [1, hkv, 1, hd] bf16
+    row0_v: qs.Tensor, // [1, hkv, 1, hd] bf16
+    row0_kraw: qs.Tensor, // [1, qsa_hd] bf16
+    verify_h_stream: qs.Tensor, // [>= active_len, hc * h] bf16
+    draft_ids_in: qs.Tensor, // [>= active_len] i32 (GPU-resident)
+    abs_pos_row1: u32,
+    active_len: u32,
+    lazy_bank: *const spec_decode.MtpLazyBank,
+) MtpError!void {
+    if (active_len < 2 or active_len > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
+    const d_cur: u32 = active_len - 1;
+    const s_i32: i32 = @intCast(d_cur);
+    const hc: i32 = @intCast(@max(cfg.hc_count, 1));
+    const h: i32 = @intCast(cfg.hidden_size);
+    const kh: i32 = hc * h;
+    const hkv: u32 = cfg.num_key_value_heads;
+    const hd: u32 = cfg.head_dim;
+    const kv_tot: i32 = @intCast(hkv * hd);
+    const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
+    const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
+    const rotary_dim: u32 = cfg.rotaryDims();
+
+    // 1. Copy row 0 (`base_pos`) from prior draft step 0 into `lazy_bank.{nk,nv,kraw}[0]`.
+    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, row0_k, row0_v, lazy_bank.nk, lazy_bank.nv, 0);
+    try qs_ops.ops.copyStrided(
+        dev,
+        pcache.raw,
+        enc,
+        try viewAs(row0_kraw, &.{ 1, @intCast(qsa_hd) }, .bfloat16),
+        try viewAs(lazy_bank.kraw, &.{ 1, @intCast(qsa_hd) }, .bfloat16),
+    );
+
+    // 2. Run row-exact observe for rows `1..active_len-1` (`d_cur` rows) into `lazy_bank.{nk,nv,kraw}[1..active_len)`.
+    const use_idx_k_direct = if (mtp_w.idx_k) |ik| blk_ik: {
+        const rows: u32 = switch (ik) {
+            .bf16 => |w| @intCast(w.shape[0]),
+            .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+            .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
+            .affine => |af| @intCast(af.w_q.shape[0]),
+        };
+        break :blk_ik rows == qsa_hd;
+    } else false;
+
+    const obs = try allocObservePairScratch(
+        scratch,
+        cfg,
+        weights.active_route == .oq4e,
+        d_cur,
+        mtp_w.fc_hid_flat,
+        use_idx_k_direct,
+        null,
+        null,
+        weights.sigtab_bf16,
+        0,
+        0,
+    );
+
+    const h_rows = try viewAs(verify_h_stream, &.{ s_i32, kh }, .bfloat16);
+    const t_rows = try viewAs(try draft_ids_in.advanceBytes(4), &.{s_i32}, .int32);
+    try encodeMtpInputMix(dev, pcache, enc, obs.input_mix, weights, mtp_w, cfg, h_rows, t_rows, obs.h_cur);
+    try forward_dataflow.encodeHcReadFused(dev, pcache, enc, obs.h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, obs.mixed, null, null, obs.hc_sc);
+
+    var ac: linear_dispatch.ActCache = .{};
+    try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, obs.mixed, mtp_w.self_attn.k_proj, try viewAs(obs.k_raw, &.{ s_i32, kv_tot }, .bfloat16), &ac, obs.lin_sc_h);
+    try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, obs.mixed, mtp_w.self_attn.v_proj, try viewAs(obs.v_raw, &.{ s_i32, kv_tot }, .bfloat16), &ac, obs.lin_sc_h);
+    if (use_idx_k_direct) {
+        try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, obs.mixed, mtp_w.idx_k.?, obs.qsa_k, &ac, obs.lin_sc_h);
+    } else {
+        try encodeMtpLinearRowExact(dev, pcache, enc, weights.active_route, obs.mixed, mtp_w.self_attn.idx_qk, obs.qsa_qk_opt.?, &ac, obs.lin_sc_h);
+    }
+    enc.memoryBarrierBuffers();
+
+    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(obs.k_raw, &.{ s_i32 * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), mtp_w.self_attn.k_norm, try viewAs(obs.k_norm, &.{ s_i32 * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+    if (!use_idx_k_direct) {
+        try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, obs.qsa_qk_opt.?, obs.qsa_k, d_cur, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+    }
+    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, viewBhsdFromMhd(obs.v_raw, s_i32, @intCast(hkv), @intCast(hd)), obs.v_bhsd);
+    enc.memoryBarrierBuffers();
+
+    try qs_ops.ops.rope(dev, pcache.raw, enc, viewBhsdFromMhd(obs.k_norm, s_i32, @intCast(hkv), @intCast(hd)), obs.k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos_row1), .mlx);
+    enc.memoryBarrierBuffers();
+
+    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, obs.k_rot, obs.v_bhsd, lazy_bank.nk, lazy_bank.nv, 1);
+    const kraw_dst = try viewAs(try lazy_bank.kraw.advanceBytes(@as(usize, qsa_hd) * 2), &.{ s_i32, @intCast(qsa_hd) }, .bfloat16);
+    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, obs.qsa_k, kraw_dst);
+    enc.memoryBarrierBuffers();
+}
+
+/// Encodes the full sparse oQ4e lazy MTP pre-draft chain (`qwen4_mtp_lazy_verdict` +
+/// `encodeMtpObserveToLazyBufs` + `bonus_row` stream gather + `d_next` sparse draft steps)
+/// into ONE open `qs.Encoder` over immutable `mtp_st[0..p0)` + disjoint `lazy_bank`.
+/// Zero host reads, zero live-state mutation, zero rollback needed on discard.
+pub fn encodeMtpLazyPreDraftSparse(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    scratch: *ScratchCursor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    mtp_w: *const model_weights.MtpTensorBlock,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    mtp_st: *const spec_decode.MtpSlotState,
+    lazy_bank: *const spec_decode.MtpLazyBank,
+    row0_k: qs.Tensor,
+    row0_v: qs.Tensor,
+    row0_kraw: qs.Tensor,
+    verify_h_stream: qs.Tensor,
+    draft_ids_in: qs.Tensor,
+    verify_argmax: qs.Tensor,
+    verify_nonfinite: qs.Tensor,
+    n_eos: u32,
+    active_len: u32,
+    d_next: u32,
+    logits_f32_row0: qs.Tensor, // [1, vocab] f32
+) MtpError!void {
+    if (!canUseSparseLazyMtpPreDraft(cfg, active_route, weights, mtp_st, active_len, d_next)) {
+        return error.InvalidShape;
+    }
+    const hc: i32 = @intCast(@max(cfg.hc_count, 1));
+    const h: i32 = @intCast(cfg.hidden_size);
+    const h_u32: u32 = cfg.hidden_size;
+    const kh: i32 = hc * h;
+    const hd: u32 = cfg.head_dim;
+    const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
+    const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
+    const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
+    const rotary_dim: u32 = cfg.rotaryDims();
+    const sdpa_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const f = mtp_w.self_attn;
+    const p0: u32 = mtp_st.head_seq_offset;
+    const pos_base: u32 = if (mtp_st.head_pos_base >= 0) @intCast(mtp_st.head_pos_base) else 1;
+    const nb_hist: u32 = mtp_st.qsa_nb_cached;
+    const n_htail: u32 = mtp_st.qsa_tail_len;
+    const nk_len: u32 = active_len + d_next;
+    const n_extra_max: u32 = (n_htail + nk_len) / ratio;
+    const nb_tot: u32 = nb_hist + n_extra_max;
+    const block_topk: u32 = @max(cfg.qsa.budget / ratio, 1);
+
+    // Explicit fail-closed check against turbonax tree loader's hard 16-token limit before encoding.
+    const tree_plan = try turbonax_qsa.QsaDecodeTreeSplitPlan.init(
+        p0,
+        1,
+        nk_len,
+        nb_tot,
+        true,
+        @min(block_topk, nb_tot),
+        ratio,
+    );
+
+    // 1. GPU greedy verdict + device-resident control tables (`ancb`, `gids`, `vflags`, `bonus_row`, `abs_pos0`).
+    _ = try qwen4_model.dispatch.encodeMtpLazyVerdict(dev, pcache.raw, enc, .{
+        .verify_argmax = verify_argmax,
+        .draft_ids_in = draft_ids_in,
+        .verify_nonfinite = verify_nonfinite,
+        .eos_ids = lazy_bank.eos_ids,
+        .out_next_draft_ids = lazy_bank.draft_ids,
+        .out_ctrl = lazy_bank.ctrl,
+        .out_ancb = lazy_bank.ancb,
+        .out_gids = lazy_bank.gids,
+        .out_vflags = lazy_bank.vflags,
+        .active_len = active_len,
+        .d_next = d_next,
+        .p0 = p0,
+        .pos_base = pos_base,
+        .n_htail = n_htail,
+        .n_extra_max = n_extra_max,
+        .n_eos = n_eos,
+        .vocab_size = cfg.vocab_size,
+    });
+
+    // 2. Concurrent with verdict: observe Round N rows `[0..active_len)` into `lazy_bank.{nk,nv,kraw}`!
+    //    (Zero data dependency on verdict outputs; rewind scratch afterwards before draft chain.)
+    const obs_mark = scratch.save();
+    try encodeMtpObserveToLazyBufs(
+        dev,
+        pcache,
+        enc,
+        scratch,
+        weights,
+        mtp_w,
+        cfg,
+        row0_k,
+        row0_v,
+        row0_kraw,
+        verify_h_stream,
+        draft_ids_in,
+        pos_base + p0 + 1,
+        active_len,
+        lazy_bank,
+    );
+    scratch.rewind(obs_mark);
+
+    // 3. Gather `verify_h_stream[bonus_row]` -> `lazy_bank.last_stream` using device `ctrl[0]`.
+    const bonus_row_t = try viewAs(lazy_bank.ctrl, &.{1}, .int32);
+    const vh_rows = try viewAs(verify_h_stream, &.{ @intCast(active_len), kh }, .bfloat16);
+    try qs_ops.ops.embedTake(dev, pcache.raw, enc, vh_rows, bonus_row_t, lazy_bank.last_stream);
+    enc.memoryBarrierBuffers();
+
+    const pos_dev = try viewAs(try lazy_bank.ctrl.advanceBytes(64 * 4), &.{1}, .int32);
+    const use_oq4e_q2_lm = (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null);
+    const oq4e_q6_direct_f32 = model_weights.isAffineQ6G64(weights.lm_head) and
+        h_u32 >= 256 and @mod(h_u32, 256) == 0;
+
+    // 4. Draft `d_next` steps strictly read-only on `mtp_st[0..p0)` + `lazy_bank.{nk,nv,kraw}[0..nk_len)`.
+    const step_mark = scratch.save();
+    for (0..d_next) |di| {
+        const d_idx: u32 = @intCast(di);
+        const stream_in = if (d_idx == 0) lazy_bank.last_stream else lazy_bank.draft_stream;
+        const tok_id_t = try viewAs(try lazy_bank.draft_ids.advanceBytes(di * 4), &.{1}, .int32);
+
+        const ds = try allocDraftStepScratch(scratch, .{
+            .cfg = cfg,
+            .is_oq4e = true,
+            .fc_hid_flat = mtp_w.fc_hid_flat,
+            .can_oq4e_fused_attn = true,
+            .oq4e_dense_is_plan1 = true,
+            .can_joined_prep = false,
+            .use_sparse = true,
+            .nb_tot = nb_tot,
+            .sparse_n_splits = tree_plan.n_splits,
+            .o_proj_hint8 = false,
+            .use_sigtab_gate = (weights.sigtab_bf16 != null),
+            .use_q2_lm_head = use_oq4e_q2_lm,
+            .q2_need_lse = false,
+            .q2_k_dim = if (use_oq4e_q2_lm) weights.lm_head_q2.?.k_dim else cfg.hidden_size,
+            .q2_vocab = if (use_oq4e_q2_lm) weights.lm_head_q2.?.vocab else cfg.vocab_size,
+            .lm_direct_f32 = oq4e_q6_direct_f32,
+        }, null, null, weights.sigtab_bf16);
+
+        var h_cur = ds.h_cur;
+        var h_nxt = ds.h_nxt;
+        const mixed = ds.mixed;
+        const br_out = ds.br_out;
+        const inj_a = ds.inj_a;
+        const inj_m = ds.inj_m;
+        const hc_sc = ds.hc_sc;
+        const lin_sc_h = ds.lin_sc_h;
+        const of = ds.oq4e_fused.?;
+        const sp = ds.sparse_attn.?;
+
+        try encodeMtpInputMix(dev, pcache, enc, ds.input_mix, weights, mtp_w, cfg, stream_in, tok_id_t, h_cur);
+        try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, inj_a, null, hc_sc);
+
+        _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, .{
+            .x_in = mixed,
+            .m0 = .{ .w_q = f.q_proj.affine.w_q, .scales = f.q_proj.affine.scales, .biases = f.q_proj.affine.biases },
+            .m1 = .{ .w_q = f.k_proj.affine.w_q, .scales = f.k_proj.affine.scales, .biases = f.k_proj.affine.biases },
+            .m2 = .{ .w_q = f.v_proj.affine.w_q, .scales = f.v_proj.affine.scales, .biases = f.v_proj.affine.biases },
+            .m3 = .{ .w_q = f.idx_qk.affine.w_q, .scales = f.idx_qk.affine.scales, .biases = f.idx_qk.affine.biases },
+            .y0 = of.q_full,
+            .y1 = of.k_raw_2d,
+            .y2 = of.v_raw_2d,
+            .y3 = of.qsa_qk,
+        });
+        enc.memoryBarrierBuffers();
+
+        // Fused device-position Q/K prep + KV append into `lazy_bank.{nk,nv}[active_len + d_idx]`
+        // concurrently with QSA raw-K copy and fused QSA Q RMSNorm+RoPE (disjoint outputs!).
+        _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQkDyn(dev, pcache.raw, enc, .{
+            .q_proj = of.q_full,
+            .k_proj = of.k_raw_2d,
+            .v_proj = of.v_raw_2d,
+            .q_scale = f.q_norm_f32.?,
+            .k_scale = f.k_norm_f32.?,
+            .inv_freq = weights.attn_rope_inv_freq_f32.?,
+            .pos_dev = pos_dev,
+            .queries = ds.q_rot,
+            .kv_k_cache = lazy_bank.nk,
+            .kv_v_cache = lazy_bank.nv,
+            .gate_sig = of.gate_sig,
+            .rope_pos_delta = d_idx,
+            .kv_write_pos = active_len + d_idx,
+            .eps = cfg.rms_norm_eps,
+        });
+        const kraw_src = try viewAs(try of.qsa_qk.advanceBytes(@as(usize, qsa_nh * qsa_hd) * 2), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+        const kraw_dst = try viewAs(try lazy_bank.kraw.advanceBytes(@as(usize, active_len + d_idx) * @as(usize, qsa_hd) * 2), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, kraw_src, kraw_dst);
+        _ = try qwen4_model.dispatch.encodeQsaQNormRopeDev(dev, pcache.raw, enc, .{
+            .q_in = try viewAs(of.qsa_qk, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16),
+            .norm_w = f.idx_q_norm,
+            .pos_dev = pos_dev,
+            .q_out = ds.qsa_q_rot,
+            .n_heads = qsa_nh,
+            .pos_delta = d_idx,
+            .rope_dims = @min(rotary_dim, qsa_hd),
+            .eps = cfg.rms_norm_eps,
+            .rope_theta = cfg.rope_theta,
+        });
+        enc.memoryBarrierBuffers();
+
+        if (n_extra_max == 0) {
+            _ = try turbonax_qsa.encodeScoreDecode(dev, pcache.raw, enc, .{
+                .q = ds.qsa_q_rot,
+                .pool = try viewAs(mtp_st.qsa_k_pool, &.{ 1, @intCast(nb_hist), 128 }, .bfloat16),
+                .out = sp.scores_f32,
+            });
+        } else {
+            const gids_step = try viewAs(try lazy_bank.gids.advanceBytes(di * 64 * 4), &.{@intCast(n_extra_max * ratio)}, .int32);
+            const vflags_step = try viewAs(try lazy_bank.vflags.advanceBytes(di * 64 * 4), &.{@intCast(n_extra_max)}, .int32);
+            _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache.raw, enc, .{
+                .q = ds.qsa_q_rot,
+                .pool = try viewAs(mtp_st.qsa_k_pool, &.{ 1, @intCast(nb_hist), 128 }, .bfloat16),
+                .tail = try viewAs(mtp_st.qsa_k_raw_tail, &.{ 1, @intCast(@max(n_htail, 1)), 128 }, .bfloat16),
+                .kraw = try viewAs(lazy_bank.kraw, &.{ 1, @intCast(nk_len), 128 }, .bfloat16),
+                .knorm = f.idx_k_norm,
+                .gids = gids_step,
+                .vflags = vflags_step,
+                .out = sp.scores_f32,
+                .nb_hist = nb_hist,
+                .n_extra = n_extra_max,
+                .ratio = ratio,
+                .n_htail = n_htail,
+                .rope_dims = 64,
+                .abs_blk0 = @intCast(pos_base + nb_hist * ratio),
+                .rope_theta = cfg.rope_theta,
+                .eps = cfg.rms_norm_eps,
+            });
+        }
+        enc.memoryBarrierBuffers();
+
+        // Upper-bound causal `q_offset`: any incomplete trailing extra block already has `-INFINITY`
+        // from `vflags == 0`, so valid blocks in `[0..nb_hist + n_extra_actual)` are never masked and
+        // invalid trailing blocks never enter the top-512 (since `nb_hist >= 512` and valid scores >= 0).
+        _ = try fc_dispatch.encodeQsaSelectAuto(dev, pcache, enc, .{
+            .scores = sp.scores_f32,
+            .ids = sp.ids_1,
+            .local_ids = sp.split_local_m,
+            .q_offset = @intCast(p0 + active_len + d_idx),
+            .ratio = ratio,
+            .policy = .f32_t512_k512_d11,
+        });
+        enc.memoryBarrierBuffers();
+
+        const ancb_step = try viewAs(try lazy_bank.ancb.advanceBytes(di * 4), &.{1}, .uint32);
+        _ = try turbonax_qsa.encodeDecodePartsTree(dev, pcache.raw, enc, .{
+            .q = ds.q_rot,
+            .k = mtp_st.k_cache,
+            .v = mtp_st.v_cache,
+            .nk = lazy_bank.nk,
+            .nv = lazy_bank.nv,
+            .blocks = sp.ids_1,
+            .ancb = ancb_step,
+            .pacc = sp.pacc,
+            .pml = sp.pml,
+            .scale = sdpa_scale,
+            .plan = tree_plan,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
+            .pacc = sp.pacc,
+            .pml = sp.pml,
+            .gate_in = of.gate_sig,
+            .out = of.attn_gated,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
+        });
+        enc.memoryBarrierBuffers();
+
+        _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{
+            .x_in = of.attn_gated,
+            .w_q = f.o_proj.affine.w_q,
+            .scales = f.o_proj.affine.scales,
+            .biases = f.o_proj.affine.biases,
+            .y_out = br_out,
+        });
+        enc.memoryBarrierBuffers();
+
+        try forward_dataflow.encodeHcReadFused(
+            dev,
+            pcache,
+            enc,
+            h_cur,
+            mtp_w.hc_mlp,
+            cfg.rms_norm_eps,
+            mixed,
+            inj_m,
+            .{ .prev_out = br_out, .prev_inj = inj_a, .h_next = h_nxt },
+            hc_sc,
+        );
+        std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
+
+        try forward_dataflow.encodeMoeM1Cursor(dev, pcache, enc, scratch, weights, &mtp_w.moe, cfg, active_route, mixed, br_out, lin_sc_h, lazy_bank.moe_id_toks);
+        enc.memoryBarrierBuffers();
+
+        try forward_dataflow.encodeHcReadFused(
+            dev,
+            pcache,
+            enc,
+            h_cur,
+            mtp_w.mixer,
+            cfg.rms_norm_eps,
+            mixed,
+            null,
+            .{ .prev_out = br_out, .prev_inj = inj_m, .h_next = h_nxt },
+            hc_sc,
+        );
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, try viewAs(h_nxt, &.{ 1, kh }, .bfloat16), lazy_bank.draft_stream);
+
+        if (use_oq4e_q2_lm) {
+            const q2 = weights.lm_head_q2.?;
+            const lq2 = ds.lm_q2.?;
+            const dst_id = try viewAs(try lazy_bank.draft_ids.advanceBytes((di + 1) * 4), &.{1}, .int32);
+            try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
+                dev,
+                pcache,
+                enc,
+                mixed,
+                weights.lm_head.affine,
+                q2,
+                dst_id,
+                lazy_bank.draft_nonfinite,
+                .{
+                    .x_rot_f16 = lq2.x_rot_f16,
+                    .out_v = lq2.out_v,
+                    .out_i = lq2.out_i,
+                    .part_val = lazy_bank.part_val,
+                    .part_idx = lazy_bank.part_idx,
+                },
+            );
+            enc.memoryBarrierBuffers();
+        } else {
+            var lm_cache: linear_dispatch.ActCache = .{};
+            if (oq4e_q6_direct_f32) {
+                try forward_dataflow.encodeOq4eLmHeadDecode(dev, pcache.raw, enc, mixed, weights.lm_head, logits_f32_row0);
+            } else {
+                const logits_bf16 = ds.lm_logits_bf16.?;
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, weights.lm_head, logits_bf16, &lm_cache, lin_sc_h);
+                enc.memoryBarrierBuffers();
+                try qs_ops.ops.cast(dev, pcache.raw, enc, logits_bf16, logits_f32_row0);
+            }
+            enc.memoryBarrierBuffers();
+
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache.raw, enc, .{
+                .logits = logits_f32_row0,
+                .part_val = lazy_bank.part_val,
+                .part_idx = lazy_bank.part_idx,
+                .out_ids = lazy_bank.draft_ids,
+                .nonfinite_flag = lazy_bank.draft_nonfinite,
+                .dst_offset = d_idx + 1,
+                .suppress_mask = weights.suppressMaskGpuOpt(),
+            });
+            enc.memoryBarrierBuffers();
+        }
+        scratch.rewind(step_mark);
+    }
+}
+
+/// Fast MTP head commit on lazy-predraft keep (`C_N`): copies the already-computed
+/// `lazy_bank.{nk,nv,kraw}[0..k_commit)` into live `mtp_st.{k_cache,v_cache,qsa_k_pool,qsa_k_raw_tail}`
+/// and `lazy_bank.last_stream` into `mtp_st.last_stream`, skipping `encodeMtpObservePairs` completely.
+pub fn encodeMtpCommitFromLazy(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    scratch: *ScratchCursor,
+    offs_host: ?qs.Tensor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    mtp_w: *const model_weights.MtpTensorBlock,
+    cfg: config.Config,
+    mtp_st: *const spec_decode.MtpSlotState,
+    lazy_bank: *const spec_decode.MtpLazyBank,
+    accepted: u32,
+    base_pos: u32,
+) MtpError!spec_decode.MtpCursorState {
+    _ = weights;
+    var cur = mtp_st.cursorState();
+    const k_commit: u32 = accepted + 1;
+    const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
+    const pos_base: u32 = if (cur.head_pos_base >= 0) @intCast(cur.head_pos_base) else 1;
+    const expect_pos: i64 = @as(i64, pos_base) + @as(i64, cur.head_seq_offset);
+    if (@as(i64, base_pos) != expect_pos) return error.MtpPositionGap;
+
+    var k_src = lazy_bank.nk;
+    k_src.shape[2] = @intCast(k_commit);
+    var v_src = lazy_bank.nv;
+    v_src.shape[2] = @intCast(k_commit);
+    const kraw_src = try viewAs(lazy_bank.kraw, &.{ @intCast(k_commit), @intCast(qsa_hd) }, .bfloat16);
+
+    // Disjoint destinations (`{k_cache,v_cache}`, `{qsa_k_pool,qsa_k_raw_tail}`, `last_stream`) -> run concurrently!
+    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, k_src, v_src, mtp_st.k_cache, mtp_st.v_cache, cur.head_seq_offset);
+    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, lazy_bank.last_stream, mtp_st.last_stream);
+    try encodeQsaAppendRawKeys(
+        dev,
+        pcache,
+        enc,
+        scratch,
+        mtp_w.self_attn.idx_k_norm,
+        kraw_src,
+        mtp_st.qsa_k_pool,
+        mtp_st.qsa_k_raw_tail,
+        &cur.qsa_nb_cached,
+        &cur.qsa_tail_len,
+        k_commit,
+        pos_base,
+        cfg,
+        offs_host,
+    );
+    enc.memoryBarrierBuffers();
+
+    cur.head_seq_offset += k_commit;
+    cur.last_pos = base_pos + accepted;
+    cur.has_last_stream = true;
+    cur.draft_k0_valid = false;
+    return cur;
+}
+
 test "drafter_mtp: encodeObserveTrunk and encodeMtpCommit never mutate MtpSlotState before commit (#67 item 3)" {
     const testing = std.testing;
     const dummy_buf: ?*anyopaque = @ptrFromInt(0x10000);
@@ -2819,4 +3496,16 @@ test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper 
         const observed_big = host_cur.high_water + step_cur.high_water + forward_dataflow.maxMoeM1ScratchBytes(cfg, 512);
         try testing.expect(observed_big <= planned_c1);
     }
+
+    // Lazy pre-draft scratch arena sizing strictly bounds both observe (M=7) and sparse draft step,
+    // and stays well below `requiredChainedScratchBytes` (~14-18 MiB vs ~66 MiB).
+    const lazy_32k = requiredLazyDraftScratchBytes(.{
+        .cfg = cfg,
+        .active_route = .oq4e,
+        .max_prefill_chunk = 2048,
+        .context_window = 32768,
+        .sh_inter = 512,
+    });
+    try testing.expect(lazy_32k > 0 and lazy_32k <= oq_2048);
+    try testing.expect(lazy_32k <= 24 * 1024 * 1024);
 }

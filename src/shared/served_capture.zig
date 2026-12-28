@@ -2365,6 +2365,67 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .kv_write_pos = 0,
                 .eps = 1e-6,
             });
+            // Also capture the 3 lazy MTP pre-draft kernels (`mtp_oq4e_prep_qk_dyn`,
+            // `mtp_lazy_verdict`, `qsa_q_norm_rope_dev`) so `rt_jit == 0`.
+            const mp_pos_dev = try oq2_arena.allocTensor(&.{1}, .int32);
+            const mp_lv_va = try oq2_arena.allocTensor(&.{5}, .int32);
+            const mp_lv_di = try oq2_arena.allocTensor(&.{5}, .int32);
+            const mp_lv_nf = try oq2_arena.allocTensor(&.{1}, .uint32);
+            const mp_lv_eos = try oq2_arena.allocTensor(&.{1}, .uint32);
+            const mp_lv_out_ids = try oq2_arena.allocTensor(&.{5}, .int32);
+            const mp_lv_ctrl = try oq2_arena.allocTensor(&.{136}, .int32);
+            const mp_lv_ancb = try oq2_arena.allocTensor(&.{4}, .uint32);
+            const mp_lv_gids = try oq2_arena.allocTensor(&.{ 4 * 64 }, .int32);
+            const mp_lv_vflags = try oq2_arena.allocTensor(&.{ 4 * 64 }, .int32);
+            const mp_qsa_qin = try oq2_arena.allocTensor(&.{ 4, 128 }, .bfloat16);
+            const mp_qsa_nw = try oq2_arena.allocTensor(&.{128}, .bfloat16);
+            const mp_qsa_qout = try oq2_arena.allocTensor(&.{ 1, 4, 1, 128 }, .bfloat16);
+            _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQkDyn(ctx.dev, &ctx.pipelines, &oq2_enc, .{
+                .q_proj = mp_qp,
+                .k_proj = mp_kp,
+                .v_proj = mp_vp,
+                .q_scale = mp_qs,
+                .k_scale = mp_ks,
+                .inv_freq = mp_inv,
+                .pos_dev = mp_pos_dev,
+                .queries = mp_qrot,
+                .kv_k_cache = mp_kc,
+                .kv_v_cache = mp_vc,
+                .gate_sig = mp_gs,
+                .rope_pos_delta = 0,
+                .kv_write_pos = 0,
+                .eps = 1e-6,
+            });
+            _ = try qwen4_model.dispatch.encodeMtpLazyVerdict(ctx.dev, &ctx.pipelines, &oq2_enc, .{
+                .verify_argmax = mp_lv_va,
+                .draft_ids_in = mp_lv_di,
+                .verify_nonfinite = mp_lv_nf,
+                .eos_ids = mp_lv_eos,
+                .out_next_draft_ids = mp_lv_out_ids,
+                .out_ctrl = mp_lv_ctrl,
+                .out_ancb = mp_lv_ancb,
+                .out_gids = mp_lv_gids,
+                .out_vflags = mp_lv_vflags,
+                .active_len = 5,
+                .d_next = 4,
+                .p0 = 2052,
+                .pos_base = 1,
+                .n_htail = 0,
+                .n_extra_max = 2,
+                .n_eos = 1,
+                .vocab_size = 248320,
+            });
+            _ = try qwen4_model.dispatch.encodeQsaQNormRopeDev(ctx.dev, &ctx.pipelines, &oq2_enc, .{
+                .q_in = mp_qsa_qin,
+                .norm_w = mp_qsa_nw,
+                .pos_dev = mp_pos_dev,
+                .q_out = mp_qsa_qout,
+                .n_heads = 4,
+                .pos_delta = 0,
+                .rope_dims = 64,
+                .eps = 1e-6,
+                .rope_theta = 10_000_000.0,
+            });
             oq2_enc.memoryBarrierBuffers();
             var k_row = try mp_kc.advanceBytes(0);
             k_row.shape[2] = 1;

@@ -277,6 +277,58 @@ pub const MtpSlotState = struct {
     }
 };
 
+/// Maximum candidate KV slots supported by `turbonax_qsa.encodeDecodePartsTree`
+/// (`n_htail + active_len + d_next <= MAX_LAZY_NK_LEN`).
+pub const MAX_LAZY_NK_LEN: u32 = 16;
+/// Maximum request EOS token IDs staged into `qwen4_mtp_lazy_verdict`.
+pub const MAX_LAZY_EOS_IDS: u32 = 64;
+
+/// One bank of double-buffered GPU tensors for sparse oQ4e lazy MTP pre-draft (`D_N`),
+/// strictly disjoint from live `MtpSlotState` so discarded drafts require zero rollback.
+pub const MtpLazyBank = struct {
+    /// `[1, hkv, MAX_LAZY_NK_LEN, hd] bf16` — `[0..active_len)` observe + `[active_len..active_len+d_next)` draft.
+    nk: qs.Tensor,
+    /// `[1, hkv, MAX_LAZY_NK_LEN, hd] bf16`.
+    nv: qs.Tensor,
+    /// `[MAX_LAZY_NK_LEN, qsa_hd] bf16`.
+    kraw: qs.Tensor,
+    /// `[1, hc * h] bf16` — gathered `verify_h_stream[bonus_row]`, copied to `mtp_st.last_stream` on keep.
+    last_stream: qs.Tensor,
+    /// `[1, hc * h] bf16` — per-step draft stream overlay (`d_idx >= 1`).
+    draft_stream: qs.Tensor,
+    /// `[MAX_VERIFY_TOKENS] i32` — `[0] = bonus_token`, `[1..1+d_next) = drafted tokens`.
+    draft_ids: qs.Tensor,
+    /// `[136] i32` — `[0] = bonus_row`, `[64] = abs_pos0` (256B aligned), `[128..136) = verdict meta`.
+    ctrl: qs.Tensor,
+    /// `[MAX_VERIFY_TOKENS] u32` — per-step tree ancestor bitmasks for `encodeDecodePartsTree`.
+    ancb: qs.Tensor,
+    /// `[MAX_VERIFY_TOKENS * 64] i32` — per-step `ScoreDecodeExtra` gather IDs (stride 64 i32 = 256B).
+    gids: qs.Tensor,
+    /// `[MAX_VERIFY_TOKENS * 64] i32` — per-step `ScoreDecodeExtra` valid flags (stride 64 i32 = 256B).
+    vflags: qs.Tensor,
+    /// `[1] u32` — monotone non-finite flag for the lazy draft chain (`#237` B1 rule).
+    draft_nonfinite: qs.Tensor,
+    /// `[MAX_LAZY_EOS_IDS] u32` — request EOS IDs staged before opening `D_N`.
+    eos_ids: qs.Tensor,
+    /// `[MAX_VERIFY_TOKENS] i32` — Round N target verify greedy argmax (shared by host + `D_N`).
+    verify_argmax: qs.Tensor,
+    /// `[1] u32` — Round N target verify non-finite flag (shared by host + `D_N`).
+    verify_nonfinite: qs.Tensor,
+    /// `[1, 8] u32` — Round N PLE prior-token history staged before opening `V_N`.
+    ple_prev_hist: qs.Tensor,
+    /// `[MAX_VERIFY_TOKENS, 64] f32` — GPU argmax partial values.
+    part_val: qs.Tensor,
+    /// `[MAX_VERIFY_TOKENS, 64] i32` — GPU argmax partial indices.
+    part_idx: qs.Tensor,
+    /// `[8] u32` — identity token indices `0..topk-1` for `encodeMoeM1Cursor`.
+    moe_id_toks: qs.Tensor,
+};
+
+/// Double-buffered per-slot GPU buffers for pipelined 1-round-ahead lazy MTP pre-draft.
+pub const MtpLazyBuffers = struct {
+    banks: [2]MtpLazyBank,
+};
+
 /// Packed linear/tree verification round owned by `quickdraft.BatchDraftPool`.
 pub const PackedRound = struct {
     round: u32,
