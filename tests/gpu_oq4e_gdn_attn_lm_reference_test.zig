@@ -509,7 +509,7 @@ test "oq4e gdn/attn/lm reference: full attention dense decode (Plan 1 & Plan 2) 
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try flow.encodeOq4eFullAttnPrep(
+            _ = try flow.encodeOq4eFullAttnPrep(
                 ctx.dev,
                 qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
@@ -782,5 +782,483 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
         try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(3), &c4_alt_sha);
         try std.testing.expectEqualSlices(u8, &orig_conv_sha, &sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
         try std.testing.expectEqualSlices(u8, &orig_state_sha, &sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+    }
+}
+
+fn f32ToBf16Local(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    const lsb: u32 = (bits >> 16) & 1;
+    const rounded: u32 = bits +% 0x7FFF +% lsb;
+    return @intCast(rounded >> 16);
+}
+
+fn fillCancelingBf16Input(dst: []u16, rows: usize, k: usize, seed: u64) void {
+    var st = seed;
+    for (0..rows) |r| {
+        for (0..k) |j| {
+            st = st *% 6364136223846793005 +% 1442695040888963407;
+            const frac: f32 = (@as(f32, @floatFromInt(@as(i32, @intCast((st >> 48) & 0xFFFF)) - 32768)) / 32768.0) * 0.0625;
+            // Alternating +/-128.0 cancels across pairs while `frac` leaves non-trivial low-bit residue.
+            const base: f32 = if ((j & 1) == 0) 128.0 else -128.0;
+            dst[r * k + j] = f32ToBf16Local(base + frac);
+        }
+    }
+}
+
+fn allocQ8G64Canceling(arena: *qs.Arena, n: i32, k: i32, seed: u64) !weights.LinearTensor {
+    const k_pack: i32 = @divExact(k, 4);
+    const k_grp: i32 = @divExact(k, 64);
+    const w = try arena.allocTensor(&.{ n, k_pack }, .uint32);
+    const s = try arena.allocTensor(&.{ n, k_grp }, .bfloat16);
+    const b = try arena.allocTensor(&.{ n, k_grp }, .bfloat16);
+    var st = seed;
+    for (w.hostSlice(u32).?) |*e| {
+        st = st *% 6364136223846793005 +% 1442695040888963407;
+        e.* = @truncate(st >> 32);
+    }
+    for (s.hostSlice(u16).?, 0..) |*e, idx| {
+        st = st *% 6364136223846793005 +% 1442695040888963407;
+        const mag: f32 = 0.002 + (@as(f32, @floatFromInt((st >> 48) & 0xFF)) / 255.0) * 0.006;
+        e.* = f32ToBf16Local(if ((idx & 1) == 0) mag else -mag);
+    }
+    for (b.hostSlice(u16).?) |*e| {
+        st = st *% 6364136223846793005 +% 1442695040888963407;
+        const v: f32 = (@as(f32, @floatFromInt(@as(i32, @intCast((st >> 48) & 0xFFFF)) - 32768)) / 32768.0) * 0.25;
+        e.* = f32ToBf16Local(v);
+    }
+    return .{ .affine = .{ .w_q = w, .scales = s, .biases = b, .bits = 8, .group_size = 64 } };
+}
+
+fn cloneAffineSeparate(arena: *qs.Arena, src: weights.LinearTensor) !weights.LinearTensor {
+    const af = src.affine;
+    const w = try arena.allocTensor(af.w_q.shape[0..af.w_q.ndim], .uint32);
+    const s = try arena.allocTensor(af.scales.shape[0..af.scales.ndim], .bfloat16);
+    const b = try arena.allocTensor(af.biases.shape[0..af.biases.ndim], .bfloat16);
+    @memcpy(w.hostSlice(u8).?, af.w_q.hostSlice(u8).?);
+    @memcpy(s.hostSlice(u8).?, af.scales.hostSlice(u8).?);
+    @memcpy(b.hostSlice(u8).?, af.biases.hostSlice(u8).?);
+    return .{ .affine = .{ .w_q = w, .scales = s, .biases = b, .bits = af.bits, .group_size = af.group_size } };
+}
+
+test "oq4e joined M=1 r1_rps4: 0-ULP parity vs old served kernels (canceling inputs), M=4 sliced-view parity, and fail-closed MissingJoinedM1Scratch" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(192 * 1024 * 1024);
+    defer arena.deinit();
+
+    const P = flow.Oq4eJoinedM1Policy;
+    const K: i32 = @intCast(fx.H);
+
+    // Build contiguous joined Q8-G64 GDN (12352x2048) & FullAttn (9856x2048), slice views via
+    // `sliceLinearRows` (single MTLBuffer, 0 extra bytes), and clone identical bytes into separate unjoined buffers.
+    var sink: weights.WeightSink = .{ .mode = .{ .load = .{ .arena = &arena } } };
+    var slice_bytes: u64 = 0;
+    const gdn_joined = try allocQ8G64Canceling(&arena, P.GDN_TOTAL_ROWS, K, 0x283_0001);
+    const gdn_qkv_view = try weights.sliceLinearRows(&sink, gdn_joined, 0, P.GDN_QKV_ROWS, &slice_bytes);
+    const gdn_z_view = try weights.sliceLinearRows(&sink, gdn_joined, P.GDN_QKV_ROWS, P.GDN_Z_ROWS, &slice_bytes);
+    const gdn_a_view = try weights.sliceLinearRows(&sink, gdn_joined, P.GDN_QKV_ROWS + P.GDN_Z_ROWS, P.GDN_A_ROWS, &slice_bytes);
+    const gdn_b_view = try weights.sliceLinearRows(&sink, gdn_joined, P.GDN_QKV_ROWS + P.GDN_Z_ROWS + P.GDN_A_ROWS, P.GDN_B_ROWS, &slice_bytes);
+
+    const gdn_qkv_sep = try cloneAffineSeparate(&arena, gdn_qkv_view);
+    const gdn_z_sep = try cloneAffineSeparate(&arena, gdn_z_view);
+    const gdn_a_sep = try cloneAffineSeparate(&arena, gdn_a_view);
+    const gdn_b_sep = try cloneAffineSeparate(&arena, gdn_b_view);
+
+    const attn_joined = try allocQ8G64Canceling(&arena, P.ATTN_TOTAL_ROWS, K, 0x283_0002);
+    const attn_q_view = try weights.sliceLinearRows(&sink, attn_joined, 0, P.ATTN_Q_ROWS, &slice_bytes);
+    const attn_k_view = try weights.sliceLinearRows(&sink, attn_joined, P.ATTN_Q_ROWS, P.ATTN_K_ROWS, &slice_bytes);
+    const attn_v_view = try weights.sliceLinearRows(&sink, attn_joined, P.ATTN_Q_ROWS + P.ATTN_K_ROWS, P.ATTN_V_ROWS, &slice_bytes);
+    const attn_idx_view = try weights.sliceLinearRows(&sink, attn_joined, P.ATTN_Q_ROWS + P.ATTN_K_ROWS + P.ATTN_V_ROWS, P.ATTN_IDX_QK_ROWS, &slice_bytes);
+    try std.testing.expectEqual(@as(u64, 0), slice_bytes);
+
+    const attn_q_sep = try cloneAffineSeparate(&arena, attn_q_view);
+    const attn_k_sep = try cloneAffineSeparate(&arena, attn_k_view);
+    const attn_v_sep = try cloneAffineSeparate(&arena, attn_v_view);
+    const attn_idx_sep = try cloneAffineSeparate(&arena, attn_idx_view);
+
+    // Prewarm the exact served M=1 FC PSOs (joined single r1_rps4 + GDN out_proj + attn Group4 M=1).
+    _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 1, P.GDN_TOTAL_ROWS, fx.H);
+    _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 1, P.ATTN_TOTAL_ROWS, fx.H);
+    _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 1, fx.H, fx.GDN_HV * fx.GDN_DV);
+    _ = try turbonax_nax_bf16.prewarmGroup4Q8G64M1Fc(
+        ctx.dev,
+        &ctx.pipelines,
+        fx.H,
+        P.ATTN_Q_ROWS,
+        P.ATTN_K_ROWS,
+        P.ATTN_V_ROWS,
+        P.ATTN_IDX_QK_ROWS,
+    );
+
+    const x_m4 = try arena.allocTensor(&.{ 4, K }, .bfloat16);
+    fillCancelingBf16Input(x_m4.hostSlice(u16).?, 4, fx.H, 0x283_CAFE);
+    const x_m1 = firstRows(x_m4, 1);
+
+    // ── 1. GDN block (joined M=1 r1_rps4 vs old served 4x stock affine_qmv_fast on same weights) ──
+    const g_joined: weights.GdnTensorBlock = .{
+        .in_proj_qkv = gdn_qkv_view,
+        .in_proj_z = gdn_z_view,
+        .in_proj_a = gdn_a_view,
+        .in_proj_b = gdn_b_view,
+        .in_proj_qkvab = gdn_joined,
+        .out_proj = try affine(&arena, fx.gdn.out_proj),
+        .conv1d_w = blk: {
+            const t = try arena.allocTensor(&.{ fx.GDN_C, 4 }, .bfloat16);
+            fx.gdn.convW(t.hostSlice(u16).?[0 .. fx.GDN_C * 4]);
+            break :blk t;
+        },
+        .a_log = try arena.allocTensor(&.{fx.GDN_HV}, .float32),
+        .a_log_bf16 = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_HV}, .bfloat16);
+            fx.gdn.aLog(t.hostSlice(u16).?[0..fx.GDN_HV]);
+            break :blk t;
+        },
+        .dt_bias = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_HV}, .bfloat16);
+            fx.gdn.dtBias(t.hostSlice(u16).?[0..fx.GDN_HV]);
+            break :blk t;
+        },
+        .norm_w = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_DV}, .bfloat16);
+            fx.gdn.normW(t.hostSlice(u16).?[0..fx.GDN_DV]);
+            break :blk t;
+        },
+    };
+    var g_unjoined = g_joined;
+    g_unjoined.in_proj_qkv = gdn_qkv_sep;
+    g_unjoined.in_proj_z = gdn_z_sep;
+    g_unjoined.in_proj_a = gdn_a_sep;
+    g_unjoined.in_proj_b = gdn_b_sep;
+    g_unjoined.in_proj_qkvab = null;
+
+    try std.testing.expect(P.supportsGdn(g_joined));
+    try std.testing.expect(!P.supportsGdn(g_unjoined));
+
+    const conv_in = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const state_in = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    fx.gdn.convState0(conv_in.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    fx.gdn.state0(state_in.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+
+    const conv_out_j = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const conv_out_s = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const state_out_j = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    const state_out_s = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    const conv_next_j = try arena.allocTensor(&.{ 1, 3, fx.GDN_C }, .bfloat16);
+    const qkvab_j = try arena.allocTensor(&.{ 1, P.GDN_TOTAL_ROWS }, .bfloat16);
+    const qkv_s = try arena.allocTensor(&.{ 1, P.GDN_QKV_ROWS }, .bfloat16);
+    const z_s = try arena.allocTensor(&.{ 1, P.GDN_Z_ROWS }, .bfloat16);
+    const a_s = try arena.allocTensor(&.{ 1, P.GDN_A_ROWS }, .bfloat16);
+    const b_s = try arena.allocTensor(&.{ 1, P.GDN_B_ROWS }, .bfloat16);
+    const gated_buf = try arena.allocTensor(&.{ 1, fx.GDN_HV * fx.GDN_DV }, .bfloat16);
+    const gdn_out_j = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+    const gdn_out_s = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+
+    // Fail-closed B1 check: joined GDN weights with `qkvab_joined == null` MUST return MissingJoinedM1Scratch.
+    {
+        var cb_err = try ctx.beginCommandBuffer(true);
+        var enc_err = try cb_err.beginCompute();
+        try std.testing.expectError(error.MissingJoinedM1Scratch, flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc_err,
+            x_m1,
+            g_joined,
+            conv_in,
+            state_in,
+            .{
+                .qkv = qkv_s,
+                .z = z_s,
+                .b = b_s,
+                .a = a_s,
+                .conv_next = conv_next_j,
+                .gated = gated_buf,
+                .conv_out_alt = conv_out_j,
+                .state_out_alt = state_out_j,
+                .qkvab_joined = null,
+            },
+            gdn_out_j,
+            fx.EPS,
+        ));
+        enc_err.end();
+    }
+
+    const late_gdn0 = qwen4.fc_dispatch.lateFcSpecializations();
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc,
+            x_m1,
+            g_joined,
+            conv_in,
+            state_in,
+            .{
+                .qkv = qkv_s,
+                .z = z_s,
+                .b = b_s,
+                .a = a_s,
+                .conv_next = conv_next_j,
+                .gated = gated_buf,
+                .conv_out_alt = conv_out_j,
+                .state_out_alt = state_out_j,
+                .qkvab_joined = qkvab_j,
+            },
+            gdn_out_j,
+            fx.EPS,
+        );
+        enc.memoryBarrierBuffers();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc,
+            x_m1,
+            g_unjoined,
+            conv_in,
+            state_in,
+            .{
+                .qkv = qkv_s,
+                .z = z_s,
+                .b = b_s,
+                .a = a_s,
+                .conv_next = conv_next_j,
+                .gated = gated_buf,
+                .conv_out_alt = conv_out_s,
+                .state_out_alt = state_out_s,
+            },
+            gdn_out_s,
+            fx.EPS,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(late_gdn0, qwen4.fc_dispatch.lateFcSpecializations());
+
+    // 0-ULP on all 4 GDN input projections (`qkv`, `z`, `a`, `b`) AND full block output + states.
+    const gdn_views = try P.sliceGdnOutput(qkvab_j);
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(gdn_views.qkv.hostSlice(u16).?[0..P.GDN_QKV_ROWS], qkv_s.hostSlice(u16).?[0..P.GDN_QKV_ROWS]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(gdn_views.z.hostSlice(u16).?[0..P.GDN_Z_ROWS], z_s.hostSlice(u16).?[0..P.GDN_Z_ROWS]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(gdn_views.a.hostSlice(u16).?[0..P.GDN_A_ROWS], a_s.hostSlice(u16).?[0..P.GDN_A_ROWS]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(gdn_views.b.hostSlice(u16).?[0..P.GDN_B_ROWS], b_s.hostSlice(u16).?[0..P.GDN_B_ROWS]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(gdn_out_j.hostSlice(u16).?[0..fx.H], gdn_out_s.hostSlice(u16).?[0..fx.H]));
+    try std.testing.expectEqualSlices(u8, conv_out_j.hostSlice(u8).?, conv_out_s.hostSlice(u8).?);
+    try std.testing.expectEqualSlices(u8, state_out_j.hostSlice(u8).?, state_out_s.hostSlice(u8).?);
+
+    // ── 2. FullAttn prep (joined M=1 r1_rps4 vs old served Group4 M=1, plus M=4 sliced views vs separate) ──
+    const q_norm_f32 = try arena.allocTensor(&.{fx.ATTN_HD}, .float32);
+    const k_norm_f32 = try arena.allocTensor(&.{fx.ATTN_HD}, .float32);
+    const q_norm_bf16 = try arena.allocTensor(&.{fx.ATTN_HD}, .bfloat16);
+    const k_norm_bf16 = try arena.allocTensor(&.{fx.ATTN_HD}, .bfloat16);
+    fx.attn.qScaleF32(q_norm_f32.hostSlice(f32).?[0..fx.ATTN_HD]);
+    fx.attn.kScaleF32(k_norm_f32.hostSlice(f32).?[0..fx.ATTN_HD]);
+    @memset(q_norm_bf16.hostSlice(u16).?, 0);
+    @memset(k_norm_bf16.hostSlice(u16).?, 0);
+    const idx_q_norm = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
+    const idx_k_norm = try arena.allocTensor(&.{fx.IDX_HD}, .bfloat16);
+    @memset(idx_q_norm.hostSlice(u16).?, 0);
+    @memset(idx_k_norm.hostSlice(u16).?, 0);
+    const inv_freq = try arena.allocTensor(&.{fx.ATTN_ROT / 2}, .float32);
+    fx.attn.invFreq(inv_freq.hostSlice(f32).?[0 .. fx.ATTN_ROT / 2]);
+
+    const f_joined: weights.FullAttnTensorBlock = .{
+        .q_proj = attn_q_view,
+        .k_proj = attn_k_view,
+        .v_proj = attn_v_view,
+        .o_proj = try affine(&arena, fx.attn.o_proj),
+        .idx_qk = attn_idx_view,
+        .q_norm = q_norm_bf16,
+        .k_norm = k_norm_bf16,
+        .q_norm_f32 = q_norm_f32,
+        .k_norm_f32 = k_norm_f32,
+        .idx_q_norm = idx_q_norm,
+        .idx_k_norm = idx_k_norm,
+        .joined_qkvi_q8 = attn_joined,
+    };
+    var f_unjoined = f_joined;
+    f_unjoined.q_proj = attn_q_sep;
+    f_unjoined.k_proj = attn_k_sep;
+    f_unjoined.v_proj = attn_v_sep;
+    f_unjoined.idx_qk = attn_idx_sep;
+    f_unjoined.joined_qkvi_q8 = null;
+
+    try std.testing.expect(P.supportsAttn(f_joined));
+    try std.testing.expect(!P.supportsAttn(f_unjoined));
+
+    const qkvi_j = try arena.allocTensor(&.{ 1, P.ATTN_TOTAL_ROWS }, .bfloat16);
+    const q_full_s = try arena.allocTensor(&.{ 4, P.ATTN_Q_ROWS }, .bfloat16);
+    const k_raw_s = try arena.allocTensor(&.{ 4, P.ATTN_K_ROWS }, .bfloat16);
+    const v_raw_s = try arena.allocTensor(&.{ 4, P.ATTN_V_ROWS }, .bfloat16);
+    const idx_raw_s = try arena.allocTensor(&.{ 4, P.ATTN_IDX_QK_ROWS }, .bfloat16);
+    const q_full_v = try arena.allocTensor(&.{ 4, P.ATTN_Q_ROWS }, .bfloat16);
+    const k_raw_v = try arena.allocTensor(&.{ 4, P.ATTN_K_ROWS }, .bfloat16);
+    const v_raw_v = try arena.allocTensor(&.{ 4, P.ATTN_V_ROWS }, .bfloat16);
+    const idx_raw_v = try arena.allocTensor(&.{ 4, P.ATTN_IDX_QK_ROWS }, .bfloat16);
+    const q_rot_j = try arena.allocTensor(&.{ 1, fx.ATTN_HQ, 4, fx.ATTN_HD }, .bfloat16);
+    const q_rot_s = try arena.allocTensor(&.{ 1, fx.ATTN_HQ, 4, fx.ATTN_HD }, .bfloat16);
+    const gate_j = try arena.allocTensor(&.{ 4, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16);
+    const gate_s = try arena.allocTensor(&.{ 4, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16);
+    const kv_k_j = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, 16, fx.ATTN_HD }, .bfloat16);
+    const kv_v_j = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, 16, fx.ATTN_HD }, .bfloat16);
+    const kv_k_s = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, 16, fx.ATTN_HD }, .bfloat16);
+    const kv_v_s = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, 16, fx.ATTN_HD }, .bfloat16);
+    @memset(kv_k_j.hostSlice(u16).?, 0);
+    @memset(kv_v_j.hostSlice(u16).?, 0);
+    @memset(kv_k_s.hostSlice(u16).?, 0);
+    @memset(kv_v_s.hostSlice(u16).?, 0);
+
+    // Fail-closed B1 check: joined FullAttn weights with `qkvi_joined == null` MUST return MissingJoinedM1Scratch.
+    {
+        var cb_err = try ctx.beginCommandBuffer(true);
+        var enc_err = try cb_err.beginCompute();
+        try std.testing.expectError(error.MissingJoinedM1Scratch, flow.encodeOq4eFullAttnPrep(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc_err,
+            x_m1,
+            f_joined,
+            inv_freq,
+            kv_k_j,
+            kv_v_j,
+            0,
+            fx.EPS,
+            .{
+                .q_full = firstRows(q_full_s, 1),
+                .k_raw = firstRows(k_raw_s, 1),
+                .v_raw = firstRows(v_raw_s, 1),
+                .idx_qk_raw = firstRows(idx_raw_s, 1),
+                .q_rot = try arena.allocTensor(&.{ 1, fx.ATTN_HQ, 1, fx.ATTN_HD }, .bfloat16),
+                .gate_sig = firstRows(gate_j, 1),
+                .qkvi_joined = null,
+            },
+        ));
+        enc_err.end();
+    }
+
+    const q_rot_j1 = try arena.allocTensor(&.{ 1, fx.ATTN_HQ, 1, fx.ATTN_HD }, .bfloat16);
+    const q_rot_s1 = try arena.allocTensor(&.{ 1, fx.ATTN_HQ, 1, fx.ATTN_HD }, .bfloat16);
+    const late_attn0 = qwen4.fc_dispatch.lateFcSpecializations();
+    var idx_ret_j: qs.Tensor = undefined;
+    var idx_ret_s: qs.Tensor = undefined;
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        idx_ret_j = try flow.encodeOq4eFullAttnPrep(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc,
+            x_m1,
+            f_joined,
+            inv_freq,
+            kv_k_j,
+            kv_v_j,
+            3,
+            fx.EPS,
+            .{
+                .q_full = firstRows(q_full_v, 1),
+                .k_raw = firstRows(k_raw_v, 1),
+                .v_raw = firstRows(v_raw_v, 1),
+                .idx_qk_raw = firstRows(idx_raw_v, 1),
+                .q_rot = q_rot_j1,
+                .gate_sig = firstRows(gate_j, 1),
+                .qkvi_joined = qkvi_j,
+            },
+        );
+        enc.memoryBarrierBuffers();
+        idx_ret_s = try flow.encodeOq4eFullAttnPrep(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc,
+            x_m1,
+            f_unjoined,
+            inv_freq,
+            kv_k_s,
+            kv_v_s,
+            3,
+            fx.EPS,
+            .{
+                .q_full = firstRows(q_full_s, 1),
+                .k_raw = firstRows(k_raw_s, 1),
+                .v_raw = firstRows(v_raw_s, 1),
+                .idx_qk_raw = firstRows(idx_raw_s, 1),
+                .q_rot = q_rot_s1,
+                .gate_sig = firstRows(gate_s, 1),
+            },
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(late_attn0, qwen4.fc_dispatch.lateFcSpecializations());
+
+    // 0-ULP on all 4 FullAttn projections (`q_full`, `k_raw`, `v_raw`, `idx_qk_raw`) AND prep outputs.
+    const attn_views = try P.sliceAttnOutput(qkvi_j);
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(attn_views.q_full.hostSlice(u16).?[0..P.ATTN_Q_ROWS], q_full_s.hostSlice(u16).?[0..P.ATTN_Q_ROWS]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(attn_views.k_raw.hostSlice(u16).?[0..P.ATTN_K_ROWS], k_raw_s.hostSlice(u16).?[0..P.ATTN_K_ROWS]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(attn_views.v_raw.hostSlice(u16).?[0..P.ATTN_V_ROWS], v_raw_s.hostSlice(u16).?[0..P.ATTN_V_ROWS]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(idx_ret_j.hostSlice(u16).?[0..P.ATTN_IDX_QK_ROWS], idx_ret_s.hostSlice(u16).?[0..P.ATTN_IDX_QK_ROWS]));
+    try std.testing.expectEqualSlices(u8, q_rot_j1.hostSlice(u8).?, q_rot_s1.hostSlice(u8).?);
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(gate_j.hostSlice(u16).?[0 .. fx.ATTN_HQ * fx.ATTN_HD], gate_s.hostSlice(u16).?[0 .. fx.ATTN_HQ * fx.ATTN_HD]));
+    try std.testing.expectEqualSlices(u8, kv_k_j.hostSlice(u8).?, kv_k_s.hostSlice(u8).?);
+    try std.testing.expectEqualSlices(u8, kv_v_j.hostSlice(u8).?, kv_v_s.hostSlice(u8).?);
+
+    // ── 3. M=4 sliced-view parity: Group4 reading non-zero-offset `sliceLinearRows` views into
+    //       one joined MTLBuffer matches Group4 reading 4 independent separate buffers 0-ULP ──
+    {
+        var cb4 = try ctx.beginCommandBuffer(true);
+        var enc4 = try cb4.beginCompute();
+        const idx4_v = try flow.encodeOq4eFullAttnPrep(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc4,
+            x_m4,
+            f_joined,
+            inv_freq,
+            kv_k_j,
+            kv_v_j,
+            5,
+            fx.EPS,
+            .{
+                .q_full = q_full_v,
+                .k_raw = k_raw_v,
+                .v_raw = v_raw_v,
+                .idx_qk_raw = idx_raw_v,
+                .q_rot = q_rot_j,
+                .gate_sig = gate_j,
+            },
+        );
+        enc4.memoryBarrierBuffers();
+        const idx4_s = try flow.encodeOq4eFullAttnPrep(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc4,
+            x_m4,
+            f_unjoined,
+            inv_freq,
+            kv_k_s,
+            kv_v_s,
+            5,
+            fx.EPS,
+            .{
+                .q_full = q_full_s,
+                .k_raw = k_raw_s,
+                .v_raw = v_raw_s,
+                .idx_qk_raw = idx_raw_s,
+                .q_rot = q_rot_s,
+                .gate_sig = gate_s,
+            },
+        );
+        enc4.end();
+        _ = try cb4.commitAndWait();
+
+        try std.testing.expectEqual(@as(usize, 0), fx.differing(q_full_v.hostSlice(u16).?[0 .. 4 * P.ATTN_Q_ROWS], q_full_s.hostSlice(u16).?[0 .. 4 * P.ATTN_Q_ROWS]));
+        try std.testing.expectEqual(@as(usize, 0), fx.differing(k_raw_v.hostSlice(u16).?[0 .. 4 * P.ATTN_K_ROWS], k_raw_s.hostSlice(u16).?[0 .. 4 * P.ATTN_K_ROWS]));
+        try std.testing.expectEqual(@as(usize, 0), fx.differing(v_raw_v.hostSlice(u16).?[0 .. 4 * P.ATTN_V_ROWS], v_raw_s.hostSlice(u16).?[0 .. 4 * P.ATTN_V_ROWS]));
+        try std.testing.expectEqual(@as(usize, 0), fx.differing(idx4_v.hostSlice(u16).?[0 .. 4 * P.ATTN_IDX_QK_ROWS], idx4_s.hostSlice(u16).?[0 .. 4 * P.ATTN_IDX_QK_ROWS]));
+        try std.testing.expectEqualSlices(u8, q_rot_j.hostSlice(u8).?, q_rot_s.hostSlice(u8).?);
+        try std.testing.expectEqualSlices(u8, gate_j.hostSlice(u8).?, gate_s.hostSlice(u8).?);
+        try std.testing.expectEqualSlices(u8, kv_k_j.hostSlice(u8).?, kv_k_s.hostSlice(u8).?);
+        try std.testing.expectEqualSlices(u8, kv_v_j.hostSlice(u8).?, kv_v_s.hostSlice(u8).?);
     }
 }
