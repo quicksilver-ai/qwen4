@@ -24,12 +24,11 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/913b4822ecdbef6cf9b0723df7ab985fb3aa82b6.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM19EBANTwnvocedzBrPMOG5gC6pz_Kq1YUm_H6o6",
         },
-        // Merged davidtai/turbonax Batch 20 (703a79f5cf24b6c16ec4be80475b96112bf17e49, tree of 20d0574a:
-        // #262 Q8-G64 M=1 r1_rps4, #263 direct BF16 LM-head GEMV BM in {1,4..8},
-        // #264 QsaPoolKPrepWithTailCore device-k_commit mode + dflash2 DEFAULT_ATTN_SPLIT_WANT).
+        // Merged davidtai/turbonax Batch 21 (1ce3e7032f41cffd37db7b166a05f1345d7f5673, tree of ede67151:
+        // Batch 20 + #266 HINT4L S1 1 KiB threadgroup SMEM LUT staging).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/703a79f5cf24b6c16ec4be80475b96112bf17e49.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxO6pqAEuyV-bDqdeRDxOj1_KZsTsCVfloyanvzC-",
+            .url = "https://github.com/davidtai/turbonax/archive/1ce3e7032f41cffd37db7b166a05f1345d7f5673.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxCuyqAFpohvkC1GytHSLv8zgoIrvuxvhc3zx8Q05",
         },
     },
 }
