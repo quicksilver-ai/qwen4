@@ -2880,8 +2880,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         .kv_positions = &.{0},
     };
     var cfg = makeConfig(v.ple_k4);
-    // Match served HINT8+DFlash2 BF16 GDN state so `M=1` uses `use_gdn_1disp` and `M=13..16`
-    // uses `use_gdn_small_pre` with zero GDN fallback; below we also sweep ALL `M=1..16` on
+    // Match served HINT8+DFlash2 BF16 GDN state, so every `M=1..16` has a fast GDN path; below we also sweep `M=1..16` on
     // full-attention layers so every integer `1 <= M <= 16` is proven zero-fallback through MoE.
     cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
     const ple_nh = try ple_hash.NgramHash.init(
@@ -2969,8 +2968,8 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
 
     const tok_ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     // 1. Real hybrid (3 GDN + 1 FullAttn) HINT8 trunk: plain decode (M=1), read-only verify (M=2..8),
-    //    and short prefill (M=13..16) all execute with zero SLOW_FALLBACK under `.strict` mode.
-    for ([_]usize{ 1, 13, 14, 15, 16 }) |m| {
+    //    and prompt pieces (M=2..16) all execute with zero SLOW_FALLBACK under `.strict` mode.
+    for (1..17) |m| {
         var slot: forward_dataflow.SlotDataflowState = .{
             .gdn_states = &gdn_states,
             .gdn_conv_states = &gdn_convs,
