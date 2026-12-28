@@ -22,6 +22,8 @@ pub const Part = enum(u8) {
     ple_table,
     slot_state,
     scratch,
+    /// The scratch arenas for plain decode, one for each step in flight.
+    plain_scratch,
     drafter,
     /// The state of the last conversation, for the next turn.
     kept_turn,
@@ -34,7 +36,7 @@ pub const Part = enum(u8) {
 
     fn kind(self: Part) quickplan.Kind {
         return switch (self) {
-            .weights, .ple_table, .slot_state, .scratch, .drafter => .gpu,
+            .weights, .ple_table, .slot_state, .scratch, .plain_scratch, .drafter => .gpu,
             .kept_turn => .gpu_cache,
             .ple_cache, .ple_read_ahead => .host_budget,
             .staging => .host,

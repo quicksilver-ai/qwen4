@@ -682,6 +682,7 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_decode = b.addRunArtifact(oq4e_decode_test);
     run_oq4e_decode.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_decode.step);
+    b.step("gpu-oq4e-decode-parity", "Run oQ4e HC + MoE decode reference GPU parity test").dependOn(&run_oq4e_decode.step);
 
     // Stock's bits for the oQ4e GDN, full attention, and LM head decode blocks (1..16 rows).
     const oq4e_gdn_attn_lm_test = b.addTest(.{
@@ -693,6 +694,9 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             },
         }),
         .filters = filters,
@@ -700,6 +704,7 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_gdn_attn_lm = b.addRunArtifact(oq4e_gdn_attn_lm_test);
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
+    b.step("gpu-oq4e-gdn-attn-lm-parity", "Run oQ4e GDN (F32 gate + plain==drafts + chunk agreement), full-attn, and LM head GPU parity test").dependOn(&run_oq4e_gdn_attn_lm.step);
 
     // One row alone against the same row in a verify step (GDN, HINT8 projections, linear dense
     // attention) plus read-only branching-tree verify PLE & slot state immutability (#84).
@@ -1077,6 +1082,27 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_issue144_oq4e_mtp_speed.step);
     b.step("gpu-issue144-parity", "Run Issue #144 oQ4e MTP Q2 LM-head + zero-copy dense KV GPU parity tests").dependOn(&run_issue144_oq4e_mtp_speed.step);
     b.step("gpu-issue144-compile", "Compile-check Issue #144 oQ4e MTP GPU parity tests").dependOn(&b.addInstallArtifact(issue144_oq4e_mtp_speed_test, .{}).step);
+
+    // Issue #3: Plain greedy decode 1-token-ahead GPU parity, drain, ToolGate, suppress mask, and NaN contracts.
+    const plain_1ahead_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-plain-1ahead-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_plain_1ahead_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_plain_1ahead_parity = b.addRunArtifact(plain_1ahead_parity_test);
+    run_plain_1ahead_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_plain_1ahead_parity.step);
+    b.step("gpu-plain-1ahead-parity", "Run Issue #3 plain greedy decode 1-token-ahead GPU parity & contract tests").dependOn(&run_plain_1ahead_parity.step);
+    b.step("gpu-plain-1ahead-compile", "Compile-check Issue #3 plain greedy decode 1-token-ahead GPU parity tests").dependOn(&b.addInstallArtifact(plain_1ahead_parity_test, .{}).step);
 
     // Issue #146: PleGateSigCore F8 sigmoid parity (65536 BF16), PleDecodeQ4G32Store F12 NaN + vectorized parity,
     // and DenseSdpaTreeD256Core O4 NaN propagation + vectorized 0-ULP parity.

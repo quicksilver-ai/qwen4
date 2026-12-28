@@ -29,7 +29,7 @@ const SMALL_SIZE: layout.Size = .{
 /// The arenas of a plan, without the host memory of a cached PLE table.
 fn gpuBytes(plan: *const exec_mod.MetalExecutor.OpenPlan) u64 {
     var sum: u64 = 0;
-    for ([_]qwen4.memory_plan.Part{ .weights, .ple_table, .slot_state, .scratch, .drafter }) |part| sum += plan.memory.bytes(part);
+    for ([_]qwen4.memory_plan.Part{ .weights, .ple_table, .slot_state, .scratch, .plain_scratch, .drafter }) |part| sum += plan.memory.bytes(part);
     return sum;
 }
 
@@ -249,6 +249,81 @@ test "planOpen P32: PLE tensors present when config has_ple=false is refused in 
     try testing.expect(std.mem.indexOf(u8, r.slice(), "ple_layer_ids") != null);
 }
 
+test "planOpen: an optional part is there completely or not at all, and PLE is on the layer config.json names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l1 = "language_model.model.layers.1.ple.";
+    const l2 = "language_model.model.layers.2.ple.";
+    const Case = struct {
+        /// Every tensor whose name starts with this is removed.
+        remove: []const u8 = "",
+        add: []const u8 = "",
+        ple_layer: u32 = 1,
+        err: ?anyerror,
+        named: []const u8 = "",
+    };
+    var failed: u32 = 0;
+    for ([_]Case{
+        .{ .err = null },
+        .{ .remove = l1 ++ "key_proj.", .err = error.TensorNotFound, .named = l1 ++ "key_proj.weight" },
+        .{ .remove = l1 ++ "value_proj.", .err = error.TensorNotFound, .named = l1 ++ "value_proj.weight" },
+        .{ .remove = l1 ++ "norm_conv.", .err = error.TensorNotFound, .named = l1 ++ "norm_conv.weight" },
+        .{ .remove = l1 ++ "conv1d.", .err = error.TensorNotFound, .named = l1 ++ "conv1d.weight" },
+        .{ .add = l2 ++ "norm_key.weight", .err = error.UnexpectedPleTensors, .named = l2 ++ "norm_key.weight" },
+        .{ .ple_layer = 2, .err = error.UnexpectedPleTensors, .named = l1 },
+        .{ .remove = "mtp.fc_hidden.", .err = error.TensorNotFound, .named = "mtp.fc_hidden.weight" },
+        .{ .remove = "mtp.pre_fc_norm_hidden.", .err = error.TensorNotFound, .named = "mtp.pre_fc_norm_hidden.weight" },
+        // A pack without the drafter is served without it, also when config.json still names it.
+        .{ .remove = "mtp.", .err = null },
+    }) |c| {
+        var built = try buildSmallIndex(a);
+        built.cfg.ple_layer_idx = c.ple_layer;
+        if (c.remove.len > 0) {
+            var names: std.ArrayList([]const u8) = .empty;
+            var it = built.idx.tensors.keyIterator();
+            while (it.next()) |k| if (std.mem.startsWith(u8, k.*, c.remove)) try names.append(a, k.*);
+            try testing.expect(names.items.len > 0);
+            for (names.items) |n| _ = built.idx.tensors.remove(n);
+        }
+        if (c.add.len > 0) try putHeader(&built.idx, a, c.add, "BF16", &.{8192});
+
+        var r: mw.Refusal = .{};
+        const got: ?anyerror = if (mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r)) |_| null else |err| err;
+        if (!std.meta.eql(got, c.err) or std.mem.indexOf(u8, r.slice(), c.named) == null) {
+            std.debug.print("PARTS remove='{s}' add='{s}' ple_layer={d}: got {any}, want {any}, refusal '{s}'\n", .{ c.remove, c.add, c.ple_layer, got, c.err, r.slice() });
+            failed += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "planOpen: a pack without the MTP drafter that its config.json names gets one line at open" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    const Line = struct {
+        fn get(b: anytype, cfg: qwen4.config.Config) !?[]const u8 {
+            var planned = try mw.planServableWeightsDetailed(testing.allocator, &b.idx, cfg, .oq4e, &b.qm, M5_ULTRA, .{});
+            defer planned.deinit();
+            return mw.missingMtpLine(&planned.weights, cfg);
+        }
+    };
+    try testing.expect(try Line.get(&built, built.cfg) == null);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = built.idx.tensors.keyIterator();
+    while (it.next()) |k| if (std.mem.startsWith(u8, k.*, "mtp.")) try names.append(a, k.*);
+    for (names.items) |n| _ = built.idx.tensors.remove(n);
+    const line = try Line.get(&built, built.cfg) orelse return error.TestExpectedLine;
+    try testing.expect(std.mem.indexOf(u8, line, "no mtp.* tensors") != null);
+
+    var no_mtp = built.cfg;
+    no_mtp.num_nextn_predict_layers = 0;
+    try testing.expect(try Line.get(&built, no_mtp) == null);
+}
+
 fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u8) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.drafter_dflash2.DFlash2Config } {
     var cfg: qwen4.drafter_dflash2.DFlash2Config = .{
         .num_hidden_layers = num_layers,
@@ -369,6 +444,18 @@ test "planOpen P12: DFlash2 wrong geometry (hidden=1024) and missing tensor are 
             qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null),
         );
     }
+
+    // Case 5: tensors that config.json does not name (a layer too many, convolutions with kernel size 0).
+    for ([_][]const u8{ "layers.2.mlp.down_proj.weight", "layers.1.mlp_conv.base_kernel" }) |name| {
+        var built = try buildDFlash2Index(a, 2, null);
+        try putHeader(&built.idx, a, name, "BF16", &.{ 2048, 6144 });
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.UnsupportedDFlash2Geometry,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), name) != null);
+    }
 }
 
 test "DFlash2 (#44): a tensor whose shape does not match config.json is refused at plan" {
@@ -424,6 +511,27 @@ test "DFlash2 (#44): a tensor whose shape does not match config.json is refused 
             if (c.ok) _ = try result else try testing.expectError(error.UnsupportedDFlash2Geometry, result);
         }
     }
+
+    // Tensors that match config.json, but a convolution that the kernels do not have.
+    var opened: u32 = 0;
+    for ([_][2]u32{ .{ 2, 15 }, .{ 2, 32 }, .{ 3, 16 }, .{ 2, 0 } }) |c| {
+        const ks, const gs = c;
+        var built = try buildDFlash2Index(a, 1, null);
+        built.cfg.conv_kernel_size = ks;
+        built.cfg.conv_group_size = gs;
+        const groups: u64 = if (gs > 0) 2048 / gs else 0;
+        for ([_][]const u8{ "attention_conv", "mlp_conv" }) |conv| {
+            try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "layers.0.{s}.base_kernel", .{conv}), "BF16", try a.dupe(u64, &.{ 2, ks, 2048 }));
+            try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "layers.0.{s}.kernel_projection.weight", .{conv}), "BF16", try a.dupe(u64, &.{ 2 * ks * groups, 2048 }));
+        }
+        var r: mw.Refusal = .{};
+        const result = qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r);
+        if (std.mem.indexOf(u8, r.slice(), "conv_group_size") == null) {
+            std.debug.print("CONV ks={d} gs={d}: got {any}, refusal '{s}'\n", .{ ks, gs, if (result) |_| null else |err| @as(?anyerror, err), r.slice() });
+            opened += 1;
+        } else try testing.expectError(error.UnsupportedDFlash2Geometry, result);
+    }
+    try testing.expectEqual(@as(u32, 0), opened);
 
     const base = "{\"hidden_size\":2048,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":128";
     for ([_][]const u8{
@@ -493,12 +601,14 @@ fn writeHeaderOnlySafetensors(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io,
 
 fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: struct {
     omit_ple_table: bool = false,
+    omit_ple_key: bool = false,
     bad_ple_hash_i32: bool = false,
 }) ![]const u8 {
     const pack = try layout.build(a, SMALL_SIZE);
     var entries: std.ArrayList(HdrEntry) = .empty;
     for (pack.tensors) |t| {
         if (opts.omit_ple_table and std.mem.indexOf(u8, t.name, ".ple.ple_embedding.") != null) continue;
+        if (opts.omit_ple_key and std.mem.indexOf(u8, t.name, ".ple.key_proj.") != null) continue;
         if (opts.bad_ple_hash_i32 and std.mem.endsWith(u8, t.name, ".ngram_heads_offsets")) {
             try entries.append(a, .{ .name = t.name, .dtype = "I32", .shape = t.shape });
             continue;
@@ -551,8 +661,26 @@ fn writeVerifyReadyHintHeaderDirCustom(
     return writeHintHeaderDir(a, dir, io, num_experts, quant_section, expert_kind, .{}, false);
 }
 
-/// The GDN row counts of layer 1. The other layers have the default ones.
-const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192 };
+/// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
+const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false };
+
+test "planOpen: a HINT8 pack with a BF16 out_proj in a linear layer is refused, also without a drafter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{ .out_bf16 = true }, false));
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var r: mw.Refusal = .{};
+    if (exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, &r)) |opened| {
+        var plan = opened;
+        plan.deinit();
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(error.UnsupportedLinearLayout, err);
+    try testing.expect(std.mem.indexOf(u8, r.slice(), "layers.1.linear_attn.out_proj") != null);
+}
 
 fn writeHintHeaderDir(
     a: std.mem.Allocator,
@@ -612,7 +740,11 @@ fn writeHintHeaderDir(
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), g.z, 2048);
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, g.z);
+            if (g.out_bf16) {
+                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ 2048, g.z }) });
+            } else {
+                try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, g.z);
+            }
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ g.qkv, 4 }) });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.A_log", .{lb}), .dtype = "F32", .shape = heads });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.dt_bias", .{lb}), .dtype = "BF16", .shape = heads });
@@ -744,6 +876,28 @@ test "planOpen P07: pack with PLE layers and no PLE table is refused at open pla
         error.MissingPleTable,
         exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, null),
     );
+}
+
+test "planOpen: a pack with a PLE table and no PLE key_proj is refused at open plan, not at the first token" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg_json = try writeOq4eHeaderDir(a, model_tmp.dir, io, .{ .omit_ple_key = true });
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    var r: mw.Refusal = .{};
+    if (exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r)) |opened| {
+        var plan = opened;
+        plan.deinit();
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(error.TensorNotFound, err);
+    try testing.expect(std.mem.indexOf(u8, r.slice(), "layers.1.ple.key_proj.weight") != null);
 }
 
 test "planOpen (#44): the PLE table that config.json names is loaded from the folder beside the model" {
@@ -928,6 +1082,8 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
     var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, df2_dir, null);
     defer plan.deinit();
     try testing.expect(plan.memory.bytes(.drafter) > 0);
+    try testing.expect(plan.memory.bytes(.plain_scratch) > 0);
+    try testing.expect(plan.memory.bytes(.plain_scratch) <= exec_mod.PLAIN_SCRATCH_ARENAS * plan.memory.bytes(.scratch));
     try testing.expectEqual(gpuBytes(&plan), plan.memory.loadBytes());
 
     // P09: limit 1 byte below total (still strictly above target weights + ple + state + scratch!) -> refused
@@ -966,6 +1122,35 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
         );
         try testing.expect(std.mem.indexOf(u8, ref_bm.slice(), bm_dir) != null);
     }
+
+    // The mask token is a row of the trunk's embedding table.
+    var failed: u32 = 0;
+    for ([_]struct { mask: u32, ok: bool }{
+        .{ .mask = cfg.vocab_size - 1, .ok = true },
+        .{ .mask = cfg.vocab_size, .ok = false },
+        .{ .mask = 3_000_000_000, .ok = false },
+    }) |c| {
+        const written = try df2_tmp.dir.readFileAlloc(io, "config.json", a, .limited(1 << 16));
+        const key = "\"mask_token_id\":";
+        const from = (std.mem.indexOf(u8, written, key) orelse return error.TestKeyMissing) + key.len;
+        const to = std.mem.indexOfScalarPos(u8, written, from, ',') orelse return error.TestKeyMissing;
+        try df2_tmp.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = try std.fmt.allocPrint(a, "{s}{d}{s}", .{ written[0..from], c.mask, written[to..] }),
+        });
+        var r: mw.Refusal = .{};
+        const got: ?anyerror = if (exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, df2_dir, &r)) |opened| blk: {
+            var p = opened;
+            p.deinit();
+            break :blk null;
+        } else |err| err;
+        const want: ?anyerror = if (c.ok) null else error.InvalidDFlash2Config;
+        if (!std.meta.eql(got, want) or (!c.ok and std.mem.indexOf(u8, r.slice(), "mask_token_id") == null)) {
+            std.debug.print("MASK {d}: got {any}, want {any}, refusal '{s}'\n", .{ c.mask, got, want, r.slice() });
+            failed += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
 }
 
 test "planOpen P11: vtable load_bytes equals exact planOpen total bytes for chunk 512 and 18432" {

@@ -160,6 +160,10 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts 
         const db: d.GdnDecayBetaSpec = .{ .a_in = try p.t(&.{2 * 16 + 8}, .bfloat16), .b_in = try p.t(&.{2 * 16 + 16}, .bfloat16), .a_log = try p.t(&.{8}, .float32), .dt_bias = try p.t(&.{8}, .bfloat16), .g_out = try p.t(&.{ 3, 8 }, .float32), .beta_out = try p.t(&.{ 3, 8 }, .float32), .m_rows = 3, .hv = 8, .a_stride = 16, .b_stride = 16, .b_off = 8 };
         _ = try d.encodeGdnDecayBeta(dev, pc, &enc, db);
         enc.memoryBarrierBuffers();
+        var db_f32 = db;
+        db_f32.gate_f32 = true;
+        _ = try d.encodeGdnDecayBeta(dev, pc, &enc, db_f32);
+        enc.memoryBarrierBuffers();
         _ = try d.encodeGdnDecayBetaLinear(dev, pc, &enc, db);
         for ([_]qs.DType{ .bfloat16, .float32 }) |sdt| _ = try d.encodeGdnStock(dev, pc, &enc, .{ .q_in = try p.t(&.{ 3, 2, 128 }, .bfloat16), .k_in = try p.t(&.{ 3, 2, 128 }, .bfloat16), .v_in = try p.t(&.{ 3, 4, 128 }, .bfloat16), .g_in = try p.t(&.{ 3, 4 }, .float32), .beta_in = try p.t(&.{ 3, 4 }, .float32), .state_io = try p.t(&.{ 4, 128, 128 }, sdt), .y_out = try p.t(&.{ 3, 4, 128 }, .bfloat16), .m_rows = 3, .hk = 2, .hv = 4 });
         _ = try d.encodePleGateSig(dev, pc, &enc, .{ .gate_sum = try p.t(&.{ 3, 64 }, .bfloat16), .g_sig_out = try p.t(&.{ 3, 64 }, .bfloat16), .inv_sqrt_h = 0.125 });
