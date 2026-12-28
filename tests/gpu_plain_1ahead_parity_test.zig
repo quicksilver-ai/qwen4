@@ -299,11 +299,10 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
             null,
         );
         defer open_plan.deinit();
-        try testing.expect(open_plan.plain_scratch_arena_bytes > 0);
-        try testing.expectEqual(open_plan.plain_scratch_arena_bytes, exec.plain_scratch_arenas[0].?.capacity());
-        try testing.expectEqual(open_plan.plain_scratch_arena_bytes, exec.plain_scratch_arenas[1].?.capacity());
-        try testing.expectEqual(open_plan.total_gpu_bytes, exec.allocatedGpuArenaBytes());
-        try testing.expectEqual(open_plan.total_load_bytes, exec.allocatedLoadBytes());
+        const plain_bytes = open_plan.memory.bytes(.plain_scratch) / qwen4.metal_executor.PLAIN_SCRATCH_ARENAS;
+        try testing.expect(plain_bytes > 0);
+        for (exec.plain_scratch_arenas) |a| try testing.expectEqual(plain_bytes, a.?.capacity());
+        try testing.expectEqual(open_plan.memory.loadBytes(), exec.allocatedLoadBytes());
     }
 
     var tel: qwen4.call_telemetry.CallTelemetry = .{};

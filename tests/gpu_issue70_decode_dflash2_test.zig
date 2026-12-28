@@ -600,6 +600,7 @@ fn buildSynthExecutorOpts(
         .prefill_chunk = opts.prefill_chunk,
         .max_concurrent = 1,
         .ctx = ctx,
+        .memory = try .init(16384, true),
         .weights_arena = w_arena,
         .ple_arena = null,
         .ple_mode = .cached,

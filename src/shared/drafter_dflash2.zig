@@ -841,7 +841,8 @@ pub fn planWeightsMeta(
         }
     }
     const exact_bytes = sink.planOffset();
-    const arena_bytes: u64 = std.mem.alignForward(u64, @max(exact_bytes, 64 * 1024), qs.types.APPLE_PAGE_SIZE);
+    // Not in whole pages: the arena and the memory plan both round it.
+    const arena_bytes: u64 = @max(exact_bytes, 64 * 1024);
     return .{
         .config = cfg,
         .exact_bytes = exact_bytes,
