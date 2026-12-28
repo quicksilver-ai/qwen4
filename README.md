@@ -11,7 +11,7 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 - **Build-Time AOT `.metallib` (`rt_jit == 0`):** Every served KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna_gguf`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
   - **`routes/hint8` (INT8 NAX + HINT4L-G16 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (~35.9–36.3 GiB peak memory budget on 35B-A3B, zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
-  - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, a pack with F16 scales or biases is refused. INT8 only in the sparse attention of prompts above 2,051 tokens, zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
+  - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, F16 scales or biases are refused, except in a Q4-G64 embedding. INT8 only in sparse attention (prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144), zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
   - `src/route.zig` enforces fail-closed route-pack matching: pinning `--variant hint8` on an `oQ4e` pack (or `--variant oq4e` on a `HINT8`/`HINT4L` pack) refuses cleanly at `open()` before allocating GPU memory.
 
 ## Unified `quickdraft` Speculative Drafting & Branching-Tree Verification
@@ -35,11 +35,38 @@ Recipes are purely declarative serving manifests (`target:` predicates + `serve:
 recipes/metal/default.yaml                      (Apple Silicon base: context=16384, max_concurrent=1; route=auto)
  └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768)
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432)
-      ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8)
+      ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
       │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
+      ├── recipes/metal/apple10@hint4l.yaml               (extends: apple10 — --variant hint4l, pins route: hint8, sets draft_model)
+      │    └── recipes/metal/apple10-m5-ultra-512@hint4l.yaml (extends: apple10@hint4l — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
       └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e)
            └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
 ```
+
+### Faster output with a draft model
+
+A draft model is a small model that guesses the next tokens. Qwen4 checks each guess and keeps only the correct ones. In our tests with prompts of 16K tokens and greedy sampling (`temperature` 0), the text was the same with and without the draft model.
+
+The recipes `hint8` and `hint4l` for Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. Download it into the model folder, with exactly this folder name:
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
+  --local-dir /path/to/Qwen4-35B-A3B-HINT4L/Qwen4-35B-A3B-Dflash2
+qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint4l --model /path/to/Qwen4-35B-A3B-HINT4L
+```
+
+The start line `qwen4 route=` shows the result:
+
+| Start line | Meaning |
+| --- | --- |
+| `drafter=dflash2 (<folder>)` | The draft model is in use. |
+| `drafter=none (draft_model not found: <folder>)` | The folder is missing. The server works without drafts. |
+
+If the folder exists but its files are damaged, the server does not start, and the message names the folder. If you keep the draft model in another place, pass its full path: `--engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'`. To turn drafts off, pass `--engine-options '{"draft_model":""}'`.
+
+Without `--variant`, the recipes set no draft model. The `oq4e` recipe sets none either, because that route does not use DFlash2.
+
+In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such a value against the recipe file and does not start if the path is missing.
 
 ### Engine Options (`serve.engine_options` / `--engine-options`)
 

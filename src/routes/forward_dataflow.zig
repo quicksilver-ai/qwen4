@@ -166,13 +166,12 @@ pub fn layerSupportsVerifyFullAttn(
         f.o_proj == .hint8;
 }
 
-pub fn layerSupportsVerifyGdnOq4e(
-    cfg: config.Config,
-    g: *const model_weights.GdnTensorBlock,
-) bool {
-    return cfg.gdn_state_f32 and
-        layerGdnGeometryMatches(cfg, g) and
-        g.a_log_bf16 != null and
+/// Rows that the fused oQ4e decode steps of the recurrent and full attention layers take.
+pub const OQ4E_FUSED_MAX_ROWS: u32 = 16;
+
+/// Whether the fused oQ4e recurrent kernels take the weights of this layer.
+fn layerFitsOq4eGdn(cfg: config.Config, g: *const model_weights.GdnTensorBlock) bool {
+    return layerGdnGeometryMatches(cfg, g) and
         model_weights.isAffineQ8G64(g.in_proj_qkv) and
         model_weights.isAffineQ8G64(g.in_proj_z) and
         model_weights.isAffineQ8G64(g.in_proj_b) and
@@ -180,28 +179,40 @@ pub fn layerSupportsVerifyGdnOq4e(
         model_weights.isAffineQ8G64(g.out_proj);
 }
 
-pub fn layerSupportsVerifyFullAttnOq4e(
-    cfg: config.Config,
-    weights: *const model_weights.LoadedQwen4Weights,
-    f: *const model_weights.FullAttnTensorBlock,
-) bool {
+/// Whether the fused oQ4e full attention kernels take the weights of this layer.
+fn layerFitsOq4eFullAttn(cfg: config.Config, f: *const model_weights.FullAttnTensorBlock) bool {
     return cfg.hidden_size == 2048 and
         cfg.num_attention_heads == turbonax_qsa.oq4e_attn_decode.HQ and
         cfg.num_key_value_heads == turbonax_qsa.oq4e_attn_decode.KH and
         cfg.head_dim == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
         cfg.rotaryDims() == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
+        model_weights.isAffineQ8G64(f.q_proj) and
+        model_weights.isAffineQ8G64(f.k_proj) and
+        model_weights.isAffineQ8G64(f.v_proj) and
+        model_weights.isAffineQ8G64(f.idx_qk) and
+        model_weights.isAffineQ8G64(f.o_proj);
+}
+
+pub fn layerSupportsVerifyGdnOq4e(
+    cfg: config.Config,
+    g: *const model_weights.GdnTensorBlock,
+) bool {
+    return cfg.gdn_state_f32 and g.a_log_bf16 != null and layerFitsOq4eGdn(cfg, g);
+}
+
+pub fn layerSupportsVerifyFullAttnOq4e(
+    cfg: config.Config,
+    weights: *const model_weights.LoadedQwen4Weights,
+    f: *const model_weights.FullAttnTensorBlock,
+) bool {
+    return layerFitsOq4eFullAttn(cfg, f) and
         cfg.qsa.n_heads == 4 and
         cfg.qsa.head_dim == 128 and
         cfg.qsa.compress_ratio == 4 and
         cfg.qsa.budget == VERIFY_SERVED_QSA_BUDGET and
         f.q_norm_f32 != null and
         f.k_norm_f32 != null and
-        weights.attn_rope_inv_freq_f32 != null and
-        model_weights.isAffineQ8G64(f.q_proj) and
-        model_weights.isAffineQ8G64(f.k_proj) and
-        model_weights.isAffineQ8G64(f.v_proj) and
-        model_weights.isAffineQ8G64(f.idx_qk) and
-        model_weights.isAffineQ8G64(f.o_proj);
+        weights.attn_rope_inv_freq_f32 != null;
 }
 
 /// The pack for which `step_kernels` chooses the kernels (delegates to `DecoderProfile.resolve`).
@@ -3040,7 +3051,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const gdn_wy_q = plan.addInPhase("gdn_wy_q", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
     const gdn_wy_k = plan.addInPhase("gdn_wy_k", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
     const has_oq4e_gdn_dec = spec.active_route == .oq4e and
-        spec.tokens_in_step <= 16 and
+        spec.tokens_in_step <= OQ4E_FUSED_MAX_ROWS and
         spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
     const gdn_conv_next = plan.addInPhase("gdn_conv_next", &.{ 1, 3, 8192 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_oq4e_gdn_dec, PHASE_GDN) catch unreachable;
     const gdn_state_next = plan.addInPhase("gdn_state_next", &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32, !spec.cfg.gdn_state_f32 or has_tnx_gdn or (spec.gdn_hv == 32 and spec.gdn_dk == 128), PHASE_GDN) catch unreachable;
@@ -5455,7 +5466,8 @@ fn encodeMoeM1Impl(
     }
 
     // Generic M=1 MoE path (compact synthetic tests, BF16) — refuse in strict mode on real 35B!
-    try guardSlowFallback(.moe_m1_generic, cfg, null, 1, active_route, @tagName(moe.experts));
+    // oQ4e weights that the folded decode takes have returned above.
+    if (active_route != .oq4e) try guardSlowFallback(.moe_m1_generic, cfg, null, 1, active_route, @tagName(moe.experts));
     const is_int8_experts = (moe.experts == .hint8 or moe.experts == .hint4l);
     const ms = try allocMoeM1GenericScratch(scratch, cfg, sh_inter, stock_routing, moe_id_toks_host == null, is_int8_experts);
     const moe_id_toks = if (moe_id_toks_host) |mit|
@@ -8365,6 +8377,9 @@ fn encodeBlockGdn(
                 _ = try fc_dispatch.encodeGemv(dev, pcache, enc, d1d_out_spec);
                 enc.memoryBarrierBuffers();
             } else {
+                const fits_oq4e_gdn_dec = profile.gdn_kind == .oq4e_f32_state and
+                    m_u32 <= OQ4E_FUSED_MAX_ROWS and
+                    layerFitsOq4eGdn(cfg, &g);
                 const use_gdn_small_pre = profile.gdn_kind == .hint8_bf16_state and
                     m_u32 > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                     m_u32 < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
@@ -8480,16 +8495,9 @@ fn encodeBlockGdn(
                         }, .none, br_out);
                     }
                     enc.memoryBarrierBuffers();
-                } else if (!is_readonly_verify and profile.gdn_kind == .oq4e_f32_state and
-                    m_u32 >= 1 and m_u32 <= 16 and
+                } else if (!is_readonly_verify and fits_oq4e_gdn_dec and
                     gdn_st_in.dtype == .float32 and
-                    gdn_hk == 16 and gdn_hv == 32 and gdn_dk == 128 and h_u32 == 2048 and
-                    g.a_log_bf16 != null and sc.gdn_conv_next != null and
-                    model_weights.isAffineQ8G64(g.in_proj_qkv) and
-                    model_weights.isAffineQ8G64(g.in_proj_z) and
-                    model_weights.isAffineQ8G64(g.in_proj_b) and
-                    model_weights.isAffineQ8G64(g.in_proj_a) and
-                    model_weights.isAffineQ8G64(g.out_proj))
+                    g.a_log_bf16 != null and sc.gdn_conv_next != null)
                 {
                     // Fused oQ4e GDN decode (1..16 rows): `gdn_conv_states_alt`/`gdn_states_alt` ping-pong
                     // (zero `copyStrided`), bit-exact with Stock MLX 0.33.0.
@@ -8545,7 +8553,10 @@ fn encodeBlockGdn(
                     enc.memoryBarrierBuffers();
                 }
 
-                try guardSlowFallback(.gdn_scalar_fallback, cfg, li, m_u32, active_route, "decode_prefill_scalar_gdn");
+                // oQ4e has no fused path for 17 to 63 rows, nor for a decode step of a BF16 pack.
+                if (active_route != .oq4e or fits_oq4e_gdn_dec or has_tnx_gdn) {
+                    try guardSlowFallback(.gdn_scalar_fallback, cfg, li, m_u32, active_route, "decode_prefill_scalar_gdn");
+                }
                 _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(dev, pcache.raw, enc, .{
                     .qkv_in = gdn_qkv_t,
                     .conv_w = g.conv1d_w,
@@ -8669,7 +8680,6 @@ fn encodeBlockFullAttn(
     const lin_sc_attn = sc.lin_sc_attn;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
-    const h_u32 = bctx.h_u32;
     const hq = bctx.hq;
     const hkv = bctx.hkv;
     const hd = bctx.hd;
@@ -9225,22 +9235,15 @@ fn encodeBlockFullAttn(
                 enc.memoryBarrierBuffers();
                 st.full_idx += 1;
             } else {
-            const use_oq4e_attn_dec = profile.qsa_kind == .oq4e_group4_q8 and
-                m_u32 >= 1 and m_u32 <= 16 and
-                hq == turbonax_qsa.oq4e_attn_decode.HQ and
-                hkv == turbonax_qsa.oq4e_attn_decode.KH and
-                hd == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
-                rotary_dim == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
-                h_u32 == 2048 and
+            // oQ4e has no fused attention prep or output gate for prefill (#145), nor for a BF16 pack.
+            const fits_oq4e_attn_dec = profile.qsa_kind == .oq4e_group4_q8 and
+                m_u32 <= OQ4E_FUSED_MAX_ROWS and
+                layerFitsOq4eFullAttn(cfg, &f);
+            const use_oq4e_attn_dec = fits_oq4e_attn_dec and
                 f.q_norm_f32 != null and f.k_norm_f32 != null and
                 weights.attn_rope_inv_freq_f32 != null and
                 attn_q_full != null and attn_k_raw != null and attn_v_raw != null and
-                attn_q_rot != null and attn_q_gate != null and attn_mhd != null and
-                model_weights.isAffineQ8G64(f.q_proj) and
-                model_weights.isAffineQ8G64(f.k_proj) and
-                model_weights.isAffineQ8G64(f.v_proj) and
-                model_weights.isAffineQ8G64(f.idx_qk) and
-                model_weights.isAffineQ8G64(f.o_proj);
+                attn_q_rot != null and attn_q_gate != null and attn_mhd != null;
             var did_oq4e_prep_qk = false;
             var did_oq4e_dense_sdpa = false;
             var qsa_qk_src = qsa_qk_raw;
@@ -9412,7 +9415,9 @@ fn encodeBlockFullAttn(
                     });
                     enc.memoryBarrierBuffers();
                 } else {
-                    try guardSlowFallback(.attn_unfused_prep, cfg, li, m_u32, active_route, "unfused_qkvi");
+                    if (active_route != .oq4e or fits_oq4e_attn_dec) {
+                        try guardSlowFallback(.attn_unfused_prep, cfg, li, m_u32, active_route, "unfused_qkvi");
+                    }
                     const attn_q_full_t = attn_q_full.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, attn_q_full_t, &attn_cache, lin_sc_h);
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(attn_k_raw_t, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
@@ -9830,7 +9835,9 @@ fn encodeBlockFullAttn(
                         }
                     }
                 } else {
-                    try guardSlowFallback(.qsa_sparse_fallback, cfg, li, m_u32, active_route, "qsa_non_tnx_sparse_fallback");
+                    if (active_route != .oq4e or QsaServingPolicy.canServeTnxQsaFast(cfg, true, dev.info.supportsNax())) {
+                        try guardSlowFallback(.qsa_sparse_fallback, cfg, li, m_u32, active_route, "qsa_non_tnx_sparse_fallback");
+                    }
                     if (!did_prep_idx_q) {
                         const qsa_q_raw_t = qsa_q_raw.?;
                         const qsa_q_norm_t = qsa_q_norm.?;
@@ -10040,7 +10047,7 @@ fn encodeBlockFullAttn(
                 });
             } else {
                 // Generic fallback (`routes/oq4e` or non-16x256 synthetic geometry).
-                if (active_route == .oq4e or f.o_proj == .hint8) {
+                if (fits_oq4e_attn_dec or f.o_proj == .hint8) {
                     try guardSlowFallback(.attn_unfused_gate_oproj, cfg, li, m_u32, active_route, "unfused_gate_mul_oproj");
                 }
                 const attn_mhd_t = attn_mhd.?;
@@ -11090,7 +11097,11 @@ fn encodeBlockMoe(
         }
 
         // Routed experts (Stage 1 + SwiGLU + Stage 2 + shared-gate merge -> br_out)
-        try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, @tagName(moe.experts));
+        if (active_route != .oq4e or canUseOq4eMoeDecodeFolded(moe, cfg, m_u32, sh_inter) or
+            (hasOq4eCompactMoe(active_route, m_u32, cfg) and dev.info.supportsNax() and moe.experts == .q4_g64))
+        {
+            try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, @tagName(moe.experts));
+        }
         const max_m_tiles: u32 = @max((m_u32 + 31) / 32, 1);
         switch (moe.experts) {
             .hint8, .hint4l => {
@@ -12309,6 +12320,69 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode, speculative ver
     try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 0));
     try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 19));
     try testing.expect(!shouldFlushLayerAsync(.decode_batch, 8, 40, 19));
+}
+
+test "forward_dataflow: the fused oQ4e layers take Q8-G64 weights only (#146)" {
+    const testing = std.testing;
+    const Lin = struct {
+        fn make(n: i32, bits: u8) model_weights.LinearTensor {
+            var w: qs.Tensor = .{};
+            w.ndim = 2;
+            w.shape[0] = n;
+            return .{ .affine = .{ .w_q = w, .scales = .{}, .biases = .{}, .bits = bits, .group_size = 64 } };
+        }
+        fn bf16(n: i32) model_weights.LinearTensor {
+            var w: qs.Tensor = .{};
+            w.ndim = 2;
+            w.shape[0] = n;
+            w.dtype = .bfloat16;
+            return .{ .bf16 = w };
+        }
+    };
+    const cfg: config.Config = .{ .hidden_size = 2048, .num_attention_heads = 16, .num_key_value_heads = 2, .head_dim = 256 };
+    const z: qs.Tensor = .{};
+
+    const gdn: model_weights.GdnTensorBlock = .{
+        .in_proj_qkv = Lin.make(8192, 8),
+        .in_proj_z = Lin.make(4096, 8),
+        .in_proj_a = Lin.make(32, 8),
+        .in_proj_b = Lin.make(32, 8),
+        .out_proj = Lin.make(2048, 8),
+        .conv1d_w = z,
+        .a_log = z,
+        .dt_bias = z,
+        .norm_w = z,
+    };
+    try testing.expect(layerFitsOq4eGdn(cfg, &gdn));
+    inline for (.{ "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj" }) |name| {
+        const rows = linearOutDim(@field(gdn, name));
+        for ([_]model_weights.LinearTensor{ Lin.bf16(rows), Lin.make(rows, 6) }) |other| {
+            var g = gdn;
+            @field(g, name) = other;
+            try testing.expect(!layerFitsOq4eGdn(cfg, &g));
+        }
+    }
+
+    const attn: model_weights.FullAttnTensorBlock = .{
+        .q_proj = Lin.make(8192, 8),
+        .k_proj = Lin.make(512, 8),
+        .v_proj = Lin.make(512, 8),
+        .o_proj = Lin.make(2048, 8),
+        .q_norm = z,
+        .k_norm = z,
+        .idx_qk = Lin.make(640, 8),
+        .idx_q_norm = z,
+        .idx_k_norm = z,
+    };
+    try testing.expect(layerFitsOq4eFullAttn(cfg, &attn));
+    inline for (.{ "q_proj", "k_proj", "v_proj", "idx_qk", "o_proj" }) |name| {
+        const rows = linearOutDim(@field(attn, name));
+        for ([_]model_weights.LinearTensor{ Lin.bf16(rows), Lin.make(rows, 6) }) |other| {
+            var f = attn;
+            @field(f, name) = other;
+            try testing.expect(!layerFitsOq4eFullAttn(cfg, &f));
+        }
+    }
 }
 
 test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts HINT4L and refuses every failing TSV path" {

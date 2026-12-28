@@ -13,3 +13,6 @@ target:
 serve:
   engine_options:
     route: hint8
+    # A folder inside the model folder. If it is missing, the server starts without drafts and says so.
+    # Do not write ./ or ../ here: qsrv resolves those against this file and refuses a missing path.
+    draft_model: Qwen4-35B-A3B-Dflash2

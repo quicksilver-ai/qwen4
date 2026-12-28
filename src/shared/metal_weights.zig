@@ -44,6 +44,13 @@ pub const LoadTensorError = qs.Error || ckpt.ReadShardError || error{
     OutOfMemory,
 };
 
+/// Refuses F16 affine scales or biases. The kernels read BF16, which would lose 3 bits.
+pub fn refuseF16Scales(rec: ckpt.IndexedTensor, refusal_out: ?*Refusal) error{UnsupportedSafetensorsDType}!void {
+    if (!std.mem.eql(u8, rec.entry.dtype, "F16")) return;
+    Refusal.setOpt(refusal_out, "{s}: F16 scales and biases are not supported (BF16 would lose 3 bits); convert the pack to BF16", .{rec.entry.name});
+    return error.UnsupportedSafetensorsDType;
+}
+
 /// Open-once shard file handle table for checkpoint weight loading (`qwen4#72`),
 /// backed by `pack_fs.Shard` (`#44`). Lazily opens each referenced SafeTensors shard
 /// at most once via `CheckpointIndex.openShard` and serves all subsequent reads via
@@ -388,13 +395,13 @@ fn validatePleQ4Shard(
     layer_base: []const u8,
     kind: PleQ4Kind,
     shard_idx: u32,
+    refusal_out: ?*Refusal,
 ) LoadTensorError!?struct {
     w: ckpt.IndexedTensor,
     s: ckpt.IndexedTensor,
     b: ckpt.IndexedTensor,
     rows: u64,
     g_cols: u64,
-    is_f16: bool,
 } {
     var wb: [384]u8 = undefined;
     var sb: [384]u8 = undefined;
@@ -412,17 +419,11 @@ fn validatePleQ4Shard(
     if (rows == 0 or s_rec.entry.shape[0] != rows or b_rec.entry.shape[0] != rows) return error.ByteLengthMismatch;
     const g_cols = s_rec.entry.shape[1];
     if ((g_cols != 4 and g_cols != 2) or b_rec.entry.shape[1] != g_cols) return error.ByteLengthMismatch;
-    const s_bf16 = std.mem.eql(u8, s_rec.entry.dtype, "BF16");
-    const s_f16 = std.mem.eql(u8, s_rec.entry.dtype, "F16");
-    if (!s_bf16 and !s_f16) return error.UnsupportedSafetensorsDType;
-    if (!std.mem.eql(u8, b_rec.entry.dtype, s_rec.entry.dtype)) return error.UnsupportedSafetensorsDType;
-    return .{ .w = w_rec, .s = s_rec, .b = b_rec, .rows = rows, .g_cols = g_cols, .is_f16 = s_f16 };
-}
-
-pub inline fn q4PleSbToBf16(bits: u16, is_f16: bool) u16 {
-    if (!is_f16) return bits;
-    const f: f32 = @floatCast(@as(f16, @bitCast(bits)));
-    return qs.f32ToBf16(f);
+    for ([_]ckpt.IndexedTensor{ s_rec, b_rec }) |rec| {
+        try refuseF16Scales(rec, refusal_out);
+        if (!std.mem.eql(u8, rec.entry.dtype, "BF16")) return error.UnsupportedSafetensorsDType;
+    }
+    return .{ .w = w_rec, .s = s_rec, .b = b_rec, .rows = rows, .g_cols = g_cols };
 }
 
 /// On-disk location of one contiguous PLE shard (in shard order, `[row_start, row_end)`).
@@ -439,7 +440,6 @@ pub const PleShardLocation = struct {
     b_shard_index: usize = 0,
     b_file_offset: u64 = 0,
     q4_g_cols: u8 = 0,
-    q4_is_f16: bool = false,
 };
 
 pub const PleDiskLayout = struct {
@@ -465,7 +465,7 @@ pub fn collectPleDiskLayout(
     // 0. MLX affine Q4-G32/G64 (`shards.{d}`, `shard_{d}`, or single)
     const kinds = [_]PleQ4Kind{ .shards_dot, .shard_under, .single };
     for (kinds) |kind| {
-        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0)) orelse {
+        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0, null)) orelse {
             try requireNoPlePart(idx, layer_base, kind, null);
             continue;
         };
@@ -482,13 +482,12 @@ pub fn collectPleDiskLayout(
             .b_shard_index = sh0.b.shard_index,
             .b_file_offset = sh0.b.file_offset,
             .q4_g_cols = @intCast(sh0.g_cols),
-            .q4_is_f16 = sh0.is_f16,
         });
         cur_row += sh0.rows;
         if (kind != .single) {
             var si: u32 = 1;
             while (si < 4096) : (si += 1) {
-                const sh = (try validatePleQ4Shard(idx, layer_base, kind, si)) orelse break;
+                const sh = (try validatePleQ4Shard(idx, layer_base, kind, si, null)) orelse break;
                 try list.append(allocator, .{
                     .row_start = cur_row,
                     .row_end = cur_row + sh.rows,
@@ -499,7 +498,6 @@ pub fn collectPleDiskLayout(
                     .b_shard_index = sh.b.shard_index,
                     .b_file_offset = sh.b.file_offset,
                     .q4_g_cols = @intCast(sh.g_cols),
-                    .q4_is_f16 = sh.is_f16,
                 });
                 cur_row += sh.rows;
             }
@@ -587,7 +585,7 @@ fn loadOrPlanQuantizedPle(
 ) LoadTensorError!?WrappedPleResult {
     const kinds = [_]PleQ4Kind{ .shards_dot, .shard_under, .single };
     for (kinds) |kind| {
-        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0)) orelse {
+        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0, refusal_out)) orelse {
             try requireNoPlePart(idx, layer_base, kind, refusal_out);
             continue;
         };
@@ -597,7 +595,7 @@ fn loadOrPlanQuantizedPle(
         var n_shards: u32 = 1;
         if (kind != .single) {
             while (n_shards < 4096) : (n_shards += 1) {
-                const sh = (try validatePleQ4Shard(idx, layer_base, kind, n_shards)) orelse break;
+                const sh = (try validatePleQ4Shard(idx, layer_base, kind, n_shards, refusal_out)) orelse break;
                 total_rows = std.math.add(u64, total_rows, sh.rows) catch return refusePleSizeOverflow(tensor_label, refusal_out);
             }
             try requireLastPlePart(idx, layer_base, kind, n_shards, refusal_out);
@@ -627,7 +625,7 @@ fn loadOrPlanQuantizedPle(
 
         var dst_row: usize = 0;
         for (0..n_shards) |si| {
-            const sh = (try validatePleQ4Shard(idx, layer_base, kind, @intCast(si))).?;
+            const sh = (try validatePleQ4Shard(idx, layer_base, kind, @intCast(si), refusal_out)).?;
             const rows_u: usize = @intCast(sh.rows);
             const sb_row_bytes: usize = @intCast(sh.g_cols * 2);
             var r0: usize = 0;
@@ -643,17 +641,13 @@ fn loadOrPlanQuantizedPle(
                     const out_row = dst_all[(dst_row + ri) * 80 ..][0..80];
                     @memcpy(out_row[0..64], w_buf[ri * 64 ..][0..64]);
                     if (sh.g_cols == 4) {
-                        for (0..4) |g| {
-                            const s_raw = std.mem.readInt(u16, s_buf[ri * 8 + g * 2 ..][0..2], .little);
-                            const b_raw = std.mem.readInt(u16, b_buf[ri * 8 + g * 2 ..][0..2], .little);
-                            std.mem.writeInt(u16, out_row[64 + g * 2 ..][0..2], q4PleSbToBf16(s_raw, sh.is_f16), .little);
-                            std.mem.writeInt(u16, out_row[72 + g * 2 ..][0..2], q4PleSbToBf16(b_raw, sh.is_f16), .little);
-                        }
+                        @memcpy(out_row[64..72], s_buf[ri * 8 ..][0..8]);
+                        @memcpy(out_row[72..80], b_buf[ri * 8 ..][0..8]);
                     } else {
                         // G64 (`g_cols == 2`): duplicate each 64-elem group scale/bias into two 32-elem slots.
                         for (0..2) |g2| {
-                            const s_bf = q4PleSbToBf16(std.mem.readInt(u16, s_buf[ri * 4 + g2 * 2 ..][0..2], .little), sh.is_f16);
-                            const b_bf = q4PleSbToBf16(std.mem.readInt(u16, b_buf[ri * 4 + g2 * 2 ..][0..2], .little), sh.is_f16);
+                            const s_bf = std.mem.readInt(u16, s_buf[ri * 4 + g2 * 2 ..][0..2], .little);
+                            const b_bf = std.mem.readInt(u16, b_buf[ri * 4 + g2 * 2 ..][0..2], .little);
                             std.mem.writeInt(u16, out_row[64 + (g2 * 2 + 0) * 2 ..][0..2], s_bf, .little);
                             std.mem.writeInt(u16, out_row[64 + (g2 * 2 + 1) * 2 ..][0..2], s_bf, .little);
                             std.mem.writeInt(u16, out_row[72 + (g2 * 2 + 0) * 2 ..][0..2], b_bf, .little);
