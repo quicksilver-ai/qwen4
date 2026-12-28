@@ -2197,7 +2197,6 @@ pub const MetalExecutor = struct {
         const weights = &planned_w.weights;
         // The Metal routes run only on Apple GPUs, which use the memory of the host.
         var memory: memory_plan.MemoryPlan = try .init(qs.types.APPLE_PAGE_SIZE, true);
-        try memory.add(.weights, planned_w.planned_bytes);
 
         // Single-owner GDN state precision from the recognised trunk format (#98).
         const detected_trunk = try model_weights.detectTrunkFormatFromWeights(weights, refusal_out);
@@ -2208,34 +2207,35 @@ pub const MetalExecutor = struct {
         var ext_ple_index: ?ckpt.CheckpointIndex = null;
         errdefer if (ext_ple_index) |*ix| ix.deinit();
         var ext_ple_prefix: ?[]const u8 = null;
-        var ple_table_bytes: u64 = weights.ple_table_bytes;
-        var ple_total_rows: u64 = weights.ple_total_rows;
-        var ple_raw_bytes: u64 = weights.ple_raw_bytes;
-        var ple_format: mw.WrappedPleFormat = weights.ple_format;
-        var ple_row_bytes: u64 = weights.ple_row_bytes;
-        var has_ple_table = weights.ple_has_table;
-        if (resolved_cfg.has_ple and !has_ple_table) {
+        if (resolved_cfg.has_ple and !weights.ple_has_table) {
             ext_ple_index = try openExternalPleIndex(allocator, model_dir, &resolved_cfg, refusal_out);
             if (ext_ple_index) |*ext_idx| {
                 var lb_ext: [256]u8 = undefined;
+                var lb_own: [256]u8 = undefined;
                 const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
+                const own_base = std.fmt.bufPrint(&lb_own, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.MissingPleTable;
                 const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
                 for (ext_prefixes) |epfx| {
                     const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
                     if (try mw.planWrappedPleTableAnyWithRefusal(ext_idx, lbase, refusal_out)) |res| {
-                        ple_table_bytes = res.table.nbytes();
-                        ple_total_rows = res.total_rows;
-                        ple_raw_bytes = res.raw_bytes;
-                        ple_format = res.format;
-                        ple_row_bytes = res.row_bytes;
+                        // The scale goes to the weights arena, after everything from the checkpoint.
+                        var sink = model_weights.WeightSink.forPlanFrom(planned_w.planned_bytes, refusal_out);
+                        try weights.takePleTable(&sink, res, false, &.{ .{ .idx = ext_idx, .layer_base = lbase }, .{ .idx = &idx, .layer_base = own_base } });
+                        planned_w.planned_bytes = sink.planOffset();
                         if (ple_mode == .resident) try memory.add(.ple_table, res.table.nbytes());
                         ext_ple_prefix = epfx;
-                        has_ple_table = true;
                         break;
                     }
                 }
             }
         }
+        try memory.add(.weights, planned_w.planned_bytes);
+        const ple_table_bytes = weights.ple_table_bytes;
+        const ple_total_rows = weights.ple_total_rows;
+        const ple_raw_bytes = weights.ple_raw_bytes;
+        const ple_format = weights.ple_format;
+        const ple_row_bytes = weights.ple_row_bytes;
+        const has_ple_table = weights.ple_has_table;
         if (resolved_cfg.has_ple and !has_ple_table) {
             model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{resolved_cfg.ple_layer_idx orelse 1});
             return error.MissingPleTable;
@@ -2773,52 +2773,34 @@ pub const MetalExecutor = struct {
         var ple_prefetch_buf: []u16 = &.{};
         errdefer if (ple_prefetch_buf.len > 0) allocator.free(ple_prefetch_buf);
 
-        if (open_plan.resolved_ple_mode == .resident) {
-            if (open_plan.ext_ple_index) |*ext_idx| {
-                var pa = try ctx.createArena(@intCast(memory.bytes(.ple_table)));
-                errdefer pa.deinit();
-                var lb_ext: [256]u8 = undefined;
-                const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
-                const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
-                const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
-                const res = (try mw.loadWrappedPleTableAnyWithRefusal(&pa, ext_idx, lbase, refusal_out)) orelse return error.MissingPleTable;
-                weights.ple_table = res.table;
-                weights.ple_has_table = true;
-                weights.ple_table_bytes = res.table.nbytes();
-                weights.ple_format = res.format;
-                weights.ple_row_bytes = res.row_bytes;
-                weights.loaded_tensors += res.shard_count;
-                weights.resident_bytes += res.table.nbytes();
-                _ = pa.buf.wire();
-                ple_arena_opt = pa;
-            }
-        } else if (resolved_cfg.has_ple) {
-            const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
-            var lb_ple: [256]u8 = undefined;
-            if (open_plan.ext_ple_index) |*ext_idx| {
-                const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
-                const lbase = std.fmt.bufPrint(&lb_ple, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
-                ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, ext_idx, lbase, null, open_plan.ple_cache_plan);
-            } else {
-                const lbase = std.fmt.bufPrint(&lb_ple, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.MissingPleTable;
-                ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, idx, lbase, null, open_plan.ple_cache_plan);
-            }
+        const ple_resident = open_plan.resolved_ple_mode == .resident;
+        const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
+        var lb_own: [256]u8 = undefined;
+        const own_base = std.fmt.bufPrint(&lb_own, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.MissingPleTable;
+        var ple_from: model_weights.PleSource = .{ .idx = idx, .layer_base = own_base };
+        var lb_ext: [256]u8 = undefined;
+        if (open_plan.ext_ple_index) |*ext_idx| {
+            const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
+            ple_from = .{ .idx = ext_idx, .layer_base = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable };
+            if (ple_resident) ple_arena_opt = try ctx.createArena(@intCast(memory.bytes(.ple_table)));
+            const found = if (ple_resident)
+                try mw.loadWrappedPleTableAnyWithRefusal(&ple_arena_opt.?, ext_idx, ple_from.layer_base, refusal_out)
+            else
+                try mw.planWrappedPleTableAnyWithRefusal(ext_idx, ple_from.layer_base, refusal_out);
+            var sink = model_weights.WeightSink.forLoad(&weights_arena, refusal_out);
+            try weights.takePleTable(&sink, found orelse return error.MissingPleTable, ple_resident, &.{ ple_from, .{ .idx = idx, .layer_base = own_base } });
+            if (ple_arena_opt) |*pa| _ = pa.buf.wire();
+        }
+        if (!ple_resident and resolved_cfg.has_ple) {
+            ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, ple_from.idx, ple_from.layer_base, null, open_plan.ple_cache_plan);
             const pd = ple_disk_opt.?;
             if (pd.cacheBytes() != memory.bytes(.ple_cache)) return error.PleCachePlanMismatch;
-            weights.ple_table = null;
-            weights.ple_has_table = true;
-            weights.ple_table_bytes = open_plan.ple_table_bytes;
-            weights.ple_format = pd.format;
-            weights.ple_row_bytes = pd.row_bytes;
             ple_prefetch_buf = try allocator.alloc(u16, @intCast(memory.bytes(.ple_read_ahead) / @sizeOf(u16)));
         }
 
         if (ple_ngram_mut) |nh| {
             if (resolved_cfg.has_ple) {
-                var lb: [256]u8 = undefined;
-                const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
-                const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
-                try model_weights.maybeOverridePleHash(idx, lbase, nh, refusal_out);
+                try model_weights.maybeOverridePleHash(idx, own_base, nh, refusal_out);
                 if (weights.ple_has_table) {
                     try model_weights.requirePleHashInTable(nh, open_plan.ple_total_rows, refusal_out);
                 }
