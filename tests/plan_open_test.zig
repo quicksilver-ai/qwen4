@@ -1615,6 +1615,62 @@ test "planOpen: the scratch arena holds a full DFlash2 window of prompt rows for
     try testing.expectEqual(@as(u32, 0), failed);
 }
 
+test "planOpen: no prompt step and no check needs more scratch than the arena has, at any row count" {
+    const fd = qwen4.routes.forward_dataflow;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var failed: u32 = 0;
+    for ([_]SynthExpertKind{ .hint8, .hint4l }) |kind| {
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const section = if (kind == .hint8) HINT8_EXPERTS_SECTION else "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
+        const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHintHeaderDirCustom(a, model_tmp.dir, io, 8, section, kind));
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        for ([_]u32{ 32768, 131072 }) |context| for ([_]u32{ 600, 2052, 2300 }) |chunk| {
+            var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, context, chunk, 1, 0, null, null, true, null, null);
+            defer plan.deinit();
+            var spec: fd.StepScratchSpec = .{
+                .cfg = plan.resolved_cfg,
+                .active_route = plan.active_route,
+                .regime = .prefill,
+                .tokens_in_step = 1,
+                .qsa_nb = plan.qsa_pool_blocks,
+                .gdn_hv = plan.gdn_hv,
+                .gdn_hk = plan.gdn_hk,
+                .gdn_dk = plan.gdn_dk,
+                .sh_inter = plan.sh_inter,
+                .ple_emb_dim = plan.ple_emb_dim,
+                .ple_k_size = plan.ple_k_size,
+                .has_ple = plan.has_ple_layer,
+                .ple_n_heads = plan.ple_n_heads,
+                .ple_ngram_size = @max(plan.resolved_cfg.ple.ngram_size, 2),
+                .emit_logits = true,
+                .fast_caps = plan.fast_caps,
+                .prefill_router = plan.load_opts.prefill_router,
+            };
+            var worst: struct { rows: u32 = 0, bytes: u64 = 0 } = .{};
+            for ([_]struct { @TypeOf(spec.regime), u32 }{ .{ .prefill, chunk }, .{ .tree_verify, exec_mod.MAX_STEP_TOKENS } }) |steps| {
+                spec.regime = steps[0];
+                for (1..steps[1] + 1) |rows| {
+                    spec.tokens_in_step = @intCast(rows);
+                    const bytes = fd.exactStepScratchBytes(spec);
+                    if (bytes > worst.bytes) worst = .{ .rows = @intCast(rows), .bytes = bytes };
+                }
+            }
+            const arena_bytes = plan.memory.bytes(.scratch);
+            if (worst.bytes > arena_bytes) {
+                std.debug.print("{t} context {d} chunk {d}: the arena has {d} KiB, a step of {d} rows needs {d} KiB\n", .{ kind, context, chunk, arena_bytes / 1024, worst.rows, worst.bytes / 1024 });
+                failed += 1;
+            }
+        };
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
 test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with route and rows" {
     const df2 = qwen4.drafter_dflash2;
     const df2_cfg: df2.DFlash2Config = .{
