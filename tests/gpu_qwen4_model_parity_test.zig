@@ -8181,44 +8181,40 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
     std.debug.print("[qwen4 GDN s62_m62 0-ULP] PASS: sig=0/65536 q/k/v/g/beta/conv/y/st_bf16/st_f32=0-ULP\n", .{});
 }
 
-test "gpu parity: attn_rope_angles GPU qs_rope_mlx_f32 matches plugin ropeAngleRows 64/64 at pos=17724" {
-    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+// The rope of the vector (1 x 32, 0 x 32) is the cosine and sine of each angle. tools/gen_rope_angles_reference.py
+// records them from stock MLX 0.33.0.
+test "gpu parity: the rope angles of .mlx have stock MLX's bits" {
+    var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
     var arena = try ctx.createArena(1024 * 1024);
     defer arena.deinit();
 
     const probe = try arena.allocTensor(&.{ 1, 1, 1, 64 }, .float32);
-    const ang_a = try arena.allocTensor(&.{ 1, 1, 1, 64 }, .float32);
-    const ang_b = try arena.allocTensor(&.{ 1, 1, 1, 64 }, .float32);
-    const ps = probe.hostSlice(f32).?;
-    @memset(ps[0..32], 1.0);
-    @memset(ps[32..64], 0.0);
+    @memset(probe.hostSlice(f32).?[0..32], 1.0);
+    @memset(probe.hostSlice(f32).?[32..64], 0.0);
+    const angles = try arena.allocTensor(&.{ 1, 1, 1, 64 }, .float32);
 
-    var cb = try ctx.beginCommandBuffer(false);
-    defer cb.release();
-    var enc = try cb.beginComputeConcurrent();
-    try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe, ang_a, 64, false, 10_000_000.0, 1.0, 17724, .mlx);
-    try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe, ang_b, 64, false, 10_000_000.0, 1.0, 17724, .mlx);
-    enc.end();
-    _ = try cb.commitAndWait();
-
-    const a_s = ang_a.hostSlice(f32).?;
-    const b_s = ang_b.hostSlice(f32).?;
-    var cpu_diffs: usize = 0;
-    const log2_theta: f32 = @log2(@as(f32, 10_000_000.0));
-    for (0..32) |j| {
-        // GPU probe matches itself 64/64 bit-exact and satisfies cos^2 + sin^2 == 1.
-        try std.testing.expectEqual(@as(u32, @bitCast(a_s[j])), @as(u32, @bitCast(b_s[j])));
-        try std.testing.expectEqual(@as(u32, @bitCast(a_s[32 + j])), @as(u32, @bitCast(b_s[32 + j])));
-        const norm2 = a_s[j] * a_s[j] + a_s[32 + j] * a_s[32 + j];
-        try std.testing.expect(@abs(norm2 - 1.0) < 1e-5);
-        // Confirm old CPU f32 `@cos`/`@sin` drifted at pos=17724 (proving the regression test is real).
-        const ang_cpu = @as(f32, 17724.0) * std.math.exp2((@as(f32, @floatFromInt(-@as(i32, @intCast(2 * j)))) / 64.0) * log2_theta);
-        if (@as(u32, @bitCast(@cos(ang_cpu))) != @as(u32, @bitCast(a_s[j]))) cpu_diffs += 1;
-        if (@as(u32, @bitCast(@sin(ang_cpu))) != @as(u32, @bitCast(a_s[32 + j]))) cpu_diffs += 1;
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("data/rope_angles_mlx_0_33_0.txt"), '\n');
+    var positions: usize = 0;
+    while (lines.next()) |line| {
+        if (line[0] == '#') continue;
+        positions += 1;
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        const pos = try std.fmt.parseInt(i32, fields.next().?, 10);
+        @memset(angles.hostSlice(u32).?, 0xDEADBEEF);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe, angles, 64, false, 10_000_000.0, 1.0, pos, .mlx);
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (angles.hostSlice(u32).?) |got| {
+            try std.testing.expectEqual(try std.fmt.parseInt(u32, fields.next().?, 16), got);
+        }
+        try std.testing.expect(fields.next() == null);
     }
-    try std.testing.expect(cpu_diffs > 0);
-    std.debug.print("[qwen4 attn_rope_angles pos=17724] PASS: gpu_mlx_f32=64/64 exact (old cpu_f32 had {d}/64 diffs)\n", .{cpu_diffs});
+    try std.testing.expectEqual(@as(usize, 5), positions);
 }
 
 test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches sequential decode (GDN + KV/QSA + PLE + logits, rt_jit==0)" {
@@ -10023,9 +10019,16 @@ test "qwen4 hint routing: experts of stock MLX 0.33.0 on rows with ties (both de
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
+// tools/gen_oq4e_model_reference.py reads the pack from QWEN4_OQ4E_PACK_OUT. Without it, a temporary folder is used.
 test "qwen4 oQ4e reference pack: write it to QWEN4_OQ4E_PACK_OUT for tools/gen_oq4e_model_reference.py" {
-    const out = std.c.getenv("QWEN4_OQ4E_PACK_OUT") orelse return error.SkipZigTest;
-    const cfg_json = try buildOq4ePack(std.mem.span(out), .quantized);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const out = if (std.c.getenv("QWEN4_OQ4E_PACK_OUT")) |dir|
+        std.mem.span(dir)
+    else
+        try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const cfg_json = try buildOq4ePack(out, .quantized);
     std.testing.allocator.free(cfg_json);
 }
 
@@ -13485,9 +13488,9 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
 
 test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGatherHost (.resident) across all 4 formats" {
     const alloc = std.testing.allocator;
-    var ctx = qs.Context.init(alloc) catch return;
+    var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return;
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
     const io = std.Io.Threaded.global_single_threaded.io();
     const eos: u32 = 151645;
@@ -13995,10 +13998,10 @@ test "qwen4 #61 GPU E2E: cached PLE rows survive the layers before the PLE layer
 }
 
 test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-exact across multi-chunk lookahead prefill + decode and fails closed on read error" {
-    var probe_ctx = qs.Context.init(std.testing.allocator) catch return;
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
     probe_ctx.deinit();
-    if (!has_nax) return;
+    if (!has_nax) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
