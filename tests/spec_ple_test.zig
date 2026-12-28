@@ -203,12 +203,12 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
             }
             for (0..r1) |ri| {
                 for (0..64) |bi| w1[ri * 64 + bi] = @truncate(((ri + r0) * 17 + bi * 3) ^ 0xA5);
-                // Shard 1 uses G64 + F16 scales/biases to verify both G32/BF16 and G64/F16 paths!
+                // Shard 1 is G64, shard 0 is G32.
                 for (0..2) |g2| {
-                    const sc_f16: f16 = @floatCast(0.25 * @as(f32, @floatFromInt(1 + ((ri + g2) % 5))));
-                    const bi_f16: f16 = @floatCast(-0.25 + 0.125 * @as(f32, @floatFromInt((ri + g2) % 4)));
-                    std.mem.writeInt(u16, s1[ri * 4 + g2 * 2 ..][0..2], @bitCast(sc_f16), .little);
-                    std.mem.writeInt(u16, b1[ri * 4 + g2 * 2 ..][0..2], @bitCast(bi_f16), .little);
+                    const sc = ple_hash.bf16Rne(0.25 * @as(f32, @floatFromInt(1 + ((ri + g2) % 5))));
+                    const bi_v = ple_hash.bf16Rne(-0.25 + 0.125 * @as(f32, @floatFromInt((ri + g2) % 4)));
+                    std.mem.writeInt(u16, s1[ri * 4 + g2 * 2 ..][0..2], sc, .little);
+                    std.mem.writeInt(u16, b1[ri * 4 + g2 * 2 ..][0..2], bi_v, .little);
                 }
             }
 
@@ -217,17 +217,17 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
                 .{ .name = "model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.scales", .dtype = "BF16", .shape = &.{ r0, 4 }, .payload = s0 },
                 .{ .name = "model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.biases", .dtype = "BF16", .shape = &.{ r0, 4 }, .payload = b0 },
                 .{ .name = "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.weight", .dtype = "U32", .shape = &.{ r1, 16 }, .payload = w1 },
-                .{ .name = "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.scales", .dtype = "F16", .shape = &.{ r1, 2 }, .payload = s1 },
-                .{ .name = "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.biases", .dtype = "F16", .shape = &.{ r1, 2 }, .payload = b1 },
+                .{ .name = "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.scales", .dtype = "BF16", .shape = &.{ r1, 2 }, .payload = s1 },
+                .{ .name = "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.biases", .dtype = "BF16", .shape = &.{ r1, 2 }, .payload = b1 },
             });
 
             for (0..m * n_heads) |item| {
                 const rid: usize = @intCast(expected_row_ids[item]);
                 if (rid < r0) {
-                    try ple_storage.decodePleRowBf16(.q4_g32, w0[rid * 64 ..][0..64], s0[rid * 8 ..][0..8], b0[rid * 8 ..][0..8], 4, false, expected_bf16[item * dim ..][0..dim]);
+                    try ple_storage.decodePleRowBf16(.q4_g32, w0[rid * 64 ..][0..64], s0[rid * 8 ..][0..8], b0[rid * 8 ..][0..8], 4, expected_bf16[item * dim ..][0..dim]);
                 } else {
                     const lr = rid - r0;
-                    try ple_storage.decodePleRowBf16(.q4_g32, w1[lr * 64 ..][0..64], s1[lr * 4 ..][0..4], b1[lr * 4 ..][0..4], 2, true, expected_bf16[item * dim ..][0..dim]);
+                    try ple_storage.decodePleRowBf16(.q4_g32, w1[lr * 64 ..][0..64], s1[lr * 4 ..][0..4], b1[lr * 4 ..][0..4], 2, expected_bf16[item * dim ..][0..dim]);
                 }
             }
         } else {
@@ -274,7 +274,7 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
 
             for (0..m * n_heads) |item| {
                 const rid: usize = @intCast(expected_row_ids[item]);
-                try ple_storage.decodePleRowBf16(fmt, raw_all[rid * rb ..][0..rb], &.{}, &.{}, 0, false, expected_bf16[item * dim ..][0..dim]);
+                try ple_storage.decodePleRowBf16(fmt, raw_all[rid * rb ..][0..rb], &.{}, &.{}, 0, expected_bf16[item * dim ..][0..dim]);
             }
         }
 
