@@ -27,6 +27,7 @@ const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const kg_llm = @import("quickgroup_llm");
+const rdna_attn = @import("quickgroup_rdna_attn");
 const op_contract = qs.op_contract;
 
 const config = @import("config.zig");
@@ -1945,7 +1946,7 @@ pub const RdnaExecutor = struct {
         wg_x: u32,
         dispatches: *u32,
     ) RdnaExecutorError!void {
-        const val = try rdna_contracts.validateDispatch(name, exec.arenaBounds(), slots, grid_x, wg_x);
+        const val = try rdna_contracts.validateDispatchForArch(name, exec.arch == .gfx1151, exec.arenaBounds(), slots, grid_x, wg_x);
         const ticket = val.ticket();
         try enc.bindPipeline(ticket, p);
         try enc.launchThreadgroups(ticket, .{ grid_x, 1, 1 }, .{ wg_x, 1, 1 });
@@ -2111,7 +2112,7 @@ pub const RdnaExecutor = struct {
             pub fn launchId(self: *Enc, kid: rdna_contracts.KernelId, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
                 const exec = self.sink.exec;
                 const p = exec.pipelines_by_id.get(kid) orelse return error.KernelSymbolMissing;
-                const val = try rdna_contracts.validateDispatchById(kid, exec.arenaBounds(), &self.slots, grid_x, wg_x);
+                const val = try rdna_contracts.validateDispatchByIdForArch(kid, exec.arch == .gfx1151, exec.arenaBounds(), &self.slots, grid_x, wg_x);
                 const ticket = val.ticket();
                 var enc = &self.sink.active_enc.?;
                 try enc.bindPipeline(ticket, p);
@@ -3706,7 +3707,8 @@ fn encodeWave1PrefillWith(
                         try enc.setVal(u32, &c, 4);
                         try enc.setVal(u32, &score_stride, 5);
                         try enc.setVal(u32, &nv_max, 6);
-                        try enc.launchId(.k_qsa_score, (nv_max + 127) / 128, 128);
+                        const score_grid = rdna_attn.qsaScoreGridX(dctx.arch == .gfx1151, c, nv_max) catch return error.InvalidShape;
+                        try enc.launchId(.k_qsa_score, score_grid, 128);
                     }
                     {
                         var enc = try sink.begin();
@@ -4286,7 +4288,8 @@ pub fn encodeChunkedForwardWith(
                         try enc.setVal(u32, &c, 4);
                         try enc.setVal(u32, &score_stride, 5);
                         try enc.setVal(u32, &nv_max, 6);
-                        try enc.launchId(.k_qsa_score, (nv_max + 127) / 128, 128);
+                        const score_grid = rdna_attn.qsaScoreGridX(dctx.arch == .gfx1151, c, nv_max) catch return error.InvalidShape;
+                        try enc.launchId(.k_qsa_score, score_grid, 128);
                     }
                     {
                         var enc = try sink.begin();
@@ -5050,7 +5053,8 @@ fn encodeFastB8StepWith(
                             try enc.setVal(u32, &one_tok, 4);
                             try enc.setVal(u32, &score_stride, 5);
                             try enc.setVal(u32, &nv_max, 6);
-                            try enc.launchId(.k_qsa_score, (nv_max + 127) / 128, 128);
+                            const score_grid = rdna_attn.qsaScoreGridX(dctx.arch == .gfx1151, 1, nv_max) catch return error.InvalidShape;
+                            try enc.launchId(.k_qsa_score, score_grid, 128);
                         }
                         {
                             var enc = try sink.begin();
@@ -5619,7 +5623,7 @@ const RecordingSink = struct {
             }
             if (!found) return error.KernelSymbolMissing;
 
-            const val = try rdna_contracts.validateDispatch(name, self.sink.arenas, &self.slots, grid_x, wg_x);
+            const val = try rdna_contracts.validateDispatchForArch(name, self.sink.dctx.arch == .gfx1151, self.sink.arenas, &self.slots, grid_x, wg_x);
             try op_contract.checkBind(val.ticket(), op_contract.pipelineKernelId(name));
 
             var rec: RecordedDispatch = .{
@@ -5654,7 +5658,7 @@ const RecordingSink = struct {
 
         pub fn launchId(self: *Enc, kid: rdna_contracts.KernelId, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
             const name = @tagName(kid);
-            const val = try rdna_contracts.validateDispatchById(kid, self.sink.arenas, &self.slots, grid_x, wg_x);
+            const val = try rdna_contracts.validateDispatchByIdForArch(kid, self.sink.dctx.arch == .gfx1151, self.sink.arenas, &self.slots, grid_x, wg_x);
             try op_contract.checkBind(val.ticket(), op_contract.pipelineKernelId(name));
             var rec: RecordedDispatch = .{
                 .kernel = name,
@@ -7540,5 +7544,40 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
             error.InvalidShape,
             rdna_contracts.validateDispatchById(.pf_qsa_fattn_kv16, fx.arenas(), &slots, 1, 128),
         );
+    }
+
+    // 7. Single-owner `k_qsa_score` grid rule (`quickgroup_rdna_attn.qsaScoreGridX`):
+    //    Prefill chunk with `pos_offset = 2048, c = 16` (`nv_max = 516 > 512`, `c > 8`) MUST launch
+    //    `k_qsa_score` with batched grid `ceil(516 / 128) * 64 = 320` on `gfx1151` and flat grid `5` on `gfx1201`.
+    {
+        const dctx11 = fx.dctx();
+        var sink11: RecordingSink = .{ .allocator = a, .dctx = &dctx11, .arenas = fx.arenas() };
+        defer sink11.deinit();
+        try encodeChunkedForwardWith(&dctx11, &sink11, 0, 16, 2048, false, false);
+        var saw11: usize = 0;
+        for (sink11.records.items) |*r| {
+            if (std.mem.eql(u8, r.kernel, "k_qsa_score")) {
+                try std.testing.expectEqual(try rdna_attn.qsaScoreGridX(true, 16, 516), r.grid_x);
+                try std.testing.expectEqual(@as(u32, 320), r.grid_x);
+                saw11 += 1;
+            }
+        }
+        try std.testing.expect(saw11 > 0);
+
+        var fx12 = try buildSyntheticDispatchFixture(a, .gfx1201, 1);
+        defer fx12.deinit(a);
+        const dctx12 = fx12.dctx();
+        var sink12: RecordingSink = .{ .allocator = a, .dctx = &dctx12, .arenas = fx12.arenas() };
+        defer sink12.deinit();
+        try encodeChunkedForwardWith(&dctx12, &sink12, 0, 16, 2048, false, false);
+        var saw12: usize = 0;
+        for (sink12.records.items) |*r| {
+            if (std.mem.eql(u8, r.kernel, "k_qsa_score")) {
+                try std.testing.expectEqual(try rdna_attn.qsaScoreGridX(false, 16, 516), r.grid_x);
+                try std.testing.expectEqual(@as(u32, 5), r.grid_x);
+                saw12 += 1;
+            }
+        }
+        try std.testing.expect(saw12 > 0);
     }
 }

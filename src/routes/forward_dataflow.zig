@@ -1746,6 +1746,30 @@ fn hasTurbonaxGdnPrefill(tokens_in_step: u32, gdn_hk: u32, gdn_hv: u32, gdn_dk: 
         gdn_dk == turbonax_gdn.wy_prep.SUPPORTED_DK;
 }
 
+/// Rows of the first launch of the verify GDN step when it runs a HINT prompt piece; a second launch takes the rest.
+/// Null for the row counts that have a GDN path of their own.
+fn gdnPieceFirstRows(rows: u32) ?u32 {
+    const step_max = turbonax_gdn.gdn_unified.STEP_MAX_TL;
+    comptime std.debug.assert(turbonax_nax_int8.dispatch.MAX_COMPILED_BM <= 2 * step_max);
+    if (rows < 2 or rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM) return null;
+    if (turbonax_gdn.gdn_unified.isServedDecodeTl(rows)) return null;
+    return if (rows <= step_max) rows else (rows + 1) / 2;
+}
+
+test "forward_dataflow: every HINT prompt piece without its own GDN path splits into served verify launches" {
+    for (1..65) |rows_usize| {
+        const rows: u32 = @intCast(rows_usize);
+        const own_path = turbonax_gdn.gdn_unified.isServedDecodeTl(rows) or rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+        const first = gdnPieceFirstRows(rows) orelse {
+            try std.testing.expect(own_path);
+            continue;
+        };
+        try std.testing.expect(!own_path);
+        try std.testing.expect(turbonax_gdn.gdn_unified.isServedVerifyTl(first));
+        if (first < rows) try std.testing.expect(turbonax_gdn.gdn_unified.isServedVerifyTl(rows - first));
+    }
+}
+
 fn hasTurbonaxQsa(cfg: config.Config) bool {
     return cfg.num_attention_heads == 16 and
         cfg.num_key_value_heads == 2 and
@@ -2213,6 +2237,10 @@ pub const StepScratchTensors = struct {
     gdn_qkvz: ?qs.Tensor,
     gdn_ab: ?qs.Tensor,
     gdn_qkvab_m1: ?qs.Tensor,
+    gdn_piece_pk: ?qs.Tensor,
+    gdn_piece_pv: ?qs.Tensor,
+    gdn_piece_pg: ?qs.Tensor,
+    gdn_piece_conv_in: ?qs.Tensor,
     gdn_wy_w: ?qs.Tensor,
     gdn_wy_u: ?qs.Tensor,
     gdn_wy_a: ?qs.Tensor,
@@ -2418,6 +2446,10 @@ pub const StepScratchPlan = struct {
     gdn_qkvz: usize,
     gdn_ab: usize,
     gdn_qkvab_m1: usize,
+    gdn_piece_pk: usize,
+    gdn_piece_pv: usize,
+    gdn_piece_pg: usize,
+    gdn_piece_conv_in: usize,
     gdn_wy_w: usize,
     gdn_wy_u: usize,
     gdn_wy_a: usize,
@@ -2670,6 +2702,10 @@ pub const StepScratchPlan = struct {
             .gdn_qkvz = slots[self.gdn_qkvz],
             .gdn_ab = slots[self.gdn_ab],
             .gdn_qkvab_m1 = slots[self.gdn_qkvab_m1],
+            .gdn_piece_pk = slots[self.gdn_piece_pk],
+            .gdn_piece_pv = slots[self.gdn_piece_pv],
+            .gdn_piece_pg = slots[self.gdn_piece_pg],
+            .gdn_piece_conv_in = slots[self.gdn_piece_conv_in],
             .gdn_wy_w = slots[self.gdn_wy_w],
             .gdn_wy_u = slots[self.gdn_wy_u],
             .gdn_wy_a = slots[self.gdn_wy_a],
@@ -2933,6 +2969,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.tokens_in_step > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
         spec.tokens_in_step < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
         spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
+    const gdn_piece_rows: ?u32 = if (spec.active_route == .hint8 and spec.regime != .tree_verify and
+        spec.cfg.hidden_size == 2048 and spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128)
+        gdnPieceFirstRows(spec.tokens_in_step)
+    else
+        null;
+    const has_gdn_piece = gdn_piece_rows != null;
     const fast_gdn = has_tnx_gdn and spec.fast_caps.joined_gdn;
     const need_legacy_gdn = !fast_gdn;
     const need_gdn_bf16_gate = need_legacy_gdn or spec.active_route != .hint8;
@@ -3041,7 +3083,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const gdn_beta = plan.addInPhase("gdn_beta", &.{ 1, m, @intCast(spec.gdn_hv) }, .float32, need_legacy_gdn, PHASE_GDN) catch unreachable;
     const gdn_y = plan.addInPhase("gdn_y", &.{ 1, m, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk) }, .bfloat16, true, PHASE_GDN) catch unreachable;
     const gdn_gated = plan.addInPhase("gdn_gated", &.{ m, val_dim }, .bfloat16, need_gdn_bf16_gate, PHASE_GDN) catch unreachable;
-    const gdn_qkvz = plan.addInPhase("gdn_qkvz", &.{ m, 12288 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_tnx_gdn_small_pre, PHASE_GDN) catch unreachable;
+    const gdn_qkvz = plan.addInPhase("gdn_qkvz", &.{ m, 12288 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_tnx_gdn_small_pre or has_gdn_piece, PHASE_GDN) catch unreachable;
+    const piece_m: i32 = @intCast(gdn_piece_rows orelse 1);
+    const gdn_piece_pk = plan.addInPhase("gdn_piece_pk", &.{ piece_m, 16, 128 }, .float32, has_gdn_piece, PHASE_GDN) catch unreachable;
+    const gdn_piece_pv = plan.addInPhase("gdn_piece_pv", &.{ piece_m, 32, 128 }, .float32, has_gdn_piece, PHASE_GDN) catch unreachable;
+    const gdn_piece_pg = plan.addInPhase("gdn_piece_pg", &.{ piece_m, 32, 2 }, .float32, has_gdn_piece, PHASE_GDN) catch unreachable;
+    const gdn_piece_conv_in = plan.addInPhase("gdn_piece_conv_in", &.{ 3 + piece_m, 8192 }, .bfloat16, has_gdn_piece, PHASE_GDN) catch unreachable;
     const gdn_ab = plan.addInPhase("gdn_ab", &.{ m, 64 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_small_pre, PHASE_GDN) catch unreachable;
     const gdn_qkvab_m1 = plan.addInPhase("gdn_qkvab_m1", &.{ 1, Oq4eJoinedM1Policy.GDN_TOTAL_ROWS }, .bfloat16, spec.tokens_in_step == 1 and spec.fast_caps.oq4e_joined_gdn_m1, PHASE_GDN) catch unreachable;
     const gdn_wy_w = plan.addInPhase("gdn_wy_w", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
@@ -3334,6 +3381,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .gdn_qkvz = gdn_qkvz,
         .gdn_ab = gdn_ab,
         .gdn_qkvab_m1 = gdn_qkvab_m1,
+        .gdn_piece_pk = gdn_piece_pk,
+        .gdn_piece_pv = gdn_piece_pv,
+        .gdn_piece_pg = gdn_piece_pg,
+        .gdn_piece_conv_in = gdn_piece_conv_in,
         .gdn_wy_w = gdn_wy_w,
         .gdn_wy_u = gdn_wy_u,
         .gdn_wy_a = gdn_wy_a,
@@ -7933,6 +7984,68 @@ fn prepareLayerUnpackOverlap(
     };
 }
 
+/// Rows `first..first + rows` of a contiguous `[M, ...]` tensor, seen as `dims`.
+fn rowsAs(t: qs.Tensor, first: i32, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+    const total: usize = @intCast(if (t.ndim == 4) t.shape[1] else t.shape[0]);
+    const off = @as(usize, @intCast(first)) * (t.nbytes() / total);
+    const host: ?[*]u8 = if (t.hostPtr()) |p| p + off else null;
+    var v = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset() + off, host, dims, dtype);
+    if (off + v.nbytes() > t.nbytes()) return error.InvalidShape;
+    v.owner = t.owner;
+    return v;
+}
+
+const GdnLinearIo = struct {
+    conv_in: qs.Tensor,
+    state_in: qs.Tensor,
+    conv_out: qs.Tensor,
+    state_out: qs.Tensor,
+    pk: qs.Tensor,
+    pv: qs.Tensor,
+    pg: qs.Tensor,
+    conv_replay: qs.Tensor,
+};
+
+/// The HINT GDN step and its norm and gate for `rows` consecutive tokens, from `gdn_qkvz` and `mixed` to the rotated
+/// input of `out_proj`. Never writes `conv_in` or `state_in`.
+fn encodeGdnLinearRows(
+    bctx: *const BlockEncodeCtx,
+    g: *const model_weights.GdnTensorBlock,
+    first: i32,
+    rows: i32,
+    io: GdnLinearIo,
+) DataflowError!void {
+    const sc = bctx.sc;
+    const weights = bctx.weights;
+    const qkvz = try rowsAs(sc.gdn_qkvz.?, first, &.{ rows, 12288 }, .bfloat16);
+    _ = try fc_dispatch.encodeGdnStepSplit4VerifyLinear2Disp(bctx.dev, bctx.pcache, bctx.enc, .{
+        .step = .{
+            .qkv = qkvz,
+            .x_in = try rowsAs(sc.mixed, first, &.{ rows, 2048 }, .bfloat16),
+            .w_ab = g.in_proj_ab_t.?.raw,
+            .conv_state = io.conv_in,
+            .state_in = io.state_in,
+            .conv_w = g.conv1d_w,
+            .a_log = g.a_log_bf16.?,
+            .dt_bias = g.dt_bias,
+            .q_scale = weights.gdn_q_scale_bf16.?,
+            .k_scale = weights.gdn_k_scale_bf16.?,
+            .y_out = try rowsAs(sc.gdn_y, first, &.{ 1, rows, 32, 128 }, .bfloat16),
+            .pk = io.pk,
+            .pv = io.pv,
+            .pg = io.pg,
+            .conv_in = io.conv_replay,
+            .conv_out = io.conv_out,
+            .state_out = io.state_out,
+        },
+        .z_buf = qkvz,
+        .norm_w = g.norm_w,
+        .x_rot = try rowsAs(sc.lin_sc_gdn.rot_bf16.?, first, &.{ rows, 4096 }, .bfloat16),
+        .z_off = 8192,
+        .eps = bctx.cfg.rms_norm_eps,
+    });
+}
+
 /// Canonical Block 2a: Gated DeltaNet (GDN) linear-attention layer driven by `bctx.profile.gdn_kind`.
 fn encodeBlockGdn(
     bctx: *const BlockEncodeCtx,
@@ -8029,6 +8142,13 @@ fn encodeBlockGdn(
             turbonax_gdn.gdn_unified.isServedVerifyTl(m_u32)) and
         gdn_st_in.dtype == .bfloat16 and
         gdn_qkvz != null and
+        gdn_st_alt_opt != null and gdn_conv_alt_opt != null;
+
+    const use_gdn_piece = !is_readonly_verify and
+        gdnPieceFirstRows(m_u32) != null and
+        layerSupportsVerifyGdn(active_route, cfg, weights, &g) and
+        gdn_st_in.dtype == .bfloat16 and
+        sc.gdn_piece_pk != null and
         gdn_st_alt_opt != null and gdn_conv_alt_opt != null;
 
     const use_oq4e_gdn_verify = is_readonly_verify and
@@ -8140,31 +8260,15 @@ fn encodeBlockGdn(
                     });
                     st.vc_gdn_full_accept = false;
                 } else {
-                    _ = try fc_dispatch.encodeGdnStepSplit4VerifyLinear2Disp(dev, pcache, enc, .{
-                        .step = .{
-                            .qkv = gdn_qkvz.?,
-                            .x_in = mixed,
-                            .w_ab = g.in_proj_ab_t.?.raw,
-                            .conv_state = gdn_conv_in,
-                            .state_in = gdn_st_in,
-                            .conv_w = g.conv1d_w,
-                            .a_log = g.a_log_bf16.?,
-                            .dt_bias = g.dt_bias,
-                            .q_scale = weights.gdn_q_scale_bf16.?,
-                            .k_scale = weights.gdn_k_scale_bf16.?,
-                            .y_out = gdn_y,
-                            .pk = pk_v,
-                            .pv = pv_v,
-                            .pg = pg_v,
-                            .conv_in = ci_v,
-                            .conv_out = gdn_conv_alt_opt.?,
-                            .state_out = gdn_st_alt_opt.?,
-                        },
-                        .z_buf = gdn_qkvz.?,
-                        .norm_w = g.norm_w,
-                        .x_rot = y_rot,
-                        .z_off = 8192,
-                        .eps = cfg.rms_norm_eps,
+                    try encodeGdnLinearRows(bctx, &g, 0, m, .{
+                        .conv_in = gdn_conv_in,
+                        .state_in = gdn_st_in,
+                        .conv_out = gdn_conv_alt_opt.?,
+                        .state_out = gdn_st_alt_opt.?,
+                        .pk = pk_v,
+                        .pv = pv_v,
+                        .pg = pg_v,
+                        .conv_replay = ci_v,
                     });
                 }
                 telemetry.record(.gdn_step);
@@ -8375,6 +8479,46 @@ fn encodeBlockGdn(
                     .y_out = br_out,
                 };
                 _ = try fc_dispatch.encodeGemv(dev, pcache, enc, d1d_out_spec);
+                enc.memoryBarrierBuffers();
+            } else if (use_gdn_piece) {
+                // The rows get the bits of decode. Two launches end in the live buffers, one ends in the other pair.
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, gdn_qkvz.?, &attn_cache, lin_sc_h);
+                enc.memoryBarrierBuffers();
+                const first: i32 = @intCast(gdnPieceFirstRows(m_u32).?);
+                try encodeGdnLinearRows(bctx, &g, 0, first, .{
+                    .conv_in = gdn_conv_in,
+                    .state_in = gdn_st_in,
+                    .conv_out = gdn_conv_alt_opt.?,
+                    .state_out = gdn_st_alt_opt.?,
+                    .pk = sc.gdn_piece_pk.?,
+                    .pv = sc.gdn_piece_pv.?,
+                    .pg = sc.gdn_piece_pg.?,
+                    .conv_replay = sc.gdn_piece_conv_in.?,
+                });
+                enc.memoryBarrierBuffers();
+                if (first < m) {
+                    const rest = m - first;
+                    try encodeGdnLinearRows(bctx, &g, first, rest, .{
+                        .conv_in = gdn_conv_alt_opt.?,
+                        .state_in = gdn_st_alt_opt.?,
+                        .conv_out = gdn_conv_in,
+                        .state_out = gdn_st_in,
+                        .pk = try viewAs(sc.gdn_piece_pk.?, &.{ rest, 16, 128 }, .float32),
+                        .pv = try viewAs(sc.gdn_piece_pv.?, &.{ rest, 32, 128 }, .float32),
+                        .pg = try viewAs(sc.gdn_piece_pg.?, &.{ rest, 32, 2 }, .float32),
+                        .conv_replay = try viewAs(sc.gdn_piece_conv_in.?, &.{ 3 + rest, 8192 }, .bfloat16),
+                    });
+                    enc.memoryBarrierBuffers();
+                } else {
+                    markGdnWroteAlt(&st.gdn_wrote_alt, gdn_idx);
+                }
+                telemetry.record(.gdn_step);
+                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, .{
+                    .x_in = lin_sc_gdn.rot_bf16.?,
+                    .w_q = g.out_proj.hint8.w_q,
+                    .w_s = g.out_proj.hint8.w_s,
+                    .y_out = br_out,
+                });
                 enc.memoryBarrierBuffers();
             } else {
                 const fits_oq4e_gdn_dec = profile.gdn_kind == .oq4e_f32_state and
