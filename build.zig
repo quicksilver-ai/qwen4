@@ -1241,7 +1241,24 @@ pub fn build(b: *std.Build) void {
     run_rdna_row_invariance.setCwd(b.path("."));
     b.step("gpu-rdna-row-invariance", "Run AMD RDNA M=1 vs M=2..8 row-invariance GPU test (#204)").dependOn(&run_rdna_row_invariance.step);
 
+    // Served draft rounds against plain decode on a real pack; needs QWEN4_REAL_PACK, so it is not in gpu-test.
+    const real_pack_rounds_test = b.addTest(.{
+        .name = "qwen4-gpu-real-pack-rounds-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_real_pack_rounds_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "qwen4", .module = qwen4_mod }},
+        }),
+        .filters = filters,
+    });
+    const run_real_pack_rounds = b.addRunArtifact(real_pack_rounds_test);
+    run_real_pack_rounds.has_side_effects = true; // the pack comes from the environment, so an old result is no result
+    b.step("gpu-real-pack-rounds", "Compare served draft rounds with plain decode on the pack in QWEN4_REAL_PACK").dependOn(&run_real_pack_rounds.step);
+    b.step("gpu-real-pack-rounds-compile", "Build gpu-real-pack-rounds without running it").dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    gpu_compile_step.dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
