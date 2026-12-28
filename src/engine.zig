@@ -46,6 +46,7 @@ pub const ProbeResult = struct {
 };
 
 pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || error{
+    ContextTooLong,
     InvalidConcurrency,
     InvalidQwen4NgramSize,
     InvalidQwen4NgramHeads,
@@ -127,7 +128,7 @@ pub const Engine = struct {
             return err;
         };
         const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
-        const resolved_context = memory_plan.contextLength(cfg, params.context_window);
+        const resolved_context = try memory_plan.contextLength(cfg, params.context_window);
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
         const resolved_chunk = if (active_route == .rdna_gguf)
             @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)

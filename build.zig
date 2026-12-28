@@ -37,6 +37,18 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/spec_verify_greedy.qkh.hpp",
 };
 
+/// Every test binary is made here. The runner fails a run with no tests and a test that is skipped, because a gate
+/// that measured nothing must not report a pass. `runner` is null only when `-Dfilter` picks tests by hand.
+fn addStrictTest(
+    b: *std.Build,
+    runner: ?std.Build.Step.Compile.TestRunner,
+    options: std.Build.TestOptions,
+) *std.Build.Step.Compile {
+    var opts = options;
+    opts.test_runner = runner;
+    return b.addTest(opts);
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -110,6 +122,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .@"precompile-metal" = precompile_metal,
     });
+    const runner: ?std.Build.Step.Compile.TestRunner = if (only == null)
+        .{ .path = turbonax_dep.path("tools/strict_test_runner.zig"), .mode = .server }
+    else
+        null;
     const turbonax_nax_int8_mod = turbonax_dep.module("turbonax_nax_int8");
     const turbonax_dense_int8_mod = turbonax_dep.module("turbonax_dense_int8");
     const turbonax_qsa_mod = turbonax_dep.module("turbonax_qsa");
@@ -379,7 +395,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_probe.step);
     }
 
-    const unit_tests = b.addTest(.{
+    const unit_tests = addStrictTest(b, runner, .{
         .name = "qwen4-unit-test",
         .root_module = host_test.ownCopy(b, qwen4_mod, .{
             .root_source_file = b.path("src/root.zig"),
@@ -390,7 +406,7 @@ pub fn build(b: *std.Build) void {
     });
     addHostTest(b, test_step, unit_tests, target_os);
 
-    const model_group_test = b.addTest(.{
+    const model_group_test = addStrictTest(b, runner, .{
         .name = "qwen4-model-group-test",
         .root_module = host_test.ownCopy(b, qwen4_model_mod, .{
             .root_source_file = b.path("groups/qwen4_model/src/root.zig"),
@@ -410,8 +426,11 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig" },
         .{ .name = "qwen4-issue14-rewind-contract-test", .path = "tests/issue14_rewind_contract_test.zig" },
     };
+    const kernel_units_opts = b.addOptions();
+    kernel_units_opts.addOption([]const []const u8, "kernel_units", &qwen4_model_kernel_units);
+    const kernel_units_mod = kernel_units_opts.createModule();
     for (host_test_files) |ht| {
-        const t = b.addTest(.{
+        const t = addStrictTest(b, runner, .{
             .name = ht.name,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(ht.path),
@@ -420,6 +439,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "qwen4", .module = qwen4_mod },
                     .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "kernel_units", .module = kernel_units_mod },
                 },
             }),
             .filters = filters,
@@ -428,7 +448,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // ── Metal 4.0 LLVM AIR Lint (all 16 qwen4_model shaders, CPU-only, <1s) ──
-    const air_check_unit_tests = b.addTest(.{
+    const air_check_unit_tests = addStrictTest(b, runner, .{
         .name = "qwen4-air-check-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/qwen4_air_check.zig"),
@@ -463,7 +483,7 @@ pub fn build(b: *std.Build) void {
         .target = host_target,
         .optimize = optimize,
     });
-    const aot_metallib_unit_tests = b.addTest(.{
+    const aot_metallib_unit_tests = addStrictTest(b, runner, .{
         .name = "qwen4-aot-metallib-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
@@ -481,6 +501,22 @@ pub fn build(b: *std.Build) void {
         .filters = filters,
     });
     test_step.dependOn(&b.addRunArtifact(aot_metallib_unit_tests).step);
+
+    // Always runs: it reads this file and every file in tests/.
+    const run_gate_audit = b.addRunArtifact(addStrictTest(b, runner, .{
+        .name = "qwen4-gate-audit-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gate_audit_test.zig"),
+            .target = host_target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "gate_audit", .module = turbonax_dep.module("gate_audit") }},
+        }),
+        .filters = filters,
+    }));
+    run_gate_audit.setCwd(b.path("."));
+    run_gate_audit.has_side_effects = true;
+    b.step("gate-audit-test", "Refuse test binaries without a strict runner and tests that pass without a measurement").dependOn(&run_gate_audit.step);
+    test_step.dependOn(&run_gate_audit.step);
 
     const run_pkg_qwen4_unit = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh" });
     run_pkg_qwen4_unit.setCwd(b.path("."));
@@ -645,7 +681,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
     const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for all 12 qwen4_model KGDAG graphs");
-    const gpu_parity_test = b.addTest(.{
+    const gpu_parity_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-model-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_qwen4_model_parity_test.zig"),
@@ -676,7 +712,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-model-parity", "Run the qwen4_model GPU parity suite").dependOn(&run_gpu.step);
 
     // Stock's bits for the oQ4e decode steps (invented weights, no checkpoint).
-    const oq4e_decode_test = b.addTest(.{
+    const oq4e_decode_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-oq4e-decode-reference-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_oq4e_decode_reference_test.zig"),
@@ -695,7 +731,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-oq4e-decode-parity", "Run oQ4e HC + MoE decode reference GPU parity test").dependOn(&run_oq4e_decode.step);
 
     // Stock's bits for the oQ4e GDN, full attention, and LM head decode blocks (1..16 rows).
-    const oq4e_gdn_attn_lm_test = b.addTest(.{
+    const oq4e_gdn_attn_lm_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-oq4e-gdn-attn-lm-reference-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_oq4e_gdn_attn_lm_reference_test.zig"),
@@ -718,7 +754,7 @@ pub fn build(b: *std.Build) void {
 
     // One row alone against the same row in a verify step (GDN, HINT8 projections, linear dense
     // attention) plus read-only branching-tree verify PLE & slot state immutability (#84).
-    const row_invariance_test = b.addTest(.{
+    const row_invariance_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-row-invariance-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_row_invariance_test.zig"),
@@ -740,7 +776,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-row-invariance", "One row alone against the same row in a verify step + branching-tree PLE slot state immutability").dependOn(&run_row_invariance.step);
 
     // The logits of a whole verify step against plain decode of the same tokens (#84).
-    const step_row_invariance_test = b.addTest(.{
+    const step_row_invariance_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-step-row-invariance-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_step_row_invariance_test.zig"),
@@ -761,7 +797,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-step-row-invariance-parity", "The logits of a verify step against plain decode of the same tokens").dependOn(&run_step_row_invariance.step);
 
     // Issue #1: chunk-size invariance across 1, 12, 16, 32, 64, 82, 128 on full-geometry HINT4L/HINT8.
-    const issue1_chunk_test = b.addTest(.{
+    const issue1_chunk_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue1-chunk-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_issue1_chunk_parity_test.zig"),
@@ -790,7 +826,7 @@ pub fn build(b: *std.Build) void {
     gpu_issue1_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
 
     // Issue #37 / #67 point 1: >8K tokens oQ4e with MTP drafting on (no OOM/crash, 0-ULP parity, rt_jit==0).
-    const issue37_oq4e_mtp_8k_test = b.addTest(.{
+    const issue37_oq4e_mtp_8k_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue37-oq4e-mtp-8k-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_issue37_oq4e_mtp_8k_test.zig"),
@@ -813,7 +849,7 @@ pub fn build(b: *std.Build) void {
     gpu_issue37_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
 
     // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
-    const issue51_coverage_test = b.addTest(.{
+    const issue51_coverage_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue51-coverage-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_issue51_coverage_test.zig"),
@@ -837,7 +873,7 @@ pub fn build(b: *std.Build) void {
     gpu_issue51_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
 
     // Issue #71 + turbonax#119/#130: 64K split QSA select + O(N) persistent qsa_k_pool_{q,s} GPU parity.
-    const qsa_split_pool_parity_test = b.addTest(.{
+    const qsa_split_pool_parity_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-qsa-split-pool-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_qsa_split_pool_parity_test.zig"),
@@ -859,7 +895,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-qsa-split-pool-compile", "Compile-check #119/#130/#71 QSA split/pool GPU parity tests").dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
 
     // Prefill router option (`prefill_router`: default BF16, override INT8) GPU parity on HINT4L & HINT8.
-    const prefill_router_test = b.addTest(.{
+    const prefill_router_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-prefill-router-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_prefill_router_test.zig"),
@@ -879,7 +915,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-prefill-router-parity", "Run the prefill_router GPU parity tests").dependOn(&run_prefill_router.step);
 
     // Focused GPU numerics parity test (GDN linear prefill apd bf16 round).
-    const gpu_numerics_apd_router_ple_test = b.addTest(.{
+    const gpu_numerics_apd_router_ple_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-numerics-apd-router-ple-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_numerics_apd_router_ple_test.zig"),
@@ -899,7 +935,7 @@ pub fn build(b: *std.Build) void {
 
     // Device tests of single kernels and of the executor's arenas (#107: `test` opens no device).
     const device_test_step = b.step("gpu-device-parity", "Run the kernel and arena tests that need a GPU device");
-    const model_group_gpu_test = b.addTest(.{
+    const model_group_gpu_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-model-group-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_model_group_test.zig"),
@@ -913,7 +949,7 @@ pub fn build(b: *std.Build) void {
         }),
         .filters = filters,
     });
-    const executor_arena_test = b.addTest(.{
+    const executor_arena_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-executor-arena-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_executor_arena_test.zig"),
@@ -926,7 +962,7 @@ pub fn build(b: *std.Build) void {
         }),
         .filters = filters,
     });
-    const fc_prewarm_test = b.addTest(.{
+    const fc_prewarm_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-fc-prewarm-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_fc_prewarm_test.zig"),
@@ -964,7 +1000,7 @@ pub fn build(b: *std.Build) void {
 
     // Issue #31: 0-of-500 stock MLX parity on both decode routers (softmax + fused), including
     // all 29 BF16-rounded probability tie rows (`turbonax#135`).
-    const issue31_fused_router_test = b.addTest(.{
+    const issue31_fused_router_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue31-fused-router-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_issue31_fused_router_parity_test.zig"),
@@ -984,7 +1020,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-issue31-parity", "Run Issue #31 0-of-500 fused & softmax decode router GPU parity test").dependOn(&run_issue31_fused_router.step);
 
     // Issue #70 core GPU parity test: fused Dflash2DynConvRmsNormCore vs unfused stage-1 DynConv + rmsNorm.
-    const issue70_test = b.addTest(.{
+    const issue70_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue70-decode-dflash2-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_issue70_decode_dflash2_test.zig"),
@@ -1008,7 +1044,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-issue70-compile", "Compile-check Issue #70 DFlash2 DynConv+RMSNorm GPU parity test").dependOn(&b.addInstallArtifact(issue70_test, .{}).step);
 
     // Issue #70 polish GPU parity test: TopKFiniteF32 (k1 + warp bitonic) and RowGatherF32.
-    const gpu_issue70_polish_test = b.addTest(.{
+    const gpu_issue70_polish_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue70-polish-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_issue70_polish_test.zig"),
@@ -1030,7 +1066,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-issue70-polish-compile", "Compile-check issue #70 KGDAG polish GPU parity test binary").dependOn(&b.addInstallArtifact(gpu_issue70_polish_test, .{}).step);
 
     // Issue #84: LM-head BF16 rounding row invariance (M=1 vs M=2,3,4,8), lowest-index ties, and served verify path.
-    const lm_head_row_invariance_test = b.addTest(.{
+    const lm_head_row_invariance_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-lm-head-row-invariance-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_lm_head_row_invariance_test.zig"),
@@ -1051,7 +1087,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-lm-head-parity", "Run LM-head BF16 rounding row-invariance and served verify GPU parity tests (#84)").dependOn(&run_lm_head_row_invariance.step);
 
     // Issue #84: Tree-aware dense GQA SDPA (`DenseSdpaTreeD256Core`) 0-ULP parity vs sequential M=1 `qs.ops.sdpa(.mlx)`.
-    const dense_sdpa_tree_parity_test = b.addTest(.{
+    const dense_sdpa_tree_parity_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-dense-sdpa-tree-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_dense_sdpa_tree_parity_test.zig"),
@@ -1072,7 +1108,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-dense-sdpa-tree-parity", "Run DenseSdpaTreeD256 0-ULP linear/tree GPU parity and repeatability tests (#84)").dependOn(&run_dense_sdpa_tree_parity.step);
 
     // Issue #144: oQ4e MTP P0 wins (Q2 coarse LM-head + exact Q6-G64 rescore, zero-copy dense KV + fused prep/SDPA).
-    const issue144_oq4e_mtp_speed_test = b.addTest(.{
+    const issue144_oq4e_mtp_speed_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue144-oq4e-mtp-speed-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_issue144_oq4e_mtp_speed_test.zig"),
@@ -1096,7 +1132,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-issue144-compile", "Compile-check Issue #144 oQ4e MTP GPU parity tests").dependOn(&b.addInstallArtifact(issue144_oq4e_mtp_speed_test, .{}).step);
 
     // Issue #3: Plain greedy decode 1-token-ahead GPU parity, drain, ToolGate, suppress mask, and NaN contracts.
-    const plain_1ahead_parity_test = b.addTest(.{
+    const plain_1ahead_parity_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-plain-1ahead-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_plain_1ahead_parity_test.zig"),
@@ -1117,7 +1153,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-plain-1ahead-compile", "Compile-check Issue #3 plain greedy decode 1-token-ahead GPU parity tests").dependOn(&b.addInstallArtifact(plain_1ahead_parity_test, .{}).step);
 
     // Issue #207: oQ4e sparse lazy MTP pre-draft GPU parity, boundary, discard & deterministic overlap tests.
-    const mtp_lazy_parity_test = b.addTest(.{
+    const mtp_lazy_parity_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-mtp-lazy-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_mtp_lazy_parity_test.zig"),
@@ -1140,7 +1176,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-mtp-lazy-compile", "Compile-check oQ4e sparse lazy MTP pre-draft GPU parity tests").dependOn(&b.addInstallArtifact(mtp_lazy_parity_test, .{}).step);
 
     // Issue #207 item 2 Part 2: Single-sync greedy DFlash2 GPU parity, abort zero-write, ToolGate, and NaN contracts.
-    const df2_1sync_parity_test = b.addTest(.{
+    const df2_1sync_parity_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-df2-1sync-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_df2_1sync_parity_test.zig"),
@@ -1165,7 +1201,7 @@ pub fn build(b: *std.Build) void {
 
     // Issue #146: PleGateSigCore F8 sigmoid parity (65536 BF16), PleDecodeQ4G32Store F12 NaN + vectorized parity,
     // and DenseSdpaTreeD256Core O4 NaN propagation + vectorized 0-ULP parity.
-    const issue146_model_kernels_test = b.addTest(.{
+    const issue146_model_kernels_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue146-model-kernels-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_issue146_model_kernels_parity_test.zig"),
@@ -1188,7 +1224,7 @@ pub fn build(b: *std.Build) void {
 
     // Tight-buffer Metal Shader Validation reach test for all 36 `qwen4_model` contracts (49 graphs).
     // Env vars are scoped strictly to this run step so validation does not leak into other GPU steps.
-    const reach_validation_test = b.addTest(.{
+    const reach_validation_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-reach-validation-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_model_reach_validation_test.zig"),
@@ -1210,7 +1246,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-reach-validation", "Run tight-buffer Metal Shader Validation reach test for all 36 qwen4_model contracts").dependOn(&run_reach_validation.step);
 
     // RDNA producer output-domain GPU test (closes the 36 data-dependent GPU-produced index rows on AMD HSA).
-    const rdna_producer_domain_test = b.addTest(.{
+    const rdna_producer_domain_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-rdna-producer-domain-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_rdna_producer_domain_test.zig"),
@@ -1248,7 +1284,7 @@ pub fn build(b: *std.Build) void {
     const install_argmax_unit = b.addInstallFile(argmax_unit_lp, "share/qs_fus__llm_greedy_argmax_f32.qk.hpp");
     b.step("rdna-argmax-unit", "Export pinned quicksilver's generated qs_fus__llm_greedy_argmax_f32.qk.hpp for build-rdna-hsaco.sh").dependOn(&install_argmax_unit.step);
 
-    const rdna_row_invariance_test = b.addTest(.{
+    const rdna_row_invariance_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-rdna-row-invariance-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_rdna_row_invariance_test.zig"),
@@ -1267,7 +1303,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-rdna-row-invariance", "Run AMD RDNA M=1 vs M=2..8 row-invariance GPU test (#204)").dependOn(&run_rdna_row_invariance.step);
 
     // Served draft rounds against plain decode on a real pack; needs QWEN4_REAL_PACK, so it is not in gpu-test.
-    const real_pack_rounds_test = b.addTest(.{
+    const real_pack_rounds_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-real-pack-rounds-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_real_pack_rounds_test.zig"),
@@ -1321,28 +1357,4 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
-
-    const gdn_prep_parity_test = b.addTest(.{
-        .name = "qwen4-gpu-gdn-prep-parity-test",
-        .root_module = gpu_parity_test.root_module,
-        .filters = &.{ "gdn_prep_ple_nan", "GDN s62_m62", "PleGateSigCore 0-ULP" },
-    });
-    const gpu_gdn_prep_compile_step = b.step("gpu-gdn-prep-compile", "Compile focused GDN prep + PLE gate GPU parity test binary");
-    gpu_gdn_prep_compile_step.dependOn(&b.addInstallArtifact(gdn_prep_parity_test, .{}).step);
-    const gpu_gdn_prep_parity_step = b.step("gpu-gdn-prep-parity", "Run focused GDN prep + PLE gate GPU parity tests");
-    const run_gdn_prep_parity = b.addRunArtifact(gdn_prep_parity_test);
-    run_gdn_prep_parity.setCwd(b.path("."));
-    gpu_gdn_prep_parity_step.dependOn(&run_gdn_prep_parity.step);
-
-    const prompt_logits_parity_test = b.addTest(.{
-        .name = "qwen4-gpu-prompt-logits-parity-test",
-        .root_module = gpu_parity_test.root_module,
-        .filters = &.{"executePrefillAllLogits"},
-    });
-    const gpu_prompt_logits_compile_step = b.step("gpu-prompt-logits-compile", "Compile focused executePrefillAllLogits GPU parity test binary");
-    gpu_prompt_logits_compile_step.dependOn(&b.addInstallArtifact(prompt_logits_parity_test, .{}).step);
-    const gpu_prompt_logits_parity_step = b.step("gpu-prompt-logits-parity", "Run focused executePrefillAllLogits GPU parity test");
-    const run_prompt_logits_parity = b.addRunArtifact(prompt_logits_parity_test);
-    run_prompt_logits_parity.setCwd(b.path("."));
-    gpu_prompt_logits_parity_step.dependOn(&run_prompt_logits_parity.step);
 }
