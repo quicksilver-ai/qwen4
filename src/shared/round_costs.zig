@@ -16,33 +16,45 @@ pub const Attention = enum { dense, sparse };
 
 /// Builds a `RoundLadder` via `quickdraft.rounds.Timing.ladder()`, delegating `drafts[0]`
 /// derivation (`copies[0] + max(min_k(drafts[k] - copies[k]), 0)`) and non-finite refusal to
-/// `quickdraft` as single owner. Widths above `block` stay `+inf` so `quickdraft` never chooses
-/// an unverified width.
+/// `quickdraft` as single owner. Supports decoupled `copy_block >= draft_block` so prompt-copy
+/// rounds (`1..copy_block`, e.g. `1..7` = `2..8` rows) can be timed and served wider than MTP
+/// drafting (`1..draft_block`, e.g. `1..4`). Widths above each bound stay `+inf`.
+pub fn buildLadderWithCopy(
+    plain: f32,
+    copies: [MAX_ROWS]f32,
+    drafts: [MAX_ROWS]f32,
+    draft_block: u32,
+    copy_block: u32,
+) ?RoundLadder {
+    if (draft_block > MAX_DRAFTS or copy_block > MAX_DRAFTS or copy_block < draft_block) return null;
+    if (plain <= 0) return null;
+    for (copies[0 .. copy_block + 1]) |ms| if (ms <= 0) return null;
+    for (drafts[1 .. draft_block + 1]) |ms| if (ms <= 0) return null;
+
+    var timing: quickdraft.rounds.Timing = .{
+        .block = draft_block,
+        .plain = plain,
+        .copies = copies,
+        .drafts = drafts,
+    };
+    timing.cell = timing.cells();
+    // `Timing.ladder()` validates all `MAX_ROWS` slots of `copies`; pad unserved widths `> copy_block`
+    // with `plain` only for the call, then restore `+inf` on the returned ladder.
+    @memset(timing.copies[copy_block + 1 ..], plain);
+    var out = timing.ladder() orelse return null;
+    @memset(out.copies[copy_block + 1 ..], std.math.inf(f32));
+    @memset(out.drafts[draft_block + 1 ..], std.math.inf(f32));
+    return out;
+}
+
+/// Builds a `RoundLadder` where both `.draft` and `.copy` share the same width `block`.
 pub fn buildLadder(
     plain: f32,
     copies: [MAX_ROWS]f32,
     drafts: [MAX_ROWS]f32,
     block: u32,
 ) ?RoundLadder {
-    if (block > MAX_DRAFTS) return null;
-    if (plain <= 0) return null;
-    for (copies[0 .. block + 1]) |ms| if (ms <= 0) return null;
-    for (drafts[1 .. block + 1]) |ms| if (ms <= 0) return null;
-
-    var timing: quickdraft.rounds.Timing = .{
-        .block = block,
-        .plain = plain,
-        .copies = copies,
-        .drafts = drafts,
-    };
-    timing.cell = timing.cells();
-    // `Timing.ladder()` validates all `MAX_ROWS` slots of `copies`; pad unserved widths `> block`
-    // with `plain` only for the call, then restore `+inf` on the returned ladder.
-    @memset(timing.copies[block + 1 ..], plain);
-    var out = timing.ladder() orelse return null;
-    @memset(out.copies[block + 1 ..], std.math.inf(f32));
-    @memset(out.drafts[block + 1 ..], std.math.inf(f32));
-    return out;
+    return buildLadderWithCopy(plain, copies, drafts, block, block);
 }
 
 pub const RoundCosts = struct {
@@ -54,6 +66,11 @@ pub const RoundCosts = struct {
     /// Limits of one round against the startup timing, so that a pause of the machine moves little.
     const LOWEST: f32 = 0.5;
     const HIGHEST: f32 = 1.5;
+    /// Cold `.sparse` prior for unobserved `.copy` rounds: covers sparse attention + `#262`
+    /// transition overhead and scales with draft width `k` so `copies[7]` starts near measured 16K
+    /// latency rather than flat dense startup time.
+    pub const SPARSE_COPY_TRANSITION_MS: f32 = 1.5;
+    pub const SPARSE_COPY_ROW_SLOPE_MS: f32 = 0.15;
 
     /// Sums of (served ms - startup ms).
     /// `over[0]` is a plain step; `over[1..]` are drafted rounds; `copy_over[1..]` are `.copy` rounds.
@@ -65,40 +82,79 @@ pub const RoundCosts = struct {
     };
 
     startup: RoundLadder,
+    /// Explicit maximum `.copy` draft width tracked by this ladder (`>= startup.block`).
+    /// When `0` (default for legacy struct literals), inferred from contiguous finite positive
+    /// `startup.copies[startup.block + 1 ..]` entries.
+    copy_block: u32 = 0,
     /// A ladder from the environment stays as given, for repeatable tests.
     pinned: bool = false,
     groups: std.EnumArray(Attention, Group) = .initFill(.{}),
+
+    pub fn init(startup: RoundLadder, copy_block: u32) RoundCosts {
+        return .{
+            .startup = startup,
+            .copy_block = copy_block,
+        };
+    }
+
+    /// Maximum `.copy` draft width tracked by this `RoundCosts`.
+    pub fn maxCopyDrafts(self: *const RoundCosts) u32 {
+        if (self.copy_block > 0) return self.copy_block;
+        var lim: u32 = self.startup.block;
+        while (lim < MAX_DRAFTS) {
+            const ms = self.startup.copies[lim + 1];
+            if (!std.math.isFinite(ms) or ms <= 0) break;
+            lim += 1;
+        }
+        return lim;
+    }
 
     fn startupMs(self: *const RoundCosts, drafts: u32) f32 {
         return if (drafts == 0) self.startup.plain else self.startup.drafts[drafts];
     }
 
-    fn decayGroup(group: *Group, block: u32) void {
-        const lim: usize = @min(block, MAX_DRAFTS) + 1;
+    fn decayDraftGroup(group: *Group, lim_drafts: u32) void {
+        const lim: usize = @min(lim_drafts, MAX_DRAFTS) + 1;
         for (0..lim) |k| {
             group.over[k] *= KEEP;
             group.rounds[k] *= KEEP;
+        }
+    }
+
+    fn decayCopyGroup(group: *Group, lim_copies: u32) void {
+        const lim: usize = @min(lim_copies, MAX_DRAFTS) + 1;
+        for (1..lim) |k| {
             group.copy_over[k] *= KEEP;
             group.copy_rounds[k] *= KEEP;
         }
     }
 
+    fn sparseCopyPriorOver(attention: Attention, k: usize, block: u32, draft_shift: f32) f32 {
+        if (attention != .sparse) return 0;
+        const denom: f32 = @floatFromInt(@max(block, 1) + 1);
+        const row_ratio: f32 = @as(f32, @floatFromInt(k + 1)) / denom;
+        return @max(draft_shift, 0) * row_ratio +
+            SPARSE_COPY_TRANSITION_MS +
+            SPARSE_COPY_ROW_SLOPE_MS * @as(f32, @floatFromInt(k));
+    }
+
     pub fn observe(self: *RoundCosts, attention: Attention, drafts: u32, ms: f32) void {
-        if (self.pinned or drafts > self.startup.block or !std.math.isFinite(ms) or ms <= 0) return;
+        if (self.pinned or drafts > self.startup.block or drafts > MAX_DRAFTS or !std.math.isFinite(ms) or ms <= 0) return;
         const base = self.startupMs(drafts);
         if (!std.math.isFinite(base) or base <= 0) return;
         const group = self.groups.getPtr(attention);
-        decayGroup(group, self.startup.block);
+        decayDraftGroup(group, self.startup.block);
         group.over[drafts] += std.math.clamp(ms, base * LOWEST, base * HIGHEST) - base;
         group.rounds[drafts] += 1;
     }
 
     pub fn observeCopy(self: *RoundCosts, attention: Attention, drafts: u32, ms: f32) void {
-        if (self.pinned or drafts == 0 or drafts > self.startup.block or !std.math.isFinite(ms) or ms <= 0) return;
+        const copy_lim = self.maxCopyDrafts();
+        if (self.pinned or drafts == 0 or drafts > copy_lim or drafts > MAX_DRAFTS or !std.math.isFinite(ms) or ms <= 0) return;
         const base = self.startup.copies[drafts];
         if (!std.math.isFinite(base) or base <= 0) return;
         const group = self.groups.getPtr(attention);
-        decayGroup(group, self.startup.block);
+        decayCopyGroup(group, copy_lim);
         group.copy_over[drafts] += std.math.clamp(ms, base * LOWEST, base * HIGHEST) - base;
         group.copy_rounds[drafts] += 1;
     }
@@ -106,41 +162,57 @@ pub const RoundCosts = struct {
     pub fn ladder(self: *const RoundCosts, attention: Attention) ?RoundLadder {
         if (self.pinned) return self.startup;
         const block = self.startup.block;
-        if (block > MAX_DRAFTS) return null;
+        const copy_block = self.maxCopyDrafts();
+        if (block > MAX_DRAFTS or copy_block > MAX_DRAFTS or copy_block < block) return null;
         const group = self.groups.getPtrConst(attention);
-        var all_over: f32 = 0;
-        var all_rounds: f32 = GROUP_WEIGHT;
+
+        // Decoupled draft/plain group shift: `.copy` timings never perturb `drafts[k]` or `plain`.
+        var draft_over_all: f32 = 0;
+        var draft_rounds_all: f32 = GROUP_WEIGHT;
         for (0..block + 1) |k| {
-            all_over += group.over[k] + group.copy_over[k];
-            all_rounds += group.rounds[k] + group.copy_rounds[k];
+            draft_over_all += group.over[k];
+            draft_rounds_all += group.rounds[k];
         }
-        const shift = all_over / all_rounds;
+        const draft_shift = draft_over_all / draft_rounds_all;
+
+        // Decoupled `.copy` group excess over each width's prior (`0` in dense; proportional
+        // row-scaled sparse + transition prior in sparse) so unobserved sparse copies stay realistic
+        // and served `.copy` rounds converge cleanly without being decayed away by MTP rounds.
+        var copy_excess_all: f32 = 0;
+        var copy_rounds_all: f32 = GROUP_WEIGHT;
+        for (1..copy_block + 1) |k| {
+            const prior_k = sparseCopyPriorOver(attention, k, block, draft_shift);
+            copy_excess_all += group.copy_over[k] - group.copy_rounds[k] * prior_k;
+            copy_rounds_all += group.copy_rounds[k];
+        }
+        const copy_shift_excess = copy_excess_all / copy_rounds_all;
 
         var plain: f32 = self.startup.plain;
         var copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
         var drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
 
-        for (0..block + 1) |k| {
-            if (k == 0) {
-                const base = self.startup.plain;
-                if (!std.math.isFinite(base) or base <= 0) return null;
-                const over = (group.over[0] + DEPTH_WEIGHT * shift) / (group.rounds[0] + DEPTH_WEIGHT);
-                const ms = @max(base + over, base * LOWEST);
-                plain = ms;
-                copies[0] = ms;
-            } else {
-                const d_base = self.startup.drafts[k];
-                if (!std.math.isFinite(d_base) or d_base <= 0) return null;
-                const d_over = (group.over[k] + DEPTH_WEIGHT * shift) / (group.rounds[k] + DEPTH_WEIGHT);
-                drafts[k] = @max(d_base + d_over, d_base * LOWEST);
-
-                const c_base = self.startup.copies[k];
-                if (!std.math.isFinite(c_base) or c_base <= 0) return null;
-                const c_over = (group.copy_over[k] + DEPTH_WEIGHT * shift) / (group.copy_rounds[k] + DEPTH_WEIGHT);
-                copies[k] = @max(c_base + c_over, c_base * LOWEST);
-            }
+        {
+            const base = self.startup.plain;
+            if (!std.math.isFinite(base) or base <= 0) return null;
+            const over = (group.over[0] + DEPTH_WEIGHT * draft_shift) / (group.rounds[0] + DEPTH_WEIGHT);
+            const ms = @max(base + over, base * LOWEST);
+            plain = ms;
+            copies[0] = ms;
         }
-        return buildLadder(plain, copies, drafts, block);
+        for (1..block + 1) |k| {
+            const d_base = self.startup.drafts[k];
+            if (!std.math.isFinite(d_base) or d_base <= 0) return null;
+            const d_over = (group.over[k] + DEPTH_WEIGHT * draft_shift) / (group.rounds[k] + DEPTH_WEIGHT);
+            drafts[k] = @max(d_base + d_over, d_base * LOWEST);
+        }
+        for (1..copy_block + 1) |k| {
+            const c_base = self.startup.copies[k];
+            if (!std.math.isFinite(c_base) or c_base <= 0) return null;
+            const prior_k = sparseCopyPriorOver(attention, k, block, draft_shift);
+            const c_over = (group.copy_over[k] + DEPTH_WEIGHT * (prior_k + copy_shift_excess)) / (group.copy_rounds[k] + DEPTH_WEIGHT);
+            copies[k] = @max(c_base + c_over, c_base * LOWEST);
+        }
+        return buildLadderWithCopy(plain, copies, drafts, block, copy_block);
     }
 };
 
@@ -154,19 +226,28 @@ fn testCosts() RoundCosts {
     return .{ .startup = buildLadder(6, copies, drafts, 6).? };
 }
 
-test "round_costs: without served rounds the startup timing is used" {
+test "round_costs: without served rounds dense uses startup timing and sparse applies proportional copy prior" {
     const c = testCosts();
     // N4: `drafts[0]` comes from `quickdraft.rounds.Timing.ladder()`:
     // `copies[0] + max(min_k(drafts[k] - copies[k]), 0) = 6 + min(1.8, 3.0, ...) = 7.8`.
     try testing.expectApproxEqAbs(@as(f32, 7.8), c.startup.drafts[0], 1e-4);
-    for (std.enums.values(Attention)) |a| {
-        const l = c.ladder(a).?;
-        try testing.expectEqual(c.startup.plain, l.plain);
-        try testing.expectEqual(c.startup.drafts[0], l.drafts[0]);
-        try testing.expectEqualSlices(f32, c.startup.copies[0..7], l.copies[0..7]);
-        try testing.expectEqualSlices(f32, c.startup.drafts[1..7], l.drafts[1..7]);
-        try testing.expect(std.math.isInf(l.drafts[7]) and std.math.isInf(l.copies[7]));
+    // Dense matches startup verbatim.
+    const dense = c.ladder(.dense).?;
+    try testing.expectEqual(c.startup.plain, dense.plain);
+    try testing.expectEqual(c.startup.drafts[0], dense.drafts[0]);
+    try testing.expectEqualSlices(f32, c.startup.copies[0..7], dense.copies[0..7]);
+    try testing.expectEqualSlices(f32, c.startup.drafts[1..7], dense.drafts[1..7]);
+    try testing.expect(std.math.isInf(dense.drafts[7]) and std.math.isInf(dense.copies[7]));
+
+    // Cold sparse keeps plain/drafts at startup and adds proportional transition+row prior to copies[k].
+    const sparse = c.ladder(.sparse).?;
+    try testing.expectEqual(c.startup.plain, sparse.plain);
+    try testing.expectEqualSlices(f32, c.startup.drafts[1..7], sparse.drafts[1..7]);
+    for (1..7) |k| {
+        const want = c.startup.copies[k] + RoundCosts.SPARSE_COPY_TRANSITION_MS + RoundCosts.SPARSE_COPY_ROW_SLOPE_MS * @as(f32, @floatFromInt(k));
+        try testing.expectApproxEqAbs(want, sparse.copies[k], 1e-4);
     }
+    try testing.expect(std.math.isInf(sparse.drafts[7]) and std.math.isInf(sparse.copies[7]));
 }
 
 test "round_costs: served rounds correct their own group, and depths that were not served move along" {
@@ -176,7 +257,9 @@ test "round_costs: served rounds correct their own group, and depths that were n
     try testing.expectApproxEqAbs(@as(f32, 12), sparse.drafts[3], 0.05);
     try testing.expectApproxEqAbs(@as(f32, 16.5), sparse.drafts[6], 0.1);
     try testing.expectApproxEqAbs(@as(f32, 7), sparse.plain, 0.1);
-    try testing.expectApproxEqAbs(@as(f32, 7.8), sparse.copies[3], 0.1);
+    // Unobserved sparse `copies[3]` scales proportionally with positive sparse draft shift + transition prior.
+    const exp_c3 = c.startup.copies[3] + 1.0 * (4.0 / 7.0) + RoundCosts.SPARSE_COPY_TRANSITION_MS + RoundCosts.SPARSE_COPY_ROW_SLOPE_MS * 3.0;
+    try testing.expectApproxEqAbs(exp_c3, sparse.copies[3], 0.1);
     try testing.expectEqualSlices(f32, c.startup.drafts[1..7], c.ladder(.dense).?.drafts[1..7]);
     try testing.expectEqualSlices(f32, c.startup.copies[0..7], c.ladder(.dense).?.copies[0..7]);
 }
@@ -205,25 +288,27 @@ test "round_costs: one long pause moves a time by less than 2 %, and bad values 
     try testing.expectEqual(before, c);
 }
 
-test "round_costs: served .copy rounds update copies_ms in dense vs sparse separately and shift unserved copy depths" {
+test "round_costs: served .copy rounds update copies_ms in dense vs sparse separately without polluting drafts" {
     var c = testCosts();
-    for (0..200) |_| c.observeCopy(.sparse, 3, 7.8);
+    for (0..200) |_| c.observeCopy(.sparse, 3, 9.8);
     const sparse = c.ladder(.sparse).?;
-    try testing.expectApproxEqAbs(@as(f32, 7.8), sparse.copies[3], 0.05);
-    // Unserved copy depth 5 (`startup = 7.4`) shifts with the `+1.0 ms` sparse group shift.
-    try testing.expectApproxEqAbs(@as(f32, 8.4), sparse.copies[5], 0.1);
-    // Plain and unserved draft depths also move with the sparse group shift.
-    try testing.expectApproxEqAbs(@as(f32, 7.0), sparse.plain, 0.1);
-    try testing.expectApproxEqAbs(@as(f32, 12.0), sparse.drafts[3], 0.1);
+    try testing.expectApproxEqAbs(@as(f32, 9.8), sparse.copies[3], 0.05);
+    // Plain and draft depths are decoupled from `.copy` observations (zero cross-contamination).
+    try testing.expectEqual(c.startup.plain, sparse.plain);
+    try testing.expectEqualSlices(f32, c.startup.drafts[1..7], sparse.drafts[1..7]);
     // Dense group is untouched.
     try testing.expectEqual(c.startup, c.ladder(.dense).?);
+
+    // 200 MTP draft observations in sparse must NOT decay away observed `.copy` timings!
+    for (0..200) |_| c.observe(.sparse, 3, 11.0);
+    try testing.expectApproxEqAbs(@as(f32, 9.8), c.ladder(.sparse).?.copies[3], 0.05);
 
     // Separate dense `.copy` observations move dense without disturbing sparse.
     for (0..200) |_| c.observeCopy(.dense, 2, 5.5);
     const dense = c.ladder(.dense).?;
     try testing.expectApproxEqAbs(@as(f32, 5.5), dense.copies[2], 0.05);
     try testing.expectApproxEqAbs(@as(f32, 6.7), dense.copies[6], 0.1);
-    try testing.expectApproxEqAbs(@as(f32, 7.8), c.ladder(.sparse).?.copies[3], 0.05);
+    try testing.expectApproxEqAbs(@as(f32, 9.8), c.ladder(.sparse).?.copies[3], 0.05);
 }
 
 test "round_costs: extreme slow and fast .copy rounds are clamped to 0.5..1.5x startup time" {
@@ -239,7 +324,7 @@ test "round_costs: extreme slow and fast .copy rounds are clamped to 0.5..1.5x s
         var c = testCosts();
         for (0..300) |_| c.observeCopy(.dense, 3, 5000);
         const l = c.ladder(.dense).?;
-        try testing.expect(l.copies[3] <= 6.8 * 1.5 + 1e-4);
+        try testing.expect(l.copies[3] <= 6.8 * RoundCosts.HIGHEST + 1e-4);
         try testing.expect(l.copies[3] > 6.8 * 1.4);
     }
     // Sustained extreme fast copy rounds clamp at >= 0.5x startup.
@@ -313,4 +398,237 @@ test "round_costs: N4 non-finite refusal via quickdraft Timing.ladder and consis
     var min_delta: f32 = std.math.inf(f32);
     for (1..updated.block + 1) |k| min_delta = @min(min_delta, updated.drafts[k] - updated.copies[k]);
     try testing.expectApproxEqAbs(updated.copies[0] + @max(min_delta, 0), updated.drafts[0], 1e-4);
+}
+
+test "round_costs: decoupled copy_block > draft_block (drafts 1..4, copies 1..7) builds, observes, and fails closed" {
+    var drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (drafts[1..5], [_]f32{ 8.0, 9.5, 11.0, 12.5 }) |*d, ms| d.* = ms;
+    var copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (copies[0..8], [_]f32{ 6.0, 6.2, 6.5, 6.8, 7.1, 7.4, 7.7, 8.0 }) |*c, ms| c.* = ms;
+
+    const lad = buildLadderWithCopy(6.0, copies, drafts, 4, 7).?;
+    try testing.expectEqual(@as(u32, 4), lad.block);
+    try testing.expectApproxEqAbs(@as(f32, 7.8), lad.drafts[0], 1e-4);
+    for (1..5) |k| try testing.expect(std.math.isFinite(lad.drafts[k]));
+    for (5..MAX_ROWS) |k| try testing.expect(std.math.isInf(lad.drafts[k]));
+    for (0..8) |k| try testing.expect(std.math.isFinite(lad.copies[k]));
+    for (8..MAX_ROWS) |k| try testing.expect(std.math.isInf(lad.copies[k]));
+
+    // Invalid copy_block bounds fail closed (`copy_block < draft_block`, `copy_block > MAX_DRAFTS`, non-finite copy slot).
+    try testing.expect(buildLadderWithCopy(6.0, copies, drafts, 4, 3) == null);
+    try testing.expect(buildLadderWithCopy(6.0, copies, drafts, 4, MAX_DRAFTS + 1) == null);
+    var bad_c7 = copies;
+    bad_c7[7] = std.math.inf(f32);
+    try testing.expect(buildLadderWithCopy(6.0, bad_c7, drafts, 4, 7) == null);
+
+    // RoundCosts tracks `copy_block = 7` while keeping `draft_block = 4`.
+    var rc = RoundCosts.init(lad, 7);
+    try testing.expectEqual(@as(u32, 7), rc.maxCopyDrafts());
+    // Cold sparse `copies[7]` includes sparse transition + row prior (`8.0 + 1.5 + 1.05 = 10.55 ms`, realistic 16K scale).
+    const cold_sp = rc.ladder(.sparse).?;
+    try testing.expectApproxEqAbs(@as(f32, 10.55), cold_sp.copies[7], 0.02);
+    try testing.expectEqual(@as(f32, 12.5), cold_sp.drafts[4]);
+
+    // Real observed sparse `.copy` rounds converge smoothly without polluting `drafts[4]`.
+    for (0..200) |_| rc.observeCopy(.sparse, 7, 11.2);
+    const sp = rc.ladder(.sparse).?;
+    try testing.expectApproxEqAbs(@as(f32, 11.2), sp.copies[7], 0.05);
+    try testing.expectEqual(@as(f32, 12.5), sp.drafts[4]);
+    try testing.expect(std.math.isInf(sp.drafts[5]) and std.math.isInf(sp.copies[8]));
+    // Dense group untouched.
+    try testing.expectEqual(lad, rc.ladder(.dense).?);
+
+    // Realistic 16K M5-class startup (`copies[7] = 10.8`, `drafts[4] = 12.0`): cold sparse `copies[7]` lands in 13.0..13.5 ms.
+    var d16k: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (d16k[1..5], [_]f32{ 9.5, 10.3, 11.1, 12.0 }) |*d, ms| d.* = ms;
+    var c16k: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (c16k[0..8], [_]f32{ 8.0, 8.4, 8.8, 9.2, 9.6, 10.0, 10.4, 10.8 }) |*c, ms| c.* = ms;
+    var rc16k = RoundCosts.init(buildLadderWithCopy(8.0, c16k, d16k, 4, 7).?, 7);
+    const sp16k_cold = rc16k.ladder(.sparse).?;
+    try testing.expect(sp16k_cold.copies[7] >= 13.0 and sp16k_cold.copies[7] <= 13.6);
+    for (0..200) |_| rc16k.observeCopy(.sparse, 7, 13.2);
+    try testing.expectApproxEqAbs(@as(f32, 13.2), rc16k.ladder(.sparse).?.copies[7], 0.05);
+
+    // Out-of-range observations (`draft > 4` or `copy > 7`) are ignored cleanly.
+    const before = rc;
+    rc.observe(.sparse, 5, 14.0);
+    rc.observeCopy(.sparse, 8, 9.5);
+    try testing.expectEqual(before, rc);
+
+    // Explicit `copy_block > MAX_DRAFTS` or missing copy slot inside `copy_block` fails closed in `ladder()`.
+    var bad_rc = RoundCosts.init(lad, MAX_DRAFTS + 1);
+    try testing.expect(bad_rc.ladder(.dense) == null);
+    var bad_slot = RoundCosts.init(lad, 7);
+    bad_slot.startup.copies[6] = std.math.inf(f32);
+    try testing.expect(bad_slot.ladder(.dense) == null);
+}
+
+test "round_costs: CopyRule.mtp_lookup selects 7-draft .copy above MTP block=4, tracks rename Passage, and respects observeCopy" {
+    const spec_decode = @import("spec_decode.zig");
+    const step_kernels = @import("step_kernels.zig");
+
+    var drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (drafts[1..5], [_]f32{ 10.0, 12.0, 14.0, 16.0 }) |*d, ms| d.* = ms;
+    var copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (copies[0..8], [_]f32{ 8.0, 8.2, 8.4, 8.6, 8.8, 9.0, 9.2, 9.5 }) |*c, ms| c.* = ms;
+
+    var rc = RoundCosts.init(buildLadderWithCopy(8.0, copies, drafts, 4, 7).?, 7);
+
+    // Prompt containing a repeated 8-token prefix (`MIN_SUFFIX = 8 < STRONG_SUFFIX = 16`)
+    // followed by 16 continuation tokens including an identifier token (`102`) that appears twice,
+    // so a 1-token rename (`102 -> 888`) is followed and applied by `Passage`.
+    const prompt = [_]u32{
+        500, 501, 502, 503, 504, 505, 506, 507,
+        100, 101, 102, 103, 104, 105, 106, 107,
+        108, 109, 102, 111, 112, 113, 114, 115,
+        900, 901, 902, 903, 500, 501, 502, 503,
+        504, 505, 506,
+    };
+    const first_tok: i32 = 507; // completes the 8-token suffix match (`500..507`)
+
+    var rs = try quickdraft.RoundSession.init(testing.allocator, .{
+        .prompt_len = prompt.len,
+        .max_tokens = 64,
+        .context_window = 4096,
+        .raw_block = 5, // native_block = 4 (OQ4E_MAX_DRAFTS)
+        .first_token = first_tok,
+        .ladder = rc.ladder(.dense).?,
+        .depth_bounds = .{ .min = 1, .max = 0 },
+        .copy_rule = .mtp_lookup,
+        .copy_min_suffix = quickdraft.lookup.MIN_SUFFIX,
+        .copy_max_drafts = spec_decode.MAX_DRAFT_TOKENS, // 7
+        .prompt_tokens = &prompt,
+        .defer_prompt_index = true,
+    });
+    defer rs.deinit();
+
+    // Round 1: 8-token suffix (< STRONG_SUFFIX=16) triggers `.copy` of 7 drafts (exceeding MTP block=4!).
+    const p1 = try rs.planRound();
+    try testing.expect(p1 == .copy);
+    try testing.expectEqual(@as(u32, 7), p1.copy.drafts);
+    try testing.expectEqual(@as(u32, 8), p1.copy.suffix);
+
+    // Partial accept with a 1-token rename (`102` replaced by `888`): `100, 101` accepted, bonus `888`.
+    _ = try rs.commitSpec(&p1, &.{ 100, 101 }, 888, 7, &.{});
+    rc.observeCopy(.dense, 7, 9.5);
+    try testing.expectEqual(@as(u64, 1), rs.copy_rounds);
+    try testing.expect(!rs.lookup_streak);
+
+    // After `103, 104` agree (`Passage.SURE == 2`), `Passage` locks in `102 -> 888` and rewrites
+    // the second `102` in the copied continuation to `888`.
+    const p2 = try rs.planRound();
+    try testing.expect(p2 == .draft); // `Passage` not yet sure until `SURE = 2` tokens agree
+    _ = try rs.commitSpec(&p2, &.{ 103, 104, 105 }, 106, p2.draft.cap, &.{});
+    const p3 = try rs.planRound();
+    try testing.expect(p3 == .copy);
+    try testing.expectEqual(@as(i32, 107), p3.copy.tree.nodes[1].token_id);
+    try testing.expectEqual(@as(i32, 108), p3.copy.tree.nodes[2].token_id);
+    try testing.expectEqual(@as(i32, 109), p3.copy.tree.nodes[3].token_id);
+    try testing.expectEqual(@as(i32, 888), p3.copy.tree.nodes[4].token_id); // renamed `102 -> 888`!
+    _ = try rs.commitSpec(&p3, &.{ 107, 108, 109, 888 }, 111, p3.copy.drafts, &.{});
+
+    // When served `.copy` timings become very slow, `observeCopy` raises `copies[k]` and
+    // `CopyRule.mtp_lookup` stops choosing `.copy` in favor of `.draft(<=4)`.
+    for (0..300) |_| rc.observeCopy(.dense, 7, 500.0);
+    try testing.expect(rc.ladder(.dense).?.copies[7] > 9.5 * 1.4);
+
+    // Verify boundary clamping against `step_kernels.maxDraft` and `MAX_VERIFY_TOKENS`:
+    // at `kv_pos = 2046`, verify allows at most 4 drafts; at `kv_pos = 2050`, verify allows 0 drafts.
+    try testing.expectEqual(@as(u32, 4), @min(spec_decode.MAX_DRAFT_TOKENS, step_kernels.maxDraft(2051, 2046)));
+    try testing.expectEqual(@as(u32, 0), @min(spec_decode.MAX_DRAFT_TOKENS, step_kernels.maxDraft(2051, 2050)));
+    try testing.expectEqual(@as(u32, spec_decode.MAX_DRAFT_TOKENS), @min(spec_decode.MAX_DRAFT_TOKENS, step_kernels.maxDraft(2051, 2051)));
+
+    // Verify MTP `.draft` remains capped at `native_block = 4` when no suffix matches.
+    var rs_nomatch = try quickdraft.RoundSession.init(testing.allocator, .{
+        .prompt_len = 8,
+        .max_tokens = 64,
+        .context_window = 4096,
+        .raw_block = 5, // native_block = 4
+        .first_token = 777,
+        .ladder = rc.ladder(.dense).?,
+        .depth_bounds = .{ .min = 1, .max = 0 },
+        .copy_rule = .mtp_lookup,
+        .copy_min_suffix = quickdraft.lookup.MIN_SUFFIX,
+        .copy_max_drafts = spec_decode.MAX_DRAFT_TOKENS,
+        .prompt_tokens = &.{ 1, 2, 3, 4, 5, 6, 7, 8 },
+        .defer_prompt_index = false,
+    });
+    defer rs_nomatch.deinit();
+    const p_mtp = try rs_nomatch.planRound();
+    try testing.expect(p_mtp == .draft);
+    try testing.expect(p_mtp.draft.cap <= 4);
+}
+
+test "round_costs: V1 (min_suffix=16) refuses 15-token suffix, starts 7-draft .copy at 16, and keeps Passage rename tracking" {
+    const spec_decode = @import("spec_decode.zig");
+
+    var drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (drafts[1..5], [_]f32{ 10.0, 12.0, 14.0, 16.0 }) |*d, ms| d.* = ms;
+    var copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (copies[0..8], [_]f32{ 8.0, 8.2, 8.4, 8.6, 8.8, 9.0, 9.2, 9.5 }) |*c, ms| c.* = ms;
+    const lad = RoundCosts.init(buildLadderWithCopy(8.0, copies, drafts, 4, 7).?, 7).ladder(.dense).?;
+
+    // 1. 15-token suffix (< STRONG_SUFFIX=16) must NOT start a copy under V1.
+    const prompt15 = [_]u32{
+        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514,
+        100, 101, 102, 103, 104, 105, 106, 107,
+        900, 901, 902, 903,
+        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513,
+    };
+    var rs15 = try quickdraft.RoundSession.init(testing.allocator, .{
+        .prompt_len = prompt15.len,
+        .max_tokens = 64,
+        .context_window = 4096,
+        .raw_block = 5,
+        .first_token = 514, // completes a 15-token suffix match (< 16)
+        .ladder = lad,
+        .depth_bounds = .{ .min = 1, .max = 0 },
+        .copy_rule = .mtp_lookup,
+        .copy_min_suffix = quickdraft.lookup.STRONG_SUFFIX,
+        .copy_max_drafts = spec_decode.MAX_DRAFT_TOKENS,
+        .prompt_tokens = &prompt15,
+        .defer_prompt_index = false,
+    });
+    defer rs15.deinit();
+    const p15 = try rs15.planRound();
+    try testing.expect(p15 == .draft);
+
+    // 2. 16-token suffix (== STRONG_SUFFIX) starts a 7-draft .copy and retains Passage rename tracking.
+    const prompt16 = [_]u32{
+        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515,
+        100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 102, 111, 112, 113, 114, 115,
+        900, 901, 902, 903,
+        500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514,
+    };
+    var rs16 = try quickdraft.RoundSession.init(testing.allocator, .{
+        .prompt_len = prompt16.len,
+        .max_tokens = 64,
+        .context_window = 4096,
+        .raw_block = 5,
+        .first_token = 515, // completes a 16-token suffix match (== STRONG_SUFFIX)
+        .ladder = lad,
+        .depth_bounds = .{ .min = 1, .max = 0 },
+        .copy_rule = .mtp_lookup,
+        .copy_min_suffix = quickdraft.lookup.STRONG_SUFFIX,
+        .copy_max_drafts = spec_decode.MAX_DRAFT_TOKENS,
+        .prompt_tokens = &prompt16,
+        .defer_prompt_index = true,
+    });
+    defer rs16.deinit();
+    const p1 = try rs16.planRound();
+    try testing.expect(p1 == .copy);
+    try testing.expectEqual(@as(u32, 7), p1.copy.drafts);
+    try testing.expectEqual(@as(u32, 16), p1.copy.suffix);
+
+    // Rename `102 -> 888`, then confirm `SURE = 2` tokens (`103, 104`) lock in the rename in `Passage`.
+    _ = try rs16.commitSpec(&p1, &.{ 100, 101 }, 888, 7, &.{});
+    const p2 = try rs16.planRound();
+    try testing.expect(p2 == .draft);
+    _ = try rs16.commitSpec(&p2, &.{ 103, 104, 105 }, 106, p2.draft.cap, &.{});
+    const p3 = try rs16.planRound();
+    try testing.expect(p3 == .copy);
+    try testing.expectEqual(@as(i32, 107), p3.copy.tree.nodes[1].token_id);
+    try testing.expectEqual(@as(i32, 108), p3.copy.tree.nodes[2].token_id);
+    try testing.expectEqual(@as(i32, 109), p3.copy.tree.nodes[3].token_id);
+    try testing.expectEqual(@as(i32, 888), p3.copy.tree.nodes[4].token_id);
 }

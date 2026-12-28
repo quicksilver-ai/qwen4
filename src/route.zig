@@ -108,6 +108,12 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = "\"\"",
         .help = "Diagnostic output path for MSLGT001 prompt-logits dump (empty disables).",
     },
+    .{
+        .name = "copy_trace",
+        .kind = .boolean,
+        .default_json = "false",
+        .help = "Diagnostic: print one numeric trace line per prompt-copy round (false disables).",
+    },
 };
 
 pub const RequestedRoute = enum {
@@ -280,6 +286,8 @@ pub const EngineOptions = struct {
     /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
     /// Owned by `allocator` when non-null; release with `deinit`.
     prompt_logits_dump: ?[]u8 = null,
+    /// Diagnostic: print one numeric-only trace line per prompt-copy round (off by default).
+    copy_trace: bool = false,
 
     pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
         if (self.draft_model) |dm| allocator.free(dm);
@@ -302,6 +310,7 @@ pub const ParseError = error{
     InvalidPleCacheMbValue,
     InvalidDraftModelValue,
     InvalidPromptLogitsDumpValue,
+    InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
     InvalidPrefillPrecisionValue,
     InvalidKvCacheValue,
@@ -393,6 +402,7 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "ple_cache_mb")) return error.InvalidPleCacheMbValue;
             if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
             if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
+            if (std.mem.eql(u8, bad_key, "copy_trace")) return error.InvalidCopyTraceValue;
             return error.UnknownOptionKey;
         },
     };
@@ -445,6 +455,8 @@ pub fn parseOptionsJsonWithDiag(
                 opts.prompt_logits_dump = null;
             }
             opts.prompt_logits_dump = try allocator.dupe(u8, v.string);
+        } else if (std.mem.eql(u8, k, "copy_trace")) {
+            opts.copy_trace = v.bool;
         } else {
             return error.UnknownOptionKey;
         }
@@ -561,6 +573,13 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     var dump_opt = try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}");
     defer dump_opt.deinit(testing.allocator);
     try testing.expectEqualStrings("/tmp/kld.bin", dump_opt.prompt_logits_dump.?);
+    try testing.expect(!dump_opt.copy_trace);
+
+    var ct_opt = try parseOptionsJson(testing.allocator, "{\"copy_trace\":true}");
+    defer ct_opt.deinit(testing.allocator);
+    try testing.expect(ct_opt.copy_trace);
+    try testing.expectError(error.InvalidCopyTraceValue, parseOptionsJson(testing.allocator, "{\"copy_trace\":\"true\"}"));
+    try testing.expectError(error.InvalidCopyTraceValue, parseOptionsJson(testing.allocator, "{\"copy_trace\":1}"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "[]"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "{broken"));
 }
