@@ -6571,11 +6571,12 @@ pub const MetalExecutor = struct {
         // matches host `planDraftAttn` on the committed slot (#274 B2), and Round `N+1`'s draft is
         // finite with valid candidate IDs. Round `N+1` draft failure NEVER fails Round `N` (#237 B1).
         if (fuse_next_draft and !stopped_on_eos and hit_think_end == 0) {
-            const expected_attn = try drafter_dflash2.planDraftAttn(ds, ds.absLen(), q_len, dw.config.sliding_window);
             const gpu_q_pos = out_df2_q_pos.hostSlice(i32).?[0];
             const gpu_attn_meta = out_df2_attn_meta.hostSlice(i32).?[0..5];
-            const attn_meta_ok = (gpu_q_pos == @as(i32, @intCast(ds.absLen()))) and
-                std.mem.eql(i32, gpu_attn_meta, &expected_attn.meta);
+            const attn_meta_ok = if (drafter_dflash2.planDraftAttn(ds, ds.absLen(), q_len, dw.config.sliding_window)) |expected_attn|
+                (gpu_q_pos == @as(i32, @intCast(ds.absLen())) and std.mem.eql(i32, gpu_attn_meta, &expected_attn.meta))
+            else |_|
+                false;
             const dnf_flag = draft_nonfinite_opt.?.hostSlice(u32).?[0];
             const cands_s = out_cands_i32_opt.?.hostSlice(i32).?;
             const cands_ok = attn_meta_ok and dnf_flag == 0 and blk_ck: {

@@ -1398,12 +1398,12 @@ pub fn defaultAttnSplitWant() u32 {
 
 /// Exact host mirror of `SpecVerifyGreedyCore`'s post-append `out_df2_q_pos` + `out_df2_attn_meta[5]`
 /// calculation, used by unit tests to pin the GPU kernel formula to `planAppend` + `planDraftAttn`.
-pub const DeviceDraftAttnMeta = struct {
+const DeviceDraftAttnMeta = struct {
     q_pos: i32,
     meta: [5]i32,
 };
 
-pub fn computeDeviceDraftAttnMeta(
+fn computeDeviceDraftAttnMeta(
     head: u32,
     ctx_len: u32,
     base_pos: u32,
