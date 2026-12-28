@@ -1849,6 +1849,7 @@ test "vtable (#177): load_bytes, context_for and open use one context length, ne
         .{ .max_key = "\"max_position_embeddings\":4096,", .requested = 1024, .expected = 1024 },
         // Without the key, the config reader takes 32768.
         .{ .max_key = "", .requested = 65536, .expected = 32768 },
+        .{ .max_key = "\"max_position_embeddings\":4294967295,", .requested = 1048576, .expected = 1048576 },
     }) |tc| {
         const cfg_json = try std.mem.replaceOwned(u8, a, base_json, max_key, tc.max_key);
         try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
@@ -1885,6 +1886,34 @@ test "vtable (#177): load_bytes, context_for and open use one context length, ne
         defer vt.close.?(h);
         try testing.expectEqual(tc.expected, info.context_window);
         try testing.expectEqual(chunk, info.prefill_chunk_size);
+    }
+
+    // A longer context is refused before any size is computed from it.
+    const cfg_json = try std.mem.replaceOwned(u8, a, base_json, max_key, "\"max_position_embeddings\":4294967295,");
+    try no_weights.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    for ([_]u32{ 1048577, 1 << 31, std.math.maxInt(u32) }) |requested| {
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(cfg_json),
+            .context = requested,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var out_ctx: u32 = 0;
+        var bytes: u64 = 0;
+        var info: vt_mod.QsModelInfo = .{};
+        var opened: vt_mod.Verdict = .{};
+        const h = vt.open.?(&o, &info, &opened);
+        defer if (h) |p| vt.close.?(p);
+        try testing.expect(h == null);
+        for ([_]vt_mod.Verdict{ opened, vt.context_for.?(&o, &out_ctx), vt.load_bytes.?(&o, &bytes) }) |v| {
+            try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+            try testing.expect(std.mem.indexOf(u8, v.whySlice(), "1048576 tokens") != null);
+        }
     }
 }
 
