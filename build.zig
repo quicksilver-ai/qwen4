@@ -682,6 +682,7 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_decode = b.addRunArtifact(oq4e_decode_test);
     run_oq4e_decode.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_decode.step);
+    b.step("gpu-oq4e-decode-parity", "Run oQ4e HC + MoE decode reference GPU parity test").dependOn(&run_oq4e_decode.step);
 
     // Stock's bits for the oQ4e GDN, full attention, and LM head decode blocks (1..16 rows).
     const oq4e_gdn_attn_lm_test = b.addTest(.{
@@ -692,8 +693,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             },
         }),
         .filters = filters,
@@ -701,7 +704,7 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_gdn_attn_lm = b.addRunArtifact(oq4e_gdn_attn_lm_test);
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
-    b.step("gpu-oq4e-gdn-attn-lm-parity", "Run oQ4e GDN/Attn/LM reference GPU parity tests").dependOn(&run_oq4e_gdn_attn_lm.step);
+    b.step("gpu-oq4e-gdn-attn-lm-parity", "Run oQ4e GDN (F32 gate + plain==drafts + chunk agreement), full-attn, and LM head GPU parity test").dependOn(&run_oq4e_gdn_attn_lm.step);
 
     // One row alone against the same row in a verify step (GDN, HINT8 projections, linear dense
     // attention) plus read-only branching-tree verify PLE & slot state immutability (#84).

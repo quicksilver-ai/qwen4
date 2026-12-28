@@ -126,6 +126,54 @@ struct GdnAbLinearInputLoader {
     }
 };
 
+// Overflow-safe exact F32 gate loader matching `turbonax` `gdn_f32_gate.qkh.hpp`
+// (`GdnOq4eDecodeStepCore` M=1..16 and `GdnWyPrepV6Core(GateF32=true)` M>=64):
+//   apd = float(a) + float(dt_bias)
+//   e   = metal::precise::exp(apd)
+//   sp  = (as_type<uint>(e) == 0x7F800000u) ? apd : log1p_exact(e)
+//   g   = -(metal::precise::exp(a_log) * sp)
+// Helpers live inside the struct so existing HINT8/HINT4L shaders emit 0-byte AIR diff.
+struct GdnAbF32GateInputLoader {
+    static QS_DEVICE QS_FORCEINLINE float log1p_exact(float x) {
+#if defined(__METAL_VERSION__)
+        const float xp1 = 1.0f + x;
+        if (xp1 == metal::numeric_limits<float>::max()) {
+            return metal::numeric_limits<float>::max();
+        }
+        if (xp1 == 1.0f) {
+            return x;
+        }
+        return x * metal::precise::divide(metal::log(xp1), xp1 - 1.0f);
+#else
+        return x;
+#endif
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float softplus_f32_exact(float apd) {
+#if defined(__METAL_VERSION__)
+        const float e = metal::precise::exp(apd);
+        return (as_type<uint>(e) == 0x7F800000u) ? apd : log1p_exact(e);
+#else
+        return apd;
+#endif
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u64 a_idx = (qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
+        const float a_val = q4_gdn_bf16_to_f32(ctx.qs__op_a_in[a_idx]);
+        const float dt_val = q4_gdn_bf16_to_f32(ctx.qs__op_dt_bias[ctx.col_idx]);
+        const float alog = ctx.qs__op_a_log[ctx.col_idx];
+#if defined(__METAL_VERSION__)
+        const float apd = a_val + dt_val;
+        const float sp = softplus_f32_exact(apd);
+        return -(metal::precise::exp(alog) * sp);
+#else
+        return -alog * (a_val + dt_val);
+#endif
+    }
+};
+
 struct GdnStockGLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {

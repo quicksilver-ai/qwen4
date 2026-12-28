@@ -7579,6 +7579,7 @@ fn encodeBlockGdn(
                     .q_out = gdn_wy_q.?,
                     .k_out = gdn_wy_k.?,
                     .conv_out = conv_out_dst,
+                    .gate_f32 = (profile.gdn_kind == .oq4e_f32_state),
                 });
                 enc.memoryBarrierBuffers();
 
@@ -7942,6 +7943,7 @@ fn encodeBlockGdn(
                     .beta_out = gdn_beta_t,
                     .m_rows = m_u32,
                     .hv = gdn_hv,
+                    .gate_f32 = (profile.gdn_kind == .oq4e_f32_state),
                 });
                 const gdn_chunk_st = if (gdn_st_in.dtype == .bfloat16) blk_st: {
                     const st_f32 = gdn_state_next.?;
@@ -12995,12 +12997,12 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
             try testing.expect(QsaServingPolicy.useMainAttnGateMulQuantPrefill(chunk_m));
         }
     }
-    // Prewarm table NEVER includes `.fwht256_quant_i8` (zero launches).
+    // Prewarm table only includes active QSA epilogues (`.bf16` / `.fwht256_rot`; dead `.fwht256_quant_i8` removed in turbonax#236).
     for ([_]bool{ false, true }) |is_hint| {
         const specs = QsaServingPolicy.gateEpiloguePrewarmSpecs(is_hint);
         try testing.expectEqual(@as(usize, 2), specs.len);
         for (specs) |sp| {
-            try testing.expect(sp.epi != .fwht256_quant_i8);
+            try testing.expect(sp.epi == .bf16 or sp.epi == .fwht256_rot);
         }
     }
 
