@@ -1391,6 +1391,59 @@ pub fn encodeAppendContext(
     return plan;
 }
 
+/// Single-owner default split-K target (`want`) matching `turbonax_dflash2.planAttnSplits` (`splits_cfg = 0`).
+pub fn defaultAttnSplitWant() u32 {
+    return turbonax_dflash2.DEFAULT_ATTN_SPLIT_WANT;
+}
+
+/// Exact host mirror of `SpecVerifyGreedyCore`'s post-append `out_df2_q_pos` + `out_df2_attn_meta[5]`
+/// calculation, used by unit tests to pin the GPU kernel formula to `planAppend` + `planDraftAttn`.
+const DeviceDraftAttnMeta = struct {
+    q_pos: i32,
+    meta: [5]i32,
+};
+
+fn computeDeviceDraftAttnMeta(
+    head: u32,
+    ctx_len: u32,
+    base_pos: u32,
+    ring_cap: u32,
+    sliding_window: u32,
+    q_len: u32,
+    k_commit: u32,
+    attn_want: u32,
+) DeviceDraftAttnMeta {
+    const keep_in = @min(k_commit, sliding_window);
+    const drop_in = k_commit - keep_in;
+    const total_after = ctx_len + keep_in;
+    const evict_old: u32 = if (total_after > sliding_window) total_after - sliding_window else 0;
+    const next_head: u32 = (head + evict_old) % ring_cap;
+    const next_ctx_len: u32 = @min(total_after, sliding_window);
+    const next_base_pos: u32 = base_pos + evict_old + drop_in;
+    const next_anchor: u32 = next_base_pos + next_ctx_len;
+
+    const win_start: u32 = if (next_anchor >= sliding_window - 1) next_anchor - (sliding_window - 1) else 0;
+    const skip: u32 = if (next_ctx_len > 0 and win_start > next_base_pos)
+        @min(next_ctx_len, win_start - next_base_pos)
+    else
+        0;
+    const eff_len: u32 = next_ctx_len - skip;
+    const ctx_start: u32 = if (eff_len > 0) (next_head + skip) % ring_cap else 0;
+    const total_keys: u32 = eff_len + q_len;
+    const per_want: u32 = (total_keys + attn_want - 1) / attn_want;
+    const kps: u32 = @max(@as(u32, 32), ((per_want + 15) / 16) * 16);
+    return .{
+        .q_pos = @intCast(next_anchor),
+        .meta = .{
+            @intCast(ctx_start),
+            @intCast(eff_len),
+            @intCast(ring_cap),
+            @intCast(kps),
+            @intCast(sliding_window),
+        },
+    };
+}
+
 /// Computes `meta[5]` and split-K count for `encodeDraftBlock` BEFORE opening the CommandBuffer.
 pub const DraftAttnPlan = struct {
     meta: [5]i32,
@@ -2348,4 +2401,62 @@ test "drafter_dflash2: loadFromDir accepts trunk_layers and layer_shift instead 
         error.DFlash2DirNotFound,
         loadFromDir(testing.allocator, &dummy_ctx, &dummy_scratch, "/nonexistent-dflash2-dir", .hint8, false, 40, 248320, 0),
     );
+}
+
+test "drafter_dflash2: device attn_meta formula matches planAppend + planDraftAttn across k_commit and ring states (#274 B2)" {
+    const testing = std.testing;
+    const want = defaultAttnSplitWant();
+    var dummy_ring: [1]qs.Tensor = .{undefined};
+
+    const RingCfg = struct { ring_cap: u32, sw: u32 };
+    const cfgs = [_]RingCfg{
+        .{ .ring_cap = 32, .sw = 32 },
+        .{ .ring_cap = 64, .sw = 64 },
+        .{ .ring_cap = 512, .sw = 512 },
+        .{ .ring_cap = 1024, .sw = 512 },
+        .{ .ring_cap = 2048, .sw = 2048 },
+        .{ .ring_cap = 4096, .sw = 4096 },
+    };
+
+    for (cfgs) |rc| {
+        const states = [_]struct { head: u32, ctx_len: u32, base_pos: u32 }{
+            .{ .head = 0, .ctx_len = 0, .base_pos = 0 }, // empty ring
+            .{ .head = 0, .ctx_len = 17, .base_pos = 0 }, // mid-fill, no skip
+            .{ .head = 0, .ctx_len = rc.sw - 3, .base_pos = 0 }, // crosses sliding_window wrap & skip
+            .{ .head = 0, .ctx_len = rc.sw, .base_pos = 0 }, // exact full, skip = 1
+            .{ .head = rc.ring_cap - 5, .ctx_len = rc.sw, .base_pos = 1000 }, // wrapped head + eviction + skip > 0
+            .{ .head = rc.ring_cap - 2, .ctx_len = rc.sw - 1, .base_pos = 4096 }, // wrapped head + boundary
+        };
+        for (states) |st| {
+            for ([_]u32{ 2, 5, 8 }) |q_len| {
+                for (1..9) |kc_us| {
+                    const kc: u32 = @intCast(kc_us);
+                    var ds: DFlash2SlotState = .{
+                        .k_rings = &dummy_ring,
+                        .v_rings = &dummy_ring,
+                        .ring_cap = rc.ring_cap,
+                        .sliding_window = rc.sw,
+                        .head = st.head,
+                        .ctx_len = st.ctx_len,
+                        .base_pos = st.base_pos,
+                    };
+                    const pl = try ds.planAppend(kc);
+                    ds.commitAppendPlan(pl);
+                    const expected = try planDraftAttn(&ds, ds.absLen(), q_len, rc.sw);
+                    const got = computeDeviceDraftAttnMeta(
+                        st.head,
+                        st.ctx_len,
+                        st.base_pos,
+                        rc.ring_cap,
+                        rc.sw,
+                        q_len,
+                        kc,
+                        want,
+                    );
+                    try testing.expectEqual(@as(i32, @intCast(ds.absLen())), got.q_pos);
+                    try testing.expectEqualSlices(i32, &expected.meta, &got.meta);
+                }
+            }
+        }
+    }
 }

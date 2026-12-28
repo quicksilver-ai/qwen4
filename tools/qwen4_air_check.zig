@@ -102,6 +102,9 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_mtp_lazy_verdict" },
     // Fused QSA indexer Q RMSNorm + device-position NeoX RoPE (1 graph)
     .{ .graph_id = "qwen4_qsa_q_norm_rope_dev_bf16" },
+    // Device-driven speculative commit & greedy tree verify KGDAGs (#207 item 2, 2 graphs)
+    .{ .graph_id = "qwen4_kv_path_gather_append_dyn_bf16" },
+    .{ .graph_id = "qwen4_spec_verify_greedy" },
 };
 
 const MetalToolchain = struct {

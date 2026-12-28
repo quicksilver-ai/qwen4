@@ -760,6 +760,18 @@ pub fn encodeQsaPoolKPrepWithTail(
     return res;
 }
 
+pub fn encodeQsaPoolKPrepWithTailDyn(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.PoolKPrepWithTailDynSpec,
+) !turbonax_qsa.prep.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_qsa.encodePoolKPrepWithTailDyn(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "qsa_pool_k_prep_with_tail_dyn");
+    return res;
+}
+
 pub fn encodeQsaAttnPrepJoinedDirectKv(
     dev: qs.Device,
     cache: FcCache,

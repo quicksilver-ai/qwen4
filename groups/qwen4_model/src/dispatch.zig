@@ -2139,6 +2139,10 @@ pub const RowGatherBf16Args = struct {
     src_rows: u32,
     n_rows: u32,
     width: u32,
+    /// Set `true` only when `row_idx` is populated by an earlier GPU kernel in the same
+    /// submission (e.g. `qwen4_spec_verify_greedy`), skipping host-memory `verifyIndexBounds`
+    /// so the CPU never races with an in-flight GPU write.
+    device_written_idx: bool = false,
 };
 
 pub fn encodeRowGatherBf16(
@@ -2157,7 +2161,9 @@ pub fn encodeRowGatherBf16(
         .n_rows = args.n_rows,
         .width = args.width,
     });
-    try verifyIndexBounds(args.row_idx, args.n_rows, args.src_rows);
+    if (!args.device_written_idx) {
+        try verifyIndexBounds(args.row_idx, args.n_rows, args.src_rows);
+    }
     const root = graphs.graph_qwen4_row_gather_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_row_gather_bf16_metal_fn,
@@ -2189,6 +2195,7 @@ pub const RowGatherF32Args = struct {
     src_rows: u32,
     n_rows: u32,
     width: u32,
+    device_written_idx: bool = false,
 };
 
 pub fn encodeRowGatherF32(
@@ -2207,7 +2214,9 @@ pub fn encodeRowGatherF32(
         .n_rows = args.n_rows,
         .width = args.width,
     });
-    try verifyIndexBounds(args.row_idx, args.n_rows, args.src_rows);
+    if (!args.device_written_idx) {
+        try verifyIndexBounds(args.row_idx, args.n_rows, args.src_rows);
+    }
     const root = graphs.graph_qwen4_row_gather_f32.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_row_gather_f32_metal_fn,
@@ -2846,6 +2855,195 @@ pub fn encodeQsaQNormRopeDev(
     try enc.setTensorReadOnly(args.pos_dev, comptime bufSlot(root, "pos_dev"));
     try enc.setTensor(args.q_out, comptime bufSlot(root, "q_out"));
     try enc.setValue(graphs.QsaQNormRopeDevParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 29. Device-Driven Speculative KV Path Gather Append (#207 item 2) ────────
+
+pub const KvPathGatherAppendDynArgs = struct {
+    cand_k: qs.Tensor,
+    cand_v: qs.Tensor,
+    cand_kraw: qs.Tensor,
+    path: qs.Tensor,
+    n_path: qs.Tensor,
+    kv_k_dst: qs.Tensor,
+    kv_v_dst: qs.Tensor,
+    kraw_dst: qs.Tensor,
+    max_k_commit: u32,
+    hkv: u32,
+    hd: u32,
+    qsa_hd: u32,
+    active_len: u32,
+    ctx_win: u32,
+    base_pos: u32,
+};
+
+pub fn encodeKvPathGatherAppendDyn(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: KvPathGatherAppendDynArgs,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.KvPathGatherAppendDynArg) = .init(.{
+        .cand_k = args.cand_k.facts(),
+        .cand_v = args.cand_v.facts(),
+        .cand_kraw = args.cand_kraw.facts(),
+        .path = args.path.facts(),
+        .n_path = args.n_path.facts(),
+        .kv_k_dst = args.kv_k_dst.facts(),
+        .kv_v_dst = args.kv_v_dst.facts(),
+        .kraw_dst = args.kraw_dst.facts(),
+    });
+    const val = try op_contract.validate(&contracts.KV_PATH_GATHER_APPEND_DYN_CONTRACT, .metal, &facts, .{
+        .k_commit = args.max_k_commit,
+        .hkv = args.hkv,
+        .hd = args.hd,
+        .qsa_hd = args.qsa_hd,
+        .active_len = args.active_len,
+        .ctx_win = args.ctx_win,
+        .base_pos = args.base_pos,
+    });
+    const root = graphs.graph_qwen4_kv_path_gather_append_dyn_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_kv_path_gather_append_dyn_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_kv_path_gather_append_dyn_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_kv_path_gather_append_dyn_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.KvPathGatherAppendDynParams = .{
+        .k_commit = args.max_k_commit,
+        .hkv = args.hkv,
+        .hd = args.hd,
+        .qsa_hd = args.qsa_hd,
+        .active_len = args.active_len,
+        .ctx_win = args.ctx_win,
+        .base_pos = args.base_pos,
+    };
+    const grid = [3]u32{ ceilDiv(val.dims.total_elems, 256), args.max_k_commit, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.cand_k, comptime bufSlot(root, "cand_k"));
+    try enc.setTensorReadOnly(args.cand_v, comptime bufSlot(root, "cand_v"));
+    try enc.setTensorReadOnly(args.cand_kraw, comptime bufSlot(root, "cand_kraw"));
+    try enc.setTensorReadOnly(args.path, comptime bufSlot(root, "path"));
+    try enc.setTensorReadOnly(args.n_path, comptime bufSlot(root, "n_path"));
+    try enc.setTensor(args.kv_k_dst, comptime bufSlot(root, "kv_k_dst"));
+    try enc.setTensor(args.kv_v_dst, comptime bufSlot(root, "kv_v_dst"));
+    try enc.setTensor(args.kraw_dst, comptime bufSlot(root, "kraw_dst"));
+    try enc.setValue(graphs.KvPathGatherAppendDynParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 30. Greedy Speculative-Tree Verifier (#207 item 2) ───────────────────────
+
+pub const SpecVerifyGreedyArgs = struct {
+    verify_in_i32: qs.Tensor,
+    verify_argmax: qs.Tensor,
+    verify_nonfinite: qs.Tensor,
+    out_path: qs.Tensor,
+    out_n_path: qs.Tensor,
+    out_conv_rows: qs.Tensor,
+    out_ple_rows: qs.Tensor,
+    out_df2_pos: qs.Tensor,
+    out_df2_draft_ids: qs.Tensor,
+    out_df2_q_pos: qs.Tensor,
+    out_df2_attn_meta: qs.Tensor,
+    out_meta: qs.Tensor,
+    active_len: u32,
+    vocab_size: u32,
+    n_eos: u32,
+    rem_budget: u32,
+    max_tokens_rem: u32,
+    think_end_tok: u32 = std.math.maxInt(u32),
+    base_pos: u32,
+    ple_state_len: u32,
+    df2_head: u32,
+    df2_ctx_len: u32,
+    df2_base_pos: u32,
+    df2_ring_cap: u32,
+    df2_sliding_window: u32,
+    df2_q_len: u32,
+    df2_attn_want: u32,
+};
+
+pub fn encodeSpecVerifyGreedy(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: SpecVerifyGreedyArgs,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.SpecVerifyGreedyArg) = .init(.{
+        .verify_in_i32 = args.verify_in_i32.facts(),
+        .verify_argmax = args.verify_argmax.facts(),
+        .verify_nonfinite = args.verify_nonfinite.facts(),
+        .out_path = args.out_path.facts(),
+        .out_n_path = args.out_n_path.facts(),
+        .out_conv_rows = args.out_conv_rows.facts(),
+        .out_ple_rows = args.out_ple_rows.facts(),
+        .out_df2_pos = args.out_df2_pos.facts(),
+        .out_df2_draft_ids = args.out_df2_draft_ids.facts(),
+        .out_df2_q_pos = args.out_df2_q_pos.facts(),
+        .out_df2_attn_meta = args.out_df2_attn_meta.facts(),
+        .out_meta = args.out_meta.facts(),
+    });
+    const val = try op_contract.validate(&contracts.SPEC_VERIFY_GREEDY_CONTRACT, .metal, &facts, .{
+        .active_len = args.active_len,
+        .vocab_size = args.vocab_size,
+        .n_eos = args.n_eos,
+        .rem_budget = args.rem_budget,
+        .max_tokens_rem = args.max_tokens_rem,
+        .ple_state_len = args.ple_state_len,
+        .df2_ring_cap = args.df2_ring_cap,
+        .df2_sliding_window = args.df2_sliding_window,
+        .df2_q_len = args.df2_q_len,
+        .df2_attn_want = args.df2_attn_want,
+    });
+    const root = graphs.graph_qwen4_spec_verify_greedy.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_spec_verify_greedy_metal_fn,
+        .msl_source = fusion_gen.qwen4_spec_verify_greedy_metal_msl,
+        .math_mode = fusion_gen.qwen4_spec_verify_greedy_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
+
+    const p: graphs.SpecVerifyGreedyParams = .{
+        .active_len = args.active_len,
+        .vocab_size = args.vocab_size,
+        .n_eos = args.n_eos,
+        .rem_budget = args.rem_budget,
+        .max_tokens_rem = args.max_tokens_rem,
+        .think_end_tok = args.think_end_tok,
+        .base_pos = args.base_pos,
+        .ple_state_len = args.ple_state_len,
+        .df2_head = args.df2_head,
+        .df2_ctx_len = args.df2_ctx_len,
+        .df2_base_pos = args.df2_base_pos,
+        .df2_ring_cap = args.df2_ring_cap,
+        .df2_sliding_window = args.df2_sliding_window,
+        .df2_q_len = args.df2_q_len,
+        .df2_attn_want = args.df2_attn_want,
+    };
+    const grid = [3]u32{ 1, 1, 1 };
+    const tg = [3]u32{ 32, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.verify_in_i32, comptime bufSlot(root, "verify_in_i32"));
+    try enc.setTensorReadOnly(args.verify_argmax, comptime bufSlot(root, "verify_argmax"));
+    try enc.setTensorReadOnly(args.verify_nonfinite, comptime bufSlot(root, "verify_nonfinite"));
+    try enc.setTensor(args.out_path, comptime bufSlot(root, "out_path"));
+    try enc.setTensor(args.out_n_path, comptime bufSlot(root, "out_n_path"));
+    try enc.setTensor(args.out_conv_rows, comptime bufSlot(root, "out_conv_rows"));
+    try enc.setTensor(args.out_ple_rows, comptime bufSlot(root, "out_ple_rows"));
+    try enc.setTensor(args.out_df2_pos, comptime bufSlot(root, "out_df2_pos"));
+    try enc.setTensor(args.out_df2_draft_ids, comptime bufSlot(root, "out_df2_draft_ids"));
+    try enc.setTensor(args.out_df2_q_pos, comptime bufSlot(root, "out_df2_q_pos"));
+    try enc.setTensor(args.out_df2_attn_meta, comptime bufSlot(root, "out_df2_attn_meta"));
+    try enc.setTensor(args.out_meta, comptime bufSlot(root, "out_meta"));
+    try enc.setValue(graphs.SpecVerifyGreedyParams, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }

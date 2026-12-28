@@ -1939,6 +1939,134 @@ pub const QSA_Q_NORM_ROPE_DEV_CONTRACT: op_contract.OpContract(QsaQNormRopeDevAr
     .dims = validateQsaQNormRopeDevDims,
 };
 
+// ── 29. Device-Driven Speculative KV Path Gather Append (`qwen4_kv_path_gather_append_dyn_bf16`) ──
+
+pub const KvPathGatherAppendDynArg = enum(u8) { cand_k, cand_v, cand_kraw, path, n_path, kv_k_dst, kv_v_dst, kraw_dst };
+pub const KvPathGatherAppendDynScalars = KvPathGatherAppendScalars;
+pub const KvPathGatherAppendDynDims = KvPathGatherAppendDims;
+
+fn validateKvPathGatherAppendDynDims(
+    _: *const op_contract.Facts(KvPathGatherAppendDynArg),
+    s: KvPathGatherAppendDynScalars,
+) op_contract.Error!op_contract.Need(KvPathGatherAppendDynArg, KvPathGatherAppendDynDims) {
+    if (s.k_commit == 0 or s.k_commit > s.active_len or s.hkv == 0 or s.hd == 0 or s.qsa_hd == 0 or s.active_len == 0 or s.ctx_win == 0) {
+        return error.InvalidShape;
+    }
+    if (@as(u64, s.base_pos) + @as(u64, s.k_commit) > @as(u64, s.ctx_win)) return error.InvalidShape;
+    const kv_elems = std.math.mul(u32, s.hkv, s.hd) catch return error.InvalidShape;
+    const total_elems = std.math.add(u32, kv_elems, s.qsa_hd) catch return error.InvalidShape;
+    const cand_kv_elems = try op_contract.checkedMulU64(kv_elems, s.active_len);
+    const dst_kv_elems = try op_contract.checkedMulU64(kv_elems, s.ctx_win);
+    return .{
+        .dims = .{ .total_elems = total_elems },
+        .elems = .init(.{
+            .cand_k = cand_kv_elems,
+            .cand_v = cand_kv_elems,
+            .cand_kraw = try op_contract.checkedMulU64(s.active_len, s.qsa_hd),
+            .path = s.k_commit,
+            .n_path = 1,
+            .kv_k_dst = dst_kv_elems,
+            .kv_v_dst = dst_kv_elems,
+            .kraw_dst = try op_contract.checkedMulU64(s.k_commit, s.qsa_hd),
+        }),
+    };
+}
+
+pub const KV_PATH_GATHER_APPEND_DYN_CONTRACT: op_contract.OpContract(KvPathGatherAppendDynArg, MetalRoute, KvPathGatherAppendDynScalars, KvPathGatherAppendDynDims) = .{
+    .args = .init(.{
+        .cand_k = roArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .cand_v = roArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .cand_kraw = roArg(MetalRoute, Rank.range(1, 3), DT_BF16, .at_least),
+        .path = roArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .n_path = roArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .kv_k_dst = rwArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .kv_v_dst = rwArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .kraw_dst = woArg(MetalRoute, Rank.range(1, 3), DT_BF16, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_kv_path_gather_append_dyn_bf16_metal_fn} }),
+    .index = indexU32(MetalRoute),
+    .dims = validateKvPathGatherAppendDynDims,
+};
+
+// ── 30. Greedy Speculative-Tree Verifier (`qwen4_spec_verify_greedy`) ──
+
+pub const SpecVerifyGreedyArg = enum(u8) {
+    verify_in_i32,
+    verify_argmax,
+    verify_nonfinite,
+    out_path,
+    out_n_path,
+    out_conv_rows,
+    out_ple_rows,
+    out_df2_pos,
+    out_df2_draft_ids,
+    out_df2_q_pos,
+    out_df2_attn_meta,
+    out_meta,
+};
+
+pub const SpecVerifyGreedyScalars = struct {
+    active_len: u32,
+    vocab_size: u32,
+    n_eos: u32,
+    rem_budget: u32,
+    max_tokens_rem: u32,
+    ple_state_len: u32,
+    df2_ring_cap: u32,
+    df2_sliding_window: u32,
+    df2_q_len: u32,
+    df2_attn_want: u32,
+};
+
+fn validateSpecVerifyGreedyDims(
+    _: *const op_contract.Facts(SpecVerifyGreedyArg),
+    s: SpecVerifyGreedyScalars,
+) op_contract.Error!op_contract.Need(SpecVerifyGreedyArg, void) {
+    if (s.active_len == 0 or s.active_len > 8 or s.vocab_size == 0 or s.n_eos > 64 or s.rem_budget == 0) {
+        return error.InvalidShape;
+    }
+    if (s.df2_ring_cap == 0 or s.df2_sliding_window == 0 or s.df2_ring_cap < s.df2_sliding_window or s.df2_q_len < 2 or s.df2_attn_want == 0) {
+        return error.InvalidShape;
+    }
+    return .{
+        .dims = {},
+        .elems = .init(.{
+            .verify_in_i32 = 80,
+            .verify_argmax = s.active_len,
+            .verify_nonfinite = 1,
+            .out_path = s.active_len,
+            .out_n_path = 1,
+            .out_conv_rows = 3,
+            .out_ple_rows = @max(s.ple_state_len, 1),
+            .out_df2_pos = 2,
+            .out_df2_draft_ids = s.df2_q_len,
+            .out_df2_q_pos = 1,
+            .out_df2_attn_meta = 5,
+            .out_meta = 16,
+        }),
+    };
+}
+
+pub const SPEC_VERIFY_GREEDY_CONTRACT: op_contract.OpContract(SpecVerifyGreedyArg, MetalRoute, SpecVerifyGreedyScalars, void) = .{
+    .args = .init(.{
+        .verify_in_i32 = roArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .verify_argmax = roArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .verify_nonfinite = roArg(MetalRoute, Rank.range(1, 2), DT_U32, .at_least),
+        .out_path = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_n_path = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_conv_rows = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_ple_rows = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_df2_pos = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_df2_draft_ids = rwArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_df2_q_pos = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_df2_attn_meta = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_meta = woArg(MetalRoute, Rank.range(1, 2), DT_U32, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_spec_verify_greedy_metal_fn} }),
+    .index = indexU32(MetalRoute),
+    .dims = validateSpecVerifyGreedyDims,
+};
+
 // ── Host Contract Self-Tests (0 GPU calls, positive + negative) ──────────────
 
 fn fakeFacts(comptime dims: []const i32, dt: DType, buf_id: usize) op_contract.ArgFacts {
@@ -2233,11 +2361,13 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, CAST_BF16_TO_F16_CONTRACT);
         addContract(&ids, &n, MTP_LAZY_VERDICT_CONTRACT);
         addContract(&ids, &n, QSA_Q_NORM_ROPE_DEV_CONTRACT);
+        addContract(&ids, &n, KV_PATH_GATHER_APPEND_DYN_CONTRACT);
+        addContract(&ids, &n, SPEC_VERIFY_GREEDY_CONTRACT);
         const final_ids = ids;
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 52), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 54), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
@@ -2982,5 +3112,61 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         var bad_alias = facts_ok;
         bad_alias.set(.q_out, fakeFacts(&.{ 1, 4, 1, 128 }, .bfloat16, 1));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_Q_NORM_ROPE_DEV_CONTRACT, .metal, &bad_alias, sc_ok));
+    }
+
+    // 26. KV_PATH_GATHER_APPEND_DYN_CONTRACT, SPEC_VERIFY_GREEDY_CONTRACT (#207 item 2)
+    {
+        const kv_facts: op_contract.Facts(KvPathGatherAppendDynArg) = .init(.{
+            .cand_k = fakeFacts(&.{ 1, 2, 8, 256 }, .bfloat16, 1),
+            .cand_v = fakeFacts(&.{ 1, 2, 8, 256 }, .bfloat16, 2),
+            .cand_kraw = fakeFacts(&.{ 8, 128 }, .bfloat16, 3),
+            .path = fakeFacts(&.{8}, .int32, 4),
+            .n_path = fakeFacts(&.{1}, .int32, 5),
+            .kv_k_dst = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 6),
+            .kv_v_dst = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 7),
+            .kraw_dst = fakeFacts(&.{ 8, 128 }, .bfloat16, 8),
+        });
+        const kv_sc: KvPathGatherAppendDynScalars = .{ .k_commit = 8, .hkv = 2, .hd = 256, .qsa_hd = 128, .active_len = 8, .ctx_win = 64, .base_pos = 16 };
+        _ = try op_contract.validate(&KV_PATH_GATHER_APPEND_DYN_CONTRACT, .metal, &kv_facts, kv_sc);
+        var bad_kv = kv_sc;
+        bad_kv.base_pos = 57; // 57 + 8 > 64
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&KV_PATH_GATHER_APPEND_DYN_CONTRACT, .metal, &kv_facts, bad_kv));
+
+        const sv_facts: op_contract.Facts(SpecVerifyGreedyArg) = .init(.{
+            .verify_in_i32 = fakeFacts(&.{80}, .int32, 1),
+            .verify_argmax = fakeFacts(&.{8}, .int32, 2),
+            .verify_nonfinite = fakeFacts(&.{1}, .uint32, 3),
+            .out_path = fakeFacts(&.{8}, .int32, 4),
+            .out_n_path = fakeFacts(&.{1}, .int32, 5),
+            .out_conv_rows = fakeFacts(&.{3}, .int32, 6),
+            .out_ple_rows = fakeFacts(&.{6}, .int32, 7),
+            .out_df2_pos = fakeFacts(&.{2}, .int32, 8),
+            .out_df2_draft_ids = fakeFacts(&.{8}, .int32, 9),
+            .out_df2_q_pos = fakeFacts(&.{1}, .int32, 10),
+            .out_df2_attn_meta = fakeFacts(&.{5}, .int32, 11),
+            .out_meta = fakeFacts(&.{16}, .uint32, 12),
+        });
+        const sv_sc: SpecVerifyGreedyScalars = .{
+            .active_len = 8,
+            .vocab_size = 1024,
+            .n_eos = 2,
+            .rem_budget = 16,
+            .max_tokens_rem = 16,
+            .ple_state_len = 6,
+            .df2_ring_cap = 512,
+            .df2_sliding_window = 512,
+            .df2_q_len = 8,
+            .df2_attn_want = 64,
+        };
+        _ = try op_contract.validate(&SPEC_VERIFY_GREEDY_CONTRACT, .metal, &sv_facts, sv_sc);
+        var bad_sv = sv_sc;
+        bad_sv.active_len = 9; // > 8
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SPEC_VERIFY_GREEDY_CONTRACT, .metal, &sv_facts, bad_sv));
+        var bad_eos = sv_sc;
+        bad_eos.n_eos = 65; // > 64
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SPEC_VERIFY_GREEDY_CONTRACT, .metal, &sv_facts, bad_eos));
+        var bad_want = sv_sc;
+        bad_want.df2_attn_want = 0;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SPEC_VERIFY_GREEDY_CONTRACT, .metal, &sv_facts, bad_want));
     }
 }
