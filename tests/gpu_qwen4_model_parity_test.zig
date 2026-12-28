@@ -9699,8 +9699,10 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
     return buildOq4ePackWithTable(dir, null, gate_form);
 }
 
-/// With `table_dir`, the PLE table and its scale go to a folder of their own.
-fn buildOq4ePackWithTable(dir: []const u8, table_dir: ?[]const u8, gate_form: GateForm) ![]const u8 {
+const TableFolder = struct { dir: []const u8, with_scale: bool = true };
+
+/// With `table_folder`, the PLE table goes to a folder of its own, with or without its scale.
+fn buildOq4ePackWithTable(dir: []const u8, table_folder: ?TableFolder, gate_form: GateForm) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -9772,12 +9774,15 @@ fn buildOq4ePackWithTable(dir: []const u8, table_dir: ?[]const u8, gate_form: Ga
     const f = try cwd.createFile(io, try std.fs.path.join(a, &.{ dir, "config.json" }), .{ .truncate = true });
     try f.writeStreamingAll(io, pack.config_json);
     f.close(io);
-    if (table_dir) |td| {
+    if (table_folder) |tf| {
         var table: std.ArrayList(SynthTensor) = .empty;
         var rest: std.ArrayList(SynthTensor) = .empty;
-        for (out.items) |t| try (if (std.mem.indexOf(u8, t.name, ".ngram_embedding.") != null) &table else &rest).append(a, t);
-        try cwd.createDirPath(io, td);
-        try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ td, "model.safetensors" }), table.items);
+        for (out.items) |t| {
+            const moves = std.mem.indexOf(u8, t.name, ".ngram_embedding.") != null and (tf.with_scale or !std.mem.endsWith(u8, t.name, ".weight_scale"));
+            try (if (moves) &table else &rest).append(a, t);
+        }
+        try cwd.createDirPath(io, tf.dir);
+        try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ tf.dir, "model.safetensors" }), table.items);
         out = rest;
     }
     try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ dir, "model.safetensors" }), out.items);
@@ -9802,14 +9807,14 @@ test "qwen4 #256: a PLE table with a scale of 0.5 gives the same logits in the c
     const VOCAB = 1024;
     const PROMPT = 65;
     const vt = qwen4.vtable.loadVtableV3();
-    // The last row of the prompt, then one decode step. Run 0: the table in the checkpoint.
-    var logits: [3][2][VOCAB]f32 = undefined;
-    for (&logits, [_][]const u8{ "resident", "resident", "cached" }, 0..) |*view, mode, run| {
+    // The last row of the prompt, then one decode step. Run 0: the table in the checkpoint. Run 3: only its scale.
+    var logits: [4][2][VOCAB]f32 = undefined;
+    for (&logits, [_][]const u8{ "resident", "resident", "cached", "resident" }, 0..) |*view, mode, run| {
         const dir = ".zig-cache/test-qwen4-table-scale";
         const table_dir = ".zig-cache/test-qwen4-table-scale-ngram";
         defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
         defer std.Io.Dir.cwd().deleteTree(io, table_dir) catch {};
-        const cfg_json = try buildOq4ePackWithTable(dir, if (run == 0) null else table_dir, .quantized);
+        const cfg_json = try buildOq4ePackWithTable(dir, if (run == 0) null else .{ .dir = table_dir, .with_scale = run != 3 }, .quantized);
         defer alloc.free(cfg_json);
         if (run > 0) _ = env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", table_dir, 1);
 
