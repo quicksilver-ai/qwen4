@@ -85,6 +85,10 @@ pub const GdnTensorBlock = struct {
     in_proj_qkvz: ?LinearTensor = null,
     /// Pre-joined `[64, 2048]` (`in_proj_a` || `in_proj_b`) for `turbonax_gdn.encodeWyPrepV6`.
     in_proj_ab: ?LinearTensor = null,
+    /// Zero-copy load-time joined `[12352, 2048]` Q8-G64 (`qkv(8192) | z(4096) | a(32) | b(32)`)
+    /// for oQ4e `M = 1` single-launch `r1_rps4` decode (`in_proj_{qkv,z,a,b,qkvz,ab}` are zero-copy
+    /// row sub-views of this allocation; zero second copy in memory).
+    in_proj_qkvab: ?LinearTensor = null,
     /// Pre-transposed `[2048, 64]` BF16 (`in_proj_ab^T`, `[K, N]`) for `turbonax_gdn.encodeRotAndAbParity`.
     in_proj_ab_t: ?quickweights.WeightKN = null,
     out_proj: LinearTensor,
@@ -119,6 +123,10 @@ pub const FullAttnTensorBlock = struct {
     /// Optional load-time joined `[9856, 2048]` HINT8 (`q_proj(8192) | k_proj(512) | v_proj(512) | idx_qk(640)`)
     /// for `#2` `turbonax_dense_int8.encodeDenseFold` / `encodeDenseNarrow` + `QkviSplitCore`.
     joined_qkvi: ?LinearTensor = null,
+    /// Zero-copy load-time joined `[9856, 2048]` Q8-G64 (`q_proj(8192) | k_proj(512) | v_proj(512) | idx_qk(640)`)
+    /// for oQ4e `M = 1` single-launch `r1_rps4` decode (`q_proj/k_proj/v_proj/idx_qk` are zero-copy
+    /// row sub-views of this allocation; zero second copy in memory).
+    joined_qkvi_q8: ?LinearTensor = null,
 };
 
 pub const RoutedExpertsTensor = union(enum) {
@@ -2699,6 +2707,7 @@ fn loadFullAttnBlock(
     var v_proj: LinearTensor = undefined;
     var idx_qk: LinearTensor = undefined;
     var joined_qkvi: ?LinearTensor = null;
+    var joined_qkvi_q8: ?LinearTensor = null;
     if (try tryLoadJoinedHint8Group(4, sink, idx, .{ q_base, k_base, v_base, i_base }, .{ 8192, 512, 512, 640 }, 2048, active_route, count, bytes)) |jg| {
         q_proj = jg.parts[0];
         k_proj = jg.parts[1];
@@ -2711,6 +2720,16 @@ fn loadFullAttnBlock(
         v_proj = jg.parts[2];
         idx_qk = jg.parts[3];
         joined_qkvi = jg.joined;
+    } else if (if (active_route == .oq4e and pending_q4 == null)
+        try tryLoadJoinedLinearGroup(4, sink, idx, .{ q_base, k_base, v_base, i_base }, quant_map, default_affine, count, bytes)
+    else
+        null) |jg|
+    {
+        q_proj = jg.parts[0];
+        k_proj = jg.parts[1];
+        v_proj = jg.parts[2];
+        idx_qk = jg.parts[3];
+        if (isAffineQ8G64(jg.joined)) joined_qkvi_q8 = jg.joined;
     } else {
         q_proj = try loadLinearTensorOptQ4WithQuant(sink, idx, q_base, active_route, pending_q4, quant_map, default_affine, count, bytes);
         k_proj = try loadLinearTensorOptQ4WithQuant(sink, idx, k_base, active_route, pending_q4, quant_map, default_affine, count, bytes);
@@ -2731,6 +2750,7 @@ fn loadFullAttnBlock(
         .idx_q_norm = idx_q_norm,
         .idx_k_norm = idx_k_norm,
         .joined_qkvi = joined_qkvi,
+        .joined_qkvi_q8 = joined_qkvi_q8,
     };
 }
 
@@ -3141,6 +3161,7 @@ fn linearSites(comptime Block: type) []const LinearSite {
             .{ .field = "in_proj_b", .suffix = ".linear_attn.in_proj_b", .rows = .gdn_heads, .cols = .hidden },
             .{ .field = "in_proj_qkvz", .suffix = ".linear_attn.in_proj_{qkv,z}", .rows = .any, .cols = .hidden },
             .{ .field = "in_proj_ab", .suffix = ".linear_attn.in_proj_{a,b}", .rows = .any, .cols = .hidden },
+            .{ .field = "in_proj_qkvab", .suffix = ".linear_attn.in_proj_{qkv,z,a,b}", .rows = .any, .cols = .hidden },
             .{ .field = "out_proj", .suffix = ".linear_attn.out_proj", .rows = .hidden, .cols = .gdn_gate },
         },
         FullAttnTensorBlock => &.{
@@ -3150,6 +3171,7 @@ fn linearSites(comptime Block: type) []const LinearSite {
             .{ .field = "o_proj", .suffix = ".self_attn.o_proj", .rows = .hidden, .cols = .query },
             .{ .field = "idx_qk", .suffix = ".self_attn.indexer.index_qk_proj", .rows = .index_query_key, .cols = .hidden },
             .{ .field = "joined_qkvi", .suffix = ".self_attn.{q,k,v,index_qk}_proj", .rows = .any, .cols = .hidden },
+            .{ .field = "joined_qkvi_q8", .suffix = ".self_attn.{q,k,v,index_qk}_proj", .rows = .any, .cols = .hidden },
         },
         MoeTensorBlock => &.{
             .{ .field = "router", .suffix = ".mlp.gate", .rows = .experts, .cols = .hidden, .use = .router },
@@ -3868,37 +3890,56 @@ fn loadModelWeightsWithSink(
             var z_b: [320]u8 = undefined;
             const qkv_base = std.fmt.bufPrint(&qkv_b, "{s}.linear_attn.in_proj_qkv", .{base}) catch return error.MissingRequiredWeight;
             const z_base = std.fmt.bufPrint(&z_b, "{s}.linear_attn.in_proj_z", .{base}) catch return error.MissingRequiredWeight;
-            var in_qkv: LinearTensor = undefined;
-            var in_z: LinearTensor = undefined;
-            var qkvz_opt: ?LinearTensor = null;
-            if (try tryLoadJoinedHint8Group(2, sink, idx, .{ qkv_base, z_base }, null, null, active_route, &count, &bytes)) |jg| {
-                in_qkv = jg.parts[0];
-                in_z = jg.parts[1];
-                qkvz_opt = jg.joined;
-            } else if (try tryLoadJoinedLinearGroup(2, sink, idx, .{ qkv_base, z_base }, quant_map, resolved_cfg.affine, &count, &bytes)) |jg| {
-                in_qkv = jg.parts[0];
-                in_z = jg.parts[1];
-                qkvz_opt = jg.joined;
-            } else {
-                in_qkv = try loadLinearTensorWithQuant(sink, idx, qkv_base, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
-                in_z = try loadLinearTensorWithQuant(sink, idx, z_base, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
-                qkvz_opt = try joinLinearPair(sink, in_qkv, in_z, &bytes);
-            }
             var a_b: [320]u8 = undefined;
             var b_b: [320]u8 = undefined;
             const a_base = std.fmt.bufPrint(&a_b, "{s}.linear_attn.in_proj_a", .{base}) catch return error.MissingRequiredWeight;
             const b_base = std.fmt.bufPrint(&b_b, "{s}.linear_attn.in_proj_b", .{base}) catch return error.MissingRequiredWeight;
+            var in_qkv: LinearTensor = undefined;
+            var in_z: LinearTensor = undefined;
             var in_a: LinearTensor = undefined;
             var in_b: LinearTensor = undefined;
+            var qkvz_opt: ?LinearTensor = null;
             var ab_opt: ?LinearTensor = null;
-            if (try tryLoadJoinedLinearGroup(2, sink, idx, .{ a_base, b_base }, quant_map, resolved_cfg.affine, &count, &bytes)) |jg| {
-                in_a = jg.parts[0];
-                in_b = jg.parts[1];
-                ab_opt = jg.joined;
+            var qkvab_opt: ?LinearTensor = null;
+            if (if (active_route == .oq4e)
+                try tryLoadJoinedLinearGroup(4, sink, idx, .{ qkv_base, z_base, a_base, b_base }, quant_map, resolved_cfg.affine, &count, &bytes)
+            else
+                null) |jg|
+            {
+                in_qkv = jg.parts[0];
+                in_z = jg.parts[1];
+                in_a = jg.parts[2];
+                in_b = jg.parts[3];
+                const n_qkv: u32 = linearRows(in_qkv);
+                const n_z: u32 = linearRows(in_z);
+                const n_a: u32 = linearRows(in_a);
+                const n_b: u32 = linearRows(in_b);
+                qkvz_opt = try sliceLinearRows(sink, jg.joined, 0, n_qkv + n_z, &bytes);
+                ab_opt = try sliceLinearRows(sink, jg.joined, n_qkv + n_z, n_a + n_b, &bytes);
+                if (isAffineQ8G64(jg.joined)) qkvab_opt = jg.joined;
             } else {
-                in_a = try loadLinearTensorWithQuant(sink, idx, a_base, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
-                in_b = try loadLinearTensorWithQuant(sink, idx, b_base, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
-                ab_opt = try joinLinearPair(sink, in_a, in_b, &bytes);
+                if (try tryLoadJoinedHint8Group(2, sink, idx, .{ qkv_base, z_base }, null, null, active_route, &count, &bytes)) |jg| {
+                    in_qkv = jg.parts[0];
+                    in_z = jg.parts[1];
+                    qkvz_opt = jg.joined;
+                } else if (try tryLoadJoinedLinearGroup(2, sink, idx, .{ qkv_base, z_base }, quant_map, resolved_cfg.affine, &count, &bytes)) |jg| {
+                    in_qkv = jg.parts[0];
+                    in_z = jg.parts[1];
+                    qkvz_opt = jg.joined;
+                } else {
+                    in_qkv = try loadLinearTensorWithQuant(sink, idx, qkv_base, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
+                    in_z = try loadLinearTensorWithQuant(sink, idx, z_base, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
+                    qkvz_opt = try joinLinearPair(sink, in_qkv, in_z, &bytes);
+                }
+                if (try tryLoadJoinedLinearGroup(2, sink, idx, .{ a_base, b_base }, quant_map, resolved_cfg.affine, &count, &bytes)) |jg| {
+                    in_a = jg.parts[0];
+                    in_b = jg.parts[1];
+                    ab_opt = jg.joined;
+                } else {
+                    in_a = try loadLinearTensorWithQuant(sink, idx, a_base, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
+                    in_b = try loadLinearTensorWithQuant(sink, idx, b_base, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
+                    ab_opt = try joinLinearPair(sink, in_a, in_b, &bytes);
+                }
             }
             const ab_t_opt: ?quickweights.WeightKN = if (ab_opt) |ab| switch (ab) {
                 .bf16 => |w| if (w.shape[0] == 64 and w.shape[1] == 2048) try transposeBf162dToKN(sink, w, &bytes) else null,
@@ -3927,6 +3968,7 @@ fn loadModelWeightsWithSink(
                     .in_proj_b = in_b,
                     .in_proj_qkvz = qkvz_opt,
                     .in_proj_ab = ab_opt,
+                    .in_proj_qkvab = qkvab_opt,
                     .in_proj_ab_t = ab_t_opt,
                     .out_proj = try loadLinearTensorWithQuant(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.out_proj", .{base}) catch return error.MissingRequiredWeight, active_route, quant_map, resolved_cfg.affine, &count, &bytes),
                     .conv1d_w = try loadConv1d2dBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
@@ -4168,4 +4210,70 @@ test "model_weights: sliceLinearRows extracts zero-copy idx_k rows across bf16/a
     // 5. Out-of-bounds row slice fails closed.
     try testing.expectError(error.InvalidDimensions, sliceLinearRows(&sink, .{ .bf16 = bf_t }, 513, 128, &bytes));
     try testing.expectError(error.InvalidDimensions, sliceLinearRows(&sink, .{ .bf16 = bf_t }, 512, 0, &bytes));
+}
+
+test "model_weights: oQ4e 4-way joined Q8-G64 GDN (12352x2048) and FullAttn (9856x2048) views are zero-copy & 256B-aligned" {
+    const testing = std.testing;
+    var sink = WeightSink.forPlan(null);
+    var bytes: u64 = 0;
+    const base_ptr: ?*anyopaque = @ptrFromInt(0x1000000);
+
+    // GDN joined Q8-G64 [12352, 2048]: qkv(8192) | z(4096) | a(32) | b(32)
+    // Exact same total bytes as separate (12288 + 64): 12352 * (2048 + 64 + 64) = 26,877,952 B.
+    const gdn_w = try qs.Tensor.initContiguous(base_ptr, 0, null, &.{ 12352, 512 }, .uint32);
+    const gdn_s = try qs.Tensor.initContiguous(base_ptr, 0x2000000, null, &.{ 12352, 32 }, .bfloat16);
+    const gdn_b = try qs.Tensor.initContiguous(base_ptr, 0x3000000, null, &.{ 12352, 32 }, .bfloat16);
+    const gdn_joined: LinearTensor = .{ .affine = .{
+        .w_q = gdn_w,
+        .scales = gdn_s,
+        .biases = gdn_b,
+        .bits = 8,
+        .group_size = 64,
+    } };
+    try testing.expectEqual(@as(u64, 26_877_952), gdn_w.nbytes() + gdn_s.nbytes() + gdn_b.nbytes());
+    const qkvz = try sliceLinearRows(&sink, gdn_joined, 0, 8192 + 4096, &bytes);
+    const ab = try sliceLinearRows(&sink, gdn_joined, 8192 + 4096, 32 + 32, &bytes);
+    try testing.expectEqual(@as(u64, 0), bytes);
+    try testing.expectEqual(base_ptr, qkvz.affine.w_q.mtlBuf());
+    try testing.expectEqual(base_ptr, ab.affine.w_q.mtlBuf());
+    try testing.expectEqual(@as(usize, 0), qkvz.affine.w_q.byteOffset());
+    try testing.expectEqual(@as(usize, 12288 * 512 * 4), ab.affine.w_q.byteOffset());
+    try testing.expectEqual(@as(usize, 0x2000000 + 12288 * 32 * 2), ab.affine.scales.byteOffset());
+    try testing.expectEqual(@as(usize, 0x3000000 + 12288 * 32 * 2), ab.affine.biases.byteOffset());
+    try testing.expectEqual(@as(usize, 0), ab.affine.w_q.byteOffset() % qs.arena.ARENA_ALIGN);
+    try testing.expectEqual(@as(usize, 0), ab.affine.scales.byteOffset() % qs.arena.ARENA_ALIGN);
+    try testing.expectEqual(@as(usize, 0), ab.affine.biases.byteOffset() % qs.arena.ARENA_ALIGN);
+    try testing.expectEqual(@as(u32, 12288), linearRows(qkvz));
+    try testing.expectEqual(@as(u32, 64), linearRows(ab));
+
+    // FullAttn joined Q8-G64 [9856, 2048]: q(8192) | k(512) | v(512) | idx_qk(640)
+    // Exact same total bytes as 4 separate loads: 9856 * (2048 + 64 + 64) = 21,446,656 B.
+    const attn_w = try qs.Tensor.initContiguous(base_ptr, 0, null, &.{ 9856, 512 }, .uint32);
+    const attn_s = try qs.Tensor.initContiguous(base_ptr, 0x2000000, null, &.{ 9856, 32 }, .bfloat16);
+    const attn_b = try qs.Tensor.initContiguous(base_ptr, 0x3000000, null, &.{ 9856, 32 }, .bfloat16);
+    const attn_joined: LinearTensor = .{ .affine = .{
+        .w_q = attn_w,
+        .scales = attn_s,
+        .biases = attn_b,
+        .bits = 8,
+        .group_size = 64,
+    } };
+    try testing.expectEqual(@as(u64, 21_446_656), attn_w.nbytes() + attn_s.nbytes() + attn_b.nbytes());
+    const attn_parts = [_]struct { row0: u32, rows: u32 }{
+        .{ .row0 = 0, .rows = 8192 },
+        .{ .row0 = 8192, .rows = 512 },
+        .{ .row0 = 8704, .rows = 512 },
+        .{ .row0 = 9216, .rows = 640 },
+    };
+    for (attn_parts) |p| {
+        const sub = try sliceLinearRows(&sink, attn_joined, p.row0, p.rows, &bytes);
+        try testing.expectEqual(@as(u64, 0), bytes);
+        try testing.expectEqual(base_ptr, sub.affine.w_q.mtlBuf());
+        try testing.expectEqual(@as(usize, @as(usize, p.row0) * 512 * 4), sub.affine.w_q.byteOffset());
+        try testing.expectEqual(@as(usize, 0x2000000 + @as(usize, p.row0) * 32 * 2), sub.affine.scales.byteOffset());
+        try testing.expectEqual(@as(usize, 0x3000000 + @as(usize, p.row0) * 32 * 2), sub.affine.biases.byteOffset());
+        try testing.expectEqual(@as(usize, 0), sub.affine.w_q.byteOffset() % qs.arena.ARENA_ALIGN);
+        try testing.expectEqual(@as(usize, 0), sub.affine.scales.byteOffset() % qs.arena.ARENA_ALIGN);
+        try testing.expectEqual(@as(usize, 0), sub.affine.biases.byteOffset() % qs.arena.ARENA_ALIGN);
+    }
 }
