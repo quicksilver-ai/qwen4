@@ -2456,6 +2456,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             .prefill_chunk = HINT8_SERVED_CHUNK,
             .max_concurrent = 1,
             .ctx = ctx,
+            .memory = try .init(16384, true),
             .weights_arena = w_arena,
             .ple_arena = null,
             .state_arena = state_arena,

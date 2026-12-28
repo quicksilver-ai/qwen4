@@ -3236,11 +3236,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     };
 }
 
-/// Single-source-of-truth exact page-aligned scratch byte count for `executeForwardStep`,
+/// Single-source-of-truth exact scratch byte count for `executeForwardStep`,
 /// derived directly from `buildScratchBufferPlan`.
 pub fn exactStepScratchBytes(spec: StepScratchSpec) u64 {
-    const sp = buildScratchBufferPlan(spec);
-    return sp.plan.exactBytes(4096);
+    return buildScratchBufferPlan(spec).plan.exactBytes();
 }
 
 /// Computes the exact executor scratch arena capacity (bytes) needed to execute ANY request up to
@@ -3279,14 +3278,7 @@ pub fn computeExecutorScratchBytes(
 }
 
 pub fn exactStepPersistentBytes(spec: StepScratchSpec) u64 {
-    const sp = buildScratchBufferPlan(spec);
-    var end: u64 = 0;
-    for (sp.plan.slots[0..sp.plan.len]) |s| {
-        if (!s.enabled or s.phase != PHASE_PERSISTENT) continue;
-        end = std.mem.alignForward(u64, end, qs.arena.ARENA_ALIGN);
-        end += s.elemBytes();
-    }
-    return std.mem.alignForward(u64, end, qs.arena.ARENA_ALIGN);
+    return std.mem.alignForward(u64, buildScratchBufferPlan(spec).plan.persistentBytes(), qs.arena.ARENA_ALIGN);
 }
 
 pub fn computeExecutorScratchBytesWithCaps(
@@ -11534,7 +11526,7 @@ test "forward_dataflow: verifyFiniteLogits rejects NaN/Inf and BufferPlan uses u
         .fast_caps = FastWeightCaps.all_fast,
     };
     const fast_sp = buildScratchBufferPlan(fast_spec);
-    const fast_bytes = fast_sp.plan.exactBytes(4096);
+    const fast_bytes = fast_sp.plan.exactBytes();
     try testing.expect(fast_bytes < 2500 * 1024 * 1024);
     try testing.expect(!fast_sp.plan.slots[fast_sp.hc_n4_unit].enabled);
     try testing.expect(!fast_sp.plan.slots[fast_sp.gdn_qkv].enabled);
@@ -11549,7 +11541,7 @@ test "forward_dataflow: verifyFiniteLogits rejects NaN/Inf and BufferPlan uses u
     const host_rows_sp = buildScratchBufferPlan(host_rows_spec);
     const host_rows_slot = host_rows_sp.plan.slots[host_rows_sp.ple_out];
     try testing.expectEqual(PHASE_PERSISTENT, host_rows_slot.phase);
-    try testing.expect(host_rows_sp.plan.exactBytes(4096) <= fast_bytes + host_rows_slot.elemBytes() + 4096);
+    try testing.expect(host_rows_sp.plan.exactBytes() <= fast_bytes + host_rows_slot.elemBytes() + 4096);
 }
 
 test "forward_dataflow: fallback debug mode (strict fails closed, warn logs once, off & synthetic skip)" {
