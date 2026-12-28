@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_qsa = @import("turbonax_qsa");
@@ -4012,7 +4013,7 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
     const rt_before: u64 = if (@hasDecl(qs.Device, "runtimeCompileCount")) ctx.dev.runtimeCompileCount() else 0;
-    const misses_before: u64 = qs.precompiled_catalog.missCount();
+    const misses_before: u64 = catalog.precompiled_catalog.missCount();
     const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
     const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e);
     try std.testing.expect(w_h8 > 0 and w_o4 > 0);
@@ -4089,10 +4090,10 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
             return error.UnexpectedRuntimeJitCompile;
         }
     }
-    try std.testing.expectEqual(misses_before, qs.precompiled_catalog.missCount());
+    try std.testing.expectEqual(misses_before, catalog.precompiled_catalog.missCount());
     std.debug.print(
         "[qwen4 Stage 2 AOT served metallib] PASS units={d} archives={d} warmed_h8={d} warmed_oq4e={d} misses={d}\n",
-        .{ aot.unit_count, aot.archives.len, w_h8, w_o4, qs.precompiled_catalog.missCount() - misses_before },
+        .{ aot.unit_count, aot.archives.len, w_h8, w_o4, catalog.precompiled_catalog.missCount() - misses_before },
     );
 }
 
