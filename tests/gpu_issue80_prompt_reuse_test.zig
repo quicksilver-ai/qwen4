@@ -200,6 +200,10 @@ fn withModel(run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
 }
 
 fn withPack(pack: Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
+    return withPackOptions(pack, pack.options(), run);
+}
+
+fn withPackOptions(pack: Pack, options: []const u8, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
@@ -227,7 +231,7 @@ fn withPack(pack: Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of(pack.options()),
+        .options_json = qwen4.vtable.Str.of(options),
         .host = &host,
     };
     const engine = abi.loadEngineV2();
@@ -242,6 +246,94 @@ fn withPack(pack: Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void
     try testing.expectEqual(pack.hasDFlash2(), has_df2);
     var model: Model = .{ .engine = engine, .handle = handle, .pack = pack };
     try run(a, &model);
+}
+
+/// The slow paths that each request of a list of conversations takes, once with prompt reuse and once without.
+const SlowPaths = struct {
+    const fallback_guard = qwen4.fallback_guard;
+    const SITES = std.enums.values(fallback_guard.FallbackSite);
+    const Counts = [SITES.len]u64;
+    /// Around the 64-row blocks, the row counts with their own kernels (1, 12, 63) and the chunk border at 512.
+    const HISTORY = [_]u32{ 1, 2, 12, 13, 14, 63, 64, 65, 76, 127, 128, 129, 140, 191, 193, 500, 511, 512, 513, 524, 525, 575, 577, 639, 1023, 1025, 1037 };
+    const OPENER = [_]u32{ 1, 3, 4, 13, 14, 65 };
+    /// The new tokens of turn 2 before its opener. With 384 to 395 the last chunk of a turn that starts at another
+    /// place than a cold one is small.
+    const NEW = [_]u32{ 1, 9, 70, 384, 389, 395 };
+    const REQUESTS = HISTORY.len * OPENER.len * (1 + NEW.len);
+    var seen: [2][REQUESTS]Counts = undefined;
+    var reused: usize = 0;
+
+    fn now() Counts {
+        var out: Counts = undefined;
+        for (SITES, &out) |site, *n| n.* = fallback_guard.slowFallbacks(site);
+        return out;
+    }
+
+    fn ask(model: *Model, prompt: []const u32, hint: qwen4.vtable.CacheHint, out: *Counts) !u32 {
+        const before = now();
+        const answer = try model.run(prompt, hint, .{ .max_tokens = 1, .no_drafts = true });
+        try testing.expectEqual(abi.Reason.length, answer.reason);
+        for (out, now(), before) |*n, after, b| n.* = after - b;
+        return answer.cached;
+    }
+
+    fn conversations(a: std.mem.Allocator, model: *Model, reuse: bool) !void {
+        const text = try a.alloc(u32, 2048);
+        for (text, 0..) |*t, i| t.* = @intCast((i * 17 + 11) % VOCAB);
+        const out = &seen[@intFromBool(reuse)];
+        var i: usize = 0;
+        for (HISTORY) |history| for (OPENER) |opener| {
+            for (NEW, 0..) |new, k| {
+                // Every turn 2 needs its own turn 1. The first one counts.
+                var again: Counts = undefined;
+                _ = try ask(model, text[0 .. history + opener], .{ .cold = true, .history_len = history }, if (k == 0) &out[i] else &again);
+                if (k == 0) i += 1;
+                const turn2 = try std.mem.concat(a, u32, &.{ text[0..history], text[1000 .. 1000 + new + opener] });
+                const cached = try ask(model, turn2, .{ .history_len = history + new }, &out[i]);
+                if (cached > 0) reused += 1;
+                i += 1;
+            }
+        };
+        try testing.expectEqual(REQUESTS, i);
+    }
+};
+
+test "#80: prompt reuse takes no slow path that the same request without it does not take" {
+    for ([_]Pack{ .hint8, .hint4l }) |pack| {
+        SlowPaths.reused = 0;
+        try withPackOptions(pack, "{\"route\":\"hint8\",\"draft_model\":\"\",\"prompt_reuse\":false}", struct {
+            fn run(a: std.mem.Allocator, model: *Model) !void {
+                try SlowPaths.conversations(a, model, false);
+            }
+        }.run);
+        try testing.expectEqual(@as(usize, 0), SlowPaths.reused);
+        try withPackOptions(pack, pack.options(), struct {
+            fn run(a: std.mem.Allocator, model: *Model) !void {
+                try SlowPaths.conversations(a, model, true);
+            }
+        }.run);
+        var worse: [2]usize = .{ 0, 0 };
+        var without: usize = 0;
+        for (SlowPaths.seen[0], SlowPaths.seen[1], 0..) |off, on, i| {
+            const turn = i % (1 + SlowPaths.NEW.len);
+            const conversation = i / (1 + SlowPaths.NEW.len);
+            for (SlowPaths.SITES, off, on) |site, n_off, n_on| {
+                if (site == .gdn_scalar_fallback and n_off > 0) without += 1;
+                if (n_on <= n_off) continue;
+                const second = turn > 0;
+                worse[@intFromBool(second)] += 1;
+                if (worse[@intFromBool(second)] <= 12) std.debug.print("[#80 slow] {s} turn {d}: history {d}, opener {d}, new {d}: {s} {d} times with reuse, {d} without\n", .{
+                    @tagName(pack),                                               @as(u32, if (second) 2 else 1),
+                    SlowPaths.HISTORY[conversation / SlowPaths.OPENER.len],       SlowPaths.OPENER[conversation % SlowPaths.OPENER.len],
+                    if (second) SlowPaths.NEW[turn - 1] else @as(u32, 0),         @tagName(site),
+                    n_on,                                                         n_off,
+                });
+            }
+        }
+        std.debug.print("[#80 slow] {s}: {d} requests, {d} reused a turn; worse with reuse: {d} in turn 1, {d} in turn 2; scalar GDN without reuse in {d}\n", .{ @tagName(pack), SlowPaths.REQUESTS, SlowPaths.reused, worse[0], worse[1], without });
+        try testing.expect(SlowPaths.reused > 0);
+        try testing.expectEqual([2]usize{ 0, 0 }, worse);
+    }
 }
 
 /// 600 to 603: every remainder of the 4-token attention blocks. Attention turns sparse above 2051

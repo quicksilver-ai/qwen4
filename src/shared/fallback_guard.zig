@@ -42,6 +42,12 @@ pub const GuardError = error{SlowFallbackRefused};
 var g_fallback_debug_mode: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=warn(default), 3=strict
 var g_fallback_warned_mask: std.atomic.Value(u32) = .init(0);
 threadlocal var tl_fallback_debug_override: u8 = 0; // 0=inherit process mode, 1=off, 2=warn, 3=strict
+var g_fallback_counts: [std.enums.values(FallbackSite).len]std.atomic.Value(u64) = @splat(.init(0));
+
+/// How often this process entered the slow path `site`. The log names a site only once.
+pub fn slowFallbacks(site: FallbackSite) u64 {
+    return g_fallback_counts[@intFromEnum(site)].load(.monotonic);
+}
 
 /// RAII handle returned by `pushScopedFallbackDebugMode`; restores the calling thread's
 /// prior override without mutating process-global fallback state or warned-site tracking.
@@ -94,6 +100,7 @@ pub fn guardSlowFallbackRaw(
     detail: []const u8,
 ) GuardError!void {
     if (!is_real_model) return;
+    _ = g_fallback_counts[@intFromEnum(site)].fetchAdd(1, .monotonic);
     qwen4_model.kernel_hook.emit(.{
         .kernel = @tagName(site),
         .stage = "slow_fallback",
