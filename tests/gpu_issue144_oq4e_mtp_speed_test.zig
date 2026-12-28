@@ -1256,7 +1256,7 @@ test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity
     }
     _ = setenv(
         env_name,
-        "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,11,11.5,12",
+        "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,10.6,10.7,10.8,10.9,11",
         1,
     );
 
@@ -1502,10 +1502,12 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
 
     const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    const DRAFTS: u32 = qwen4.metal_executor.MetalExecutor.OQ4E_MAX_DRAFTS;
+    const LINE_PATH = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
 
     // ── Part A: Dense (<= 2048) multi-round chained 1-sync `commitAndDraftVerifyNextMtp` (slot 0)
     //    vs unfused 3-sync `commitSpeculativeTree` + `draftStep` + `verifySpeculativeTree` (slot 1)
-    //    across 0-accept, partial-accept (2), full-accept (4), and partial-accept (1) rounds! ──
+    //    at the served maximum of drafts, across no, partial, and full acceptance! ──
     {
         var prompt: [24]u32 = undefined;
         for (&prompt, 0..) |*t, i| t.* = @intCast((i * 41 + 9) % VOCAB);
@@ -1517,59 +1519,58 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
         const first_tok = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
 
         // Round 0: both slots run identical chained draft+verify.
-        var d0: [4]u32 = @splat(0);
-        var d1: [4]u32 = @splat(0);
-        var a0: [5]u32 = @splat(0);
-        var a1: [5]u32 = @splat(0);
-        try testing.expectEqual(@as(u32, 4), (try exec.runGreedySpeculativeRound(0, first_tok, 4, &d0, &a0, &ple_nh, &tel)).n_draft);
-        try testing.expectEqual(@as(u32, 4), (try exec.runGreedySpeculativeRound(1, first_tok, 4, &d1, &a1, &ple_nh, &tel)).n_draft);
+        var d0: [DRAFTS]u32 = @splat(0);
+        var d1: [DRAFTS]u32 = @splat(0);
+        var a0: [DRAFTS + 1]u32 = @splat(0);
+        var a1: [DRAFTS + 1]u32 = @splat(0);
+        try testing.expectEqual(DRAFTS, (try exec.runGreedySpeculativeRound(0, first_tok, DRAFTS, &d0, &a0, &ple_nh, &tel)).n_draft);
+        try testing.expectEqual(DRAFTS, (try exec.runGreedySpeculativeRound(1, first_tok, DRAFTS, &d1, &a1, &ple_nh, &tel)).n_draft);
         try testing.expectEqualSlices(u32, &d1, &d0);
         try testing.expectEqualSlices(u32, &a1, &a0);
 
         var cur_root: u32 = first_tok;
-        const accept_schedule = [_]u32{ 0, 2, 4, 1 };
+        const accept_schedule = [_]u32{ 0, 2, DRAFTS, 4, 1 };
         for (accept_schedule) |forced_acc| {
             const k_commit: u32 = forced_acc + 1;
-            var committed: [5]u32 = @splat(0);
+            var committed: [DRAFTS + 1]u32 = @splat(0);
             committed[0] = cur_root;
             for (0..forced_acc) |k| committed[1 + k] = d0[k];
             const next_root: u32 = a0[forced_acc];
 
             // Slot 0: 1-sync `commitAndDraftVerifyNextMtp` (commit(r) + draft(r+1) + verify(r+1) in 1 StepScope!).
             const fused_before = exec.fused_commit_draft_rounds;
-            var next_d0: [4]u32 = @splat(0);
-            var next_a0: [5]u32 = @splat(0);
+            var next_d0: [DRAFTS]u32 = @splat(0);
+            var next_a0: [DRAFTS + 1]u32 = @splat(0);
             const res = try exec.commitAndDraftVerifyNextMtp(
                 0,
                 forced_acc,
                 committed[0..k_commit],
                 null,
                 next_root,
-                4,
+                DRAFTS,
                 &next_d0,
                 &next_a0,
                 &ple_nh,
                 &tel,
             );
-            try testing.expectEqual(@as(u32, 4), res.n_draft);
+            try testing.expectEqual(DRAFTS, res.n_draft);
             try testing.expect(res.receipt != null);
             try testing.expectEqual(@as(u32, 0), res.receipt.?.host_sync_drains);
             try testing.expectEqual(fused_before + 1, exec.fused_commit_draft_rounds);
 
             // Slot 1: unfused 3-sync `commitSpeculativeTree` -> `draftStep` -> `verifySpeculativeTree`.
-            var path_buf: [5]u32 = .{ 0, 1, 2, 3, 4 };
-            try exec.commitSpeculativeTree(1, forced_acc, committed[0..k_commit], path_buf[0..k_commit], &ple_nh, &tel);
-            var next_d1: [4]u32 = @splat(0);
-            try testing.expectEqual(@as(u32, 4), try exec.draftStep(1, next_root, 4, &next_d1));
+            try exec.commitSpeculativeTree(1, forced_acc, committed[0..k_commit], LINE_PATH[0..k_commit], &ple_nh, &tel);
+            var next_d1: [DRAFTS]u32 = @splat(0);
+            try testing.expectEqual(DRAFTS, try exec.draftStep(1, next_root, DRAFTS, &next_d1));
             const tree1 = try qwen4.spec_tree.SpecTree.fromLinearChain(next_root, &next_d1);
-            var next_a1: [5]u32 = @splat(0);
+            var next_a1: [DRAFTS + 1]u32 = @splat(0);
             _ = try exec.verifySpeculativeTree(1, &tree1, &next_a1, &ple_nh, &tel);
 
             // 0-ULP bit-exact draft tokens, verify argmaxes, verify logits, cursors, and verify capture!
             try testing.expectEqualSlices(u32, &next_d1, &next_d0);
             try testing.expectEqualSlices(u32, &next_a1, &next_a0);
-            const log0_bits = exec.slot_states[0].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
-            const log1_bits = exec.slot_states[1].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
+            const log0_bits = exec.slot_states[0].logits_f32.hostSlice(u32).?[0 .. (DRAFTS + 1) * VOCAB];
+            const log1_bits = exec.slot_states[1].logits_f32.hostSlice(u32).?[0 .. (DRAFTS + 1) * VOCAB];
             try testing.expectEqualSlices(u32, log1_bits, log0_bits);
 
             try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
@@ -1585,7 +1586,7 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
             const vc1 = &exec.slot_states[1].verify_capture.?;
             try testing.expectEqual(vc1.active_len, vc0.active_len);
             try testing.expectEqual(vc1.active_kv_pos, vc0.active_kv_pos);
-            try testing.expectEqualSlices(u32, vc1.active_tokens[0..5], vc0.active_tokens[0..5]);
+            try testing.expectEqualSlices(u32, vc1.active_tokens[0 .. DRAFTS + 1], vc0.active_tokens[0 .. DRAFTS + 1]);
             try testing.expectEqual(vc1.gdn_full_accept_valid, vc0.gdn_full_accept_valid);
             try testing.expectEqual(vc1.gdn_replay_valid, vc0.gdn_replay_valid);
 
@@ -1626,8 +1627,8 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
             // (1a) Draft non-finite: slot 0 fused vs slot 1 unfused
             {
                 const tree_nf = try qwen4.spec_tree.SpecTree.fromLinearChain(cur_root, &d0);
-                var am_a: [5]u32 = @splat(0);
-                var am_b: [5]u32 = @splat(0);
+                var am_a: [DRAFTS + 1]u32 = @splat(0);
+                var am_b: [DRAFTS + 1]u32 = @splat(0);
                 _ = try exec.verifySpeculativeTree(0, &tree_nf, &am_a, &ple_nh, &tel);
                 _ = try exec.verifySpeculativeTree(1, &tree_nf, &am_b, &ple_nh, &tel);
 
@@ -1667,8 +1668,8 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
             // (1b) Verify non-finite (with finite draft!): slot 0 fused vs slot 1 unfused
             {
                 const tree_nf = try qwen4.spec_tree.SpecTree.fromLinearChain(cur_root, &d0);
-                var am_a: [5]u32 = @splat(0);
-                var am_b: [5]u32 = @splat(0);
+                var am_a: [DRAFTS + 1]u32 = @splat(0);
+                var am_b: [DRAFTS + 1]u32 = @splat(0);
                 _ = try exec.verifySpeculativeTree(0, &tree_nf, &am_a, &ple_nh, &tel);
                 _ = try exec.verifySpeculativeTree(1, &tree_nf, &am_b, &ple_nh, &tel);
 
@@ -1731,7 +1732,7 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
 
     // ── Part B: Sparse (> 2051) KV length — full 4-subsystem 1-sync `commitAndDraftVerifyNextMtp`
     //    (slot 0) vs unfused `commitSpeculativeTree` + `draftStep` + `verifySpeculativeTree` (slot 1)
-    //    across 0-accept, partial-accept (2), and full-accept (4)! ──
+    //    across no, partial, and full acceptance! ──
     {
         const sparse_prompt = try testing.allocator.alloc(u32, 2056);
         defer testing.allocator.free(sparse_prompt);
@@ -1750,52 +1751,51 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
         try testing.expect(exec.slot_states[0].kv_pos > 2051);
         const first_tok = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
 
-        var d0: [4]u32 = @splat(0);
-        var d1: [4]u32 = @splat(0);
-        var a0: [5]u32 = @splat(0);
-        var a1: [5]u32 = @splat(0);
-        try testing.expectEqual(@as(u32, 4), (try exec.runGreedySpeculativeRound(0, first_tok, 4, &d0, &a0, &ple_nh, &tel)).n_draft);
-        try testing.expectEqual(@as(u32, 4), (try exec.runGreedySpeculativeRound(1, first_tok, 4, &d1, &a1, &ple_nh, &tel)).n_draft);
+        var d0: [DRAFTS]u32 = @splat(0);
+        var d1: [DRAFTS]u32 = @splat(0);
+        var a0: [DRAFTS + 1]u32 = @splat(0);
+        var a1: [DRAFTS + 1]u32 = @splat(0);
+        try testing.expectEqual(DRAFTS, (try exec.runGreedySpeculativeRound(0, first_tok, DRAFTS, &d0, &a0, &ple_nh, &tel)).n_draft);
+        try testing.expectEqual(DRAFTS, (try exec.runGreedySpeculativeRound(1, first_tok, DRAFTS, &d1, &a1, &ple_nh, &tel)).n_draft);
         try testing.expectEqualSlices(u32, &d1, &d0);
         try testing.expectEqualSlices(u32, &a1, &a0);
 
         var cur_root: u32 = first_tok;
-        for ([_]u32{ 0, 2, 4 }) |forced_acc| {
+        for ([_]u32{ 0, 2, DRAFTS, 4 }) |forced_acc| {
             const k_commit: u32 = forced_acc + 1;
-            var committed: [5]u32 = @splat(0);
+            var committed: [DRAFTS + 1]u32 = @splat(0);
             committed[0] = cur_root;
             for (0..forced_acc) |k| committed[1 + k] = d0[k];
             const next_root: u32 = a0[forced_acc];
 
-            var next_d0: [4]u32 = @splat(0);
-            var next_a0: [5]u32 = @splat(0);
+            var next_d0: [DRAFTS]u32 = @splat(0);
+            var next_a0: [DRAFTS + 1]u32 = @splat(0);
             const res = try exec.commitAndDraftVerifyNextMtp(
                 0,
                 forced_acc,
                 committed[0..k_commit],
                 null,
                 next_root,
-                4,
+                DRAFTS,
                 &next_d0,
                 &next_a0,
                 &ple_nh,
                 &tel,
             );
-            try testing.expectEqual(@as(u32, 4), res.n_draft);
+            try testing.expectEqual(DRAFTS, res.n_draft);
             try testing.expectEqual(@as(u32, 0), res.receipt.?.host_sync_drains);
 
-            var path_buf: [5]u32 = .{ 0, 1, 2, 3, 4 };
-            try exec.commitSpeculativeTree(1, forced_acc, committed[0..k_commit], path_buf[0..k_commit], &ple_nh, &tel);
-            var next_d1: [4]u32 = @splat(0);
-            try testing.expectEqual(@as(u32, 4), try exec.draftStep(1, next_root, 4, &next_d1));
+            try exec.commitSpeculativeTree(1, forced_acc, committed[0..k_commit], LINE_PATH[0..k_commit], &ple_nh, &tel);
+            var next_d1: [DRAFTS]u32 = @splat(0);
+            try testing.expectEqual(DRAFTS, try exec.draftStep(1, next_root, DRAFTS, &next_d1));
             const tree1 = try qwen4.spec_tree.SpecTree.fromLinearChain(next_root, &next_d1);
-            var next_a1: [5]u32 = @splat(0);
+            var next_a1: [DRAFTS + 1]u32 = @splat(0);
             _ = try exec.verifySpeculativeTree(1, &tree1, &next_a1, &ple_nh, &tel);
 
             try testing.expectEqualSlices(u32, &next_d1, &next_d0);
             try testing.expectEqualSlices(u32, &next_a1, &next_a0);
-            const log0_bits = exec.slot_states[0].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
-            const log1_bits = exec.slot_states[1].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
+            const log0_bits = exec.slot_states[0].logits_f32.hostSlice(u32).?[0 .. (DRAFTS + 1) * VOCAB];
+            const log1_bits = exec.slot_states[1].logits_f32.hostSlice(u32).?[0 .. (DRAFTS + 1) * VOCAB];
             try testing.expectEqualSlices(u32, log1_bits, log0_bits);
             try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
             try testing.expectEqual(exec.slot_states[1].mtp.?.cursorState(), exec.slot_states[0].mtp.?.cursorState());
@@ -1808,6 +1808,23 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
         }
         try testing.expect(exec.slot_states[0].mtp.?.chained_scratch_high_water > 0);
         try testing.expect(exec.slot_states[0].mtp.?.chained_scratch_high_water <= exec.planned_drafter_chained_scratch);
+    }
+
+    // ── Part C: the startup timing gives a time to every number of drafts and leaves the slot empty;
+    //    served sparse rounds then change the sparse times only. ──
+    {
+        exec.resetSlotState(0);
+        try testing.expect(exec.mtpRoundLadderAt(0) == null);
+        exec.calibrateMtpRounds(0, &ple_nh);
+        const startup = exec.mtpRoundLadderAt(0).?;
+        try testing.expectEqual(DRAFTS, startup.block);
+        try testing.expect(std.math.isFinite(startup.plain));
+        for (startup.drafts[1 .. DRAFTS + 1]) |ms| try testing.expect(std.math.isFinite(ms) and ms > 0);
+        try testing.expectEqual(@as(u32, 0), exec.slot_states[0].kv_pos);
+
+        for (0..50) |_| exec.observeMtpRound(2051, 3, startup.drafts[3] * 1.2);
+        try testing.expect(exec.mtpRoundLadderAt(2051).?.drafts[3] > startup.drafts[3] * 1.15);
+        try testing.expectEqual(startup, exec.mtpRoundLadderAt(2050).?);
     }
 
     const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;

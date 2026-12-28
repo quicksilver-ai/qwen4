@@ -585,3 +585,199 @@ test "oq4e gdn/attn/lm reference: Q6-G64 LM head direct F32 matches stock bits, 
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
+
+test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 0-ULP (F32 gate)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(192 * 1024 * 1024);
+    defer arena.deinit();
+
+    const g: weights.GdnTensorBlock = .{
+        .in_proj_qkv = try affine(&arena, fx.gdn.in_qkv),
+        .in_proj_z = try affine(&arena, fx.gdn.in_z),
+        .in_proj_a = try affine(&arena, fx.gdn.in_a),
+        .in_proj_b = try affine(&arena, fx.gdn.in_b),
+        .out_proj = try affine(&arena, fx.gdn.out_proj),
+        .conv1d_w = blk: {
+            const t = try arena.allocTensor(&.{ fx.GDN_C, 4 }, .bfloat16);
+            fx.gdn.convW(t.hostSlice(u16).?[0 .. fx.GDN_C * 4]);
+            break :blk t;
+        },
+        .a_log = try arena.allocTensor(&.{fx.GDN_HV}, .float32),
+        .a_log_bf16 = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_HV}, .bfloat16);
+            fx.gdn.aLog(t.hostSlice(u16).?[0..fx.GDN_HV]);
+            break :blk t;
+        },
+        .dt_bias = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_HV}, .bfloat16);
+            fx.gdn.dtBias(t.hostSlice(u16).?[0..fx.GDN_HV]);
+            break :blk t;
+        },
+        .norm_w = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_DV}, .bfloat16);
+            fx.gdn.normW(t.hostSlice(u16).?[0..fx.GDN_DV]);
+            break :blk t;
+        },
+    };
+
+    // Prewarm the exact M=1 and M=4 FC PSOs for `out_proj` used on the served path.
+    _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 1, fx.H, fx.GDN_HV * fx.GDN_DV);
+    _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 4, fx.H, fx.GDN_HV * fx.GDN_DV);
+
+    const x_full = try arena.allocTensor(&.{ fx.ROWS, fx.H }, .bfloat16);
+    fx.gdn.input(x_full.hostSlice(u16).?[0 .. fx.ROWS * fx.H]);
+    const x1 = firstRows(x_full, 1);
+
+    const conv_io = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const conv_alt = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const conv_inplace = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const conv_next_buf = try arena.allocTensor(&.{ 1, 3, fx.GDN_C }, .bfloat16);
+    const state_io = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    const state_alt = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    const state_inplace = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    const qkv_buf = try arena.allocTensor(&.{ 4, fx.GDN_C }, .bfloat16);
+    const z_buf = try arena.allocTensor(&.{ 4, fx.GDN_HV * fx.GDN_DV }, .bfloat16);
+    const b_buf = try arena.allocTensor(&.{ 4, fx.GDN_HV }, .bfloat16);
+    const a_buf = try arena.allocTensor(&.{ 4, fx.GDN_HV }, .bfloat16);
+    const gated_buf = try arena.allocTensor(&.{ 4, fx.GDN_HV * fx.GDN_DV }, .bfloat16);
+    const out_alt = try arena.allocTensor(&.{ 1, fx.H }, .bfloat16);
+    const out_inplace = try arena.allocTensor(&.{ 1, fx.H }, .bfloat16);
+
+    fx.gdn.convState0(conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    fx.gdn.state0(state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    @memcpy(conv_inplace.hostSlice(u16).?[0 .. 3 * fx.GDN_C], conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    @memcpy(state_inplace.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK], state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    const orig_conv_sha = sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    const orig_state_sha = sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    @memset(conv_alt.hostSlice(u16).?, 0x7fc0);
+    @memset(state_alt.hostSlice(f32).?, std.math.nan(f32));
+
+    // 1. M=1 ping-pong (zero `copyStrided`) vs in-place `copyStrided` (Batch 16 F32 gate).
+    const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc,
+            x1,
+            g,
+            conv_io,
+            state_io,
+            .{
+                .qkv = firstRows(qkv_buf, 1),
+                .z = firstRows(z_buf, 1),
+                .b = firstRows(b_buf, 1),
+                .a = firstRows(a_buf, 1),
+                .conv_next = conv_next_buf,
+                .gated = firstRows(gated_buf, 1),
+                .conv_out_alt = conv_alt,
+                .state_out_alt = state_alt,
+            },
+            out_alt,
+            fx.EPS,
+        );
+        enc.memoryBarrierBuffers();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc,
+            x1,
+            g,
+            conv_inplace,
+            state_inplace,
+            .{
+                .qkv = firstRows(qkv_buf, 1),
+                .z = firstRows(z_buf, 1),
+                .b = firstRows(b_buf, 1),
+                .a = firstRows(a_buf, 1),
+                .conv_next = conv_next_buf,
+                .gated = firstRows(gated_buf, 1),
+            },
+            out_inplace,
+            fx.EPS,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+
+    // 0-ULP match: ping-pong vs in-place (output, conv state, F32 recurrent state); conv also matches stock fixture.
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(out_alt.hostSlice(u16).?[0..fx.H], out_inplace.hostSlice(u16).?[0..fx.H]));
+    const c_alt_sha = sha256Of(u16, conv_alt.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    const s_alt_sha = sha256Of(f32, state_alt.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    try std.testing.expectEqualSlices(u8, &c_alt_sha, &sha256Of(u16, conv_inplace.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
+    try std.testing.expectEqualSlices(u8, &s_alt_sha, &sha256Of(f32, state_inplace.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+    try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(0), &c_alt_sha);
+
+    // Live `conv_io` / `state_io` were NEVER mutated (ping-pong skips copyStrided & writes only alt!).
+    try std.testing.expectEqualSlices(u8, &orig_conv_sha, &sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
+    try std.testing.expectEqualSlices(u8, &orig_state_sha, &sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+
+    // 2. Ping-pong at M=4 (batch/verify width): alt write vs in-place `copyStrided` -> 0-ULP (F32 gate).
+    {
+        const out_m4_alt = try arena.allocTensor(&.{ 4, fx.H }, .bfloat16);
+        const out_m4_inplace = try arena.allocTensor(&.{ 4, fx.H }, .bfloat16);
+        @memcpy(conv_inplace.hostSlice(u16).?[0 .. 3 * fx.GDN_C], conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+        @memcpy(state_inplace.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK], state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+        @memset(conv_alt.hostSlice(u16).?, 0x7fc0);
+        @memset(state_alt.hostSlice(f32).?, std.math.nan(f32));
+        var cb4 = try ctx.beginCommandBuffer(true);
+        var enc4 = try cb4.beginCompute();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc4,
+            firstRows(x_full, 4),
+            g,
+            conv_io,
+            state_io,
+            .{
+                .qkv = qkv_buf,
+                .z = z_buf,
+                .b = b_buf,
+                .a = a_buf,
+                .conv_next = conv_next_buf,
+                .gated = gated_buf,
+                .conv_out_alt = conv_alt,
+                .state_out_alt = state_alt,
+            },
+            out_m4_alt,
+            fx.EPS,
+        );
+        enc4.memoryBarrierBuffers();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
+            &enc4,
+            firstRows(x_full, 4),
+            g,
+            conv_inplace,
+            state_inplace,
+            .{
+                .qkv = qkv_buf,
+                .z = z_buf,
+                .b = b_buf,
+                .a = a_buf,
+                .conv_next = conv_next_buf,
+                .gated = gated_buf,
+            },
+            out_m4_inplace,
+            fx.EPS,
+        );
+        enc4.end();
+        _ = try cb4.commitAndWait();
+        try std.testing.expectEqual(@as(usize, 0), fx.differing(out_m4_alt.hostSlice(u16).?[0 .. 4 * fx.H], out_m4_inplace.hostSlice(u16).?[0 .. 4 * fx.H]));
+        const c4_alt_sha = sha256Of(u16, conv_alt.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+        const s4_alt_sha = sha256Of(f32, state_alt.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+        try std.testing.expectEqualSlices(u8, &c4_alt_sha, &sha256Of(u16, conv_inplace.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
+        try std.testing.expectEqualSlices(u8, &s4_alt_sha, &sha256Of(f32, state_inplace.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+        try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(3), &c4_alt_sha);
+        try std.testing.expectEqualSlices(u8, &orig_conv_sha, &sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
+        try std.testing.expectEqualSlices(u8, &orig_state_sha, &sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+    }
+}
