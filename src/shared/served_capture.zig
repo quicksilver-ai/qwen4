@@ -1165,6 +1165,23 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 
         var weights = try buildSyntheticWeights(allocator, &w_arena, cfg, v);
         defer weights.deinit();
+        const df2_cap_cfg: drafter_dflash2.DFlash2Config = .{
+            .hidden_size = 2048,
+            .vocab_size = cfg.vocab_size,
+            .num_hidden_layers = 1,
+            .num_attention_heads = 16,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .intermediate_size = 6144,
+            .sliding_window = 2048,
+            .block_size = 8,
+            .mask_token_id = 248077,
+            .num_target_layers = 5,
+            .conv_kernel_size = 2,
+            .conv_group_size = 16,
+        };
+        const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, v.active_route, 2048);
+        const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, v.active_route, drafter_dflash2.MAX_BLOCK_SIZE);
         const scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
             cfg,
             v.active_route,
@@ -1180,8 +1197,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             true,
             ple_nh.n_heads,
             forward_dataflow.FastWeightCaps.fromWeights(&weights, true),
-            0,
-            0,
+            df2_standalone_bytes,
+            df2_chained_bytes,
             v.prefill_router,
         );
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));

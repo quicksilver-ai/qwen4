@@ -622,39 +622,13 @@ pub const QuickDraftSession = struct {
         max_emit_tokens: ?usize,
     ) quickdraft.VerifyError!VerifiedRound {
         if (packed_round.len == 0 or packed_round.len > MAX_VERIFY_TOKENS) return quickdraft.VerifyError.InvalidShape;
-        if (target_argmax.len < packed_round.len) return quickdraft.VerifyError.InvalidShape;
-
-        var tgt_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
-        for (0..packed_round.len) |i| tgt_i32[i] = @intCast(target_argmax[i]);
-
-        var eos_buf: [64]i32 = @splat(0);
-        const n_eos = @min(eos_tokens.len, eos_buf.len);
-        for (0..n_eos) |i| eos_buf[i] = @intCast(eos_tokens[i]);
-
-        const vr = try quickdraft.verifyGreedyWithOptions(
+        return verifyTreeGreedyCore(
             &packed_round.tree,
-            tgt_i32[0..packed_round.len],
-            .{
-                .eos_tokens = eos_buf[0..n_eos],
-                .max_emit_tokens = max_emit_tokens,
-            },
+            packed_round.tokens_u32[0..packed_round.len],
+            target_argmax,
+            eos_tokens,
+            max_emit_tokens,
         );
-        var out: VerifiedRound = .{
-            .raw = vr,
-            .accepted = @intCast(vr.draftAcceptedCount()),
-            .k_commit = @intCast(vr.kvCommitLen()),
-            .bonus_token = @intCast(vr.bonus_token),
-            .stopped_on_eos = vr.stopped_on_eos,
-            .emitted_len = vr.emitted_len,
-        };
-        for (vr.acceptedNodes(), 0..) |node_idx, i| {
-            out.accepted_path[i] = node_idx;
-            out.committed_tokens[i] = packed_round.tokens_u32[node_idx];
-        }
-        for (0..vr.emitted_len) |i| {
-            out.emitted[i] = @intCast(vr.emitted_tokens[i]);
-        }
-        return out;
     }
 
     /// Commits a verified round inside `quickdraft.BatchDraftPool` (`packed(round) -> ready|finished`)
@@ -763,6 +737,53 @@ test "spec_decode: QuickDraftSession drives quickdraft BatchDraftPool + MtpContr
     }
 }
 
+/// Single private helper converting host `u32` argmax/EOS slices into `quickdraft.verifyGreedyWithOptions`
+/// and building `VerifiedRound`, shared by `QuickDraftSession.verifyGreedy` and `verifyLinearGreedy`.
+fn verifyTreeGreedyCore(
+    tree: *const quickdraft.TreeDraft,
+    node_tokens_u32: []const u32,
+    target_argmax: []const u32,
+    eos_tokens: []const u32,
+    max_emit_tokens: ?usize,
+) quickdraft.VerifyError!VerifiedRound {
+    const m_len = node_tokens_u32.len;
+    if (m_len == 0 or m_len > MAX_VERIFY_TOKENS or target_argmax.len < m_len) {
+        return quickdraft.VerifyError.InvalidShape;
+    }
+
+    var tgt_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
+    for (0..m_len) |i| tgt_i32[i] = @intCast(target_argmax[i]);
+
+    var eos_buf: [64]i32 = @splat(0);
+    const n_eos = @min(eos_tokens.len, eos_buf.len);
+    for (0..n_eos) |i| eos_buf[i] = @intCast(eos_tokens[i]);
+
+    const vr = try quickdraft.verifyGreedyWithOptions(
+        tree,
+        tgt_i32[0..m_len],
+        .{
+            .eos_tokens = eos_buf[0..n_eos],
+            .max_emit_tokens = max_emit_tokens,
+        },
+    );
+    var out: VerifiedRound = .{
+        .raw = vr,
+        .accepted = @intCast(vr.draftAcceptedCount()),
+        .k_commit = @intCast(vr.kvCommitLen()),
+        .bonus_token = @intCast(vr.bonus_token),
+        .stopped_on_eos = vr.stopped_on_eos,
+        .emitted_len = vr.emitted_len,
+    };
+    for (vr.acceptedNodes(), 0..) |node_idx, i| {
+        out.accepted_path[i] = node_idx;
+        out.committed_tokens[i] = node_tokens_u32[node_idx];
+    }
+    for (0..vr.emitted_len) |i| {
+        out.emitted[i] = @intCast(vr.emitted_tokens[i]);
+    }
+    return out;
+}
+
 /// Single-owner stateless linear greedy verification wrapping `quickdraft.verifyGreedyWithOptions`.
 /// Used by `MetalExecutor` (to check host vs GPU verdict agreement before keeping a lazy draft)
 /// and tests, ensuring one owner for the greedy accept/EOS/bonus rule.
@@ -777,37 +798,15 @@ pub fn verifyLinearGreedy(
         return quickdraft.VerifyError.InvalidShape;
     }
     var d_i32: [MAX_DRAFT_TOKENS]i32 = @splat(0);
-    for (draft_tokens, 0..) |t, i| d_i32[i] = @intCast(t);
+    var node_u32: [MAX_VERIFY_TOKENS]u32 = @splat(0);
+    node_u32[0] = root_token;
+    for (draft_tokens, 0..) |t, i| {
+        d_i32[i] = @intCast(t);
+        node_u32[1 + i] = t;
+    }
     const tree = quickdraft.TreeDraft.fromLinearDraft(@intCast(root_token), d_i32[0..draft_tokens.len]) catch
         return quickdraft.VerifyError.InvalidShape;
-
-    var tgt_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
-    for (0..m_len) |i| tgt_i32[i] = @intCast(target_argmax[i]);
-    var eos_buf: [64]i32 = @splat(0);
-    const n_eos = @min(eos_tokens.len, eos_buf.len);
-    for (0..n_eos) |i| eos_buf[i] = @intCast(eos_tokens[i]);
-
-    const vr = try quickdraft.verifyGreedyWithOptions(
-        &tree,
-        tgt_i32[0..m_len],
-        .{ .eos_tokens = eos_buf[0..n_eos] },
-    );
-    var out: VerifiedRound = .{
-        .raw = vr,
-        .accepted = @intCast(vr.draftAcceptedCount()),
-        .k_commit = @intCast(vr.kvCommitLen()),
-        .bonus_token = @intCast(vr.bonus_token),
-        .stopped_on_eos = vr.stopped_on_eos,
-        .emitted_len = vr.emitted_len,
-    };
-    for (vr.acceptedNodes(), 0..) |node_idx, i| {
-        out.accepted_path[i] = node_idx;
-        out.committed_tokens[i] = if (node_idx == 0) root_token else draft_tokens[node_idx - 1];
-    }
-    for (0..vr.emitted_len) |i| {
-        out.emitted[i] = @intCast(vr.emitted_tokens[i]);
-    }
-    return out;
+    return verifyTreeGreedyCore(&tree, node_u32[0..m_len], target_argmax, eos_tokens, null);
 }
 
 test "spec_decode: DFlash2TapSpec capturesLayer honors layer_shift (+1 default vs 0)" {

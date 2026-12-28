@@ -601,6 +601,11 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 _ = try cb_r.commitAndWait();
 
                 try exec.scratch_arena.reset();
+                // Poison target pool blocks (`nb0..nb0+2`) before `encodeMtpCommitFromLazy` so a skipped
+                // block copy cannot be masked by matching bits from the previous `k_commit` iteration.
+                const pool_s0 = sl0.mtp.?.qsa_k_pool.hostSlice(u16).?;
+                const poison_end = @min((nb0 + 2) * qsa_hd, pool_s0.len);
+                if (nb0 * qsa_hd < poison_end) @memset(pool_s0[nb0 * qsa_hd .. poison_end], 0x7fc0);
                 const offs_l = try exec.scratch_arena.allocTensor(&.{4}, .int32);
                 var sc_l = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec.scratch_arena);
                 var cb_l = try exec.ctx.beginCommandBuffer(false);
@@ -1042,6 +1047,11 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 4,
                 logits_r0,
             );
+            var active_toks: [5]u32 = .{ cur_root, d0[0], d0[1], d0[2], d0[3] };
+            const verd = try greedyVerify(&active_toks, &a0, &eos_ids);
+            const k_commit = verd.accepted + 1;
+            const next_root = verd.bonus;
+
             try d_gated.commitAsyncFinal();
             exec.pending_mtp_lazy = .{
                 .slot = 0,
@@ -1051,6 +1061,9 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 .d_next = 4,
                 .p0_at_submit = sl0.mtp.?.head_seq_offset,
                 .base_pos_at_submit = vc0.active_kv_pos,
+                .has_expected_verdict = true,
+                .expected_accepted = verd.accepted,
+                .expected_root = next_root,
             };
 
             var returned: std.atomic.Value(bool) = .init(false);
@@ -1065,11 +1078,6 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 returned.store(true, .release);
                 wd_thread.join();
             };
-
-            var active_toks: [5]u32 = .{ cur_root, d0[0], d0[1], d0[2], d0[3] };
-            const verd = try greedyVerify(&active_toks, &a0, &eos_ids);
-            const k_commit = verd.accepted + 1;
-            const next_root = verd.bonus;
 
             const sub_opt = try exec.submitMtpLazyCommitAndNext(
                 0,
@@ -1226,6 +1234,18 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             try testing.expectEqual(@as(u32, 4), r_disc.n_draft);
             try testing.expectEqual(kept_before_disc, exec.mtpLazyStats().kept);
 
+            // (i-b) Missing host expectation (`has_expected_verdict = false`) MUST discard (never keep!).
+            try testing.expect(exec.pending_mtp_lazy != null);
+            exec.pending_mtp_lazy.?.has_expected_verdict = false;
+            const kept_before_noexp = exec.mtpLazyStats().kept;
+            var act_m2b: [5]u32 = .{ bad_root, out_dm[0], out_dm[1], out_dm[2], out_dm[3] };
+            const vm2b = try greedyVerify(&act_m2b, &out_am, &eos_ids);
+            var out_dm2b: [4]u32 = @splat(0);
+            var out_am2b: [5]u32 = @splat(0);
+            const r_noexp = try exec.commitAndDraftVerifyNextMtpLazy(0, vm2b.accepted, act_m2b[0 .. vm2b.accepted + 1], null, vm2b.bonus, 4, &eos_ids, true, &out_dm2b, &out_am2b, &ple_nh, &tel);
+            try testing.expectEqual(@as(u32, 4), r_noexp.n_draft);
+            try testing.expectEqual(kept_before_noexp, exec.mtpLazyStats().kept);
+
             // (ii) Defense-in-depth: corrupt `ctrl[130]` inside `D_N`'s bank while host matches `expected_*` ->
             //      `finishMtpLazyVerify` MUST fail closed with `error.LazyVerdictMismatch`.
             try testing.expect(exec.pending_mtp_lazy != null);
@@ -1233,8 +1253,8 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             _ = try exec.pending_mtp_lazy.?.draft_step.waitSubmitted();
             exec.slot_states[0].mtp_lazy.?.banks[m_bank].ctrl.hostSlice(i32).?[130] ^= 1;
             const kv_before_m = exec.slot_states[0].kv_pos;
-            var act_m3: [5]u32 = .{ bad_root, out_dm[0], out_dm[1], out_dm[2], out_dm[3] };
-            const vm3 = try greedyVerify(&act_m3, &out_am, &eos_ids);
+            var act_m3: [5]u32 = .{ vm2b.bonus, out_dm2b[0], out_dm2b[1], out_dm2b[2], out_dm2b[3] };
+            const vm3 = try greedyVerify(&act_m3, &out_am2b, &eos_ids);
             var out_dm3: [4]u32 = @splat(0);
             var out_am3: [5]u32 = @splat(0);
             try testing.expectError(

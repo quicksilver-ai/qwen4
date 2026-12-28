@@ -1160,10 +1160,14 @@ pub fn buildSlotStatesWithSink(
             kt.* = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
         }
         var ple_cs: ?qs.Tensor = null;
+        var ple_cs_alt: ?qs.Tensor = null;
         if (spec.has_ple_layer) {
             const pcs = try sink.allocTensor(&.{ 1, @intCast(spec.ple_state_len), @intCast(spec.ple_c_tot) }, .bfloat16);
             if (!sink.isPlan()) @memset(pcs.hostSlice(u16).?, 0);
             ple_cs = pcs;
+            const pcs_alt = try sink.allocTensor(&.{ 1, @intCast(spec.ple_state_len), @intCast(spec.ple_c_tot) }, .bfloat16);
+            if (!sink.isPlan()) @memset(pcs_alt.hostSlice(u16).?, 0);
+            ple_cs_alt = pcs_alt;
         }
         const logits_t = try sink.allocTensor(&.{ @intCast(MAX_STEP_TOKENS), @intCast(spec.vocab_size) }, .float32);
         if (!sink.isPlan()) @memset(logits_t.hostSlice(f32).?, 0.0);
@@ -1399,6 +1403,8 @@ pub fn buildSlotStatesWithSink(
             .qsa_k_tail_lens = qsa_tail_lens,
             .qsa_nb_cached = qsa_nb_arr,
             .ple_conv_state = ple_cs,
+            .ple_conv_state_alt = ple_cs_alt,
+            .ple_conv_buf_idx = 0,
             .ple_conv_valid = false,
             .ple_prev_toks = @splat(0),
             .ple_prev_valid = false,
@@ -1935,6 +1941,13 @@ pub const MetalExecutor = struct {
     dflash2_slots: []drafter_dflash2.DFlash2SlotState = &.{},
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
+    /// Per-executor env snapshots populated ONCE in `MetalExecutor.init()` (null on struct-literal
+    /// test executors, which fall back to live env parsing so tests that mutate env vars work).
+    dflash2_selector_cfg: ?drafter_dflash2.SelectorConfig = null,
+    dflash2_max_draft: ?u32 = null,
+    hint4l_thresholds: ?forward_dataflow.Hint4lThresholds = null,
+    verify_profile_enabled: bool = false,
+    commit_profile_mode: CommitProfileMode = .off,
     slot_states: []SlotGpuState,
     /// Single owner of load-time FC prewarm state for this executor's `ctx.pipelines` (`qwen4#208`).
     /// Set once after `warmModelFixedFcPipelines` completes on Metal; every served dispatcher
@@ -3301,6 +3314,11 @@ pub const MetalExecutor = struct {
             .dflash2_slots = dflash2_slots,
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
+            .dflash2_selector_cfg = drafter_dflash2.configuredSelector(),
+            .dflash2_max_draft = if (dflash2_opt) |dw| drafter_dflash2.configuredMaxDraft(dw.config.draftCount()) else null,
+            .hint4l_thresholds = forward_dataflow.Hint4lThresholds.fromEnv(),
+            .verify_profile_enabled = readVerifyProfileEnabled(),
+            .commit_profile_mode = readCommitProfileMode(),
             .slot_states = slot_states,
             .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
             .last_runtime_compile_count = rt_after_init,
@@ -3363,7 +3381,7 @@ pub const MetalExecutor = struct {
         const df2_tag: []const u8 = if (dflash2_opt) |dw|
             std.fmt.bufPrint(&df2_tag_buf, "dflash2(L={d},W={d},q4={},tap={s},shift={d},mb={d:.1})", .{
                 dw.config.num_hidden_layers,
-                drafter_dflash2.configuredMaxDraft(dw.config.draftCount()) + 1,
+                (exec.dflash2_max_draft orelse drafter_dflash2.configuredMaxDraft(dw.config.draftCount())) + 1,
                 dw.quantized_q4,
                 @tagName(df2_tap_mode),
                 df2_layer_shift,
@@ -3544,6 +3562,7 @@ pub const MetalExecutor = struct {
         // zero-fill avoids multi-millisecond host memset stalls on every request.
         sl.resetQsaCursors();
         if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
+        sl.ple_conv_buf_idx = 0;
         sl.ple_conv_valid = false;
         sl.ple_prev_toks = @splat(0);
         sl.ple_prev_valid = false;
@@ -3945,6 +3964,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             telemetry,
             self.willLogStepTiming(tokens.len),
+            self.hint4l_thresholds,
         );
 
         if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
@@ -4434,10 +4454,12 @@ pub const MetalExecutor = struct {
             sl_view,
             pp,
             ple_ngram,
+            self.hint4l_thresholds,
         );
 
         var step = try gpu_step.StepScope.begin(&self.ctx, plain_scratch);
         step.track_inflight = self.willLogStepTiming(1);
+        step.disable_async_flush = true;
         errdefer step.abort();
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
@@ -4777,9 +4799,13 @@ pub const MetalExecutor = struct {
     /// Configured speculative draft depth (`0` = OFF by default on non-oQ4e routes; opt-in via
     /// `serve.engine_options.draft_model` or `MLX_SERVE_QWEN4_MTP_DEPTH`; on `routes/oq4e` with
     /// MTP weights loaded, defaults to `OQ4E_MAX_DRAFTS` unless overridden by `MLX_SERVE_QWEN4_MTP_DEPTH`).
+    fn dflash2SelectorConfig(self: *const MetalExecutor) drafter_dflash2.SelectorConfig {
+        return self.dflash2_selector_cfg orelse drafter_dflash2.configuredSelector();
+    }
+
     pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
         if (!self.verify_ready) return 0;
-        if (self.dflash2) |dw| return drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
+        if (self.dflash2) |dw| return self.dflash2_max_draft orelse drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
         if (self.weights.mtp == null) return 0;
         return configuredMtpDepthForRoute(self.active_route);
     }
@@ -5166,7 +5192,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.prepareForwardStep(
+        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -5175,10 +5201,13 @@ pub const MetalExecutor = struct {
             .tree_verify,
             null,
             dev_in,
+            null,
             sl,
             true,
             null,
+            null,
             ple_ngram,
+            self.hint4l_thresholds,
         );
 
         // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
@@ -5445,7 +5474,8 @@ pub const MetalExecutor = struct {
             step.enc.memoryBarrierBuffers();
         }
 
-        try drafter_dflash2.encodeDraftSelector(
+        const sel_cfg = self.dflash2SelectorConfig();
+        try drafter_dflash2.encodeDraftSelectorWithConfig(
             self.ctx.dev,
             self.fcCache(),
             &step.enc,
@@ -5462,6 +5492,7 @@ pub const MetalExecutor = struct {
             out_cands_i32,
             out_probs_f32,
             nonfinite_flag,
+            sel_cfg,
         );
         if (draft_sc.high_water > self.scratch_arena.offset) {
             self.scratch_arena.offset = draft_sc.high_water;
@@ -5484,7 +5515,6 @@ pub const MetalExecutor = struct {
             ds.pending_append_first_pos = 0;
         }
 
-        const sel_cfg = drafter_dflash2.configuredSelector();
         var eff_budget = sel_cfg.budget;
         eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(max_draft_clamped + 1)));
         eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
@@ -5681,12 +5711,11 @@ pub const MetalExecutor = struct {
             null,
             cached_ple_opt,
             ple_ngram,
+            self.hint4l_thresholds,
         );
 
         const do_verify_prof = blk_vp: {
-            const raw = std.c.getenv("MLX_SERVE_QWEN4_VERIFY_PROFILE") orelse break :blk_vp false;
-            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk_vp false;
+            if (!self.verify_profile_enabled) break :blk_vp false;
             const c = self.verify_profile_calls;
             self.verify_profile_calls +%= 1;
             break :blk_vp (c >= 3 and c < 13);
@@ -6202,7 +6231,7 @@ pub const MetalExecutor = struct {
         vc: *const spec_decode.VerifyCaptureState,
         k_commit: u32,
     ) ExecutorError!bool {
-        const pcs = sl.ple_conv_state orelse return false;
+        const pcs = sl.activePleConvState() orelse return false;
         const pcat = vc.ple_conv_cat orelse return false;
         const state_len: usize = @intCast(pcs.shape[1]);
         const c_tot: usize = @intCast(pcs.shape[2]);
@@ -6381,7 +6410,7 @@ pub const MetalExecutor = struct {
         // Any divergence (e.g. caller truncation or different root) discards `D_N` before keeping.
         const matches_pending: bool = if (self.pending_mtp_lazy) |p|
             (p.slot == slot and p.base_pos_at_submit == base_pos and p.p0_at_submit == ms_live.head_seq_offset and p.d_next == cap and
-                (!p.has_expected_verdict or (p.expected_accepted == accepted and p.expected_root == next_root_token)))
+                p.has_expected_verdict and p.expected_accepted == accepted and p.expected_root == next_root_token)
         else
             false;
 
@@ -6447,7 +6476,7 @@ pub const MetalExecutor = struct {
         try verify_arena.reset();
         cur_bank.verify_nonfinite.hostSlice(u32).?[0] = 0;
 
-        const ple_conv_will_commit = (sl.ple_conv_state != null and vc.ple_conv_cat != null);
+        const ple_conv_will_commit = (sl.activePleConvState() != null and vc.ple_conv_cat != null);
 
         // Stage tiny host buffers in `verify_arena` BEFORE opening the CommandBuffer.
         const max_offs: i32 = @intCast(@max((k_commit + ratio) / ratio + 1, 2));
@@ -6516,7 +6545,7 @@ pub const MetalExecutor = struct {
             .ids_i32 = verify_ids_view,
             .ple_prev_hist = ple_prev_hist_opt,
         };
-        const prep = try forward_dataflow.prepareForwardStep(
+        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             dev,
             verify_arena,
             &self.weights,
@@ -6525,10 +6554,13 @@ pub const MetalExecutor = struct {
             .tree_verify,
             null,
             dev_in,
+            null,
             &preview_sl,
             true,
             null,
+            null,
             ple_ngram,
+            self.hint4l_thresholds,
         );
 
         // ── Encode `C_N` (+ `D_0` on bootstrap) + `V_{N+1}` into `verify_arena` ──
@@ -7064,9 +7096,15 @@ pub const MetalExecutor = struct {
         out_verify_argmax: []u32,
     };
 
-    const CommitProfileMode = enum { off, summary, phases };
+    pub const CommitProfileMode = enum { off, summary, phases };
 
-    fn commitProfileMode() CommitProfileMode {
+    fn readVerifyProfileEnabled() bool {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_VERIFY_PROFILE") orelse return false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        return s.len > 0 and !std.mem.eql(u8, s, "0");
+    }
+
+    fn readCommitProfileMode() CommitProfileMode {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_COMMIT_PROFILE") orelse return .off;
         const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         if (val.len == 0 or std.mem.eql(u8, val, "0")) return .off;
@@ -7127,7 +7165,7 @@ pub const MetalExecutor = struct {
         if (self.dflash2 != null and slot < self.dflash2_slots.len and self.dflash2_slots[slot].pending_append_rows > 0) {
             try self.flushPendingDFlash2AppendSync(slot);
         }
-        const prof_mode = commitProfileMode();
+        const prof_mode = self.commit_profile_mode;
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
 
@@ -7161,7 +7199,7 @@ pub const MetalExecutor = struct {
         }
         var ple_rows_t_opt: ?qs.Tensor = null;
         if (!is_seq_prefix) {
-            if (sl.ple_conv_state) |pcs| {
+            if (sl.activePleConvState()) |pcs| {
                 if (vc.ple_conv_cat != null) {
                     const state_len: usize = @intCast(pcs.shape[1]);
                     const ple_rows_t = try scratch.allocTensor(&.{@intCast(state_len)}, .int32);
@@ -7243,7 +7281,7 @@ pub const MetalExecutor = struct {
             if (rem > 0) any_qsa_rem = true;
             n_full += 1;
         }
-        const ple_conv_will_commit = (sl.ple_conv_state != null and vc.ple_conv_cat != null);
+        const ple_conv_will_commit = (sl.activePleConvState() != null and vc.ple_conv_cat != null);
 
         var staged_next_opt: ?StagedNextDraft = null;
         var staged_next_mtp_opt: ?StagedNextMtpDraft = null;
@@ -7423,7 +7461,7 @@ pub const MetalExecutor = struct {
                                 .ids_i32 = dh.draft_ids_gpu,
                                 .ple_prev_hist = ple_prev_hist_opt,
                             };
-                            const prep = try forward_dataflow.prepareForwardStep(
+                            const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
                                 dev,
                                 scratch,
                                 &self.weights,
@@ -7432,10 +7470,13 @@ pub const MetalExecutor = struct {
                                 .tree_verify,
                                 null,
                                 dev_in,
+                                null,
                                 &preview_sl,
                                 true,
                                 null,
+                                null,
                                 ple_ngram,
+                                self.hint4l_thresholds,
                             );
                             staged_next_mtp_verify_opt = .{
                                 .n_draft = cap,
@@ -7588,7 +7629,7 @@ pub const MetalExecutor = struct {
         var ple_conv_committed = false;
         if (is_seq_prefix) {
             ple_conv_committed = try encodeCommitPleConvSeq(dev, pcache, enc, sl, vc, k_commit);
-        } else if (sl.ple_conv_state) |pcs| {
+        } else if (sl.activePleConvState()) |pcs| {
             if (vc.ple_conv_cat) |pcat| {
                 const state_len: usize = @intCast(pcs.shape[1]);
                 const c_tot: usize = @intCast(pcs.shape[2]);
@@ -7871,6 +7912,7 @@ pub const MetalExecutor = struct {
             }
             sc_cur.rewind(post_stage_off);
             const dw = &self.dflash2.?;
+            const sel_cfg = self.dflash2SelectorConfig();
             if (prof_mode == .phases) {
                 const h_dim_i: i32 = @intCast(dw.config.hidden_size);
                 const normed_out = try sc_cur.allocTensor(&.{ @intCast(sn.q_len), h_dim_i }, .bfloat16);
@@ -7891,7 +7933,7 @@ pub const MetalExecutor = struct {
                 );
                 try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_5l, true);
                 enc = &step.enc;
-                try drafter_dflash2.encodeDraftSelectorHead(
+                try drafter_dflash2.encodeDraftSelectorHeadWithConfig(
                     dev,
                     fc_cache,
                     enc,
@@ -7905,9 +7947,10 @@ pub const MetalExecutor = struct {
                     sn.out_cands_i32,
                     sn.out_probs_f32,
                     sn.nonfinite_flag,
+                    sel_cfg,
                 );
             } else {
-                try drafter_dflash2.encodeDraftSelector(
+                try drafter_dflash2.encodeDraftSelectorWithConfig(
                     dev,
                     fc_cache,
                     enc,
@@ -7924,6 +7967,7 @@ pub const MetalExecutor = struct {
                     sn.out_cands_i32,
                     sn.out_probs_f32,
                     sn.nonfinite_flag,
+                    sel_cfg,
                 );
             }
         } else if (staged_next_mtp_opt) |sm| {
@@ -8138,7 +8182,7 @@ pub const MetalExecutor = struct {
         if (next_draft_opt) |nd| switch (nd) {
             .dflash2_tree => |dt| {
                 if (staged_next_opt) |sn| {
-                    const sel_cfg = drafter_dflash2.configuredSelector();
+                    const sel_cfg = self.dflash2SelectorConfig();
                     var eff_budget = sel_cfg.budget;
                     eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(sn.max_draft_clamped + 1)));
                     eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
