@@ -52,8 +52,23 @@ pub const SUPPORTED_PLE_NGRAM_SIZE: u32 = 3;
 pub const SUPPORTED_PLE_HEADS_PER_NGRAM: u32 = 8;
 pub const SUPPORTED_PLE_HEAD_DIM: u32 = 128;
 pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
+/// Built-in RoPE base frequency inside Wave 1B `k_qsa_qk_rope_kv16` (`gfx1151`).
+pub const WAVE1_QK_ROPE_THETA: f32 = 10_000_000.0;
 /// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
 pub const EINFO_BYTES: u64 = 65_536;
+
+/// Single-owner predicate for Wave 1 (`ROCm/plasm` `63fd4bb`) FP16-WMMA prefill + F16 KV cache.
+/// Enabled on verified `gfx1151` (Strix Halo) only; `gfx1201` keeps legacy `c512` F32-KV kernels
+/// until verified live on RDNA 4 hardware.
+pub fn usesWave1Prefill(chip: TargetChip) bool {
+    return chip == .gfx1151;
+}
+
+/// Fail-closed check that `cfg.rope_theta` matches the built-in `1e7` frequency of
+/// `k_qsa_qk_rope_kv16` before `gfx1151` Wave 1 QSA KV16 execution is selected.
+pub fn isWave1RopeThetaSupported(rope_theta: f32) bool {
+    return rope_theta == WAVE1_QK_ROPE_THETA;
+}
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
@@ -118,7 +133,7 @@ pub const RdnaSlotLayout = struct {
     total_bytes: u64,
 };
 
-pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLayout {
+pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, context_window: u32) RdnaSlotLayout {
     const ctx: u64 = @max(context_window, 1);
     const hidden: u64 = @max(cfg.hidden_size, 256);
     const kv_heads: u64 = @max(cfg.num_key_value_heads, 1);
@@ -132,7 +147,12 @@ pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLa
         if (cfg.isPleLayer(@intCast(l))) n_ple += 1;
     }
 
-    const one_kv_plane = ctx * kv_heads * head_dim * @sizeOf(f32);
+    // Wave 1B `QSA_KV_F16` on `gfx1151`: F16 KV cache padded up to whole 4-token blocks
+    // (`ceil4(ctx)`) so `pf_qsa_fattn_kv16` mode 1 can always read whole 4-token blocks safely.
+    // `gfx1201` keeps F32 KV cache until verified live on RDNA 4 hardware.
+    const kv_elem_bytes: u64 = if (usesWave1Prefill(chip)) @sizeOf(u16) else @sizeOf(f32);
+    const kv_rows: u64 = if (usesWave1Prefill(chip)) alignUp(ctx, QSA_POOL_STRIDE) else ctx;
+    const one_kv_plane = kv_rows * kv_heads * head_dim * kv_elem_bytes;
     const per_slot_kv = alignUp(@as(u64, n_full) * 2 * one_kv_plane, 4096);
     const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
     const one_qsa_ik = ctx * 128 * @sizeOf(f32);
@@ -177,6 +197,11 @@ pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLa
         .dflash2_bytes = per_slot_df,
         .total_bytes = total,
     };
+}
+
+/// Chip-agnostic conservative per-slot layout (upper bound using F32 KV cache for route summary).
+pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLayout {
+    return computeRdnaSlotLayoutForChip(.gfx1201, cfg, context_window);
 }
 
 pub const RDNA_KERNEL_GROUPS = [_][]const u8{
@@ -270,13 +295,94 @@ pub const RoleKernelPair = struct {
 
 /// Authoritative fail-closed table mapping `(TargetChip, TensorRole, WeightFormat)` to the exact
 /// AOT HSACO kernel pair `(prefill, decode)` and exact prefill workgroup grid `pf_grid_wg`.
-/// On verified `gfx1151`, Q8_0 batched decode roles route to `k_gemv_q8_b8_exact` (0-ULP
-/// bit-identical to B=1 `k_gemv_q8`, #204). `gfx1201` keeps `k_gemv_q8_b8_{fast,k8192}` and
-/// `k_gemv_q8` until verified live on RDNA 4 hardware.
+/// - On verified `gfx1151` (Strix Halo):
+///   * Prefill routes to Wave 1A `ROCm/plasm` `63fd4bb` FP16-WMMA (`c2048`) kernels (supports
+///     both `Q4_0` and lossless native `Q8_0` dense weights, plus `Q4_K`/`Q5_K`/`IQ4_XS`/`Q6_K`
+///     MoE and `BF16` router/PLE/indexer).
+///   * Decode routes Q8_0 batched roles to `k_gemv_q8_b8_exact` (0-ULP bit-identical to B=1
+///     `k_gemv_q8`, #204).
+/// - On `gfx1201` (R9700): keeps legacy `c512` prefill and F32-KV decode kernels until verified
+///   live on RDNA 4 hardware.
 pub fn resolveRoleKernelForChip(chip: TargetChip, role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
-    const q8_b8_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8_b8_fast";
-    const q8_k8192_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8_b8_k8192";
-    const q8_shexp_dn_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8";
+    if (usesWave1Prefill(chip)) {
+        const q8_b8_dec: [:0]const u8 = "k_gemv_q8_b8_exact";
+        return switch (role) {
+            .hc_dn => switch (fmt) {
+                .q8_0 => .{ .prefill = "pf_gemm_hc_dn_c2048", .decode = q8_b8_dec, .pf_grid_wg = 640 },
+                else => null,
+            },
+            .hc_up => switch (fmt) {
+                .q8_0 => .{ .prefill = "pf_gemm_hc_upmix_c2048", .decode = "k_hc_up_mix_b8", .pf_grid_wg = 4096 },
+                else => null,
+            },
+            .qsa_q, .qsa_k, .qsa_v => switch (fmt) {
+                .q4_0 => .{ .prefill = "pf_gemm_h16_qsa_in_c2048", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 1152 },
+                .q8_0 => .{ .prefill = "pf_gemm_h16_qsa_in_q8_c2048", .decode = q8_b8_dec, .pf_grid_wg = 1152 },
+                else => null,
+            },
+            .qsa_out => switch (fmt) {
+                .q4_0 => .{ .prefill = "pf_gemm_h16_out_c2048", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 256 },
+                .q8_0 => .{ .prefill = "pf_gemm_h16_out_q8_c2048", .decode = q8_b8_dec, .pf_grid_wg = 256 },
+                else => null,
+            },
+            .gdn_in => switch (fmt) {
+                .q4_0 => .{ .prefill = "pf_gemm_h16o_gdn_in_c2048", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 1536 },
+                .q8_0 => .{ .prefill = "pf_gemm_h16o_gdn_in_q8_c2048", .decode = q8_b8_dec, .pf_grid_wg = 1536 },
+                else => null,
+            },
+            .gdn_ba => switch (fmt) {
+                .q8_0 => .{ .prefill = "pf_gemm_ba_c2048", .decode = q8_b8_dec, .pf_grid_wg = 32 },
+                else => null,
+            },
+            .gdn_out => switch (fmt) {
+                .q4_0 => .{ .prefill = "pf_gemm_h16_out_c2048", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 256 },
+                .q8_0 => .{ .prefill = "pf_gemm_h16_out_q8_c2048", .decode = q8_b8_dec, .pf_grid_wg = 256 },
+                else => null,
+            },
+            .indexer_q, .indexer_k => switch (fmt) {
+                .bf16 => .{ .prefill = "pf_gemm_bf16_indexer_c2048", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 640 },
+                else => null,
+            },
+            .ple_key, .ple_val => switch (fmt) {
+                .bf16 => .{ .prefill = "pf_gemm_bf16_ple_c2048", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 10240 },
+                else => null,
+            },
+            .router => switch (fmt) {
+                .bf16 => .{ .prefill = "pf_gemm_bf16_router_c2048", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 256 },
+                .f32 => .{ .prefill = "qs_fusion_gemv_f32_f32", .decode = "qs_fusion_gemv_f32_f32", .pf_grid_wg = 256 },
+                else => null,
+            },
+            .moe_gu => switch (fmt) {
+                .iq4_xs => .{ .prefill = "pf_gemm_moe_hgu_iq4xs_c2048", .decode = "k_moe_gu_iq4xs_b8_sr_q8", .pf_grid_wg = 2048, .pf_moe_tile_list = .tiles_32 },
+                .q4_k => .{ .prefill = "pf_gemm_moe_hgu_q4k_c2048", .decode = "k_moe_gu_q4k_b8_sr_q8", .pf_grid_wg = 2048, .pf_moe_tile_list = .tiles_32 },
+                .q5_k => .{ .prefill = "pf_gemm_moe_hgu_q5k_c2048", .decode = "k_moe_gu_q5k_b8_sr_q8", .pf_grid_wg = 2048, .pf_moe_tile_list = .tiles_16 },
+                else => null,
+            },
+            .moe_dn => switch (fmt) {
+                .q5_k => .{ .prefill = "pf_gemm_moe_hdn_q5k_y16_c2048", .decode = "k_moe_dn_q5k_b8_pipe", .pf_grid_wg = 4096, .pf_moe_tile_list = .tiles_16 },
+                .q6_k => .{ .prefill = "pf_gemm_moe_hdn_q6k_y16_c2048", .decode = "k_moe_dn_q6k_b8_pipe", .pf_grid_wg = 4096, .pf_moe_tile_list = .tiles_16 },
+                else => null,
+            },
+            .shexp_gu => switch (fmt) {
+                .q4_0 => .{ .prefill = "pf_gemm_h16_shexp_gu_c2048", .decode = "k_shexp_gu_q4_0_b8", .pf_grid_wg = 128 },
+                .q8_0 => .{ .prefill = "pf_gemm_h16_shexp_gu_q8_c2048", .decode = q8_b8_dec, .pf_grid_wg = 128 },
+                else => null,
+            },
+            .shexp_dn => switch (fmt) {
+                .q4_0 => .{ .prefill = "pf_gemm_h16a_shexp_dn_c2048", .decode = "k_gemv_q4_0_b8_k512", .pf_grid_wg = 256 },
+                .q8_0 => .{ .prefill = "pf_gemm_h16a_shexp_dn_q8_c2048", .decode = q8_b8_dec, .pf_grid_wg = 256 },
+                else => null,
+            },
+            .lm_head => switch (fmt) {
+                .q4_0 => .{ .prefill = "k_gemv_q4_0_b8_fast", .decode = "k_gemv_q4_0_b8_fast" },
+                .q8_0 => .{ .prefill = q8_b8_dec, .decode = q8_b8_dec },
+                else => null,
+            },
+        };
+    }
+    const q8_b8_dec: [:0]const u8 = "k_gemv_q8_b8_fast";
+    const q8_k8192_dec: [:0]const u8 = "k_gemv_q8_b8_k8192";
+    const q8_shexp_dn_dec: [:0]const u8 = "k_gemv_q8";
     return switch (role) {
         .hc_dn => switch (fmt) {
             .q8_0 => .{ .prefill = "pf_gemm_hc_dn_c512", .decode = q8_k8192_dec, .pf_grid_wg = 80 },

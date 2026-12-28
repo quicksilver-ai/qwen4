@@ -243,6 +243,52 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts 
             .kv_write_pos = 6,
             .eps = 1e-6,
         });
-        try finishClean("contracts_33_to_36", &cb, &enc);
+        _ = try d.encodeMtpOq4ePrepQkDyn(dev, pc, &enc, .{
+            .q_proj = try p.t(&.{ 1, 8192 }, .bfloat16),
+            .k_proj = try p.t(&.{ 1, 512 }, .bfloat16),
+            .v_proj = try p.t(&.{ 1, 512 }, .bfloat16),
+            .q_scale = try p.t(&.{256}, .float32),
+            .k_scale = try p.t(&.{256}, .float32),
+            .inv_freq = try p.t(&.{32}, .float32),
+            .pos_dev = try p.fill(&.{1}, .int32, i32, 7),
+            .queries = try p.t(&.{ 1, 16, 1, 256 }, .bfloat16),
+            .kv_k_cache = try p.t(&.{ 1, 2, 7, 256 }, .bfloat16),
+            .kv_v_cache = try p.t(&.{ 1, 2, 7, 256 }, .bfloat16),
+            .gate_sig = try p.t(&.{ 1, 4096 }, .bfloat16),
+            .rope_pos_delta = 1,
+            .kv_write_pos = 6,
+            .eps = 1e-6,
+        });
+        _ = try d.encodeMtpLazyVerdict(dev, pc, &enc, .{
+            .verify_argmax = try p.fill(&.{5}, .int32, i32, 7),
+            .draft_ids_in = try p.fill(&.{5}, .int32, i32, 7),
+            .verify_nonfinite = try p.t(&.{1}, .uint32),
+            .eos_ids = try p.fill(&.{4}, .uint32, u32, 99),
+            .out_next_draft_ids = try p.t(&.{5}, .int32),
+            .out_ctrl = try p.t(&.{136}, .int32),
+            .out_ancb = try p.t(&.{4}, .uint32),
+            .out_gids = try p.t(&.{4 * 64}, .int32),
+            .out_vflags = try p.t(&.{4 * 64}, .int32),
+            .active_len = 5,
+            .d_next = 4,
+            .p0 = 2055,
+            .pos_base = 1,
+            .n_htail = 3,
+            .n_extra_max = 3,
+            .n_eos = 4,
+            .vocab_size = 128,
+        });
+        _ = try d.encodeQsaQNormRopeDev(dev, pc, &enc, .{
+            .q_in = try p.t(&.{ 4, 128 }, .bfloat16),
+            .norm_w = try p.t(&.{128}, .bfloat16),
+            .pos_dev = try p.fill(&.{1}, .int32, i32, 2059),
+            .q_out = try p.t(&.{ 1, 4, 1, 128 }, .bfloat16),
+            .n_heads = 4,
+            .pos_delta = 2,
+            .rope_dims = 64,
+            .eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+        });
+        try finishClean("contracts_33_to_39", &cb, &enc);
     }
 }

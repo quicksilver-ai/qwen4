@@ -2700,6 +2700,232 @@ pub fn encodeCastBf16ToF16(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+// ── 26. Device-Position oQ4e MTP Q/K Prep + MRoPE + KV Append ────────────────
+
+pub const MtpOq4ePrepQkDynArgs = struct {
+    q_proj: qs.Tensor, // [R, 16 * 2 * 256] bf16
+    k_proj: qs.Tensor, // [R, 2 * 256] bf16
+    v_proj: qs.Tensor, // [R, 2 * 256] bf16
+    q_scale: qs.Tensor, // [256] f32
+    k_scale: qs.Tensor, // [256] f32
+    inv_freq: qs.Tensor, // [32] f32
+    pos_dev: qs.Tensor, // [1] i32 (device-resident base RoPE position)
+    queries: qs.Tensor, // [1, 16, R, 256] bf16
+    kv_k_cache: qs.Tensor, // [1, 2, kv_max_seq, 256] bf16
+    kv_v_cache: qs.Tensor, // [1, 2, kv_max_seq, 256] bf16
+    gate_sig: qs.Tensor, // [R, 16 * 256] bf16
+    rope_pos_delta: u32,
+    kv_write_pos: u32,
+    eps: f32 = 1e-6,
+};
+
+pub fn encodeMtpOq4ePrepQkDyn(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: MtpOq4ePrepQkDynArgs,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.MtpOq4ePrepQkDynArg) = .init(.{
+        .q_proj = args.q_proj.facts(),
+        .k_proj = args.k_proj.facts(),
+        .v_proj = args.v_proj.facts(),
+        .q_scale = args.q_scale.facts(),
+        .k_scale = args.k_scale.facts(),
+        .inv_freq = args.inv_freq.facts(),
+        .pos_dev = args.pos_dev.facts(),
+        .queries = args.queries.facts(),
+        .kv_k_cache = args.kv_k_cache.facts(),
+        .kv_v_cache = args.kv_v_cache.facts(),
+        .gate_sig = args.gate_sig.facts(),
+    });
+    const val = try op_contract.validate(&contracts.MTP_OQ4E_PREP_QK_DYN_CONTRACT, .metal, &facts, .{
+        .rope_pos = args.rope_pos_delta,
+        .kv_write_pos = args.kv_write_pos,
+        .eps = args.eps,
+    });
+    const d = val.dims;
+    const root = graphs.graph_qwen4_mtp_oq4e_prep_qk_dyn_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_mtp_oq4e_prep_qk_dyn_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_mtp_oq4e_prep_qk_dyn_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_mtp_oq4e_prep_qk_dyn_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+
+    const p: graphs.MtpOq4ePrepQkDynParams = .{
+        .q_len = d.rows,
+        .rope_pos = args.rope_pos_delta,
+        .kv_write_pos = args.kv_write_pos,
+        .kv_max_seq = d.kv_max_seq,
+        .eps_bits = @bitCast(args.eps),
+    };
+    const grid = [3]u32{ 18, d.rows, 1 };
+    const tg = [3]u32{ 64, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.q_proj, comptime bufSlot(root, "q_proj"));
+    try enc.setTensorReadOnly(args.k_proj, comptime bufSlot(root, "k_proj"));
+    try enc.setTensorReadOnly(args.v_proj, comptime bufSlot(root, "v_proj"));
+    try enc.setTensorReadOnly(args.q_scale, comptime bufSlot(root, "q_scale"));
+    try enc.setTensorReadOnly(args.k_scale, comptime bufSlot(root, "k_scale"));
+    try enc.setTensorReadOnly(args.inv_freq, comptime bufSlot(root, "inv_freq"));
+    try enc.setTensorReadOnly(args.pos_dev, comptime bufSlot(root, "pos_dev"));
+    try enc.setTensor(args.queries, comptime bufSlot(root, "queries"));
+    try enc.setTensor(args.kv_k_cache, comptime bufSlot(root, "kv_k_cache"));
+    try enc.setTensor(args.kv_v_cache, comptime bufSlot(root, "kv_v_cache"));
+    try enc.setTensor(args.gate_sig, comptime bufSlot(root, "gate_sig"));
+    try enc.setValue(graphs.MtpOq4ePrepQkDynParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 27. Greedy Speculative Verdict + Lazy MTP Metadata ───────────────────────
+
+pub const MtpLazyVerdictArgs = struct {
+    verify_argmax: qs.Tensor, // [>= active_len] i32
+    draft_ids_in: qs.Tensor, // [>= active_len] i32
+    verify_nonfinite: qs.Tensor, // [>= 1] u32
+    eos_ids: qs.Tensor, // [>= max(n_eos, 1)] u32
+    out_next_draft_ids: qs.Tensor, // [>= 1 + d_next] i32
+    out_ctrl: qs.Tensor, // [>= 136] i32
+    out_ancb: qs.Tensor, // [>= d_next] u32
+    out_gids: qs.Tensor, // [>= d_next * 64] i32
+    out_vflags: qs.Tensor, // [>= d_next * 64] i32
+    active_len: u32,
+    d_next: u32,
+    p0: u32,
+    pos_base: u32,
+    n_htail: u32,
+    n_extra_max: u32,
+    n_eos: u32,
+    vocab_size: u32,
+};
+
+pub fn encodeMtpLazyVerdict(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: MtpLazyVerdictArgs,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.MtpLazyVerdictArg) = .init(.{
+        .verify_argmax = args.verify_argmax.facts(),
+        .draft_ids_in = args.draft_ids_in.facts(),
+        .verify_nonfinite = args.verify_nonfinite.facts(),
+        .eos_ids = args.eos_ids.facts(),
+        .out_next_draft_ids = args.out_next_draft_ids.facts(),
+        .out_ctrl = args.out_ctrl.facts(),
+        .out_ancb = args.out_ancb.facts(),
+        .out_gids = args.out_gids.facts(),
+        .out_vflags = args.out_vflags.facts(),
+    });
+    const val = try op_contract.validate(&contracts.MTP_LAZY_VERDICT_CONTRACT, .metal, &facts, .{
+        .active_len = args.active_len,
+        .d_next = args.d_next,
+        .p0 = args.p0,
+        .pos_base = args.pos_base,
+        .n_htail = args.n_htail,
+        .n_extra_max = args.n_extra_max,
+        .n_eos = args.n_eos,
+        .vocab_size = args.vocab_size,
+    });
+    const root = graphs.graph_qwen4_mtp_lazy_verdict.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_mtp_lazy_verdict_metal_fn,
+        .msl_source = fusion_gen.qwen4_mtp_lazy_verdict_metal_msl,
+        .math_mode = fusion_gen.qwen4_mtp_lazy_verdict_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
+
+    const p: graphs.MtpLazyVerdictParams = .{
+        .active_len = args.active_len,
+        .d_next = args.d_next,
+        .p0 = args.p0,
+        .pos_base = args.pos_base,
+        .n_htail = args.n_htail,
+        .n_extra_max = args.n_extra_max,
+        .n_eos = args.n_eos,
+        .vocab_size = args.vocab_size,
+    };
+    const grid = [3]u32{ 1, 1, 1 };
+    const tg = [3]u32{ 32, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.verify_argmax, comptime bufSlot(root, "verify_argmax"));
+    try enc.setTensorReadOnly(args.draft_ids_in, comptime bufSlot(root, "draft_ids_in"));
+    try enc.setTensorReadOnly(args.verify_nonfinite, comptime bufSlot(root, "verify_nonfinite"));
+    try enc.setTensorReadOnly(args.eos_ids, comptime bufSlot(root, "eos_ids"));
+    try enc.setTensor(args.out_next_draft_ids, comptime bufSlot(root, "out_next_draft_ids"));
+    try enc.setTensor(args.out_ctrl, comptime bufSlot(root, "out_ctrl"));
+    try enc.setTensor(args.out_ancb, comptime bufSlot(root, "out_ancb"));
+    try enc.setTensor(args.out_gids, comptime bufSlot(root, "out_gids"));
+    try enc.setTensor(args.out_vflags, comptime bufSlot(root, "out_vflags"));
+    try enc.setValue(graphs.MtpLazyVerdictParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 28. Fused QSA Indexer Q RMSNorm + Device-Position NeoX RoPE ──────────────
+
+pub const QsaQNormRopeDevArgs = struct {
+    q_in: qs.Tensor, // [n_heads, 128] bf16
+    norm_w: qs.Tensor, // [128] bf16
+    pos_dev: qs.Tensor, // [1] i32
+    q_out: qs.Tensor, // [1, n_heads, 1, 128] bf16
+    n_heads: u32,
+    pos_delta: u32,
+    rope_dims: u32,
+    eps: f32 = 1e-6,
+    rope_theta: f32 = 10_000_000.0,
+};
+
+pub fn encodeQsaQNormRopeDev(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: QsaQNormRopeDevArgs,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.QsaQNormRopeDevArg) = .init(.{
+        .q_in = args.q_in.facts(),
+        .norm_w = args.norm_w.facts(),
+        .pos_dev = args.pos_dev.facts(),
+        .q_out = args.q_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.QSA_Q_NORM_ROPE_DEV_CONTRACT, .metal, &facts, .{
+        .n_heads = args.n_heads,
+        .pos_delta = args.pos_delta,
+        .rope_dims = args.rope_dims,
+        .eps = args.eps,
+        .rope_theta = args.rope_theta,
+    });
+    const root = graphs.graph_qwen4_qsa_q_norm_rope_dev_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_qsa_q_norm_rope_dev_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_qsa_q_norm_rope_dev_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_qsa_q_norm_rope_dev_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
+
+    const log2_base: f32 = @log2(args.rope_theta);
+    const p: graphs.QsaQNormRopeDevParams = .{
+        .n_heads = args.n_heads,
+        .pos_delta = args.pos_delta,
+        .rope_dims = args.rope_dims,
+        .eps_bits = @bitCast(args.eps),
+        .log2_base_bits = @bitCast(log2_base),
+    };
+    const grid = [3]u32{ args.n_heads, 1, 1 };
+    const tg = [3]u32{ 32, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.norm_w, comptime bufSlot(root, "norm_w"));
+    try enc.setTensorReadOnly(args.q_in, comptime bufSlot(root, "q_in"));
+    try enc.setTensorReadOnly(args.pos_dev, comptime bufSlot(root, "pos_dev"));
+    try enc.setTensor(args.q_out, comptime bufSlot(root, "q_out"));
+    try enc.setValue(graphs.QsaQNormRopeDevParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 test "qwen4_model dispatch: validateDenseSdpaTreeAncMasks accepts valid trees and refuses all 4 malformed cases" {
     // Valid: all-zero linear fallback + valid 4-node branching tree (0 <- 1, 0 <- 2 <- 3).
     var ok_zero = [_]u32{ 0, 0, 0, 0 };

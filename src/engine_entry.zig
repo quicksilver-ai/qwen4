@@ -1981,6 +1981,8 @@ pub const Qwen4EngineRuntime = struct {
                         len: u32 = 0,
                         root_token: u32 = 0,
                     };
+                    const lazy_before = vtable_mod.mtpLazyStats(self.model_handle);
+                    defer vtable_mod.discardPendingMtpLazyForSlot(self.model_handle, slot);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
                     var next_mtp_draft_opt: ?PendingMtpDraft = null;
                     var next_mtp_verified_opt: ?PendingMtpVerified = null;
@@ -2743,7 +2745,8 @@ pub const Qwen4EngineRuntime = struct {
                             var next_mtp_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
                             var next_ver_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                             var next_mtp_n: u32 = 0;
-                            const v = vtable_mod.commitAndDraftVerifyNextMtp(
+                            const allow_lazy_predraft = (next_emitted + 1 < req.max_tokens);
+                            const v = vtable_mod.commitAndDraftVerifyNextMtpLazy(
                                 self.model_handle,
                                 slot,
                                 verdict.accepted,
@@ -2751,6 +2754,8 @@ pub const Qwen4EngineRuntime = struct {
                                 verdict.acceptedPathSlice(),
                                 next_root,
                                 next_mtp_cap,
+                                req.eos,
+                                allow_lazy_predraft,
                                 next_mtp_buf[0..next_mtp_cap],
                                 next_ver_buf[0 .. 1 + next_mtp_cap],
                                 &next_mtp_n,
@@ -2885,6 +2890,14 @@ pub const Qwen4EngineRuntime = struct {
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
                         const ple_now = vtable_mod.pleCacheStats(self.model_handle);
+                        const lazy_now = vtable_mod.mtpLazyStats(self.model_handle);
+                        const req_lazy_built = lazy_now.built -| lazy_before.built;
+                        const req_lazy_kept = lazy_now.kept -| lazy_before.kept;
+                        const req_lazy_refused = lazy_now.boundary_refused -| lazy_before.boundary_refused;
+                        const req_lazy_pct: f64 = if (req_lazy_built > 0)
+                            100.0 * @as(f64, @floatFromInt(req_lazy_kept)) / @as(f64, @floatFromInt(req_lazy_built))
+                        else
+                            0.0;
                         // Index 0 counts the plain steps between drafted rounds.
                         depth_hist[0] = @intCast(stats.rounds -| spec_rounds);
                         var depth_buf: [128]u8 = undefined;
@@ -2894,7 +2907,7 @@ pub const Qwen4EngineRuntime = struct {
                             .{ depth_hist[0], depth_hist[1], depth_hist[2], depth_hist[3], depth_hist[4], depth_hist[5], depth_hist[6], depth_hist[7] },
                         ) catch "";
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} copy_rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d} depth_hist=[{s}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} copy_rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d} depth_hist=[{s}] lazy_built={d} lazy_kept={d} lazy_kept_pct={d:.1} lazy_refused={d}\n",
                             .{
                                 stats.specModeSlice(),
                                 stats.rounds,
@@ -2922,6 +2935,10 @@ pub const Qwen4EngineRuntime = struct {
                                 ple_now.hits -| ple_before.hits,
                                 ple_now.misses -| ple_before.misses,
                                 depth_s,
+                                req_lazy_built,
+                                req_lazy_kept,
+                                req_lazy_pct,
+                                req_lazy_refused,
                             },
                         );
                         logged_ple_summary = true;
@@ -3285,6 +3302,13 @@ pub fn lastFusedMtpVerifyConsumedRoundsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
     defer EngineHandles.releaseLive(rt);
     return rt.last_fused_mtp_verify_consumed_rounds.load(.acquire);
+}
+
+/// Returns cumulative sparse lazy MTP pre-draft counters recorded on `handle`.
+pub fn mtpLazyStatsForTest(handle: *anyopaque) @import("metal_executor.zig").MetalExecutor.MtpLazyStats {
+    const rt = EngineHandles.acquireLive(handle) orelse return .{};
+    defer EngineHandles.releaseLive(rt);
+    return vtable_mod.mtpLazyStats(rt.model_handle);
 }
 
 /// Returns the count of pipelined 1-token-ahead plain greedy steps executed by the most recent request.
