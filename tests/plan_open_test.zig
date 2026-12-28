@@ -3516,6 +3516,19 @@ test "planOpen: PLE conv1d refuses width != 4 and dilation (ngram_size) != 3 by 
         try testing.expect(std.mem.indexOf(u8, r.slice(), "[8192, 4]") != null);
     }
 
+    // Config `ple_conv_kernel_size` != 4 (with width-4 weights) is refused by tensor name.
+    for ([_]u32{ 2, 6 }) |bad_k| {
+        var built = try buildSmallIndex(a);
+        built.cfg.ple_conv_kernel = bad_k;
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.InvalidDimensions,
+            mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
+        );
+        try testing.expect(std.mem.startsWith(u8, r.slice(), conv_name));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "ple_conv_kernel_size=") != null);
+    }
+
     // Dilation (`ngram_size`) != 3 is refused by tensor name.
     for ([_]u32{ 2, 4, 5 }) |bad_dil| {
         var built = try buildSmallIndex(a);

@@ -3447,6 +3447,14 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         if (l.ple) |*p| {
             // Only width 4 and dilation 3 (`ngram_size == 3`) are served with 0-ULP parity across
             // plain decode and branching-tree verify (`PleDilatedConvAddCore` / `PleTreeConvAddCore`).
+            if (cfg.ple_conv_kernel != turbonax_hc.ple.K_SIZE) {
+                Refusal.setOpt(
+                    refusal_out,
+                    "{s}.ple.conv1d.weight: config ple_conv_kernel_size={d} is unsupported, expected {d}",
+                    .{ base, cfg.ple_conv_kernel, turbonax_hc.ple.K_SIZE },
+                );
+                return error.InvalidDimensions;
+            }
             if (cfg.ple.ngram_size != turbonax_hc.ple.DILATION) {
                 Refusal.setOpt(
                     refusal_out,
