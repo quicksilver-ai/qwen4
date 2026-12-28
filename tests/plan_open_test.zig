@@ -327,6 +327,7 @@ test "planOpen: a pack without the MTP drafter that its config.json names gets o
 fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u8) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.drafter_dflash2.DFlash2Config } {
     var cfg: qwen4.drafter_dflash2.DFlash2Config = .{
         .num_hidden_layers = num_layers,
+        .vocab_size = 512,
         .conv_kernel_size = 0,
         .selector_rank = 256,
     };
@@ -456,6 +457,96 @@ test "planOpen P12: DFlash2 wrong geometry (hidden=1024) and missing tensor are 
         );
         try testing.expect(std.mem.indexOf(u8, r.slice(), name) != null);
     }
+}
+
+test "DFlash2: every setting of config.json is used, or refused at open when no kernel applies it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Config = qwen4.drafter_dflash2.DFlash2Config;
+
+    // The kernels, the buffers or the checks against the model read these fields.
+    const used = [_][]const u8{
+        "vocab_size",         "num_hidden_layers", "sliding_window", "block_size", "mask_token_id", "target_layer_ids",
+        "num_target_layers", "rms_norm_eps",      "rope_theta",
+    };
+    // The kernels have one value of these fields. The refusal names the field.
+    const refused = [_]struct { field: []const u8, json: []const u8, says: []const u8 }{
+        .{ .field = "hidden_size", .json = "\"hidden_size\":1024", .says = "hidden=1024" },
+        .{ .field = "num_attention_heads", .json = "\"num_attention_heads\":8", .says = "hq=8" },
+        .{ .field = "num_key_value_heads", .json = "\"num_key_value_heads\":4", .says = "hkv=4" },
+        .{ .field = "head_dim", .json = "\"head_dim\":64", .says = "hd=64" },
+        .{ .field = "intermediate_size", .json = "\"intermediate_size\":4096", .says = "inter=4096" },
+        .{ .field = "is_causal", .json = "\"is_causal\":false", .says = "causal=false" },
+        .{ .field = "selector_rank", .json = "\"selector_rank\":128", .says = "selector_rank=128" },
+        .{ .field = "conv_kernel_size", .json = "\"conv_kernel_size\":3", .says = "conv_kernel_size=3" },
+        .{ .field = "conv_group_size", .json = "\"conv_group_size\":32", .says = "conv_group_size=32" },
+        .{ .field = "rope_traditional", .json = "\"rope_is_neox_style\":false", .says = "rope_is_neox_style" },
+        .{ .field = "output_multiplier", .json = "\"output_multiplier\":2.0", .says = "output_multiplier" },
+        .{ .field = "logit_softcap", .json = "\"final_logit_softcapping\":30.0", .says = "final_logit_softcapping" },
+        .{ .field = "selector_top_k", .json = "\"selector_top_k\":17", .says = "selector_top_k" },
+        .{ .field = "selector_top_k", .json = "\"selector_top_k\":0", .says = "selector_top_k" },
+    };
+    for (comptime std.meta.fieldNames(Config)) |name| {
+        errdefer std.debug.print("{s} must be in exactly one of the two lists\n", .{name});
+        var in_used: u32 = 0;
+        for (used) |u| in_used += @intFromBool(std.mem.eql(u8, u, name));
+        var in_refused: u32 = 0;
+        for (refused) |r| in_refused |= @intFromBool(std.mem.eql(u8, r.field, name));
+        try testing.expectEqual(@as(u32, 1), in_used + in_refused);
+    }
+
+    try qwen4.drafter_dflash2.validateGeometry(try Config.parseFromJson(a, "{\"rope_is_neox_style\":true,\"output_multiplier\":1.0,\"final_logit_softcapping\":null,\"selector_top_k\":16}"), null);
+    var opened: u32 = 0;
+    for (refused) |c| {
+        const cfg = try Config.parseFromJson(a, try std.fmt.allocPrint(a, "{{{s}}}", .{c.json}));
+        var r: mw.Refusal = .{};
+        if (qwen4.drafter_dflash2.validateGeometry(cfg, &r)) |_| {
+            std.debug.print("opens with {s}\n", .{c.json});
+            opened += 1;
+        } else |err| {
+            try testing.expectEqual(error.UnsupportedDFlash2Geometry, err);
+            errdefer std.debug.print("{s}: '{s}'\n", .{ c.json, r.slice() });
+            try testing.expect(std.mem.indexOf(u8, r.slice(), c.says) != null);
+        }
+    }
+    for ([_][]const u8{ "{\"rope_is_neox_style\":\"false\"}", "{\"is_causal\":0}" }) |json| {
+        if (Config.parseFromJson(a, json)) |_| {
+            std.debug.print("opens with {s}\n", .{json});
+            opened += 1;
+        } else |err| try testing.expectEqual(error.InvalidDFlash2Config, err);
+    }
+
+    // A drafter that does not know every token of the model.
+    var built = try buildDFlash2Index(a, 1, null);
+    built.cfg.vocab_size = 513;
+    var r: mw.Refusal = .{};
+    if (qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r)) |_| {
+        std.debug.print("opens with a codebook of 512 rows for 513 tokens\n", .{});
+        opened += 1;
+    } else |err| {
+        try testing.expectEqual(error.InvalidDFlash2Codebook, err);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "predecessor_codebook has 512 rows") != null);
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try writeDFlash2HeaderDir(a, tmp.dir, io, 2048, 2, null);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_]struct { trunk_vocab: u32, ok: bool }{ .{ .trunk_vocab = 512, .ok = true }, .{ .trunk_vocab = 513, .ok = false } }) |c| {
+        r = .{};
+        const result = qwen4.drafter_dflash2.planFromDir(testing.allocator, dir, .hint8, true, 40, c.trunk_vocab, 0, &r);
+        if (c.ok) {
+            _ = try result;
+        } else if (result) |_| {
+            std.debug.print("opens with vocab_size 512 for a model with 513\n", .{});
+            opened += 1;
+        } else |err| {
+            try testing.expectEqual(error.InvalidDFlash2Config, err);
+            try testing.expect(std.mem.indexOf(u8, r.slice(), "vocab_size=512") != null);
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), opened);
 }
 
 test "DFlash2 (#44): a tensor whose shape does not match config.json is refused at plan" {
