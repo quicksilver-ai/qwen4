@@ -288,6 +288,10 @@ const Counts = struct {
     rows: usize = 0,
     /// Rows of rounds that return only the best tokens.
     best_only: usize = 0,
+    /// Single-wait rounds: all, those since the last full row, and the runs of them that a full row followed.
+    single_wait: usize = 0,
+    run: usize = 0,
+    runs_proven: usize = 0,
     wrong_rows: usize = 0,
     wrong_best: usize = 0,
 
@@ -300,14 +304,41 @@ const Counts = struct {
         c.wrong_best += @intFromBool(bad_best);
         if (!bad_row and !bad_best) return;
         if (c.wrong_rows + c.wrong_best > 20) return;
-        std.debug.print("[real pack] row after token {d}: {s}, plain decode's best token leads by {d:.4}\n", .{
-            at, if (bad_best) "ANOTHER BEST TOKEN" else "other bits, same best token", p.leads[at],
+        std.debug.print("[real pack] row after token {d}, {s} round {d}, single-wait rounds so far {d}: {s}, plain decode's best token leads by {d:.4}\n", .{
+            at, if (row == null) "best-token" else "full-row", c.rounds, c.single_wait, if (bad_best) "ANOTHER BEST TOKEN" else "other bits, same best token", p.leads[at],
         });
     }
 };
 
-/// Greedy rounds with the draft trees of DFlash2. The plain answer decides what is accepted, so that one wrong row
-/// does not change the rows after it.
+/// One greedy round as DFlash2 requests are served: check, commit and the next draft in one wait. It returns only the
+/// best tokens, and it accepts by them, so a wrong one ends the test. Returns the rows committed.
+fn singleWaitRound(m: *Model, prompt_len: usize, p: *const Plain, c: *Counts, at: usize, tree: *qwen4.spec_tree.SpecTree) !usize {
+    const n = p.rows.len;
+    const left = n - at;
+    // Drafted ahead only if a full draft fits after any number of accepted tokens.
+    const full = vt.dflash2DraftCount(m.h);
+    const next = if (left > tree.len and @min(cap(m, prompt_len + at + 1, left - 1), cap(m, prompt_len + at + tree.len, left - tree.len)) >= full) full else 0;
+    var res: vt.VerifyCommitAndDraftTreeResult = undefined;
+    try ok(vt.verifyCommitAndDraftNextTree(m.h, m.slot, tree, &.{}, @intCast(left), @intCast(left), entry.no_token, next, false, &res), "single-wait round");
+    c.single_wait += 1;
+    const wrong = c.wrong_best;
+    for (res.accepted_path[0..res.k_commit], 0..) |node, i| c.check(p, at + i, null, res.verify_argmax[node]);
+    if (c.wrong_best != wrong) return error.SingleWaitRoundWrong;
+    const k: usize = res.k_commit;
+    try std.testing.expectEqualSlices(u32, p.toks[at..][0..k], res.committed_tokens[0..k]);
+    try std.testing.expectEqual(p.toks[at + k], res.bonus_token);
+    if (res.next_tree) |t| {
+        tree.* = t;
+    } else if (at + k < n) {
+        try ok(vt.draftSpeculativeTree(m.h, m.slot, p.toks[at + k], cap(m, prompt_len + at + k, n - at - k), &.{}, tree), "draft");
+    }
+    return k;
+}
+
+/// Greedy rounds with the draft trees of DFlash2: runs of four rounds with one wait, then of four that wait twice and
+/// return full rows. The first full rows after a run have the bits of plain decode only if the run left the right state.
+/// In the rounds with full rows the plain answer decides what is accepted, so that one wrong row does not change the
+/// rows after it.
 fn treeRounds(m: *Model, prompt_len: usize, p: *const Plain, c: *Counts) !void {
     const n = p.rows.len;
     var at: usize = 0;
@@ -319,15 +350,26 @@ fn treeRounds(m: *Model, prompt_len: usize, p: *const Plain, c: *Counts) !void {
             const row = try m.step(p.toks[at]);
             c.check(p, at, row, Best.of(row).tok);
             c.plain_steps += 1;
+            c.runs_proven += @intFromBool(c.run > 0);
+            c.run = 0;
             at += 1;
             if (at < n) try ok(vt.draftSpeculativeTree(m.h, m.slot, p.toks[at], cap(m, prompt_len + at, n - at), &.{}, &tree), "draft");
             continue;
         }
-        var rows: [vt_max_rows]?[]const f32 = @splat(null);
-        try ok(vt.verifySpeculativeTreeLogits(m.h, m.slot, &tree, rows[0..tree.len]), "check");
         c.rounds += 1;
         c.drafted += tree.len - 1;
         c.branched += @intFromBool(!tree.isLinearChain());
+        if ((c.rounds - 1) % 8 < 4 and vt.supportsVerifyCommitAndDraftNextTree(m.h, m.slot, &tree, 0, false)) {
+            const k = try singleWaitRound(m, prompt_len, p, c, at, &tree);
+            c.accepted += k - 1;
+            at += k;
+            c.run += 1;
+            continue;
+        }
+        var rows: [vt_max_rows]?[]const f32 = @splat(null);
+        try ok(vt.verifySpeculativeTreeLogits(m.h, m.slot, &tree, rows[0..tree.len]), "check");
+        c.runs_proven += @intFromBool(c.run > 0);
+        c.run = 0;
         var path: [vt_max_rows]u32 = @splat(0);
         var k: usize = 0;
         var node: ?usize = 0;
@@ -456,9 +498,14 @@ test "real pack: every checked row has the bits of plain decode" {
         std.debug.print("[real pack] rows: {s}, prompt {d} of {d} tokens: {d} rounds ({d} branched), {d} plain steps, {d} of {d} drafts accepted; {d} rows compared, {d} of them by the best token only: {d} with other bits, {d} with another best token\n", .{
             @tagName(kind), pi, prompt.len, c.rounds, c.branched, c.plain_steps, c.accepted, c.drafted, c.rows, c.best_only, c.wrong_rows, c.wrong_best,
         });
+        if (vt.usesDFlash2SelectorTree(h)) {
+            std.debug.print("[real pack] rows: prompt {d}: {d} single-wait and {d} full-row rounds; full rows checked the state after {d} runs of single-wait rounds\n", .{ pi, c.single_wait, c.rounds - c.single_wait, c.runs_proven });
+            if (c.single_wait == 0) std.debug.print("[real pack] rows: this pack or its options have no single-wait rounds\n", .{});
+        }
         const ahead_now = vt.mtpLazyStats(h);
         if (ahead_now.built > ahead.built) std.debug.print("[real pack] rows: prompt {d}: {d} rounds drafted ahead, {d} of them used\n", .{ pi, ahead_now.built - ahead.built, ahead_now.kept - ahead.kept });
         try std.testing.expectEqual(@as(usize, s.n_tokens), c.rows);
+        try std.testing.expect(c.single_wait == 0 or c.runs_proven > 0);
         accepted += c.accepted;
         wrong += c.wrong_rows + c.wrong_best;
     }
