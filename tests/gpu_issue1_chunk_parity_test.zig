@@ -4037,6 +4037,48 @@ test "#80 split: the first piece's PLE kernel on the 64 rows before S writes the
     }
 }
 
+test "#80 split: in a later piece the PLE history at S is the 9 normalized rows before S" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+    const M: i32 = 2048;
+    const gvn = try arena.allocTensor(&.{ 1, M, 8192 }, .bfloat16);
+    const gv = try arena.allocTensor(&.{ 1, M, 8192 }, .bfloat16);
+    const stream = try arena.allocTensor(&.{ 1, M, 8192 }, .bfloat16);
+    const out = try arena.allocTensor(&.{ 1, M, 8192 }, .bfloat16);
+    const prev = try arena.allocTensor(&.{ 1, 9, 8192 }, .bfloat16);
+    const next = try arena.allocTensor(&.{ 1, 9, 8192 }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+    for ([_]qs.Tensor{ gvn, gv, stream, prev, conv_w }, 0..) |t, i| fillBf16(t.hostSlice(u16).?, 0x8200 + i, 0.4);
+    for ([_]bool{ false, true }) |warm| {
+        for ([_]i32{ 64, 128, 1024, 1984, 2048 }) |s| {
+            @memset(next.hostSlice(u8).?, 0xA5);
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try turbonax_hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+                .gvn_in = try viewAt(gvn, 0, &.{ 1, s, 8192 }, .bfloat16),
+                .prev_state = prev,
+                .conv_w = conv_w,
+                .gv_in = try viewAt(gv, 0, &.{ 1, s, 8192 }, .bfloat16),
+                .stream_in = try viewAt(stream, 0, &.{ 1, s, 8192 }, .bfloat16),
+                .out = try viewAt(out, 0, &.{ 1, s, 8192 }, .bfloat16),
+                .next_state = next,
+                .dilation = 3,
+                .has_prev = warm,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const rows = gvn.hostSlice(u8).?[@as(usize, @intCast(s - 9)) * 8192 * 2 ..][0 .. 9 * 8192 * 2];
+            const same = std.mem.eql(u8, rows, next.hostSlice(u8).?);
+            std.debug.print("[#80 split] PLE history of a later piece at {d}, earlier state {}: same bits {}\n", .{ s, warm, same });
+            try std.testing.expect(same);
+        }
+    }
+}
+
 test "ple-continuation: kernel 0-ULP (1x216 vs 2x108 & 3x72, M>64 warm) + defect proofs" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
