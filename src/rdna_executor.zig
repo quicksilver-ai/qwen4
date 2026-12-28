@@ -1514,19 +1514,6 @@ pub const LoadSizing = struct {
     memory: memory_plan.MemoryPlan,
 };
 
-pub fn computeLoadSizing(
-    page: u64,
-    idx: *const gguf.GgufIndex,
-    cfg: config.Config,
-    ple_ngram: ?ple_hash.NgramHash,
-    context_window: u32,
-    prefill_chunk: u32,
-    max_concurrent: u32,
-    include_dflash2: bool,
-) RdnaExecutorError!LoadSizing {
-    return computeLoadSizingForArch(page, .gfx1201, idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, include_dflash2);
-}
-
 pub fn computeLoadSizingForArch(
     page: u64,
     arch: RdnaArch,
@@ -7511,7 +7498,7 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         slots[5] = rdna_contracts.BoundSlot.value(u32, &mode0);
         try std.testing.expectError(
             error.InvalidShape,
-            rdna_contracts.validateDispatchById(.pf_conv_c, fx.arenas(), &slots, 4 * 8, 256),
+            rdna_contracts.validateDispatchById(.pf_conv_c, fx.arenas(), &slots, 8, 256),
         );
     }
     {
