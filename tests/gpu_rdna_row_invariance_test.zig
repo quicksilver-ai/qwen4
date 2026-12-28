@@ -319,6 +319,7 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
         1,
         @as(u64, 112080) * 1024 * 1024,
         eng.draft_model,
+        eng.suppress_mask,
     );
     defer exec.deinit();
 
