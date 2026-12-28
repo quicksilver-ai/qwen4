@@ -1857,11 +1857,17 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
     };
 
     // 1. Live calibration via `calibrateMtpRounds` (NO env pin!) must produce finite `copies_ms[1..max_d] < +Inf`.
-    {
+    //    Without these times the server never drafts, so a cached PLE table needs them too.
+    for ([_][]const u8{
+        "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"ple_mode\":\"resident\"}",
+        "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"ple_mode\":\"cached\",\"ple_cache_mb\":1}",
+    }) |options| {
         const vt = qwen4.vtable.loadVtableV3();
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
-        const mh = vt.open.?(&open_req, &info, &ov) orelse {
+        var mode_req = open_req;
+        mode_req.options_json = qwen4.vtable.Str.of(options);
+        const mh = vt.open.?(&mode_req, &info, &ov) orelse {
             std.debug.print("[perf-3] vtable open failed: {s}\n", .{ov.whySlice()});
             return error.TestUnexpectedResult;
         };

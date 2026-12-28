@@ -272,6 +272,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidDecodePrecisionValue => withDetail(.unsupported, "invalid options_json value for 'decode_precision'", detail),
         error.UnsupportedPrecisionCombination => withDetail(.unsupported, "unsupported precision option combination for this qwen4 pack", detail),
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
+        error.ContextTooLong => withDetail(.unsupported, std.fmt.comptimePrint("the context is too long: qwen4 supports at most {d} tokens", .{memory_plan.MAX_CONTEXT}), detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors on a layer that ple_layer_ids does not name", detail),
@@ -378,7 +379,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const ple_mode = ple_storage.pleModeForRoute(opts.ple_mode, active) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
-    const ctx_win = memory_plan.contextLength(cfg, o.context);
+    const ctx_win = memory_plan.contextLength(cfg, o.context) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    };
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
     const raw_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
     const resolved_chunk = if (active == .rdna_gguf) @min(raw_chunk, routes_mod.rdna.MAX_PREFILL_CHUNK) else raw_chunk;
@@ -471,7 +474,9 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
         return verdictFromOpenError(err, &refusal);
     };
     defer loaded.deinit(alloc);
-    out.* = memory_plan.contextLength(loaded.cfg, o.context);
+    out.* = memory_plan.contextLength(loaded.cfg, o.context) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    };
     return Verdict.ok;
 }
 
@@ -599,6 +604,13 @@ pub fn usesCachedPle(model: *anyopaque) bool {
 pub fn pleCacheStats(model: *anyopaque) ple_storage.PleCacheStats {
     const h: *Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.pleCacheStats() else .{};
+}
+
+/// The GPU time of the last step, for the round summary.
+pub fn lastStepGpuMs(model: *anyopaque) f64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return 0;
+    return if (gpu.last_receipt) |r| r.gpu_elapsed_ms else 0;
 }
 
 /// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits` / `prefillAllLogits`).

@@ -43,6 +43,8 @@ pub const PleCacheStats = struct {
     evictions: u64 = 0,
     allocated_bytes: u64 = 0,
     capacity: usize = 0,
+    /// How long the steps waited for rows, since open.
+    wait_ns: u64 = 0,
 };
 
 /// Where the PLE table of an opened model lives.
@@ -687,6 +689,7 @@ pub const PleDiskTable = struct {
         rows: std.atomic.Value(u64) = .init(0),
         reads: std.atomic.Value(u64) = .init(0),
     } = .{},
+    total_wait_ns: std.atomic.Value(u64) = .init(0),
 
     /// Where the time of the row gather goes, for `qwen4[step_timing]`.
     pub const Timing = struct {
@@ -730,7 +733,9 @@ pub const PleDiskTable = struct {
     }
 
     fn addWait(self: *PleDiskTable, start_ns: u64) void {
-        _ = self.timing.wait_ns.fetchAdd(monotonicNowNs() -| start_ns, .monotonic);
+        const ns = monotonicNowNs() -| start_ns;
+        _ = self.timing.wait_ns.fetchAdd(ns, .monotonic);
+        _ = self.total_wait_ns.fetchAdd(ns, .monotonic);
     }
 
     /// Copies rows that were read ahead into the step's buffer.
@@ -877,8 +882,9 @@ pub const PleDiskTable = struct {
     }
 
     pub fn cacheStats(self: *const PleDiskTable) PleCacheStats {
-        if (self.cache) |*c| return c.stats();
-        return .{};
+        var s: PleCacheStats = if (self.cache) |*c| c.stats() else .{};
+        s.wait_ns = self.total_wait_ns.load(.monotonic);
+        return s;
     }
 
     pub fn cacheBytes(self: *const PleDiskTable) u64 {

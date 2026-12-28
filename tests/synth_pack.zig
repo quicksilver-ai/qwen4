@@ -419,7 +419,7 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_key.weight", .{base}), &.{8192}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_query.weight", .{base}), &.{8192}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_conv.weight", .{base}), &.{8192}, 1.0);
-            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.conv1d.weight", .{base}), &.{ 8192, 2 }, lseed + 0x404, 0.15);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.conv1d.weight", .{base}), &.{ 8192, 4 }, lseed + 0x404, 0.15);
         };
         try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ experts, 2048 }, lseed + 0x301, 0.08);
         try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{2048}, lseed + 0x311, 0.12);

@@ -104,6 +104,7 @@ pub fn warmModelFixedFcPipelines(
         alloc: Allocator,
         h8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         q8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        q8_m1_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         g4_shapes: std.ArrayListUnmanaged(Group4Key) = .empty,
         q4_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         h8_rot_ks: std.ArrayListUnmanaged(u32) = .empty,
@@ -178,6 +179,20 @@ pub fn warmModelFixedFcPipelines(
             if ((k % 256) != 0) return;
             for (self.q8_shapes.items) |s| if (s.n == n and s.k == k) return;
             self.q8_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
+        }
+
+        fn addQ8M1(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
+            if (lin != .affine) return;
+            const af = lin.affine;
+            if (af.bits != 8 or af.group_size != 64) return;
+            const n_i = af.w_q.shape[0];
+            const k_pack = af.w_q.shape[1];
+            if (n_i <= 0 or k_pack <= 0) return;
+            const n: u32 = @intCast(n_i);
+            const k: u32 = @intCast(@as(u64, @intCast(k_pack)) * 4);
+            if ((k % 256) != 0) return;
+            for (self.q8_m1_shapes.items) |s| if (s.n == n and s.k == k) return;
+            self.q8_m1_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
         }
 
         fn addG4(
@@ -332,6 +347,9 @@ pub fn warmModelFixedFcPipelines(
             try self.addLinear(f.idx_qk);
             try self.addLinear(f.o_proj);
             try self.addQ8(f.o_proj);
+        if (forward_dataflow.Oq4eJoinedM1Policy.supportsAttn(f)) {
+                try self.addQ8M1(f.joined_qkvi_q8.?);
+            }
             try self.addG4(f.q_proj, f.k_proj, f.v_proj, f.idx_qk);
         }
     };
@@ -366,6 +384,9 @@ pub fn warmModelFixedFcPipelines(
                 try st.addLinear(g.in_proj_b);
                 try st.addLinear(g.out_proj);
                 try st.addQ8(g.out_proj);
+                if (forward_dataflow.Oq4eJoinedM1Policy.supportsGdn(g)) {
+                    try st.addQ8M1(g.in_proj_qkvab.?);
+                }
                 try st.addG4(g.in_proj_qkv, g.in_proj_z, g.in_proj_b, g.in_proj_a);
 
                 const gdn_hv: u32 = if (g.a_log.shape[0] > 0) @intCast(g.a_log.shape[0]) else 0;
@@ -543,6 +564,10 @@ pub fn warmModelFixedFcPipelines(
         for (turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |m_rep| {
             try pushTask(alloc, &tasks, .{ .q8_single = .{ .m_rep = m_rep, .n = s.n, .k = s.k } });
         }
+    }
+    // M=1-only joined single Q8-G64 inputs (`in_proj_qkvab` 12352x2048, `joined_qkvi_q8` 9856x2048 -> `r1_rps4`).
+    for (st.q8_m1_shapes.items) |s| {
+        try pushTask(alloc, &tasks, .{ .q8_single = .{ .m_rep = 1, .n = s.n, .k = s.k } });
     }
     // Tier-1 Rank 3b: RowExactAffineQmvCore Group4 Q8-G64 M=1 pipeline ONLY (r2/r4 stay runtime).
     for (st.g4_shapes.items) |g| {
@@ -5188,6 +5213,24 @@ pub const MetalExecutor = struct {
             self.resetSlotState(slot);
             _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
             var root: u32 = 10 % vocab_mod;
+            if (self.usesCachedPle()) {
+                // The host reads the PLE rows of the drafts, so the server checks them in a second command buffer.
+                if (try self.draftStep(slot, root, @intCast(k), d_buf[0..k]) != k) return error.VerifyUnsupported;
+                var tree = spec_tree.SpecTree.fromLinearChain(root, d_buf[0..k]) catch return error.VerifyUnsupported;
+                _ = try self.verifySpeculativeTree(slot, &tree, a_buf[0 .. k + 1], ple_ngram, &tel);
+                for (0..REPS + 1) |rep| {
+                    const committed = [_]u32{root};
+                    root = a_buf[0] % vocab_mod;
+                    const t0 = gpu_step.monotonicNowNs();
+                    const n = try self.commitAndDraftNextMtp(slot, 0, &committed, null, root, @intCast(k), d_buf[0..k], ple_ngram, &tel);
+                    if (n != k) return error.VerifyUnsupported;
+                    tree = spec_tree.SpecTree.fromLinearChain(root, d_buf[0..k]) catch return error.VerifyUnsupported;
+                    _ = try self.verifySpeculativeTree(slot, &tree, a_buf[0 .. k + 1], ple_ngram, &tel);
+                    const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+                    if (rep > 0 and std.math.isFinite(ms) and ms > 0) drafts[k] = @min(drafts[k], ms);
+                }
+                continue;
+            }
             const first = try self.runGreedySpeculativeRound(slot, root, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel);
             if (first.n_draft != k) return error.VerifyUnsupported;
             for (0..REPS + 1) |rep| {

@@ -516,6 +516,7 @@ fn buildSyntheticWeights(
         .in_proj_b = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 32, H) else try allocBf16Linear(arena, 32, H),
         .in_proj_qkvz = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 12288, H) else try makeLin(arena, v.active_route, 12288, H)) else null,
         .in_proj_ab = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 64, H) else try allocBf16Linear(arena, 64, H)) else null,
+        .in_proj_qkvab = if (v.joined and oq4e_real_q8) try allocAffineQ8G64Linear(arena, 12352, H) else null,
         .in_proj_ab_t = if (v.joined and !oq4e_real_q8) .{ .raw = try arena.allocTensor(&.{ H, 64 }, .bfloat16) } else null,
         .out_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, 4096) else try makeLin(arena, v.active_route, H, 4096),
         .conv1d_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16),
@@ -538,6 +539,7 @@ fn buildSyntheticWeights(
         .idx_q_norm = try arena.allocTensor(&.{128}, .bfloat16),
         .idx_k_norm = try arena.allocTensor(&.{128}, .bfloat16),
         .joined_qkvi = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, 9856, H) else null,
+        .joined_qkvi_q8 = if (v.joined and oq4e_real_q8) try allocAffineQ8G64Linear(arena, 9856, H) else null,
     };
 
     const experts: model_weights.RoutedExpertsTensor = switch (v.expert_kind) {
