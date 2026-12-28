@@ -383,6 +383,11 @@ pub const SlotDataflowState = struct {
     qsa_nb_cached: []u32 = &.{},
     /// Persistent PLE dilated depthwise Conv1D rolling state (`[1, (k_size - 1) * dilation, hc * h] bf16`).
     ple_conv_state: ?qs.Tensor = null,
+    /// Optional ping-pong alternate PLE conv state (zero-copy double buffering, eliminates
+    /// per-token 144 KiB `copyStrided` + barrier on warm decode across oQ4e, HINT8, and HINT4L).
+    ple_conv_state_alt: ?qs.Tensor = null,
+    /// Active PLE conv ping-pong buffer index (`0` = primary `ple_conv_state`, `1` = `ple_conv_state_alt`).
+    ple_conv_buf_idx: u1 = 0,
     /// Whether `ple_conv_state` contains valid state from a prior step.
     ple_conv_valid: bool = false,
     /// Sliding prior token history for PLE n-gram hashing (`ngram_size - 1` tokens, oldest -> newest).
@@ -419,6 +424,23 @@ pub const SlotDataflowState = struct {
 
     pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
         return if (gdn_layer_idx < self.gdn_buf_idx.len) self.gdn_buf_idx[gdn_layer_idx] else 0;
+    }
+
+    /// Returns the currently active persistent PLE conv state buffer (`0` = primary, `1` = alt).
+    pub fn activePleConvState(self: *const SlotDataflowState) ?qs.Tensor {
+        if (self.ple_conv_buf_idx == 1) {
+            if (self.ple_conv_state_alt) |alt| return alt;
+        }
+        return self.ple_conv_state;
+    }
+
+    /// Returns the inactive ping-pong PLE conv state buffer for zero-copy double buffering, or
+    /// `null` when `ple_conv_state_alt` is absent (e.g. standalone unit tests).
+    pub fn nextPleConvState(self: *const SlotDataflowState) ?qs.Tensor {
+        if (self.ple_conv_state_alt) |alt| {
+            return if (self.ple_conv_buf_idx == 0) alt else self.ple_conv_state;
+        }
+        return null;
     }
 
     /// Single-owner per-layer ping-pong buffer flip called after GPU commit succeeds.
@@ -476,17 +498,19 @@ pub const SlotDataflowState = struct {
         gdn_wrote_alt: []const bool,
         qsa: QsaCursorWrite,
         ple_conv_updated: bool,
+        ple_conv_wrote_alt: bool = false,
         ple_prev_toks: ?[8]u32 = null,
     };
 
     /// Single owner for advancing persistent slot cursors (`kv_pos`, GDN ping-pong flip, QSA
-    /// `nb_cached`/`tail_lens`/`pool_q_len`, `ple_conv_valid`, `ple_prev_toks`). Shared by
-    /// `applyForwardStepMeta`, `finalizeCommitSlotCursors`, `#237`'s `preview_sl`, and plain-greedy
-    /// 1-token-ahead `submitPlainGreedyNext`/`finishPlainGreedyStep` (R1).
+    /// `nb_cached`/`tail_lens`/`pool_q_len`, `ple_conv_valid`, `ple_conv_buf_idx`, `ple_prev_toks`).
+    /// Shared by `applyForwardStepMeta`, `finalizeCommitSlotCursors`, `#237`'s `preview_sl`, and
+    /// plain-greedy 1-token-ahead `submitPlainGreedyNext`/`finishPlainGreedyStep` (R1).
     pub fn applyStepCursors(self: *SlotDataflowState, upd: StepCursorUpdate) void {
         self.kv_pos = upd.next_kv_pos;
         self.applyGdnPingPongFlip(upd.gdn_wrote_alt);
         self.applyQsaCursors(upd.qsa);
+        if (upd.ple_conv_wrote_alt) self.ple_conv_buf_idx ^= 1;
         if (upd.ple_conv_updated) self.ple_conv_valid = true;
         if (upd.ple_prev_toks) |toks| {
             self.ple_prev_toks = toks;
@@ -506,6 +530,7 @@ pub const SlotDataflowState = struct {
                 .pool_q_len = meta.pending_qsa_q_len[0..meta.full_idx],
             },
             .ple_conv_updated = meta.ple_conv_updated,
+            .ple_conv_wrote_alt = meta.ple_conv_wrote_alt,
             .ple_prev_toks = if (meta.ple_prev_updated) meta.ple_next_prev_toks else null,
         });
         if (meta.pending_mtp_cursor) |mc| {
@@ -1546,6 +1571,7 @@ pub const StepScratchSpec = struct {
     fast_caps: FastWeightCaps = .{},
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     has_persistent_qsa_pool_q: bool = false,
+    hint4l_thresholds: ?Hint4lThresholds = null,
 };
 
 fn alignUp4096(v: u64) u64 {
@@ -1755,6 +1781,23 @@ pub fn encodeQsaScoreSelectTiledBf16Fallback(
 /// Below 512 tokens, packed 4-bit HINT4L decode (`M <= 3`) or direct 4-bit HINT4L W4A16 MoE (`4 <= M < 512`)
 /// avoids unpacking all 256 experts x 40 layers (~30.72 GiB writes) on short prompts like `s66`.
 pub const HINT4L_UNPACK_MIN_M: u32 = 512;
+
+/// Per-executor snapshot of HINT4L MoE unpack / inline-kernel thresholds (read once in
+/// `MetalExecutor.init()` so decode/verify hot paths perform zero `getenv` calls and zero
+/// process-wide global caching).
+pub const Hint4lThresholds = struct {
+    unpack_min_m: u32 = HINT4L_UNPACK_MIN_M,
+    inline_s1_max_m: u32 = HINT4L_INLINE_S1_MAX_M,
+    inline_s2_max_m: u32 = HINT4L_INLINE_S2_MAX_M,
+
+    pub fn fromEnv() Hint4lThresholds {
+        return .{
+            .unpack_min_m = configuredUnpackMinM(),
+            .inline_s1_max_m = configuredInlineS1MaxM(),
+            .inline_s2_max_m = configuredInlineS2MaxM(),
+        };
+    }
+};
 
 pub fn configuredUnpackMinM() u32 {
     const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M") orelse return HINT4L_UNPACK_MIN_M;
@@ -2637,6 +2680,11 @@ pub fn validateTnxQsaPrefillScratch(sc: *const StepScratchTensors) DataflowError
     }
 }
 
+/// Single-owner gate for hoisting resident GPU `PleGather` into Wave 0 (concurrent with Embed
+/// and RoPE Angles) by placing `ple_out` (`1..16 KiB`) in `PHASE_PERSISTENT` for decode & verify.
+pub fn shouldHoistPleGatherToWave0(tokens_in_step: u32) bool {
+    return tokens_in_step <= 16;
+}
 /// Single-owner `quickweights.BufferPlan` for `executeForwardStep`.
 /// Drives ALL THREE of `exactStepScratchBytes`, `dryRunVerifyScratch`, and
 /// `executeForwardStep` from one declarative list of `BufferSpec` entries so sizing,
@@ -2739,8 +2787,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.tokens_in_step <= turbonax_nax_int8.moe_dense_stage1.MAX_M and
         spec.cfg.hidden_size == turbonax_nax_int8.moe_dense_stage1.K_DIM and
         spec.sh_inter == turbonax_nax_int8.moe_dense_stage1.INTER_DIM;
+    const unpack_min_m = if (spec.hint4l_thresholds) |t| t.unpack_min_m else configuredUnpackMinM();
     const has_coop = hasCoopB256Moe(spec.active_route, spec.tokens_in_step, spec.cfg) and
-        (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= configuredUnpackMinM());
+        (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= unpack_min_m);
     const fast_coop = has_coop and spec.fast_caps.coop_moe;
     const has_oq4e_compact_moe = hasOq4eCompactMoe(spec.active_route, spec.tokens_in_step, spec.cfg);
     const fast_oq4e_compact_moe = has_oq4e_compact_moe and spec.fast_caps.oq4e_compact_moe;
@@ -2926,7 +2975,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         addLinearScratchInPhase(&plan, m, ple_emb_d, m, need_lin_rot, true, PHASE_PLE)
     else
         null;
-    const ple_out_phase: u8 = if (spec.fast_caps.ple_host_rows) PHASE_PERSISTENT else PHASE_PLE;
+    const ple_out_phase: u8 = if (spec.fast_caps.ple_host_rows or shouldHoistPleGatherToWave0(spec.tokens_in_step)) PHASE_PERSISTENT else PHASE_PLE;
     const ple_out = plan.addInPhase("ple_out", &.{ m, ple_nh, ple_hd }, .bfloat16, spec.has_ple, ple_out_phase) catch unreachable;
     const ple_conv_next = plan.addInPhase("ple_conv_next", &.{ 1, ple_st_len, kh }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
     const has_ple_kv = spec.has_ple and spec.active_route == .hint8 and kh == 8192 and h == 2048;
@@ -5863,6 +5912,7 @@ pub const PreparedForwardStep = struct {
     tree_qsa_vflags: ?qs.Tensor = null,
     tree_qsa_tail_len: u32 = 0,
     tree_qsa_n_new: u32 = 0,
+    hint4l_thresholds: Hint4lThresholds = .{},
 };
 
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
@@ -5874,6 +5924,7 @@ pub const EncodedForwardMeta = struct {
     gdn_wrote_alt: [SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(false),
     gdn_idx: usize = 0,
     ple_conv_updated: bool = false,
+    ple_conv_wrote_alt: bool = false,
     ple_prev_updated: bool = false,
     ple_next_prev_toks: [8]u32 = @splat(0),
     pending_qsa_nb: [128]u32 = @splat(0),
@@ -5996,6 +6047,7 @@ pub fn prepareForwardStepTree(
         ple_opt,
         null,
         ple_ngram,
+        null,
     );
 }
 
@@ -6076,6 +6128,7 @@ pub fn preparePlainPipelinedStep(
     slot_state: *const SlotDataflowState,
     plain_pipe: *const PlainPipeBuffers,
     ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedForwardStep {
     return prepareForwardStepImpl(
         dev,
@@ -6093,6 +6146,7 @@ pub fn preparePlainPipelinedStep(
         null,
         plain_pipe,
         ple_ngram,
+        hint4l_thresholds_opt,
     );
 }
 
@@ -6111,6 +6165,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
     ple_opt: ?gpu_step.PleStepBinding,
     cached_ple_opt: ?PleCachedStepInput,
     ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedForwardStep {
     return prepareForwardStepImpl(
         dev,
@@ -6128,6 +6183,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
         cached_ple_opt,
         null,
         ple_ngram,
+        hint4l_thresholds_opt,
     );
 }
 
@@ -6147,6 +6203,7 @@ fn prepareForwardStepImpl(
     cached_ple_opt: ?PleCachedStepInput,
     plain_pipe_opt: ?*const PlainPipeBuffers,
     ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedForwardStep {
     const m_u32: u32 = if (verify_tree_opt) |vt|
         vt.len
@@ -6218,6 +6275,8 @@ fn prepareForwardStepImpl(
     var fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax());
     fast_caps.ple_host_rows = use_cached_ple;
 
+    const hint4l_thresholds = hint4l_thresholds_opt orelse Hint4lThresholds.fromEnv();
+
     // ── Single-owner scratch allocation via `quickweights.BufferPlan` ────────
     const step_scratch_plan = buildScratchBufferPlan(.{
         .cfg = cfg,
@@ -6238,6 +6297,7 @@ fn prepareForwardStepImpl(
         .fast_caps = fast_caps,
         .prefill_router = weights.prefill_router,
         .has_persistent_qsa_pool_q = slot_state.qsa_k_pool_q.len > 0 and slot_state.qsa_k_pool_s.len > 0 and slot_state.qsa_k_pool_q_len.len > 0,
+        .hint4l_thresholds = hint4l_thresholds,
     });
     var sc = try step_scratch_plan.allocTensors(scratch);
     if (plain_pipe_opt) |pp| {
@@ -6309,7 +6369,7 @@ fn prepareForwardStepImpl(
     var active_ple_bind: ?gpu_step.PleStepBinding = ple_opt;
     var ple_prev_updated = false;
     var ple_next_prev_toks: [8]u32 = slot_state.ple_prev_toks;
-    const ple_zero_state_hoisted: ?qs.Tensor = if (has_ple_layer and (slot_state.ple_conv_state == null or !slot_state.ple_conv_valid)) blk_pz: {
+    const ple_zero_state_hoisted: ?qs.Tensor = if (has_ple_layer and (slot_state.activePleConvState() == null or !slot_state.ple_conv_valid)) blk_pz: {
         if (plain_pipe_opt != null) return error.InvalidShape;
         const z = sc.ple_zero_state.?;
         @memset(z.hostSlice(u16).?, 0);
@@ -6485,7 +6545,7 @@ fn prepareForwardStepImpl(
             }
             if (has_ple_layer) {
                 const ple_dil: u32 = @max(cfg.ple.ngram_size, 1);
-                const ple_st_len: u32 = if (slot_state.ple_conv_state) |pcs|
+                const ple_st_len: u32 = if (slot_state.activePleConvState()) |pcs|
                     @intCast(pcs.shape[1])
                 else
                     (ple_k_size_u32 -| 1) * ple_dil;
@@ -6553,6 +6613,7 @@ fn prepareForwardStepImpl(
         .tree_qsa_vflags = tree_qsa_vflags,
         .tree_qsa_tail_len = tree_qsa_tail_len,
         .tree_qsa_n_new = tree_qsa_n_new,
+        .hint4l_thresholds = hint4l_thresholds,
     };
 }
 
@@ -6652,46 +6713,86 @@ pub fn encodeForwardStepIntoEncoder(
     const ple_dilation_hoisted: u32 = @max(cfg.ple.ngram_size, 1);
     const lm_rows: i32 = if (regime == .prefill) 1 else m;
 
-    // GPU embedding gather + HC stream replication when token IDs were produced on GPU in this CB
-    // OR when `weights.embed_tokens` is `.affine` (`turbonax_nax_bf16.embed_gather`).
-    if (prep.device_ids_opt) |dev_in| {
-        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, dev_in.ids_i32, h_a, hc_u32, mixed);
-        enc.memoryBarrierBuffers();
-    } else if (weights.embed_tokens == .affine) {
-        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, sc.embed_tok_u32.?, h_a, hc_u32, mixed);
-        enc.memoryBarrierBuffers();
-    } else if (weights.embed_tokens == .bf16 and sc.embed_tok_i32 != null) {
-        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, sc.embed_tok_i32.?, h_a, hc_u32, null);
-        enc.memoryBarrierBuffers();
+    // Wave 0 concurrent step prologue: Embed ‖ RoPE Angles ‖ hoisted PLE Gather (`M <= 16`).
+    // All three touch disjoint output buffers (`h_a`/`mixed`, `attn_rope_angles`, and
+    // `PHASE_PERSISTENT` `ple_out`), so launching them together removes the serial barriers
+    // between Embed and RoPE Angles as well as Layer 2's PLE Gather stall (0-ULP bit-exact).
+    const is_branching_tree = prep.is_branching_tree and prep.verify_tree != null;
+    var wave0_launched = false;
+    var ple_gather_hoisted = false;
+    if (shouldHoistPleGatherToWave0(m_u32)) {
+        if (prep.active_ple_bind) |p| {
+            if (!p.pregathered_host) {
+                if (prep.device_ids_opt) |dev_in| {
+                    const prev_hist = dev_in.ple_prev_hist orelse return error.InvalidShape;
+                    _ = try qwen4_model.dispatch.encodePleGatherDevice(dev, pcache.raw, enc, .{
+                        .table = p.table.?,
+                        .ids_2d = try viewAs(dev_in.ids_i32, &.{ 1, m }, .int32),
+                        .prev_hist = prev_hist,
+                        .params_i64 = p.params_i64,
+                        .out = p.out,
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = p.total_tokens, .format = p.format });
+                } else {
+                    _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
+                        .table = p.table.?,
+                        .toks = p.toks,
+                        .params_i64 = p.params_i64,
+                        .out = p.out,
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+                }
+                ple_gather_hoisted = true;
+                wave0_launched = true;
+            }
+        }
     }
 
     // Compute exact F32 `[cos(32), sin(32)]` RoPE angle table on GPU via `qs_rope_mlx_f32` (`.mlx`),
     // 64/64 bit-exact with plugin `qk_norm_rope.ropeAngleRows` at every `kv_pos`.
-    // For branching trees, compute contiguous depth rows `[kv_pos .. kv_pos + max_depth]` on GPU
-    // and gather row `tree.depths[r]` into `ang_t[r]` (preserving 64/64 GPU bit-identity).
-    const is_branching_tree = prep.is_branching_tree and prep.verify_tree != null;
+    // For branching trees, compute contiguous depth rows `[kv_pos .. kv_pos + max_depth]` in Wave 0
+    // and gather row `tree.depths[r]` into `ang_t[r]` after Wave 0's barrier.
+    var need_tree_rope_gather = false;
     if (sc.attn_rope_angles) |ang_t| {
         if (sc.attn_rope_probe) |probe_t| {
             if (is_branching_tree) {
                 const depth_ang = prep.tree_rope_depth_angles.?;
-                const depth_idx = prep.tree_rope_depths.?;
                 const n_depths: i32 = @intCast(prep.tree_rope_n_depths);
                 try qs_ops.ops.rope(dev, pcache.raw, enc, try viewAs(probe_t, &.{ 1, 1, n_depths, 64 }, .float32), try viewAs(depth_ang, &.{ 1, 1, n_depths, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-                enc.memoryBarrierBuffers();
-                _ = try qwen4_model.dispatch.encodeRowGatherF32(dev, pcache.raw, enc, .{
-                    .src = try viewAs(depth_ang, &.{ n_depths, 64 }, .float32),
-                    .row_idx = depth_idx,
-                    .dst = try viewAs(ang_t, &.{ m, 64 }, .float32),
-                    .src_rows = @intCast(n_depths),
-                    .n_rows = m_u32,
-                    .width = 64,
-                });
-                enc.memoryBarrierBuffers();
+                need_tree_rope_gather = true;
             } else {
                 try qs_ops.ops.rope(dev, pcache.raw, enc, probe_t, try viewAs(ang_t, &.{ 1, 1, m, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-                enc.memoryBarrierBuffers();
             }
+            wave0_launched = true;
         }
+    }
+
+    // GPU embedding gather + HC stream replication when token IDs were produced on GPU in this CB
+    // OR when `weights.embed_tokens` is `.affine` (`turbonax_nax_bf16.embed_gather`).
+    if (prep.device_ids_opt) |dev_in| {
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, dev_in.ids_i32, h_a, hc_u32, mixed);
+        wave0_launched = true;
+    } else if (weights.embed_tokens == .affine) {
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, sc.embed_tok_u32.?, h_a, hc_u32, mixed);
+        wave0_launched = true;
+    } else if (weights.embed_tokens == .bf16 and sc.embed_tok_i32 != null) {
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, sc.embed_tok_i32.?, h_a, hc_u32, null);
+        wave0_launched = true;
+    }
+
+    if (wave0_launched) enc.memoryBarrierBuffers();
+    if (need_tree_rope_gather) {
+        const ang_t = sc.attn_rope_angles.?;
+        const depth_ang = prep.tree_rope_depth_angles.?;
+        const depth_idx = prep.tree_rope_depths.?;
+        const n_depths: i32 = @intCast(prep.tree_rope_n_depths);
+        _ = try qwen4_model.dispatch.encodeRowGatherF32(dev, pcache.raw, enc, .{
+            .src = try viewAs(depth_ang, &.{ n_depths, 64 }, .float32),
+            .row_idx = depth_idx,
+            .dst = try viewAs(ang_t, &.{ m, 64 }, .float32),
+            .src_rows = @intCast(n_depths),
+            .n_rows = m_u32,
+            .width = 64,
+        });
+        enc.memoryBarrierBuffers();
     }
 
     if (regime == .tree_verify) {
@@ -6774,9 +6875,10 @@ pub fn encodeForwardStepIntoEncoder(
         .total_kv = total_kv,
         .sdpa_scale = sdpa_scale,
         .rotary_dim = rotary_dim,
-        .unpack_min_m = configuredUnpackMinM(),
-        .inline_s1_eligible = shouldUseInlineHint4lStage1(m_u32, cfg, configuredInlineS1MaxM()),
-        .inline_s2_eligible = shouldUseInlineHint4lStage2(m_u32, cfg, configuredInlineS2MaxM()),
+        .unpack_min_m = prep.hint4l_thresholds.unpack_min_m,
+        .inline_s1_eligible = shouldUseInlineHint4lStage1(m_u32, cfg, prep.hint4l_thresholds.inline_s1_max_m),
+        .inline_s2_eligible = shouldUseInlineHint4lStage2(m_u32, cfg, prep.hint4l_thresholds.inline_s2_max_m),
+        .ple_gather_hoisted = ple_gather_hoisted,
     };
     var st: BlockLoopState = .{
         .h_cur = h_a,
@@ -6831,7 +6933,7 @@ pub fn encodeForwardStepIntoEncoder(
         if (!prof_lm_split) {
             if (step_opt) |stp| {
                 if (ctx_opt) |ctx_p| {
-                    if (shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, weights.layers.len, li, stp.verify_flush_stride)) {
+                    if (!stp.disable_async_flush and shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, weights.layers.len, li, stp.verify_flush_stride)) {
                         try stp.flushAsync(ctx_p);
                     }
                 }
@@ -6898,6 +7000,7 @@ pub fn encodeForwardStepIntoEncoder(
         .gdn_wrote_alt = st.gdn_wrote_alt,
         .gdn_idx = st.gdn_idx,
         .ple_conv_updated = st.ple_conv_updated,
+        .ple_conv_wrote_alt = st.ple_conv_wrote_alt,
         .ple_prev_updated = prep.ple_prev_updated,
         .ple_next_prev_toks = prep.ple_next_prev_toks,
         .pending_qsa_nb = st.pending_qsa_nb,
@@ -6982,6 +7085,7 @@ const BlockEncodeCtx = struct {
     unpack_min_m: u32,
     inline_s1_eligible: bool,
     inline_s2_eligible: bool,
+    ple_gather_hoisted: bool,
 };
 
 /// Mutable per-layer stream & cursor state threaded through the canonical block encoders.
@@ -7001,6 +7105,7 @@ const BlockLoopState = struct {
     pending_qsa_rem: [128]u32 = @splat(0),
     pending_qsa_q_len: [128]u32 = @splat(0),
     ple_conv_updated: bool = false,
+    ple_conv_wrote_alt: bool = false,
 };
 
 /// Per-layer transient HINT4L -> INT8 unpack overlap state hoisted before Attention/GDN.
@@ -7074,7 +7179,7 @@ fn encodeBlockPle(
                 const ple_gate_sum = sc.ple_gate_sum.?;
                 const ple_g_sig = sc.ple_g_sig.?;
 
-                if (!p.pregathered_host) {
+                if (!p.pregathered_host and !bctx.ple_gather_hoisted) {
                     if (prep.device_ids_opt) |dev_in| {
                         const prev_hist = dev_in.ple_prev_hist orelse return error.InvalidShape;
                         _ = try qwen4_model.dispatch.encodePleGatherDevice(dev, pcache.raw, enc, .{
@@ -7108,7 +7213,9 @@ fn encodeBlockPle(
                 var ple_emb_cache: linear_dispatch.ActCache = .{};
                 const ple_dilation: u32 = ple_dilation_hoisted;
                 const ple_conv_next = ple_conv_next_hoisted.?;
-                const has_prev = slot_state.ple_conv_state != null and slot_state.ple_conv_valid;
+                const active_pcs = slot_state.activePleConvState();
+                const next_pcs = slot_state.nextPleConvState();
+                const has_prev = active_pcs != null and slot_state.ple_conv_valid;
                 const ple_eps_ok = @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
                 const ple_geom_ok = pw.joined_kv != null and sc.ple_kv != null and ple_eps_ok and
                     hc_u32 == turbonax_hc.ple.SUPPORTED_HC and h_u32 == turbonax_hc.ple.SUPPORTED_HIDDEN and
@@ -7117,23 +7224,29 @@ fn encodeBlockPle(
                 const can_ple_joined = ple_geom_ok and !can_ple_v2 and
                     m_u32 >= turbonax_hc.ple.JOINED_MIN_M and m_u32 <= turbonax_hc.ple.JOINED_MAX_M;
                 const can_direct_write_pcs = !is_readonly_verify and !has_prev and
-                    slot_state.ple_conv_state != null and
-                    slot_state.ple_conv_state.?.ndim == 3 and
-                    slot_state.ple_conv_state.?.shape[0] == 1 and
-                    slot_state.ple_conv_state.?.shape[1] == @as(i32, @intCast(turbonax_hc.ple.STATE_LEN)) and
-                    slot_state.ple_conv_state.?.shape[2] == kh;
+                    active_pcs != null and
+                    active_pcs.?.ndim == 3 and
+                    active_pcs.?.shape[0] == 1 and
+                    active_pcs.?.shape[1] == @as(i32, @intCast(turbonax_hc.ple.STATE_LEN)) and
+                    active_pcs.?.shape[2] == kh;
+                const can_pingpong_joined_pcs = !is_readonly_verify and has_prev and
+                    next_pcs != null and
+                    next_pcs.?.ndim == 3 and
+                    next_pcs.?.shape[0] == 1 and
+                    next_pcs.?.shape[1] == @as(i32, @intCast(turbonax_hc.ple.STATE_LEN)) and
+                    next_pcs.?.shape[2] == kh;
 
                 var ple_conv_cat_built = false;
                 var ple_state_written_direct = false;
                 if (can_ple_v2 and !is_branching_tree) {
                     // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64, !has_prev).
-                    // On cold chunk 0 (`!has_prev`), write `new_state` directly into `slot_state.ple_conv_state`
+                    // On cold chunk 0 (`!has_prev`), write `new_state` directly into `active_pcs`
                     // when shape-compatible (eliminating a `copyStrided` + barrier).
                     const pkv = sc.ple_kv.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.joined_kv.?, pkv, &ple_emb_cache, lin_sc_ple);
                     enc.memoryBarrierBuffers();
                     const v2_state_dst = if (can_direct_write_pcs)
-                        slot_state.ple_conv_state.?
+                        active_pcs.?
                     else
                         ple_conv_next;
                     _ = try turbonax_hc.encodePleGateNormConvAddV2(dev, pcache.raw, enc, .{
@@ -7179,7 +7292,7 @@ fn encodeBlockPle(
                     });
                     enc.memoryBarrierBuffers();
                     if (check_kernels != null and check_kernels.?.ple == .tree_conv) {
-                        const ple_prev_state_cap: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
+                        const ple_prev_state_cap: qs.Tensor = if (active_pcs) |pcs|
                             pcs
                         else
                             ple_zero_state_hoisted.?;
@@ -7208,12 +7321,14 @@ fn encodeBlockPle(
                             .k_size = ple_k_size_u32,
                         });
                     } else {
-                        const joined_state_dst = if (can_direct_write_pcs)
-                            slot_state.ple_conv_state.?
+                        const joined_state_dst = if (can_pingpong_joined_pcs)
+                            next_pcs.?
+                        else if (can_direct_write_pcs)
+                            active_pcs.?
                         else
                             ple_conv_next;
                         _ = try turbonax_hc.encodePleDilatedConvAdd(dev, pcache.raw, enc, .{
-                            .prev_state = if (has_prev) slot_state.ple_conv_state.? else null,
+                            .prev_state = if (has_prev) active_pcs.? else null,
                             .gvn = ple_tmp_c,
                             .gv = ple_tmp_a,
                             .stream_in = st.h_cur,
@@ -7221,7 +7336,11 @@ fn encodeBlockPle(
                             .out = st.h_nxt,
                             .new_state = joined_state_dst,
                         });
-                        if (can_direct_write_pcs) {
+                        if (can_pingpong_joined_pcs) {
+                            ple_state_written_direct = true;
+                            st.ple_conv_updated = true;
+                            st.ple_conv_wrote_alt = true;
+                        } else if (can_direct_write_pcs) {
                             ple_state_written_direct = true;
                             st.ple_conv_updated = true;
                         }
@@ -7297,7 +7416,7 @@ fn encodeBlockPle(
                     try encodeHcGroupNorm(dev, pcache.raw, enc, ple_tmp_a, pw.norm_conv, cfg.rms_norm_eps, ple_tmp_b, ple_tmp_c);
 
                     // 6) Dilated causal depthwise Conv1D + SiLU + residual combine (`h_nxt = h_cur + gv + silu(conv(gvn))`)
-                    const ple_prev_state_fb: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
+                    const ple_prev_state_fb: qs.Tensor = if (active_pcs) |pcs|
                         pcs
                     else
                         ple_zero_state_hoisted.?;
@@ -7328,17 +7447,49 @@ fn encodeBlockPle(
                             .k_size = ple_k_size_u32,
                         });
                     } else {
+                        const fb_state_len: i32 = @intCast((ple_k_size_u32 -| 1) * ple_dilation);
+                        const can_pingpong_fb = !is_readonly_verify and has_prev and
+                            next_pcs != null and
+                            next_pcs.?.ndim == 3 and
+                            next_pcs.?.shape[0] == 1 and
+                            next_pcs.?.shape[1] == fb_state_len and
+                            next_pcs.?.shape[2] == kh;
+                        const can_cold_direct_fb = !is_readonly_verify and !has_prev and
+                            active_pcs != null and
+                            ple_zero_state_hoisted != null and
+                            active_pcs.?.ndim == 3 and
+                            active_pcs.?.shape[0] == 1 and
+                            active_pcs.?.shape[1] == fb_state_len and
+                            active_pcs.?.shape[2] == kh;
+                        const fb_prev_in: qs.Tensor = if (can_cold_direct_fb)
+                            ple_zero_state_hoisted.?
+                        else
+                            ple_prev_state_fb;
+                        const fb_next_out: qs.Tensor = if (can_pingpong_fb)
+                            next_pcs.?
+                        else if (can_cold_direct_fb)
+                            active_pcs.?
+                        else
+                            ple_conv_next;
                         _ = try turbonax_hc.encodePleConv(dev, pcache.raw, enc, .{
                             .gvn_in = try viewAs(ple_tmp_c, &.{ 1, m, kh }, .bfloat16),
-                            .prev_state = ple_prev_state_fb,
+                            .prev_state = fb_prev_in,
                             .conv_w = pw.conv_w,
                             .gv_in = try viewAs(ple_tmp_a, &.{ 1, m, kh }, .bfloat16),
                             .stream_in = try viewAs(st.h_cur, &.{ 1, m, kh }, .bfloat16),
                             .out = try viewAs(st.h_nxt, &.{ 1, m, kh }, .bfloat16),
-                            .next_state = ple_conv_next,
+                            .next_state = fb_next_out,
                             .dilation = ple_dilation,
                             .has_prev = has_prev,
                         });
+                        if (can_pingpong_fb) {
+                            ple_state_written_direct = true;
+                            st.ple_conv_updated = true;
+                            st.ple_conv_wrote_alt = true;
+                        } else if (can_cold_direct_fb) {
+                            ple_state_written_direct = true;
+                            st.ple_conv_updated = true;
+                        }
                     }
                     enc.memoryBarrierBuffers();
                     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
@@ -7346,7 +7497,7 @@ fn encodeBlockPle(
                 if (is_readonly_verify) {
                     if (!ple_conv_cat_built) {
                         if (slot_state.verify_capture.?.ple_conv_cat) |pcat| {
-                            const ple_prev_state_cap: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
+                            const ple_prev_state_cap: qs.Tensor = if (active_pcs) |pcs|
                                 pcs
                             else
                                 ple_zero_state_hoisted.?;
@@ -7360,7 +7511,7 @@ fn encodeBlockPle(
                         }
                     }
                 } else if (!ple_state_written_direct) {
-                    if (slot_state.ple_conv_state) |pcs| {
+                    if (active_pcs) |pcs| {
                         try qs_ops.ops.copyStrided(dev, pcache.raw, enc, ple_conv_next, pcs);
                         enc.memoryBarrierBuffers();
                         st.ple_conv_updated = true;
@@ -8826,6 +8977,25 @@ fn encodeBlockFullAttn(
             var did_oq4e_prep_qk = false;
             var did_oq4e_dense_sdpa = false;
 
+            // Resolve QSA pool-K dispatch up front so `.tail_copy_only` (`n_new == 0`, 75% of M=1
+            // decode tokens) writes raw indexer K directly into `slot_state.qsa_k_raw_tails[full_idx]`
+            // at `tail_len`, eliminating 10 redundant `copyStrided` launches/tok across all 3 packs.
+            const can_pool_k_geom = full_idx < slot_state.qsa_k_raw_tails.len and
+                qsa_hd == 128 and
+                (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128) and
+                qsa_blk_sz >= 1 and qsa_blk_sz <= 64 and
+                tail_len < qsa_blk_sz and
+                slot_state.qsa_k_raw_tails[full_idx].shape[0] >= @as(i32, @intCast(qsa_blk_sz));
+            const pool_k_dispatch = QsaServingPolicy.selectPoolKDispatch(n_new, n_new_clamped, can_pool_k_geom);
+            const direct_tail_write = (pool_k_dispatch == .tail_copy_only) and
+                rem > 0 and
+                full_idx < slot_state.qsa_k_raw_tails.len and
+                tail_len + m_u32 <= @as(u32, @intCast(slot_state.qsa_k_raw_tails[full_idx].shape[0]));
+            const k_raw_dst: qs.Tensor = if (direct_tail_write) blk_td: {
+                const tail_off_b: usize = @as(usize, tail_len) * @as(usize, qsa_hd) * 2;
+                break :blk_td try viewAs(try slot_state.qsa_k_raw_tails[full_idx].advanceBytes(tail_off_b), &.{ m, @intCast(qsa_hd) }, .bfloat16);
+            } else qsa_k_raw;
+
             if (use_oq4e_attn_dec) {
                 // Fused oQ4e full-attention decode (1..16 rows):
                 // 1) Group4 Q8-G64 (`q/k/v/idx_qk` in 1 launch),
@@ -8863,7 +9033,7 @@ fn encodeBlockFullAttn(
                         try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                     }
                 }
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, k_raw_dst, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                 telemetry.record(.kv_append);
                 enc.memoryBarrierBuffers();
                 did_oq4e_prep_qk = true;
@@ -8884,7 +9054,7 @@ fn encodeBlockFullAttn(
                     .oq = attn_q_rot.?,
                     .kv_k_cache = kv_k_dst,
                     .kv_v_cache = kv_v_dst,
-                    .ok_raw = qsa_k_raw,
+                    .ok_raw = k_raw_dst,
                     .oq_idx = qsa_q_rot,
                     .kv_write_off = slot_state.kv_pos,
                     .eps = cfg.rms_norm_eps,
@@ -8917,7 +9087,7 @@ fn encodeBlockFullAttn(
                 });
                 telemetry.record(.kv_append);
                 try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, qsa_qk_raw, m_u32, 77, 72, 5, 128);
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, qsa_k_raw, m_u32, 77, 76, 1, 128);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, k_raw_dst, m_u32, 77, 76, 1, 128);
                 enc.memoryBarrierBuffers();
                 did_prequant_q = true;
             } else if (use_prefill_qkv_prep_bf16) {
@@ -8944,7 +9114,7 @@ fn encodeBlockFullAttn(
                     .kv_write_off = slot_state.kv_pos,
                 });
                 telemetry.record(.kv_append);
-                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, qsa_k_raw, m_u32, 77, 76, 1, 128);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qkvi_buf, k_raw_dst, m_u32, 77, 76, 1, 128);
                 enc.memoryBarrierBuffers();
             } else {
                 const attn_q_raw_t = attn_q_raw.?;
@@ -8966,7 +9136,7 @@ fn encodeBlockFullAttn(
                         .k_raw = attn_k_raw_t,
                         .v_raw = attn_v_raw_t,
                         .qsa_qk_raw = qsa_qk_raw,
-                        .qsa_k_raw = qsa_k_raw,
+                        .qsa_k_raw = k_raw_dst,
                         .m_rows = m_u32,
                     });
                     enc.memoryBarrierBuffers();
@@ -8989,7 +9159,7 @@ fn encodeBlockFullAttn(
                             try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                         }
                     }
-                    try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                    try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, k_raw_dst, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                     enc.memoryBarrierBuffers();
                 }
 
@@ -9014,16 +9184,11 @@ fn encodeBlockFullAttn(
 
             // Pool newly completed QSA blocks and maintain persistent raw tail (`qsa_k_raw_tails[full_idx]`):
             // Routed via `QsaServingPolicy.selectPoolKDispatch`:
-            //   - `.tail_copy_only` (`n_new == 0`): direct `copyStrided` into `raw_tail`.
+            //   - `.tail_copy_only` (`n_new == 0`): already written directly into `raw_tail` when
+            //     `direct_tail_write == true` (skipping redundant `copyStrided`), else fallback copy.
             //   - `.unified_with_tail` (`n_new > 0 && n_new == n_new_clamped && served geom`): single-launch `QsaPoolKPrepWithTailCore`.
             //   - `.legacy_pool_full_fallback` (`n_new != n_new_clamped` pool capacity clamp or non-served synthetic geometry).
-            const can_pool_k_geom = full_idx < slot_state.qsa_k_raw_tails.len and
-                qsa_hd == 128 and
-                (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128) and
-                qsa_blk_sz >= 1 and qsa_blk_sz <= 64 and
-                tail_len < qsa_blk_sz and
-                slot_state.qsa_k_raw_tails[full_idx].shape[0] >= @as(i32, @intCast(qsa_blk_sz));
-            switch (QsaServingPolicy.selectPoolKDispatch(n_new, n_new_clamped, can_pool_k_geom)) {
+            switch (pool_k_dispatch) {
                 .unified_with_tail => {
                     _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
                         .raw_tail = slot_state.qsa_k_raw_tails[full_idx],
@@ -9044,7 +9209,7 @@ fn encodeBlockFullAttn(
                     }
                 },
                 .tail_copy_only => {
-                    if (rem > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
+                    if (!direct_tail_write and rem > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
                         const tail_off_b: usize = @as(usize, tail_len) * @as(usize, qsa_hd) * 2;
                         const tail_dst = try viewAs(try slot_state.qsa_k_raw_tails[full_idx].advanceBytes(tail_off_b), &.{ m, @intCast(qsa_hd) }, .bfloat16);
                         try qs_ops.ops.copyStrided(dev, pcache.raw, enc, qsa_k_raw, tail_dst);
@@ -10973,6 +11138,7 @@ pub fn executePrefillAllLogits(
         ple_opt,
         cached_ple_opt,
         ple_ngram,
+        null,
     );
 
     // 1. Run the exact serving trunk (layers 0..L-1) without Section 7 LM-head;
@@ -11098,6 +11264,7 @@ pub fn executePrefillAllLogits(
         .tail_lens = meta.pending_qsa_rem[0..meta.full_idx],
         .pool_q_len = meta.pending_qsa_q_len[0..meta.full_idx],
     });
+    if (meta.ple_conv_wrote_alt) slot_state.ple_conv_buf_idx ^= 1;
     if (meta.ple_conv_updated) slot_state.ple_conv_valid = true;
     if (meta.ple_prev_updated) {
         slot_state.ple_prev_toks = meta.ple_next_prev_toks;
@@ -11271,6 +11438,7 @@ pub fn executeForwardStepTreeWithTopK(
         ple_ngram,
         telemetry,
         track_inflight,
+        null,
     );
 }
 
@@ -11292,6 +11460,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
     track_inflight: bool,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!gpu_step.StepReceipt {
     const ctx = fc_ctx.ctx;
     const t_step_start_ns = gpu_step.monotonicNowNs();
@@ -11334,6 +11503,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         ple_opt,
         cached_ple_opt,
         ple_ngram,
+        hint4l_thresholds_opt,
     );
 
     // ── Encode ENTIRE forward pass into ONE single CommandBuffer (0 drains!) ─
@@ -13452,6 +13622,101 @@ test "forward_dataflow: StepScratchPlan eliminates dead QSA prefill KV & M=1 spl
         }
         try testing.expectError(error.MissingActScratch, validateTnxQsaPrefillScratch(&broken));
     }
+}
+
+test "forward_dataflow: Wave-0 PLE gather hoist phase & SlotDataflowState PLE conv ping-pong" {
+    const testing = std.testing;
+    const cfg: config.Config = .{
+        .hidden_size = 2048,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .partial_rotary_factor = 0.25,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .vocab_size = 248320,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+        .ple = .{ .ngram_size = 3 },
+    };
+
+    // Decode & verify (M <= 16) keep `ple_out` in PHASE_PERSISTENT so Wave-0 PLE gather
+    // cannot be clobbered by Layers 0..1; prefill (M > 16) keeps `ple_out` in PHASE_PLE.
+    for ([_]u32{ 1, 2, 4, 8, 16 }) |m_small| {
+        try testing.expect(shouldHoistPleGatherToWave0(m_small));
+        const sp = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = if (m_small == 1) .decode_batch else .tree_verify,
+            .tokens_in_step = m_small,
+            .qsa_nb = 4096,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 512,
+            .ple_k_size = 4,
+            .has_ple = true,
+            .ple_n_heads = 8,
+            .ple_ngram_size = 3,
+            .emit_logits = true,
+        });
+        try testing.expectEqual(PHASE_PERSISTENT, sp.plan.slots[sp.ple_out].phase);
+    }
+    for ([_]u32{ 17, 64, 512 }) |m_big| {
+        try testing.expect(!shouldHoistPleGatherToWave0(m_big));
+        const sp = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = m_big,
+            .qsa_nb = 4096,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 512,
+            .ple_k_size = 4,
+            .has_ple = true,
+            .ple_n_heads = 8,
+            .ple_ngram_size = 3,
+            .emit_logits = true,
+        });
+        try testing.expectEqual(PHASE_PLE, sp.plan.slots[sp.ple_out].phase);
+    }
+
+    // SlotDataflowState PLE conv ping-pong flips cleanly via applyStepCursors.
+    const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0x1000, null, &.{ 1, 9, 8192 }, .bfloat16);
+    const t1 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0x2000, null, &.{ 1, 9, 8192 }, .bfloat16);
+    var sl: SlotDataflowState = .{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .ple_conv_state = t0,
+        .ple_conv_state_alt = t1,
+        .logits_f32 = .{},
+    };
+    try testing.expectEqual(@as(usize, 0x1000), sl.activePleConvState().?.byteOffset());
+    try testing.expectEqual(@as(usize, 0x2000), sl.nextPleConvState().?.byteOffset());
+    sl.applyStepCursors(.{
+        .next_kv_pos = 1,
+        .gdn_wrote_alt = &.{},
+        .qsa = .{ .nb_cached = &.{}, .tail_lens = &.{}, .pool_q_len = &.{} },
+        .ple_conv_updated = true,
+        .ple_conv_wrote_alt = true,
+    });
+    try testing.expect(sl.ple_conv_valid);
+    try testing.expectEqual(@as(u1, 1), sl.ple_conv_buf_idx);
+    try testing.expectEqual(@as(usize, 0x2000), sl.activePleConvState().?.byteOffset());
+    try testing.expectEqual(@as(usize, 0x1000), sl.nextPleConvState().?.byteOffset());
+    // Without `ple_conv_state_alt`, falls back cleanly to primary buffer.
+    sl.ple_conv_state_alt = null;
+    try testing.expectEqual(@as(usize, 0x1000), sl.activePleConvState().?.byteOffset());
+    try testing.expect(sl.nextPleConvState() == null);
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

@@ -64,6 +64,10 @@ pub const StepScope = struct {
     /// 0 = disable verify flush, >0 = flush at L0 and every N layers) for controlled
     /// stride measurement without production env vars.
     verify_flush_stride: ?u32 = null,
+    /// When true, disables mid-step `flushAsync` CB splits (used by 1-token-ahead plain
+    /// greedy pipelining where token `t` is already executing on GPU while CPU encodes
+    /// token `t+1`, so splitting 1 token across 3 CBs adds 2 inter-CB GPU drains).
+    disable_async_flush: bool = false,
 
     pub fn begin(ctx: *qs.Context, scratch: ?*qs.Arena) qs.Error!StepScope {
         var cb = try ctx.beginCommandBuffer(true);
