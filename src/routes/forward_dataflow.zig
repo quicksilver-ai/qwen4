@@ -7566,6 +7566,7 @@ fn encodeBlockGdn(
                     .q_out = gdn_wy_q.?,
                     .k_out = gdn_wy_k.?,
                     .conv_out = conv_out_dst,
+                    .gate_f32 = (profile.gdn_kind == .oq4e_f32_state),
                 });
                 enc.memoryBarrierBuffers();
 
@@ -7922,6 +7923,7 @@ fn encodeBlockGdn(
                     .beta_out = gdn_beta_t,
                     .m_rows = m_u32,
                     .hv = gdn_hv,
+                    .gate_f32 = (profile.gdn_kind == .oq4e_f32_state),
                 });
                 const gdn_chunk_st = if (gdn_st_in.dtype == .bfloat16) blk_st: {
                     const st_f32 = gdn_state_next.?;
