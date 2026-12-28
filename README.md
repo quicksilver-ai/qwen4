@@ -57,6 +57,8 @@ recipes/metal/default.yaml                      (Apple Silicon base: context=163
 
 ## Usage
 
+You need the Quicksilver command `qsrv`. Today, build it from source as the [quickserve README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickserve/README.md#build-from-source) shows. `qpk install qsrv` fails with qpk 0.6.0 ([quicksilver#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. For the `qpk` project store below, first [install `qpk`](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install).
+
 From a local checkout (built with `zig build -Doptimize=ReleaseFast install`):
 
 ```bash
@@ -121,7 +123,7 @@ The engine looks for `qwen4_rdna_<chip>.hsaco` in the folder that holds `libqwen
 - Network access for the first engine build. That build downloads the Quicksilver and turbonax sources that `build.zig.zon` pins.
 - The LLVM tools `clang`, `llvm-mc`, `ld.lld` and `llvm-readelf`, with support for AMD GPU targets. Only the HSACO build uses them.
 - A Quicksilver source checkout at the commit that `build.zig.zon` pins (see [Build](#build)).
-- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer, in the Quicksilver checkout of [Build](#build) step 1. The section "Build it" of `packages/quickserve/README.md` in that checkout gives the build commands.
+- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer, in the Quicksilver checkout of [Build](#build) step 1. The file `packages/quickserve/README.md` in that checkout gives the build commands.
 
 The HSACO build script uses `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. It resolves `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
 

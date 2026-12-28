@@ -253,11 +253,6 @@ const MockVTable = struct {
     fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
         return @ptrCast(&g_dummy_enc_tok);
     }
-    fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
-    fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
-    fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
-    fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
-    fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
     fn cmdAddCompletedHandler(_: *anyopaque, fn_ptr: qs.backend.CmdCompletedFn, ctx_ptr: ?*anyopaque) qs.Error!void {
         fn_ptr(ctx_ptr, 0);
     }
@@ -276,6 +271,8 @@ fn buildMockVTable() qs.backend.VTable {
     vt.deviceInitDefault = MockVTable.deviceInitDefault;
     vt.deviceRelease = MockVTable.noop1;
     vt.deviceArchName = MockVTable.archName;
+    if (@hasField(qs.backend.VTable, "captureStart")) vt.captureStart = null;
+    if (@hasField(qs.backend.VTable, "captureStop")) vt.captureStop = null;
     vt.streamCreate = MockVTable.streamCreate;
     vt.streamRelease = MockVTable.noop1;
     vt.residencyAdd = null;
@@ -305,16 +302,7 @@ fn buildMockVTable() qs.backend.VTable {
     vt.cmdSignalEvent = MockVTable.cmdEv;
     vt.cmdBeginCompute = MockVTable.cmdBeginCompute;
     vt.cmdBeginComputeConcurrent = MockVTable.cmdBeginCompute;
-    vt.encSetKernel = MockVTable.noop2;
-    vt.encSetBuffer = MockVTable.encSetBuffer;
-    vt.encSetBuffers = MockVTable.encSetBuffers;
-    vt.encReplayBatch = null;
-    vt.encSetBytes = MockVTable.encSetBytes;
-    vt.encSetSharedMem = MockVTable.encSetSharedMem;
-    vt.encBarrier = MockVTable.noop1;
-    vt.encLaunchBlocks = MockVTable.encLaunch;
-    vt.encLaunchThreads = MockVTable.encLaunch;
-    vt.encEnd = MockVTable.noop1;
+    qs.backend.setNoopEncoderHooks(&vt);
     vt.cmdAddCompletedHandler = MockVTable.cmdAddCompletedHandler;
     vt.cmdCommitAsync = MockVTable.cmdCommitAsync;
     vt.cmdWait = MockVTable.cmdWait;
@@ -1124,7 +1112,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .q4_g32,
             .ple_k4 = true,
             .ple_emb_dim = 2048,
-            .ms = &.{ 1, 4, 16, 64, 65, 512 },
+            .ms = &.{ 1, 4, 16, 32, 64, 65, 512 },
             .kv_positions = &sparse_pair_kv_positions,
         },
         .{
@@ -2193,6 +2181,55 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 return err;
             };
         }
+        // Capture all 4 opt-in F32-gate WY-Prep bundles (`{bf16,f32_alog} x {no_init,init}`) so
+        // oQ4e prefill (`M >= 64`) hits `rt_jit == 0` under both F32 and BF16 `a_log`.
+        {
+            var wy_arena = try ctx.createArena(64 * 1024 * 1024);
+            defer wy_arena.deinit();
+            const wy_qkv = try wy_arena.allocTensor(&.{ 1, 64, 12288 }, .bfloat16);
+            const wy_cs = try wy_arena.allocTensor(&.{ 1, 3, 8192 }, .bfloat16);
+            const wy_cw = try wy_arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+            const wy_ab = try wy_arena.allocTensor(&.{ 1, 64, 64 }, .bfloat16);
+            const wy_alog_f32 = try wy_arena.allocTensor(&.{32}, .float32);
+            const wy_alog_bf16 = try wy_arena.allocTensor(&.{32}, .bfloat16);
+            const wy_dt = try wy_arena.allocTensor(&.{32}, .bfloat16);
+            const wy_qs = try wy_arena.allocTensor(&.{1}, .bfloat16);
+            const wy_ks = try wy_arena.allocTensor(&.{1}, .bfloat16);
+            const wy_w = try wy_arena.allocTensor(&.{ 1, 32, 1, 64, 128 }, .bfloat16);
+            const wy_u = try wy_arena.allocTensor(&.{ 1, 32, 1, 64, 128 }, .bfloat16);
+            const wy_a = try wy_arena.allocTensor(&.{ 1, 32, 1, 64, 64 }, .bfloat16);
+            const wy_gc = try wy_arena.allocTensor(&.{ 1, 32, 1, 64 }, .float32);
+            const wy_qo = try wy_arena.allocTensor(&.{ 1, 64, 16, 128 }, .bfloat16);
+            const wy_ko = try wy_arena.allocTensor(&.{ 1, 64, 16, 128 }, .bfloat16);
+            const wy_co = try wy_arena.allocTensor(&.{ 1, 3, 8192 }, .bfloat16);
+            var wy_cb = try ctx.beginCommandBuffer(false);
+            defer wy_cb.release();
+            var wy_enc = try wy_cb.beginComputeConcurrent();
+            for ([_]qs.Tensor{ wy_alog_bf16, wy_alog_f32 }) |al| {
+                for ([_]?qs.Tensor{ null, wy_cs }) |cs_opt| {
+                    _ = try turbonax_gdn.encodeWyPrepV6(ctx.dev, &ctx.pipelines, &wy_enc, .{
+                        .qkv = wy_qkv,
+                        .conv_state = cs_opt,
+                        .conv_w = wy_cw,
+                        .a_in = wy_ab,
+                        .b_in = wy_ab,
+                        .a_log = al,
+                        .dt_bias = wy_dt,
+                        .q_scale = wy_qs,
+                        .k_scale = wy_ks,
+                        .w = wy_w,
+                        .u = wy_u,
+                        .a = wy_a,
+                        .g_cum = wy_gc,
+                        .q_out = wy_qo,
+                        .k_out = wy_ko,
+                        .conv_out = wy_co,
+                        .gate_f32 = true,
+                    });
+                }
+            }
+            wy_enc.end();
+        }
         for (turbonax_qsa.oq4e_attn_decode.allServedBundles()) |bundle| {
             _ = ctx.pipelines.getOrCompileBundle(ctx.dev, bundle) catch |err| {
                 std.debug.print("served_capture: turbonax_qsa oq4e bundle {s} failed: {s}\n", .{ bundle.fn_name_z, @errorName(err) });
@@ -3219,6 +3256,16 @@ test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving
         "qs_fus__hc_unified_l1_q8g64_write_inj",
         "qs_fus__hc_unified_l2_q8g64_noinj",
         "qs_fus__hc_unified_l2_q8g64_inj",
+        // Batch 15 (#212) oQ4e wins + unified F32 GDN gate across M=1..16, M=17..63, M>=64
+        "qs_fus__nax_bf16_row_exact_bf16_r1_rps1_bf16",
+        "qs_fus__gdn_oq4e_decode_step_s1_f32",
+        "qs_fus__gdn_oq4e_decode_step_s4_f32",
+        "qs_fus__gdn_oq4e_decode_step_s16_f32",
+        "qs_fus__gdn_wy_prep_v6_bf16_f32_gate",
+        "qs_fus__gdn_wy_prep_v6_bf16_init_f32_gate",
+        "qs_fus__gdn_wy_prep_v6_f32_alog_f32_gate",
+        "qs_fus__gdn_wy_prep_v6_f32_alog_init_f32_gate",
+        "qs_fus__qwen4_gdn_decay_beta_f32_gate_bf16",
     };
     var missing: usize = 0;
     for (expected) |want| {

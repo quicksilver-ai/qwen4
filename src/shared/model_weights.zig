@@ -95,6 +95,11 @@ pub const GdnTensorBlock = struct {
     dt_bias: qs.Tensor,
     /// Note: Qwen4 `linear_attn.norm.weight` uses plain 1.0 convention (NOT delta +1).
     norm_w: qs.Tensor,
+
+    /// True if the HINT8 steps can run `out_proj`. Their joined path has no buffer for another format.
+    pub fn hint8OutProjServed(self: *const GdnTensorBlock) bool {
+        return self.in_proj_qkvz == null or self.out_proj == .hint8;
+    }
 };
 
 pub const FullAttnTensorBlock = struct {
@@ -398,14 +403,19 @@ pub fn resolveNormConvention(
     return if (det != .unknown) det else .delta;
 }
 
-/// Returns the first PLE tensor key found in `idx` under `prefix`, or `null` if none exist (P32).
-pub fn findAnyPleTensor(idx: *const ckpt.CheckpointIndex, prefix: []const u8) ?[]const u8 {
+/// Returns a PLE tensor under `prefix` that is not on the layer `cfg` names, or `null`. Without PLE in
+/// `cfg`, that is any PLE tensor (P32).
+pub fn findUnnamedPleTensor(idx: *const ckpt.CheckpointIndex, prefix: []const u8, cfg: config.Config) ?[]const u8 {
     var it = idx.tensors.keyIterator();
     while (it.next()) |kp| {
         const key = kp.*;
-        if (std.mem.startsWith(u8, key, prefix) and std.mem.indexOf(u8, key, ".ple.") != null) {
-            return key;
-        }
+        if (!std.mem.startsWith(u8, key, prefix)) continue;
+        const ple_at = std.mem.indexOf(u8, key, ".ple.") orelse continue;
+        const layers = ".layers.";
+        const rest = key[prefix.len..ple_at];
+        if (!std.mem.startsWith(u8, rest, layers)) return key;
+        const layer = std.fmt.parseInt(u32, rest[layers.len..], 10) catch return key;
+        if (!cfg.isPleLayer(layer)) return key;
     }
     return null;
 }
@@ -450,13 +460,18 @@ pub fn probeModelPrefix(idx: *const ckpt.CheckpointIndex) ?[]const u8 {
     return null;
 }
 
+/// The line to print at open when config.json names an MTP drafter and the pack has none. Such a pack is
+/// served without a drafter.
+pub fn missingMtpLine(weights: *const LoadedQwen4Weights, cfg: config.Config) ?[]const u8 {
+    if (weights.mtp != null or cfg.num_nextn_predict_layers == 0) return null;
+    return "qwen4: config.json names an MTP drafter, but the pack has no mtp.* tensors; serving without it";
+}
+
+/// One tensor of the MTP drafter is enough: the loader then needs all of them and names a missing one.
 pub fn probeMtpPrefix(idx: *const ckpt.CheckpointIndex) ?[]const u8 {
-    for ([_][]const u8{ "mtp", "language_model.mtp", "model.language_model.mtp" }) |pfx| {
-        var buf: [160]u8 = undefined;
-        const k1 = std.fmt.bufPrint(&buf, "{s}.fc_hidden.weight", .{pfx}) catch continue;
-        if (idx.get(k1) != null) return pfx;
-        const k2 = std.fmt.bufPrint(&buf, "{s}.fc_hidden.weight_q", .{pfx}) catch continue;
-        if (idx.get(k2) != null) return pfx;
+    inline for (.{ "mtp", "language_model.mtp", "model.language_model.mtp" }) |pfx| {
+        var it = idx.tensors.keyIterator();
+        while (it.next()) |kp| if (std.mem.startsWith(u8, kp.*, pfx ++ ".")) return pfx;
     }
     return null;
 }
@@ -735,7 +750,10 @@ pub const WeightSink = struct {
         switch (self.mode) {
             .load => |l| return mw.loadTensorCached(l.arena, idx, l.shards, name),
             .plan => |*p| {
-                const rec = idx.get(name) orelse return error.TensorNotFound;
+                const rec = idx.get(name) orelse {
+                    self.setRefusalFmt("{s}: the tensor is missing", .{name});
+                    return error.TensorNotFound;
+                };
                 const dtype = try mw.safetensorsDTypeToQs(rec.entry.dtype);
                 if (rec.entry.ndim == 0 or rec.entry.ndim > 8) return error.RankTooHigh;
                 var dims: [8]i32 = undefined;
@@ -3346,6 +3364,8 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
                 trunk.sizes.set(.gdn_key, gate / @max(heads, 1));
                 trunk.sizes.set(.gdn_qkv, linearRows(g.in_proj_qkv));
                 try trunk.checkBlock(GdnTensorBlock, g, base);
+                if (w.active_route == .hint8 and !g.hint8OutProjServed())
+                    return refuse(refusal_out, base, ".linear_attn.out_proj", g.out_proj, "a HINT8 pack needs it in HINT8", .{});
             },
             .full => |*f| try trunk.checkBlock(FullAttnTensorBlock, f, base),
         }
@@ -3674,11 +3694,9 @@ fn loadModelWeightsWithSink(
     opts: LoadOptions,
 ) LoadModelError!LoadedQwen4Weights {
     const prefix = probeModelPrefix(idx) orelse return error.MissingModelPrefix;
-    if (!cfg.has_ple) {
-        if (findAnyPleTensor(idx, prefix)) |ple_key| {
-            sink.setRefusalFmt("checkpoint contains PLE tensor {s} but config.json has no ple_layer_ids", .{ple_key});
-            return error.UnexpectedPleTensors;
-        }
+    if (findUnnamedPleTensor(idx, prefix, cfg)) |ple_key| {
+        sink.setRefusalFmt("checkpoint contains PLE tensor {s}, but ple_layer_ids in config.json does not name its layer first", .{ple_key});
+        return error.UnexpectedPleTensors;
     }
     if (active_route == .oq4e) {
         var it = idx.tensors.iterator();
@@ -3871,13 +3889,8 @@ fn loadModelWeightsWithSink(
 
         const moe_block = try loadMoeBlock(allocator, sink, idx, base, cfg, resolved_cfg, active_route, opts.prefill_router, quant_map, null, &count, &bytes);
 
-        const has_ple_key = blk_pk: {
-            const k1 = std.fmt.bufPrint(&hb, "{s}.ple.key_proj.weight", .{base}) catch break :blk_pk false;
-            if (idx.get(k1) != null) break :blk_pk true;
-            const k2 = std.fmt.bufPrint(&hb, "{s}.ple.key_proj.weight_q", .{base}) catch break :blk_pk false;
-            break :blk_pk idx.get(k2) != null;
-        };
-        const ple_layer: ?PleLayerTensors = if (has_ple_key and (resolved_cfg.ple_layer_idx == null or resolved_cfg.ple_layer_idx.? == @as(u32, @intCast(li))))
+        // config.json decides, so a missing tensor is refused here and not found out by a step.
+        const ple_layer: ?PleLayerTensors = if (resolved_cfg.isPleLayer(@intCast(li)))
             try loadPleLayer(sink, idx, base, resolved_cfg, active_route, quant_map, &count, &bytes)
         else
             null;

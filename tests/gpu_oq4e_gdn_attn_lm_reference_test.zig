@@ -5,6 +5,9 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const qwen4_model = @import("qwen4_model");
+const turbonax_gdn = @import("turbonax_gdn");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const fx = @import("oq4e_gdn_attn_lm_fixture.zig");
 const flow = qwen4.routes.forward_dataflow;
 const weights = qwen4.model_weights;
@@ -37,7 +40,7 @@ fn sha256Of(comptime T: type, slice: []const T) [32]u8 {
     return out;
 }
 
-test "oq4e gdn/attn/lm reference: GDN decode block matches stock bits, 1 to 16 rows" {
+test "oq4e gdn/attn/lm reference: GDN decode block F32 gate plain == drafts 0-ULP, 1 to 16 rows" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -76,6 +79,7 @@ test "oq4e gdn/attn/lm reference: GDN decode block matches stock bits, 1 to 16 r
 
     const x_full = try arena.allocTensor(&.{ fx.ROWS, fx.H }, .bfloat16);
     fx.gdn.input(x_full.hostSlice(u16).?[0 .. fx.ROWS * fx.H]);
+    const x_one = try arena.allocTensor(&.{ 1, fx.H }, .bfloat16);
     const conv_io = try arena.allocTensor(&.{ 1, 3, fx.GDN_C }, .bfloat16);
     const conv_next = try arena.allocTensor(&.{ 1, 3, fx.GDN_C }, .bfloat16);
     const state_io = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
@@ -86,6 +90,53 @@ test "oq4e gdn/attn/lm reference: GDN decode block matches stock bits, 1 to 16 r
     const gated_buf = try arena.allocTensor(&.{ fx.ROWS, fx.GDN_HV * fx.GDN_DV }, .bfloat16);
     const out_buf = try arena.allocTensor(&.{ fx.ROWS, fx.H }, .bfloat16);
 
+    // 1. Sequential M=1 plain decode across all 16 tokens (32-SG float4 s1_f32 + F32 gate g).
+    const seq_out = try std.testing.allocator.alloc(u16, fx.ROWS * fx.H);
+    defer std.testing.allocator.free(seq_out);
+    var seq_conv_shas: [ROW_COUNTS.len][32]u8 = undefined;
+    var seq_state_shas: [ROW_COUNTS.len][32]u8 = undefined;
+
+    fx.gdn.convState0(conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    fx.gdn.state0(state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    for (0..fx.ROWS) |t| {
+        @memcpy(x_one.hostSlice(u16).?[0..fx.H], x_full.hostSlice(u16).?[t * fx.H ..][0..fx.H]);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
+            &enc,
+            x_one,
+            g,
+            conv_io,
+            state_io,
+            .{
+                .qkv = firstRows(qkv_buf, 1),
+                .z = firstRows(z_buf, 1),
+                .b = firstRows(b_buf, 1),
+                .a = firstRows(a_buf, 1),
+                .conv_next = conv_next,
+                .gated = firstRows(gated_buf, 1),
+            },
+            firstRows(out_buf, 1),
+            fx.EPS,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        @memcpy(seq_out[t * fx.H ..][0..fx.H], out_buf.hostSlice(u16).?[0..fx.H]);
+        for (ROW_COUNTS, 0..) |m_u32, idx| {
+            if (t + 1 == m_u32) {
+                seq_conv_shas[idx] = sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+                seq_state_shas[idx] = sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+                // Conv state does not depend on gate g; still bit-exact vs stock fixture.
+                try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(idx), &seq_conv_shas[idx]);
+            }
+        }
+    }
+
+    // 2. Multi-row verify (M=1,2,3,4,8,15,16) MUST match sequential M=1 plain decode 0-ULP
+    //    on output, trailing conv state, AND recurrent F32 state (`plain == drafts`).
     var wrong: usize = 0;
     for (ROW_COUNTS, 0..) |m_u32, idx| {
         const m: i32 = @intCast(m_u32);
@@ -117,16 +168,248 @@ test "oq4e gdn/attn/lm reference: GDN decode block matches stock bits, 1 to 16 r
         _ = try cb.commitAndWait();
 
         const n_out: usize = @as(usize, m_u32) * fx.H;
-        const d_out = fx.differing(out_buf.hostSlice(u16).?[0..n_out], fx.gdn.output[0..n_out]);
-        if (d_out > 0) std.debug.print("[oq4e-gdn] M={d} out diffs={d}/{d}\n", .{ m_u32, d_out, n_out });
+        const d_out = fx.differing(out_buf.hostSlice(u16).?[0..n_out], seq_out[0..n_out]);
+        if (d_out > 0) std.debug.print("[oq4e-gdn] M={d} vs M=1 sequential diffs={d}/{d}\n", .{ m_u32, d_out, n_out });
         wrong += d_out;
 
         const c_sha = sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
         const s_sha = sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
-        try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(idx), &c_sha);
-        try std.testing.expectEqualSlices(u8, fx.gdn.stateSha256(idx), &s_sha);
+        try std.testing.expectEqualSlices(u8, &seq_conv_shas[idx], &c_sha);
+        try std.testing.expectEqualSlices(u8, &seq_state_shas[idx], &s_sha);
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "oq4e gdn + router: unified F32 gate across M=1..16 / M=17..63 / M>=64, apd=100 overflow, R1Rps1 & 32-SG dispatch" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. Verify Batch 15 R1Rps1 256-TG router dispatch at M=1, N=256, K=2048 on 8B-aligned views
+    //    and 0-ULP row invariance vs M=4.
+    {
+        const rx = try arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
+        const rw = try arena.allocTensor(&.{ 256, 2048 }, .bfloat16);
+        const ry1 = try arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        const ry4 = try arena.allocTensor(&.{ 4, 256 }, .bfloat16);
+        try std.testing.expectEqual(@as(usize, 0), rx.byteOffset() % 8);
+        try std.testing.expectEqual(@as(usize, 0), rw.byteOffset() % 8);
+        var prng = std.Random.DefaultPrng.init(0x212_0001);
+        const rnd = prng.random();
+        for (rx.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rnd.float(f32) - 0.5) * 2.0);
+        for (rw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rnd.float(f32) - 0.5) * 0.25);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res1 = try turbonax_nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(rx, 1),
+            .w_nk = rw,
+            .y_out = ry1,
+        });
+        _ = try turbonax_nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = rx,
+            .w_nk = rw,
+            .y_out = ry4,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual([3]u32{ 256, 1, 1 }, res1.grid);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, res1.tg);
+        try std.testing.expectEqualSlices(u16, ry1.hostSlice(u16).?[0..256], ry4.hostSlice(u16).?[0..256]);
+    }
+
+    // 2. Verify M=1..16 (encodeOq4eDecodeStep, TG=(32,32,1) at M=1 & TG=(32,16,1) at M=4)
+    //    == M=17..63 (encodeGdnDecayBeta .gate_f32=true)
+    //    == M>=64 (encodeWyPrepV6 .gate_f32=true)
+    //    on identical inputs, including apd = 100.0 overflow safety (`exp(100) == +Inf`).
+    {
+        try arena.reset();
+        const m_wy: i32 = 64;
+        const m_mid: i32 = 32;
+        const hv: u32 = 32;
+        const qkv_wy = try arena.allocTensor(&.{ 1, m_wy, 12288 }, .bfloat16);
+        const conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+        const ab_wy = try arena.allocTensor(&.{ 1, m_wy, 64 }, .bfloat16);
+        const a_log_f32 = try arena.allocTensor(&.{@intCast(hv)}, .float32);
+        const a_log_bf16 = try arena.allocTensor(&.{@intCast(hv)}, .bfloat16);
+        const dt_bias = try arena.allocTensor(&.{@intCast(hv)}, .bfloat16);
+        const q_scale = try arena.allocTensor(&.{1}, .bfloat16);
+        const k_scale = try arena.allocTensor(&.{1}, .bfloat16);
+        const wy_w = try arena.allocTensor(&.{ 1, 32, 1, 64, 128 }, .bfloat16);
+        const wy_u = try arena.allocTensor(&.{ 1, 32, 1, 64, 128 }, .bfloat16);
+        const wy_a = try arena.allocTensor(&.{ 1, 32, 1, 64, 64 }, .bfloat16);
+        const wy_gcum = try arena.allocTensor(&.{ 1, 32, 1, 64 }, .float32);
+        const wy_q = try arena.allocTensor(&.{ 1, m_wy, 16, 128 }, .bfloat16);
+        const wy_k = try arena.allocTensor(&.{ 1, m_wy, 16, 128 }, .bfloat16);
+        const wy_co = try arena.allocTensor(&.{ 1, 3, 8192 }, .bfloat16);
+
+        const g_mid = try arena.allocTensor(&.{ m_mid, @intCast(hv) }, .float32);
+        const beta_mid = try arena.allocTensor(&.{ m_mid, @intCast(hv) }, .float32);
+
+        const d_qkv = try arena.allocTensor(&.{ 4, 8192 }, .bfloat16);
+        const d_z = try arena.allocTensor(&.{ 4, 4096 }, .bfloat16);
+        const d_b = try arena.allocTensor(&.{ 4, 32 }, .bfloat16);
+        const d_a = try arena.allocTensor(&.{ 4, 32 }, .bfloat16);
+        const d_cs = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        const d_co = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        const d_st_in = try arena.allocTensor(&.{ 32, 128, 128 }, .float32);
+        const d_st_out1 = try arena.allocTensor(&.{ 32, 128, 128 }, .float32);
+        const d_st_out4 = try arena.allocTensor(&.{ 32, 128, 128 }, .float32);
+        const d_nw = try arena.allocTensor(&.{128}, .bfloat16);
+        const d_out = try arena.allocTensor(&.{ 4, 4096 }, .bfloat16);
+
+        try std.testing.expectEqual(@as(usize, 0), d_st_in.byteOffset() % 16);
+        try std.testing.expectEqual(@as(usize, 0), d_st_out1.byteOffset() % 16);
+        try std.testing.expectEqual(@as(usize, 0), d_st_out4.byteOffset() % 16);
+
+        @memset(qkv_wy.hostSlice(u16).?, 0);
+        @memset(conv_w.hostSlice(u16).?, 0);
+        @memset(d_qkv.hostSlice(u16).?, 0);
+        @memset(d_z.hostSlice(u16).?, qs.f32ToBf16(1.0));
+        @memset(d_cs.hostSlice(u16).?, 0);
+        @memset(d_nw.hostSlice(u16).?, qs.f32ToBf16(1.0));
+        @memset(d_st_in.hostSlice(f32).?, 1.0);
+        q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / 128.0);
+        k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / @sqrt(128.0));
+
+        var prng = std.Random.DefaultPrng.init(0x212_F320);
+        const rnd = prng.random();
+        for (0..hv) |h| {
+            // BF16-exact a_log so f32 and bf16 paths have identical a_log inputs; even heads use 0.0 for overflow check.
+            const al_b: u16 = if (h == 0) qs.f32ToBf16(0.0) else qs.f32ToBf16(-3.0 + 0.09 * @as(f32, @floatFromInt(h)));
+            a_log_bf16.hostSlice(u16).?[h] = al_b;
+            a_log_f32.hostSlice(f32).?[h] = qs.bf16ToF32(al_b);
+            dt_bias.hostSlice(u16).?[h] = if (h == 0) qs.f32ToBf16(40.0) else qs.f32ToBf16((rnd.float(f32) - 0.5) * 4.0);
+        }
+        for (0..@intCast(m_wy)) |row| {
+            for (0..hv) |h| {
+                // Row 3 / head 0..31 includes extreme apd = 100.0 (a=60, dt=40 on h=0; a=100 on others).
+                const a_b: u16 = if (row == 3) (if (h == 0) qs.f32ToBf16(60.0) else qs.f32ToBf16(100.0)) else qs.f32ToBf16((rnd.float(f32) - 0.5) * 10.0);
+                const b_b: u16 = qs.f32ToBf16((rnd.float(f32) - 0.5) * 6.0);
+                ab_wy.hostSlice(u16).?[row * 64 + h] = a_b;
+                ab_wy.hostSlice(u16).?[row * 64 + 32 + h] = b_b;
+                if (row < 4) {
+                    d_a.hostSlice(u16).?[row * 32 + h] = a_b;
+                    d_b.hostSlice(u16).?[row * 32 + h] = b_b;
+                }
+            }
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        // M >= 64: WY-Prep with gate_f32 = true
+        _ = try turbonax_gdn.encodeWyPrepV6(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkv_wy,
+            .conv_state = null,
+            .conv_w = conv_w,
+            .a_in = ab_wy,
+            .b_in = ab_wy,
+            .a_log = a_log_f32,
+            .dt_bias = dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .w = wy_w,
+            .u = wy_u,
+            .a = wy_a,
+            .g_cum = wy_gcum,
+            .q_out = wy_q,
+            .k_out = wy_k,
+            .conv_out = wy_co,
+            .gate_f32 = true,
+        });
+        // M = 17..63: GdnDecayBetaCore with gate_f32 = true
+        _ = try qwen4_model.dispatch.encodeGdnDecayBeta(ctx.dev, &ctx.pipelines, &enc, .{
+            .a_in = ab_wy,
+            .b_in = ab_wy,
+            .a_log = a_log_f32,
+            .dt_bias = dt_bias,
+            .g_out = g_mid,
+            .beta_out = beta_mid,
+            .m_rows = @intCast(m_mid),
+            .hv = hv,
+            .a_stride = 64,
+            .b_stride = 64,
+            .b_off = 32,
+            .gate_f32 = true,
+        });
+        // M = 1 (32-SG float4 s1_f32) and M = 4 (16-SG s4_f32) DecodeStep
+        const dec1_res = try turbonax_gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = firstRows(d_qkv, 1),
+            .z_in = firstRows(d_z, 1),
+            .b_in = firstRows(d_b, 1),
+            .a_in = firstRows(d_a, 1),
+            .conv_state = d_cs,
+            .conv_w = conv_w,
+            .a_log = a_log_bf16,
+            .dt_bias = dt_bias,
+            .state_in = d_st_in,
+            .norm_w = d_nw,
+            .conv_out = d_co,
+            .state_out = d_st_out1,
+            .out = firstRows(d_out, 1),
+            .eps = fx.EPS,
+        });
+        const dec4_res = try turbonax_gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = d_qkv,
+            .z_in = d_z,
+            .b_in = d_b,
+            .a_in = d_a,
+            .conv_state = d_cs,
+            .conv_w = conv_w,
+            .a_log = a_log_bf16,
+            .dt_bias = dt_bias,
+            .state_in = d_st_in,
+            .norm_w = d_nw,
+            .conv_out = d_co,
+            .state_out = d_st_out4,
+            .out = d_out,
+            .eps = fx.EPS,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Pin exact Batch 15 TG geometry: M=1 -> (32, 32, 1), M=4 -> (32, 16, 1).
+        try std.testing.expectEqual([3]u32{ 32, 32, 1 }, dec1_res.tg);
+        try std.testing.expectEqual([3]u32{ 32, 16, 1 }, dec4_res.tg);
+
+        // Compare M=17..63 (g_mid) against M>=64 (wy_gcum) across all 32 rows x 32 heads (including row 3 apd=100).
+        const gm = g_mid.hostSlice(f32).?;
+        const gc = wy_gcum.hostSlice(f32).?;
+        for (0..hv) |h| {
+            // Row 0 is 0-ULP bit-identical between GdnDecayBetaCore(gate_f32=true) and GdnWyPrepV6Core(GateF32=true)!
+            try std.testing.expectEqual(@as(u32, @bitCast(gm[0 * hv + h])), @as(u32, @bitCast(gc[h * 64 + 0])));
+            var prev_cum: f32 = 0.0;
+            for (0..@intCast(m_mid)) |row| {
+                const v_mid = gm[row * hv + h];
+                const v_wy_cum = gc[h * 64 + row];
+                const v_wy_step = v_wy_cum - prev_cum;
+                prev_cum = v_wy_cum;
+                try std.testing.expect(std.math.isFinite(v_mid));
+                try std.testing.expect(std.math.isFinite(v_wy_cum));
+                try std.testing.expect(@abs(v_mid - v_wy_step) <= 1e-4);
+            }
+            // Row 3, head 0: apd = 60 + 40 = 100.0, a_log = 0.0 -> g = -100.0 exact!
+            if (h == 0) {
+                try std.testing.expectEqual(@as(f32, -100.0), gm[3 * hv + 0]);
+                // M=4 DecodeStep passed through row 3 (apd=100, a_log=0 -> decay=0.0): state_out == 0.0 finite!
+                try std.testing.expectEqual(@as(f32, 0.0), d_st_out4.hostSlice(f32).?[0]);
+            }
+            // Compare M=1 pure-decay state_out[h, 0, 0] against exp(g_mid[0, h]):
+            const dec1_g = d_st_out1.hostSlice(f32).?[h * 128 * 128];
+            const mid_g = @exp(gm[0 * hv + h]);
+            try std.testing.expect(std.math.isFinite(dec1_g));
+            try std.testing.expect(@abs(dec1_g - mid_g) <= 1e-6);
+            // Compare M=4 cumulative decay against exp(wy_gcum[h, 3]):
+            const dec4_g = d_st_out4.hostSlice(f32).?[h * 128 * 128];
+            const wy4_g = @exp(gc[h * 64 + 3]);
+            try std.testing.expect(std.math.isFinite(dec4_g));
+            try std.testing.expect(@abs(dec4_g - wy4_g) <= 1e-5);
+        }
+    }
 }
 
 test "oq4e gdn/attn/lm reference: full attention dense decode (Plan 1 & Plan 2) matches stock bits, 1 to 16 rows" {

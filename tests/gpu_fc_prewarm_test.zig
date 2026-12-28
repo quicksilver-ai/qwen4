@@ -537,10 +537,12 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_oq, pcache.count());
         // Derive expected oQ4e prewarm count from serving policy helpers:
-        // base = 45 (2 q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts + 1 qsa_prefill_nax_i8_paired
-        // + 1 qsa_prep_idx_q + 4 qsa_select_packed + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 22 hc_unified),
+        // non-HC-L2 base = 39 (2 q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts + 1 qsa_prefill_nax_i8_paired
+        // + 1 qsa_prep_idx_q + 4 qsa_select_packed + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 16 hc_l1_unified),
+        // HC L2 .q8g64 = 6 (NO in {32,64,128} x 2 inj on Batch 15) or 2 (unspecialized x 2 inj after turbonax#243),
         // MoE Form 1 = 2 * maxUnifiedM(.oq4e) + 4 (=6), QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
-        const expected_oq: usize = 45 +
+        const hc_l2_q8_count: usize = if (@hasDecl(turbonax_hc.unified_graphs, "FC_SLOT_NO")) 6 else 2;
+        const expected_oq: usize = 39 + hc_l2_q8_count +
             @as(usize, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 4) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;
         try testing.expectEqual(expected_oq, n_oq);

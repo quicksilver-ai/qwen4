@@ -210,7 +210,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
-        error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
+        error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors on a layer that ple_layer_ids does not name", detail),
         error.InvalidPleHashOverride => withDetail(.unsupported, "qwen4 PLE hash override tensor has invalid dtype or length", detail),
         error.PleRowWidthMismatch => withDetail(.unsupported, "qwen4 PLE gather row width does not match PLE table row width", detail),
         error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
@@ -777,6 +777,10 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         handle.engine.close();
         alloc.destroy(handle);
     }
+    if (handle.gpu) |*g| if (model_weights.missingMtpLine(&g.weights, handle.engine.cfg)) |line| {
+        const log_msg = LogMsg.from(1, line);
+        o.host.log(o.host.ctx, &log_msg);
+    };
 
     const has_gguf = handle.engine.active_route == .rdna_gguf and
         (gguf_weights.probeGgufWeights(alloc, o.model_dir.slice()) catch |err| {
@@ -1040,6 +1044,7 @@ fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| {
+        g.discardPendingPlainGreedyForSlot(slot);
         if (slot < h.engine.slots.len and !h.engine.slots[slot].usable) {
             g.resetSlotStateForce(slot);
         } else {
@@ -1064,6 +1069,12 @@ fn cRewindSlot(model: *anyopaque, seq: u64, new_len: u32) callconv(.c) Verdict {
     };
     switch (action) {
         .noop => {
+            if (h.gpu) |*g| {
+                if (g.pending_plain_len > 0 or (slot < g.slot_states.len and g.slot_states[slot].plain_pipe_discarded)) {
+                    h.engine.slots[slot].usable = false;
+                    return Verdict.refuse(.failed, "qwen4 slot plain pipeline discarded; rewind to 0 or free_slot");
+                }
+            }
             if (executorSlotPos(h, slot)) |exec_pos| {
                 if (exec_pos != new_len) {
                     h.engine.slots[slot].usable = false;
@@ -1899,6 +1910,86 @@ pub fn decodeStepTopK(
     };
     h.publishSnapshots();
     return Verdict.ok;
+}
+
+/// True when `slot` on `model` is eligible for 1-token-ahead plain greedy decode pipelining (`qwen4#3`).
+pub fn supportsPlainGreedyPipeline(model: *anyopaque, slot: u32, host_has_model_mask: bool) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.canPipelinePlainGreedy(slot, host_has_model_mask);
+    return false;
+}
+
+/// Submits the first plain-greedy decode step asynchronously without waiting for GPU completion.
+pub fn submitPlainGreedyFirst(
+    model: *anyopaque,
+    slot: u32,
+    token: u32,
+    host_has_model_mask: bool,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    h.engine.checkStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound");
+    if (executorSlotPos(h, slot)) |exec_pos| {
+        if (exec_pos != h.engine.slots[slot].seq_len) {
+            return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+        }
+    }
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    gpu.submitPlainGreedyFirst(slot, token, host_has_model_mask, ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal submitPlainGreedyFirst failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    return Verdict.ok;
+}
+
+/// Submits token `t + 1` asynchronously into the same Metal FIFO queue while step `t` runs on GPU.
+pub fn submitPlainGreedyNext(
+    model: *anyopaque,
+    slot: u32,
+    host_has_model_mask: bool,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    h.engine.checkStep(slot, null, 2) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    gpu.submitPlainGreedyNext(slot, host_has_model_mask, ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal submitPlainGreedyNext failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    return Verdict.ok;
+}
+
+/// Awaits the oldest in-flight plain-greedy step, advances slot/engine cursors ONLY on finite
+/// success (leaving `usable = false` on failure/non-finite), and writes the greedy token ID.
+pub fn finishPlainGreedyStep(
+    model: *anyopaque,
+    slot: u32,
+    out_token: *u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    h.engine.beginStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const tok = gpu.finishPlainGreedyStep(slot, ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal finishPlainGreedyStep failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    _ = h.engine.commitStep(slot, 1) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    out_token.* = tok;
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+/// Drains and discards any in-flight plain-greedy steps on `slot` (mandatory before request exit).
+pub fn discardPlainGreedyPending(model: *anyopaque, slot: u32) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| g.discardPendingPlainGreedyForSlot(slot);
 }
 
 /// 1-CB chained greedy speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`).
