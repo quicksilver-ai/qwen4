@@ -739,6 +739,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
             },
         }),
@@ -1227,6 +1228,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-reach-validation-compile", "Build gpu-reach-validation without running it").dependOn(&b.addInstallArtifact(reach_validation_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(reach_validation_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
+    b.step("gpu-oq4e-gdn-attn-lm-compile", "Build oQ4e GDN/Attn/LM reference GPU test without running it").dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
     b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance-parity without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);

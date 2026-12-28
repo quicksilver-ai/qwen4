@@ -1616,20 +1616,33 @@ pub fn activeDrafterKind(model: *anyopaque) ?@import("shared/spec_decode.zig").D
     return null;
 }
 
-/// Returns the startup-measured (or env-pinned) `quickdraft.RoundLadder` for MTP,
-/// calibrating once on an idle slot at engine startup if not yet cached.
-pub fn ensureMtpRoundLadder(model: *anyopaque, slot: u32) ?@import("shared/spec_decode.zig").quickdraft.RoundLadder {
+/// Times the MTP rounds once on an idle slot at engine startup.
+pub fn calibrateMtpRounds(model: *anyopaque, slot: u32) void {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const gpu = if (h.gpu) |*g| g else return null;
+    const gpu = if (h.gpu) |*g| g else return;
     const ple_nh: ?*const @import("shared/ple_hash.zig").NgramHash = if (h.engine.ple_ngram) |*nh| nh else null;
-    return gpu.ensureMtpRoundLadder(slot, ple_nh);
+    gpu.calibrateMtpRounds(slot, ple_nh);
 }
 
-/// Returns the startup-cached `quickdraft.RoundLadder` without calibrating on the request path.
-pub fn getMtpRoundLadder(model: *anyopaque) ?@import("shared/spec_decode.zig").quickdraft.RoundLadder {
+/// The MTP round times that hold at `kv_pos`; never times anything on the request path.
+pub fn mtpRoundLadderAt(model: *anyopaque, kv_pos: u32) ?spec_decode.quickdraft.RoundLadder {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return null;
-    return gpu.getMtpRoundLadder();
+    return gpu.mtpRoundLadderAt(kv_pos);
+}
+
+/// Records the time of a served MTP round at `kv_pos` (`drafts == 0`: a plain step).
+pub fn observeMtpRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return;
+    gpu.observeMtpRound(kv_pos, drafts, ms);
+}
+
+/// Records the time of a served `.copy` round at `kv_pos` (`1..block` copied drafts).
+pub fn observeMtpCopyRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return;
+    gpu.observeMtpCopyRound(kv_pos, drafts, ms);
 }
 
 /// The drafted tokens that a check step at `kv_pos` may hold.

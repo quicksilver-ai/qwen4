@@ -398,5 +398,140 @@ test "qwen4 #82: red-first mutants catch direct encode*Fc calls outside src/shar
     );
     // Allowed inside the single-owner wrapper itself, and non-FC encode calls are allowed everywhere.
     try auditNoDirectFcEncodeInSrc(testing.allocator, "src/shared/fc_dispatch.zig", "_ = try turbonax_nax_int8.encodeGemvFc(dev, cache, enc, spec);");
-    try auditNoDirectFcEncodeInSrc(testing.allocator, p, "_ = try fc_dispatch.encodeGemv(dev, cache, enc, spec, true);");
+    try auditNoDirectFcEncodeInSrc(testing.allocator, p, "_ = try fc_dispatch.encodeGemv(dev, cache, enc, spec);");
+}
+
+fn containsIdentifier(code: []const u8, ident: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, code, pos, ident)) |idx| {
+        const before_ok = idx == 0 or !(std.ascii.isAlphanumeric(code[idx - 1]) or code[idx - 1] == '_');
+        const end = idx + ident.len;
+        const after_ok = end == code.len or !(std.ascii.isAlphanumeric(code[end]) or code[end] == '_');
+        if (before_ok and after_ok) return true;
+        pos = idx + 1;
+    }
+    return false;
+}
+
+fn isAllowedFcCacheConstructorFile(rel_path: []const u8) bool {
+    return std.mem.eql(u8, rel_path, "src/shared/fc_dispatch.zig") or
+        std.mem.eql(u8, rel_path, "src/metal_executor.zig") or
+        std.mem.eql(u8, rel_path, "src/shared/served_capture.zig");
+}
+
+/// Enforces single-owner FC prewarm state across `src/`:
+/// 1. Zero per-call `require_fc` identifiers anywhere in `src/` (no scratch-struct `= false` defaults).
+/// 2. Zero duplicate `fc_pipelines_prewarmed` owners outside `src/metal_executor.zig`.
+/// 3. Outside `fc_dispatch.zig`, `metal_executor.zig`, and offline `served_capture.zig`, production
+///    dispatchers must forward their `FcCache`/`FcContext` and never construct one locally.
+/// 4. Production code in `src/metal_executor.zig` never downgrades a live call via `.runtimeOnly(`.
+fn auditOneOwnerFcPrewarmInSrc(allocator: std.mem.Allocator, rel_path: []const u8, src: []const u8) !void {
+    const code = try stripZigLineComments(allocator, src);
+    defer allocator.free(code);
+
+    if (containsIdentifier(code, "require_fc")) {
+        return error.PerCallRequireFcFlagDetected;
+    }
+
+    if (!std.mem.eql(u8, rel_path, "src/metal_executor.zig") and
+        containsIdentifier(code, "fc_pipelines_prewarmed"))
+    {
+        return error.DuplicateFcPrewarmFlagOwnerDetected;
+    }
+
+    const prod = prodPrefixForTrailingTestFile(code);
+    if (std.mem.eql(u8, rel_path, "src/metal_executor.zig")) {
+        if (std.mem.indexOf(u8, prod, ".runtimeOnly(") != null or
+            std.mem.indexOf(u8, prod, ".prewarmed(") != null or
+            containsIdentifier(prod, "is_prewarmed"))
+        {
+            return error.LiveExecutorRuntimeOnlyFcCacheDetected;
+        }
+        return;
+    }
+
+    if (!std.mem.eql(u8, rel_path, "src/shared/fc_dispatch.zig") and
+        std.mem.indexOf(u8, prod, ".fromOwner(") != null)
+    {
+        return error.UnauthorizedFcCacheConstructionDetected;
+    }
+
+    if (!isAllowedFcCacheConstructorFile(rel_path)) {
+        if (containsIdentifier(prod, "is_prewarmed")) {
+            return error.UnauthorizedFcCacheConstructionDetected;
+        }
+        for ([_][]const u8{
+            ".runtimeOnly(",
+            ".prewarmed(",
+            "FcCache{",
+            "FcContext{",
+        }) |needle| {
+            if (std.mem.indexOf(u8, prod, needle) != null) {
+                return error.UnauthorizedFcCacheConstructionDetected;
+            }
+        }
+    }
+}
+
+test "qwen4 #208: single-owner FcCache prewarm invariant across src/ (zero require_fc, one owner)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    var scanned: usize = 0;
+
+    var dir = try cwd.openDir(io, "src", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const rel = try std.fs.path.join(testing.allocator, &.{ "src", entry.path });
+        defer testing.allocator.free(rel);
+        const bytes = try cwd.readFileAlloc(io, rel, testing.allocator, .limited(4 * 1024 * 1024));
+        defer testing.allocator.free(bytes);
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, rel, bytes) catch |err| {
+            std.debug.print("[qwen4-fc-owner-audit] FAIL in {s}: {s}\n", .{ rel, @errorName(err) });
+            return err;
+        };
+        scanned += 1;
+    }
+    try testing.expect(scanned >= 15);
+}
+
+test "qwen4 #208: red-first mutants catch per-call require_fc, duplicate owner, and local FcCache construction" {
+    const p = "src/shared/drafter_mtp.zig";
+    try testing.expectError(
+        error.PerCallRequireFcFlagDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "const S = struct { require_fc: bool = false };"),
+    );
+    try testing.expectError(
+        error.DuplicateFcPrewarmFlagOwnerDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/shared/model_weights.zig", "fc_pipelines_prewarmed: bool = false,"),
+    );
+    try testing.expectError(
+        error.UnauthorizedFcCacheConstructionDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "const c = fc_dispatch.FcCache.runtimeOnly(raw);"),
+    );
+    try testing.expectError(
+        error.UnauthorizedFcCacheConstructionDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "try encodeQsaAppendRawKeys(dev, .fromOwner(pcache.raw, true), enc);"),
+    );
+    try testing.expectError(
+        error.UnauthorizedFcCacheConstructionDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/shared/served_capture.zig", "const c = fc_dispatch.FcCache.fromOwner(raw, true);"),
+    );
+    try testing.expectError(
+        error.UnauthorizedFcCacheConstructionDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "try encodeQsaAppendRawKeys(dev, .runtimeOnly(raw), enc);"),
+    );
+    try testing.expectError(
+        error.UnauthorizedFcCacheConstructionDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "try encodeQsaAppendRawKeys(dev, .{ .raw = raw, .is_prewarmed = false }, enc);"),
+    );
+    try testing.expectError(
+        error.LiveExecutorRuntimeOnlyFcCacheDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/metal_executor.zig", "const c = fc_dispatch.FcCache.runtimeOnly(&self.ctx.pipelines);"),
+    );
+    // Allowed: forwarding `pcache` in dispatchers and `.fromOwner(&self.ctx.pipelines, self.fc_pipelines_prewarmed)` in MetalExecutor.
+    try auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "try encodeQsaAppendRawKeys(dev, pcache, enc);");
+    try auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/metal_executor.zig", "return .fromOwner(&self.ctx.pipelines, self.fc_pipelines_prewarmed);");
 }

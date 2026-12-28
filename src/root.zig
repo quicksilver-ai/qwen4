@@ -20,6 +20,7 @@ pub const kernel_hook = @import("qwen4_model").kernel_hook;
 pub const spec_tree = @import("shared/spec_tree.zig");
 pub const spec_decode = @import("shared/spec_decode.zig");
 pub const step_kernels = @import("shared/step_kernels.zig");
+pub const round_costs = @import("shared/round_costs.zig");
 pub const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 pub const drafter_mtp = @import("shared/drafter_mtp.zig");
 pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
@@ -67,6 +68,7 @@ test {
     _ = spec_tree;
     _ = spec_decode;
     _ = step_kernels;
+    _ = round_costs;
     _ = gpu_token_ids;
     _ = drafter_mtp;
     _ = drafter_dflash2;

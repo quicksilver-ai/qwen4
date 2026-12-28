@@ -41,6 +41,7 @@ const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const round_costs = @import("shared/round_costs.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const fc_dispatch = @import("shared/fc_dispatch.zig");
@@ -1862,14 +1863,18 @@ pub const MetalExecutor = struct {
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
     slot_states: []SlotGpuState,
+    /// Single owner of load-time FC prewarm state for this executor's `ctx.pipelines` (`qwen4#208`).
+    /// Set once after `warmModelFixedFcPipelines` completes on Metal; every served dispatcher
+    /// receives `self.fcCache()` or `self.fcCtx()` with zero per-call `require_fc` booleans.
+    fc_pipelines_prewarmed: bool = false,
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
     fused_commit_draft_rounds: u64 = 0,
     step_log_count: u32 = 0,
     verify_profile_calls: u32 = 0,
     verify_ready: bool = false,
-    /// Startup-measured (or env-pinned) speculative round latency ladder for `quickdraft.RoundSession`.
-    round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
+    /// MTP round times: measured at open (or pinned by the environment), then corrected by served rounds.
+    mtp_round_costs: ?round_costs.RoundCosts = null,
     /// Single-owner in-flight plain greedy decode step queue (at most 1 step ahead: `[0]` = step `t`
     /// awaited next, `[1]` = step `t + 1` overlapped in the same Metal FIFO queue).
     pending_plain: [2]?PendingPlainStep = .{ null, null },
@@ -3026,8 +3031,7 @@ pub const MetalExecutor = struct {
             &weights,
             if (dflash2_opt) |*dw| dw else null,
         );
-        weights.fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
-        if (dflash2_opt) |*dw| dw.fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
+        const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
@@ -3135,6 +3139,7 @@ pub const MetalExecutor = struct {
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
             .slot_states = slot_states,
+            .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
             .planned_drafter_chained_scratch = open_plan.drafter_chained_scratch_bytes,
@@ -3223,6 +3228,18 @@ pub const MetalExecutor = struct {
         );
 
         return exec;
+    }
+
+    /// Returns the single-owner FC cache handle binding `&self.ctx.pipelines` to this executor's
+    /// prewarmed state.
+    pub inline fn fcCache(self: *MetalExecutor) fc_dispatch.FcCache {
+        return .fromOwner(&self.ctx.pipelines, self.fc_pipelines_prewarmed);
+    }
+
+    /// Returns the single-owner FC context handle binding `&self.ctx` to this executor's
+    /// prewarmed state.
+    pub inline fn fcCtx(self: *MetalExecutor) fc_dispatch.FcContext {
+        return .fromOwner(&self.ctx, self.fc_pipelines_prewarmed);
     }
 
     pub const MtpChainedScratchStats = struct {
@@ -3581,7 +3598,7 @@ pub const MetalExecutor = struct {
         errdefer enc.end();
         _ = try drafter_dflash2.encodeAppendContext(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             &enc,
             &sc_cur,
             prep.pos_arr,
@@ -3731,7 +3748,7 @@ pub const MetalExecutor = struct {
         } else null;
 
         const rcpt = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
-            &self.ctx,
+            self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
             self.cfg,
@@ -3782,7 +3799,7 @@ pub const MetalExecutor = struct {
             errdefer enc.end();
             var plan = try drafter_dflash2.encodeAppendContext(
                 self.ctx.dev,
-                &self.ctx.pipelines,
+                self.fcCache(),
                 &enc,
                 &sc_cur,
                 pos_arr,
@@ -4107,7 +4124,7 @@ pub const MetalExecutor = struct {
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
         const rcpt = try forward_dataflow.executePrefillAllLogits(
-            &self.ctx,
+            self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
             self.cfg,
@@ -4241,7 +4258,7 @@ pub const MetalExecutor = struct {
         errdefer step.abort();
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             &step.enc,
             &self.ctx,
             &step,
@@ -4522,11 +4539,13 @@ pub const MetalExecutor = struct {
     }
 
     /// Reads `MLX_SERVE_QWEN4_MTP_DEPTH` (`0` = OFF; `1..7` = max MTP draft depth).
-    /// When unset, defaults to `4` on `routes/oq4e` (dynamically chosen by `quickdraft.RoundSession`
-    /// on measured round times) and `0` on `routes/hint8`.
+    /// When unset, defaults to `OQ4E_MAX_DRAFTS` on `routes/oq4e` (dynamically chosen by
+    /// `quickdraft.RoundSession` on measured round times) and `0` on `routes/hint8`.
     pub fn configuredMtpDepth() u32 {
         return configuredMtpDepthForRoute(.hint8);
     }
+
+    pub const OQ4E_MAX_DRAFTS: u32 = 4;
 
     pub fn configuredMtpDepthForRoute(active_route: route.ActiveRoute) u32 {
         if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |raw| {
@@ -4535,12 +4554,12 @@ pub const MetalExecutor = struct {
                 return @min(d, spec_decode.MAX_DRAFT_TOKENS);
             } else |_| {}
         }
-        return if (active_route == .oq4e) 4 else 0;
+        return if (active_route == .oq4e) OQ4E_MAX_DRAFTS else 0;
     }
 
     /// Configured speculative draft depth (`0` = OFF by default on non-oQ4e routes; opt-in via
     /// `serve.engine_options.draft_model` or `MLX_SERVE_QWEN4_MTP_DEPTH`; on `routes/oq4e` with
-    /// MTP weights loaded, defaults to `4` unless overridden by `MLX_SERVE_QWEN4_MTP_DEPTH`).
+    /// MTP weights loaded, defaults to `OQ4E_MAX_DRAFTS` unless overridden by `MLX_SERVE_QWEN4_MTP_DEPTH`).
     pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
         if (!self.verify_ready) return 0;
         if (self.dflash2) |dw| return drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
@@ -4565,143 +4584,123 @@ pub const MetalExecutor = struct {
         }
     }
 
-    /// Returns the cached `quickdraft.RoundLadder` measured at engine open (never calibrates on request path).
-    pub fn getMtpRoundLadder(self: *const MetalExecutor) ?spec_decode.quickdraft.RoundLadder {
-        return self.round_ladder;
+    fn attentionAt(self: *const MetalExecutor, kv_pos: u32) round_costs.Attention {
+        return if (kv_pos >= forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio)) .sparse else .dense;
     }
 
-    /// Returns the measured (or env-pinned) `quickdraft.RoundLadder` for MTP, calibrating once
-    /// on slot 0 before real traffic if not yet calibrated. Slot 0 is reset cleanly afterward.
-    pub fn ensureMtpRoundLadder(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) ?spec_decode.quickdraft.RoundLadder {
-        if (self.round_ladder) |lad| return lad;
-        if (!self.verify_ready or self.activeDrafterKind() != .mtp) return null;
+    /// The round times that hold for a round at `kv_pos`; null before `calibrateMtpRounds` (never times here).
+    pub fn mtpRoundLadderAt(self: *const MetalExecutor, kv_pos: u32) ?spec_decode.quickdraft.RoundLadder {
+        return if (self.mtp_round_costs) |*costs| costs.ladder(self.attentionAt(kv_pos)) else null;
+    }
+
+    /// Records the time of a served round at `kv_pos` with `drafts` drafts (0: a plain step).
+    pub fn observeMtpRound(self: *MetalExecutor, kv_pos: u32, drafts: u32, ms: f32) void {
+        if (self.mtp_round_costs) |*costs| costs.observe(self.attentionAt(kv_pos), drafts, ms);
+    }
+
+    /// Records the time of a served `.copy` round at `kv_pos` (`1..block` copied drafts).
+    pub fn observeMtpCopyRound(self: *MetalExecutor, kv_pos: u32, drafts: u32, ms: f32) void {
+        if (self.mtp_round_costs) |*costs| costs.observeCopy(self.attentionAt(kv_pos), drafts, ms);
+    }
+
+    /// Times the MTP rounds once (or takes the ladder of the environment) on slot 0 before real traffic.
+    /// Slot 0 is reset cleanly afterward.
+    pub fn calibrateMtpRounds(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) void {
+        if (self.mtp_round_costs != null) return;
+        if (!self.verify_ready or self.activeDrafterKind() != .mtp) return;
         if (std.c.getenv("MLX_SERVE_QWEN4_ROUND_LADDER")) |raw| {
             const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
             if (s.len > 0) {
                 if (spec_decode.quickdraft.RoundLadder.parseFixed(s)) |parsed| {
-                    self.round_ladder = parsed;
-                    return parsed;
+                    self.mtp_round_costs = .{ .startup = parsed, .pinned = true };
+                    return;
                 } else |_| {}
             }
         }
-        const max_d = @min(self.maxDraftTokens(), spec_decode.MAX_DRAFT_TOKENS);
-        if (max_d == 0 or slot >= self.slot_states.len) return null;
-
-        // Calibrate on a clean temporary reset of `slot` only when slot is idle (`kv_pos == 0`).
-        // Caller invokes this BEFORE prefill on the first speculative request so slot state is untouched.
-        if (self.slot_states[slot].kv_pos != 0) return null;
-        var tel: telemetry_mod.CallTelemetry = .{};
-        const seed_toks = [_]u32{ 1, 2, 3, 4 };
-
-        // 1) Measure plain M=1 decode latency (1 warmup + 4 timed reps).
-        var plain_ms_sum: f32 = 0;
-        var plain_ok: u32 = 0;
-        self.resetSlotState(slot);
-        _ = self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel) catch {
-            self.resetSlotState(slot);
-            return null;
+        // Only an idle slot: the timing runs before the first prefill, so no request state is touched.
+        if (slot >= self.slot_states.len or self.slot_states[slot].kv_pos != 0) return;
+        const lad = self.timeMtpRounds(slot, ple_ngram) catch |err| {
+            std.debug.print("qwen4[round_ladder]: timing failed ({s}), requests run without drafts\n", .{@errorName(err)});
+            return;
         };
-        for (0..5) |rep| {
-            const one = [_]u32{@intCast(5 + rep)};
-            const t0 = gpu_step.monotonicNowNs();
-            _ = self.runForwardStep(slot, &one, .decode_batch, true, ple_ngram, &tel) catch {
-                self.resetSlotState(slot);
-                return null;
-            };
-            const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
-            if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
-                plain_ms_sum += ms;
-                plain_ok += 1;
-            }
-        }
-        if (plain_ok == 0) {
-            self.resetSlotState(slot);
-            return null;
-        }
-        const plain_ms = plain_ms_sum / @as(f32, @floatFromInt(plain_ok));
+        self.mtp_round_costs = .{ .startup = lad };
+        const c = &lad.copies;
+        const d = &lad.drafts;
+        std.debug.print(
+            "qwen4[round_ladder]: route={s} plain_ms={d:.2} copy_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
+            .{ @tagName(self.active_route), lad.plain, c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[1], d[2], d[3], d[4], d[5], d[6], d[7], lad.block },
+        );
+    }
 
-        // 2) Measure full MTP round latency (chained draft+verify + atomic commit) for k = 1..max_d.
-        var drafts_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
-        var copies_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
-        copies_ms[0] = plain_ms;
+    /// The fastest of `REPS` steady rounds for each number of drafts, after one that is not counted.
+    fn timeMtpRounds(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) ExecutorError!spec_decode.quickdraft.RoundLadder {
+        const REPS = spec_decode.quickdraft.rounds.Timing.REPS;
+        const inf = std.math.inf(f32);
+        const seed_toks = [_]u32{ 1, 2, 3, 4 };
+        var tel: telemetry_mod.CallTelemetry = .{};
+        const max_d: u32 = @min(self.maxDraftTokens(), spec_decode.MAX_DRAFT_TOKENS);
+        if (max_d == 0) return error.VerifyUnsupported;
+        var plain: f32 = inf;
+        var copies: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(inf);
+        var drafts: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(inf);
+        const vocab_mod: u32 = @max(self.cfg.vocab_size, 1);
+        defer self.resetSlotState(slot);
+
+        // 1) Plain M=1 decode latency: fastest of `REPS` steady steps after 1 warmup.
+        self.resetSlotState(slot);
+        _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
+        for (0..REPS + 1) |rep| {
+            const one = [_]u32{@intCast((5 + rep) % vocab_mod)};
+            const t0 = gpu_step.monotonicNowNs();
+            _ = try self.runForwardStep(slot, &one, .decode_batch, true, ple_ngram, &tel);
+            const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+            if (rep > 0 and std.math.isFinite(ms) and ms > 0) plain = @min(plain, ms);
+        }
+        copies[0] = plain;
+
         var d_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
         var a_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+
+        // 2) Prompt-lookup `.copy` round latency (`verifySpeculativeTree` on `k+1` rows + atomic
+        //    commit, zero MTP draft): fastest of `REPS` steady rounds after 1 warmup, `k = 1..max_d`.
         for (1..max_d + 1) |k| {
             self.resetSlotState(slot);
-            _ = self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel) catch {
-                self.resetSlotState(slot);
-                return null;
-            };
-            var ms_sum: f32 = 0;
-            var ms_ok: u32 = 0;
-            var cur_tok: u32 = 10;
-            var prev_verified = false;
-            for (0..4) |rep| {
+            _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
+            var copy_drafts: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+            for (0..k) |di| copy_drafts[di] = (@as(u32, @intCast(11 + di))) % vocab_mod;
+            var root: u32 = 10 % vocab_mod;
+            for (0..REPS + 1) |rep| {
+                const tree = spec_tree.SpecTree.fromLinearChain(root, copy_drafts[0..k]) catch return error.VerifyUnsupported;
                 const t0 = gpu_step.monotonicNowNs();
-                if (!prev_verified) {
-                    const rr = self.runGreedySpeculativeRound(slot, cur_tok, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel) catch {
-                        self.resetSlotState(slot);
-                        return null;
-                    };
-                    if (rr.n_draft == 0) {
-                        self.resetSlotState(slot);
-                        return null;
-                    }
-                }
-                const ctoks = [_]u32{cur_tok};
-                const next_tok_c = a_buf[0];
-                const fv = self.commitAndDraftVerifyNextMtp(
-                    slot,
-                    0,
-                    &ctoks,
-                    null,
-                    next_tok_c,
-                    @intCast(k),
-                    d_buf[0..k],
-                    a_buf[0 .. k + 1],
-                    ple_ngram,
-                    &tel,
-                ) catch {
-                    self.resetSlotState(slot);
-                    return null;
-                };
-                prev_verified = (fv.n_draft == k);
+                _ = try self.verifySpeculativeTree(slot, &tree, a_buf[0 .. k + 1], ple_ngram, &tel);
+                const committed = [_]u32{root};
+                try self.commitSpeculativeRound(slot, 0, &committed, ple_ngram, &tel);
                 const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
-                if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
-                    ms_sum += ms;
-                    ms_ok += 1;
-                }
-                cur_tok = next_tok_c;
+                if (rep > 0 and std.math.isFinite(ms) and ms > 0) copies[k] = @min(copies[k], ms);
+                root = a_buf[0] % vocab_mod;
             }
-            if (ms_ok == 0) {
-                self.resetSlotState(slot);
-                return null;
-            }
-            drafts_ms[k] = ms_sum / @as(f32, @floatFromInt(ms_ok));
         }
-        drafts_ms[0] = drafts_ms[1];
-        self.resetSlotState(slot);
 
-        const lad: spec_decode.quickdraft.RoundLadder = .{
-            .plain = plain_ms,
-            .copies = copies_ms,
-            .drafts = drafts_ms,
-            .block = max_d,
-        };
-        self.round_ladder = lad;
-        std.debug.print(
-            "qwen4[round_ladder]: route={s} plain_ms={d:.2} draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
-            .{
-                @tagName(self.active_route),
-                lad.plain,
-                lad.drafts[1],
-                if (max_d >= 2) lad.drafts[2] else 0.0,
-                if (max_d >= 3) lad.drafts[3] else 0.0,
-                if (max_d >= 4) lad.drafts[4] else 0.0,
-                lad.block,
-            },
-        );
-        return lad;
+        // 3) Full MTP round latency (chained commit + draft + verify): fastest of `REPS` steady
+        //    rounds after 1 warmup, `k = 1..max_d`.
+        for (1..max_d + 1) |k| {
+            self.resetSlotState(slot);
+            _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
+            var root: u32 = 10 % vocab_mod;
+            const first = try self.runGreedySpeculativeRound(slot, root, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel);
+            if (first.n_draft != k) return error.VerifyUnsupported;
+            for (0..REPS + 1) |rep| {
+                const committed = [_]u32{root};
+                root = a_buf[0] % vocab_mod;
+                const t0 = gpu_step.monotonicNowNs();
+                const next = try self.commitAndDraftVerifyNextMtp(slot, 0, &committed, null, root, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel);
+                const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+                if (next.n_draft != k) return error.VerifyUnsupported;
+                if (rep > 0 and std.math.isFinite(ms) and ms > 0) drafts[k] = @min(drafts[k], ms);
+            }
+        }
+
+        return round_costs.buildLadder(plain, copies, drafts, max_d) orelse error.VerifyUnsupported;
     }
 
     pub fn activeDrafterKind(self: *const MetalExecutor) ?spec_decode.DrafterKind {
@@ -4746,7 +4745,7 @@ pub const MetalExecutor = struct {
             const avail = self.context_window -| (sl.kv_pos + 1);
             if (avail == 0) return 0;
             return drafter_mtp.runMtpDraftStep(
-                &self.ctx,
+                self.fcCtx(),
                 &self.scratch_arena,
                 &self.weights,
                 &self.weights.mtp.?,
@@ -4760,7 +4759,7 @@ pub const MetalExecutor = struct {
             );
         }
         return drafter_mtp.runMtpDraftStep(
-            &self.ctx,
+            self.fcCtx(),
             &self.scratch_arena,
             &self.weights,
             &self.weights.mtp.?,
@@ -4985,7 +4984,7 @@ pub const MetalExecutor = struct {
                 var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
                 try drafter_mtp.encodeMtpDraftChain(
                     self.ctx.dev,
-                    &self.ctx.pipelines,
+                    self.fcCache(),
                     enc,
                     &draft_sc,
                     mtp_host_opt.?,
@@ -5010,7 +5009,7 @@ pub const MetalExecutor = struct {
                 if (df2_pending_opt) |pp| {
                     _ = try drafter_dflash2.encodeAppendContext(
                         self.ctx.dev,
-                        &self.ctx.pipelines,
+                        self.fcCache(),
                         enc,
                         &draft_sc,
                         pp.pos_arr,
@@ -5023,7 +5022,7 @@ pub const MetalExecutor = struct {
                 }
                 try drafter_dflash2.encodeDraftBlock(
                     self.ctx.dev,
-                    &self.ctx.pipelines,
+                    self.fcCache(),
                     enc,
                     &draft_sc,
                     df2_q_pos_opt.?,
@@ -5054,7 +5053,7 @@ pub const MetalExecutor = struct {
         // strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`, 0 drains, 0-ULP bit-exact).
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             enc,
             &self.ctx,
             &step,
@@ -5214,7 +5213,7 @@ pub const MetalExecutor = struct {
         if (pending_opt) |pp| {
             _ = try drafter_dflash2.encodeAppendContext(
                 self.ctx.dev,
-                &self.ctx.pipelines,
+                self.fcCache(),
                 &step.enc,
                 &draft_sc,
                 pp.pos_arr,
@@ -5228,7 +5227,7 @@ pub const MetalExecutor = struct {
 
         try drafter_dflash2.encodeDraftSelector(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             &step.enc,
             &draft_sc,
             q_pos,
@@ -5479,7 +5478,7 @@ pub const MetalExecutor = struct {
 
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
-            &self.ctx.pipelines,
+            self.fcCache(),
             enc,
             &self.ctx,
             &step,
@@ -6593,11 +6592,12 @@ pub const MetalExecutor = struct {
             break :blk_upt true;
         };
 
+        const fc_cache = self.fcCache();
         if (use_unified_qsa_pool_tail) {
             for (0..n_full) |idx_f| {
                 const t_len = qsa_tlen_list[idx_f];
                 if (forward_dataflow.QsaServingPolicy.usePoolKWithTail(qsa_nnew_list[idx_f])) {
-                    _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
+                    _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, fc_cache, enc, .{
                         .raw_tail = sl.qsa_k_raw_tails[idx_f],
                         .k_raw = kraw_list[idx_f],
                         .norm_w = full_layers[idx_f].idx_k_norm,
@@ -6610,7 +6610,7 @@ pub const MetalExecutor = struct {
                         .pos_base = 0,
                         .eps = self.cfg.rms_norm_eps,
                         .rope_theta = self.cfg.rope_theta,
-                    }, self.weights.fc_pipelines_prewarmed);
+                    });
                 } else {
                     // Tail-only commit (`t_len + k_commit < ratio`, `n_new == 0`): copy `k_raw` directly
                     // into `raw_tail[t_len .. t_len + k_commit]` via `copyStrided` (exact `main` launch).
@@ -6748,7 +6748,7 @@ pub const MetalExecutor = struct {
             const mtp_commit_mark = sc_cur.offset;
             mtp_commit_cursor_opt = try drafter_mtp.encodeMtpCommit(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 &sc_cur,
                 mh,
@@ -6769,7 +6769,7 @@ pub const MetalExecutor = struct {
             const ds = &self.dflash2_slots[slot];
             df2_commit_plan_opt = try drafter_dflash2.encodeAppendContext(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 &sc_cur,
                 df2_pos,
@@ -6808,7 +6808,7 @@ pub const MetalExecutor = struct {
                 const normed_out = try sc_cur.allocTensor(&.{ @intCast(sn.q_len), h_dim_i }, .bfloat16);
                 const h_draft = try drafter_dflash2.encodeDraftHidden(
                     dev,
-                    pcache,
+                    fc_cache,
                     enc,
                     &sc_cur,
                     sn.q_pos,
@@ -6825,7 +6825,7 @@ pub const MetalExecutor = struct {
                 enc = &step.enc;
                 try drafter_dflash2.encodeDraftSelectorHead(
                     dev,
-                    pcache,
+                    fc_cache,
                     enc,
                     &sc_cur,
                     &self.weights,
@@ -6841,7 +6841,7 @@ pub const MetalExecutor = struct {
             } else {
                 try drafter_dflash2.encodeDraftSelector(
                     dev,
-                    pcache,
+                    fc_cache,
                     enc,
                     &sc_cur,
                     sn.q_pos,
@@ -6878,7 +6878,7 @@ pub const MetalExecutor = struct {
             logits_row0.owner = sl.logits_f32.owner;
             try drafter_mtp.encodeMtpDraftChain(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 &draft_sc,
                 sm.host,
@@ -6916,7 +6916,7 @@ pub const MetalExecutor = struct {
             logits_row0.owner = sl.logits_f32.owner;
             try drafter_mtp.encodeMtpDraftChain(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 &draft_sc,
                 smv.host,
@@ -6946,7 +6946,7 @@ pub const MetalExecutor = struct {
             const m_verify: u32 = 1 + smv.n_draft;
             verify_meta_opt = try forward_dataflow.encodeForwardStepIntoEncoder(
                 dev,
-                pcache,
+                fc_cache,
                 enc,
                 if (prof_mode == .phases) null else &self.ctx,
                 if (prof_mode == .phases) null else &step,

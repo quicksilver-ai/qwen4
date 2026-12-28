@@ -439,7 +439,7 @@ fn buildSynthExecutorOpts(
     const df2_ln = try m.bf16(&.{2048}, 1.0, 0.1);
     const df2_qk_n = try m.bf16(&.{128}, 1.0, 0.1);
     const df2_cbase = try m.bf16(&.{ 2, 2, 2048 }, 0, 0.1);
-    const df2_cproj = try m.bf16(&.{ 64, 2048 }, 0, 0.05);
+    const df2_cproj = try m.bf16(&.{ 512, 2048 }, 0, 0.05); // 2 * conv_kernel_size * (2048 / conv_group_size), as the loader demands
     const df2_layers = try alloc.alloc(df2.DFlash2LayerWeights, 1);
     df2_layers[0] = .{
         .input_layernorm = df2_ln,
@@ -843,23 +843,46 @@ const Df2LogicalCtxCapture = struct {
         try std.testing.expectEqualSlices(u16, self.v_logical, other.v_logical);
     }
 
-    fn expectWithinBf16Ulp(self: *const Df2LogicalCtxCapture, other: *const Df2LogicalCtxCapture, max_ulp: u16) !void {
-        try std.testing.expectEqual(self.ctx_len, other.ctx_len);
-        try std.testing.expectEqual(self.base_pos, other.base_pos);
-        try std.testing.expectEqual(self.k_logical.len, other.k_logical.len);
-        try std.testing.expectEqual(self.v_logical.len, other.v_logical.len);
-        for (self.k_logical, other.k_logical) |a, b| {
-            const d: u16 = if (a >= b) a - b else b - a;
-            try std.testing.expect(d <= max_ulp);
-        }
-        for (self.v_logical, other.v_logical) |a, b| {
-            const d: u16 = if (a >= b) a - b else b - a;
-            try std.testing.expect(d <= max_ulp);
+    /// The rows of absolute positions `first..last` (exclusive) must have the same bits in both.
+    fn expectRowsBitEqual(self: *const Df2LogicalCtxCapture, other: *const Df2LogicalCtxCapture, first: u32, last: u32) !void {
+        const d = 128;
+        for (0..2) |head| {
+            for (first..last) |pos| {
+                const a = (head * self.ctx_len + pos - self.base_pos) * d;
+                const b = (head * other.ctx_len + pos - other.base_pos) * d;
+                try std.testing.expectEqualSlices(u16, self.k_logical[a..][0..d], other.k_logical[b..][0..d]);
+                try std.testing.expectEqualSlices(u16, self.v_logical[a..][0..d], other.v_logical[b..][0..d]);
+            }
         }
     }
 };
 
+/// Resets the ring of slot 0 and appends `rows` (`[len, 2048]` bf16 per target layer, from position 0) in batches.
+fn appendInBatches(exec: *qwen4.metal_executor.MetalExecutor, rows: [2][]const u16, batches: []const u32) !void {
+    const ds = &exec.dflash2_slots[0];
+    ds.reset();
+    var first: u32 = 0;
+    for (batches) |n| {
+        for (rows, 0..) |r, i| @memcpy(ds.prefill_taps[i].hostSlice(u16).?[0 .. n * 2048], r[first * 2048 ..][0 .. n * 2048]);
+        try exec.scratch_arena.reset();
+        const pos = try exec.scratch_arena.allocTensor(&.{2}, .int32);
+        pos.hostSlice(i32).?[0..2].* = .{ @intCast(first), @intCast(n) };
+        var sc = df2.ScratchCursor.fromArena(&exec.scratch_arena);
+        var s = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, null);
+        errdefer s.abort();
+        const plan = try df2.encodeAppendContext(exec.ctx.dev, exec.fcCache(), &s.enc, &sc, pos, &exec.dflash2.?, ds, ds.prefill_taps, n);
+        _ = try s.commitAndWait();
+        ds.commitAppendPlan(plan);
+        first += n;
+    }
+}
+
 test "qwen4 #208 GPU: multi-chunk cached-PLE + DFlash2 lookahead vs plain prefill 0-ULP parity (1A/1B split + 1-token tail)" {
+    // With the second seed, appending with other row counts changes many ring values.
+    for ([_]u64{ 0x208_F003, 0x208_F005 }) |seed| try checkChunkedPrefill(seed);
+}
+
+fn checkChunkedPrefill(seed: u64) !void {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const CHUNK: u32 = 8;
@@ -875,7 +898,7 @@ test "qwen4 #208 GPU: multi-chunk cached-PLE + DFlash2 lookahead vs plain prefil
     const ple_dir = try writeSinglePleSafetensors(alloc, io, tmp.dir, @intCast(nh.total_rows), PLE_HEAD_DIM, 0x208_0003);
     defer alloc.free(ple_dir);
 
-    var exec = try buildSynthExecutorOpts(alloc, 0x208_F003, .{
+    var exec = try buildSynthExecutorOpts(alloc, seed, .{
         .prefill_chunk = CHUNK,
         .df2_win = DF2_WIN,
         .ple_dir_path = ple_dir,
@@ -929,6 +952,8 @@ test "qwen4 #208 GPU: multi-chunk cached-PLE + DFlash2 lookahead vs plain prefil
         },
     };
 
+    var tap_arena = std.heap.ArenaAllocator.init(alloc);
+    defer tap_arena.deinit();
     for (cases) |c| {
         const prompt = prompt_buf[0..c.len];
         const expected_pending: u32 = @intCast(@min(c.len, DF2_WIN));
@@ -1011,8 +1036,11 @@ test "qwen4 #208 GPU: multi-chunk cached-PLE + DFlash2 lookahead vs plain prefil
         //    - When `len <= DF2_WIN` (no mid-prefill overflow flush), 0-ULP bit-exact on `prefill_taps`
         //      and flushed K/V ring rows.
         //    - When `len > DF2_WIN`, verifies `deferredChunkDFlash2Policy` flushes into the ring
-        //      instead of dropping live context rows (exact `ctx_len`/`base_pos`, `<= 1` BF16 ULP
-        //      from smaller-M `bf16GemmNt` reduction order during incremental ring append).
+        //      instead of dropping live context rows: 24 rows, then 8, then the rest. Stock MLX picks
+        //      its matmul kernel by row count, so these rows have other bits than one append of 24. A
+        //      limit in steps cannot hold: where a sum almost cancels, 67 steps and another sign were
+        //      seen. So the reference appends the same rows with the same row counts, and must match
+        //      bit for bit.
         exec.resetSlotState(0);
         {
             var pos: usize = 0;
@@ -1040,7 +1068,28 @@ test "qwen4 #208 GPU: multi-chunk cached-PLE + DFlash2 lookahead vs plain prefil
         if (c.len <= DF2_WIN) {
             try la_ctx.expectBitEqual(&plain_chunk_ctx);
         } else {
-            try la_ctx.expectWithinBf16Ulp(&plain_chunk_ctx, 1);
+            const len: u32 = @intCast(c.len);
+            try std.testing.expectEqual(la_ctx.ctx_len, plain_chunk_ctx.ctx_len);
+            try std.testing.expectEqual(la_ctx.base_pos, plain_chunk_ctx.base_pos);
+
+            // The target rows of the whole prompt: the first 24 from its first three chunks, the last 24 from above.
+            exec.resetSlotState(0);
+            for (0..DF2_WIN / CHUNK) |i| _ = try exec.runForwardStep(0, prompt[i * CHUNK ..][0..CHUNK], .prefill, false, &nh, &tel);
+            try std.testing.expectEqual(DF2_WIN, exec.dflash2_slots[0].pending_append_rows);
+            var rows: [2][]u16 = undefined;
+            for (&rows, [_][]const u16{ la_tap0, la_tap1 }, 0..) |*r, last, i| {
+                r.* = try tap_arena.allocator().alloc(u16, c.len * 2048);
+                @memcpy(r.*[0 .. DF2_WIN * 2048], exec.dflash2_slots[0].prefill_taps[i].hostSlice(u16).?[0 .. DF2_WIN * 2048]);
+                try std.testing.expectEqualSlices(u16, last[0 .. (2 * DF2_WIN - len) * 2048], r.*[(len - DF2_WIN) * 2048 .. DF2_WIN * 2048]);
+                @memcpy(r.*[(len - DF2_WIN) * 2048 ..], last);
+            }
+            try appendInBatches(&exec, .{ rows[0], rows[1] }, &.{ DF2_WIN, CHUNK, len - DF2_WIN - CHUNK });
+            var want = try Df2LogicalCtxCapture.capture(alloc, &exec.dflash2_slots[0]);
+            defer want.deinit();
+            try std.testing.expectEqual(len - DF2_WIN, want.base_pos);
+            try plain_chunk_ctx.expectRowsBitEqual(&want, len + 1 - DF2_WIN, len);
+            // The decode step appended the last row alone on both paths.
+            try plain_chunk_ctx.expectRowsBitEqual(&la_ctx, len, len + 1);
         }
 
         std.debug.print("[issue208-lookahead] {s} (len={d}, chunk={d}, df2_win={d}) PASS: 0-ULP logits + DFlash2 context rows (la_hits={d})\n", .{

@@ -14,13 +14,16 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_quant = @import("turbonax_quant");
 
 const fd = qwen4.routes.forward_dataflow;
 const mw = qwen4.model_weights;
 const step_kernels = qwen4.step_kernels;
+const df2 = qwen4.drafter_dflash2;
 
-const VOCAB = 512;
+/// The draft head of DFlash2 needs at least 1024 tokens for a single draft.
+const VOCAB = 1024;
 const CTX_WIN = 20480;
 const PLE_EMB = 1024;
 
@@ -500,7 +503,7 @@ fn runAll(kind: Experts) !void {
         const Run = struct {
             fn plain(c: *qs.Context, a: *qs.Arena, w: *const mw.LoadedQwen4Weights, cf: qwen4.config.Config, st: *fd.SlotDataflowState, n: ?*const qwen4.ple_hash.NgramHash, tok: u32, out: *[VOCAB]u16) !void {
                 var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                _ = try fd.executeForwardStep(c, a, w, cf, .hint8, .decode_batch, &.{tok}, st, true, null, n, &tel);
+                _ = try fd.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(c), a, w, cf, .hint8, .decode_batch, &.{tok}, st, true, null, n, &tel);
                 for (out, st.logits_f32.hostSlice(f32).?[0..VOCAB]) |*o, l| o.* = qs.f32ToBf16(l);
             }
         };
@@ -520,7 +523,7 @@ fn runAll(kind: Experts) !void {
                 if (crosses(v, tree.max_depth + 1)) {
                     var st = work.state(&pristine, v.pos, v.ple, true);
                     var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                    try std.testing.expectError(error.VerifyUnsupported, fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel));
+                    try std.testing.expectError(error.VerifyUnsupported, fd.executeForwardStepTree(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel));
                     refused += 1;
                     continue;
                 }
@@ -529,7 +532,7 @@ fn runAll(kind: Experts) !void {
                 for (0..RUNS) |run| {
                     var st = work.state(&pristine, v.pos, v.ple, true);
                     var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                    _ = try fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel);
+                    _ = try fd.executeForwardStepTree(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel);
                     const now = st.logits_f32.hostSlice(f32).?[0 .. n * VOCAB];
                     if (run == 0) {
                         @memcpy(first[0..now.len], now);
@@ -683,7 +686,7 @@ fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
                     var t: qwen4.call_telemetry.CallTelemetry = .{};
                     var prompt: [16]u32 = undefined;
                     for (&prompt, 0..) |*x, xi| x.* = @intCast((xi * 37 + si * 5 + 11) % VOCAB);
-                    _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .prefill, prompt[0 .. 9 + si % 8], s, true, null, &nh, &t);
+                    _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .prefill, prompt[0 .. 9 + si % 8], s, true, null, &nh, &t);
                 }
                 for (compareStates(plain, drafted)) |d| {
                     if (d.bad == 0) continue;
@@ -696,7 +699,7 @@ fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
                 const tok = [_]u32{r.uintLessThan(u32, VOCAB)};
                 for (&slots) |*s| {
                     var t: qwen4.call_telemetry.CallTelemetry = .{};
-                    _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &tok, s, true, null, &nh, &t);
+                    _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &tok, s, true, null, &nh, &t);
                 }
                 continue;
             }
@@ -730,7 +733,7 @@ fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
             var first_wrong: u32 = 99;
             for (path_toks[0..k], path[0..k]) |tok, row| {
                 var t: qwen4.call_telemetry.CallTelemetry = .{};
-                _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
                 const want = plain.logits_f32.hostSlice(f32).?[0..VOCAB];
                 const got = drafted.logits_f32.hostSlice(f32).?[row * VOCAB ..][0..VOCAB];
                 if (!std.mem.eql(u32, @ptrCast(want), @ptrCast(got)) or bestToken(want) != picks[row]) {
@@ -852,12 +855,12 @@ const Edge = struct {
 
     fn step(self: *Edge, st: *fd.SlotDataflowState, comptime kind: @TypeOf(.decode_batch), toks: []const u32) !void {
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
-        _ = try fd.executeForwardStep(&self.ctx, &self.sc, &self.weights, self.cfg, .hint8, kind, toks, st, true, null, &self.nh, &tel);
+        _ = try fd.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&self.ctx), &self.sc, &self.weights, self.cfg, .hint8, kind, toks, st, true, null, &self.nh, &tel);
     }
 
     fn check(self: *Edge, st: *fd.SlotDataflowState, tree: *const qwen4.spec_tree.SpecTree, toks: []const u32) !void {
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
-        _ = try fd.executeForwardStepTree(&self.ctx, &self.sc, &self.weights, self.cfg, .hint8, .tree_verify, toks, tree, st, true, null, &self.nh, &tel);
+        _ = try fd.executeForwardStepTree(qwen4.fc_dispatch.FcContext.runtimeOnly(&self.ctx), &self.sc, &self.weights, self.cfg, .hint8, .tree_verify, toks, tree, st, true, null, &self.nh, &tel);
     }
 };
 
@@ -951,9 +954,10 @@ fn runEdges(kind: Experts) !void {
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
-/// Whole prompts as they are served: all tokens but the last in prompt steps of at most 2048 rows, the last one as a
-/// decode step. Then four decode steps, and check steps from that state. All values must be finite. The printed sums
-/// cover the state and the logits after every step; the same sums on two builds mean the same bits.
+/// Whole prompts, split as the executor splits them, but without the executor: all tokens but the last in prompt steps of
+/// at most 2048 rows, the last one as a decode step. Then four decode steps, and check steps from that state. All values
+/// must be finite. The two printed sums cover the state and the logits after the prompt and after the last decode step;
+/// the same sums on two builds mean the same bits.
 fn runPrompts(kind: Experts) !void {
     const CHUNK = 2048;
     var e: Edge = undefined;
@@ -978,7 +982,7 @@ fn runPrompts(kind: Experts) !void {
         while (pos < n - 1) {
             const m = @min(n - 1 - pos, CHUNK);
             var tel: qwen4.call_telemetry.CallTelemetry = .{};
-            _ = try fd.executeForwardStep(&e.ctx, &e.sc, &e.weights, e.cfg, .hint8, .prefill, toks[pos..][0..m], &st, false, null, &e.nh, &tel);
+            _ = try fd.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&e.ctx), &e.sc, &e.weights, e.cfg, .hint8, .prefill, toks[pos..][0..m], &st, false, null, &e.nh, &tel);
             pos += m;
         }
         var sums: [5]u64 = undefined;
@@ -1080,4 +1084,262 @@ test "edges: prompt tails of 7 to 16 rows, then drafts, HINT8 experts" {
 
 test "edges: prompt tails of 7 to 16 rows, then drafts, HINT4L experts" {
     try runTails(.hint4l);
+}
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+const RING = 64;
+
+/// A DFlash2 draft model of one layer with random weights and a candidate selector, so that drafts branch.
+fn draftModel(m: Model, layers: *[1]df2.DFlash2LayerWeights) !df2.DFlash2Weights {
+    var cfg: df2.DFlash2Config = .{
+        .hidden_size = 2048,
+        .vocab_size = VOCAB,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 128,
+        .intermediate_size = 6144,
+        .sliding_window = RING,
+        .block_size = 8,
+        .mask_token_id = 0,
+        .num_target_layers = 2,
+        .conv_kernel_size = 2,
+        .conv_group_size = 16,
+        .selector_rank = 256,
+        .selector_top_k = 16,
+    };
+    cfg.target_layer_ids = @splat(0);
+    cfg.target_layer_ids[1] = 1;
+    const norm = try m.bf16(&.{2048}, 1.0, 0.1);
+    const head_norm = try m.bf16(&.{128}, 1.0, 0.1);
+    const base = try m.bf16(&.{ 2, 2, 2048 }, 0, 0.1);
+    const kernel = try m.bf16(&.{ 2 * 2 * 2048 / 16, 2048 }, 0, 0.05); // the loader refuses other shapes
+    layers[0] = .{
+        .input_layernorm = norm,
+        .post_attention_layernorm = norm,
+        .qkv_proj = .{ .bf16 = try m.bf16(&.{ 2560, 2048 }, 0, 0.04) },
+        .kv_proj = .{ .bf16 = try m.bf16(&.{ 512, 2048 }, 0, 0.04) },
+        .o_proj = .{ .bf16 = try m.bf16(&.{ 2048, 2048 }, 0, 0.04) },
+        .q_norm = head_norm,
+        .k_norm = head_norm,
+        .attention_conv = .{ .base_kernel = base, .kernel_projection = .{ .bf16 = kernel } },
+        .gate_up_proj = .{ .bf16 = try m.bf16(&.{ 2 * 6144, 2048 }, 0, 0.04) },
+        .mlp_down = .{ .bf16 = try m.bf16(&.{ 2048, 6144 }, 0, 0.04) },
+        .mlp_conv = .{ .base_kernel = base, .kernel_projection = .{ .bf16 = kernel } },
+    };
+    return .{
+        .allocator = std.testing.allocator,
+        .config = cfg,
+        .fc = .{ .bf16 = try m.bf16(&.{ 2048, 4096 }, 0, 0.04) },
+        .hidden_norm = norm,
+        .norm = norm,
+        .layers = layers,
+        .selector = .{
+            .hidden_projection = .{ .bf16 = try m.bf16(&.{ 256, 2048 }, 0, 0.08) },
+            .predecessor_codebook = try m.bf16(&.{ VOCAB, 256 }, 0, 0.15),
+            .successor_codebook = try m.bf16(&.{ VOCAB, 256 }, 0, 0.15),
+        },
+    };
+}
+
+/// The 2-bit copy of the LM head that the selector needs.
+fn q2Head(a: *qs.Arena, ctx: *qs.Context, head: mw.LinearTensor) !@typeInfo(@FieldType(mw.LoadedQwen4Weights, "lm_head_q2")).optional.child {
+    const w_q = try a.allocTensor(&.{ VOCAB, 512 }, .uint8);
+    const w_s = try a.allocTensor(&.{ VOCAB, 32 }, .float16);
+    const w_b = try a.allocTensor(&.{ VOCAB, 32 }, .float16);
+    const mask = try a.allocTensor(&.{1}, .uint8);
+    mask.hostSlice(u8).?[0] = 0;
+    var s = try qwen4.routes.gpu_step.StepScope.begin(ctx, null);
+    errdefer s.abort();
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.hint8_to_q2_bundle);
+    try turbonax_nax_int8.q2_lm_head.encodeHint8ToQ2WithPso(&s.enc, pso, .{ .n_rows = VOCAB, .k_dim = 2048 }, head.hint8.w_q, head.hint8.w_s, w_q, w_s, w_b);
+    _ = try s.commitAndWait();
+    return .{ .wq_q2 = w_q, .ws_q2 = w_s, .wb_q2 = w_b, .suppress_mask = mask, .vocab = VOCAB, .k_dim = 2048 };
+}
+
+/// Fills the scratch memory with NaN, so that a step that reads what it did not write fails.
+fn dirtyScratch(exec: *qwen4.metal_executor.MetalExecutor) void {
+    const buf = exec.scratch_arena.buf;
+    @memset(buf.ptr.?[0..buf.len], 0xff);
+}
+
+/// Served DFlash2 rounds: the selector drafts a tree, a check step runs it, and one command commits the accepted path
+/// and drafts the next tree. Next to it plain decode of the accepted tokens. After every round both slots must hold the
+/// same state. The accepted path is in turn the root alone, a random node, and the deepest leaf. Just before 2052 tokens
+/// no draft fits, and a plain step comes between the rounds.
+fn runSelectorTrees(kind: Experts) !void {
+    const min_w = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
+    // Trees as large as allowed: the selector otherwise stops at 3 nodes with random weights.
+    _ = setenv(min_w, "8", 1);
+    defer _ = unsetenv(min_w);
+
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    var owner = &ctx; // the executor takes the context over below
+    defer owner.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+
+    var w_arena = try ctx.createArena(if (kind == .hint8) 1600 * 1024 * 1024 else 1200 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try ctx.createArena(384 * 1024 * 1024);
+    defer s_arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x208_5000);
+    const r = prng.random();
+    const m: Model = .{ .a = &w_arena, .r = r };
+    const parts = try Parts.init(m, &ctx, kind);
+    var df2_layers: [1]df2.DFlash2LayerWeights = undefined;
+    const df2_weights = try draftModel(m, &df2_layers);
+
+    const cfg = configFor(2, true);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, 3, 4, 1024, 512, 10007, 0, cfg.ngram_eos);
+    var weights = try parts.loaded(alloc, 2, try pleTable(&s_arena, r, &nh));
+    defer weights.deinit();
+    weights.lm_head_q2 = try q2Head(&w_arena, &ctx, weights.lm_head);
+    const caps = fd.FastWeightCaps.fromWeights(&weights, true);
+    const trunk_bytes = fd.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 16, 16, 32, 16, 128, 512, PLE_EMB, 4, true, nh.n_heads, caps);
+    const draft_bytes = df2.maxDraftScratchBytes(df2_weights.config, .hint8, df2.MAX_BLOCK_SIZE) + 32 * 1024 * 1024;
+    var scratch_arena = try ctx.createArena(@intCast(@max(trunk_bytes, draft_bytes)));
+    defer scratch_arena.deinit();
+
+    var rings_k: [2][1]qs.Tensor = undefined;
+    var rings_v: [2][1]qs.Tensor = undefined;
+    var taps: [2][2]qs.Tensor = undefined;
+    var df2_slots: [2]df2.DFlash2SlotState = undefined;
+    for (&df2_slots, 0..) |*s, i| {
+        rings_k[i][0] = try s_arena.allocTensor(&.{ 2, RING, 128 }, .bfloat16);
+        rings_v[i][0] = try s_arena.allocTensor(&.{ 2, RING, 128 }, .bfloat16);
+        for (&taps[i]) |*t| t.* = try s_arena.allocTensor(&.{ RING, 2048 }, .bfloat16);
+        s.* = .{ .k_rings = &rings_k[i], .v_rings = &rings_v[i], .prefill_taps = &taps[i], .ring_cap = RING, .sliding_window = RING };
+    }
+
+    var exec: qwen4.metal_executor.MetalExecutor = .{
+        .allocator = alloc,
+        .cfg = cfg,
+        .active_route = .hint8,
+        .context_window = CTX_WIN,
+        .prefill_chunk = 1024,
+        .max_concurrent = 2,
+        .ctx = ctx,
+        .memory = try .init(16384, true),
+        .weights_arena = w_arena,
+        .state_arena = s_arena,
+        .scratch_arena = scratch_arena,
+        .weights = weights,
+        .slot_states = &.{},
+        .dflash2 = df2_weights,
+        .dflash2_slots = &df2_slots,
+        .dflash2_layer_shift = 0,
+        .step_log_count = 1000, // no timing lines
+        .verify_ready = true,
+    };
+    owner = &exec.ctx;
+    try std.testing.expect(exec.usesDFlash2SelectorTree());
+
+    var pristine = try Slot.init(&s_arena);
+    for (pristine.live()) |t| fillBf16(t, r, 0, 0.3);
+    var plain_slot = try Slot.init(&s_arena);
+    var draft_slot = try Slot.init(&s_arena);
+    var verify_taps: [2]qs.Tensor = undefined;
+    for (&verify_taps) |*t| t.* = try s_arena.allocTensor(&.{ 8, 2048 }, .bfloat16);
+
+    var wrong: usize = 0;
+    var sizes: [9]usize = @splat(0);
+    var ends: [3]usize = @splat(0);
+    var branched: usize = 0;
+    var plain_steps: usize = 0;
+    for ([_]u32{ 760, 790, 1010, 2010, 2030, 2044, 4085 }) |start| {
+        var slots = [_]fd.SlotDataflowState{ plain_slot.state(&pristine, start, true, false), draft_slot.state(&pristine, start, true, true) };
+        exec.slot_states = &slots;
+        const plain = &slots[0];
+        const drafted = &slots[1];
+        const vc = &drafted.verify_capture.?;
+        vc.dflash2_num_taps = 2;
+        for (verify_taps, 0..) |t, i| vc.dflash2_taps[i] = t;
+        const ds = &df2_slots[1];
+        ds.reset();
+        fillBf16(rings_k[1][0], r, 0, 0.3);
+        fillBf16(rings_v[1][0], r, 0, 0.3);
+        ds.ctx_len = RING;
+        ds.base_pos = start - RING;
+
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        var tree = try exec.draftSpeculativeTree(1, r.uintLessThan(u32, VOCAB), @min(7, exec.maxDraftAt(start)), &.{}, &tel);
+        for (0..60) |round| {
+            tel = .{};
+            const from = drafted.kv_pos;
+            const next_root = r.uintLessThan(u32, VOCAB);
+            if (tree.len < 2) {
+                // No draft fits before sparse attention starts: one plain step, through the executor.
+                const tok = tree.tokens[0..1];
+                dirtyScratch(&exec);
+                _ = try exec.runForwardStep(1, tok, .decode_batch, true, &nh, &tel);
+                var t: qwen4.call_telemetry.CallTelemetry = .{};
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tok, plain, true, null, &nh, &t);
+                tel = .{};
+                dirtyScratch(&exec);
+                tree = try exec.draftSpeculativeTree(1, next_root, @min(7, exec.maxDraftAt(drafted.kv_pos)), &.{}, &tel);
+                plain_steps += 1;
+                continue;
+            }
+            sizes[tree.len] += 1;
+            branched += @intFromBool(!tree.isLinearChain());
+            var rows: [8]?[]const f32 = @splat(null);
+            dirtyScratch(&exec);
+            _ = try exec.verifySpeculativeTreeLogits(1, &tree, rows[0..tree.len], &nh, &tel);
+            var got: [8][VOCAB]f32 = undefined;
+            for (got[0..tree.len], rows[0..tree.len]) |*g, x| @memcpy(g, x.?[0..VOCAB]);
+
+            var last: usize = 0;
+            if (round % 3 == 1) last = r.uintLessThan(usize, tree.len);
+            if (round % 3 == 2) {
+                for (0..tree.len) |i| {
+                    if (tree.depths[i] >= tree.depths[last]) last = i;
+                }
+            }
+            ends[round % 3] += 1;
+            const k: usize = @as(usize, tree.depths[last]) + 1;
+            var path: [8]u32 = undefined;
+            var path_toks: [8]u32 = undefined;
+            var node = last;
+            for (0..k) |i| {
+                path[k - 1 - i] = @intCast(node);
+                path_toks[k - 1 - i] = tree.tokens[node];
+                if (i + 1 < k) node = @intCast(tree.parents[node]);
+            }
+
+            var bad: usize = 0;
+            for (path_toks[0..k], path[0..k]) |tok, row| {
+                var t: qwen4.call_telemetry.CallTelemetry = .{};
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
+                bad += @intFromBool(!std.mem.eql(u8, std.mem.sliceAsBytes(firstRow(plain)), std.mem.asBytes(&got[row])));
+            }
+            const next_most = @min(@as(u32, @intCast(2 + round % 6)), exec.maxDraftAt(from + @as(u32, @intCast(k))));
+            const nodes = tree.len;
+            dirtyScratch(&exec);
+            tree = try exec.commitAndDraftNextTree(1, @intCast(k - 1), path_toks[0..k], path[0..k], next_root, next_most, &.{}, &nh, &tel);
+            for (compareStates(plain, drafted)) |d| {
+                if (d.bad == 0) continue;
+                bad += 1;
+                std.debug.print("[selector trees] {s}, at {d} tokens, round {d}: {s}: {d} values differ\n", .{ @tagName(kind), from, round, d.name, d.bad });
+            }
+            if (bad == 0) continue;
+            wrong += 1;
+            std.debug.print("[selector trees] {s}, at {d} tokens, round {d}: {d} nodes, path {any}\n", .{ @tagName(kind), from, round, nodes, path[0..k] });
+            resync(plain, drafted);
+        }
+    }
+    std.debug.print("[selector trees] {s}: rounds with 2 to 8 nodes {any}, {d} branched, accepted root only / random node / deepest leaf {any}, {d} plain steps between them, {d} wrong\n", .{ @tagName(kind), sizes[2..], branched, ends, plain_steps, wrong });
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+    try std.testing.expect(branched > 0 and plain_steps > 0);
+    for (sizes[3..]) |s| try std.testing.expect(s > 0);
+}
+
+test "edges: DFlash2 rounds with trees from the selector over 800 and 2048 tokens, HINT8 experts" {
+    try runSelectorTrees(.hint8);
+}
+
+test "edges: DFlash2 rounds with trees from the selector over 800 and 2048 tokens, HINT4L experts" {
+    try runSelectorTrees(.hint4l);
 }

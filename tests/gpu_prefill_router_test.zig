@@ -391,7 +391,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
             var tel: qwen4.call_telemetry.CallTelemetry = .{};
             resetSlot(&slot);
             _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-                &ctx,
+                qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
                 &sc_arena,
                 &weights,
                 cfg,
@@ -410,7 +410,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
             weights.prefill_router = .bf16;
             resetSlot(&slot);
             _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-                &ctx,
+                qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
                 &sc_arena,
                 &weights,
                 cfg,
@@ -450,7 +450,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
                 errdefer step.abort();
                 _ = try qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
                     ctx.dev,
-                    &ctx.pipelines,
+                    qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &step.enc,
                     &ctx,
                     &step,
@@ -483,7 +483,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
                 var enc = try cb.beginComputeConcurrent();
                 try qwen4.routes.forward_dataflow.encodeStockRouting(
                     ctx.dev,
-                    &ctx.pipelines,
+                    qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &enc,
                     prep_bf.sc.mixed,
                     &oracle_moe,
@@ -554,7 +554,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
                 errdefer step.abort();
                 _ = try qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
                     ctx.dev,
-                    &ctx.pipelines,
+                    qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &step.enc,
                     &ctx,
                     &step,
@@ -587,7 +587,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
 
             resetSlot(&slot);
             _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-                &ctx,
+                qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
                 &sc_arena,
                 &weights,
                 cfg,

@@ -907,7 +907,7 @@ fn runDenseFoldCheck(ctx: *qs.Context, n_out: i32, k_in: i32, m_tot: i32) !void 
     defer cb.release();
     var enc = try cb.beginComputeConcurrent();
     var ac_full: qwen4.linear_dispatch.ActCache = .{};
-    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_all, w, y_fold, &ac_full, .{
+    try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_all, w, y_fold, &ac_full, .{
         .quant_i8 = q_all,
         .quant_s = s_all,
     });
@@ -923,7 +923,7 @@ fn runDenseFoldCheck(ctx: *qs.Context, n_out: i32, k_in: i32, m_tot: i32) !void 
         const s_sl = try viewAt(s_tile, 0, &.{ @divExact(k_in, 256), bm }, .float32);
         const r_sl = try viewAt(rot_tile, 0, &.{ bm, k_in }, .bfloat16);
         var ac_t: qwen4.linear_dispatch.ActCache = .{};
-        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_sl, w, y_sl, &ac_t, .{
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_sl, w, y_sl, &ac_t, .{
             .rot_bf16 = r_sl,
             .quant_i8 = q_sl,
             .quant_s = s_sl,
@@ -994,7 +994,7 @@ fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
         .prev_inj = prev_inj,
         .h_next = h_next_pf,
     } else null;
-    try qwen4.routes.forward_dataflow.encodeHcReadFused(ctx.dev, &ctx.pipelines, &enc, h_in, hc, 1e-6, mix_pf, inj_pf, def_pf, sc_pf);
+    try qwen4.routes.forward_dataflow.encodeHcReadFused(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, h_in, hc, 1e-6, mix_pf, inj_pf, def_pf, sc_pf);
 
     var row: i32 = 0;
     while (row < m_tot) {
@@ -1008,7 +1008,7 @@ fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
             .prev_inj = try viewAt(prev_inj, ru * 4 * 2, &.{ bm, 4 }, .bfloat16),
             .h_next = try viewAt(h_next_ref, ru * 4 * 2048 * 2, &.{ bm, 4, 2048 }, .bfloat16),
         } else null;
-        try qwen4.routes.forward_dataflow.encodeHcReadFused(ctx.dev, &ctx.pipelines, &enc, h_sl, hc, 1e-6, m_sl, i_sl, def_ref, sc_ref);
+        try qwen4.routes.forward_dataflow.encodeHcReadFused(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, h_sl, hc, 1e-6, m_sl, i_sl, def_ref, sc_ref);
         row += bm;
     }
     enc.end();
@@ -1045,7 +1045,7 @@ fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
         var cb_b = try ctx.beginCommandBuffer(false);
         defer cb_b.release();
         var enc_b = try cb_b.beginComputeConcurrent();
-        try qwen4.routes.forward_dataflow.encodeHcReadFused(ctx.dev, &ctx.pipelines, &enc_b, h_in, hc, 1e-6, mix_bug, inj_bug, null, sc_pf);
+        try qwen4.routes.forward_dataflow.encodeHcReadFused(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc_b, h_in, hc, 1e-6, mix_bug, inj_bug, null, sc_pf);
         enc_b.end();
         _ = try cb_b.commitAndWait();
         try expectDefectRejected("HC_skip_deferred_write", maxAbsBf16(mix_bug, mix_ref), bound_m, 10.0);
@@ -2516,7 +2516,7 @@ fn runPromptChunked(
         const is_last = (!tail_decode_one) and (end == prefix_len);
         try sc_arena.reset();
         _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-            ctx,
+            qwen4.fc_dispatch.FcContext.runtimeOnly(ctx),
             sc_arena,
             weights,
             cfg,
@@ -2534,7 +2534,7 @@ fn runPromptChunked(
     if (tail_decode_one and prompt.len > 1) {
         try sc_arena.reset();
         _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-            ctx,
+            qwen4.fc_dispatch.FcContext.runtimeOnly(ctx),
             sc_arena,
             weights,
             cfg,
@@ -3075,11 +3075,11 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
         var slot_bug = slot_b.reset();
         var tel_b: qwen4.call_telemetry.CallTelemetry = .{};
         try sc_arena.reset();
-        _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .prefill, prompt82[0..64], &slot_bug, false, null, ple_nh_opt, &tel_b);
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc_arena, &weights, cfg, .hint8, .prefill, prompt82[0..64], &slot_bug, false, null, ple_nh_opt, &tel_b);
         // Intentional defect: drop recurrent/KV/PLE state at the chunk-64 boundary!
         slot_bug = slot_b.reset();
         try sc_arena.reset();
-        _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .prefill, prompt82[64..82], &slot_bug, true, null, ple_nh_opt, &tel_b);
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc_arena, &weights, cfg, .hint8, .prefill, prompt82[64..82], &slot_bug, true, null, ple_nh_opt, &tel_b);
         @memcpy(cur_logits, slot_bug.logits_f32.hostSlice(f32).?[0..vocab]);
         try expectDefectRejected(label_prefix ++ "_drop_state_at_c64", maxAbsF32(ref_logits, cur_logits), bound_same, 2.0);
     }
@@ -3381,7 +3381,7 @@ fn runPromptChunkedWithPle(
         const is_last = (!tail_decode_one) and (end == prefix_len);
         try sc_arena.reset();
         _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-            ctx,
+            qwen4.fc_dispatch.FcContext.runtimeOnly(ctx),
             sc_arena,
             weights,
             cfg,
@@ -3400,7 +3400,7 @@ fn runPromptChunkedWithPle(
     if (tail_decode_one and prompt.len > 1) {
         try sc_arena.reset();
         _ = try qwen4.routes.forward_dataflow.executeForwardStep(
-            ctx,
+            qwen4.fc_dispatch.FcContext.runtimeOnly(ctx),
             sc_arena,
             weights,
             cfg,

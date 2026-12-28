@@ -150,7 +150,7 @@ test "oq4e decode reference: hyper-connection step has stock's bits, 1 to 16 row
         const pending: ?flow.DeferredHcWrite = if (write) .{ .prev_out = firstRows(branch, m), .prev_inj = firstRows(gate, m), .h_next = firstRows(next, m) } else null;
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try flow.encodeHcReadFused(ctx.dev, &ctx.pipelines, &enc, firstRows(stream, m), hc, fx.EPS, firstRows(mixed, m), firstRows(inject, m), pending, s);
+        try flow.encodeHcReadFused(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, firstRows(stream, m), hc, fx.EPS, firstRows(mixed, m), firstRows(inject, m), pending, s);
         enc.end();
         _ = try cb.commitAndWait();
         const n: usize = @intCast(m);
@@ -218,7 +218,7 @@ test "oq4e decode reference: routed and shared experts have stock's bits, 1 to 1
         var enc = try cb.beginCompute();
         try flow.encodeOq4eMoeDecode(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             &scratch,
             &moe,
@@ -363,7 +363,7 @@ test "oq4e prefill HC: encodeHcReadFused (M=65, 129) matches unfused 0-ULP on h_
                 var enc = try cb.beginCompute();
                 try flow.encodeHcReadFused(
                     ctx.dev,
-                    &ctx.pipelines,
+                    qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &enc,
                     firstRows(stream, m),
                     hc,
@@ -379,7 +379,7 @@ test "oq4e prefill HC: encodeHcReadFused (M=65, 129) matches unfused 0-ULP on h_
                 }
                 try flow.encodeHcRead(
                     ctx.dev,
-                    &ctx.pipelines,
+                    qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &enc,
                     if (with_write) firstRows(ref_next, m) else firstRows(stream, m),
                     hc,

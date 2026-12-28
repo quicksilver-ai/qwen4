@@ -28,6 +28,7 @@ const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
 const pack_fs = @import("pack_fs.zig");
 const model_weights = @import("model_weights.zig");
+const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
@@ -363,7 +364,6 @@ pub const DFlash2Weights = struct {
     norm: qs.Tensor,
     layers: []DFlash2LayerWeights,
     selector: ?CandidateSelectorWeights = null,
-    fc_pipelines_prewarmed: bool = false,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
 
@@ -1228,7 +1228,7 @@ pub const DFlash2HostStage = struct {
 /// and call `slot.commitAppendPlan(plan)` only after the enclosing CommandBuffer succeeds.
 pub fn encodeAppendContext(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_pos_arr: qs.Tensor,
@@ -1266,7 +1266,7 @@ pub fn encodeAppendContext(
     for (0..n_taps) |ti| {
         src_taps[ti] = try viewAs(try taps[ti].advanceBytes(src_row_off_b), &.{ m, h }, .bfloat16);
     }
-    try qs_ops.ops.concatAxis(dev, pcache, enc, src_taps[0..n_taps], cat_buf, 1);
+    try qs_ops.ops.concatAxis(dev, pcache.raw, enc, src_taps[0..n_taps], cat_buf, 1);
     enc.memoryBarrierBuffers();
 
     // 2. fc ([keep_in, 10240] -> [keep_in, 2048]) + hidden_norm -> ctx_hid [keep_in, 2048]
@@ -1277,11 +1277,10 @@ pub fn encodeAppendContext(
         .rot_bf16 = try sc.allocTensor(&.{ m, cat_cols }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, cat_cols }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(cat_cols, 256), m }, .float32),
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .require_fc = w.fc_pipelines_prewarmed };
+    } else .{};
     try linear_dispatch.encodeLinear(dev, pcache, enc, cat_buf, w.fc, fc_out, &fc_cache, fc_lin_sc);
     enc.memoryBarrierBuffers();
-    try qs_ops.ops.rmsNorm(dev, pcache, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
+    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
     enc.memoryBarrierBuffers();
 
     // 3. Per-layer kv_proj -> fused turbonax_dflash2.kv_norm_rope_ring (direct circular ring write).
@@ -1292,9 +1291,8 @@ pub fn encodeAppendContext(
         .rot_bf16 = try sc.allocTensor(&.{ m, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .require_fc = w.fc_pipelines_prewarmed };
-    const kv_rope_ring_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle);
+    } else .{};
+    const kv_rope_ring_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle);
 
     var ctx_cache: linear_dispatch.ActCache = .{};
     const n_layers = w.layers.len;
@@ -1403,7 +1401,7 @@ pub fn planDraftAttn(
 /// internal layer scratch, and returns the `[q_len - 1, 2048] bf16` draft-row slice (`rows 1..q_len`).
 pub fn encodeDraftHidden(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_q_pos: qs.Tensor,
@@ -1438,7 +1436,7 @@ pub fn encodeDraftHidden(
 /// `q4_row_inv` with `qs.ops.q4G64Gemm(..., .mlx)` for `q_len = 2..8`.
 pub fn encodeDraftHiddenWithQ4Mode(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_q_pos: qs.Tensor,
@@ -1497,23 +1495,21 @@ pub fn encodeDraftHiddenWithQ4Mode(
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
         .q4_force_row_inv = force_q4_row_inv,
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .q4_force_row_inv = force_q4_row_inv, .require_fc = w.fc_pipelines_prewarmed };
+    } else .{ .q4_force_row_inv = force_q4_row_inv };
     const lin_sc_i: linear_dispatch.LinearScratch = if (w.layers[0].mlp_down == .hint8) .{
         .rot_bf16 = try sc.allocTensor(&.{ m, inter }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, inter }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(inter, 256), m }, .float32),
         .q4_force_row_inv = force_q4_row_inv,
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .q4_force_row_inv = force_q4_row_inv, .require_fc = w.fc_pipelines_prewarmed };
+    } else .{ .q4_force_row_inv = force_q4_row_inv };
 
     // Resolve all AOT-compiled `turbonax_dflash2` PSOs once before the 5-layer loop.
-    const qkv_rope_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_bundle);
-    const swiglu_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.swiglu_bundle);
-    const attn_part_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.attn_part_bundle);
-    const attn_merge_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.attn_merge_bundle);
+    const qkv_rope_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_bundle);
+    const swiglu_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.swiglu_bundle);
+    const attn_part_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.attn_part_bundle);
+    const attn_merge_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.attn_merge_bundle);
     const conv_s0_pso = if (cfg.conv_kernel_size > 0)
-        try pcache.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(0, q_len))
+        try pcache.raw.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(0, q_len))
     else
         null;
     const can_fuse_dynconv_rmsnorm = cfg.hidden_size <= 4096 and
@@ -1521,21 +1517,21 @@ pub fn encodeDraftHiddenWithQ4Mode(
         cfg.conv_group_size > 0 and
         (cfg.hidden_size % cfg.conv_group_size) == 0;
     const conv_s1_pso = if (cfg.conv_kernel_size > 0 and !can_fuse_dynconv_rmsnorm)
-        try pcache.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(1, q_len))
+        try pcache.raw.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(1, q_len))
     else
         null;
 
-    try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, try viewAs(draft_ids_gpu, &.{m}, .int32), try viewAs(x_cur, &.{ m, 1, h }, .bfloat16), 1, null);
+    try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, try viewAs(draft_ids_gpu, &.{m}, .int32), try viewAs(x_cur, &.{ m, 1, h }, .bfloat16), 1, null);
     enc.memoryBarrierBuffers();
 
     // 2. Run 5 DFlash2 sliding-window GQA + DynConv + SwiGLU layers.
     // Prime `normed` with layer 0 `input_layernorm`; subsequent stage-1 DynConvs fuse
     // residual add + the next RMSNorm (`Dflash2DynConvRmsNormCore`, -10 dispatches / -10 barriers).
     if (w.layers.len > 0) {
-        try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
+        try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
         enc.memoryBarrierBuffers();
     } else {
-        try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
+        try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
         enc.memoryBarrierBuffers();
     }
     for (w.layers, 0..) |lw, li| {
@@ -1611,7 +1607,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
         enc.memoryBarrierBuffers();
         if (lw.attention_conv) |ac| {
             if (can_fuse_dynconv_rmsnorm) {
-                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache.raw, enc, .{
                     .x_in = o_out,
                     .base_w = ac.base_kernel,
                     .dyn_flat = dyn_flat.?,
@@ -1642,14 +1638,14 @@ pub fn encodeDraftHiddenWithQ4Mode(
                 );
                 enc.memoryBarrierBuffers();
                 std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-                try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
                 enc.memoryBarrierBuffers();
             }
         } else {
-            try qs_ops.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, x_cur, o_out, x_nxt, .add);
             enc.memoryBarrierBuffers();
             std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-            try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+            try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
             enc.memoryBarrierBuffers();
         }
 
@@ -1686,7 +1682,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
         const next_norm_w = if (li + 1 < w.layers.len) w.layers[li + 1].input_layernorm else w.norm;
         if (lw.mlp_conv) |mc| {
             if (can_fuse_dynconv_rmsnorm) {
-                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache.raw, enc, .{
                     .x_in = o_out,
                     .base_w = mc.base_kernel,
                     .dyn_flat = dyn_flat.?,
@@ -1717,14 +1713,14 @@ pub fn encodeDraftHiddenWithQ4Mode(
                 );
                 enc.memoryBarrierBuffers();
                 std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-                try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
                 enc.memoryBarrierBuffers();
             }
         } else {
-            try qs_ops.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, x_cur, o_out, x_nxt, .add);
             enc.memoryBarrierBuffers();
             std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-            try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+            try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
             enc.memoryBarrierBuffers();
         }
     }
@@ -1739,7 +1735,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
 /// Strictly READ-ONLY on `slot` (`k_rings`, `v_rings`) and trunk state!
 pub fn encodeDraftBlock(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_q_pos: qs.Tensor,
@@ -1796,7 +1792,6 @@ pub fn encodeDraftBlock(
             .top_lps = try sc.allocTensor(&.{n_draft_i32}, .float32),
             .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
             .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
-            .require_fc = weights.fc_pipelines_prewarmed,
         };
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -1847,16 +1842,15 @@ pub fn encodeDraftBlock(
             .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
             .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
             .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-            .require_fc = weights.fc_pipelines_prewarmed,
-        } else .{ .require_fc = weights.fc_pipelines_prewarmed };
+        } else .{};
         try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, lm_bf16, &lm_cache, lm_sc);
         enc.memoryBarrierBuffers();
-        try qs_ops.ops.cast(dev, pcache, enc, lm_bf16, lm_f32);
+        try qs_ops.ops.cast(dev, pcache.raw, enc, lm_bf16, lm_f32);
         enc.memoryBarrierBuffers();
         const part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32);
         const part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32);
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
-        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache, enc, .{
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache.raw, enc, .{
             .logits = lm_f32,
             .part_val = part_val,
             .part_idx = part_idx,
@@ -1880,7 +1874,7 @@ pub fn encodeDraftBlock(
 /// `edges_probs`) given `[q_len - 1, H] bf16` `h_draft` from `encodeDraftHidden`.
 pub fn encodeDraftSelectorHead(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     weights: *const model_weights.LoadedQwen4Weights,
@@ -1920,8 +1914,7 @@ pub fn encodeDraftSelectorHead(
         .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-        .require_fc = w.fc_pipelines_prewarmed,
-    } else .{ .require_fc = w.fc_pipelines_prewarmed };
+    } else .{};
 
     const q2 = &weights.lm_head_q2.?;
     const max_tgs: i32 = @intCast(@max(
@@ -1937,7 +1930,6 @@ pub fn encodeDraftSelectorHead(
         .top_lps = null,
         .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
         .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
-        .require_fc = weights.fc_pipelines_prewarmed,
     };
 
     // Concurrent wave: both `hidden_projection` and 248K Q2-G64 Top-K LM-Head read `h_draft`
@@ -1961,7 +1953,7 @@ pub fn encodeDraftSelectorHead(
     );
     enc.memoryBarrierBuffers();
 
-    const ep_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.edges_probs_bundle);
+    const ep_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.edges_probs_bundle);
     try turbonax_dflash2.encodeEdgesProbsWithPso(
         enc,
         ep_pso,
@@ -1983,7 +1975,7 @@ pub fn encodeDraftSelectorHead(
 
 pub fn encodeDraftSelector(
     dev: qs.Device,
-    pcache: *qs.PipelineCache,
+    pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
     host_q_pos: qs.Tensor,
