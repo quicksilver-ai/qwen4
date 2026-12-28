@@ -281,9 +281,10 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h8, pcache.count());
         // Derive expected HINT8 prewarm count from serving policy helpers (non-policy base + MoE Form 2 + QSA gate epi):
-        // base = 239 (241 with k32; incl. turbonax#264 QsaPoolKPrepWithTailDyn), MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
+        // base = 244 (246 with k32; incl. turbonax#264 QsaPoolKPrepWithTailDyn + turbonax#263 5 BF16 LM-head BM in {4..8}),
+        // MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
         // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
-        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 241 else 239;
+        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 246 else 244;
         const expected_h8: usize = h8_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -421,7 +422,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h4l, pcache.count());
         // Derive expected HINT4L prewarm count from serving policy helpers (2 fewer legacy hint8_moe tasks than HINT8 base).
-        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 239 else 237;
+        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
         const expected_h4l: usize = h4l_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;

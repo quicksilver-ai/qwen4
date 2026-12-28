@@ -890,7 +890,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         .tree_verify,
         tree.tokens[0..tree.len],
         &slot,
-        true,
+        .f32_host,
         &tel,
     );
     _ = try step.commitAndWait();

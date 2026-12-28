@@ -13073,7 +13073,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
             .tree_verify,
             tree.tokens[0..tree.len],
             sl,
-            true,
+            .f32_host,
             &tel_ref,
         );
         _ = try step_ref.commitAndWait();
@@ -13123,7 +13123,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
                 .tree_verify,
                 tree.tokens[0..tree.len],
                 sl,
-                true,
+                .f32_host,
                 &tel_fl,
             );
             _ = try step_fl.commitAndWait();
@@ -13195,7 +13195,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         .tree_verify,
         lin_tree.tokens[0..lin_tree.len],
         sl,
-        true,
+        .f32_host,
         &tel_neg,
     ));
 

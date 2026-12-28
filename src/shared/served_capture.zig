@@ -927,6 +927,34 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .nonfinite_flag = am_nf,
             .k_req = 1,
         });
+        // Capture BF16 `uint4` Stage-1 Argmax & TopK (`k=20`, `k=1`) for direct BF16 LM-head paths (`rt_jit == 0`).
+        const am_logits_bf16 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits_bf16,
+            .part_val = am_pv,
+            .part_idx = am_pi,
+            .out_ids = am_out,
+            .nonfinite_flag = am_nf,
+            .dst_offset = 0,
+        });
+        _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits_bf16,
+            .part_val = tk_pv,
+            .part_idx = tk_pi,
+            .out_val = tk_ov,
+            .out_idx = tk_oi,
+            .nonfinite_flag = am_nf,
+            .k_req = 20,
+        });
+        _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits_bf16,
+            .part_val = tk1_pv,
+            .part_idx = tk1_pi,
+            .out_val = tk1_ov,
+            .out_idx = tk1_oi,
+            .nonfinite_flag = am_nf,
+            .k_req = 1,
+        });
         // Capture all 3 `encodePleGatherDevice` (`PleDeviceIdsHashLoader`) variants + `embedTakeTile`
         // for 1-CB chained draft -> verify (`rt_jit == 0` across every PLE format & route).
         const ple_tbl = try pf_arena.allocTensor(&.{ 16, 512 }, .uint64);
@@ -1956,7 +1984,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .tree_verify,
                     null,
                     &slot_d3,
-                    true,
+                    .bf16_only,
                     &tel_d3,
                 );
                 d3_enc.end();
@@ -2294,6 +2322,14 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
     }
 
+    // 4c. Capture all 24 served `turbonax_nax_int8` GEMV bundles (including direct BF16 LM-head
+    //     `fast1_m{1,4,5,6}_bf16`) so load-time `prewarmGemvFc` hits 100% AOT (`rt_jit == 0`).
+    if (filter_route == null or filter_route.? == .hint8) {
+        for (turbonax_nax_int8.dispatch.allServedBundles()) |bundle| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        }
+    }
+
     // 5. Capture & warm EVERY served `turbonax_nax_bf16` bundle (Q8-G64, Q8-G128, Q6-G64, Q4-G32
     //    affine matmul + KGDAG embed_gather + splitk_accum) AND all 18 affine Q8-G64 2-launch HC
     //    bundles so `routes/oq4e` runs with `rt_jit == 0` across every decode/verify width M=1..16.
@@ -2411,6 +2447,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             const oq2_wb2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
             const oq2_mask = try oq2_arena.allocTensor(&.{@intCast(q2_vocab)}, .uint8);
             const oq2_x_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
+            const oq2_y_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_vocab) }, .bfloat16);
             const oq2_x_f16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
             const max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
             const oq2_ov = try oq2_arena.allocTensor(&.{ 8, max_tgs, 4 }, .float32);
@@ -2456,6 +2493,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
                 var xv = try qs.Tensor.initContiguous(oq2_x_bf16.mtlBuf(), oq2_x_bf16.byteOffset(), oq2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
                 xv.owner = oq2_x_bf16.owner;
+                var yv_bf16 = try qs.Tensor.initContiguous(oq2_y_bf16.mtlBuf(), oq2_y_bf16.byteOffset(), oq2_y_bf16.hostPtr(), &.{ cm, @intCast(q2_vocab) }, .bfloat16);
+                yv_bf16.owner = oq2_y_bf16.owner;
+                // Capture oQ4e `.bfloat16` `encodeQ6G64` LM-head kernels (`r1/r2/r3/r4_rps4_bf16`) so `.bf16_only` hits `rt_jit == 0`.
+                try forward_dataflow.encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &oq2_enc, xv, lm_q6, yv_bf16);
+                oq2_enc.memoryBarrierBuffers();
                 var xf = try qs.Tensor.initContiguous(oq2_x_f16.mtlBuf(), oq2_x_f16.byteOffset(), oq2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
                 xf.owner = oq2_x_f16.owner;
                 var idv = try qs.Tensor.initContiguous(oq2_ids.mtlBuf(), oq2_ids.byteOffset(), oq2_ids.hostPtr(), &.{cm}, .int32);
