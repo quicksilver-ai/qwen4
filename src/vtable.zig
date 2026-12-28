@@ -406,7 +406,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         .max_concurrent = conc,
         .gdn_layers = summary.slot_budget.gdn_layers,
         .full_attn_layers = summary.slot_budget.full_attn_layers,
-        .use_gdn_pingpong = active == .hint8 and gdn_hv == 32 and gdn_dk == 128,
+        .use_gdn_pingpong = (active == .hint8 or active == .oq4e) and gdn_hv == 32 and gdn_dk == 128,
         .gdn_state_f32 = cfg.gdn_state_f32,
         .gdn_hv = gdn_hv,
         .gdn_hk = gdn_hk,
@@ -1688,6 +1688,13 @@ pub fn observeMtpRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) voi
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return;
     gpu.observeMtpRound(kv_pos, drafts, ms);
+}
+
+/// Records the time of a served `.copy` round at `kv_pos` (`1..block` copied drafts).
+pub fn observeMtpCopyRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return;
+    gpu.observeMtpCopyRound(kv_pos, drafts, ms);
 }
 
 /// The drafted tokens that a check step at `kv_pos` may hold.

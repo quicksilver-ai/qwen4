@@ -4034,6 +4034,11 @@ pub const MetalExecutor = struct {
         if (self.mtp_round_costs) |*costs| costs.observe(self.attentionAt(kv_pos), drafts, ms);
     }
 
+    /// Records the time of a served `.copy` round at `kv_pos` (`1..block` copied drafts).
+    pub fn observeMtpCopyRound(self: *MetalExecutor, kv_pos: u32, drafts: u32, ms: f32) void {
+        if (self.mtp_round_costs) |*costs| costs.observeCopy(self.attentionAt(kv_pos), drafts, ms);
+    }
+
     /// Times the MTP rounds once (or takes the ladder of the environment) on slot 0 before real traffic.
     /// Slot 0 is reset cleanly afterward.
     pub fn calibrateMtpRounds(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) void {
@@ -4055,10 +4060,11 @@ pub const MetalExecutor = struct {
             return;
         };
         self.mtp_round_costs = .{ .startup = lad };
+        const c = &lad.copies;
         const d = &lad.drafts;
         std.debug.print(
-            "qwen4[round_ladder]: route={s} plain_ms={d:.2} draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
-            .{ @tagName(self.active_route), lad.plain, d[1], d[2], d[3], d[4], d[5], d[6], d[7], lad.block },
+            "qwen4[round_ladder]: route={s} plain_ms={d:.2} copy_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
+            .{ @tagName(self.active_route), lad.plain, c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[1], d[2], d[3], d[4], d[5], d[6], d[7], lad.block },
         );
     }
 
@@ -4068,45 +4074,69 @@ pub const MetalExecutor = struct {
         const inf = std.math.inf(f32);
         const seed_toks = [_]u32{ 1, 2, 3, 4 };
         var tel: telemetry_mod.CallTelemetry = .{};
-        var lad: spec_decode.quickdraft.RoundLadder = .{
-            .plain = inf,
-            .copies = @splat(inf),
-            .drafts = @splat(inf),
-            .block = @min(self.maxDraftTokens(), spec_decode.MAX_DRAFT_TOKENS),
-        };
+        const max_d: u32 = @min(self.maxDraftTokens(), spec_decode.MAX_DRAFT_TOKENS);
+        if (max_d == 0) return error.VerifyUnsupported;
+        var plain: f32 = inf;
+        var copies: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(inf);
+        var drafts: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(inf);
+        const vocab_mod: u32 = @max(self.cfg.vocab_size, 1);
         defer self.resetSlotState(slot);
 
+        // 1) Plain M=1 decode latency: fastest of `REPS` steady steps after 1 warmup.
         self.resetSlotState(slot);
         _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
         for (0..REPS + 1) |rep| {
-            const one = [_]u32{@intCast(5 + rep)};
+            const one = [_]u32{@intCast((5 + rep) % vocab_mod)};
             const t0 = gpu_step.monotonicNowNs();
             _ = try self.runForwardStep(slot, &one, .decode_batch, true, ple_ngram, &tel);
             const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
-            if (rep > 0) lad.plain = @min(lad.plain, ms);
+            if (rep > 0 and std.math.isFinite(ms) and ms > 0) plain = @min(plain, ms);
         }
-        lad.copies[0] = lad.plain;
+        copies[0] = plain;
 
         var d_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
         var a_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
-        for (1..lad.block + 1) |k| {
+
+        // 2) Prompt-lookup `.copy` round latency (`verifySpeculativeTree` on `k+1` rows + atomic
+        //    commit, zero MTP draft): fastest of `REPS` steady rounds after 1 warmup, `k = 1..max_d`.
+        for (1..max_d + 1) |k| {
             self.resetSlotState(slot);
             _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
-            var root: u32 = 10;
+            var copy_drafts: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+            for (0..k) |di| copy_drafts[di] = (@as(u32, @intCast(11 + di))) % vocab_mod;
+            var root: u32 = 10 % vocab_mod;
+            for (0..REPS + 1) |rep| {
+                const tree = spec_tree.SpecTree.fromLinearChain(root, copy_drafts[0..k]) catch return error.VerifyUnsupported;
+                const t0 = gpu_step.monotonicNowNs();
+                _ = try self.verifySpeculativeTree(slot, &tree, a_buf[0 .. k + 1], ple_ngram, &tel);
+                const committed = [_]u32{root};
+                try self.commitSpeculativeRound(slot, 0, &committed, ple_ngram, &tel);
+                const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+                if (rep > 0 and std.math.isFinite(ms) and ms > 0) copies[k] = @min(copies[k], ms);
+                root = a_buf[0] % vocab_mod;
+            }
+        }
+
+        // 3) Full MTP round latency (chained commit + draft + verify): fastest of `REPS` steady
+        //    rounds after 1 warmup, `k = 1..max_d`.
+        for (1..max_d + 1) |k| {
+            self.resetSlotState(slot);
+            _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
+            var root: u32 = 10 % vocab_mod;
             const first = try self.runGreedySpeculativeRound(slot, root, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel);
             if (first.n_draft != k) return error.VerifyUnsupported;
             for (0..REPS + 1) |rep| {
                 const committed = [_]u32{root};
-                root = a_buf[0];
+                root = a_buf[0] % vocab_mod;
                 const t0 = gpu_step.monotonicNowNs();
                 const next = try self.commitAndDraftVerifyNextMtp(slot, 0, &committed, null, root, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel);
                 const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
                 if (next.n_draft != k) return error.VerifyUnsupported;
-                if (rep > 0) lad.drafts[k] = @min(lad.drafts[k], ms);
+                if (rep > 0 and std.math.isFinite(ms) and ms > 0) drafts[k] = @min(drafts[k], ms);
             }
         }
-        lad.drafts[0] = lad.drafts[1];
-        return lad;
+
+        return round_costs.buildLadder(plain, copies, drafts, max_d) orelse error.VerifyUnsupported;
     }
 
     pub fn activeDrafterKind(self: *const MetalExecutor) ?spec_decode.DrafterKind {
