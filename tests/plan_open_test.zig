@@ -881,12 +881,15 @@ test "planOpen (#256): the scale of a PLE table in its own folder is planned for
     };
     const bf16 = [_]HdrEntry{.{ .name = base ++ "ngram_embedding.shard_0.weight", .dtype = "BF16", .shape = &.{ 10000, 128 } }};
     const scale: HdrEntry = .{ .name = base ++ "ngram_embedding.weight_scale", .dtype = "BF16", .shape = &.{1} };
-    const cases = [_]struct { table: []const HdrEntry, scale: ?HdrEntry = null, in_checkpoint: bool = false, want: anyerror!bool }{
+    // `bits` is the scale in the table's folder. The one in the checkpoint is 0.
+    const cases = [_]struct { table: []const HdrEntry, scale: ?HdrEntry = null, bits: u16 = 0, in_checkpoint: bool = false, want: anyerror!bool }{
         .{ .table = &g32, .want = false },
         .{ .table = &g32, .scale = scale, .want = true },
         .{ .table = &g64, .scale = scale, .want = true },
         .{ .table = &bf16, .scale = scale, .want = true },
         .{ .table = &g32, .in_checkpoint = true, .want = true },
+        .{ .table = &g32, .scale = scale, .in_checkpoint = true, .want = true },
+        .{ .table = &g32, .scale = scale, .bits = @import("quicksilver").f32ToBf16(0.5), .in_checkpoint = true, .want = error.UnexpectedPleTensors },
         .{ .table = &g32, .scale = .{ .name = scale.name, .dtype = "F32", .shape = &.{1} }, .want = error.UnsupportedSafetensorsDType },
         .{ .table = &g32, .scale = .{ .name = scale.name, .dtype = "BF16", .shape = &.{2} }, .want = error.InvalidDimensions },
     };
@@ -901,6 +904,14 @@ test "planOpen (#256): the scale of a PLE table in its own folder is planned for
         defer ple_tmp.cleanup();
         const entries = if (c.scale) |s| try std.mem.concat(a, HdrEntry, &.{ c.table, &.{s} }) else c.table;
         try writeHeaderOnlySafetensors(a, ple_tmp.dir, io, "model.safetensors", entries);
+        if (c.bits != 0) {
+            // The scale is the last tensor of the file.
+            var f = try ple_tmp.dir.openFile(io, "model.safetensors", .{ .mode = .read_write });
+            defer f.close(io);
+            var le: [2]u8 = undefined;
+            std.mem.writeInt(u16, &le, c.bits, .little);
+            try f.writePositionalAll(io, &le, (try f.stat(io)).size - 2);
+        }
         const ple_dir_z = try std.fmt.allocPrintSentinel(a, "{s}", .{try ple_tmp.dir.realPathFileAlloc(io, ".", a)}, 0);
         _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", ple_dir_z.ptr, 1);
 
