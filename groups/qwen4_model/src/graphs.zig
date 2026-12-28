@@ -1158,6 +1158,35 @@ pub const node_gdn_ab_linear_input_loader: tree.KernelNode = tree.KernelNode.ini
     null,
 );
 
+pub const node_gdn_ab_f32_gate_input_loader: tree.KernelNode = tree.KernelNode.init(
+    "gdn_ab_f32_gate_input_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "a_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "a_log", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "dt_bias", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GdnAbF32GateInputLoader",
+        .cpp_header = "qwen4_model/gdn_prep.qkh.hpp",
+    },
+    makeRefFn("gdn_ab_f32_gate_input_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_gdn_decay_beta_store: tree.KernelNode = tree.KernelNode.init(
     "gdn_decay_beta_store",
     .{
@@ -1276,6 +1305,61 @@ pub const graph_qwen4_gdn_decay_beta_linear_bf16: tree.Graph = .{
             makeRefFn("gdn_decay_beta_linear_core"),
             METAL_ONLY_BACKEND,
             .{ .in = &node_gdn_ab_linear_input_loader, .store = &node_gdn_decay_beta_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const graph_qwen4_gdn_decay_beta_f32_gate_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_gdn_decay_beta_f32_gate_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &GDN_DECAY_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "GdnDecayBetaCore",
+                .cpp_header = "qwen4_model/gdn_prep.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("gdn_decay_beta_f32_gate_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_gdn_ab_f32_gate_input_loader, .store = &node_gdn_decay_beta_store },
             .{
                 .in = .{
                     .accepted_granularity = .row_segment,
@@ -4693,6 +4777,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_gdn_conv_qk_norm_bf16 },
     .{ .graph = graph_qwen4_gdn_decay_beta_bf16 },
     .{ .graph = graph_qwen4_gdn_decay_beta_linear_bf16 },
+    .{ .graph = graph_qwen4_gdn_decay_beta_f32_gate_bf16 },
     .{ .graph = graph_qwen4_gdn_stock_bf16 },
     .{ .graph = graph_qwen4_gdn_stock_f32 },
     .{ .graph = graph_qwen4_qkvi_split_bf16 },

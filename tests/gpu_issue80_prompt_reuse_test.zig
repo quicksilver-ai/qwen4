@@ -33,11 +33,12 @@ const Answer = struct {
     cached: u32 = 0,
     tokens: [MAX_TOKENS]u32 = @splat(0),
     len: usize = 0,
-    /// Cancels the request after the prefill, when the copy is made, or at its third token.
+    /// Cancels the request after the prefill, when the copy is made, or at its third token. Or stops it
+    /// there, as a host does at a stop word.
     cancel_on: ?*Model = null,
     cancel_at: Cancel = .no,
 
-    const Cancel = enum { no, after_prefill, in_decode };
+    const Cancel = enum { no, after_prefill, in_decode, stop_in_decode };
 
     fn onEvent(ctx: *anyopaque, id: u64, ev: *const abi.Event) callconv(.c) abi.Action {
         const self: *Answer = @ptrCast(@alignCast(ctx));
@@ -48,6 +49,7 @@ const Answer = struct {
                 return .stop;
             },
             .in_decode => if (ev.kind == .tokens and self.len >= 2) model.engine.cancel.?(model.handle, id),
+            .stop_in_decode => if (ev.kind == .tokens and self.len >= 2) return .stop,
         };
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
@@ -74,6 +76,7 @@ const Answer = struct {
 const Model = struct {
     engine: abi.Engine,
     handle: *anyopaque,
+    pack: Pack,
     next_id: u64 = 1,
 
     /// Runs one request to its end.
@@ -224,7 +227,7 @@ fn withPack(pack: Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void
     defer engine.close.?(handle);
     const has_df2 = std.mem.indexOf(u8, info.startupSlice(), "drafter=dflash2 (") != null;
     try testing.expectEqual(pack.hasDFlash2(), has_df2);
-    var model: Model = .{ .engine = engine, .handle = handle };
+    var model: Model = .{ .engine = engine, .handle = handle, .pack = pack };
     try run(a, &model);
 }
 
@@ -746,6 +749,94 @@ test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn
                 try testing.expectEqualSlices(u32, &cold.tokens, &next.tokens);
             }
             try testing.expectEqual(freed, trim(model.handle, 0));
+        }
+    }.run);
+}
+
+test "#80: a turn that ends with plain steps pending on the GPU is kept, and they change nothing in it" {
+    // Plain decode submits a step before the one before it has ended (#246).
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const has_nax = probe.dev.vt.kind == .metal and probe.dev.info.supportsNax();
+    probe.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    for ([_]Pack{ .oq4e, .hint8_dflash2 }) |pack| {
+        errdefer std.debug.print("pack {s}\n", .{@tagName(pack)});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const config = try pack.write(a, io, tmp.dir);
+        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        var on = try Slots.open(a, model_dir, config, pack.options(), 1);
+        defer on.vt.close.?(on.handle);
+        const ex = qwen4.vtable.executorForTest(on.handle);
+        const state = &ex.slot_states[0];
+
+        // Turn 1 has 606 tokens, so the second pending step ends an attention block of 4.
+        const H = 603;
+        const talk = try Conversation.init(a, H, 1);
+        const cold: qwen4.vtable.CacheHint = .{ .cold = true, .history_len = H };
+        const reference = try on.begin(talk.turn2, cold);
+        const want = try on.prefill(a, reference, talk.turn2);
+        on.end(reference, false);
+
+        for ([_]struct { submitted: u32, finished: u32 }{
+            .{ .submitted = 1, .finished = 0 },
+            .{ .submitted = 2, .finished = 0 },
+            .{ .submitted = 2, .finished = 1 },
+        }) |c| {
+            for ([_]bool{ true, false }) |same_chat| {
+                errdefer std.debug.print("submitted {d}, finished {d}, same chat {}\n", .{ c.submitted, c.finished, same_chat });
+                const first = try on.begin(talk.turn1, cold);
+                // As the engine does for a request without drafts.
+                qwen4.vtable.setSlotDFlash2TapEnabled(on.handle, 0, false);
+                qwen4.vtable.setSlotMtpObserveEnabled(on.handle, 0, false);
+                _ = try on.prefill(a, first, talk.turn1);
+                try testing.expect(qwen4.vtable.submitPlainGreedyFirst(on.handle, 0, 5, false).isOk());
+                if (c.submitted == 2) try testing.expect(qwen4.vtable.submitPlainGreedyNext(on.handle, 0, false).isOk());
+                for (0..c.finished) |_| {
+                    var token: u32 = 0;
+                    try testing.expect(qwen4.vtable.finishPlainGreedyStep(on.handle, 0, &token).isOk());
+                }
+                try testing.expectEqual(@as(usize, c.submitted - c.finished), ex.pending_plain_len);
+                // The slot changes under a pending step, so nothing is copied from or to it.
+                const kept = ex.turn.?.state.handle;
+                try testing.expectError(error.PlainPipeInFlight, ex.captureTurn(0, kept + 1, 3));
+                try testing.expectError(error.PlainPipeInFlight, ex.restoreTurn(0, kept));
+
+                on.end(first, true);
+                try testing.expectEqual(@as(usize, 0), ex.pending_plain_len);
+                try testing.expect(!state.dirty and !state.plain_pipe_discarded and state.kv_pos == 0);
+
+                const next = try on.begin(talk.turn2, if (same_chat) .{ .history_len = H } else cold);
+                try testing.expectEqual(@as(u32, if (same_chat) H else 0), next.cached);
+                try testing.expectEqualSlices(u8, want, try on.prefill(a, next, talk.turn2));
+                on.end(next, false);
+            }
+        }
+    }
+}
+
+test "#80: a plain answer that the host stops is kept, although its next step is already on the GPU" {
+    try withModel(struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const H = 603;
+            const talk = try Conversation.init(a, H, 1);
+            const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
+            const stopped = try model.run(talk.turn1, .{ .cold = true, .history_len = H }, .{ .no_drafts = true, .cancel = .stop_in_decode });
+            try testing.expectEqual(abi.Reason.stop, stopped.reason);
+            const discarded = abi.lastPlainDiscardedStepsForTest(model.handle);
+            const warm = try model.run(talk.turn2, .{ .history_len = H }, .{ .no_drafts = true });
+            try testing.expectEqual(@as(u32, H), warm.cached);
+            try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
+            // Without a discarded step this would test nothing. With PLE rows from disk no step runs ahead.
+            try testing.expectEqual(model.pack != .oq4e_ple_cached, discarded > 0);
         }
     }.run);
 }
