@@ -1776,6 +1776,8 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         try testing.expectEqual(plan_default.ple_table_bytes, plan_res.ple_table_bytes);
         try testing.expect(plan_res.memory.bytes(.weights) > plan_default.memory.bytes(.weights));
         try testing.expectEqual(@as(u64, 0), plan_default.memory.bytes(.ple_table));
+        try testing.expect(plan_res.memory.bytes(.plain_scratch) > 0);
+        try testing.expectEqual(@as(u64, 0), plan_default.memory.bytes(.plain_scratch));
 
         // Hot-row cache sizing: default (.cached) allocates > 0 and <= table raw bytes;
         // ple_cache_mb=0 and .resident allocate 0; oversized ple_cache_mb is capped to table size.
@@ -1902,6 +1904,11 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         try testing.expect(plan_oq_def.memory.bytes(.ple_table) > 0);
         try testing.expectEqual(@as(u64, 0), plan_oq_cached.memory.bytes(.ple_table));
         try testing.expectEqual(plan_oq_def.ple_table_bytes, plan_oq_cached.ple_table_bytes);
+        // The steps queued ahead need a resident table, so a cached one gets no arenas for them.
+        for ([_]qwen4.memory_plan.Part{ .plain_scratch, .mtp_draft }) |part| {
+            try testing.expect(plan_oq_def.memory.bytes(part) > 0);
+            try testing.expectEqual(@as(u64, 0), plan_oq_cached.memory.bytes(part));
+        }
     }
 
     // 2b. R1: PLE table whose gather width (`ple_emb_dim / ple_n_heads = 128`) differs from the

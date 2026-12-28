@@ -1782,6 +1782,7 @@ pub fn encodeQsaScoreSelectTiledBf16Fallback(
 /// Minimum token count for transient per-layer HINT4L -> INT8 unpack (`MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M=512`).
 /// Below 512 tokens, packed 4-bit HINT4L decode (`M <= 3`) or direct 4-bit HINT4L W4A16 MoE (`4 <= M < 512`)
 /// avoids unpacking all 256 experts x 40 layers (~30.72 GiB writes) on short prompts like `s66`.
+/// The variable is for tests: above 512, a step of 512 rows or more has no `lin_rot` buffer and takes a slower path.
 pub const HINT4L_UNPACK_MIN_M: u32 = 512;
 
 /// Per-executor snapshot of HINT4L MoE unpack / inline-kernel thresholds (read once in

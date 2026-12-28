@@ -2622,7 +2622,9 @@ pub const MetalExecutor = struct {
             drafter_chained_scratch,
             prefill_router,
         ));
-        const has_mtp_lazy_pipeline = state_spec.has_mtp and active_route == .oq4e;
+        // The two pipelines that queue a step ahead read the PLE rows on the GPU. They refuse a cached table, so it gets no arenas for them.
+        const has_step_ahead = !fast_caps.ple_host_rows;
+        const has_mtp_lazy_pipeline = has_step_ahead and state_spec.has_mtp and active_route == .oq4e;
         const lazy_keep_commit_bytes: u64 = if (has_mtp_lazy_pipeline)
             planLazyKeepCommitScratchBytes(resolved_cfg, counts.gdn_layers)
         else
@@ -2653,7 +2655,7 @@ pub const MetalExecutor = struct {
         decode_spec.regime = .decode_batch;
         decode_spec.tokens_in_step = 1;
 
-        const plain_scratch_one_raw = forward_dataflow.computeExecutorScratchBytesFull(
+        const plain_scratch_one_raw: u64 = if (!has_step_ahead) 0 else forward_dataflow.computeExecutorScratchBytesFull(
             resolved_cfg,
             active_route,
             context_window,
@@ -2728,7 +2730,7 @@ pub const MetalExecutor = struct {
             const scratch_bytes = memory.bytes(.scratch);
             std.debug.assert(scratch_bytes >= needed_scratch);
             if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
-            const needed_plain_scratch = forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN;
+            const needed_plain_scratch: u64 = if (has_step_ahead) forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN else 0;
             std.debug.assert(plain_scratch_one_bytes >= needed_plain_scratch);
             if (plain_scratch_one_bytes < needed_plain_scratch) return error.ArenaOutOfMemory;
         }
@@ -3041,12 +3043,14 @@ pub const MetalExecutor = struct {
                 if (pa_opt.*) |*pa| pa.deinit();
             }
         }
-        for (&plain_scratch_arenas) |*pa_opt| {
-            var pa = try ctx.createArena(@intCast(memory.bytes(.plain_scratch) / PLAIN_SCRATCH_ARENAS));
-            errdefer pa.deinit();
-            _ = pa.buf.wire();
-            _ = forward_dataflow.dryRunVerifyScratch(&pa, decode_spec) catch unreachable;
-            pa_opt.* = pa;
+        if (memory.bytes(.plain_scratch) > 0) {
+            for (&plain_scratch_arenas) |*pa_opt| {
+                var pa = try ctx.createArena(@intCast(memory.bytes(.plain_scratch) / PLAIN_SCRATCH_ARENAS));
+                errdefer pa.deinit();
+                _ = pa.buf.wire();
+                _ = forward_dataflow.dryRunVerifyScratch(&pa, decode_spec) catch unreachable;
+                pa_opt.* = pa;
+            }
         }
         var mtp_draft_arenas: [MTP_DRAFT_ARENAS]?qs.Arena = @splat(null);
         errdefer {
@@ -4746,6 +4750,7 @@ pub const MetalExecutor = struct {
         try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len));
     }
 
+    /// Captures no DFlash2 taps: DFlash2 drafts are checked by `verifySpeculativeTree` or inside `runGreedySpeculativeRound`.
     pub fn verifyLinearChain(
         self: *MetalExecutor,
         slot: u32,
