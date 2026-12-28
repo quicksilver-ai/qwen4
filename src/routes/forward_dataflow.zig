@@ -3456,48 +3456,6 @@ pub fn computeExecutorScratchBytesFull(
     drafter_chained_bytes: u64,
     prefill_router: route.PrefillRouter,
 ) u64 {
-    return computeExecutorScratchBytesFullWithVerifyStage(
-        cfg,
-        active_route,
-        context_window,
-        max_prefill_chunk,
-        max_step_tokens,
-        gdn_hv,
-        gdn_hk,
-        gdn_dk,
-        sh_inter,
-        ple_emb_dim,
-        ple_k_size,
-        has_ple,
-        ple_n_heads,
-        fast_caps,
-        drafter_standalone_bytes,
-        drafter_chained_bytes,
-        prefill_router,
-        0,
-    );
-}
-
-pub fn computeExecutorScratchBytesFullWithVerifyStage(
-    cfg: config.Config,
-    active_route: route.ActiveRoute,
-    context_window: u32,
-    max_prefill_chunk: u32,
-    max_step_tokens: u32,
-    gdn_hv: u32,
-    gdn_hk: u32,
-    gdn_dk: u32,
-    sh_inter: u32,
-    ple_emb_dim: u32,
-    ple_k_size: u32,
-    has_ple: bool,
-    ple_n_heads: u32,
-    fast_caps: FastWeightCaps,
-    drafter_standalone_bytes: u64,
-    drafter_chained_bytes: u64,
-    prefill_router: route.PrefillRouter,
-    verify_stage_bytes: u64,
-) u64 {
     const kv_cap: u32 = @max(context_window, max_prefill_chunk);
     const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
     const qsa_nb: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, 16);
@@ -3520,80 +3478,85 @@ pub fn computeExecutorScratchBytesFullWithVerifyStage(
         .fast_caps = fast_caps,
         .prefill_router = prefill_router,
     };
-    const prefill_bytes = exactStepScratchBytes(base_spec);
-    var verify_spec = base_spec;
-    verify_spec.regime = .tree_verify;
-    verify_spec.tokens_in_step = max_step_tokens;
-    const verify_bytes = exactStepScratchBytes(verify_spec);
-    var decode_spec = base_spec;
-    decode_spec.regime = .decode_batch;
-    decode_spec.tokens_in_step = 1;
-    const decode_bytes = exactStepScratchBytes(decode_spec);
-    var verify8_spec = base_spec;
-    verify8_spec.regime = .tree_verify;
-    verify8_spec.tokens_in_step = @min(max_step_tokens, 8);
-    const verify8_bytes = exactStepScratchBytes(verify8_spec);
-    const verify8_chained_bytes = alignUp4096(exactStepPersistentBytes(verify8_spec) + drafter_chained_bytes);
-    const prefill_mtp_observe_bytes: u64 = if (drafter_standalone_bytes == 0 and drafter_chained_bytes > 0)
-        alignUp4096(exactStepPersistentBytes(base_spec) + drafter_chained_bytes)
-    else
-        0;
-    var sub_unpack_spec = base_spec;
-    sub_unpack_spec.regime = .prefill;
-    sub_unpack_spec.tokens_in_step = @min(max_prefill_chunk, HINT4L_UNPACK_MIN_M - 1);
-    const sub_unpack_bytes = exactStepScratchBytes(sub_unpack_spec);
-    const sub_unpack_mtp_observe_bytes: u64 = if (drafter_standalone_bytes == 0 and drafter_chained_bytes > 0)
-        alignUp4096(exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_bytes)
-    else
-        0;
-    var router_splitk_bytes: u64 = 0;
-    if (active_route == .hint8 and prefill_router == .bf16 and max_prefill_chunk >= 65) {
-        var splitk_spec = base_spec;
-        splitk_spec.regime = .prefill;
-        splitk_spec.tokens_in_step = @min(max_prefill_chunk, 1023);
-        router_splitk_bytes = exactStepScratchBytes(splitk_spec);
+    var peak = ScratchPeak.init(base_spec, max_step_tokens, .{
+        .alone = drafter_standalone_bytes,
+        .after_verify = drafter_chained_bytes,
+        // Only the MTP drafter reads the rows of a prompt step behind it. It has no step of its own.
+        .after_prefill = if (drafter_standalone_bytes == 0) drafter_chained_bytes else 0,
+    });
+    peak.extendPrefill(max_prefill_chunk);
+    return peak.arenaBytes();
+}
+
+/// Buffers that the executor places in the scratch arena beside those of a trunk step.
+pub const ScratchExtras = struct {
+    /// The largest step without a trunk step.
+    alone: u64 = 0,
+    /// In front of the check of one round.
+    before_verify: u64 = 0,
+    /// Behind the kept buffers of that check.
+    after_verify: u64 = 0,
+    /// Behind the kept buffers of a prompt step.
+    after_prefill: u64 = 0,
+};
+
+/// The most scratch that one step takes. It sizes every row count that a step can have, because a kernel that starts
+/// or stops at some row count can put the maximum between any two others. Nothing else decides the arena's size.
+pub const ScratchPeak = struct {
+    base: StepScratchSpec,
+    extras: ScratchExtras,
+    bytes: u64 = 0,
+    /// The longest prompt step in `bytes`.
+    prefill_rows: u32 = 0,
+
+    /// Room above the largest step.
+    const MARGIN: u64 = 16 * 1024 * 1024;
+
+    /// All steps but the prompt steps: the check of up to `max_step_tokens` rows, one decode row, and `extras`.
+    pub fn init(base: StepScratchSpec, max_step_tokens: u32, extras: ScratchExtras) ScratchPeak {
+        var self: ScratchPeak = .{ .base = base, .extras = extras, .bytes = alignUp4096(extras.alone) };
+        self.add(.decode_batch, 1, 0, 0);
+        for (1..max_step_tokens + 1) |rows| {
+            // A round checks at most `MAX_VERIFY_TOKENS` rows. Only a forced step has more, and it runs alone.
+            const in_round = rows <= spec_decode.MAX_VERIFY_TOKENS;
+            self.add(.tree_verify, @intCast(rows), if (in_round) extras.before_verify else 0, if (in_round) extras.after_verify else 0);
+        }
+        return self;
     }
-    const trunk_peak = @max(
-        @max(prefill_bytes, verify_bytes),
-        @max(@max(decode_bytes, verify8_bytes), @max(sub_unpack_bytes, router_splitk_bytes)),
-    );
-    const verify8_with_stage_bytes: u64 = if (verify_stage_bytes > 0)
-        alignUp4096(verify_stage_bytes + verify8_bytes)
-    else
-        0;
-    const mtp_obs_peak = @max(prefill_mtp_observe_bytes, sub_unpack_mtp_observe_bytes);
-    const peak_bytes = @max(
-        trunk_peak,
-        @max(
-            @max(alignUp4096(drafter_standalone_bytes), verify8_chained_bytes),
-            @max(mtp_obs_peak, verify8_with_stage_bytes),
-        ),
-    );
-    return alignUp4096(peak_bytes + 16 * 1024 * 1024);
-}
 
-/// Startup dry-run proof: allocates the exact worst-case `BufferPlan` for `spec` inside `scratch`
-/// and resets `scratch` afterward so `ArenaOutOfMemory` can NEVER happen on a request fitting
-/// the declared `context_window`.
+    /// Adds the prompt steps up to `max_rows`. It goes on where the last call stopped, so that one pass answers
+    /// several chunk sizes.
+    pub fn extendPrefill(self: *ScratchPeak, max_rows: u32) void {
+        while (self.prefill_rows < max_rows) {
+            self.prefill_rows += 1;
+            self.add(.prefill, self.prefill_rows, 0, self.extras.after_prefill);
+        }
+    }
+
+    pub fn arenaBytes(self: ScratchPeak) u64 {
+        return alignUp4096(self.bytes + MARGIN);
+    }
+
+    fn add(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64, after: u64) void {
+        var spec = self.base;
+        spec.regime = regime;
+        spec.tokens_in_step = rows;
+        const plan = buildScratchBufferPlan(spec).plan;
+        self.bytes = @max(self.bytes, alignUp4096(before + plan.exactBytes()));
+        if (after > 0) {
+            const kept = std.mem.alignForward(u64, plan.persistentBytes(), qs.arena.ARENA_ALIGN);
+            self.bytes = @max(self.bytes, alignUp4096(before + kept + after));
+        }
+    }
+};
+
+/// Allocates the worst-case `BufferPlan` for `spec` inside `scratch` and resets `scratch` afterward.
 pub fn dryRunVerifyScratch(scratch: *qs.Arena, spec: StepScratchSpec) qs.Error!u64 {
-    return dryRunVerifyScratchWithExtra(scratch, spec, 0);
-}
-
-/// Same as `dryRunVerifyScratch`, also verifying that `extra_after_persistent` bytes (e.g.
-/// DFlash2 / MTP draft + context-append buffers after `PHASE_PERSISTENT`, P27) fit inside `scratch`.
-pub fn dryRunVerifyScratchWithExtra(scratch: *qs.Arena, spec: StepScratchSpec, extra_after_persistent: u64) qs.Error!u64 {
     const sp = buildScratchBufferPlan(spec);
-    const used = sp.plan.dryRunVerify(scratch) catch |err| switch (err) {
+    return sp.plan.dryRunVerify(scratch) catch |err| switch (err) {
         error.DTypeMismatch, error.RankMismatch, error.ShapeMismatch, error.InvalidAxisPermutation, error.BufferPlanOverflow, error.SlotDisabled => error.InvalidShape,
         else => |qs_err| qs_err,
     };
-    if (extra_after_persistent > 0) {
-        const persist_end = exactStepPersistentBytes(spec);
-        if (persist_end + extra_after_persistent > scratch.capacity()) {
-            return error.ArenaOutOfMemory;
-        }
-    }
-    return used;
 }
 
 /// Standalone single-token (`M=1`) MoE helper shared by the in-checkpoint MTP drafter
