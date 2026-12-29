@@ -1628,6 +1628,45 @@ test "#80: turns with and without drafting can follow each other" {
     }.run);
 }
 
+test "#80: a resumed turn can fill the context to its last token" {
+    Clock.start(@src());
+    defer Clock.stop();
+    fixLadder();
+    defer _ = unsetenv(LADDER);
+    try withPacks(&FULL, struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const all = try Reads.text(a, CONTEXT);
+            // The first history has its copy at the start of a step, so a cold run has the same steps and bits. The
+            // second one has it inside the last step of the context.
+            for ([_]u32{ 3700, 4000 }, [_]u32{ 3584, 3904 }) |history, kept| {
+                for ([_]u32{ MAX_TOKENS, 1 }) |max_tokens| {
+                    errdefer std.debug.print("history {d}, {d} tokens to the end of the context\n", .{ history, max_tokens });
+                    const prompt = all[0 .. CONTEXT - max_tokens];
+                    // Turn 1 fills the context as well.
+                    const turn1 = try a.dupe(u32, prompt);
+                    for (turn1[history..]) |*t| t.* ^= 1;
+                    var states: [2]DrafterState = @splat(.{ .a = a });
+                    const first = try model.run(turn1, .{ .cold = true, .history_len = history }, .{ .max_tokens = max_tokens });
+                    const warm = try model.run(prompt, .{ .history_len = history }, .{ .max_tokens = max_tokens, .state = &states[0] });
+                    const cold = try model.run(prompt, .{ .cold = true, .keep = false }, .{ .max_tokens = max_tokens, .state = &states[1] });
+                    for (&states) |*s| if (s.failed) |err| return err;
+                    for ([_]Answer{ first, warm, cold }) |answer| {
+                        try testing.expectEqual(abi.Reason.length, answer.reason);
+                        try testing.expectEqual(@as(usize, max_tokens), answer.len);
+                    }
+                    try testing.expectEqual(kept, warm.cached);
+                    try testing.expectEqual(states[1].cursor, states[0].cursor);
+                    try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
+                    if (kept % 512 == 0) {
+                        const d = try states[0].differences(&states[1]);
+                        try testing.expectEqual(@as(usize, 0), d.model + d.drafter);
+                    }
+                }
+            }
+        }
+    }.run);
+}
+
 test "#80: nothing is reused when the prompt or the hint does not allow it" {
     Clock.start(@src());
     defer Clock.stop();
