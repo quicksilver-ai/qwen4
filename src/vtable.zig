@@ -746,6 +746,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             @intCast(handle.engine.slots.len),
             o.memory_budget,
             handle.engine.draft_model,
+            handle.engine.suppress_mask,
         ) catch |err| switch (err) {
             error.RdnaHsaUnavailable => null,
             else => {
@@ -1853,7 +1854,7 @@ pub fn decodeStepTopK(
                 return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
             }
         }
-        r.decodeStepTopK(slot, token, k_req, h.engine.suppress_mask, out_vals[0..k_req], out_ids[0..k_req]) catch |err| {
+        r.decodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req]) catch |err| {
             std.log.err("qwen4 rdna decodeStepTopK failed: {s}", .{@errorName(err)});
             h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));
