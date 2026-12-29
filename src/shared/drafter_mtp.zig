@@ -650,7 +650,7 @@ fn allocHcScratch(
     two_s_host: ?qs.Tensor,
     mtp_splitk: ?qs.Tensor,
     is_oq4e: bool,
-    sigtab_bf16: ?qs.Tensor,
+    sigtab_once_bf16: ?qs.Tensor,
 ) qs.Error!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
@@ -693,7 +693,7 @@ fn allocHcScratch(
             try scratch.allocTensor(&.{ m, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32)
         else
             null,
-        .sigtab_bf16 = sigtab_bf16,
+        .sigtab_once_bf16 = sigtab_once_bf16,
         .inv_rms_f32 = if (use_pf_fused) try scratch.allocTensor(&.{ m, 4 }, .float32) else null,
         .down_part_f16 = if (use_pf_fused) try scratch.allocTensor(&.{ 4, m, 256 }, .float16) else null,
         .inj_part_pf_f32 = if (use_pf_fused) try scratch.allocTensor(&.{ 4, m, 4 }, .float32) else null,
@@ -734,7 +734,7 @@ fn allocObservePairScratch(
     use_idx_k_direct: bool,
     ones_lr_host: ?qs.Tensor,
     two_s_host: ?qs.Tensor,
-    sigtab_bf16: ?qs.Tensor,
+    sigtab_once_bf16: ?qs.Tensor,
     qsa_tail_len: u32,
     qsa_n_new_clamped: u32,
 ) qs.Error!ObservePairScratch {
@@ -757,7 +757,7 @@ fn allocObservePairScratch(
         null;
     const input_mix = try allocInputMixScratch(scratch, cfg, s_i32, fc_hid_flat, mtp_splitk);
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, is_oq4e, sigtab_bf16);
+    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, is_oq4e, sigtab_once_bf16);
 
     const k_raw = try scratch.allocTensor(&.{ s_i32, @intCast(hkv), @intCast(hd) }, .bfloat16);
     const k_norm = try scratch.allocTensor(&.{ s_i32, @intCast(hkv), @intCast(hd) }, .bfloat16);
@@ -849,7 +849,7 @@ pub fn encodeMtpObservePairs(
         use_idx_k_direct,
         ones_lr_host,
         two_s_host,
-        weights.sigtab_bf16,
+        weights.sigtab_once_bf16,
         cur.qsa_tail_len,
         n_new_clamped,
     );
@@ -1226,7 +1226,7 @@ fn allocDraftStepScratch(
     sc_cfg: DraftStepScratchCfg,
     ones_lr_host: ?qs.Tensor,
     two_s_host: ?qs.Tensor,
-    sigtab_bf16: ?qs.Tensor,
+    sigtab_once_bf16: ?qs.Tensor,
 ) qs.Error!DraftStepScratch {
     const cfg = sc_cfg.cfg;
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
@@ -1253,7 +1253,7 @@ fn allocDraftStepScratch(
     const br_out = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
     const inj_a = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
     const inj_m = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, ones_lr_host, two_s_host, null, sc_cfg.is_oq4e, sigtab_bf16);
+    const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, ones_lr_host, two_s_host, null, sc_cfg.is_oq4e, sigtab_once_bf16);
     const lin_sc_h: linear_dispatch.LinearScratch = .{
         .rot_bf16 = try scratch.allocTensor(&.{ 1, h }, .bfloat16),
         .quant_i8 = try scratch.allocTensor(&.{ 1, h }, .int8),
@@ -1790,7 +1790,7 @@ pub fn encodeMtpDraftChain(
             .q2_k_dim = if (use_q2_lm) weights.lm_head_q2.?.k_dim else cfg.hidden_size,
             .q2_vocab = if (use_q2_lm) weights.lm_head_q2.?.vocab else cfg.vocab_size,
             .lm_direct_f32 = lm_direct_f32,
-        }, host.ones_lr, host.two_s, weights.sigtab_bf16);
+        }, host.ones_lr, host.two_s, weights.sigtab_once_bf16);
 
         var h_cur = ds.h_cur;
         var h_nxt = ds.h_nxt;
@@ -2643,7 +2643,7 @@ pub fn encodeMtpObserveToLazyBufs(
         use_idx_k_direct,
         null,
         null,
-        weights.sigtab_bf16,
+        weights.sigtab_once_bf16,
         0,
         0,
     );
@@ -2818,7 +2818,7 @@ pub fn encodeMtpLazyPreDraftSparse(
             .q2_k_dim = if (use_oq4e_q2_lm) weights.lm_head_q2.?.k_dim else cfg.hidden_size,
             .q2_vocab = if (use_oq4e_q2_lm) weights.lm_head_q2.?.vocab else cfg.vocab_size,
             .lm_direct_f32 = oq4e_q6_direct_f32,
-        }, null, null, weights.sigtab_bf16);
+        }, null, null, weights.sigtab_once_bf16);
 
         var h_cur = ds.h_cur;
         var h_nxt = ds.h_nxt;

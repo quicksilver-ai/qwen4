@@ -23,10 +23,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/b2d487b9ab6b856be4d64ecba57e14f450575339.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM77FHQMs0Zw7ZYxdona3R9mVlmy_G8UqDNriLKxi",
         },
-        // turbonax batch 26 (quicksilver pin b2d487b9): kernels as in batch 22, more reference tests.
+        // turbonax branch feat/stock-rounding on batch 26 (quicksilver pin b2d487b9): the rounding of the stock model.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/de5616287ebaacc534dde95aa52c93c2187f8c2e.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxKWqqQHbdK6aER0l0Z3XmRk4sEPeJ7WSAG7_XdsR",
+            .url = "https://github.com/davidtai/turbonax/archive/ff598ee5f55d4471702b2321b5d0b0f6ed4b717e.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxAs0qgG0RyBwYbdeFwjkXyFjT9r68ZNbGWMu5AKX",
         },
     },
 }

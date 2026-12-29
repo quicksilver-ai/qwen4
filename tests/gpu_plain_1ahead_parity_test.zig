@@ -568,7 +568,7 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
     _ = try exec.runForwardStep(0, &prompt, .prefill, true, &ple_nh, &tel);
     const kv_before_nan = exec.slot_states[0].kv_pos;
 
-    const fm_norm = exec.weights.final_mixer.hc_norm_raw orelse exec.weights.final_mixer.hc_norm;
+    const fm_norm = exec.weights.final_mixer.hc_norm;
     const fm_s = fm_norm.hostSlice(u16).?;
     const saved_fm0 = fm_s[0];
     fm_s[0] = 0x7FC0; // BF16 quiet NaN -> poisons all emitted logits on step `t`, writing sentinel id 0x7FFFFFFF!

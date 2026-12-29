@@ -1625,13 +1625,13 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
         }
 
         // Negative / non-finite isolation checks (Round N+1 must NEVER lose Round N's tokens):
-        // (1a) Real GPU `draft_nonfinite` (NaN in `mtp.mixer.hc_norm_raw`): Round N commits cleanly
+        // (1a) Real GPU `draft_nonfinite` (NaN in `mtp.mixer.hc_norm`): Round N commits cleanly
         //      (`n_draft == 0`, `receipt == null`, outputs untouched, `vc.active_len == 0`,
         //      `draft_k0_valid == false`, all cursors equal to unfused `commitSpeculativeTree`),
         //      target verify executes safely on `draft_ids_gpu[1] == VOCAB` without OOB fault, and
         //      running Round N+1 (`runGreedySpeculativeRound`) fails with `error.NonFiniteLogits` on
         //      BOTH the fused slot and the unfused slot!
-        // (1b) Real GPU `verify_nonfinite` (NaN in trunk `final_mixer.hc_norm_raw`, while MTP draft
+        // (1b) Real GPU `verify_nonfinite` (NaN in trunk `final_mixer.hc_norm`, while MTP draft
         //      is 100% finite): Round N commits cleanly (`n_draft == 0`, outputs untouched, cursors
         //      equal to unfused), and Round N+1 fails with `error.NonFiniteLogits` on BOTH slots!
         {
@@ -1646,7 +1646,7 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
                 _ = try exec.verifySpeculativeTree(0, &tree_nf, &am_a, &ple_nh, &tel);
                 _ = try exec.verifySpeculativeTree(1, &tree_nf, &am_b, &ple_nh, &tel);
 
-                const mtp_norm_t = exec.weights.mtp.?.mixer.hc_norm_raw orelse exec.weights.mtp.?.mixer.hc_norm;
+                const mtp_norm_t = exec.weights.mtp.?.mixer.hc_norm;
                 const mtp_norm_s = mtp_norm_t.hostSlice(u16).?;
                 const saved_w = mtp_norm_s[0];
                 mtp_norm_s[0] = 0x7FC0; // BF16 NaN
@@ -1687,7 +1687,7 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
                 _ = try exec.verifySpeculativeTree(0, &tree_nf, &am_a, &ple_nh, &tel);
                 _ = try exec.verifySpeculativeTree(1, &tree_nf, &am_b, &ple_nh, &tel);
 
-                const final_norm_t = exec.weights.final_mixer.hc_norm_raw orelse exec.weights.final_mixer.hc_norm;
+                const final_norm_t = exec.weights.final_mixer.hc_norm;
                 const final_norm_s = final_norm_t.hostSlice(u16).?;
                 const saved_w = final_norm_s[0];
                 final_norm_s[0] = 0x7FC0; // BF16 NaN

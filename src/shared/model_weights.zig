@@ -61,12 +61,17 @@ pub fn isAffineQ6G64(lin: LinearTensor) bool {
     };
 }
 
+/// The scale of a BF16 RMSNorm weight is `add + w` in F32: `add` is 1 for a weight as the checkpoint stores it,
+/// which rounds as the stock model does, and 0 for a weight that already holds the scale in BF16.
+/// This returns the weight for a kernel that has no `add`.
+pub fn normScale(w: qs.Tensor, add: f32) error{VerifyUnsupported}!qs.Tensor {
+    return if (add == 0.0) w else error.VerifyUnsupported;
+}
+
 pub const HcTensorBlock = struct {
     hc_norm: qs.Tensor,
-    /// Unshifted raw delta `hc_norm` weight (`[8192]` BF16, before `+1.0` mutation) when loaded from a
-    /// `.delta` affine Q8-G64 checkpoint so `turbonax_hc.encodeHcL1Unified(.q8g64)` computes `1.0f + float(w)`
-    /// in FP32 matching Stock MLX 0.33.0 bit-for-bit without changing `hc_norm` for prefill.
-    hc_norm_raw: ?qs.Tensor = null,
+    /// See `normScale`.
+    hc_norm_add: f32 = 0.0,
     down: LinearTensor,
     up: LinearTensor,
     inject: ?LinearTensor = null,
@@ -121,6 +126,8 @@ pub const FullAttnTensorBlock = struct {
     idx_qk: LinearTensor,
     idx_q_norm: qs.Tensor,
     idx_k_norm: qs.Tensor,
+    /// Of `idx_q_norm` and `idx_k_norm`, see `normScale`.
+    idx_norm_add: f32 = 0.0,
     /// Optional load-time joined `[9856, 2048]` HINT8 (`q_proj(8192) | k_proj(512) | v_proj(512) | idx_qk(640)`)
     /// for `#2` `turbonax_dense_int8.encodeDenseFold` / `encodeDenseNarrow` + `QkviSplitCore`.
     joined_qkvi: ?LinearTensor = null,
@@ -198,6 +205,8 @@ pub const PleLayerTensors = struct {
     norm_key: qs.Tensor,
     norm_query: qs.Tensor,
     norm_conv: qs.Tensor,
+    /// Of the three norms, see `normScale`.
+    norm_add: f32 = 0.0,
     conv_w: qs.Tensor,
 };
 
@@ -289,6 +298,9 @@ pub const LoadedQwen4Weights = struct {
     pending_mtp_q4_len: u32 = 0,
     /// Exact MLX `Sigmoid<bfloat>` `sigtab[65536]` table resident on Metal (`routes/oq4e`).
     sigtab_bf16: ?qs.Tensor = null,
+    /// `bf16(1 / (1 + exp(-x)))` with one rounding, `[65536]`: the sigmoid of the stock hyper-connection kernels
+    /// for steps of more than 16 rows.
+    sigtab_once_bf16: ?qs.Tensor = null,
     /// Resident `[32] f32` MRoPE inverse frequencies (`1 / theta^(2i/64)`) for `turbonax_qsa.encodeOq4ePrepQk`.
     attn_rope_inv_freq_f32: ?qs.Tensor = null,
     /// Resident `[1]` BF16 `1/dk` (`1/128`) and `1/sqrt(dk)` (`1/sqrt(128)`) scalars for `turbonax_gdn.encodeWyPrepV6`.
@@ -1568,6 +1580,34 @@ fn loadNormBf16(
     return (try loadNormBf16WithOptF32(sink, idx, name, delta, false, count_out, bytes_out)).bf16;
 }
 
+/// Loads `names` with one `add` (see `normScale`): 1 if `stock_kernels` serve them and the delta checkpoint stores
+/// all of them in BF16, else 0.
+fn loadNormGroup(
+    comptime n: usize,
+    sink: *WeightSink,
+    idx: *const ckpt.CheckpointIndex,
+    base: []const u8,
+    comptime suffixes: [n][]const u8,
+    delta: bool,
+    stock_kernels: bool,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!struct { w: [n]qs.Tensor, add: f32 } {
+    var nb: [320]u8 = undefined;
+    var stored = stock_kernels and delta;
+    for (suffixes) |s| {
+        const name = std.fmt.bufPrint(&nb, "{s}{s}", .{ base, s }) catch return error.MissingRequiredWeight;
+        // A missing weight is reported by the load below.
+        if (idx.get(name)) |rec| stored = stored and std.mem.eql(u8, rec.entry.dtype, "BF16");
+    }
+    var w: [n]qs.Tensor = undefined;
+    for (suffixes, &w) |s, *t| {
+        const name = std.fmt.bufPrint(&nb, "{s}{s}", .{ base, s }) catch return error.MissingRequiredWeight;
+        t.* = try loadNormBf16(sink, idx, name, delta and !stored, count_out, bytes_out);
+    }
+    return .{ .w = w, .add = if (stored) 1.0 else 0.0 };
+}
+
 fn loadFloat32Vec(
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
@@ -1987,17 +2027,18 @@ fn loadPleLayer(
         key_proj = try loadLinearTensorWithQuant(sink, idx, key_base, active_route, quant_map, cfg.affine, count_out, bytes_out);
         value_proj = try loadLinearTensorWithQuant(sink, idx, val_base, active_route, quant_map, cfg.affine, count_out, bytes_out);
     }
-    const norm_key = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_key.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
-    const norm_query = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_query.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
-    const norm_conv = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_conv.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
+    // `encodePleGateNormStock` serves this geometry and takes the weights as stored.
+    const stock_kernel = active_route == .oq4e and joined_kv == null and cfg.hc_count == 4 and cfg.hidden_size == 2048;
+    const norms = try loadNormGroup(3, sink, idx, base, .{ ".ple.norm_key.weight", ".ple.norm_query.weight", ".ple.norm_conv.weight" }, delta, stock_kernel, count_out, bytes_out);
     const conv_w = try loadConv1d2dBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, count_out, bytes_out);
     return .{
         .key_proj = key_proj,
         .value_proj = value_proj,
         .joined_kv = joined_kv,
-        .norm_key = norm_key,
-        .norm_query = norm_query,
-        .norm_conv = norm_conv,
+        .norm_key = norms.w[0],
+        .norm_query = norms.w[1],
+        .norm_conv = norms.w[2],
+        .norm_add = norms.add,
         .conv_w = conv_w,
     };
 }
@@ -2014,14 +2055,6 @@ fn loadHcBlock(
     bytes_out: *u64,
 ) LoadModelError!HcTensorBlock {
     var nb: [320]u8 = undefined;
-    const norm = try loadNormBf16(
-        sink,
-        idx,
-        std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}) catch return error.MissingRequiredWeight,
-        cfg.norm_convention == .delta,
-        count_out,
-        bytes_out,
-    );
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hc_count, 1)));
     const down = try loadLinearTensorWithQuant(sink, idx, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}) catch return error.MissingRequiredWeight, active_route, quant_map, cfg.affine, count_out, bytes_out);
     scaleLinearInplace(down, inv_hc);
@@ -2068,25 +2101,14 @@ fn loadHcBlock(
         else => null,
     } else null;
 
-    var hc_norm_raw: ?qs.Tensor = null;
-    if (cfg.hc_count == 4 and cfg.hidden_size == 2048 and cfg.hc_lowrank == 256 and
-        cfg.norm_convention == .delta and isAffineQ8G64(down) and isAffineQ8G64(up) and
-        (inject == null or isAffineQ8G64(inject.?)))
-    {
-        var raw_cnt: u32 = 0;
-        hc_norm_raw = try loadNormBf16(
-            sink,
-            idx,
-            std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}) catch return error.MissingRequiredWeight,
-            false,
-            &raw_cnt,
-            bytes_out,
-        );
-    }
+    // The affine Q8-G64 kernels take the weight as stored; the others take the scale.
+    const affine_q8 = cfg.hc_count == 4 and cfg.hidden_size == 2048 and cfg.hc_lowrank == 256 and
+        isAffineQ8G64(down) and isAffineQ8G64(up) and (inject == null or isAffineQ8G64(inject.?));
+    const norm = try loadNormGroup(1, sink, idx, base, .{".hc_norm.weight"}, cfg.norm_convention == .delta, affine_q8, count_out, bytes_out);
 
     return .{
-        .hc_norm = norm,
-        .hc_norm_raw = hc_norm_raw,
+        .hc_norm = norm.w[0],
+        .hc_norm_add = norm.add,
         .down = down,
         .up = up,
         .inject = inject,
@@ -2658,6 +2680,7 @@ fn loadFullAttnBlock(
     quant_map: ?*const config.QuantMap,
     default_affine: config.AffineQuant,
     pending_q4: ?PendingMtpQ4Sink,
+    stock_index_norms: bool,
     count: *u32,
     bytes: *u64,
 ) LoadModelError!FullAttnTensorBlock {
@@ -2667,8 +2690,7 @@ fn loadFullAttnBlock(
     const k_norm_res = try loadNormBf16WithOptF32(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, want_oq4e_norm_f32, count, bytes);
     const q_norm = q_norm_res.bf16;
     const k_norm = k_norm_res.bf16;
-    const idx_q_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, count, bytes);
-    const idx_k_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, count, bytes);
+    const idx_norms = try loadNormGroup(2, sink, idx, base, .{ ".self_attn.indexer.q_layernorm.weight", ".self_attn.indexer.k_layernorm.weight" }, delta, stock_index_norms, count, bytes);
     var qb: [320]u8 = undefined;
     var kb: [320]u8 = undefined;
     var vb: [320]u8 = undefined;
@@ -2722,8 +2744,9 @@ fn loadFullAttnBlock(
         .q_norm_f32 = q_norm_res.f32_scale,
         .k_norm_f32 = k_norm_res.f32_scale,
         .idx_qk = idx_qk,
-        .idx_q_norm = idx_q_norm,
-        .idx_k_norm = idx_k_norm,
+        .idx_q_norm = idx_norms.w[0],
+        .idx_k_norm = idx_norms.w[1],
+        .idx_norm_add = idx_norms.add,
         .joined_qkvi = joined_qkvi,
         .joined_qkvi_q8 = joined_qkvi_q8,
     };
@@ -2913,7 +2936,7 @@ fn loadMtpBlock(
 
     const layer_base = std.fmt.bufPrint(&lb, "{s}.layers.0", .{pfx}) catch return error.MissingRequiredWeight;
     const hc_attn = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
-    const self_attn = try loadFullAttnBlock(sink, idx, layer_base, delta, active_route, quant_map, resolved_cfg.affine, pending_q4, count, bytes);
+    const self_attn = try loadFullAttnBlock(sink, idx, layer_base, delta, active_route, quant_map, resolved_cfg.affine, pending_q4, false, count, bytes);
     const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
     const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
     const idx_qk_rows: u32 = switch (self_attn.idx_qk) {
@@ -3884,7 +3907,7 @@ fn loadModelWeightsWithSink(
 
         const delta = resolved_cfg.norm_convention == .delta;
         const attn_block: @FieldType(LayerTensors, "attn") = if (cfg.isFullAttnLayer(@intCast(li)))
-            .{ .full = try loadFullAttnBlock(sink, idx, base, delta, active_route, quant_map, resolved_cfg.affine, null, &count, &bytes) }
+            .{ .full = try loadFullAttnBlock(sink, idx, base, delta, active_route, quant_map, resolved_cfg.affine, null, active_route == .oq4e, &count, &bytes) }
         else blk_lin: {
             var qkv_b: [320]u8 = undefined;
             var z_b: [320]u8 = undefined;
@@ -4004,6 +4027,7 @@ fn loadModelWeightsWithSink(
     const mtp_block = try loadMtpBlock(allocator, sink, idx, cfg, resolved_cfg, active_route, quant_map, use_mtp_q4, &pending_mtp_q4, &pending_mtp_q4_len, &count, &bytes);
 
     var sigtab_opt: ?qs.Tensor = null;
+    var sigtab_once_opt: ?qs.Tensor = null;
     var attn_rope_inv_freq_opt: ?qs.Tensor = null;
     if (active_route == .oq4e) {
         const st = try sink.allocTensor(&.{65536}, .bfloat16);
@@ -4012,6 +4036,12 @@ fn loadModelWeightsWithSink(
         }
         sigtab_opt = st;
         bytes += st.nbytes();
+        const once = try sink.allocTensor(&.{65536}, .bfloat16);
+        if (!sink.isPlan()) {
+            turbonax_nax_bf16.sigtab_gates.buildSigtabOnceHostBf16(once.hostSlice(u16).?[0..65536]);
+        }
+        sigtab_once_opt = once;
+        bytes += once.nbytes();
         if (resolved_cfg.rotaryDims() == 64) {
             const inv = try sink.allocTensor(&.{32}, .float32);
             if (!sink.isPlan()) {
@@ -4048,6 +4078,7 @@ fn loadModelWeightsWithSink(
         .pending_mtp_q4 = pending_mtp_q4,
         .pending_mtp_q4_len = pending_mtp_q4_len,
         .sigtab_bf16 = sigtab_opt,
+        .sigtab_once_bf16 = sigtab_once_opt,
         .attn_rope_inv_freq_f32 = attn_rope_inv_freq_opt,
         .gdn_q_scale_bf16 = gdn_q_scale,
         .gdn_k_scale_bf16 = gdn_k_scale,

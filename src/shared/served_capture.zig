@@ -485,7 +485,7 @@ fn buildSyntheticWeights(
             if (r == .oq4e) {
                 return .{
                     .hc_norm = norm,
-                    .hc_norm_raw = norm,
+                    .hc_norm_add = 1.0,
                     .down = try allocAffineQ8G64Linear(a, 256, 8192),
                     .up = try allocAffineQ8G64Linear(a, 8192, 256),
                     .inject = if (with_inj) try allocAffineQ8G64Linear(a, 4, 8192) else null,
@@ -538,6 +538,7 @@ fn buildSyntheticWeights(
         .idx_qk = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 640, H) else try makeLin(arena, v.active_route, 640, H),
         .idx_q_norm = try arena.allocTensor(&.{128}, .bfloat16),
         .idx_k_norm = try arena.allocTensor(&.{128}, .bfloat16),
+        .idx_norm_add = if (v.active_route == .oq4e) 1.0 else 0.0,
         .joined_qkvi = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, 9856, H) else null,
         .joined_qkvi_q8 = if (v.joined and oq4e_real_q8) try allocAffineQ8G64Linear(arena, 9856, H) else null,
     };
@@ -606,6 +607,7 @@ fn buildSyntheticWeights(
         .norm_key = try arena.allocTensor(&.{ HC, H }, .bfloat16),
         .norm_query = try arena.allocTensor(&.{ HC, H }, .bfloat16),
         .norm_conv = try arena.allocTensor(&.{ HC, H }, .bfloat16),
+        .norm_add = if (v.active_route == .oq4e) 1.0 else 0.0,
         .conv_w = try arena.allocTensor(&.{ KH, ple_k_sz }, .bfloat16),
     };
 
@@ -645,6 +647,7 @@ fn buildSyntheticWeights(
         .final_mixer = final_mixer,
         .layers = layers,
         .sigtab_bf16 = if (v.active_route == .oq4e) try arena.allocTensor(&.{65536}, .bfloat16) else null,
+        .sigtab_once_bf16 = if (v.active_route == .oq4e) try arena.allocTensor(&.{65536}, .bfloat16) else null,
         .attn_rope_inv_freq_f32 = if (v.active_route == .oq4e) try arena.allocTensor(&.{32}, .float32) else null,
         .gdn_q_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),
         .gdn_k_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),

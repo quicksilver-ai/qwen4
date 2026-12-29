@@ -6425,6 +6425,7 @@ pub const MetalExecutor = struct {
                 .raw_tail = sl.qsa_k_raw_tails[idx_f],
                 .k_raw = kraw_list[idx_f],
                 .norm_w = full_layers[idx_f].idx_k_norm,
+                .norm_add = full_layers[idx_f].idx_norm_add,
                 .n_path = out_n_path,
                 .k_pool = sl.qsa_k_pools[idx_f],
                 .t_len = sl.qsa_k_tail_lens[idx_f],
@@ -6959,6 +6960,7 @@ pub const MetalExecutor = struct {
                     .raw_tail = sl.qsa_k_raw_tails[idx_f],
                     .k_raw = kraw_list[idx_f],
                     .norm_w = full_layers[idx_f].idx_k_norm,
+                    .norm_add = full_layers[idx_f].idx_norm_add,
                     .k_pool = sl.qsa_k_pools[idx_f],
                     .t_len = t_len,
                     .k_commit = k_commit,
@@ -8444,7 +8446,7 @@ pub const MetalExecutor = struct {
                     if (nn_u == 0) continue;
                     _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
                         .k_cat = qsa_cat_list[idx_f],
-                        .norm_w = full_layers[idx_f].idx_k_norm,
+                        .norm_w = try model_weights.normScale(full_layers[idx_f].idx_k_norm, full_layers[idx_f].idx_norm_add),
                         .k_pool = sl.qsa_k_pools[idx_f],
                         .n_blocks = nn_u,
                         .ratio = ratio,
@@ -8488,7 +8490,7 @@ pub const MetalExecutor = struct {
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
                     if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs_ops.ops.rmsNorm(dev, pcache, enc, mean_bf16_list[idx_f], full_layers[idx_f].idx_k_norm, norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
+                    try qs_ops.ops.rmsNorm(dev, pcache, enc, mean_bf16_list[idx_f], try model_weights.normScale(full_layers[idx_f].idx_k_norm, full_layers[idx_f].idx_norm_add), norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
