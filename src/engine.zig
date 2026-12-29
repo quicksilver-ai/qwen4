@@ -75,7 +75,6 @@ pub const Engine = struct {
     prefill_chunk_requested: ?u32,
     /// The chunk in use. `open` replaces it with the chunk of the Metal load plan.
     prefill_chunk: u32,
-    prefill_chunk_requested: ?u32 = null,
     /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
     /// resolving it here too would join a relative `model_dir` twice.
     draft_model: ?[]u8 = null,
@@ -171,7 +170,6 @@ pub const Engine = struct {
             .context_window = resolved_context,
             .prefill_chunk_requested = opts.prefill_chunk,
             .prefill_chunk = resolved_chunk,
-            .prefill_chunk_requested = opts.prefill_chunk,
             .draft_model = draft_model,
             .prefill_router_requested = opts.prefill_router,
             .decode_precision = opts.decode_precision,
