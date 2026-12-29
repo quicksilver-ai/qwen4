@@ -11,7 +11,7 @@
 //!        - subsequent short prompt (`plen = 48`) on the same engine instance resets slot/MTP
 //!          state cleanly and resumes drafting (`drafted > 0`) with exact parity.
 //!   2. Direct `vtable` `> 8K` prefill (`plen = 8400`) + decode WITH MTP `encodeObserveTrunk`
-//!      actively observing all 5 chunks (`MAX_OBSERVE_ROWS_OQ4E = 256` rows/step) into MTP KV/QSA
+//!      actively observing all 5 chunks (in passes of the size of the load plan) into MTP KV/QSA
 //!      caches past 8K:
 //!        - zero `ArenaOutOfMemory` / crash,
 //!        - 0-ULP bit-identical prefill & decode logits vs `MLX_SERVE_QWEN4_MTP_DEPTH=0`,
@@ -24,6 +24,7 @@ const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 const turbonax_qsa = @import("turbonax_qsa");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
+const mtp_observe_rows = @import("mtp_observe_rows.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -428,6 +429,38 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
     const rt_after = after_ctx.dev.runtimeCompileCount();
     after_ctx.deinit();
     try std.testing.expectEqual(rt_before, rt_after);
+}
+
+test "qwen4 #145 GPU: oQ4e MTP observe passes of the load plan leave the state of 256-row passes, up to rounding" {
+    const alloc = std.testing.allocator;
+    var probe_ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    defer alloc.free(cfg_json);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    const ple_nh = try qwen4.ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    var exec = try qwen4.metal_executor.MetalExecutor.init(alloc, dir_path, cfg, .oq4e, 8192, 4096, 1, 0, null, null);
+    defer exec.deinit();
+    var prompt: [4096 + 1701]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+    try mtp_observe_rows.expectSameState(alloc, &exec, &ple_nh, &prompt, .rounding, "oq4e");
 }
 
 test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dense->sparse switch" {

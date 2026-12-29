@@ -1619,6 +1619,28 @@ test "planOpen: a small DFlash2 window leaves room for the commit behind the che
     try testing.expect(plan.scratch_need_bytes >= plan.drafter_chained_scratch_bytes);
 }
 
+fn onePromptRow(plan: *const exec_mod.MetalExecutor.OpenPlan) qwen4.routes.forward_dataflow.StepScratchSpec {
+    return .{
+        .cfg = plan.resolved_cfg,
+        .active_route = plan.active_route,
+        .regime = .prefill,
+        .tokens_in_step = 1,
+        .qsa_nb = plan.qsa_pool_blocks,
+        .gdn_hv = plan.gdn_hv,
+        .gdn_hk = plan.gdn_hk,
+        .gdn_dk = plan.gdn_dk,
+        .sh_inter = plan.sh_inter,
+        .ple_emb_dim = plan.ple_emb_dim,
+        .ple_k_size = plan.ple_k_size,
+        .has_ple = plan.has_ple_layer,
+        .ple_n_heads = plan.ple_n_heads,
+        .ple_ngram_size = @max(plan.resolved_cfg.ple.ngram_size, 2),
+        .emit_logits = true,
+        .fast_caps = plan.fast_caps,
+        .prefill_router = plan.load_opts.prefill_router,
+    };
+}
+
 test "planOpen: no prompt step and no check needs more scratch than the arena has, at any row count" {
     const fd = qwen4.routes.forward_dataflow;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1637,25 +1659,7 @@ test "planOpen: no prompt step and no check needs more scratch than the arena ha
         for ([_]u32{ 32768, 131072 }) |context| for ([_]u32{ 600, 2052, 2300 }) |chunk| {
             var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, context, chunk, 1, 0, null, null, true, null, null);
             defer plan.deinit();
-            var spec: fd.StepScratchSpec = .{
-                .cfg = plan.resolved_cfg,
-                .active_route = plan.active_route,
-                .regime = .prefill,
-                .tokens_in_step = 1,
-                .qsa_nb = plan.qsa_pool_blocks,
-                .gdn_hv = plan.gdn_hv,
-                .gdn_hk = plan.gdn_hk,
-                .gdn_dk = plan.gdn_dk,
-                .sh_inter = plan.sh_inter,
-                .ple_emb_dim = plan.ple_emb_dim,
-                .ple_k_size = plan.ple_k_size,
-                .has_ple = plan.has_ple_layer,
-                .ple_n_heads = plan.ple_n_heads,
-                .ple_ngram_size = @max(plan.resolved_cfg.ple.ngram_size, 2),
-                .emit_logits = true,
-                .fast_caps = plan.fast_caps,
-                .prefill_router = plan.load_opts.prefill_router,
-            };
+            var spec = onePromptRow(&plan);
             var worst: struct { rows: u32 = 0, bytes: u64 = 0 } = .{};
             for ([_]struct { @TypeOf(spec.regime), u32 }{ .{ .prefill, chunk }, .{ .tree_verify, exec_mod.MAX_STEP_TOKENS } }) |steps| {
                 spec.regime = steps[0];
@@ -1945,6 +1949,72 @@ test "planOpen (#61): ple_mode auto is resident if the whole load plan fits the 
     o.memory_budget = 1;
     try testing.expect(load_bytes(&o, &bytes).isOk());
     try testing.expectEqual(cached.memory.loadBytes(), bytes);
+}
+
+test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, without more scratch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const fd = qwen4.routes.forward_dataflow;
+    const mtp = qwen4.drafter_mtp;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeOq4eHeaderDir(a, tmp.dir, io, .{});
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    const context: u32 = 32768;
+    var failed: u32 = 0;
+    for ([_]struct { chunk: u32, rows: u32 }{
+        .{ .chunk = 100, .rows = 256 },
+        .{ .chunk = 512, .rows = 256 },
+        .{ .chunk = 2048, .rows = 512 },
+        .{ .chunk = 8192, .rows = 2048 },
+        .{ .chunk = 18432, .rows = 4096 },
+    }) |tc| {
+        var p = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, tc.chunk, .bf16, 1, 0, 0, null, null, true, null, null);
+        defer p.deinit();
+        if (p.mtp_observe_rows != tc.rows) {
+            std.debug.print("chunk {d}: passes of {d} rows, expected {d}\n", .{ tc.chunk, p.mtp_observe_rows, tc.rows });
+            failed += 1;
+        }
+        var spec: mtp.MtpScratchSpec = .{ .cfg = p.resolved_cfg, .active_route = .oq4e, .max_prefill_chunk = tc.chunk, .context_window = context, .sh_inter = p.sh_inter };
+        const with_256 = mtp.requiredChainedScratchBytes(spec);
+        spec.observe_rows = p.mtp_observe_rows;
+        const planned = mtp.requiredChainedScratchBytes(spec);
+        try testing.expectEqual(planned, p.drafter_chained_scratch_bytes);
+        // The passes of the plan fit into the arena that passes of 256 rows need.
+        for ([_]u64{ with_256, planned }) |after| {
+            var peak = fd.ScratchPeak.init(onePromptRow(&p), 1, .{ .after_prefill = after });
+            peak.extendPrefill(tc.chunk);
+            try testing.expect(peak.bytes <= p.scratch_need_bytes);
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "servesRows: a layout without a kernel for that many rows is no error, a matrix of the wrong size is one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    var planned = try mw.planServableWeightsDetailed(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, .{});
+    defer planned.deinit();
+    const profile = M5_ULTRA.profile;
+    try testing.expect(try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 18432 }));
+
+    const gate = &planned.weights.layers[0].moe.shared_gate.affine;
+    gate.bits = 4;
+    gate.group_size = 32;
+    try testing.expectError(error.InvalidDimensions, mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 1 }));
+
+    // The right size for 4 bits and groups of 32, but no kernel for 2 rows.
+    gate.w_q.shape[1] = 2048 * 4 / 32;
+    gate.scales.shape[1] = 2048 / 32;
+    gate.biases.shape[1] = 2048 / 32;
+    try testing.expect(try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 1 }));
+    try testing.expect(!try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 2 }));
 }
 
 test "vtable (#177): load_bytes, context_for and open use one context length, never more than the model's maximum" {
