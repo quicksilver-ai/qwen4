@@ -319,8 +319,6 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         return verdictFromOpenError(err, &refusal);
     };
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
-    const raw_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
-    const resolved_chunk = if (active == .rdna_gguf) @min(raw_chunk, routes_mod.rdna.MAX_PREFILL_CHUNK) else raw_chunk;
 
     // Single-owner RDNA GGUF byte plan (#69): validate config + GGUF weights and compute exact
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
@@ -335,7 +333,8 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         });
         if (has_gguf) {
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, resolved_chunk, conc, opts.draft_model) catch |err| {
+            const chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win); // `planLoadBytes` limits it to 512
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
             return Verdict.ok;
@@ -358,7 +357,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             device_limit = gpu_device.memoryLimitBytes(dev);
         }
         // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
-        // here, as in `open`; it does not refuse the plan.
+        // and the prefill chunk here, as in `open`; it does not refuse the plan.
         const auto_limit: ple_storage.MemoryLimit = .of(o.memory_budget, device_limit);
         var plan = metal_exec.MetalExecutor.planOpenWithOptions(
             alloc,
@@ -368,7 +367,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             ple_mode,
             opts.ple_cache_mb,
             ctx_win,
-            resolved_chunk,
+            opts.prefill_chunk,
             opts.effectivePrefillRouter(),
             conc,
             0,
@@ -667,7 +666,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 return error.ModelHasNoWeights;
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
-            return metal_exec.MetalExecutor.initWithOptions(
+            const gpu = metal_exec.MetalExecutor.initWithOptions(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
@@ -675,7 +674,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 e.ple_mode,
                 e.ple_cache_mb,
                 e.context_window,
-                e.prefill_chunk,
+                e.prefill_chunk_requested,
                 e.prefill_router,
                 @intCast(e.slots.len),
                 self.o.memory_budget,
@@ -684,12 +683,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 e.draft_model,
                 self.refusal,
             ) catch |err| switch (err) {
-                error.HostTestWithoutGpu => null,
+                error.HostTestWithoutGpu => return null,
                 else => {
                     const v = verdictFromOpenError(err, self.refusal);
                     const why = v.whySlice();
                     var msg_buf: [512]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
+                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d}): {s}", .{ e.context_window, why }) catch "qwen4 MetalExecutor.init failed";
                     const log_msg = LogMsg.from(2, msg);
                     self.o.host.log(self.o.host.ctx, &log_msg);
                     switch (err) {
@@ -700,6 +699,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                     return err;
                 },
             };
+            e.prefill_chunk = gpu.prefill_chunk;
+            return gpu;
         }
     };
 
