@@ -689,7 +689,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .q_out = up_q,
             .total_rows = 64,
             .k_dim = 2048,
-            .max_tgs = forward_dataflow.hint4UnpackCoschedBlocks(.win1_oproj_gu_half0, .hint4l, 18432),
+            .max_tgs = forward_dataflow.hint4UnpackCoschedBlocks(.win1_oproj_gu_half0, .hint4l),
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -3918,7 +3918,7 @@ test "served_capture: HINT4 unpack co-schedule grid_blocks per window across M=5
         try std.testing.expectEqual(4 * tc.want_per_layer.len, Rec.unpacks.items.len);
         for (Rec.unpacks.items, 0..) |u, idx| {
             const slot_in_layer = idx % tc.want_per_layer.len;
-            const want_policy = forward_dataflow.hint4UnpackCoschedBlocks(win_seq[slot_in_layer], fmt, @intCast(tc.m));
+            const want_policy = forward_dataflow.hint4UnpackCoschedBlocks(win_seq[slot_in_layer], fmt);
             try std.testing.expectEqualStrings(tc.want_fn, u.fn_name);
             try std.testing.expectEqual(@as(u8, 0), u.fc_len);
             try std.testing.expectEqual(@as(u32, 256), u.tg_x);

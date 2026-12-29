@@ -351,7 +351,7 @@ pub const DecoderProfile = struct {
                 const rec = if (self.pack == .rdna_gguf) "auto" else "auto or bf16";
                 return fail(
                     diag_buf,
-                    "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use prefill_precision={s})",
+                    "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l/hint4v2; use prefill_precision={s})",
                     .{ self.pack.name(), rec },
                 );
             },
@@ -359,7 +359,7 @@ pub const DecoderProfile = struct {
                 const detail = if (self.pack == .rdna_gguf)
                     "use prefill_precision=auto"
                 else
-                    "HINT8/HINT4L prefill uses FWHT-256 W8A8; use prefill_precision=auto or int8";
+                    "HINT8/HINT4L/HINT4v2 prefill uses FWHT-256 W8A8; use prefill_precision=auto or int8";
                 return fail(
                     diag_buf,
                     "qwen4: prefill_precision=bf16 is not wired for pack '{s}' ({s})",
@@ -374,7 +374,7 @@ pub const DecoderProfile = struct {
                 const rec = if (self.pack == .rdna_gguf) "auto" else "auto or bf16";
                 return fail(
                     diag_buf,
-                    "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use decode_precision={s})",
+                    "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l/hint4v2; use decode_precision={s})",
                     .{ self.pack.name(), rec },
                 );
             },
@@ -382,7 +382,7 @@ pub const DecoderProfile = struct {
                 const detail = if (self.pack == .rdna_gguf)
                     "use decode_precision=auto"
                 else
-                    "HINT8/HINT4L decode uses FWHT-256 NAX; use decode_precision=auto or int8";
+                    "HINT8/HINT4L/HINT4v2 decode uses FWHT-256 NAX; use decode_precision=auto or int8";
                 return fail(
                     diag_buf,
                     "qwen4: decode_precision=bf16 is not wired for pack '{s}' ({s})",

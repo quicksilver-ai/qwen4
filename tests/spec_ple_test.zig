@@ -299,7 +299,7 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
         try testing.expectEqual(@as(u64, total_rows), pd.total_rows);
         // Verify row-width mismatch refusal when declared V2 format contradicts a 72 B/row table.
         if (fmt == .hint4l_g16) {
-            try testing.expectError(error.ByteLengthMismatch, qwen4.metal_weights.planWrappedPleTableAnyWithFormat(&idx, "model.layers.1", .hint4v2_s16d16, null));
+            try testing.expectError(error.InvalidPleNgramQuant, qwen4.metal_weights.planWrappedPleTableAnyWithFormat(&idx, "model.layers.1", .hint4v2_s16d16, null));
         }
 
         const out_sync_lin = try a.alloc(u16, m * n_heads * dim);

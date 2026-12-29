@@ -13123,7 +13123,7 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
     std.debug.print("[qwen4 HINT8 small-M MoE] PASS: M=1 == encodeMoeM1 (0 ULP), M=2..8,12,13,16 == M=1 (0 ULP across all rows)\n", .{});
 }
 
-test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGatherHost (.resident) across all 4 formats" {
+test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGatherHost (.resident) across all 5 formats" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();

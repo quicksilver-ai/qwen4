@@ -3337,6 +3337,7 @@ test "planOpen (#98): HINT4L, HINT8 with section, HINT8 without section, and exp
                 32768,
                 null,
                 qwen4.route.DEFAULT_PREFILL_ROUTER,
+                true,
                 1,
                 0,
                 512 * 1024 * 1024 * 1024,
@@ -3394,7 +3395,7 @@ test "planOpen (#98): HINT4L, HINT8 with section, HINT8 without section, and exp
             const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
             var refusal: qwen4.model_weights.Refusal = .{};
             try testing.expectError(
-                error.ByteLengthMismatch,
+                error.InvalidPleNgramQuant,
                 qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal),
             );
             try testing.expect(std.mem.indexOf(u8, refusal.slice(), "ple_ngram_quant") != null);
@@ -4345,5 +4346,261 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
                 std.debug.print("[scratch] pack={s} hint8_drafter={} ctx={d} chunk={d} window={d} arena={d}\n", .{ pk.label, forms.fc_hint8, ctx, chunk, window, peak.arenaBytes() });
             }
         };
+    }
+}
+
+test "vtable (#327-polish): ple_ngram_table.sha256, PLE verdict .unsupported, and HINT4v2 format texts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var hctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&hctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    const ple_section = hint_layout.HINT4V2_S16D16_SECTION ++
+        ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"" ++ qwen4.config.HINT4V2_S16D16_TABLE ++ "\",\"row_bytes\":76}";
+
+    // Helper: create a model dir with no inline PLE weights and a sibling external PLE table dir.
+    const buildExtPlePack = struct {
+        fn f(
+            alloc: std.mem.Allocator,
+            root_dir: std.Io.Dir,
+            io_in: std.Io,
+            table_dir_name: []const u8,
+            extra_section: []const u8,
+            table_json_bytes: ?[]const u8,
+        ) !struct { model_dir: []u8, cfg_json: []const u8 } {
+            try root_dir.createDirPath(io_in, "pack");
+            try root_dir.createDirPath(io_in, table_dir_name);
+            var pack_dir = try root_dir.openDir(io_in, "pack", .{});
+            defer pack_dir.close(io_in);
+            var tbl_dir = try root_dir.openDir(io_in, table_dir_name, .{});
+            defer tbl_dir.close(io_in);
+
+            const pack = try hint_layout.model(alloc, .{
+                .experts = 256,
+                .kind = .hint4v2_s16d16,
+                .quant_section = extra_section,
+                .ple_rows = 64,
+            });
+            var main_entries: std.ArrayList(hint_layout.Entry) = .empty;
+            var tbl_entries: std.ArrayList(hint_layout.Entry) = .empty;
+            for (pack.entries) |e| {
+                if (std.mem.endsWith(u8, e.name, ".ple.ple_embedding.weight")) {
+                    var te = e;
+                    te.dtype = "U8";
+                    te.shape = try alloc.dupe(u64, &.{ 64, 76 });
+                    try tbl_entries.append(alloc, te);
+                } else {
+                    try main_entries.append(alloc, e);
+                }
+            }
+            try pack_dir.writeFile(io_in, .{ .sub_path = "config.json", .data = pack.config_json });
+            try writeHeaderOnlySafetensors(alloc, pack_dir, io_in, "model.safetensors", main_entries.items);
+            try writeHeaderOnlySafetensors(alloc, tbl_dir, io_in, "model.safetensors", tbl_entries.items);
+            if (table_json_bytes) |jb| {
+                try tbl_dir.writeFile(io_in, .{ .sub_path = "ple_ngram_table.json", .data = jb });
+            }
+            return .{
+                .model_dir = try pack_dir.realPathFileAlloc(io_in, ".", alloc),
+                .cfg_json = pack.config_json,
+            };
+        }
+    }.f;
+
+    const tbl_json_good = "{\"format\":\"L4G16M8-B128F-V2\",\"row_bytes\":76,\"shards\":1}\n";
+    var good_hash_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(tbl_json_good, &good_hash_raw, .{});
+    const good_hex = std.fmt.bytesToHex(good_hash_raw, .lower);
+
+    const tbl_json_bad = "{\"format\":\"L4G16M8-B128F\",\"row_bytes\":76,\"shards\":1}\n";
+    var bad_hash_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(tbl_json_bad, &bad_hash_raw, .{});
+    const bad_hex = std.fmt.bytesToHex(bad_hash_raw, .lower);
+
+    // 1. Found 1: matching ple_ngram_table.sha256 opens cleanly.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const sec = try std.fmt.allocPrint(a, "{s},\"ple_ngram_table\":{{\"dir\":\"NGRAM-HINT4\",\"sha256\":\"{s}\"}}", .{ ple_section, good_hex });
+        const built = try buildExtPlePack(a, tmp.dir, io, "NGRAM-HINT4", sec, tbl_json_good);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(built.model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(built.cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const v = vt.load_bytes.?(&o, &bytes);
+        try testing.expect(v.isOk());
+    }
+
+    // 2. Found 1: different ple_ngram_table.json bytes -> refused (.unsupported), naming folder and both short digests.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const sec = try std.fmt.allocPrint(a, "{s},\"ple_ngram_table\":{{\"dir\":\"NGRAM-HINT4\",\"sha256\":\"{s}\"}}", .{ ple_section, good_hex });
+        const built = try buildExtPlePack(a, tmp.dir, io, "NGRAM-HINT4", sec, tbl_json_bad);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(built.model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(built.cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const v = vt.load_bytes.?(&o, &bytes);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "NGRAM-HINT4") != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), good_hex[0..12]) != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), bad_hex[0..12]) != null);
+    }
+
+    // 3. Found 1: missing ple_ngram_table.json when config names sha256 -> refused (.unsupported), naming folder and file.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const sec = try std.fmt.allocPrint(a, "{s},\"ple_ngram_table\":{{\"dir\":\"NGRAM-HINT4\",\"sha256\":\"{s}\"}}", .{ ple_section, good_hex });
+        const built = try buildExtPlePack(a, tmp.dir, io, "NGRAM-HINT4", sec, null);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(built.model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(built.cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const v = vt.load_bytes.?(&o, &bytes);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "NGRAM-HINT4") != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "ple_ngram_table.json") != null);
+    }
+
+    // 4. Found 1: pack WITHOUT ple_ngram_table.sha256 opens as today without ple_ngram_table.json.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const sec = ple_section ++ ",\"ple_ngram_table\":{\"dir\":\"NGRAM-HINT4\"}";
+        const built = try buildExtPlePack(a, tmp.dir, io, "NGRAM-HINT4", sec, null);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(built.model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(built.cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        try testing.expect(vt.load_bytes.?(&o, &bytes).isOk());
+    }
+
+    // 5. hunt-1231cp #2: detectPleFormat declaration contradictions return Verdict.Code.unsupported through vtable.
+    {
+        const bad_cases = [_]struct { qsec: []const u8, dtype: []const u8, width: u64 }{
+            // Undeclared U8 PLE on HINT4v2
+            .{ .qsec = hint_layout.HINT4V2_S16D16_SECTION, .dtype = "U8", .width = 76 },
+            // Declared width mismatch (76 declared, 72 in header)
+            .{ .qsec = ple_section, .dtype = "U8", .width = 72 },
+            // Declaration against BF16 PLE table
+            .{ .qsec = ple_section, .dtype = "BF16", .width = 128 },
+        };
+        for (bad_cases) |bc| {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const pack = try hint_layout.model(a, .{
+                .experts = 256,
+                .kind = .hint4v2_s16d16,
+                .quant_section = bc.qsec,
+                .ple_rows = 64,
+            });
+            const patched = try a.dupe(hint_layout.Entry, pack.entries);
+            for (patched) |*e| {
+                if (std.mem.endsWith(u8, e.name, ".ple.ple_embedding.weight")) {
+                    e.dtype = bc.dtype;
+                    e.shape = try a.dupe(u64, &.{ 64, bc.width });
+                }
+            }
+            try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+            try writeHeaderOnlySafetensors(a, tmp.dir, io, "model.safetensors", patched);
+            const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+            const o: vt_mod.Open = .{
+                .model_dir = vt_mod.Str.of(dir_path),
+                .model_type = vt_mod.Str.of("qwen4_moe"),
+                .config_json = vt_mod.Str.of(pack.config_json),
+                .context = 4096,
+                .max_concurrent = 1,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+                .host = &host,
+            };
+            var bytes: u64 = 0;
+            const v = vt.load_bytes.?(&o, &bytes);
+            try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        }
+    }
+
+    // 6. hunt-1231cp #3: start line, report props, decoder_profile, and hint8 layerPlan name HINT4v2 accurately.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const pack = try hint_layout.model(a, .{
+            .experts = 256,
+            .kind = .hint4v2_s16d16,
+            .quant_section = hint_layout.HINT4V2_S16D16_SECTION,
+        });
+        const cfg_json = pack.config_json;
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+        const cfg_only_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var verdict: vt_mod.Verdict = .{};
+        const h = vt.open.?(&o, &info, &verdict) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        const startup = std.mem.sliceTo(&info.startup, 0);
+        try testing.expect(std.mem.indexOf(u8, startup, "experts=hint4v2-g16-m8") != null);
+
+        var rbuf: [1024]u8 = undefined;
+        const rlen = vt.report_json.?(h, .props, &rbuf, rbuf.len);
+        const props = rbuf[0..rlen];
+        try testing.expect(std.mem.indexOf(u8, props, "\"experts\":\"hint4v2-g16-m8\"") != null);
+
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        const lp_dec = qwen4.routes.hint8.layerPlan(cfg, 0, false);
+        const lp_pre = qwen4.routes.hint8.layerPlan(cfg, 0, true);
+        try testing.expect(std.mem.indexOf(u8, lp_dec.mlp_or_moe_graph, "hint4v2_s16d16") != null);
+        try testing.expect(std.mem.indexOf(u8, lp_pre.mlp_or_moe_graph, "hint4v2_s16d16") != null);
     }
 }

@@ -26,8 +26,12 @@ pub const Refusal = struct {
     }
 
     pub fn setFmt(self: *Refusal, comptime fmt: []const u8, args: anytype) void {
-        const text = std.fmt.bufPrint(&self.buf, fmt, args) catch &self.buf;
-        self.len = text.len;
+        if (std.fmt.bufPrint(&self.buf, fmt, args)) |text| {
+            self.len = text.len;
+        } else |_| {
+            @memcpy(self.buf[self.buf.len - 3 ..], "...");
+            self.len = self.buf.len;
+        }
     }
 
     pub fn setOpt(opt: ?*Refusal, comptime fmt: []const u8, args: anytype) void {
@@ -38,6 +42,7 @@ pub const Refusal = struct {
 pub const LoadTensorError = qs.Error || ckpt.ReadShardError || error{
     TensorNotFound,
     UnsupportedSafetensorsDType,
+    InvalidPleNgramQuant,
     RankTooHigh,
     DimOutOfRange,
     ByteLengthMismatch,
@@ -318,7 +323,7 @@ fn detectPleFormat(
     if (std.mem.eql(u8, dtype, "BF16")) {
         if (declared != .unspecified) {
             Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" contradicts BF16 PLE table", .{declared.jsonName()});
-            return error.ByteLengthMismatch;
+            return error.InvalidPleNgramQuant;
         }
         if (shape1 == 0) return error.ByteLengthMismatch;
         return .{ .fmt = .bf16, .row_bytes = shape1 * 2 };
@@ -332,7 +337,7 @@ fn detectPleFormat(
                         "config.json: HINT4v2 pack requires explicit ple_ngram_quant for U8 PLE table ({d} B/row)",
                         .{shape1},
                     );
-                    return error.ByteLengthMismatch;
+                    return error.InvalidPleNgramQuant;
                 }
                 if (shape1 == 72) return .{ .fmt = .hint4l_g16, .row_bytes = 72 };
                 if (shape1 == 76) return .{ .fmt = .hint4xl_g16_m8, .row_bytes = 76 };
@@ -341,21 +346,21 @@ fn detectPleFormat(
             .hint4l_g16 => {
                 if (shape1 != 72) {
                     Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" expects 72 B/row, found {d}", .{ declared.jsonName(), shape1 });
-                    return error.ByteLengthMismatch;
+                    return error.InvalidPleNgramQuant;
                 }
                 return .{ .fmt = .hint4l_g16, .row_bytes = 72 };
             },
             .hint4xl_g16_m8 => {
                 if (shape1 != 76) {
                     Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" expects 76 B/row, found {d}", .{ declared.jsonName(), shape1 });
-                    return error.ByteLengthMismatch;
+                    return error.InvalidPleNgramQuant;
                 }
                 return .{ .fmt = .hint4xl_g16_m8, .row_bytes = 76 };
             },
             .hint4v2_s16d16 => {
                 if (shape1 != 76) {
                     Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" expects 76 B/row, found {d}", .{ declared.jsonName(), shape1 });
-                    return error.ByteLengthMismatch;
+                    return error.InvalidPleNgramQuant;
                 }
                 return .{ .fmt = .hint4v2_s16d16, .row_bytes = 76 };
             },
@@ -542,7 +547,7 @@ fn collectPleDiskLayoutWithPolicy(
             try requireNoPlePart(idx, layer_base, kind, null);
             continue;
         };
-        if (declared != .unspecified) return error.ByteLengthMismatch;
+        if (declared != .unspecified) return error.InvalidPleNgramQuant;
         var list: std.ArrayList(PleShardLocation) = .empty;
         errdefer list.deinit(allocator);
         var cur_row: u64 = 0;
@@ -833,7 +838,7 @@ fn loadWrappedPleTableAnyCachedWithPolicy(
     if (try loadOrPlanQuantizedPle(arena, idx, shards_opt, layer_base, refusal_out)) |q4_res| {
         if (declared != .unspecified) {
             Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" contradicts Q4-G32 PLE table", .{declared.jsonName()});
-            return error.ByteLengthMismatch;
+            return error.InvalidPleNgramQuant;
         }
         return q4_res;
     }
@@ -919,7 +924,7 @@ fn planWrappedPleTableAnyWithPolicy(
     if (try loadOrPlanQuantizedPle(null, idx, null, layer_base, refusal_out)) |q4_res| {
         if (declared != .unspecified) {
             Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" contradicts Q4-G32 PLE table", .{declared.jsonName()});
-            return error.ByteLengthMismatch;
+            return error.InvalidPleNgramQuant;
         }
         return q4_res;
     }
@@ -1024,4 +1029,14 @@ test "metal_weights: ShardFileCache opens each shard once across many positional
     // Out-of-bounds read fails closed with ShardReadFailed.
     try testing.expectError(error.ShardReadFailed, cache.readExactAt(0, file_bytes.len - 16, &buf));
     try testing.expectError(error.ShardOpenFailed, cache.readExactAt(1, 0, &buf));
+}
+
+test "metal_weights (#327-polish): Refusal.setFmt marks >320-byte truncation with trailing ..." {
+    const testing = std.testing;
+    var long_path: [300]u8 = undefined;
+    @memset(&long_path, 'a');
+    var r: Refusal = .{};
+    r.setFmt("PLE table folder '{s}' cannot be opened: NotFound", .{long_path});
+    try testing.expectEqual(@as(usize, r.buf.len), r.slice().len);
+    try testing.expect(std.mem.endsWith(u8, r.slice(), "..."));
 }

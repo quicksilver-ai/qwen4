@@ -1036,6 +1036,8 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     LazyVerdictMismatch,
     /// The PLE table folder is configured and present, but cannot be read.
     PleTableUnreadable,
+    /// `ple_ngram_table.sha256` is set, and `ple_ngram_table.json` is missing or its SHA-256 disagrees.
+    PleTableDigestMismatch,
     OutOfMemory,
 };
 
@@ -2295,11 +2297,42 @@ pub const MetalExecutor = struct {
                 return pack_fs.openPleTable(alloc, model, name);
             }
         }.run;
-        const pack = (open(allocator, env_dir, model_dir, shown) catch |err| {
+        var pack = (open(allocator, env_dir, model_dir, shown) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be opened: {s}", .{ shown, @errorName(err) });
             return error.PleTableUnreadable;
         }) orelse return null;
+        if (cfg.pleTableSha256()) |want_hex| {
+            errdefer pack.deinit();
+            const manifest_bytes = (pack.readOptional(allocator, "ple_ngram_table.json", 1024 * 1024) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "PLE table folder '{s}': cannot read ple_ngram_table.json: {s}",
+                    .{ shown, @errorName(err) },
+                );
+                return error.PleTableUnreadable;
+            }) orelse {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "PLE table folder '{s}': missing ple_ngram_table.json (required by config.json ple_ngram_table.sha256={s}...)",
+                    .{ shown, want_hex[0..12] },
+                );
+                return error.PleTableDigestMismatch;
+            };
+            defer allocator.free(manifest_bytes);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(manifest_bytes, &digest, .{});
+            const got_hex = std.fmt.bytesToHex(digest, .lower);
+            if (!std.mem.eql(u8, &got_hex, want_hex)) {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "PLE table folder '{s}': ple_ngram_table.json sha256 mismatch (expected {s}..., got {s}...)",
+                    .{ shown, want_hex[0..12], got_hex[0..12] },
+                );
+                return error.PleTableDigestMismatch;
+            }
+        }
         return ckpt.indexCheckpointPack(allocator, pack) catch |err| switch (err) {
             error.NoSafetensorsFound => null,
             error.OutOfMemory => error.OutOfMemory,
