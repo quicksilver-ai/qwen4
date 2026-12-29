@@ -3569,14 +3569,18 @@ pub const MetalExecutor = struct {
 
     /// Sets the tap of the step that reads `rows` rows of `slot`, if the copy is due there. Returns its row.
     /// A caller that cuts the prompt into other steps than planned can get no copy.
-    fn openTurnTap(self: *MetalExecutor, slot: u32, rows: usize) ExecutorError!?u32 {
+    fn openTurnTap(self: *MetalExecutor, slot: u32, rows: usize) ?u32 {
         const plan = self.turn_plan orelse return null;
         const sl = &self.slot_states[slot];
         if (plan.slot != slot or plan.at < sl.kv_pos or plan.at - sl.kv_pos >= rows) return null;
         const row = plan.at - sl.kv_pos;
         const turn = &self.turn.?.state;
         if (row == 0) {
-            try turn.copyBefore(sl);
+            turn.copyBefore(sl) catch |err| {
+                std.log.warn("qwen4: no copy for the next turn: {s}", .{@errorName(err)});
+                self.turn_plan = null;
+                return null;
+            };
         } else if (!forward_dataflow.canTapInside(&self.weights, self.cfg, sl.kv_pos, @intCast(rows), row)) {
             return null;
         }
@@ -3584,9 +3588,18 @@ pub const MetalExecutor = struct {
         return row;
     }
 
-    /// Appends the DFlash2 rows before the copy, copies the rings, and appends the rows after it. Runs after
-    /// the first token. Without it the next turn would have no drafter state, which only makes it slower.
-    fn finishTurnRings(self: *MetalExecutor, slot: u32) ExecutorError!void {
+    /// Copies the DFlash2 rings after the first token. The request does not need them: after an error its waiting
+    /// rows are appended as without a copy, and the next turn starts with an empty drafter, which only makes it
+    /// slower.
+    fn finishTurnRings(self: *MetalExecutor, slot: u32) void {
+        self.copyTurnRings(slot) catch |err| {
+            std.log.warn("qwen4: no drafter state for the next turn: {s}", .{@errorName(err)});
+        };
+    }
+
+    /// Appends the DFlash2 rows before the copy, copies the rings, and appends the rows after it. After an error
+    /// the plan is gone and the slot is as before.
+    fn copyTurnRings(self: *MetalExecutor, slot: u32) ExecutorError!void {
         const plan = self.turn_plan orelse return;
         if (plan.slot != slot) return;
         const turn = if (self.turn) |*t| &t.state else return;
@@ -3635,11 +3648,7 @@ pub const MetalExecutor = struct {
 
     /// Ends the copy when the request ends. `keep`: the next turn may use it.
     pub fn completeTurn(self: *MetalExecutor, slot: u32, keep: bool) void {
-        if (keep) {
-            self.finishTurnRings(slot) catch |err| {
-                std.log.warn("qwen4: no drafter state for the next turn: {s}", .{@errorName(err)});
-            };
-        }
+        if (keep) self.finishTurnRings(slot);
         self.dropTurnPlan(slot);
     }
 
@@ -3994,7 +4003,7 @@ pub const MetalExecutor = struct {
 
     fn flushPendingDFlash2AppendSync(self: *MetalExecutor, slot: u32) ExecutorError!void {
         if (self.dflash2 == null or slot >= self.dflash2_slots.len) return;
-        try self.finishTurnRings(slot);
+        self.finishTurnRings(slot);
         const ds = &self.dflash2_slots[slot];
         if (ds.pending_append_rows == 0) return;
 
@@ -4458,7 +4467,7 @@ pub const MetalExecutor = struct {
             }
 
             const rt0 = self.last_runtime_compile_count;
-            const tap_row = try self.openTurnTap(slot, cur_chunk.len);
+            const tap_row = self.openTurnTap(slot, cur_chunk.len);
             defer self.slot_states[slot].state_tap = null;
             last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
                 slot,
@@ -5349,7 +5358,7 @@ pub const MetalExecutor = struct {
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
 
-        if (drafter_kind == .dflash2) try self.finishTurnRings(slot);
+        if (drafter_kind == .dflash2) self.finishTurnRings(slot);
         try self.scratch_arena.reset();
 
         // 1. Stage tiny non-overlaid host buffers at offset 0 of `scratch_arena` BEFORE `beginCommandBuffer`.
@@ -5683,7 +5692,7 @@ pub const MetalExecutor = struct {
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
 
-        try self.finishTurnRings(slot);
+        self.finishTurnRings(slot);
         try self.scratch_arena.reset();
         const pending_opt = try self.preparePendingDFlash2Append(slot);
         const ds_eff = if (pending_opt) |pp| pp.ds_after else ds.*;

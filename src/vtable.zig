@@ -177,12 +177,15 @@ const Handle = struct {
         const g = if (self.gpu) |*g| g else return;
         // Without a later place, the copy that this turn started from stays.
         const at = g.turnCopyPoint(cached, prompt_len, TurnSnapshot.capturePoint(prompt_len, hint.history_len)) orelse return;
-        const handle = self.turn.beginCapture(slot, hint.key, prompt[0..at]) catch return;
-        g.planTurn(slot, at, prompt_len, handle) catch |err| {
+        self.beginCapture(g, slot, at, prompt, hint.key) catch |err| {
             std.log.warn("qwen4: no copy for the next turn: {s}", .{@errorName(err)});
             self.turn.invalidate();
-            return;
         };
+    }
+
+    fn beginCapture(self: *Handle, g: *metal_exec.MetalExecutor, slot: u32, at: u32, prompt: []const u32, key: u64) !void {
+        const handle = try self.turn.beginCapture(slot, key, prompt[0..at]);
+        try g.planTurn(slot, at, @intCast(prompt.len), handle);
         self.pending_capture = .{ .slot = slot, .handle = handle };
     }
 

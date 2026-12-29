@@ -601,7 +601,15 @@ const Reads = struct {
         try state.read(handle);
     }
 
+    /// Kernels that a request had to compile or specialize, because the load had not prepared them.
+    fn lateKernels(model: *Model) u64 {
+        const ex = qwen4.vtable.executorForTest(abi.modelForTest(model.handle).?);
+        return ex.ctx.dev.runtimeCompileCount() + qwen4.fc_dispatch.lateFcSpecializations();
+    }
+
     fn firstTurns(a: std.mem.Allocator, model: *Model) !void {
+        const late = lateKernels(model);
+        errdefer std.debug.print("[#80 first turn] {s} {s}: {d} late kernels\n", .{ @tagName(model.pack), if (turn == 1) "with reuse" else "without", lateKernels(model) - late });
         for (cases, 0..) |c, i| for ([_]bool{ false, true }, 0..) |no_drafts, k| {
             const state = &states[turn][i][k];
             state.* = .{ .a = memory.allocator() };
@@ -609,6 +617,7 @@ const Reads = struct {
             answers[turn][i][k] = try model.run(prompt, .{ .cold = true, .history_len = c.history }, .{ .no_drafts = no_drafts, .max_tokens = 32, .state = state });
             if (state.failed) |err| return err;
         };
+        try testing.expectEqual(late, lateKernels(model));
     }
 };
 
@@ -652,6 +661,7 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
     const a = Reads.memory.allocator();
     const secondTurns = struct {
         fn run(ma: std.mem.Allocator, model: *Model) !void {
+            const late = Reads.lateKernels(model);
             for (Reads.cases) |c| for ([_]bool{ false, true }) |no_drafts| {
                 const all = try Reads.text(ma, c.history + Reads.NEW + c.opener);
                 const turn1 = try ma.dupe(u32, all[0 .. c.history + c.opener]);
@@ -700,6 +710,8 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
                     try testing.expect(control.model_error > d.model_error);
                 }
             };
+            // A step that makes a copy, and a resumed one, find every kernel ready.
+            try testing.expectEqual(late, Reads.lateKernels(model));
         }
     }.run;
     for (std.enums.values(Pack)) |pack| for ([_]u32{ 512, 18432 }) |chunk| {
@@ -1212,6 +1224,38 @@ test "#80: the DFlash2 rings are the same with and without a copy, and resumed o
         try again.expectSame(&warm, warm.n);
         if (whole_window > 0) try testing.expectEqual(again.n, warm.n);
     }
+}
+
+test "#80: a request whose copy fails answers as without prompt reuse" {
+    fixLadder();
+    defer _ = unsetenv(LADDER);
+    try withPack(.hint8_dflash2, struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const H = 601;
+            const talk = try Conversation.init(a, H, 1);
+            const hint: qwen4.vtable.CacheHint = .{ .history_len = H };
+            const no_copy: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+            const first = try model.ask(talk.turn1, no_copy);
+            const second = try model.ask(talk.turn2, no_copy);
+            const state = &qwen4.vtable.executorForTest(abi.modelForTest(model.handle).?).turn.?.state;
+
+            // The state before a step, then the DFlash2 rings after the first token. A buffer of another size makes
+            // each of them fail. Without rings the rest of the copy is still good.
+            for ([_]*qs.Tensor{ &state.qsa_tails[0], &state.df2_k[0] }, [_]u32{ 0, keptAt(H) }) |part, cached| {
+                errdefer std.debug.print("next turn should start at {d}\n", .{cached});
+                const right = part.*;
+                part.* = state.gdn_conv[0];
+                const answer = try model.ask(talk.turn1, .{ .cold = true, .history_len = H });
+                try testing.expectEqualSlices(u32, &first.tokens, &answer.tokens);
+                try testing.expectEqual([_]u64{ first.drafted, first.accepted }, [_]u64{ answer.drafted, answer.accepted });
+                try testing.expect(answer.drafted > 0 and state.df2 == null);
+                part.* = right;
+                const next = try model.ask(talk.turn2, hint);
+                try testing.expectEqual(cached, next.cached);
+                try testing.expectEqualSlices(u32, &second.tokens, &next.tokens);
+            }
+        }
+    }.run);
 }
 
 test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn is right" {
