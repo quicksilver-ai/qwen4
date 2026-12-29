@@ -14,3 +14,5 @@ Attributions:
   see THIRD-PARTY-MLX.txt)
 - Qwen4 architectural references (HINT8/HINT4L route and oQ4e BF16 affine route):
   CommunityServe/plugins (qwen4_hint8) and ddalcu/mlx-serve (qwen4_exp).
+- Chat template (chat_template.jinja), written from encoding_qwen4.py of
+  https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp (Apache-2.0)
