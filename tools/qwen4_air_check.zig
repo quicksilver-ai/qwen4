@@ -24,7 +24,7 @@ const ShaderSpec = struct {
     max_outlined: usize = 0,
 };
 
-/// The 54 `qwen4_model` KGDAG shaders. Adding a new graph to `groups/qwen4_model/src/graphs.zig`
+/// The `qwen4_model` KGDAG shaders. Adding a new graph to `groups/qwen4_model/src/graphs.zig`
 /// without updating this table fails closed because the directory scan verifies exact coverage.
 const EXPECTED_SHADERS = [_]ShaderSpec{
     // PLE n-gram table gather, gate activation & tree dilated conv add (10 graphs)
