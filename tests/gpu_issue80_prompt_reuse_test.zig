@@ -1515,7 +1515,7 @@ test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn
             const H = 601;
             const talk = try Conversation.init(a, H, 1);
             const hint: qwen4.vtable.CacheHint = .{ .history_len = H };
-            const cold =try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
+            const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
             const trim = model.engine.trim.?;
 
             // Cancelled after its copy, and after it took a kept one; before its first token, and in its answer.
@@ -1846,9 +1846,9 @@ test "#80: turns resume after rounds that accepted drafts" {
                 std.debug.print("[#80 accepted] {s} chunk {d}, turn 3: {d} model parts differ from a cut run, {s} {d:.6}, against a cold run {s} {d:.6}, cut against cold {s} {d:.6}\n", .{
                     @tagName(model.pack), chunk_now, to_cut.model, to_cut.model_worst, to_cut.model_error, to_cold.model_worst, to_cold.model_error, cut_to_cold.model_worst, cut_to_cold.model_error,
                 });
-                // The low bits of a row depend on the length of the step that read it, also without a copy. Steps of more
-                // than 2048 rows agree. With the large chunk both runs have only such steps before the last one, so here
-                // turn 3 has every bit of the run without a copy, also in the logits.
+                // The low bits of a row depend on the length of the step that read it, also without a copy. For
+                // the lengths of the large chunk (copies at 2432 and 4928) turn 3 was measured to have every bit of the run
+                // without a copy, also in the logits. Other lengths can differ: this is no rule for them.
                 if (chunk_now > 512) try testing.expectEqual(@as(usize, 0), to_cut.model);
                 try testing.expect(to_cold.model_error <= 2 * cut_to_cold.model_error);
                 try testing.expectEqualSlices(u32, &quiet3.tokens, &third.tokens);
