@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-owner fail-closed `op_contract` declarations for all `qwen4_model` KGDAG graphs
-//! (covering all 31 production dispatches in `dispatch.zig`, zero hand-made tickets; #90).
+//! (covering all production dispatches in `dispatch.zig`, zero hand-made tickets; #90).
 
 const std = @import("std");
 const qs = @import("quicksilver");
