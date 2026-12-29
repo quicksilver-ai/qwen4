@@ -1516,7 +1516,8 @@ test "GPU E2E: sparse oQ4e lazy MTP pre-draft parity vs plain decode, EOS, cance
     c_warm.waitDone(io);
     try testing.expectEqual(qwen4.engine_entry.Reason.length, c_warm.reason);
     try testing.expectEqual(@as(u32, 0), c_lazy.cached);
-    try testing.expect(c_warm.cached > 2048);
+    // The last 64-row place that is 64 rows before the end of its step, 1536..2048 (`turn_state.copyPoint`).
+    try testing.expectEqual(@as(u32, 1984), c_warm.cached);
     try testing.expectEqualSlices(u32, c_plain.toks[0..16], c_warm.toks[0..16]);
     const lazy2 = qwen4.engine_entry.mtpLazyStatsForTest(eh);
     try testing.expectEqual(lazy1.built - lazy0.built, lazy2.built - lazy1.built);
