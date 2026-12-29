@@ -555,6 +555,59 @@ test "oq4e gdn/attn/lm reference: full attention dense decode (Plan 1 & Plan 2) 
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
+test "oq4e prompt attention gate: reading in place gives the bits of the contiguous gate kernel, every BF16 gate value" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+    const sigtab_gates = turbonax_nax_bf16.sigtab_gates;
+
+    const HQ = 16;
+    const D = 256;
+    const MAX_M = 2048;
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+    const sigtab = try arena.allocTensor(&.{65536}, .bfloat16);
+    sigtab_gates.buildSigtabHostBf16(sigtab.hostSlice(u16).?[0..65536]);
+    const attn_buf = try arena.allocTensor(&.{ 1, HQ, MAX_M, D }, .bfloat16);
+    const q_full_buf = try arena.allocTensor(&.{ MAX_M, HQ * 2 * D }, .bfloat16);
+    const x_buf = try arena.allocTensor(&.{ MAX_M, HQ * D }, .bfloat16);
+    const gate_buf = try arena.allocTensor(&.{ MAX_M, HQ * D }, .bfloat16);
+    const want_buf = try arena.allocTensor(&.{ MAX_M, HQ * D }, .bfloat16);
+    const got_buf = try arena.allocTensor(&.{ MAX_M, HQ * D }, .bfloat16);
+
+    var rng = std.Random.DefaultPrng.init(145);
+    rng.random().bytes(std.mem.sliceAsBytes(attn_buf.hostSlice(u16).?));
+    for (q_full_buf.hostSlice(u16).?, 0..) |*v, i| v.* = @truncate(i *% 40503 +% (i >> 16));
+
+    for ([_]usize{ 17, 64, 65, 511, 513, MAX_M }) |m| {
+        const attn_h = attn_buf.hostSlice(u16).?;
+        const q_full_h = q_full_buf.hostSlice(u16).?;
+        for (0..m) |r| for (0..HQ) |h| {
+            const to = (r * HQ + h) * D;
+            @memcpy(x_buf.hostSlice(u16).?[to..][0..D], attn_h[(h * m + r) * D ..][0..D]);
+            @memcpy(gate_buf.hostSlice(u16).?[to..][0..D], q_full_h[((r * HQ + h) * 2 + 1) * D ..][0..D]);
+        };
+        const rows: i32 = @intCast(m);
+        var attn_out = attn_buf;
+        attn_out.shape[2] = rows;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try sigtab_gates.encodeSigmoidGateMul(ctx.dev, &ctx.pipelines, &enc, .{
+            .x = firstRows(x_buf, rows),
+            .gate = firstRows(gate_buf, rows),
+            .sigtab = sigtab,
+            .y_out = firstRows(want_buf, rows),
+        });
+        try flow.encodeOq4ePromptAttnGate(ctx.dev, &ctx.pipelines, &enc, attn_out, firstRows(q_full_buf, rows), sigtab, firstRows(got_buf, rows));
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const n = m * HQ * D;
+        try std.testing.expectEqualSlices(u16, want_buf.hostSlice(u16).?[0..n], got_buf.hostSlice(u16).?[0..n]);
+    }
+}
+
 test "oq4e gdn/attn/lm reference: Q6-G64 LM head direct F32 matches stock bits, 1 to 16 rows" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

@@ -1202,6 +1202,34 @@ pub fn encodeOq4eGdnDecodeBlock(
     }
 }
 
+/// `out[M, HQ * D] = attn_out * sigmoid(gate)` for a prompt step. Reads `attn_out` as `[1, HQ, M, D]` and the gate from
+/// the second half of each head in `q_full` (`[M, HQ, 2, D]`), both in place.
+pub fn encodeOq4ePromptAttnGate(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    attn_out: qs.Tensor,
+    q_full: qs.Tensor,
+    sigtab: qs.Tensor,
+    out: qs.Tensor,
+) DataflowError!void {
+    const hq: u32 = @intCast(attn_out.shape[1]);
+    const m: u32 = @intCast(attn_out.shape[2]);
+    const hd: u32 = @intCast(attn_out.shape[3]);
+    const gate_len: i32 = @intCast(m * hq * 2 * hd - hd);
+    _ = try turbonax_nax_bf16.sigtab_gates.encodeStridedSigmoidGateMul(dev, pcache, enc, .{
+        .x = attn_out,
+        .gate = try viewAs(try q_full.advanceBytes(@as(usize, hd) * 2), &.{gate_len}, .bfloat16),
+        .sigtab = sigtab,
+        .y_out = out,
+        .meta = .{
+            .shape = .{ 1, m, hq, hd },
+            .x_strides = .{ hq * m * hd, hd, m * hd, 1 },
+            .gate_strides = .{ m * hq * 2 * hd, hq * 2 * hd, 2 * hd, 1 },
+        },
+    });
+}
+
 pub const Oq4eFullAttnPrepScratch = struct {
     q_full: qs.Tensor,
     k_raw: qs.Tensor,
@@ -9027,6 +9055,8 @@ fn encodeBlockFullAttn(
                 m_u32 <= turbonax_qsa.attn_prefill_qkv_prep.MAX_SEQ_LEN and
                 rotary_dim == turbonax_qsa.attn_prefill_qkv_prep.ROPE_DIMS and
                 attn_q_rot != null;
+            // The gate after attention reads the gate half of `attn_q_full` and the `[1, HQ, M, D]` attention output in place.
+            const use_strided_gate = profile.usesOq4eAffine() and weights.sigtab_bf16 != null and !use_joined_qkvi;
 
             var did_prep_idx_q = false;
             var did_prequant_q = false;
@@ -9658,7 +9688,9 @@ fn encodeBlockFullAttn(
                     // Split interleaved [M*HQ, 2, D] -> q_raw [M, HQ, D] and q_gate [M, HQ, D]
                     // concurrently with `idx_qk` tail/query slices.
                     try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, attn_q_full_t, attn_q_raw_t, m_u32 * hq, 2, 0, 1, hd);
-                    try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, attn_q_full_t, attn_q_gate_t, m_u32 * hq, 2, 1, 1, hd);
+                    if (!use_strided_gate) {
+                        try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, attn_q_full_t, attn_q_gate_t, m_u32 * hq, 2, 1, 1, hd);
+                    }
                     if (use_sparse_qsa and !use_tnx_qsa_fast) {
                         if (qsa_q_raw) |qqr| {
                             try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
@@ -10279,21 +10311,9 @@ fn encodeBlockFullAttn(
                 if (fits_oq4e_attn_dec or f.o_proj == .hint8) {
                     try guardSlowFallback(.attn_unfused_gate_oproj, cfg, li, m_u32, active_route, "unfused_gate_mul_oproj");
                 }
-                const attn_mhd_t = attn_mhd.?;
                 const attn_gated_t = attn_gated.?;
-                try qs_ops.ops.copyStrided(dev, pcache.raw, enc, viewMhdFromBhsd(attn_sdpa, m, @intCast(hq), @intCast(hd)), attn_mhd_t);
-                enc.memoryBarrierBuffers();
-
-                const attn_2d = try viewAs(attn_mhd_t, &.{ m, q_tot }, .bfloat16);
-                const gate_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
-                if (profile.usesOq4eAffine() and weights.sigtab_bf16 != null) {
-                    _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache.raw, enc, .{
-                        .x = attn_2d,
-                        .gate = gate_2d,
-                        .sigtab = weights.sigtab_bf16.?,
-                        .y_out = attn_gated_t,
-                        .group_size = 1,
-                    });
+                if (use_strided_gate) {
+                    try encodeOq4ePromptAttnGate(dev, pcache.raw, enc, attn_sdpa, attn_q_full.?, weights.sigtab_bf16.?, attn_gated_t);
                     telemetry.record(.sigtab_gate);
                     enc.memoryBarrierBuffers();
                     var o_cache: linear_dispatch.ActCache = .{};
@@ -10302,6 +10322,12 @@ fn encodeBlockFullAttn(
                         if (f.o_proj == .q4_g64) telemetry.record(.q4_row_inv) else if (f.o_proj == .affine) telemetry.record(.affine_small_m);
                     }
                 } else {
+                    const attn_mhd_t = attn_mhd.?;
+                    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, viewMhdFromBhsd(attn_sdpa, m, @intCast(hq), @intCast(hd)), attn_mhd_t);
+                    enc.memoryBarrierBuffers();
+
+                    const attn_2d = try viewAs(attn_mhd_t, &.{ m, q_tot }, .bfloat16);
+                    const gate_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
                     const attn_sig_g_t = attn_sig_g.?;
                     try qs_ops.ops.sigmoid(dev, pcache.raw, enc, gate_2d, attn_sig_g_t, .mlx);
                     enc.memoryBarrierBuffers();
