@@ -319,6 +319,38 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts 
             .df2_q_len = 8,
             .df2_attn_want = 64,
         });
-        try finishClean("contracts_33_to_41", &cb, &enc);
+        // Contracts 42..43: BF16 uint4 Stage-1 Argmax & TopK (k=1, k=8) on tight odd-vocab (1029) buffers
+        // exercising both the 8-element uint4 main loop and scalar tail.
+        const bf16_logits_odd = try p.t(&.{ 2, 1029 }, .bfloat16);
+        const bf16_mask_odd = try p.t(&.{1029}, .uint8);
+        _ = try d.encodeArgmaxFiniteBf16(dev, pc, &enc, .{
+            .logits = bf16_logits_odd,
+            .part_val = try p.t(&.{ 2, 64 }, .float32),
+            .part_idx = try p.t(&.{ 2, 64 }, .int32),
+            .out_ids = try p.t(&.{2}, .int32),
+            .nonfinite_flag = try p.t(&.{1}, .uint32),
+            .suppress_mask = bf16_mask_odd,
+        });
+        _ = try d.encodeTopKFiniteBf16(dev, pc, &enc, .{
+            .logits = bf16_logits_odd,
+            .part_val = try p.t(&.{ 2, 64 }, .float32),
+            .part_idx = try p.t(&.{ 2, 64 }, .int32),
+            .out_val = try p.t(&.{ 2, 1 }, .float32),
+            .out_idx = try p.t(&.{ 2, 1 }, .int32),
+            .nonfinite_flag = try p.t(&.{1}, .uint32),
+            .k_req = 1,
+            .suppress_mask = bf16_mask_odd,
+        });
+        _ = try d.encodeTopKFiniteBf16(dev, pc, &enc, .{
+            .logits = bf16_logits_odd,
+            .part_val = try p.t(&.{ 2, 64 * 8 }, .float32),
+            .part_idx = try p.t(&.{ 2, 64 * 8 }, .int32),
+            .out_val = try p.t(&.{ 2, 8 }, .float32),
+            .out_idx = try p.t(&.{ 2, 8 }, .int32),
+            .nonfinite_flag = try p.t(&.{1}, .uint32),
+            .k_req = 8,
+            .suppress_mask = bf16_mask_odd,
+        });
+        try finishClean("contracts_33_to_43", &cb, &enc);
     }
 }
