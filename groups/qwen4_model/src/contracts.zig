@@ -106,13 +106,14 @@ const DT_U64 = DTypeSet.only(.uint64);
 const DT_I64 = DTypeSet.only(.int64);
 const DT_MASK = DTypeSet.fromSlice(&.{ .uint8, .bool_ });
 
-// ── 1. PLE Gather (Host & Device, 4 formats each = 8 graphs) ─────────────────
+// ── 1. PLE Gather (Host & Device, 6 formats each = 12 graphs) ────────────────
 
 pub const PleRoute = enum(u8) {
     bf16,
     hint4l_g16,
     hint4xl_g16_m8,
     q4_g32,
+    hint4v2_s16d16,
 };
 
 pub const PleGatherHostArg = enum(u8) { table, toks, params_i64, out };
@@ -161,6 +162,7 @@ pub const PLE_GATHER_HOST_CONTRACT: op_contract.OpContract(PleGatherHostArg, Ple
         .hint4l_g16 = &.{fusion_gen.qwen4_ple_gather_host_hint4l_metal_fn},
         .hint4xl_g16_m8 = &.{fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn},
         .q4_g32 = &.{fusion_gen.qwen4_ple_gather_host_q4_g32_metal_fn},
+        .hint4v2_s16d16 = &.{fusion_gen.qwen4_ple_gather_host_hint4v2_s16d16_metal_fn},
     }),
     .index = indexI64(PleRoute),
     .dims = validatePleGatherHostDims,
@@ -208,6 +210,7 @@ pub const PLE_GATHER_DEVICE_CONTRACT: op_contract.OpContract(PleGatherDeviceArg,
         .hint4l_g16 = &.{fusion_gen.qwen4_ple_gather_dev_hint4l_metal_fn},
         .hint4xl_g16_m8 = &.{fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_fn},
         .q4_g32 = &.{fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_fn},
+        .hint4v2_s16d16 = &.{fusion_gen.qwen4_ple_gather_dev_hint4v2_s16d16_metal_fn},
     }),
     .index = indexI64(PleRoute),
     .dims = validatePleGatherDeviceDims,
@@ -2420,7 +2423,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 57), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 59), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
