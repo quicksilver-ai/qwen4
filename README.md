@@ -46,7 +46,7 @@ The first two commands install `qpk`, the package manager of Quicksilver. The [q
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Two packs are ready to use with version 0.1.0: HINT4L and HINT8. Each one has its own `--variant`. Both need the n-gram table, a third download. A third pack, the [oQ4e pack](#the-oq4e-pack), needs a newer version.
+A pack is a folder with the model weights, the tokenizer and the chat template. Three packs work: HINT4L, HINT8 and the [oQ4e pack](#the-oq4e-pack). Each one has its own `--variant`. HINT4L and HINT8 need the n-gram table, a separate download. The oQ4e pack holds its own table, but it needs newer commits of this package and of `qsrv` than version 0.1.0 has.
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
@@ -70,9 +70,9 @@ hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL --revision c0611f75563f85f
 The pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) has no `tokenizer.json` and no chat template. **It does not work with `qwen4@0.1.0` from [Install](#install).** It needs both of these, and no release has them yet:
 
 - This package at commit [`adcc7423`](https://github.com/quicksilver-ai/qwen4/commit/adcc7423) or newer, which brings the chat template.
-- `qsrv` at Quicksilver commit [`98d814f8`](https://github.com/quicksilver-ai/quicksilver/commit/98d814f8ef93d83b6530b2f899c7808036028e70) or newer, which reads the tokenizer from `tiktoken.model`. To build it, see the [quickserve README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickserve/README.md).
+- `qsrv` at Quicksilver commit [`98d814f8`](https://github.com/quicksilver-ai/quicksilver/commit/98d814f8ef93d83b6530b2f899c7808036028e70) or newer, which reads the tokenizer from `tiktoken.model`.
 
-Until the next release, build this package from a checkout and start the server there, as in [Usage](#usage). The pack holds its own n-gram table, so it is one download:
+With the steps of [Until the first release](#until-the-first-release) you have both. Start the server in `qwen4-serve`. The pack holds its own n-gram table, so it is one download:
 
 ```sh
 hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --revision b2ba2a33a33b9885ec2795ad418bcf54735499d1 \
