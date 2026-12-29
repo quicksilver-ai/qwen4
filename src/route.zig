@@ -503,22 +503,22 @@ pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat) ResolveError!Ac
     };
 }
 
-/// Formats a human-readable diagnostic explaining why `resolveRoute` failed.
+/// The refusal text for a pair that `resolveRoute` refuses: the route, the pack format and what to use instead.
 pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     return switch (pack) {
         .hint8 => switch (requested) {
-            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L pack (use route=hint8 or route=auto)",
-            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L pack (requires GGUF pack)",
+            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L pack (use --variant hint8 or hint4l, or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
-            .hint8 => "qwen4: route=hint8 refused non-HINT8 affine/BF16 pack (use route=oq4e or route=auto)",
-            .rdna_gguf => "qwen4: route=rdna_gguf refused MLX affine/BF16 pack (requires GGUF pack)",
+            .hint8 => "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)",
             else => "qwen4: unexpected route resolution error",
         },
         .rdna_gguf => switch (requested) {
-            .hint8 => "qwen4: route=hint8 refused RDNA GGUF pack (use route=rdna_gguf or route=auto)",
-            .oq4e => "qwen4: route=oq4e refused RDNA GGUF pack (use route=rdna_gguf or route=auto)",
+            .hint8 => "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8 or HINT4L pack)",
+            .oq4e => "qwen4: route=oq4e refused GGUF pack (on an AMD GPU use route=auto; a Mac needs an oQ4e pack)",
             else => "qwen4: unexpected route resolution error",
         },
         .unknown => "qwen4: pack has neither HINT8/HINT4L nor supported affine/BF16 Qwen4 markers",
