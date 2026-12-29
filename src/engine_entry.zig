@@ -13,6 +13,7 @@ const engine_abi = qe_abi.engine_abi;
 const ModelSlot = qe_abi.ModelSlot;
 const lifecycle = @import("qslifecycle");
 const route_mod = @import("route.zig");
+const routes_mod = @import("routes/root.zig");
 const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
@@ -200,6 +201,9 @@ pub const Qwen4EngineRuntime = struct {
     cond: std.Io.Condition = .init,
     queue: std.ArrayListUnmanaged(*QueuedReq) = .empty,
     running_req: ?*QueuedReq = null,
+    active_reqs: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]?*QueuedReq = @splat(null),
+    effective_max_concurrent: u32 = 1,
+    max_waiting_requests: usize = MAX_WAITING_REQUESTS,
     closing: bool = false,
     running_cnt: u32 = 0,
     decode_tps: f64 = 0.0,
@@ -304,13 +308,44 @@ pub const Qwen4EngineRuntime = struct {
         };
     }
 
+    fn isCudaBasaltOpen(o: *const Open) bool {
+        const alloc = std.heap.page_allocator;
+        if (o.options_json.len > 0) {
+            if (route_mod.parseOptionsJson(alloc, o.options_json.slice())) |parsed_const| {
+                var parsed = parsed_const;
+                defer parsed.deinit(alloc);
+                if (parsed.route == .cuda_basalt) return true;
+                if (parsed.route != .auto) return false;
+            } else |_| {}
+        }
+        const cfg_s = o.config_json.slice();
+        if (std.mem.indexOf(u8, cfg_s, "\"cuda_basalt\"") != null) return true;
+        const mdir = o.model_dir.slice();
+        if (mdir.len > 0) {
+            if (pack_fs.ModelPack.open(alloc, mdir)) |pack_const| {
+                var pack = pack_const;
+                defer pack.deinit();
+                if (pack.listBySuffix(alloc, ".basalt")) |names| {
+                    defer pack_fs.freeNames(alloc, names);
+                    if (names.len > 0) return true;
+                } else |_| {}
+            } else |_| {}
+        }
+        return false;
+    }
+
     fn openInSlot(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
         const alloc = std.heap.smp_allocator;
         const requested_conc = o.max_concurrent;
+        const is_cuda_route = isCudaBasaltOpen(o);
         var open_eff = o.*;
-        open_eff.max_concurrent = 1;
+        if (!is_cuda_route) {
+            open_eff.max_concurrent = 1;
+        }
         var minfo: vtable_mod.QsModelInfo = .{};
         const mh = vtable_mod.vtable.open.?(&open_eff, &minfo, out_verdict) orelse return null;
+        const effective_conc: u32 = if (is_cuda_route) @max(minfo.max_concurrent, 1) else 1;
+        const max_waiting: usize = @max(@as(usize, MAX_WAITING_REQUESTS), @as(usize, effective_conc) * 2);
 
         var parsed_opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch {
             vtable_mod.vtable.close.?(mh);
@@ -366,7 +401,7 @@ pub const Qwen4EngineRuntime = struct {
         const caps: Caps = .{
             .logprobs = true,
             .tool_gate = true,
-            .batches = false,
+            .batches = effective_conc > 1,
             .drafts = internal_max_draft > 0,
             .prefix_cache = minfo.hasPrefixCache(),
             .owns_tokenizer = minfo.ownsTokenizer(),
@@ -382,10 +417,12 @@ pub const Qwen4EngineRuntime = struct {
             .internal_max_copy_draft_tokens = internal_max_copy_draft,
             .host = o.host.*,
             .caps = caps,
+            .effective_max_concurrent = effective_conc,
+            .max_waiting_requests = max_waiting,
             .prompt_logits_dump_path = dump_path_opt,
             .copy_trace = copy_trace_enabled,
         };
-        rt.queue.ensureTotalCapacity(alloc, MAX_WAITING_REQUESTS) catch {
+        rt.queue.ensureTotalCapacity(alloc, max_waiting) catch {
             if (rt.prompt_logits_dump_path) |dp| alloc.free(dp);
             vtable_mod.vtable.close.?(mh);
             alloc.destroy(rt);
@@ -402,16 +439,18 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         var startup_bytes = minfo.startup;
-        if (requested_conc > 1) {
+        if (requested_conc > effective_conc) {
             var warn_buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
             const warn_msg = std.fmt.bufPrint(
                 &warn_buf,
-                "qwen4: requested max_concurrent={d}; this engine runs 1 request at a time and queues up to {d}",
-                .{ requested_conc, MAX_WAITING_REQUESTS },
+                "qwen4: requested max_concurrent={d}; this engine runs {d} request(s) at a time and queues up to {d}",
+                .{ requested_conc, effective_conc, max_waiting },
             ) catch "qwen4: this engine runs 1 request at a time and queues up to 16";
             const log_msg = LogMsg.from(1, warn_msg);
             o.host.log(o.host.ctx, &log_msg);
-            startup_bytes = formatSingleStreamStartup(std.mem.sliceTo(&minfo.startup, 0), requested_conc);
+            if (effective_conc == 1) {
+                startup_bytes = formatSingleStreamStartup(std.mem.sliceTo(&minfo.startup, 0), requested_conc);
+            }
         }
 
         out_info.* = .{
@@ -420,7 +459,7 @@ pub const Qwen4EngineRuntime = struct {
             .caps = caps,
             .threading = .own_thread,
             .context_window = minfo.context_window,
-            .max_concurrent = 1,
+            .max_concurrent = effective_conc,
             .embedding_dims = minfo.embedding_dims,
             .name = minfo.name,
             .version = minfo.version,
@@ -433,12 +472,20 @@ pub const Qwen4EngineRuntime = struct {
 
     fn cancelAllLocked(self: *Qwen4EngineRuntime) void {
         if (self.running_req) |req| req.cancelled.store(true, .release);
+        for (self.active_reqs) |opt| {
+            if (opt) |req| req.cancelled.store(true, .release);
+        }
         for (self.queue.items) |req| req.cancelled.store(true, .release);
     }
 
     fn hasActiveIdLocked(self: *const Qwen4EngineRuntime, id: u64) bool {
         if (self.running_req) |req| {
             if (req.id == id) return true;
+        }
+        for (self.active_reqs) |opt| {
+            if (opt) |req| {
+                if (req.id == id) return true;
+            }
         }
         for (self.queue.items) |req| {
             if (req.id == id) return true;
@@ -465,6 +512,9 @@ pub const Qwen4EngineRuntime = struct {
         self.mu.lockUncancelable(io);
         self.closing = true;
         if (self.running_req) |req| req.cancelled.store(true, .release);
+        for (self.active_reqs) |opt| {
+            if (opt) |req| req.cancelled.store(true, .release);
+        }
         var drained = self.drainQueuedLocked();
         self.cond.broadcast(io);
         self.mu.unlock(io);
@@ -594,7 +644,7 @@ pub const Qwen4EngineRuntime = struct {
                 reject_v = Verdict.refuse(.busy, "engine is closing");
             } else if (self.hasActiveIdLocked(id)) {
                 reject_v = Verdict.refuse(.unsupported, "duplicate active request id");
-            } else if (self.queue.items.len >= MAX_WAITING_REQUESTS) {
+            } else if (self.queue.items.len >= self.max_waiting_requests) {
                 reject_v = Verdict.refuse(.busy, "the engine's queue is full");
             } else {
                 self.queue.append(self.allocator, req) catch {
@@ -615,6 +665,11 @@ pub const Qwen4EngineRuntime = struct {
         self.mu.lockUncancelable(io);
         if (self.running_req) |req| {
             if (req.id == id) req.cancelled.store(true, .release);
+        }
+        for (self.active_reqs) |opt| {
+            if (opt) |req| {
+                if (req.id == id) req.cancelled.store(true, .release);
+            }
         }
         for (self.queue.items, 0..) |req, idx| {
             if (req.id == id) {
@@ -3334,8 +3389,507 @@ pub const Qwen4EngineRuntime = struct {
         emitFinished(req.sink, req.id, finish_reason, &stats, Verdict.ok);
     }
 
+    const ActiveCudaReq = struct {
+        req: *QueuedReq,
+        seq: u64,
+        slot: u32,
+        kv_pos: u32,
+        emitted: u32,
+        pending_tok: u32,
+        decode_t0_ns: u64,
+        stats: Stats,
+        tool_gate: ToolGateState,
+        rng: std.Random.DefaultPrng,
+        finish_reason: Reason = .length,
+        verdict: Verdict = Verdict.ok,
+        done: bool = false,
+    };
+
+    fn registerActiveReqLocked(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
+        for (&self.active_reqs) |*opt| {
+            if (opt.* == null) {
+                opt.* = req;
+                self.running_cnt += 1;
+                return;
+            }
+        }
+    }
+
+    fn unregisterActiveReqLocked(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
+        for (&self.active_reqs) |*opt| {
+            if (opt.* == req) {
+                opt.* = null;
+                self.running_cnt -|= 1;
+                return;
+            }
+        }
+    }
+
+    fn runCudaBatchedWorker(self: *Qwen4EngineRuntime) void {
+        const max_conc: usize = @min(@as(usize, self.effective_max_concurrent), routes_mod.cuda.MAX_CONCURRENT_SLOTS);
+        const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
+        const ctx_win: u32 = self.model_info.context_window;
+        const vocab_u: usize = @as(usize, self.model_info.vocab_size);
+
+        var active: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]ActiveCudaReq = undefined;
+        var active_len: usize = 0;
+
+        // Lazily allocated full-logits staging only if a batched request asks for temperature > 0 or logprobs.
+        var logits_batch_buf: []f32 = &.{};
+        defer if (logits_batch_buf.len > 0) self.allocator.free(logits_batch_buf);
+
+        while (true) {
+            // 1. Admit waiting requests whenever free slots exist (wait only when idle).
+            var admitted: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]*QueuedReq = undefined;
+            var n_admit: usize = 0;
+            {
+                self.mu.lockUncancelable(io);
+                while (active_len == 0 and self.queue.items.len == 0 and !self.closing) {
+                    self.cond.waitUncancelable(io, &self.mu);
+                }
+                if (active_len == 0 and self.queue.items.len == 0 and self.closing) {
+                    self.mu.unlock(io);
+                    return;
+                }
+                while (active_len + n_admit < max_conc and self.queue.items.len > 0) {
+                    const req = self.queue.orderedRemove(0);
+                    req.running = true;
+                    self.registerActiveReqLocked(req);
+                    admitted[n_admit] = req;
+                    n_admit += 1;
+                }
+                self.mu.unlock(io);
+            }
+
+            // 2. Prefill each newly admitted request into its own isolated CUDA slot.
+            for (admitted[0..n_admit]) |req| {
+                var stats: Stats = .{};
+                if (req.cancelled.load(.acquire)) {
+                    emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+
+                var seq: u64 = 0;
+                var cached: u32 = 0;
+                var eff_cache = req.cache;
+                const alloc_v = vtable_mod.vtable.alloc_slot.?(
+                    self.model_handle,
+                    req.id,
+                    Span(u32).of(req.prompt),
+                    &eff_cache,
+                    &seq,
+                    &cached,
+                );
+                if (!alloc_v.isOk()) {
+                    emitFinished(req.sink, req.id, .failed, &stats, alloc_v);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+                const slot: u32 = @intCast(seq);
+
+                const t_pf0 = nowNs();
+                var pos: usize = 0;
+                var last_logits: ?[]const f32 = null;
+                var pf_failed: ?Verdict = null;
+                var pf_cancelled = false;
+                while (pos < req.prompt.len) {
+                    if (req.cancelled.load(.acquire)) {
+                        pf_cancelled = true;
+                        break;
+                    }
+                    const end = @min(pos + chunk_sz, req.prompt.len);
+                    const is_last = (end == req.prompt.len);
+                    var row_opt: ?[]const f32 = null;
+                    const pf_v = vtable_mod.prefillSliceAt(
+                        self.model_handle,
+                        slot,
+                        req.prompt[pos..end],
+                        @intCast(pos),
+                        is_last,
+                        null,
+                        &row_opt,
+                    );
+                    if (!pf_v.isOk()) {
+                        pf_failed = pf_v;
+                        break;
+                    }
+                    if (is_last) last_logits = row_opt;
+                    pos = end;
+                }
+                const t_pf1 = nowNs();
+                stats.prefill_ns = t_pf1 -| t_pf0;
+                if (stats.prefill_ns > 0) {
+                    const ptps = @as(f64, @floatFromInt(req.prompt.len)) * 1e9 / @as(f64, @floatFromInt(stats.prefill_ns));
+                    self.mu.lockUncancelable(io);
+                    self.prefill_tps = ptps;
+                    self.mu.unlock(io);
+                }
+
+                if (pf_cancelled or pf_failed != null) {
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, if (pf_cancelled) .cancelled else .failed, &stats, pf_failed orelse Verdict.ok);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+
+                const seed: u64 = if (req.sampling.seed != 0) req.sampling.seed else (req.id ^ 0x9e3779b97f4a7c15);
+                var rng = std.Random.DefaultPrng.init(seed);
+                var tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
+                const tok0 = tg_state.apply(self.sampleNextToken(last_logits, req.sampling, &rng));
+
+                if (req.max_tokens == 0 or self.shouldStopBeforeEmit(req, tok0)) {
+                    const reason: Reason = if (req.max_tokens == 0) .length else .stop;
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, reason, &stats, Verdict.ok);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+
+                var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
+                var lp_arr: [1]Logprob = undefined;
+                var lps_slice: []const Logprob = &.{};
+                if (req.logprobs > 0) {
+                    if (last_logits) |raw| {
+                        const k_top = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
+                        lp_arr[0] = computeLogprob(raw, tok0, top_buf[0..k_top]);
+                        lps_slice = lp_arr[0..1];
+                    }
+                }
+                const emit_act = emitTokens(req.sink, req.id, &.{tok0}, lps_slice);
+                const kv_pos0: u32 = @intCast(req.prompt.len);
+                if (emit_act == .stop or 1 >= req.max_tokens or kv_pos0 >= ctx_win) {
+                    const reason: Reason = if (emit_act == .stop) .cancelled else .length;
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, reason, &stats, Verdict.ok);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+
+                active[active_len] = .{
+                    .req = req,
+                    .seq = seq,
+                    .slot = slot,
+                    .kv_pos = kv_pos0,
+                    .emitted = 1,
+                    .pending_tok = tok0,
+                    .decode_t0_ns = nowNs(),
+                    .stats = stats,
+                    .tool_gate = tg_state,
+                    .rng = rng,
+                };
+                active_len += 1;
+            }
+
+            if (active_len == 0) continue;
+
+            // 3. Step active requests:
+            //    - Solo B=1 on slot 0 with synced MTP -> full CUDA Graph + MTP speculative round
+            //      (automatically re-enabled when concurrent load drains back to B=1, zero sticky downgrade).
+            //    - Multi-slot B=2..16 (or unsynced solo) -> single captured segmented CUDA Graph step.
+            const solo_spec_ok = blk_spec: {
+                if (active_len != 1) break :blk_spec false;
+                const a = &active[0];
+                if (!vtable_mod.canRunCudaSpeculativeSlot(self.model_handle, a.slot)) break :blk_spec false;
+                if (a.req.no_drafts or a.req.sampling.temperature != 0.0 or !noSamplingPenalties(a.req.sampling)) break :blk_spec false;
+                if (a.req.logprobs > 0 or a.tool_gate.isForcing()) break :blk_spec false;
+                const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
+                break :blk_spec d_lim > 0;
+            };
+
+            if (solo_spec_ok) {
+                const a = &active[0];
+                if (a.req.cancelled.load(.acquire)) {
+                    a.finish_reason = .cancelled;
+                    a.done = true;
+                } else {
+                    const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
+                    var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+                    var verify_buf: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                    var n_draft: u32 = 0;
+                    const rv = vtable_mod.runGreedySpeculativeRound(
+                        self.model_handle,
+                        a.slot,
+                        a.pending_tok,
+                        d_lim,
+                        draft_buf[0..d_lim],
+                        verify_buf[0 .. d_lim + 1],
+                        &n_draft,
+                    );
+                    if (!rv.isOk()) {
+                        a.finish_reason = .failed;
+                        a.verdict = rv;
+                        a.done = true;
+                    } else if (n_draft == 0) {
+                        // Fallback single token step
+                        var out_one: [1]u32 = undefined;
+                        const dv = vtable_mod.decodeStepBatchTop1Cuda(self.model_handle, &.{a.slot}, &.{a.pending_tok}, &out_one);
+                        if (!dv.isOk()) {
+                            a.finish_reason = .failed;
+                            a.verdict = dv;
+                            a.done = true;
+                        } else {
+                            a.kv_pos += 1;
+                            a.stats.rounds += 1;
+                            const tok = a.tool_gate.apply(out_one[0]);
+                            if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                a.finish_reason = .stop;
+                                a.done = true;
+                            } else {
+                                const act = emitTokens(a.req.sink, a.req.id, &.{tok}, &.{});
+                                a.emitted += 1;
+                                a.pending_tok = tok;
+                                if (act == .stop) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                    a.finish_reason = .length;
+                                    a.done = true;
+                                }
+                            }
+                        }
+                    } else {
+                        a.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, "mtp");
+                        a.stats.rounds += 1;
+                        a.stats.drafted += n_draft;
+                        var accepted: u32 = 0;
+                        var emit_buf: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                        var emit_len: usize = 0;
+                        var hit_eos = false;
+                        var hit_think_end = false;
+                        while (accepted < n_draft) : (accepted += 1) {
+                            const vtok = verify_buf[accepted];
+                            if (self.shouldStopBeforeEmit(a.req, vtok)) {
+                                hit_eos = true;
+                                break;
+                            }
+                            emit_buf[emit_len] = vtok;
+                            emit_len += 1;
+                            if (a.tool_gate.waitingForThinkEnd() and vtok == a.tool_gate.think_end) {
+                                a.tool_gate.triggered = true;
+                                hit_think_end = true;
+                                break;
+                            }
+                            if (vtok != draft_buf[accepted]) break;
+                            if (a.emitted + @as(u32, @intCast(emit_len)) >= a.req.max_tokens) break;
+                        }
+                        if (!hit_eos and !hit_think_end and accepted == n_draft and a.emitted + @as(u32, @intCast(emit_len)) < a.req.max_tokens) {
+                            const bonus = verify_buf[n_draft];
+                            if (self.shouldStopBeforeEmit(a.req, bonus)) {
+                                hit_eos = true;
+                            } else {
+                                emit_buf[emit_len] = bonus;
+                                emit_len += 1;
+                                if (a.tool_gate.waitingForThinkEnd() and bonus == a.tool_gate.think_end) {
+                                    a.tool_gate.triggered = true;
+                                }
+                            }
+                        }
+                        const commit_acc: u32 = if (emit_len > 0) @intCast(emit_len - 1) else 0;
+                        a.stats.accepted += @min(commit_acc, n_draft);
+                        var ver_toks: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                        ver_toks[0] = a.pending_tok;
+                        for (0..commit_acc) |di| ver_toks[1 + di] = draft_buf[di];
+                        const cv = vtable_mod.commitSpeculative(self.model_handle, a.slot, commit_acc, ver_toks[0 .. commit_acc + 1]);
+                        if (!cv.isOk()) {
+                            a.finish_reason = .failed;
+                            a.verdict = cv;
+                            a.done = true;
+                        } else {
+                            a.kv_pos += commit_acc + 1;
+                            if (emit_len > 0) {
+                                const act = emitTokens(a.req.sink, a.req.id, emit_buf[0..emit_len], &.{});
+                                a.emitted += @intCast(emit_len);
+                                a.pending_tok = emit_buf[emit_len - 1];
+                                if (act == .stop) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                }
+                            }
+                            if (!a.done) {
+                                if (hit_eos) {
+                                    a.finish_reason = .stop;
+                                    a.done = true;
+                                } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                    a.finish_reason = .length;
+                                    a.done = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Multi-slot batched step (`B = 1..16`)
+                var need_full_logits = false;
+                var slot_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                var seq_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u64 = undefined;
+                var in_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                for (active[0..active_len], 0..) |*a, i| {
+                    slot_buf[i] = a.slot;
+                    seq_buf[i] = a.seq;
+                    in_tok_buf[i] = a.pending_tok;
+                    if (a.req.sampling.temperature > 0.0 or !noSamplingPenalties(a.req.sampling) or a.req.logprobs > 0) {
+                        need_full_logits = true;
+                    }
+                }
+
+                if (!need_full_logits) {
+                    var next_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                    const dv = vtable_mod.decodeStepBatchTop1Cuda(
+                        self.model_handle,
+                        slot_buf[0..active_len],
+                        in_tok_buf[0..active_len],
+                        next_tok_buf[0..active_len],
+                    );
+                    if (!dv.isOk()) {
+                        for (active[0..active_len]) |*a| {
+                            a.finish_reason = .failed;
+                            a.verdict = dv;
+                            a.done = true;
+                        }
+                    } else {
+                        for (active[0..active_len], 0..) |*a, i| {
+                            a.kv_pos += 1;
+                            a.stats.rounds += 1;
+                            if (a.req.cancelled.load(.acquire)) {
+                                a.finish_reason = .cancelled;
+                                a.done = true;
+                                continue;
+                            }
+                            const tok = a.tool_gate.apply(next_tok_buf[i]);
+                            if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                a.finish_reason = .stop;
+                                a.done = true;
+                                continue;
+                            }
+                            const act = emitTokens(a.req.sink, a.req.id, &.{tok}, &.{});
+                            a.emitted += 1;
+                            a.pending_tok = tok;
+                            if (act == .stop) {
+                                a.finish_reason = .cancelled;
+                                a.done = true;
+                            } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                a.finish_reason = .length;
+                                a.done = true;
+                            }
+                        }
+                    }
+                } else {
+                    const need_floats = active_len * vocab_u;
+                    if (logits_batch_buf.len < need_floats) {
+                        const grown = self.allocator.realloc(logits_batch_buf, need_floats) catch {
+                            for (active[0..active_len]) |*a| {
+                                a.finish_reason = .failed;
+                                a.verdict = Verdict.refuse(.failed, "out of memory");
+                                a.done = true;
+                            }
+                            continue;
+                        };
+                        logits_batch_buf = grown;
+                    }
+                    var out_len: usize = 0;
+                    const dv = vtable_mod.vtable.decode_step.?(
+                        self.model_handle,
+                        Span(u64).of(seq_buf[0..active_len]),
+                        Span(u32).of(in_tok_buf[0..active_len]),
+                        logits_batch_buf.ptr,
+                        logits_batch_buf.len,
+                        &out_len,
+                    );
+                    if (!dv.isOk()) {
+                        for (active[0..active_len]) |*a| {
+                            a.finish_reason = .failed;
+                            a.verdict = dv;
+                            a.done = true;
+                        }
+                    } else {
+                        for (active[0..active_len], 0..) |*a, i| {
+                            a.kv_pos += 1;
+                            a.stats.rounds += 1;
+                            if (a.req.cancelled.load(.acquire)) {
+                                a.finish_reason = .cancelled;
+                                a.done = true;
+                                continue;
+                            }
+                            const row = logits_batch_buf[i * vocab_u .. (i + 1) * vocab_u];
+                            const tok = a.tool_gate.apply(self.sampleNextToken(row, a.req.sampling, &a.rng));
+                            if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                a.finish_reason = .stop;
+                                a.done = true;
+                                continue;
+                            }
+                            var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
+                            var lp_arr: [1]Logprob = undefined;
+                            var lps_slice: []const Logprob = &.{};
+                            if (a.req.logprobs > 0) {
+                                const k_top = @min(@as(usize, a.req.logprobs), MAX_TOP_LOGPROBS);
+                                lp_arr[0] = computeLogprob(row, tok, top_buf[0..k_top]);
+                                lps_slice = lp_arr[0..1];
+                            }
+                            const act = emitTokens(a.req.sink, a.req.id, &.{tok}, lps_slice);
+                            a.emitted += 1;
+                            a.pending_tok = tok;
+                            if (act == .stop) {
+                                a.finish_reason = .cancelled;
+                                a.done = true;
+                            } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                a.finish_reason = .length;
+                                a.done = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Retire completed/cancelled slots cleanly without disturbing active peers.
+            var write_idx: usize = 0;
+            for (0..active_len) |i| {
+                const a = &active[i];
+                if (a.done or a.req.cancelled.load(.acquire)) {
+                    if (!a.done) a.finish_reason = .cancelled;
+                    a.stats.decode_ns = nowNs() -| a.decode_t0_ns;
+                    if (a.emitted > 1 and a.stats.decode_ns > 0) {
+                        const dtps = @as(f64, @floatFromInt(a.emitted - 1)) * 1e9 / @as(f64, @floatFromInt(a.stats.decode_ns));
+                        self.mu.lockUncancelable(io);
+                        self.decode_tps = dtps;
+                        self.mu.unlock(io);
+                    }
+                    vtable_mod.vtable.free_slot.?(self.model_handle, a.seq, 0, a.req.cache.key);
+                    emitFinished(a.req.sink, a.req.id, a.finish_reason, &a.stats, a.verdict);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(a.req);
+                    self.mu.unlock(io);
+                    self.freeReq(a.req);
+                } else {
+                    if (write_idx != i) active[write_idx] = a.*;
+                    write_idx += 1;
+                }
+            }
+            active_len = write_idx;
+        }
+    }
+
     fn workerMain(self: *Qwen4EngineRuntime) void {
         self.worker_tid.store(@intCast(std.Thread.getCurrentId()), .release);
+        if (self.effective_max_concurrent > 1 and vtable_mod.supportsCudaBatchedServe(self.model_handle)) {
+            self.runCudaBatchedWorker();
+            return;
+        }
         while (true) {
             self.mu.lockUncancelable(io);
             while (self.queue.items.len == 0 and !self.closing) {
@@ -3444,7 +3998,9 @@ fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     var open_eff = o.*;
-    open_eff.max_concurrent = 1;
+    if (!Qwen4EngineRuntime.isCudaBasaltOpen(o)) {
+        open_eff.max_concurrent = 1;
+    }
     return vtable_mod.vtable.load_bytes.?(&open_eff, bytes);
 }
 

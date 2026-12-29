@@ -132,13 +132,25 @@ const AtomicQuad = struct {
     }
 };
 
-/// Single-slot CUDA SM120 runtime wrapper owned by `Handle` when `active_route == .cuda_basalt`.
+/// Multi-slot (`B = 1..16`) CUDA SM120/SM121 runtime wrapper owned by `Handle` when
+/// `active_route == .cuda_basalt`. Slot 0 owns the proven solo CUDA Graph + MTP speculative
+/// fast path; slots `0..max_slots-1` hold strictly isolated GDN/QSA/PLE state and execute
+/// together via captured segmented CUDA Graphs (`batch_graphs[B - 1]`).
+const CudaSlotMeta = struct {
+    pos: u32 = 0,
+    prompt_accum: std.ArrayListUnmanaged(i32) = .empty,
+    mtp_synced: bool = false,
+    dirty: bool = false,
+};
+
 const CudaGpu = if (has_cuda_runtime) struct {
     alloc: std.mem.Allocator,
     exec: cuda_exec.CudaExecutor,
     mtp: ?cuda_mtp.MtpDrafter = null,
     memory: memory_plan.MemoryPlan,
-    pos: u32 = 0,
+    max_slots: u32,
+    slots: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]CudaSlotMeta = @splat(.{}),
+    // Slot-0 MTP speculative state (automatically re-enabled when solo on slot 0)
     last_round_root_pos: u32 = 0,
     pending_window_tokens: [cuda_exec.MAX_VERIFY_T]i32 = @splat(0),
     pending_verify_out: [cuda_exec.MAX_VERIFY_T]i32 = @splat(0),
@@ -150,7 +162,6 @@ const CudaGpu = if (has_cuda_runtime) struct {
     last_draft_probs: [cuda_exec.MAX_VERIFY_T - 1]f32 = @splat(0),
     last_draft_count: usize = 0,
     cum: cuda_mtp.DraftCumAdapt = .{},
-    prompt_accum: std.ArrayListUnmanaged(i32) = .empty,
     logits_scratch: []f32,
 
     fn findBasaltFile(alloc: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
@@ -220,15 +231,19 @@ const CudaGpu = if (has_cuda_runtime) struct {
         cubin_dir: []const u8,
         cfg: config_mod.Config,
         ctx_win: u32,
+        max_concurrent: u32,
         memory_budget: u64,
     ) !CudaGpu {
-        const memory = try routes_mod.cuda.buildMemoryPlan(cfg, ctx_win, cfg.num_nextn_predict_layers > 0);
+        const conc: u32 = @max(max_concurrent, 1);
+        if (conc > routes_mod.cuda.MAX_CONCURRENT_SLOTS) return error.InvalidConcurrency;
+        const memory = try routes_mod.cuda.buildMemoryPlan(cfg, ctx_win, conc, cfg.num_nextn_predict_layers > 0);
         if (!memory.fits(memory_budget)) return error.MemoryBudgetExceeded;
 
-        var exec = try cuda_exec.CudaExecutor.init(alloc, basalt_path, cubin_dir, ctx_win);
+        var exec = try cuda_exec.CudaExecutor.initWithSlots(alloc, basalt_path, cubin_dir, ctx_win, conc);
         errdefer exec.deinit();
         try exec.warmPrefill();
         try exec.warmVerifyWindows();
+        if (conc > 1) try exec.warmBatchSizes(conc);
 
         var mtp: ?cuda_mtp.MtpDrafter = null;
         errdefer if (mtp) |*m| m.deinit();
@@ -247,29 +262,45 @@ const CudaGpu = if (has_cuda_runtime) struct {
             .exec = exec,
             .mtp = mtp,
             .memory = memory,
+            .max_slots = conc,
             .logits_scratch = logits_scratch,
         };
     }
 
     fn deinit(self: *CudaGpu) void {
-        self.prompt_accum.deinit(self.alloc);
+        for (&self.slots) |*s| s.prompt_accum.deinit(self.alloc);
         self.alloc.free(self.logits_scratch);
         if (self.mtp) |*m| m.deinit();
         self.exec.deinit();
     }
 
-    fn resetSlot(self: *CudaGpu) !void {
-        try self.exec.reset();
-        if (self.mtp) |*m| try m.reset();
-        self.pos = 0;
-        self.last_round_root_pos = 0;
-        self.pending_window_len = 0;
-        self.last_commit_t = 0;
-        self.last_commit_pos = 0;
-        self.last_commit_accepted = 0;
-        self.last_draft_count = 0;
-        self.cum.reset();
-        self.prompt_accum.clearRetainingCapacity();
+    fn resetSlot(self: *CudaGpu, slot: u32) !void {
+        if (slot >= self.max_slots) return error.InvalidSlot;
+        const sm = &self.slots[slot];
+        const had_state = sm.dirty or sm.pos != 0;
+        if (had_state) {
+            try self.exec.resetSlot(slot);
+            sm.dirty = false;
+        }
+        sm.pos = 0;
+        sm.prompt_accum.clearRetainingCapacity();
+        sm.mtp_synced = false;
+        if (slot == 0) {
+            if (had_state or self.last_commit_t != 0 or self.pending_window_len != 0) {
+                if (self.mtp) |*m| try m.reset();
+            }
+            self.last_round_root_pos = 0;
+            self.pending_window_len = 0;
+            self.last_commit_t = 0;
+            self.last_commit_pos = 0;
+            self.last_commit_accepted = 0;
+            self.last_draft_count = 0;
+            self.cum.reset();
+        }
+    }
+
+    fn slotPos(self: *const CudaGpu, slot: u32) ?u32 {
+        return if (slot < self.max_slots) self.slots[slot].pos else null;
     }
 
     fn maxDraftTokens(self: *const CudaGpu) u32 {
@@ -281,7 +312,8 @@ const CudaGpu = if (has_cuda_runtime) struct {
     }
 } else struct {
     memory: memory_plan.MemoryPlan,
-    pos: u32 = 0,
+    max_slots: u32 = 1,
+    slots: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]CudaSlotMeta = @splat(.{}),
     mtp: ?void = null,
 
     fn findBasaltFile(alloc: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
@@ -298,12 +330,15 @@ const CudaGpu = if (has_cuda_runtime) struct {
         return null;
     }
 
-    fn init(_: std.mem.Allocator, _: []const u8, _: []const u8, _: config_mod.Config, _: u32, _: u64) error{ UnsupportedBackend, MemoryBudgetExceeded }!@This() {
+    fn init(_: std.mem.Allocator, _: []const u8, _: []const u8, _: config_mod.Config, _: u32, _: u32, _: u64) error{ UnsupportedBackend, MemoryBudgetExceeded, InvalidConcurrency }!@This() {
         return error.UnsupportedBackend;
     }
 
     fn deinit(_: *@This()) void {}
-    fn resetSlot(_: *@This()) !void {}
+    fn resetSlot(_: *@This(), _: u32) !void {}
+    fn slotPos(self: *const @This(), slot: u32) ?u32 {
+        return if (slot < self.max_slots) self.slots[slot].pos else null;
+    }
     fn maxDraftTokens(_: *const @This()) u32 {
         return 0;
     }
@@ -520,14 +555,14 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         };
         if (conc > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
-            return Verdict.refuse(.unsupported, "qwen4 cuda_basalt max_concurrent exceeds 1");
+            return Verdict.refuse(.unsupported, "qwen4 cuda_basalt max_concurrent exceeds 16");
         }
         const basalt_path = CudaGpu.findBasaltFile(alloc, model_dir) catch |err| {
             return verdictFromOpenError(err, &refusal);
         };
         if (basalt_path) |bp| {
             defer alloc.free(bp);
-            const plan = routes_mod.cuda.buildMemoryPlan(cfg, ctx_win, cfg.num_nextn_predict_layers > 0) catch |err| {
+            const plan = routes_mod.cuda.buildMemoryPlan(cfg, ctx_win, conc, cfg.num_nextn_predict_layers > 0) catch |err| {
                 return verdictFromOpenError(err, &refusal);
             };
             bytes.* = plan.loadBytes();
@@ -685,7 +720,7 @@ fn verdictFromSlotError(err: engine_mod.SlotError) Verdict {
 fn executorSlotPos(h: *const Handle, slot: u32) ?u32 {
     if (h.gpu) |*g| return if (slot < g.slot_states.len) g.slot_states[slot].kv_pos else null;
     if (h.rdna_gpu) |*r| return if (slot < r.slots.len) r.slots[slot].pos else null;
-    if (h.cuda_gpu) |*c| return if (slot == 0) c.pos else null;
+    if (h.cuda_gpu) |*c| return c.slotPos(slot);
     return null;
 }
 
@@ -997,7 +1032,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
 
     if (handle.engine.active_route == .cuda_basalt) {
         if (handle.engine.slots.len > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
-            out_verdict.* = Verdict.refuse(.unsupported, "qwen4 cuda_basalt max_concurrent exceeds 1");
+            out_verdict.* = Verdict.refuse(.unsupported, "qwen4 cuda_basalt max_concurrent exceeds 16");
             return error.InvalidConcurrency;
         }
         const basalt_opt = CudaGpu.findBasaltFile(alloc, o.model_dir.slice()) catch |err| {
@@ -1032,6 +1067,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                     cd,
                     handle.engine.cfg,
                     handle.engine.context_window,
+                    @intCast(handle.engine.slots.len),
                     o.memory_budget,
                 ) catch |err| {
                     var msg_buf: [320]u8 = undefined;
@@ -1269,7 +1305,7 @@ fn cAllocSlot(
         };
     }
     if (h.cuda_gpu) |*c| {
-        c.resetSlot() catch |err| {
+        c.resetSlot(slot) catch |err| {
             h.engine.freeSlot(slot) catch {};
             h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));
@@ -1285,7 +1321,7 @@ fn cAllocSlot(
 fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
     const slot = slotFromSeq(seq) orelse return;
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (h.cuda_gpu) |*c| c.resetSlot() catch {};
+    if (h.cuda_gpu) |*c| c.resetSlot(slot) catch {};
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| {
         g.discardPendingPlainGreedyForSlot(slot);
@@ -1329,7 +1365,7 @@ fn cRewindSlot(model: *anyopaque, seq: u64, new_len: u32) callconv(.c) Verdict {
         },
         .full_reset => {
             if (h.cuda_gpu) |*c| {
-                c.resetSlot() catch |err| {
+                c.resetSlot(slot) catch |err| {
                     return Verdict.named(.failed, @errorName(err));
                 };
             }
@@ -1421,45 +1457,61 @@ pub fn prefillSliceAt(
 
     if (comptime has_cuda_runtime) {
         if (h.cuda_gpu) |*c| {
-            c.prompt_accum.ensureUnusedCapacity(c.alloc, tokens.len) catch return Verdict.refuse(.failed, "out of memory");
-            for (tokens) |t| c.prompt_accum.appendAssumeCapacity(@intCast(t));
+            if (slot >= c.max_slots) return Verdict.refuse(.failed, "invalid qwen4 cuda slot");
+            const sm = &c.slots[slot];
+            sm.prompt_accum.ensureUnusedCapacity(c.alloc, tokens.len) catch return Verdict.refuse(.failed, "out of memory");
+            for (tokens) |t| sm.prompt_accum.appendAssumeCapacity(@intCast(t));
             if (!is_last_chunk) {
-                // Accumulate across host prefill chunks; `prefillPromptWithMtp` chunks internally
-                // in `CHUNK_MAX` blocks and feeds every chunk's hidden states into the MTP drafter.
-                c.pos = pos_offset + delta;
+                // Accumulate across host prefill chunks; `prefillPromptWithMtpSlot` / `prefillTokensSlot`
+                // chunks internally in `CHUNK_MAX` blocks strictly into `slot`'s state.
+                sm.pos = pos_offset + delta;
             } else {
-                const full_prompt = c.prompt_accum.items;
-                if (c.mtp) |*m| {
+                sm.dirty = true;
+                const full_prompt = sm.prompt_accum.items;
+                const use_mtp = (slot == 0 and c.mtp != null);
+                if (use_mtp) {
+                    const m = &c.mtp.?;
                     m.beginRequest(full_prompt) catch |err| return Verdict.named(.failed, @errorName(err));
                     if (full_prompt.len > 1) {
-                        // `prefillPromptWithMtp` prefills `full_prompt[0 .. len - 1]` and feeds
-                        // next tokens `full_prompt[1 .. len]` into `m` across internal chunks.
-                        c.exec.prefillPromptWithMtp(full_prompt, 0, m) catch |err| {
-                            std.log.err("qwen4 cuda prefill+mtp failed: {s}", .{@errorName(err)});
+                        c.exec.prefillPromptWithMtpSlot(slot, full_prompt, 0, m) catch |err| {
+                            std.log.err("qwen4 cuda prefill+mtp failed (slot={d}): {s}", .{ slot, @errorName(err) });
                             h.publishSnapshots();
                             return Verdict.named(.failed, @errorName(err));
                         };
                     }
                 } else if (full_prompt.len > 1) {
-                    c.exec.prefillTokens(full_prompt[0 .. full_prompt.len - 1], 0) catch |err| {
-                        std.log.err("qwen4 cuda prefill failed: {s}", .{@errorName(err)});
+                    c.exec.prefillTokensSlot(slot, full_prompt[0 .. full_prompt.len - 1], 0) catch |err| {
+                        std.log.err("qwen4 cuda prefill failed (slot={d}): {s}", .{ slot, @errorName(err) });
                         h.publishSnapshots();
                         return Verdict.named(.failed, @errorName(err));
                     };
                 }
                 const last_pos: i32 = @intCast(full_prompt.len - 1);
                 const last_tok = full_prompt[full_prompt.len - 1];
-                const next_tok = c.exec.stepToken(last_tok, last_pos) catch |err| {
-                    std.log.err("qwen4 cuda final prompt token failed: {s}", .{@errorName(err)});
-                    h.publishSnapshots();
-                    return Verdict.named(.failed, @errorName(err));
-                };
-                c.pos = @intCast(full_prompt.len);
-                c.last_commit_t = 1;
-                c.last_commit_pos = @intCast(last_pos);
-                c.last_commit_accepted = 0;
-                // MTP catch-up pairs `R[last_pos]` with its predicted next token (`next_tok`).
-                c.last_commit_tokens[0] = next_tok;
+                var next_tok: i32 = 0;
+                if (slot == 0) {
+                    next_tok = c.exec.stepToken(last_tok, last_pos) catch |err| {
+                        std.log.err("qwen4 cuda final prompt token failed (slot=0): {s}", .{@errorName(err)});
+                        h.publishSnapshots();
+                        return Verdict.named(.failed, @errorName(err));
+                    };
+                    c.last_commit_t = 1;
+                    c.last_commit_pos = @intCast(last_pos);
+                    c.last_commit_accepted = 0;
+                    // MTP catch-up pairs `R[last_pos]` with its predicted next token (`next_tok`).
+                    c.last_commit_tokens[0] = next_tok;
+                    sm.mtp_synced = use_mtp;
+                } else {
+                    var out_arr: [1]i32 = undefined;
+                    c.exec.decodeBatchSlots(&.{slot}, &.{last_tok}, &.{last_pos}, &out_arr, null) catch |err| {
+                        std.log.err("qwen4 cuda final prompt token failed (slot={d}): {s}", .{ slot, @errorName(err) });
+                        h.publishSnapshots();
+                        return Verdict.named(.failed, @errorName(err));
+                    };
+                    next_tok = out_arr[0];
+                    sm.mtp_synced = false;
+                }
+                sm.pos = @intCast(full_prompt.len);
                 @memset(c.logits_scratch, -1.0e9);
                 if (next_tok >= 0 and @as(usize, @intCast(next_tok)) < c.logits_scratch.len) {
                     c.logits_scratch[@intCast(next_tok)] = 0.0;
@@ -1680,18 +1732,25 @@ pub fn decodeStepSlice(
     }
     if (comptime has_cuda_runtime) {
         if (h.cuda_gpu) |*c| {
-            const cur_pos: i32 = @intCast(c.pos);
+            if (slot >= c.max_slots) return Verdict.refuse(.failed, "invalid qwen4 cuda slot");
+            const sm = &c.slots[slot];
+            sm.dirty = true;
+            const cur_pos: i32 = @intCast(sm.pos);
             const tok_i32: i32 = @intCast(token);
-            const next_tok = c.exec.stepToken(tok_i32, cur_pos) catch |err| {
-                std.log.err("qwen4 cuda decode_step failed: {s}", .{@errorName(err)});
+            var out_arr: [1]i32 = undefined;
+            c.exec.decodeBatchSlots(&.{slot}, &.{tok_i32}, &.{cur_pos}, &out_arr, null) catch |err| {
+                std.log.err("qwen4 cuda decode_step failed (slot={d}): {s}", .{ slot, @errorName(err) });
                 h.publishSnapshots();
                 return Verdict.named(.failed, @errorName(err));
             };
-            c.pos += 1;
-            c.last_commit_t = 1;
-            c.last_commit_pos = @intCast(cur_pos);
-            c.last_commit_accepted = 0;
-            c.last_commit_tokens[0] = next_tok;
+            const next_tok = out_arr[0];
+            sm.pos += 1;
+            if (slot == 0) {
+                c.last_commit_t = 1;
+                c.last_commit_pos = @intCast(cur_pos);
+                c.last_commit_accepted = 0;
+                c.last_commit_tokens[0] = next_tok;
+            }
             @memset(c.logits_scratch, -1.0e9);
             if (next_tok >= 0 and @as(usize, @intCast(next_tok)) < c.logits_scratch.len) {
                 c.logits_scratch[@intCast(next_tok)] = 0.0;
@@ -1771,6 +1830,51 @@ fn cDecodeStep(
             if (exec_pos != h.engine.slots[sl].seq_len) {
                 return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
             }
+        }
+    }
+    if (comptime has_cuda_runtime) {
+        if (h.cuda_gpu) |*c| {
+            if (seqs.len > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
+                return Verdict.refuse(.failed, "cuda decode_step batch exceeds B=16");
+            }
+            var slot_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+            var tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]i32 = undefined;
+            var pos_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]i32 = undefined;
+            var out_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]i32 = undefined;
+            for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
+                const sl = slotFromSeq(sq).?;
+                slot_buf[i] = sl;
+                tok_buf[i] = @intCast(tok);
+                pos_buf[i] = @intCast(c.slots[sl].pos);
+                c.slots[sl].dirty = true;
+                h.engine.beginStep(sl, null, 1) catch |err| return verdictFromSlotError(err);
+            }
+            c.exec.decodeBatchSlots(
+                slot_buf[0..seqs.len],
+                tok_buf[0..seqs.len],
+                pos_buf[0..seqs.len],
+                out_tok_buf[0..seqs.len],
+                out_logits[0..need],
+            ) catch |err| {
+                std.log.err("qwen4 cuda cDecodeStep failed (B={d}): {s}", .{ seqs.len, @errorName(err) });
+                h.publishSnapshots();
+                return Verdict.named(.failed, @errorName(err));
+            };
+            for (slot_buf[0..seqs.len]) |sl| {
+                c.slots[sl].pos += 1;
+                if (seqs.len == 1 and sl == 0) {
+                    c.last_commit_t = 1;
+                    c.last_commit_pos = @intCast(pos_buf[0]);
+                    c.last_commit_accepted = 0;
+                    c.last_commit_tokens[0] = out_tok_buf[0];
+                } else {
+                    c.slots[sl].mtp_synced = false;
+                }
+                _ = h.engine.commitStep(sl, 1) catch |err| return verdictFromSlotError(err);
+            }
+            out_logits_len.* = need;
+            h.publishSnapshots();
+            return Verdict.ok;
         }
     }
     if (h.rdna_gpu) |*r| {
@@ -2249,19 +2353,26 @@ pub fn decodeStepTopK(
             if (k_req != 1) {
                 return Verdict.refuse(.unsupported, "qwen4 cuda_basalt currently supports greedy Top-K=1 only");
             }
+            if (slot >= c.max_slots) return Verdict.refuse(.failed, "invalid qwen4 cuda slot");
             h.engine.beginStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
-            const cur_pos: i32 = @intCast(c.pos);
+            const sm = &c.slots[slot];
+            sm.dirty = true;
+            const cur_pos: i32 = @intCast(sm.pos);
             const tok_i32: i32 = @intCast(token);
-            const next_tok = c.exec.stepToken(tok_i32, cur_pos) catch |err| {
-                std.log.err("qwen4 cuda decodeStepTopK failed: {s}", .{@errorName(err)});
+            var out_arr: [1]i32 = undefined;
+            c.exec.decodeBatchSlots(&.{slot}, &.{tok_i32}, &.{cur_pos}, &out_arr, null) catch |err| {
+                std.log.err("qwen4 cuda decodeStepTopK failed (slot={d}): {s}", .{ slot, @errorName(err) });
                 h.publishSnapshots();
                 return Verdict.named(.failed, @errorName(err));
             };
-            c.pos += 1;
-            c.last_commit_t = 1;
-            c.last_commit_pos = @intCast(cur_pos);
-            c.last_commit_accepted = 0;
-            c.last_commit_tokens[0] = next_tok;
+            const next_tok = out_arr[0];
+            sm.pos += 1;
+            if (slot == 0) {
+                c.last_commit_t = 1;
+                c.last_commit_pos = @intCast(cur_pos);
+                c.last_commit_accepted = 0;
+                c.last_commit_tokens[0] = next_tok;
+            }
             out_ids[0] = next_tok;
             out_vals[0] = 0.0;
             _ = h.engine.commitStep(slot, 1) catch |err| {
@@ -2386,6 +2497,94 @@ pub fn discardPlainGreedyPending(model: *anyopaque, slot: u32) void {
     if (h.gpu) |*g| g.discardPendingPlainGreedyForSlot(slot);
 }
 
+/// True when `model` is a multi-slot (`max_concurrent > 1`) live CUDA SM120/SM121 executor
+/// capable of running `decodeStepBatchTop1Cuda` (`B = 1..16`).
+pub fn supportsCudaBatchedServe(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.cuda_gpu != null and h.engine.active_route == .cuda_basalt and h.engine.slots.len > 1;
+}
+
+/// True when `slot` on a CUDA executor is synced with the slot-0 MTP drafter (automatically
+/// re-enabled whenever a solo request prefills on slot 0 — zero sticky downgrade).
+pub fn canRunCudaSpeculativeSlot(model: *anyopaque, slot: u32) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (comptime has_cuda_runtime) {
+        if (h.cuda_gpu) |*c| {
+            return slot == 0 and c.mtp != null and c.slots[0].mtp_synced and c.last_commit_t > 0;
+        }
+    }
+    return false;
+}
+
+/// Fast greedy batched decode (`B = 1..16`) for live CUDA continuous batching in `engine_entry.zig`.
+/// Uses the screened `i8p_screen` + `i8p_rows` + `sampler_greedy_cluster` CUDA Graph path with
+/// zero `[B, 248320]` D2H logits copy.
+pub fn decodeStepBatchTop1Cuda(
+    model: *anyopaque,
+    slots: []const u32,
+    tokens: []const u32,
+    out_next_tokens: []u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slots.len == 0 or slots.len != tokens.len or out_next_tokens.len < slots.len) {
+        return Verdict.refuse(.failed, "decodeStepBatchTop1Cuda length mismatch");
+    }
+    if (slots.len > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
+        return Verdict.refuse(.failed, "decodeStepBatchTop1Cuda batch exceeds B=16");
+    }
+    for (slots, 0..) |sl, idx| {
+        h.engine.checkStep(sl, null, 1) catch |err| return verdictFromSlotError(err);
+        for (slots[0..idx]) |prev_sl| {
+            if (prev_sl == sl) return Verdict.refuse(.failed, "decodeStepBatchTop1Cuda duplicate slot");
+        }
+        if (executorSlotPos(h, sl)) |exec_pos| {
+            if (exec_pos != h.engine.slots[sl].seq_len) {
+                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+            }
+        }
+    }
+    if (comptime has_cuda_runtime) {
+        if (h.cuda_gpu) |*c| {
+            var tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]i32 = undefined;
+            var pos_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]i32 = undefined;
+            var out_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]i32 = undefined;
+            for (slots, tokens, 0..) |sl, tok, i| {
+                tok_buf[i] = @intCast(tok);
+                pos_buf[i] = @intCast(c.slots[sl].pos);
+                c.slots[sl].dirty = true;
+                h.engine.beginStep(sl, null, 1) catch |err| return verdictFromSlotError(err);
+            }
+            c.exec.decodeBatchSlots(
+                slots,
+                tok_buf[0..slots.len],
+                pos_buf[0..slots.len],
+                out_tok_buf[0..slots.len],
+                null,
+            ) catch |err| {
+                std.log.err("qwen4 cuda decodeStepBatchTop1Cuda failed (B={d}): {s}", .{ slots.len, @errorName(err) });
+                h.publishSnapshots();
+                return Verdict.named(.failed, @errorName(err));
+            };
+            for (slots, 0..) |sl, i| {
+                c.slots[sl].pos += 1;
+                if (slots.len == 1 and sl == 0) {
+                    c.last_commit_t = 1;
+                    c.last_commit_pos = @intCast(pos_buf[0]);
+                    c.last_commit_accepted = 0;
+                    c.last_commit_tokens[0] = out_tok_buf[0];
+                } else {
+                    c.slots[sl].mtp_synced = false;
+                }
+                out_next_tokens[i] = @intCast(@max(out_tok_buf[i], 0));
+                _ = h.engine.commitStep(sl, 1) catch |err| return verdictFromSlotError(err);
+            }
+            h.publishSnapshots();
+            return Verdict.ok;
+        }
+    }
+    return Verdict.refuse(.unsupported, "cuda gpu executor not bound");
+}
+
 /// 1-CB chained greedy speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`).
 /// Strictly READ-ONLY on live slot state; caller follows with `commitSpeculative` / `commitSpeculativeTree`.
 pub fn runGreedySpeculativeRound(
@@ -2406,7 +2605,7 @@ pub fn runGreedySpeculativeRound(
                 return Verdict.ok;
             };
             const cap = @min(max_draft, c.maxDraftTokens());
-            if (cap == 0 or c.last_commit_t == 0 or out_draft_tokens.len < cap or out_verify_argmax.len < cap + 1) {
+            if (slot != 0 or !c.slots[0].mtp_synced or cap == 0 or c.last_commit_t == 0 or out_draft_tokens.len < cap or out_verify_argmax.len < cap + 1) {
                 out_n_draft.* = 0;
                 return Verdict.ok;
             }
@@ -2433,9 +2632,9 @@ pub fn runGreedySpeculativeRound(
                 out_draft_tokens[i] = @intCast(draft_i32[i]);
             }
             c.pending_window_len = win_len;
-            c.last_round_root_pos = c.pos;
+            c.last_round_root_pos = c.slots[0].pos;
             var verify_out: [cuda_exec.MAX_VERIFY_T]i32 = @splat(0);
-            c.exec.verifyWindow(c.pending_window_tokens[0..win_len], @intCast(c.pos), verify_out[0..win_len]) catch |err| {
+            c.exec.verifyWindow(c.pending_window_tokens[0..win_len], @intCast(c.slots[0].pos), verify_out[0..win_len]) catch |err| {
                 std.log.err("qwen4 cuda verifyWindow failed: {s}", .{@errorName(err)});
                 h.publishSnapshots();
                 return Verdict.named(.failed, @errorName(err));
@@ -2508,7 +2707,7 @@ pub fn commitSpeculative(
     h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     if (comptime has_cuda_runtime) {
         if (h.cuda_gpu) |*c| {
-            if (delta == 0 or delta > c.pending_window_len) {
+            if (slot != 0 or delta == 0 or delta > c.pending_window_len) {
                 return Verdict.refuse(.failed, "qwen4 cuda commitSpeculative accepted count exceeds verified window");
             }
             h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
@@ -2523,7 +2722,7 @@ pub fn commitSpeculative(
             c.last_commit_accepted = accepted;
             // MTP catch-up pairs `R[pos + i]` with its predicted next token (`verify_out[i]`).
             c.last_commit_tokens = c.pending_verify_out;
-            c.pos = c.last_round_root_pos + delta;
+            c.slots[0].pos = c.last_round_root_pos + delta;
             c.pending_window_len = 0;
             _ = h.engine.commitStep(slot, delta) catch |err| {
                 h.publishSnapshots();
@@ -3534,7 +3733,7 @@ test "vtable: supportsPromptLogprobs and prefillAllLogitsSlice fail closed witho
     try testing.expectEqual(Verdict.Code.failed, v_empty.code);
 }
 
-test "vtable: cuda_basalt clamps prefill_chunk to MAX_PREFILL_CHUNK, refuses max_concurrent > 1, and isolates Top-K predicates" {
+test "vtable: cuda_basalt clamps prefill_chunk, supports max_concurrent 1..16, refuses 17, and isolates Top-K predicates" {
     const testing = std.testing;
     const cuda_cfg =
         \\{"model_type":"qwen4_moe","cuda_basalt":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
@@ -3568,19 +3767,44 @@ test "vtable: cuda_basalt clamps prefill_chunk to MAX_PREFILL_CHUNK, refuses max
     defer vt.close.?(mh);
     try testing.expect(verdict.isOk());
     try testing.expectEqual(routes_mod.cuda.MAX_PREFILL_CHUNK, info.prefill_chunk_size);
+    try testing.expectEqual(@as(u32, 1), info.max_concurrent);
     try testing.expect(!supportsGpuTopK(mh));
     try testing.expect(!supportsGpuTopKFor(true, false, .cuda_basalt));
     try testing.expect(!supportsGpuTopKTreeFor(true, false, .cuda_basalt));
 
-    // 2. max_concurrent > 1 is refused fail-closed on cuda_basalt.
-    var oa_conc = oa;
-    oa_conc.max_concurrent = 2;
+    // 2. max_concurrent = 16 succeeds and allocates 16 independent slots.
+    var oa_b16 = oa;
+    oa_b16.max_concurrent = routes_mod.cuda.MAX_CONCURRENT_SLOTS;
+    var info_b16: QsModelInfo = .{};
+    var v_b16: Verdict = .{};
+    const mh16 = vt.open.?(&oa_b16, &info_b16, &v_b16) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh16);
+    try testing.expect(v_b16.isOk());
+    try testing.expectEqual(@as(u32, 16), info_b16.max_concurrent);
+
+    var slots: [16]u64 = undefined;
+    for (0..16) |i| {
+        var cached: u32 = 0;
+        const av = vt.alloc_slot.?(mh16, @intCast(i + 1), .{}, &.{}, &slots[i], &cached);
+        try testing.expect(av.isOk());
+    }
+    var extra_slot: u64 = 0;
+    var extra_cached: u32 = 0;
+    try testing.expectEqual(Verdict.Code.busy, vt.alloc_slot.?(mh16, 17, .{}, &.{}, &extra_slot, &extra_cached).code);
+    for (slots) |s| vt.free_slot.?(mh16, s, 0, 0);
+
+    // 3. max_concurrent = 17 is refused fail-closed on cuda_basalt (both open and load_bytes).
+    var oa_bad = oa;
+    oa_bad.max_concurrent = routes_mod.cuda.MAX_CONCURRENT_SLOTS + 1;
     var bad_info: QsModelInfo = .{};
     var bad_v: Verdict = .{};
-    try testing.expect(vt.open.?(&oa_conc, &bad_info, &bad_v) == null);
+    try testing.expect(vt.open.?(&oa_bad, &bad_info, &bad_v) == null);
     try testing.expectEqual(Verdict.Code.unsupported, bad_v.code);
 
-    // 3. load_bytes returns sizeUnknown (.failed) when no .basalt file is present.
+    var bad_bytes: u64 = 0;
+    try testing.expectEqual(Verdict.Code.unsupported, vt.load_bytes.?(&oa_bad, &bad_bytes).code);
+
+    // 4. load_bytes returns sizeUnknown (.failed) when no .basalt file is present.
     var bytes: u64 = 0;
     const lb_v = vt.load_bytes.?(&oa, &bytes);
     try testing.expectEqual(Verdict.Code.failed, lb_v.code);

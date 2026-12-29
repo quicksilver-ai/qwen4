@@ -869,7 +869,7 @@ pub const PrefillState = struct {
         errdefer ple_emb_buf.deinit();
         const ple_emb_host = ple_emb_buf.sliceAs(f32, CHUNK_MAX * N_EMBD).?;
 
-        const sms: i32 = if (exec.dev.info.gpu_core_count > 0) @intCast(exec.dev.info.gpu_core_count) else 170;
+        const sms: i32 = @intCast(exec.sm_count);
 
         return .{
             .gpa = gpa,
@@ -1324,11 +1324,11 @@ pub const PrefillState = struct {
         }
     }
 
-    fn encodePleBatch(self: *const PrefillState, exec: *ce_mod.CudaExecutor, ce: PrefillEnc, T: usize) !void {
+    fn encodePleBatch(self: *const PrefillState, exec: *ce_mod.CudaExecutor, ce: PrefillEnc, T: usize, slot: usize) !void {
         try self.encodeRWiden(ce, T * HC_DIM);
 
         const pa = &exec.ple_addrs;
-        const ple_hist = try cuda.bufferDeviceAddress(exec.ple_hist_buf);
+        const ple_hist = exec.slot_states[slot].ple_hist_base;
         const sb_max: usize = 1024;
         const gate_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(N_EMBD)));
         const ylo_zero: u64 = 0;
@@ -1413,8 +1413,9 @@ pub const PrefillState = struct {
         ce: PrefillEnc,
         la: *const ce_mod.LayerAddrs,
         T: usize,
+        slot: usize,
     ) !void {
-        const gdn_base = try cuda.bufferDeviceAddress(exec.gdn_state_buf);
+        const gdn_base = exec.slot_states[slot].gdn_base;
         const state_addr = gdn_base + @as(u64, la.gdn_idx) * GDN_STATE_BYTES;
         const hist_addr = state_addr + GDN_S * GDN_ZV * @sizeOf(f32);
         const qkv_addr = self.ptr(self.o.gdn_qkv);
@@ -1564,8 +1565,9 @@ pub const PrefillState = struct {
         la: *const ce_mod.LayerAddrs,
         T: usize,
         pos0: usize,
+        slot: usize,
     ) !void {
-        const st = &exec.qsa_states[la.qsa_idx];
+        const st = &exec.slot_states[slot].qsa_states[la.qsa_idx];
         const page_table = try cuda.bufferDeviceAddress(exec.qsa_page_table_buf);
         const Qfb = self.ptr(self.o.qsa_Qfb);
         const qb = self.ptr(self.o.qsa_qb);
@@ -1876,10 +1878,14 @@ pub const PrefillState = struct {
     // ------------------------------------------------------------------------
 
     pub fn prefillTokens(self: *PrefillState, exec: *ce_mod.CudaExecutor, tokens: []const i32, pos0_start: usize) !void {
+        try self.prefillTokensSlot(exec, 0, tokens, pos0_start);
+    }
+
+    pub fn prefillTokensSlot(self: *PrefillState, exec: *ce_mod.CudaExecutor, slot: usize, tokens: []const i32, pos0_start: usize) !void {
         var offset: usize = 0;
         while (offset < tokens.len) {
             const chunk_len = @min(CHUNK_MAX, tokens.len - offset);
-            try self.prefillChunk(exec, tokens[offset .. offset + chunk_len], pos0_start + offset, false);
+            try self.prefillChunkSlot(exec, slot, tokens[offset .. offset + chunk_len], pos0_start + offset, false);
             offset += chunk_len;
         }
     }
@@ -1889,12 +1895,18 @@ pub const PrefillState = struct {
     }
 
     pub fn prefillChunk(self: *PrefillState, exec: *ce_mod.CudaExecutor, tokens: []const i32, pos0: usize, widen_r: bool) !void {
+        try self.prefillChunkSlot(exec, 0, tokens, pos0, widen_r);
+    }
+
+    pub fn prefillChunkSlot(self: *PrefillState, exec: *ce_mod.CudaExecutor, slot: usize, tokens: []const i32, pos0: usize, widen_r: bool) !void {
         const T = tokens.len;
         if (T == 0) return;
+        if (slot >= exec.slot_states.len) return error.InvalidShape;
         if (T > CHUNK_MAX or pos0 + T > exec.max_cells) return error.InvalidShape;
         const ticket = try validatePrefillContract(self.buf.raw, self.buf.len);
 
         // 1. Prepare host QSA step records, token IDs, and PLE n-gram row indices.
+        const st_slot = &exec.slot_states[slot];
         for (0..T) |t| {
             const tok = tokens[t];
             self.tok_host[t] = tok;
@@ -1906,8 +1918,8 @@ pub const PrefillState = struct {
             self.steps_host[t * 4 + 1] = n_kv;
             self.steps_host[t * 4 + 2] = n_bid;
             self.steps_host[t * 4 + 3] = width;
-            self.ple_rows_host[t] = ce_mod.computePleRows(tok, exec.prev_tokens, exec.pack.ple);
-            exec.prev_tokens = .{ exec.prev_tokens[1], tok };
+            self.ple_rows_host[t] = ce_mod.computePleRows(tok, st_slot.prev_tokens, exec.pack.ple);
+            st_slot.prev_tokens = .{ st_slot.prev_tokens[1], tok };
         }
 
         // Parallelize PLE IQ4_NL table gather across CPU threads into page-locked `ple_emb_host`.
@@ -2011,7 +2023,7 @@ pub const PrefillState = struct {
 
             // Layer 1 PLE block
             if (l == 1) {
-                try self.encodePleBatch(exec, ce, T);
+                try self.encodePleBatch(exec, ce, T, slot);
                 normed = false;
             }
 
@@ -2032,7 +2044,7 @@ pub const PrefillState = struct {
             );
 
             if (!la.is_qsa) {
-                try self.encodeGdnHalf(exec, ce, la, T);
+                try self.encodeGdnHalf(exec, ce, la, T, slot);
             } else {
                 // Zero qsa_rq_count on GPU inside the same CommandBuffer (zero host sync!).
                 const rq_cnt_addr = self.ptr(self.o.qsa_rq_count);
@@ -2046,7 +2058,7 @@ pub const PrefillState = struct {
                     rq_cnt_addr,
                     @intCast(T),
                 );
-                try self.encodeQsaHalfNoZero(exec, ce, la, T, pos0);
+                try self.encodeQsaHalfNoZero(exec, ce, la, T, pos0, slot);
             }
 
             // Fused HC write (attn) + HC read (ffn)

@@ -15,8 +15,8 @@ const types = @import("../types.zig");
 const qwen4_cuda = @import("qwen4_cuda");
 
 pub const MAX_PREFILL_CHUNK: u32 = 2560;
-pub const MAX_DECODE_BATCH: u32 = 8;
-pub const MAX_CONCURRENT_SLOTS: u32 = 1;
+pub const MAX_DECODE_BATCH: u32 = 16;
+pub const MAX_CONCURRENT_SLOTS: u32 = 16;
 pub const EMB_HOT_ROWS: u32 = 8192;
 pub const QSA_POOL_STRIDE: u32 = 4;
 pub const MAX_QSA_SPARSE_BUDGET: u32 = 2048;
@@ -102,6 +102,7 @@ pub fn isSupportedGeometry(cfg: config.Config) bool {
 
 pub const CudaMemoryBreakdown = struct {
     weights_vram_bytes: u64,
+    per_slot_vram_bytes: u64,
     slot_state_vram_bytes: u64,
     decode_scratch_vram_bytes: u64,
     prefill_scratch_vram_bytes: u64,
@@ -113,15 +114,26 @@ pub const CudaMemoryBreakdown = struct {
 };
 
 /// Single-owner upfront discrete-GPU byte plan for `CudaExecutor` + `PrefillState` + `MtpDrafter`.
-/// Matches the verified RTX 5090 layout (~20.64 GiB VRAM + ~11.70 GiB host RAM at 32K context):
-/// - VRAM weights: 16.88 GiB NVFP4 experts + 1.32 GiB `dense_i8` + 486 MiB `head_i8`
-///   + 337 MiB `hc_fp8` + 124 MiB `dense` + 17 MiB hot Q8_0 embeddings (8,192 rows).
-/// - VRAM state: 10 QSA layers INT8 KV + indexer pool + 30 GDN recurrent states + 9-slot PLE conv.
-/// - VRAM scratch: decode verify workspace + overlaid 373 MiB `PrefillState.buf`.
-/// - VRAM drafter: MTP dense + Q2_0 experts + draft_kv (zero extra prefill scratch).
-/// - Host memory: 515 MiB pinned full Q8_0 `token_embd` + 10.73 GiB `MAP_POPULATE` IQ4_NL PLE.
-pub fn computeCudaMemoryBreakdown(cfg: config.Config, context_window: u32, include_mtp: bool) CudaMemoryBreakdown {
+/// Matches exact allocations in `cuda_executor.zig`, `cuda_prefill.zig`, and `cuda_mtp.zig`:
+/// - VRAM weights (~19.14 GiB shared): 16.875 GiB NVFP4 experts + 1.323 GiB `dense_i8` + 486 MiB
+///   `head_i8` + 337 MiB `hc_fp8` + 124 MiB `dense` + 17 MiB hot Q8_0 embeddings (8,192 rows).
+/// - VRAM per-slot state (multiplied by `max_concurrent` in `1..=16`):
+///   10 QSA layers (INT8 K/V + FP16 scales + F32 pooled indexer + block_pos + tail/dead)
+///   + 30 GDN layers (`2,195,456` B/layer = `62.81 MiB`/slot)
+///   + 9-slot PLE conv history (`294,912` B = `0.28 MiB`/slot).
+///   Totals: `248.3 MiB`/slot @ 16K, `433.4 MiB`/slot @ 32K, `1,544.4 MiB`/slot @ 128K.
+/// - VRAM scratch (shared): decode/batch workspace (`96 MiB` solo / `128 MiB` batched)
+///   + overlaid `373 MiB` `PrefillState.buf`.
+/// - VRAM drafter (shared, solo/slot-0): MTP dense + Q2_0 experts + 1-layer INT8 KV + scratch.
+/// - Host memory (shared): 515 MiB pinned full Q8_0 `token_embd` + 10.73 GiB `MAP_POPULATE` PLE.
+pub fn computeCudaMemoryBreakdown(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+) CudaMemoryBreakdown {
     const ctx: u64 = @max(context_window, 1);
+    const slots: u64 = @max(max_concurrent, 1);
     const n_full: u64 = 10;
     const n_gdn: u64 = 30;
     const expert_blob: u64 = 1_769_488;
@@ -130,22 +142,40 @@ pub fn computeCudaMemoryBreakdown(cfg: config.Config, context_window: u32, inclu
     const emb_hot_bytes: u64 = @as(u64, EMB_HOT_ROWS) * ((@as(u64, cfg.hidden_size) / 32) * 34);
     const weights_vram = alignUp(experts_bytes + dense_bytes + emb_hot_bytes, 4096);
 
-    // Per-layer INT8 KV (K+V = 2 * 2 * 256 bytes/tok + FP16/BF16 scales) + indexer K + blocks.
-    const kv_per_layer = alignUp(ctx * (2 * 2 * 256 + 2 * 2 * 4) + ctx * 128 * 2 + ((ctx + 3) / 4) * 128 * 2, 4096);
-    const gdn_per_layer: u64 = 2_195_456 * (1 + MAX_DECODE_BATCH);
-    const ple_state: u64 = alignUp(9 * 4 * @as(u64, cfg.hidden_size) * 4, 4096);
-    const slot_state_vram = alignUp(n_full * kv_per_layer + n_gdn * gdn_per_layer + ple_state, 4096);
+    // Exact per-slot QSA INT8 KV + indexer state matching `CudaExecutor.init`.
+    const n_pages: u64 = (ctx + 3) / 4;
+    const max_blocks: u64 = ctx / 4 + 2;
+    const kv_q_bytes = alignUp(n_pages * 2 * 4 * 256, 256);
+    const kv_s_bytes = alignUp(n_pages * 2 * 4 * 4 * 2, 256);
+    const idx_tail_bytes = alignUp(3 * 128 * 4, 256);
+    const idx_dead_bytes = alignUp(128 * 4, 256);
+    const idx_pooled_bytes = alignUp(max_blocks * 128 * 4, 256);
+    const idx_bpos_bytes = alignUp(max_blocks * 4, 256);
+    const qsa_layer_stride = kv_q_bytes * 2 + kv_s_bytes * 2 + idx_tail_bytes + idx_dead_bytes + idx_pooled_bytes + idx_bpos_bytes;
+    const gdn_slot_bytes: u64 = n_gdn * 2_195_456;
+    const ple_slot_bytes: u64 = alignUp(9 * 4 * @as(u64, cfg.hidden_size) * 4, 4096);
+    const per_slot_vram = alignUp(n_full * qsa_layer_stride + gdn_slot_bytes + ple_slot_bytes, 4096);
+    const page_table_vram = alignUp(n_pages * 4, 4096);
+    const slot_state_vram = alignUp(slots * per_slot_vram + page_table_vram, 4096);
 
-    const decode_scratch_vram: u64 = 96 << 20;
+    // Shared decode/batch workspace (`work_buf` sized for MAX_BATCH_B=16 + batch seg tables).
+    const decode_scratch_vram: u64 = if (slots > 1) (128 << 20) else (96 << 20);
     // Overlaid `PrefillState.buf` (373 MiB after `o.R` half-overlap and `moe_Dm` overlay).
     const prefill_scratch_vram: u64 = 373 << 20;
-    const mtp_vram: u64 = if (include_mtp) alignUp(43_940_864 + 226_492_416 + (32 << 20), 4096) else 0;
+    const mtp_kv_vram: u64 = kv_q_bytes * 2 + kv_s_bytes * 2;
+    const mtp_cap: u64 = @max(@as(u64, 8192), alignUp(ctx, 64));
+    const mtp_attn_scratch: u64 = ((mtp_cap + 63) / 64) * 16 * (256 + 2) * 4;
+    const mtp_vram: u64 = if (include_mtp)
+        alignUp(43_940_864 + 226_492_416 + mtp_kv_vram + mtp_attn_scratch + (24 << 20), 4096)
+    else
+        0;
 
     const full_emb_host: u64 = alignUp(@as(u64, cfg.vocab_size) * ((@as(u64, cfg.hidden_size) / 32) * 34), 4096);
     const ple_host: u64 = if (cfg.has_ple) 11_520_258_048 else 0;
 
     return .{
         .weights_vram_bytes = weights_vram,
+        .per_slot_vram_bytes = per_slot_vram,
         .slot_state_vram_bytes = slot_state_vram,
         .decode_scratch_vram_bytes = decode_scratch_vram,
         .prefill_scratch_vram_bytes = prefill_scratch_vram,
@@ -157,8 +187,16 @@ pub fn computeCudaMemoryBreakdown(cfg: config.Config, context_window: u32, inclu
     };
 }
 
-pub fn buildMemoryPlan(cfg: config.Config, context_window: u32, include_mtp: bool) memory_plan.Error!memory_plan.MemoryPlan {
-    const bd = computeCudaMemoryBreakdown(cfg, context_window, include_mtp);
+pub fn buildMemoryPlan(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+) memory_plan.Error!memory_plan.MemoryPlan {
+    if (max_concurrent == 0 or max_concurrent > MAX_CONCURRENT_SLOTS) {
+        return error.SizeOverflow;
+    }
+    const bd = computeCudaMemoryBreakdown(cfg, context_window, max_concurrent, include_mtp);
     // Discrete GPU (`shared_memory = false`): VRAM parts count toward GPU budget; pinned emb/PLE are host.
     var plan = try memory_plan.MemoryPlan.init(4096, false);
     try plan.add(.weights, bd.weights_vram_bytes);
@@ -245,10 +283,23 @@ test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, binds SM120 graphs, a
     try std.testing.expectEqual(@as(u32, 30), sum.gdn_layers);
     try std.testing.expectEqual(@as(usize, 6), sum.turbonax_groups.len);
 
-    // Discrete MemoryPlan stays under 24 GiB VRAM for 32K context with MTP enabled.
-    const plan = try buildMemoryPlan(cfg, 32768, true);
-    try std.testing.expect(plan.loadBytes() > (19 << 30));
-    try std.testing.expect(plan.loadBytes() < (24 << 30));
+    // Discrete MemoryPlan stays under 21 GiB VRAM for B=1 @ 32K, under 28 GiB for B=16 @ 32K (RTX 5090),
+    // and under 46 GiB for B=16 @ 128K (RTX PRO 6000 / DGX Spark GB10).
+    const plan_b1 = try buildMemoryPlan(cfg, 32768, 1, true);
+    try std.testing.expect(plan_b1.loadBytes() > (19 << 30));
+    try std.testing.expect(plan_b1.loadBytes() < (21 << 30));
+
+    const plan_b16_32k = try buildMemoryPlan(cfg, 32768, 16, true);
+    try std.testing.expect(plan_b16_32k.loadBytes() > plan_b1.loadBytes());
+    try std.testing.expect(plan_b16_32k.loadBytes() < (28 << 30));
+
+    const plan_b16_128k = try buildMemoryPlan(cfg, 131072, 16, true);
+    try std.testing.expect(plan_b16_128k.loadBytes() > (42 << 30));
+    try std.testing.expect(plan_b16_128k.loadBytes() < (46 << 30));
+
+    // Concurrency bounds fail closed.
+    try std.testing.expectError(error.SizeOverflow, buildMemoryPlan(cfg, 32768, 0, true));
+    try std.testing.expectError(error.SizeOverflow, buildMemoryPlan(cfg, 32768, MAX_CONCURRENT_SLOTS + 1, true));
 
     // Fail-closed refusals
     var wrong_pack = cfg;
