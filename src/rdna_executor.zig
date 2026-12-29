@@ -3235,11 +3235,13 @@ pub const RdnaExecutor = struct {
             self.resetSlot(slot) catch {};
             return null;
         };
+        var tmp_v = [_]f32{0};
+        var tmp_i = [_]i32{0};
         for (0..5) |rep| {
-            const one_s = [_]u32{slot};
-            const one_t = [_]u32{@intCast(5 + rep)};
             const t0 = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
-            self.decodeStep(&one_s, &one_t) catch {
+            // Measure the real served plain-decode path (`decodeStepTopK`, 4 KiB readback),
+            // not `decodeStep` (993 KiB full-vocab readback, which adds ~33 ms over discrete PCIe BAR).
+            self.decodeStepTopK(slot, @intCast(5 + rep), 1, &tmp_v, &tmp_i) catch {
                 self.resetSlot(slot) catch {};
                 return null;
             };
