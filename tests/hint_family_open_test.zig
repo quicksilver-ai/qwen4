@@ -103,7 +103,8 @@ const Pack = struct {
                 const k = e.shape[1];
                 const matrix = e.name[0 .. e.name.len - ".weight".len];
                 try l.add("{s}", .{e.name}, "U8", &.{ n, k * bits / 8 });
-                try l.add("{s}.mscales", .{matrix}, "U8", &.{ k / 256 * format.selectorBytes(), n });
+                // By row, as in the experts (`-RM-V2` in the name of the layout).
+                try l.add("{s}.mscales", .{matrix}, "U8", &.{ n, k / 256 * format.selectorBytes() });
             } else {
                 try l.items.append(a, e);
             }
@@ -177,6 +178,7 @@ const Hint8E4P4 = struct {
     fn tableName(expert: Format) []const u8 {
         return switch (expert) {
             .hint5 => "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
+            .hint6 => "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs",
             else => unreachable, // not published yet
         };
     }
@@ -393,16 +395,17 @@ test "HINT family: the published HINT8-E4-P4 opens, with its engram table in the
     try testing.expectEqual(qwen4.config.Hint8ExpertFormat.hint4v2_s16d16, plan.resolved_cfg.hint8.expert_format);
     try testing.expect(plan.memory.bytes(.ple_table) >= hash.total_rows * 76);
 
-    // HINT8-E5-P4 as it was built for its release: the same pack and table with HINT5 experts.
-    const expert: Format = .hint5;
-    const config_json = try Hint8E4P4.config(a, expert);
-    const other = try Hint8E4P4.entries(a, expert);
-    try testing.expectEqual(@as(usize, Hint8E4P4.TENSORS), other.len);
-    try model.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
-    try writeTensors(a, io, model, other, std.mem.sliceAsBytes(values));
-    const answer = try Answers.ofFolder(a, model_dir, config_json);
-    errdefer answer.show("HINT8-E5-P4", .{});
-    try testing.expect(if (served(.hint8, expert)) answer.accepted() else answer.refusedNaming(&.{expert.name()}));
+    // HINT8-E5-P4 and HINT8-E6-P4 as they were built for their release: the same pack and table with other experts.
+    for ([_]Format{ .hint5, .hint6 }) |expert| {
+        const config_json = try Hint8E4P4.config(a, expert);
+        const other = try Hint8E4P4.entries(a, expert);
+        try testing.expectEqual(@as(usize, Hint8E4P4.TENSORS), other.len);
+        try model.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
+        try writeTensors(a, io, model, other, std.mem.sliceAsBytes(values));
+        const answer = try Answers.ofFolder(a, model_dir, config_json);
+        errdefer answer.show("the pack with {s} experts", .{expert.name()});
+        try testing.expect(if (served(.hint8, expert)) answer.accepted() else answer.refusedNaming(&.{expert.name()}));
+    }
 }
 
 test "HINT family: config.json and the weights must name the same format" {
