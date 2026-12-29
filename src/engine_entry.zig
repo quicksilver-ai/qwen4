@@ -350,11 +350,12 @@ pub const Qwen4EngineRuntime = struct {
         // traffic) so request #1 incurs zero TTFT calibration latency.
         if (internal_max_draft > 0 and
             (vtable_mod.activeDrafterKind(mh) orelse .mtp) == .mtp and
-            !vtable_mod.usesDFlash2SelectorTree(mh))
+            !vtable_mod.usesDFlash2SelectorTree(mh) and
+            vtable_mod.usesMtpRoundSession(mh))
         {
             vtable_mod.calibrateMtpRounds(mh, 0);
         }
-        if (internal_max_draft > 0) {
+        if (internal_max_draft > 0 and vtable_mod.usesMtpRoundSession(mh)) {
             if (vtable_mod.activeDrafterKind(mh)) |kind| {
                 if (draftsOffReason(kind, vtable_mod.usesDFlash2SelectorTree(mh), vtable_mod.usesCachedPle(mh), vtable_mod.mtpRoundLadderAt(mh, 0) != null)) |why| {
                     const log_msg = LogMsg.from(1, why);
@@ -1948,10 +1949,10 @@ pub const Qwen4EngineRuntime = struct {
 
                     const eos_i32: []const i32 = @ptrCast(req.eos);
 
-                    // Single-owner `quickdraft.RoundSession` for linear MTP rounds: uses the measured
+                    // Single-owner `quickdraft.RoundSession` for linear MTP rounds on Metal: uses the measured
                     // `RoundLadder` + empirical per-position acceptance to choose `.plain`, `.copy(k)`
                     // (via `CopyRule.mtp_lookup` up to `copy_max_drafts`), or `.draft(k)` (up to `native_block`).
-                    const use_round_session = (drafter_kind == .mtp and !has_df2_tree);
+                    const use_round_session = (drafter_kind == .mtp and !has_df2_tree and vtable_mod.usesMtpRoundSession(self.model_handle));
                     const effective_copy_max = @max(self.internal_max_draft_tokens, self.internal_max_copy_draft_tokens);
                     var round_sess_opt: ?spec_decode.quickdraft.RoundSession = if (use_round_session)
                         spec_decode.quickdraft.RoundSession.init(self.allocator, .{
@@ -2747,6 +2748,7 @@ pub const Qwen4EngineRuntime = struct {
                             forced_toks.items.len == 0;
                         const can_fuse_mtp = (drafter_kind == .mtp) and
                             !use_selector_tree and
+                            vtable_mod.supportsFusedMtpCommitDraft(self.model_handle) and
                             !verdict.stopped_on_eos and
                             !tg_state.isForcing() and
                             next_d_lim > 0 and

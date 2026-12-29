@@ -13,4 +13,6 @@ serve:
   max_concurrent: 1
   engine_options:
     route: cuda_basalt
-    prefill_chunk: 4096
+    prefill_chunk: 2560
+  defaults:
+    temperature: 0.0

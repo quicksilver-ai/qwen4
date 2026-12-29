@@ -18,15 +18,15 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: main 1e9d4397, batches 45 to 53.
+        // One quicksilver for this package and turbonax: feat/cuda-graphs f829ba8393 (CUDA graphs + Linux NVIDIA quickdevice probe).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/1e9d439784088b7ee88e47744dca4bb70a496734.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM-B7BQP_mV_c08gGWAh3SU4ZmYTE3GXJfSMrn1sl",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/f829ba83932f5f0bfac76992e8ffe78a764231b7.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM1QVJwORq8RlMJyrjKKssnjR8IsUi2qYtPDfD75Z",
         },
-        // turbonax main f0160d26, batch 22: #270, #271, #272 (HC L2 kernels of 3 and 6 rows), #275 (quicksilver pin).
+        // turbonax feat/cuda-graphs-pin 60aca5cd (Batch 22 aligned to quicksilver f829ba8393).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/f0160d26a56a42fb17e11cd0a66ed8f1843e184a.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxIf_qAEyQkrD_53fTrL261BxROFZqfIA4xV98PbV",
+            .url = "https://github.com/davidtai/turbonax/archive/60aca5cdc375ece724750809e616df047b7a346f.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxLb_qAE6im7ui9_4OXuB2ScpIqKLZ_EVpCoDagYp",
         },
     },
 }

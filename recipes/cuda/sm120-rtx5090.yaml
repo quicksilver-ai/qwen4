@@ -7,8 +7,8 @@ target:
   vendor: nvidia
   os: linux
   arch: x86_64
+  device_id: nvidia-rtx-5090
   gpu_family: sm_120
-  memory_gb: 32
   unified_memory: false
   required_features: [fp4, fp8, bf16, int8, tma, tensor_cores, flash_attn]
 
@@ -17,4 +17,4 @@ serve:
   max_concurrent: 1
   engine_options:
     route: cuda_basalt
-    prefill_chunk: 4096
+    prefill_chunk: 2560

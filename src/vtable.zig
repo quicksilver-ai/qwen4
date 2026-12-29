@@ -141,6 +141,7 @@ const CudaGpu = if (has_cuda_runtime) struct {
     pos: u32 = 0,
     last_round_root_pos: u32 = 0,
     pending_window_tokens: [cuda_exec.MAX_VERIFY_T]i32 = @splat(0),
+    pending_verify_out: [cuda_exec.MAX_VERIFY_T]i32 = @splat(0),
     pending_window_len: usize = 0,
     last_commit_t: usize = 0,
     last_commit_pos: usize = 0,
@@ -162,20 +163,55 @@ const CudaGpu = if (has_cuda_runtime) struct {
         return try std.fs.path.join(alloc, &.{ model_dir, names[0] });
     }
 
-    fn resolveCubinDir(alloc: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
-        if (std.c.getenv("QS_CUDA_CUBIN_DIR")) |env_z| {
-            const env_s = std.mem.span(env_z);
-            if (env_s.len > 0) return try alloc.dupe(u8, env_s);
-        }
-        if (model_dir.len == 0) return null;
-        const candidate = try std.fs.path.join(alloc, &.{ model_dir, "cubin" });
-        errdefer alloc.free(candidate);
+    fn probeCubinCandidate(alloc: std.mem.Allocator, candidate: []u8) ?[]u8 {
         var pack = pack_fs.ModelPack.open(alloc, candidate) catch {
             alloc.free(candidate);
             return null;
         };
         pack.deinit();
         return candidate;
+    }
+
+    fn resolveCubinDir(alloc: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
+        if (std.c.getenv("QS_CUDA_CUBIN_DIR")) |env_z| {
+            const env_s = std.mem.span(env_z);
+            if (env_s.len > 0) return try alloc.dupe(u8, env_s);
+        }
+        if (model_dir.len > 0) {
+            const candidate = try std.fs.path.join(alloc, &.{ model_dir, "cubin" });
+            if (probeCubinCandidate(alloc, candidate)) |found| return found;
+        }
+        // Check cubin directories packaged alongside libqwen4.so (for qpk-installed packages).
+        if (comptime @import("builtin").os.tag == .linux) {
+            const DlInfo = extern struct {
+                dli_fname: ?[*:0]const u8 = null,
+                dli_fbase: ?*anyopaque = null,
+                dli_sname: ?[*:0]const u8 = null,
+                dli_saddr: ?*anyopaque = null,
+            };
+            const dl = struct {
+                extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
+            };
+            var info: DlInfo = .{};
+            if (dl.dladdr(@ptrCast(&vtable), &info) != 0) {
+                if (info.dli_fname) |fname_z| {
+                    const fname = std.mem.span(fname_z);
+                    if (std.fs.path.dirname(fname)) |lib_dir| {
+                        const rels = [_][]const []const u8{
+                            &.{ lib_dir, "..", "share", "qwen4", "cubin" },
+                            &.{ lib_dir, "..", "..", "cubin" },
+                            &.{ lib_dir, "..", "cubin" },
+                            &.{ lib_dir, "cubin" },
+                        };
+                        for (rels) |parts| {
+                            const cand = try std.fs.path.join(alloc, parts);
+                            if (probeCubinCandidate(alloc, cand)) |found| return found;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     fn init(
@@ -204,7 +240,7 @@ const CudaGpu = if (has_cuda_runtime) struct {
         }
 
         const logits_scratch = try alloc.alloc(f32, cfg.vocab_size);
-        @memset(logits_scratch, 0);
+        @memset(logits_scratch, -1.0e9);
 
         return .{
             .alloc = alloc,
@@ -970,28 +1006,46 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         };
         if (basalt_opt) |bp| {
             defer alloc.free(bp);
-            const cubin_opt = CudaGpu.resolveCubinDir(alloc, o.model_dir.slice()) catch |err| {
-                out_verdict.* = verdictFromOpenError(err, &refusal);
-                return err;
-            };
-            if (cubin_opt) |cd| {
-                defer alloc.free(cd);
-                if (!gpu_device.isHostTestWithoutGpu()) {
-                    handle.cuda_gpu = CudaGpu.init(
-                        alloc,
-                        bp,
-                        cd,
-                        handle.engine.cfg,
-                        handle.engine.context_window,
-                        o.memory_budget,
-                    ) catch |err| switch (err) {
-                        error.UnsupportedBackend => null,
-                        else => {
-                            out_verdict.* = verdictFromOpenError(err, &refusal);
-                            return err;
-                        },
-                    };
+            if (!gpu_device.isHostTestWithoutGpu()) {
+                if (comptime !has_cuda_runtime) {
+                    const msg = "qwen4 cuda_basalt requires a quicksilver build with CUDA graph runtime";
+                    const log_msg = LogMsg.from(2, msg);
+                    o.host.log(o.host.ctx, &log_msg);
+                    out_verdict.* = Verdict.refuse(.unsupported, msg);
+                    return error.UnsupportedBackend;
                 }
+                const cubin_opt = CudaGpu.resolveCubinDir(alloc, o.model_dir.slice()) catch |err| {
+                    out_verdict.* = verdictFromOpenError(err, &refusal);
+                    return err;
+                };
+                const cd = cubin_opt orelse {
+                    const msg = "qwen4 cuda_basalt cubin directory not found (set QS_CUDA_CUBIN_DIR or place cubin/ in model_dir)";
+                    const log_msg = LogMsg.from(2, msg);
+                    o.host.log(o.host.ctx, &log_msg);
+                    out_verdict.* = Verdict.refuse(.failed, msg);
+                    return error.WeightsUnreadable;
+                };
+                defer alloc.free(cd);
+                handle.cuda_gpu = CudaGpu.init(
+                    alloc,
+                    bp,
+                    cd,
+                    handle.engine.cfg,
+                    handle.engine.context_window,
+                    o.memory_budget,
+                ) catch |err| {
+                    var msg_buf: [320]u8 = undefined;
+                    const msg = std.fmt.bufPrint(
+                        &msg_buf,
+                        "qwen4 CudaExecutor.init failed (ctx={d} cubin={s}): {s}",
+                        .{ handle.engine.context_window, cd, @errorName(err) },
+                    ) catch "qwen4 CudaExecutor.init failed";
+                    const log_msg = LogMsg.from(2, msg);
+                    o.host.log(o.host.ctx, &log_msg);
+                    std.log.err("{s}", .{msg});
+                    out_verdict.* = verdictFromOpenError(err, &refusal);
+                    return err;
+                };
             }
         }
     }
@@ -1110,13 +1164,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         }
         if (handle.rdna_gpu) |*r| {
             if (r.dflash2 != null) {
-                if (handle.cuda_gpu) |*c| {
-            const msg = if (c.mtp != null) "mtp" else "none";
-            const n = @min(rem_slice.len, msg.len);
-            @memcpy(rem_slice[0..n], msg[0..n]);
-            break :blk_dr rem_slice[0..n];
-        }
-        if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
+                if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
                     defer alloc.free(dm);
                     break :blk_dr formatTailCapped(rem_slice, "dflash2 (", dm, ")");
                 }
@@ -1373,51 +1421,48 @@ pub fn prefillSliceAt(
 
     if (comptime has_cuda_runtime) {
         if (h.cuda_gpu) |*c| {
-            const start_len = c.prompt_accum.items.len;
             c.prompt_accum.ensureUnusedCapacity(c.alloc, tokens.len) catch return Verdict.refuse(.failed, "out of memory");
             for (tokens) |t| c.prompt_accum.appendAssumeCapacity(@intCast(t));
-            const chunk_i32 = c.prompt_accum.items[start_len..];
             if (!is_last_chunk) {
-                c.exec.prefillTokens(chunk_i32, pos_offset) catch |err| {
-                    std.log.err("qwen4 cuda prefill failed: {s}", .{@errorName(err)});
-                    h.publishSnapshots();
-                    return Verdict.named(.failed, @errorName(err));
-                };
+                // Accumulate across host prefill chunks; `prefillPromptWithMtp` chunks internally
+                // in `CHUNK_MAX` blocks and feeds every chunk's hidden states into the MTP drafter.
                 c.pos = pos_offset + delta;
             } else {
-                if (chunk_i32.len > 1) {
-                    if (c.mtp) |*m| {
-                        m.beginRequest(c.prompt_accum.items) catch |err| return Verdict.named(.failed, @errorName(err));
-                        c.exec.prefillPromptWithMtp(chunk_i32[0 .. chunk_i32.len - 1], pos_offset, m) catch |err| {
+                const full_prompt = c.prompt_accum.items;
+                if (c.mtp) |*m| {
+                    m.beginRequest(full_prompt) catch |err| return Verdict.named(.failed, @errorName(err));
+                    if (full_prompt.len > 1) {
+                        // `prefillPromptWithMtp` prefills `full_prompt[0 .. len - 1]` and feeds
+                        // next tokens `full_prompt[1 .. len]` into `m` across internal chunks.
+                        c.exec.prefillPromptWithMtp(full_prompt, 0, m) catch |err| {
                             std.log.err("qwen4 cuda prefill+mtp failed: {s}", .{@errorName(err)});
                             h.publishSnapshots();
                             return Verdict.named(.failed, @errorName(err));
                         };
-                    } else {
-                        c.exec.prefillTokens(chunk_i32[0 .. chunk_i32.len - 1], pos_offset) catch |err| {
-                            std.log.err("qwen4 cuda prefill failed: {s}", .{@errorName(err)});
-                            h.publishSnapshots();
-                            return Verdict.named(.failed, @errorName(err));
-                        };
                     }
-                } else if (c.mtp) |*m| {
-                    m.beginRequest(c.prompt_accum.items) catch |err| return Verdict.named(.failed, @errorName(err));
+                } else if (full_prompt.len > 1) {
+                    c.exec.prefillTokens(full_prompt[0 .. full_prompt.len - 1], 0) catch |err| {
+                        std.log.err("qwen4 cuda prefill failed: {s}", .{@errorName(err)});
+                        h.publishSnapshots();
+                        return Verdict.named(.failed, @errorName(err));
+                    };
                 }
-                const last_pos: i32 = @intCast(pos_offset + delta - 1);
-                const last_tok = chunk_i32[chunk_i32.len - 1];
+                const last_pos: i32 = @intCast(full_prompt.len - 1);
+                const last_tok = full_prompt[full_prompt.len - 1];
                 const next_tok = c.exec.stepToken(last_tok, last_pos) catch |err| {
                     std.log.err("qwen4 cuda final prompt token failed: {s}", .{@errorName(err)});
                     h.publishSnapshots();
                     return Verdict.named(.failed, @errorName(err));
                 };
-                c.pos = pos_offset + delta;
+                c.pos = @intCast(full_prompt.len);
                 c.last_commit_t = 1;
                 c.last_commit_pos = @intCast(last_pos);
                 c.last_commit_accepted = 0;
-                c.last_commit_tokens[0] = last_tok;
-                @memset(c.logits_scratch, 0);
+                // MTP catch-up pairs `R[last_pos]` with its predicted next token (`next_tok`).
+                c.last_commit_tokens[0] = next_tok;
+                @memset(c.logits_scratch, -1.0e9);
                 if (next_tok >= 0 and @as(usize, @intCast(next_tok)) < c.logits_scratch.len) {
-                    c.logits_scratch[@intCast(next_tok)] = 1.0;
+                    c.logits_scratch[@intCast(next_tok)] = 0.0;
                 }
                 out_row.* = c.logits_scratch[0..h.engine.cfg.vocab_size];
             }
@@ -1624,13 +1669,40 @@ pub fn decodeStepSlice(
     const h: *Handle = @ptrCast(@alignCast(model));
     out_row.* = null;
     h.engine.checkStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
-    if (h.rdna_gpu == null and h.gpu == null) {
+    if (h.rdna_gpu == null and h.gpu == null and h.cuda_gpu == null) {
         return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     }
     h.engine.beginStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
     if (executorSlotPos(h, slot)) |exec_pos| {
         if (exec_pos != h.engine.slots[slot].seq_len) {
             return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+        }
+    }
+    if (comptime has_cuda_runtime) {
+        if (h.cuda_gpu) |*c| {
+            const cur_pos: i32 = @intCast(c.pos);
+            const tok_i32: i32 = @intCast(token);
+            const next_tok = c.exec.stepToken(tok_i32, cur_pos) catch |err| {
+                std.log.err("qwen4 cuda decode_step failed: {s}", .{@errorName(err)});
+                h.publishSnapshots();
+                return Verdict.named(.failed, @errorName(err));
+            };
+            c.pos += 1;
+            c.last_commit_t = 1;
+            c.last_commit_pos = @intCast(cur_pos);
+            c.last_commit_accepted = 0;
+            c.last_commit_tokens[0] = next_tok;
+            @memset(c.logits_scratch, -1.0e9);
+            if (next_tok >= 0 and @as(usize, @intCast(next_tok)) < c.logits_scratch.len) {
+                c.logits_scratch[@intCast(next_tok)] = 0.0;
+            }
+            _ = h.engine.commitStep(slot, 1) catch |err| {
+                h.publishSnapshots();
+                return verdictFromSlotError(err);
+            };
+            out_row.* = c.logits_scratch[0..h.engine.cfg.vocab_size];
+            h.publishSnapshots();
+            return Verdict.ok;
         }
     }
     if (h.rdna_gpu) |*r| {
@@ -1931,6 +2003,19 @@ fn cVerifyStep(
     return Verdict.ok;
 }
 
+/// True when this executor uses Metal's `quickdraft.RoundSession` + calibrated `RoundLadder`
+/// (CUDA `cuda_basalt` runs its native `DraftCumAdapt` controller inside `runGreedySpeculativeRound`).
+pub fn usesMtpRoundSession(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.gpu != null;
+}
+
+/// True when this executor supports Metal's fused `commitAndDraftVerifyNextMtpLazy` / `commitAndDraftNextMtp`.
+pub fn supportsFusedMtpCommitDraft(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.gpu != null;
+}
+
 /// Active speculative drafter kind (`.dflash2`, `.mtp`, or `null` when drafting is off).
 pub fn activeDrafterKind(model: *anyopaque) ?@import("shared/spec_decode.zig").DrafterKind {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -2176,7 +2261,7 @@ pub fn decodeStepTopK(
             c.last_commit_t = 1;
             c.last_commit_pos = @intCast(cur_pos);
             c.last_commit_accepted = 0;
-            c.last_commit_tokens[0] = tok_i32;
+            c.last_commit_tokens[0] = next_tok;
             out_ids[0] = next_tok;
             out_vals[0] = 0.0;
             _ = h.engine.commitStep(slot, 1) catch |err| {
@@ -2355,6 +2440,7 @@ pub fn runGreedySpeculativeRound(
                 h.publishSnapshots();
                 return Verdict.named(.failed, @errorName(err));
             };
+            c.pending_verify_out = verify_out;
             for (0..win_len) |i| out_verify_argmax[i] = @intCast(verify_out[i]);
             _ = h.engine.commitStep(slot, 0) catch |err| return verdictFromSlotError(err);
             out_n_draft.* = @intCast(n_draft_sz);
@@ -2435,7 +2521,8 @@ pub fn commitSpeculative(
             c.last_commit_t = c.pending_window_len;
             c.last_commit_pos = c.last_round_root_pos;
             c.last_commit_accepted = accepted;
-            c.last_commit_tokens = c.pending_window_tokens;
+            // MTP catch-up pairs `R[pos + i]` with its predicted next token (`verify_out[i]`).
+            c.last_commit_tokens = c.pending_verify_out;
             c.pos = c.last_round_root_pos + delta;
             c.pending_window_len = 0;
             _ = h.engine.commitStep(slot, delta) catch |err| {
@@ -2488,13 +2575,13 @@ pub fn commitSpeculativeTree(
     const h: *Handle = @ptrCast(@alignCast(model));
     const delta: u32 = accepted + 1;
     h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
-    if (h.rdna_gpu != null) {
+    if (h.rdna_gpu != null or h.cuda_gpu != null) {
         if (accepted_path.len != accepted + 1) {
-            return Verdict.refuse(.failed, "rdna commitSpeculativeTree path length mismatch");
+            return Verdict.refuse(.failed, "commitSpeculativeTree path length mismatch");
         }
         for (accepted_path, 0..) |node_idx, i| {
             if (node_idx != @as(u32, @intCast(i))) {
-                return Verdict.refuse(.unsupported, "rdna commitSpeculativeTree requires linear chain path");
+                return Verdict.refuse(.unsupported, "commitSpeculativeTree requires linear chain path");
             }
         }
         return commitSpeculative(model, slot, accepted, verified_tokens);
