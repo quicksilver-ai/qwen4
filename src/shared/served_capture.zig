@@ -2596,6 +2596,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 _ = try turbonax_hc.encodeHcAffineQ8G64PrefillNorm(ctx.dev, &ctx.pipelines, &hc_enc, .{
                     .h_in = hc_h,
                     .norm_w = hc_nw,
+                    .norm_add = 1.0,
                     .inject_w = if (with_ij) hc_inj.affine.w_q else null,
                     .inject_s = if (with_ij) hc_inj.affine.scales else null,
                     .inject_b = if (with_ij) hc_inj.affine.biases else null,
