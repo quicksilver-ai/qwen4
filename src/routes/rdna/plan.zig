@@ -33,31 +33,54 @@ pub const Q8_0_BLOCK_ELEMS: u32 = 32;
 pub const Q8_0_BLOCK_BYTES: u32 = 34;
 pub const Q8_1_BLOCK_ELEMS: u32 = 32;
 pub const Q8_1_BLOCK_BYTES: u32 = 40;
-// The RDNA kernels were built for the same model as the Metal kernels.
-pub const SUPPORTED_HIDDEN_SIZE = served_model.HIDDEN;
-pub const SUPPORTED_Q_HEADS = served_model.HEADS;
-pub const SUPPORTED_KV_HEADS = served_model.KV_HEADS;
-pub const SUPPORTED_HEAD_DIM = served_model.HEAD_DIM;
-pub const SUPPORTED_HC_COUNT = served_model.HC_COUNT;
-pub const SUPPORTED_HC_LOWRANK = served_model.HC_LOWRANK;
-pub const SUPPORTED_MOE_EXPERTS = served_model.MAX_EXPERTS;
-pub const SUPPORTED_MOE_TOPK = served_model.EXPERTS_PER_TOKEN;
-pub const SUPPORTED_MOE_INTER = served_model.EXPERT_INNER;
-pub const SUPPORTED_SHARED_INTER = served_model.EXPERT_INNER;
-pub const SUPPORTED_ROTARY_DIMS = served_model.ROTARY_DIMS;
-pub const SUPPORTED_QSA_HEADS = served_model.INDEX_HEADS;
-pub const SUPPORTED_QSA_HEAD_DIM = served_model.INDEX_HEAD_DIM;
-pub const SUPPORTED_QSA_BUDGET = served_model.INDEX_BUDGET;
-pub const SUPPORTED_QSA_COMPRESS_RATIO = served_model.INDEX_RATIO;
-pub const SUPPORTED_PLE_CONV_KERNEL = served_model.PLE_CONV_WIDTH;
-pub const SUPPORTED_PLE_NGRAM_SIZE = served_model.PLE_NGRAM_SIZE;
+// The sizes of the prebuilt RDNA kernels: own numbers, never taken from `served_model`, whose numbers come from the Metal
+// kernels. `isSupportedGeometry` reads that table, so the block below stops the build if one of them differs.
+pub const SUPPORTED_HIDDEN_SIZE: u32 = 2048;
+pub const SUPPORTED_Q_HEADS: u32 = 16;
+pub const SUPPORTED_KV_HEADS: u32 = 2;
+pub const SUPPORTED_HEAD_DIM: u32 = 256;
+pub const SUPPORTED_HC_COUNT: u32 = 4;
+pub const SUPPORTED_HC_LOWRANK: u32 = 256;
+pub const SUPPORTED_MOE_EXPERTS: u32 = 256;
+pub const SUPPORTED_MOE_TOPK: u32 = 8;
+pub const SUPPORTED_MOE_INTER: u32 = 512;
+pub const SUPPORTED_SHARED_INTER: u32 = 512;
+pub const SUPPORTED_ROTARY_DIMS: u32 = 64;
+pub const SUPPORTED_QSA_HEADS: u32 = 4;
+pub const SUPPORTED_QSA_HEAD_DIM: u32 = 128;
+pub const SUPPORTED_QSA_BUDGET: u32 = 2048;
+pub const SUPPORTED_QSA_COMPRESS_RATIO: u32 = 4;
+pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
+pub const SUPPORTED_PLE_NGRAM_SIZE: u32 = 3;
 pub const SUPPORTED_PLE_HEADS_PER_NGRAM: u32 = 8;
 pub const SUPPORTED_PLE_HEAD_DIM: u32 = 128;
-pub const SUPPORTED_RMS_EPS = served_model.NORM_EPS;
+pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
 comptime {
-    std.debug.assert(GDN_V_HEADS == served_model.GDN_VALUE_HEADS and GDN_HEAD_DIM == served_model.GDN_HEAD_DIM);
-    std.debug.assert(GDN_CONV_CHANNELS == served_model.GDN_QKV_DIM and GDN_CONV_HISTORY == served_model.GDN_CONV_TAPS - 1);
-    std.debug.assert(MAX_QSA_SPARSE_BUDGET == served_model.INDEX_BUDGET);
+    for ([_][2]u32{
+        .{ SUPPORTED_HIDDEN_SIZE, served_model.HIDDEN },
+        .{ SUPPORTED_Q_HEADS, served_model.HEADS },
+        .{ SUPPORTED_KV_HEADS, served_model.KV_HEADS },
+        .{ SUPPORTED_HEAD_DIM, served_model.HEAD_DIM },
+        .{ SUPPORTED_HC_COUNT, served_model.HC_COUNT },
+        .{ SUPPORTED_HC_LOWRANK, served_model.HC_LOWRANK },
+        .{ SUPPORTED_MOE_EXPERTS, served_model.MAX_EXPERTS },
+        .{ SUPPORTED_MOE_TOPK, served_model.EXPERTS_PER_TOKEN },
+        .{ SUPPORTED_MOE_INTER, served_model.EXPERT_INNER },
+        .{ SUPPORTED_SHARED_INTER, served_model.EXPERT_INNER },
+        .{ SUPPORTED_ROTARY_DIMS, served_model.ROTARY_DIMS },
+        .{ SUPPORTED_QSA_HEADS, served_model.INDEX_HEADS },
+        .{ SUPPORTED_QSA_HEAD_DIM, served_model.INDEX_HEAD_DIM },
+        .{ SUPPORTED_QSA_BUDGET, served_model.INDEX_BUDGET },
+        .{ MAX_QSA_SPARSE_BUDGET, served_model.INDEX_BUDGET },
+        .{ SUPPORTED_QSA_COMPRESS_RATIO, served_model.INDEX_RATIO },
+        .{ SUPPORTED_PLE_CONV_KERNEL, served_model.PLE_CONV_WIDTH },
+        .{ SUPPORTED_PLE_NGRAM_SIZE, served_model.PLE_NGRAM_SIZE },
+        .{ @bitCast(SUPPORTED_RMS_EPS), @bitCast(served_model.NORM_EPS) },
+        .{ GDN_V_HEADS, served_model.GDN_VALUE_HEADS },
+        .{ GDN_HEAD_DIM, served_model.GDN_HEAD_DIM },
+        .{ GDN_CONV_CHANNELS, served_model.GDN_QKV_DIM },
+        .{ GDN_CONV_HISTORY, served_model.GDN_CONV_TAPS - 1 },
+    }) |pair| if (pair[0] != pair[1]) @compileError(std.fmt.comptimePrint("the RDNA kernels are built for {d}, served_model says {d}", .{ pair[0], pair[1] }));
 }
 /// Built-in RoPE base frequency inside Wave 1B `k_qsa_qk_rope_kv16` (`gfx1151`).
 pub const WAVE1_QK_ROPE_THETA: f32 = 10_000_000.0;
@@ -90,6 +113,14 @@ pub fn isSupportedGeometry(cfg: config.Config) bool {
         cfg.num_experts == SUPPORTED_MOE_EXPERTS and
         std.math.isFinite(cfg.rope_theta) and
         cfg.rope_theta > 0.0;
+}
+
+/// The value that makes `isSupportedGeometry` false, as text in `buf`. Empty if it is none of the served values.
+pub fn unsupportedValue(cfg: config.Config, buf: []u8) []const u8 {
+    if (cfg.num_experts != SUPPORTED_MOE_EXPERTS)
+        return std.fmt.bufPrint(buf, "num_experts is {d}, the AMD kernels serve {d}", .{ cfg.num_experts, SUPPORTED_MOE_EXPERTS }) catch "";
+    const value = served_model.firstUnserved(&cfg) orelse return "";
+    return std.fmt.bufPrint(buf, "{f}", .{value}) catch "";
 }
 
 /// Single-owner per-slot GPU state breakdown of `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`): F32 KV, QSA

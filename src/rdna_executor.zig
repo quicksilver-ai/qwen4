@@ -1629,7 +1629,11 @@ pub const RdnaExecutor = struct {
     ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
-        _ = try rdna_plan.validateAndSummarize(cfg);
+        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
+            return err;
+        };
 
         var ctx = try gpu_device.openRdnaContext(allocator);
         errdefer ctx.deinit();
