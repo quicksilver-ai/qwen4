@@ -292,10 +292,11 @@ test "issue #146 item 2: PleDecodeQ4G32Store + PleGatherCore F12 NaN safety and 
             }
         }
 
-        // Also test HINT4L (72 B/row) and HINT4XL (76 B/row) with FP32 quiet NaN 0x7FFFFFFF & 0x7FC00001!
+        // Also test HINT4L (72 B/row), HINT4XL (76 B/row), and HINT4v2 s16d16 (76 B/row) with FP32 quiet NaN 0x7FFFFFFF & 0x7FC00001!
         for ([_]struct { fmt: qwen4_model.dispatch.PleRowFormat, rb: u32, sc_off: usize }{
             .{ .fmt = .hint4l_g16, .rb = 72, .sc_off = 68 },
             .{ .fmt = .hint4xl_g16_m8, .rb = 76, .sc_off = 72 },
+            .{ .fmt = .hint4v2_s16d16, .rb = 76, .sc_off = 72 },
         }) |spec| {
             @memset(raw, 0);
             const f32_nans = [_]u32{ 0x7FFF_FFFF, 0x7FC0_0001, 0xFFFF_FFFF, 0x7F80_0001 };

@@ -254,6 +254,7 @@ fn runPack(kind: layout.ExpertKind) !void {
         .quant_section = switch (kind) {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
+            .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION,
         },
         .norms = .folded,
         .ple_rows = 1,
@@ -267,7 +268,7 @@ fn runPack(kind: layout.ExpertKind) !void {
     const drafter_dir = try drafter_tmp.dir.realPathFileAlloc(io, ".", a);
 
     var prng = std.Random.DefaultPrng.init(0xDF2_0003);
-    var prompt: [2200]u32 = undefined;
+    var prompt: [8400]u32 = undefined;
     for (&prompt) |*t| t.* = prng.random().uintLessThan(u32, VOCAB);
 
     var wrong: usize = 0;
@@ -338,6 +339,61 @@ fn runPack(kind: layout.ExpertKind) !void {
         s.check("prompt of 2100, with drafts, in steps of", chunk, &got, plain.text(), .length);
         wrong += s.wrong;
     }
+
+    // For HINT4v2 (s16d16), verify large prompt chunks 4096 (inline Coop), 8192 (transient
+    // `encodeHint4v2Unpack` + DirectB256/Stage2Det5B256), and 18432 (recipe chunk sized by planOpen)
+    // all run in strict mode with zero runtime JIT, zero late FC specializations, plain == drafts,
+    // and identical answers between chunk 8192 and chunk 18432 (and 4096 on a 4096-token prompt).
+    if (kind == .hint4v2_s16d16) {
+        qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+        defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+
+        var ref_4k: ?Answer = null;
+        var ref_5k6: ?Answer = null;
+        var ref_8k: ?Answer = null;
+        for ([_]struct { chunk: u32, ctx: u32, len: usize }{
+            .{ .chunk = 4096, .ctx = 4200, .len = 4096 },
+            .{ .chunk = 8192, .ctx = 8300, .len = 4096 },
+            .{ .chunk = 8192, .ctx = 8300, .len = 5600 },
+            .{ .chunk = 18432, .ctx = 18600, .len = 5600 },
+            .{ .chunk = 8192, .ctx = 8300, .len = 8192 },
+            .{ .chunk = 18432, .ctx = 18600, .len = 8192 },
+        }) |tc| {
+            var s = try Server.open(name, model_dir, try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":{d},\"draft_model\":\"{s}\"}}", .{ tc.chunk, drafter_dir }), tc.ctx);
+            defer s.close();
+            const compiled = probe.dev.runtimeCompileCount();
+            const late = qwen4.fc_dispatch.lateFcSpecializations();
+            const plain = try s.ask(prompt[0..tc.len], 16, &.{}, false);
+            s.check("large-chunk strict plain", tc.chunk, &plain, plain.text(), .length);
+            const got = try s.ask(prompt[0..tc.len], 16, &.{}, true);
+            s.check("large-chunk strict with drafts", tc.chunk, &got, plain.text(), .length);
+            if (tc.len == 4096) {
+                if (ref_4k) |ref| {
+                    s.check("chunk-8192 vs chunk-4096 (4096 prompt)", tc.chunk, &plain, ref.text(), .length);
+                } else {
+                    ref_4k = plain;
+                }
+            } else if (tc.len == 5600) {
+                if (ref_5k6) |ref| {
+                    s.check("chunk-18432 vs chunk-8192 (5600 prompt)", tc.chunk, &plain, ref.text(), .length);
+                } else {
+                    ref_5k6 = plain;
+                }
+            } else {
+                if (ref_8k) |ref| {
+                    s.check("chunk-18432 vs chunk-8192 (8192 prompt)", tc.chunk, &plain, ref.text(), .length);
+                } else {
+                    ref_8k = plain;
+                }
+            }
+            const built = probe.dev.runtimeCompileCount() - compiled + qwen4.fc_dispatch.lateFcSpecializations() - late;
+            if (built != 0) {
+                s.wrong += 1;
+                std.debug.print("[df2 engine] {s}, chunk-{d} len-{d}: {d} pipelines built while serving\n", .{ name, tc.chunk, tc.len, built });
+            }
+            wrong += s.wrong;
+        }
+    }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
@@ -347,4 +403,8 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
 
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT4L" {
     try runPack(.hint4l);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT4v2 s16d16" {
+    try runPack(.hint4v2_s16d16);
 }

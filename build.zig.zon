@@ -18,15 +18,15 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: main b2d487b9, batches 45 to 56.
+        // One quicksilver for this package and turbonax: main ff2c5cf8 (matching turbonax c22ef54e).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/b2d487b9ab6b856be4d64ecba57e14f450575339.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM77FHQMs0Zw7ZYxdona3R9mVlmy_G8UqDNriLKxi",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#ff2c5cf8bff3eb3a60b59d92af1b46beaac97913",
+            .hash = "quicksilver-0.1.0-v3PSM7BrJgPHtf8h7KlGkGezW5jhYhBQrQmu7zrDXNpD",
         },
-        // turbonax batch 26 (quicksilver pin b2d487b9): kernels as in batch 22, more reference tests.
+        // turbonax feat/hint4v2-prompt-kernels (c22ef54e, quicksilver pin ff2c5cf8): HINT4v2 (16s x 16d) M=1..18432+ kernels & unpack.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/de5616287ebaacc534dde95aa52c93c2187f8c2e.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxKWqqQHbdK6aER0l0Z3XmRk4sEPeJ7WSAG7_XdsR",
+            .url = "git+https://github.com/davidtai/turbonax.git#c22ef54e3a481b4c96b577b33a2a1fe617e96181",
+            .hash = "turbonax-0.1.0-1X9VxHe4rgGfiV7XcPfYEW6DwYC0t2W4DytWzxcFDuyS",
         },
     },
 }
