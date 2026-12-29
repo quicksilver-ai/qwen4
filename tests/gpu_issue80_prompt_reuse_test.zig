@@ -749,7 +749,9 @@ test "#80: a first turn has the bits of a run without prompt reuse" {
     const a = Reads.memory.allocator();
     var wrong: usize = 0;
     var drafted: u64 = 0;
-    for (FULL) |pack| for ([_]u32{ 512, 18432 }) |chunk| {
+    for (FULL ++ [_]Pack{.hint8}) |pack| for ([_]u32{ 512, 18432 }) |chunk| {
+        // HINT8 has prompt kernels of its own, and a copy inside a step changes their row counts.
+        if (pack == .hint8 and chunk != 512) continue;
         Reads.cases = if (chunk == 512) &Reads.SMALL else &Reads.LARGE;
         for ([_]bool{ false, true }, 0..) |reuse, i| {
             Reads.turn = i;
@@ -787,7 +789,7 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
             for (Reads.cases, 0..) |c, i| for ([_]bool{ false, true }) |no_drafts| {
                 // The drafter changes nothing in the state of the main model, so one plain case is enough.
                 if (no_drafts and i > 0) continue;
-                const all =try Reads.text(ma, c.history + Reads.NEW + c.opener);
+                const all = try Reads.text(ma, c.history + Reads.NEW + c.opener);
                 const turn1 = try ma.dupe(u32, all[0 .. c.history + c.opener]);
                 for (turn1[c.history..]) |*t| t.* ^= 1;
                 const hint: qwen4.vtable.CacheHint = .{ .history_len = c.history + Reads.NEW };
@@ -846,6 +848,7 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
         .{ .pack = .oq4e, .chunk = 18432, .cases = Reads.LARGE[2..] },
         .{ .pack = .hint4l_dflash2, .chunk = 512, .cases = small },
         .{ .pack = .hint4l_dflash2, .chunk = 18432, .cases = &Reads.LARGE },
+        .{ .pack = .hint8, .chunk = 512, .cases = small },
         // PLE rows from disk: a copy inside a step, bit for bit against a prompt that is cut there.
         .{ .pack = .oq4e_ple_cached, .chunk = 18432, .cases = Reads.LARGE[0..1] },
         .{ .pack = .hint4l_dflash2_ple_cached, .chunk = 18432, .cases = Reads.LARGE[0..1] },
