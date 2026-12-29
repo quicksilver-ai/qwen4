@@ -11,6 +11,24 @@ This engine runs the model Qwen4-35B-A3B in `qsrv`, the OpenAI-compatible server
 
 Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (host tests and build). Other M5 Macs are not tested.
 
+### Until the first release
+
+No release of qpk 0.7.0, `qsrv` or this engine is published yet, so the commands under [Install](#install) do not work today. Until then, build `qpk` and `qsrv` from source. You need Zig 0.17.1 and the Metal compiler that Quicksilver pins; `scripts/ci/fetch-pinned.sh --verify metal-toolchain` in the Quicksilver folder checks it.
+
+```sh
+git clone https://github.com/quicksilver-ai/quicksilver.git && cd quicksilver
+zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false
+./scripts/quicktok/fetch-adapter.sh
+zig build qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
+export PATH="$PWD/zig-out/bin:$PATH"
+cd .. && mkdir qwen4-serve && cd qwen4-serve
+qpk init
+qpk add github:quicksilver-ai/qwen4@<commit>
+qpk install
+```
+
+Replace `<commit>` with the full commit that `git ls-remote https://github.com/quicksilver-ai/qwen4 feat/dflash2-trunk` prints. `qpk install` asks once whether it may build the engine, and then builds it with Zig. Then go on with [Get a model pack](#get-a-model-pack).
+
 ### Install
 
 ```sh
