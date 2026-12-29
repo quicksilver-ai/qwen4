@@ -61,6 +61,9 @@ FAST_MATH_UNITS=(
     "src/models/qwen4exp/kernels/native_router.cu"
     "src/models/qwen4exp/kernels/q5k_head.cu"
     "src/models/qwen4exp/kernels/qsa_dec_fused.cu"
+    "src/models/qwen4exp/prefill/moe_fused.cu"
+    "src/prefill/mmq/instances/mmq_q8_0.cu"
+    "src/prefill/mmq/quantize.cu"
 )
 
 STRICT_UNITS=(

@@ -67,6 +67,7 @@ pub const PLE_HIST_LEN: usize = 9; // dilated conv1d (kernel=4, dilation=3 -> 9 
 // Q8_1 block size: 32 int8 + 2 f16 (d, s) = 36 bytes
 pub const Q8_1_BLOCK_BYTES: usize = 36;
 pub const Q8_0_ROW_BYTES_2048: usize = (N_EMBD / 32) * 34; // 2176 bytes
+pub const EMB_HOT_ROWS: usize = 8192; // Hot token embeddings resident in VRAM (~17 MiB); full table mapped pinned on host (~515 MiB saved in VRAM)
 
 // Native type IDs matching Basalt
 pub const NATIVE_TYPE_Q8_0: i32 = 8;
@@ -536,7 +537,7 @@ pub const MidChainMPWire = extern struct {
 // ============================================================================
 const IQ4_NL_TABLE = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
-fn computePleRows(tok: i32, prev2: [2]i32, ple: basalt_pack.PleConsts) [PLE_N_HEADS]u32 {
+pub fn computePleRows(tok: i32, prev2: [2]i32, ple: basalt_pack.PleConsts) [PLE_N_HEADS]u32 {
     var ctx: [3]i64 = .{ tok, 0, 0 };
     var cut = false;
     // prev2 is oldest-first: prev2[1] is t-1, prev2[0] is t-2
@@ -560,7 +561,7 @@ fn computePleRows(tok: i32, prev2: [2]i32, ple: basalt_pack.PleConsts) [PLE_N_HE
     return out;
 }
 
-fn dequantIq4NlRow(row: []const u8, out: []f32) void {
+pub fn dequantIq4NlRow(row: []const u8, out: []f32) void {
     std.debug.assert(row.len == PLE_ROW_BYTES and out.len == PLE_HEAD_DIM);
     for (0..PLE_HEAD_DIM / 32) |b| {
         const blk = row[b * 18 ..][0..18];
@@ -829,6 +830,15 @@ pub const Kernels = struct {
         defer gpa.free(path);
         const bytes = try readEntireFileAlloc(gpa, path);
         defer gpa.free(bytes);
+        return loadFromBytes(dev, bytes, sym, attrs);
+    }
+
+    pub fn loadFromBytes(
+        dev: qs.Device,
+        bytes: []const u8,
+        sym: [:0]const u8,
+        attrs: cuda.LaunchAttrs,
+    ) !qs.Pipeline {
         const resolved = basalt_cubin.findFunctionSymbol(bytes, sym) catch sym;
         var p = try dev.compileKernel(.cubin, bytes, resolved, .fast);
         errdefer p.deinit();
@@ -838,92 +848,150 @@ pub const Kernels = struct {
         return p;
     }
 
+    pub const CubinCache = struct {
+        gpa: Allocator,
+        dir: []const u8,
+        map: std.StringHashMapUnmanaged([]u8) = .empty,
+
+        pub fn init(gpa: Allocator, dir: []const u8) CubinCache {
+            return .{ .gpa = gpa, .dir = dir };
+        }
+
+        pub fn deinit(self: *CubinCache) void {
+            var it = self.map.iterator();
+            while (it.next()) |e| {
+                self.gpa.free(e.key_ptr.*);
+                self.gpa.free(e.value_ptr.*);
+            }
+            self.map.deinit(self.gpa);
+        }
+
+        pub fn get(self: *CubinCache, file_name: []const u8) ![]const u8 {
+            if (self.map.get(file_name)) |b| return b;
+            const path = try std.fs.path.join(self.gpa, &.{ self.dir, file_name });
+            defer self.gpa.free(path);
+            const bytes = try readEntireFileAlloc(self.gpa, path);
+            errdefer self.gpa.free(bytes);
+            const key = try self.gpa.dupe(u8, file_name);
+            errdefer self.gpa.free(key);
+            try self.map.put(self.gpa, key, bytes);
+            return bytes;
+        }
+    };
+
     fn init(dev: qs.Device, gpa: Allocator, dir: []const u8) !Kernels {
         const plain: cuda.LaunchAttrs = .{};
         const pdl: cuda.LaunchAttrs = .{ .programmatic_dependent_launch = true };
         const cluster8_pdl: cuda.LaunchAttrs = .{ .cluster_dim = .{ 8, 1, 1 }, .programmatic_dependent_launch = true };
         const K = CUDA_STEP_KERNELS;
+
+        var cache = CubinCache.init(gpa, dir);
+        defer cache.deinit();
+
+        // Track every loaded pipeline so partial load failures cleanly release all prior modules.
+        var loaded: std.ArrayListUnmanaged(qs.Pipeline) = .empty;
+        defer loaded.deinit(gpa);
+        errdefer for (loaded.items) |*p| p.deinit();
+
+        const load = struct {
+            fn f(
+                c: *CubinCache,
+                list: *std.ArrayListUnmanaged(qs.Pipeline),
+                d: qs.Device,
+                a: Allocator,
+                file_name: []const u8,
+                sym: [:0]const u8,
+                attrs: cuda.LaunchAttrs,
+            ) !qs.Pipeline {
+                const bytes = try c.get(file_name);
+                var p = try loadFromBytes(d, bytes, sym, attrs);
+                errdefer p.deinit();
+                try list.append(a, p);
+                return p;
+            }
+        }.f;
+
         var k_mid: [MAX_VERIFY_T]qs.Pipeline = undefined;
         var dense_sk_4: [MAX_VERIFY_T]qs.Pipeline = undefined;
         var dense_sk_8: [MAX_VERIFY_T]qs.Pipeline = undefined;
         var i8p_screen: [MAX_VERIFY_T]qs.Pipeline = undefined;
         var i8p_rows: [MAX_VERIFY_T]qs.Pipeline = undefined;
         for (0..MAX_VERIFY_T) |i| {
-            k_mid[i] = try loadOne(dev, gpa, dir, "mid_chain_a3b.cubin", K[18 + i], pdl);
-            dense_sk_4[i] = try loadOne(dev, gpa, dir, "dense_sk.cubin", K[63 + i], pdl);
-            dense_sk_8[i] = try loadOne(dev, gpa, dir, "dense_sk.cubin", K[71 + i], pdl);
-            i8p_screen[i] = try loadOne(dev, gpa, dir, "i8p_head.cubin", K[81 + i], pdl);
-            i8p_rows[i] = try loadOne(dev, gpa, dir, "i8p_head.cubin", K[89 + i], pdl);
+            k_mid[i] = try load(&cache, &loaded, dev, gpa, "mid_chain_a3b.cubin", K[18 + i], pdl);
+            dense_sk_4[i] = try load(&cache, &loaded, dev, gpa, "dense_sk.cubin", K[63 + i], pdl);
+            dense_sk_8[i] = try load(&cache, &loaded, dev, gpa, "dense_sk.cubin", K[71 + i], pdl);
+            i8p_screen[i] = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[81 + i], pdl);
+            i8p_rows[i] = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[89 + i], pdl);
         }
         return .{
-            .embed_rows = try loadOne(dev, gpa, dir, "iq_kernels.cubin", K[0], plain),
-            .broadcast_streams = try loadOne(dev, gpa, dir, "verify_kernels.cubin", K[1], plain),
-            .hc_down1_none_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[2], plain),
-            .hc_down1_block_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[3], pdl),
-            .hc_down1_block_noinj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[4], pdl),
-            .hc_down1_parts_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[5], pdl),
-            .hc_down2_none_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[6], plain),
-            .hc_down2_block_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[7], pdl),
-            .hc_down2_block_noinj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[8], pdl),
-            .hc_down2_parts_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[9], pdl),
-            .hc_enc_none_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[10], plain),
-            .hc_enc_block_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[11], pdl),
-            .hc_enc_block_noinj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[12], pdl),
-            .hc_down_small = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[13], pdl),
-            .hc_finish_inj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[14], pdl),
-            .hc_finish_noinj = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[15], pdl),
-            .hc_up_latent = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[16], pdl),
-            .hc_up_enc = try loadOne(dev, gpa, dir, "hc_fp8_mix.cubin", K[17], pdl),
+            .embed_rows = try load(&cache, &loaded, dev, gpa, "iq_kernels.cubin", K[0], plain),
+            .broadcast_streams = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[1], plain),
+            .hc_down1_none_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[2], plain),
+            .hc_down1_block_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[3], pdl),
+            .hc_down1_block_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[4], pdl),
+            .hc_down1_parts_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[5], pdl),
+            .hc_down2_none_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[6], plain),
+            .hc_down2_block_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[7], pdl),
+            .hc_down2_block_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[8], pdl),
+            .hc_down2_parts_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[9], pdl),
+            .hc_enc_none_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[10], plain),
+            .hc_enc_block_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[11], pdl),
+            .hc_enc_block_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[12], pdl),
+            .hc_down_small = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[13], pdl),
+            .hc_finish_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[14], pdl),
+            .hc_finish_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[15], pdl),
+            .hc_up_latent = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[16], pdl),
+            .hc_up_enc = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[17], pdl),
             .k_mid = k_mid,
-            .bf16_mmvf = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[26], plain),
-            .bf16_mmvf_pair_1_2 = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[27], pdl),
-            .bf16_mmvf_pair_4_2 = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[28], pdl),
-            .bf16_mmvf_pair_8_2 = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[29], pdl),
-            .bf16_mmvf_pair_1_4 = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[30], plain),
-            .bf16_mmvf_pair_4_4 = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[31], plain),
-            .bf16_mmvf_pair_8_4 = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[32], plain),
-            .bf16_mmvf_multi_4 = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[33], plain),
-            .bf16_mmvf_multi_8 = try loadOne(dev, gpa, dir, "native_bf16.cubin", K[34], plain),
-            .route_plan1 = try loadOne(dev, gpa, dir, "native_router.cubin", K[35], pdl),
-            .route_plan_few = try loadOne(dev, gpa, dir, "native_router.cubin", K[36], pdl),
-            .route_plan = try loadOne(dev, gpa, dir, "native_router.cubin", K[37], pdl),
-            .quantize_q8_1 = try loadOne(dev, gpa, dir, "native_mmvq.cubin", K[38], pdl),
-            .i8row_gemv_nosw = try loadOne(dev, gpa, dir, "native_mmvq.cubin", K[39], plain),
-            .i8row_gemv_sw = try loadOne(dev, gpa, dir, "native_mmvq.cubin", K[40], plain),
-            .q8p_chain = try loadOne(dev, gpa, dir, "native_mmvq.cubin", K[41], pdl),
-            .swiglu_quantize_q8_1 = try loadOne(dev, gpa, dir, "native_mmvq.cubin", K[42], pdl),
-            .sigmoid_scale = try loadOne(dev, gpa, dir, "shared_expert.cubin", K[43], pdl),
-            .moe_rows_f16 = try loadOne(dev, gpa, dir, "moe_tile.cubin", K[44], pdl),
-            .gate_up_tma_small = try loadOne(dev, gpa, dir, "moe_tile.cubin", K[45], pdl),
-            .gate_up_tma_bulk = try loadOne(dev, gpa, dir, "moe_tile.cubin", K[46], pdl),
-            .down_tma_64 = try loadOne(dev, gpa, dir, "moe_tile.cubin", K[47], pdl),
-            .down_tma_128 = try loadOne(dev, gpa, dir, "moe_tile.cubin", K[48], pdl),
-            .moe_combine = try loadOne(dev, gpa, dir, "native_moe.cubin", K[49], pdl),
-            .ple_win_rows = try loadOne(dev, gpa, dir, "native_ple_postops.cubin", K[50], plain),
-            .ple_win_conv = try loadOne(dev, gpa, dir, "native_ple_postops.cubin", K[51], plain),
-            .qsa_idx_post = try loadOne(dev, gpa, dir, "qsa_dec_fused.cubin", K[52], pdl),
-            .qsa_block_scores_1 = try loadOne(dev, gpa, dir, "qsa_select.cubin", K[53], pdl),
-            .qsa_block_scores_2 = try loadOne(dev, gpa, dir, "qsa_select.cubin", K[54], pdl),
-            .qsa_block_scores_4 = try loadOne(dev, gpa, dir, "qsa_select.cubin", K[55], pdl),
-            .qsa_block_scores_4x4 = try loadOne(dev, gpa, dir, "qsa_select.cubin", K[56], pdl),
-            .qsa_block_topk_cluster = try loadOne(dev, gpa, dir, "qsa_select.cubin", K[57], cluster8_pdl),
-            .qsa_kv_post = try loadOne(dev, gpa, dir, "qsa_dec_fused.cubin", K[58], plain),
-            .qsa_q_post = try loadOne(dev, gpa, dir, "qsa_dec_fused.cubin", K[59], plain),
-            .qsa_verify_attn_1 = try loadOne(dev, gpa, dir, "qsa_dec_attn.cubin", K[60], pdl),
-            .qsa_verify_attn_wide = try loadOne(dev, gpa, dir, "qsa_dec_attn.cubin", K[61], pdl),
-            .qsa_verify_attn_merge = try loadOne(dev, gpa, dir, "qsa_dec_attn.cubin", K[62], pdl),
+            .bf16_mmvf = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[26], plain),
+            .bf16_mmvf_pair_1_2 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[27], pdl),
+            .bf16_mmvf_pair_4_2 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[28], pdl),
+            .bf16_mmvf_pair_8_2 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[29], pdl),
+            .bf16_mmvf_pair_1_4 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[30], plain),
+            .bf16_mmvf_pair_4_4 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[31], plain),
+            .bf16_mmvf_pair_8_4 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[32], plain),
+            .bf16_mmvf_multi_4 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[33], plain),
+            .bf16_mmvf_multi_8 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[34], plain),
+            .route_plan1 = try load(&cache, &loaded, dev, gpa, "native_router.cubin", K[35], pdl),
+            .route_plan_few = try load(&cache, &loaded, dev, gpa, "native_router.cubin", K[36], pdl),
+            .route_plan = try load(&cache, &loaded, dev, gpa, "native_router.cubin", K[37], pdl),
+            .quantize_q8_1 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[38], pdl),
+            .i8row_gemv_nosw = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[39], plain),
+            .i8row_gemv_sw = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[40], plain),
+            .q8p_chain = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[41], pdl),
+            .swiglu_quantize_q8_1 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[42], pdl),
+            .sigmoid_scale = try load(&cache, &loaded, dev, gpa, "shared_expert.cubin", K[43], pdl),
+            .moe_rows_f16 = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[44], plain),
+            .gate_up_tma_small = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[45], pdl),
+            .gate_up_tma_bulk = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[46], pdl),
+            .down_tma_64 = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[47], pdl),
+            .down_tma_128 = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[48], pdl),
+            .moe_combine = try load(&cache, &loaded, dev, gpa, "native_moe.cubin", K[49], pdl),
+            .ple_win_rows = try load(&cache, &loaded, dev, gpa, "native_ple_postops.cubin", K[50], plain),
+            .ple_win_conv = try load(&cache, &loaded, dev, gpa, "native_ple_postops.cubin", K[51], plain),
+            .qsa_idx_post = try load(&cache, &loaded, dev, gpa, "qsa_dec_fused.cubin", K[52], pdl),
+            .qsa_block_scores_1 = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[53], pdl),
+            .qsa_block_scores_2 = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[54], pdl),
+            .qsa_block_scores_4 = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[55], pdl),
+            .qsa_block_scores_4x4 = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[56], pdl),
+            .qsa_block_topk_cluster = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[57], cluster8_pdl),
+            .qsa_kv_post = try load(&cache, &loaded, dev, gpa, "qsa_dec_fused.cubin", K[58], plain),
+            .qsa_q_post = try load(&cache, &loaded, dev, gpa, "qsa_dec_fused.cubin", K[59], plain),
+            .qsa_verify_attn_1 = try load(&cache, &loaded, dev, gpa, "qsa_dec_attn.cubin", K[60], pdl),
+            .qsa_verify_attn_wide = try load(&cache, &loaded, dev, gpa, "qsa_dec_attn.cubin", K[61], pdl),
+            .qsa_verify_attn_merge = try load(&cache, &loaded, dev, gpa, "qsa_dec_attn.cubin", K[62], pdl),
             .dense_sk_4 = dense_sk_4,
             .dense_sk_8 = dense_sk_8,
-            .w8a8_quantize = try loadOne(dev, gpa, dir, "dense_w8a8.cubin", K[79], pdl),
-            .i8p_pack = try loadOne(dev, gpa, dir, "i8p_head.cubin", K[80], plain),
+            .w8a8_quantize = try load(&cache, &loaded, dev, gpa, "dense_w8a8.cubin", K[79], pdl),
+            .i8p_pack = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[80], plain),
             .i8p_screen = i8p_screen,
             .i8p_rows = i8p_rows,
-            .sampler_greedy_cluster = try loadOne(dev, gpa, dir, "sampler.cubin", K[97], cluster8_pdl),
-            .gdn_commit_begin = try loadOne(dev, gpa, dir, "verify_kernels.cubin", K[98], plain),
-            .gdn_commit_layers = try loadOne(dev, gpa, dir, "verify_kernels.cubin", K[99], plain),
-            .qsa_commit_layers = try loadOne(dev, gpa, dir, "native_qsa_indexer.cubin", K[100], plain),
-            .copy_indexed = try loadOne(dev, gpa, dir, "verify_kernels.cubin", K[101], plain),
-            .mtp_stage = try loadOne(dev, gpa, dir, "verify_kernels.cubin", K[102], plain),
+            .sampler_greedy_cluster = try load(&cache, &loaded, dev, gpa, "sampler.cubin", K[97], cluster8_pdl),
+            .gdn_commit_begin = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[98], plain),
+            .gdn_commit_layers = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[99], plain),
+            .qsa_commit_layers = try load(&cache, &loaded, dev, gpa, "native_qsa_indexer.cubin", K[100], plain),
+            .copy_indexed = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[101], plain),
+            .mtp_stage = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[102], plain),
         };
     }
 
@@ -1074,8 +1142,50 @@ pub fn cPreadAll(fd: c_int, offset: u64, dst: []u8) !void {
     var done: usize = 0;
     while (done < dst.len) {
         const n = std.c.pread(fd, dst.ptr + done, dst.len - done, @intCast(offset + done));
-        if (n <= 0) return error.UnexpectedEof;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) return error.UnexpectedEof;
         done += @intCast(n);
+    }
+}
+
+/// Reads `dst` from `fd` at `offset` across up to 4 concurrent `pread()` threads to saturate
+/// Linux page-cache copy bandwidth (~16+ GB/s) when staging into page-locked DMA buffers.
+pub fn cPreadParallel(fd: c_int, offset: u64, dst: []u8) !void {
+    if (dst.len < (8 << 20)) return cPreadAll(fd, offset, dst);
+    const n_thr: usize = 4;
+    const Stripe = struct {
+        fd: c_int,
+        offset: u64,
+        dst: []u8,
+        err: ?anyerror = null,
+
+        fn run(s: *@This()) void {
+            cPreadAll(s.fd, s.offset, s.dst) catch |e| {
+                s.err = e;
+            };
+        }
+    };
+    var stripes: [n_thr]Stripe = undefined;
+    var threads: [n_thr]?std.Thread = @splat(null);
+    const chunk = ((dst.len + n_thr - 1) / n_thr + 4095) & ~@as(usize, 4095);
+    for (0..n_thr) |i| {
+        const s0 = @min(i * chunk, dst.len);
+        const e0 = @min(s0 + chunk, dst.len);
+        stripes[i] = .{ .fd = fd, .offset = offset + s0, .dst = dst[s0..e0] };
+        if (i > 0 and s0 < e0) {
+            threads[i] = std.Thread.spawn(.{}, Stripe.run, .{&stripes[i]}) catch null;
+            if (threads[i] == null) stripes[i].run();
+        }
+    }
+    if (stripes[0].dst.len > 0) stripes[0].run();
+    for (1..n_thr) |i| {
+        if (threads[i]) |thr| thr.join();
+    }
+    for (stripes) |s| {
+        if (s.err) |e| return e;
     }
 }
 
@@ -1107,6 +1217,9 @@ pub fn readEntireFileAlloc(gpa: Allocator, path: []const u8) ![]u8 {
     return buf;
 }
 
+/// Uploads a file range into a newly allocated device buffer.
+/// When `staging_alt` is provided (two `.host_pinned` 64 MiB buffers), overlaps `pread()` of the
+/// next chunk on a background thread with full-speed pinned PCIe DMA of the current chunk.
 pub fn uploadFileRange(
     dev: qs.Device,
     stream: qs.Stream,
@@ -1116,16 +1229,99 @@ pub fn uploadFileRange(
     total_bytes: usize,
     staging: []u8,
 ) !qs.Buffer {
+    return uploadFileRangePipelined(dev, stream, hc, fd, file_offset, total_bytes, staging, null);
+}
+
+pub fn uploadFileRangePipelined(
+    dev: qs.Device,
+    stream: qs.Stream,
+    hc: *qs.HoldContext,
+    fd: c_int,
+    file_offset: u64,
+    total_bytes: usize,
+    staging_a: []u8,
+    staging_b_opt: ?[]u8,
+) !qs.Buffer {
     var buf = try qs.Buffer.allocDomainWithHoldContext(dev, total_bytes, .device_local, hc);
     errdefer buf.deinit();
+    const chunk_cap = staging_a.len;
+    if (staging_b_opt == null or total_bytes <= chunk_cap) {
+        var off: usize = 0;
+        while (off < total_bytes) {
+            const chunk = @min(chunk_cap, total_bytes - off);
+            try cPreadParallel(fd, file_offset + off, staging_a[0..chunk]);
+            try buf.copyFromHost(stream, off, staging_a[0..chunk]);
+            off += chunk;
+        }
+        return buf;
+    }
+
+    const staging_b = staging_b_opt.?;
+    const bufs = [2][]u8{ staging_a, staging_b[0..@min(chunk_cap, staging_b.len)] };
+    const ReadJob = struct {
+        fd: c_int,
+        offset: u64,
+        dst: []u8,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            cPreadParallel(self.fd, self.offset, self.dst) catch |e| {
+                self.err = e;
+            };
+        }
+    };
+
+    var cur_idx: usize = 0;
     var off: usize = 0;
+    var cur_len: usize = @min(bufs[0].len, total_bytes);
+    try cPreadParallel(fd, file_offset, bufs[0][0..cur_len]);
+
     while (off < total_bytes) {
-        const chunk = @min(staging.len, total_bytes - off);
-        try cPreadAll(fd, file_offset + off, staging[0..chunk]);
-        try buf.copyFromHost(stream, off, staging[0..chunk]);
-        off += chunk;
+        const next_off = off + cur_len;
+        const next_idx = cur_idx ^ 1;
+        var next_len: usize = 0;
+        var job: ReadJob = undefined;
+        var reader: ?std.Thread = null;
+        if (next_off < total_bytes) {
+            next_len = @min(bufs[next_idx].len, total_bytes - next_off);
+            job = .{ .fd = fd, .offset = file_offset + next_off, .dst = bufs[next_idx][0..next_len] };
+            reader = std.Thread.spawn(.{}, ReadJob.run, .{&job}) catch null;
+            if (reader == null) {
+                try cPreadAll(fd, job.offset, job.dst);
+            }
+        }
+        const copy_res = buf.copyFromHost(stream, off, bufs[cur_idx][0..cur_len]);
+        if (reader) |thr| thr.join();
+        try copy_res;
+        if (next_off < total_bytes) {
+            if (job.err) |e| return e;
+        }
+        off = next_off;
+        cur_idx = next_idx;
+        cur_len = next_len;
     }
     return buf;
+}
+
+pub fn spinWaitNonNeg(slot: *const i32) qs.Error!i32 {
+    var spins: u32 = 0;
+    var t0_ns: i128 = 0;
+    while (true) {
+        const v = @atomicLoad(i32, slot, .acquire);
+        if (v >= 0) return v;
+        std.atomic.spinLoopHint();
+        spins +%= 1;
+        if ((spins & 4095) == 0) {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            const now_ns = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+            if (t0_ns == 0) {
+                t0_ns = now_ns;
+            } else if (now_ns - t0_ns > 20 * 1_000_000_000) {
+                return qs.Error.CommandBufferExecutionFailed;
+            }
+        }
+    }
 }
 
 pub fn zeroDeviceBuf(stream: qs.Stream, buf: qs.Buffer, staging: []u8) !void {
@@ -1146,6 +1342,9 @@ pub const CudaExecutor = struct {
     dev: qs.Device,
     stream: qs.Stream,
     hc: *qs.HoldContext,
+    commit_stream: qs.Stream,
+    commit_hc: *qs.HoldContext,
+    commit_cmd: ?qs.CommandBuffer = null,
     kernels: Kernels,
     pack: basalt_pack.Pack,
 
@@ -1154,7 +1353,8 @@ pub const CudaExecutor = struct {
     dense_i8_buf: qs.Buffer,
     hc_fp8_buf: qs.Buffer,
     head_i8_buf: qs.Buffer,
-    emb_buf: qs.Buffer,
+    emb_buf: qs.Buffer, // Full Q8_0 embedding table in page-locked mapped host memory (saves ~500 MiB VRAM)
+    emb_hot_buf: qs.Buffer, // First EMB_HOT_ROWS (8192) hot rows resident in VRAM (17 MiB)
     experts_buf: qs.Buffer,
 
     // Expert residency tables (all 10,240 experts resident 1:1)
@@ -1384,11 +1584,28 @@ pub const CudaExecutor = struct {
         );
         errdefer hc.destroy();
 
+        var commit_stream = try dev.createStream();
+        errdefer commit_stream.deinit();
+        const commit_hc = try qs.HoldContext.createForQueue(
+            commit_stream.raw,
+            commit_stream.vt.residencyAdd,
+            commit_stream.vt.residencyRemove,
+            commit_stream.vt.residencyCommit,
+            try dev.ledger(),
+        );
+        errdefer commit_hc.destroy();
+
         var kernels = try Kernels.init(dev, gpa, cubin_dir);
         errdefer kernels.deinit();
 
-        const staging = try gpa.alloc(u8, 64 << 20);
-        defer gpa.free(staging);
+        // Double-buffered 2x 64 MiB page-locked staging buffers for pipelined pread + full-speed PCIe DMA.
+        const stage_bytes: usize = 64 << 20;
+        var stage_buf_a = try qs.Buffer.allocDomainWithHoldContext(dev, stage_bytes, .host_pinned, hc);
+        defer stage_buf_a.deinit();
+        var stage_buf_b = try qs.Buffer.allocDomainWithHoldContext(dev, stage_bytes, .host_pinned, hc);
+        defer stage_buf_b.deinit();
+        const staging = stage_buf_a.sliceAs(u8, stage_bytes).?;
+        const staging_b = stage_buf_b.sliceAs(u8, stage_bytes).?;
 
         const sec_dense = pack.sections.get("dense") orelse return error.InvalidPack;
         const sec_i8 = pack.sections.get("dense_i8") orelse return error.InvalidPack;
@@ -1398,17 +1615,62 @@ pub const CudaExecutor = struct {
         const t_emb = pack.tensors.get("token_embd.weight") orelse return error.InvalidPack;
         const t_ple = pack.tensors.get("per_layer_token_embd.weight") orelse return error.InvalidPack;
 
-        var dense_buf = try uploadFileRange(dev, stream, hc, fd, sec_dense.offset, @intCast(sec_dense.bytes), staging);
+        // Start mmap(MAP_POPULATE) of the 10.73 GiB PLE table on a background thread while the
+        // main thread uploads dense/i8/experts to VRAM (hides ~2.5s of cold-start latency).
+        const page = std.heap.pageSize();
+        const ple_map_off = t_ple.data.offset & ~@as(u64, page - 1);
+        const ple_off_in_map: usize = @intCast(t_ple.data.offset - ple_map_off);
+        const ple_map_len: usize = @intCast(t_ple.data.bytes + ple_off_in_map);
+        const PleMapJob = struct {
+            fd: c_int,
+            off: u64,
+            len: usize,
+            ptr: ?[*]const u8 = null,
+
+            fn run(j: *@This()) void {
+                const map_flags: std.c.MAP = comptime if (@hasField(std.c.MAP, "POPULATE"))
+                    .{ .TYPE = .PRIVATE, .POPULATE = true }
+                else
+                    .{ .TYPE = .PRIVATE };
+                const raw = std.c.mmap(null, j.len, .{ .READ = true }, map_flags, j.fd, @intCast(j.off));
+                if (raw != std.c.MAP_FAILED) {
+                    j.ptr = @ptrCast(raw);
+                }
+            }
+        };
+        var ple_job: PleMapJob = .{ .fd = fd, .off = ple_map_off, .len = ple_map_len };
+        const ple_thr = std.Thread.spawn(.{}, PleMapJob.run, .{&ple_job}) catch null;
+        if (ple_thr == null) ple_job.run();
+        var ple_joined = (ple_thr == null);
+        errdefer {
+            if (!ple_joined) {
+                ple_thr.?.join();
+                ple_joined = true;
+            }
+            if (ple_job.ptr) |p| _ = std.c.munmap(@ptrCast(@alignCast(@constCast(p))), ple_map_len);
+        }
+
+        var dense_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_dense.offset, @intCast(sec_dense.bytes), staging, staging_b);
         errdefer dense_buf.deinit();
-        var dense_i8_buf = try uploadFileRange(dev, stream, hc, fd, sec_i8.offset, @intCast(sec_i8.bytes), staging);
+        var dense_i8_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_i8.offset, @intCast(sec_i8.bytes), staging, staging_b);
         errdefer dense_i8_buf.deinit();
-        var hc_fp8_buf = try uploadFileRange(dev, stream, hc, fd, sec_hc.offset, @intCast(sec_hc.bytes), staging);
+        var hc_fp8_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_hc.offset, @intCast(sec_hc.bytes), staging, staging_b);
         errdefer hc_fp8_buf.deinit();
-        var head_i8_buf = try uploadFileRange(dev, stream, hc, fd, sec_head.offset, @intCast(sec_head.bytes), staging);
+        var head_i8_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_head.offset, @intCast(sec_head.bytes), staging, staging_b);
         errdefer head_i8_buf.deinit();
-        var emb_buf = try uploadFileRange(dev, stream, hc, fd, t_emb.data.offset, @intCast(t_emb.data.bytes), staging);
+
+        // Keep full Q8_0 token_embd.weight (~515 MiB) in page-locked mapped host memory and copy
+        // only the first EMB_HOT_ROWS (8,192 rows = 17 MiB) into VRAM, matching Basalt's VRAM budget.
+        const emb_bytes: usize = @intCast(t_emb.data.bytes);
+        var emb_buf = try qs.Buffer.allocDomainWithHoldContext(dev, emb_bytes, .host_pinned, hc);
         errdefer emb_buf.deinit();
-        var experts_buf = try uploadFileRange(dev, stream, hc, fd, sec_exp.offset, @intCast(sec_exp.bytes), staging);
+        try cPreadParallel(fd, t_emb.data.offset, emb_buf.sliceAs(u8, emb_bytes).?);
+        const emb_hot_bytes: usize = @min(emb_bytes, EMB_HOT_ROWS * Q8_0_ROW_BYTES_2048);
+        var emb_hot_buf = try qs.Buffer.allocDomainWithHoldContext(dev, emb_hot_bytes, .device_local, hc);
+        errdefer emb_hot_buf.deinit();
+        try emb_hot_buf.copyFromHost(stream, 0, emb_buf.sliceAs(u8, emb_bytes).?[0..emb_hot_bytes]);
+
+        var experts_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_exp.offset, @intCast(sec_exp.bytes), staging, staging_b);
         errdefer experts_buf.deinit();
 
         // Pack head_i8 bit-planes in place once at load time.
@@ -1428,19 +1690,11 @@ pub const CudaExecutor = struct {
             _ = try cmd.commitAndWait();
         }
 
-        // mmap PLE IQ4_NL table in host RAM (read-only, prefaulted on Linux like Basalt --ple-io ram).
-        const page = std.heap.pageSize();
-        const ple_map_off = t_ple.data.offset & ~@as(u64, page - 1);
-        const ple_off_in_map: usize = @intCast(t_ple.data.offset - ple_map_off);
-        const ple_map_len: usize = @intCast(t_ple.data.bytes + ple_off_in_map);
-        const map_flags: std.c.MAP = comptime if (@hasField(std.c.MAP, "POPULATE"))
-            .{ .TYPE = .PRIVATE, .POPULATE = true }
-        else
-            .{ .TYPE = .PRIVATE };
-        const ple_raw = std.c.mmap(null, ple_map_len, .{ .READ = true }, map_flags, fd, @intCast(ple_map_off));
-        if (ple_raw == std.c.MAP_FAILED) return error.ReadFailed;
-        errdefer _ = std.c.munmap(@alignCast(ple_raw), ple_map_len);
-        const ple_map_ptr: [*]const u8 = @ptrCast(ple_raw);
+        if (!ple_joined) {
+            ple_thr.?.join();
+            ple_joined = true;
+        }
+        const ple_map_ptr = ple_job.ptr orelse return error.ReadFailed;
 
         // Expert residency tables (100% VRAM resident, identity slots 0..10239).
         const total_slots = N_LAYERS * N_EXPERT;
@@ -1707,6 +1961,8 @@ pub const CudaExecutor = struct {
             .dev = dev,
             .stream = stream,
             .hc = hc,
+            .commit_stream = commit_stream,
+            .commit_hc = commit_hc,
             .kernels = kernels,
             .pack = pack,
             .dense_buf = dense_buf,
@@ -1714,6 +1970,7 @@ pub const CudaExecutor = struct {
             .hc_fp8_buf = hc_fp8_buf,
             .head_i8_buf = head_i8_buf,
             .emb_buf = emb_buf,
+            .emb_hot_buf = emb_hot_buf,
             .experts_buf = experts_buf,
             .d_res_buf = d_res_buf,
             .slot_off_buf = slot_off_buf,
@@ -1758,6 +2015,7 @@ pub const CudaExecutor = struct {
     }
 
     pub fn deinit(self: *CudaExecutor) void {
+        self.drainCommit() catch {};
         if (self.prefill_state) |*ps| ps.deinit();
         self.gpa.free(self.cubin_dir_owned);
         self.deinitGraphs();
@@ -1771,6 +2029,7 @@ pub const CudaExecutor = struct {
         self.slot_off_buf.deinit();
         self.d_res_buf.deinit();
         self.experts_buf.deinit();
+        self.emb_hot_buf.deinit();
         self.emb_buf.deinit();
         self.head_i8_buf.deinit();
         self.hc_fp8_buf.deinit();
@@ -1779,6 +2038,8 @@ pub const CudaExecutor = struct {
         _ = std.c.munmap(@ptrCast(@alignCast(@constCast(self.ple_map_ptr))), self.ple_map_len);
         _ = std.c.close(self.model_fd);
         self.kernels.deinit();
+        self.commit_hc.destroy();
+        self.commit_stream.deinit();
         self.hc.destroy();
         self.stream.deinit();
         self.dev.deinit();
@@ -1813,6 +2074,32 @@ pub const CudaExecutor = struct {
         }
     }
 
+    /// Drains any pending async commit on `self.commit_stream` before accessing recurrent/indexer/PLE state.
+    pub fn drainCommit(self: *CudaExecutor) !void {
+        if (self.commit_cmd) |*c| {
+            defer {
+                c.release();
+                self.commit_cmd = null;
+            }
+            _ = try c.wait();
+        }
+    }
+
+    /// Resets all per-request model state (GDN recurrent/conv, QSA KV/indexer, PLE history,
+    /// token history, and commit counters) so the executor can cleanly serve a new request.
+    pub fn reset(self: *CudaExecutor) !void {
+        try self.drainCommit();
+        const staging = try self.gpa.alloc(u8, 16 << 20);
+        defer self.gpa.free(staging);
+        try zeroDeviceBuf(self.stream, self.gdn_state_buf, staging);
+        try zeroDeviceBuf(self.stream, self.qsa_state_buf, staging);
+        try zeroDeviceBuf(self.stream, self.ple_hist_buf, staging);
+        @memset(self.plan_err_buf.sliceAs(u32, 16).?, 0);
+        self.prev_tokens = .{ -1, -1 };
+        self.last_verify_t = 0;
+        self.commit_epoch = 0;
+    }
+
     /// Eagerly loads prefill cubins and allocates the shared prefill workspace.
     pub fn warmPrefill(self: *CudaExecutor) !void {
         if (self.prefill_state == null) {
@@ -1841,25 +2128,35 @@ pub const CudaExecutor = struct {
         if (self.verify_graphs[t - 1] != null) return;
         var g = qs.ReplayGraph.init(self.gpa);
         errdefer g.deinit();
+        var lanes: std.ArrayListUnmanaged(cuda.GraphLaneSpan) = .empty;
+        defer lanes.deinit(self.gpa);
         const ticket = try mintStepTicket(self.work_buf.raw, self.work_buf.len);
         var rec_enc: qs.Encoder = .{ .vt = self.stream.vt, .raw = null };
         try rec_enc.attachRecorder(&g);
-        try self.encodeVerifyWindow(&rec_enc, ticket, t);
+        try self.encodeVerifyWindow(&rec_enc, ticket, t, &g, &lanes);
         try g.bakeReplayBatch();
+        try cuda.setNextReplayGraphLanes(self.stream, lanes.items);
+        errdefer cuda.setNextReplayGraphLanes(self.stream, &.{}) catch {};
         try self.preuploadGraph(&g);
         self.verify_graphs[t - 1] = g;
     }
 
-    fn ensureCommitGraph(self: *CudaExecutor) !void {
+    pub fn ensureCommitGraph(self: *CudaExecutor) !void {
         if (self.commit_graph != null) return;
         var g = qs.ReplayGraph.init(self.gpa);
         errdefer g.deinit();
         const ticket = try mintStepTicket(self.work_buf.raw, self.work_buf.len);
-        var rec_enc: qs.Encoder = .{ .vt = self.stream.vt, .raw = null };
+        var rec_enc: qs.Encoder = .{ .vt = self.commit_stream.vt, .raw = null };
         try rec_enc.attachRecorder(&g);
         try self.encodeCommit(&rec_enc, ticket);
         try g.bakeReplayBatch();
-        try self.preuploadGraph(&g);
+        {
+            var cmd = try qs.CommandBuffer.beginWithHoldContext(self.commit_stream, false, self.commit_hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try g.replay(&enc, &.{});
+            enc.end();
+        }
         self.commit_graph = g;
     }
 
@@ -1930,26 +2227,37 @@ pub const CudaExecutor = struct {
             }
         }
         @memset(hio_u8[self.wo.mid_cnt ..][0..8192], 0);
+        for (0..t) |row| {
+            @atomicStore(i32, &hio_i32[HIO_OUT_TOK / 4 + row], -1, .release);
+        }
         @atomicStore(i32, &hio_i32[self.wo.screen_k / 4], 1, .seq_cst);
 
-        // Replay the pre-baked T-row verify CUDA Graph (stages header from pinned host_io on GPU).
-        var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
-        defer cmd.release();
-        var enc = try cmd.beginCompute();
-        try self.verify_graphs[t - 1].?.replay(&enc, &.{});
-        enc.end();
-        _ = try cmd.commitAndWait();
+        // Wait for any previous async commit on `commit_stream` before launching the verify graph
+        // (normally already finished ~1 ms earlier while MTP drafted on `self.stream`).
+        try self.drainCommit();
 
-        if (self.plan_err_buf.sliceAs(u32, 1).?[0] != 0) return error.InvalidShape;
-        self.last_verify_t = t;
-        for (0..t) |row| {
-            out_tokens[row] = hio_i32[HIO_OUT_TOK / 4 + row];
+        // Replay the pre-baked T-row verify CUDA Graph asynchronously and poll pinned `hio_out_tok`
+        // directly (avoids Completer-thread condvar wake latency while preserving watchdog safety).
+        {
+            var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try self.verify_graphs[t - 1].?.replay(&enc, &.{});
+            enc.end();
+            try cmd.commitAsync();
         }
+        for (0..t) |row| {
+            out_tokens[row] = try spinWaitNonNeg(&hio_i32[HIO_OUT_TOK / 4 + row]);
+        }
+
+        const plan_err_ptr = &self.plan_err_buf.sliceAs(u32, 1).?[0];
+        if (@atomicLoad(u32, plan_err_ptr, .acquire) != 0) return error.InvalidShape;
+        self.last_verify_t = t;
     }
 
     /// Commits the first `n_keep` rows (`1 <= n_keep <= last_verify_t`) of the most recent verify
     /// window into GDN recurrent/conv state, QSA indexer state, PLE history, and `prev_tokens`.
-    /// Submitted asynchronously on `self.stream` so the GPU runs it back-to-back with MTP drafting.
+    /// Submitted asynchronously on `self.commit_stream` so it overlaps in parallel with MTP drafting.
     pub fn commitWindow(self: *CudaExecutor, tokens: []const i32, pos0: i32, n_keep: usize) !void {
         if (n_keep < 1 or n_keep > self.last_verify_t or tokens.len < n_keep) return error.InvalidShape;
         for (0..n_keep) |i| {
@@ -1957,6 +2265,7 @@ pub const CudaExecutor = struct {
         }
         if (self.last_verify_t == 1) return; // T == 1 updated GDN, QSA indexer, and PLE in place.
 
+        try self.drainCommit();
         try self.ensureCommitGraph();
         const hio_i32 = self.host_io.sliceAs(i32, HIO_BYTES / 4).?;
         const cb = HIO_COMMIT / 4;
@@ -1971,12 +2280,13 @@ pub const CudaExecutor = struct {
         hio_i32[cb + 2 + MAX_VERIFY_T + N_GDN_LAYERS] = self.commit_epoch;
         @atomicStore(i32, &hio_i32[cb + 2 + MAX_VERIFY_T + N_GDN_LAYERS + 1], 0, .seq_cst);
 
-        var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
-        defer cmd.release();
+        var cmd = try qs.CommandBuffer.beginWithHoldContext(self.commit_stream, false, self.commit_hc);
+        errdefer cmd.release();
         var enc = try cmd.beginCompute();
         try self.commit_graph.?.replay(&enc, &.{});
         enc.end();
         try cmd.commitAsync();
+        self.commit_cmd = cmd;
     }
 
     /// Runs one single-token decode step (all 40 layers + LM head + greedy sampler) via the
@@ -1995,7 +2305,9 @@ pub const CudaExecutor = struct {
         enc: *qs.Encoder,
         ticket: qs.op_contract.DispatchTicket,
         t: usize,
-    ) qs.Error!void {
+        g: *const qs.ReplayGraph,
+        lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan),
+    ) !void {
         const ce = CudaEnc.init(enc, ticket);
         const t_u32: u32 = @intCast(t);
         const t_i32: i32 = @intCast(t);
@@ -2016,11 +2328,12 @@ pub const CudaExecutor = struct {
             try ce.launch(.{ fb, 1, 1 }, .{ 256, 1, 1 });
         }
 
-        // --- Preamble: Q8_0 token embedding + broadcast to 4 HC streams ---
+        // --- Preamble: Q8_0 token embedding (8192 hot VRAM rows + mapped host fallback) + broadcast ---
         {
             const emb_addr = try cuda.bufferDeviceAddress(self.emb_buf);
+            const emb_hot_addr = try cuda.bufferDeviceAddress(self.emb_hot_buf);
             const ty: i32 = NATIVE_TYPE_Q8_0;
-            const n_hot: i64 = N_VOCAB;
+            const n_hot: i64 = EMB_HOT_ROWS;
             const row_bytes: u64 = Q8_0_ROW_BYTES_2048;
             const tok_p = self.wptr(self.wo.tok);
             const n_embd_i64: i64 = N_EMBD;
@@ -2028,7 +2341,7 @@ pub const CudaExecutor = struct {
             try ce.bind(self.kernels.embed_rows);
             try ce.setBytes(&ty, 4, 0);
             try ce.setBytes(&emb_addr, 8, 1);
-            try ce.setBytes(&emb_addr, 8, 2);
+            try ce.setBytes(&emb_hot_addr, 8, 2);
             try ce.setBytes(&n_hot, 8, 3);
             try ce.setBytes(&row_bytes, 8, 4);
             try ce.setBytes(&tok_p, 8, 5);
@@ -2154,7 +2467,7 @@ pub const CudaExecutor = struct {
                 try ce.setShared(101376);
                 try ce.launch(.{ 170, 1, 1 }, .{ 512, 1, 1 });
             } else {
-                try self.encodeQsa(ce, la, page_table_addr, rope, t);
+                try self.encodeQsa(ce, la, page_table_addr, rope, t, g, lanes);
             }
 
             // (C) FFN Hyper-Connection Read (Mode::Block, applies mixer `bo` + `inj` into `R`)
@@ -2180,7 +2493,14 @@ pub const CudaExecutor = struct {
                 self.wptr(self.wo.inj2),
             );
 
-            // (D) Router + Shared Expert Gate Scalar (`bf16_f32_mmvf_pair_kernel<256, 1|4|8, 2>`)
+            // (D+E+F+G) Exact Basalt multi-stream CUDA Graph DAG:
+            //   Fork immediately after FFN HC Read (before `bf16_mmvf_pair`):
+            //   - Lane 0 (main): (D) bf16_mmvf_pair -> [record ev_rg] -> (E) route_plan -> (G) moe_rows_f16 -> gate_up_tma -> down_tma
+            //   - Lane 1 (side, disable_pdl=true): (F) quantize_q8_1 -> gate+up -> SwiGLU -> down -> [wait ev_rg] -> sigmoid_scale
+            //   Join Lane 1 onto Lane 0 immediately before (H) moe_combine (or next layer's fused HC read).
+            const sh_fork_cmd: u32 = @intCast(g.cmdCount());
+
+            // (D) Router + Shared Expert Gate Scalar (`bf16_f32_mmvf_pair_kernel<256, 1|4|8, 2>`) on Lane 0
             {
                 const x_p = self.wptr(self.wo.mixed);
                 const ldx: i64 = N_EMBD;
@@ -2207,8 +2527,9 @@ pub const CudaExecutor = struct {
                 try ce.setBytes(&t_i32, 4, 11);
                 try ce.launch(.{ 129, 1, 1 }, .{ 256, 1, 1 });
             }
+            const rg_done_cmd: u32 = @intCast(g.cmdCount() - 1);
 
-            // (E) Route top-8 + Build Resident NVFP4 Plan (`route_plan1` / `route_plan_few` / `route_plan`)
+            // (E) Route top-8 + Build Resident NVFP4 Plan on Lane 0 (`route_plan1` / `route_plan_few` / `route_plan`)
             {
                 const logits_p = self.wptr(self.wo.router_logits);
                 const ids_p = self.wptr(self.wo.router_ids);
@@ -2250,7 +2571,8 @@ pub const CudaExecutor = struct {
                 }
             }
 
-            // (F) Shared Expert: quantize -> gate+up -> SwiGLU+down -> sigmoid scale
+            // (F) Shared Expert on Lane 1 (`disable_pdl = true`, forked before D, waits on D before sigmoid_scale)
+            const sh_start_cmd: u32 = @intCast(g.cmdCount());
             try self.encodeQuantQ81(ce, self.wptr(self.wo.mixed), self.wptr(self.wo.sh_xq), t_i32 * @as(i32, N_EMBD));
             if (t == 1) {
                 const m_gu: I8Mats = .{
@@ -2347,6 +2669,7 @@ pub const CudaExecutor = struct {
                 try ce.setShared(48768);
                 try ce.launch(.{ 1, 64, 1 }, .{ 64, 1, 1 });
             }
+            const sh_sigmoid_cmd: u32 = @intCast(g.cmdCount());
             {
                 const sh_out_p = self.wptr(self.wo.shared_out);
                 const sh_g_p = self.wptr(self.wo.sh_g);
@@ -2357,8 +2680,9 @@ pub const CudaExecutor = struct {
                 try ce.setBytes(&n_embd_i32, 4, 2);
                 try ce.launch(.{ 16, t_u32, 1 }, .{ 128, 1, 1 });
             }
+            const sh_end_cmd: u32 = @intCast(g.cmdCount());
 
-            // (G) Routed NVFP4 Experts (`gate_up_tma` + `down_tma`)
+            // (G) Routed NVFP4 Experts (`gate_up_tma` + `down_tma`) on Lane 0
             {
                 const capx: usize = MAX_VERIFY_T * K_USED;
                 const pl = self.wptr(self.wo.plan);
@@ -2423,6 +2747,18 @@ pub const CudaExecutor = struct {
                     try ce.launch(.{ 170, 1, 1 }, .{ 288, 1, 1 });
                 }
             }
+
+            // Join Shared Expert (Lane 1) onto main stream before `moe_combine` (or next layer's fused HC read).
+            try lanes.append(self.gpa, .{
+                .fork_before_cmd = sh_fork_cmd,
+                .start_cmd = sh_start_cmd,
+                .end_cmd = sh_end_cmd,
+                .join_before_cmd = @intCast(g.cmdCount()),
+                .lane = 1,
+                .extra_wait_after_cmd = rg_done_cmd,
+                .extra_wait_before_cmd = sh_sigmoid_cmd,
+                .disable_pdl = true,
+            });
 
             // (H) Explicit `combine` when not folded into next layer's HC read (always for T>=3, or l==0 / l==39 for T<=2).
             if (!defer_combine or l == 0 or l == N_LAYERS - 1) {
@@ -2874,7 +3210,9 @@ pub const CudaExecutor = struct {
         page_table_addr: u64,
         rope: RopeArgs,
         t: usize,
-    ) qs.Error!void {
+        g: *const qs.ReplayGraph,
+        lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan),
+    ) !void {
         const qi = la.qsa_idx;
         const st = &self.qsa_states[qi];
         const t_i32: i32 = @intCast(t);
@@ -2882,6 +3220,14 @@ pub const CudaExecutor = struct {
         const ti: usize = t - 1;
         const idx_raw_p = self.wptr(self.wo.idx_raw_L + qi * MAX_VERIFY_T * QSA_ID * 4);
         const tail_snap_p = self.wptr(self.wo.idx_tail_snap_L + qi * (QSA_IDX_BLOCK - 1) * QSA_ID * 4);
+
+        // 3-way parallel QSA preamble after `quantize_q8_1(mixed -> xq)`:
+        //   Lane 1: idx_pair -> qsa_idx_post -> block_scores -> block_topk
+        //   Lane 2: V -> K -> qsa_kv_post
+        //   Lane 0: Q -> qsa_q_post
+        // All three join onto Lane 0 immediately before `verify_attn`.
+        const qsa_fork_cmd: u32 = @intCast(g.cmdCount());
+        const idx_start_cmd: u32 = qsa_fork_cmd;
 
         // 1. Indexer K (128) + Indexer Q (512) pair GEMV (`bf16_f32_mmvf_pair_kernel<256, 1|4|8, 4>`)
         {
@@ -3001,8 +3347,10 @@ pub const CudaExecutor = struct {
             try ce.setBytes(&sel_p, 8, 4);
             try ce.launch(.{ 8, t_u32, 1 }, .{ 1024, 1, 1 });
         }
+        const idx_end_cmd: u32 = @intCast(g.cmdCount());
+        const kv_start_cmd: u32 = idx_end_cmd;
 
-        // 4. V, K, Q projections (`dense_sk_kernel<T, 4>`) + KV post + Q post
+        // 4. V, K projections + KV post on Lane 2; Q projection + Q post on Lane 0
         const xq_p = self.wptr(self.wo.xq);
         try self.encodeDenseSk(ce, self.kernels.dense_sk_4[ti], la.attn_v, self.wptr(self.wo.vcur), QSA_NKV * QSA_HD, xq_p);
         try self.encodeDenseSk(ce, self.kernels.dense_sk_4[ti], la.attn_k, self.wptr(self.wo.kcur), QSA_NKV * QSA_HD, xq_p);
@@ -3019,6 +3367,8 @@ pub const CudaExecutor = struct {
             try ce.setBytes(&rope, @sizeOf(RopeArgs), 4);
             try ce.launch(.{ t_u32 * @as(u32, QSA_NKV), 1, 1 }, .{ 256, 1, 1 });
         }
+        const kv_end_cmd: u32 = @intCast(g.cmdCount());
+
         try self.encodeDenseSk(ce, self.kernels.dense_sk_4[ti], la.attn_q, self.wptr(self.wo.qfull), QSA_NH * 2 * QSA_HD, xq_p);
         {
             var qp = q_base;
@@ -3033,6 +3383,21 @@ pub const CudaExecutor = struct {
             try ce.setBytes(&rope, @sizeOf(RopeArgs), 4);
             try ce.launch(.{ t_u32 * @as(u32, QSA_NH), 1, 1 }, .{ 256, 1, 1 });
         }
+        const qsa_join_cmd: u32 = @intCast(g.cmdCount());
+        try lanes.append(self.gpa, .{
+            .fork_before_cmd = qsa_fork_cmd,
+            .start_cmd = idx_start_cmd,
+            .end_cmd = idx_end_cmd,
+            .join_before_cmd = qsa_join_cmd,
+            .lane = 1,
+        });
+        try lanes.append(self.gpa, .{
+            .fork_before_cmd = qsa_fork_cmd,
+            .start_cmd = kv_start_cmd,
+            .end_cmd = kv_end_cmd,
+            .join_before_cmd = qsa_join_cmd,
+            .lane = 2,
+        });
 
         // 5. Sparse Attention (`verify_attn` + `verify_attn_merge`, which also writes gated Q8_1 into `xq`)
         {

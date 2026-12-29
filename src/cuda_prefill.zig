@@ -45,7 +45,6 @@ const NATIVE_TYPE_Q8_0 = ce_mod.NATIVE_TYPE_Q8_0;
 const Q8_0_ROW_BYTES_2048 = ce_mod.Q8_0_ROW_BYTES_2048;
 
 pub const CHUNK_MAX: usize = 4096;
-const GROUP_ROWS_CAP: usize = 8192;
 const FP4_MAX_EXPERTS: usize = 16;
 const FP4_TILE_TOKENS: usize = 64;
 const FP4_K_TILE: usize = 128;
@@ -169,11 +168,19 @@ const RowQ = extern struct {
     pamax: u64 = 0,
 };
 
-const RopeTab = extern struct {
+pub const RopeTab = extern struct {
     cos: u64 = 0,
     sin: u64 = 0,
     n_pos: i32 = 0,
     _pad0: i32 = 0,
+};
+
+const FusedTables = extern struct {
+    cnt: u64 = 0,
+    off: u64 = 0,
+    fill: u64 = 0,
+    ts: u64 = 0,
+    tiles: u64 = 0,
 };
 
 const Fp4GemmArgs = extern struct {
@@ -229,6 +236,8 @@ comptime {
     std.debug.assert(@sizeOf(Fp8TmaSplitKPlan) == 12);
     std.debug.assert(@sizeOf(RowQ) == 32);
     std.debug.assert(@sizeOf(RopeTab) == 24);
+    std.debug.assert(@sizeOf(FusedTables) == 40);
+    std.debug.assert(@offsetOf(FusedTables, "tiles") == 32);
     std.debug.assert(@sizeOf(Fp4GemmArgs) == 288);
     std.debug.assert(@offsetOf(Fp4GemmArgs, "w_off") == 128);
     std.debug.assert(@offsetOf(Fp4GemmArgs, "a4") == 144);
@@ -259,6 +268,7 @@ const SYM_NORM_ROPE_BF16: [:0]const u8 = "_ZN6basalt7prefill11prefill_a3b43_GLOB
 const SYM_NORM_ROPE_F32: [:0]const u8 = "_ZN6basalt7prefill11prefill_a3b43_GLOBAL__N__31479d8b_10_kernels_cu_bc0b335f16norm_rope_kernelILb0EffEEvPKT0_llPT1_llPKflflffffffPKiNS_7kernels7RopeTabEij";
 const SYM_KV_APPEND_BF16: [:0]const u8 = "_ZN6basalt7prefill11prefill_a3b43_GLOBAL__N__31479d8b_10_kernels_cu_bc0b335f16kv_append_kernelItEEvPKT_S6_lPKilPtS9_PaSA_S9_S9_NS_7kernels11KvHostPoolsESC_i";
 const SYM_TO_BF16: [:0]const u8 = "_ZN6basalt7prefill11prefill_a3b43_GLOBAL__N__31479d8b_10_kernels_cu_bc0b335f14to_bf16_kernelEPKfPtS5_l";
+const SYM_COPY_I32: [:0]const u8 = "_ZN6basalt7prefill11prefill_a3b43_GLOBAL__N__31479d8b_10_kernels_cu_bc0b335f15copy_i32_kernelEPiPKil";
 
 const SYM_FP8_THIN_P: [:0]const u8 = "_ZN6basalt7kernels7fp8_tma21fp8_a8_tma_mma_kernelINS1_19Fp8A8TmaMmaScheduleILi32ELi64ELi128ELi1ELi2ELi3ELi2ELNS1_12Fp8MmaRasterE1ELi1EEELb0ENS0_44_GLOBAL__N__2b32b106_11_fp8_gemm_cu_bf03944815LinearF32OutputENS1_22LinearIdentityEpilogueELb0ENS1_15Fp8IdentityRowsEEEvNS1_17Fp8TmaDescriptorsENS1_13Fp8A8OperandsET1_T2_T4_iiNS1_16Fp8TmaSplitKPlanEPf";
 const SYM_FP8_THIN_F: [:0]const u8 = "_ZN6basalt7kernels7fp8_tma21fp8_a8_tma_mma_kernelINS1_19Fp8A8TmaMmaScheduleILi32ELi64ELi128ELi1ELi2ELi3ELi2ELNS1_12Fp8MmaRasterE1ELi1EEELb1ENS0_44_GLOBAL__N__2b32b106_11_fp8_gemm_cu_bf03944815LinearF32OutputENS1_22LinearIdentityEpilogueELb0ENS1_15Fp8IdentityRowsEEEvNS1_17Fp8TmaDescriptorsENS1_13Fp8A8OperandsET1_T2_T4_iiNS1_16Fp8TmaSplitKPlanEPf";
@@ -302,10 +312,13 @@ const SYM_SPLIT_D: [:0]const u8 = "_ZN6basalt7kernels52_GLOBAL__N__f91cbfd3_19_q
 
 const SYM_FP4_QUANT_TOK_F16: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a715quantize_kernelILi4ELb1ELb0EtEEvPKT2_PKiS8_S8_iPhPfill";
 const SYM_FP4_QUANT_H_F32: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a715quantize_kernelILi1ELb0ELb0EfEEvPKT2_PKiS8_S8_iPhPfill";
-const SYM_FP4_GEMM_GU: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a711gemm_kernelILb1ELb1ELb0ELb0EEEvNS2_8GemmArgsE";
-const SYM_FP4_GEMM_DN: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a711gemm_kernelILb0ELb0ELb0ELb0EEEvNS2_8GemmArgsE";
-const SYM_FP4_REBASE: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a713rebase_kernelEPKiiPi";
-const SYM_FP4_PLAN: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a711plan_kernelEPKiiPi";
+const SYM_FP4_FLAT_GU: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a711gemm_kernelILb1ELb1ELb1ELb0EEEvNS2_8GemmArgsE";
+const SYM_FP4_FLAT_DN: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a711gemm_kernelILb0ELb0ELb1ELb0EEEvNS2_8GemmArgsE";
+const SYM_FP4_PLAN_BLOCKS: [:0]const u8 = "_ZN6basalt7prefill3fp443_GLOBAL__N__b465d36d_10_moe_fp4_cu_f7fcb8a718plan_blocks_kernelEPKiiPiS5_S5_i";
+
+const SYM_FUSED_COUNT: [:0]const u8 = "_ZN6basalt7prefill5fused45_GLOBAL__N__26d1cd3c_12_moe_fused_cu_03ea007c12count_kernelEPKiliPi";
+const SYM_FUSED_SCAN: [:0]const u8 = "_ZN6basalt7prefill5fused45_GLOBAL__N__26d1cd3c_12_moe_fused_cu_03ea007c11scan_kernelENS2_6TablesEi";
+const SYM_FUSED_PLACE: [:0]const u8 = "_ZN6basalt7prefill5fused45_GLOBAL__N__26d1cd3c_12_moe_fused_cu_03ea007c12place_kernelEPKiliiNS2_6TablesEPiS6_";
 
 const SYM_PLE_GATE_NORM: [:0]const u8 = "_ZN6basalt7kernels8ple_204854_GLOBAL__N__be7fec25_21_native_ple_postops_cu_72f7f7b216gate_norm_kernelEPKfS4_S4_S4_Pff";
 const SYM_PLE_RMS_GATED: [:0]const u8 = "_ZN6basalt7kernels8ple_204854_GLOBAL__N__be7fec25_21_native_ple_postops_cu_72f7f7b216rms_gated_kernelEPKfS4_S4_Pf";
@@ -329,6 +342,7 @@ const PREFILL_KERNEL_NAMES = [_][:0]const u8{
     SYM_NORM_ROPE_F32,
     SYM_KV_APPEND_BF16,
     SYM_TO_BF16,
+    SYM_COPY_I32,
     SYM_FP8_THIN_P,
     SYM_FP8_THIN_F,
     SYM_FP8_MID_P,
@@ -364,10 +378,12 @@ const PREFILL_KERNEL_NAMES = [_][:0]const u8{
     SYM_SPLIT_D,
     SYM_FP4_QUANT_TOK_F16,
     SYM_FP4_QUANT_H_F32,
-    SYM_FP4_GEMM_GU,
-    SYM_FP4_GEMM_DN,
-    SYM_FP4_REBASE,
-    SYM_FP4_PLAN,
+    SYM_FP4_FLAT_GU,
+    SYM_FP4_FLAT_DN,
+    SYM_FP4_PLAN_BLOCKS,
+    SYM_FUSED_COUNT,
+    SYM_FUSED_SCAN,
+    SYM_FUSED_PLACE,
     SYM_PLE_GATE_NORM,
     SYM_PLE_RMS_GATED,
     SYM_PLE_CONV_BATCH,
@@ -383,7 +399,7 @@ fn validatePrefillDims(
     s: PrefillScalars,
 ) qs.op_contract.Error!qs.op_contract.Need(PrefillArg, void) {
     const wf = f.get(.work) orelse return error.InvalidShape;
-    if (wf.ndim != 1 or s.bytes == 0 or s.bytes > std.math.maxInt(i32)) return error.InvalidShape;
+    if (wf.ndim != 1 or s.bytes == 0 or s.bytes > std.math.maxInt(i64)) return error.InvalidShape;
     if (@as(u64, @intCast(wf.shape[0])) < s.bytes) return error.InvalidShape;
     return .{ .dims = {}, .elems = .init(.{ .work = s.bytes }) };
 }
@@ -407,7 +423,7 @@ const CUDA_PREFILL_CONTRACT: qs.op_contract.OpContract(PrefillArg, PrefillRoute,
 };
 
 fn mintPrefillTicket(raw_buf: *anyopaque, byte_len: usize) qs.Error!qs.op_contract.DispatchTicket {
-    if (byte_len == 0 or byte_len > std.math.maxInt(i32)) return qs.Error.InvalidShape;
+    if (byte_len == 0 or byte_len > std.math.maxInt(i64)) return qs.Error.InvalidShape;
     const facts: qs.op_contract.Facts(PrefillArg) = .init(.{
         .work = .{
             .dtype = .uint8,
@@ -444,6 +460,7 @@ pub const PrefillKernels = struct {
     norm_rope_f32: qs.Pipeline,
     kv_append_bf16: qs.Pipeline,
     to_bf16: qs.Pipeline,
+    copy_i32: qs.Pipeline,
 
     fp8_thin_p: qs.Pipeline,
     fp8_thin_f: qs.Pipeline,
@@ -487,10 +504,13 @@ pub const PrefillKernels = struct {
 
     fp4_quant_tok_f16: qs.Pipeline,
     fp4_quant_h_f32: qs.Pipeline,
-    fp4_gemm_gu: qs.Pipeline,
-    fp4_gemm_dn: qs.Pipeline,
-    fp4_rebase: qs.Pipeline,
-    fp4_plan: qs.Pipeline,
+    fp4_flat_gu: qs.Pipeline,
+    fp4_flat_dn: qs.Pipeline,
+    fp4_plan_blocks: qs.Pipeline,
+
+    fused_count: qs.Pipeline,
+    fused_scan: qs.Pipeline,
+    fused_place: qs.Pipeline,
 
     ple_gate_norm: qs.Pipeline,
     ple_rms_gated: qs.Pipeline,
@@ -498,86 +518,105 @@ pub const PrefillKernels = struct {
     ple_hist_batch: qs.Pipeline,
 
     pub fn init(dev: qs.Device, gpa: Allocator, cubin_dir: []const u8) !PrefillKernels {
+        var cache = ce_mod.Kernels.CubinCache.init(gpa, cubin_dir);
+        defer cache.deinit();
+
+        var loaded: std.ArrayListUnmanaged(qs.Pipeline) = .empty;
+        defer loaded.deinit(gpa);
+        errdefer for (loaded.items) |*p| p.deinit();
+
         const load = struct {
-            fn f(d: qs.Device, a: Allocator, dir: []const u8, file: []const u8, sym: [:0]const u8) !qs.Pipeline {
-                const path = try std.fmt.allocPrint(a, "{s}/{s}.cubin", .{ dir, file });
-                defer a.free(path);
-                const bytes = try ce_mod.readEntireFileAlloc(a, path);
-                defer a.free(bytes);
-                const resolved = basalt_cubin.findFunctionSymbol(bytes, sym) catch sym;
-                return d.compileKernel(.cubin, bytes, resolved, .fast);
+            fn f(
+                c: *ce_mod.Kernels.CubinCache,
+                list: *std.ArrayListUnmanaged(qs.Pipeline),
+                d: qs.Device,
+                a: Allocator,
+                file: []const u8,
+                sym: [:0]const u8,
+            ) !qs.Pipeline {
+                var name_buf: [128]u8 = undefined;
+                const fname = std.fmt.bufPrint(&name_buf, "{s}.cubin", .{file}) catch return error.InvalidShape;
+                const bytes = try c.get(fname);
+                var p = try ce_mod.Kernels.loadFromBytes(d, bytes, sym, .{});
+                errdefer p.deinit();
+                try list.append(a, p);
+                return p;
             }
         }.f;
 
         const k: PrefillKernels = .{
-            .embed_rows = try load(dev, gpa, cubin_dir, "iq_kernels", SYM_EMBED_ROWS),
-            .gr_broadcast = try load(dev, gpa, cubin_dir, "kernels", SYM_GR_BROADCAST),
-            .hc_read_nowr = try load(dev, gpa, cubin_dir, "kernels", SYM_HC_READ_NOWR),
-            .hc_read_wr = try load(dev, gpa, cubin_dir, "kernels", SYM_HC_READ_WR),
-            .gr_silu_q = try load(dev, gpa, cubin_dir, "kernels", SYM_GR_SILU_Q),
-            .gr_up_mix_q = try load(dev, gpa, cubin_dir, "kernels", SYM_GR_UP_MIX_Q),
-            .gr_write = try load(dev, gpa, cubin_dir, "kernels", SYM_GR_WRITE),
-            .r_widen = try load(dev, gpa, cubin_dir, "kernels", SYM_R_WIDEN),
-            .r_narrow = try load(dev, gpa, cubin_dir, "kernels", SYM_R_NARROW),
-            .route = try load(dev, gpa, cubin_dir, "kernels", SYM_ROUTE),
-            .swiglu_pair_i8 = try load(dev, gpa, cubin_dir, "kernels", SYM_SWIGLU_PAIR_I8),
-            .moe_combine = try load(dev, gpa, cubin_dir, "kernels", SYM_MOE_COMBINE),
-            .norm_rope_bf16 = try load(dev, gpa, cubin_dir, "kernels", SYM_NORM_ROPE_BF16),
-            .norm_rope_f32 = try load(dev, gpa, cubin_dir, "kernels", SYM_NORM_ROPE_F32),
-            .kv_append_bf16 = try load(dev, gpa, cubin_dir, "kernels", SYM_KV_APPEND_BF16),
-            .to_bf16 = try load(dev, gpa, cubin_dir, "kernels", SYM_TO_BF16),
+            .embed_rows = try load(&cache, &loaded, dev, gpa, "iq_kernels", SYM_EMBED_ROWS),
+            .gr_broadcast = try load(&cache, &loaded, dev, gpa, "kernels", SYM_GR_BROADCAST),
+            .hc_read_nowr = try load(&cache, &loaded, dev, gpa, "kernels", SYM_HC_READ_NOWR),
+            .hc_read_wr = try load(&cache, &loaded, dev, gpa, "kernels", SYM_HC_READ_WR),
+            .gr_silu_q = try load(&cache, &loaded, dev, gpa, "kernels", SYM_GR_SILU_Q),
+            .gr_up_mix_q = try load(&cache, &loaded, dev, gpa, "kernels", SYM_GR_UP_MIX_Q),
+            .gr_write = try load(&cache, &loaded, dev, gpa, "kernels", SYM_GR_WRITE),
+            .r_widen = try load(&cache, &loaded, dev, gpa, "kernels", SYM_R_WIDEN),
+            .r_narrow = try load(&cache, &loaded, dev, gpa, "kernels", SYM_R_NARROW),
+            .route = try load(&cache, &loaded, dev, gpa, "kernels", SYM_ROUTE),
+            .swiglu_pair_i8 = try load(&cache, &loaded, dev, gpa, "kernels", SYM_SWIGLU_PAIR_I8),
+            .moe_combine = try load(&cache, &loaded, dev, gpa, "kernels", SYM_MOE_COMBINE),
+            .norm_rope_bf16 = try load(&cache, &loaded, dev, gpa, "kernels", SYM_NORM_ROPE_BF16),
+            .norm_rope_f32 = try load(&cache, &loaded, dev, gpa, "kernels", SYM_NORM_ROPE_F32),
+            .kv_append_bf16 = try load(&cache, &loaded, dev, gpa, "kernels", SYM_KV_APPEND_BF16),
+            .to_bf16 = try load(&cache, &loaded, dev, gpa, "kernels", SYM_TO_BF16),
+            .copy_i32 = try load(&cache, &loaded, dev, gpa, "kernels", SYM_COPY_I32),
 
-            .fp8_thin_p = try load(dev, gpa, cubin_dir, "fp8_gemm", SYM_FP8_THIN_P),
-            .fp8_thin_f = try load(dev, gpa, cubin_dir, "fp8_gemm", SYM_FP8_THIN_F),
-            .fp8_mid_p = try load(dev, gpa, cubin_dir, "fp8_gemm", SYM_FP8_MID_P),
-            .fp8_mid_f = try load(dev, gpa, cubin_dir, "fp8_gemm", SYM_FP8_MID_F),
-            .fp8_narrow_p = try load(dev, gpa, cubin_dir, "fp8_gemm", SYM_FP8_NARROW_P),
-            .fp8_narrow_f = try load(dev, gpa, cubin_dir, "fp8_gemm", SYM_FP8_NARROW_F),
+            .fp8_thin_p = try load(&cache, &loaded, dev, gpa, "fp8_gemm", SYM_FP8_THIN_P),
+            .fp8_thin_f = try load(&cache, &loaded, dev, gpa, "fp8_gemm", SYM_FP8_THIN_F),
+            .fp8_mid_p = try load(&cache, &loaded, dev, gpa, "fp8_gemm", SYM_FP8_MID_P),
+            .fp8_mid_f = try load(&cache, &loaded, dev, gpa, "fp8_gemm", SYM_FP8_MID_F),
+            .fp8_narrow_p = try load(&cache, &loaded, dev, gpa, "fp8_gemm", SYM_FP8_NARROW_P),
+            .fp8_narrow_f = try load(&cache, &loaded, dev, gpa, "fp8_gemm", SYM_FP8_NARROW_F),
 
-            .i8_quant_f16 = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_QUANT_F16),
-            .i8_gemm_big = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_GEMM_BIG),
-            .i8_gemm_mid = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_GEMM_MID),
-            .i8_gemm_small = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_GEMM_SMALL),
-            .i8_gemm_tiny = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_GEMM_TINY),
-            .i8_gemv_1 = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_GEMV_1),
-            .i8_gemv_2 = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_GEMV_2),
-            .i8_gemv_4 = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_GEMV_4),
-            .i8_gemv_8 = try load(dev, gpa, cubin_dir, "i8_gemm", SYM_I8_GEMV_8),
+            .i8_quant_f16 = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_QUANT_F16),
+            .i8_gemm_big = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_GEMM_BIG),
+            .i8_gemm_mid = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_GEMM_MID),
+            .i8_gemm_small = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_GEMM_SMALL),
+            .i8_gemm_tiny = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_GEMM_TINY),
+            .i8_gemv_1 = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_GEMV_1),
+            .i8_gemv_2 = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_GEMV_2),
+            .i8_gemv_4 = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_GEMV_4),
+            .i8_gemv_8 = try load(&cache, &loaded, dev, gpa, "i8_gemm", SYM_I8_GEMV_8),
 
-            .thin_bf16 = try load(dev, gpa, cubin_dir, "gemm", SYM_THIN_BF16),
+            .thin_bf16 = try load(&cache, &loaded, dev, gpa, "gemm", SYM_THIN_BF16),
 
-            .gdn_gates = try load(dev, gpa, cubin_dir, "gdn_prompt", SYM_GDN_GATES),
-            .gdn_prepare = try load(dev, gpa, cubin_dir, "gdn_prompt", SYM_GDN_PREPARE),
-            .gdn_chunk = try load(dev, gpa, cubin_dir, "gdn_prompt", SYM_GDN_CHUNK),
-            .gdn_conv_hist = try load(dev, gpa, cubin_dir, "gdn_prompt", SYM_GDN_CONV_HIST),
-            .gdn_out_norm = try load(dev, gpa, cubin_dir, "gdn_prompt", SYM_GDN_OUT_NORM),
+            .gdn_gates = try load(&cache, &loaded, dev, gpa, "gdn_prompt", SYM_GDN_GATES),
+            .gdn_prepare = try load(&cache, &loaded, dev, gpa, "gdn_prompt", SYM_GDN_PREPARE),
+            .gdn_chunk = try load(&cache, &loaded, dev, gpa, "gdn_prompt", SYM_GDN_CHUNK),
+            .gdn_conv_hist = try load(&cache, &loaded, dev, gpa, "gdn_prompt", SYM_GDN_CONV_HIST),
+            .gdn_out_norm = try load(&cache, &loaded, dev, gpa, "gdn_prompt", SYM_GDN_OUT_NORM),
 
-            .idx_append_first = try load(dev, gpa, cubin_dir, "native_qsa_indexer", SYM_IDX_APPEND_FIRST),
-            .idx_append_blocks = try load(dev, gpa, cubin_dir, "native_qsa_indexer", SYM_IDX_APPEND_BLOCKS),
-            .idx_append_tail = try load(dev, gpa, cubin_dir, "native_qsa_indexer", SYM_IDX_APPEND_TAIL),
+            .idx_append_first = try load(&cache, &loaded, dev, gpa, "native_qsa_indexer", SYM_IDX_APPEND_FIRST),
+            .idx_append_blocks = try load(&cache, &loaded, dev, gpa, "native_qsa_indexer", SYM_IDX_APPEND_BLOCKS),
+            .idx_append_tail = try load(&cache, &loaded, dev, gpa, "native_qsa_indexer", SYM_IDX_APPEND_TAIL),
 
-            .block_scores_bf16 = try load(dev, gpa, cubin_dir, "qsa_select", SYM_BLOCK_SCORES_BF16),
-            .block_scores_tail = try load(dev, gpa, cubin_dir, "qsa_select", SYM_BLOCK_SCORES_TAIL),
-            .part_topk = try load(dev, gpa, cubin_dir, "qsa_topk_part", SYM_PART_TOPK),
-            .merge_fan_cont = try load(dev, gpa, cubin_dir, "qsa_topk_part", SYM_MERGE_FAN_CONT),
-            .merge_few_last = try load(dev, gpa, cubin_dir, "qsa_topk_part", SYM_MERGE_FEW_LAST),
-            .merge_fan_last = try load(dev, gpa, cubin_dir, "qsa_topk_part", SYM_MERGE_FAN_LAST),
+            .block_scores_bf16 = try load(&cache, &loaded, dev, gpa, "qsa_select", SYM_BLOCK_SCORES_BF16),
+            .block_scores_tail = try load(&cache, &loaded, dev, gpa, "qsa_select", SYM_BLOCK_SCORES_TAIL),
+            .part_topk = try load(&cache, &loaded, dev, gpa, "qsa_topk_part", SYM_PART_TOPK),
+            .merge_fan_cont = try load(&cache, &loaded, dev, gpa, "qsa_topk_part", SYM_MERGE_FAN_CONT),
+            .merge_few_last = try load(&cache, &loaded, dev, gpa, "qsa_topk_part", SYM_MERGE_FEW_LAST),
+            .merge_fan_last = try load(&cache, &loaded, dev, gpa, "qsa_topk_part", SYM_MERGE_FAN_LAST),
 
-            .union_k = try load(dev, gpa, cubin_dir, "qsa_prompt_union", SYM_UNION),
-            .union_attn = try load(dev, gpa, cubin_dir, "qsa_prompt_union", SYM_UNION_ATTN),
-            .split_d = try load(dev, gpa, cubin_dir, "qsa_prompt_union", SYM_SPLIT_D),
+            .union_k = try load(&cache, &loaded, dev, gpa, "qsa_prompt_union", SYM_UNION),
+            .union_attn = try load(&cache, &loaded, dev, gpa, "qsa_prompt_union", SYM_UNION_ATTN),
+            .split_d = try load(&cache, &loaded, dev, gpa, "qsa_prompt_union", SYM_SPLIT_D),
 
-            .fp4_quant_tok_f16 = try load(dev, gpa, cubin_dir, "moe_fp4", SYM_FP4_QUANT_TOK_F16),
-            .fp4_quant_h_f32 = try load(dev, gpa, cubin_dir, "moe_fp4", SYM_FP4_QUANT_H_F32),
-            .fp4_gemm_gu = try load(dev, gpa, cubin_dir, "moe_fp4", SYM_FP4_GEMM_GU),
-            .fp4_gemm_dn = try load(dev, gpa, cubin_dir, "moe_fp4", SYM_FP4_GEMM_DN),
-            .fp4_rebase = try load(dev, gpa, cubin_dir, "moe_fp4", SYM_FP4_REBASE),
-            .fp4_plan = try load(dev, gpa, cubin_dir, "moe_fp4", SYM_FP4_PLAN),
+            .fp4_quant_tok_f16 = try load(&cache, &loaded, dev, gpa, "moe_fp4", SYM_FP4_QUANT_TOK_F16),
+            .fp4_quant_h_f32 = try load(&cache, &loaded, dev, gpa, "moe_fp4", SYM_FP4_QUANT_H_F32),
+            .fp4_flat_gu = try load(&cache, &loaded, dev, gpa, "moe_fp4", SYM_FP4_FLAT_GU),
+            .fp4_flat_dn = try load(&cache, &loaded, dev, gpa, "moe_fp4", SYM_FP4_FLAT_DN),
+            .fp4_plan_blocks = try load(&cache, &loaded, dev, gpa, "moe_fp4", SYM_FP4_PLAN_BLOCKS),
 
-            .ple_gate_norm = try load(dev, gpa, cubin_dir, "native_ple_postops", SYM_PLE_GATE_NORM),
-            .ple_rms_gated = try load(dev, gpa, cubin_dir, "native_ple_postops", SYM_PLE_RMS_GATED),
-            .ple_conv_batch = try load(dev, gpa, cubin_dir, "native_ple_postops", SYM_PLE_CONV_BATCH),
-            .ple_hist_batch = try load(dev, gpa, cubin_dir, "native_ple_postops", SYM_PLE_HIST_BATCH),
+            .fused_count = try load(&cache, &loaded, dev, gpa, "moe_fused", SYM_FUSED_COUNT),
+            .fused_scan = try load(&cache, &loaded, dev, gpa, "moe_fused", SYM_FUSED_SCAN),
+            .fused_place = try load(&cache, &loaded, dev, gpa, "moe_fused", SYM_FUSED_PLACE),
+
+            .ple_gate_norm = try load(&cache, &loaded, dev, gpa, "native_ple_postops", SYM_PLE_GATE_NORM),
+            .ple_rms_gated = try load(&cache, &loaded, dev, gpa, "native_ple_postops", SYM_PLE_RMS_GATED),
+            .ple_conv_batch = try load(&cache, &loaded, dev, gpa, "native_ple_postops", SYM_PLE_CONV_BATCH),
+            .ple_hist_batch = try load(&cache, &loaded, dev, gpa, "native_ple_postops", SYM_PLE_HIST_BATCH),
         };
         try cuda.setKernelLaunchAttrs(k.split_d, .{ .programmatic_dependent_launch = true });
         return k;
@@ -598,7 +637,6 @@ const PrefillOffsets = struct {
     // Persistent chunk buffers
     tok_dev: usize,
     steps_dev: usize,
-    emb: usize,
     R: usize, // Rb[T, 8192] bf16 occupies first half; widened R[T, 8192] f32 fills whole buffer
     lo: usize,
     inj: usize,
@@ -607,9 +645,9 @@ const PrefillOffsets = struct {
     mixed_bf: usize,
     mixed_h: usize,
     i8_plane: usize,
-    ple_emb: usize,
+    zeros_dev: usize, // CHUNK_MAX zeroed i32s for sync-free GPU zeroing inside CB
 
-    // Shared scratch region start
+    // Shared scratch region start (also overlays `emb` at chunk entry!)
     region: usize,
     region_bytes: usize,
 
@@ -644,7 +682,9 @@ const PrefillOffsets = struct {
     moe_w: usize,
     moe_slot: usize,
     moe_src: usize,
-    moe_bounds: usize,
+    moe_grp: usize, // fused::Tables scratch (cnt, off, fill, ts, tiles)
+    moe_tile_off: usize,
+    moe_blk_off: usize,
     moe_sg: usize,
     moe_sgate: usize,
     moe_sup: usize,
@@ -652,11 +692,9 @@ const PrefillOffsets = struct {
     moe_Dm: usize,
     moe_a4x: usize,
     moe_gsx: usize,
-    moe_H: usize,
+    moe_H_f32: usize,
     moe_a4h: usize,
     moe_gsh: usize,
-    moe_toh: usize,
-    moe_rel: usize,
 
     total: usize,
 
@@ -676,16 +714,14 @@ const PrefillOffsets = struct {
 
         o.tok_dev = take(&cur, t_max * @sizeOf(i32));
         o.steps_dev = take(&cur, t_max * QSA_STEP_COUNT * @sizeOf(i32));
-        o.emb = take(&cur, t_max * N_EMBD * @sizeOf(f32));
-        o.R = take(&cur, t_max * HC_DIM * @sizeOf(f32));
         o.lo = take(&cur, t_max * HC_LR * @sizeOf(f32));
         o.inj = take(&cur, t_max * HC * @sizeOf(f32));
         o.grs = take(&cur, t_max * HC * @sizeOf(f32));
         o.bo = take(&cur, t_max * N_EMBD * @sizeOf(u16));
-        o.mixed_bf = take(&cur, t_max * N_EMBD * @sizeOf(u16));
-        o.mixed_h = take(&cur, t_max * N_EMBD * @sizeOf(u16));
-        o.i8_plane = take(&cur, alignUp(t_max * HC_DIM, 16) + t_max * @sizeOf(f32));
-        o.ple_emb = take(&cur, t_max * N_EMBD * @sizeOf(f32));
+        o.zeros_dev = take(&cur, t_max * @sizeOf(i32));
+        // `R` holds BF16 [t_max, 8192] (64 MiB) during all 40 layers; at layer 39 end `encodeRWiden`
+        // widens it in-place to FP32 (128 MiB), overflowing into the now-idle first 64 MiB of `o.region`.
+        o.R = take(&cur, t_max * HC_DIM * @sizeOf(u16));
 
         o.region = alignUp(cur, 256);
 
@@ -722,31 +758,48 @@ const PrefillOffsets = struct {
         o.qsa_rq_count = take(&q_cur, t_max * @sizeOf(i32));
         o.qsa_rq_pamax = take(&q_cur, t_max * QSA_NKV * @sizeOf(f32));
 
-        // MoE overlay
+        // MoE overlay (100% GPU-grouped fp4_fused batch layout, zero host syncs).
+        // `moe_logits`, `moe_sgate+moe_sup`, and `moe_H_f32` are all dead before `fp4_flat_dn` writes `moe_Dm`.
         var m_cur = o.region;
-        o.moe_logits = take(&m_cur, t_max * N_EXPERT * @sizeOf(f32));
-        o.moe_ids = take(&m_cur, t_max * K_USED * @sizeOf(i32));
-        o.moe_w = take(&m_cur, t_max * K_USED * @sizeOf(f32));
-        o.moe_slot = take(&m_cur, t_max * K_USED * @sizeOf(i32));
-        o.moe_src = take(&m_cur, t_max * K_USED * @sizeOf(i32));
-        o.moe_bounds = take(&m_cur, (N_EXPERT + 1) * @sizeOf(i32));
+        const max_tk = t_max * K_USED;
+        o.moe_ids = take(&m_cur, max_tk * @sizeOf(i32));
+        o.moe_w = take(&m_cur, max_tk * @sizeOf(f32));
+        o.moe_slot = take(&m_cur, max_tk * @sizeOf(i32));
+        o.moe_src = take(&m_cur, max_tk * @sizeOf(i32));
+        const grp_tiles_off = alignUp((4 * N_EXPERT + 2) * @sizeOf(i32), 16);
+        const grp_bytes = grp_tiles_off + ((max_tk + 31) / 32 + N_EXPERT) * 8 + 64;
+        o.moe_grp = take(&m_cur, grp_bytes);
+        o.moe_tile_off = take(&m_cur, (N_EXPERT + 1) * @sizeOf(i32));
+        o.moe_blk_off = take(&m_cur, (N_EXPERT + 1) * @sizeOf(i32));
         o.moe_sg = take(&m_cur, t_max * @sizeOf(f32));
-        o.moe_sgate = take(&m_cur, t_max * FF_SHARED * @sizeOf(u16));
-        o.moe_sup = take(&m_cur, t_max * FF_SHARED * @sizeOf(u16));
         o.moe_shared = take(&m_cur, t_max * N_EMBD * @sizeOf(u16));
-        o.moe_Dm = take(&m_cur, t_max * K_USED * N_EMBD * @sizeOf(f32));
         o.moe_a4x = take(&m_cur, t_max * (N_EMBD / 2 + N_EMBD / 16));
         o.moe_gsx = take(&m_cur, t_max * @sizeOf(f32));
-        o.moe_H = take(&m_cur, GROUP_ROWS_CAP * FF_EXP * @sizeOf(f32));
-        const a4h_bytes = ((GROUP_ROWS_CAP + FP4_TILE_TOKENS - 1) / FP4_TILE_TOKENS + FP4_MAX_EXPERTS) *
-            ((FF_EXP + FP4_K_TILE - 1) / FP4_K_TILE) * FP4_A_STAGE;
-        const gsh_count = ((GROUP_ROWS_CAP + FP4_TILE_TOKENS - 1) / FP4_TILE_TOKENS + FP4_MAX_EXPERTS) * FP4_TILE_TOKENS;
+        const max_h_tiles = (max_tk + FP4_TILE_TOKENS - 1) / FP4_TILE_TOKENS + N_EXPERT;
+        const a4h_bytes = max_h_tiles * ((FF_EXP + FP4_K_TILE - 1) / FP4_K_TILE) * FP4_A_STAGE;
         o.moe_a4h = take(&m_cur, a4h_bytes);
-        o.moe_gsh = take(&m_cur, gsh_count * @sizeOf(f32));
-        o.moe_toh = take(&m_cur, (FP4_MAX_EXPERTS + 1) * @sizeOf(i32));
-        o.moe_rel = take(&m_cur, (FP4_MAX_EXPERTS + 1) * @sizeOf(i32));
+        o.moe_gsh = take(&m_cur, max_h_tiles * FP4_TILE_TOKENS * @sizeOf(f32));
 
-        const end_max = @max(g_cur, @max(q_cur, m_cur));
+        const dm_start = alignUp(m_cur, 256);
+        o.moe_Dm = take(&m_cur, max_tk * N_EMBD * @sizeOf(f32));
+        // Overlay short-lived MoE intermediates at the start of `moe_Dm` (strictly dead before `fp4_flat_dn`).
+        var ov_cur = dm_start;
+        o.moe_logits = take(&ov_cur, t_max * N_EXPERT * @sizeOf(f32));
+        var sh_cur = dm_start;
+        o.moe_sgate = take(&sh_cur, t_max * FF_SHARED * @sizeOf(u16));
+        o.moe_sup = take(&sh_cur, t_max * FF_SHARED * @sizeOf(u16));
+        var hf_cur = dm_start;
+        o.moe_H_f32 = take(&hf_cur, max_tk * FF_EXP * @sizeOf(f32));
+        const moe_pre_dn_end = @max(ov_cur, @max(sh_cur, hf_cur));
+
+        // `i8_plane`, `mixed_bf`, and `mixed_h` live above GDN, QSA, and all pre-down MoE intermediates,
+        // overlapping only the upper tail of `moe_Dm` (which is written strictly after they are dead).
+        var tail_cur = @max(@max(g_cur, q_cur), moe_pre_dn_end);
+        o.i8_plane = take(&tail_cur, alignUp(t_max * HC_DIM, 16) + t_max * @sizeOf(f32));
+        o.mixed_bf = take(&tail_cur, t_max * N_EMBD * @sizeOf(u16));
+        o.mixed_h = take(&tail_cur, t_max * N_EMBD * @sizeOf(u16));
+
+        const end_max = @max(tail_cur, m_cur);
         o.region_bytes = end_max - o.region;
         o.total = alignUp(end_max, 4096);
         return o;
@@ -765,15 +818,13 @@ pub const PrefillState = struct {
     o: PrefillOffsets,
     sms: i32,
 
-    // Host scratch arrays
+    // Host staging buffers (pinned for direct zero-copy GPU read in PLE!)
     tok_host: []i32,
     steps_host: []i32,
+    ple_rows_host: [][ce_mod.PLE_N_HEADS]u32,
+    ple_emb_buf: qs.Buffer,
+    ple_emb_dev: u64,
     ple_emb_host: []f32,
-    ids_host: []i32,
-    slot_host: []i32,
-    src_host: []i32,
-    bounds_host: []i32,
-    zeros_host: []u8,
 
     pub fn init(exec: *ce_mod.CudaExecutor, cubin_dir: []const u8) !PrefillState {
         const gpa = exec.gpa;
@@ -784,23 +835,24 @@ pub const PrefillState = struct {
         var buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, o.total, .device_local, exec.hc);
         errdefer buf.deinit();
 
+        // Pre-zero the small `zeros_dev` slice once so GPU kernels can zero `qsa_rq_count` and
+        // `tb.cnt` inside the same CB with zero host syncs.
+        {
+            const z = try gpa.alloc(u8, CHUNK_MAX * @sizeOf(i32));
+            defer gpa.free(z);
+            @memset(z, 0);
+            try buf.copyFromHost(exec.stream, o.zeros_dev, z);
+        }
+
         const tok_host = try gpa.alloc(i32, CHUNK_MAX);
         errdefer gpa.free(tok_host);
         const steps_host = try gpa.alloc(i32, CHUNK_MAX * QSA_STEP_COUNT);
         errdefer gpa.free(steps_host);
-        const ple_emb_host = try gpa.alloc(f32, CHUNK_MAX * N_EMBD);
-        errdefer gpa.free(ple_emb_host);
-        const ids_host = try gpa.alloc(i32, CHUNK_MAX * K_USED);
-        errdefer gpa.free(ids_host);
-        const slot_host = try gpa.alloc(i32, CHUNK_MAX * K_USED);
-        errdefer gpa.free(slot_host);
-        const src_host = try gpa.alloc(i32, CHUNK_MAX * K_USED);
-        errdefer gpa.free(src_host);
-        const bounds_host = try gpa.alloc(i32, N_EXPERT + 1);
-        errdefer gpa.free(bounds_host);
-        const zeros_host = try gpa.alloc(u8, CHUNK_MAX * @sizeOf(i32));
-        errdefer gpa.free(zeros_host);
-        @memset(zeros_host, 0);
+        const ple_rows_host = try gpa.alloc([ce_mod.PLE_N_HEADS]u32, CHUNK_MAX);
+        errdefer gpa.free(ple_rows_host);
+        var ple_emb_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, CHUNK_MAX * N_EMBD * @sizeOf(f32), .host_pinned, exec.hc);
+        errdefer ple_emb_buf.deinit();
+        const ple_emb_host = ple_emb_buf.sliceAs(f32, CHUNK_MAX * N_EMBD).?;
 
         const sms: i32 = if (exec.dev.info.gpu_core_count > 0) @intCast(exec.dev.info.gpu_core_count) else 170;
 
@@ -813,26 +865,42 @@ pub const PrefillState = struct {
             .sms = sms,
             .tok_host = tok_host,
             .steps_host = steps_host,
+            .ple_rows_host = ple_rows_host,
+            .ple_emb_buf = ple_emb_buf,
+            .ple_emb_dev = try cuda.bufferDeviceAddress(ple_emb_buf),
             .ple_emb_host = ple_emb_host,
-            .ids_host = ids_host,
-            .slot_host = slot_host,
-            .src_host = src_host,
-            .bounds_host = bounds_host,
-            .zeros_host = zeros_host,
         };
     }
 
     pub fn deinit(self: *PrefillState) void {
-        self.gpa.free(self.zeros_host);
-        self.gpa.free(self.bounds_host);
-        self.gpa.free(self.src_host);
-        self.gpa.free(self.slot_host);
-        self.gpa.free(self.ids_host);
-        self.gpa.free(self.ple_emb_host);
+        self.ple_emb_buf.deinit();
+        self.gpa.free(self.ple_rows_host);
         self.gpa.free(self.steps_host);
         self.gpa.free(self.tok_host);
         self.buf.deinit();
         self.kernels.deinit();
+    }
+
+    pub const ScratchView = struct {
+        buf: qs.Buffer,
+        base: u64,
+        total: usize,
+        tok_dev: usize,
+        region: usize,
+        region_bytes: usize,
+        sms: i32,
+    };
+
+    pub fn scratchView(self: *const PrefillState) ScratchView {
+        return .{
+            .buf = self.buf,
+            .base = self.base,
+            .total = self.o.total,
+            .tok_dev = self.o.tok_dev,
+            .region = self.o.region,
+            .region_bytes = self.o.region_bytes,
+            .sms = self.sms,
+        };
     }
 
     inline fn ptr(self: *const PrefillState, off: usize) u64 {
@@ -1253,14 +1321,15 @@ pub const PrefillState = struct {
         var s0: usize = 0;
         while (s0 < T) {
             const nb = @min(sb_max, T - s0);
-            var cur = self.o.region;
+            // Leave the first 64 MiB of `o.region` untouched: widened FP32 `o.R` overflows there.
+            var cur = self.o.region + CHUNK_MAX * HC_DIM * @sizeOf(u16);
             const key_addr = self.ptr(PrefillOffsets.take(&cur, nb * HC_DIM * @sizeOf(f32)));
             const qn_addr = self.ptr(PrefillOffsets.take(&cur, nb * HC_DIM * @sizeOf(f32)));
             const val_addr = self.ptr(PrefillOffsets.take(&cur, nb * N_EMBD * @sizeOf(f32)));
             const gate_addr = self.ptr(PrefillOffsets.take(&cur, nb * HC * @sizeOf(f32)));
             const e16_addr = self.ptr(PrefillOffsets.take(&cur, nb * N_EMBD * @sizeOf(u16)));
 
-            const emb_addr = self.ptr(self.o.ple_emb) + s0 * N_EMBD * @sizeOf(f32);
+            const emb_addr = self.ple_emb_dev + s0 * N_EMBD * @sizeOf(f32);
             const n_elems: i64 = @intCast(nb * N_EMBD);
             try ce.bind(self.kernels.to_bf16);
             try ce.setBytes(&emb_addr, 8, 0);
@@ -1660,6 +1729,7 @@ pub const PrefillState = struct {
 
                 const parts: usize = (reach + PART_BLOCKS - 1) / PART_BLOCKS;
                 const per_q: usize = if (parts > 1) parts * PART_KMAX * @sizeOf(u64) else 0;
+                if (per_q > 0 and self.o.qsa_attn_bytes < per_q) return error.InvalidShape;
                 const sub_max: usize = if (per_q > 0) self.o.qsa_attn_bytes / per_q else nb;
                 const cap_i64: i64 = QSA_CAP;
                 const parts_i32: i32 = @intCast(parts);
@@ -1806,9 +1876,10 @@ pub const PrefillState = struct {
     pub fn prefillChunk(self: *PrefillState, exec: *ce_mod.CudaExecutor, tokens: []const i32, pos0: usize, widen_r: bool) !void {
         const T = tokens.len;
         if (T == 0) return;
+        if (T > CHUNK_MAX or pos0 + T > exec.max_cells) return error.InvalidShape;
         const ticket = try mintPrefillTicket(self.buf.raw, self.buf.len);
 
-        // 1. Prepare host QSA step records ([pos, n_kv, n_bid, width]), token IDs, and PLE n-gram rows
+        // 1. Prepare host QSA step records, token IDs, and PLE n-gram row indices.
         for (0..T) |t| {
             const tok = tokens[t];
             self.tok_host[t] = tok;
@@ -1820,39 +1891,87 @@ pub const PrefillState = struct {
             self.steps_host[t * 4 + 1] = n_kv;
             self.steps_host[t * 4 + 2] = n_bid;
             self.steps_host[t * 4 + 3] = width;
-            exec.pleRow(tok, self.ple_emb_host[t * N_EMBD ..][0..N_EMBD]);
+            self.ple_rows_host[t] = ce_mod.computePleRows(tok, exec.prev_tokens, exec.pack.ple);
+            exec.prev_tokens = .{ exec.prev_tokens[1], tok };
         }
 
-        // Upload tok_dev, steps_dev, ple_emb
+        // Parallelize PLE IQ4_NL table gather across CPU threads into page-locked `ple_emb_host`.
+        {
+            const ple_table = exec.ple_map_ptr[exec.ple_data_offset_in_map..exec.ple_map_len];
+            const Worker = struct {
+                table: []const u8,
+                rows: []const [ce_mod.PLE_N_HEADS]u32,
+                dst: []f32,
+                start: usize,
+                end: usize,
+
+                fn run(w: *@This()) void {
+                    for (w.start..w.end) |t| {
+                        const dst_row = w.dst[t * N_EMBD ..][0..N_EMBD];
+                        for (0..ce_mod.PLE_N_HEADS) |h| {
+                            const row_off = @as(usize, w.rows[t][h]) * ce_mod.PLE_ROW_BYTES;
+                            ce_mod.dequantIq4NlRow(
+                                w.table[row_off..][0..ce_mod.PLE_ROW_BYTES],
+                                dst_row[h * ce_mod.PLE_HEAD_DIM ..][0..ce_mod.PLE_HEAD_DIM],
+                            );
+                        }
+                    }
+                }
+            };
+            const max_thr: usize = 8;
+            const n_thr: usize = if (T >= 256) max_thr else 1;
+            var jobs: [max_thr]Worker = undefined;
+            var threads: [max_thr]?std.Thread = @splat(null);
+            const slice = (T + n_thr - 1) / n_thr;
+            for (0..n_thr) |ti| {
+                const s0 = ti * slice;
+                const e0 = @min(T, s0 + slice);
+                jobs[ti] = .{
+                    .table = ple_table,
+                    .rows = self.ple_rows_host[0..T],
+                    .dst = self.ple_emb_host,
+                    .start = s0,
+                    .end = e0,
+                };
+                if (ti > 0 and s0 < e0) {
+                    threads[ti] = std.Thread.spawn(.{}, Worker.run, .{&jobs[ti]}) catch null;
+                    if (threads[ti] == null) jobs[ti].run();
+                }
+            }
+            if (jobs[0].start < jobs[0].end) jobs[0].run();
+            for (1..n_thr) |ti| {
+                if (threads[ti]) |thr| thr.join();
+            }
+        }
+
+        // Upload tiny tok_dev and steps_dev (PLE rows are read directly from page-locked `ple_emb_buf`!)
         try self.buf.copyFromHost(exec.stream, self.o.tok_dev, std.mem.sliceAsBytes(self.tok_host[0..T]));
         try self.buf.copyFromHost(exec.stream, self.o.steps_dev, std.mem.sliceAsBytes(self.steps_host[0 .. T * 4]));
-        try self.buf.copyFromHost(exec.stream, self.o.ple_emb, std.mem.sliceAsBytes(self.ple_emb_host[0 .. T * N_EMBD]));
 
         const emb_table = try cuda.bufferDeviceAddress(exec.emb_buf);
+        const emb_hot = try cuda.bufferDeviceAddress(exec.emb_hot_buf);
         const exp_base = try cuda.bufferDeviceAddress(exec.experts_buf);
         const blob_bytes = exec.expert_layout.bytes;
         const down_off = exec.expert_layout.down_off;
         const tail_off = blob_bytes - 16;
 
         var cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
-        var cmd_open = true;
-        errdefer if (cmd_open) cmd.release();
+        defer cmd.release();
         var enc = try cmd.beginCompute();
-        var ce = ce_mod.CudaEnc.init(&enc, ticket);
+        const ce = ce_mod.CudaEnc.init(&enc, ticket);
 
-        // Embed + broadcast to 4 HC streams (BF16 Rb)
+        // Embed + broadcast to 4 HC streams (BF16 Rb); overlays `o.region` (free before layer 0)
         {
             const ty: i32 = NATIVE_TYPE_Q8_0;
-            const hot: u64 = 0;
-            const n_hot: i64 = 0;
+            const n_hot: i64 = ce_mod.EMB_HOT_ROWS;
             const row_bytes: u64 = Q8_0_ROW_BYTES_2048;
             const tok_addr = self.ptr(self.o.tok_dev);
             const n_embd_i64: i64 = N_EMBD;
-            const emb_addr = self.ptr(self.o.emb);
+            const emb_addr = self.ptr(self.o.region);
             try ce.bind(self.kernels.embed_rows);
             try ce.setBytes(&ty, 4, 0);
             try ce.setBytes(&emb_table, 8, 1);
-            try ce.setBytes(&hot, 8, 2);
+            try ce.setBytes(&emb_hot, 8, 2);
             try ce.setBytes(&n_hot, 8, 3);
             try ce.setBytes(&row_bytes, 8, 4);
             try ce.setBytes(&tok_addr, 8, 5);
@@ -1900,18 +2019,14 @@ pub const PrefillState = struct {
             if (!la.is_qsa) {
                 try self.encodeGdnHalf(exec, ce, la, T);
             } else {
-                // Flush pending kernels, zero qsa_rq_count on stream, and run QSA half.
-                enc.end();
-                try cmd.commitAsync();
-                cmd.release();
-                cmd_open = false;
-
-                try self.buf.copyFromHost(exec.stream, self.o.qsa_rq_count, self.zeros_host[0 .. T * @sizeOf(i32)]);
-
-                cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
-                cmd_open = true;
-                enc = try cmd.beginCompute();
-                ce = ce_mod.CudaEnc.init(&enc, ticket);
+                // Zero qsa_rq_count on GPU inside the same CommandBuffer (zero host sync!).
+                const rq_cnt_addr = self.ptr(self.o.qsa_rq_count);
+                const zeros_addr = self.ptr(self.o.zeros_dev);
+                try ce.bind(self.kernels.copy_i32);
+                try ce.setBytes(&rq_cnt_addr, 8, 0);
+                try ce.setBytes(&zeros_addr, 8, 1);
+                try ce.setBytes(&T_i64, 8, 2);
+                try ce.launch(.{ @intCast((T + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
                 try self.encodeQsaHalfNoZero(exec, ce, la, T, pos0);
             }
 
@@ -1997,163 +2112,148 @@ pub const PrefillState = struct {
                 try ce.launch(.{ @intCast((T + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
             }
 
-            // Flush CB and read routed expert IDs to CPU for exact Basalt grouping
-            enc.end();
-            _ = try cmd.commitAndWait();
-            cmd.release();
-            cmd_open = false;
+            // 100% GPU-grouped flat NVFP4 MoE (zero host syncs across all 40 layers!)
+            const tk: usize = T * K_USED;
+            const tk_i64: i64 = @intCast(tk);
+            const e_i32: i32 = N_EXPERT;
+            const k_i32: i32 = K_USED;
+            const grp_base = self.ptr(self.o.moe_grp);
+            const grp_tiles_off = PrefillOffsets.alignUp((4 * N_EXPERT + 2) * @sizeOf(i32), 16);
+            const tb: FusedTables = .{
+                .cnt = grp_base,
+                .off = grp_base + N_EXPERT * @sizeOf(i32),
+                .fill = grp_base + (2 * N_EXPERT + 1) * @sizeOf(i32),
+                .ts = grp_base + (3 * N_EXPERT + 1) * @sizeOf(i32),
+                .tiles = grp_base + grp_tiles_off,
+            };
+            const ids_addr = self.ptr(self.o.moe_ids);
+            const slot_addr = self.ptr(self.o.moe_slot);
+            const src_addr = self.ptr(self.o.moe_src);
+            const tile_off_addr = self.ptr(self.o.moe_tile_off);
+            const blk_off_addr = self.ptr(self.o.moe_blk_off);
 
-            const tk = T * K_USED;
-            try self.buf.copyToHost(exec.stream, std.mem.sliceAsBytes(self.ids_host[0..tk]), self.o.moe_ids);
-
-            var cnt: [N_EXPERT]i32 = @splat(0);
-            for (0..tk) |i| {
-                const e = self.ids_host[i];
-                if (e < 0 or e >= N_EXPERT) return error.InvalidShape;
-                cnt[@intCast(e)] += 1;
+            // 1. Zero tb.cnt[0..256] on GPU inside the same CB
+            {
+                const zeros_addr = self.ptr(self.o.zeros_dev);
+                const n_exp_i64: i64 = N_EXPERT;
+                try ce.bind(self.kernels.copy_i32);
+                try ce.setBytes(&tb.cnt, 8, 0);
+                try ce.setBytes(&zeros_addr, 8, 1);
+                try ce.setBytes(&n_exp_i64, 8, 2);
+                try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
             }
-            var off: [N_EXPERT + 1]i32 = undefined;
-            var acc: i32 = 0;
-            for (0..N_EXPERT) |e| {
-                off[e] = acc;
-                acc += cnt[e];
+            // 2. fused::count_kernel + scan_kernel + place_kernel
+            {
+                const nb_cnt: u32 = @intCast(@min((tk + 1023) / 1024, @as(usize, @intCast(self.sms)) * 4));
+                try ce.bind(self.kernels.fused_count);
+                try ce.setShared(N_EXPERT * @sizeOf(i32));
+                try ce.setBytes(&ids_addr, 8, 0);
+                try ce.setBytes(&tk_i64, 8, 1);
+                try ce.setBytes(&e_i32, 4, 2);
+                try ce.setBytes(&tb.cnt, 8, 3);
+                try ce.launch(.{ nb_cnt, 1, 1 }, .{ 1024, 1, 1 });
+
+                try ce.bind(self.kernels.fused_scan);
+                try ce.setBytes(&tb, @sizeOf(FusedTables), 0);
+                try ce.setBytes(&e_i32, 4, 1);
+                try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+
+                try ce.bind(self.kernels.fused_place);
+                try ce.setBytes(&ids_addr, 8, 0);
+                try ce.setBytes(&tk_i64, 8, 1);
+                try ce.setBytes(&k_i32, 4, 2);
+                try ce.setBytes(&e_i32, 4, 3);
+                try ce.setBytes(&tb, @sizeOf(FusedTables), 4);
+                try ce.setBytes(&slot_addr, 8, 5);
+                try ce.setBytes(&src_addr, 8, 6);
+                try ce.launch(.{ @intCast((tk + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
             }
-            off[N_EXPERT] = acc;
-
-            var fill = off[0..N_EXPERT].*;
-            for (0..tk) |i| {
-                const e: usize = @intCast(self.ids_host[i]);
-                const p = fill[e];
-                fill[e] = p + 1;
-                self.slot_host[i] = p;
-                self.src_host[@intCast(p)] = @intCast(i / K_USED);
+            // 3. fp4::plan_blocks_kernel (computes tile_off[0..E] and blk_off[0..E] for all 256 experts)
+            {
+                const null64: u64 = 0;
+                const gate_tiles: i32 = 3;
+                try ce.bind(self.kernels.fp4_plan_blocks);
+                try ce.setBytes(&tb.off, 8, 0);
+                try ce.setBytes(&e_i32, 4, 1);
+                try ce.setBytes(&tile_off_addr, 8, 2);
+                try ce.setBytes(&blk_off_addr, 8, 3);
+                try ce.setBytes(&null64, 8, 4);
+                try ce.setBytes(&gate_tiles, 4, 5);
+                try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
             }
 
-            var active_exp: [N_EXPERT]usize = undefined;
-            var n_active: usize = 0;
-            for (0..N_EXPERT) |e| {
-                if (cnt[e] > 0) {
-                    self.bounds_host[n_active] = off[e];
-                    active_exp[n_active] = e;
-                    n_active += 1;
-                }
-            }
-            self.bounds_host[n_active] = acc;
-
-            try self.buf.copyFromHost(exec.stream, self.o.moe_slot, std.mem.sliceAsBytes(self.slot_host[0..tk]));
-            try self.buf.copyFromHost(exec.stream, self.o.moe_src, std.mem.sliceAsBytes(self.src_host[0..tk]));
-            try self.buf.copyFromHost(exec.stream, self.o.moe_bounds, std.mem.sliceAsBytes(self.bounds_host[0 .. n_active + 1]));
-
-            cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
-            cmd_open = true;
-            enc = try cmd.beginCompute();
-            ce = ce_mod.CudaEnc.init(&enc, ticket);
-
+            // 4. Single-launch FLAT NVFP4 across all 256 experts (exact FP32 H -> exact 0-ULP parity!)
             const a4x_addr = self.ptr(self.o.moe_a4x);
             const a4xs_addr = a4x_addr + T * (N_EMBD / 2);
             const gsx_addr = self.ptr(self.o.moe_gsx);
-            const src_addr = self.ptr(self.o.moe_src);
-            const bounds_base = self.ptr(self.o.moe_bounds);
-            const h_addr = self.ptr(self.o.moe_H);
+            const h_f32_addr = self.ptr(self.o.moe_H_f32);
             const dm_addr = self.ptr(self.o.moe_Dm);
             const a4h_addr = self.ptr(self.o.moe_a4h);
             const gsh_addr = self.ptr(self.o.moe_gsh);
-            const rel_addr = self.ptr(self.o.moe_rel);
-            const toh_addr = self.ptr(self.o.moe_toh);
+            const layer_exp_base = exp_base + @as(u64, l * N_EXPERT) * blob_bytes;
+            const max_blk: u32 = @intCast((tk + 2 * FP4_TILE_TOKENS - 1) / (2 * FP4_TILE_TOKENS) + N_EXPERT);
 
-            var idx: usize = 0;
-            while (idx < n_active) {
-                var n_grp: usize = 1;
-                var grp_rows: usize = @intCast(self.bounds_host[idx + 1] - self.bounds_host[idx]);
-                while (n_grp < FP4_MAX_EXPERTS and idx + n_grp < n_active) {
-                    const next_r: usize = @intCast(self.bounds_host[idx + n_grp + 1] - self.bounds_host[idx + n_grp]);
-                    if (grp_rows + next_r > GROUP_ROWS_CAP) break;
-                    grp_rows += next_r;
-                    n_grp += 1;
-                }
-                const r0: usize = @intCast(self.bounds_host[idx]);
-                var maxr: usize = 0;
-                for (0..n_grp) |j| {
-                    const rr: usize = @intCast(self.bounds_host[idx + j + 1] - self.bounds_host[idx + j]);
-                    if (rr > maxr) maxr = rr;
-                }
-                const n_i32: i32 = @intCast(n_grp);
-                const b_ptr = bounds_base + idx * @sizeOf(i32);
+            const gu: Fp4GemmArgs = .{
+                .w_off = 0,
+                .w_cols = N_EMBD,
+                .half = FF_EXP,
+                .a4 = a4x_addr,
+                .a4s = a4xs_addr,
+                .gs = gsx_addr,
+                .bounds = tb.off,
+                .ids = src_addr,
+                .dst = h_f32_addr,
+                .ld_dst = FF_EXP,
+                .tail_off = tail_off,
+                .base = layer_exp_base,
+                .stride = blob_bytes,
+                .blk_off = blk_off_addr,
+                .n = e_i32,
+            };
+            try ce.bind(self.kernels.fp4_flat_gu);
+            try ce.setShared(FP4_SMEM);
+            try ce.setBytes(&gu, @sizeOf(Fp4GemmArgs), 0);
+            try ce.launch(.{ @intCast((2 * FF_EXP) / 128), max_blk, 1 }, .{ 256, 1, 1 });
 
-                var gu: Fp4GemmArgs = .{};
-                for (0..n_grp) |j| {
-                    const slot_id = l * N_EXPERT + active_exp[idx + j];
-                    gu.blob[j] = exp_base + @as(u64, slot_id) * blob_bytes;
-                }
-                gu.w_off = 0;
-                gu.w_cols = N_EMBD;
-                gu.half = FF_EXP;
-                gu.a4 = a4x_addr;
-                gu.a4s = a4xs_addr;
-                gu.gs = gsx_addr;
-                gu.bounds = b_ptr;
-                gu.ids = src_addr;
-                gu.dst = h_addr -% (@as(u64, r0) * FF_EXP * @sizeOf(f32));
-                gu.ld_dst = FF_EXP;
-                gu.tail_off = tail_off;
-
-                const grid_y: u32 = @intCast((maxr + 127) / 128);
-                try ce.bind(self.kernels.fp4_gemm_gu);
-                try ce.setShared(FP4_SMEM);
-                try ce.setBytes(&gu, @sizeOf(Fp4GemmArgs), 0);
-                try ce.launch(.{ @intCast((2 * FF_EXP) / 128), grid_y, @intCast(n_grp) }, .{ 256, 1, 1 });
-
-                try ce.bind(self.kernels.fp4_rebase);
-                try ce.setBytes(&b_ptr, 8, 0);
-                try ce.setBytes(&n_i32, 4, 1);
-                try ce.setBytes(&rel_addr, 8, 2);
-                try ce.launch(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-
-                try ce.bind(self.kernels.fp4_plan);
-                try ce.setBytes(&rel_addr, 8, 0);
-                try ce.setBytes(&n_i32, 4, 1);
-                try ce.setBytes(&toh_addr, 8, 2);
-                try ce.launch(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-
-                const zero64: u64 = 0;
+            {
+                const null64: u64 = 0;
                 const ff_i32: i32 = FF_EXP;
                 const ff_i64: i64 = FF_EXP;
-                const nr_i64: i64 = @intCast(grp_rows);
                 try ce.bind(self.kernels.fp4_quant_h_f32);
-                try ce.setBytes(&h_addr, 8, 0);
-                try ce.setBytes(&zero64, 8, 1);
-                try ce.setBytes(&rel_addr, 8, 2);
-                try ce.setBytes(&toh_addr, 8, 3);
-                try ce.setBytes(&n_i32, 4, 4);
+                try ce.setBytes(&h_f32_addr, 8, 0);
+                try ce.setBytes(&null64, 8, 1);
+                try ce.setBytes(&tb.off, 8, 2);
+                try ce.setBytes(&tile_off_addr, 8, 3);
+                try ce.setBytes(&e_i32, 4, 4);
                 try ce.setBytes(&a4h_addr, 8, 5);
                 try ce.setBytes(&gsh_addr, 8, 6);
                 try ce.setBytes(&ff_i32, 4, 7);
                 try ce.setBytes(&ff_i64, 8, 8);
-                try ce.setBytes(&nr_i64, 8, 9);
-                try ce.launch(.{ @intCast((grp_rows + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
-
-                var dn: Fp4GemmArgs = .{};
-                dn.blob = gu.blob;
-                dn.w_off = down_off;
-                dn.w_cols = FF_EXP;
-                dn.half = N_EMBD / 2;
-                dn.a4 = a4h_addr;
-                dn.gs = gsh_addr;
-                dn.bounds = rel_addr;
-                dn.tile_off = toh_addr;
-                dn.dst = dm_addr + @as(u64, r0) * N_EMBD * @sizeOf(f32);
-                dn.ld_dst = N_EMBD;
-
-                try ce.bind(self.kernels.fp4_gemm_dn);
-                try ce.setShared(FP4_SMEM);
-                try ce.setBytes(&dn, @sizeOf(Fp4GemmArgs), 0);
-                try ce.launch(.{ @intCast(N_EMBD / 128), grid_y, @intCast(n_grp) }, .{ 256, 1, 1 });
-
-                idx += n_grp;
+                try ce.setBytes(&tk_i64, 8, 9);
+                try ce.launch(.{ @intCast((tk + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
             }
 
+            const dn: Fp4GemmArgs = .{
+                .w_off = down_off,
+                .w_cols = FF_EXP,
+                .half = N_EMBD / 2,
+                .a4 = a4h_addr,
+                .gs = gsh_addr,
+                .bounds = tb.off,
+                .tile_off = tile_off_addr,
+                .dst = dm_addr,
+                .ld_dst = N_EMBD,
+                .base = layer_exp_base,
+                .stride = blob_bytes,
+                .blk_off = blk_off_addr,
+                .n = e_i32,
+            };
+            try ce.bind(self.kernels.fp4_flat_dn);
+            try ce.setShared(FP4_SMEM);
+            try ce.setBytes(&dn, @sizeOf(Fp4GemmArgs), 0);
+            try ce.launch(.{ @intCast(N_EMBD / 128), max_blk, 1 }, .{ 256, 1, 1 });
+
             {
-                const slot_addr = self.ptr(self.o.moe_slot);
                 const w_addr = self.ptr(self.o.moe_w);
                 const sh_addr = self.ptr(self.o.moe_shared);
                 const sg_addr = self.ptr(self.o.moe_sg);
@@ -2192,7 +2292,5 @@ pub const PrefillState = struct {
 
         enc.end();
         _ = try cmd.commitAndWait();
-        cmd.release();
-        cmd_open = false;
     }
 };
