@@ -47,6 +47,8 @@ const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const fc_dispatch = @import("shared/fc_dispatch.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const served_capture = @import("shared/served_capture.zig");
+const turn_state = @import("turn_state.zig");
+const TurnState = turn_state.TurnState;
 pub const served_aot = @import("qwen4_served_metallib");
 
 fn runtimeCompileCount(dev: qs.Device) u64 {
@@ -1027,6 +1029,10 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
 };
 
 pub const MAX_STEP_TOKENS: u32 = 64;
+
+/// Rows of `prefill_taps` after the DFlash2 window, for the prompt tokens after the copy of the turn (#80):
+/// fewer than 192 that `turn_state.copyPoint` leaves, and the few that open the answer.
+pub const TURN_TAP_ROWS: u32 = 256;
 pub const MAX_PREFILL_CHUNK: u32 = route.DEFAULT_PREFILL_CHUNK;
 const MIN_QSA_POOL_BLOCKS: u32 = 16;
 
@@ -1063,6 +1069,8 @@ pub const SlotStateSpec = struct {
     df2_head_dim: u32 = 128,
     df2_ring_cap: u32 = 0,
     df2_sliding_window: u32 = 0,
+    /// Rows of `prefill_taps` after the window: the prompt tokens after the copy of the turn (#80).
+    df2_tail_rows: u32 = 0,
     df2_num_taps: u32 = 0,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
@@ -1078,7 +1086,7 @@ pub const StateArenaSink = union(enum) {
         return self.* == .plan;
     }
 
-    fn allocTensor(self: *StateArenaSink, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+    pub fn allocTensor(self: *StateArenaSink, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
         switch (self.*) {
             .load => |arena| return arena.allocTensor(dims, dtype),
             .plan => |*off| {
@@ -1455,7 +1463,7 @@ pub fn buildSlotStatesWithSink(
     return slot_states;
 }
 
-fn buildDFlash2SlotsWithSink(
+pub fn buildDFlash2SlotsWithSink(
     allocator: Allocator,
     sink: *StateArenaSink,
     spec: SlotStateSpec,
@@ -1480,7 +1488,7 @@ fn buildDFlash2SlotsWithSink(
             v_rings[li] = try sink.allocTensor(&.{ @intCast(spec.df2_hkv), @intCast(spec.df2_ring_cap), @intCast(spec.df2_head_dim) }, .bfloat16);
         }
         for (0..spec.df2_num_taps) |ti| {
-            prefill_taps[ti] = try sink.allocTensor(&.{ @intCast(spec.df2_sliding_window), @intCast(spec.hidden_size) }, .bfloat16);
+            prefill_taps[ti] = try sink.allocTensor(&.{ @intCast(spec.df2_sliding_window + spec.df2_tail_rows), @intCast(spec.hidden_size) }, .bfloat16);
         }
         out[si] = .{
             .k_rings = k_rings,
@@ -1854,6 +1862,7 @@ fn arenaPart(comptime field: []const u8) memory_plan.Part {
         .plain_scratch_arenas = .plain_scratch,
         .mtp_draft_arenas = .mtp_draft,
         .dflash2 = .drafter,
+        .turn = .kept_turn,
     };
     if (!@hasField(@TypeOf(parts), field)) @compileError("MetalExecutor." ++ field ++ " owns an arena: add its part of the memory plan");
     return @field(parts, field);
@@ -1914,6 +1923,7 @@ test "metal_executor: the plan check sees every arena of the executor, also a pl
     exec.plain_scratch_arenas = .{ arenaOf(5), arenaOf(5) };
     exec.mtp_draft_arenas = .{ arenaOf(6), arenaOf(6) };
     exec.dflash2 = drafter;
+    exec.turn = .{ .arena = arenaOf(8), .state = undefined };
 
     var plan: memory_plan.MemoryPlan = try .init(page, true);
     try plan.add(.weights, page);
@@ -1931,12 +1941,17 @@ test "metal_executor: the plan check sees every arena of the executor, also a pl
     try testing.expectEqualStrings("mtp_draft", missing_mtp.part);
 
     try plan.add(.mtp_draft, 6 * page);
+    const missing_turn = (try exec.gpuArenas().differsFrom(&plan)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("kept_turn", missing_turn.part);
+
+    try plan.add(.kept_turn, 8 * page);
     try testing.expect(try exec.gpuArenas().differsFrom(&plan) == null);
     try testing.expectEqual(plan.loadBytes(), exec.allocatedGpuArenaBytes());
 
     exec.ple_arena = null;
     exec.mtp_draft_arenas = @splat(null);
     exec.dflash2 = null;
+    exec.turn = null;
     try testing.expectEqual(5, exec.gpuArenas().len);
 }
 
@@ -1983,6 +1998,13 @@ pub const MetalExecutor = struct {
     verify_profile_enabled: bool = false,
     commit_profile_mode: CommitProfileMode = .off,
     slot_states: []SlotGpuState,
+    /// The state of the last conversation, for its next turn (#80). `trimTurnState` frees it, and the
+    /// next `planTurn` allocates it again, with the size of `kept_turn` in `memory`. That size is 0
+    /// with `prompt_reuse` false.
+    turn: ?TurnStateArena = null,
+    /// The copy that the running request makes, until its DFlash2 rings are copied too (`finishTurnRings`).
+    turn_plan: ?TurnPlan = null,
+    state_spec: ?SlotStateSpec = null,
     /// Single owner of load-time FC prewarm state for this executor's `ctx.pipelines` (`qwen4#208`).
     /// Set once after `warmModelFixedFcPipelines` completes on Metal; every served dispatcher
     /// receives `self.fcCache()` or `self.fcCtx()` with zero per-call `require_fc` booleans.
@@ -2325,6 +2347,7 @@ pub const MetalExecutor = struct {
             context_window,
             prefill_chunk,
             route.DEFAULT_PREFILL_ROUTER,
+            true,
             max_concurrent,
             memory_budget_bytes,
             0,
@@ -2350,6 +2373,7 @@ pub const MetalExecutor = struct {
         context_window: u32,
         prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
         max_concurrent: u32,
         memory_budget_bytes: u64,
         device_memory_limit_bytes: u64,
@@ -2360,7 +2384,7 @@ pub const MetalExecutor = struct {
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
-        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, refusal_out };
+        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
         const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
@@ -2406,6 +2430,7 @@ pub const MetalExecutor = struct {
         context_window: u32,
         prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
         max_concurrent: u32,
         ple_ngram: ?*const ple_hash.NgramHash,
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
@@ -2712,6 +2737,7 @@ pub const MetalExecutor = struct {
             .df2_head_dim = if (df2_plan_opt) |dp| dp.config.head_dim else 128,
             .df2_ring_cap = if (df2_plan_opt) |dp| dp.config.sliding_window else 0,
             .df2_sliding_window = if (df2_plan_opt) |dp| dp.config.sliding_window else 0,
+            .df2_tail_rows = if (df2_plan_opt != null and prompt_reuse) TURN_TAP_ROWS else 0,
             .df2_num_taps = if (df2_plan_opt) |dp| @intCast(dp.config.num_target_layers) else 0,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
@@ -2719,6 +2745,7 @@ pub const MetalExecutor = struct {
             .hidden_size = resolved_cfg.hidden_size,
         };
         try memory.add(.slot_state, try planStateArenaBytes(allocator, state_spec));
+        if (prompt_reuse) try memory.add(.kept_turn, try TurnState.planBytes(allocator, state_spec));
 
         var fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
         fast_caps.ple_host_rows = ple_mode == .cached and has_ple_layer;
@@ -2894,6 +2921,7 @@ pub const MetalExecutor = struct {
             context_window,
             prefill_chunk,
             route.DEFAULT_PREFILL_ROUTER,
+            true,
             max_concurrent,
             memory_budget_bytes,
             ple_ngram_mut,
@@ -2913,6 +2941,7 @@ pub const MetalExecutor = struct {
         context_window: u32,
         prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
         max_concurrent: u32,
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
@@ -2934,6 +2963,7 @@ pub const MetalExecutor = struct {
             context_window,
             prefill_chunk,
             prefill_router,
+            prompt_reuse,
             max_concurrent,
             memory_budget_bytes,
             gpu_device.memoryLimitBytes(ctx.dev),
@@ -3210,6 +3240,12 @@ pub const MetalExecutor = struct {
             for (dflash2_slots) |*ds| ds.deinitSlices(allocator);
             if (dflash2_slots.len > 0) allocator.free(dflash2_slots);
         }
+        const turn_bytes = memory.bytes(.kept_turn);
+        var turn: ?TurnStateArena = if (turn_bytes > 0)
+            try TurnStateArena.init(allocator, &ctx, state_spec, turn_bytes)
+        else
+            null;
+        errdefer if (turn) |*t| t.deinit(allocator);
 
         // Load-time GPU prefault + residency flush AFTER every arena exists (`weights_arena`,
         // optional `ple_arena`, optional `dflash2.arena`, `state_arena`, `scratch_arena`).
@@ -3265,6 +3301,12 @@ pub const MetalExecutor = struct {
                 for (ds.v_rings) |t| try writeTouchTensorPages(ctx.dev, &ctx.pipelines, &pf_enc, t);
                 for (ds.prefill_taps) |t| try writeTouchTensorPages(ctx.dev, &ctx.pipelines, &pf_enc, t);
             }
+            if (turn) |*t| {
+                // The copy once, of zeros: it compiles its kernel and maps its pages before the first request.
+                pf_enc.memoryBarrierBuffers();
+                try forward_dataflow.encodeGdnStateTap(ctx.dev, &ctx.pipelines, &pf_enc, &slot_states[0], t.state.tap(0));
+                if (dflash2_slots.len > 0) try t.state.encodeRings(ctx.dev, &ctx.pipelines, &pf_enc, &dflash2_slots[0]);
+            }
             pf_enc.end();
             _ = try pf_cb.commitAndWait();
             try scratch_arena.reset();
@@ -3315,6 +3357,8 @@ pub const MetalExecutor = struct {
             .verify_profile_enabled = readVerifyProfileEnabled(),
             .commit_profile_mode = readCommitProfileMode(),
             .slot_states = slot_states,
+            .turn = turn,
+            .state_spec = state_spec,
             .fc_pipelines_prewarmed = fc_pipelines_prewarmed,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
@@ -3470,6 +3514,180 @@ pub const MetalExecutor = struct {
         return total;
     }
 
+    const TurnStateArena = struct {
+        arena: qs.Arena,
+        state: TurnState,
+
+        fn init(allocator: Allocator, ctx: *qs.Context, spec: SlotStateSpec, bytes: u64) ExecutorError!TurnStateArena {
+            var arena = try ctx.createArena(@intCast(bytes));
+            errdefer arena.deinit();
+            var sink: StateArenaSink = .{ .load = &arena };
+            const state = try TurnState.init(allocator, &sink, spec);
+            _ = arena.buf.wire();
+            return .{ .arena = arena, .state = state };
+        }
+
+        fn deinit(self: *TurnStateArena, allocator: Allocator) void {
+            self.state.deinit(allocator);
+            self.arena.deinit();
+        }
+    };
+
+    fn dflash2Slot(self: *MetalExecutor, slot: u32) ?*drafter_dflash2.DFlash2SlotState {
+        return if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null;
+    }
+
+    /// `handle` is the one of `TurnSnapshot`. The copy has it once the step is done.
+    const TurnPlan = struct { slot: u32, at: u32, prompt_len: u32, handle: u64 };
+
+    /// Where a prompt that `slot` reads from `start` on can copy its state for the next turn. `history`: the
+    /// tokens that the next turn repeats. Null: nowhere after `start`.
+    pub fn turnCopyPoint(self: *const MetalExecutor, start: u32, prompt_len: u32, history: u32) ?u32 {
+        const p = turn_state.copyPoint(start, prompt_len, history, @max(self.prefill_chunk, 1)) orelse return null;
+        if (p.at == p.start or forward_dataflow.canTapInside(&self.weights, self.cfg, p.start, p.end - p.start, p.at - p.start)) return p.at;
+        return if (p.start > start) p.start else null;
+    }
+
+    /// The prompt step of `slot` that contains token `at` will copy the state there. The previous copy is gone,
+    /// also after an error.
+    pub fn planTurn(self: *MetalExecutor, slot: u32, at: u32, prompt_len: u32, handle: u64) ExecutorError!void {
+        self.turn_plan = null;
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (self.turn == null) {
+            const spec = self.state_spec orelse return error.InvalidSlot;
+            self.turn = try TurnStateArena.init(self.allocator, &self.ctx, spec, self.memory.bytes(.kept_turn));
+        }
+        self.turn.?.state.handle = 0;
+        self.turn.?.state.df2 = null;
+        self.turn_plan = .{ .slot = slot, .at = at, .prompt_len = prompt_len, .handle = handle };
+    }
+
+    /// Whether the copy `handle` is made. Its DFlash2 rings can follow later.
+    pub fn turnCopied(self: *const MetalExecutor, handle: u64) bool {
+        return if (self.turn) |*t| t.state.handle == handle else false;
+    }
+
+    /// Sets the tap of the step that reads `rows` rows of `slot`, if the copy is due there. Returns its row.
+    /// A caller that cuts the prompt into other steps than planned can get no copy.
+    fn openTurnTap(self: *MetalExecutor, slot: u32, rows: usize) ?u32 {
+        const plan = self.turn_plan orelse return null;
+        const sl = &self.slot_states[slot];
+        if (plan.slot != slot or plan.at < sl.kv_pos or plan.at - sl.kv_pos >= rows) return null;
+        const row = plan.at - sl.kv_pos;
+        const turn = &self.turn.?.state;
+        if (row == 0) {
+            turn.copyBefore(sl) catch |err| {
+                std.log.warn("qwen4: no copy for the next turn: {s}", .{@errorName(err)});
+                self.turn_plan = null;
+                return null;
+            };
+        } else if (!forward_dataflow.canTapInside(&self.weights, self.cfg, sl.kv_pos, @intCast(rows), row)) {
+            return null;
+        }
+        sl.state_tap = turn.tap(row);
+        return row;
+    }
+
+    /// Copies the DFlash2 rings after the first token. The request does not need them: after an error its waiting
+    /// rows are appended as without a copy, and the next turn starts with an empty drafter, which only makes it
+    /// slower.
+    fn finishTurnRings(self: *MetalExecutor, slot: u32) void {
+        self.copyTurnRings(slot) catch |err| {
+            std.log.warn("qwen4: no drafter state for the next turn: {s}", .{@errorName(err)});
+        };
+    }
+
+    /// Appends the DFlash2 rows before the copy, copies the rings, and appends the rows after it. After an error
+    /// the plan is gone and the slot is as before.
+    fn copyTurnRings(self: *MetalExecutor, slot: u32) ExecutorError!void {
+        const plan = self.turn_plan orelse return;
+        if (plan.slot != slot) return;
+        const turn = if (self.turn) |*t| &t.state else return;
+        const dw = if (self.dflash2) |*d| d else return;
+        const ds = &self.dflash2_slots[slot];
+        // The rows of the copy are still to come.
+        if (ds.effectiveAbsLen() < plan.at) return;
+        self.turn_plan = null;
+        const rows = plan.at -| ds.pending_append_first_pos;
+        if (rows == 0 or ds.pending_append_rows == 0) return;
+
+        try self.scratch_arena.reset();
+        var before = ds.*;
+        before.pending_append_rows = rows;
+        const kept = (try self.prepareDFlash2Append(&before)) orelse return;
+        var after = kept.ds_after;
+        after.pending_append_rows = ds.pending_append_rows - rows;
+        after.pending_append_first_pos = plan.at;
+        const rest_opt = try self.prepareDFlash2Append(&after);
+
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena);
+        var cb = try self.ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        errdefer enc.end();
+        const sc_start = sc_cur.save();
+        _ = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &enc, &sc_cur, kept.pos_arr, dw, &kept.ds_before, ds.prefill_taps, kept.n_rows);
+        enc.memoryBarrierBuffers();
+        try turn.encodeRings(self.ctx.dev, &self.ctx.pipelines, &enc, ds);
+        if (rest_opt) |rest| {
+            var taps: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
+            const skip: usize = @as(usize, rows) * @as(usize, dw.config.hidden_size) * 2;
+            for (ds.prefill_taps, 0..) |t, ti| taps[ti] = try t.advanceBytes(skip);
+            enc.memoryBarrierBuffers();
+            // The plan has scratch for one append of a full window.
+            sc_cur.rewind(sc_start);
+            _ = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &enc, &sc_cur, rest.pos_arr, dw, &rest.ds_before, taps[0..ds.prefill_taps.len], rest.n_rows);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+        ds.* = if (rest_opt) |rest| rest.ds_after else kept.ds_after;
+        ds.pending_append_rows = 0;
+        ds.pending_append_first_pos = 0;
+        turn.setRings(&kept.ds_after);
+    }
+
+    /// Ends the copy when the request ends. `keep`: the next turn may use it.
+    pub fn completeTurn(self: *MetalExecutor, slot: u32, keep: bool) void {
+        if (keep) self.finishTurnRings(slot);
+        self.dropTurnPlan(slot);
+    }
+
+    fn dropTurnPlan(self: *MetalExecutor, slot: u32) void {
+        if (self.turn_plan) |plan| if (plan.slot == slot) {
+            self.turn_plan = null;
+        };
+    }
+
+    /// DFlash2 rows of the end of the prompt of `slot` that the prompt steps keep: the window before the first
+    /// token, and the one before the copy of the turn if both fit. If not, the copy gets what is left of the first.
+    pub fn dflash2KeepRows(self: *const MetalExecutor, slot: u32) u32 {
+        const window = if (self.dflash2) |dw| dw.config.maxWaitingRows() else return 0;
+        const plan = self.turn_plan orelse return window;
+        const tail = plan.prompt_len - plan.at;
+        return if (plan.slot == slot and tail <= TURN_TAP_ROWS) window + tail else window;
+    }
+
+    /// Puts `slot` back to the copy `handle`. Returns the number of tokens before it. After an error
+    /// the slot must be reset.
+    pub fn restoreTurn(self: *MetalExecutor, slot: u32, handle: u64) ExecutorError!u32 {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
+        const turn = if (self.turn) |*t| t else return error.InvalidSlot;
+        if (handle == 0 or turn.state.handle != handle) return error.InvalidSlot;
+        try turn.state.restore(&self.slot_states[slot], self.dflash2Slot(slot));
+        return turn.state.kv_pos;
+    }
+
+    /// Frees the copy. Returns its bytes.
+    pub fn trimTurnState(self: *MetalExecutor) u64 {
+        self.turn_plan = null;
+        const turn = if (self.turn) |*t| t else return 0;
+        const bytes = turn.arena.capacity();
+        turn.deinit(self.allocator);
+        self.turn = null;
+        return bytes;
+    }
+
     /// Host memory of cached mode: the row cache and the read-ahead buffer. 0 in resident mode.
     pub fn pleHostBytes(self: *const MetalExecutor) u64 {
         return self.pleCacheBytes() + self.ple_prefetch_buf.len * @sizeOf(u16);
@@ -3484,6 +3702,7 @@ pub const MetalExecutor = struct {
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
         self.discardPendingChunkPlePrefetch();
+        _ = self.trimTurnState();
         if (self.ple_disk) |pd| {
             pd.destroy();
             self.ple_disk = null;
@@ -3540,6 +3759,7 @@ pub const MetalExecutor = struct {
         const sl = &self.slot_states[slot];
         sl.dflash2_tap_enabled = true;
         if (!force and !sl.dirty and sl.kv_pos == 0 and !sl.plain_pipe_discarded) return;
+        self.dropTurnPlan(slot);
         for (sl.gdn_states) |st| {
             if (st.raw.dtype == .bfloat16) {
                 @memset(st.raw.hostSlice(u16).?, 0);
@@ -3746,8 +3966,12 @@ pub const MetalExecutor = struct {
         slot: u32,
     ) ExecutorError!?PreparedPendingDFlash2Append {
         if (self.dflash2 == null or slot >= self.dflash2_slots.len) return null;
+        return self.prepareDFlash2Append(&self.dflash2_slots[slot]);
+    }
+
+    /// Same, for the pending rows of `ds`, which can be a part of those of the slot.
+    fn prepareDFlash2Append(self: *MetalExecutor, ds: *const drafter_dflash2.DFlash2SlotState) ExecutorError!?PreparedPendingDFlash2Append {
         const dw = &self.dflash2.?;
-        const ds = &self.dflash2_slots[slot];
         if (ds.pending_append_rows == 0) return null;
 
         var ds_before = ds.*;
@@ -3779,6 +4003,7 @@ pub const MetalExecutor = struct {
 
     fn flushPendingDFlash2AppendSync(self: *MetalExecutor, slot: u32) ExecutorError!void {
         if (self.dflash2 == null or slot >= self.dflash2_slots.len) return;
+        self.finishTurnRings(slot);
         const ds = &self.dflash2_slots[slot];
         if (ds.pending_append_rows == 0) return;
 
@@ -3911,7 +4136,7 @@ pub const MetalExecutor = struct {
                 try self.flushPendingDFlash2AppendSync(slot);
             }
             const win = dw.config.sliding_window;
-            const avail_rows: u32 = win -| tap_policy.tap_row_offset;
+            const avail_rows: u32 = ds.tapRows() -| tap_policy.tap_row_offset;
             const max_rows: u32 = @min(tap_policy.max_rows_override orelse win, avail_rows);
             if (max_rows > 0) {
                 const row_off_b: usize = @as(usize, tap_policy.tap_row_offset) * @as(usize, dw.config.hidden_size) * 2;
@@ -4070,8 +4295,7 @@ pub const MetalExecutor = struct {
         chunk_len: usize,
         rem_after_chunk: usize,
     ) DFlash2TapPolicy {
-        // The plan sizes the arena for this many waiting rows.
-        const df2_win: u32 = if (self.dflash2) |dw| dw.config.maxWaitingRows() else 0;
+        const df2_win = self.dflash2KeepRows(slot);
         if (df2_win == 0) return .{};
         if (rem_after_chunk >= df2_win) return .{ .allow_tap = false };
         if (slot >= self.dflash2_slots.len) return .{};
@@ -4194,7 +4418,7 @@ pub const MetalExecutor = struct {
         var last_rcpt: gpu_step.StepReceipt = undefined;
         var pos: usize = 0;
         while (pos < prefix.len) {
-            const end = @min(pos + exec_chunk, prefix.len);
+            const end = @min(pos + route.rowsInChunk(self.slot_states[slot].kv_pos, @intCast(exec_chunk)), prefix.len);
             const cur_chunk = prefix[pos..end];
             const is_last_sub = (end == prefix.len);
             const chunk_emit = emit_logits and !split.tail_decode_one and is_last_sub;
@@ -4243,6 +4467,8 @@ pub const MetalExecutor = struct {
             }
 
             const rt0 = self.last_runtime_compile_count;
+            const tap_row = self.openTurnTap(slot, cur_chunk.len);
+            defer self.slot_states[slot].state_tap = null;
             last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
                 slot,
                 cur_chunk,
@@ -4254,6 +4480,16 @@ pub const MetalExecutor = struct {
                 telemetry,
                 tap_policy,
             );
+            if (tap_row) |row| {
+                const plan = self.turn_plan.?;
+                const turn = &self.turn.?.state;
+                if (row > 0) {
+                    var prev_toks: [8]u32 = @splat(0);
+                    if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk[0..row], prev_toks[0..ple_ctx_len]);
+                    turn.setLengthsInside(&self.slot_states[slot], plan.at, @max(self.cfg.qsa.compress_ratio, 1), prev_toks, self.slot_states[slot].state_tap.?.mtp_cursor);
+                }
+                turn.handle = plan.handle;
+            }
             if (pregathered != null) self.ple_prefetch_hits += 1;
             self.logStepTiming(phase_label, cur_chunk.len, kv0, chunk_emit, last_rcpt, rt0);
             cur_prev_ctx = next_prev_ctx;
@@ -5122,6 +5358,7 @@ pub const MetalExecutor = struct {
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
 
+        if (drafter_kind == .dflash2) self.finishTurnRings(slot);
         try self.scratch_arena.reset();
 
         // 1. Stage tiny non-overlaid host buffers at offset 0 of `scratch_arena` BEFORE `beginCommandBuffer`.
@@ -5455,6 +5692,7 @@ pub const MetalExecutor = struct {
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
 
+        self.finishTurnRings(slot);
         try self.scratch_arena.reset();
         const pending_opt = try self.preparePendingDFlash2Append(slot);
         const ds_eff = if (pending_opt) |pp| pp.ds_after else ds.*;
@@ -9257,6 +9495,7 @@ test "metal_executor: deferredChunkDFlash2Policy defers contiguous chunks and fl
     var dummy_df2: drafter_dflash2.DFlash2Weights = undefined;
     dummy_df2.config = .{ .sliding_window = 24 };
     exec.dflash2 = dummy_df2;
+    exec.turn_plan = null;
 
     // 1. Chunk completely outside sliding window (`rem >= win`) -> tap disabled.
     const p_skip = exec.deferredChunkDFlash2Policy(0, 8, 24);
@@ -9296,6 +9535,23 @@ test "metal_executor: deferredChunkDFlash2Policy defers contiguous chunks and fl
     try testing.expect(p_ovf1.allow_tap);
     try testing.expect(!p_ovf1.defer_append);
     try testing.expectEqual(@as(u32, 0), p_ovf1.tap_row_offset);
+
+    // 6. With a copy of the turn (#80) 4 tokens before the end of the prompt, the 24 rows before the copy wait,
+    //    and the 4 after it go behind them.
+    exec.turn_plan = .{ .slot = 0, .at = 24, .prompt_len = 28, .handle = 1 };
+    const p_tail = exec.deferredChunkDFlash2Policy(0, 4, 0);
+    try testing.expect(p_tail.allow_tap and p_tail.defer_append);
+    try testing.expectEqual(@as(u32, 24), p_tail.tap_row_offset);
+    try testing.expectEqual(@as(?u32, 4), p_tail.max_rows_override);
+    // One chunk with both windows keeps the rows of both.
+    df2_slots[0].pending_append_rows = 0;
+    slots[0].kv_pos = 0;
+    try testing.expectEqual(@as(?u32, 27), exec.deferredChunkDFlash2Policy(0, 27, 1).max_rows_override);
+    // A copy in another slot, or too far from the end, changes nothing.
+    exec.turn_plan = .{ .slot = 1, .at = 24, .prompt_len = 28, .handle = 1 };
+    try testing.expectEqual(@as(u32, 24), exec.dflash2KeepRows(0));
+    exec.turn_plan = .{ .slot = 0, .at = 24, .prompt_len = 24 + TURN_TAP_ROWS + 1, .handle = 1 };
+    try testing.expectEqual(@as(u32, 24), exec.dflash2KeepRows(0));
 }
 
 // `tests/gpu_executor_arena_test.zig` allocates these arenas on a device.
@@ -9644,6 +9900,7 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
     exec.pending_mtp_lazy = null;
+    exec.turn_plan = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 

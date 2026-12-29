@@ -363,6 +363,39 @@ pub const setFallbackDebugModeForTest = fallback_guard.setFallbackDebugModeForTe
 pub const guardSlowFallback = fallback_guard.guardSlowFallback;
 pub const guardSlowFallbackRaw = fallback_guard.guardSlowFallbackRaw;
 
+/// Where a prompt step also writes the state of the slot after its first `row` rows (#80). The step itself
+/// computes the same bits with and without a tap.
+pub const StateTap = struct {
+    /// 0: the state before the step. Else a row that `canTapInside` allows.
+    row: u32,
+    /// In the dtype of the slot.
+    gdn: []const qs.Tensor,
+    gdn_conv: []const qs.Tensor,
+    ple_conv: ?qs.Tensor,
+    mtp_last_stream: ?qs.Tensor,
+    mtp_tail: ?qs.Tensor,
+    /// The step sets it if the MTP drafter sees these rows and `row` is not 0.
+    mtp_cursor: ?spec_decode.MtpCursorState = null,
+
+    pub const BLOCK: u32 = turbonax_gdn.wy_prep.MIN_SEQ_LEN;
+};
+
+/// Whether a prompt step of `rows` rows from `kv_pos` on can write the state after its first `row` rows: both
+/// parts are whole GDN blocks of the fast prompt path, and no attention block of the index is open there.
+pub fn canTapInside(weights: *const model_weights.LoadedQwen4Weights, cfg: config.Config, kv_pos: u32, rows: u32, row: u32) bool {
+    if (row % StateTap.BLOCK != 0 or row < StateTap.BLOCK or rows < row + StateTap.BLOCK) return false;
+    if ((kv_pos + row) % @max(cfg.qsa.compress_ratio, 1) != 0) return false;
+    if (weights.gdn_q_scale_bf16 == null or weights.gdn_k_scale_bf16 == null) return false;
+    for (weights.layers) |lw| switch (lw.attn) {
+        .linear => |g| {
+            const joined = g.in_proj_qkvz orelse return false;
+            if (g.in_proj_ab == null or linearOutDim(joined) != 12288 or linearOutDim(g.in_proj_a) != turbonax_gdn.wy_prep.SUPPORTED_HV) return false;
+        },
+        .full => {},
+    };
+    return true;
+}
+
 pub const SlotDataflowState = struct {
     pub const MAX_GDN_LAYERS: usize = route_types.MAX_GDN_LAYERS;
 
@@ -423,6 +456,8 @@ pub const SlotDataflowState = struct {
     dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
     /// Number of tail rows captured into `dflash2_tap.out_taps` by the most recent forward step.
     dflash2_tap_captured_rows: u32 = 0,
+    /// Set only for the prompt step that writes the copy for the next turn.
+    state_tap: ?StateTap = null,
     /// Per-request gate: false on non-speculative requests (`no_drafts`, `temperature > 0`,
     /// `logprobs > 0`) or overwritten leading prefill chunks so DFlash2 incurs zero tap/append work.
     dflash2_tap_enabled: bool = true,
@@ -2251,6 +2286,7 @@ pub const StepScratchTensors = struct {
     gdn_wy_k: ?qs.Tensor,
     gdn_conv_next: ?qs.Tensor,
     gdn_state_next: ?qs.Tensor,
+    gdn_state_mid: ?qs.Tensor,
     gdn_state_next_bf16: ?qs.Tensor,
     attn_q_full: ?qs.Tensor,
     attn_qkvi: ?qs.Tensor,
@@ -2460,6 +2496,7 @@ pub const StepScratchPlan = struct {
     gdn_wy_k: usize,
     gdn_conv_next: usize,
     gdn_state_next: usize,
+    gdn_state_mid: usize,
     gdn_state_next_bf16: usize,
     attn_q_full: usize,
     attn_qkvi: usize,
@@ -2716,6 +2753,7 @@ pub const StepScratchPlan = struct {
             .gdn_wy_k = slots[self.gdn_wy_k],
             .gdn_conv_next = slots[self.gdn_conv_next],
             .gdn_state_next = slots[self.gdn_state_next],
+            .gdn_state_mid = slots[self.gdn_state_mid],
             .gdn_state_next_bf16 = slots[self.gdn_state_next_bf16],
             .attn_q_full = slots[self.attn_q_full],
             .attn_qkvi = slots[self.attn_qkvi],
@@ -3104,6 +3142,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
     const gdn_conv_next = plan.addInPhase("gdn_conv_next", &.{ 1, 3, 8192 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_oq4e_gdn_dec, PHASE_GDN) catch unreachable;
     const gdn_state_next = plan.addInPhase("gdn_state_next", &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32, !spec.cfg.gdn_state_f32 or has_tnx_gdn or (spec.gdn_hv == 32 and spec.gdn_dk == 128), PHASE_GDN) catch unreachable;
+    // The F32 state between the two scans of a step with a `StateTap`. A slot with F32 state writes it to the tap.
+    const gdn_state_mid = plan.addInPhase("gdn_state_mid", &.{ 1, 32, 128, 128 }, .float32, has_tnx_gdn and !spec.cfg.gdn_state_f32 and spec.tokens_in_step >= 2 * StateTap.BLOCK, PHASE_GDN) catch unreachable;
     const gdn_state_next_bf16 = plan.addInPhase("gdn_state_next_bf16", &.{ 1, 32, 128, 128 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp, PHASE_GDN) catch unreachable;
 
     // ── PHASE_ATTN (3): Full-Attention + QSA layers ──
@@ -3395,6 +3435,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .gdn_wy_k = gdn_wy_k,
         .gdn_conv_next = gdn_conv_next,
         .gdn_state_next = gdn_state_next,
+        .gdn_state_mid = gdn_state_mid,
         .gdn_state_next_bf16 = gdn_state_next_bf16,
         .attn_q_full = attn_q_full,
         .attn_qkvi = attn_qkvi,
@@ -7130,6 +7171,10 @@ pub fn encodeForwardStepIntoEncoder(
     // between Embed and RoPE Angles as well as Layer 2's PLE Gather stall (0-ULP bit-exact).
     const is_branching_tree = prep.is_branching_tree and prep.verify_tree != null;
     var wave0_launched = false;
+    if (slot_state.state_tap) |tap| if (tap.row == 0) {
+        try encodeGdnStateTap(dev, pcache.raw, enc, slot_state, tap);
+        wave0_launched = true;
+    };
     var ple_gather_hoisted = false;
     if (shouldHoistPleGatherToWave0(m_u32)) {
         if (prep.active_ple_bind) |p| {
@@ -7400,6 +7445,7 @@ pub fn encodeForwardStepIntoEncoder(
             try viewAs(post_h_full, &.{ m, kh }, .bfloat16),
             tokens,
             slot_state.kv_pos,
+            tapInside(slot_state),
         );
         mtp_chained_used = @intCast(mtp_sc.high_water -| sc.persistent_end);
     }
@@ -7675,6 +7721,25 @@ fn encodeBlockPle(
                         .new_state = v2_state_dst,
                         .eps = cfg.rms_norm_eps,
                     });
+                    if (tapInside(slot_state)) |tap| {
+                        // The history needs only the last rows before it, so the same kernel on the block before the
+                        // tap writes it. Its other output is not used.
+                        const n: i32 = StateTap.BLOCK;
+                        const first = @as(i32, @intCast(tap.row)) - n;
+                        _ = try turbonax_hc.encodePleGateNormConvAddV2(dev, pcache.raw, enc, .{
+                            .j_out = try rowsAs(pkv, first, &.{ n, 10240 }, .bfloat16),
+                            .stream_in = try rowsAs(st.h_cur, first, &.{ n, hc, h }, .bfloat16),
+                            .norm_key = pw.norm_key,
+                            .norm_query = pw.norm_query,
+                            .norm_conv = pw.norm_conv,
+                            .conv_w = pw.conv_w,
+                            .prev_out = if (st.deferred_write) try rowsAs(br_out, first, &.{ n, h }, .bfloat16) else null,
+                            .prev_inj = if (st.deferred_write) try rowsAs(st.inj_cur, first, &.{ n, hc }, .bfloat16) else null,
+                            .out = try rowsAs(ple_tmp_a, 0, &.{ n, hc, h }, .bfloat16),
+                            .new_state = tap.ple_conv orelse return error.InvalidShape,
+                            .eps = cfg.rms_norm_eps,
+                        });
+                    }
                     enc.memoryBarrierBuffers();
                     if (can_direct_write_pcs) {
                         ple_state_written_direct = true;
@@ -7895,6 +7960,12 @@ fn encodeBlockPle(
                             .dilation = ple_dilation,
                             .has_prev = has_prev,
                         });
+                        if (tapInside(slot_state)) |tap| {
+                            // The history is the last normalized rows.
+                            const first = @as(i32, @intCast(tap.row)) - fb_state_len;
+                            const dst = tap.ple_conv orelse return error.InvalidShape;
+                            try qs_ops.ops.copyStrided(dev, pcache.raw, enc, try rowsAs(ple_tmp_c, first, &.{ fb_state_len, kh }, .bfloat16), try viewAs(dst, &.{ fb_state_len, kh }, .bfloat16));
+                        }
                         if (can_pingpong_fb) {
                             ple_state_written_direct = true;
                             st.ple_conv_updated = true;
@@ -8131,6 +8202,124 @@ fn encodeGdnLinearRows(
     });
 }
 
+/// The tap of this step, if it lies after the first row.
+fn tapInside(slot_state: *SlotDataflowState) ?*StateTap {
+    const tap = if (slot_state.state_tap) |*t| t else return null;
+    return if (tap.row > 0) tap else null;
+}
+
+/// Copies the GDN states and conv histories that the step starts from. The caller puts a barrier behind it.
+pub fn encodeGdnStateTap(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, slot: *const SlotDataflowState, tap: StateTap) DataflowError!void {
+    for (tap.gdn, tap.gdn_conv, 0..) |state, conv, gi| {
+        const alt = slot.gdnBufIdx(gi) == 1;
+        if (alt and (slot.gdn_states_alt == null or slot.gdn_conv_states_alt == null)) return error.InvalidShape;
+        try qs_ops.ops.copyStrided(dev, cache, enc, if (alt) slot.gdn_states_alt.?[gi].raw else slot.gdn_states[gi].raw, state);
+        try qs_ops.ops.copyStrided(dev, cache, enc, if (alt) slot.gdn_conv_states_alt.?[gi] else slot.gdn_conv_states[gi], conv);
+    }
+}
+
+/// Consecutive rows of the fast GDN prompt path. `first` starts a block of 64.
+const GdnBlocks = struct {
+    first: i32,
+    rows: i32,
+
+    /// The blocks of these rows in a scratch tensor. The tensors keep the heads before the blocks, so the rows
+    /// before `first` are not a part of the same array: each `GdnBlocks` has an array of its own, one behind the other.
+    fn of(self: GdnBlocks, t: qs.Tensor, dim: usize, comptime rows_per_index: i32) qs.Error!qs.Tensor {
+        const from = @divExact(self.first, rows_per_index);
+        const n = @divTrunc(self.rows + 63, 64) * @divExact(64, rows_per_index);
+        var dims: [5]i32 = undefined;
+        const nd: usize = @intCast(t.ndim);
+        for (dims[0..nd], 0..) |*d, i| d.* = if (i == dim) n else t.shape[i];
+        if (from + n > t.shape[dim]) return error.InvalidShape;
+        const part = try t.advanceBytes(t.nbytes() / @as(usize, @intCast(t.shape[dim])) * @as(usize, @intCast(from)));
+        return viewAs(part, dims[0..nd], t.dtype);
+    }
+
+    fn encodePrep(self: GdnBlocks, bctx: *const BlockEncodeCtx, g: *const model_weights.GdnTensorBlock, conv_in: ?qs.Tensor, conv_out: qs.Tensor) DataflowError!void {
+        const sc = bctx.sc;
+        const ab = try rowsAs(sc.gdn_ab.?, self.first, &.{ 1, self.rows, 64 }, .bfloat16);
+        _ = try turbonax_gdn.encodeWyPrepV6(bctx.dev, bctx.pcache.raw, bctx.enc, .{
+            .qkv = try rowsAs(sc.gdn_qkvz.?, self.first, &.{ 1, self.rows, 12288 }, .bfloat16),
+            .conv_state = conv_in,
+            .conv_w = g.conv1d_w,
+            .a_in = ab,
+            .b_in = ab,
+            .a_log = g.a_log,
+            .dt_bias = g.dt_bias,
+            .q_scale = bctx.weights.gdn_q_scale_bf16.?,
+            .k_scale = bctx.weights.gdn_k_scale_bf16.?,
+            .w = try self.of(sc.gdn_wy_w.?, 2, 64),
+            .u = try self.of(sc.gdn_wy_u.?, 2, 64),
+            .a = try self.of(sc.gdn_wy_a.?, 2, 64),
+            .g_cum = try self.of(sc.gdn_wy_gcum.?, 2, 64),
+            .q_out = try self.of(sc.gdn_wy_q.?, 1, 1),
+            .k_out = try self.of(sc.gdn_wy_k.?, 1, 1),
+            .conv_out = conv_out,
+            .gate_f32 = (bctx.profile.gdn_kind == .oq4e_f32_state),
+        });
+    }
+
+    fn encodeScan(self: GdnBlocks, bctx: *const BlockEncodeCtx, state_in: ?qs.Tensor, state_out: qs.Tensor) DataflowError!void {
+        const sc = bctx.sc;
+        _ = try turbonax_gdn.encodeWyStateOutV6Dv8(bctx.dev, bctx.pcache.raw, bctx.enc, .{
+            .q = try self.of(sc.gdn_wy_q.?, 1, 1),
+            .k = try self.of(sc.gdn_wy_k.?, 1, 1),
+            .w = try self.of(sc.gdn_wy_w.?, 2, 64),
+            .u = try self.of(sc.gdn_wy_u.?, 2, 64),
+            .a = try self.of(sc.gdn_wy_a.?, 2, 64),
+            .g_cum = try self.of(sc.gdn_wy_gcum.?, 2, 64),
+            .state_in = state_in,
+            .y = try rowsAs(sc.gdn_y, self.first, &.{ 1, self.rows, 32, 128 }, .bfloat16),
+            .state_out = state_out,
+        });
+    }
+};
+
+/// The whole step in two scans, with the state between them in the tap. A scan keeps its state in F32 from block
+/// to block, so the second one must start from F32 as well: with a BF16 slot, only the ends are cast.
+fn encodeGdnBlocksWithTap(
+    bctx: *const BlockEncodeCtx,
+    g: *const model_weights.GdnTensorBlock,
+    tap: *const StateTap,
+    gdn_idx: usize,
+    conv_in: ?qs.Tensor,
+    conv_out: qs.Tensor,
+    state_in: ?qs.Tensor,
+    state_out: qs.Tensor,
+) DataflowError!void {
+    const dev = bctx.dev;
+    const cache = bctx.pcache.raw;
+    const enc = bctx.enc;
+    const row: i32 = @intCast(tap.row);
+    const head: GdnBlocks = .{ .first = 0, .rows = row };
+    const rest: GdnBlocks = .{ .first = row, .rows = bctx.m - row };
+    const slot_f32 = state_out.dtype == .float32;
+    const tap_state = tap.gdn[gdn_idx];
+    const mid = if (slot_f32) tap_state else bctx.sc.gdn_state_mid.?;
+    // Holds the input until the first scan has ended, then the output of the second.
+    const ends_f32 = bctx.sc.gdn_state_next.?;
+
+    // The conv history of the second part is the 3 rows before it, so both parts can be prepared at once.
+    var before = try rowsAs(bctx.sc.gdn_qkvz.?, row - 3, &.{ 3, 12288 }, .bfloat16);
+    before.shape[1] = 8192;
+    try qs_ops.ops.copyStrided(dev, cache, enc, before, try viewAs(tap.gdn_conv[gdn_idx], &.{ 3, 8192 }, .bfloat16));
+    if (state_in) |s| if (!slot_f32) try qs_ops.ops.cast(dev, cache, enc, s, ends_f32);
+    enc.memoryBarrierBuffers();
+    // The first part has no use for its own conv output: the tap already has these rows.
+    try head.encodePrep(bctx, g, conv_in, try viewAs(bctx.sc.gdn_state_next_bf16.?, &.{ 1, 3, 8192 }, .bfloat16));
+    try rest.encodePrep(bctx, g, try viewAs(tap.gdn_conv[gdn_idx], &.{ 1, 3, 8192 }, .bfloat16), conv_out);
+    enc.memoryBarrierBuffers();
+    try head.encodeScan(bctx, if (state_in) |s| (if (slot_f32) s else ends_f32) else null, mid);
+    enc.memoryBarrierBuffers();
+    try rest.encodeScan(bctx, mid, if (slot_f32) state_out else ends_f32);
+    if (!slot_f32) {
+        try qs_ops.ops.cast(dev, cache, enc, mid, tap_state);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.cast(dev, cache, enc, ends_f32, state_out);
+    }
+}
+
 /// Canonical Block 2a: Gated DeltaNet (GDN) linear-attention layer driven by `bctx.profile.gdn_kind`.
 fn encodeBlockGdn(
     bctx: *const BlockEncodeCtx,
@@ -8178,12 +8367,6 @@ fn encodeBlockGdn(
     const gdn_gated = sc.gdn_gated;
     const gdn_qkvz = sc.gdn_qkvz;
     const gdn_ab = sc.gdn_ab;
-    const gdn_wy_w = sc.gdn_wy_w;
-    const gdn_wy_u = sc.gdn_wy_u;
-    const gdn_wy_a = sc.gdn_wy_a;
-    const gdn_wy_gcum = sc.gdn_wy_gcum;
-    const gdn_wy_q = sc.gdn_wy_q;
-    const gdn_wy_k = sc.gdn_wy_k;
     const gdn_conv_next = sc.gdn_conv_next;
     const gdn_state_next = sc.gdn_state_next;
     const gdn_state_next_bf16 = sc.gdn_state_next_bf16;
@@ -8249,6 +8432,8 @@ fn encodeBlockGdn(
             if (is_readonly_verify and !use_gdn_verify_1disp and !use_oq4e_gdn_verify) {
                 return error.VerifyUnsupported;
             }
+            // `canTapInside` allows only steps whose layers all take the fast prompt path below.
+            if (tapInside(slot_state) != null and (is_readonly_verify or !has_tnx_gdn)) return error.InvalidShape;
             if (use_oq4e_gdn_verify) {
                 // Strictly READ-ONLY linear speculative verify GDN on oQ4e (`M = 2..8`):
                 // Live `gdn_st_in` / `gdn_conv_in` are NEVER written. Projections are captured
@@ -8379,8 +8564,6 @@ fn encodeBlockGdn(
                 }
                 enc.memoryBarrierBuffers();
 
-                const qkvz_3d = try viewAs(gdn_qkvz.?, &.{ 1, m, 12288 }, .bfloat16);
-                const ab_3d = try viewAs(gdn_ab.?, &.{ 1, m, 64 }, .bfloat16);
                 const conv_in_opt: ?qs.Tensor = if (slot_state.kv_pos > 0)
                     try viewAs(gdn_conv_in, &.{ 1, 3, 8192 }, .bfloat16)
                 else
@@ -8389,27 +8572,6 @@ fn encodeBlockGdn(
                     try viewAs(ca, &.{ 1, 3, 8192 }, .bfloat16)
                 else
                     gdn_conv_next.?;
-                _ = try turbonax_gdn.encodeWyPrepV6(dev, pcache.raw, enc, .{
-                    .qkv = qkvz_3d,
-                    .conv_state = conv_in_opt,
-                    .conv_w = g.conv1d_w,
-                    .a_in = ab_3d,
-                    .b_in = ab_3d,
-                    .a_log = g.a_log,
-                    .dt_bias = g.dt_bias,
-                    .q_scale = weights.gdn_q_scale_bf16.?,
-                    .k_scale = weights.gdn_k_scale_bf16.?,
-                    .w = gdn_wy_w.?,
-                    .u = gdn_wy_u.?,
-                    .a = gdn_wy_a.?,
-                    .g_cum = gdn_wy_gcum.?,
-                    .q_out = gdn_wy_q.?,
-                    .k_out = gdn_wy_k.?,
-                    .conv_out = conv_out_dst,
-                    .gate_f32 = (profile.gdn_kind == .oq4e_f32_state),
-                });
-                enc.memoryBarrierBuffers();
-
                 const state_in_opt: ?qs.Tensor = if (slot_state.kv_pos > 0) gdn_st_in else null;
                 const state_out_dst = if (gdn_st_alt_opt) |sa|
                     sa
@@ -8417,17 +8579,14 @@ fn encodeBlockGdn(
                     gdn_state_next_bf16.?
                 else
                     gdn_state_next.?;
-                _ = try turbonax_gdn.encodeWyStateOutV6Dv8(dev, pcache.raw, enc, .{
-                    .q = gdn_wy_q.?,
-                    .k = gdn_wy_k.?,
-                    .w = gdn_wy_w.?,
-                    .u = gdn_wy_u.?,
-                    .a = gdn_wy_a.?,
-                    .g_cum = gdn_wy_gcum.?,
-                    .state_in = state_in_opt,
-                    .y = gdn_y,
-                    .state_out = state_out_dst,
-                });
+                const whole: GdnBlocks = .{ .first = 0, .rows = m };
+                if (tapInside(slot_state)) |tap| {
+                    try encodeGdnBlocksWithTap(bctx, &g, tap, gdn_idx, conv_in_opt, conv_out_dst, state_in_opt, state_out_dst);
+                } else {
+                    try whole.encodePrep(bctx, &g, conv_in_opt, conv_out_dst);
+                    enc.memoryBarrierBuffers();
+                    try whole.encodeScan(bctx, state_in_opt, state_out_dst);
+                }
                 telemetry.record(.gdn_step);
                 enc.memoryBarrierBuffers();
 
