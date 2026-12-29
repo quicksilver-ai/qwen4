@@ -5,7 +5,6 @@ recipe:
 target:
   vendor: nvidia
   os: linux
-  arch: x86_64
   required_features: [fp4, fp8, tma, tensor_cores]
 
 serve:
