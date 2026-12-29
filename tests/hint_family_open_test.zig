@@ -155,7 +155,33 @@ const Hint8E4P4 = struct {
         try l.hint8(try std.fmt.allocPrint(l.a, "{s}.{s}", .{ base, name }), n, k);
     }
 
-    fn layer(l: *hint_layout.List, base: []const u8, full_attention: bool, hint4_experts: bool) !void {
+    /// config.json of the pack with other experts. As published, HINT4 has its table in a section of its own.
+    fn config(a: std.mem.Allocator, expert: Format) ![]const u8 {
+        if (expert == .hint4) return CONFIG;
+        const bits = expert.bits().?;
+        const own = "\"hint4_v2\": {\n    \"table\": \"" ++ qwen4.config.HINT4V2_S16D16_TABLE ++ "\"\n  }";
+        const layout = try std.fmt.allocPrint(a, "L{d}G16M8-H256-B256F-V2", .{bits});
+        var text: []const u8 = CONFIG;
+        for ([_][2][]const u8{
+            .{ Format.hint4.name(), expert.name() },
+            .{ "L4G16M8-H256-B256F-V2", layout },
+            .{ "HINT8-E4-P4", try std.fmt.allocPrint(a, "HINT8-E{d}-P4", .{bits}) },
+            .{ own, try std.fmt.allocPrint(a, "\"hint_v2\": {{\"experts\": {{\"bits\": {d}, \"format\": \"{s}\", \"layout\": \"{s}\", \"packing\": \"b256-plane\", \"emit_as_hint8\": false, \"table\": \"{s}\"}}}}", .{ bits, expert.name(), layout, tableName(expert) }) },
+        }) |change| {
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, change[0]));
+            text = try std.mem.replaceOwned(u8, a, text, change[0], change[1]);
+        }
+        return text;
+    }
+
+    fn tableName(expert: Format) []const u8 {
+        return switch (expert) {
+            .hint5 => "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
+            else => unreachable, // not published yet
+        };
+    }
+
+    fn layer(l: *hint_layout.List, base: []const u8, full_attention: bool, expert: Format) !void {
         for ([_][]const u8{ "attn", "mlp" }) |part| try hyperConnection(l, try std.fmt.allocPrint(l.a, "{s}.{s}_hyper_connection", .{ base, part }), true);
         if (full_attention) {
             try matrix(l, base, "self_attn.q_proj", 8192, 2048);
@@ -177,8 +203,9 @@ const Hint8E4P4 = struct {
         }
         try l.add("{s}.mlp.gate.weight", .{base}, "BF16", &.{ 256, 2048 });
         for ([_][]const u8{ "gate_up_proj", "down_proj" }, [_]u64{ 1024, 2048 }, [_]u64{ 2048, 512 }) |bank, n, k| {
-            try l.add("{s}.mlp.experts.{s}.weight", .{ base, bank }, if (hint4_experts) "U8" else "I8", &.{ 256, n, if (hint4_experts) k / 2 else k });
-            if (hint4_experts) try l.add("{s}.mlp.experts.{s}.mscales", .{ base, bank }, "U8", &.{ 256, n, k / 16 });
+            const bits = expert.bits() orelse 8;
+            try l.add("{s}.mlp.experts.{s}.weight", .{ base, bank }, if (bits < 8) "U8" else "I8", &.{ 256, n, k * bits / 8 });
+            if (bits < 8) try l.add("{s}.mlp.experts.{s}.mscales", .{ base, bank }, "U8", &.{ 256, n, k / 256 * expert.selectorBytes() });
             try l.add("{s}.mlp.experts.{s}.scales", .{ base, bank }, "F32", &.{ 256, n, k / 256 });
         }
         try matrix(l, base, "mlp.shared_expert.gate_proj", 512, 2048);
@@ -188,7 +215,7 @@ const Hint8E4P4 = struct {
     }
 
     /// The hash of the engrams comes first, because its values are in the file.
-    fn entries(a: std.mem.Allocator) ![]const Entry {
+    fn entries(a: std.mem.Allocator, expert: Format) ![]const Entry {
         var l: hint_layout.List = .{ .a = a };
         try l.add(PLE ++ "ple_embedding.layer_multipliers", .{}, "I64", &.{3});
         try l.add(PLE ++ "ple_embedding.ngram_heads_offsets", .{}, "I64", &.{16});
@@ -201,14 +228,14 @@ const Hint8E4P4 = struct {
         try l.add("model.language_model.embed_tokens.weight", .{}, "BF16", &.{ 248320, 2048 });
         try l.hint8("lm_head", 248320, 2048);
         try hyperConnection(&l, "model.language_model.hyper_connection_mixer", false);
-        for (0..40) |i| try layer(&l, try std.fmt.allocPrint(a, "model.language_model.layers.{d}", .{i}), i % 4 == 3, true);
+        for (0..40) |i| try layer(&l, try std.fmt.allocPrint(a, "model.language_model.layers.{d}", .{i}), i % 4 == 3, expert);
 
         try l.hint8("mtp.fc_embedding", 2048, 2048);
         try l.hint8("mtp.fc_hidden", 2048, 2048);
         try l.add("mtp.pre_fc_norm_embedding.weight", .{}, "BF16", &.{2048});
         try l.add("mtp.pre_fc_norm_hidden.weight", .{}, "BF16", &.{8192});
         try hyperConnection(&l, "mtp.hyper_connection_mixer", false);
-        try layer(&l, "mtp.layers.0", true, false);
+        try layer(&l, "mtp.layers.0", true, .hint8);
         return l.items.items;
     }
 };
@@ -340,7 +367,7 @@ test "HINT family: the published HINT8-E4-P4 opens, with its engram table in the
     try testing.expectEqual(@as(u64, Hint8E4P4.TABLE_SHARDS * Hint8E4P4.TABLE_SHARD_ROWS), hash.total_rows);
     const values = try std.mem.concat(a, i64, &.{ hash.multipliers[0..3], hash.offsets[0..16], hash.vocab[0..16] });
 
-    const entries = try Hint8E4P4.entries(a);
+    const entries = try Hint8E4P4.entries(a, .hint4);
     try testing.expectEqual(@as(usize, Hint8E4P4.TENSORS), entries.len);
     try model.writeFile(io, .{ .sub_path = "config.json", .data = Hint8E4P4.CONFIG });
     try writeTensors(a, io, model, entries, std.mem.sliceAsBytes(values));
@@ -365,6 +392,17 @@ test "HINT family: the published HINT8-E4-P4 opens, with its engram table in the
     try testing.expect(plan.verify_ready);
     try testing.expectEqual(qwen4.config.Hint8ExpertFormat.hint4v2_s16d16, plan.resolved_cfg.hint8.expert_format);
     try testing.expect(plan.memory.bytes(.ple_table) >= hash.total_rows * 76);
+
+    // HINT8-E5-P4 as it was built for its release: the same pack and table with HINT5 experts.
+    const expert: Format = .hint5;
+    const config_json = try Hint8E4P4.config(a, expert);
+    const other = try Hint8E4P4.entries(a, expert);
+    try testing.expectEqual(@as(usize, Hint8E4P4.TENSORS), other.len);
+    try model.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
+    try writeTensors(a, io, model, other, std.mem.sliceAsBytes(values));
+    const answer = try Answers.ofFolder(a, model_dir, config_json);
+    errdefer answer.show("HINT8-E5-P4", .{});
+    try testing.expect(if (served(.hint8, expert)) answer.accepted() else answer.refusedNaming(&.{expert.name()}));
 }
 
 test "HINT family: config.json and the weights must name the same format" {
