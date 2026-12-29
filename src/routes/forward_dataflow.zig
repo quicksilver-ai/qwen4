@@ -4503,9 +4503,6 @@ const MoeM1Hint8Scratch = struct {
     sh_g: ?qs.Tensor,
     sh_u: ?qs.Tensor,
     lin_sc_sh: linear_dispatch.LinearScratch,
-    dec_g: ?qs.Tensor,
-    dec_u: ?qs.Tensor,
-    dec_sw: ?qs.Tensor,
 };
 
 fn allocMoeM1Hint8Scratch(
@@ -4516,7 +4513,6 @@ fn allocMoeM1Hint8Scratch(
     use_fused_sh_swiglu_rot: bool,
     has_shared_gate_up: bool,
     shared_down_hint8: bool,
-    need_unfused_swiglu_rot: bool,
 ) qs.Error!MoeM1Hint8Scratch {
     const h: i32 = @intCast(cfg.hidden_size);
     const num_e: u32 = @max(cfg.num_experts, 1);
@@ -4541,9 +4537,6 @@ fn allocMoeM1Hint8Scratch(
         .quant_i8 = try scratch.allocTensor(&.{ 1, sh_inter }, .int8),
         .quant_s = try scratch.allocTensor(&.{ n_blks_sh, 1 }, .float32),
     } else .{};
-    const dec_g: ?qs.Tensor = if (need_unfused_swiglu_rot) try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16) else null;
-    const dec_u: ?qs.Tensor = if (need_unfused_swiglu_rot) try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16) else null;
-    const dec_sw: ?qs.Tensor = if (need_unfused_swiglu_rot) try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16) else null;
     return .{
         .r_inds = r_inds,
         .r_scores = r_scores,
@@ -4557,9 +4550,6 @@ fn allocMoeM1Hint8Scratch(
         .sh_g = sh_g,
         .sh_u = sh_u,
         .lin_sc_sh = lin_sc_sh,
-        .dec_g = dec_g,
-        .dec_u = dec_u,
-        .dec_sw = dec_sw,
     };
 }
 
@@ -4672,7 +4662,6 @@ fn allocMoeM1GenericScratch(
 /// running the EXACT same branch allocators used at runtime via `ScratchCursor.initPlan()` (`#139` B1).
 pub fn maxMoeM1ScratchBytes(cfg: config.Config, sh_inter_u32: u32) u64 {
     const sh_inter: i32 = @intCast(@max(sh_inter_u32, 1));
-    const i_moe: i32 = @intCast(@max(cfg.moe_intermediate_size, 1));
     var peak: u64 = 0;
 
     // 0. Unified MoE M=1 (`encodeMoeUnifiedDecodeS1` + `S2`, HINT8/HINT4L/oQ4e)
@@ -4694,11 +4683,10 @@ pub fn maxMoeM1ScratchBytes(cfg: config.Config, sh_inter_u32: u32) u64 {
         peak = @max(peak, cur.high_water);
     }
     // 4. HINT8 fast decode (both fused/unfused shared & SwiGLU paths)
-    const need_unfused_swiglu = i_moe != @as(i32, @intCast(turbonax_nax_int8.swiglu_rot.SUPPORTED_INTER));
     for ([_]bool{ false, true }) |fused_sh| {
         for ([_]bool{ false, true }) |has_sgu| {
             var cur = drafter_mtp.ScratchCursor.initPlan();
-            _ = allocMoeM1Hint8Scratch(&cur, cfg, sh_inter, true, fused_sh, has_sgu, true, need_unfused_swiglu) catch unreachable;
+            _ = allocMoeM1Hint8Scratch(&cur, cfg, sh_inter, true, fused_sh, has_sgu, true) catch unreachable;
             peak = @max(peak, cur.high_water);
         }
     }
@@ -5344,7 +5332,6 @@ fn encodeMoeM1Impl(
             sh_inter == @as(i32, @intCast(turbonax_nax_int8.swiglu_rot.SUPPORTED_INTER)) and
             moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and
             moe.shared_down == .hint8;
-        const need_unfused_swiglu_rot = i_moe != @as(i32, @intCast(turbonax_nax_int8.swiglu_rot.SUPPORTED_INTER));
         const ms = try allocMoeM1Hint8Scratch(
             scratch,
             cfg,
@@ -5353,7 +5340,6 @@ fn encodeMoeM1Impl(
             use_fused_sh_swiglu_rot,
             moe.shared_gate_up != null,
             moe.shared_down == .hint8,
-            need_unfused_swiglu_rot,
         );
 
         var moe_cache: linear_dispatch.ActCache = .{};
@@ -5447,23 +5433,10 @@ fn encodeMoeM1Impl(
             try linear_dispatch.encodeLinear(dev, pcache, enc, ms.sh_act, moe.shared_down, ms.sh_down, &sh_cache, ms.lin_sc_sh);
         }
 
-        if (!need_unfused_swiglu_rot) {
-            _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache.raw, enc, .{
-                .y1 = ms.dec_y1,
-                .act_rot = ms.dec_act,
-            });
-        } else {
-            try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, ms.dec_y1, ms.dec_g.?, @intCast(ta), 2, 0, 1, @intCast(i_moe));
-            try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, ms.dec_y1, ms.dec_u.?, @intCast(ta), 2, 1, 1, @intCast(i_moe));
-            enc.memoryBarrierBuffers();
-            try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, ms.dec_g.?, ms.dec_u.?, ms.dec_sw.?, .silu_mul);
-            enc.memoryBarrierBuffers();
-            const sw_rot_spec: turbonax_quant.hint8_rot.Hint8RotSpec = .{
-                .x = ms.dec_sw.?,
-                .x_rot = ms.dec_act,
-            };
-            _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, sw_rot_spec);
-        }
+        _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache.raw, enc, .{
+            .y1 = ms.dec_y1,
+            .act_rot = ms.dec_act,
+        });
         enc.memoryBarrierBuffers();
 
         // Wave 5: routed HINT8 M=1 Stage 2 weighted sum + inline sigmoid(sg_logit) * sh_down!
