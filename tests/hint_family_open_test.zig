@@ -98,18 +98,20 @@ const Pack = struct {
                 try l.add("{s}", .{e.name}, "U8", &.{ EXPERTS, n, k * bits / 8 });
                 try l.add("{s}.mscales", .{e.name}, "U8", &.{ EXPERTS, n, k / 256 * format.selectorBytes() });
                 try l.add("{s}.scales", .{e.name}, "F32", &.{ EXPERTS, n, k / 256 });
-            } else if (std.mem.eql(u8, e.dtype, "I8")) {
-                const n = e.shape[0];
-                const k = e.shape[1];
-                const matrix = e.name[0 .. e.name.len - ".weight".len];
-                try l.add("{s}", .{e.name}, "U8", &.{ n, k * bits / 8 });
-                // By row, as in the experts (`-RM-V2` in the name of the layout).
-                try l.add("{s}.mscales", .{matrix}, "U8", &.{ n, k / 256 * format.selectorBytes() });
-            } else {
-                try l.items.append(a, e);
-            }
+            } else try addTrunk(&l, e, format);
         }
         return .{ .config_json = base.config_json, .entries = l.items.items };
+    }
+
+    /// Adds `e`, a tensor of a HINT8 trunk, as `format` stores it. Only its I8 matrices change.
+    fn addTrunk(l: *hint_layout.List, e: Entry, format: Format) !void {
+        const bits = format.bits() orelse return l.items.append(l.a, e);
+        if (!std.mem.eql(u8, e.dtype, "I8")) return l.items.append(l.a, e);
+        const n = e.shape[0];
+        const k = e.shape[1];
+        try l.add("{s}", .{e.name}, "U8", &.{ n, k * bits / 8 });
+        // By row, as in the experts (`-RM-V2` in the name of the layout).
+        try l.add("{s}.mscales", .{e.name[0 .. e.name.len - ".weight".len]}, "U8", &.{ n, k / 256 * format.selectorBytes() });
     }
 
     fn entry(self: *Pack, suffix: []const u8) *Entry {
@@ -139,6 +141,8 @@ fn writeTensors(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, entries: []co
 const Hint8E4P4 = struct {
     const CONFIG = @embedFile("hint8_e4_p4_config.json");
     const TENSORS = 1941 - 333;
+    /// The matrices that a packed trunk stores with selectors. HINT6-E4-P4 has 2366 tensors.
+    const TRUNK_MATRICES = 2366 - 1941;
     const TABLE_DIR = "Qwen4-35B-A3B-NGRAM-HINT4";
     const TABLE_SHARDS = 128;
     const TABLE_SHARD_ROWS = 1250028;
@@ -156,18 +160,25 @@ const Hint8E4P4 = struct {
         try l.hint8(try std.fmt.allocPrint(l.a, "{s}.{s}", .{ base, name }), n, k);
     }
 
-    /// config.json of the pack with other experts. As published, HINT4 has its table in a section of its own.
-    fn config(a: std.mem.Allocator, expert: Format) ![]const u8 {
-        if (expert == .hint4) return CONFIG;
-        const bits = expert.bits().?;
-        const own = "\"hint4_v2\": {\n    \"table\": \"" ++ qwen4.config.HINT4V2_S16D16_TABLE ++ "\"\n  }";
-        const layout = try std.fmt.allocPrint(a, "L{d}G16M8-H256-B256F-V2", .{bits});
+    /// config.json of the pack with another trunk and other experts. As published, HINT4 experts have their table in
+    /// a section of their own, and `hint_v2` has everything else but a HINT8 trunk.
+    fn config(a: std.mem.Allocator, trunk: Format, expert: Format) ![]const u8 {
+        const table = "\"hint4_v2\": {\n    \"table\": \"" ++ qwen4.config.HINT4V2_S16D16_TABLE ++ "\"\n  }";
+        const expert_layout = try layoutName(a, expert, "");
+        const experts = if (expert == .hint4) "" else try section(a, "experts", expert, expert_layout);
+        const trunk_layout = if (trunk == .hint8) "I8-H256-B256F" else try layoutName(a, trunk, "RM-");
+        const own = if (trunk == .hint8) "" else try section(a, "trunk", trunk, trunk_layout);
+        const sections = if (experts.len + own.len == 0) table else try std.fmt.allocPrint(a, "{s}\"hint_v2\": {{{s}{s}{s}}}", .{
+            if (expert == .hint4) table ++ ", " else "", experts, if (experts.len > 0 and own.len > 0) ", " else "", own,
+        });
         var text: []const u8 = CONFIG;
         for ([_][2][]const u8{
             .{ Format.hint4.name(), expert.name() },
-            .{ "L4G16M8-H256-B256F-V2", layout },
-            .{ "HINT8-E4-P4", try std.fmt.allocPrint(a, "HINT8-E{d}-P4", .{bits}) },
-            .{ own, try std.fmt.allocPrint(a, "\"hint_v2\": {{\"experts\": {{\"bits\": {d}, \"format\": \"{s}\", \"layout\": \"{s}\", \"packing\": \"b256-plane\", \"emit_as_hint8\": false, \"table\": \"{s}\"}}}}", .{ bits, expert.name(), layout, tableName(expert) }) },
+            .{ "L4G16M8-H256-B256F-V2", expert_layout },
+            .{ "\"trunk_format\": \"hint8\"", try std.fmt.allocPrint(a, "\"trunk_format\": \"{s}\"", .{trunk.name()}) },
+            .{ "I8-H256-B256F", trunk_layout },
+            .{ "HINT8-E4-P4", try std.fmt.allocPrint(a, "HINT{d}-E{d}-P4", .{ trunk.bits() orelse 8, expert.bits().? }) },
+            .{ table, sections },
         }) |change| {
             try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, change[0]));
             text = try std.mem.replaceOwned(u8, a, text, change[0], change[1]);
@@ -175,11 +186,24 @@ const Hint8E4P4 = struct {
         return text;
     }
 
-    fn tableName(expert: Format) []const u8 {
-        return switch (expert) {
+    fn layoutName(a: std.mem.Allocator, format: Format, order: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "L{d}{s}-H256-B256F-{s}V2", .{ format.bits().?, if (format == .hint2) "G8M5" else "G16M8", order });
+    }
+
+    fn section(a: std.mem.Allocator, scope: []const u8, format: Format, layout: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "\"{s}\": {{\"bits\": {d}, \"format\": \"{s}\", \"layout\": \"{s}\", \"packing\": \"b256-plane\", \"emit_as_hint8\": false, \"table\": \"{s}\"}}", .{
+            scope, format.bits().?, format.name(), layout, tableName(format),
+        });
+    }
+
+    fn tableName(format: Format) []const u8 {
+        return switch (format) {
+            .hint2 => "halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs",
+            .hint3 => "halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs",
+            .hint4 => qwen4.config.HINT4V2_S16D16_TABLE,
             .hint5 => "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
             .hint6 => "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs",
-            else => unreachable, // not published yet
+            .hint8, .hint4l => unreachable,
         };
     }
 
@@ -217,7 +241,7 @@ const Hint8E4P4 = struct {
     }
 
     /// The hash of the engrams comes first, because its values are in the file.
-    fn entries(a: std.mem.Allocator, expert: Format) ![]const Entry {
+    fn entries(a: std.mem.Allocator, trunk: Format, expert: Format) ![]const Entry {
         var l: hint_layout.List = .{ .a = a };
         try l.add(PLE ++ "ple_embedding.layer_multipliers", .{}, "I64", &.{3});
         try l.add(PLE ++ "ple_embedding.ngram_heads_offsets", .{}, "I64", &.{16});
@@ -238,7 +262,75 @@ const Hint8E4P4 = struct {
         try l.add("mtp.pre_fc_norm_hidden.weight", .{}, "BF16", &.{8192});
         try hyperConnection(&l, "mtp.hyper_connection_mixer", false);
         try layer(&l, "mtp.layers.0", true, .hint8);
-        return l.items.items;
+        if (trunk == .hint8) return l.items.items;
+
+        // The MTP block stays HINT8. The tool writes the scales of a packed matrix as [blocks, rows], also one block.
+        var out: hint_layout.List = .{ .a = a };
+        for (l.items.items) |e| {
+            const in_trunk = !std.mem.startsWith(u8, e.name, "mtp.") and std.mem.indexOf(u8, e.name, ".mlp.experts.") == null;
+            if (in_trunk and std.mem.endsWith(u8, e.name, ".input_mix_weight_up.scales")) {
+                try out.add("{s}", .{e.name}, "F32", &.{ 1, 8192 });
+            } else if (in_trunk) try Pack.addTrunk(&out, e, trunk) else try out.items.append(a, e);
+        }
+        return out.items.items;
+    }
+};
+
+/// The folder of a published pack, beside the folder of its engram table.
+const PublishedFolder = struct {
+    tmp: testing.TmpDir,
+    model: std.Io.Dir,
+    model_dir: []const u8,
+    /// The hash of the engrams, the first tensors of every pack.
+    values: []const i64,
+    table_rows: u64,
+
+    fn init(a: std.mem.Allocator) !PublishedFolder {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "model");
+        try tmp.dir.createDirPath(io, Hint8E4P4.TABLE_DIR);
+        var model = try tmp.dir.openDir(io, "model", .{});
+        errdefer model.close(io);
+        const cfg = try qwen4.config.parseConfigJson(a, Hint8E4P4.CONFIG);
+        const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+        try testing.expectEqual(@as(u64, Hint8E4P4.TABLE_SHARDS * Hint8E4P4.TABLE_SHARD_ROWS), hash.total_rows);
+        return .{
+            .tmp = tmp,
+            .model = model,
+            .model_dir = try model.realPathFileAlloc(io, ".", a),
+            .values = try std.mem.concat(a, i64, &.{ hash.multipliers[0..3], hash.offsets[0..16], hash.vocab[0..16] }),
+            .table_rows = hash.total_rows,
+        };
+    }
+
+    fn deinit(self: *PublishedFolder) void {
+        self.model.close(std.Io.Threaded.global_single_threaded.io());
+        self.tmp.cleanup();
+    }
+
+    fn writeTable(self: *PublishedFolder, a: std.mem.Allocator) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var table = try self.tmp.dir.openDir(io, Hint8E4P4.TABLE_DIR, .{});
+        defer table.close(io);
+        var rows: hint_layout.List = .{ .a = a };
+        for (0..Hint8E4P4.TABLE_SHARDS) |i| {
+            try rows.add(Hint8E4P4.PLE ++ "ple_embedding.ngram_embedding.shard_{d}.weight", .{i}, "U8", &.{ Hint8E4P4.TABLE_SHARD_ROWS, 76 });
+        }
+        try writeTensors(a, io, table, rows.items.items, "");
+    }
+
+    /// Writes the pack with this trunk and these experts, and asks the engine.
+    fn ask(self: *PublishedFolder, a: std.mem.Allocator, trunk: Format, expert: Format) !Answers {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const config_json = try Hint8E4P4.config(a, trunk, expert);
+        const entries = try Hint8E4P4.entries(a, trunk, expert);
+        const selectors: usize = if (trunk == .hint8) 0 else Hint8E4P4.TRUNK_MATRICES;
+        try testing.expectEqual(Hint8E4P4.TENSORS + selectors, entries.len);
+        try self.model.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
+        try writeTensors(a, io, self.model, entries, std.mem.sliceAsBytes(self.values));
+        return Answers.ofFolder(a, self.model_dir, config_json);
     }
 };
 
@@ -353,59 +445,64 @@ test "HINT family: the published HINT8-E4-P4 opens, with its engram table in the
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "model");
-    try tmp.dir.createDirPath(io, Hint8E4P4.TABLE_DIR);
-    var model = try tmp.dir.openDir(io, "model", .{});
-    defer model.close(io);
-    var table = try tmp.dir.openDir(io, Hint8E4P4.TABLE_DIR, .{});
-    defer table.close(io);
-    const model_dir = try model.realPathFileAlloc(io, ".", a);
-
-    const cfg = try qwen4.config.parseConfigJson(a, Hint8E4P4.CONFIG);
-    const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
-    try testing.expectEqual(@as(u64, Hint8E4P4.TABLE_SHARDS * Hint8E4P4.TABLE_SHARD_ROWS), hash.total_rows);
-    const values = try std.mem.concat(a, i64, &.{ hash.multipliers[0..3], hash.offsets[0..16], hash.vocab[0..16] });
-
-    const entries = try Hint8E4P4.entries(a, .hint4);
-    try testing.expectEqual(@as(usize, Hint8E4P4.TENSORS), entries.len);
-    try model.writeFile(io, .{ .sub_path = "config.json", .data = Hint8E4P4.CONFIG });
-    try writeTensors(a, io, model, entries, std.mem.sliceAsBytes(values));
+    var folder = try PublishedFolder.init(a);
+    defer folder.deinit();
+    try testing.expectEqualStrings(Hint8E4P4.CONFIG, try Hint8E4P4.config(a, .hint8, .hint4));
 
     // Without the table the pack is refused, not opened without engrams.
-    const alone = try Answers.ofFolder(a, model_dir, Hint8E4P4.CONFIG);
+    const alone = try folder.ask(a, .hint8, .hint4);
     errdefer alone.show("the pack without its table", .{});
     try testing.expect(alone.refusedNaming(&.{ Hint8E4P4.TABLE_DIR, "PLE", "ple" }));
 
-    var rows: hint_layout.List = .{ .a = a };
-    for (0..Hint8E4P4.TABLE_SHARDS) |i| {
-        try rows.add(Hint8E4P4.PLE ++ "ple_embedding.ngram_embedding.shard_{d}.weight", .{i}, "U8", &.{ Hint8E4P4.TABLE_SHARD_ROWS, 76 });
-    }
-    try writeTensors(a, io, table, rows.items.items, "");
-    const got = try Answers.ofFolder(a, model_dir, Hint8E4P4.CONFIG);
+    try folder.writeTable(a);
+    const got = try folder.ask(a, .hint8, .hint4);
     errdefer got.show("the published pack", .{});
     try testing.expect(got.accepted());
 
+    const cfg = try qwen4.config.parseConfigJson(a, Hint8E4P4.CONFIG);
     var refusal: qwen4.model_weights.Refusal = .{};
-    var plan = try qwen4.metal_executor.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal);
+    var plan = try qwen4.metal_executor.MetalExecutor.planOpen(testing.allocator, folder.model_dir, cfg,.hint8, 4096, 512, 1, 0, null, null, true, null, &refusal);
     defer plan.deinit();
     try testing.expect(plan.verify_ready);
     try testing.expectEqual(qwen4.config.Hint8ExpertFormat.hint4v2_s16d16, plan.resolved_cfg.hint8.expert_format);
-    try testing.expect(plan.memory.bytes(.ple_table) >= hash.total_rows * 76);
+    try testing.expect(plan.memory.bytes(.ple_table) >= folder.table_rows * 76);
+}
 
-    // HINT8-E5-P4 and HINT8-E6-P4 as they were built for their release: the same pack and table with other experts.
-    for ([_]Format{ .hint5, .hint6 }) |expert| {
-        const config_json = try Hint8E4P4.config(a, expert);
-        const other = try Hint8E4P4.entries(a, expert);
-        try testing.expectEqual(@as(usize, Hint8E4P4.TENSORS), other.len);
-        try model.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
-        try writeTensors(a, io, model, other, std.mem.sliceAsBytes(values));
-        const answer = try Answers.ofFolder(a, model_dir, config_json);
-        errdefer answer.show("the pack with {s} experts", .{expert.name()});
-        try testing.expect(if (served(.hint8, expert)) answer.accepted() else answer.refusedNaming(&.{expert.name()}));
+/// The other packs of the family, as they were built for their release.
+fn checkPublished(packs: []const [2]Format) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var folder = try PublishedFolder.init(a);
+    defer folder.deinit();
+    try folder.writeTable(a);
+    var wrong: usize = 0;
+    for (packs) |pack| {
+        const trunk, const expert = pack;
+        const got = try folder.ask(a, trunk, expert);
+        var names: [2][]const u8 = undefined;
+        var n: usize = 0;
+        if (!served(trunk, .hint8)) {
+            names[n] = trunk.name();
+            n += 1;
+        }
+        if (!served(.hint8, expert)) {
+            names[n] = expert.name();
+            n += 1;
+        }
+        if (if (served(trunk, expert)) got.accepted() else got.refusedNaming(names[0..n])) continue;
+        wrong += 1;
+        got.show("the pack HINT{d}-E{d}-P4", .{ trunk.bits() orelse 8, expert.bits().? });
     }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "HINT family: HINT8-E5-P4 and HINT8-E6-P4 open, or are refused by the name of their experts" {
+    try checkPublished(&.{ .{ .hint8, .hint5 }, .{ .hint8, .hint6 } });
+}
+
+test "HINT family: HINT6-E4-P4, HINT5-E3-P4 and HINT4-E2-P4 open, or are refused by the name of a format" {
+    try checkPublished(&.{ .{ .hint6, .hint4 }, .{ .hint5, .hint3 }, .{ .hint4, .hint2 } });
 }
 
 test "HINT family: config.json and the weights must name the same format" {
