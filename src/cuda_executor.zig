@@ -8,9 +8,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const qwen4_cuda = @import("qwen4_cuda");
 const cuda = qs.backend.cuda;
 const basalt_pack = @import("shared/basalt_pack.zig");
 const basalt_cubin = @import("shared/basalt_cubin.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 const cuda_prefill = @import("cuda_prefill.zig");
 
 // ============================================================================
@@ -79,6 +81,7 @@ pub const NATIVE_TYPE_I8ROW: i32 = 1001;
 // ============================================================================
 
 pub const HcInputs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     R: u64 = 0,
     R_out: u64 = 0,
     bo: u64 = 0,
@@ -94,6 +97,7 @@ pub const HcInputs = extern struct {
 };
 
 pub const UpOutput = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     z: u64 = 0,
     x: u64 = 0,
     columns: i32 = 1,
@@ -101,6 +105,7 @@ pub const UpOutput = extern struct {
 };
 
 pub const MidGeo = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     tq: i32 = NATIVE_TYPE_I8ROW,
     tz: i32 = NATIVE_TYPE_I8ROW,
     to: i32 = NATIVE_TYPE_I8ROW,
@@ -116,6 +121,7 @@ pub const MidGeo = extern struct {
 };
 
 pub const DecRecArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     state: u64 = 0,
     qkv: u64 = 0,
     conv_w: u64 = 0,
@@ -153,6 +159,7 @@ pub const DecRecArgs = extern struct {
 };
 
 pub const MidChainMP = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     geo: MidGeo = .{},
     xq: u64 = 0,
     wq: u64 = 0,
@@ -177,6 +184,7 @@ pub const MidChainMP = extern struct {
 };
 
 pub const ResidentPlanArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     res: u64 = 0,
     n_expert: i32 = N_EXPERT,
     _pad0: i32 = 0,
@@ -190,6 +198,7 @@ pub const ResidentPlanArgs = extern struct {
 };
 
 pub const I8Mats = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     w: [3]u64 = @splat(0),
     s: [3]u64 = @splat(0),
     y: [3]u64 = @splat(0),
@@ -198,6 +207,7 @@ pub const I8Mats = extern struct {
 };
 
 pub const XtPlan = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     ptr: u64 = 0,
     start: u64 = 0,
     n_groups: u64 = 0,
@@ -206,6 +216,7 @@ pub const XtPlan = extern struct {
 };
 
 pub const NativeExpertLayout = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     gu_type: i32 = NATIVE_TYPE_NVFP4,
     d_type: i32 = NATIVE_TYPE_NVFP4,
     up_type: i32 = NATIVE_TYPE_NVFP4,
@@ -230,6 +241,7 @@ pub const NativeExpertLayout = extern struct {
 };
 
 pub const PleWinRows = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     R: u64 = 0,
     bo: u64 = 0,
     inject: u64 = 0,
@@ -247,6 +259,7 @@ pub const PleWinRows = extern struct {
 };
 
 pub const KvHostPools = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     k_pool: u64 = 0,
     v_pool: u64 = 0,
     k_q: u64 = 0,
@@ -261,6 +274,7 @@ pub const KvHostPools = extern struct {
 };
 
 pub const QsaDecKvPost = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     kcur: u64 = 0,
     vcur: u64 = 0,
     pos_k: u64 = 0,
@@ -296,6 +310,7 @@ pub const QsaDecKvPost = extern struct {
 };
 
 pub const QsaDecQPost = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     q_full: u64 = 0,
     qcur: u64 = 0,
     pos_q: u64 = 0,
@@ -311,6 +326,7 @@ pub const QsaDecQPost = extern struct {
 };
 
 pub const RopeArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     theta_scale: f32 = 0.6042963902381328, // pow(1e7, -2/64) = 0x3f1ab32b
     freq_scale: f32 = 1.0,
     corr_low: f32 = 0.0,
@@ -325,6 +341,7 @@ pub const RopeArgs = extern struct {
 };
 
 pub const QsaAttnPools = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     k_pool: u64 = 0,
     v_pool: u64 = 0,
     k_q: u64 = 0,
@@ -341,6 +358,7 @@ pub const QsaAttnPools = extern struct {
 };
 
 pub const QsaSegTable = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     slots: u64 = 0,
     rows: u64 = 0,
     segs: u64 = 0,
@@ -349,21 +367,25 @@ pub const QsaSegTable = extern struct {
 };
 
 pub const Fp8TmaDescriptors = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     activation: cuda.TensorMap = .{},
     weight: cuda.TensorMap = .{},
 };
 
 pub const Q8Planes = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     codes: u64 = 0,
     scales: u64 = 0,
     row_scales: u64 = 0,
 };
 
 pub const Q8PlanesSegs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     w: [3]Q8Planes = .{ .{}, .{}, .{} },
 };
 
 pub const SegArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     end: [3]i32 = @splat(0),
     row0: [3]i32 = @splat(0),
     n_out: [3]i32 = @splat(0),
@@ -373,6 +395,7 @@ pub const SegArgs = extern struct {
 };
 
 pub const MtpStageSeg = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     dst: u64 = 0,
     src: u64 = 0,
     n: i32 = 0,
@@ -380,6 +403,7 @@ pub const MtpStageSeg = extern struct {
 };
 
 pub const MtpStageArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     s: [6]MtpStageSeg = @splat(.{}),
     ns: i32 = 0,
     _pad: i32 = 0,
@@ -389,6 +413,7 @@ pub const MtpStageArgs = extern struct {
 };
 
 pub const GdnCommitLayers = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     state: u64 = 0,
     h: u64 = 0,
     qkv: u64 = 0,
@@ -408,6 +433,7 @@ pub const GdnCommitLayers = extern struct {
 };
 
 pub const QsaCommitLayer = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     raw: u64 = 0,
     tail_snap: u64 = 0,
     gamma: u64 = 0,
@@ -420,6 +446,7 @@ pub const QsaCommitLayer = extern struct {
 };
 
 pub const QsaCommitLayers = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     layer: [16]QsaCommitLayer = @splat(.{}),
     pos: u64 = 0,
     rope_pos: u64 = 0,
@@ -430,6 +457,7 @@ pub const QsaCommitLayers = extern struct {
 };
 
 pub const RopeTab = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     cos: u64 = 0,
     sin: u64 = 0,
     n_pos: i32 = 0,
@@ -437,6 +465,7 @@ pub const RopeTab = extern struct {
 };
 
 pub const AttnArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     q: u64 = 0,
     p: QsaAttnPools = .{},
     tab: QsaSegTable = .{},
@@ -522,6 +551,7 @@ comptime {
 // Zig's cuda.TensorMap is align(128) so @sizeOf(MidChainMP) is 640 unless we store stm as [128]u8 align(64).
 // Let's provide a 576-byte wire helper so cuFuncGetParamInfo sees exact 576 bytes!
 pub const MidChainMPWire = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     bytes: [576]u8 = @splat(0),
 
     pub fn from(mp: *const MidChainMP) MidChainMPWire {
@@ -728,7 +758,9 @@ const CUDA_STEP_CONTRACT: qs.op_contract.OpContract(CudaStepArg, CudaStepRoute, 
     .dims = validateCudaStepDims,
 };
 
-fn mintStepTicket(buf_raw: *anyopaque, bytes: usize) qs.Error!qs.op_contract.DispatchTicket {
+const CudaStepValidated = qs.op_contract.Validated(CudaStepRoute, void);
+
+fn validateStepContract(buf_raw: *anyopaque, bytes: usize) qs.Error!CudaStepValidated {
     if (bytes == 0 or bytes > std.math.maxInt(i32)) return qs.Error.InvalidShape;
     const facts: qs.op_contract.Facts(CudaStepArg) = .init(.{
         .work = .{
@@ -740,9 +772,8 @@ fn mintStepTicket(buf_raw: *anyopaque, bytes: usize) qs.Error!qs.op_contract.Dis
             .byte_offset = 0,
         },
     });
-    const validated = qs.op_contract.validate(&CUDA_STEP_CONTRACT, .cuda, &facts, .{ .bytes = bytes }) catch
+    return qs.op_contract.validate(&CUDA_STEP_CONTRACT, .cuda, &facts, .{ .bytes = bytes }) catch
         return qs.Error.InvalidShape;
-    return validated.ticket();
 }
 
 // ============================================================================
@@ -817,6 +848,7 @@ pub const Kernels = struct {
     qsa_commit_layers: qs.Pipeline,
     copy_indexed: qs.Pipeline,
     mtp_stage: qs.Pipeline,
+    kgdag: qwen4_cuda.dispatch.KgdagPipelines,
 
     pub fn loadOne(
         dev: qs.Device,
@@ -923,6 +955,10 @@ pub const Kernels = struct {
             i8p_screen[i] = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[81 + i], pdl);
             i8p_rows[i] = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[89 + i], pdl);
         }
+        const kgdag_bytes = try cache.get(qwen4_cuda.dispatch.KGDAG_CUBIN_FILENAME);
+        var kgdag = try qwen4_cuda.dispatch.KgdagPipelines.initFromCubinBytes(dev, kgdag_bytes);
+        errdefer kgdag.deinit();
+
         return .{
             .embed_rows = try load(&cache, &loaded, dev, gpa, "iq_kernels.cubin", K[0], plain),
             .broadcast_streams = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[1], plain),
@@ -992,6 +1028,7 @@ pub const Kernels = struct {
             .qsa_commit_layers = try load(&cache, &loaded, dev, gpa, "native_qsa_indexer.cubin", K[100], plain),
             .copy_indexed = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[101], plain),
             .mtp_stage = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[102], plain),
+            .kgdag = kgdag,
         };
     }
 
@@ -1000,6 +1037,8 @@ pub const Kernels = struct {
             const fld = &@field(self, name);
             if (@TypeOf(fld.*) == qs.Pipeline) {
                 fld.deinit();
+            } else if (@TypeOf(fld.*) == qwen4_cuda.dispatch.KgdagPipelines) {
+                fld.deinit();
             } else {
                 for (fld) |*p| p.deinit();
             }
@@ -1007,27 +1046,32 @@ pub const Kernels = struct {
     }
 };
 
-pub const CudaEnc = struct {
-    enc: *qs.Encoder,
-    ticket: qs.op_contract.DispatchTicket,
+pub fn CudaEnc(comptime Route: type) type {
+    return struct {
+        enc: *qs.Encoder,
+        validated: qs.op_contract.Validated(Route, void),
 
-    pub fn init(enc: *qs.Encoder, ticket: qs.op_contract.DispatchTicket) CudaEnc {
-        return .{ .enc = enc, .ticket = ticket };
-    }
-    pub inline fn bind(self: CudaEnc, pipe: qs.Pipeline) qs.Error!void {
-        try self.enc.bindPipeline(self.ticket, pipe);
-        try self.enc.setThreadgroupMemory(0, 0);
-    }
-    pub inline fn setBytes(self: CudaEnc, ptr: *const anyopaque, len: usize, slot: u32) qs.Error!void {
-        try self.enc.setBytes(ptr, len, slot);
-    }
-    pub inline fn setShared(self: CudaEnc, len: usize) qs.Error!void {
-        try self.enc.setThreadgroupMemory(len, 0);
-    }
-    pub inline fn launch(self: CudaEnc, grid: [3]u32, block: [3]u32) qs.Error!void {
-        try self.enc.launchThreadgroups(self.ticket, grid, block);
-    }
-};
+        pub fn init(enc: *qs.Encoder, validated: qs.op_contract.Validated(Route, void)) @This() {
+            return .{ .enc = enc, .validated = validated };
+        }
+        pub inline fn bind(self: @This(), pipe: qs.Pipeline) qs.Error!void {
+            try self.enc.bindPipeline(self.validated.ticket(), pipe);
+            try self.enc.setThreadgroupMemory(0, 0);
+        }
+        pub inline fn setVal(self: @This(), val_ptr: anytype, slot: u32) qs.Error!void {
+            const T = std.meta.Child(@TypeOf(val_ptr));
+            try self.enc.setValue(T, val_ptr, slot);
+        }
+        pub inline fn setShared(self: @This(), len: usize) qs.Error!void {
+            try self.enc.setThreadgroupMemory(len, 0);
+        }
+        pub inline fn launch(self: @This(), grid: [3]u32, block: [3]u32) qs.Error!void {
+            try self.enc.launchThreadgroups(self.validated.ticket(), grid, block);
+        }
+    };
+}
+
+const StepEnc = CudaEnc(CudaStepRoute);
 
 // ============================================================================
 // Per-Layer Resolved Device Addresses
@@ -1128,30 +1172,13 @@ pub const QsaLayerState = struct {
 };
 
 // ============================================================================
-// File Helpers (POSIX libc open / pread / mmap)
+// File Helpers (single-owner `src/shared/pack_fs.zig` boundary, #45)
 // ============================================================================
-fn cOpenReadOnly(gpa: Allocator, path: []const u8) !c_int {
-    const path_z = try gpa.dupeSentinel(u8, path, 0);
-    defer gpa.free(path_z);
-    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY });
-    if (fd < 0) return error.FileNotFound;
-    return fd;
-}
-
 pub fn cPreadAll(fd: c_int, offset: u64, dst: []u8) !void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        const n = std.c.pread(fd, dst.ptr + done, dst.len - done, @intCast(offset + done));
-        if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
-            return error.ReadFailed;
-        }
-        if (n == 0) return error.UnexpectedEof;
-        done += @intCast(n);
-    }
+    try pack_fs.readFdAt(fd, offset, dst);
 }
 
-/// Reads `dst` from `fd` at `offset` across up to 4 concurrent `pread()` threads to saturate
+/// Reads `dst` from `fd` at `offset` across up to 4 concurrent reader threads to saturate
 /// Linux page-cache copy bandwidth (~16+ GB/s) when staging into page-locked DMA buffers.
 pub fn cPreadParallel(fd: c_int, offset: u64, dst: []u8) !void {
     if (dst.len < (8 << 20)) return cPreadAll(fd, offset, dst);
@@ -1189,37 +1216,13 @@ pub fn cPreadParallel(fd: c_int, offset: u64, dst: []u8) !void {
     }
 }
 
-const FdSource = struct {
-    fd: c_int,
-    file_size: u64,
-
-    pub fn size(self: FdSource) u64 {
-        return self.file_size;
-    }
-    pub fn readAt(self: FdSource, offset: u64, dst: []u8) !void {
-        try cPreadAll(self.fd, offset, dst);
-    }
-};
-
-fn fileSizeOf(fd: c_int) !u64 {
-    const off = std.c.lseek(fd, 0, std.c.SEEK.END);
-    if (off < 0) return error.ReadFailed;
-    return @intCast(off);
-}
-
 pub fn readEntireFileAlloc(gpa: Allocator, path: []const u8) ![]u8 {
-    const fd = try cOpenReadOnly(gpa, path);
-    defer _ = std.c.close(fd);
-    const len: usize = @intCast(try fileSizeOf(fd));
-    const buf = try gpa.alloc(u8, len);
-    errdefer gpa.free(buf);
-    try cPreadAll(fd, 0, buf);
-    return buf;
+    return pack_fs.readOperatorFile(gpa, path, 64 << 20);
 }
 
 /// Uploads a file range into a newly allocated device buffer.
-/// When `staging_alt` is provided (two `.host_pinned` 64 MiB buffers), overlaps `pread()` of the
-/// next chunk on a background thread with full-speed pinned PCIe DMA of the current chunk.
+/// When `staging_alt` is provided (two `.host_pinned` 64 MiB buffers), overlaps background
+/// file reads of the next chunk with full-speed pinned PCIe DMA of the current chunk.
 pub fn uploadFileRange(
     dev: qs.Device,
     stream: qs.Stream,
@@ -1558,11 +1561,11 @@ pub const CudaExecutor = struct {
     };
 
     pub fn init(gpa: Allocator, model_path: []const u8, cubin_dir: []const u8, max_cells: usize) !CudaExecutor {
-        const fd = try cOpenReadOnly(gpa, model_path);
-        errdefer _ = std.c.close(fd);
-        const src: FdSource = .{ .fd = fd, .file_size = try fileSizeOf(fd) };
+        var model_file = try pack_fs.openOperatorFile(gpa, model_path);
+        errdefer model_file.close();
+        const fd = model_file.fd();
         var why: basalt_pack.Why = .{};
-        var pack = basalt_pack.Pack.open(gpa, src, &why) catch |err| {
+        var pack = basalt_pack.Pack.open(gpa, model_file, &why) catch |err| {
             std.debug.print("basalt_pack.open failed: {s}\n", .{why.message()});
             return err;
         };
@@ -1598,7 +1601,7 @@ pub const CudaExecutor = struct {
         var kernels = try Kernels.init(dev, gpa, cubin_dir);
         errdefer kernels.deinit();
 
-        // Double-buffered 2x 64 MiB page-locked staging buffers for pipelined pread + full-speed PCIe DMA.
+        // Double-buffered 2x 64 MiB page-locked staging buffers for pipelined file read + full-speed PCIe DMA.
         const stage_bytes: usize = 64 << 20;
         var stage_buf_a = try qs.Buffer.allocDomainWithHoldContext(dev, stage_bytes, .host_pinned, hc);
         defer stage_buf_a.deinit();
@@ -1675,16 +1678,16 @@ pub const CudaExecutor = struct {
 
         // Pack head_i8 bit-planes in place once at load time.
         {
-            const ticket = try mintStepTicket(head_i8_buf.raw, head_i8_buf.len);
+            const validated = try validateStepContract(head_i8_buf.raw, head_i8_buf.len);
             var cmd = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
             defer cmd.release();
             var enc = try cmd.beginCompute();
-            const ce = CudaEnc.init(&enc, ticket);
+            const ce = StepEnc.init(&enc, validated);
             try ce.bind(kernels.i8p_pack);
             const head_addr = try cuda.bufferDeviceAddress(head_i8_buf);
             const n_vocab_i64: i64 = N_VOCAB;
-            try ce.setBytes(&head_addr, @sizeOf(u64), 0);
-            try ce.setBytes(&n_vocab_i64, @sizeOf(i64), 1);
+            try ce.setVal(&head_addr, 0);
+            try ce.setVal(&n_vocab_i64, 1);
             try ce.launch(.{ @intCast((N_VOCAB + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cmd.commitAndWait();
@@ -2130,10 +2133,10 @@ pub const CudaExecutor = struct {
         errdefer g.deinit();
         var lanes: std.ArrayListUnmanaged(cuda.GraphLaneSpan) = .empty;
         defer lanes.deinit(self.gpa);
-        const ticket = try mintStepTicket(self.work_buf.raw, self.work_buf.len);
+        const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
         var rec_enc: qs.Encoder = .{ .vt = self.stream.vt, .raw = null };
         try rec_enc.attachRecorder(&g);
-        try self.encodeVerifyWindow(&rec_enc, ticket, t, &g, &lanes);
+        try self.encodeVerifyWindow(&rec_enc, validated, t, &g, &lanes);
         try g.bakeReplayBatch();
         try cuda.setNextReplayGraphLanes(self.stream, lanes.items);
         errdefer cuda.setNextReplayGraphLanes(self.stream, &.{}) catch {};
@@ -2145,10 +2148,10 @@ pub const CudaExecutor = struct {
         if (self.commit_graph != null) return;
         var g = qs.ReplayGraph.init(self.gpa);
         errdefer g.deinit();
-        const ticket = try mintStepTicket(self.work_buf.raw, self.work_buf.len);
+        const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
         var rec_enc: qs.Encoder = .{ .vt = self.commit_stream.vt, .raw = null };
         try rec_enc.attachRecorder(&g);
-        try self.encodeCommit(&rec_enc, ticket);
+        try self.encodeCommit(&rec_enc, validated);
         try g.bakeReplayBatch();
         {
             var cmd = try qs.CommandBuffer.beginWithHoldContext(self.commit_stream, false, self.commit_hc);
@@ -2178,8 +2181,12 @@ pub const CudaExecutor = struct {
             const chunk_len: usize = @min(cuda_prefill.CHUNK_MAX, n - offset);
             const has_mtp = @typeInfo(@TypeOf(mtp)) != .null and (if (@typeInfo(@TypeOf(mtp)) == .optional) mtp != null else true);
             try self.prefill_state.?.prefillChunk(self, prompt[offset .. offset + chunk_len], pos0 + offset, has_mtp);
-            if (mtp) |d| {
-                try d.prefill(self.prefill_state.?.lastChunkRAddr(), prompt[offset + 1 .. offset + 1 + chunk_len], pos0 + offset);
+            if (@typeInfo(@TypeOf(mtp)) == .optional) {
+                if (mtp) |d| {
+                    try d.prefill(self.prefill_state.?.lastChunkRAddr(), prompt[offset + 1 .. offset + 1 + chunk_len], pos0 + offset);
+                }
+            } else if (@typeInfo(@TypeOf(mtp)) != .null) {
+                try mtp.prefill(self.prefill_state.?.lastChunkRAddr(), prompt[offset + 1 .. offset + 1 + chunk_len], pos0 + offset);
             }
             offset += chunk_len;
         }
@@ -2303,12 +2310,12 @@ pub const CudaExecutor = struct {
     fn encodeVerifyWindow(
         self: *const CudaExecutor,
         enc: *qs.Encoder,
-        ticket: qs.op_contract.DispatchTicket,
+        validated: CudaStepValidated,
         t: usize,
         g: *const qs.ReplayGraph,
         lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan),
     ) !void {
-        const ce = CudaEnc.init(enc, ticket);
+        const ce = StepEnc.init(enc, validated);
         const t_u32: u32 = @intCast(t);
         const t_i32: i32 = @intCast(t);
         const ti: usize = t - 1;
@@ -2324,7 +2331,7 @@ pub const CudaExecutor = struct {
             };
             const fb: u32 = @intCast(@min((n4 + 255) / 256, 30));
             try ce.bind(self.kernels.mtp_stage);
-            try ce.setBytes(&stage, @sizeOf(MtpStageArgs), 0);
+            try ce.setVal(&stage, 0);
             try ce.launch(.{ fb, 1, 1 }, .{ 256, 1, 1 });
         }
 
@@ -2339,24 +2346,28 @@ pub const CudaExecutor = struct {
             const n_embd_i64: i64 = N_EMBD;
             const emb_out = self.wptr(self.wo.emb);
             try ce.bind(self.kernels.embed_rows);
-            try ce.setBytes(&ty, 4, 0);
-            try ce.setBytes(&emb_addr, 8, 1);
-            try ce.setBytes(&emb_hot_addr, 8, 2);
-            try ce.setBytes(&n_hot, 8, 3);
-            try ce.setBytes(&row_bytes, 8, 4);
-            try ce.setBytes(&tok_p, 8, 5);
-            try ce.setBytes(&n_embd_i64, 8, 6);
-            try ce.setBytes(&emb_out, 8, 7);
+            try ce.setVal(&ty, 0);
+            try ce.setVal(&emb_addr, 1);
+            try ce.setVal(&emb_hot_addr, 2);
+            try ce.setVal(&n_hot, 3);
+            try ce.setVal(&row_bytes, 4);
+            try ce.setVal(&tok_p, 5);
+            try ce.setVal(&n_embd_i64, 6);
+            try ce.setVal(&emb_out, 7);
             try ce.launch(.{ t_u32, 1, 1 }, .{ 128, 1, 1 });
 
             const r_p = self.wptr(self.wo.R);
-            const hc_i32: i32 = HC;
-            try ce.bind(self.kernels.broadcast_streams);
-            try ce.setBytes(&emb_out, 8, 0);
-            try ce.setBytes(&r_p, 8, 1);
-            try ce.setBytes(&n_embd_i64, 8, 2);
-            try ce.setBytes(&hc_i32, 4, 3);
-            try ce.launch(.{ 32, t_u32, 1 }, .{ 256, 1, 1 });
+            try qwen4_cuda.dispatch.encodeBroadcastStreams(
+                enc,
+                self.work_buf.raw,
+                self.work_buf.len,
+                self.kernels.kgdag.broadcast_streams,
+                emb_out,
+                r_p,
+                N_EMBD,
+                HC,
+                t_u32,
+            );
         }
 
         const rope: RopeArgs = .{};
@@ -2463,7 +2474,7 @@ pub const CudaExecutor = struct {
                 };
                 const wire = MidChainMPWire.from(&mp);
                 try ce.bind(self.kernels.k_mid[ti]);
-                try ce.setBytes(&wire.bytes, wire.bytes.len, 0);
+                try ce.setVal(&wire, 0);
                 try ce.setShared(101376);
                 try ce.launch(.{ 170, 1, 1 }, .{ 512, 1, 1 });
             } else {
@@ -2513,18 +2524,18 @@ pub const CudaExecutor = struct {
                 const n_in: i32 = N_EMBD;
                 const pair_pipe = if (t == 1) self.kernels.bf16_mmvf_pair_1_2 else if (t <= 4) self.kernels.bf16_mmvf_pair_4_2 else self.kernels.bf16_mmvf_pair_8_2;
                 try ce.bind(pair_pipe);
-                try ce.setBytes(&x_p, 8, 0);
-                try ce.setBytes(&ldx, 8, 1);
-                try ce.setBytes(&la.router, 8, 2);
-                try ce.setBytes(&y0, 8, 3);
-                try ce.setBytes(&ldy0, 8, 4);
-                try ce.setBytes(&n0, 4, 5);
-                try ce.setBytes(&la.shexp_gate_inp, 8, 6);
-                try ce.setBytes(&y1, 8, 7);
-                try ce.setBytes(&ldy1, 8, 8);
-                try ce.setBytes(&n1, 4, 9);
-                try ce.setBytes(&n_in, 4, 10);
-                try ce.setBytes(&t_i32, 4, 11);
+                try ce.setVal(&x_p, 0);
+                try ce.setVal(&ldx, 1);
+                try ce.setVal(&la.router, 2);
+                try ce.setVal(&y0, 3);
+                try ce.setVal(&ldy0, 4);
+                try ce.setVal(&n0, 5);
+                try ce.setVal(&la.shexp_gate_inp, 6);
+                try ce.setVal(&y1, 7);
+                try ce.setVal(&ldy1, 8);
+                try ce.setVal(&n1, 9);
+                try ce.setVal(&n_in, 10);
+                try ce.setVal(&t_i32, 11);
                 try ce.launch(.{ 129, 1, 1 }, .{ 256, 1, 1 });
             }
             const rg_done_cmd: u32 = @intCast(g.cmdCount() - 1);
@@ -2547,26 +2558,26 @@ pub const CudaExecutor = struct {
                 };
                 if (t == 1) {
                     try ce.bind(self.kernels.route_plan1);
-                    try ce.setBytes(&logits_p, 8, 0);
-                    try ce.setBytes(&ids_p, 8, 1);
-                    try ce.setBytes(&w_p, 8, 2);
-                    try ce.setBytes(&rpa, @sizeOf(ResidentPlanArgs), 3);
+                    try ce.setVal(&logits_p, 0);
+                    try ce.setVal(&ids_p, 1);
+                    try ce.setVal(&w_p, 2);
+                    try ce.setVal(&rpa, 3);
                     try ce.launch(.{ 1, 1, 1 }, .{ 32, 1, 1 });
                 } else if (t * K_USED <= 32) {
                     try ce.bind(self.kernels.route_plan_few);
-                    try ce.setBytes(&logits_p, 8, 0);
-                    try ce.setBytes(&ids_p, 8, 1);
-                    try ce.setBytes(&w_p, 8, 2);
-                    try ce.setBytes(&t_i32, 4, 3);
-                    try ce.setBytes(&rpa, @sizeOf(ResidentPlanArgs), 4);
+                    try ce.setVal(&logits_p, 0);
+                    try ce.setVal(&ids_p, 1);
+                    try ce.setVal(&w_p, 2);
+                    try ce.setVal(&t_i32, 3);
+                    try ce.setVal(&rpa, 4);
                     try ce.launch(.{ 1, 1, 1 }, .{ 32, t_u32, 1 });
                 } else {
                     try ce.bind(self.kernels.route_plan);
-                    try ce.setBytes(&logits_p, 8, 0);
-                    try ce.setBytes(&ids_p, 8, 1);
-                    try ce.setBytes(&w_p, 8, 2);
-                    try ce.setBytes(&t_i32, 4, 3);
-                    try ce.setBytes(&rpa, @sizeOf(ResidentPlanArgs), 4);
+                    try ce.setVal(&logits_p, 0);
+                    try ce.setVal(&ids_p, 1);
+                    try ce.setVal(&w_p, 2);
+                    try ce.setVal(&t_i32, 3);
+                    try ce.setVal(&rpa, 4);
                     try ce.launch(.{ 1, 1, 1 }, .{ 32, 32, 1 });
                 }
             }
@@ -2586,11 +2597,11 @@ pub const CudaExecutor = struct {
                 const n_in: i32 = N_EMBD;
                 const null_p: u64 = 0;
                 try ce.bind(self.kernels.i8row_gemv_nosw);
-                try ce.setBytes(&m_gu, @sizeOf(I8Mats), 0);
-                try ce.setBytes(&x_p, 8, 1);
-                try ce.setBytes(&n_in, 4, 2);
-                try ce.setBytes(&null_p, 8, 3);
-                try ce.setBytes(&null_p, 8, 4);
+                try ce.setVal(&m_gu, 0);
+                try ce.setVal(&x_p, 1);
+                try ce.setVal(&n_in, 2);
+                try ce.setVal(&null_p, 3);
+                try ce.setVal(&null_p, 4);
                 try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
 
                 const m_dn: I8Mats = .{
@@ -2604,11 +2615,11 @@ pub const CudaExecutor = struct {
                 const g_p = self.wptr(self.wo.sh_gate);
                 const u_p = self.wptr(self.wo.sh_up);
                 try ce.bind(self.kernels.i8row_gemv_sw);
-                try ce.setBytes(&m_dn, @sizeOf(I8Mats), 0);
-                try ce.setBytes(&null_p, 8, 1);
-                try ce.setBytes(&n_in_dn, 4, 2);
-                try ce.setBytes(&g_p, 8, 3);
-                try ce.setBytes(&u_p, 8, 4);
+                try ce.setVal(&m_dn, 0);
+                try ce.setVal(&null_p, 1);
+                try ce.setVal(&n_in_dn, 2);
+                try ce.setVal(&g_p, 3);
+                try ce.setVal(&u_p, 4);
                 try ce.setShared((FF_SHARED / 32) * Q8_1_BLOCK_BYTES); // 576 B
                 try ce.launch(.{ 512, 1, 1 }, .{ 128, 1, 1 });
             } else {
@@ -2631,20 +2642,20 @@ pub const CudaExecutor = struct {
                 };
                 const n_in_gu: i32 = N_EMBD;
                 try ce.bind(self.kernels.q8p_chain);
-                try ce.setBytes(&ws_gu, @sizeOf(Q8PlanesSegs), 0);
-                try ce.setBytes(&sa_gu, @sizeOf(SegArgs), 1);
-                try ce.setBytes(&n_in_gu, 4, 2);
-                try ce.setBytes(&t_i32, 4, 3);
-                try ce.setBytes(&softcap, 4, 4);
+                try ce.setVal(&ws_gu, 0);
+                try ce.setVal(&sa_gu, 1);
+                try ce.setVal(&n_in_gu, 2);
+                try ce.setVal(&t_i32, 3);
+                try ce.setVal(&softcap, 4);
                 try ce.setShared(48768);
                 try ce.launch(.{ 1, 32, 1 }, .{ 64, 1, 1 });
 
                 const n_tot_sw: i32 = t_i32 * @as(i32, FF_SHARED);
                 try ce.bind(self.kernels.swiglu_quantize_q8_1);
-                try ce.setBytes(&g_p, 8, 0);
-                try ce.setBytes(&u_p, 8, 1);
-                try ce.setBytes(&x_p, 8, 2);
-                try ce.setBytes(&n_tot_sw, 4, 3);
+                try ce.setVal(&g_p, 0);
+                try ce.setVal(&u_p, 1);
+                try ce.setVal(&x_p, 2);
+                try ce.setVal(&n_tot_sw, 3);
                 try ce.launch(.{ @intCast(@divTrunc(n_tot_sw + 255, 256)), 1, 1 }, .{ 256, 1, 1 });
 
                 const ws_dn: Q8PlanesSegs = .{ .w = .{
@@ -2661,11 +2672,11 @@ pub const CudaExecutor = struct {
                 };
                 const n_in_dn: i32 = FF_SHARED;
                 try ce.bind(self.kernels.q8p_chain);
-                try ce.setBytes(&ws_dn, @sizeOf(Q8PlanesSegs), 0);
-                try ce.setBytes(&sa_dn, @sizeOf(SegArgs), 1);
-                try ce.setBytes(&n_in_dn, 4, 2);
-                try ce.setBytes(&t_i32, 4, 3);
-                try ce.setBytes(&softcap, 4, 4);
+                try ce.setVal(&ws_dn, 0);
+                try ce.setVal(&sa_dn, 1);
+                try ce.setVal(&n_in_dn, 2);
+                try ce.setVal(&t_i32, 3);
+                try ce.setVal(&softcap, 4);
                 try ce.setShared(48768);
                 try ce.launch(.{ 1, 64, 1 }, .{ 64, 1, 1 });
             }
@@ -2673,12 +2684,16 @@ pub const CudaExecutor = struct {
             {
                 const sh_out_p = self.wptr(self.wo.shared_out);
                 const sh_g_p = self.wptr(self.wo.sh_g);
-                const n_embd_i32: i32 = N_EMBD;
-                try ce.bind(self.kernels.sigmoid_scale);
-                try ce.setBytes(&sh_out_p, 8, 0);
-                try ce.setBytes(&sh_g_p, 8, 1);
-                try ce.setBytes(&n_embd_i32, 4, 2);
-                try ce.launch(.{ 16, t_u32, 1 }, .{ 128, 1, 1 });
+                try qwen4_cuda.dispatch.encodeSigmoidScaleRows(
+                    enc,
+                    self.work_buf.raw,
+                    self.work_buf.len,
+                    self.kernels.kgdag.sigmoid_scale_rows,
+                    sh_g_p,
+                    sh_out_p,
+                    N_EMBD,
+                    t_u32,
+                );
             }
             const sh_end_cmd: u32 = @intCast(g.cmdCount());
 
@@ -2706,43 +2721,43 @@ pub const CudaExecutor = struct {
 
                 if (t == 1) {
                     try ce.bind(self.kernels.gate_up_tma_small);
-                    try ce.setBytes(&xp, @sizeOf(XtPlan), 0);
-                    try ce.setBytes(&self.expert_layout, @sizeOf(NativeExpertLayout), 1);
-                    try ce.setBytes(&mixed_p, 8, 2);
-                    try ce.setBytes(&hit_p, 8, 3);
+                    try ce.setVal(&xp, 0);
+                    try ce.setVal(&self.expert_layout, 1);
+                    try ce.setVal(&mixed_p, 2);
+                    try ce.setVal(&hit_p, 3);
                     try ce.setShared(80000);
                     try ce.launch(.{ 144, 1, 1 }, .{ 256, 1, 1 });
                 } else {
                     const words: i32 = t_i32 * @as(i32, N_EMBD / 2);
                     try ce.bind(self.kernels.moe_rows_f16);
-                    try ce.setBytes(&mixed_p, 8, 0);
-                    try ce.setBytes(&words, 4, 1);
-                    try ce.setBytes(&xh16_p, 8, 2);
+                    try ce.setVal(&mixed_p, 0);
+                    try ce.setVal(&words, 1);
+                    try ce.setVal(&xh16_p, 2);
                     try ce.launch(.{ @intCast(@divTrunc(words + 255, 256)), 1, 1 }, .{ 256, 1, 1 });
 
                     try ce.bind(self.kernels.gate_up_tma_bulk);
-                    try ce.setBytes(&xp, @sizeOf(XtPlan), 0);
-                    try ce.setBytes(&self.expert_layout, @sizeOf(NativeExpertLayout), 1);
-                    try ce.setBytes(&xh16_p, 8, 2);
-                    try ce.setBytes(&hit_p, 8, 3);
+                    try ce.setVal(&xp, 0);
+                    try ce.setVal(&self.expert_layout, 1);
+                    try ce.setVal(&xh16_p, 2);
+                    try ce.setVal(&hit_p, 3);
                     try ce.setShared(69792);
                     try ce.launch(.{ 170, 1, 1 }, .{ 96, 1, 1 });
                 }
 
                 if (t <= 2) {
                     try ce.bind(self.kernels.down_tma_64);
-                    try ce.setBytes(&xp, @sizeOf(XtPlan), 0);
-                    try ce.setBytes(&self.expert_layout, @sizeOf(NativeExpertLayout), 1);
-                    try ce.setBytes(&hit_p, 8, 2);
-                    try ce.setBytes(&parts_p, 8, 3);
+                    try ce.setVal(&xp, 0);
+                    try ce.setVal(&self.expert_layout, 1);
+                    try ce.setVal(&hit_p, 2);
+                    try ce.setVal(&parts_p, 3);
                     try ce.setShared(53568);
                     try ce.launch(.{ 170, 1, 1 }, .{ 160, 1, 1 });
                 } else {
                     try ce.bind(self.kernels.down_tma_128);
-                    try ce.setBytes(&xp, @sizeOf(XtPlan), 0);
-                    try ce.setBytes(&self.expert_layout, @sizeOf(NativeExpertLayout), 1);
-                    try ce.setBytes(&hit_p, 8, 2);
-                    try ce.setBytes(&parts_p, 8, 3);
+                    try ce.setVal(&xp, 0);
+                    try ce.setVal(&self.expert_layout, 1);
+                    try ce.setVal(&hit_p, 2);
+                    try ce.setVal(&parts_p, 3);
                     try ce.setShared(90432);
                     try ce.launch(.{ 170, 1, 1 }, .{ 288, 1, 1 });
                 }
@@ -2766,16 +2781,19 @@ pub const CudaExecutor = struct {
                 const rw_p = self.wptr(self.wo.router_w);
                 const sh_p = self.wptr(self.wo.shared_out);
                 const bo_p = self.wptr(self.wo.bo);
-                const n_embd_i64: i64 = N_EMBD;
-                const k_i32: i32 = K_USED;
-                try ce.bind(self.kernels.moe_combine);
-                try ce.setBytes(&parts_p, 8, 0);
-                try ce.setBytes(&rw_p, 8, 1);
-                try ce.setBytes(&sh_p, 8, 2);
-                try ce.setBytes(&bo_p, 8, 3);
-                try ce.setBytes(&n_embd_i64, 8, 4);
-                try ce.setBytes(&k_i32, 4, 5);
-                try ce.launch(.{ 8, t_u32, 1 }, .{ 256, 1, 1 });
+                try qwen4_cuda.dispatch.encodeMoeCombine(
+                    enc,
+                    self.work_buf.raw,
+                    self.work_buf.len,
+                    self.kernels.kgdag.moe_combine,
+                    parts_p,
+                    rw_p,
+                    sh_p,
+                    bo_p,
+                    N_EMBD,
+                    K_USED,
+                    t_u32,
+                );
             }
         }
 
@@ -2807,11 +2825,11 @@ pub const CudaExecutor = struct {
             const ws_p = self.wptr(self.wo.head_w8_s);
             const n_in: i32 = N_EMBD;
             try ce.bind(self.kernels.w8a8_quantize);
-            try ce.setBytes(&hm_p, 8, 0);
-            try ce.setBytes(&wx_p, 8, 1);
-            try ce.setBytes(&ws_p, 8, 2);
-            try ce.setBytes(&n_in, 4, 3);
-            try ce.setBytes(&t_i32, 4, 4);
+            try ce.setVal(&hm_p, 0);
+            try ce.setVal(&wx_p, 1);
+            try ce.setVal(&ws_p, 2);
+            try ce.setVal(&n_in, 3);
+            try ce.setVal(&t_i32, 4);
             try ce.launch(.{ t_u32, 1, 1 }, .{ 256, 1, 1 });
 
             // Screened exact top-1 LM head (`i8p_screen_kernel<T>` + `i8p_rows_kernel<T>`).
@@ -2823,37 +2841,37 @@ pub const CudaExecutor = struct {
             const null_p: u64 = 0;
             const per_block: i32 = 366;
             try ce.bind(self.kernels.i8p_screen[ti]);
-            try ce.setBytes(&self.head_addrs.head_codes, 8, 0);
-            try ce.setBytes(&self.head_addrs.head_scales, 8, 1);
-            try ce.setBytes(&wx_p, 8, 2);
-            try ce.setBytes(&ws_p, 8, 3);
-            try ce.setBytes(&logits_p, 8, 4);
-            try ce.setBytes(&n_rows, 4, 5);
-            try ce.setBytes(&ld, 4, 6);
-            try ce.setBytes(&screen_k_p, 8, 7);
-            try ce.setBytes(&vscratch_p, 8, 8);
+            try ce.setVal(&self.head_addrs.head_codes, 0);
+            try ce.setVal(&self.head_addrs.head_scales, 1);
+            try ce.setVal(&wx_p, 2);
+            try ce.setVal(&ws_p, 3);
+            try ce.setVal(&logits_p, 4);
+            try ce.setVal(&n_rows, 5);
+            try ce.setVal(&ld, 6);
+            try ce.setVal(&screen_k_p, 7);
+            try ce.setVal(&vscratch_p, 8);
             try ce.launch(.{ 510, 1, 1 }, .{ 256, 1, 1 });
 
             try ce.bind(self.kernels.i8p_rows[ti]);
-            try ce.setBytes(&self.head_addrs.head_codes, 8, 0);
-            try ce.setBytes(&self.head_addrs.head_scales, 8, 1);
-            try ce.setBytes(&wx_p, 8, 2);
-            try ce.setBytes(&ws_p, 8, 3);
-            try ce.setBytes(&logits_p, 8, 4);
-            try ce.setBytes(&n_rows, 4, 5);
-            try ce.setBytes(&ld, 4, 6);
-            try ce.setBytes(&null_p, 8, 7);
-            try ce.setBytes(&per_block, 4, 8);
-            try ce.setBytes(&screen_k_p, 8, 9);
-            try ce.setBytes(&vscratch_p, 8, 10);
+            try ce.setVal(&self.head_addrs.head_codes, 0);
+            try ce.setVal(&self.head_addrs.head_scales, 1);
+            try ce.setVal(&wx_p, 2);
+            try ce.setVal(&ws_p, 3);
+            try ce.setVal(&logits_p, 4);
+            try ce.setVal(&n_rows, 5);
+            try ce.setVal(&ld, 6);
+            try ce.setVal(&null_p, 7);
+            try ce.setVal(&per_block, 8);
+            try ce.setVal(&screen_k_p, 9);
+            try ce.setVal(&vscratch_p, 10);
             try ce.launch(.{ 679, 1, 1 }, .{ 256, 1, 1 });
 
             // Greedy cluster argmax (8-CTA cluster per token) writing directly to pinned host memory.
             const out_tok_p = self.hptr(HIO_OUT_TOK);
             try ce.bind(self.kernels.sampler_greedy_cluster);
-            try ce.setBytes(&logits_p, 8, 0);
-            try ce.setBytes(&n_rows, 4, 1);
-            try ce.setBytes(&out_tok_p, 8, 2);
+            try ce.setVal(&logits_p, 0);
+            try ce.setVal(&n_rows, 1);
+            try ce.setVal(&out_tok_p, 2);
             try ce.launch(.{ 8, t_u32, 1 }, .{ 1024, 1, 1 });
         }
     }
@@ -2861,9 +2879,9 @@ pub const CudaExecutor = struct {
     fn encodeCommit(
         self: *const CudaExecutor,
         enc: *qs.Encoder,
-        ticket: qs.op_contract.DispatchTicket,
+        validated: CudaStepValidated,
     ) qs.Error!void {
-        const ce = CudaEnc.init(enc, ticket);
+        const ce = StepEnc.init(enc, validated);
         const cd = self.wptr(self.wo.commit_data);
         const ctl = self.wptr(self.wo.commit_ctl);
         const epoch_p = cd + (2 + MAX_VERIFY_T + N_GDN_LAYERS) * 4;
@@ -2878,15 +2896,15 @@ pub const CudaExecutor = struct {
                 .n4 = 256 / 16,
             };
             try ce.bind(self.kernels.mtp_stage);
-            try ce.setBytes(&stage, @sizeOf(MtpStageArgs), 0);
+            try ce.setVal(&stage, 0);
             try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
         }
 
         // 1. Initialize GDN commit epoch counters.
         try ce.bind(self.kernels.gdn_commit_begin);
-        try ce.setBytes(&ctl, 8, 0);
-        try ce.setBytes(&epoch_p, 8, 1);
-        try ce.setBytes(&begun_p, 8, 2);
+        try ce.setVal(&ctl, 0);
+        try ce.setVal(&epoch_p, 1);
+        try ce.setVal(&begun_p, 2);
         try ce.launch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
 
         // 2. Commit all 10 QSA indexers (restore tail from snapshot + append n_keep rows).
@@ -2923,15 +2941,15 @@ pub const CudaExecutor = struct {
         const null_u64: u64 = 0;
         const rt: RopeTab = .{};
         try ce.bind(self.kernels.qsa_commit_layers);
-        try ce.setBytes(&qa, @sizeOf(QsaCommitLayers), 0);
-        try ce.setBytes(&theta_scale, 4, 1);
-        try ce.setBytes(&freq_scale, 4, 2);
-        try ce.setBytes(&zero_f32, 4, 3);
-        try ce.setBytes(&zero_f32, 4, 4);
-        try ce.setBytes(&zero_f32, 4, 5);
-        try ce.setBytes(&mscale, 4, 6);
-        try ce.setBytes(&null_u64, 8, 7);
-        try ce.setBytes(&rt, @sizeOf(RopeTab), 8);
+        try ce.setVal(&qa, 0);
+        try ce.setVal(&theta_scale, 1);
+        try ce.setVal(&freq_scale, 2);
+        try ce.setVal(&zero_f32, 3);
+        try ce.setVal(&zero_f32, 4);
+        try ce.setVal(&zero_f32, 5);
+        try ce.setVal(&mscale, 6);
+        try ce.setVal(&null_u64, 7);
+        try ce.setVal(&rt, 8);
         try ce.launch(.{ N_QSA_LAYERS, 1, 1 }, .{ 256, 1, 1 });
 
         // 3. Restore PLE conv history to snapshot `n_keep - 1`.
@@ -2940,11 +2958,11 @@ pub const CudaExecutor = struct {
         const ple_stride: i64 = PLE_HIST_LEN * HC_DIM;
         const idx_p = cd + 4;
         try ce.bind(self.kernels.copy_indexed);
-        try ce.setBytes(&ple_hist_addr, 8, 0);
-        try ce.setBytes(&ple_snap_addr, 8, 1);
-        try ce.setBytes(&ple_stride, 8, 2);
-        try ce.setBytes(&idx_p, 8, 3);
-        try ce.setBytes(&ple_stride, 8, 4);
+        try ce.setVal(&ple_hist_addr, 0);
+        try ce.setVal(&ple_snap_addr, 1);
+        try ce.setVal(&ple_stride, 2);
+        try ce.setVal(&idx_p, 3);
+        try ce.setVal(&ple_stride, 4);
         try ce.launch(.{ 64, 1, 1 }, .{ 256, 1, 1 });
 
         // 4. Commit all 30 GDN layers' recurrent state + conv history for `n_keep` rows.
@@ -2968,15 +2986,15 @@ pub const CudaExecutor = struct {
         };
         const conv_blocks: i32 = (GDN_C + 127) / 128;
         try ce.bind(self.kernels.gdn_commit_layers);
-        try ce.setBytes(&ga, @sizeOf(GdnCommitLayers), 0);
-        try ce.setBytes(&conv_blocks, 4, 1);
-        try ce.setBytes(&ctl, 8, 2);
+        try ce.setVal(&ga, 0);
+        try ce.setVal(&conv_blocks, 1);
+        try ce.setVal(&ctl, 2);
         try ce.launch(.{ 128, 1, 1 }, .{ 32, 4, 1 });
     }
 
     fn encodeHcRead(
         self: *const CudaExecutor,
-        ce: CudaEnc,
+        ce: StepEnc,
         t: usize,
         mode: HcMode,
         inputs: HcInputs,
@@ -3009,28 +3027,28 @@ pub const CudaExecutor = struct {
             const down_smem: usize = 8 * HC_DIM + t * HC_DIM;
 
             try ce.bind(down_pipe);
-            try ce.setBytes(&inputs, @sizeOf(HcInputs), 0);
-            try ce.setBytes(&down_codes, 8, 1);
-            try ce.setBytes(&down_scales, 8, 2);
-            try ce.setBytes(&inject_w, 8, 3);
-            try ce.setBytes(&staged, 8, 4);
-            try ce.setBytes(&norm_p, 8, 5);
-            try ce.setBytes(&partials_p, 8, 6);
-            try ce.setBytes(&inject_out, 8, 7);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&down_codes, 1);
+            try ce.setVal(&down_scales, 2);
+            try ce.setVal(&inject_w, 3);
+            try ce.setVal(&staged, 4);
+            try ce.setVal(&norm_p, 5);
+            try ce.setVal(&partials_p, 6);
+            try ce.setVal(&inject_out, 7);
             try ce.setShared(down_smem);
             try ce.launch(.{ 32, 1, 1 }, .{ 1024, 1, 1 });
 
             const null_p: u64 = 0;
             const up_out: UpOutput = .{ .z = norm_p, .x = mixed_out, .columns = t_i32 };
             try ce.bind(self.kernels.hc_up_latent);
-            try ce.setBytes(&null_p, 8, 0);
-            try ce.setBytes(&null_p, 8, 1);
-            try ce.setBytes(&up_codes, 8, 2);
-            try ce.setBytes(&up_scales, 8, 3);
-            try ce.setBytes(&up_out, @sizeOf(UpOutput), 4);
-            try ce.setBytes(&partials_p, 8, 5);
-            try ce.setBytes(&staged, 8, 6);
-            try ce.setBytes(&inputs.R_out, 8, 7);
+            try ce.setVal(&null_p, 0);
+            try ce.setVal(&null_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
+            try ce.setVal(&partials_p, 5);
+            try ce.setVal(&staged, 6);
+            try ce.setVal(&inputs.R_out, 7);
             try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
         } else {
             // Encoded TMA route (T = 3..8): combine_stream_encode -> down_small -> finish_small_down -> grouped_up_kernel<false>
@@ -3042,11 +3060,11 @@ pub const CudaExecutor = struct {
                 .parts => unreachable,
             };
             try ce.bind(enc_pipe);
-            try ce.setBytes(&inputs, @sizeOf(HcInputs), 0);
-            try ce.setBytes(&inject_w, 8, 1);
-            try ce.setBytes(&codes_p, 8, 2);
-            try ce.setBytes(&controls_p, 8, 3);
-            try ce.setBytes(&norm_p, 8, 4);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&inject_w, 1);
+            try ce.setVal(&codes_p, 2);
+            try ce.setVal(&controls_p, 3);
+            try ce.setVal(&norm_p, 4);
             try ce.launch(.{ t_u32 * @as(u32, HC), 1, 1 }, .{ 256, 1, 1 });
 
             const hc_fp8_base = try cuda.bufferDeviceAddress(self.hc_fp8_buf);
@@ -3079,48 +3097,48 @@ pub const CudaExecutor = struct {
                 ),
             };
             try ce.bind(self.kernels.hc_down_small);
-            try ce.setBytes(&maps, @sizeOf(Fp8TmaDescriptors), 0);
-            try ce.setBytes(&partials_p, 8, 1);
-            try ce.setBytes(&t_i32, 4, 2);
+            try ce.setVal(&maps, 0);
+            try ce.setVal(&partials_p, 1);
+            try ce.setVal(&t_i32, 2);
             try ce.setShared(16448);
             try ce.launch(.{ 256, 1, 1 }, .{ 64, 1, 1 });
 
             const ctrl_elems: usize = t * 16 * @as(usize, if (has_inj) 5 else 1);
             const uscales_p = controls_p + ctrl_elems * 4;
             try ce.bind(if (has_inj) self.kernels.hc_finish_inj else self.kernels.hc_finish_noinj);
-            try ce.setBytes(&partials_p, 8, 0);
-            try ce.setBytes(&down_scales, 8, 1);
-            try ce.setBytes(&controls_p, 8, 2);
-            try ce.setBytes(&codes_p, 8, 3);
-            try ce.setBytes(&uscales_p, 8, 4);
-            try ce.setBytes(&inject_out, 8, 5);
-            try ce.setBytes(&t_i32, 4, 6);
+            try ce.setVal(&partials_p, 0);
+            try ce.setVal(&down_scales, 1);
+            try ce.setVal(&controls_p, 2);
+            try ce.setVal(&codes_p, 3);
+            try ce.setVal(&uscales_p, 4);
+            try ce.setVal(&inject_out, 5);
+            try ce.setVal(&t_i32, 6);
             try ce.launch(.{ 1, t_u32, 1 }, .{ 256, 1, 1 });
 
             const null_p: u64 = 0;
             const up_out: UpOutput = .{ .z = norm_p, .x = mixed_out, .columns = t_i32 };
             try ce.bind(self.kernels.hc_up_enc);
-            try ce.setBytes(&codes_p, 8, 0);
-            try ce.setBytes(&uscales_p, 8, 1);
-            try ce.setBytes(&up_codes, 8, 2);
-            try ce.setBytes(&up_scales, 8, 3);
-            try ce.setBytes(&up_out, @sizeOf(UpOutput), 4);
-            try ce.setBytes(&null_p, 8, 5);
-            try ce.setBytes(&null_p, 8, 6);
-            try ce.setBytes(&null_p, 8, 7);
+            try ce.setVal(&codes_p, 0);
+            try ce.setVal(&uscales_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
+            try ce.setVal(&null_p, 5);
+            try ce.setVal(&null_p, 6);
+            try ce.setVal(&null_p, 7);
             try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
         }
     }
 
-    fn encodeQuantQ81(self: *const CudaExecutor, ce: CudaEnc, x_p: u64, y_p: u64, n_total: i32) qs.Error!void {
+    fn encodeQuantQ81(self: *const CudaExecutor, ce: StepEnc, x_p: u64, y_p: u64, n_total: i32) qs.Error!void {
         try ce.bind(self.kernels.quantize_q8_1);
-        try ce.setBytes(&x_p, 8, 0);
-        try ce.setBytes(&y_p, 8, 1);
-        try ce.setBytes(&n_total, 4, 2);
+        try ce.setVal(&x_p, 0);
+        try ce.setVal(&y_p, 1);
+        try ce.setVal(&n_total, 2);
         try ce.launch(.{ @intCast(@divTrunc(n_total + 255, 256)), 1, 1 }, .{ 256, 1, 1 });
     }
 
-    fn encodePle(self: *const CudaExecutor, ce: CudaEnc, ple_hist_addr: u64, t: usize) qs.Error!void {
+    fn encodePle(self: *const CudaExecutor, ce: StepEnc, ple_hist_addr: u64, t: usize) qs.Error!void {
         const ple_x = self.wptr(self.wo.ple_row);
         const ple_val = self.wptr(self.wo.ple_val);
         const ple_key = self.wptr(self.wo.ple_key);
@@ -3130,17 +3148,17 @@ pub const CudaExecutor = struct {
 
         if (t == 1) {
             try ce.bind(self.kernels.bf16_mmvf);
-            try ce.setBytes(&ple_x, 8, 0);
-            try ce.setBytes(&self.ple_addrs.value_bf16, 8, 1);
-            try ce.setBytes(&ple_val, 8, 2);
-            try ce.setBytes(&n_in, 4, 3);
+            try ce.setVal(&ple_x, 0);
+            try ce.setVal(&self.ple_addrs.value_bf16, 1);
+            try ce.setVal(&ple_val, 2);
+            try ce.setVal(&n_in, 3);
             try ce.launch(.{ N_EMBD, 1, 1 }, .{ 256, 1, 1 });
 
             try ce.bind(self.kernels.bf16_mmvf);
-            try ce.setBytes(&ple_x, 8, 0);
-            try ce.setBytes(&self.ple_addrs.key_bf16, 8, 1);
-            try ce.setBytes(&ple_key, 8, 2);
-            try ce.setBytes(&n_in, 4, 3);
+            try ce.setVal(&ple_x, 0);
+            try ce.setVal(&self.ple_addrs.key_bf16, 1);
+            try ce.setVal(&ple_key, 2);
+            try ce.setVal(&n_in, 3);
             try ce.launch(.{ HC_DIM, 1, 1 }, .{ 256, 1, 1 });
         } else {
             const multi_pipe = if (t <= 4) self.kernels.bf16_mmvf_multi_4 else self.kernels.bf16_mmvf_multi_8;
@@ -3148,27 +3166,27 @@ pub const CudaExecutor = struct {
             const ldy_v: i64 = N_EMBD;
             const n_out_v: i32 = N_EMBD;
             try ce.bind(multi_pipe);
-            try ce.setBytes(&ple_x, 8, 0);
-            try ce.setBytes(&ldx, 8, 1);
-            try ce.setBytes(&self.ple_addrs.value_bf16, 8, 2);
-            try ce.setBytes(&ple_val, 8, 3);
-            try ce.setBytes(&ldy_v, 8, 4);
-            try ce.setBytes(&n_in, 4, 5);
-            try ce.setBytes(&t_i32, 4, 6);
-            try ce.setBytes(&n_out_v, 4, 7);
+            try ce.setVal(&ple_x, 0);
+            try ce.setVal(&ldx, 1);
+            try ce.setVal(&self.ple_addrs.value_bf16, 2);
+            try ce.setVal(&ple_val, 3);
+            try ce.setVal(&ldy_v, 4);
+            try ce.setVal(&n_in, 5);
+            try ce.setVal(&t_i32, 6);
+            try ce.setVal(&n_out_v, 7);
             try ce.launch(.{ N_EMBD / 2, 1, 1 }, .{ 256, 1, 1 });
 
             const ldy_k: i64 = HC_DIM;
             const n_out_k: i32 = HC_DIM;
             try ce.bind(multi_pipe);
-            try ce.setBytes(&ple_x, 8, 0);
-            try ce.setBytes(&ldx, 8, 1);
-            try ce.setBytes(&self.ple_addrs.key_bf16, 8, 2);
-            try ce.setBytes(&ple_key, 8, 3);
-            try ce.setBytes(&ldy_k, 8, 4);
-            try ce.setBytes(&n_in, 4, 5);
-            try ce.setBytes(&t_i32, 4, 6);
-            try ce.setBytes(&n_out_k, 4, 7);
+            try ce.setVal(&ple_x, 0);
+            try ce.setVal(&ldx, 1);
+            try ce.setVal(&self.ple_addrs.key_bf16, 2);
+            try ce.setVal(&ple_key, 3);
+            try ce.setVal(&ldy_k, 4);
+            try ce.setVal(&n_in, 5);
+            try ce.setVal(&t_i32, 6);
+            try ce.setVal(&n_out_k, 7);
             try ce.launch(.{ HC_DIM / 2, 1, 1 }, .{ 256, 1, 1 });
         }
 
@@ -3187,25 +3205,25 @@ pub const CudaExecutor = struct {
             .normalized = norm_p,
         };
         try ce.bind(self.kernels.ple_win_rows);
-        try ce.setBytes(&pwr, @sizeOf(PleWinRows), 0);
+        try ce.setVal(&pwr, 0);
         try ce.launch(.{ HC, t_u32, 1 }, .{ 1024, 1, 1 });
 
         const r_p = self.wptr(self.wo.R);
         const snap_p = self.wptr(self.wo.ple_hist_snap);
         try ce.bind(self.kernels.ple_win_conv);
-        try ce.setBytes(&r_p, 8, 0);
-        try ce.setBytes(&gated_p, 8, 1);
-        try ce.setBytes(&norm_p, 8, 2);
-        try ce.setBytes(&self.ple_addrs.conv1d_f16, 8, 3);
-        try ce.setBytes(&ple_hist_addr, 8, 4);
-        try ce.setBytes(&snap_p, 8, 5);
-        try ce.setBytes(&t_i32, 4, 6);
+        try ce.setVal(&r_p, 0);
+        try ce.setVal(&gated_p, 1);
+        try ce.setVal(&norm_p, 2);
+        try ce.setVal(&self.ple_addrs.conv1d_f16, 3);
+        try ce.setVal(&ple_hist_addr, 4);
+        try ce.setVal(&snap_p, 5);
+        try ce.setVal(&t_i32, 6);
         try ce.launch(.{ HC_DIM / 128, 1, 1 }, .{ 128, 1, 1 });
     }
 
     fn encodeQsa(
         self: *const CudaExecutor,
-        ce: CudaEnc,
+        ce: StepEnc,
         la: *const LayerAddrs,
         page_table_addr: u64,
         rope: RopeArgs,
@@ -3241,18 +3259,18 @@ pub const CudaExecutor = struct {
             const n_in: i32 = N_EMBD;
             const pair_pipe = if (t == 1) self.kernels.bf16_mmvf_pair_1_4 else if (t <= 4) self.kernels.bf16_mmvf_pair_4_4 else self.kernels.bf16_mmvf_pair_8_4;
             try ce.bind(pair_pipe);
-            try ce.setBytes(&x_p, 8, 0);
-            try ce.setBytes(&ldx, 8, 1);
-            try ce.setBytes(&la.idx_k_proj, 8, 2);
-            try ce.setBytes(&idx_raw_p, 8, 3);
-            try ce.setBytes(&ldy0, 8, 4);
-            try ce.setBytes(&n0, 4, 5);
-            try ce.setBytes(&la.idx_q_proj, 8, 6);
-            try ce.setBytes(&y1, 8, 7);
-            try ce.setBytes(&ldy1, 8, 8);
-            try ce.setBytes(&n1, 4, 9);
-            try ce.setBytes(&n_in, 4, 10);
-            try ce.setBytes(&t_i32, 4, 11);
+            try ce.setVal(&x_p, 0);
+            try ce.setVal(&ldx, 1);
+            try ce.setVal(&la.idx_k_proj, 2);
+            try ce.setVal(&idx_raw_p, 3);
+            try ce.setVal(&ldy0, 4);
+            try ce.setVal(&n0, 5);
+            try ce.setVal(&la.idx_q_proj, 6);
+            try ce.setVal(&y1, 7);
+            try ce.setVal(&ldy1, 8);
+            try ce.setVal(&n1, 9);
+            try ce.setVal(&n_in, 10);
+            try ce.setVal(&t_i32, 11);
             try ce.launch(.{ 160, 1, 1 }, .{ 256, 1, 1 });
         }
 
@@ -3304,14 +3322,14 @@ pub const CudaExecutor = struct {
             const idx_heads: i32 = QSA_IQ;
             const q_blocks: i32 = t_i32 * @as(i32, QSA_IQ);
             try ce.bind(self.kernels.qsa_idx_post);
-            try ce.setBytes(&kp, @sizeOf(QsaDecKvPost), 0);
-            try ce.setBytes(&qp, @sizeOf(QsaDecQPost), 1);
-            try ce.setBytes(&t_i32, 4, 2);
-            try ce.setBytes(&n_kv, 4, 3);
-            try ce.setBytes(&n_head, 4, 4);
-            try ce.setBytes(&idx_heads, 4, 5);
-            try ce.setBytes(&q_blocks, 4, 6);
-            try ce.setBytes(&rope, @sizeOf(RopeArgs), 7);
+            try ce.setVal(&kp, 0);
+            try ce.setVal(&qp, 1);
+            try ce.setVal(&t_i32, 2);
+            try ce.setVal(&n_kv, 3);
+            try ce.setVal(&n_head, 4);
+            try ce.setVal(&idx_heads, 5);
+            try ce.setVal(&q_blocks, 6);
+            try ce.setVal(&rope, 7);
             try ce.launch(.{ @intCast(q_blocks + 1), 1, 1 }, .{ 256, 1, 1 });
         }
 
@@ -3326,25 +3344,25 @@ pub const CudaExecutor = struct {
             const score_pipe = if (t == 1) self.kernels.qsa_block_scores_1 else if (t == 2) self.kernels.qsa_block_scores_2 else if (t <= 4) self.kernels.qsa_block_scores_4 else self.kernels.qsa_block_scores_4x4;
             const score_grid: [3]u32 = if (t <= 4) .{ 340, 1, 1 } else .{ 170, 2, 1 };
             try ce.bind(score_pipe);
-            try ce.setBytes(&st.idx_pooled, 8, 0);
-            try ce.setBytes(&ps, 8, 1);
-            try ce.setBytes(&st.idx_dead, 8, 2);
-            try ce.setBytes(&qidx_p, 8, 3);
-            try ce.setBytes(&step_p, 8, 4);
-            try ce.setBytes(&t_i32, 4, 5);
-            try ce.setBytes(&mb, 8, 6);
-            try ce.setBytes(&scores_p, 8, 7);
-            try ce.setBytes(&skip_id, 4, 8);
+            try ce.setVal(&st.idx_pooled, 0);
+            try ce.setVal(&ps, 1);
+            try ce.setVal(&st.idx_dead, 2);
+            try ce.setVal(&qidx_p, 3);
+            try ce.setVal(&step_p, 4);
+            try ce.setVal(&t_i32, 5);
+            try ce.setVal(&mb, 6);
+            try ce.setVal(&scores_p, 7);
+            try ce.setVal(&skip_id, 8);
             try ce.launch(score_grid, .{ 256, 1, 1 });
 
             const cap: i64 = QSA_CAP;
             const sel_p = self.wptr(self.wo.qsa_sel);
             try ce.bind(self.kernels.qsa_block_topk_cluster);
-            try ce.setBytes(&scores_p, 8, 0);
-            try ce.setBytes(&step_p, 8, 1);
-            try ce.setBytes(&mb, 8, 2);
-            try ce.setBytes(&cap, 8, 3);
-            try ce.setBytes(&sel_p, 8, 4);
+            try ce.setVal(&scores_p, 0);
+            try ce.setVal(&step_p, 1);
+            try ce.setVal(&mb, 2);
+            try ce.setVal(&cap, 3);
+            try ce.setVal(&sel_p, 4);
             try ce.launch(.{ 8, t_u32, 1 }, .{ 1024, 1, 1 });
         }
         const idx_end_cmd: u32 = @intCast(g.cmdCount());
@@ -3360,11 +3378,11 @@ pub const CudaExecutor = struct {
             const n_kv: i32 = QSA_NKV;
             const pg: i32 = QSA_PAGE_SIZE;
             try ce.bind(self.kernels.qsa_kv_post);
-            try ce.setBytes(&kp, @sizeOf(QsaDecKvPost), 0);
-            try ce.setBytes(&t_i32, 4, 1);
-            try ce.setBytes(&n_kv, 4, 2);
-            try ce.setBytes(&pg, 4, 3);
-            try ce.setBytes(&rope, @sizeOf(RopeArgs), 4);
+            try ce.setVal(&kp, 0);
+            try ce.setVal(&t_i32, 1);
+            try ce.setVal(&n_kv, 2);
+            try ce.setVal(&pg, 3);
+            try ce.setVal(&rope, 4);
             try ce.launch(.{ t_u32 * @as(u32, QSA_NKV), 1, 1 }, .{ 256, 1, 1 });
         }
         const kv_end_cmd: u32 = @intCast(g.cmdCount());
@@ -3376,11 +3394,11 @@ pub const CudaExecutor = struct {
             const n_head: i32 = QSA_NH;
             const idx_heads: i32 = QSA_IQ;
             try ce.bind(self.kernels.qsa_q_post);
-            try ce.setBytes(&qp, @sizeOf(QsaDecQPost), 0);
-            try ce.setBytes(&t_i32, 4, 1);
-            try ce.setBytes(&n_head, 4, 2);
-            try ce.setBytes(&idx_heads, 4, 3);
-            try ce.setBytes(&rope, @sizeOf(RopeArgs), 4);
+            try ce.setVal(&qp, 0);
+            try ce.setVal(&t_i32, 1);
+            try ce.setVal(&n_head, 2);
+            try ce.setVal(&idx_heads, 3);
+            try ce.setVal(&rope, 4);
             try ce.launch(.{ t_u32 * @as(u32, QSA_NH), 1, 1 }, .{ 256, 1, 1 });
         }
         const qsa_join_cmd: u32 = @intCast(g.cmdCount());
@@ -3421,18 +3439,18 @@ pub const CudaExecutor = struct {
             };
             if (t == 1) {
                 try ce.bind(self.kernels.qsa_verify_attn_1);
-                try ce.setBytes(&aa, @sizeOf(AttnArgs), 0);
+                try ce.setVal(&aa, 0);
                 try ce.setShared(84992);
                 try ce.launch(.{ QSA_ATTN_CHUNKS, QSA_NKV, 1 }, .{ 256, 1, 1 });
             } else {
                 try ce.bind(self.kernels.qsa_verify_attn_wide);
-                try ce.setBytes(&aa, @sizeOf(AttnArgs), 0);
+                try ce.setVal(&aa, 0);
                 try ce.setShared(34304);
                 try ce.launch(.{ QSA_ATTN_CHUNKS, QSA_NKV, t_u32 }, .{ 128, 1, 1 });
             }
 
             try ce.bind(self.kernels.qsa_verify_attn_merge);
-            try ce.setBytes(&aa, @sizeOf(AttnArgs), 0);
+            try ce.setVal(&aa, 0);
             try ce.setShared(136);
             try ce.launch(.{ QSA_NH, t_u32, 1 }, .{ 256, 1, 1 });
         }
@@ -3443,7 +3461,7 @@ pub const CudaExecutor = struct {
 
     fn encodeDenseSk(
         self: *const CudaExecutor,
-        ce: CudaEnc,
+        ce: StepEnc,
         pipe: qs.Pipeline,
         w0: u64,
         y0: u64,
@@ -3454,13 +3472,13 @@ pub const CudaExecutor = struct {
         const zero_u64: u64 = 0;
         const zero_i32: i32 = 0;
         try ce.bind(pipe);
-        try ce.setBytes(&w0, 8, 0);
-        try ce.setBytes(&y0, 8, 1);
-        try ce.setBytes(&n0, 4, 2);
-        try ce.setBytes(&zero_u64, 8, 3);
-        try ce.setBytes(&zero_u64, 8, 4);
-        try ce.setBytes(&zero_i32, 4, 5);
-        try ce.setBytes(&x_p, 8, 6);
+        try ce.setVal(&w0, 0);
+        try ce.setVal(&y0, 1);
+        try ce.setVal(&n0, 2);
+        try ce.setVal(&zero_u64, 3);
+        try ce.setVal(&zero_u64, 4);
+        try ce.setVal(&zero_i32, 5);
+        try ce.setVal(&x_p, 6);
         try ce.launch(.{ @intCast(@divTrunc(n0 + 7, 8)), 1, 1 }, .{ 256, 1, 1 });
     }
 };

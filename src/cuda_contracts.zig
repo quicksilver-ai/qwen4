@@ -188,8 +188,8 @@ pub fn validateFusionDispatch(
 
 /// Validates the overlaid `PrefillState.buf` `o.R` widening invariant (Step 6 memory layout):
 /// `encodePleBatch` and `MtpDrafter.prefillBatched` scratch MUST start at or past
-/// `region_off + CHUNK_MAX * HC_DIM * @sizeOf(u16)` (`+64 MiB`) so `o.R` widening into
-/// `[region_off .. region_off + 64 MiB)` can never alias with live PLE/MTP scratch.
+/// `region_off + CHUNK_MAX * HC_DIM * @sizeOf(u16)` (`+40 MiB` at `CHUNK_MAX = 2560`) so
+/// `o.R` widening into `[region_off .. region_off + r_bf16_bytes)` can never alias live scratch.
 pub fn validatePrefillRegionOverlay(
     r_off: u64,
     r_bf16_bytes: u64,
@@ -293,9 +293,9 @@ test "cuda_contracts (negative mutants): refuses write-to-weights, misalignment,
 }
 
 test "cuda_contracts: PrefillState o.R widening overlay refuses PLE scratch collision at +0" {
-    const r_bytes: u64 = 64 << 20;
-    // Valid: o.R at 0..64 MiB, region at 64 MiB, PLE scratch starts at 128 MiB (+64 MiB past region)
-    try validatePrefillRegionOverlay(0, r_bytes, r_bytes, 2 * r_bytes, 373 << 20);
+    const r_bytes: u64 = @as(u64, cuda_plan.MAX_PREFILL_CHUNK) * @as(u64, cuda_plan.SUPPORTED_HC_COUNT) * @as(u64, cuda_plan.SUPPORTED_HIDDEN_SIZE) * 2;
+    // Valid: o.R at 0..r_bytes, region at r_bytes, PLE scratch starts at 2*r_bytes
+    try validatePrefillRegionOverlay(0, r_bytes, r_bytes, 2 * r_bytes, 240 << 20);
     // Mutant (reproduces Step 6 first_diff=4 bug): PLE scratch at region + 0 must fail closed!
-    try std.testing.expectError(error.AliasingViolation, validatePrefillRegionOverlay(0, r_bytes, r_bytes, r_bytes, 373 << 20));
+    try std.testing.expectError(error.AliasingViolation, validatePrefillRegionOverlay(0, r_bytes, r_bytes, r_bytes, 240 << 20));
 }

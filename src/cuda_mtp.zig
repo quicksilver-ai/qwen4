@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const qwen4_cuda = @import("qwen4_cuda");
 const cuda = qs.backend.cuda;
 const basalt_pack = @import("shared/basalt_pack.zig");
 const ce_mod = @import("cuda_executor.zig");
@@ -43,7 +44,7 @@ const QsaDecKvPost = ce_mod.QsaDecKvPost;
 const QsaDecQPost = ce_mod.QsaDecQPost;
 const RopeArgs = ce_mod.RopeArgs;
 const AttnArgs = ce_mod.AttnArgs;
-const CudaEnc = ce_mod.CudaEnc;
+const MtpEnc = ce_mod.CudaEnc(MtpRoute);
 
 const Q2_BLOB_BYTES: usize = 884736; // 2048x512 Q2_0 blob: (2*512*512 + 2048*128) + (2*512*32 + 2048*8)*2
 const DRAFT_CTX_ROWS: usize = 512;
@@ -109,6 +110,7 @@ pub const DraftCumAdapt = struct {
 // ABI-Pinned MTP Kernel Structs (verified via clang++ -std=c++20)
 // ============================================================================
 const MtpStageSeg = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     dst: u64 = 0,
     src: u64 = 0,
     n: i32 = 0,
@@ -116,6 +118,7 @@ const MtpStageSeg = extern struct {
 };
 
 const MtpStageArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     s: [6]MtpStageSeg = @splat(.{}),
     ns: i32 = 0,
     _pad: i32 = 0,
@@ -125,6 +128,7 @@ const MtpStageArgs = extern struct {
 };
 
 const StepEndCond = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     h: [16]u64 = @splat(0),
 };
 
@@ -248,7 +252,7 @@ const CUDA_MTP_CONTRACT: qs.op_contract.OpContract(MtpArg, MtpRoute, MtpScalars,
     .dims = validateMtpDims,
 };
 
-fn mintMtpTicket(buf_raw: *anyopaque, bytes: usize) qs.Error!qs.op_contract.DispatchTicket {
+fn validateMtpContract(buf_raw: *anyopaque, bytes: usize) qs.Error!qs.op_contract.Validated(MtpRoute, void) {
     if (bytes == 0 or bytes > std.math.maxInt(i64)) return qs.Error.InvalidShape;
     const facts: qs.op_contract.Facts(MtpArg) = .init(.{
         .work = .{
@@ -260,9 +264,8 @@ fn mintMtpTicket(buf_raw: *anyopaque, bytes: usize) qs.Error!qs.op_contract.Disp
             .byte_offset = 0,
         },
     });
-    const validated = qs.op_contract.validate(&CUDA_MTP_CONTRACT, .cuda, &facts, .{ .bytes = bytes }) catch
+    return qs.op_contract.validate(&CUDA_MTP_CONTRACT, .cuda, &facts, .{ .bytes = bytes }) catch
         return qs.Error.InvalidShape;
-    return validated.ticket();
 }
 
 const MtpKernels = struct {
@@ -334,7 +337,7 @@ const MtpKernels = struct {
     fn init(dev: qs.Device, gpa: Allocator, dir: []const u8) !MtpKernels {
         const plain: cuda.LaunchAttrs = .{};
         const pdl: cuda.LaunchAttrs = .{ .programmatic_dependent_launch = true };
-        const cluster8: cuda.LaunchAttrs = .{ .cluster_dim = .{ 8, 1, 1 } };
+        const cluster8_pdl: cuda.LaunchAttrs = .{ .cluster_dim = .{ 8, 1, 1 }, .programmatic_dependent_launch = true };
         const K = CUDA_MTP_KERNELS;
 
         var cache = ce_mod.Kernels.CubinCache.init(gpa, dir);
@@ -405,7 +408,7 @@ const MtpKernels = struct {
             .w8a8_quantize = try load(&cache, &loaded, dev, gpa, "dense_w8a8.cubin", K[39], pdl),
             .i8p_rows_1 = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[40], pdl),
             .mask_unmapped = try load(&cache, &loaded, dev, gpa, "q5k_head.cubin", K[41], plain),
-            .sampler_top_prob_cluster = try load(&cache, &loaded, dev, gpa, "sampler.cubin", K[42], cluster8),
+            .sampler_top_prob_cluster = try load(&cache, &loaded, dev, gpa, "sampler.cubin", K[42], cluster8_pdl),
             .rms_rows = try load(&cache, &loaded, dev, gpa, "kernels.cubin", K[43], plain),
             .copy_f4 = try load(&cache, &loaded, dev, gpa, "kernels.cubin", K[44], plain),
             .rope_f32 = try load(&cache, &loaded, dev, gpa, "kernels.cubin", K[45], plain),
@@ -565,6 +568,7 @@ pub const MtpDrafter = struct {
         inj: usize,
         inj2: usize,
         xq: usize,
+        xq2: usize,
         hc_codes: usize,
         hc_controls: usize,
         hc_staged: usize,
@@ -633,6 +637,7 @@ pub const MtpDrafter = struct {
             o.inj = take(&cur, MAX_VERIFY_T * HC * 4);
             o.inj2 = take(&cur, MAX_VERIFY_T * HC * 4);
             o.xq = take(&cur, MAX_VERIFY_T * (QSA_NH * QSA_HD / 32) * Q8_1_BLOCK_BYTES);
+            o.xq2 = take(&cur, MAX_VERIFY_T * (QSA_NH * QSA_HD / 32) * Q8_1_BLOCK_BYTES);
             o.hc_codes = take(&cur, MAX_VERIFY_T * HC_DIM);
             o.hc_controls = take(&cur, MAX_VERIFY_T * (16 * 5 + 1) * 4);
             o.hc_staged = take(&cur, 4 * HC_DIM * 4);
@@ -1052,7 +1057,7 @@ pub const MtpDrafter = struct {
 
     fn encodeMmqQ80(
         self: *const MtpDrafter,
-        ce: CudaEnc,
+        ce: MtpEnc,
         x_f32: u64,
         xq_mmq: u64,
         fixup_addr: u64,
@@ -1062,22 +1067,23 @@ pub const MtpDrafter = struct {
         n_out: usize,
         k: usize,
         nsm: usize,
+        reuse_xq: bool,
     ) qs.Error!void {
         // 1. Quantize FP32 [rows, k] -> block_q8_1_mmq (D4 layout)
-        {
+        if (!reuse_xq) {
             const null64: u64 = 0;
             const k_i64: i64 = @intCast(k);
             const ne0_i64: i64 = @intCast((k + 511) & ~@as(usize, 511));
             const rows_i32: i32 = @intCast(rows);
             const blk_y: u32 = @intCast((@as(usize, @intCast(ne0_i64)) + 4 * 128 - 1) / (4 * 128));
             try ce.bind(self.kernels.quantize_mmq_d4);
-            try ce.setBytes(&x_f32, 8, 0);
-            try ce.setBytes(&null64, 8, 1);
-            try ce.setBytes(&xq_mmq, 8, 2);
-            try ce.setBytes(&k_i64, 8, 3);
-            try ce.setBytes(&k_i64, 8, 4);
-            try ce.setBytes(&ne0_i64, 8, 5);
-            try ce.setBytes(&rows_i32, 4, 6);
+            try ce.setVal(&x_f32, 0);
+            try ce.setVal(&null64, 1);
+            try ce.setVal(&xq_mmq, 2);
+            try ce.setVal(&k_i64, 3);
+            try ce.setVal(&k_i64, 4);
+            try ce.setVal(&ne0_i64, 5);
+            try ce.setVal(&rows_i32, 6);
             try ce.launch(.{ @intCast(rows), blk_y, 1 }, .{ 128, 1, 1 });
         }
 
@@ -1124,53 +1130,53 @@ pub const MtpDrafter = struct {
 
         try ce.bind(mmq_pipe);
         try ce.setShared(smem_bytes);
-        try ce.setBytes(&w_q80, 8, 0);
-        try ce.setBytes(&xq_mmq, 8, 1);
-        try ce.setBytes(&null64, 8, 2);
-        try ce.setBytes(&null64, 8, 3);
-        try ce.setBytes(&y_f32, 8, 4);
-        try ce.setBytes(&tmp_fixup, 8, 5);
-        try ce.setBytes(&fd_k, 12, 6);
-        try ce.setBytes(&nrows_x, 4, 7);
-        try ce.setBytes(&ncols_dst, 4, 8);
-        try ce.setBytes(&stride_row_x, 4, 9);
-        try ce.setBytes(&ncols_y, 4, 10);
-        try ce.setBytes(&stride_col_dst, 4, 11);
-        try ce.setBytes(&fd_1, 12, 12);
-        try ce.setBytes(&fd_1, 12, 13);
-        try ce.setBytes(&zero_i32, 4, 14);
-        try ce.setBytes(&zero_i32, 4, 15);
-        try ce.setBytes(&zero_i32, 4, 16);
-        try ce.setBytes(&fd_1, 12, 17);
-        try ce.setBytes(&fd_1, 12, 18);
-        try ce.setBytes(&zero_i32, 4, 19);
-        try ce.setBytes(&zero_i32, 4, 20);
-        try ce.setBytes(&zero_i32, 4, 21);
-        try ce.setBytes(&fd_ntx, 12, 22);
+        try ce.setVal(&w_q80, 0);
+        try ce.setVal(&xq_mmq, 1);
+        try ce.setVal(&null64, 2);
+        try ce.setVal(&null64, 3);
+        try ce.setVal(&y_f32, 4);
+        try ce.setVal(&tmp_fixup, 5);
+        try ce.setVal(&fd_k, 6);
+        try ce.setVal(&nrows_x, 7);
+        try ce.setVal(&ncols_dst, 8);
+        try ce.setVal(&stride_row_x, 9);
+        try ce.setVal(&ncols_y, 10);
+        try ce.setVal(&stride_col_dst, 11);
+        try ce.setVal(&fd_1, 12);
+        try ce.setVal(&fd_1, 13);
+        try ce.setVal(&zero_i32, 14);
+        try ce.setVal(&zero_i32, 15);
+        try ce.setVal(&zero_i32, 16);
+        try ce.setVal(&fd_1, 17);
+        try ce.setVal(&fd_1, 18);
+        try ce.setVal(&zero_i32, 19);
+        try ce.setVal(&zero_i32, 20);
+        try ce.setVal(&zero_i32, 21);
+        try ce.setVal(&fd_ntx, 22);
         try ce.launch(.{ @intCast(grid_x), 1, 1 }, .{ 32, 8, 1 });
 
         if (fixup_needed) {
             try ce.bind(fix_pipe);
-            try ce.setBytes(&null64, 8, 0);
-            try ce.setBytes(&null64, 8, 1);
-            try ce.setBytes(&y_f32, 8, 2);
-            try ce.setBytes(&tmp_fixup, 8, 3);
-            try ce.setBytes(&fd_k, 12, 4);
-            try ce.setBytes(&nrows_x, 4, 5);
-            try ce.setBytes(&ncols_dst, 4, 6);
-            try ce.setBytes(&stride_col_dst, 4, 7);
-            try ce.setBytes(&fd_1, 12, 8);
-            try ce.setBytes(&zero_i32, 4, 9);
-            try ce.setBytes(&fd_1, 12, 10);
-            try ce.setBytes(&zero_i32, 4, 11);
-            try ce.setBytes(&fd_ntx, 12, 12);
+            try ce.setVal(&null64, 0);
+            try ce.setVal(&null64, 1);
+            try ce.setVal(&y_f32, 2);
+            try ce.setVal(&tmp_fixup, 3);
+            try ce.setVal(&fd_k, 4);
+            try ce.setVal(&nrows_x, 5);
+            try ce.setVal(&ncols_dst, 6);
+            try ce.setVal(&stride_col_dst, 7);
+            try ce.setVal(&fd_1, 8);
+            try ce.setVal(&zero_i32, 9);
+            try ce.setVal(&fd_1, 10);
+            try ce.setVal(&zero_i32, 11);
+            try ce.setVal(&fd_ntx, 12);
             try ce.launch(.{ @intCast(grid_x), 4, 1 }, .{ 32, 4, 1 });
         }
     }
 
     fn encodeHcReadNoneWide(
         self: *const MtpDrafter,
-        ce: CudaEnc,
+        ce: MtpEnc,
         m: usize,
         r_p: u64,
         mixed_out: u64,
@@ -1203,28 +1209,28 @@ pub const MtpDrafter = struct {
             const down_pipe = if (m == 1) self.kernels.hc_down1_inj else self.kernels.hc_down2_inj;
             const down_smem: usize = 8 * HC_DIM + m * HC_DIM;
             try ce.bind(down_pipe);
-            try ce.setBytes(&inputs, @sizeOf(HcInputs), 0);
-            try ce.setBytes(&down_codes, 8, 1);
-            try ce.setBytes(&down_scales, 8, 2);
-            try ce.setBytes(&inject_w, 8, 3);
-            try ce.setBytes(&staged, 8, 4);
-            try ce.setBytes(&hc_norm_addr, 8, 5);
-            try ce.setBytes(&hc_partials_addr, 8, 6);
-            try ce.setBytes(&inject_out, 8, 7);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&down_codes, 1);
+            try ce.setVal(&down_scales, 2);
+            try ce.setVal(&inject_w, 3);
+            try ce.setVal(&staged, 4);
+            try ce.setVal(&hc_norm_addr, 5);
+            try ce.setVal(&hc_partials_addr, 6);
+            try ce.setVal(&inject_out, 7);
             try ce.setShared(down_smem);
             try ce.launch(.{ 32, 1, 1 }, .{ 1024, 1, 1 });
 
             const null_p: u64 = 0;
             const up_out: UpOutput = .{ .z = hc_norm_addr, .x = mixed_out, .columns = m_i32 };
             try ce.bind(self.kernels.hc_up_latent);
-            try ce.setBytes(&null_p, 8, 0);
-            try ce.setBytes(&null_p, 8, 1);
-            try ce.setBytes(&up_codes, 8, 2);
-            try ce.setBytes(&up_scales, 8, 3);
-            try ce.setBytes(&up_out, @sizeOf(UpOutput), 4);
-            try ce.setBytes(&hc_partials_addr, 8, 5);
-            try ce.setBytes(&staged, 8, 6);
-            try ce.setBytes(&inputs.R_out, 8, 7);
+            try ce.setVal(&null_p, 0);
+            try ce.setVal(&null_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
+            try ce.setVal(&hc_partials_addr, 5);
+            try ce.setVal(&staged, 6);
+            try ce.setVal(&inputs.R_out, 7);
             try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
             return;
         }
@@ -1235,11 +1241,11 @@ pub const MtpDrafter = struct {
 
         if (m <= 80) {
             try ce.bind(self.kernels.hc_enc_inj);
-            try ce.setBytes(&inputs, @sizeOf(HcInputs), 0);
-            try ce.setBytes(&inject_w, 8, 1);
-            try ce.setBytes(&hc_codes_addr, 8, 2);
-            try ce.setBytes(&hc_controls_addr, 8, 3);
-            try ce.setBytes(&hc_norm_addr, 8, 4);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&inject_w, 1);
+            try ce.setVal(&hc_codes_addr, 2);
+            try ce.setVal(&hc_controls_addr, 3);
+            try ce.setVal(&hc_norm_addr, 4);
             try ce.launch(.{ m_u32 * @as(u32, HC), 1, 1 }, .{ 256, 1, 1 });
 
             const maps: Fp8TmaDescriptors = .{
@@ -1271,41 +1277,41 @@ pub const MtpDrafter = struct {
                 ),
             };
             try ce.bind(self.kernels.hc_down_small);
-            try ce.setBytes(&maps, @sizeOf(Fp8TmaDescriptors), 0);
-            try ce.setBytes(&hc_partials_addr, 8, 1);
-            try ce.setBytes(&m_i32, 4, 2);
+            try ce.setVal(&maps, 0);
+            try ce.setVal(&hc_partials_addr, 1);
+            try ce.setVal(&m_i32, 2);
             try ce.setShared(16448);
             try ce.launch(.{ 256, (m_u32 + 15) / 16, 1 }, .{ 64, 1, 1 });
 
             try ce.bind(self.kernels.hc_finish_inj);
-            try ce.setBytes(&hc_partials_addr, 8, 0);
-            try ce.setBytes(&down_scales, 8, 1);
-            try ce.setBytes(&hc_controls_addr, 8, 2);
-            try ce.setBytes(&hc_codes_addr, 8, 3);
-            try ce.setBytes(&uscales_p, 8, 4);
-            try ce.setBytes(&inject_out, 8, 5);
-            try ce.setBytes(&m_i32, 4, 6);
+            try ce.setVal(&hc_partials_addr, 0);
+            try ce.setVal(&down_scales, 1);
+            try ce.setVal(&hc_controls_addr, 2);
+            try ce.setVal(&hc_codes_addr, 3);
+            try ce.setVal(&uscales_p, 4);
+            try ce.setVal(&inject_out, 5);
+            try ce.setVal(&m_i32, 6);
             try ce.launch(.{ 1, m_u32, 1 }, .{ 256, 1, 1 });
 
             const null_p: u64 = 0;
             try ce.bind(self.kernels.hc_up_enc);
-            try ce.setBytes(&hc_codes_addr, 8, 0);
-            try ce.setBytes(&uscales_p, 8, 1);
-            try ce.setBytes(&up_codes, 8, 2);
-            try ce.setBytes(&up_scales, 8, 3);
-            try ce.setBytes(&up_out, @sizeOf(UpOutput), 4);
-            try ce.setBytes(&null_p, 8, 5);
-            try ce.setBytes(&null_p, 8, 6);
-            try ce.setBytes(&null_p, 8, 7);
+            try ce.setVal(&hc_codes_addr, 0);
+            try ce.setVal(&uscales_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
+            try ce.setVal(&null_p, 5);
+            try ce.setVal(&null_p, 6);
+            try ce.setVal(&null_p, 7);
             try ce.launch(.{ 256, (m_u32 + 15) / 16, 1 }, .{ 128, 1, 1 });
         } else {
             // Wide route (80 < m <= 512): Segment<16, 32>, T=64, Stages=2
             try ce.bind(self.kernels.hc_enc_inj_w);
-            try ce.setBytes(&inputs, @sizeOf(HcInputs), 0);
-            try ce.setBytes(&inject_w, 8, 1);
-            try ce.setBytes(&hc_codes_addr, 8, 2);
-            try ce.setBytes(&hc_controls_addr, 8, 3);
-            try ce.setBytes(&hc_norm_addr, 8, 4);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&inject_w, 1);
+            try ce.setVal(&hc_codes_addr, 2);
+            try ce.setVal(&hc_controls_addr, 3);
+            try ce.setVal(&hc_norm_addr, 4);
             try ce.launch(.{ m_u32 * @as(u32, HC), 1, 1 }, .{ 256, 1, 1 });
 
             const maps: Fp8TmaDescriptors = .{
@@ -1337,30 +1343,30 @@ pub const MtpDrafter = struct {
                 ),
             };
             try ce.bind(self.kernels.hc_down_small_w);
-            try ce.setBytes(&maps, @sizeOf(Fp8TmaDescriptors), 0);
-            try ce.setBytes(&hc_partials_addr, 8, 1);
-            try ce.setBytes(&m_i32, 4, 2);
+            try ce.setVal(&maps, 0);
+            try ce.setVal(&hc_partials_addr, 1);
+            try ce.setVal(&m_i32, 2);
             try ce.setShared(24608);
             try ce.launch(.{ 128, (m_u32 + 63) / 64, 1 }, .{ 288, 1, 1 });
 
             try ce.bind(self.kernels.hc_finish_inj_w);
-            try ce.setBytes(&hc_partials_addr, 8, 0);
-            try ce.setBytes(&down_scales, 8, 1);
-            try ce.setBytes(&hc_controls_addr, 8, 2);
-            try ce.setBytes(&hc_codes_addr, 8, 3);
-            try ce.setBytes(&uscales_p, 8, 4);
-            try ce.setBytes(&inject_out, 8, 5);
-            try ce.setBytes(&m_i32, 4, 6);
+            try ce.setVal(&hc_partials_addr, 0);
+            try ce.setVal(&down_scales, 1);
+            try ce.setVal(&hc_controls_addr, 2);
+            try ce.setVal(&hc_codes_addr, 3);
+            try ce.setVal(&uscales_p, 4);
+            try ce.setVal(&inject_out, 5);
+            try ce.setVal(&m_i32, 6);
             try ce.launch(.{ 1, m_u32, 1 }, .{ 256, 1, 1 });
 
             const wide_pipe = if (m <= 160) self.kernels.hc_up_wide_2 else self.kernels.hc_up_wide_4;
             const tile_cols: u32 = if (m <= 160) 32 else 64;
             try ce.bind(wide_pipe);
-            try ce.setBytes(&hc_codes_addr, 8, 0);
-            try ce.setBytes(&uscales_p, 8, 1);
-            try ce.setBytes(&up_codes, 8, 2);
-            try ce.setBytes(&up_scales, 8, 3);
-            try ce.setBytes(&up_out, @sizeOf(UpOutput), 4);
+            try ce.setVal(&hc_codes_addr, 0);
+            try ce.setVal(&uscales_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
             try ce.launch(.{ 256, (m_u32 + tile_cols - 1) / tile_cols, 1 }, .{ 128, 1, 1 });
         }
     }
@@ -1437,11 +1443,11 @@ pub const MtpDrafter = struct {
         const emb_hot = try cuda.bufferDeviceAddress(self.exec.emb_hot_buf);
         const page_table_addr = try cuda.bufferDeviceAddress(self.exec.qsa_page_table_buf);
 
-        const ticket = try mintMtpTicket(sv.buf.raw, sv.total);
+        const ticket = try validateMtpContract(sv.buf.raw, sv.total);
         var cmd = try qs.CommandBuffer.beginWithHoldContext(self.exec.stream, false, self.exec.hc);
         defer cmd.release();
         var enc = try cmd.beginCompute();
-        const ce = CudaEnc.init(&enc, ticket);
+        const ce = MtpEnc.init(&enc, ticket);
 
         var b0: usize = 0;
         while (b0 < n) : (b0 += B) {
@@ -1456,65 +1462,68 @@ pub const MtpDrafter = struct {
                 const tok_p = tok_base + b0 * 4;
                 const n_embd_i64: i64 = N_EMBD;
                 try ce.bind(self.kernels.embed_rows);
-                try ce.setBytes(&emb_type, 4, 0);
-                try ce.setBytes(&emb_base, 8, 1);
-                try ce.setBytes(&emb_hot, 8, 2);
-                try ce.setBytes(&hot_rows, 8, 3);
-                try ce.setBytes(&row_bytes, 8, 4);
-                try ce.setBytes(&tok_p, 8, 5);
-                try ce.setBytes(&n_embd_i64, 8, 6);
-                try ce.setBytes(&emb_addr, 8, 7);
+                try ce.setVal(&emb_type, 0);
+                try ce.setVal(&emb_base, 1);
+                try ce.setVal(&emb_hot, 2);
+                try ce.setVal(&hot_rows, 3);
+                try ce.setVal(&row_bytes, 4);
+                try ce.setVal(&tok_p, 5);
+                try ce.setVal(&n_embd_i64, 6);
+                try ce.setVal(&emb_addr, 7);
                 try ce.launch(.{ @intCast(nb), 1, 1 }, .{ 128, 1, 1 });
             }
             {
                 const cols_i64: i64 = N_EMBD;
                 const eps: f32 = RMS_EPS;
                 try ce.bind(self.kernels.rms_rows);
-                try ce.setBytes(&emb_addr, 8, 0);
-                try ce.setBytes(&self.addrs.pre_fc_norm_embedding, 8, 1);
-                try ce.setBytes(&cols_i64, 8, 2);
-                try ce.setBytes(&cols_i64, 8, 3);
-                try ce.setBytes(&eps, 4, 4);
+                try ce.setVal(&emb_addr, 0);
+                try ce.setVal(&self.addrs.pre_fc_norm_embedding, 1);
+                try ce.setVal(&cols_i64, 2);
+                try ce.setVal(&cols_i64, 3);
+                try ce.setVal(&eps, 4);
                 try ce.launch(.{ @intCast(nb), 1, 1 }, .{ 256, 1, 1 });
             }
-            try self.encodeMmqQ80(ce, emb_addr, xq_addr, fixup_addr, self.addrs.fc_embedding, e2_addr, nb, N_EMBD, N_EMBD, nsm);
+            try self.encodeMmqQ80(ce, emb_addr, xq_addr, fixup_addr, self.addrs.fc_embedding, e2_addr, nb, N_EMBD, N_EMBD, nsm, false);
 
             // 2. Copy R_rows[b0..b0+nb] -> hn -> rms_rows -> MMQ Q8_0 fc_hidden (nb * 4 rows)
             {
                 const src_r = r_rows_dev + @as(u64, b0) * HC_DIM * 4;
-                const n4: i64 = @intCast((nb * HC_DIM) / 4);
-                const blocks: u32 = @intCast(@min((@as(usize, @intCast(n4)) + 255) / 256, 4096));
-                try ce.bind(self.kernels.copy_f4);
-                try ce.setBytes(&hn_addr, 8, 0);
-                try ce.setBytes(&src_r, 8, 1);
-                try ce.setBytes(&n4, 8, 2);
-                try ce.launch(.{ blocks, 1, 1 }, .{ 256, 1, 1 });
+                try qwen4_cuda.dispatch.encodeCopyF4(
+                    &enc,
+                    sv.buf.raw,
+                    sv.total,
+                    self.exec.kernels.kgdag.copy_f4,
+                    src_r,
+                    hn_addr,
+                    @intCast((nb * HC_DIM) / 4),
+                );
             }
             {
                 const cols_i64: i64 = HC_DIM;
                 const eps: f32 = RMS_EPS;
                 try ce.bind(self.kernels.rms_rows);
-                try ce.setBytes(&hn_addr, 8, 0);
-                try ce.setBytes(&self.addrs.pre_fc_norm_hidden, 8, 1);
-                try ce.setBytes(&cols_i64, 8, 2);
-                try ce.setBytes(&cols_i64, 8, 3);
-                try ce.setBytes(&eps, 4, 4);
+                try ce.setVal(&hn_addr, 0);
+                try ce.setVal(&self.addrs.pre_fc_norm_hidden, 1);
+                try ce.setVal(&cols_i64, 2);
+                try ce.setVal(&cols_i64, 3);
+                try ce.setVal(&eps, 4);
                 try ce.launch(.{ @intCast(nb), 1, 1 }, .{ 256, 1, 1 });
             }
-            try self.encodeMmqQ80(ce, hn_addr, xq_addr, fixup_addr, self.addrs.fc_hidden, h2_addr, nb * HC, N_EMBD, N_EMBD, nsm);
+            try self.encodeMmqQ80(ce, hn_addr, xq_addr, fixup_addr, self.addrs.fc_hidden, h2_addr, nb * HC, N_EMBD, N_EMBD, nsm, false);
 
             // 3. Rm = h2 + broadcast(e2)
-            {
-                const n_embd_i64: i64 = N_EMBD;
-                const hc_i32: i32 = HC;
-                try ce.bind(self.kernels.add_streams_broadcast);
-                try ce.setBytes(&h2_addr, 8, 0);
-                try ce.setBytes(&e2_addr, 8, 1);
-                try ce.setBytes(&rm_addr, 8, 2);
-                try ce.setBytes(&n_embd_i64, 8, 3);
-                try ce.setBytes(&hc_i32, 4, 4);
-                try ce.launch(.{ (HC_DIM + 255) / 256, @intCast(nb), 1 }, .{ 256, 1, 1 });
-            }
+            try qwen4_cuda.dispatch.encodeAddStreamsBroadcast(
+                &enc,
+                sv.buf.raw,
+                sv.total,
+                self.exec.kernels.kgdag.add_streams_broadcast,
+                h2_addr,
+                e2_addr,
+                rm_addr,
+                N_EMBD,
+                HC,
+                @intCast(nb),
+            );
 
             // 4. Attention Hyper-Connection FP8 Read in tiles of up to 512 tokens
             var t0: usize = 0;
@@ -1535,19 +1544,19 @@ pub const MtpDrafter = struct {
                 );
             }
 
-            // 5. K/V MMQ Q8_0 projections + K rms_rows + K RoPE + INT8 KV append
+            // 5. K/V MMQ Q8_0 projections (single quantize of `mixed_addr`) + K rms_rows + K RoPE + INT8 KV append
             const kv_dim: usize = QSA_NKV * QSA_HD;
-            try self.encodeMmqQ80(ce, mixed_addr, xq_addr, fixup_addr, self.addrs.k_proj, kc_addr, nb, kv_dim, N_EMBD, nsm);
-            try self.encodeMmqQ80(ce, mixed_addr, xq_addr, fixup_addr, self.addrs.v_proj, vc_addr, nb, kv_dim, N_EMBD, nsm);
+            try self.encodeMmqQ80(ce, mixed_addr, xq_addr, fixup_addr, self.addrs.k_proj, kc_addr, nb, kv_dim, N_EMBD, nsm, false);
+            try self.encodeMmqQ80(ce, mixed_addr, xq_addr, fixup_addr, self.addrs.v_proj, vc_addr, nb, kv_dim, N_EMBD, nsm, true);
             {
                 const hd_i64: i64 = QSA_HD;
                 const eps: f32 = RMS_EPS;
                 try ce.bind(self.kernels.rms_rows);
-                try ce.setBytes(&kc_addr, 8, 0);
-                try ce.setBytes(&self.addrs.k_norm, 8, 1);
-                try ce.setBytes(&hd_i64, 8, 2);
-                try ce.setBytes(&hd_i64, 8, 3);
-                try ce.setBytes(&eps, 4, 4);
+                try ce.setVal(&kc_addr, 0);
+                try ce.setVal(&self.addrs.k_norm, 1);
+                try ce.setVal(&hd_i64, 2);
+                try ce.setVal(&hd_i64, 3);
+                try ce.setVal(&eps, 4);
                 try ce.launch(.{ @intCast(nb * QSA_NKV), 1, 1 }, .{ 256, 1, 1 });
             }
             {
@@ -1557,19 +1566,19 @@ pub const MtpDrafter = struct {
                 const hd_i64: i64 = QSA_HD;
                 const ld_i64: i64 = kv_dim;
                 try ce.bind(self.kernels.rope_f32);
-                try ce.setBytes(&kc_addr, 8, 0);
-                try ce.setBytes(&heads_i64, 8, 1);
-                try ce.setBytes(&hd_i64, 8, 2);
-                try ce.setBytes(&ld_i64, 8, 3);
-                try ce.setBytes(&c0, 8, 4);
-                try ce.setBytes(&rope.theta_scale, 4, 5);
-                try ce.setBytes(&rope.freq_scale, 4, 6);
-                try ce.setBytes(&rope.corr_low, 4, 7);
-                try ce.setBytes(&rope.corr_high, 4, 8);
-                try ce.setBytes(&rope.ext_factor, 4, 9);
-                try ce.setBytes(&rope.mscale, 4, 10);
-                try ce.setBytes(&rope.mtab, 8, 11);
-                try ce.setBytes(&rt, @sizeOf(prefill_mod.RopeTab), 12);
+                try ce.setVal(&kc_addr, 0);
+                try ce.setVal(&heads_i64, 1);
+                try ce.setVal(&hd_i64, 2);
+                try ce.setVal(&ld_i64, 3);
+                try ce.setVal(&c0, 4);
+                try ce.setVal(&rope.theta_scale, 5);
+                try ce.setVal(&rope.freq_scale, 6);
+                try ce.setVal(&rope.corr_low, 7);
+                try ce.setVal(&rope.corr_high, 8);
+                try ce.setVal(&rope.ext_factor, 9);
+                try ce.setVal(&rope.mscale, 10);
+                try ce.setVal(&rope.mtab, 11);
+                try ce.setVal(&rt, 12);
                 try ce.launch(.{ @intCast(nb * QSA_NKV), 1, 1 }, .{ 32, 1, 1 });
             }
             {
@@ -1578,20 +1587,20 @@ pub const MtpDrafter = struct {
                 const empty_host: ce_mod.KvHostPools = .{};
                 const nkv_i32: i32 = QSA_NKV;
                 try ce.bind(self.kernels.kv_append_f32);
-                try ce.setBytes(&kc_addr, 8, 0);
-                try ce.setBytes(&vc_addr, 8, 1);
-                try ce.setBytes(&c0, 8, 2);
-                try ce.setBytes(&page_table_addr, 8, 3);
-                try ce.setBytes(&ps_i64, 8, 4);
-                try ce.setBytes(&zero64, 8, 5);
-                try ce.setBytes(&zero64, 8, 6);
-                try ce.setBytes(&self.kv_k_q, 8, 7);
-                try ce.setBytes(&self.kv_v_q, 8, 8);
-                try ce.setBytes(&self.kv_k_scale, 8, 9);
-                try ce.setBytes(&self.kv_v_scale, 8, 10);
-                try ce.setBytes(&empty_host, @sizeOf(ce_mod.KvHostPools), 11);
-                try ce.setBytes(&empty_host, @sizeOf(ce_mod.KvHostPools), 12);
-                try ce.setBytes(&nkv_i32, 4, 13);
+                try ce.setVal(&kc_addr, 0);
+                try ce.setVal(&vc_addr, 1);
+                try ce.setVal(&c0, 2);
+                try ce.setVal(&page_table_addr, 3);
+                try ce.setVal(&ps_i64, 4);
+                try ce.setVal(&zero64, 5);
+                try ce.setVal(&zero64, 6);
+                try ce.setVal(&self.kv_k_q, 7);
+                try ce.setVal(&self.kv_v_q, 8);
+                try ce.setVal(&self.kv_k_scale, 9);
+                try ce.setVal(&self.kv_v_scale, 10);
+                try ce.setVal(&empty_host, 11);
+                try ce.setVal(&empty_host, 12);
+                try ce.setVal(&nkv_i32, 13);
                 try ce.launch(.{ @intCast(nb), QSA_NKV, 8 }, .{ 64, 1, 1 });
             }
         }
@@ -1637,11 +1646,11 @@ pub const MtpDrafter = struct {
         const d_stp = d_tk + n * 4;
         const d_ps = d_stp + 4 * n * 4;
 
-        const ticket = try mintMtpTicket(self.work_buf.raw, self.wo.total);
+        const ticket = try validateMtpContract(self.work_buf.raw, self.wo.total);
         var cmd = try qs.CommandBuffer.beginWithHoldContext(self.exec.stream, false, self.exec.hc);
         defer cmd.release();
         var enc = try cmd.beginCompute();
-        const ce = CudaEnc.init(&enc, ticket);
+        const ce = MtpEnc.init(&enc, ticket);
 
         var c: usize = 0;
         while (c < n) : (c += MAX_VERIFY_T) {
@@ -1660,7 +1669,7 @@ pub const MtpDrafter = struct {
             stage.s[2] = .{ .dst = self.wptr(self.wo.pos), .src = d_ps + c * QSA_NH * 4, .n = @intCast(t * QSA_NH) };
             const fb: u32 = @intCast(@min((@as(usize, @intCast(stage.n4)) + 255) / 256, 30));
             try ce.bind(self.kernels.mtp_stage);
-            try ce.setBytes(&stage, @sizeOf(MtpStageArgs), 0);
+            try ce.setVal(&stage, 0);
             try ce.launch(.{ @as(u32, @intCast(stage.ns)) + fb, 1, 1 }, .{ 256, 1, 1 });
 
             try self.prefill_graphs[t - 1].?.replay(&enc, &.{});
@@ -1798,25 +1807,38 @@ pub const MtpDrafter = struct {
     // ------------------------------------------------------------------------
     // Graph Capture: Prefill (K/V only), Round (T catch-up + draft 0), and Chain Step j
     // ------------------------------------------------------------------------
+    const DeferredLaneSpan = struct {
+        fork_before: u32,
+        start: u32,
+        end: u32,
+    };
+
     fn capturePrefill(self: *MtpDrafter, t: usize) !qs.ReplayGraph {
         var g = qs.ReplayGraph.init(self.exec.gpa);
         errdefer g.deinit();
-        const ticket = try mintMtpTicket(self.work_buf.raw, self.wo.total);
+        var lanes: std.ArrayListUnmanaged(cuda.GraphLaneSpan) = .empty;
+        defer lanes.deinit(self.exec.gpa);
+        const ticket = try validateMtpContract(self.work_buf.raw, self.wo.total);
         var rec_enc: qs.Encoder = .{ .vt = self.exec.stream.vt, .raw = null };
         try rec_enc.attachRecorder(&g);
-        const ce = CudaEnc.init(&rec_enc, ticket);
-        try self.encodeForward(ce, t, 0, false, false, false, 0);
+        const ce = MtpEnc.init(&rec_enc, ticket);
+        try self.encodeForward(ce, &g, &lanes, t, 0, false, false, false, false, null, null, null, 0);
         try g.bakeReplayBatch();
+        try cuda.setNextReplayGraphLanes(self.exec.stream, lanes.items);
+        errdefer cuda.setNextReplayGraphLanes(self.exec.stream, &.{}) catch {};
         try self.exec.preuploadGraph(&g);
         return g;
     }
+
     fn captureRound(self: *MtpDrafter, t: usize, tier: usize) !qs.ReplayGraph {
         var g = qs.ReplayGraph.init(self.exec.gpa);
         errdefer g.deinit();
-        const ticket = try mintMtpTicket(self.work_buf.raw, self.wo.total);
+        var lanes: std.ArrayListUnmanaged(cuda.GraphLaneSpan) = .empty;
+        defer lanes.deinit(self.exec.gpa);
+        const ticket = try validateMtpContract(self.work_buf.raw, self.wo.total);
         var rec_enc: qs.Encoder = .{ .vt = self.exec.stream.vt, .raw = null };
         try rec_enc.attachRecorder(&g);
-        const ce = CudaEnc.init(&rec_enc, ticket);
+        const ce = MtpEnc.init(&rec_enc, ticket);
         const ra: usize = 2 * MAX_VERIFY_T - 1;
         const rows: usize = 2 * MAX_VERIFY_T;
 
@@ -1833,15 +1855,27 @@ pub const MtpDrafter = struct {
         stage.s[3] = .{ .dst = self.wptr(self.wo.row), .src = self.hptr(HIO_ROW), .n = 2 };
         const fb: u32 = @intCast(@min((@as(usize, @intCast(stage.n4)) + 255) / 256, 30));
         try ce.bind(self.kernels.mtp_stage);
-        try ce.setBytes(&stage, @sizeOf(MtpStageArgs), 0);
+        try ce.setVal(&stage, 0);
         try ce.launch(.{ 4 + fb, 1, 1 }, .{ 256, 1, 1 });
 
-        // Catch-up K/V append over T rows
-        try self.encodeForward(ce, t, 0, false, false, false, tier);
-        // Full draft step 0 reusing catch-up row `accepted`
-        try self.encodeForward(ce, 1, ra, true, true, false, tier);
+        // Catch-up K/V append over T rows (K/V deferred on Lane 1 to overlap draft-0's Q!)
+        var deferred_kv: DeferredLaneSpan = undefined;
+        try self.encodeForward(ce, &g, &lanes, t, 0, false, false, false, false, &deferred_kv, null, null, tier);
+        // Full draft step 0 reusing catch-up row `accepted`, precomputing step-1 `h2` on Lane 1 beside head!
+        var deferred_nh: DeferredLaneSpan = undefined;
+        try self.encodeForward(ce, &g, &lanes, 1, ra, true, true, false, true, null, deferred_kv, &deferred_nh, tier);
         try self.encodeStepEnd(ce, 0);
+        // Join next-step hidden projection at graph end so `h_out[0]` wakes CPU immediately while `h2` finishes.
+        try lanes.append(self.exec.gpa, .{
+            .fork_before_cmd = deferred_nh.fork_before,
+            .start_cmd = deferred_nh.start,
+            .end_cmd = deferred_nh.end,
+            .join_before_cmd = @intCast(g.cmdCount()),
+            .lane = 1,
+        });
         try g.bakeReplayBatch();
+        try cuda.setNextReplayGraphLanes(self.exec.stream, lanes.items);
+        errdefer cuda.setNextReplayGraphLanes(self.exec.stream, &.{}) catch {};
         try self.exec.preuploadGraph(&g);
         return g;
     }
@@ -1849,20 +1883,50 @@ pub const MtpDrafter = struct {
     fn captureStep(self: *MtpDrafter, j: usize, tier: usize) !qs.ReplayGraph {
         var g = qs.ReplayGraph.init(self.exec.gpa);
         errdefer g.deinit();
-        const ticket = try mintMtpTicket(self.work_buf.raw, self.wo.total);
+        var lanes: std.ArrayListUnmanaged(cuda.GraphLaneSpan) = .empty;
+        defer lanes.deinit(self.exec.gpa);
+        const ticket = try validateMtpContract(self.work_buf.raw, self.wo.total);
         var rec_enc: qs.Encoder = .{ .vt = self.exec.stream.vt, .raw = null };
         try rec_enc.attachRecorder(&g);
-        const ce = CudaEnc.init(&rec_enc, ticket);
+        const ce = MtpEnc.init(&rec_enc, ticket);
         const step_row = MAX_VERIFY_T + j - 1;
-        // Chain step j reads residual left in R_ and token left in tok_[0] by previous step!
-        try self.encodeForward(ce, 1, step_row, true, false, true, tier);
+        const pre_next = (j + 1 < MAX_VERIFY_T - 1);
+        // Chain step j reuses `h2` precomputed beside the previous step's head (`pre_hidden = true`)
+        // and reads the drafted token left in `tok[0]` by previous `mtp_step_end`.
+        var deferred_nh: DeferredLaneSpan = undefined;
+        try self.encodeForward(
+            ce,
+            &g,
+            &lanes,
+            1,
+            step_row,
+            true,
+            false,
+            true,
+            pre_next,
+            null,
+            null,
+            if (pre_next) &deferred_nh else null,
+            tier,
+        );
         try self.encodeStepEnd(ce, j);
+        if (pre_next) {
+            try lanes.append(self.exec.gpa, .{
+                .fork_before_cmd = deferred_nh.fork_before,
+                .start_cmd = deferred_nh.start,
+                .end_cmd = deferred_nh.end,
+                .join_before_cmd = @intCast(g.cmdCount()),
+                .lane = 1,
+            });
+        }
         try g.bakeReplayBatch();
+        try cuda.setNextReplayGraphLanes(self.exec.stream, lanes.items);
+        errdefer cuda.setNextReplayGraphLanes(self.exec.stream, &.{}) catch {};
         try self.exec.preuploadGraph(&g);
         return g;
     }
 
-    fn encodeStepEnd(self: *const MtpDrafter, ce: CudaEnc, j: usize) qs.Error!void {
+    fn encodeStepEnd(self: *const MtpDrafter, ce: MtpEnc, j: usize) qs.Error!void {
         const out_ids = self.wptr(self.wo.out_ids);
         const row_zero = self.wptr(self.wo.row) + 4; // h_row[1] == 0
         const tok_dst = self.wptr(self.wo.tok);
@@ -1875,33 +1939,51 @@ pub const MtpDrafter = struct {
         const null_p: u64 = 0;
 
         try ce.bind(self.kernels.mtp_step_end);
-        try ce.setBytes(&out_ids, 8, 0);
-        try ce.setBytes(&row_zero, 8, 1);
-        try ce.setBytes(&tok_dst, 8, 2);
-        try ce.setBytes(&m_out, 8, 3);
-        try ce.setBytes(&j_i32, 4, 4);
-        try ce.setBytes(&probs, 8, 5);
-        try ce.setBytes(&m_prob, 8, 6);
-        try ce.setBytes(&cond, @sizeOf(StepEndCond), 7);
-        try ce.setBytes(&n_cond, 4, 8);
-        try ce.setBytes(&null_p, 8, 9);
-        try ce.setBytes(&null_p, 8, 10);
+        try ce.setVal(&out_ids, 0);
+        try ce.setVal(&row_zero, 1);
+        try ce.setVal(&tok_dst, 2);
+        try ce.setVal(&m_out, 3);
+        try ce.setVal(&j_i32, 4);
+        try ce.setVal(&probs, 5);
+        try ce.setVal(&m_prob, 6);
+        try ce.setVal(&cond, 7);
+        try ce.setVal(&n_cond, 8);
+        try ce.setVal(&null_p, 9);
+        try ce.setVal(&null_p, 10);
         try ce.launch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
     }
 
     // ------------------------------------------------------------------------
-    // Core Forward Pass (mirrors Basalt decode/mtp/forward.cpp verbatim)
+    // Core Forward Pass (mirrors Basalt decode/mtp/forward.cpp with multi-stream overlaps)
     // ------------------------------------------------------------------------
+    fn encodeRecordHidden(self: *const MtpDrafter, ce: MtpEnc, r_in: u64, t: usize, xq_addr: u64) qs.Error!void {
+        try self.encodeNorm1024(ce, r_in, self.addrs.pre_fc_norm_hidden, self.wptr(self.wo.hn), HC_DIM, t);
+        var c0: usize = 0;
+        while (c0 < t * HC) : (c0 += 8) {
+            const nc: usize = @min(@as(usize, 8), t * HC - c0);
+            const hn_p = self.wptr(self.wo.hn) + c0 * N_EMBD * 4;
+            const h2_p = self.wptr(self.wo.h2) + c0 * N_EMBD * 4;
+            try self.encodeQuantQ81(ce, hn_p, xq_addr, @intCast(nc * N_EMBD));
+            try self.encodeQ80Mmvq(ce, self.addrs.fc_hidden, xq_addr, h2_p, N_EMBD, N_EMBD, nc, false);
+        }
+    }
+
     fn encodeForward(
         self: *const MtpDrafter,
-        ce: CudaEnc,
+        ce: MtpEnc,
+        g: *const qs.ReplayGraph,
+        lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan),
         t: usize,
         step_row0: usize,
         full: bool,
         reuse_row: bool,
-        from_prev_r: bool,
+        pre_hidden: bool,
+        pre_next: bool,
+        kv_defer_out: ?*DeferredLaneSpan,
+        kv_defer_in: ?DeferredLaneSpan,
+        next_hidden_out: ?*DeferredLaneSpan,
         tier: usize,
-    ) qs.Error!void {
+    ) !void {
         const t_i32: i32 = @intCast(t);
         const t_u32: u32 = @intCast(t);
         const rope: RopeArgs = .{};
@@ -1909,9 +1991,13 @@ pub const MtpDrafter = struct {
 
         const step_p = self.wptr(self.wo.step + step_row0 * 4 * 4);
         const pos_p = self.wptr(self.wo.pos + step_row0 * QSA_NH * 4);
+        var pending_kv: ?DeferredLaneSpan = kv_defer_in;
+        var q_xq_addr: u64 = self.wptr(self.wo.xq);
 
         if (reuse_row) {
-            // Take accepted row `a` from catch-up R_, inj_, mixed_ into row 0
+            // Take accepted row `a` from catch-up R_, inj_, mixed_ into row 0.
+            // Use `xq2` when catch-up K/V is still reading `xq` concurrently on Lane 1!
+            q_xq_addr = if (pending_kv != null) self.wptr(self.wo.xq2) else self.wptr(self.wo.xq);
             const r_p = self.wptr(self.wo.R);
             const r_s: i64 = HC_DIM;
             const i_p = self.wptr(self.wo.inj);
@@ -1922,18 +2008,20 @@ pub const MtpDrafter = struct {
             const total: usize = HC_DIM + HC + N_EMBD;
             const blocks: u32 = @intCast(@min((total + 255) / 256, 64));
             try ce.bind(self.kernels.mtp_take_row);
-            try ce.setBytes(&r_p, 8, 0);
-            try ce.setBytes(&r_s, 8, 1);
-            try ce.setBytes(&i_p, 8, 2);
-            try ce.setBytes(&i_s, 8, 3);
-            try ce.setBytes(&m_p, 8, 4);
-            try ce.setBytes(&m_s, 8, 5);
-            try ce.setBytes(&row_p, 8, 6);
+            try ce.setVal(&r_p, 0);
+            try ce.setVal(&r_s, 1);
+            try ce.setVal(&i_p, 2);
+            try ce.setVal(&i_s, 3);
+            try ce.setVal(&m_p, 4);
+            try ce.setVal(&m_s, 5);
+            try ce.setVal(&row_p, 6);
             try ce.launch(.{ blocks, 1, 1 }, .{ 256, 1, 1 });
 
-            try self.encodeQuantQ81(ce, self.wptr(self.wo.mixed), self.wptr(self.wo.xq), N_EMBD);
+            try self.encodeQuantQ81(ce, self.wptr(self.wo.mixed), q_xq_addr, N_EMBD);
         } else {
-            // 1. Embedding branch: embed_rows -> norm<1024> -> q8_1 -> fc_embedding
+            // 1. Embedding branch (Lane 1 when overlapped with hidden branch; Lane 0 when `pre_hidden`).
+            const emb_start: u32 = @intCast(g.cmdCount());
+            const xqe_addr = if (!pre_hidden) self.wptr(self.wo.xq2) else self.wptr(self.wo.xq);
             {
                 const emb_type: i32 = NATIVE_TYPE_Q8_0;
                 const emb_base = try cuda.bufferDeviceAddress(self.exec.emb_buf);
@@ -1944,47 +2032,46 @@ pub const MtpDrafter = struct {
                 const n_embd_i64: i64 = N_EMBD;
                 const emb_out = self.wptr(self.wo.emb);
                 try ce.bind(self.kernels.embed_rows);
-                try ce.setBytes(&emb_type, 4, 0);
-                try ce.setBytes(&emb_base, 8, 1);
-                try ce.setBytes(&emb_hot, 8, 2);
-                try ce.setBytes(&hot_rows, 8, 3);
-                try ce.setBytes(&row_bytes, 8, 4);
-                try ce.setBytes(&tok_p, 8, 5);
-                try ce.setBytes(&n_embd_i64, 8, 6);
-                try ce.setBytes(&emb_out, 8, 7);
+                try ce.setVal(&emb_type, 0);
+                try ce.setVal(&emb_base, 1);
+                try ce.setVal(&emb_hot, 2);
+                try ce.setVal(&hot_rows, 3);
+                try ce.setVal(&row_bytes, 4);
+                try ce.setVal(&tok_p, 5);
+                try ce.setVal(&n_embd_i64, 6);
+                try ce.setVal(&emb_out, 7);
                 try ce.launch(.{ t_u32, 1, 1 }, .{ 128, 1, 1 });
             }
             try self.encodeNorm1024(ce, self.wptr(self.wo.emb), self.addrs.pre_fc_norm_embedding, self.wptr(self.wo.en), N_EMBD, t);
-            try self.encodeQuantQ81(ce, self.wptr(self.wo.en), self.wptr(self.wo.xq), t_i32 * @as(i32, N_EMBD));
-            try self.encodeQ80Mmvq(ce, self.addrs.fc_embedding, self.wptr(self.wo.xq), self.wptr(self.wo.e2), N_EMBD, N_EMBD, t, false);
+            try self.encodeQuantQ81(ce, self.wptr(self.wo.en), xqe_addr, t_i32 * @as(i32, N_EMBD));
+            try self.encodeQ80Mmvq(ce, self.addrs.fc_embedding, xqe_addr, self.wptr(self.wo.e2), N_EMBD, N_EMBD, t, false);
+            const emb_end: u32 = @intCast(g.cmdCount());
 
-            // 2. Hidden branch: norm<1024> over [t][HC_DIM] -> fc_hidden per stream (chunks of 8 cols)
-            const r_in = if (from_prev_r) self.wptr(self.wo.R) else self.wptr(self.wo.Rin);
-            try self.encodeNorm1024(ce, r_in, self.addrs.pre_fc_norm_hidden, self.wptr(self.wo.hn), HC_DIM, t);
-            var c0: usize = 0;
-            while (c0 < t * HC) : (c0 += 8) {
-                const nc: usize = @min(@as(usize, 8), t * HC - c0);
-                const hn_p = self.wptr(self.wo.hn) + c0 * N_EMBD * 4;
-                const h2_p = self.wptr(self.wo.h2) + c0 * N_EMBD * 4;
-                try self.encodeQuantQ81(ce, hn_p, self.wptr(self.wo.xq), @intCast(nc * N_EMBD));
-                try self.encodeQ80Mmvq(ce, self.addrs.fc_hidden, self.wptr(self.wo.xq), h2_p, N_EMBD, N_EMBD, nc, false);
+            // 2. Hidden branch on Lane 0 (skipped when previous step precomputed `h2` beside its head!).
+            if (!pre_hidden) {
+                try self.encodeRecordHidden(ce, self.wptr(self.wo.Rin), t, self.wptr(self.wo.xq));
+                try lanes.append(self.exec.gpa, .{
+                    .fork_before_cmd = emb_start,
+                    .start_cmd = emb_start,
+                    .end_cmd = emb_end,
+                    .join_before_cmd = @intCast(g.cmdCount()),
+                    .lane = 1,
+                });
             }
 
             // 3. R = h2 + broadcast(e2)
-            {
-                const h2_p = self.wptr(self.wo.h2);
-                const e2_p = self.wptr(self.wo.e2);
-                const r_p = self.wptr(self.wo.R);
-                const n_embd_i64: i64 = N_EMBD;
-                const hc_i32: i32 = HC;
-                try ce.bind(self.kernels.add_streams_broadcast);
-                try ce.setBytes(&h2_p, 8, 0);
-                try ce.setBytes(&e2_p, 8, 1);
-                try ce.setBytes(&r_p, 8, 2);
-                try ce.setBytes(&n_embd_i64, 8, 3);
-                try ce.setBytes(&hc_i32, 4, 4);
-                try ce.launch(.{ (HC_DIM + 255) / 256, t_u32, 1 }, .{ 256, 1, 1 });
-            }
+            try qwen4_cuda.dispatch.encodeAddStreamsBroadcast(
+                ce.enc,
+                self.work_buf.raw,
+                self.wo.total,
+                self.exec.kernels.kgdag.add_streams_broadcast,
+                self.wptr(self.wo.h2),
+                self.wptr(self.wo.e2),
+                self.wptr(self.wo.R),
+                N_EMBD,
+                HC,
+                t_u32,
+            );
 
             // 4. Attention Hyper-Connection Read (Mode::None, Inject = true)
             try self.encodeHcReadNone(
@@ -2001,8 +2088,10 @@ pub const MtpDrafter = struct {
                 self.wptr(self.wo.inj),
             );
 
-            // 5. K/V projections + fused K norm/RoPE/INT8 KV append
+            // 5. K/V projections + fused K norm/RoPE/INT8 KV append.
+            // Run on Lane 1 alongside Q (for chain steps or catch-up deferred into draft-0)!
             try self.encodeQuantQ81(ce, self.wptr(self.wo.mixed), self.wptr(self.wo.xq), t_i32 * @as(i32, N_EMBD));
+            const kv_start: u32 = @intCast(g.cmdCount());
             try self.encodeQ80Mmvq(ce, self.addrs.k_proj, self.wptr(self.wo.xq), self.wptr(self.wo.kcur), N_EMBD, QSA_NKV * QSA_HD, t, false);
             try self.encodeQ80Mmvq(ce, self.addrs.v_proj, self.wptr(self.wo.xq), self.wptr(self.wo.vcur), N_EMBD, QSA_NKV * QSA_HD, t, false);
             {
@@ -2025,19 +2114,27 @@ pub const MtpDrafter = struct {
                 const n_kv: i32 = QSA_NKV;
                 const pg: i32 = QSA_PAGE_SIZE;
                 try ce.bind(self.kernels.qsa_kv_post);
-                try ce.setBytes(&kp, @sizeOf(QsaDecKvPost), 0);
-                try ce.setBytes(&t_i32, 4, 1);
-                try ce.setBytes(&n_kv, 4, 2);
-                try ce.setBytes(&pg, 4, 3);
-                try ce.setBytes(&rope, @sizeOf(RopeArgs), 4);
+                try ce.setVal(&kp, 0);
+                try ce.setVal(&t_i32, 1);
+                try ce.setVal(&n_kv, 2);
+                try ce.setVal(&pg, 3);
+                try ce.setVal(&rope, 4);
                 try ce.launch(.{ t_u32 * @as(u32, QSA_NKV), 1, 1 }, .{ 256, 1, 1 });
             }
+            const kv_end: u32 = @intCast(g.cmdCount());
+            if (!full) {
+                if (kv_defer_out) |out| {
+                    out.* = .{ .fork_before = kv_start, .start = kv_start, .end = kv_end };
+                }
+                return;
+            }
+            pending_kv = .{ .fork_before = kv_start, .start = kv_start, .end = kv_end };
         }
 
         if (!full) return;
 
-        // 6. Query projection (Stream = true) + Q split/norm/RoPE
-        try self.encodeQ80Mmvq(ce, self.addrs.q_proj, self.wptr(self.wo.xq), self.wptr(self.wo.qfull), N_EMBD, QSA_NH * 2 * QSA_HD, 1, true);
+        // 6. Query projection (Stream = true) + Q split/norm/RoPE on Lane 0 (parallel with K/V on Lane 1)
+        try self.encodeQ80Mmvq(ce, self.addrs.q_proj, q_xq_addr, self.wptr(self.wo.qfull), N_EMBD, QSA_NH * 2 * QSA_HD, 1, true);
         {
             const qp: QsaDecQPost = .{
                 .q_full = self.wptr(self.wo.qfull),
@@ -2052,12 +2149,23 @@ pub const MtpDrafter = struct {
             const n_head: i32 = QSA_NH;
             const idx_heads: i32 = ce_mod.QSA_IQ;
             try ce.bind(self.kernels.qsa_q_post);
-            try ce.setBytes(&qp, @sizeOf(QsaDecQPost), 0);
-            try ce.setBytes(&one, 4, 1);
-            try ce.setBytes(&n_head, 4, 2);
-            try ce.setBytes(&idx_heads, 4, 3);
-            try ce.setBytes(&rope, @sizeOf(RopeArgs), 4);
+            try ce.setVal(&qp, 0);
+            try ce.setVal(&one, 1);
+            try ce.setVal(&n_head, 2);
+            try ce.setVal(&idx_heads, 3);
+            try ce.setVal(&rope, 4);
             try ce.launch(.{ QSA_NH, 1, 1 }, .{ 256, 1, 1 });
+        }
+
+        // Join K/V Lane 1 before dense attention reads the updated KV cache.
+        if (pending_kv) |kv| {
+            try lanes.append(self.exec.gpa, .{
+                .fork_before_cmd = kv.fork_before,
+                .start_cmd = kv.start,
+                .end_cmd = kv.end,
+                .join_before_cmd = @intCast(g.cmdCount()),
+                .lane = 1,
+            });
         }
 
         // 7. Dense Draft Attention (`draft_attn_chunk` + `draft_merge`, also gates + quantizes Q8_1 -> `xq`)
@@ -2089,13 +2197,13 @@ pub const MtpDrafter = struct {
                 .rot = 0,
             };
             try ce.bind(self.kernels.draft_attn_chunk);
-            try ce.setBytes(&aa, @sizeOf(AttnArgs), 0);
+            try ce.setVal(&aa, 0);
             try ce.setShared(DRAFT_ATTN_SMEM);
             try ce.launch(.{ @intCast(self.n_draft_chunks), QSA_NKV, 1 }, .{ 256, 1, 1 });
 
             const merge_smem = (2 * self.n_draft_chunks + 8 + QSA_HD) * 4;
             try ce.bind(self.kernels.draft_merge);
-            try ce.setBytes(&aa, @sizeOf(AttnArgs), 0);
+            try ce.setVal(&aa, 0);
             try ce.setShared(merge_smem);
             try ce.launch(.{ QSA_NH, 1, 1 }, .{ 256, 1, 1 });
         }
@@ -2119,102 +2227,8 @@ pub const MtpDrafter = struct {
             self.wptr(self.wo.inj2),
         );
 
-        // 10. Router (bf16 MMVF + native_router top-8 normalized)
-        {
-            const x_p = self.wptr(self.wo.mixed);
-            const y_p = self.wptr(self.wo.logits);
-            const n_in: i32 = N_EMBD;
-            try ce.bind(self.kernels.bf16_mmvf);
-            try ce.setBytes(&x_p, 8, 0);
-            try ce.setBytes(&self.addrs.router, 8, 1);
-            try ce.setBytes(&y_p, 8, 2);
-            try ce.setBytes(&n_in, 4, 3);
-            try ce.launch(.{ N_EXPERT, 1, 1 }, .{ 256, 1, 1 });
-
-            const ids_p = self.wptr(self.wo.ids);
-            const w_p = self.wptr(self.wo.w);
-            try ce.bind(self.kernels.route_top8);
-            try ce.setBytes(&y_p, 8, 0);
-            try ce.setBytes(&ids_p, 8, 1);
-            try ce.setBytes(&w_p, 8, 2);
-            try ce.launch(.{ 1, 1, 1 }, .{ 32, 8, 1 });
-        }
-
-        // 11. Routed Q2_0 Experts (256 resident blobs -> s2_2048 grouped)
-        {
-            const ids_p = self.wptr(self.wo.ids);
-            const k_i32: i32 = K_USED;
-            const blob_i64: i64 = Q2_BLOB_BYTES;
-            const grp_ptr = self.wptr(self.wo.grp_ptr);
-            const grp_start = self.wptr(self.wo.grp_start);
-            const grp_counts = self.wptr(self.wo.grp_counts);
-            const hit_dst = self.wptr(self.wo.hit_dst);
-            const hit_slot = self.wptr(self.wo.hit_slot);
-            try ce.bind(self.kernels.s2_group_resident);
-            try ce.setBytes(&ids_p, 8, 0);
-            try ce.setBytes(&k_i32, 4, 1);
-            try ce.setBytes(&k_i32, 4, 2);
-            try ce.setBytes(&self.experts_base, 8, 3);
-            try ce.setBytes(&blob_i64, 8, 4);
-            try ce.setBytes(&grp_ptr, 8, 5);
-            try ce.setBytes(&grp_start, 8, 6);
-            try ce.setBytes(&grp_counts, 8, 7);
-            try ce.setBytes(&hit_dst, 8, 8);
-            try ce.setBytes(&hit_slot, 8, 9);
-            try ce.launch(.{ 1, 1, 1 }, .{ 128, 1, 1 });
-
-            const mixed_p = self.wptr(self.wo.mixed);
-            const hit_xq = self.wptr(self.wo.hit_xq);
-            const hit_xs = self.wptr(self.wo.hit_xs);
-            const nb_in: i64 = N_EMBD / 32;
-            try ce.bind(self.kernels.quantize_q8_0_scaled);
-            try ce.setBytes(&mixed_p, 8, 0);
-            try ce.setBytes(&hit_xq, 8, 1);
-            try ce.setBytes(&hit_xs, 8, 2);
-            try ce.setBytes(&nb_in, 8, 3);
-            try ce.launch(.{ @intCast((@as(usize, @intCast(nb_in)) * 32 + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
-
-            const hit_gu = self.wptr(self.wo.hit_gu);
-            try ce.bind(self.kernels.s2_gu_grouped);
-            try ce.setBytes(&grp_ptr, 8, 0);
-            try ce.setBytes(&grp_start, 8, 1);
-            try ce.setBytes(&grp_counts, 8, 2);
-            try ce.setBytes(&hit_slot, 8, 3);
-            try ce.setBytes(&hit_xq, 8, 4);
-            try ce.setBytes(&hit_xs, 8, 5);
-            try ce.setBytes(&hit_gu, 8, 6);
-            try ce.setBytes(&k_i32, 4, 7);
-            try ce.launch(.{ (2 * FF_EXP) / 32, K_USED, 1 }, .{ 256, 1, 1 });
-
-            const n_pairs: i64 = K_USED * FF_EXP;
-            try ce.bind(self.kernels.s2_swiglu);
-            try ce.setBytes(&hit_gu, 8, 0);
-            try ce.setBytes(&n_pairs, 8, 1);
-            try ce.launch(.{ (K_USED * FF_EXP + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
-
-            const hit_h_q8 = self.wptr(self.wo.hit_h_q8);
-            const hit_h_scales = self.wptr(self.wo.hit_h_scales);
-            const nb_h: i64 = (K_USED * FF_EXP) / 32;
-            try ce.bind(self.kernels.quantize_q8_0_scaled);
-            try ce.setBytes(&hit_gu, 8, 0);
-            try ce.setBytes(&hit_h_q8, 8, 1);
-            try ce.setBytes(&hit_h_scales, 8, 2);
-            try ce.setBytes(&nb_h, 8, 3);
-            try ce.launch(.{ @intCast((@as(usize, @intCast(nb_h)) * 32 + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
-
-            const parts_p = self.wptr(self.wo.parts);
-            try ce.bind(self.kernels.s2_down_grouped);
-            try ce.setBytes(&grp_ptr, 8, 0);
-            try ce.setBytes(&grp_start, 8, 1);
-            try ce.setBytes(&grp_counts, 8, 2);
-            try ce.setBytes(&hit_dst, 8, 3);
-            try ce.setBytes(&hit_h_q8, 8, 4);
-            try ce.setBytes(&hit_h_scales, 8, 5);
-            try ce.setBytes(&parts_p, 8, 6);
-            try ce.launch(.{ N_EMBD / 64, K_USED, 1 }, .{ 256, 1, 1 });
-        }
-
-        // 12. Shared Q8_0 Expert
+        // 10. Shared Q8_0 Expert on Lane 1 (overlapped with Router + Routed Q2_0 Experts on Lane 0)
+        const sh_start: u32 = @intCast(g.cmdCount());
         {
             const mixed_p = self.wptr(self.wo.mixed);
             const xq_p = self.wptr(self.wo.xq);
@@ -2229,28 +2243,138 @@ pub const MtpDrafter = struct {
 
             const n_ff_i32: i32 = FF_SHARED;
             try ce.bind(self.kernels.swiglu_quantize_q8_1);
-            try ce.setBytes(&sh_gate, 8, 0);
-            try ce.setBytes(&sh_up, 8, 1);
-            try ce.setBytes(&xq_p, 8, 2);
-            try ce.setBytes(&n_ff_i32, 4, 3);
+            try ce.setVal(&sh_gate, 0);
+            try ce.setVal(&sh_up, 1);
+            try ce.setVal(&xq_p, 2);
+            try ce.setVal(&n_ff_i32, 3);
             try ce.launch(.{ (FF_SHARED + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
 
             try self.encodeQ80Mmvq(ce, self.addrs.shexp_down, xq_p, shared_p, FF_SHARED, N_EMBD, 1, false);
 
             const n_in: i32 = N_EMBD;
             try ce.bind(self.kernels.bf16_mmvf);
-            try ce.setBytes(&mixed_p, 8, 0);
-            try ce.setBytes(&self.addrs.shexp_gate_inp, 8, 1);
-            try ce.setBytes(&sh_g, 8, 2);
-            try ce.setBytes(&n_in, 4, 3);
+            try ce.setVal(&mixed_p, 0);
+            try ce.setVal(&self.addrs.shexp_gate_inp, 1);
+            try ce.setVal(&sh_g, 2);
+            try ce.setVal(&n_in, 3);
             try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
 
-            try ce.bind(self.kernels.sigmoid_scale);
-            try ce.setBytes(&shared_p, 8, 0);
-            try ce.setBytes(&sh_g, 8, 1);
-            try ce.setBytes(&n_in, 4, 2);
-            try ce.launch(.{ (N_EMBD + 127) / 128, 1, 1 }, .{ 128, 1, 1 });
+            try qwen4_cuda.dispatch.encodeSigmoidScaleRows(
+                ce.enc,
+                self.work_buf.raw,
+                self.wo.total,
+                self.exec.kernels.kgdag.sigmoid_scale_rows,
+                sh_g,
+                shared_p,
+                N_EMBD,
+                1,
+            );
         }
+        const sh_end: u32 = @intCast(g.cmdCount());
+
+        // 11. Router (bf16 MMVF + native_router top-8 normalized) on Lane 0
+        {
+            const x_p = self.wptr(self.wo.mixed);
+            const y_p = self.wptr(self.wo.logits);
+            const n_in: i32 = N_EMBD;
+            try ce.bind(self.kernels.bf16_mmvf);
+            try ce.setVal(&x_p, 0);
+            try ce.setVal(&self.addrs.router, 1);
+            try ce.setVal(&y_p, 2);
+            try ce.setVal(&n_in, 3);
+            try ce.launch(.{ N_EXPERT, 1, 1 }, .{ 256, 1, 1 });
+
+            const ids_p = self.wptr(self.wo.ids);
+            const w_p = self.wptr(self.wo.w);
+            try ce.bind(self.kernels.route_top8);
+            try ce.setVal(&y_p, 0);
+            try ce.setVal(&ids_p, 1);
+            try ce.setVal(&w_p, 2);
+            try ce.launch(.{ 1, 1, 1 }, .{ 32, 8, 1 });
+        }
+
+        // 12. Routed Q2_0 Experts (256 resident blobs -> s2_2048 grouped) on Lane 0
+        {
+            const ids_p = self.wptr(self.wo.ids);
+            const k_i32: i32 = K_USED;
+            const blob_i64: i64 = Q2_BLOB_BYTES;
+            const grp_ptr = self.wptr(self.wo.grp_ptr);
+            const grp_start = self.wptr(self.wo.grp_start);
+            const grp_counts = self.wptr(self.wo.grp_counts);
+            const hit_dst = self.wptr(self.wo.hit_dst);
+            const hit_slot = self.wptr(self.wo.hit_slot);
+            try ce.bind(self.kernels.s2_group_resident);
+            try ce.setVal(&ids_p, 0);
+            try ce.setVal(&k_i32, 1);
+            try ce.setVal(&k_i32, 2);
+            try ce.setVal(&self.experts_base, 3);
+            try ce.setVal(&blob_i64, 4);
+            try ce.setVal(&grp_ptr, 5);
+            try ce.setVal(&grp_start, 6);
+            try ce.setVal(&grp_counts, 7);
+            try ce.setVal(&hit_dst, 8);
+            try ce.setVal(&hit_slot, 9);
+            try ce.launch(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+
+            const mixed_p = self.wptr(self.wo.mixed);
+            const hit_xq = self.wptr(self.wo.hit_xq);
+            const hit_xs = self.wptr(self.wo.hit_xs);
+            const nb_in: i64 = N_EMBD / 32;
+            try ce.bind(self.kernels.quantize_q8_0_scaled);
+            try ce.setVal(&mixed_p, 0);
+            try ce.setVal(&hit_xq, 1);
+            try ce.setVal(&hit_xs, 2);
+            try ce.setVal(&nb_in, 3);
+            try ce.launch(.{ @intCast((@as(usize, @intCast(nb_in)) * 32 + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+
+            const hit_gu = self.wptr(self.wo.hit_gu);
+            try ce.bind(self.kernels.s2_gu_grouped);
+            try ce.setVal(&grp_ptr, 0);
+            try ce.setVal(&grp_start, 1);
+            try ce.setVal(&grp_counts, 2);
+            try ce.setVal(&hit_slot, 3);
+            try ce.setVal(&hit_xq, 4);
+            try ce.setVal(&hit_xs, 5);
+            try ce.setVal(&hit_gu, 6);
+            try ce.setVal(&k_i32, 7);
+            try ce.launch(.{ (2 * FF_EXP) / 32, K_USED, 1 }, .{ 256, 1, 1 });
+
+            const n_pairs: i64 = K_USED * FF_EXP;
+            try ce.bind(self.kernels.s2_swiglu);
+            try ce.setVal(&hit_gu, 0);
+            try ce.setVal(&n_pairs, 1);
+            try ce.launch(.{ (K_USED * FF_EXP + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+
+            const hit_h_q8 = self.wptr(self.wo.hit_h_q8);
+            const hit_h_scales = self.wptr(self.wo.hit_h_scales);
+            const nb_h: i64 = (K_USED * FF_EXP) / 32;
+            try ce.bind(self.kernels.quantize_q8_0_scaled);
+            try ce.setVal(&hit_gu, 0);
+            try ce.setVal(&hit_h_q8, 1);
+            try ce.setVal(&hit_h_scales, 2);
+            try ce.setVal(&nb_h, 3);
+            try ce.launch(.{ @intCast((@as(usize, @intCast(nb_h)) * 32 + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+
+            const parts_p = self.wptr(self.wo.parts);
+            try ce.bind(self.kernels.s2_down_grouped);
+            try ce.setVal(&grp_ptr, 0);
+            try ce.setVal(&grp_start, 1);
+            try ce.setVal(&grp_counts, 2);
+            try ce.setVal(&hit_dst, 3);
+            try ce.setVal(&hit_h_q8, 4);
+            try ce.setVal(&hit_h_scales, 5);
+            try ce.setVal(&parts_p, 6);
+            try ce.launch(.{ N_EMBD / 64, K_USED, 1 }, .{ 256, 1, 1 });
+        }
+
+        // Join Shared Expert Lane 1 immediately before MoE combine.
+        try lanes.append(self.exec.gpa, .{
+            .fork_before_cmd = sh_start,
+            .start_cmd = sh_start,
+            .end_cmd = sh_end,
+            .join_before_cmd = @intCast(g.cmdCount()),
+            .lane = 1,
+        });
 
         // 13. MoE Combine + Residual Write (`post`)
         {
@@ -2258,18 +2382,31 @@ pub const MtpDrafter = struct {
             const w_p = self.wptr(self.wo.w);
             const shared_p = self.wptr(self.wo.shared);
             const y_p = self.wptr(self.wo.y);
-            const n_embd_i64: i64 = N_EMBD;
-            const k_i32: i32 = K_USED;
-            try ce.bind(self.kernels.moe_combine);
-            try ce.setBytes(&parts_p, 8, 0);
-            try ce.setBytes(&w_p, 8, 1);
-            try ce.setBytes(&shared_p, 8, 2);
-            try ce.setBytes(&y_p, 8, 3);
-            try ce.setBytes(&n_embd_i64, 8, 4);
-            try ce.setBytes(&k_i32, 4, 5);
-            try ce.launch(.{ (N_EMBD + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+            try qwen4_cuda.dispatch.encodeMoeCombine(
+                ce.enc,
+                self.work_buf.raw,
+                self.wo.total,
+                self.exec.kernels.kgdag.moe_combine,
+                parts_p,
+                w_p,
+                shared_p,
+                y_p,
+                N_EMBD,
+                K_USED,
+                1,
+            );
 
             try self.encodeGrPost(ce, self.wptr(self.wo.R), y_p, self.wptr(self.wo.inj2), self.wptr(self.wo.R));
+        }
+
+        // Precompute next chain step's `h2` on Lane 1 concurrently with final mixer + LM head + sampler!
+        if (pre_next) {
+            const nh_start: u32 = @intCast(g.cmdCount());
+            try self.encodeRecordHidden(ce, self.wptr(self.wo.R), 1, self.wptr(self.wo.xq2));
+            const nh_end: u32 = @intCast(g.cmdCount());
+            if (next_hidden_out) |out| {
+                out.* = .{ .fork_before = nh_start, .start = nh_start, .end = nh_end };
+            }
         }
 
         // 14. Final Mixer (Mode::None, Inject = false -> `sample`)
@@ -2295,11 +2432,11 @@ pub const MtpDrafter = struct {
             const n_in: i32 = N_EMBD;
             const one: i32 = 1;
             try ce.bind(self.kernels.w8a8_quantize);
-            try ce.setBytes(&sample_p, 8, 0);
-            try ce.setBytes(&wx_p, 8, 1);
-            try ce.setBytes(&ws_p, 8, 2);
-            try ce.setBytes(&n_in, 4, 3);
-            try ce.setBytes(&one, 4, 4);
+            try ce.setVal(&sample_p, 0);
+            try ce.setVal(&wx_p, 1);
+            try ce.setVal(&ws_p, 2);
+            try ce.setVal(&n_in, 3);
+            try ce.setVal(&one, 4);
             try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
 
             const sub = (self.dvocab_base != 0);
@@ -2315,38 +2452,41 @@ pub const MtpDrafter = struct {
             const per_block_i32: i32 = @intCast(per_block);
 
             try ce.bind(self.kernels.i8p_rows_1);
-            try ce.setBytes(&self.exec.head_addrs.head_codes, 8, 0);
-            try ce.setBytes(&self.exec.head_addrs.head_scales, 8, 1);
-            try ce.setBytes(&wx_p, 8, 2);
-            try ce.setBytes(&ws_p, 8, 3);
-            try ce.setBytes(&logits_p, 8, 4);
-            try ce.setBytes(&nv_i32, 4, 5);
-            try ce.setBytes(&nv_i32, 4, 6);
-            try ce.setBytes(&ids_ptr, 8, 7);
-            try ce.setBytes(&per_block_i32, 4, 8);
-            try ce.setBytes(&null_p, 8, 9);
-            try ce.setBytes(&null_p, 8, 10);
+            try ce.setVal(&self.exec.head_addrs.head_codes, 0);
+            try ce.setVal(&self.exec.head_addrs.head_scales, 1);
+            try ce.setVal(&wx_p, 2);
+            try ce.setVal(&ws_p, 3);
+            try ce.setVal(&logits_p, 4);
+            try ce.setVal(&nv_i32, 5);
+            try ce.setVal(&nv_i32, 6);
+            try ce.setVal(&ids_ptr, 7);
+            try ce.setVal(&per_block_i32, 8);
+            try ce.setVal(&null_p, 9);
+            try ce.setVal(&null_p, 10);
             try ce.launch(.{ @intCast(grid), 1, 1 }, .{ 256, 1, 1 });
 
             if (sub and self.n_xcap > 0) {
                 const ctx_logits = logits_p + self.xbase * 4;
                 const ctx_map = self.dvocab_base + self.xbase * 4;
-                const n_xcap_i32: i32 = @intCast(self.n_xcap);
-                try ce.bind(self.kernels.mask_unmapped);
-                try ce.setBytes(&ctx_logits, 8, 0);
-                try ce.setBytes(&ctx_map, 8, 1);
-                try ce.setBytes(&n_xcap_i32, 4, 2);
-                try ce.launch(.{ @intCast((self.n_xcap + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+                try qwen4_cuda.dispatch.encodeMaskUnmapped(
+                    ce.enc,
+                    self.work_buf.raw,
+                    self.wo.total,
+                    self.exec.kernels.kgdag.mask_unmapped,
+                    ctx_map,
+                    ctx_logits,
+                    @intCast(self.n_xcap),
+                );
             }
 
             const out_ids = self.wptr(self.wo.out_ids);
             const probs = self.wptr(self.wo.probs);
             try ce.bind(self.kernels.sampler_top_prob_cluster);
-            try ce.setBytes(&logits_p, 8, 0);
-            try ce.setBytes(&nv_i32, 4, 1);
-            try ce.setBytes(&ids_ptr, 8, 2);
-            try ce.setBytes(&out_ids, 8, 3);
-            try ce.setBytes(&probs, 8, 4);
+            try ce.setVal(&logits_p, 0);
+            try ce.setVal(&nv_i32, 1);
+            try ce.setVal(&ids_ptr, 2);
+            try ce.setVal(&out_ids, 3);
+            try ce.setVal(&probs, 4);
             try ce.launch(.{ 8, 1, 1 }, .{ 1024, 1, 1 });
         }
     }
@@ -2354,44 +2494,46 @@ pub const MtpDrafter = struct {
     // ------------------------------------------------------------------------
     // Kernel Launch Helpers
     // ------------------------------------------------------------------------
-    fn encodeNorm1024(self: *const MtpDrafter, ce: CudaEnc, x: u64, gamma: u64, out: u64, n_cols: usize, n_rows: usize) qs.Error!void {
+    fn encodeNorm1024(self: *const MtpDrafter, ce: MtpEnc, x: u64, gamma: u64, out: u64, n_cols: usize, n_rows: usize) qs.Error!void {
         const cols_i32: i32 = @intCast(n_cols);
         const eps: f32 = RMS_EPS;
         try ce.bind(self.kernels.norm_1024);
-        try ce.setBytes(&x, 8, 0);
-        try ce.setBytes(&gamma, 8, 1);
-        try ce.setBytes(&out, 8, 2);
-        try ce.setBytes(&cols_i32, 4, 3);
-        try ce.setBytes(&eps, 4, 4);
+        try ce.setVal(&x, 0);
+        try ce.setVal(&gamma, 1);
+        try ce.setVal(&out, 2);
+        try ce.setVal(&cols_i32, 3);
+        try ce.setVal(&eps, 4);
         try ce.launch(.{ @intCast(n_rows), 1, 1 }, .{ 1024, 1, 1 });
     }
 
-    fn encodeGrPost(self: *const MtpDrafter, ce: CudaEnc, r_in: u64, bo: u64, inj: u64, r_out: u64) qs.Error!void {
-        const n_embd_i32: i32 = N_EMBD;
-        const hc_i32: i32 = HC;
+    fn encodeGrPost(self: *const MtpDrafter, ce: MtpEnc, r_in: u64, bo: u64, inj: u64, r_out: u64) qs.Error!void {
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-        try ce.bind(self.kernels.gr_post);
-        try ce.setBytes(&r_in, 8, 0);
-        try ce.setBytes(&bo, 8, 1);
-        try ce.setBytes(&inj, 8, 2);
-        try ce.setBytes(&r_out, 8, 3);
-        try ce.setBytes(&n_embd_i32, 4, 4);
-        try ce.setBytes(&hc_i32, 4, 5);
-        try ce.setBytes(&inv_hc, 4, 6);
-        try ce.launch(.{ (HC_DIM + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        try qwen4_cuda.dispatch.encodeGrPost(
+            ce.enc,
+            self.work_buf.raw,
+            self.wo.total,
+            self.exec.kernels.kgdag.gr_post,
+            inj,
+            r_in,
+            bo,
+            r_out,
+            inv_hc,
+            N_EMBD,
+            HC,
+        );
     }
 
-    fn encodeQuantQ81(self: *const MtpDrafter, ce: CudaEnc, x_p: u64, y_p: u64, n_total: i32) qs.Error!void {
+    fn encodeQuantQ81(self: *const MtpDrafter, ce: MtpEnc, x_p: u64, y_p: u64, n_total: i32) qs.Error!void {
         try ce.bind(self.kernels.quantize_q8_1);
-        try ce.setBytes(&x_p, 8, 0);
-        try ce.setBytes(&y_p, 8, 1);
-        try ce.setBytes(&n_total, 4, 2);
+        try ce.setVal(&x_p, 0);
+        try ce.setVal(&y_p, 1);
+        try ce.setVal(&n_total, 2);
         try ce.launch(.{ @intCast(@divTrunc(n_total + 255, 256)), 1, 1 }, .{ 256, 1, 1 });
     }
 
     fn encodeQ80Mmvq(
         self: *const MtpDrafter,
-        ce: CudaEnc,
+        ce: MtpEnc,
         w_p: u64,
         x_p: u64,
         y_p: u64,
@@ -2407,11 +2549,11 @@ pub const MtpDrafter = struct {
             const pipe = if (small_k) self.kernels.q80_1_small else if (stream_w) self.kernels.q80_1_stream else self.kernels.q80_1_big;
             const grid_x: u32 = @intCast(if (small_k) (n_out + 3) / 4 else n_out);
             try ce.bind(pipe);
-            try ce.setBytes(&w_p, 8, 0);
-            try ce.setBytes(&x_p, 8, 1);
-            try ce.setBytes(&y_p, 8, 2);
-            try ce.setBytes(&n_in_i32, 4, 3);
-            try ce.setBytes(&n_out_i32, 4, 4);
+            try ce.setVal(&w_p, 0);
+            try ce.setVal(&x_p, 1);
+            try ce.setVal(&y_p, 2);
+            try ce.setVal(&n_in_i32, 3);
+            try ce.setVal(&n_out_i32, 4);
             try ce.launch(.{ grid_x, 1, 1 }, .{ 32, 4, 1 });
         } else if (ncols <= 6) {
             const pipe = switch (ncols) {
@@ -2423,28 +2565,28 @@ pub const MtpDrafter = struct {
                 else => unreachable,
             };
             try ce.bind(pipe);
-            try ce.setBytes(&w_p, 8, 0);
-            try ce.setBytes(&x_p, 8, 1);
-            try ce.setBytes(&y_p, 8, 2);
-            try ce.setBytes(&n_in_i32, 4, 3);
-            try ce.setBytes(&n_out_i32, 4, 4);
+            try ce.setVal(&w_p, 0);
+            try ce.setVal(&x_p, 1);
+            try ce.setVal(&y_p, 2);
+            try ce.setVal(&n_in_i32, 3);
+            try ce.setVal(&n_out_i32, 4);
             try ce.launch(.{ @intCast(n_out), 1, 1 }, .{ 32, 4, 1 });
         } else {
             const ncols_i32: i32 = @intCast(ncols);
             try ce.bind(self.kernels.q80_mma);
-            try ce.setBytes(&w_p, 8, 0);
-            try ce.setBytes(&x_p, 8, 1);
-            try ce.setBytes(&y_p, 8, 2);
-            try ce.setBytes(&n_in_i32, 4, 3);
-            try ce.setBytes(&n_out_i32, 4, 4);
-            try ce.setBytes(&ncols_i32, 4, 5);
+            try ce.setVal(&w_p, 0);
+            try ce.setVal(&x_p, 1);
+            try ce.setVal(&y_p, 2);
+            try ce.setVal(&n_in_i32, 3);
+            try ce.setVal(&n_out_i32, 4);
+            try ce.setVal(&ncols_i32, 5);
             try ce.launch(.{ @intCast((n_out + 15) / 16), 1, 1 }, .{ 256, 1, 1 });
         }
     }
 
     fn encodeHcReadNone(
         self: *const MtpDrafter,
-        ce: CudaEnc,
+        ce: MtpEnc,
         t: usize,
         r_p: u64,
         w_norm: u64,
@@ -2474,38 +2616,38 @@ pub const MtpDrafter = struct {
             const down_pipe = if (t == 1) (if (has_inj) self.kernels.hc_down1_inj else self.kernels.hc_down1_noinj) else self.kernels.hc_down2_inj;
             const down_smem: usize = 8 * HC_DIM + t * HC_DIM;
             try ce.bind(down_pipe);
-            try ce.setBytes(&inputs, @sizeOf(HcInputs), 0);
-            try ce.setBytes(&down_codes, 8, 1);
-            try ce.setBytes(&down_scales, 8, 2);
-            try ce.setBytes(&inject_w, 8, 3);
-            try ce.setBytes(&staged, 8, 4);
-            try ce.setBytes(&norm_p, 8, 5);
-            try ce.setBytes(&partials_p, 8, 6);
-            try ce.setBytes(&inject_out, 8, 7);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&down_codes, 1);
+            try ce.setVal(&down_scales, 2);
+            try ce.setVal(&inject_w, 3);
+            try ce.setVal(&staged, 4);
+            try ce.setVal(&norm_p, 5);
+            try ce.setVal(&partials_p, 6);
+            try ce.setVal(&inject_out, 7);
             try ce.setShared(down_smem);
             try ce.launch(.{ 32, 1, 1 }, .{ 1024, 1, 1 });
 
             const null_p: u64 = 0;
             const up_out: UpOutput = .{ .z = norm_p, .x = mixed_out, .columns = t_i32 };
             try ce.bind(self.kernels.hc_up_latent);
-            try ce.setBytes(&null_p, 8, 0);
-            try ce.setBytes(&null_p, 8, 1);
-            try ce.setBytes(&up_codes, 8, 2);
-            try ce.setBytes(&up_scales, 8, 3);
-            try ce.setBytes(&up_out, @sizeOf(UpOutput), 4);
-            try ce.setBytes(&partials_p, 8, 5);
-            try ce.setBytes(&staged, 8, 6);
-            try ce.setBytes(&inputs.R_out, 8, 7);
+            try ce.setVal(&null_p, 0);
+            try ce.setVal(&null_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
+            try ce.setVal(&partials_p, 5);
+            try ce.setVal(&staged, 6);
+            try ce.setVal(&inputs.R_out, 7);
             try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
         } else {
             const codes_p = self.wptr(self.wo.hc_codes);
             const controls_p = self.wptr(self.wo.hc_controls);
             try ce.bind(self.kernels.hc_enc_inj);
-            try ce.setBytes(&inputs, @sizeOf(HcInputs), 0);
-            try ce.setBytes(&inject_w, 8, 1);
-            try ce.setBytes(&codes_p, 8, 2);
-            try ce.setBytes(&controls_p, 8, 3);
-            try ce.setBytes(&norm_p, 8, 4);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&inject_w, 1);
+            try ce.setVal(&codes_p, 2);
+            try ce.setVal(&controls_p, 3);
+            try ce.setVal(&norm_p, 4);
             try ce.launch(.{ t_u32 * @as(u32, HC), 1, 1 }, .{ 256, 1, 1 });
 
             const hc_fp8_base = try cuda.bufferDeviceAddress(self.exec.hc_fp8_buf);
@@ -2538,35 +2680,35 @@ pub const MtpDrafter = struct {
                 ),
             };
             try ce.bind(self.kernels.hc_down_small);
-            try ce.setBytes(&maps, @sizeOf(Fp8TmaDescriptors), 0);
-            try ce.setBytes(&partials_p, 8, 1);
-            try ce.setBytes(&t_i32, 4, 2);
+            try ce.setVal(&maps, 0);
+            try ce.setVal(&partials_p, 1);
+            try ce.setVal(&t_i32, 2);
             try ce.setShared(16448);
             try ce.launch(.{ 256, 1, 1 }, .{ 64, 1, 1 });
 
             const ctrl_elems: usize = t * 16 * 5;
             const uscales_p = controls_p + ctrl_elems * 4;
             try ce.bind(self.kernels.hc_finish_inj);
-            try ce.setBytes(&partials_p, 8, 0);
-            try ce.setBytes(&down_scales, 8, 1);
-            try ce.setBytes(&controls_p, 8, 2);
-            try ce.setBytes(&codes_p, 8, 3);
-            try ce.setBytes(&uscales_p, 8, 4);
-            try ce.setBytes(&inject_out, 8, 5);
-            try ce.setBytes(&t_i32, 4, 6);
+            try ce.setVal(&partials_p, 0);
+            try ce.setVal(&down_scales, 1);
+            try ce.setVal(&controls_p, 2);
+            try ce.setVal(&codes_p, 3);
+            try ce.setVal(&uscales_p, 4);
+            try ce.setVal(&inject_out, 5);
+            try ce.setVal(&t_i32, 6);
             try ce.launch(.{ 1, t_u32, 1 }, .{ 256, 1, 1 });
 
             const null_p: u64 = 0;
             const up_out: UpOutput = .{ .z = norm_p, .x = mixed_out, .columns = t_i32 };
             try ce.bind(self.kernels.hc_up_enc);
-            try ce.setBytes(&codes_p, 8, 0);
-            try ce.setBytes(&uscales_p, 8, 1);
-            try ce.setBytes(&up_codes, 8, 2);
-            try ce.setBytes(&up_scales, 8, 3);
-            try ce.setBytes(&up_out, @sizeOf(UpOutput), 4);
-            try ce.setBytes(&null_p, 8, 5);
-            try ce.setBytes(&null_p, 8, 6);
-            try ce.setBytes(&null_p, 8, 7);
+            try ce.setVal(&codes_p, 0);
+            try ce.setVal(&uscales_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
+            try ce.setVal(&null_p, 5);
+            try ce.setVal(&null_p, 6);
+            try ce.setVal(&null_p, 7);
             try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
         }
     }

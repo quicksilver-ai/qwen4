@@ -11,6 +11,7 @@ const testing = std.testing;
 
 /// The kernel files that build.zig compiles.
 const MODEL_KERNEL_UNITS = @import("kernel_units").kernel_units;
+const CUDA_KERNEL_UNITS = @import("kernel_units").cuda_kernel_units;
 
 fn auditCoresInSource(src: []const u8) !usize {
     var count: usize = 0;
@@ -66,6 +67,22 @@ test "qwen4_model: 100% of model kernel cores invoke real Binding:: hooks and ha
     }
     // A lower limit, so that an empty list fails. A new kernel does not have to change it.
     try testing.expect(total_cores >= 33);
+}
+
+test "qwen4_cuda: 100% of CUDA KGDAG cores invoke real Binding:: hooks and have zero MLX references" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    var total_cores: usize = 0;
+    for (CUDA_KERNEL_UNITS) |rel| {
+        const bytes = try cwd.readFileAlloc(io, rel, testing.allocator, .limited(2 * 1024 * 1024));
+        defer testing.allocator.free(bytes);
+        try testing.expect(std.mem.indexOf(u8, bytes, "mlx/") == null);
+        try testing.expect(std.mem.indexOf(u8, bytes, "mlx_array") == null);
+        const n = try auditCoresInSource(bytes);
+        try testing.expect(n > 0);
+        total_cores += n;
+    }
+    try testing.expect(total_cores >= 7);
 }
 
 test "qwen4_model: red-first mutant catches stub core omitting Binding::" {

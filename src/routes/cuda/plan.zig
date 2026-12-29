@@ -14,7 +14,7 @@ const memory_plan = @import("../../memory_plan.zig");
 const types = @import("../types.zig");
 const qwen4_cuda = @import("qwen4_cuda");
 
-pub const MAX_PREFILL_CHUNK: u32 = 4096;
+pub const MAX_PREFILL_CHUNK: u32 = 2560;
 pub const MAX_DECODE_BATCH: u32 = 8;
 pub const MAX_CONCURRENT_SLOTS: u32 = 1;
 pub const EMB_HOT_ROWS: u32 = 8192;

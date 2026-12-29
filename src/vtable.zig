@@ -3447,7 +3447,7 @@ test "vtable: supportsPromptLogprobs and prefillAllLogitsSlice fail closed witho
     try testing.expectEqual(Verdict.Code.failed, v_empty.code);
 }
 
-test "vtable: cuda_basalt clamps prefill_chunk to 4096, refuses max_concurrent > 1, and isolates Top-K predicates" {
+test "vtable: cuda_basalt clamps prefill_chunk to MAX_PREFILL_CHUNK, refuses max_concurrent > 1, and isolates Top-K predicates" {
     const testing = std.testing;
     const cuda_cfg =
         \\{"model_type":"qwen4_moe","cuda_basalt":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
@@ -3462,7 +3462,7 @@ test "vtable: cuda_basalt clamps prefill_chunk to 4096, refuses max_concurrent >
     var dummy_ctx: u8 = 0;
     const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
 
-    // 1. cOpen clamps advertised prefill_chunk to 4096 for cuda_basalt.
+    // 1. cOpen clamps advertised prefill_chunk to routes_mod.cuda.MAX_PREFILL_CHUNK for cuda_basalt.
     const oa: Open = .{
         .model_dir = Str.of(""),
         .model_type = Str.of("qwen4_moe"),
@@ -3480,7 +3480,7 @@ test "vtable: cuda_basalt clamps prefill_chunk to 4096, refuses max_concurrent >
     const mh = vt.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
     defer vt.close.?(mh);
     try testing.expect(verdict.isOk());
-    try testing.expectEqual(@as(u32, 4096), info.prefill_chunk_size);
+    try testing.expectEqual(routes_mod.cuda.MAX_PREFILL_CHUNK, info.prefill_chunk_size);
     try testing.expect(!supportsGpuTopK(mh));
     try testing.expect(!supportsGpuTopKFor(true, false, .cuda_basalt));
     try testing.expect(!supportsGpuTopKTreeFor(true, false, .cuda_basalt));

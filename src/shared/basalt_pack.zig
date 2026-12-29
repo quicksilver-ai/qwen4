@@ -492,29 +492,13 @@ test "basalt_pack: broken and foreign packs are refused with a reason" {
 
 // Set QWEN4_BASALT_PACK to check a real pack.
 test "basalt_pack: the published Qwen4 35B pack has every tensor of its 40 layers" {
+    const pack_fs = @import("pack_fs.zig");
     const path = std.c.getenv("QWEN4_BASALT_PACK") orelse return error.SkipZigTest;
-    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
-    try std.testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
-    const File = struct {
-        fd: c_int,
-        len: u64,
-        fn size(f: @This()) u64 {
-            return f.len;
-        }
-        fn readAt(f: @This(), offset: u64, dst: []u8) !void {
-            var done: usize = 0;
-            while (done < dst.len) {
-                const n = std.c.pread(f.fd, dst[done..].ptr, dst.len - done, @intCast(offset + done));
-                if (n <= 0) return error.EndOfStream;
-                done += @intCast(n);
-            }
-        }
-    };
-    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    var f = try pack_fs.openOperatorFile(std.testing.allocator, std.mem.span(path));
+    defer f.close();
     var why: Why = .{};
     errdefer std.debug.print("{s}\n", .{why.message()});
-    var pack = try Pack.open(std.testing.allocator, File{ .fd = fd, .len = @intCast(end) }, &why);
+    var pack = try Pack.open(std.testing.allocator, f, &why);
     defer pack.deinit();
     try std.testing.expectEqual(@as(usize, 40), pack.experts.len);
     try std.testing.expectEqual(@as(u32, 256), pack.experts_per_layer);

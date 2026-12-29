@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const qwen4_cuda = @import("qwen4_cuda");
 const cuda = qs.backend.cuda;
 const ce_mod = @import("cuda_executor.zig");
 const basalt_cubin = @import("shared/basalt_cubin.zig");
@@ -44,7 +45,7 @@ const QSA_STEP_COUNT = ce_mod.QSA_STEP_COUNT;
 const NATIVE_TYPE_Q8_0 = ce_mod.NATIVE_TYPE_Q8_0;
 const Q8_0_ROW_BYTES_2048 = ce_mod.Q8_0_ROW_BYTES_2048;
 
-pub const CHUNK_MAX: usize = 4096;
+pub const CHUNK_MAX: usize = 2560;
 const FP4_MAX_EXPERTS: usize = 16;
 const FP4_TILE_TOKENS: usize = 64;
 const FP4_K_TILE: usize = 128;
@@ -75,6 +76,7 @@ const PART_FAN: usize = 16;
 // ============================================================================
 
 const HcCombine = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     Dm: u64 = 0,
     slot: u64 = 0,
     w: u64 = 0,
@@ -85,6 +87,7 @@ const HcCombine = extern struct {
 };
 
 const ThinSegs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     W: [3]u64 = @splat(0),
     Y: [3]u64 = @splat(0),
     N: [3]i32 = @splat(0),
@@ -96,10 +99,12 @@ const ThinSegs = extern struct {
 };
 
 const TmaDesc64 = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     w: [16]u64 align(64) = @splat(0),
 };
 
 const I8Seg = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     scale: u64 = 0,
     dst: u64 = 0,
     ld: i64 = 0,
@@ -112,6 +117,7 @@ const I8Seg = extern struct {
 };
 
 const I8Args = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     tm: [1 + I8_MAX_SEGMENTS]TmaDesc64 = @splat(.{}),
     seg: [I8_MAX_SEGMENTS]I8Seg = @splat(.{}),
     a_scale: u64 = 0,
@@ -134,11 +140,13 @@ const I8Args = extern struct {
 };
 
 const Fp8TmaDescriptors = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     activation: TmaDesc64 = .{},
     weight: TmaDesc64 = .{},
 };
 
 const Fp8A8Operands = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     x: u64 = 0,
     x_scales: u64 = 0,
     codes: u64 = 0,
@@ -150,18 +158,21 @@ const Fp8A8Operands = extern struct {
 };
 
 const LinearF32Output = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     data: u64 = 0,
     rows: i32 = 0,
     _pad0: i32 = 0,
 };
 
 const Fp8TmaSplitKPlan = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     full_tiles: i32 = 0,
     tail_tiles: i32 = 0,
     split_ctas: i32 = 0,
 };
 
 const RowQ = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     codes: u64 = 0,
     scales: u64 = 0,
     count: u64 = 0,
@@ -169,6 +180,7 @@ const RowQ = extern struct {
 };
 
 pub const RopeTab = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     cos: u64 = 0,
     sin: u64 = 0,
     n_pos: i32 = 0,
@@ -176,6 +188,7 @@ pub const RopeTab = extern struct {
 };
 
 const FusedTables = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     cnt: u64 = 0,
     off: u64 = 0,
     fill: u64 = 0,
@@ -184,6 +197,7 @@ const FusedTables = extern struct {
 };
 
 const Fp4GemmArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     blob: [FP4_MAX_EXPERTS]u64 = @splat(0),
     w_off: u64 = 0,
     w_cols: i32 = 0,
@@ -422,7 +436,9 @@ const CUDA_PREFILL_CONTRACT: qs.op_contract.OpContract(PrefillArg, PrefillRoute,
     .dims = validatePrefillDims,
 };
 
-fn mintPrefillTicket(raw_buf: *anyopaque, byte_len: usize) qs.Error!qs.op_contract.DispatchTicket {
+const PrefillEnc = ce_mod.CudaEnc(PrefillRoute);
+
+fn validatePrefillContract(raw_buf: *anyopaque, byte_len: usize) qs.Error!qs.op_contract.Validated(PrefillRoute, void) {
     if (byte_len == 0 or byte_len > std.math.maxInt(i64)) return qs.Error.InvalidShape;
     const facts: qs.op_contract.Facts(PrefillArg) = .init(.{
         .work = .{
@@ -434,9 +450,8 @@ fn mintPrefillTicket(raw_buf: *anyopaque, byte_len: usize) qs.Error!qs.op_contra
             .byte_offset = 0,
         },
     });
-    const validated = qs.op_contract.validate(&CUDA_PREFILL_CONTRACT, .cuda, &facts, .{ .bytes = byte_len }) catch
+    return qs.op_contract.validate(&CUDA_PREFILL_CONTRACT, .cuda, &facts, .{ .bytes = byte_len }) catch
         return qs.Error.InvalidShape;
-    return validated.ticket();
 }
 
 // ============================================================================
@@ -945,7 +960,7 @@ pub const PrefillState = struct {
     fn encodeFp8Down(
         self: *const PrefillState,
         exec: *ce_mod.CudaExecutor,
-        ce: ce_mod.CudaEnc,
+        ce: PrefillEnc,
         w_codes: u64,
         w_scales: u64,
         T: usize,
@@ -991,21 +1006,21 @@ pub const PrefillState = struct {
 
         try ce.bind(pipe);
         try ce.setShared(smem);
-        try ce.setBytes(&desc, @sizeOf(Fp8TmaDescriptors), 0);
-        try ce.setBytes(&ops, @sizeOf(Fp8A8Operands), 1);
-        try ce.setBytes(&out, @sizeOf(LinearF32Output), 2);
-        try ce.setBytes(&dummy, 1, 3);
-        try ce.setBytes(&dummy, 1, 4);
-        try ce.setBytes(&tok_off, 4, 5);
-        try ce.setBytes(&count, 4, 6);
-        try ce.setBytes(&plan, @sizeOf(Fp8TmaSplitKPlan), 7);
-        try ce.setBytes(&partials, 8, 8);
+        try ce.setVal(&desc, 0);
+        try ce.setVal(&ops, 1);
+        try ce.setVal(&out, 2);
+        try ce.setVal(&dummy, 3);
+        try ce.setVal(&dummy, 4);
+        try ce.setVal(&tok_off, 5);
+        try ce.setVal(&count, 6);
+        try ce.setVal(&plan, 7);
+        try ce.setVal(&partials, 8);
         try ce.launch(.{ @intCast((rows / br) * ((T + bt - 1) / bt)), 1, 1 }, .{ threads, 1, 1 });
     }
 
     fn encodeGrUpMix(
         self: *const PrefillState,
-        ce: ce_mod.CudaEnc,
+        ce: PrefillEnc,
         w_up_codes: u64,
         w_up_scales: u64,
         w_norm: u64,
@@ -1018,10 +1033,10 @@ pub const PrefillState = struct {
         const T_i64: i64 = @intCast(T);
 
         try ce.bind(self.kernels.gr_silu_q);
-        try ce.setBytes(&lo_addr, 8, 0);
-        try ce.setBytes(&lq_addr, 8, 1);
-        try ce.setBytes(&ls_addr, 8, 2);
-        try ce.setBytes(&T_i64, 8, 3);
+        try ce.setVal(&lo_addr, 0);
+        try ce.setVal(&lq_addr, 1);
+        try ce.setVal(&ls_addr, 2);
+        try ce.setVal(&T_i64, 3);
         try ce.launch(.{ @intCast((T + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
 
         const r_addr = self.ptr(self.o.R);
@@ -1031,23 +1046,23 @@ pub const PrefillState = struct {
 
         try ce.bind(self.kernels.gr_up_mix_q);
         try ce.setShared(UM_SMEM);
-        try ce.setBytes(&lq_addr, 8, 0);
-        try ce.setBytes(&ls_addr, 8, 1);
-        try ce.setBytes(&w_up_codes, 8, 2);
-        try ce.setBytes(&w_up_scales, 8, 3);
-        try ce.setBytes(&r_addr, 8, 4);
-        try ce.setBytes(&grs_addr, 8, 5);
-        try ce.setBytes(&w_norm, 8, 6);
-        try ce.setBytes(&mixed32, 8, 7);
-        try ce.setBytes(&mixed_bf, 8, 8);
-        try ce.setBytes(&mixed_h, 8, 9);
-        try ce.setBytes(&T_i64, 8, 10);
+        try ce.setVal(&lq_addr, 0);
+        try ce.setVal(&ls_addr, 1);
+        try ce.setVal(&w_up_codes, 2);
+        try ce.setVal(&w_up_scales, 3);
+        try ce.setVal(&r_addr, 4);
+        try ce.setVal(&grs_addr, 5);
+        try ce.setVal(&w_norm, 6);
+        try ce.setVal(&mixed32, 7);
+        try ce.setVal(&mixed_bf, 8);
+        try ce.setVal(&mixed_h, 9);
+        try ce.setVal(&T_i64, 10);
         try ce.launch(.{ @intCast(N_EMBD / 32), @intCast((T + 127) / 128), 1 }, .{ 256, 1, 1 });
     }
 
     fn encodeHcRead(
         self: *const PrefillState,
-        ce: ce_mod.CudaEnc,
+        ce: PrefillEnc,
         write_prev: bool,
         w_norm: u64,
         w_inj: u64,
@@ -1064,30 +1079,30 @@ pub const PrefillState = struct {
         const cb: HcCombine = .{};
 
         try ce.bind(if (write_prev) self.kernels.hc_read_wr else self.kernels.hc_read_nowr);
-        try ce.setBytes(&r_addr, 8, 0);
-        try ce.setBytes(&bo_addr, 8, 1);
-        try ce.setBytes(&inj_addr, 8, 2);
-        try ce.setBytes(&w_norm, 8, 3);
-        try ce.setBytes(&w_inj, 8, 4);
-        try ce.setBytes(&eps, 4, 5);
-        try ce.setBytes(&grs_addr, 8, 6);
-        try ce.setBytes(&xn16, 8, 7);
-        try ce.setBytes(&xq_addr, 8, 8);
-        try ce.setBytes(&xs_addr, 8, 9);
-        try ce.setBytes(&cb, @sizeOf(HcCombine), 10);
+        try ce.setVal(&r_addr, 0);
+        try ce.setVal(&bo_addr, 1);
+        try ce.setVal(&inj_addr, 2);
+        try ce.setVal(&w_norm, 3);
+        try ce.setVal(&w_inj, 4);
+        try ce.setVal(&eps, 5);
+        try ce.setVal(&grs_addr, 6);
+        try ce.setVal(&xn16, 7);
+        try ce.setVal(&xq_addr, 8);
+        try ce.setVal(&xs_addr, 9);
+        try ce.setVal(&cb, 10);
         try ce.launch(.{ @intCast(T), 1, 1 }, .{ 1024, 1, 1 });
     }
 
-    fn encodeI8QuantF16(self: *const PrefillState, ce: ce_mod.CudaEnc, x_addr: u64, T: usize, cols: usize) !void {
+    fn encodeI8QuantF16(self: *const PrefillState, ce: PrefillEnc, x_addr: u64, T: usize, cols: usize) !void {
         const cols_i64: i64 = @intCast(cols);
         const codes_addr = self.ptr(self.o.i8_plane);
         const scales_addr = self.planeScales(T, cols);
         try ce.bind(self.kernels.i8_quant_f16);
-        try ce.setBytes(&x_addr, 8, 0);
-        try ce.setBytes(&cols_i64, 8, 1);
-        try ce.setBytes(&cols_i64, 8, 2);
-        try ce.setBytes(&codes_addr, 8, 3);
-        try ce.setBytes(&scales_addr, 8, 4);
+        try ce.setVal(&x_addr, 0);
+        try ce.setVal(&cols_i64, 1);
+        try ce.setVal(&cols_i64, 2);
+        try ce.setVal(&codes_addr, 3);
+        try ce.setVal(&scales_addr, 4);
         try ce.launch(.{ @intCast(T), 1, 1 }, .{ 256, 1, 1 });
     }
 
@@ -1101,7 +1116,7 @@ pub const PrefillState = struct {
     fn encodeI8Gemm(
         self: *const PrefillState,
         exec: *ce_mod.CudaExecutor,
-        ce: ce_mod.CudaEnc,
+        ce: PrefillEnc,
         segs: []const I8SegmentSpec,
         w_cols: usize,
         T: usize,
@@ -1138,9 +1153,9 @@ pub const PrefillState = struct {
                 self.kernels.i8_gemv_8;
             const k_i64: i64 = @intCast(w_cols);
             try ce.bind(pipe);
-            try ce.setBytes(&p, @sizeOf(I8Args), 0);
-            try ce.setBytes(&act_addr, 8, 1);
-            try ce.setBytes(&k_i64, 8, 2);
+            try ce.setVal(&p, 0);
+            try ce.setVal(&act_addr, 1);
+            try ce.setVal(&k_i64, 2);
             try ce.launch(.{ @intCast((total_rows + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
             return;
         }
@@ -1224,13 +1239,13 @@ pub const PrefillState = struct {
         const grid_x: u32 = if (persist) @intCast(@min(p.tiles, self.sms)) else @intCast(p.tiles);
         try ce.bind(pipe);
         try ce.setShared(smem);
-        try ce.setBytes(&p, @sizeOf(I8Args), 0);
+        try ce.setVal(&p, 0);
         try ce.launch(.{ grid_x, 1, 1 }, .{ nt, 1, 1 });
     }
 
     fn encodeThinBf16(
         self: *const PrefillState,
-        ce: ce_mod.CudaEnc,
+        ce: PrefillEnc,
         x_addr: u64,
         W: []const u64,
         Y: []const u64,
@@ -1257,15 +1272,15 @@ pub const PrefillState = struct {
         const beta: f32 = 0.0;
         try ce.bind(self.kernels.thin_bf16);
         try ce.setShared(THIN_SMEM);
-        try ce.setBytes(&x_addr, 8, 0);
-        try ce.setBytes(&sg, @sizeOf(ThinSegs), 1);
-        try ce.setBytes(&T_i32, 4, 2);
-        try ce.setBytes(&K_i32, 4, 3);
-        try ce.setBytes(&beta, 4, 4);
+        try ce.setVal(&x_addr, 0);
+        try ce.setVal(&sg, 1);
+        try ce.setVal(&T_i32, 2);
+        try ce.setVal(&K_i32, 3);
+        try ce.setVal(&beta, 4);
         try ce.launch(.{ @intCast(tile_acc), @intCast((T + 63) / 64), 1 }, .{ 128, 1, 1 });
     }
 
-    fn encodeRWiden(self: *const PrefillState, ce: ce_mod.CudaEnc, n: usize) !void {
+    fn encodeRWiden(self: *const PrefillState, ce: PrefillEnc, n: usize) !void {
         const r_addr = self.ptr(self.o.R);
         try ce.bind(self.kernels.r_widen);
         var b: usize = n;
@@ -1273,43 +1288,43 @@ pub const PrefillState = struct {
             const half = (b + 1) / 2;
             const a_i64: i64 = @intCast(half);
             const b_i64: i64 = @intCast(b);
-            try ce.setBytes(&r_addr, 8, 0);
-            try ce.setBytes(&a_i64, 8, 1);
-            try ce.setBytes(&b_i64, 8, 2);
+            try ce.setVal(&r_addr, 0);
+            try ce.setVal(&a_i64, 1);
+            try ce.setVal(&b_i64, 2);
             try ce.launch(.{ @intCast((b - half + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
             b = half;
         }
         const z0: i64 = 0;
         const z1: i64 = 1;
-        try ce.setBytes(&r_addr, 8, 0);
-        try ce.setBytes(&z0, 8, 1);
-        try ce.setBytes(&z1, 8, 2);
+        try ce.setVal(&r_addr, 0);
+        try ce.setVal(&z0, 1);
+        try ce.setVal(&z1, 2);
         try ce.launch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
     }
 
-    fn encodeRNarrow(self: *const PrefillState, ce: ce_mod.CudaEnc, n: usize) !void {
+    fn encodeRNarrow(self: *const PrefillState, ce: PrefillEnc, n: usize) !void {
         const r_addr = self.ptr(self.o.R);
         try ce.bind(self.kernels.r_narrow);
         const z0: i64 = 0;
         const z1: i64 = 1;
-        try ce.setBytes(&r_addr, 8, 0);
-        try ce.setBytes(&z0, 8, 1);
-        try ce.setBytes(&z1, 8, 2);
+        try ce.setVal(&r_addr, 0);
+        try ce.setVal(&z0, 1);
+        try ce.setVal(&z1, 2);
         try ce.launch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
         var a: usize = 1;
         while (a < n) {
             const b = @min(2 * a, n);
             const a_i64: i64 = @intCast(a);
             const b_i64: i64 = @intCast(b);
-            try ce.setBytes(&r_addr, 8, 0);
-            try ce.setBytes(&a_i64, 8, 1);
-            try ce.setBytes(&b_i64, 8, 2);
+            try ce.setVal(&r_addr, 0);
+            try ce.setVal(&a_i64, 1);
+            try ce.setVal(&b_i64, 2);
             try ce.launch(.{ @intCast((b - a + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
             a *= 2;
         }
     }
 
-    fn encodePleBatch(self: *const PrefillState, exec: *ce_mod.CudaExecutor, ce: ce_mod.CudaEnc, T: usize) !void {
+    fn encodePleBatch(self: *const PrefillState, exec: *ce_mod.CudaExecutor, ce: PrefillEnc, T: usize) !void {
         try self.encodeRWiden(ce, T * HC_DIM);
 
         const pa = &exec.ple_addrs;
@@ -1332,10 +1347,10 @@ pub const PrefillState = struct {
             const emb_addr = self.ple_emb_dev + s0 * N_EMBD * @sizeOf(f32);
             const n_elems: i64 = @intCast(nb * N_EMBD);
             try ce.bind(self.kernels.to_bf16);
-            try ce.setBytes(&emb_addr, 8, 0);
-            try ce.setBytes(&e16_addr, 8, 1);
-            try ce.setBytes(&ylo_zero, 8, 2);
-            try ce.setBytes(&n_elems, 8, 3);
+            try ce.setVal(&emb_addr, 0);
+            try ce.setVal(&e16_addr, 1);
+            try ce.setVal(&ylo_zero, 2);
+            try ce.setVal(&n_elems, 3);
             try ce.launch(.{ @intCast(@min((nb * N_EMBD + 255) / 256, 4096)), 1, 1 }, .{ 256, 1, 1 });
 
             // key[nb, 8192] and val[nb, 2048] via fused 2-segment BF16 MMA thin_kernel
@@ -1355,35 +1370,35 @@ pub const PrefillState = struct {
             const nb_i32: i32 = @intCast(nb);
 
             try ce.bind(self.kernels.ple_gate_norm);
-            try ce.setBytes(&key_addr, 8, 0);
-            try ce.setBytes(&hid_addr, 8, 1);
-            try ce.setBytes(&pa.norm_key, 8, 2);
-            try ce.setBytes(&pa.norm_query, 8, 3);
-            try ce.setBytes(&gate_addr, 8, 4);
-            try ce.setBytes(&gate_scale, 4, 5);
+            try ce.setVal(&key_addr, 0);
+            try ce.setVal(&hid_addr, 1);
+            try ce.setVal(&pa.norm_key, 2);
+            try ce.setVal(&pa.norm_query, 3);
+            try ce.setVal(&gate_addr, 4);
+            try ce.setVal(&gate_scale, 5);
             try ce.launch(.{ rows_u32, 1, 1 }, .{ 1024, 1, 1 });
 
             try ce.bind(self.kernels.ple_rms_gated);
-            try ce.setBytes(&val_addr, 8, 0);
-            try ce.setBytes(&gate_addr, 8, 1);
-            try ce.setBytes(&pa.norm_conv, 8, 2);
-            try ce.setBytes(&qn_addr, 8, 3);
+            try ce.setVal(&val_addr, 0);
+            try ce.setVal(&gate_addr, 1);
+            try ce.setVal(&pa.norm_conv, 2);
+            try ce.setVal(&qn_addr, 3);
             try ce.launch(.{ rows_u32, 1, 1 }, .{ 1024, 1, 1 });
 
             try ce.bind(self.kernels.ple_conv_batch);
-            try ce.setBytes(&ple_hist, 8, 0);
-            try ce.setBytes(&qn_addr, 8, 1);
-            try ce.setBytes(&pa.conv1d_f16, 8, 2);
-            try ce.setBytes(&hid_addr, 8, 3);
-            try ce.setBytes(&val_addr, 8, 4);
-            try ce.setBytes(&gate_addr, 8, 5);
-            try ce.setBytes(&nb_i32, 4, 6);
+            try ce.setVal(&ple_hist, 0);
+            try ce.setVal(&qn_addr, 1);
+            try ce.setVal(&pa.conv1d_f16, 2);
+            try ce.setVal(&hid_addr, 3);
+            try ce.setVal(&val_addr, 4);
+            try ce.setVal(&gate_addr, 5);
+            try ce.setVal(&nb_i32, 6);
             try ce.launch(.{ @intCast((nb * HC_DIM + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
 
             try ce.bind(self.kernels.ple_hist_batch);
-            try ce.setBytes(&ple_hist, 8, 0);
-            try ce.setBytes(&qn_addr, 8, 1);
-            try ce.setBytes(&nb_i32, 4, 2);
+            try ce.setVal(&ple_hist, 0);
+            try ce.setVal(&qn_addr, 1);
+            try ce.setVal(&nb_i32, 2);
             try ce.launch(.{ @intCast(HC_DIM / 256), 1, 1 }, .{ 256, 1, 1 });
 
             s0 += nb;
@@ -1395,7 +1410,7 @@ pub const PrefillState = struct {
     fn encodeGdnHalf(
         self: *const PrefillState,
         exec: *ce_mod.CudaExecutor,
-        ce: ce_mod.CudaEnc,
+        ce: PrefillEnc,
         la: *const ce_mod.LayerAddrs,
         T: usize,
     ) !void {
@@ -1430,12 +1445,12 @@ pub const PrefillState = struct {
         const T_i64: i64 = @intCast(T);
         const T_i32: i32 = @intCast(T);
         try ce.bind(self.kernels.gdn_gates);
-        try ce.setBytes(&ab_addr, 8, 0);
-        try ce.setBytes(&la.ssm_dt_bias, 8, 1);
-        try ce.setBytes(&la.ssm_a, 8, 2);
-        try ce.setBytes(&gate_addr, 8, 3);
-        try ce.setBytes(&beta_addr, 8, 4);
-        try ce.setBytes(&T_i64, 8, 5);
+        try ce.setVal(&ab_addr, 0);
+        try ce.setVal(&la.ssm_dt_bias, 1);
+        try ce.setVal(&la.ssm_a, 2);
+        try ce.setVal(&gate_addr, 3);
+        try ce.setVal(&beta_addr, 4);
+        try ce.setVal(&T_i64, 5);
         try ce.launch(.{ @intCast((T * GDN_HV + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
 
         const chunks = (T + 15) / 16;
@@ -1444,33 +1459,33 @@ pub const PrefillState = struct {
         const eps: f32 = RMS_EPS;
 
         try ce.bind(self.kernels.gdn_prepare);
-        try ce.setBytes(&hist_addr, 8, 0);
-        try ce.setBytes(&qkv_addr, 8, 1);
-        try ce.setBytes(&la.ssm_conv1d, 8, 2);
-        try ce.setBytes(&gate_addr, 8, 3);
-        try ce.setBytes(&beta_addr, 8, 4);
-        try ce.setBytes(&eps, 4, 5);
-        try ce.setBytes(&T_i32, 4, 6);
-        try ce.setBytes(&qk_addr, 8, 7);
-        try ce.setBytes(&ctl_addr, 8, 8);
+        try ce.setVal(&hist_addr, 0);
+        try ce.setVal(&qkv_addr, 1);
+        try ce.setVal(&la.ssm_conv1d, 2);
+        try ce.setVal(&gate_addr, 3);
+        try ce.setVal(&beta_addr, 4);
+        try ce.setVal(&eps, 5);
+        try ce.setVal(&T_i32, 6);
+        try ce.setVal(&qk_addr, 7);
+        try ce.setVal(&ctl_addr, 8);
         try ce.launch(.{ @intCast(GDN_HK * chunks), 1, 1 }, .{ 256, 1, 1 });
 
         try ce.bind(self.kernels.gdn_chunk);
         try ce.setShared(GDN_CHUNK_SMEM);
-        try ce.setBytes(&state_addr, 8, 0);
-        try ce.setBytes(&hist_addr, 8, 1);
-        try ce.setBytes(&qkv_addr, 8, 2);
-        try ce.setBytes(&la.ssm_conv1d, 8, 3);
-        try ce.setBytes(&qk_addr, 8, 4);
-        try ce.setBytes(&ctl_addr, 8, 5);
-        try ce.setBytes(&y_addr, 8, 6);
-        try ce.setBytes(&T_i32, 4, 7);
+        try ce.setVal(&state_addr, 0);
+        try ce.setVal(&hist_addr, 1);
+        try ce.setVal(&qkv_addr, 2);
+        try ce.setVal(&la.ssm_conv1d, 3);
+        try ce.setVal(&qk_addr, 4);
+        try ce.setVal(&ctl_addr, 5);
+        try ce.setVal(&y_addr, 6);
+        try ce.setVal(&T_i32, 7);
         try ce.launch(.{ @intCast(GDN_HV * (GDN_S / 32)), 1, 1 }, .{ 160, 1, 1 });
 
         try ce.bind(self.kernels.gdn_conv_hist);
-        try ce.setBytes(&hist_addr, 8, 0);
-        try ce.setBytes(&qkv_addr, 8, 1);
-        try ce.setBytes(&T_i64, 8, 2);
+        try ce.setVal(&hist_addr, 0);
+        try ce.setVal(&qkv_addr, 1);
+        try ce.setVal(&T_i64, 2);
         try ce.launch(.{ @intCast(GDN_C / 128), 1, 1 }, .{ 128, 1, 1 });
 
         const plane_codes = self.ptr(self.o.i8_plane);
@@ -1478,19 +1493,19 @@ pub const PrefillState = struct {
         const zero64: u64 = 0;
         const gate_act: i32 = 0; // GdnGate::Sigmoid
         try ce.bind(self.kernels.gdn_out_norm);
-        try ce.setBytes(&z_addr, 8, 0);
-        try ce.setBytes(&la.ssm_norm, 8, 1);
-        try ce.setBytes(&eps, 4, 2);
-        try ce.setBytes(&y_addr, 8, 3);
-        try ce.setBytes(&plane_codes, 8, 4);
-        try ce.setBytes(&plane_scales, 8, 5);
-        try ce.setBytes(&zero64, 8, 6);
-        try ce.setBytes(&zero64, 8, 7);
-        try ce.setBytes(&zero64, 8, 8);
-        try ce.setBytes(&zero64, 8, 9);
-        try ce.setBytes(&gate_act, 4, 10);
-        try ce.setBytes(&zero64, 8, 11);
-        try ce.setBytes(&zero64, 8, 12);
+        try ce.setVal(&z_addr, 0);
+        try ce.setVal(&la.ssm_norm, 1);
+        try ce.setVal(&eps, 2);
+        try ce.setVal(&y_addr, 3);
+        try ce.setVal(&plane_codes, 4);
+        try ce.setVal(&plane_scales, 5);
+        try ce.setVal(&zero64, 6);
+        try ce.setVal(&zero64, 7);
+        try ce.setVal(&zero64, 8);
+        try ce.setVal(&zero64, 9);
+        try ce.setVal(&gate_act, 10);
+        try ce.setVal(&zero64, 11);
+        try ce.setVal(&zero64, 12);
         try ce.launch(.{ @intCast(T), 1, 1 }, .{ 512, 1, 1 });
 
         try self.encodeI8Gemm(exec, ce, &.{
@@ -1500,7 +1515,7 @@ pub const PrefillState = struct {
 
     fn encodeNormRope(
         self: *const PrefillState,
-        ce: ce_mod.CudaEnc,
+        ce: PrefillEnc,
         is_bf16: bool,
         src: u64,
         s_ld: i64,
@@ -1519,33 +1534,33 @@ pub const PrefillState = struct {
         const eps: f32 = RMS_EPS;
         const rows: u32 = @intCast(T * @as(usize, @intCast(heads)));
         try ce.bind(if (is_bf16) self.kernels.norm_rope_bf16 else self.kernels.norm_rope_f32);
-        try ce.setBytes(&src, 8, 0);
-        try ce.setBytes(&s_ld, 8, 1);
-        try ce.setBytes(&s_hs, 8, 2);
-        try ce.setBytes(&dst, 8, 3);
-        try ce.setBytes(&d_ld, 8, 4);
-        try ce.setBytes(&d_hs, 8, 5);
-        try ce.setBytes(&w, 8, 6);
-        try ce.setBytes(&heads, 8, 7);
-        try ce.setBytes(&eps, 4, 8);
-        try ce.setBytes(&pos0, 8, 9);
-        try ce.setBytes(&rope.theta_scale, 4, 10);
-        try ce.setBytes(&rope.freq_scale, 4, 11);
-        try ce.setBytes(&rope.corr_low, 4, 12);
-        try ce.setBytes(&rope.corr_high, 4, 13);
-        try ce.setBytes(&rope.ext_factor, 4, 14);
-        try ce.setBytes(&rope.mscale, 4, 15);
-        try ce.setBytes(&rope.mtab, 8, 16);
-        try ce.setBytes(&rt, @sizeOf(RopeTab), 17);
-        try ce.setBytes(&dim, 4, 18);
-        try ce.setBytes(&rows, 4, 19);
+        try ce.setVal(&src, 0);
+        try ce.setVal(&s_ld, 1);
+        try ce.setVal(&s_hs, 2);
+        try ce.setVal(&dst, 3);
+        try ce.setVal(&d_ld, 4);
+        try ce.setVal(&d_hs, 5);
+        try ce.setVal(&w, 6);
+        try ce.setVal(&heads, 7);
+        try ce.setVal(&eps, 8);
+        try ce.setVal(&pos0, 9);
+        try ce.setVal(&rope.theta_scale, 10);
+        try ce.setVal(&rope.freq_scale, 11);
+        try ce.setVal(&rope.corr_low, 12);
+        try ce.setVal(&rope.corr_high, 13);
+        try ce.setVal(&rope.ext_factor, 14);
+        try ce.setVal(&rope.mscale, 15);
+        try ce.setVal(&rope.mtab, 16);
+        try ce.setVal(&rt, 17);
+        try ce.setVal(&dim, 18);
+        try ce.setVal(&rows, 19);
         try ce.launch(.{ 1 + (rows - 1) / 4, 1, 1 }, .{ 128, 1, 1 });
     }
 
     fn encodeQsaHalfNoZero(
         self: *const PrefillState,
         exec: *ce_mod.CudaExecutor,
-        ce: ce_mod.CudaEnc,
+        ce: PrefillEnc,
         la: *const ce_mod.LayerAddrs,
         T: usize,
         pos0: usize,
@@ -1598,20 +1613,20 @@ pub const PrefillState = struct {
             const empty_host: ce_mod.KvHostPools = .{};
             const nkv_i32: i32 = QSA_NKV;
             try ce.bind(self.kernels.kv_append_bf16);
-            try ce.setBytes(&Kb, 8, 0);
-            try ce.setBytes(&Vb, 8, 1);
-            try ce.setBytes(&p0_i64, 8, 2);
-            try ce.setBytes(&page_table, 8, 3);
-            try ce.setBytes(&ps_i64, 8, 4);
-            try ce.setBytes(&zero64, 8, 5);
-            try ce.setBytes(&zero64, 8, 6);
-            try ce.setBytes(&st.k_q, 8, 7);
-            try ce.setBytes(&st.v_q, 8, 8);
-            try ce.setBytes(&st.k_scale, 8, 9);
-            try ce.setBytes(&st.v_scale, 8, 10);
-            try ce.setBytes(&empty_host, @sizeOf(ce_mod.KvHostPools), 11);
-            try ce.setBytes(&empty_host, @sizeOf(ce_mod.KvHostPools), 12);
-            try ce.setBytes(&nkv_i32, 4, 13);
+            try ce.setVal(&Kb, 0);
+            try ce.setVal(&Vb, 1);
+            try ce.setVal(&p0_i64, 2);
+            try ce.setVal(&page_table, 3);
+            try ce.setVal(&ps_i64, 4);
+            try ce.setVal(&zero64, 5);
+            try ce.setVal(&zero64, 6);
+            try ce.setVal(&st.k_q, 7);
+            try ce.setVal(&st.v_q, 8);
+            try ce.setVal(&st.k_scale, 9);
+            try ce.setVal(&st.v_scale, 10);
+            try ce.setVal(&empty_host, 11);
+            try ce.setVal(&empty_host, 12);
+            try ce.setVal(&nkv_i32, 13);
             try ce.launch(.{ @intCast(T), QSA_NKV, 8 }, .{ 64, 1, 1 });
         }
 
@@ -1628,19 +1643,19 @@ pub const PrefillState = struct {
 
             if (pos0 == 0) {
                 try ce.bind(self.kernels.idx_append_first);
-                try ce.setBytes(&idx_raw, 8, 0);
-                try ce.setBytes(&la.idx_k_norm, 8, 1);
-                try ce.setBytes(&eps, 4, 2);
-                try ce.setBytes(&st.idx_dead, 8, 3);
-                try ce.setBytes(&st.idx_pooled, 8, 4);
-                try ce.setBytes(&rope.theta_scale, 4, 5);
-                try ce.setBytes(&rope.freq_scale, 4, 6);
-                try ce.setBytes(&rope.corr_low, 4, 7);
-                try ce.setBytes(&rope.corr_high, 4, 8);
-                try ce.setBytes(&rope.ext_factor, 4, 9);
-                try ce.setBytes(&rope.mscale, 4, 10);
-                try ce.setBytes(&rope.mtab, 8, 11);
-                try ce.setBytes(&rt, @sizeOf(RopeTab), 12);
+                try ce.setVal(&idx_raw, 0);
+                try ce.setVal(&la.idx_k_norm, 1);
+                try ce.setVal(&eps, 2);
+                try ce.setVal(&st.idx_dead, 3);
+                try ce.setVal(&st.idx_pooled, 4);
+                try ce.setVal(&rope.theta_scale, 5);
+                try ce.setVal(&rope.freq_scale, 6);
+                try ce.setVal(&rope.corr_low, 7);
+                try ce.setVal(&rope.corr_high, 8);
+                try ce.setVal(&rope.ext_factor, 9);
+                try ce.setVal(&rope.mscale, 10);
+                try ce.setVal(&rope.mtab, 11);
+                try ce.setVal(&rt, 12);
                 try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
             }
 
@@ -1648,35 +1663,35 @@ pub const PrefillState = struct {
             const hi_blk: i64 = if (p0_i64 + n_i64 - 1 >= 3) @divTrunc(p0_i64 + n_i64 - 4, 4) else -1;
             if (hi_blk >= first_blk) {
                 try ce.bind(self.kernels.idx_append_blocks);
-                try ce.setBytes(&idx_raw, 8, 0);
-                try ce.setBytes(&n_i64, 8, 1);
-                try ce.setBytes(&p0_i64, 8, 2);
-                try ce.setBytes(&pos_base, 4, 3);
-                try ce.setBytes(&la.idx_k_norm, 8, 4);
-                try ce.setBytes(&eps, 4, 5);
-                try ce.setBytes(&st.idx_tail, 8, 6);
-                try ce.setBytes(&st.idx_dead, 8, 7);
-                try ce.setBytes(&st.idx_pooled, 8, 8);
-                try ce.setBytes(&pstride, 4, 9);
-                try ce.setBytes(&st.idx_block_pos, 8, 10);
-                try ce.setBytes(&first_blk, 8, 11);
-                try ce.setBytes(&hi_blk, 8, 12);
-                try ce.setBytes(&rope.theta_scale, 4, 13);
-                try ce.setBytes(&rope.freq_scale, 4, 14);
-                try ce.setBytes(&rope.corr_low, 4, 15);
-                try ce.setBytes(&rope.corr_high, 4, 16);
-                try ce.setBytes(&rope.ext_factor, 4, 17);
-                try ce.setBytes(&rope.mscale, 4, 18);
-                try ce.setBytes(&rope.mtab, 8, 19);
-                try ce.setBytes(&rt, @sizeOf(RopeTab), 20);
+                try ce.setVal(&idx_raw, 0);
+                try ce.setVal(&n_i64, 1);
+                try ce.setVal(&p0_i64, 2);
+                try ce.setVal(&pos_base, 3);
+                try ce.setVal(&la.idx_k_norm, 4);
+                try ce.setVal(&eps, 5);
+                try ce.setVal(&st.idx_tail, 6);
+                try ce.setVal(&st.idx_dead, 7);
+                try ce.setVal(&st.idx_pooled, 8);
+                try ce.setVal(&pstride, 9);
+                try ce.setVal(&st.idx_block_pos, 10);
+                try ce.setVal(&first_blk, 11);
+                try ce.setVal(&hi_blk, 12);
+                try ce.setVal(&rope.theta_scale, 13);
+                try ce.setVal(&rope.freq_scale, 14);
+                try ce.setVal(&rope.corr_low, 15);
+                try ce.setVal(&rope.corr_high, 16);
+                try ce.setVal(&rope.ext_factor, 17);
+                try ce.setVal(&rope.mscale, 18);
+                try ce.setVal(&rope.mtab, 19);
+                try ce.setVal(&rt, 20);
                 try ce.launch(.{ @intCast(hi_blk - first_blk + 1), 1, 1 }, .{ 256, 1, 1 });
             }
 
             try ce.bind(self.kernels.idx_append_tail);
-            try ce.setBytes(&idx_raw, 8, 0);
-            try ce.setBytes(&n_i64, 8, 1);
-            try ce.setBytes(&p0_i64, 8, 2);
-            try ce.setBytes(&st.idx_tail, 8, 3);
+            try ce.setVal(&idx_raw, 0);
+            try ce.setVal(&n_i64, 1);
+            try ce.setVal(&p0_i64, 2);
+            try ce.setVal(&st.idx_tail, 3);
             try ce.launch(.{ QSA_IDX_BLOCK - 1, 1, 1 }, .{ QSA_ID, 1, 1 });
         }
 
@@ -1709,22 +1724,22 @@ pub const PrefillState = struct {
 
                 try ce.bind(self.kernels.block_scores_bf16);
                 try ce.setShared(BF_SCORE_SMEM);
-                try ce.setBytes(&st.idx_pooled, 8, 0);
-                try ce.setBytes(&ps_i64, 8, 1);
-                try ce.setBytes(&q_idx0, 8, 2);
-                try ce.setBytes(&steps0, 8, 3);
-                try ce.setBytes(&nb_i64, 8, 4);
-                try ce.setBytes(&stride_i64, 8, 5);
-                try ce.setBytes(&reach_i64, 8, 6);
-                try ce.setBytes(&sel_scores, 8, 7);
+                try ce.setVal(&st.idx_pooled, 0);
+                try ce.setVal(&ps_i64, 1);
+                try ce.setVal(&q_idx0, 2);
+                try ce.setVal(&steps0, 3);
+                try ce.setVal(&nb_i64, 4);
+                try ce.setVal(&stride_i64, 5);
+                try ce.setVal(&reach_i64, 6);
+                try ce.setVal(&sel_scores, 7);
                 try ce.launch(.{ @intCast(stripes), @intCast(tiles), 1 }, .{ 256, 1, 1 });
 
                 try ce.bind(self.kernels.block_scores_tail);
-                try ce.setBytes(&st.idx_dead, 8, 0);
-                try ce.setBytes(&q_idx0, 8, 1);
-                try ce.setBytes(&steps0, 8, 2);
-                try ce.setBytes(&stride_i64, 8, 3);
-                try ce.setBytes(&sel_scores, 8, 4);
+                try ce.setVal(&st.idx_dead, 0);
+                try ce.setVal(&q_idx0, 1);
+                try ce.setVal(&steps0, 2);
+                try ce.setVal(&stride_i64, 3);
+                try ce.setVal(&sel_scores, 4);
                 try ce.launch(.{ @intCast(nb), 1, 1 }, .{ 32, 1, 1 });
 
                 const parts: usize = (reach + PART_BLOCKS - 1) / PART_BLOCKS;
@@ -1742,13 +1757,13 @@ pub const PrefillState = struct {
                     const ids_sub = sel_ids + (t0 + q0) * QSA_CAP * @sizeOf(i32);
 
                     try ce.bind(self.kernels.part_topk);
-                    try ce.setBytes(&sc_sub, 8, 0);
-                    try ce.setBytes(&st_sub, 8, 1);
-                    try ce.setBytes(&stride_i64, 8, 2);
-                    try ce.setBytes(&cap_i64, 8, 3);
-                    try ce.setBytes(&parts_i32, 4, 4);
-                    try ce.setBytes(&attn_scratch, 8, 5);
-                    try ce.setBytes(&ids_sub, 8, 6);
+                    try ce.setVal(&sc_sub, 0);
+                    try ce.setVal(&st_sub, 1);
+                    try ce.setVal(&stride_i64, 2);
+                    try ce.setVal(&cap_i64, 3);
+                    try ce.setVal(&parts_i32, 4);
+                    try ce.setVal(&attn_scratch, 5);
+                    try ce.setVal(&ids_sub, 6);
                     try ce.launch(.{ @intCast(nq * parts), 1, 1 }, .{ 256, 1, 1 });
 
                     if (parts > 1) {
@@ -1759,26 +1774,26 @@ pub const PrefillState = struct {
                             const st_p_i32: i32 = @intCast(stride_p);
                             const gr_p_i32: i32 = @intCast(groups_p);
                             try ce.bind(self.kernels.merge_fan_cont);
-                            try ce.setBytes(&st_sub, 8, 0);
-                            try ce.setBytes(&cap_i64, 8, 1);
-                            try ce.setBytes(&parts_i32, 4, 2);
-                            try ce.setBytes(&st_p_i32, 4, 3);
-                            try ce.setBytes(&gr_p_i32, 4, 4);
-                            try ce.setBytes(&attn_scratch, 8, 5);
-                            try ce.setBytes(&null64, 8, 6);
+                            try ce.setVal(&st_sub, 0);
+                            try ce.setVal(&cap_i64, 1);
+                            try ce.setVal(&parts_i32, 2);
+                            try ce.setVal(&st_p_i32, 3);
+                            try ce.setVal(&gr_p_i32, 4);
+                            try ce.setVal(&attn_scratch, 5);
+                            try ce.setVal(&null64, 6);
                             try ce.launch(.{ @intCast(nq * groups_p), 1, 1 }, .{ 256, 1, 1 });
                         }
                         const rem_lists = (parts + stride_p - 1) / stride_p;
                         const st_p_i32: i32 = @intCast(stride_p);
                         const one_i32: i32 = 1;
                         try ce.bind(if (rem_lists <= 7) self.kernels.merge_few_last else self.kernels.merge_fan_last);
-                        try ce.setBytes(&st_sub, 8, 0);
-                        try ce.setBytes(&cap_i64, 8, 1);
-                        try ce.setBytes(&parts_i32, 4, 2);
-                        try ce.setBytes(&st_p_i32, 4, 3);
-                        try ce.setBytes(&one_i32, 4, 4);
-                        try ce.setBytes(&attn_scratch, 8, 5);
-                        try ce.setBytes(&ids_sub, 8, 6);
+                        try ce.setVal(&st_sub, 0);
+                        try ce.setVal(&cap_i64, 1);
+                        try ce.setVal(&parts_i32, 2);
+                        try ce.setVal(&st_p_i32, 3);
+                        try ce.setVal(&one_i32, 4);
+                        try ce.setVal(&attn_scratch, 5);
+                        try ce.setVal(&ids_sub, 6);
                         try ce.launch(.{ @intCast(nq), 1, 1 }, .{ 256, 1, 1 });
                     }
                     q0 += nq;
@@ -1812,43 +1827,43 @@ pub const PrefillState = struct {
         const zero64: u64 = 0;
 
         try ce.bind(self.kernels.union_k);
-        try ce.setBytes(&sel_ids, 8, 0);
-        try ce.setBytes(&steps_dev, 8, 1);
-        try ce.setBytes(&T_i32, 4, 2);
-        try ce.setBytes(&cap_i32, 4, 3);
-        try ce.setBytes(&lim_i32, 4, 4);
-        try ce.setBytes(&tiles_addr, 8, 5);
+        try ce.setVal(&sel_ids, 0);
+        try ce.setVal(&steps_dev, 1);
+        try ce.setVal(&T_i32, 2);
+        try ce.setVal(&cap_i32, 3);
+        try ce.setVal(&lim_i32, 4);
+        try ce.setVal(&tiles_addr, 5);
         try ce.launch(.{ @intCast(groups), 1, 1 }, .{ 256, 1, 1 });
 
         try ce.bind(self.kernels.union_attn);
         try ce.setShared(UNION_ATTN_SMEM);
-        try ce.setBytes(&qb, 8, 0);
-        try ce.setBytes(&pools, @sizeOf(ce_mod.QsaAttnPools), 1);
-        try ce.setBytes(&tiles_addr, 8, 2);
-        try ce.setBytes(&T_i32, 4, 3);
-        try ce.setBytes(&nkv_i32, 4, 4);
-        try ce.setBytes(&ps_i32, 4, 5);
-        try ce.setBytes(&zero64, 8, 6);
-        try ce.setBytes(&Qfb, 8, 7);
-        try ce.setBytes(&attn_h, 8, 8);
-        try ce.setBytes(&rq, @sizeOf(RowQ), 9);
+        try ce.setVal(&qb, 0);
+        try ce.setVal(&pools, 1);
+        try ce.setVal(&tiles_addr, 2);
+        try ce.setVal(&T_i32, 3);
+        try ce.setVal(&nkv_i32, 4);
+        try ce.setVal(&ps_i32, 5);
+        try ce.setVal(&zero64, 6);
+        try ce.setVal(&Qfb, 7);
+        try ce.setVal(&attn_h, 8);
+        try ce.setVal(&rq, 9);
         try ce.launch(.{ @intCast(groups), QSA_NKV, 1 }, .{ 256, 1, 1 });
 
         try ce.bind(self.kernels.split_d);
         try ce.setShared(SPLIT_D_SMEM);
-        try ce.setBytes(&qb, 8, 0);
-        try ce.setBytes(&pools, @sizeOf(ce_mod.QsaAttnPools), 1);
-        try ce.setBytes(&sel_ids, 8, 2);
-        try ce.setBytes(&steps_dev, 8, 3);
-        try ce.setBytes(&cap_i32, 4, 4);
-        try ce.setBytes(&tiles_addr, 8, 5);
-        try ce.setBytes(&T_i32, 4, 6);
-        try ce.setBytes(&nkv_i32, 4, 7);
-        try ce.setBytes(&ps_i32, 4, 8);
-        try ce.setBytes(&zero64, 8, 9);
-        try ce.setBytes(&Qfb, 8, 10);
-        try ce.setBytes(&attn_h, 8, 11);
-        try ce.setBytes(&rq, @sizeOf(RowQ), 12);
+        try ce.setVal(&qb, 0);
+        try ce.setVal(&pools, 1);
+        try ce.setVal(&sel_ids, 2);
+        try ce.setVal(&steps_dev, 3);
+        try ce.setVal(&cap_i32, 4);
+        try ce.setVal(&tiles_addr, 5);
+        try ce.setVal(&T_i32, 6);
+        try ce.setVal(&nkv_i32, 7);
+        try ce.setVal(&ps_i32, 8);
+        try ce.setVal(&zero64, 9);
+        try ce.setVal(&Qfb, 10);
+        try ce.setVal(&attn_h, 11);
+        try ce.setVal(&rq, 12);
         try ce.launch(.{ @intCast(T), 1, QSA_NKV }, .{ 256, 1, 1 });
 
         try self.encodeI8Gemm(exec, ce, &.{
@@ -1877,7 +1892,7 @@ pub const PrefillState = struct {
         const T = tokens.len;
         if (T == 0) return;
         if (T > CHUNK_MAX or pos0 + T > exec.max_cells) return error.InvalidShape;
-        const ticket = try mintPrefillTicket(self.buf.raw, self.buf.len);
+        const ticket = try validatePrefillContract(self.buf.raw, self.buf.len);
 
         // 1. Prepare host QSA step records, token IDs, and PLE n-gram row indices.
         for (0..T) |t| {
@@ -1958,7 +1973,7 @@ pub const PrefillState = struct {
         var cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
         defer cmd.release();
         var enc = try cmd.beginCompute();
-        const ce = ce_mod.CudaEnc.init(&enc, ticket);
+        const ce = PrefillEnc.init(&enc, ticket);
 
         // Embed + broadcast to 4 HC streams (BF16 Rb); overlays `o.region` (free before layer 0)
         {
@@ -1969,22 +1984,22 @@ pub const PrefillState = struct {
             const n_embd_i64: i64 = N_EMBD;
             const emb_addr = self.ptr(self.o.region);
             try ce.bind(self.kernels.embed_rows);
-            try ce.setBytes(&ty, 4, 0);
-            try ce.setBytes(&emb_table, 8, 1);
-            try ce.setBytes(&emb_hot, 8, 2);
-            try ce.setBytes(&n_hot, 8, 3);
-            try ce.setBytes(&row_bytes, 8, 4);
-            try ce.setBytes(&tok_addr, 8, 5);
-            try ce.setBytes(&n_embd_i64, 8, 6);
-            try ce.setBytes(&emb_addr, 8, 7);
+            try ce.setVal(&ty, 0);
+            try ce.setVal(&emb_table, 1);
+            try ce.setVal(&emb_hot, 2);
+            try ce.setVal(&n_hot, 3);
+            try ce.setVal(&row_bytes, 4);
+            try ce.setVal(&tok_addr, 5);
+            try ce.setVal(&n_embd_i64, 6);
+            try ce.setVal(&emb_addr, 7);
             try ce.launch(.{ @intCast(T), 1, 1 }, .{ 128, 1, 1 });
 
             const r_addr = self.ptr(self.o.R);
             const T_i64: i64 = @intCast(T);
             try ce.bind(self.kernels.gr_broadcast);
-            try ce.setBytes(&emb_addr, 8, 0);
-            try ce.setBytes(&r_addr, 8, 1);
-            try ce.setBytes(&T_i64, 8, 2);
+            try ce.setVal(&emb_addr, 0);
+            try ce.setVal(&r_addr, 1);
+            try ce.setVal(&T_i64, 2);
             try ce.launch(.{ @intCast((T * HC_DIM + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
@@ -2022,11 +2037,15 @@ pub const PrefillState = struct {
                 // Zero qsa_rq_count on GPU inside the same CommandBuffer (zero host sync!).
                 const rq_cnt_addr = self.ptr(self.o.qsa_rq_count);
                 const zeros_addr = self.ptr(self.o.zeros_dev);
-                try ce.bind(self.kernels.copy_i32);
-                try ce.setBytes(&rq_cnt_addr, 8, 0);
-                try ce.setBytes(&zeros_addr, 8, 1);
-                try ce.setBytes(&T_i64, 8, 2);
-                try ce.launch(.{ @intCast((T + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+                try qwen4_cuda.dispatch.encodeCopyI32(
+                    &enc,
+                    self.buf.raw,
+                    self.buf.len,
+                    exec.kernels.kgdag.copy_i32,
+                    zeros_addr,
+                    rq_cnt_addr,
+                    @intCast(T),
+                );
                 try self.encodeQsaHalfNoZero(exec, ce, la, T, pos0);
             }
 
@@ -2055,10 +2074,10 @@ pub const PrefillState = struct {
                 const ids_addr = self.ptr(self.o.moe_ids);
                 const w_addr = self.ptr(self.o.moe_w);
                 try ce.bind(self.kernels.route);
-                try ce.setBytes(&lg_addr, 8, 0);
-                try ce.setBytes(&ids_addr, 8, 1);
-                try ce.setBytes(&w_addr, 8, 2);
-                try ce.setBytes(&T_i64, 8, 3);
+                try ce.setVal(&lg_addr, 0);
+                try ce.setVal(&ids_addr, 1);
+                try ce.setVal(&w_addr, 2);
+                try ce.setVal(&T_i64, 3);
                 try ce.launch(.{ @intCast((T + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
             }
 
@@ -2076,13 +2095,13 @@ pub const PrefillState = struct {
                 const width_i64: i64 = FF_SHARED;
                 const zero64: u64 = 0;
                 try ce.bind(self.kernels.swiglu_pair_i8);
-                try ce.setBytes(&sg_addr, 8, 0);
-                try ce.setBytes(&su_addr, 8, 1);
-                try ce.setBytes(&pl_codes, 8, 2);
-                try ce.setBytes(&pl_scales, 8, 3);
-                try ce.setBytes(&width_i64, 8, 4);
-                try ce.setBytes(&zero64, 8, 5);
-                try ce.setBytes(&zero64, 8, 6);
+                try ce.setVal(&sg_addr, 0);
+                try ce.setVal(&su_addr, 1);
+                try ce.setVal(&pl_codes, 2);
+                try ce.setVal(&pl_scales, 3);
+                try ce.setVal(&width_i64, 4);
+                try ce.setVal(&zero64, 5);
+                try ce.setVal(&zero64, 6);
                 try ce.launch(.{ @intCast(T), 1, 1 }, .{ 128, 1, 1 });
             }
             try self.encodeI8Gemm(exec, ce, &.{
@@ -2099,16 +2118,16 @@ pub const PrefillState = struct {
                 const cols_i32: i32 = N_EMBD;
                 const ld_i64: i64 = N_EMBD;
                 try ce.bind(self.kernels.fp4_quant_tok_f16);
-                try ce.setBytes(&x_addr, 8, 0);
-                try ce.setBytes(&zero64, 8, 1);
-                try ce.setBytes(&zero64, 8, 2);
-                try ce.setBytes(&zero64, 8, 3);
-                try ce.setBytes(&zero32, 4, 4);
-                try ce.setBytes(&a4x_addr, 8, 5);
-                try ce.setBytes(&gsx_addr, 8, 6);
-                try ce.setBytes(&cols_i32, 4, 7);
-                try ce.setBytes(&ld_i64, 8, 8);
-                try ce.setBytes(&T_i64, 8, 9);
+                try ce.setVal(&x_addr, 0);
+                try ce.setVal(&zero64, 1);
+                try ce.setVal(&zero64, 2);
+                try ce.setVal(&zero64, 3);
+                try ce.setVal(&zero32, 4);
+                try ce.setVal(&a4x_addr, 5);
+                try ce.setVal(&gsx_addr, 6);
+                try ce.setVal(&cols_i32, 7);
+                try ce.setVal(&ld_i64, 8);
+                try ce.setVal(&T_i64, 9);
                 try ce.launch(.{ @intCast((T + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
             }
 
@@ -2135,37 +2154,40 @@ pub const PrefillState = struct {
             // 1. Zero tb.cnt[0..256] on GPU inside the same CB
             {
                 const zeros_addr = self.ptr(self.o.zeros_dev);
-                const n_exp_i64: i64 = N_EXPERT;
-                try ce.bind(self.kernels.copy_i32);
-                try ce.setBytes(&tb.cnt, 8, 0);
-                try ce.setBytes(&zeros_addr, 8, 1);
-                try ce.setBytes(&n_exp_i64, 8, 2);
-                try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+                try qwen4_cuda.dispatch.encodeCopyI32(
+                    &enc,
+                    self.buf.raw,
+                    self.buf.len,
+                    exec.kernels.kgdag.copy_i32,
+                    zeros_addr,
+                    tb.cnt,
+                    N_EXPERT,
+                );
             }
             // 2. fused::count_kernel + scan_kernel + place_kernel
             {
                 const nb_cnt: u32 = @intCast(@min((tk + 1023) / 1024, @as(usize, @intCast(self.sms)) * 4));
                 try ce.bind(self.kernels.fused_count);
                 try ce.setShared(N_EXPERT * @sizeOf(i32));
-                try ce.setBytes(&ids_addr, 8, 0);
-                try ce.setBytes(&tk_i64, 8, 1);
-                try ce.setBytes(&e_i32, 4, 2);
-                try ce.setBytes(&tb.cnt, 8, 3);
+                try ce.setVal(&ids_addr, 0);
+                try ce.setVal(&tk_i64, 1);
+                try ce.setVal(&e_i32, 2);
+                try ce.setVal(&tb.cnt, 3);
                 try ce.launch(.{ nb_cnt, 1, 1 }, .{ 1024, 1, 1 });
 
                 try ce.bind(self.kernels.fused_scan);
-                try ce.setBytes(&tb, @sizeOf(FusedTables), 0);
-                try ce.setBytes(&e_i32, 4, 1);
+                try ce.setVal(&tb, 0);
+                try ce.setVal(&e_i32, 1);
                 try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
 
                 try ce.bind(self.kernels.fused_place);
-                try ce.setBytes(&ids_addr, 8, 0);
-                try ce.setBytes(&tk_i64, 8, 1);
-                try ce.setBytes(&k_i32, 4, 2);
-                try ce.setBytes(&e_i32, 4, 3);
-                try ce.setBytes(&tb, @sizeOf(FusedTables), 4);
-                try ce.setBytes(&slot_addr, 8, 5);
-                try ce.setBytes(&src_addr, 8, 6);
+                try ce.setVal(&ids_addr, 0);
+                try ce.setVal(&tk_i64, 1);
+                try ce.setVal(&k_i32, 2);
+                try ce.setVal(&e_i32, 3);
+                try ce.setVal(&tb, 4);
+                try ce.setVal(&slot_addr, 5);
+                try ce.setVal(&src_addr, 6);
                 try ce.launch(.{ @intCast((tk + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
             }
             // 3. fp4::plan_blocks_kernel (computes tile_off[0..E] and blk_off[0..E] for all 256 experts)
@@ -2173,12 +2195,12 @@ pub const PrefillState = struct {
                 const null64: u64 = 0;
                 const gate_tiles: i32 = 3;
                 try ce.bind(self.kernels.fp4_plan_blocks);
-                try ce.setBytes(&tb.off, 8, 0);
-                try ce.setBytes(&e_i32, 4, 1);
-                try ce.setBytes(&tile_off_addr, 8, 2);
-                try ce.setBytes(&blk_off_addr, 8, 3);
-                try ce.setBytes(&null64, 8, 4);
-                try ce.setBytes(&gate_tiles, 4, 5);
+                try ce.setVal(&tb.off, 0);
+                try ce.setVal(&e_i32, 1);
+                try ce.setVal(&tile_off_addr, 2);
+                try ce.setVal(&blk_off_addr, 3);
+                try ce.setVal(&null64, 4);
+                try ce.setVal(&gate_tiles, 5);
                 try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
             }
 
@@ -2212,7 +2234,7 @@ pub const PrefillState = struct {
             };
             try ce.bind(self.kernels.fp4_flat_gu);
             try ce.setShared(FP4_SMEM);
-            try ce.setBytes(&gu, @sizeOf(Fp4GemmArgs), 0);
+            try ce.setVal(&gu, 0);
             try ce.launch(.{ @intCast((2 * FF_EXP) / 128), max_blk, 1 }, .{ 256, 1, 1 });
 
             {
@@ -2220,16 +2242,16 @@ pub const PrefillState = struct {
                 const ff_i32: i32 = FF_EXP;
                 const ff_i64: i64 = FF_EXP;
                 try ce.bind(self.kernels.fp4_quant_h_f32);
-                try ce.setBytes(&h_f32_addr, 8, 0);
-                try ce.setBytes(&null64, 8, 1);
-                try ce.setBytes(&tb.off, 8, 2);
-                try ce.setBytes(&tile_off_addr, 8, 3);
-                try ce.setBytes(&e_i32, 4, 4);
-                try ce.setBytes(&a4h_addr, 8, 5);
-                try ce.setBytes(&gsh_addr, 8, 6);
-                try ce.setBytes(&ff_i32, 4, 7);
-                try ce.setBytes(&ff_i64, 8, 8);
-                try ce.setBytes(&tk_i64, 8, 9);
+                try ce.setVal(&h_f32_addr, 0);
+                try ce.setVal(&null64, 1);
+                try ce.setVal(&tb.off, 2);
+                try ce.setVal(&tile_off_addr, 3);
+                try ce.setVal(&e_i32, 4);
+                try ce.setVal(&a4h_addr, 5);
+                try ce.setVal(&gsh_addr, 6);
+                try ce.setVal(&ff_i32, 7);
+                try ce.setVal(&ff_i64, 8);
+                try ce.setVal(&tk_i64, 9);
                 try ce.launch(.{ @intCast((tk + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
             }
 
@@ -2250,7 +2272,7 @@ pub const PrefillState = struct {
             };
             try ce.bind(self.kernels.fp4_flat_dn);
             try ce.setShared(FP4_SMEM);
-            try ce.setBytes(&dn, @sizeOf(Fp4GemmArgs), 0);
+            try ce.setVal(&dn, 0);
             try ce.launch(.{ @intCast(N_EMBD / 128), max_blk, 1 }, .{ 256, 1, 1 });
 
             {
@@ -2259,13 +2281,13 @@ pub const PrefillState = struct {
                 const sg_addr = self.ptr(self.o.moe_sg);
                 const bo_addr = self.ptr(self.o.bo);
                 try ce.bind(self.kernels.moe_combine);
-                try ce.setBytes(&dm_addr, 8, 0);
-                try ce.setBytes(&slot_addr, 8, 1);
-                try ce.setBytes(&w_addr, 8, 2);
-                try ce.setBytes(&sh_addr, 8, 3);
-                try ce.setBytes(&sg_addr, 8, 4);
-                try ce.setBytes(&bo_addr, 8, 5);
-                try ce.setBytes(&T_i64, 8, 6);
+                try ce.setVal(&dm_addr, 0);
+                try ce.setVal(&slot_addr, 1);
+                try ce.setVal(&w_addr, 2);
+                try ce.setVal(&sh_addr, 3);
+                try ce.setVal(&sg_addr, 4);
+                try ce.setVal(&bo_addr, 5);
+                try ce.setVal(&T_i64, 6);
                 try ce.launch(.{ @intCast((T * N_EMBD + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
             }
 
@@ -2274,10 +2296,10 @@ pub const PrefillState = struct {
                 const bo_addr = self.ptr(self.o.bo);
                 const inj_addr = self.ptr(self.o.inj);
                 try ce.bind(self.kernels.gr_write);
-                try ce.setBytes(&r_addr, 8, 0);
-                try ce.setBytes(&bo_addr, 8, 1);
-                try ce.setBytes(&inj_addr, 8, 2);
-                try ce.setBytes(&T_i64, 8, 3);
+                try ce.setVal(&r_addr, 0);
+                try ce.setVal(&bo_addr, 1);
+                try ce.setVal(&inj_addr, 2);
+                try ce.setVal(&T_i64, 3);
                 try ce.launch(.{ @intCast((T * HC_DIM + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
                 if (l == N_LAYERS - 1 and widen_r) {
                     try self.encodeRWiden(ce, T * HC_DIM);

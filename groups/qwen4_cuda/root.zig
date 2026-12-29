@@ -11,8 +11,16 @@ const std = @import("std");
 
 pub const units = @import("src/units.zig");
 pub const graphs = @import("src/graphs.zig");
+pub const kgdag_graphs = @import("src/kgdag_graphs.zig");
+pub const dispatch = @import("src/dispatch.zig");
+pub const generated = @import("qwen4_cuda_fusion_generated");
 
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
+
+test {
+    _ = kgdag_graphs;
+    _ = dispatch;
+}
 
 test "qwen4_cuda: 35 units are unique, cover all 6 groups, and match 13 fast_math + 22 strict_ieee" {
     try std.testing.expectEqual(@as(usize, 35), units.CUBIN_UNITS.len);
