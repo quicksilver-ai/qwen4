@@ -21,13 +21,33 @@ struct MoeWeightedPlusSharedLoader {
         const qs_u32 k = ctx.group_idx;
         const qs_u64 p_base = tk * (qs_u64)k * n + col;
         const qs_u64 w_base = tk * (qs_u64)k;
-        float sum = ctx.qs__op_parts[p_base] * ctx.qs__op_weights[w_base];
+        float sum;
+#if defined(__CUDA_ARCH__)
+        // Exact 0-ULP match to native_moe.cu (--use_fast_math: FMUL.FTZ + FFMA.FTZ + FADD.FTZ).
+        asm("mul.rn.ftz.f32 %0, %1, %2;"
+            : "=f"(sum)
+            : "f"(ctx.qs__op_parts[p_base]), "f"(ctx.qs__op_weights[w_base]));
+        for (qs_u32 e = 1u; e < k; ++e) {
+            asm("fma.rn.ftz.f32 %0, %1, %2, %3;"
+                : "=f"(sum)
+                : "f"(ctx.qs__op_parts[p_base + (qs_u64)e * n]),
+                  "f"(ctx.qs__op_weights[w_base + (qs_u64)e]),
+                  "f"(sum));
+        }
+        if (ctx.qs__op_shared != 0) {
+            asm("add.rn.ftz.f32 %0, %1, %2;"
+                : "=f"(sum)
+                : "f"(sum), "f"(ctx.qs__op_shared[tk * n + col]));
+        }
+#else
+        sum = ctx.qs__op_parts[p_base] * ctx.qs__op_weights[w_base];
         for (qs_u32 e = 1u; e < k; ++e) {
             sum += ctx.qs__op_parts[p_base + (qs_u64)e * n] * ctx.qs__op_weights[w_base + (qs_u64)e];
         }
         if (ctx.qs__op_shared != 0) {
             sum += ctx.qs__op_shared[tk * n + col];
         }
+#endif
         return sum;
     }
 };
