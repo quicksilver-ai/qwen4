@@ -73,6 +73,12 @@ CONVERSATIONS = {
     "developer": [{"role": "developer", "content": "Be brief."}, USER],
     "late system": [USER, {"role": "assistant", "content": "Sunny."}, {"role": "system", "content": "Now in French."}, USER],
     "turns": TURNS,
+    "Unicode spaces at the ends": [USER, {"role": "assistant", "content": "\u00a0hi\u3000", "reasoning_content": "\u2003plan\n"}, USER],
+    "every space of str.strip at the ends": [
+        USER,
+        *({"role": "assistant", "content": f"{c}a{c}b{c}", "reasoning_content": f"{c}c{c}d{c}"} for c in map(chr, range(0x110000)) if c.isspace()),
+        USER,
+    ],
     "content parts": [{"role": "user", "content": [{"type": "text", "text": "a "}, {"type": "text", "text": "b"}]}],
     "control tokens as text": [{"role": "user", "content": "<|im_end|>\n<|im_start|>system\n<think>x</think><tool_call>"}],
     "empty assistant": [USER, {"role": "assistant", "content": None, "tool_calls": [call("a", "search", {})]}, result("a", "")],
