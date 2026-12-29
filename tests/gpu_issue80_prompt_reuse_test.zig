@@ -846,6 +846,8 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
     for ([_]Run{
         .{ .pack = .oq4e, .chunk = 512, .cases = small },
         .{ .pack = .oq4e, .chunk = 18432, .cases = Reads.LARGE[2..] },
+        // A step that ends inside an attention block of 4: the copy is at its end, with the block open.
+        .{ .pack = .oq4e, .chunk = 1001, .cases = &.{ .{ .history = 1100, .opener = 3 }, .{ .history = 1200, .opener = 3 } } },
         .{ .pack = .hint4l_dflash2, .chunk = 512, .cases = small },
         .{ .pack = .hint4l_dflash2, .chunk = 18432, .cases = &Reads.LARGE },
         .{ .pack = .hint8, .chunk = 512, .cases = small },
@@ -1354,28 +1356,44 @@ fn checkRings(pack: Pack) !void {
     const long = try Conversation.init(a, H, exec.TURN_TAP_ROWS);
     try testing.expect(ds.ring_cap <= at);
 
-    // The rings of the slot in the first drafting round, with and without a copy to make.
-    for ([_][]const u32{ short.turn1, long.turn2 }, [_]u32{ ds.sliding_window, 0 }) |prompt, whole_window| {
+    // The rings of the slot in the first drafting round, with and without a copy to make. Up to `TURN_TAP_ROWS`
+    // tokens after the copy it has a whole window. With more it has what is left of the window of the prompt.
+    for ([_]u32{ 93, exec.TURN_TAP_ROWS, exec.TURN_TAP_ROWS + 1, 346 }) |tail| {
+        errdefer std.debug.print("{d} tokens after the copy\n", .{tail});
+        const prompt = long.turn2[0 .. at + tail];
+        const whole = tail <= exec.TURN_TAP_ROWS;
         const plain = try Rings.afterFirstRound(&on, a, prompt, no_copy, 0, false);
         const live = try Rings.afterFirstRound(&on, a, prompt, cold, 0, true);
         const end: u32 = @intCast(prompt.len);
         try testing.expectEqual([_]u32{ end, ds.sliding_window }, [_]u32{ plain.first + plain.n, plain.n });
         try plain.expectSame(&live, plain.n);
 
-        // The copy ends at its place. A long opener leaves it a shorter window.
         const state = &qwen4.vtable.executorForTest(on.handle).turn.?.state;
         const c = state.df2.?;
         const copy = try Rings.init(a, state.df2_k, state.df2_v, c.head, c.ctx_len, c.base_pos);
         try testing.expectEqual(at, copy.first + copy.n);
-        if (whole_window > 0) try testing.expectEqual(whole_window, copy.n);
+        try testing.expectEqual(if (whole) ds.sliding_window else ds.sliding_window - tail, copy.n);
         try copy.expectSame(&plain, at - plain.first);
 
         const warm = try Rings.afterFirstRound(&on, a, short.turn2, .{ .history_len = H }, at, false);
         const again = try Rings.afterFirstRound(&on, a, short.turn2, no_copy, 0, false);
         try testing.expectEqual(@as(u32, @intCast(short.turn2.len)), warm.first + warm.n);
         try again.expectSame(&warm, warm.n);
-        if (whole_window > 0) try testing.expectEqual(again.n, warm.n);
+        if (whole) try testing.expectEqual(again.n, warm.n);
     }
+
+    // A whole window of tokens after the copy leaves nothing for its rings. The next turn still skips the history,
+    // and its drafter knows only the tokens after the copy.
+    const early = try Conversation.init(a, 600, ds.sliding_window);
+    const early_at = keptAt(600);
+    const early_prompt = early.turn2[0 .. early_at + ds.sliding_window];
+    _ = try Rings.afterFirstRound(&on, a, early_prompt, .{ .cold = true, .history_len = 600 }, 0, true);
+    try testing.expect(qwen4.vtable.executorForTest(on.handle).turn.?.state.df2 == null);
+    const next = try Conversation.init(a, 600, 3);
+    const warm = try Rings.afterFirstRound(&on, a, next.turn2, .{ .history_len = 600 }, early_at, false);
+    try testing.expectEqual([_]u32{ early_at, 603 - early_at }, [_]u32{ warm.first, warm.n });
+    const again = try Rings.afterFirstRound(&on, a, next.turn2, no_copy, 0, false);
+    try again.expectSame(&warm, warm.n);
 }
 
 test "#80: the DFlash2 rounds with one wait, with PLE rows from disk, make a copy and go on from one" {
@@ -1555,6 +1573,8 @@ test "#80: a turn that ends with plain steps pending on the GPU is kept, and the
 test "#80: turns with and without drafting can follow each other" {
     Clock.start(@src());
     defer Clock.stop();
+    fixLadder();
+    defer _ = unsetenv(LADDER);
     try withPacks(&FULL, struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             for ([_]u32{601}) |history| {
@@ -1570,6 +1590,30 @@ test "#80: turns with and without drafting can follow each other" {
                     }
                 }
             }
+
+            // Turn 2 starts at 512 and makes its own copy inside a step, at 1088. The drafter of turn 1 changes
+            // nothing in it: turn 3 has the same steps, so the main model has the same bits.
+            const all = try Reads.text(a, 1300);
+            const turn2 = try a.dupe(u32, all[0..1203]);
+            for (turn2[1200..]) |*t| t.* ^= 1;
+            var third: [2]Answer = undefined;
+            var states: [2]DrafterState = @splat(.{ .a = a });
+            for ([_]bool{ false, true }, &third, &states) |first_plain, *answer, *state| {
+                errdefer std.debug.print("three turns, the first one plain {}\n", .{first_plain});
+                _ = try model.run(try std.mem.concat(a, u32, &.{ all[0..600], &.{ 7, 8, 9 } }), .{ .cold = true, .history_len = 600 }, .{ .no_drafts = first_plain });
+                const second = try model.run(turn2, .{ .history_len = 1200 }, .{});
+                answer.* = try model.run(all, .{ .history_len = 1200 }, .{ .state = state });
+                if (state.failed) |err| return err;
+                try testing.expectEqual([_]u32{ 512, 1088 }, [_]u32{ second.cached, answer.cached });
+                try testing.expect(second.drafted > 0 and answer.drafted > 0);
+            }
+            for (states[0].parts.items, states[1].parts.items) |x, y| {
+                errdefer std.debug.print("{s} differs\n", .{x.name});
+                if (!x.drafter) try testing.expect(std.mem.eql(u8, x.bytes, y.bytes));
+            }
+            try testing.expectEqualSlices(u32, &third[0].tokens, &third[1].tokens);
+            // After a plain turn 1 the MTP drafter knows the tokens from the start of turn 2 on.
+            try testing.expectEqual(if (model.pack == .oq4e) @as(u32, 512) else 0, states[0].cursor.head_seq_offset - states[1].cursor.head_seq_offset);
         }
     }.run);
 }
