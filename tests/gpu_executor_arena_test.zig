@@ -5,6 +5,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const host_memory = @import("host_memory.zig");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
 const config = qwen4.config;
 const kv_cache = qwen4.kv_cache;
@@ -304,49 +305,6 @@ test "metal_executor: arena residency audit proves empty pre-wire, full wire, an
     try testing.expectEqualStrings("all_wired", after.statusTag());
 }
 
-const CountingAllocator = struct {
-    parent: std.mem.Allocator,
-    /// Loader threads allocate too.
-    live: std.atomic.Value(usize) = .init(0),
-
-    fn allocator(self: *CountingAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn count(self: *CountingAllocator, old_len: usize, new_len: usize) void {
-        if (new_len > old_len) {
-            _ = self.live.fetchAdd(new_len - old_len, .monotonic);
-        } else _ = self.live.fetchSub(old_len - new_len, .monotonic);
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        const p = self.parent.rawAlloc(len, alignment, ra) orelse return null;
-        self.count(0, len);
-        return p;
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        if (!self.parent.rawResize(memory, alignment, new_len, ra)) return false;
-        self.count(memory.len, new_len);
-        return true;
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        const p = self.parent.rawRemap(memory, alignment, new_len, ra) orelse return null;
-        self.count(memory.len, new_len);
-        return p;
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        self.parent.rawFree(memory, alignment, ra);
-        self.count(memory.len, 0);
-    }
-};
-
 /// A small copy of the real oQ4e pack with the real vocabulary, so that a buffer of one logits row counts with its real size.
 /// All weights are zero (a hole in the file), except the tables of the PLE hash, which open checks.
 fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
@@ -423,7 +381,7 @@ test "metal_executor: the host memory that stays after open is in the memory pla
         "{\"prefill_chunk\":2048,\"ple_mode\":\"resident\"}",
         "{\"prefill_chunk\":2048,\"ple_mode\":\"cached\",\"ple_cache_mb\":4}",
     }) |options| {
-        var counting: CountingAllocator = .{ .parent = testing.allocator };
+        var counting: host_memory.CountingAllocator =.{ .parent = testing.allocator };
         {
             const alloc = counting.allocator();
             var eng = try qwen4.engine.Engine.openFromDir(alloc, .{ .model_dir = model_dir, .options_json = options, .context_window = 8192 });
@@ -448,14 +406,8 @@ test "metal_executor: the host memory that stays after open is in the memory pla
             );
             defer exec.deinit();
 
-            var planned: u64 = 0;
-            for ([_]qwen4.memory_plan.Part{ .ple_cache, .ple_read_ahead, .staging }) |part| planned += exec.memory.bytes(part);
-            const live: u64 = counting.live.load(.monotonic);
-            std.debug.print("[qwen4 #176] host memory after open, ple_mode={s}: allocated={d} planned={d}\n", .{ @tagName(exec.ple_mode), live, planned });
+            const planned = try host_memory.expectPlanned(&counting, &exec.memory, exec.ple_mode.name());
             try testing.expectEqual(exec.ple_mode == .cached, planned > 0);
-            try testing.expect(live >= planned);
-            // The plan names every buffer of 1 MiB or more. The small ones stay below that together.
-            try testing.expect(live - planned < 1024 * 1024);
         }
         try testing.expectEqual(@as(usize, 0), counting.live.load(.monotonic));
     }
