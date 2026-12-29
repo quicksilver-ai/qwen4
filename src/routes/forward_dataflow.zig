@@ -946,13 +946,47 @@ fn tensorsDisjoint(a: qs.Tensor, b: qs.Tensor) bool {
 /// (`o_proj`, `router|shared_s1`, `moe_s1`) without starving compute waves (+0 B RAM).
 pub const HINT4L_PREFILL_UNPACK_COSCHED_TGS: u32 = 40;
 
+/// Co-scheduled prefill expert-unpack windows inside a transformer layer.
+pub const Hint4UnpackWindow = enum {
+    /// Window 1: `gu_half0` co-scheduled with `out_proj` / `o_proj` (`encodeDenseFold`).
+    win1_oproj_gu_half0,
+    /// Window 2: `gu_half1` (or unsplit `gu_full` fallback) co-scheduled with `router + shared_s1`.
+    win2_router_shared_gu_half1,
+    /// Window 3: `dn_full` co-scheduled with `shared_down + moe_coop_s1`.
+    win3_s1_dn_full,
+};
+
+/// Single-owner persistent grid-stride block cap for co-scheduled prefill HINT4 expert unpack
+/// shared by dispatch, prewarm, and scratch verification (`fc = 0` runtime scalar, `0 B` SMEM):
+///   - `.hint4l`: `40` in every window across all served row counts (untouched in `#327`).
+///   - `.hint4v2_s16d16`: `40 / 80 / 20` across Window 1 / Window 2 / Window 3 (from M5 Ultra
+///     `cosched-diag`; `m_rows` is carried explicitly so any multi-row sweep adjustments stay
+///     inside this single owner).
+pub fn hint4UnpackCoschedBlocks(
+    window: Hint4UnpackWindow,
+    fmt: turbonax_nax_int8.Hint4PromptFormat,
+    m_rows: u32,
+) u32 {
+    _ = m_rows;
+    return switch (fmt) {
+        .hint4l => HINT4L_PREFILL_UNPACK_COSCHED_TGS,
+        .hint4v2_s16d16 => switch (window) {
+            .win1_oproj_gu_half0 => 40,
+            .win2_router_shared_gu_half1 => 80,
+            .win3_s1_dn_full => 20,
+        },
+    };
+}
+
 fn encodeHint4lUnpackFull(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     u: OverlapHint4lUnpack,
-    max_tgs: u32,
+    window: Hint4UnpackWindow,
+    m_rows: u32,
 ) DataflowError!void {
+    const max_tgs = hint4UnpackCoschedBlocks(window, u.format, m_rows);
     const total_rows: u32 = @intCast(@as(i64, u.w_pack.shape[0]) * @as(i64, u.w_pack.shape[1]));
     const k_dim: u32 = @intCast(u.w_pack.shape[2] * 2);
     if (u.format == .hint4l) {
@@ -983,8 +1017,10 @@ fn encodeHint4lUnpackHalf(
     enc: *qs.Encoder,
     u: OverlapHint4lUnpack,
     half: u32,
-    max_tgs: u32,
+    window: Hint4UnpackWindow,
+    m_rows: u32,
 ) DataflowError!void {
+    const max_tgs = hint4UnpackCoschedBlocks(window, u.format, m_rows);
     const e_tot: i32 = u.w_pack.shape[0];
     const half_e: i32 = @divExact(e_tot, 2);
     const n_dim: i32 = u.w_pack.shape[1];
@@ -8588,7 +8624,7 @@ fn encodeBlockGdn(
                             tensorsDisjoint(gu.q_out, ys) and
                             tensorsDisjoint(gu.q_out, br_out))
                         {
-                            try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                            try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, .win1_oproj_gu_half0, m_u32);
                             unpack.gu_half0_unpacked = true;
                         };
                     }
@@ -10392,7 +10428,7 @@ fn encodeBlockFullAttn(
                         tensorsDisjoint(gu.q_out, xs_o) and
                         tensorsDisjoint(gu.q_out, br_out))
                     {
-                        try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                        try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, .win1_oproj_gu_half0, m_u32);
                         unpack.gu_half0_unpacked = true;
                     };
                 }
@@ -10838,14 +10874,14 @@ fn encodeBlockMoe(
             enc.memoryBarrierBuffers();
             if (gu_unpack_opt) |gu| {
                 if (!unpack.gu_half0_unpacked and !unpack.gu_half1_unpacked) {
-                    try encodeHint4lUnpackFull(dev, pcache.raw, enc, gu, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackFull(dev, pcache.raw, enc, gu, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half0_unpacked = true;
                     unpack.gu_half1_unpacked = true;
                 } else if (!unpack.gu_half0_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half0_unpacked = true;
                 } else if (!unpack.gu_half1_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 1, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 1, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half1_unpacked = true;
                 }
             }
@@ -10908,14 +10944,14 @@ fn encodeBlockMoe(
             telemetry.record(.moe_router);
             if (gu_unpack_opt) |gu| {
                 if (!unpack.gu_half0_unpacked and !unpack.gu_half1_unpacked) {
-                    try encodeHint4lUnpackFull(dev, pcache.raw, enc, gu, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackFull(dev, pcache.raw, enc, gu, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half0_unpacked = true;
                     unpack.gu_half1_unpacked = true;
                 } else if (!unpack.gu_half0_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half0_unpacked = true;
                 } else if (!unpack.gu_half1_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 1, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 1, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half1_unpacked = true;
                 }
             }
@@ -10978,14 +11014,14 @@ fn encodeBlockMoe(
             }
             if (gu_unpack_opt) |gu| {
                 if (!unpack.gu_half0_unpacked and !unpack.gu_half1_unpacked) {
-                    try encodeHint4lUnpackFull(dev, pcache.raw, enc, gu, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackFull(dev, pcache.raw, enc, gu, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half0_unpacked = true;
                     unpack.gu_half1_unpacked = true;
                 } else if (!unpack.gu_half0_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 0, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half0_unpacked = true;
                 } else if (!unpack.gu_half1_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 1, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    try encodeHint4lUnpackHalf(dev, pcache.raw, enc, gu, 1, .win2_router_shared_gu_half1, m_u32);
                     unpack.gu_half1_unpacked = true;
                 }
             }
@@ -11211,7 +11247,7 @@ fn encodeBlockMoe(
                         .m_scales = e.dn_m,
                         .q_out = sc.moe_h4l_dn_i8.?,
                         .format = e.prompt_fmt,
-                    }, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    }, .win3_s1_dn_full, m_u32);
                 }
             }
 
@@ -14659,6 +14695,24 @@ test "forward_dataflow: selectLmHeadOutputMode pins Q6 sampled TopK M>=2 to f32_
         try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(hint8_lm, r, null));
         try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(hint8_lm, r, 1));
         try testing.expectEqual(LmHeadOutputMode.bf16_only, try requireBf16LmHeadOutputMode(hint8_lm, r, 8));
+    }
+}
+
+test "forward_dataflow: hint4UnpackCoschedBlocks pins every (window, format, rows) border" {
+    const testing = std.testing;
+    const rows_to_check = [_]u32{ 512, 5120, 5121, 7168, 7169, 9216, 12288, 17786, 18432, model_weights.COOP_B256_MAX_SERVED_ROWS };
+    const windows = [_]Hint4UnpackWindow{
+        .win1_oproj_gu_half0,
+        .win2_router_shared_gu_half1,
+        .win3_s1_dn_full,
+    };
+    for (rows_to_check) |m| {
+        for (windows) |win| {
+            try testing.expectEqual(@as(u32, 40), hint4UnpackCoschedBlocks(win, .hint4l, m));
+        }
+        try testing.expectEqual(@as(u32, 40), hint4UnpackCoschedBlocks(.win1_oproj_gu_half0, .hint4v2_s16d16, m));
+        try testing.expectEqual(@as(u32, 80), hint4UnpackCoschedBlocks(.win2_router_shared_gu_half1, .hint4v2_s16d16, m));
+        try testing.expectEqual(@as(u32, 20), hint4UnpackCoschedBlocks(.win3_s1_dn_full, .hint4v2_s16d16, m));
     }
 }
 
