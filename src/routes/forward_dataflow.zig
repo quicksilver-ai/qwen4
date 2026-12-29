@@ -5277,7 +5277,7 @@ fn encodeMoeM1Impl(
                 }
                 break :blk_oq mixed;
             },
-            .hint8, .hint4l => blk_h: {
+            .hint8, .hint4l, .hint4v2_s16d16 => blk_h: {
                 const x_rot = lin_sc_h.rot_bf16.?;
                 const use_fused_rot_router = wsg_t != null and
                     h_u32 == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
@@ -10625,7 +10625,7 @@ fn encodeBlockMoe(
         const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, m_u32);
         var fused_r_logits: ?qs.Tensor = null;
         const x_for_moe: qs.Tensor = switch (u_pack) {
-            .hint8, .hint4l => blk_hr: {
+            .hint8, .hint4l, .hint4v2_s16d16 => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
                 _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
                     .x_in = mixed,
