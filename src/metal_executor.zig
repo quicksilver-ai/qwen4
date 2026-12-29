@@ -6313,7 +6313,6 @@ pub const MetalExecutor = struct {
     ) bool {
         if (self.active_route == .oq4e) return false;
         if (self.pending_plain_len != 0) return false;
-        if (self.ple_disk != null) return false;
         if (host_has_model_mask and !self.weights.has_suppress_mask) return false;
         if (eos_len > 64) return false;
         const dw = if (self.dflash2) |*d| d else return false;
@@ -6486,6 +6485,11 @@ pub const MetalExecutor = struct {
         }
         const post_stage_off = scratch.offset;
 
+        const cached_ple_opt: ?forward_dataflow.PleCachedStepInput = if (self.ple_disk) |pd| .{
+            .ple_disk = pd,
+            .pregathered = null,
+        } else null;
+
         const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             dev,
             scratch,
@@ -6499,7 +6503,7 @@ pub const MetalExecutor = struct {
             sl,
             true,
             null,
-            null,
+            cached_ple_opt,
             ple_ngram,
             self.hint4l_thresholds,
         );

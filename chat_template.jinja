@@ -1,0 +1,130 @@
+{#- Chat template for Qwen4, for model packs that ship none.
+    Written from the public file encoding_qwen4.py of mlx-community/Qwen4-35B-A3B-oQ4e-mtp
+    (revision b2ba2a33a33b9885ec2795ad418bcf54735499d1, Apache-2.0). That file is the reference:
+    tools/check_chat_template.py compares the two on a set of conversations. -#}
+{%- macro text_of(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is mapping or content is number or content is boolean -%}
+        {{- content | tojson(ensure_ascii=False) -}}
+    {%- elif content -%}
+        {%- for part in content -%}
+            {%- if part is string -%}
+                {{- part -}}
+            {%- elif part.type == 'text' -%}
+                {{- part.text | default('') -}}
+            {%- elif part.type in ['image', 'image_url'] -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif part.type in ['video', 'video_url'] -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif part.type in ['audio', 'audio_url'] -%}
+                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+            {%- else -%}
+                {{- raise_exception('unsupported content part type: ' ~ part.type) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if enable_thinking is not none and enable_thinking is not boolean -%}
+    {{- raise_exception('enable_thinking must be true or false') -}}
+{%- endif -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ['xhigh', 'high', 'low', 'off'] -%}
+    {{- raise_exception('unsupported reasoning_effort: ' ~ reasoning_effort ~ ', expected xhigh, high, low or off') -}}
+{%- endif -%}
+{%- if reasoning_effort is none -%}
+    {%- set effort = 'off' if enable_thinking is false else 'high' -%}
+{%- elif enable_thinking is not none and enable_thinking == (reasoning_effort == 'off') -%}
+    {{- raise_exception('enable_thinking and reasoning_effort contradict each other') -}}
+{%- else -%}
+    {%- set effort = reasoning_effort -%}
+{%- endif -%}
+
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.' -}}
+{%- if tools -%}
+    {{- '\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {%- if tool.function is defined and tool.type == 'function' -%}
+            {{- tool | tojson(ensure_ascii=False) -}}
+        {%- else -%}
+            {{- {'type': 'function', 'function': tool.function if tool.function is defined else tool} | tojson(ensure_ascii=False) -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+
+{%- set ns = namespace(last_user=-1, call_ids=[], results=[], all_known=true, position=-1) -%}
+{%- set preserve_thinking = preserve_thinking | default(none) -%}
+{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
+    {{- raise_exception('preserve_thinking must be true or false') -}}
+{%- endif -%}
+{%- if preserve_thinking is false -%}
+    {%- for message in messages -%}
+        {%- if message.role == 'user' -%}
+            {%- set ns.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+
+{%- for message in messages -%}
+    {%- if message.role in ['system', 'developer'] -%}
+        {{- '<|im_start|>system\n' ~ text_of(message.content) ~ '<|im_end|>\n' -}}
+    {%- elif message.role == 'user' -%}
+        {{- '<|im_start|>user\n' ~ text_of(message.content) ~ '<|im_end|>\n' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- set reasoning = message.reasoning_content if message.reasoning_content is defined else message.reasoning -%}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {%- if loop.index0 >= ns.last_user -%}
+            {{- text_of(reasoning) | trim -}}
+        {%- endif -%}
+        {{- '</think>' ~ (text_of(message.content) | trim) -}}
+        {%- set ns.call_ids = [] -%}
+        {%- for call in message.tool_calls or [] -%}
+            {%- set ns.call_ids = ns.call_ids + [call.id | string if call.id is defined and call.id is not none else none] -%}
+            {%- set function = call.function if call.function is defined else call -%}
+            {{- '<tool_call>\n<function=' ~ function.name ~ '>\n' -}}
+            {%- if function.arguments is string -%}
+                {{- raise_exception('tool call arguments must be an object, not a string') -}}
+            {%- endif -%}
+            {%- for key, value in (function.arguments or {}) | items -%}
+                {{- '<parameter=' ~ key ~ '>\n' ~ (value if value is string else value | tojson(ensure_ascii=False)) ~ '\n</parameter>\n' -}}
+            {%- endfor -%}
+            {{- '</function>\n</tool_call>' -}}
+        {%- endfor -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif message.role == 'tool' -%}
+        {#- Consecutive results follow the order of the calls, unless one names no known call. -#}
+        {%- if loop.first or loop.previtem.role != 'tool' -%}
+            {%- set ns.results = [] -%}
+            {%- set ns.all_known = true -%}
+        {%- endif -%}
+        {%- set id = message.tool_call_id if message.tool_call_id is defined else message.id -%}
+        {%- set ns.position = -1 -%}
+        {%- if id is defined and id is not none -%}
+            {%- for call_id in ns.call_ids -%}
+                {%- if ns.position < 0 and call_id == id | string -%}
+                    {%- set ns.position = loop.index0 -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if ns.position < 0 -%}
+            {%- set ns.all_known = false -%}
+        {%- endif -%}
+        {%- set ns.results = ns.results + [{'position': ns.position, 'content': message.content}] -%}
+        {%- if loop.last or loop.nextitem.role != 'tool' -%}
+            {%- for result in (ns.results | sort(attribute='position') if ns.all_known else ns.results) -%}
+                {{- '<|im_start|>tool\n' ~ text_of(result.content) ~ '\n<|im_end|>\n' -}}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- else -%}
+        {{- raise_exception('unsupported message role: ' ~ message.role) -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' ~ ('</think>' if effort == 'off' else '') -}}
+{%- endif -%}

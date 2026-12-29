@@ -103,6 +103,8 @@ pub fn build(b: *std.Build) void {
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_slot.zig"), "model_slot.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_handles.zig"), "engine_handles.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/close_contract.zig"), "close_contract.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
     const abi_root = abi_wf.add(
@@ -110,6 +112,8 @@ pub fn build(b: *std.Build) void {
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
         \\pub const ModelSlot = @import("model_slot.zig").ModelSlot;
+        \\pub const EngineHandles = @import("engine_handles.zig").EngineHandles;
+        \\pub const CloseContract = @import("close_contract.zig").CloseContract;
         \\pub const logits_dump = @import("logits_dump.zig");
         \\pub const options_schema = @import("options_schema.zig");
         \\
@@ -124,6 +128,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = abi_pb_mod },
             .{ .name = "qsyaml", .module = abi_qsyaml_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
 
@@ -453,6 +458,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "qwen4", .module = qwen4_mod },
                     .{ .name = "quicksilver", .module = qs_mod },
                     .{ .name = "kernel_units", .module = kernel_units_mod },
+                    .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 },
             }),
             .filters = filters,
@@ -1356,6 +1362,26 @@ pub fn build(b: *std.Build) void {
     const run_dflash2_engine = b.addRunArtifact(dflash2_engine_test);
     run_dflash2_engine.setCwd(b.path("."));
     gpu_step.dependOn(&run_dflash2_engine.step);
+
+    // Issue #207 item 2: Single-wait greedy DFlash2 rounds with cached PLE (`ple_mode="cached"`).
+    const df2_1sync_cached_ple_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-df2-1sync-cached-ple-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_df2_1sync_cached_ple_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_df2_1sync_cached_ple = b.addRunArtifact(df2_1sync_cached_ple_test);
+    run_df2_1sync_cached_ple.setCwd(b.path("."));
+    gpu_step.dependOn(&run_df2_1sync_cached_ple.step);
+    b.step("gpu-df2-1sync-cached-ple-parity", "Run Issue #207 single-wait DFlash2 cached-PLE GPU parity tests").dependOn(&run_df2_1sync_cached_ple.step);
+    b.step("gpu-df2-1sync-cached-ple-compile", "Compile-check Issue #207 single-wait DFlash2 cached-PLE GPU parity tests").dependOn(&b.addInstallArtifact(df2_1sync_cached_ple_test, .{}).step);
     b.step("gpu-dflash2-engine-parity", "Serve small HINT packs with a DFlash2 drafter: answers with drafts are the answers without").dependOn(&run_dflash2_engine.step);
     b.step("gpu-dflash2-engine-compile", "Build gpu-dflash2-engine-parity without running it").dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);
 
@@ -1377,6 +1403,7 @@ pub fn build(b: *std.Build) void {
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(df2_1sync_cached_ple_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);

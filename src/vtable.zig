@@ -368,6 +368,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     };
     defer opts.deinit(alloc);
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
+        refusal.setFmt("{s}", .{route_mod.mismatchReason(opts.route, cfg.pack_format)});
         return verdictFromOpenError(err, &refusal);
     };
     var prec_diag: [256]u8 = @splat(0);
@@ -835,6 +836,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             },
         };
     }
+    // `staging` is host memory and not part of `load_bytes`.
+    if (handle.memoryPlan()) |plan| std.debug.print("qwen4[memory]: load_bytes={d} {f}\n", .{ plan.loadBytes(), plan.* });
 
     var router_buf: [96]u8 = undefined;
     const router_tag = route_mod.formatRouterStartup(
