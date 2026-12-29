@@ -1823,17 +1823,39 @@ pub fn computeQsaScoreRuntimeTileRows(m: u32, nb_after: u32, buf_elems: usize) u
     return @intCast(@max(aligned, @min(@as(u64, m), 64)));
 }
 
+/// The length of one row of block scores in a prompt step. A multiple of 8 lets both kernels use wide loads and stores.
+/// The extra columns have no block yet. They are used only if no row of the step can select them, and if the pool and the
+/// scores have room for them.
+fn qsaScoreRowLen(m: u32, nb_after: u32, kv_pos: u32, pool_blocks: usize, buf_elems: usize) u32 {
+    const padded = std.mem.alignForward(u32, nb_after, 8);
+    if (m == 1 or padded > pool_blocks or (kv_pos + m) / turbonax_qsa.graphs.RATIO_SERVED > nb_after) return nb_after;
+    return if (@as(u64, m) * padded <= buf_elems) padded else nb_after;
+}
+
+test "forward_dataflow: score rows are padded to 8 only where no query, pool or buffer forbids it" {
+    const testing = std.testing;
+    const room = 17724 * 4432;
+    try testing.expectEqual(4432, qsaScoreRowLen(17724, 4431, 0, 4432, room));
+    try testing.expectEqual(4432, qsaScoreRowLen(17727, 4431, 0, 8192, 17727 * 4432));
+    try testing.expectEqual(4431, qsaScoreRowLen(17728, 4431, 0, 8192, 17728 * 4432)); // the last row may select block 4431
+    try testing.expectEqual(4431, qsaScoreRowLen(17724, 4431, 0, 4431, room));
+    try testing.expectEqual(4431, qsaScoreRowLen(17724, 4431, 0, 4432, room - 1));
+    try testing.expectEqual(4431, qsaScoreRowLen(1, 4431, 17723, 8192, room));
+    try testing.expectEqual(4096, qsaScoreRowLen(512, 4096, 15872, 8192, room));
+}
+
 /// Tiles NAX INT8 QSA scoring (`encodeScoreI8` with `q_row_off = r0`) and top-K block selection
 /// (`encodeSelectPacked`) across query sub-chunks bounded by `qsa_scores.elemCount()`.
 /// Executes in a single launch pair whenever `m * nb_after <= qsa_scores.elemCount()`.
+/// `pool_q` and `pool_s` are whole pools; only their first `nb_after` blocks need to be written.
 pub fn encodeQsaScoreSelectTiledNax(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     qsa_q_q: qs.Tensor,
     qsa_q_s: qs.Tensor,
-    pool_q_act: qs.Tensor,
-    pool_s_act: qs.Tensor,
+    pool_q: qs.Tensor,
+    pool_s: qs.Tensor,
     qsa_scores: qs.Tensor,
     qsa_ids: qs.Tensor,
     ids_3d: qs.Tensor,
@@ -1842,12 +1864,15 @@ pub fn encodeQsaScoreSelectTiledNax(
     block_topk: u32,
     kv_pos: u32,
 ) DataflowError!void {
-    const tile_cap: u32 = computeQsaScoreRuntimeTileRows(m_u32, nb_after, qsa_scores.elemCount());
-    const sel_policy = selectQsaPackedPolicy(m_u32, nb_after);
+    const row_len: u32 = qsaScoreRowLen(m_u32, nb_after, kv_pos, pool_s.elemCount(), qsa_scores.elemCount());
+    const pool_q_act = try viewAs(pool_q, &.{ 1, @intCast(row_len), 128 }, .int8);
+    const pool_s_act = try viewAs(pool_s, &.{@intCast(row_len)}, .float32);
+    const tile_cap: u32 = computeQsaScoreRuntimeTileRows(m_u32, row_len, qsa_scores.elemCount());
+    const sel_policy = selectQsaPackedPolicy(m_u32, row_len);
     var r0: u32 = 0;
     while (r0 < m_u32) {
         const tile_rows: u32 = @min(tile_cap, m_u32 - r0);
-        const scores_f16 = try viewAs(qsa_scores, &.{ 1, @intCast(tile_rows), @intCast(nb_after) }, .float16);
+        const scores_f16 = try viewAs(qsa_scores, &.{ 1, @intCast(tile_rows), @intCast(row_len) }, .float16);
         const ids_tile_3d = if (r0 == 0 and tile_rows == m_u32)
             ids_3d
         else
@@ -9911,8 +9936,6 @@ fn encodeBlockFullAttn(
                             full_idx < slot_state.qsa_k_pool_q_len.len;
                         const pool_q_base = if (has_persist_q) slot_state.qsa_k_pool_q[full_idx] else qsa_k_pool_q.?;
                         const pool_s_base = if (has_persist_q) slot_state.qsa_k_pool_s[full_idx] else qsa_k_pool_s.?;
-                        const pool_q_act = try viewAs(pool_q_base, &.{ 1, @intCast(nb_after), 128 }, .int8);
-                        const pool_s_act = try viewAs(pool_s_base, &.{@intCast(nb_after)}, .float32);
                         _ = try turbonax_qsa.int8.encodeInt8RowQuant(dev, pcache.raw, enc, .{
                             .src = qsa_q_rot,
                             .q_out = qsa_q_q.?,
@@ -9935,8 +9958,8 @@ fn encodeBlockFullAttn(
                         } else {
                             _ = try turbonax_qsa.int8.encodeInt8RowQuant(dev, pcache.raw, enc, .{
                                 .src = k_pool_active_3d,
-                                .q_out = pool_q_act,
-                                .s_out = pool_s_act,
+                                .q_out = try viewAs(pool_q_base, &.{ 1, @intCast(nb_after), 128 }, .int8),
+                                .s_out = try viewAs(pool_s_base, &.{@intCast(nb_after)}, .float32),
                             });
                         }
                         enc.memoryBarrierBuffers();
@@ -9947,8 +9970,8 @@ fn encodeBlockFullAttn(
                             enc,
                             qsa_q_q.?,
                             qsa_q_s.?,
-                            pool_q_act,
-                            pool_s_act,
+                            pool_q_base,
+                            pool_s_base,
                             qsa_scores,
                             qsa_ids,
                             ids_3d,

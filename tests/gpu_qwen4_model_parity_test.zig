@@ -11284,6 +11284,31 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
             _ = try cb.commitAndWait();
 
             try testing.expectEqualSlices(i32, nax_ids_full.hostSlice(i32).?, nax_ids_tiled.hostSlice(i32).?);
+
+            // 3. An odd block count: a pool of exactly that size keeps the short rows, the larger pool pads them (#145).
+            //    The blocks behind the count score higher than all others, so a row that sees one selects it.
+            {
+                const nb_odd: u32 = 1021;
+                const odd_kv_pos: u32 = nb_odd * qsa_blk_sz - m_u32;
+                @memset(pool_q.hostSlice(i8).?[nb_odd * qsa_hd ..], 127);
+                @memset(pool_s.hostSlice(f32).?[nb_odd..], 1.0e3);
+                var pool_q_exact = pool_q;
+                pool_q_exact.shape[1] = @intCast(nb_odd);
+                var pool_s_exact = pool_s;
+                pool_s_exact.shape[0] = @intCast(nb_odd);
+                const ids_short = try arena.allocTensor(&.{ 1, m_i, @intCast(block_topk) }, .int32);
+                const ids_padded = try arena.allocTensor(&.{ 1, m_i, @intCast(block_topk) }, .int32);
+                @memset(ids_short.hostSlice(i32).?, -777);
+                @memset(ids_padded.hostSlice(i32).?, -888);
+                var cb_odd = try ctx.beginCommandBuffer(false);
+                var enc_odd = try cb_odd.beginCompute();
+                for ([_][3]qs.Tensor{ .{ pool_q_exact, pool_s_exact, ids_short }, .{ pool_q, pool_s, ids_padded } }) |t| {
+                    try fd.encodeQsaScoreSelectTiledNax(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc_odd, q_q, q_s, t[0], t[1], nax_scores_full, t[2], t[2], m_u32, nb_odd, block_topk, odd_kv_pos);
+                }
+                enc_odd.end();
+                _ = try cb_odd.commitAndWait();
+                try testing.expectEqualSlices(i32, ids_short.hostSlice(i32).?, ids_padded.hostSlice(i32).?);
+            }
             const nax_out = nax_ids_tiled.hostSlice(i32).?;
             for (0..m_u32) |r| {
                 const max_valid_blk: i32 = @intCast((kv_pos + @as(u32, @intCast(r)) + 1) / qsa_blk_sz);
