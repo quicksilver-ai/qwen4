@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const qwen4 = @import("qwen4");
+const host_memory = @import("host_memory.zig");
 
 const engine_mod = qwen4.engine;
 const pack_config = qwen4.pack_config;
@@ -290,7 +291,8 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
     const model_dir = std.mem.span(model_dir_z);
     const draft_dir = std.mem.span(draft_dir_z);
 
-    const alloc = std.testing.allocator;
+    var counting: host_memory.CountingAllocator = .{ .parent = std.testing.allocator };
+    const alloc = counting.allocator();
     var opts_buf: [512]u8 = undefined;
     const opts_json = try std.fmt.bufPrint(
         &opts_buf,
@@ -322,6 +324,7 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
         eng.suppress_mask,
     );
     defer exec.deinit();
+    try std.testing.expect(try host_memory.expectPlanned(&counting, &exec.memory, "rdna") > 0);
 
     const vocab: usize = @intCast(exec.cfg.vocab_size);
     const hc_elems: usize = 4 * @as(usize, exec.cfg.hidden_size);

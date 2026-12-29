@@ -30,6 +30,8 @@ pub const MAX_FINISH_DETAILS_BYTES = engine_abi.MAX_FINISH_DETAILS_BYTES;
 pub const MAX_INFO_STARTUP_BYTES = engine_abi.MAX_INFO_STARTUP_BYTES;
 pub const MAX_WAITING_REQUESTS: u32 = 16;
 pub const MAX_TOOL_GATE_OPENER: usize = 256;
+/// The longest `eos` list of a request. Every other list that a request copies is shorter than the context.
+pub const MAX_REQUEST_EOS: usize = 1024;
 
 pub const Span = engine_abi.Span;
 pub const Str = engine_abi.Str;
@@ -506,6 +508,7 @@ pub const Qwen4EngineRuntime = struct {
 
         if (r.prompt.len > 0 and r.prompt.ptr == null) return Verdict.refuse(.unsupported, "prompt has non-zero len with null ptr");
         if (r.eos.len > 0 and r.eos.ptr == null) return Verdict.refuse(.unsupported, "eos has non-zero len with null ptr");
+        if (r.eos.len > MAX_REQUEST_EOS) return Verdict.refuse(.too_large, std.fmt.comptimePrint("eos has more than {d} tokens", .{MAX_REQUEST_EOS}));
         if (r.media.len > 0 and r.media.ptr == null) return Verdict.refuse(.unsupported, "media has non-zero len with null ptr");
         if (r.media.len > 0) return Verdict.refuse(.unsupported, "multimodal media is not declared");
         if (r.options_json.len > 0 and r.options_json.ptr == null) return Verdict.refuse(.unsupported, "options_json has non-zero len with null ptr");
@@ -944,6 +947,7 @@ pub const Qwen4EngineRuntime = struct {
         const fast_cut: f64 = @max(min_scaled, -10.0);
 
         scratch.cands.clearRetainingCapacity();
+        scratch.cands.ensureTotalCapacityPrecise(allocator, raw_logits.len) catch return .{ .greedy = best_i };
         var full_total_w: f64 = 0.0;
         var high_w: f64 = 0.0;
 
@@ -957,11 +961,11 @@ pub const Qwen4EngineRuntime = struct {
             const w = @exp(scaled);
             full_total_w += w;
             if (scaled >= fast_cut or is_best) {
-                scratch.cands.append(allocator, .{
+                scratch.cands.appendAssumeCapacity(.{
                     .tok = ti,
                     .logit = v,
                     .weight = w,
-                }) catch return .{ .greedy = best_i };
+                });
                 high_w += w;
             }
         }
@@ -980,11 +984,11 @@ pub const Qwen4EngineRuntime = struct {
                 const scaled = @as(f64, (v - max_v) * inv_t);
                 const is_best = ti == best_i;
                 if (scaled < min_scaled and !is_best) continue;
-                scratch.cands.append(allocator, .{
+                scratch.cands.appendAssumeCapacity(.{
                     .tok = ti,
                     .logit = v,
                     .weight = @exp(scaled),
-                }) catch return .{ .greedy = best_i };
+                });
             }
         }
         if (scratch.cands.items.len <= 1) return .{ .greedy = best_i };
@@ -3967,6 +3971,10 @@ test "engine_entry: sampleNextToken enforces top_k, min_p, top_p, and NaN safety
     var flat_logits: [2048]f32 = undefined;
     for (&flat_logits) |*v| v.* = -0.2 + gen.random().float(f32) * 0.4;
 
+    // Every token of the flat row is a candidate, and the buffer still has at most one entry for each token (#176).
+    _ = Qwen4EngineRuntime.sampleNextTokenSliceWithScratch(std.testing.allocator, &scratch, &flat_logits, .{ .temperature = 1.0, .top_p = 0.99 }, &rng);
+    try std.testing.expectEqual(flat_logits.len, scratch.cands.capacity);
+
     const bruteForce = struct {
         fn sample(alloc: std.mem.Allocator, raw: []const f32, s: Sampling, r: *std.Random.DefaultPrng) !u32 {
             var max_v: f32 = -std.math.inf(f32);
@@ -4688,6 +4696,13 @@ test "engine_entry: a queued request holds every end token, its own and the mode
     try testing.expectEqual(@as(usize, 71), req.end_tokens.len);
     for (own ++ model_eos) |t| try testing.expect(rt.shouldStopBeforeEmit(req, t));
     try testing.expect(!rt.shouldStopBeforeEmit(req, 5));
+
+    const long: [MAX_REQUEST_EOS + 1]u32 = @splat(7);
+    const at_limit = rt.submit(2, &.{ .prompt = Span(u32).of(&prompt), .eos = Span(u32).of(long[0..MAX_REQUEST_EOS]), .max_tokens = 2 }, .{ .ctx = @ptrCast(&dummy), .event = Dummy.onEvent });
+    try testing.expect(at_limit.isOk());
+    const above = rt.submit(3, &.{ .prompt = Span(u32).of(&prompt), .eos = Span(u32).of(&long), .max_tokens = 2 }, .{ .ctx = @ptrCast(&dummy), .event = Dummy.onEvent });
+    try testing.expectEqual(Verdict.Code.too_large, above.code);
+    try testing.expectEqual(@as(usize, 2), rt.queue.items.len);
 }
 
 test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, and immediate queued cancel" {
