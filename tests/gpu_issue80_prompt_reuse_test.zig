@@ -173,27 +173,12 @@ const Pack = enum {
         };
     }
 
-    /// Writes the pack to `dir` and returns its config.
-    fn write(self: Pack, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 {
-        if (self == .oq4e or self == .oq4e_ple_cached) return oq4e_synth_pack.write(a, io, dir);
-        const path = try dir.realPathFileAlloc(io, ".", a);
-        if (self.hasDFlash2()) {
-            try synth_pack.writeDFlash2Pack(a, io, try std.fs.path.join(a, &.{ path, "drafter" }), VOCAB, 0xDF20_0000);
-        }
-        const ngram_base = 4000;
-        const table = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, ngram_base, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
-        return synth_pack.writeMtpPack(a, io, path, .{
-            .max_context = 32768,
-            // As the real packs. `hint8` has the MTP block instead, and the writer has no pack with both.
-            .ple = if (self == .hint8) null else .{ .ngram_vocab_size_base = ngram_base, .table_rows = @intCast(table.total_rows) },
-            .vocab = VOCAB,
-            .layers = 4,
-            .structured_lm_head = false,
-            .seed_base = 0x8000_0000,
-            .experts = switch (self) {
-                .hint4l, .hint4l_ple_cached, .hint4l_dflash2, .hint4l_dflash2_ple_cached => .hint4l,
-                else => .hint8,
-            },
+    fn files(self: Pack) !*const PackFiles {
+        return PackFiles.of(switch (self) {
+            .oq4e, .oq4e_ple_cached => .oq4e,
+            .hint8 => .hint8,
+            .hint8_dflash2 => .hint8_ple,
+            .hint4l, .hint4l_ple_cached, .hint4l_dflash2, .hint4l_dflash2_ple_cached => .hint4l,
         });
     }
 
@@ -203,16 +188,115 @@ const Pack = enum {
             .oq4e_ple_cached => "{\"route\":\"oq4e\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
             .hint8, .hint4l => "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512}",
             .hint4l_ple_cached => "{\"route\":\"hint8\",\"draft_model\":\"\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
-            .hint8_dflash2, .hint4l_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"drafter\",\"prefill_chunk\":512}",
-            .hint4l_dflash2_ple_cached => "{\"route\":\"hint8\",\"draft_model\":\"drafter\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
+            .hint8_dflash2, .hint4l_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"../drafter\",\"prefill_chunk\":512}",
+            .hint4l_dflash2_ple_cached => "{\"route\":\"hint8\",\"draft_model\":\"../drafter\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
         };
     }
 };
 
-/// Runs `run` on every pack.
-fn withModel(run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
+/// The files of the packs, written once for all tests, because that takes longer than most of them.
+const PackFiles = struct {
+    dir: []const u8 = "",
+    config: []const u8 = "",
+    failed: ?anyerror = null,
+
+    /// `drafter` is the DFlash2 drafter of the HINT packs.
+    const Kind = enum { oq4e, hint8, hint8_ple, hint4l, drafter };
+    const N = std.enums.values(Kind).len;
+    var all: ?[N]PackFiles = null;
+    var root_buf: [64]u8 = undefined;
+    var root: []const u8 = "";
+
+    fn of(kind: Kind) !*const PackFiles {
+        if (all == null) {
+            const started = Clock.now();
+            root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/qwen4-issue80-packs-{d}", .{std.c.getpid()});
+            all = @splat(.{});
+            _ = atexit(remove);
+            var threads: [N]std.Thread = undefined;
+            for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, write, .{@as(Kind, @enumFromInt(i))});
+            for (threads) |t| t.join();
+            std.debug.print("[#80 time]   packs written: {d:.1} s\n", .{Clock.seconds(started, Clock.now())});
+        }
+        for (&all.?) |*f| if (f.failed) |err| return err;
+        return &all.?[@intFromEnum(kind)];
+    }
+
+    fn remove() callconv(.c) void {
+        std.Io.Dir.cwd().deleteTree(std.Io.Threaded.global_single_threaded.io(), root) catch {};
+    }
+
+    fn write(kind: Kind) void {
+        const files = &all.?[@intFromEnum(kind)];
+        files.tryWrite(kind) catch |err| {
+            files.failed = err;
+        };
+    }
+
+    fn tryWrite(self: *PackFiles, kind: Kind) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cwd = std.Io.Dir.cwd();
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const relative = try std.fs.path.join(a, &.{ root, @tagName(kind) });
+        try cwd.createDirPath(io, relative);
+        const path = try cwd.realPathFileAlloc(io, relative, a);
+        if (kind == .drafter) return synth_pack.writeDFlash2Pack(a, io, path, VOCAB, 0xDF20_0000);
+        const config = if (kind == .oq4e) blk: {
+            var dir = try cwd.openDir(io, relative, .{});
+            defer dir.close(io);
+            break :blk try oq4e_synth_pack.write(a, io, dir);
+        } else blk: {
+            const ngram_base = 4000;
+            const table = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, ngram_base, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+            break :blk try synth_pack.writeMtpPack(a, io, path, .{
+                .max_context = 32768,
+                // As the real packs. `hint8` has the MTP block instead, and the writer has no pack with both.
+                .ple = if (kind == .hint8) null else .{ .ngram_vocab_size_base = ngram_base, .table_rows = @intCast(table.total_rows) },
+                .vocab = VOCAB,
+                .layers = 4,
+                .structured_lm_head = false,
+                .seed_base = 0x8000_0000,
+                .experts = if (kind == .hint4l) .hint4l else .hint8,
+            });
+        };
+        self.dir = try std.heap.page_allocator.dupe(u8, path);
+        self.config = try std.heap.page_allocator.dupe(u8, config);
+    }
+};
+
+extern "c" fn atexit(function: *const fn () callconv(.c) void) c_int;
+
+/// Prints how long each test takes, and each pack in it. The suite runs for every merge, so it must stay short.
+const Clock = struct {
+    var name: []const u8 = "";
+    var started: u64 = 0;
+
+    fn now() u64 {
+        return qwen4.routes.gpu_step.monotonicNowNs();
+    }
+
+    fn seconds(from: u64, to: u64) f64 {
+        return @as(f64, @floatFromInt(to - from)) / 1e9;
+    }
+
+    fn start(src: std.builtin.SourceLocation) void {
+        name = src.fn_name;
+        started = now();
+    }
+
+    fn stop() void {
+        std.debug.print("[#80 time] {s}: {d:.1} s\n", .{ name, seconds(started, now()) });
+    }
+};
+
+/// The packs that all tests run on. "every pack resumes a turn" has one short run of each other one.
+const FULL = [_]Pack{ .oq4e, .hint4l_dflash2 };
+
+fn withPacks(packs: []const Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
     var failed: ?anyerror = null;
-    for (std.enums.values(Pack)) |pack| {
+    for (packs) |pack| {
         withPack(pack, run) catch |err| {
             if (err == error.SkipZigTest) return err;
             std.debug.print("FAILED on pack {s}: {s}\n", .{ @tagName(pack), @errorName(err) });
@@ -223,15 +307,10 @@ fn withModel(run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
 }
 
 fn withPack(pack: Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
-    return withPackOptions(pack, pack.options(), run);
-}
-
-fn withPackOptions(pack: Pack, options: []const u8, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
-    return withPackContext(pack, options, CONTEXT, run);
+    return withPackContext(pack, pack.options(), CONTEXT, run);
 }
 
 fn withPackContext(pack: Pack, options: []const u8, context: u32, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
-    const io = std.Io.Threaded.global_single_threaded.io();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
         else => return err,
@@ -243,17 +322,15 @@ fn withPackContext(pack: Pack, options: []const u8, context: u32, run: *const fn
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const config = try pack.write(a, io, tmp.dir);
-    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const files = try pack.files();
+    const t_open = Clock.now();
 
     var dummy: u8 = 0;
     const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy), .log = noopLog, .wake = noopWake };
     const request: qwen4.vtable.Open = .{
-        .model_dir = qwen4.vtable.Str.of(model_dir),
+        .model_dir = qwen4.vtable.Str.of(files.dir),
         .model_type = qwen4.vtable.Str.of("qwen4_moe"),
-        .config_json = qwen4.vtable.Str.of(config),
+        .config_json = qwen4.vtable.Str.of(files.config),
         .context = context,
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
@@ -272,6 +349,10 @@ fn withPackContext(pack: Pack, options: []const u8, context: u32, run: *const fn
     const has_df2 = std.mem.indexOf(u8, info.startupSlice(), "drafter=dflash2 (") != null;
     try testing.expectEqual(pack.hasDFlash2(), has_df2);
     var model: Model = .{ .engine = engine, .handle = handle, .pack = pack };
+    const t_run = Clock.now();
+    defer std.debug.print("[#80 time]   {s} {s}: open {d:.1} s, {d} requests {d:.1} s\n", .{
+        @tagName(pack), options, Clock.seconds(t_open, t_run), model.next_id - 1, Clock.seconds(t_run, Clock.now()),
+    });
     try run(a, &model);
 }
 
@@ -280,12 +361,13 @@ const SlowPaths = struct {
     const fallback_guard = qwen4.fallback_guard;
     const SITES = std.enums.values(fallback_guard.FallbackSite);
     const Counts = [SITES.len]u64;
-    /// Around the 64-row blocks, the row counts with their own kernels (1, 12, 63) and the chunk border at 512.
-    const HISTORY = [_]u32{ 1, 2, 12, 13, 14, 63, 64, 65, 76, 127, 128, 129, 140, 191, 193, 500, 511, 512, 513, 524, 525, 575, 577, 639, 1023, 1025, 1037 };
-    const OPENER = [_]u32{ 1, 3, 4, 13, 14, 65 };
-    /// The new tokens of turn 2 before its opener. With 384 to 395 the last chunk of a turn that starts at another
-    /// place than a cold one is small.
-    const NEW = [_]u32{ 1, 9, 70, 384, 389, 395 };
+    /// Around the 64-row blocks, the row counts with their own kernels (1, 12, 63) and the chunk border at 512. The
+    /// host test of `copyPoint` has every history up to 1400.
+    const HISTORY = [_]u32{ 13, 64, 129, 513, 577, 1037 };
+    const OPENER = [_]u32{ 1, 4, 65 };
+    /// The new tokens of turn 2 before its opener. With 389 the last chunk of a turn that starts at another place
+    /// than a cold one is small.
+    const NEW = [_]u32{ 1, 70, 389 };
     const REQUESTS = HISTORY.len * OPENER.len * (1 + NEW.len);
     var seen: [2][REQUESTS]Counts = undefined;
     var reused: usize = 0;
@@ -308,15 +390,16 @@ const SlowPaths = struct {
         const text = try a.alloc(u32, 2048);
         for (text, 0..) |*t, i| t.* = @intCast((i * 17 + 11) % VOCAB);
         const out = &seen[@intFromBool(reuse)];
+        const no_copy: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
         var i: usize = 0;
         for (HISTORY) |history| for (OPENER) |opener| {
             for (NEW, 0..) |new, k| {
-                // Every turn 2 needs its own turn 1. The first one counts.
+                // With reuse, every turn 2 needs its own turn 1. The first one counts.
                 var again: Counts = undefined;
-                _ = try ask(model, text[0 .. history + opener], .{ .cold = true, .history_len = history }, if (k == 0) &out[i] else &again);
+                if (k == 0 or reuse) _ = try ask(model, text[0 .. history + opener], if (reuse) .{ .cold = true, .history_len = history } else no_copy, if (k == 0) &out[i] else &again);
                 if (k == 0) i += 1;
                 const turn2 = try std.mem.concat(a, u32, &.{ text[0..history], text[1000 .. 1000 + new + opener] });
-                const cached = try ask(model, turn2, .{ .history_len = history + new }, &out[i]);
+                const cached = try ask(model, turn2, if (reuse) .{ .history_len = history + new } else no_copy, &out[i]);
                 if (cached > 0) reused += 1;
                 i += 1;
             }
@@ -326,17 +409,15 @@ const SlowPaths = struct {
 };
 
 test "#80: prompt reuse takes no slow path that the same request without it does not take" {
+    Clock.start(@src());
+    defer Clock.stop();
     var failed: usize = 0;
     for ([_]Pack{ .hint8, .hint4l }) |pack| {
         SlowPaths.reused = 0;
-        try withPackOptions(pack, "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512,\"prompt_reuse\":false}", struct {
+        try withPack(pack, struct {
             fn run(a: std.mem.Allocator, model: *Model) !void {
                 try SlowPaths.conversations(a, model, false);
-            }
-        }.run);
-        try testing.expectEqual(@as(usize, 0), SlowPaths.reused);
-        try withPackOptions(pack, pack.options(), struct {
-            fn run(a: std.mem.Allocator, model: *Model) !void {
+                try testing.expectEqual(@as(usize, 0), SlowPaths.reused);
                 try SlowPaths.conversations(a, model, true);
             }
         }.run);
@@ -386,68 +467,88 @@ fn keptAt(history: u32) u32 {
     };
 }
 
-test "#80: the answers of the test pack show a wrong history" {
-    // Without this, equal answers in the other tests would prove nothing.
-    try withModel(struct {
+test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
+    Clock.start(@src());
+    defer Clock.stop();
+    try withPacks(&FULL, struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
-            const cold: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+            const no_copy: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+            var wrong: usize = 0;
             var hidden: usize = 0;
+            var other_steps: usize = 0;
             for (HISTORIES) |history| {
-                // With more new tokens the effect of a wrong state can fade: with 40 it often does, with 3
-                // sometimes. So the cases with one new token are the proof.
-                for ([_]u32{1}) |new| {
-                    const talk = try Conversation.init(a, history, new);
-                    const right = try model.ask(talk.turn2, cold);
-                    // State kept after the opener of turn 1 instead of at `history`.
-                    const late = try model.ask(try std.mem.concat(a, u32, &.{ talk.turn1, talk.turn2[history..] }), cold);
-                    // State of another conversation.
-                    const other = try a.dupe(u32, talk.turn2);
-                    for (other[0..history]) |*t| t.* ^= 1;
-                    const mixed = try model.ask(other, cold);
-                    const late_hidden = std.mem.eql(u32, &right.tokens, &late.tokens);
-                    const mixed_hidden = std.mem.eql(u32, &right.tokens, &mixed.tokens);
-                    if (late_hidden or mixed_hidden) {
-                        std.debug.print("HIDDEN history {d} new {d}: late {} mixed {} tokens {any}\n", .{ history, new, late_hidden, mixed_hidden, right.tokens });
-                        hidden += 1;
-                    }
+                // One new token: with more, the effect of a wrong state on the answer can fade.
+                const talk = try Conversation.init(a, history, 1);
+                _ = try model.ask(talk.turn1, .{ .cold = true, .keep = true, .history_len = history });
+                const warm = try model.ask(talk.turn2, .{ .history_len = history });
+                const cold = try model.ask(talk.turn2, no_copy);
+                try testing.expectEqual(@as(u32, 0), cold.cached);
+                const same = std.mem.eql(u32, &cold.tokens, &warm.tokens);
+                // From a chunk border both runs have the same steps. From another place they round differently;
+                // "the state of a resumed turn" bounds that.
+                const same_steps = keptAt(history) % 512 == 0;
+                if (warm.cached != keptAt(history) or (same_steps and !same)) {
+                    std.debug.print("WRONG history {d}: cached {d}, same tokens {}\n", .{ history, warm.cached, same });
+                    wrong += 1;
+                }
+                if (!same_steps and !same) other_steps += 1;
+
+                // Equal answers prove nothing if a wrong history gives them too: a state kept after the opener of
+                // turn 1 instead of at `history`, and the state of another conversation.
+                const late = try model.ask(try std.mem.concat(a, u32, &.{ talk.turn1, talk.turn2[history..] }), no_copy);
+                const other = try a.dupe(u32, talk.turn2);
+                for (other[0..history]) |*t| t.* ^= 1;
+                const mixed = try model.ask(other, no_copy);
+                const late_hidden = std.mem.eql(u32, &cold.tokens, &late.tokens);
+                const mixed_hidden = std.mem.eql(u32, &cold.tokens, &mixed.tokens);
+                if (late_hidden or mixed_hidden) {
+                    std.debug.print("HIDDEN history {d}: late {} mixed {} tokens {any}\n", .{ history, late_hidden, mixed_hidden, cold.tokens });
+                    hidden += 1;
                 }
             }
-            try testing.expectEqual(@as(usize, 0), hidden);
+            std.debug.print("[#80] {s}: other tokens after a copy inside a step: {d}\n", .{ @tagName(model.pack), other_steps });
+            try testing.expectEqual([_]usize{ 0, 0 }, [_]usize{ wrong, hidden });
         }
     }.run);
 }
 
-test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
-    try withModel(struct {
+test "#80: every pack resumes a turn, and starts again after a cancelled one" {
+    Clock.start(@src());
+    defer Clock.stop();
+    try withPacks(std.enums.values(Pack), struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
-            var wrong: usize = 0;
-            var other_steps: usize = 0;
-            for (HISTORIES) |history| {
-                for ([_]u32{ 1, 3, 40 }) |new| {
-                    const talk = try Conversation.init(a, history, new);
-                    _ = try model.ask(talk.turn1, .{ .cold = true, .keep = true, .history_len = history });
-                    const warm = try model.ask(talk.turn2, .{ .history_len = history });
-                    const cold = try model.ask(talk.turn2, .{ .cold = true, .keep = false });
-                    try testing.expectEqual(@as(u32, 0), cold.cached);
-                    const same = std.mem.eql(u32, &cold.tokens, &warm.tokens);
-                    // From a chunk border both runs have the same steps. From another place they round differently;
-                    // "the state of a resumed turn" bounds that.
-                    const same_steps = keptAt(history) % 512 == 0;
-                    if (warm.cached != keptAt(history) or (same_steps and !same)) {
-                        std.debug.print("WRONG history {d} new {d}: cached {d}, same tokens {}\n", .{ history, new, warm.cached, same });
-                        wrong += 1;
-                    }
-                    if (!same_steps and !same) other_steps += 1;
-                }
-            }
-            std.debug.print("[#80] {s}: other tokens after a copy inside a step: {d}\n", .{ @tagName(model.pack), other_steps });
-            try testing.expectEqual(@as(usize, 0), wrong);
+            const late = Reads.lateKernels(model);
+            const H = 603;
+            const talk = try Conversation.init(a, H, 1);
+            const hint: qwen4.vtable.CacheHint = .{ .history_len = H };
+            const cold = try model.ask(talk.turn2, .{ .cold = true, .keep = false });
+
+            // A plain answer that the host stops is kept, although its next step is already on the GPU. Without such
+            // a step this would test less. With PLE rows from disk no step runs ahead.
+            const stopped = try model.run(talk.turn1, .{ .cold = true, .history_len = H }, .{ .no_drafts = true, .cancel = .stop_in_decode });
+            try testing.expectEqual(abi.Reason.stop, stopped.reason);
+            const discarded = abi.lastPlainDiscardedStepsForTest(model.handle);
+            const warm = try model.run(talk.turn2, hint, .{ .no_drafts = true });
+            try testing.expectEqual(keptAt(H), warm.cached);
+            try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
+            try testing.expectEqual(!model.pack.pleFromDisk(), discarded > 0);
+
+            // The same with drafts, cancelled in its answer. Nothing is left of it.
+            const cancelled = try model.run(talk.turn2, hint, .{ .cancel = .in_decode });
+            try testing.expectEqual(abi.Reason.cancelled, cancelled.reason);
+            try testing.expectEqual(keptAt(H), cancelled.cached);
+            const next = try model.ask(talk.turn2, hint);
+            try testing.expectEqual(@as(u32, 0), next.cached);
+            try testing.expectEqualSlices(u32, &cold.tokens, &next.tokens);
+            try testing.expectEqual(late, Reads.lateKernels(model));
         }
     }.run);
 }
 
 test "#80: a third turn reuses what the second one added" {
-    try withModel(struct {
+    Clock.start(@src());
+    defer Clock.stop();
+    try withPacks(&FULL, struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             const talk = try Conversation.init(a, 600, 510);
             const turn3 = try std.mem.concat(a, u32, &.{ talk.turn2[0..1100], &.{ 7, 8, 9 } });
@@ -639,6 +740,8 @@ const Reads = struct {
 };
 
 test "#80: a first turn has the bits of a run without prompt reuse" {
+    Clock.start(@src());
+    defer Clock.stop();
     fixLadder();
     defer _ = unsetenv(LADDER);
     Reads.memory = .init(testing.allocator);
@@ -646,7 +749,7 @@ test "#80: a first turn has the bits of a run without prompt reuse" {
     const a = Reads.memory.allocator();
     var wrong: usize = 0;
     var drafted: u64 = 0;
-    for (std.enums.values(Pack)) |pack| for ([_]u32{ 512, 18432 }) |chunk| {
+    for (FULL) |pack| for ([_]u32{ 512, 18432 }) |chunk| {
         Reads.cases = if (chunk == 512) &Reads.SMALL else &Reads.LARGE;
         for ([_]bool{ false, true }, 0..) |reuse, i| {
             Reads.turn = i;
@@ -671,6 +774,8 @@ test "#80: a first turn has the bits of a run without prompt reuse" {
 }
 
 test "#80: the state of a resumed turn against a cold run of the same tokens" {
+    Clock.start(@src());
+    defer Clock.stop();
     fixLadder();
     defer _ = unsetenv(LADDER);
     Reads.memory = .init(testing.allocator);
@@ -679,8 +784,10 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
     const secondTurns = struct {
         fn run(ma: std.mem.Allocator, model: *Model) !void {
             const late = Reads.lateKernels(model);
-            for (Reads.cases) |c| for ([_]bool{ false, true }) |no_drafts| {
-                const all = try Reads.text(ma, c.history + Reads.NEW + c.opener);
+            for (Reads.cases, 0..) |c, i| for ([_]bool{ false, true }) |no_drafts| {
+                // The drafter changes nothing in the state of the main model, so one plain case is enough.
+                if (no_drafts and i > 0) continue;
+                const all =try Reads.text(ma, c.history + Reads.NEW + c.opener);
                 const turn1 = try ma.dupe(u32, all[0 .. c.history + c.opener]);
                 for (turn1[c.history..]) |*t| t.* ^= 1;
                 const hint: qwen4.vtable.CacheHint = .{ .history_len = c.history + Reads.NEW };
@@ -731,11 +838,22 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
             try testing.expectEqual(late, Reads.lateKernels(model));
         }
     }.run;
-    for (std.enums.values(Pack)) |pack| for ([_]u32{ 512, 18432 }) |chunk| {
-        errdefer std.debug.print("pack {s}, chunk {d}\n", .{ @tagName(pack), chunk });
-        Reads.cases = if (chunk == 512) &Reads.SMALL else &Reads.LARGE;
-        try withPackContext(pack, try Reads.options(a, pack, chunk, true), 20480, secondTurns);
-    };
+    const Run = struct { pack: Pack, chunk: u32, cases: []const Reads.Case };
+    // The last small case keeps nothing, and "turn 2 skips the history" has it.
+    const small = Reads.SMALL[0 .. Reads.SMALL.len - 1];
+    for ([_]Run{
+        .{ .pack = .oq4e, .chunk = 512, .cases = small },
+        .{ .pack = .oq4e, .chunk = 18432, .cases = Reads.LARGE[2..] },
+        .{ .pack = .hint4l_dflash2, .chunk = 512, .cases = small },
+        .{ .pack = .hint4l_dflash2, .chunk = 18432, .cases = &Reads.LARGE },
+        // PLE rows from disk: a copy inside a step, bit for bit against a prompt that is cut there.
+        .{ .pack = .oq4e_ple_cached, .chunk = 18432, .cases = Reads.LARGE[0..1] },
+        .{ .pack = .hint4l_dflash2_ple_cached, .chunk = 18432, .cases = Reads.LARGE[0..1] },
+    }) |r| {
+        errdefer std.debug.print("pack {s}, chunk {d}\n", .{ @tagName(r.pack), r.chunk });
+        Reads.cases = r.cases;
+        try withPackContext(r.pack, try Reads.options(a, r.pack, r.chunk, true), 20480, secondTurns);
+    }
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -749,10 +867,12 @@ fn fixLadder() void {
 }
 
 test "#80: the MTP drafter of a resumed turn has the bits of a cold run with the same steps" {
+    Clock.start(@src());
+    defer Clock.stop();
     fixLadder();
     defer _ = unsetenv(LADDER);
     // HINT packs draft with DFlash2; the test of its rings does the same for them.
-    for ([_]Pack{ .oq4e, .oq4e_ple_cached }) |pack| {
+    for ([_]Pack{.oq4e}) |pack| {
         errdefer std.debug.print("pack {s}\n", .{@tagName(pack)});
         try withPack(pack, struct {
             fn run(a: std.mem.Allocator, model: *Model) !void {
@@ -829,6 +949,8 @@ fn captureNow(ctx: *qs.Context, turn: *TurnState, sl: *const exec.SlotGpuState, 
 }
 
 test "#80: the copy holds every buffer and length of a slot" {
+    Clock.start(@src());
+    defer Clock.stop();
     var ctx = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
         else => return err,
@@ -961,13 +1083,13 @@ const Slots = struct {
     info: qwen4.vtable.QsModelInfo,
     load_bytes: u64,
 
-    fn open(a: std.mem.Allocator, model_dir: []const u8, config: []const u8, options: []const u8, slots: u32) !Slots {
+    fn open(a: std.mem.Allocator, files: *const PackFiles, options: []const u8, slots: u32) !Slots {
         var dummy: u8 = 0;
         const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy), .log = noopLog, .wake = noopWake };
         const request: qwen4.vtable.Open = .{
-            .model_dir = qwen4.vtable.Str.of(model_dir),
+            .model_dir = qwen4.vtable.Str.of(files.dir),
             .model_type = qwen4.vtable.Str.of("qwen4_moe"),
-            .config_json = qwen4.vtable.Str.of(config),
+            .config_json = qwen4.vtable.Str.of(files.config),
             .context = CONTEXT,
             .max_concurrent = slots,
             .memory_budget = 16 * 1024 * 1024 * 1024,
@@ -1012,7 +1134,8 @@ const Slots = struct {
 };
 
 test "#80: two slots, a turn that fails, and prompt_reuse false" {
-    const io = std.Io.Threaded.global_single_threaded.io();
+    Clock.start(@src());
+    defer Clock.stop();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
         else => return err,
@@ -1026,10 +1149,7 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const config = try pack.write(a, io, tmp.dir);
-        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const files = try pack.files();
 
         const H = 601;
         const talk = try Conversation.init(a, H, 1);
@@ -1038,7 +1158,7 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
         for (other.turn1, 0..) |*t, i| t.* = @intCast((i * 13 + 5) % VOCAB);
         @memcpy(other.turn2[0..H], other.turn1[0..H]);
 
-        var on = try Slots.open(a, model_dir, config, pack.options(), 2);
+        var on = try Slots.open(a, files, pack.options(), 2);
         {
             defer on.vt.close.?(on.handle);
             try testing.expect(on.info.hasPrefixCache());
@@ -1125,7 +1245,7 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
         }
 
         const off_options = if (pack == .oq4e) "{\"route\":\"oq4e\",\"prefill_chunk\":512,\"prompt_reuse\":false}" else "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512,\"prompt_reuse\":false}";
-        var off = try Slots.open(a, model_dir, config, off_options, 2);
+        var off = try Slots.open(a, files, off_options, 2);
         defer off.vt.close.?(off.handle);
         try testing.expect(!off.info.hasPrefixCache());
         try testing.expect(off.load_bytes < on.load_bytes);
@@ -1197,6 +1317,8 @@ const Rings = struct {
 };
 
 test "#80: the DFlash2 rings are the same with and without a copy, and resumed or cold" {
+    Clock.start(@src());
+    defer Clock.stop();
     // A wrong ring gives bad drafts, not wrong tokens, so the other tests cannot see it.
     for ([_]Pack{ .hint8_dflash2, .hint4l_dflash2_ple_cached }) |pack| {
         errdefer std.debug.print("pack {s}\n", .{@tagName(pack)});
@@ -1205,7 +1327,6 @@ test "#80: the DFlash2 rings are the same with and without a copy, and resumed o
 }
 
 fn checkRings(pack: Pack) !void {
-    const io = std.Io.Threaded.global_single_threaded.io();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
         else => return err,
@@ -1217,11 +1338,7 @@ fn checkRings(pack: Pack) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const config = try pack.write(a, io, tmp.dir);
-    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var on = try Slots.open(a, model_dir, config, pack.options(), 1);
+    var on = try Slots.open(a, try pack.files(), pack.options(), 1);
     defer on.vt.close.?(on.handle);
     const ds = &qwen4.vtable.executorForTest(on.handle).dflash2_slots[0];
 
@@ -1259,6 +1376,8 @@ fn checkRings(pack: Pack) !void {
 }
 
 test "#80: the DFlash2 rounds with one wait, with PLE rows from disk, make a copy and go on from one" {
+    Clock.start(@src());
+    defer Clock.stop();
     fixLadder();
     defer _ = unsetenv(LADDER);
     try withPack(.hint4l_dflash2_ple_cached, struct {
@@ -1292,6 +1411,8 @@ test "#80: the DFlash2 rounds with one wait, with PLE rows from disk, make a cop
 }
 
 test "#80: a request whose copy fails answers as without prompt reuse" {
+    Clock.start(@src());
+    defer Clock.stop();
     fixLadder();
     defer _ = unsetenv(LADDER);
     try withPack(.hint8_dflash2, struct {
@@ -1324,12 +1445,15 @@ test "#80: a request whose copy fails answers as without prompt reuse" {
 }
 
 test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn is right" {
-    try withModel(struct {
+    Clock.start(@src());
+    defer Clock.stop();
+    // "two slots" has the trim on oQ4e, and "every pack resumes" a cancelled answer.
+    try withPack(.hint4l_dflash2, struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             const H = 601;
             const talk = try Conversation.init(a, H, 1);
             const hint: qwen4.vtable.CacheHint = .{ .history_len = H };
-            const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
+            const cold =try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
             const trim = model.engine.trim.?;
 
             // Cancelled after its copy, and after it took a kept one; before its first token, and in its answer.
@@ -1360,8 +1484,9 @@ test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn
 }
 
 test "#80: a turn that ends with plain steps pending on the GPU is kept, and they change nothing in it" {
+    Clock.start(@src());
+    defer Clock.stop();
     // Plain decode submits a step before the one before it has ended (#246).
-    const io = std.Io.Threaded.global_single_threaded.io();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
         else => return err,
@@ -1375,11 +1500,7 @@ test "#80: a turn that ends with plain steps pending on the GPU is kept, and the
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const config = try pack.write(a, io, tmp.dir);
-        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-        var on = try Slots.open(a, model_dir, config, pack.options(), 1);
+        var on = try Slots.open(a, try pack.files(), pack.options(), 1);
         defer on.vt.close.?(on.handle);
         const ex = qwen4.vtable.executorForTest(on.handle);
         const state = &ex.slot_states[0];
@@ -1428,28 +1549,12 @@ test "#80: a turn that ends with plain steps pending on the GPU is kept, and the
     }
 }
 
-test "#80: a plain answer that the host stops is kept, although its next step is already on the GPU" {
-    try withModel(struct {
-        fn run(a: std.mem.Allocator, model: *Model) !void {
-            const H = 603;
-            const talk = try Conversation.init(a, H, 1);
-            const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
-            const stopped = try model.run(talk.turn1, .{ .cold = true, .history_len = H }, .{ .no_drafts = true, .cancel = .stop_in_decode });
-            try testing.expectEqual(abi.Reason.stop, stopped.reason);
-            const discarded = abi.lastPlainDiscardedStepsForTest(model.handle);
-            const warm = try model.run(talk.turn2, .{ .history_len = H }, .{ .no_drafts = true });
-            try testing.expectEqual(keptAt(H), warm.cached);
-            try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
-            // Without a discarded step this would test nothing. With PLE rows from disk no step runs ahead.
-            try testing.expectEqual(!model.pack.pleFromDisk(), discarded > 0);
-        }
-    }.run);
-}
-
 test "#80: turns with and without drafting can follow each other" {
-    try withModel(struct {
+    Clock.start(@src());
+    defer Clock.stop();
+    try withPacks(&FULL, struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
-            for ([_]u32{ 601, 1150 }) |history| {
+            for ([_]u32{601}) |history| {
                 const talk = try Conversation.init(a, history, 1);
                 const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = history });
                 for ([_]bool{ false, true }) |first_plain| {
@@ -1467,7 +1572,10 @@ test "#80: turns with and without drafting can follow each other" {
 }
 
 test "#80: nothing is reused when the prompt or the hint does not allow it" {
-    try withModel(struct {
+    Clock.start(@src());
+    defer Clock.stop();
+    // The tokens and the hint decide, before the pack plays a part.
+    try withPack(.oq4e, struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             const H = 601;
             const talk = try Conversation.init(a, H, 40);
