@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const qwen4 = @import("qwen4");
+const quickengine_abi = @import("quickengine_abi");
 
 const testing = std.testing;
 
@@ -440,6 +441,56 @@ test "engine_entry quicksilver#1627: a second open is refused while a model is o
     // A late second close of the first model does not free the place of the next one.
     eng.close.?(first);
     try expectRefused(&eng, &good_req);
+}
+
+/// The close tests that every engine passes. The folder has no weights, so `finished` is the only event that every
+/// request gets.
+const CloseTest = quickengine_abi.CloseContract(quickengine_abi.engine_abi, struct {
+    pub const engine = qwen4.engine_entry.makeQwen4EngineTable();
+    pub const worker_event: qwen4.engine_entry.EventKind = .finished;
+    var host_ctx: u8 = 0;
+
+    fn log(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+    fn wake(_: *anyopaque) callconv(.c) void {}
+
+    pub fn open() ?*anyopaque {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON }) catch return null;
+        var path_buf: [64]u8 = undefined;
+        const dir_path = std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}) catch return null;
+        const host: qwen4.vtable.Host = .{ .ctx = &host_ctx, .log = log, .wake = wake };
+        const req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir_path),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(HINT8_CONFIG_JSON),
+            .context = 1024,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var info: qwen4.engine_entry.Info = .{};
+        var v: qwen4.engine_entry.Verdict = .{};
+        return engine.open.?(&req, &info, &v);
+    }
+});
+
+test "engine_entry #251 secondCloseWaits: a second close waits until the first one has finished" {
+    try CloseTest.secondCloseWaits();
+}
+
+test "engine_entry #251 closeInCancelCallback: close from the callback of a cancelled waiting request" {
+    try CloseTest.closeInCancelCallback();
+}
+
+test "engine_entry #251 closeOnWorker: close from a callback on the worker thread" {
+    try CloseTest.closeOnWorker();
+}
+
+test "engine_entry #251 closeOnWorkerWithWaiting: close from a callback on the worker thread while other requests wait" {
+    try CloseTest.closeOnWorkerWithWaiting();
 }
 
 test "engine_entry #51: submit refuses prompt of exact context_window tokens even when max_tokens == 0" {
