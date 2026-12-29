@@ -11,6 +11,24 @@ This engine runs the model Qwen4-35B-A3B in `qsrv`, the OpenAI-compatible server
 
 Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (host tests and build). Other M5 Macs are not tested.
 
+### Until the first release
+
+No release of qpk 0.7.0, `qsrv` or this engine is published yet, so the commands under [Install](#install) do not work today. Until then, build `qpk` and `qsrv` from source. You need Zig 0.17.1 and the Metal compiler that Quicksilver pins; `scripts/ci/fetch-pinned.sh --verify metal-toolchain` in the Quicksilver folder checks it.
+
+```sh
+git clone https://github.com/quicksilver-ai/quicksilver.git && cd quicksilver
+zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false
+./scripts/quicktok/fetch-adapter.sh
+zig build qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
+export PATH="$PWD/zig-out/bin:$PATH"
+cd .. && mkdir qwen4-serve && cd qwen4-serve
+qpk init
+qpk add github:quicksilver-ai/qwen4@<commit>
+qpk install
+```
+
+Replace `<commit>` with the full commit that `git ls-remote https://github.com/quicksilver-ai/qwen4 feat/dflash2-trunk` prints. `qpk install` asks once whether it may build the engine, and then builds it with Zig. Then go on with [Get a model pack](#get-a-model-pack).
+
 ### Install
 
 ```sh
@@ -111,7 +129,7 @@ Both in-checkpoint **MTP** (`MtpController`, depth `1..7`) and block-parallel **
   - `PleTreeConvAddCore` (`groups/qwen4_model/kernels/ple_tree_conv_add.qkh.hpp`) — composable 0-alloca branching-tree PLE dilated conv + SiLU + residual add.
   - `turbonax_gdn.encodeStepSplit4VerifyTree2Disp` — unified split-4 branching-tree GDN verify + replay prework.
   - `turbonax_qsa.encodeDecodePartsTree` (ancestor bitmasks `ancb`, split plan `QsaDecodeTreeSplitPlan`) for sparse QSA. Dense masked tree SDPA uses `fc_dispatch.encodeQsaDenseSdpaUnified` (`tree_mask`) or `qwen4_model.dispatch.encodeDenseSdpaTreeD256` (`anc_masks`), as `QsaServingPolicy` selects (`src/routes/forward_dataflow.zig`).
-- **Single-CB 4-Subsystem Atomic Path-Gather Commit:** `draftStep` and `verifyStep` are strictly read-only on live slot state; ONE `commitSpeculativeRound` commits **GDN + Full-Attn KV/QSA + PLE + Drafter** atomically along any accepted tree path inside ONE CommandBuffer with zero per-subsystem rewind.
+- **Single-CB 4-Subsystem Atomic Path-Gather Commit:** `draftStep` and the verify steps (`verifyLinearChain`, `verifySpeculativeTree`) are strictly read-only on live slot state; ONE `commitSpeculativeRound` commits **GDN + Full-Attn KV/QSA + PLE + Drafter** atomically along any accepted tree path inside ONE CommandBuffer with zero per-subsystem rewind.
 
 ## Purely Declarative Schema-2 Serving Recipes (`recipes/metal/`)
 
@@ -120,7 +138,7 @@ Recipes are purely declarative serving manifests (`target:` predicates + `serve:
 `qsrv` auto-discovers `<engine_pkg>/recipes/metal/*.yaml` when invoked with `--engine qwen4`:
 
 ```
-recipes/metal/default.yaml                      (Apple Silicon base: context=16384, max_concurrent=1; route=auto)
+recipes/metal/default.yaml                      (Apple Silicon base: context=16384, max_concurrent=1; no route, so the engine default auto)
  └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768)
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432)
       ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
@@ -163,14 +181,17 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 - `prefill_router` (`"bf16"` | `"int8"`, default `"bf16"`): expert selection scores while reading the prompt. `int8` is faster with several requests; `bf16` is closer to the unquantized model. Applies to HINT8 and HINT4L packs; other packs start normally and always use `bf16`. The startup line shows the scores in use (`router=...`).
 - `ple_mode` (`"auto"` | `"resident"` | `"cached"`, default `"auto"`): where the per-layer embedding (PLE) table lives. `resident` loads all of it into GPU memory; `cached` leaves it on disk and reads the rows that a prompt needs, which uses less memory but reads long prompts more slowly. `auto` is `resident` if the whole load plan with the table fits the memory budget, otherwise `cached`; without a budget it uses the device's memory limit. The log line `qwen4[ple]` shows the mode and the reason. The `rdna_gguf` route always loads the table and refuses `cached`.
 - `ple_cache_mb` (integer `>= 0`, default `256`): most memory, in MiB, for PLE rows kept in `cached` mode. `0` keeps none.
+- `draft_model` (path, default empty): the DFlash2 draft model folder, relative to the model folder. Empty turns drafting off. HINT8 and `rdna_gguf` only.
+- `prefill_precision`, `kv_cache`, `decode_precision` (default `"auto"`): name the precision that the pack runs. The engine refuses a value that the pack does not run and never switches kernels; [the precision flags](docs/kgdag-architecture.md#orthogonal-fail-closed-precision-flags-srcroutezig-engine_options) list the values. HINT8 and oQ4e only.
+- `prompt_logits_dump` (path, default empty) and `copy_trace` (default `false`): diagnostics. The first writes the prompt logits to a file, the second prints one trace line per prompt-copy round.
 
-A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `generation_config.json`, or the tokenizer of a GGUF file). The engine refuses to open a model with more. A request may add any number of its own; with more than 64 in all, drafting still works but is slower.
+A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `generation_config.json`, or the tokenizer of a GGUF file). The engine refuses to open a model with more. A request may add up to 1,024 of its own, and the engine refuses a request with more; with more than 64 in all, drafting still works but is slower.
 
 ## Diagnostics, AIR Verification & Safety
 
 - **Slow-Fallback Guard (`src/shared/fallback_guard.zig`):** `MLX_SERVE_QWEN4_FALLBACK_DEBUG=warn|strict|off` (default `warn`). Zero overhead on fast paths; on real-model (`H >= 2048`) slow/generic fallback paths, `warn` logs `qwen4[SLOW_FALLBACK]` once per site and `strict` fails closed with `error.SlowFallbackRefused`.
 - **Zero-Overhead Kernel Dispatch Hook (`groups/qwen4_model/src/kernel_hook.zig`):** Compile-time gated via `-Dkernel-debug-hook` (default `false` in `ReleaseFast` → 0 instructions, 0 branches, 0 runtime overhead; when enabled, supports custom test callbacks or `MLX_SERVE_QWEN4_KERNEL_LOG=1|fallback`).
-- **Metal 4.0 LLVM AIR Audit (`tools/qwen4_air_check.zig`):** All **54** `qwen4_model` KGDAG shaders compile to Metal 4.0 LLVM AIR with **0 stack allocas** and **0 outlined helpers**, paired with the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
+- **Metal 4.0 LLVM AIR Audit (`tools/qwen4_air_check.zig`):** All **57** `qwen4_model` KGDAG shaders compile to Metal 4.0 LLVM AIR with **0 stack allocas** and **0 outlined helpers**, paired with the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
 ## Usage
 
