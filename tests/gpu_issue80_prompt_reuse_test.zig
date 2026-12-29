@@ -154,11 +154,16 @@ const Pack = enum {
     oq4e_ple_cached,
     hint8,
     hint4l,
+    hint4l_ple_cached,
     hint8_dflash2,
     hint4l_dflash2,
 
     fn hasDFlash2(self: Pack) bool {
         return self == .hint8_dflash2 or self == .hint4l_dflash2;
+    }
+
+    fn pleFromDisk(self: Pack) bool {
+        return self == .oq4e_ple_cached or self == .hint4l_ple_cached;
     }
 
     /// Writes the pack to `dir` and returns its config.
@@ -178,7 +183,10 @@ const Pack = enum {
             .layers = 4,
             .structured_lm_head = false,
             .seed_base = 0x8000_0000,
-            .experts = if (self == .hint4l or self == .hint4l_dflash2) .hint4l else .hint8,
+            .experts = switch (self) {
+                .hint4l, .hint4l_ple_cached, .hint4l_dflash2 => .hint4l,
+                else => .hint8,
+            },
         });
     }
 
@@ -187,6 +195,7 @@ const Pack = enum {
             .oq4e => "{\"route\":\"oq4e\",\"prefill_chunk\":512}",
             .oq4e_ple_cached => "{\"route\":\"oq4e\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
             .hint8, .hint4l => "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512}",
+            .hint4l_ple_cached => "{\"route\":\"hint8\",\"draft_model\":\"\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
             .hint8_dflash2, .hint4l_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"drafter\",\"prefill_chunk\":512}",
         };
     }
@@ -668,7 +677,7 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
                 for (turn1[c.history..]) |*t| t.* ^= 1;
                 const hint: qwen4.vtable.CacheHint = .{ .history_len = c.history + Reads.NEW };
                 var states: [4]DrafterState = @splat(.{ .a = ma });
-                _ = try model.run(turn1,.{ .cold = true, .history_len = c.history }, .{ .no_drafts = no_drafts });
+                _ = try model.run(turn1, .{ .cold = true, .history_len = c.history }, .{ .no_drafts = no_drafts });
                 const warm = try model.run(all, hint, .{ .no_drafts = no_drafts, .max_tokens = 32, .state = &states[0] });
                 const cold = try model.run(all, .{ .cold = true, .keep = false }, .{ .no_drafts = no_drafts, .max_tokens = 32, .state = &states[1] });
                 // Control: one other token just before the place that the turn starts from.
@@ -1376,7 +1385,7 @@ test "#80: a plain answer that the host stops is kept, although its next step is
             try testing.expectEqual(keptAt(H), warm.cached);
             try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
             // Without a discarded step this would test nothing. With PLE rows from disk no step runs ahead.
-            try testing.expectEqual(model.pack != .oq4e_ple_cached, discarded > 0);
+            try testing.expectEqual(!model.pack.pleFromDisk(), discarded > 0);
         }
     }.run);
 }
