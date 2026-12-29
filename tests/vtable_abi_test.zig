@@ -124,6 +124,12 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
     var verdict: vt.Verdict = .{};
     try testing.expect(ptr.open.?(&bad_args, &info, &verdict) == null);
     try testing.expectEqual(vt.Verdict.Code.unsupported, verdict.code);
+    // Both ways into the model say which route and pack do not match, and which variant to use.
+    const wrong_route = "qwen4: route=oq4e refused HINT8/HINT4L pack (use --variant hint8 or hint4l, or route=auto)";
+    try testing.expectEqualStrings(wrong_route, verdict.whySlice());
+    const no_bytes = ptr.load_bytes.?(&bad_args, &bytes);
+    try testing.expectEqual(vt.Verdict.Code.unsupported, no_bytes.code);
+    try testing.expectEqualStrings(wrong_route, no_bytes.whySlice());
 
     // Valid open -> alloc_slot -> memory_stats -> report_json -> rewind_slot -> free_slot -> close
     const model = ptr.open.?(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;

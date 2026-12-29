@@ -638,6 +638,29 @@ test "route: resolveRoute enforces auto selection and fail-closed cross-route mi
     try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.oq4e, .unknown));
 }
 
+test "route: mismatchReason names the route, the pack and what to use for every refused pair" {
+    const testing = std.testing;
+    const Case = struct { requested: RequestedRoute, pack: PackFormat, reason: []const u8 };
+    const cases = [_]Case{
+        .{ .requested = .oq4e, .pack = .hint8, .reason = "qwen4: route=oq4e refused HINT8/HINT4L pack (use --variant hint8 or hint4l, or route=auto)" },
+        .{ .requested = .rdna_gguf, .pack = .hint8, .reason = "qwen4: route=rdna_gguf refused HINT8/HINT4L pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)" },
+        .{ .requested = .hint8, .pack = .oq4e, .reason = "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)" },
+        .{ .requested = .rdna_gguf, .pack = .oq4e, .reason = "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)" },
+        .{ .requested = .hint8, .pack = .rdna_gguf, .reason = "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8 or HINT4L pack)" },
+        .{ .requested = .oq4e, .pack = .rdna_gguf, .reason = "qwen4: route=oq4e refused GGUF pack (on an AMD GPU use route=auto; a Mac needs an oQ4e pack)" },
+    };
+    for (cases) |c| {
+        try testing.expectError(error.RoutePackMismatch, resolveRoute(c.requested, c.pack));
+        try testing.expectEqualStrings(c.reason, mismatchReason(c.requested, c.pack));
+    }
+    for (std.enums.values(RequestedRoute)) |requested| {
+        try testing.expectEqualStrings(
+            "qwen4: pack has neither HINT8/HINT4L nor supported affine/BF16 Qwen4 markers",
+            mismatchReason(requested, .unknown),
+        );
+    }
+}
+
 test "route: ENGINE_OPTIONS passes checkOptionSpecs and parseOptionsJsonWithDiag reports allowed values" {
     const testing = std.testing;
     var diag: options_schema.OptionsDiagnostic = .{};
