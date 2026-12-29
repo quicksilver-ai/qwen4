@@ -102,6 +102,8 @@ pub fn build(b: *std.Build) void {
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_slot.zig"), "model_slot.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_handles.zig"), "engine_handles.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/close_contract.zig"), "close_contract.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
     const abi_root = abi_wf.add(
@@ -109,6 +111,8 @@ pub fn build(b: *std.Build) void {
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
         \\pub const ModelSlot = @import("model_slot.zig").ModelSlot;
+        \\pub const EngineHandles = @import("engine_handles.zig").EngineHandles;
+        \\pub const CloseContract = @import("close_contract.zig").CloseContract;
         \\pub const logits_dump = @import("logits_dump.zig");
         \\pub const options_schema = @import("options_schema.zig");
         \\
@@ -123,6 +127,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = abi_pb_mod },
             .{ .name = "qsyaml", .module = abi_qsyaml_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
 
@@ -455,6 +460,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "qwen4", .module = qwen4_mod },
                     .{ .name = "quicksilver", .module = qs_mod },
                     .{ .name = "kernel_units", .module = kernel_units_mod },
+                    .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 },
             }),
             .filters = filters,
