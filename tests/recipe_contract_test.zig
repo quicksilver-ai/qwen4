@@ -57,6 +57,7 @@ const CUDA_RECIPE_SPECS = [_]struct {
 }{
     .{ .stem = "default", .path = "recipes/cuda/default.yaml", .parent = null, .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
     .{ .stem = "sm120-rtx5090", .path = "recipes/cuda/sm120-rtx5090.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
+    .{ .stem = "sm120-rtx-pro-6000", .path = "recipes/cuda/sm120-rtx-pro-6000.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
     .{ .stem = "sm121-gb10", .path = "recipes/cuda/sm121-gb10.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
 };
 
@@ -301,8 +302,8 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
     defer set.deinit(testing.allocator);
 
-    // Exact 15 recipes (9 Metal + 3 RDNA4 + 3 CUDA) sealed with zero skipped entries and zero conflicts.
-    try testing.expectEqual(@as(usize, 15), set.recipes.len);
+    // Exact 16 recipes (9 Metal + 3 RDNA4 + 4 CUDA) sealed with zero skipped entries and zero conflicts.
+    try testing.expectEqual(@as(usize, 16), set.recipes.len);
     try testing.expectEqual(@as(usize, 0), set.skipped.len);
 
     // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
@@ -556,6 +557,30 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqual(@as(usize, 2), sel.chain.len);
         try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("cuda/sm120-rtx5090", set.recipes[sel.chain[1]].name);
+    }
+
+    // NVIDIA RTX PRO 6000 Blackwell (sm_120, 96 GiB discrete) selects `cuda/default` -> `cuda/sm120-rtx-pro-6000`.
+    var rtx6000 = try qd.testProfile(testing.allocator, .{
+        .device_id = "nvidia-rtx-pro-6000",
+        .vendor = qd.Vendor.nvidia,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.x86_64,
+        .gpu_family = "sm_120",
+        .vram_gb = 96,
+        .total_memory_bytes = @as(u64, 96) * 1024 * 1024 * 1024,
+        .unified_memory = false,
+        .endpoints = &[_][]const u8{"cuda"},
+        .features = &[_][]const u8{ "fp4", "fp8", "bf16", "fp16", "int8", "tma", "tensor_cores", "flash_attn" },
+    }, .host);
+    defer rtx6000.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &rtx6000, "cuda", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("cuda/sm120-rtx-pro-6000", set.recipes[sel.chain[1]].name);
     }
 
     // NVIDIA GB10 DGX Spark (sm_121, 128 GiB unified) selects `cuda/default` -> `cuda/sm121-gb10`.
