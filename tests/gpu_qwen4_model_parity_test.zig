@@ -11918,6 +11918,8 @@ fn checkSuppressWiring(tokenizer: []const u8, dir: []const u8) !void {
         const eh = eng_vt.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
         defer eng_vt.close.?(eh);
         try std.testing.expect(e_v.isOk());
+        // So the engine refuses a request with logit_bias, and none can bring back a blocked token (#334).
+        try std.testing.expect(!e_info.caps.logit_bias);
 
         const SyncCol = struct {
             mu: std.Io.Mutex = .init,

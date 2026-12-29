@@ -30,8 +30,70 @@ pub const SuppressMaskError = Allocator.Error || error{
     InvalidConfigJson,
 };
 
-/// The template that qsrv uses when the model folder has none: the file in the top folder of this package.
+/// The template that qsrv uses when the model folder has no default one: the file in the top folder of this
+/// package. If qsrv loads the library by its path, it has no package and refuses chat for such a model. The
+/// tokens of this file are then allowed without need, which does no harm.
 const PACKAGE_TEMPLATE = @embedFile("chat_template.jinja");
+
+/// The text of every template that qsrv can take for this model folder, one after the other. The default one is
+/// `chat_template.jinja`, else `chat_template` of `tokenizer_config.json`, else `PACKAGE_TEMPLATE`. The named ones
+/// (such as `tool_use`, for requests with tools) are in `additional_chat_templates` and in the list form of
+/// `chat_template`. A template that the user names with `--chat-template` is not known here.
+fn templateTexts(arena: Allocator, pack: ?*const pack_fs.ModelPack, model_dir: []const u8, tokenizer_config: std.json.ObjectMap) SuppressMaskError![]const u8 {
+    var texts: std.ArrayListUnmanaged([]const u8) = .empty;
+    var has_default = false;
+    if (pack) |p| {
+        if (try readTemplate(arena, p, "chat_template.jinja")) |text| {
+            try texts.append(arena, text);
+            has_default = true;
+        }
+        const dir = try std.fs.path.join(arena, &.{ model_dir, "additional_chat_templates" });
+        var named = pack_fs.ModelPack.open(arena, dir) catch |err| switch (err) {
+            error.NotFound => null,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ChatTemplateReadFailed,
+        };
+        defer if (named) |*n| n.deinit();
+        if (named) |*n| {
+            const names = n.listBySuffix(arena, ".jinja") catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ChatTemplateReadFailed,
+            };
+            for (names) |name| try texts.append(arena, (try readTemplate(arena, n, name)) orelse return error.ChatTemplateReadFailed);
+        }
+    }
+    switch (tokenizer_config.get("chat_template") orelse .null) {
+        .null => {},
+        .string => |text| if (!has_default) {
+            try texts.append(arena, text);
+            has_default = true;
+        },
+        .array => |list| {
+            const file_is_default = has_default;
+            for (list.items) |item| {
+                if (item != .object) return error.InvalidTokenizerConfigJson;
+                const name = item.object.get("name") orelse continue;
+                const text = item.object.get("template") orelse continue;
+                if (name != .string or text != .string) continue;
+                if (std.mem.eql(u8, name.string, "default")) {
+                    if (file_is_default) continue;
+                    has_default = true;
+                }
+                try texts.append(arena, text.string);
+            }
+        },
+        else => return error.InvalidTokenizerConfigJson,
+    }
+    if (!has_default) try texts.append(arena, PACKAGE_TEMPLATE);
+    return std.mem.join(arena, "\n", texts.items);
+}
+
+fn readTemplate(arena: Allocator, pack: *const pack_fs.ModelPack, name: []const u8) SuppressMaskError!?[]const u8 {
+    return pack.readOptional(arena, name, 4 * 1024 * 1024) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ChatTemplateReadFailed,
+    };
+}
 
 /// Borrowed pair of model-level suppression mask and optional host constrained-output mask.
 /// A token is suppressed iff EITHER mask suppresses it (`model || host`); neither replaces the other.
@@ -242,7 +304,10 @@ fn tiktokenHighestRank(bytes: []const u8) error{InvalidTiktokenModel}!u32 {
 /// - with neither, the special tokens still come from `added_tokens_decoder`, if there is one. The end of the
 ///   vocabulary is then unknown: only `unpadded_vocab_size` of `config_json` can mask padding rows.
 ///
-/// A token of the chat template stays allowed. Without a template in the model folder, `PACKAGE_TEMPLATE` counts.
+/// A token of a chat template stays allowed (`templateTexts`).
+///
+/// A request cannot allow a masked token again: the engine does not declare `Caps.logit_bias`, so it refuses a
+/// request with `logit_bias`.
 ///
 /// Fail-closed rules:
 /// - A file that exists and is unreadable or malformed is an error, and so is a `tiktoken.model` without
@@ -352,16 +417,7 @@ pub fn buildSuppressMaskFromModelDir(
         }
     }
 
-    const template_opt: ?[]u8 = if (pack) |p| p.readOptional(arena, "chat_template.jinja", 4 * 1024 * 1024) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ChatTemplateReadFailed,
-    } else null;
-    var template_source: []const u8 = template_opt orelse "";
-    if (template_source.len == 0) {
-        if (tokenizer_config.get("chat_template")) |ctv| {
-            if (ctv == .string) template_source = ctv.string;
-        } else if (template_opt == null) template_source = PACKAGE_TEMPLATE;
-    }
+    const template_source = try templateTexts(arena, pack, model_dir, tokenizer_config);
 
     if (tokenizer_config.get("eos_token")) |etv| {
         const eos_str: ?[]const u8 = switch (etv) {
@@ -594,7 +650,10 @@ fn testMask(files: []const TestFile) !?ModelSuppressMask {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.data });
+    for (files) |f| {
+        if (std.fs.path.dirname(f.name)) |folder| try tmp.dir.createDirPath(io, folder);
+        try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.data });
+    }
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
     return buildSuppressMaskFromModelDir(testing.allocator, dir, "{\"image_token_id\":7}", &.{4}, 16, false);
@@ -672,6 +731,41 @@ test "suppress (#334): a pack with tiktoken.model gets the mask of the same pack
     var neither = (try testMask(&.{.{ .name = "tokenizer_config.json", .data = "{" ++ TEST_DECODER ++ "}" }})).?;
     defer neither.deinit(testing.allocator);
     try testing.expectEqualSlices(bool, &.{ f, f, f, f, f, f, t, t, f, f, f, t, f, f, f, f }, neither.mask);
+}
+
+test "suppress (#334): the tokens of every template that qsrv can take stay allowed" {
+    const testing = std.testing;
+    const box_start = 6;
+    const tool_call = 9;
+    const json = TestFile{ .name = "tokenizer.json", .data = TEST_TOKENIZER_JSON };
+    const plain = TestFile{ .name = "chat_template.jinja", .data = "<|im_start|><think>" };
+    const cases = [_]struct { files: []const TestFile, box: bool, call: bool }{
+        // The list form: `tool_use` has <tool_call>, which `default` does not.
+        .{ .files = &.{.{ .name = "tokenizer_config.json", .data =
+        \\{"chat_template":[{"name":"default","template":"<|im_start|><think>"},{"name":"tool_use","template":"<tool_call>"}]}
+        }}, .box = false, .call = true },
+        // The same as a file, beside a default file.
+        .{ .files = &.{ plain, .{ .name = "additional_chat_templates/tool_use.jinja", .data = "<tool_call>" } }, .box = false, .call = true },
+        .{ .files = &.{ plain, .{ .name = "additional_chat_templates/README.md", .data = "<tool_call>" } }, .box = false, .call = false },
+        // No default in the folder: the template of this package counts as well.
+        .{ .files = &.{.{ .name = "tokenizer_config.json", .data = "{\"chat_template\":[{\"name\":\"rag\",\"template\":\"<|box_start|>\"}]}" }}, .box = true, .call = true },
+        .{ .files = &.{.{ .name = "tokenizer_config.json", .data = "{\"chat_template\":null}" }}, .box = false, .call = true },
+        // The default file wins over the default of the list and over a plain string.
+        .{ .files = &.{ plain, .{ .name = "tokenizer_config.json", .data = "{\"chat_template\":[{\"name\":\"default\",\"template\":\"<|box_start|>\"}]}" } }, .box = false, .call = false },
+        .{ .files = &.{ plain, .{ .name = "tokenizer_config.json", .data = "{\"chat_template\":\"<|box_start|>\"}" } }, .box = false, .call = false },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const files = try std.mem.concat(testing.allocator, TestFile, &.{ &.{json}, c.files });
+        defer testing.allocator.free(files);
+        var built = (try testMask(files)).?;
+        defer built.deinit(testing.allocator);
+        try testing.expectEqual(c.box, !built.mask[box_start]);
+        try testing.expectEqual(c.call, !built.mask[tool_call]);
+    }
+    for ([_][]const u8{ "{\"chat_template\":5}", "{\"chat_template\":[\"x\"]}" }) |config| {
+        try testing.expectError(error.InvalidTokenizerConfigJson, testMask(&.{ json, .{ .name = "tokenizer_config.json", .data = config } }));
+    }
 }
 
 test "suppress (#334): a tiktoken.model whose vocabulary has no known end stops the open" {
