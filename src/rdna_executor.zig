@@ -2218,6 +2218,9 @@ pub fn computeLoadSizingForArch(
     }
     try memory.add(.staging, plan.logits_host_bytes);
     try memory.add(.staging, embStageBufElems(resolved_chunk, cfg.hidden_size) * @sizeOf(f32));
+    if (ple_ngram != null) {
+        try memory.add(.staging, embStageBufElems(resolved_chunk, cfg.hidden_size) * @sizeOf(f32));
+    }
     return .{ .resolved_chunk = resolved_chunk, .conc = conc, .plan = plan, .memory = memory };
 }
 
@@ -3182,10 +3185,18 @@ pub const RdnaExecutor = struct {
         sl.pos = new_len;
     }
 
-    pub fn maxDraftTokens(self: *const RdnaExecutor) u32 {
-        if (self.dflash2) |df| return df.max_draft_tokens;
-        if (self.mtp != null) return MTP_MAX_DRAFT_TOKENS;
+    pub fn maxDraftTokensFor(has_dflash2: bool, df_max_draft: u32, has_mtp: bool) u32 {
+        if (has_dflash2) return df_max_draft;
+        if (has_mtp) return MTP_MAX_DRAFT_TOKENS;
         return 0;
+    }
+
+    pub fn maxDraftTokens(self: *const RdnaExecutor) u32 {
+        return maxDraftTokensFor(
+            self.dflash2 != null,
+            if (self.dflash2) |df| df.max_draft_tokens else 0,
+            self.mtp != null,
+        );
     }
 
     pub fn activeDrafterKind(self: *const RdnaExecutor) ?spec_decode.DrafterKind {
@@ -10308,6 +10319,103 @@ test "rdna_executor (#69): embStageBufElems >= MAX_DECODE_BATCH and stateArenaBy
     try std.testing.expectEqual(@as(u64, 0), mp.per_slot_gdn_state_bytes % STATE_ZERO_ROW_BYTES);
     try std.testing.expectEqual(@as(u64, 0), mp.per_slot_conv_bytes % STATE_ZERO_ROW_BYTES);
     try std.testing.expectEqual(@as(u64, 0), mp.per_slot_ple_bytes % STATE_ZERO_ROW_BYTES);
+}
+
+test "rdna_executor (#9): computeLoadSizingForArch memory reporting counts emb_stage_buf in .staging" {
+    const a = std.testing.allocator;
+    const cfg: config.Config = .{
+        .vocab_size = 1024,
+        .hidden_size = 2048,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 2,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+    };
+    var idx: gguf.GgufIndex = .{
+        .allocator = a,
+        .shard_names = &.{},
+        .manifests = &.{},
+        .tensors = .{},
+        .has_ple_table = false,
+        .has_mtp_tensors = false,
+        .has_dflash2_tensors = false,
+    };
+    defer {
+        var it = idx.tensors.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        idx.deinit();
+    }
+    const put = struct {
+        fn add1(al: Allocator, m: *std.StringHashMapUnmanaged(gguf.GgufTensorEntry), name: []const u8, t: gguf.GgmlType, d0: u64) !void {
+            const dup = try al.dupe(u8, name);
+            try m.put(al, dup, .{ .name = dup, .ggml_type = t, .n_dims = 1, .dims = .{ d0, 1, 1, 1 }, .data_offset = 0, .byte_len = 256, .shard_index = 0 });
+        }
+        fn add2(al: Allocator, m: *std.StringHashMapUnmanaged(gguf.GgufTensorEntry), name: []const u8, t: gguf.GgmlType, d0: u64, d1: u64) !void {
+            const dup = try al.dupe(u8, name);
+            try m.put(al, dup, .{ .name = dup, .ggml_type = t, .n_dims = 2, .dims = .{ d0, d1, 1, 1 }, .data_offset = 0, .byte_len = 256, .shard_index = 0 });
+        }
+        fn add3(al: Allocator, m: *std.StringHashMapUnmanaged(gguf.GgufTensorEntry), name: []const u8, t: gguf.GgmlType, d0: u64, d1: u64, d2: u64) !void {
+            const dup = try al.dupe(u8, name);
+            try m.put(al, dup, .{ .name = dup, .ggml_type = t, .n_dims = 3, .dims = .{ d0, d1, d2, 1 }, .data_offset = 0, .byte_len = 256, .shard_index = 0 });
+        }
+    };
+    try put.add2(a, &idx.tensors, "token_embd.weight", .q5_k, 2048, 1024);
+    try put.add2(a, &idx.tensors, "output.weight", .q4_0, 2048, 1024);
+    try put.add1(a, &idx.tensors, "output_hc_norm.weight", .f32, 8192);
+    try put.add2(a, &idx.tensors, "output_hc_down.weight", .q8_0, 8192, 256);
+    try put.add2(a, &idx.tensors, "output_hc_up.weight", .q8_0, 256, 8192);
+    var nbuf: [128]u8 = undefined;
+    for (0..cfg.num_hidden_layers) |l| {
+        try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.hc_attn_norm.weight", .{l}), .f32, 8192);
+        try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.hc_attn_down_inject.weight", .{l}), .q8_0, 8192, 260);
+        try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.hc_attn_up.weight", .{l}), .q8_0, 256, 8192);
+        try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.hc_ffn_norm.weight", .{l}), .f32, 8192);
+        try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.hc_ffn_down_inject.weight", .{l}), .q8_0, 8192, 260);
+        try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.hc_ffn_up.weight", .{l}), .q8_0, 256, 8192);
+        if (cfg.isFullAttnLayer(@intCast(l))) {
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_q.weight", .{l}), .q4_0, 2048, 8192);
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_k.weight", .{l}), .q4_0, 2048, 512);
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_v.weight", .{l}), .q4_0, 2048, 512);
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_output.weight", .{l}), .q4_0, 4096, 2048);
+            try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_q_norm.weight", .{l}), .f32, 256);
+            try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_k_norm.weight", .{l}), .f32, 256);
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.indexer.q_proj.weight", .{l}), .bf16, 2048, 512);
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.indexer.k_proj.weight", .{l}), .bf16, 2048, 128);
+            try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.indexer.q_norm.weight", .{l}), .f32, 128);
+            try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.indexer.k_norm.weight", .{l}), .f32, 128);
+        } else {
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.attn_qkv_gate.weight", .{l}), .q4_0, 2048, 12288);
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ssm_beta_alpha.weight", .{l}), .q8_0, 2048, 64);
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ssm_conv1d.weight", .{l}), .f32, 4, 8192);
+            try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ssm_out.weight", .{l}), .q4_0, 4096, 2048);
+            try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ssm_dt.bias", .{l}), .f32, 32);
+            try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ssm_a", .{l}), .f32, 32);
+            try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ssm_norm.weight", .{l}), .f32, 128);
+        }
+        try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_inp.weight", .{l}), .bf16, 2048, 256);
+        try put.add3(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_exps.weight", .{l}), .q4_k, 2048, 512, 256);
+        try put.add3(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_up_exps.weight", .{l}), .q4_k, 2048, 512, 256);
+        try put.add3(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_down_exps.weight", .{l}), .q5_k, 512, 2048, 256);
+        try put.add1(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}), .f32, 2048);
+        try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_gate_shexp.weight", .{l}), .q4_0, 2048, 512);
+        try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_up_shexp.weight", .{l}), .q4_0, 2048, 512);
+        try put.add2(a, &idx.tensors, try std.fmt.bufPrint(&nbuf, "blk.{d}.ffn_down_shexp.weight", .{l}), .q4_0, 512, 2048);
+    }
+    const page: u64 = 4096;
+    const s512 = try computeLoadSizingForArch(page, .gfx1151, &idx, cfg, null, 4096, 512, 1, false, false);
+    const s2048 = try computeLoadSizingForArch(page, .gfx1151, &idx, cfg, null, 4096, 2048, 1, false, false);
+
+    const emb512_bytes = std.mem.alignForward(u64, embStageBufElems(512, cfg.hidden_size) * @sizeOf(f32), page);
+    const emb2048_bytes = std.mem.alignForward(u64, embStageBufElems(2048, cfg.hidden_size) * @sizeOf(f32), page);
+    const logits_bytes = std.mem.alignForward(u64, s512.plan.logits_host_bytes, page);
+    try std.testing.expectEqual(logits_bytes + emb512_bytes, s512.memory.bytes(.staging));
+    try std.testing.expectEqual(logits_bytes + emb2048_bytes, s2048.memory.bytes(.staging));
+    try std.testing.expectEqual(emb2048_bytes - emb512_bytes, s2048.memory.bytes(.staging) - s512.memory.bytes(.staging));
 }
 
 test "rdna_executor (Point 2): selectTopKFromSamp512 greedy, top-k, tie-break, suppress, and non-finite rules" {

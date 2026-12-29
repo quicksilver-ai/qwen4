@@ -941,7 +941,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .context_window = handle.engine.context_window,
         .max_concurrent = @intCast(handle.engine.slots.len),
         .prefill_chunk_size = handle.engine.prefill_chunk,
-        .max_draft_tokens = exportedMaxDraftTokens(if (handle.gpu) |*g| g.maxDraftTokens() else 0),
+        .max_draft_tokens = exportedMaxDraftTokens(internalMaxDraftTokens(handle)),
         .embedding_dims = handle.engine.cfg.hidden_size,
         .has_prefix_cache = 0,
         .owns_tokenizer = 0,
@@ -3182,4 +3182,51 @@ test "vtable: supportsPromptLogprobs and prefillAllLogitsSlice fail closed witho
     try testing.expectEqual(Verdict.Code.unsupported, v_unsup.code);
     const v_empty = prefillAllLogitsSlice(mh, @intCast(seq), &.{}, sink);
     try testing.expectEqual(Verdict.Code.failed, v_empty.code);
+}
+
+test "vtable (#9): rdna_gguf max_draft_tokens routing (config-only=0, MTP=3, DFlash-2=7)" {
+    const testing = std.testing;
+    // Pure single-owner policy pinning: DFlash-2 overrides MTP, MTP serves 3, plain serves 0.
+    try testing.expectEqual(@as(u32, 0), rdna_exec.RdnaExecutor.maxDraftTokensFor(false, 0, false));
+    try testing.expectEqual(@as(u32, rdna_exec.MTP_MAX_DRAFT_TOKENS), rdna_exec.RdnaExecutor.maxDraftTokensFor(false, 0, true));
+    try testing.expectEqual(@as(u32, 7), rdna_exec.RdnaExecutor.maxDraftTokensFor(true, 7, false));
+    try testing.expectEqual(@as(u32, 7), rdna_exec.RdnaExecutor.maxDraftTokensFor(true, 7, true));
+    // Config-only rdna_gguf handle (no bound GPU executor) reports 0 on both internal and exported ABI.
+    const io = testing.io;
+    const rdna_cfg =
+        \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":256,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":4096,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[1],
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = rdna_cfg });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const oa: Open = .{
+        .model_dir = Str.of(dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(rdna_cfg),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: QsModelInfo = .{};
+    var verdict: Verdict = .{};
+    const vt = vtable;
+    const mh = vt.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh);
+    try testing.expect(verdict.isOk());
+    try testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
+    try testing.expectEqual(@as(u32, 0), internalMaxDraftTokens(mh));
 }
