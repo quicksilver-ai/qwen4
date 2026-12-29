@@ -2182,15 +2182,16 @@ test "vtable (#177): load_bytes, context_for and open use one context length, ne
             .max_concurrent = 1,
             .memory_budget = 0,
             .settings_json = .{},
-            // A chunk above every context here: it must follow the clamped context, not the requested one.
-            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":65536}"),
+            // A served chunk above every clamped context below 1M (<= COOP_B256_MAX_SERVED_ROWS=63488):
+            // it must follow the clamped context, not the requested one.
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":63488}"),
             .host = &host,
         };
         var out_ctx: u32 = 0;
         try testing.expect(vt.context_for.?(&o, &out_ctx).isOk());
         try testing.expectEqual(tc.expected, out_ctx);
 
-        const chunk = qwen4.route.resolvePrefillChunk(65536, tc.expected);
+        const chunk = qwen4.route.resolvePrefillChunk(qwen4.model_weights.COOP_B256_MAX_SERVED_ROWS, tc.expected);
         var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, tc.expected, chunk, 1, 0, null, null, true, null, null);
         defer plan.deinit();
         var bytes: u64 = 0;
@@ -3233,8 +3234,54 @@ test "planOpen (#98): HINT4L, HINT8 with section, HINT8 without section, and exp
             );
             try testing.expect(std.mem.indexOf(u8, refusal.slice(), "63488") != null);
         }
-        // HINT4L / HINT8 Coop B256 scratch planning must share the exact same 63488 tile-cap ceiling.
+        // HINT4L / HINT8 Coop B256 open check and scratch planning share the exact same 63488 tile-cap ceiling (B1).
         {
+            var tmp_h4l = testing.tmpDir(.{});
+            defer tmp_h4l.cleanup();
+            const h4l_cfg_json = try writeVerifyReadyHintHeaderDirCustom(a, tmp_h4l.dir, io, 256, hint_layout.HINT4L_SECTION, .hint4l);
+            const h4l_dir_path = try tmp_h4l.dir.realPathFileAlloc(io, ".", a);
+            const h4l_cfg = try qwen4.config.parseConfigJson(a, h4l_cfg_json);
+            {
+                var refusal: qwen4.model_weights.Refusal = .{};
+                var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, h4l_dir_path, h4l_cfg, .hint8, 63488, 63488, 1, 0, null, null, true, null, &refusal);
+                defer plan.deinit();
+                try testing.expectEqual(@as(u32, 63488), plan.resolved_chunk);
+            }
+            {
+                var refusal: qwen4.model_weights.Refusal = .{};
+                try testing.expectError(
+                    error.UnsupportedLinearLayout,
+                    qwen4.metal_executor.MetalExecutor.planOpen(a, h4l_dir_path, h4l_cfg, .hint8, 63489, 63489, 1, 0, null, null, true, null, &refusal),
+                );
+                try testing.expect(std.mem.indexOf(u8, refusal.slice(), "63488") != null);
+            }
+            // HINT8 experts also use Coop B256 on routes/hint8 and share the same 63488 cap.
+            var tmp_h8 = testing.tmpDir(.{});
+            defer tmp_h8.cleanup();
+            const h8_cfg_json = try writeVerifyReadyHintHeaderDirCustom(
+                a,
+                tmp_h8.dir,
+                io,
+                256,
+                "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}",
+                .hint8,
+            );
+            const h8_dir_path = try tmp_h8.dir.realPathFileAlloc(io, ".", a);
+            const h8_cfg = try qwen4.config.parseConfigJson(a, h8_cfg_json);
+            {
+                var refusal: qwen4.model_weights.Refusal = .{};
+                var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, h8_dir_path, h8_cfg, .hint8, 63488, 63488, 1, 0, null, null, true, null, &refusal);
+                defer plan.deinit();
+                try testing.expectEqual(@as(u32, 63488), plan.resolved_chunk);
+            }
+            {
+                var refusal: qwen4.model_weights.Refusal = .{};
+                try testing.expectError(
+                    error.UnsupportedLinearLayout,
+                    qwen4.metal_executor.MetalExecutor.planOpen(a, h8_dir_path, h8_cfg, .hint8, 63489, 63489, 1, 0, null, null, true, null, &refusal),
+                );
+                try testing.expect(std.mem.indexOf(u8, refusal.slice(), "63488") != null);
+            }
             var h4l_caps = qwen4.routes.forward_dataflow.FastWeightCaps.all_fast;
             h4l_caps.transient_hint4l_unpack = true;
             const sp_ok = qwen4.routes.forward_dataflow.buildScratchBufferPlan(.{

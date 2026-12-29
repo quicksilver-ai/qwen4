@@ -3396,18 +3396,21 @@ const ServeCheck = struct {
             Refusal.setOpt(self.refusal, "{s}.mlp.experts.{s}: shape {any}, expected {any}", .{ base, name, have, w });
             return error.InvalidDimensions;
         }
-        if (ex == .hint4v2_s16d16) {
+        if (self.active_route == .hint8 and (ex == .hint4l or ex == .hint4v2_s16d16 or ex == .hint8)) {
             // Single-owner row limit derived from turbonax's Coop B256 domains (`STAGE1_DOMAIN` &
-            // `STAGE2_BM*_DOMAIN`): auto `prefill_chunk=0` serves up to 18432 (matching HINT4L),
-            // and explicit `prefill_chunk > HINT4V2_MAX_SERVED_ROWS` is refused by name at open.
-            if (self.rows > HINT4V2_MAX_SERVED_ROWS) {
+            // `STAGE2_BM*_DOMAIN`): auto `prefill_chunk=0` serves up to 18432, and explicit
+            // `prefill_chunk > COOP_B256_MAX_SERVED_ROWS` (63488) is refused by name at open for
+            // every Coop B256 expert format on `routes/hint8` (`.hint4l`, `.hint4v2_s16d16`, `.hint8`).
+            if (self.rows > COOP_B256_MAX_SERVED_ROWS) {
                 Refusal.setOpt(
                     self.refusal,
                     "{s}.mlp.experts: {s} serves up to {d} rows per prompt step (requested {d}; set prefill_chunk <= {d})",
-                    .{ base, @tagName(ex), HINT4V2_MAX_SERVED_ROWS, self.rows, HINT4V2_MAX_SERVED_ROWS },
+                    .{ base, @tagName(ex), COOP_B256_MAX_SERVED_ROWS, self.rows, COOP_B256_MAX_SERVED_ROWS },
                 );
                 return error.UnsupportedLinearLayout;
             }
+        }
+        if (ex == .hint4v2_s16d16) {
             // Prompt kernels (`M > 16`: hybrid 17..511 + inline coop 512..5120) require the served
             // Qwen4 MoE geometry (`K=2048, I=512, E<=256, TOPK=8`; tracked in #312).
             if (self.rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) {
