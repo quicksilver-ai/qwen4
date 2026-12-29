@@ -1362,6 +1362,7 @@ const E2eCol = struct {
     reason: qwen4.engine_entry.Reason = .failed,
     toks: [32]u32 = @splat(0),
     len: usize = 0,
+    cached: u32 = 0,
     stop_after: ?usize = null,
     cancel_on_stop: bool = false,
     eng_vt: ?*const qwen4.engine_entry.Engine = null,
@@ -1373,6 +1374,7 @@ const E2eCol = struct {
         st.mu.lockUncancelable(t_io);
         defer st.mu.unlock(t_io);
         switch (ev.kind) {
+            .prefilled => st.cached = ev.cached,
             .tokens => {
                 for (ev.tokensSlice()) |tk| {
                     if (st.len < st.toks.len) {
@@ -1485,6 +1487,7 @@ test "GPU E2E: sparse oQ4e lazy MTP pre-draft parity vs plain decode, EOS, cance
     try testing.expectEqual(@as(usize, 16), c_plain.len);
 
     // 2. Sparse greedy MTP with lazy pre-draft (`no_drafts = false`): 16/16 bit-exact, `lazy_built > 0` & `lazy_kept > 0`!
+    // It is cold: the kept turn of request 1 has no MTP state, because that request did not draft.
     const lazy0 = qwen4.engine_entry.mtpLazyStatsForTest(eh);
     var c_lazy: E2eCol = .{};
     try testing.expect(eng.submit.?(eh, 2, &.{
@@ -1492,6 +1495,7 @@ test "GPU E2E: sparse oQ4e lazy MTP pre-draft parity vs plain decode, EOS, cance
         .max_tokens = 16,
         .no_drafts = false,
         .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .cache = .{ .cold = true },
     }, .{ .ctx = @ptrCast(&c_lazy), .event = E2eCol.onEvent }).isOk());
     c_lazy.waitDone(io);
     try testing.expectEqual(qwen4.engine_entry.Reason.length, c_lazy.reason);
@@ -1500,6 +1504,23 @@ test "GPU E2E: sparse oQ4e lazy MTP pre-draft parity vs plain decode, EOS, cance
     const lazy1 = qwen4.engine_entry.mtpLazyStatsForTest(eh);
     try testing.expect(lazy1.built > lazy0.built);
     try testing.expect(lazy1.kept > lazy0.kept);
+
+    // The next turn after a drafting one resumes with its MTP state (#80), so it has as many early drafts.
+    var c_warm: E2eCol = .{};
+    try testing.expect(eng.submit.?(eh, 7, &.{
+        .prompt = qwen4.vtable.Span(u32).of(sp_prompt),
+        .max_tokens = 16,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_warm), .event = E2eCol.onEvent }).isOk());
+    c_warm.waitDone(io);
+    try testing.expectEqual(qwen4.engine_entry.Reason.length, c_warm.reason);
+    try testing.expectEqual(@as(u32, 0), c_lazy.cached);
+    try testing.expect(c_warm.cached > 2048);
+    try testing.expectEqualSlices(u32, c_plain.toks[0..16], c_warm.toks[0..16]);
+    const lazy2 = qwen4.engine_entry.mtpLazyStatsForTest(eh);
+    try testing.expectEqual(lazy1.built - lazy0.built, lazy2.built - lazy1.built);
+    try testing.expectEqual(lazy1.kept - lazy0.kept, lazy2.kept - lazy1.kept);
 
     // 3. Mid-stream EOS stop + clean follow-up repeat on the same handle.
     const eos_mid = [_]u32{c_plain.toks[7]};

@@ -1328,6 +1328,11 @@ pub const DFlash2SlotState = struct {
         self.pending_append_first_pos = 0;
     }
 
+    /// The rows that `prefill_taps` can hold: the window, and with prompt reuse some more.
+    pub fn tapRows(self: *const DFlash2SlotState) u32 {
+        return if (self.prefill_taps.len > 0) @intCast(self.prefill_taps[0].shape[0]) else 0;
+    }
+
     /// Absolute sequence position of the next token to be appended (`base_pos + ctx_len`).
     pub fn absLen(self: *const DFlash2SlotState) u32 {
         return self.base_pos + self.ctx_len;

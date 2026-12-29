@@ -1259,14 +1259,36 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const ple_cs = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
         const logits = try s_arena.allocTensor(&.{ 64, @intCast(cfg.vocab_size) }, .float32);
 
+        var tap_gdn: [3]qs.Tensor = undefined;
+        var tap_conv: [3]qs.Tensor = undefined;
+        for (&tap_gdn, &tap_conv) |*st, *cs| {
+            st.* = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, gdn_dt);
+            cs.* = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        }
+        const tap: forward_dataflow.StateTap = .{
+            .row = forward_dataflow.StateTap.BLOCK,
+            .gdn = &tap_gdn,
+            .gdn_conv = &tap_conv,
+            .ple_conv = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+            .mtp_last_stream = null,
+            .mtp_tail = null,
+        };
+        // A prompt step that also copies the state for the next turn (#80): two scans, the second one with
+        // whole blocks or with an open one, and the first one with and without an earlier state.
+        const tapped_ms = [_]usize{ 2 * forward_dataflow.StateTap.BLOCK, 2 * forward_dataflow.StateTap.BLOCK + 1 };
+        const with_tap = v.joined and max_m > tapped_ms[1];
+
         for (v.kv_positions) |kv_pos| {
-            for (v.ms) |m| {
+            const n_tapped: usize = if (with_tap and (kv_pos == 0 or kv_pos == min_sparse_pos)) tapped_ms.len else 0;
+            for (0..v.ms.len + n_tapped) |mi| {
+                const tapped = mi >= v.ms.len;
+                const m = if (tapped) tapped_ms[mi - v.ms.len] else v.ms[mi];
                 // At sparse `kv_pos == min_sparse_pos`: run `M=1` (decode QSA NS=64 + GDN), `M=2,16`
                 // (decode-batch sparse QSA `f16_t128_k512_d8`), `M=65` (GDN `tail_init`), and `M=512, 2048`
                 // (sparse QSA prefill `f16_t512_k512_d8` + GDN `aligned_init`).
                 // At other sparse `kv_pos` (`min_sparse_pos + 1..3` for NS=65 & tail remainders, and
                 // `d11_kv_pos` for `f16_t512_k512_d11`): run `M=1` (plus `M=512` at `d11_kv_pos`).
-                if (kv_pos == min_sparse_pos) {
+                if (tapped) {} else if (kv_pos == min_sparse_pos) {
                     if (m != 1 and m != 2 and m != 16 and m != 65 and m != 512 and m != 2048) continue;
                 } else if (kv_pos == d11_kv_pos) {
                     if (m != 1 and m != 512) continue;
@@ -1293,6 +1315,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .ple_prev_valid = kv_pos > 0,
                     .kv_pos = kv_pos,
                     .logits_f32 = logits,
+                    .state_tap = if (tapped) tap else null,
                 };
                 qsa_nb[0] = kv_pos / 4;
                 qsa_tl[0] = kv_pos % 4;
@@ -1774,14 +1797,14 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             var mtp_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
-            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0, null) catch |err| {
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             // Also capture prefill observe (`s_len = 65 > HC_DEC_MAX_M=64`) so both tiled and
             // prefill MTP observe kernels are AOT-compiled into the single `.metallib` (`rt_jit == 0`!).
             mtp_obs.reset();
-            const mtp_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+            const mtp_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..66], 0, null) catch |err| {
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1868,12 +1891,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             var q4_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
             var mtp_q4_obs = mtp_st;
             mtp_q4_obs.reset();
-            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0, null) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             mtp_q4_obs.reset();
-            const mtp_q4_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+            const mtp_q4_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0, null) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
