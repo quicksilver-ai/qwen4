@@ -131,7 +131,7 @@ if [[ "$target_kind" == "rdna4" ]]; then
   [[ -f recipes/rdna4/default.yaml ]] || { echo "package-qwen4: no recipes in recipes/rdna4" >&2; exit 1; }
 fi
 shopt -s nullglob
-repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt "$manifest_path" chat_template.jinja recipes/*/*.yaml recipes/*/*.yml)
+repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt THIRD-PARTY-PLASM.txt "$manifest_path" chat_template.jinja recipes/*/*.yaml recipes/*/*.yml)
 shopt -u nullglob
 linked_files=(LICENSE-MIT THIRD-PARTY-TURBONAX-NOTICE.txt)
 archive_files="$(printf '%s\n' "${repo_files[@]}" "${linked_files[@]}" "$lib_rel" | LC_ALL=C sort)"
@@ -146,6 +146,14 @@ done
 if ! grep -Fq "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" LICENSE; then
   echo "package-qwen4: LICENSE must contain the full Apache-2.0 text (not a short header)" >&2
   exit 1
+fi
+if [[ "$target_kind" == "rdna4" ]]; then
+  if ! grep -Fq "Advanced Micro Devices, Inc." THIRD-PARTY-PLASM.txt || \
+     ! grep -Fq "Plasm Contributors" THIRD-PARTY-PLASM.txt || \
+     ! grep -Fq "Permission is hereby granted, free of charge" THIRD-PARTY-PLASM.txt; then
+    echo "package-qwen4: THIRD-PARTY-PLASM.txt must contain AMD/Plasm MIT copyright lines and license text" >&2
+    exit 1
+  fi
 fi
 
 zig_ver="$("$zig" version)"
@@ -736,6 +744,9 @@ else:
         "target": triple,
         "aot_rdna_bundles": aot_id["bundles"],
     }
+    for k in ("compiler_version", "clang_bin_sha256"):
+        if k in aot_id and aot_id[k]:
+            toolchain[k] = aot_id[k]
     meta = {
         "name": archive_name,
         "sha256": archive_sha,

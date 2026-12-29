@@ -2247,6 +2247,27 @@ pub fn resolveSiblingHsacoPath(allocator: Allocator, lib_path: []const u8, arch:
     return std.fs.path.join(allocator, &.{ dir, arch.hsacoBundleFileName() });
 }
 
+/// Precedence for resolving the precompiled AOT HSACO bundle (`B7`):
+/// 1. Sibling to `libqwen4.so` (explicit operator / dev override)
+/// 2. Built-in embedded AOT bundle compiled into `libqwen4.so` (`qwen4_served_rdna_hsaco`)
+/// 3. Fallback inside `model_dir` (last resort when built without embedded HSACOs; never shadows built-in)
+pub const HsacoSource = enum {
+    sibling,
+    embedded,
+    model_pack,
+};
+
+pub fn selectHsacoBundle(
+    sibling: ?[]const u8,
+    embedded: ?[]const u8,
+    model_pack: ?[]const u8,
+) ?struct { source: HsacoSource, bytes: []const u8 } {
+    if (sibling) |b| return .{ .source = .sibling, .bytes = b };
+    if (embedded) |b| return .{ .source = .embedded, .bytes = b };
+    if (model_pack) |b| return .{ .source = .model_pack, .bytes = b };
+    return null;
+}
+
 /// Returns the build-time embedded AOT HSACO bundle for `arch`, or `null` when `-Dprecompile-rdna=false`.
 pub fn embeddedHsacoForArch(arch: RdnaArch) ?[]const u8 {
     if (!served_rdna_hsaco.enabled) return null;
@@ -2446,18 +2467,20 @@ pub const RdnaExecutor = struct {
         const memory = sizing.memory;
         if (!memory.fits(memory_budget_bytes)) return error.MemoryBudgetExceeded;
 
-        // Load precompiled AOT HSACO bundle (fail-closed, rt_jit == 0) via `pack_fs` or embedded AOT:
+        // Load precompiled AOT HSACO bundle (fail-closed, rt_jit == 0) in strict precedence (`B7`):
         // 1. Sibling to `libqwen4.so` (explicit operator / dev override)
-        // 2. Fallback inside `model_dir` (self-contained test pack layout)
-        // 3. Embedded AOT bundle compiled into `libqwen4.so` (`qwen4_served_rdna_hsaco`)
+        // 2. Built-in embedded AOT bundle compiled into `libqwen4.so` (`qwen4_served_rdna_hsaco`)
+        // 3. Fallback inside `model_dir` (only when built without embedded HSACOs; never shadows built-in)
         var hsaco_path_owned: ?[]u8 = null;
         defer if (hsaco_path_owned) |p| allocator.free(p);
-        var hsaco_owned: ?[]u8 = null;
-        defer if (hsaco_owned) |b| allocator.free(b);
+        var hsaco_sibling_owned: ?[]u8 = null;
+        defer if (hsaco_sibling_owned) |b| allocator.free(b);
+        var hsaco_pack_owned: ?[]u8 = null;
+        defer if (hsaco_pack_owned) |b| allocator.free(b);
         if (resolveEngineLibPath()) |lib_path| {
             const sib_path = try resolveSiblingHsacoPath(allocator, lib_path, arch);
             hsaco_path_owned = sib_path;
-            hsaco_owned = pack_fs.readOptionalOperatorFile(allocator, sib_path, 64 * 1024 * 1024) catch |err| switch (err) {
+            hsaco_sibling_owned = pack_fs.readOptionalOperatorFile(allocator, sib_path, 64 * 1024 * 1024) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     setRefusal("cannot read HSACO bundle {s}: {s}", .{ sib_path, @errorName(err) });
@@ -2465,9 +2488,10 @@ pub const RdnaExecutor = struct {
                 },
             };
         }
-        if (hsaco_owned == null) {
+        const embedded_opt = embeddedHsacoForArch(arch);
+        if (hsaco_sibling_owned == null and embedded_opt == null) {
             if (idx.pack) |*pack| {
-                hsaco_owned = pack.readOptional(allocator, arch.hsacoBundleFileName(), 64 * 1024 * 1024) catch |err| switch (err) {
+                hsaco_pack_owned = pack.readOptional(allocator, arch.hsacoBundleFileName(), 64 * 1024 * 1024) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
                         setRefusal("cannot read HSACO bundle {s}: {s}", .{ arch.hsacoBundleFileName(), @errorName(err) });
@@ -2476,10 +2500,14 @@ pub const RdnaExecutor = struct {
                 };
             }
         }
-        const hsaco_slice: []const u8 = hsaco_owned orelse (embeddedHsacoForArch(arch) orelse {
-            setRefusal("missing HSACO bundle {s}", .{hsaco_path_owned orelse arch.hsacoBundleFileName()});
+        const chosen_hsaco = selectHsacoBundle(hsaco_sibling_owned, embedded_opt, hsaco_pack_owned) orelse {
+            setRefusal(
+                "missing HSACO bundle {s} (install clang, llvm-mc, ld.lld, and llvm-readelf — or ROCm LLVM — and rebuild with -Dprecompile-rdna=true, or place {s} beside libqwen4.so)",
+                .{ hsaco_path_owned orelse arch.hsacoBundleFileName(), arch.hsacoBundleFileName() },
+            );
             return error.HsacoBundleMissing;
-        });
+        };
+        const hsaco_slice: []const u8 = chosen_hsaco.bytes;
 
         // Fail-closed load-time kernarg ABI verification (#186): compare every required kernel's
         // declared visible kernarg size against the HSACO ELF64 metadata (rejects both too-short
@@ -2510,6 +2538,15 @@ pub const RdnaExecutor = struct {
                 return error.KernargSizeMismatch;
             },
         };
+        {
+            var hsaco_digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(hsaco_slice, &hsaco_digest, .{});
+            const hsaco_hex = std.fmt.bytesToHex(hsaco_digest, .lower);
+            std.debug.print(
+                "qwen4[rdna_hsaco]: arch={s} source={s} bytes={d} sha256={s}\n",
+                .{ @tagName(arch), @tagName(chosen_hsaco.source), hsaco_slice.len, hsaco_hex },
+            );
+        }
 
         var pipelines: std.StringHashMapUnmanaged(qs.Pipeline) = .empty;
         errdefer {
@@ -11878,6 +11915,15 @@ test "rdna_executor (B1/S1/S5): phase-scoped overlay bounds refuse 1-row QSA ove
 
 test "rdna_executor: embeddedHsacoForArch matches precompile-rdna state and passes kernarg ABI verification when enabled" {
     const a = std.testing.allocator;
+    // B7: Verify strict precedence: sibling > embedded > model_pack (model_pack never shadows embedded).
+    const sib_b = "sib";
+    const emb_b = "emb";
+    const mod_b = "mod";
+    try std.testing.expectEqual(HsacoSource.sibling, selectHsacoBundle(sib_b, emb_b, mod_b).?.source);
+    try std.testing.expectEqual(HsacoSource.embedded, selectHsacoBundle(null, emb_b, mod_b).?.source);
+    try std.testing.expectEqual(HsacoSource.model_pack, selectHsacoBundle(null, null, mod_b).?.source);
+    try std.testing.expect(selectHsacoBundle(null, null, null) == null);
+
     inline for ([_]RdnaArch{ .gfx1151, .gfx1201 }) |arch| {
         const maybe = embeddedHsacoForArch(arch);
         if (!served_rdna_hsaco.enabled) {

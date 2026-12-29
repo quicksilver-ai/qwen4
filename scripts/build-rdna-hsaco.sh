@@ -70,6 +70,7 @@ LLVM_MC="${LLVM_MC:-$(resolve_llvm_tool llvm-mc)}"
 LD_LLD="${LD_LLD:-$(resolve_llvm_tool ld.lld)}"
 LLVM_READELF="${LLVM_READELF:-$(resolve_llvm_tool llvm-readelf)}"
 
+export LC_ALL=C
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -120,6 +121,7 @@ compile_form_a() {
     local s_out="$TMP_DIR/${base}.s"
     local obj="$TMP_DIR/${base}.o"
     "$CLANG" -x hip --offload-arch="$CHIP" --cuda-device-only --no-offload-new-driver \
+        -cuid="$base" \
         -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
         -fno-fast-math -ffp-contract=off \
         -I "$QS_ROOT/packages/groups/common/include" \

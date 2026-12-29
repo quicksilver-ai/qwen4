@@ -350,24 +350,50 @@ pub fn build(b: *std.Build) void {
     const host_is_linux_x86_64 = b.graph.host.result.os.tag == .linux and
         target.result.os.tag == .linux and
         target.result.cpu.arch == .x86_64;
+    const rdna_clang_path: ?[]const u8 = if (host_is_linux_x86_64)
+        b.findProgram(.{ .names = &.{ "clang-19", "/opt/rocm/llvm/bin/clang", "clang" } })
+    else
+        null;
     const host_has_rdna_llvm = host_is_linux_x86_64 and blk_llvm: {
-        const has_clang = b.findProgram(.{ .names = &.{ "clang-19", "/opt/rocm/llvm/bin/clang", "clang" } }) != null;
+        const has_clang = rdna_clang_path != null;
         const has_lld = b.findProgram(.{ .names = &.{ "ld.lld-19", "/opt/rocm/llvm/bin/ld.lld", "ld.lld" } }) != null;
         const has_mc = b.findProgram(.{ .names = &.{ "llvm-mc-19", "/opt/rocm/llvm/bin/llvm-mc", "llvm-mc" } }) != null;
         const has_readelf = b.findProgram(.{ .names = &.{ "llvm-readelf-19", "/opt/rocm/llvm/bin/llvm-readelf", "llvm-readelf" } }) != null;
         break :blk_llvm has_clang and has_lld and has_mc and has_readelf;
     };
-    const rdna_aot_enabled = if (precompile_rdna_opt) |req|
-        (req and host_is_linux_x86_64)
-    else
-        host_has_rdna_llvm;
+    // S6: Explicit `-Dprecompile-rdna=true` MUST fail closed on non-Linux-x86_64 hosts or without LLVM.
+    if (precompile_rdna_opt == true) {
+        if (!host_is_linux_x86_64) {
+            std.debug.print(
+                "qwen4: -Dprecompile-rdna=true requires a Linux x86_64 host and target (got host={s}-{s}, target={s}-{s})\n",
+                .{ @tagName(b.graph.host.result.os.tag), @tagName(b.graph.host.result.cpu.arch), @tagName(target.result.os.tag), @tagName(target.result.cpu.arch) },
+            );
+            std.process.exit(1);
+        }
+        if (!host_has_rdna_llvm) {
+            std.debug.print(
+                "qwen4: -Dprecompile-rdna=true requires clang, llvm-mc, ld.lld, and llvm-readelf (install LLVM 19+ or ROCm LLVM)\n",
+                .{},
+            );
+            std.process.exit(1);
+        }
+    } else if (precompile_rdna_opt == null and host_is_linux_x86_64 and !host_has_rdna_llvm) {
+        // S7: Warn clearly when Linux x86_64 builds skip embedded HSACOs due to missing LLVM tools.
+        std.log.warn(
+            "qwen4: LLVM AMDGPU tools (clang, llvm-mc, ld.lld, llvm-readelf) not found; building without embedded RDNA HSACOs (install clang/lld/llvm or ROCm LLVM and rebuild with -Dprecompile-rdna=true)",
+            .{},
+        );
+    }
+    const rdna_aot_enabled = if (precompile_rdna_opt) |req| req else host_has_rdna_llvm;
 
     const rdna_aot_outputs: struct {
         zig_src: std.Build.LazyPath,
         identity_json: std.Build.LazyPath,
     } = if (rdna_aot_enabled) blk_rdna: {
+        const clang_bin = rdna_clang_path.?;
         const g11_cmd = b.addSystemCommand(&.{"/bin/bash"});
         g11_cmd.setName("qwen4-rdna-hsaco-gfx1151");
+        g11_cmd.setEnvironmentVariable("CLANG", clang_bin);
         g11_cmd.addFileArg(b.path("scripts/build-rdna-hsaco.sh"));
         g11_cmd.addDirectoryArg(qs_dep.path("."));
         g11_cmd.addArg("gfx1151");
@@ -376,11 +402,58 @@ pub fn build(b: *std.Build) void {
 
         const g12_cmd = b.addSystemCommand(&.{"/bin/bash"});
         g12_cmd.setName("qwen4-rdna-hsaco-gfx1201");
+        g12_cmd.setEnvironmentVariable("CLANG", clang_bin);
         g12_cmd.addFileArg(b.path("scripts/build-rdna-hsaco.sh"));
         g12_cmd.addDirectoryArg(qs_dep.path("."));
         g12_cmd.addArg("gfx1201");
         const g12_hsaco = g12_cmd.addOutputFileArg("qwen4_rdna_gfx1201.hsaco");
         g12_cmd.addFileArg(argmax_unit_lp);
+
+        // S9: Register every Form A unit, shared header, and Form B `.s` kernel in `qs_dep`
+        // as explicit file inputs so any local edit invalidates Zig's build cache immediately.
+        const form_a_inputs = [_][]const u8{
+            "src/metal/qs_nonfinite.h",
+            "packages/groups/common/include/qs_kernel.h",
+            "packages/groups/formats/kernels/qs_formats_quant.qk.hpp",
+            "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp",
+            "packages/groups/fusion/kernels/qs_fusion_moe_group_dedup.qk.hpp",
+            "packages/groups/fusion/kernels/qs_fusion_head_pick.qk.hpp",
+            "packages/groups/fusion/kernels/qs_fusion_rdna_decode_ops.qk.hpp",
+            "packages/groups/fusion/kernels/qs_fusion_rdna_qwen4_aux.qk.hpp",
+        };
+        for (form_a_inputs) |rel| {
+            g11_cmd.addFileInput(qs_dep.path(rel));
+            g12_cmd.addFileInput(qs_dep.path(rel));
+        }
+        const rdna_asm_groups = [_][]const u8{
+            "rdna_sampling",
+            "rdna_attn",
+            "rdna_recurrent",
+            "rdna_drafter",
+            "rdna_matmul",
+            "rdna_moe",
+        };
+        const chip_cmds = [_]struct { chip: []const u8, cmd: *std.Build.Step.Run }{
+            .{ .chip = "gfx1151", .cmd = g11_cmd },
+            .{ .chip = "gfx1201", .cmd = g12_cmd },
+        };
+        for (chip_cmds) |cc| {
+            for (rdna_asm_groups) |grp| {
+                const dir_rel = b.fmt("packages/groups/{s}/kernels/{s}", .{ grp, cc.chip });
+                const open_sub = if (qs_dep.builder.root.sub_path.len > 0)
+                    b.pathJoin(&.{ qs_dep.builder.root.sub_path, dir_rel })
+                else
+                    dir_rel;
+                var d = qs_dep.builder.root.root_dir.handle.openDir(b.graph.io, open_sub, .{ .iterate = true }) catch continue;
+                defer d.close(b.graph.io);
+                var it = d.iterate();
+                while (it.next(b.graph.io) catch null) |ent| {
+                    if (ent.kind == .file and std.mem.endsWith(u8, ent.name, ".s")) {
+                        cc.cmd.addFileInput(qs_dep.path(b.fmt("{s}/{s}", .{ dir_rel, ent.name })));
+                    }
+                }
+            }
+        }
 
         const host_qs_mod = qs_host_dep.module("quicksilver");
         const host_abi_mod = b.createModule(.{
@@ -409,6 +482,7 @@ pub fn build(b: *std.Build) void {
         const rdna_out_dir = rdna_aot_cmd.addOutputDirectoryArg("qwen4_served_rdna_hsaco");
         rdna_aot_cmd.addFileArg(g11_hsaco);
         rdna_aot_cmd.addFileArg(g12_hsaco);
+        rdna_aot_cmd.addArg(clang_bin);
         break :blk_rdna .{
             .zig_src = rdna_out_dir.path(b, "qwen4_served_rdna_hsaco.zig"),
             .identity_json = rdna_out_dir.path(b, "qwen4_rdna_aot_identity.json"),
@@ -423,6 +497,7 @@ pub fn build(b: *std.Build) void {
                 \\pub const gfx1201_hsaco: []const u8 = &.{};
                 \\pub const gfx1151_sha256: []const u8 = "";
                 \\pub const gfx1201_sha256: []const u8 = "";
+                \\pub const compiler_version: []const u8 = "";
                 \\
             ),
             .identity_json = stub_wf.add("qwen4_rdna_aot_identity.json",

@@ -11,12 +11,14 @@
         "docs",
         "groups",
         "recipes",
+        "scripts",
         "src",
         "tools",
         "tests",
         "LICENSE",
         "NOTICE",
         "THIRD-PARTY-MLX.txt",
+        "THIRD-PARTY-PLASM.txt",
     },
     .dependencies = .{
         // One quicksilver for this package and turbonax: main 9ea0f1ac, batches 45 to 65.

@@ -102,10 +102,16 @@ assert meta["abi"] == {"engine_abi": 2, "model_abi": 3}
 assert len(meta["binaries"]) == 1
 assert meta["binaries"][0]["path"] == "zig-out/lib/libqwen4.so"
 assert len(meta["toolchain"]["aot_rdna_bundles"]) == 2
+assert isinstance(meta["toolchain"].get("compiler_version"), str) and meta["toolchain"]["compiler_version"]
+assert isinstance(meta["toolchain"].get("clang_bin_sha256"), str) and len(meta["toolchain"]["clang_bin_sha256"]) == 64
 
 with tarfile.open(archive, "r:gz") as tf:
     for m in tf.getmembers():
         assert m.isfile() and not m.issym() and not m.islnk()
+    plasm_notice = tf.extractfile("THIRD-PARTY-PLASM.txt").read().decode("utf-8")
+    assert "Advanced Micro Devices, Inc." in plasm_notice
+    assert "Plasm Contributors" in plasm_notice
+    assert "Permission is hereby granted, free of charge" in plasm_notice
     so_bytes = tf.extractfile("zig-out/lib/libqwen4.so").read()
     assert hashlib.sha256(so_bytes).hexdigest() == meta["binaries"][0]["sha256"]
 PY
@@ -142,6 +148,8 @@ PY
   cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
   cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
   cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
+  cp "$ROOT/THIRD-PARTY-PLASM.txt" "$SANDBOX/THIRD-PARTY-PLASM.txt"
+  cp "$ROOT/chat_template.jinja" "$SANDBOX/chat_template.jinja"
   cp -R "$ROOT/recipes" "$SANDBOX/recipes"
 
   FIXTURES="$TMP/fixtures"
@@ -185,6 +193,8 @@ d = pathlib.Path(sys.argv[1])
     "engine_abi": 2,
     "model_abi": 3,
     "engine_struct_size": 72,
+    "compiler_version": "clang version 19.1.1 (mock)",
+    "clang_bin_sha256": "c" * 64,
     "bundles": [
         {"chip": "gfx1151", "name": "qwen4_rdna_gfx1151.hsaco", "bytes": 64, "sha256": "a" * 64},
         {"chip": "gfx1201", "name": "qwen4_rdna_gfx1201.hsaco", "bytes": 64, "sha256": "b" * 64},
@@ -269,6 +279,21 @@ SH
       fail "$label Linux fail-closed check" "rc=$rc out=$out"
     fi
   done
+
+  # L7: B5 fail-closed check — Linux archive refused if AMD/Plasm MIT notice is missing or stripped.
+  mv "$SANDBOX/THIRD-PARTY-PLASM.txt" "$TMP/THIRD-PARTY-PLASM.txt.bak"
+  printf 'Incomplete notice\n' > "$SANDBOX/THIRD-PARTY-PLASM.txt"
+  OUT_L7="$TMP/out-L7"
+  rc=0
+  out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_SO="$FIXTURES/libqwen4_ok.so" FAKE_ZIG_AOT_JSON="$FIXTURES/rdna_aot_ok.json" \
+    bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_L7" linux-x86_64-rdna4-gfx1151-gfx1201 2>&1)" || rc=$?
+  mv "$TMP/THIRD-PARTY-PLASM.txt.bak" "$SANDBOX/THIRD-PARTY-PLASM.txt"
+  if [ "$rc" -ne 0 ] && [ ! -e "$OUT_L7/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz" ] \
+     && grep -Fq "THIRD-PARTY-PLASM.txt must contain AMD/Plasm MIT copyright lines" <<< "$out"; then
+    pass "L7 Linux fail-closed check (AMD/Plasm MIT notice required)"
+  else
+    fail "L7 AMD/Plasm MIT notice refusal" "rc=$rc out=$out"
+  fi
 
   echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
   [ "$FAIL" -eq 0 ]
@@ -363,6 +388,7 @@ cp "$ROOT/quickpack.yaml" "$SANDBOX/quickpack.yaml"
 cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
 cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
 cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
+cp "$ROOT/THIRD-PARTY-PLASM.txt" "$SANDBOX/THIRD-PARTY-PLASM.txt"
 cp "$ROOT/chat_template.jinja" "$SANDBOX/chat_template.jinja"
 cp -R "$ROOT/recipes" "$SANDBOX/recipes"
 # quickserve also loads recipes that end in .yml.
