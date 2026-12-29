@@ -3724,9 +3724,14 @@ pub const ScratchExtras = struct {
 /// or stops at some row count can put the maximum between any two others. Nothing else decides the arena's size.
 pub const ScratchPeak = struct {
     base: StepScratchSpec,
+    /// May change after `init`, except `before_verify`.
     extras: ScratchExtras,
-    bytes: u64 = 0,
-    /// The longest prompt step in `bytes`.
+    /// The largest step, without what comes behind it.
+    step_bytes: u64 = 0,
+    /// The most that lies in front of `extras.after_verify` and of `extras.after_prefill`.
+    verify_kept: u64 = 0,
+    prefill_kept: u64 = 0,
+    /// The longest prompt step so far.
     prefill_rows: u32 = 0,
 
     /// Room above the largest step.
@@ -3734,12 +3739,13 @@ pub const ScratchPeak = struct {
 
     /// All steps but the prompt steps: the check of up to `max_step_tokens` rows, one decode row, and `extras`.
     pub fn init(base: StepScratchSpec, max_step_tokens: u32, extras: ScratchExtras) ScratchPeak {
-        var self: ScratchPeak = .{ .base = base, .extras = extras, .bytes = alignUp4096(extras.alone) };
-        self.add(.decode_batch, 1, 0, 0);
+        var self: ScratchPeak = .{ .base = base, .extras = extras };
+        _ = self.add(.decode_batch, 1, 0);
         for (1..max_step_tokens + 1) |rows| {
             // A round checks at most `MAX_VERIFY_TOKENS` rows. Only a forced step has more, and it runs alone.
             const in_round = rows <= spec_decode.MAX_VERIFY_TOKENS;
-            self.add(.tree_verify, @intCast(rows), if (in_round) extras.before_verify else 0, if (in_round) extras.after_verify else 0);
+            const kept = self.add(.tree_verify, @intCast(rows), if (in_round) extras.before_verify else 0);
+            if (in_round) self.verify_kept = @max(self.verify_kept, kept);
         }
         return self;
     }
@@ -3749,24 +3755,35 @@ pub const ScratchPeak = struct {
     pub fn extendPrefill(self: *ScratchPeak, max_rows: u32) void {
         while (self.prefill_rows < max_rows) {
             self.prefill_rows += 1;
-            self.add(.prefill, self.prefill_rows, 0, self.extras.after_prefill);
+            self.prefill_kept = @max(self.prefill_kept, self.add(.prefill, self.prefill_rows, 0));
         }
     }
 
-    pub fn arenaBytes(self: ScratchPeak) u64 {
-        return alignUp4096(self.bytes + MARGIN);
+    /// The most that a step takes together with `extras`.
+    pub fn needBytes(self: ScratchPeak) u64 {
+        var need = @max(self.step_bytes, alignUp4096(self.extras.alone));
+        if (self.extras.after_verify > 0) need = @max(need, alignUp4096(self.verify_kept + self.extras.after_verify));
+        if (self.extras.after_prefill > 0 and self.prefill_rows > 0) need = @max(need, alignUp4096(self.prefill_kept + self.extras.after_prefill));
+        return need;
     }
 
-    fn add(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64, after: u64) void {
+    /// Whether `after` more bytes behind any prompt step fit without a larger arena.
+    pub fn fitsAfterPrefill(self: ScratchPeak, after: u64) bool {
+        return self.prefill_kept + after <= self.needBytes();
+    }
+
+    pub fn arenaBytes(self: ScratchPeak) u64 {
+        return alignUp4096(self.needBytes() + MARGIN);
+    }
+
+    /// Returns where the buffers of the drafter behind this step start.
+    fn add(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64) u64 {
         var spec = self.base;
         spec.regime = regime;
         spec.tokens_in_step = rows;
         const plan = buildScratchBufferPlan(spec).plan;
-        self.bytes = @max(self.bytes, alignUp4096(before + plan.exactBytes()));
-        if (after > 0) {
-            const kept = std.mem.alignForward(u64, plan.persistentBytes(), qs.arena.ARENA_ALIGN);
-            self.bytes = @max(self.bytes, alignUp4096(before + kept + after));
-        }
+        self.step_bytes = @max(self.step_bytes, alignUp4096(before + plan.exactBytes()));
+        return before + std.mem.alignForward(u64, plan.persistentBytes(), qs.arena.ARENA_ALIGN);
     }
 };
 
