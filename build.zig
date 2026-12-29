@@ -892,7 +892,7 @@ pub fn build(b: *std.Build) void {
         }),
         .filters = filters,
     });
-    const run_issue80_prompt_reuse = b.addRunArtifact(issue80_prompt_reuse_test);
+    const run_issue80_prompt_reuse = addGpuTestRun(issue80_prompt_reuse_test);
     run_issue80_prompt_reuse.setCwd(b.path("."));
     gpu_step.dependOn(&run_issue80_prompt_reuse.step);
     b.step("gpu-issue80-parity", "Run the prompt reuse GPU test").dependOn(&run_issue80_prompt_reuse.step);
