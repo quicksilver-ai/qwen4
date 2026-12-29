@@ -157,13 +157,20 @@ const Pack = enum {
     hint4l_ple_cached,
     hint8_dflash2,
     hint4l_dflash2,
+    hint4l_dflash2_ple_cached,
 
     fn hasDFlash2(self: Pack) bool {
-        return self == .hint8_dflash2 or self == .hint4l_dflash2;
+        return switch (self) {
+            .hint8_dflash2, .hint4l_dflash2, .hint4l_dflash2_ple_cached => true,
+            else => false,
+        };
     }
 
     fn pleFromDisk(self: Pack) bool {
-        return self == .oq4e_ple_cached or self == .hint4l_ple_cached;
+        return switch (self) {
+            .oq4e_ple_cached, .hint4l_ple_cached, .hint4l_dflash2_ple_cached => true,
+            else => false,
+        };
     }
 
     /// Writes the pack to `dir` and returns its config.
@@ -184,7 +191,7 @@ const Pack = enum {
             .structured_lm_head = false,
             .seed_base = 0x8000_0000,
             .experts = switch (self) {
-                .hint4l, .hint4l_ple_cached, .hint4l_dflash2 => .hint4l,
+                .hint4l, .hint4l_ple_cached, .hint4l_dflash2, .hint4l_dflash2_ple_cached => .hint4l,
                 else => .hint8,
             },
         });
@@ -197,6 +204,7 @@ const Pack = enum {
             .hint8, .hint4l => "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512}",
             .hint4l_ple_cached => "{\"route\":\"hint8\",\"draft_model\":\"\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
             .hint8_dflash2, .hint4l_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"drafter\",\"prefill_chunk\":512}",
+            .hint4l_dflash2_ple_cached => "{\"route\":\"hint8\",\"draft_model\":\"drafter\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
         };
     }
 };
@@ -1155,11 +1163,19 @@ const Rings = struct {
         const turn = try on.begin(prompt, hint);
         try testing.expectEqual(cached, turn.cached);
         _ = try on.prefill(a, turn, prompt);
-        var drafts: [7]u32 = undefined;
-        var checked: [8]u32 = undefined;
-        var n: u32 = 0;
-        try testing.expect(qwen4.vtable.runGreedySpeculativeRound(on.handle, @intCast(turn.slot), 5, 4, &drafts, &checked, &n).isOk());
-        try testing.expect(n > 0 and ds.pending_append_rows == 0);
+        if (qwen4.vtable.usesCachedPle(on.handle)) {
+            // With PLE rows from disk the engine drafts first and verifies later; the drafts alone fill the rings.
+            var tree: qwen4.spec_tree.SpecTree = undefined;
+            try testing.expect(qwen4.vtable.draftSpeculativeTree(on.handle, @intCast(turn.slot), 5, 4, &.{}, &tree).isOk());
+            try testing.expect(tree.len > 1);
+        } else {
+            var drafts: [7]u32 = undefined;
+            var checked: [8]u32 = undefined;
+            var n: u32 = 0;
+            try testing.expect(qwen4.vtable.runGreedySpeculativeRound(on.handle, @intCast(turn.slot), 5, 4, &drafts, &checked, &n).isOk());
+            try testing.expect(n > 0);
+        }
+        try testing.expectEqual(@as(u32, 0), ds.pending_append_rows);
         const rings: Rings = try .init(a, ds.k_rings, ds.v_rings, ds.head, ds.ctx_len, ds.base_pos);
         on.end(turn, keep);
         return rings;
@@ -1182,6 +1198,13 @@ const Rings = struct {
 
 test "#80: the DFlash2 rings are the same with and without a copy, and resumed or cold" {
     // A wrong ring gives bad drafts, not wrong tokens, so the other tests cannot see it.
+    for ([_]Pack{ .hint8_dflash2, .hint4l_dflash2_ple_cached }) |pack| {
+        errdefer std.debug.print("pack {s}\n", .{@tagName(pack)});
+        try checkRings(pack);
+    }
+}
+
+fn checkRings(pack: Pack) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
@@ -1196,9 +1219,9 @@ test "#80: the DFlash2 rings are the same with and without a copy, and resumed o
     const a = arena.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const config = try Pack.write(.hint8_dflash2, a, io, tmp.dir);
+    const config = try pack.write(a, io, tmp.dir);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var on = try Slots.open(a, model_dir, config, Pack.options(.hint8_dflash2), 1);
+    var on = try Slots.open(a, model_dir, config, pack.options(), 1);
     defer on.vt.close.?(on.handle);
     const ds = &qwen4.vtable.executorForTest(on.handle).dflash2_slots[0];
 
@@ -1233,6 +1256,39 @@ test "#80: the DFlash2 rings are the same with and without a copy, and resumed o
         try again.expectSame(&warm, warm.n);
         if (whole_window > 0) try testing.expectEqual(again.n, warm.n);
     }
+}
+
+test "#80: the DFlash2 rounds with one wait, with PLE rows from disk, make a copy and go on from one" {
+    fixLadder();
+    defer _ = unsetenv(LADDER);
+    try withPack(.hint4l_dflash2_ple_cached, struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const no_copy: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+            const state = &qwen4.vtable.executorForTest(abi.modelForTest(model.handle).?).turn.?.state;
+            // The copy is at a chunk border, below and above the length where attention turns sparse.
+            for ([_]u32{ 601, 2130 }) |history| {
+                errdefer std.debug.print("history {d}\n", .{history});
+                const talk = try Conversation.init(a, history, 1);
+                abi.setDisableDf21SyncForTest(model.handle, true);
+                const first_two_waits = try model.ask(talk.turn1, no_copy);
+                try testing.expectEqual(@as(u64, 0), abi.lastDf21SyncRoundsForTest(model.handle));
+                const second_two_waits = try model.ask(talk.turn2, no_copy);
+                try testing.expectEqual(@as(u64, 0), abi.lastDf21SyncRoundsForTest(model.handle));
+                abi.setDisableDf21SyncForTest(model.handle, false);
+
+                const cold = try model.ask(talk.turn2, no_copy);
+                try testing.expect(abi.lastDf21SyncRoundsForTest(model.handle) > 0);
+                const first = try model.ask(talk.turn1, .{ .cold = true, .history_len = history });
+                try testing.expect(abi.lastDf21SyncRoundsForTest(model.handle) > 0 and state.df2 != null);
+                const warm = try model.ask(talk.turn2, .{ .history_len = history });
+                try testing.expect(abi.lastDf21SyncRoundsForTest(model.handle) > 0);
+                try testing.expectEqual(keptAt(history), warm.cached);
+                try testing.expectEqualSlices(u32, &first_two_waits.tokens, &first.tokens);
+                try testing.expectEqualSlices(u32, &second_two_waits.tokens, &warm.tokens);
+                try testing.expectEqual([_]u64{ cold.drafted, cold.accepted }, [_]u64{ warm.drafted, warm.accepted });
+            }
+        }
+    }.run);
 }
 
 test "#80: a request whose copy fails answers as without prompt reuse" {
