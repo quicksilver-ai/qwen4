@@ -123,7 +123,10 @@ pub const Engine = struct {
         defer loaded.deinit(allocator);
         const cfg = loaded.cfg;
 
-        const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
+        const active_route = route.resolveRoute(opts.route, cfg.pack_format) catch |err| {
+            diag.setRefusalFmt("{s}", .{route.mismatchReason(opts.route, cfg.pack_format)});
+            return err;
+        };
         var prec_diag: [256]u8 = @splat(0);
         _ = routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active_route, cfg, opts, &prec_diag) catch |err| {
             const msg = std.mem.sliceTo(&prec_diag, 0);
