@@ -96,6 +96,7 @@ pub fn build(b: *std.Build) void {
     const fsopen_mod = qs_mod.import_table.get("fsopen").?;
     const quickformats_mod = qs_mod.import_table.get("quickformats").?;
     const quickgroup_llm_mod = qs_dep.module("quickgroup_llm");
+    const quickcache_mod = qs_dep.module("quickcache");
     const quickgroup_rdna_attn_mod = qs_dep.module("quickgroup_rdna_attn");
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
@@ -336,6 +337,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
             .{ .name = "quickgroup_rdna_attn", .module = quickgroup_rdna_attn_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
+            .{ .name = "quickcache", .module = quickcache_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
@@ -867,6 +869,26 @@ pub fn build(b: *std.Build) void {
     gpu_issue37_parity_step.dependOn(&run_issue37_oq4e_mtp_8k.step);
     const gpu_issue37_compile_step = b.step("gpu-issue37-compile", "Compile-check Issue #37 oQ4e >8K MTP drafting GPU test");
     gpu_issue37_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
+
+    // Issue #80: a chat turn that reuses the state of the last conversation answers like a cold one.
+    const issue80_prompt_reuse_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-issue80-prompt-reuse-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue80_prompt_reuse_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue80_prompt_reuse = b.addRunArtifact(issue80_prompt_reuse_test);
+    run_issue80_prompt_reuse.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue80_prompt_reuse.step);
+    b.step("gpu-issue80-parity", "Run the prompt reuse GPU test").dependOn(&run_issue80_prompt_reuse.step);
+    b.step("gpu-issue80-compile", "Build the prompt reuse GPU test").dependOn(&b.addInstallArtifact(issue80_prompt_reuse_test, .{}).step);
 
     // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
     const issue51_coverage_test = addStrictTest(b, runner, .{
@@ -1413,6 +1435,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance-parity without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue80_prompt_reuse_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue144_oq4e_mtp_speed_test, .{}).step);
