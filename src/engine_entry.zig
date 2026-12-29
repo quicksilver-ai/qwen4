@@ -508,6 +508,7 @@ pub const Qwen4EngineRuntime = struct {
 
         if (r.prompt.len > 0 and r.prompt.ptr == null) return Verdict.refuse(.unsupported, "prompt has non-zero len with null ptr");
         if (r.eos.len > 0 and r.eos.ptr == null) return Verdict.refuse(.unsupported, "eos has non-zero len with null ptr");
+        if (r.eos.len > MAX_REQUEST_EOS) return Verdict.refuse(.too_large, std.fmt.comptimePrint("eos has more than {d} tokens", .{MAX_REQUEST_EOS}));
         if (r.media.len > 0 and r.media.ptr == null) return Verdict.refuse(.unsupported, "media has non-zero len with null ptr");
         if (r.media.len > 0) return Verdict.refuse(.unsupported, "multimodal media is not declared");
         if (r.options_json.len > 0 and r.options_json.ptr == null) return Verdict.refuse(.unsupported, "options_json has non-zero len with null ptr");
@@ -946,6 +947,7 @@ pub const Qwen4EngineRuntime = struct {
         const fast_cut: f64 = @max(min_scaled, -10.0);
 
         scratch.cands.clearRetainingCapacity();
+        scratch.cands.ensureTotalCapacityPrecise(allocator, raw_logits.len) catch return .{ .greedy = best_i };
         var full_total_w: f64 = 0.0;
         var high_w: f64 = 0.0;
 
@@ -959,11 +961,11 @@ pub const Qwen4EngineRuntime = struct {
             const w = @exp(scaled);
             full_total_w += w;
             if (scaled >= fast_cut or is_best) {
-                scratch.cands.append(allocator, .{
+                scratch.cands.appendAssumeCapacity(.{
                     .tok = ti,
                     .logit = v,
                     .weight = w,
-                }) catch return .{ .greedy = best_i };
+                });
                 high_w += w;
             }
         }
@@ -982,11 +984,11 @@ pub const Qwen4EngineRuntime = struct {
                 const scaled = @as(f64, (v - max_v) * inv_t);
                 const is_best = ti == best_i;
                 if (scaled < min_scaled and !is_best) continue;
-                scratch.cands.append(allocator, .{
+                scratch.cands.appendAssumeCapacity(.{
                     .tok = ti,
                     .logit = v,
                     .weight = @exp(scaled),
-                }) catch return .{ .greedy = best_i };
+                });
             }
         }
         if (scratch.cands.items.len <= 1) return .{ .greedy = best_i };
