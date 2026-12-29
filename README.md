@@ -28,7 +28,7 @@ The first two commands install `qpk`, the package manager of Quicksilver. The [q
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Two packs are ready to use. Each one has its own `--variant`. Both need the n-gram table, a third download:
+A pack is a folder with the model weights, the tokenizer and the chat template. Three packs are ready to use: HINT4L, HINT8, and the [oQ4e pack](#the-oq4e-pack). Each one has its own `--variant`. HINT4L and HINT8 also need the n-gram table, a separate download:
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ A pack is a folder with the model weights, the tokenizer and the chat template. 
 | HINT8 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8) | `4132d660c075b73da88725980f35269bf9a6d6a1` | 37.9 GB | `hint8` |
 | n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL) | `c0611f75563f85f6e96129dc9c73268026adf40a` | 12.2 GB | - |
 
-The n-gram table is the per-layer embedding table of the model. Neither pack holds it, so one copy serves both packs. Put it beside the pack, in the same parent folder, with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4XL`. The engine finds it there without options. Without the table, the engine does not open the pack.
+The n-gram table is the per-layer embedding table of the model. Neither HINT4L nor HINT8 holds it, so one copy serves both packs. Put it beside the pack, in the same parent folder, with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4XL`. The engine finds it there without options. Without the table, the engine does not open the pack.
 
 Download HINT4L and the table with the Hugging Face command `hf`:
 
@@ -47,7 +47,17 @@ hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL --revision c0611f75563f85f
   --local-dir ~/models/Qwen4-35B-A3B-NGRAM-HINT4XL
 ```
 
-The engine also has a route for oQ4e packs (`--variant oq4e`), and it is tested. The public pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) does not start yet, because its files have no chat template and no `tokenizer.json` ([quicksilver#2079](https://github.com/quicksilver-ai/quicksilver/issues/2079)).
+#### The oQ4e pack
+
+The pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) holds its own n-gram table, so it is one download. Start it in the folder `qwen4-serve` with `--variant oq4e`:
+
+```sh
+hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --revision b2ba2a33a33b9885ec2795ad418bcf54735499d1 \
+  --local-dir ~/models/Qwen4-35B-A3B-oQ4e-mtp
+qsrv --variant oq4e --model ~/models/Qwen4-35B-A3B-oQ4e-mtp --served-model-name qwen4
+```
+
+This pack needs a `qsrv` built from Quicksilver commit [`98d814f8`](https://github.com/quicksilver-ai/quicksilver/commit/98d814f8ef93d83b6530b2f899c7808036028e70) or newer. An older `qsrv` does not start it, because the pack has no `tokenizer.json` and no chat template. The newer one reads the tokenizer from `tiktoken.model` and takes the chat template from this package. Its start messages then contain the line `chat template: chat_template.jinja of the engine package`.
 
 ### Start the server
 
@@ -184,8 +194,11 @@ qsrv recipe show --engine ./zig-out/lib/libqwen4.dylib
 qsrv recipe show --engine ./zig-out/lib/libqwen4.dylib --variant hint8
 qsrv recipe show --engine ./zig-out/lib/libqwen4.dylib --variant oq4e
 qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen4-35B-A3B-HINT4L
-qsrv --engine ./zig-out/lib/libqwen4.dylib --variant oq4e  --model /path/to/Qwen4-35B-A3B-oQ4e-mtp
+qsrv --engine ./zig-out/lib/libqwen4.dylib --variant oq4e  --model /path/to/Qwen4-35B-A3B-oQ4e-mtp \
+  --chat-template ./chat_template.jinja
 ```
+
+If `--engine` names a library file, `qsrv` does not look for the chat template of this package. The [oQ4e pack](#the-oq4e-pack) has no chat template, so the last command names the file. An engine that `qpk` installed does not need this option.
 
 Enable DFlash2 branching-tree drafting or in-checkpoint MTP drafting (supported on `routes/hint8` verify-ready packs; on formats that cannot verify such as `routes/oq4e`, a valid `draft_model` folder opens cleanly without DFlash2 and reports the reason in the startup line, while broken or unreadable draft folders still refuse naming the path). Relative `draft_model` paths are resolved lexically against `model_dir` (through a symlinked model directory, `../` refers to the sibling beside the symlink, not its target):
 
