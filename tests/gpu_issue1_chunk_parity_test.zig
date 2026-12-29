@@ -3721,6 +3721,253 @@ fn runPleContinuationChecks(
     if (first_err) |e| return e;
 }
 
+/// The GDN block scan of one prompt step, whole or in two scans that meet at row `s`, a multiple of 64 (#80).
+const ScanSplit = struct {
+    ctx: *qs.Context,
+    m: i32,
+    /// oQ4e: F32 state and the exact gate. HINT8 and HINT4L: BF16 state.
+    oq4e: bool,
+    /// The step continues an earlier one.
+    warm: bool,
+    qkvz: qs.Tensor,
+    ab: qs.Tensor,
+    conv_w: qs.Tensor,
+    a_log: qs.Tensor,
+    dt_bias: qs.Tensor,
+    q_scale: qs.Tensor,
+    k_scale: qs.Tensor,
+    conv_in: qs.Tensor,
+    state_in: qs.Tensor,
+    w: qs.Tensor,
+    u: qs.Tensor,
+    a: qs.Tensor,
+    g_cum: qs.Tensor,
+    q: qs.Tensor,
+    k: qs.Tensor,
+
+    /// `mid` and `mid_conv` are the copy at `s`; `mid_bf16` is the copy of a BF16 state.
+    const Out = struct { y: qs.Tensor, state: qs.Tensor, conv: qs.Tensor, mid: qs.Tensor, mid_conv: qs.Tensor, ends_f32: qs.Tensor, mid_bf16: qs.Tensor };
+    const Middle = enum { f32, bf16 };
+
+    fn init(ctx: *qs.Context, arena: *qs.Arena, m: i32, oq4e: bool, warm: bool, alog: f32, seed: u64) !ScanSplit {
+        const nc = @divTrunc(m + 63, 64);
+        const self: ScanSplit = .{
+            .ctx = ctx,
+            .m = m,
+            .oq4e = oq4e,
+            .warm = warm,
+            .qkvz = try arena.allocTensor(&.{ 1, m, 12288 }, .bfloat16),
+            .ab = try arena.allocTensor(&.{ 1, m, 64 }, .bfloat16),
+            .conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16),
+            .a_log = try arena.allocTensor(&.{32}, .float32),
+            .dt_bias = try arena.allocTensor(&.{32}, .bfloat16),
+            .q_scale = try arena.allocTensor(&.{1}, .bfloat16),
+            .k_scale = try arena.allocTensor(&.{1}, .bfloat16),
+            .conv_in = try arena.allocTensor(&.{ 1, 3, 8192 }, .bfloat16),
+            .state_in = try arena.allocTensor(&.{ 1, 32, 128, 128 }, if (oq4e) .float32 else .bfloat16),
+            .w = try arena.allocTensor(&.{ 1, 32, nc, 64, 128 }, .bfloat16),
+            .u = try arena.allocTensor(&.{ 1, 32, nc, 64, 128 }, .bfloat16),
+            .a = try arena.allocTensor(&.{ 1, 32, nc, 64, 64 }, .bfloat16),
+            .g_cum = try arena.allocTensor(&.{ 1, 32, nc, 64 }, .float32),
+            .q = try arena.allocTensor(&.{ 1, nc * 64, 16, 128 }, .bfloat16),
+            .k = try arena.allocTensor(&.{ 1, nc * 64, 16, 128 }, .bfloat16),
+        };
+        fillBf16(self.qkvz.hostSlice(u16).?, seed + 1, 0.4);
+        fillBf16(self.ab.hostSlice(u16).?, seed + 2, 0.6);
+        fillBf16(self.conv_w.hostSlice(u16).?, seed + 3, 0.25);
+        fillF32Varied(self.a_log, seed + 4, alog, 0.35);
+        fillBf16Varied(self.dt_bias, seed + 5, 0.1, 0.4);
+        fillBf16Const(self.q_scale, 1.0 / 128.0);
+        fillBf16Const(self.k_scale, 1.0 / @sqrt(128.0));
+        fillBf16(self.conv_in.hostSlice(u16).?, seed + 6, 0.4);
+        if (oq4e) fillF32Varied(self.state_in, seed + 7, 0.0, 0.3) else fillBf16(self.state_in.hostSlice(u16).?, seed + 7, 0.3);
+        return self;
+    }
+
+    fn output(self: *const ScanSplit, arena: *qs.Arena) !Out {
+        const state = [_]i32{ 1, 32, 128, 128 };
+        const out: Out = .{
+            .y = try arena.allocTensor(&.{ 1, self.m, 32, 128 }, .bfloat16),
+            .state = try arena.allocTensor(&state, self.state_in.dtype),
+            .conv = try arena.allocTensor(&.{ 1, 3, 8192 }, .bfloat16),
+            .mid = try arena.allocTensor(&state, .float32),
+            .mid_conv = try arena.allocTensor(&.{ 1, 3, 8192 }, .bfloat16),
+            .ends_f32 = try arena.allocTensor(&state, .float32),
+            .mid_bf16 = try arena.allocTensor(&state, .bfloat16),
+        };
+        clear(&out);
+        return out;
+    }
+
+    fn clear(out: *const Out) void {
+        inline for (@typeInfo(Out).@"struct".field_names) |name| @memset(@field(out, name).hostSlice(u8).?, 0xA5);
+    }
+
+    fn rowsOf(t: qs.Tensor, row_dim: usize) i32 {
+        return if (row_dim == 2) t.shape[2] * 64 else t.shape[1];
+    }
+
+    /// The blocks of the rows `from..to` in a tensor of the preparation. `from` starts a block.
+    fn part(t: qs.Tensor, from: i32, to: i32, row_dim: usize) !qs.Tensor {
+        const from_block = @divExact(from, 64);
+        const blocks = @divTrunc(to + 63, 64) - from_block;
+        var dims: [5]i32 = undefined;
+        const nd: usize = @intCast(t.ndim);
+        for (0..nd) |i| dims[i] = t.shape[i];
+        const per_block = t.hostSlice(u8).?.len / @as(usize, @intCast(@divExact(rowsOf(t, row_dim), 64)));
+        dims[row_dim] = if (row_dim == 2) blocks else blocks * 64;
+        return viewAt(t, @as(usize, @intCast(from_block)) * per_block, dims[0..nd], t.dtype);
+    }
+
+    fn prep(self: *const ScanSplit, enc: *qs.Encoder, from: i32, to: i32, conv_in: ?qs.Tensor, conv_out: qs.Tensor) !void {
+        const f: usize = @intCast(from);
+        const ab = try viewAt(self.ab, f * 64 * 2, &.{ 1, to - from, 64 }, .bfloat16);
+        _ = try turbonax_gdn.encodeWyPrepV6(self.ctx.dev, &self.ctx.pipelines, enc, .{
+            .qkv = try viewAt(self.qkvz, f * 12288 * 2, &.{ 1, to - from, 12288 }, .bfloat16),
+            .conv_state = conv_in,
+            .conv_w = self.conv_w,
+            .a_in = ab,
+            .b_in = ab,
+            .a_log = self.a_log,
+            .dt_bias = self.dt_bias,
+            .q_scale = self.q_scale,
+            .k_scale = self.k_scale,
+            .w = try part(self.w, from, to, 2),
+            .u = try part(self.u, from, to, 2),
+            .a = try part(self.a, from, to, 2),
+            .g_cum = try part(self.g_cum, from, to, 2),
+            .q_out = try part(self.q, from, to, 1),
+            .k_out = try part(self.k, from, to, 1),
+            .conv_out = conv_out,
+            .gate_f32 = self.oq4e,
+        });
+    }
+
+    fn scan(self: *const ScanSplit, enc: *qs.Encoder, from: i32, to: i32, state_in: ?qs.Tensor, y: qs.Tensor, state_out: qs.Tensor) !void {
+        _ = try turbonax_gdn.encodeWyStateOutV6Dv8(self.ctx.dev, &self.ctx.pipelines, enc, .{
+            .q = try part(self.q, from, to, 1),
+            .k = try part(self.k, from, to, 1),
+            .w = try part(self.w, from, to, 2),
+            .u = try part(self.u, from, to, 2),
+            .a = try part(self.a, from, to, 2),
+            .g_cum = try part(self.g_cum, from, to, 2),
+            .state_in = state_in,
+            .y = try viewAt(y, @as(usize, @intCast(from)) * 4096 * 2, &.{ 1, to - from, 32, 128 }, .bfloat16),
+            .state_out = state_out,
+        });
+    }
+
+    /// Computes the rows `0..to` in one scan, as a step without a copy does.
+    fn whole(self: *const ScanSplit, to: i32, out: *const Out) !void {
+        var cb = try self.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try self.prep(&enc, 0, to, if (self.warm) self.conv_in else null, out.conv);
+        enc.memoryBarrierBuffers();
+        try self.scan(&enc, 0, to, if (self.warm) self.state_in else null, out.y, out.state);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    /// Computes all rows in two scans that meet at `s`, with the kernels and the order of `encodeGdnBlocksWithTap`.
+    /// `middle` = bf16 is the defect that the check must see: the state between the scans loses bits.
+    fn split(self: *const ScanSplit, s: i32, out: *const Out, middle: Middle) !void {
+        const dev = self.ctx.dev;
+        const cache = &self.ctx.pipelines;
+        var before = try viewAt(self.qkvz, @as(usize, @intCast(s - 3)) * 12288 * 2, &.{ 3, 12288 }, .bfloat16);
+        before.shape[1] = 8192;
+        var cb = try self.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qs_ops.ops.copyStrided(dev, cache, &enc, before, try viewAt(out.mid_conv, 0, &.{ 3, 8192 }, .bfloat16));
+        if (self.warm and !self.oq4e) try qs_ops.ops.cast(dev, cache, &enc, self.state_in, out.ends_f32);
+        enc.memoryBarrierBuffers();
+        try self.prep(&enc, 0, s, if (self.warm) self.conv_in else null, try viewAt(out.mid_bf16, 0, &.{ 1, 3, 8192 }, .bfloat16));
+        try self.prep(&enc, s, self.m, out.mid_conv, out.conv);
+        enc.memoryBarrierBuffers();
+        const first: ?qs.Tensor = if (!self.warm) null else if (self.oq4e) self.state_in else out.ends_f32;
+        try self.scan(&enc, 0, s, first, out.y, out.mid);
+        enc.memoryBarrierBuffers();
+        if (middle == .bf16) {
+            try qs_ops.ops.cast(dev, cache, &enc, out.mid, out.mid_bf16);
+            enc.memoryBarrierBuffers();
+            try qs_ops.ops.cast(dev, cache, &enc, out.mid_bf16, out.mid);
+            enc.memoryBarrierBuffers();
+        }
+        try self.scan(&enc, s, self.m, out.mid, out.y, if (self.oq4e) out.state else out.ends_f32);
+        if (!self.oq4e) {
+            try qs_ops.ops.cast(dev, cache, &enc, out.mid, out.mid_bf16);
+            enc.memoryBarrierBuffers();
+            try qs_ops.ops.cast(dev, cache, &enc, out.ends_f32, out.state);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    fn sameBits(x: qs.Tensor, y: qs.Tensor) bool {
+        return std.mem.eql(u8, x.hostSlice(u8).?, y.hostSlice(u8).?);
+    }
+
+    /// `a_log` for a state that loses about a tenth in 64 rows. With the larger values nothing of it is left.
+    const SLOW_DECAY: f32 = -6.0;
+
+    /// Returns how many of `splits` differ from the whole scan, or from a step that ends at the split.
+    fn check(ctx: *qs.Context, m: i32, oq4e: bool, warm: bool, alog: f32, splits: []const i32) !usize {
+        const rows: usize = @intCast(m + 64);
+        var arena = try ctx.createArena(rows * (2 * 12288 + 4 * 32 * 128 + 2 * 32 * 64 + 4 * 32 + 4 * 16 * 128 + 3 * 2 * 4096 + 256) + 64 * 1024 * 1024);
+        defer arena.deinit();
+        const in = try init(ctx, &arena, m, oq4e, warm, alog, 0x8000 + @as(u64, @intCast(m)));
+        const want = try in.output(&arena);
+        const got = try in.output(&arena);
+        const head = try in.output(&arena);
+        try in.whole(m, &want);
+        var wrong: usize = 0;
+        for (splits) |s| {
+            clear(&got);
+            try in.split(s, &got, .f32);
+            try in.whole(s, &head);
+            const y = sameBits(want.y, got.y);
+            const state = sameBits(want.state, got.state);
+            const conv = sameBits(want.conv, got.conv);
+            const copy = sameBits(head.state, if (oq4e) got.mid else got.mid_bf16) and sameBits(head.conv, got.mid_conv);
+            if (y and state and conv and copy) continue;
+            wrong += 1;
+            std.debug.print("[#80 scan] WRONG rows {d} split {d} {s} warm {} decay {d}: same y {}, state {}, conv {}, copy {}\n", .{ m, s, if (oq4e) "oQ4e" else "HINT", warm, alog, y, state, conv, copy });
+        }
+        if (alog == SLOW_DECAY) {
+            try in.split(splits[0], &got, .bf16);
+            try std.testing.expect(!sameBits(want.y, got.y) or !sameBits(want.state, got.state));
+        }
+        return wrong;
+    }
+};
+
+test "#80: the GDN scan in two parts has the bits of the whole scan, and the copy those of a step that ends there" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x80);
+    const r = prng.random();
+    var wrong: usize = 0;
+    var cases: usize = 0;
+    for ([_]bool{ false, true }) |oq4e| for ([_]bool{ false, true }) |warm| for ([_]f32{ ScanSplit.SLOW_DECAY, -0.25, 1.5 }) |alog| {
+        for ([_]i32{ 129, 192, 512, 1000, 2047 }) |m| {
+            const last = @divFloor(m - 64, 64) * 64;
+            const splits = [_]i32{ 64, @min(128, last), last, 64 * r.intRangeAtMost(i32, 1, @divExact(last, 64)), 64 * r.intRangeAtMost(i32, 1, @divExact(last, 64)) };
+            wrong += try ScanSplit.check(&ctx, m, oq4e, warm, alog, &splits);
+            cases += splits.len;
+        }
+    };
+    // A first turn at 16K: 17,721 tokens of history and an opener of 4, less the last token.
+    for ([_]bool{ false, true }) |oq4e| {
+        const splits = [_]i32{ 64, 9024, 17600 };
+        wrong += try ScanSplit.check(&ctx, 17724, oq4e, false, ScanSplit.SLOW_DECAY, &splits);
+        cases += splits.len;
+    }
+    std.debug.print("[#80 scan] {d} of {d} cases wrong\n", .{ wrong, cases });
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
 test "ple-continuation: kernel 0-ULP (1x216 vs 2x108 & 3x72, M>64 warm) + defect proofs" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
