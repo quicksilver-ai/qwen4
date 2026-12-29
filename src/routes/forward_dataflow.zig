@@ -2262,11 +2262,6 @@ pub const StepScratchTensors = struct {
     qsa_q_rot: qs.Tensor,
     qsa_k_raw: qs.Tensor,
     qsa_cat_k: qs.Tensor,
-    qsa_pool_in_f32: ?qs.Tensor,
-    qsa_pool_mean_f32: ?qs.Tensor,
-    qsa_pool_mean_bf16: ?qs.Tensor,
-    qsa_pool_norm_bf16: ?qs.Tensor,
-    qsa_pool_rot_bf16: ?qs.Tensor,
     qsa_scores: qs.Tensor,
     qsa_ids: qs.Tensor,
     qsa_select_split_local: ?qs.Tensor,
@@ -2363,7 +2358,6 @@ pub const StepScratchTensors = struct {
     ple_scaled: ?qs.Tensor,
     logits_bf16: ?qs.Tensor,
     mtp_tok_ids: qs.Tensor,
-    mtp_qsa_offs: qs.Tensor,
     mtp_ones_lr: ?qs.Tensor,
     mtp_two_s: ?qs.Tensor,
     // Pre-planned verify buffers (P31 + SLC Rank #5: reused across all full-attn layers, zero monotonic allocs).
@@ -2467,11 +2461,6 @@ pub const StepScratchPlan = struct {
     qsa_q_rot: usize,
     qsa_k_raw: usize,
     qsa_cat_k: usize,
-    qsa_pool_in_f32: usize,
-    qsa_pool_mean_f32: usize,
-    qsa_pool_mean_bf16: usize,
-    qsa_pool_norm_bf16: usize,
-    qsa_pool_rot_bf16: usize,
     qsa_scores: usize,
     qsa_ids: usize,
     qsa_select_split_local: usize,
@@ -2566,7 +2555,6 @@ pub const StepScratchPlan = struct {
     ple_scaled: usize,
     logits_bf16: usize,
     mtp_tok_ids: usize,
-    mtp_qsa_offs: usize,
     mtp_ones_lr: usize,
     mtp_two_s: usize,
     embed_tok_u32: usize,
@@ -2727,11 +2715,6 @@ pub const StepScratchPlan = struct {
             .qsa_q_rot = slots[self.qsa_q_rot].?,
             .qsa_k_raw = slots[self.qsa_k_raw].?,
             .qsa_cat_k = slots[self.qsa_cat_k].?,
-            .qsa_pool_in_f32 = slots[self.qsa_pool_in_f32],
-            .qsa_pool_mean_f32 = slots[self.qsa_pool_mean_f32],
-            .qsa_pool_mean_bf16 = slots[self.qsa_pool_mean_bf16],
-            .qsa_pool_norm_bf16 = slots[self.qsa_pool_norm_bf16],
-            .qsa_pool_rot_bf16 = slots[self.qsa_pool_rot_bf16],
             .qsa_scores = slots[self.qsa_scores].?,
             .qsa_ids = slots[self.qsa_ids].?,
             .qsa_select_split_local = slots[self.qsa_select_split_local],
@@ -2826,7 +2809,6 @@ pub const StepScratchPlan = struct {
             .ple_scaled = slots[self.ple_scaled],
             .logits_bf16 = slots[self.logits_bf16],
             .mtp_tok_ids = slots[self.mtp_tok_ids].?,
-            .mtp_qsa_offs = slots[self.mtp_qsa_offs].?,
             .mtp_ones_lr = slots[self.mtp_ones_lr],
             .mtp_two_s = slots[self.mtp_two_s],
             .verify_tree_rope_angles = slots[self.verify_tree_rope_angles],
@@ -2900,7 +2882,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_hd: u32 = @max(spec.cfg.qsa.head_dim, 128);
     const qsa_nh: u32 = @max(spec.cfg.qsa.n_heads, 1);
     const qsa_max_cat: u32 = qsa_blk_sz + spec.tokens_in_step;
-    const qsa_max_new: u32 = @max(qsa_max_cat / qsa_blk_sz, 1);
     const qsa_k_sel: i32 = @intCast(@min(@max(spec.cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(qsa_nb))));
     const qsa_splits: u32 = @max(turbonax_qsa.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
     const has_tnx_gdn = hasTurbonaxGdnPrefill(spec.tokens_in_step, spec.gdn_hk, spec.gdn_hv, spec.gdn_dk);
@@ -3009,8 +2990,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // Host-staged MTP observe inputs live in `PHASE_PERSISTENT` (strictly `< sc.persistent_end`)
     // so NO GPU phase (`PHASE_HC..PHASE_MOE` or `mtp_sc`) can ever clobber them inside the open CB.
     const mtp_tok_ids = plan.addInPhase("mtp_tok_ids", &.{m}, .int32, true, PHASE_PERSISTENT) catch unreachable;
-    const mtp_qsa_offs_len: i32 = @intCast(@max((spec.tokens_in_step + qsa_blk_sz) / qsa_blk_sz, 1));
-    const mtp_qsa_offs = plan.addInPhase("mtp_qsa_offs", &.{mtp_qsa_offs_len}, .int32, true, PHASE_PERSISTENT) catch unreachable;
     const mtp_need_hc_const = !has_tnx_hc or spec.fast_caps.mtp_legacy_hc;
     const mtp_ones_lr = plan.addInPhase("mtp_ones_lr", &.{ @min(m, @as(i32, @intCast(drafter_mtp.MAX_OBSERVE_ROWS))), lr }, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
     const mtp_two_s = plan.addInPhase("mtp_two_s", &.{1}, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
@@ -3128,13 +3107,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_q_rot = plan.addInPhase("qsa_q_rot", &.{ 1, @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
     const qsa_k_raw = plan.addInPhase("qsa_k_raw", &.{ m, @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
     const qsa_cat_k = plan.addInPhase("qsa_cat_k", &.{ @intCast(qsa_max_cat), @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
-    const qsa_rope_dim_plan: u32 = @min(qsa_hd, spec.cfg.rotaryDims());
-    const need_legacy_qsa_pool = !(qsa_hd == 128 and (qsa_rope_dim_plan == 0 or qsa_rope_dim_plan == 64 or qsa_rope_dim_plan == 128));
-    const qsa_pool_in_f32 = plan.addInPhase("qsa_pool_in_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
-    const qsa_pool_mean_f32 = plan.addInPhase("qsa_pool_mean_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .float32, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
-    const qsa_pool_mean_bf16 = plan.addInPhase("qsa_pool_mean_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
-    const qsa_pool_norm_bf16 = plan.addInPhase("qsa_pool_norm_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
-    const qsa_pool_rot_bf16 = plan.addInPhase("qsa_pool_rot_bf16", &.{ 1, 1, @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
     const qsa_scores_dt: qs.DType = if (use_tnx_qsa_scores_f16) .float16 else .float32;
     const qsa_score_tile_m: i32 = @intCast(computeQsaScoreTileRows(@intCast(m), @intCast(qsa_nb), qsa_scores_dt));
     const qsa_scores = plan.addInPhase("qsa_scores", &.{ qsa_score_tile_m, qsa_nb }, qsa_scores_dt, true, PHASE_ATTN) catch unreachable;
@@ -3399,11 +3371,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .qsa_q_rot = qsa_q_rot,
         .qsa_k_raw = qsa_k_raw,
         .qsa_cat_k = qsa_cat_k,
-        .qsa_pool_in_f32 = qsa_pool_in_f32,
-        .qsa_pool_mean_f32 = qsa_pool_mean_f32,
-        .qsa_pool_mean_bf16 = qsa_pool_mean_bf16,
-        .qsa_pool_norm_bf16 = qsa_pool_norm_bf16,
-        .qsa_pool_rot_bf16 = qsa_pool_rot_bf16,
         .qsa_scores = qsa_scores,
         .qsa_ids = qsa_ids,
         .qsa_select_split_local = qsa_select_split_local,
@@ -3498,7 +3465,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .ple_scaled = ple_scaled,
         .logits_bf16 = logits_bf16,
         .mtp_tok_ids = mtp_tok_ids,
-        .mtp_qsa_offs = mtp_qsa_offs,
         .mtp_ones_lr = mtp_ones_lr,
         .mtp_two_s = mtp_two_s,
         .embed_tok_u32 = embed_tok_u32,
@@ -7370,7 +7336,6 @@ pub fn encodeForwardStepIntoEncoder(
             &mtp_sc,
             .{
                 .tok_ids = sc.mtp_tok_ids,
-                .qsa_offs = sc.mtp_qsa_offs,
                 .ones_lr = sc.mtp_ones_lr,
                 .two_s = sc.mtp_two_s,
             },
@@ -8930,11 +8895,6 @@ fn encodeBlockFullAttn(
     const qsa_q_rot = sc.qsa_q_rot;
     const qsa_k_raw = sc.qsa_k_raw;
     const qsa_cat_k = sc.qsa_cat_k;
-    const qsa_pool_in_f32 = sc.qsa_pool_in_f32;
-    const qsa_pool_mean_f32 = sc.qsa_pool_mean_f32;
-    const qsa_pool_mean_bf16 = sc.qsa_pool_mean_bf16;
-    const qsa_pool_norm_bf16 = sc.qsa_pool_norm_bf16;
-    const qsa_pool_rot_bf16 = sc.qsa_pool_rot_bf16;
     const qsa_scores = sc.qsa_scores;
     const qsa_ids = sc.qsa_ids;
     const qsa_pacc = sc.qsa_pacc;
@@ -9462,13 +9422,10 @@ fn encodeBlockFullAttn(
             // Resolve QSA pool-K dispatch up front so `.tail_copy_only` (`n_new == 0`, 75% of M=1
             // decode tokens) writes raw indexer K directly into `slot_state.qsa_k_raw_tails[full_idx]`
             // at `tail_len`, eliminating 10 redundant `copyStrided` launches/tok across all 3 packs.
-            const can_pool_k_geom = full_idx < slot_state.qsa_k_raw_tails.len and
-                qsa_hd == 128 and
-                (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128) and
-                qsa_blk_sz >= 1 and qsa_blk_sz <= 64 and
+            const tail_fits_block = full_idx < slot_state.qsa_k_raw_tails.len and
                 tail_len < qsa_blk_sz and
                 slot_state.qsa_k_raw_tails[full_idx].shape[0] >= @as(i32, @intCast(qsa_blk_sz));
-            const pool_k_dispatch = QsaServingPolicy.selectPoolKDispatch(n_new, n_new_clamped, can_pool_k_geom);
+            const pool_k_dispatch = QsaServingPolicy.selectPoolKDispatch(n_new, n_new_clamped, tail_fits_block);
             const direct_tail_write = (pool_k_dispatch == .tail_copy_only) and
                 rem > 0 and
                 full_idx < slot_state.qsa_k_raw_tails.len and
@@ -9712,56 +9669,18 @@ fn encodeBlockFullAttn(
                     }
 
                     if (n_new_clamped > 0) {
-                        if (qsa_hd == 128 and (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128)) {
-                            _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache.raw, enc, .{
-                                .k_cat = cat_k_view,
-                                .norm_w = f.idx_k_norm,
-                                .k_pool = slot_state.qsa_k_pools[full_idx],
-                                .n_blocks = n_new_clamped,
-                                .ratio = qsa_blk_sz,
-                                .nb_cached = nb_cached,
-                                .rope_dims = qsa_rope_dim,
-                                .pos_base = 0,
-                                .eps = cfg.rms_norm_eps,
-                                .rope_theta = cfg.rope_theta,
-                            });
-                        } else {
-                            const full_k_3d = try viewAs(cat_k_view, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
-                            const pool_in_f32 = try viewAs(qsa_pool_in_f32.?, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
-                            const pool_mean_f32 = try viewAs(qsa_pool_mean_f32.?, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .float32);
-                            const pool_mean_bf16 = try viewAs(qsa_pool_mean_bf16.?, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                            const pool_norm_bf16 = try viewAs(qsa_pool_norm_bf16.?, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                            const pool_rot_bf16 = try viewAs(qsa_pool_rot_bf16.?, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-
-                            try qs_ops.ops.cast(dev, pcache.raw, enc, full_k_3d, pool_in_f32);
-                            enc.memoryBarrierBuffers();
-                            try qs_ops.ops.reduceAxis(dev, pcache.raw, enc, pool_in_f32, pool_mean_f32, 1, .mean, .mlx);
-                            enc.memoryBarrierBuffers();
-                            try qs_ops.ops.cast(dev, pcache.raw, enc, pool_mean_f32, pool_mean_bf16);
-                            enc.memoryBarrierBuffers();
-                            // `.fast_lossless` matches plugin `cmm.rmsNorm` -> `qs.mlx.mlx_fast_rms_norm` (`bf16((x * inv) * w)`) 0-ULP!
-                            try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps, .fast_lossless);
-                            enc.memoryBarrierBuffers();
-                            try qs_ops.ops.rope(
-                                dev,
-                                pcache.raw,
-                                enc,
-                                try viewAs(pool_norm_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16),
-                                pool_rot_bf16,
-                                qsa_rope_dim,
-                                false,
-                                cfg.rope_theta,
-                                @as(f32, @floatFromInt(qsa_blk_sz)),
-                                @intCast(nb_cached),
-                                .mlx,
-                            );
-                            enc.memoryBarrierBuffers();
-
-                            const k_pool_t = slot_state.qsa_k_pools[full_idx];
-                            const dst_off_b: usize = @as(usize, nb_cached) * @as(usize, qsa_hd) * 2;
-                            const dst_slice = try viewAs(try k_pool_t.advanceBytes(dst_off_b), &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                            try qs_ops.ops.copyStrided(dev, pcache.raw, enc, try viewAs(pool_rot_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16), dst_slice);
-                        }
+                        _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache.raw, enc, .{
+                            .k_cat = cat_k_view,
+                            .norm_w = f.idx_k_norm,
+                            .k_pool = slot_state.qsa_k_pools[full_idx],
+                            .n_blocks = n_new_clamped,
+                            .ratio = qsa_blk_sz,
+                            .nb_cached = nb_cached,
+                            .rope_dims = qsa_rope_dim,
+                            .pos_base = 0,
+                            .eps = cfg.rms_norm_eps,
+                            .rope_theta = cfg.rope_theta,
+                        });
                     }
 
                     // Save remaining unpooled tail rows (`rem = cat_len % qsa_blk_sz`) concurrently with `QsaPoolKPrep`.

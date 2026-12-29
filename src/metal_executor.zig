@@ -5993,17 +5993,12 @@ pub const MetalExecutor = struct {
         const rows: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
         const hd: i32 = @intCast(@max(cfg.qsa.head_dim, 128));
         const ratio: i32 = @intCast(@max(cfg.qsa.compress_ratio, 1));
-        const blocks: i32 = @max(@divTrunc(ratio - 1 + rows, ratio), 1);
         if (active_route == .oq4e) for (0..gdn_layers) |_| {
             _ = cur.allocTensor(&.{ rows, 4096 }, .bfloat16) catch unreachable;
         };
         for (0..full_layers) |_| {
             _ = cur.allocTensor(&.{ rows, hd }, .bfloat16) catch unreachable; // gathered keys
             _ = cur.allocTensor(&.{ ratio - 1 + rows, hd }, .bfloat16) catch unreachable; // with the tail in front
-            // The pooling without the joined kernel.
-            _ = cur.allocTensor(&.{ blocks, ratio, hd }, .float32) catch unreachable;
-            _ = cur.allocTensor(&.{ blocks, hd }, .float32) catch unreachable;
-            for (0..3) |_| _ = cur.allocTensor(&.{ blocks, hd }, .bfloat16) catch unreachable;
         }
         for (0..df2_cfg.num_target_layers) |_| {
             _ = cur.allocTensor(&.{ rows, @intCast(df2_cfg.hidden_size) }, .bfloat16) catch unreachable;
@@ -6803,8 +6798,6 @@ pub const MetalExecutor = struct {
         var cur = drafter_mtp.ScratchCursor.initPlan();
         const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
-        const max_offs: i32 = @intCast(@max((spec_decode.MAX_VERIFY_TOKENS + ratio) / ratio + 1, 2));
-        _ = cur.allocTensor(&.{max_offs}, .int32) catch unreachable;
         const max_k: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
         for (0..gdn_layers) |_| {
             _ = cur.allocTensor(&.{ max_k, 4096 }, .bfloat16) catch unreachable;
@@ -7150,15 +7143,12 @@ pub const MetalExecutor = struct {
         const ple_conv_will_commit = (sl.activePleConvState() != null and vc.ple_conv_cat != null);
 
         // Stage tiny host buffers in `verify_arena` BEFORE opening the CommandBuffer.
-        const max_offs: i32 = @intCast(@max((k_commit + ratio) / ratio + 1, 2));
-        const mtp_qsa_offs = try verify_arena.allocTensor(&.{max_offs}, .int32);
         var boot_mtp_host_opt: ?drafter_mtp.MtpHostScratch = null;
         var boot_dh_opt: ?drafter_mtp.MtpDraftChainHost = null;
         if (!is_keep) {
             const lr: i32 = @intCast(@max(self.cfg.hc_lowrank, 1));
             boot_mtp_host_opt = .{
                 .tok_ids = try verify_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
-                .qsa_offs = mtp_qsa_offs,
                 .ones_lr = try verify_arena.allocTensor(&.{ @intCast(k_commit), lr }, .bfloat16),
                 .two_s = try verify_arena.allocTensor(&.{1}, .bfloat16),
             };
@@ -7285,7 +7275,6 @@ pub const MetalExecutor = struct {
                 fc_cache,
                 enc,
                 &sc_cur,
-                mtp_qsa_offs,
                 &self.weights.mtp.?,
                 self.cfg,
                 ms_live,
@@ -7880,11 +7869,8 @@ pub const MetalExecutor = struct {
 
         const mtp_host: ?drafter_mtp.MtpHostScratch = if (sl.mtp != null and self.weights.mtp != null) blk_mh: {
             const lr: i32 = @intCast(@max(self.cfg.hc_lowrank, 1));
-            const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-            const max_offs: i32 = @intCast(@max((k_commit + ratio) / ratio + 1, 2));
             break :blk_mh .{
                 .tok_ids = try scratch.allocTensor(&.{@intCast(k_commit)}, .int32),
-                .qsa_offs = try scratch.allocTensor(&.{max_offs}, .int32),
                 .ones_lr = try scratch.allocTensor(&.{ @intCast(k_commit), lr }, .bfloat16),
                 .two_s = try scratch.allocTensor(&.{1}, .bfloat16),
             };
@@ -8409,80 +8395,21 @@ pub const MetalExecutor = struct {
         // Wave C (horizontal concurrent across all Full-Attn layers): fused 1-dispatch KGDAG
         // QSA block compression + RMSNorm + RoPE + pool write (60 dispatches/5 barriers -> 10 concurrent!).
         if (any_qsa_new) {
-            if (qsa_hd == 128 and (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128)) {
-                for (0..n_full) |idx_f| {
-                    const nn_u = qsa_nnew_list[idx_f];
-                    if (nn_u == 0) continue;
-                    _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
-                        .k_cat = qsa_cat_list[idx_f],
-                        .norm_w = full_layers[idx_f].idx_k_norm,
-                        .k_pool = sl.qsa_k_pools[idx_f],
-                        .n_blocks = nn_u,
-                        .ratio = ratio,
-                        .nb_cached = sl.qsa_nb_cached[idx_f],
-                        .rope_dims = qsa_rope_dim,
-                        .pos_base = 0,
-                        .eps = self.cfg.rms_norm_eps,
-                        .rope_theta = self.cfg.rope_theta,
-                    });
-                }
-            } else {
-                var in_f32_list: [128]qs.Tensor = undefined;
-                var mean_f32_list: [128]qs.Tensor = undefined;
-                var mean_bf16_list: [128]qs.Tensor = undefined;
-                var norm_bf16_list: [128]qs.Tensor = undefined;
-                var rot_bf16_list: [128]qs.Tensor = undefined;
-
-                for (0..n_full) |idx_f| {
-                    const nn_u = qsa_nnew_list[idx_f];
-                    if (nn_u == 0) continue;
-                    const nn: i32 = @intCast(nn_u);
-                    var full_k_3d = try qs.Tensor.initContiguous(qsa_cat_list[idx_f].mtlBuf(), qsa_cat_list[idx_f].byteOffset(), qsa_cat_list[idx_f].hostPtr(), &.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .bfloat16);
-                    full_k_3d.owner = qsa_cat_list[idx_f].owner;
-                    in_f32_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .float32);
-                    mean_f32_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .float32);
-                    mean_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    norm_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    rot_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    try qs_ops.ops.cast(dev, pcache, enc, full_k_3d, in_f32_list[idx_f]);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs_ops.ops.reduceAxis(dev, pcache, enc, in_f32_list[idx_f], mean_f32_list[idx_f], 1, .mean, .fast_lossless);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs_ops.ops.cast(dev, pcache, enc, mean_f32_list[idx_f], mean_bf16_list[idx_f]);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs_ops.ops.rmsNorm(dev, pcache, enc, mean_bf16_list[idx_f], full_layers[idx_f].idx_k_norm, norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    const nn_u = qsa_nnew_list[idx_f];
-                    if (nn_u == 0) continue;
-                    const nn: i32 = @intCast(nn_u);
-                    var n4 = try qs.Tensor.initContiguous(norm_bf16_list[idx_f].mtlBuf(), norm_bf16_list[idx_f].byteOffset(), norm_bf16_list[idx_f].hostPtr(), &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16);
-                    n4.owner = norm_bf16_list[idx_f].owner;
-                    var r4 = try qs.Tensor.initContiguous(rot_bf16_list[idx_f].mtlBuf(), rot_bf16_list[idx_f].byteOffset(), rot_bf16_list[idx_f].hostPtr(), &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16);
-                    r4.owner = rot_bf16_list[idx_f].owner;
-                    try qs_ops.ops.rope(dev, pcache, enc, n4, r4, qsa_rope_dim, false, self.cfg.rope_theta, @floatFromInt(ratio), @intCast(sl.qsa_nb_cached[idx_f]), .mlx);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    const nn_u = qsa_nnew_list[idx_f];
-                    if (nn_u == 0) continue;
-                    const nn: i32 = @intCast(nn_u);
-                    const pool_off_b: usize = @as(usize, sl.qsa_nb_cached[idx_f]) * @as(usize, qsa_hd) * 2;
-                    const dst_pool = try sl.qsa_k_pools[idx_f].advanceBytes(pool_off_b);
-                    var dst_v = try qs.Tensor.initContiguous(dst_pool.mtlBuf(), dst_pool.byteOffset(), dst_pool.hostPtr(), &.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    dst_v.owner = dst_pool.owner;
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, rot_bf16_list[idx_f], dst_v);
-                }
+            for (0..n_full) |idx_f| {
+                const nn_u = qsa_nnew_list[idx_f];
+                if (nn_u == 0) continue;
+                _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
+                    .k_cat = qsa_cat_list[idx_f],
+                    .norm_w = full_layers[idx_f].idx_k_norm,
+                    .k_pool = sl.qsa_k_pools[idx_f],
+                    .n_blocks = nn_u,
+                    .ratio = ratio,
+                    .nb_cached = sl.qsa_nb_cached[idx_f],
+                    .rope_dims = qsa_rope_dim,
+                    .pos_base = 0,
+                    .eps = self.cfg.rms_norm_eps,
+                    .rope_theta = self.cfg.rope_theta,
+                });
             }
         }
         // Wave D (concurrent with Wave C final copy): update unpooled QSA raw tails.
