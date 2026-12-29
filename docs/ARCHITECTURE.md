@@ -6,9 +6,9 @@ This repository is the canonical reference implementation for standalone Quicksi
 
 1. **Zero MLX, Zero Vendoring**
    - `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv --engine qwen4` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
-   - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via pinned package dependencies (`quickpack.yaml` + `build.zig.zon`).
+   - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
    - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore` with `PleDecodeQ4G32Store`, `PleGateSigCore`, `PleTreeConvAddCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore`, `QkviSplitCore`, `Hint4lUnpackG16U64Core`, `Hint8MoeDecode`, `Q4G64MoeDecode`, `QuantBf16ToQ4G64`, `ArgmaxFiniteF32`, `GpuPrefaultPagesCore`).
-   - All **33** generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
+   - All **54** generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
 2. **Build-Time Single-Source AOT `.metallib` (`rt_jit == 0`)**
    - `src/shared/served_capture.zig` is the single source of truth for both build-time `.metallib` generation (`tools/qwen4_aot_metallib.zig`) and load-time pipeline pre-creation (`MetalExecutor.init`).
@@ -42,7 +42,7 @@ This repository is the canonical reference implementation for standalone Quicksi
      - `draftStep` and `verifyStep` (`W=2..8`) never mutate live GPU slot state.
      - **PLE:** Composable 0-alloca `PleTreeConvAddCore` (`groups/qwen4_model/kernels/ple_tree_conv_add.qkh.hpp`: `PleTreeConvTapDotLoader` → `PleTreeConvAddCore` → `PleTreeConvResidualStore`).
      - **GDN:** `turbonax_gdn.encodeStepSplit4VerifyTree2Disp` (unified split-4 branching-tree verify + per-layer replay prework `pk`, `pv`, `pg`, `conv_in`).
-     - **Full Attention / QSA:** `turbonax_qsa.encodeTreeDecSoloMultiq` (`tree_mode=true` using `SpecTree.anc_masks`) for sparse QSA, and `qs.ops.sdpaMlxBf16Masked(.full_nax_stock)` for dense masked tree SDPA.
+     - **Full Attention / QSA:** `turbonax_qsa.encodeDecodePartsTree` (ancestor bitmasks `ancb`, split plan `QsaDecodeTreeSplitPlan`) for sparse QSA. Dense masked tree SDPA uses `fc_dispatch.encodeQsaDenseSdpaUnified` (`tree_mask`) or `qwen4_model.dispatch.encodeDenseSdpaTreeD256` (`anc_masks`), as `QsaServingPolicy` selects (`src/routes/forward_dataflow.zig`).
    - **Single-CB 4-Subsystem Atomic Path-Gather Commit:**
      - ONE single-owner `commitSpeculativeRound` advances **GDN + Full-Attn KV/QSA + PLE + Drafter** atomically along any accepted tree path inside ONE CommandBuffer:
        1. **GDN:** Zero-cost ping-pong flip on full-accept linear chains or `encodeDecodeReplay` path-gather along accepted tree nodes.

@@ -19,10 +19,10 @@ sh install-qpk.sh
 qpk install -g qsrv
 mkdir qwen4-serve && cd qwen4-serve
 qpk init
-qpk install github:quicksilver-ai/qwen4@0.1.0
+qpk add github:quicksilver-ai/qwen4@0.1.0
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver. The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` for your user. The last three commands make a project folder and install the engine into it. Write the version without a `v`: `@0.1.0` downloads the signed, ready-built release, while `@v0.1.0` clones the source and builds it with Zig.
+The first two commands install `qpk`, the package manager of Quicksilver. The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` for your user. The last three commands make a project folder and add the engine to it. Write the version without a `v`: `@0.1.0` downloads the signed, ready-built release. `@v0.1.0` downloads the source, and `qpk install` then builds it with Zig.
 
 `qsrv` finds the engine only in the project folder, so start it in `qwen4-serve`.
 
@@ -95,8 +95,8 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 ## Package Ownership & Zero-Vendoring Architecture
 
 - **Zero MLX:** `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
-- **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via pinned dependencies (`quickpack.yaml` + `build.zig.zon`).
-- **Build-Time AOT `.metallib` (`rt_jit == 0`):** Every served KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
+- **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
+- **Build-Time AOT `.metallib` (`rt_jit == 0`, Metal):** Every served Metal KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna_gguf`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
   - **`routes/hint8` (INT8 NAX + HINT4L-G16 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (~35.9–36.3 GiB peak memory budget on 35B-A3B, zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
   - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, F16 scales or biases are refused, except in a Q4-G64 embedding. INT8 only in sparse attention (prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144), zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
@@ -110,7 +110,7 @@ Both in-checkpoint **MTP** (`MtpController`, depth `1..7`) and block-parallel **
 - **Read-Only Tree Verify Kernels:**
   - `PleTreeConvAddCore` (`groups/qwen4_model/kernels/ple_tree_conv_add.qkh.hpp`) — composable 0-alloca branching-tree PLE dilated conv + SiLU + residual add.
   - `turbonax_gdn.encodeStepSplit4VerifyTree2Disp` — unified split-4 branching-tree GDN verify + replay prework.
-  - `turbonax_qsa.encodeTreeDecSoloMultiq` (`tree_mode=true` with `anc_masks`) for sparse QSA + `qs.ops.sdpaMlxBf16Masked(.full_nax_stock)` for dense masked tree SDPA.
+  - `turbonax_qsa.encodeDecodePartsTree` (ancestor bitmasks `ancb`, split plan `QsaDecodeTreeSplitPlan`) for sparse QSA. Dense masked tree SDPA uses `fc_dispatch.encodeQsaDenseSdpaUnified` (`tree_mask`) or `qwen4_model.dispatch.encodeDenseSdpaTreeD256` (`anc_masks`), as `QsaServingPolicy` selects (`src/routes/forward_dataflow.zig`).
 - **Single-CB 4-Subsystem Atomic Path-Gather Commit:** `draftStep` and `verifyStep` are strictly read-only on live slot state; ONE `commitSpeculativeRound` commits **GDN + Full-Attn KV/QSA + PLE + Drafter** atomically along any accepted tree path inside ONE CommandBuffer with zero per-subsystem rewind.
 
 ## Purely Declarative Schema-2 Serving Recipes (`recipes/metal/`)
@@ -135,15 +135,15 @@ recipes/metal/default.yaml                      (Apple Silicon base: context=163
 
 A draft model is a small model that guesses the next tokens. Qwen4 checks each guess and keeps only the correct ones. In our tests with prompts of 16K tokens and greedy sampling (`temperature` 0), the text was the same with and without the draft model.
 
-The recipes `hint8` and `hint4l` for Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. Download it into the model folder, with exactly this folder name:
+The recipes `hint8` and `hint4l` for Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. Download it into the model folder, with exactly this folder name. Then start the server in the folder `qwen4-serve`:
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
   --local-dir /path/to/Qwen4-35B-A3B-HINT4L/Qwen4-35B-A3B-Dflash2
-qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint4l --model /path/to/Qwen4-35B-A3B-HINT4L
+qsrv --variant hint4l --model /path/to/Qwen4-35B-A3B-HINT4L
 ```
 
-The start line `qwen4 route=` shows the result:
+The start line that contains `qwen4 route=` shows the result:
 
 | Start line | Meaning |
 | --- | --- |
@@ -171,7 +171,7 @@ A model may have up to 32 end tokens (`eos_token_id` in `config.json` and `gener
 
 - **Slow-Fallback Guard (`src/shared/fallback_guard.zig`):** `MLX_SERVE_QWEN4_FALLBACK_DEBUG=warn|strict|off` (default `warn`). Zero overhead on fast paths; on real-model (`H >= 2048`) slow/generic fallback paths, `warn` logs `qwen4[SLOW_FALLBACK]` once per site and `strict` fails closed with `error.SlowFallbackRefused`.
 - **Zero-Overhead Kernel Dispatch Hook (`groups/qwen4_model/src/kernel_hook.zig`):** Compile-time gated via `-Dkernel-debug-hook` (default `false` in `ReleaseFast` → 0 instructions, 0 branches, 0 runtime overhead; when enabled, supports custom test callbacks or `MLX_SERVE_QWEN4_KERNEL_LOG=1|fallback`).
-- **Metal 4.0 LLVM AIR Audit (`tools/qwen4_air_check.zig`):** All **33** `qwen4_model` KGDAG shaders compile to Metal 4.0 LLVM AIR with **0 stack allocas** and **0 outlined helpers**, paired with the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
+- **Metal 4.0 LLVM AIR Audit (`tools/qwen4_air_check.zig`):** All **54** `qwen4_model` KGDAG shaders compile to Metal 4.0 LLVM AIR with **0 stack allocas** and **0 outlined helpers**, paired with the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
 ## Usage
 
@@ -199,7 +199,7 @@ MLX_SERVE_QWEN4_MTP_DEPTH=2 \
   qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen4-35B-A3B-HINT4L
 ```
 
-When installed into a QuickPack (`qpk`) project store (`qpk install --frozen && qpk verify`), `--engine qwen4` resolves the installed dylib and its bundled `recipes/metal/` directory:
+In a `qpk` project folder that holds the engine, for example `qwen4-serve` from [Install](#install), `--engine qwen4` resolves the installed dylib and its bundled `recipes/metal/` directory:
 
 ```bash
 qpk install --frozen && qpk verify
@@ -277,7 +277,7 @@ Put the two shards in one model folder, with the Qwen4 tokenizer and chat templa
 
 Run these commands from the root of this checkout. In the commands, `<chip>` is `gfx1151` or `gfx1201`. To find the chip name of your GPU, run the ROCm command `rocminfo` and look for the `gfx` name.
 
-1. Get Quicksilver at the pinned commit. The kernel sources must match the Quicksilver code that the engine is built with. In `build.zig.zon`, `<pinned-commit>` is the commit after `quicksilver.git#`.
+1. Get Quicksilver at the pinned commit. The kernel sources must match the Quicksilver code that the engine is built with. In `build.zig.zon`, `<pinned-commit>` is the commit in the Quicksilver URL `https://github.com/quicksilver-ai/quicksilver/archive/<pinned-commit>.tar.gz`.
 
    ```bash
    git clone https://github.com/quicksilver-ai/quicksilver.git /path/to/quicksilver
@@ -317,7 +317,7 @@ This command uses the context length of the Strix Halo recipe. The R9700 recipe 
 
 Check the start messages:
 
-- The line that starts with `qwen4 route=` must show `route=rdna_gguf` and `gpu=rdna35-hsa-gfx1151` or `gpu=rdna4-hsa-gfx1201`.
+- The start line that contains `qwen4 route=` must show `route=rdna_gguf` and `gpu=rdna35-hsa-gfx1151` or `gpu=rdna4-hsa-gfx1201`.
 - A line that starts with `qwen4[route_audit]:` must also show `route=rdna_gguf`.
 
 If the `qwen4 route=` line shows `gpu=config-only`, the engine did not get the GPU. For example, ROCm or access to `/dev/kfd` is missing, or the GPU is not `gfx1151` or a `gfx12` chip. In this mode, the engine opens the model but refuses every request, and it prints no `qwen4[route_audit]:` line.

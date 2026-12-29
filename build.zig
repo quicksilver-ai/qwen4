@@ -760,6 +760,9 @@ pub fn build(b: *std.Build) void {
         }),
         .filters = filters,
     });
+    oq4e_gdn_attn_lm_test.root_module.addAnonymousImport("oq4e_decode_gdn.bin", .{
+        .root_source_file = turbonax_dep.path("tests/data/oq4e_decode_gdn.bin"),
+    });
     const run_oq4e_gdn_attn_lm = b.addRunArtifact(oq4e_gdn_attn_lm_test);
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
