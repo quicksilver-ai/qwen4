@@ -381,7 +381,7 @@ test "metal_executor: the host memory that stays after open is in the memory pla
         "{\"prefill_chunk\":2048,\"ple_mode\":\"resident\"}",
         "{\"prefill_chunk\":2048,\"ple_mode\":\"cached\",\"ple_cache_mb\":4}",
     }) |options| {
-        var counting: host_memory.CountingAllocator =.{ .parent = testing.allocator };
+        var counting: host_memory.CountingAllocator = .{ .parent = testing.allocator };
         {
             const alloc = counting.allocator();
             var eng = try qwen4.engine.Engine.openFromDir(alloc, .{ .model_dir = model_dir, .options_json = options, .context_window = 8192 });
