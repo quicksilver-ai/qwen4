@@ -40,7 +40,7 @@ fn sha256Of(comptime T: type, slice: []const T) [32]u8 {
     return out;
 }
 
-test "oq4e gdn/attn/lm reference: GDN decode block F32 gate plain == drafts 0-ULP, 1 to 16 rows" {
+test "oq4e gdn/attn/lm reference: GDN decode block F32 gate matches the recorded bits, plain == drafts, 1 to 16 rows" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -129,11 +129,12 @@ test "oq4e gdn/attn/lm reference: GDN decode block F32 gate plain == drafts 0-UL
             if (t + 1 == m_u32) {
                 seq_conv_shas[idx] = sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
                 seq_state_shas[idx] = sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
-                // Conv state does not depend on gate g; still bit-exact vs stock fixture.
                 try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(idx), &seq_conv_shas[idx]);
+                try std.testing.expectEqualSlices(u8, fx.gdn.stateSha256(idx), &seq_state_shas[idx]);
             }
         }
     }
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(seq_out, fx.gdn.output));
 
     // 2. Multi-row verify (M=1,2,3,4,8,15,16) MUST match sequential M=1 plain decode 0-ULP
     //    on output, trailing conv state, AND recurrent F32 state (`plain == drafts`).
