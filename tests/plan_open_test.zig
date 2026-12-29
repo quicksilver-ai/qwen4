@@ -3870,16 +3870,33 @@ test "planOpen (#312): every config value outside the table is refused by name, 
     const json = try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{}, true);
     const base = try qwen4.config.parseConfigJson(a, json);
     try testing.expect(qwen4.served_model.firstUnserved(&base) == null);
+    // The AMD route refuses the same values, from a GGUF. It takes exactly 256 experts.
+    const rdna = qwen4.routes.rdna;
+    var amd_base = base;
+    amd_base.pack_format = .rdna_gguf;
+    amd_base.num_experts = 256;
+    _ = try rdna.validateAndSummarize(amd_base);
+    var why: [160]u8 = undefined;
+    var no_index = amd_base;
+    no_index.qsa.n_heads = 0;
+    no_index.qsa.budget = 0;
+    try testing.expectError(error.InvalidLayerGeometry, rdna.validateAndSummarize(no_index));
+    try testing.expectEqualStrings("indexer_n_heads is 0, this engine serves 4", rdna.unsupportedValue(no_index, &why));
     inline for (qwen4.served_model.CONFIG_ROWS) |row| {
         const case = comptime for (UNSERVED) |c| {
             if (std.mem.eql(u8, c[0], row.name)) break c;
         } else @compileError("no unserved value for " ++ row.name);
         errdefer std.debug.print("row {s}\n", .{row.name});
         var cfg = base;
+        var amd = amd_base;
         const dot = comptime std.mem.indexOfScalar(u8, case[1], '.');
-        if (dot) |d| {
-            @field(@field(cfg, case[1][0..d]), case[1][d + 1 ..]) = case[2];
-        } else @field(cfg, case[1]) = case[2];
+        for ([_]*qwen4.config.Config{ &cfg, &amd }) |c| {
+            if (dot) |d| {
+                @field(@field(c, case[1][0..d]), case[1][d + 1 ..]) = case[2];
+            } else @field(c, case[1]) = case[2];
+        }
+        try testing.expectError(error.InvalidLayerGeometry, rdna.validateAndSummarize(amd));
+        try testing.expect(std.mem.startsWith(u8, rdna.unsupportedValue(amd, &why), row.name ++ " is "));
         var r: mw.Refusal = .{};
         try testing.expectError(error.ModelValueNotServed, openWith(a, tmp.dir, cfg, &r));
         try testing.expect(std.mem.startsWith(u8, r.slice(), "config.json: " ++ row.name ++ " is "));

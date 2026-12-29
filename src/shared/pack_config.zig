@@ -1065,6 +1065,14 @@ fn loadFromGgufPack(
         return error.MetadataOutOfRange;
     }
 
+    // Every kernel has plain RoPE. As in llama.cpp, a factor without a type means linear scaling.
+    const plain_rope = if (merged.get("qwen4exp.rope.scaling.type")) |ent|
+        ent.val == .string and std.mem.eql(u8, ent.val.string, "none")
+    else if (merged.contains("qwen4exp.rope.scaling.factor"))
+        (readF32Key(&merged, "qwen4exp.rope.scaling.factor", diag) orelse 0.0) == 1.0
+    else
+        true;
+
     const full_attn_interval = resolveU32WithWarn(
         &merged,
         primary_shard,
@@ -1404,6 +1412,7 @@ fn loadFromGgufPack(
         .max_position_embeddings = context_length,
         .rms_norm_eps = rms_eps,
         .rope_theta = rope_theta,
+        .rope_type_served = plain_rope,
         .partial_rotary_factor = @as(f32, @floatFromInt(rope_dim)) / @as(f32, @floatFromInt(head_dim)),
         .full_attention_interval = full_attn_interval,
         .has_explicit_layer_types = has_explicit_layer_types,
@@ -1939,6 +1948,41 @@ test "pack_config (#111): wrong numeric type exact conversion vs non-exact fallb
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "rope.freq_base") != null);
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "model.gguf") != null);
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "model-2.gguf") != null);
+    }
+}
+
+test "pack_config (#312): only plain RoPE in a GGUF counts as served" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir_path);
+    for ([_]struct { kind: ?[]const u8, factor: ?f32, served: bool }{
+        .{ .kind = null, .factor = null, .served = true },
+        .{ .kind = "none", .factor = 4, .served = true },
+        .{ .kind = null, .factor = 1, .served = true },
+        .{ .kind = null, .factor = 4, .served = false },
+        .{ .kind = "linear", .factor = 4, .served = false },
+        .{ .kind = "yarn", .factor = null, .served = false },
+    }) |c| {
+        errdefer std.debug.print("type {s}, factor {?d}\n", .{ c.kind orelse "absent", c.factor });
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        if (c.kind) |k| try b.putStr("qwen4exp.rope.scaling.type", k);
+        if (c.factor) |f| try b.putF32("qwen4exp.rope.scaling.factor", f);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        var loaded = try loadPackConfig(a, dir_path, "", &d);
+        defer loaded.deinit(a);
+        try std.testing.expectEqual(c.served, rdna_plan.isSupportedGeometry(loaded.cfg));
+        var why: [160]u8 = undefined;
+        const text = rdna_plan.unsupportedValue(loaded.cfg, &why);
+        try std.testing.expectEqual(c.served, std.mem.indexOf(u8, text, "RoPE type") == null);
     }
 }
 

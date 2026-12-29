@@ -138,7 +138,11 @@ pub const Engine = struct {
         else
             raw_chunk;
 
-        const summary = try routes.validateAndSummarizeRoute(active_route, cfg);
+        const summary = routes.validateAndSummarizeRoute(active_route, cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            if (active_route == .rdna_gguf) diag.setRefusalFmt("{s}", .{routes.rdna.unsupportedValue(cfg, &why)});
+            return err;
+        };
 
         var suppress_built = try suppress.buildSuppressMaskFromModelDir(
             allocator,

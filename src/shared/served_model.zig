@@ -138,7 +138,7 @@ pub const Unserved = union(enum) {
                 }
                 try printNumber(w, v.row.served);
             },
-            .rope_type => try w.writeAll("the RoPE type is not \"default\", this engine serves no other"),
+            .rope_type => try w.writeAll("the RoPE type is not plain RoPE (\"default\"; \"none\" in a GGUF), this engine serves no other"),
         }
     }
 
