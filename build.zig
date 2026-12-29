@@ -409,16 +409,22 @@ pub fn build(b: *std.Build) void {
         const g12_hsaco = g12_cmd.addOutputFileArg("qwen4_rdna_gfx1201.hsaco");
         g12_cmd.addFileArg(argmax_unit_lp);
 
-        // S9: Register every Form A unit, shared header, and Form B `.s` kernel in `qs_dep`
-        // as explicit file inputs so any local edit invalidates Zig's build cache immediately.
+        // S9: Register every Form A unit, every shared/ABI header they include, and every
+        // Form B `.s` kernel in `qs_dep` as explicit file inputs so any local edit invalidates
+        // Zig's build cache immediately.
         const form_a_inputs = [_][]const u8{
             "src/metal/qs_nonfinite.h",
             "packages/groups/common/include/qs_kernel.h",
+            "packages/groups/formats/kernels/qs_formats_abi.h",
             "packages/groups/formats/kernels/qs_formats_quant.qk.hpp",
+            "packages/groups/llm/kernels/qs_llm_abi.h",
             "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp",
+            "packages/groups/fusion/kernels/qs_routing_abi.h",
             "packages/groups/fusion/kernels/qs_fusion_moe_group_dedup.qk.hpp",
             "packages/groups/fusion/kernels/qs_fusion_head_pick.qk.hpp",
+            "packages/groups/fusion/kernels/qs_rdna_decode_ops_abi.h",
             "packages/groups/fusion/kernels/qs_fusion_rdna_decode_ops.qk.hpp",
+            "packages/groups/fusion/kernels/qs_rdna_qwen4_aux_abi.h",
             "packages/groups/fusion/kernels/qs_fusion_rdna_qwen4_aux.qk.hpp",
         };
         for (form_a_inputs) |rel| {
@@ -444,13 +450,35 @@ pub fn build(b: *std.Build) void {
                     b.pathJoin(&.{ qs_dep.builder.root.sub_path, dir_rel })
                 else
                     dir_rel;
-                var d = qs_dep.builder.root.root_dir.handle.openDir(b.graph.io, open_sub, .{ .iterate = true }) catch continue;
+                var d = qs_dep.builder.root.root_dir.handle.openDir(b.graph.io, open_sub, .{ .iterate = true }) catch |err| {
+                    std.debug.print(
+                        "qwen4: failed to open Form B RDNA kernel directory '{s}' in quicksilver dependency: {s}\n",
+                        .{ dir_rel, @errorName(err) },
+                    );
+                    std.process.exit(1);
+                };
                 defer d.close(b.graph.io);
                 var it = d.iterate();
-                while (it.next(b.graph.io) catch null) |ent| {
+                var asm_count: usize = 0;
+                while (true) {
+                    const ent = it.next(b.graph.io) catch |err| {
+                        std.debug.print(
+                            "qwen4: failed to read Form B RDNA kernel directory '{s}': {s}\n",
+                            .{ dir_rel, @errorName(err) },
+                        );
+                        std.process.exit(1);
+                    } orelse break;
                     if (ent.kind == .file and std.mem.endsWith(u8, ent.name, ".s")) {
                         cc.cmd.addFileInput(qs_dep.path(b.fmt("{s}/{s}", .{ dir_rel, ent.name })));
+                        asm_count += 1;
                     }
+                }
+                if (asm_count == 0) {
+                    std.debug.print(
+                        "qwen4: Form B RDNA kernel directory '{s}' contains no '.s' files\n",
+                        .{dir_rel},
+                    );
+                    std.process.exit(1);
                 }
             }
         }
