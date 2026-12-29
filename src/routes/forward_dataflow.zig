@@ -10287,20 +10287,19 @@ fn encodeBlockFullAttn(
 
                 const attn_2d = try viewAs(attn_mhd_t, &.{ m, q_tot }, .bfloat16);
                 const gate_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
-                if (oq4e_prompt_qk) {
-                    // `encodeOq4ePrepQk` already wrote the sigmoid.
-                    try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, attn_2d, gate_2d, attn_gated_t, .mul);
-                    enc.memoryBarrierBuffers();
-                    var o_cache: linear_dispatch.ActCache = .{};
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated_t, f.o_proj, br_out, &o_cache, lin_sc_attn);
-                } else if (profile.usesOq4eAffine() and weights.sigtab_bf16 != null) {
-                    _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache.raw, enc, .{
-                        .x = attn_2d,
-                        .gate = gate_2d,
-                        .sigtab = weights.sigtab_bf16.?,
-                        .y_out = attn_gated_t,
-                        .group_size = 1,
-                    });
+                if (oq4e_prompt_qk or (profile.usesOq4eAffine() and weights.sigtab_bf16 != null)) {
+                    if (oq4e_prompt_qk) {
+                        // `encodeOq4ePrepQk` already wrote the sigmoid.
+                        try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, attn_2d, gate_2d, attn_gated_t, .mul);
+                    } else {
+                        _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache.raw, enc, .{
+                            .x = attn_2d,
+                            .gate = gate_2d,
+                            .sigtab = weights.sigtab_bf16.?,
+                            .y_out = attn_gated_t,
+                            .group_size = 1,
+                        });
+                    }
                     telemetry.record(.sigtab_gate);
                     enc.memoryBarrierBuffers();
                     var o_cache: linear_dispatch.ActCache = .{};
