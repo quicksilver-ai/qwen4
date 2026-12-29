@@ -2975,6 +2975,8 @@ pub const ServeLimits = struct {
     profile: turbonax_nax_bf16.affine_matmul.DeviceProfile,
     /// Most rows one trunk step encodes (prefill chunk or verify step).
     max_rows: u32,
+    /// Most rows one MTP observe pass encodes.
+    max_observe_rows: u32 = drafter_mtp.MIN_OBSERVE_ROWS,
 };
 
 pub const PlannedWeights = struct {
@@ -3403,7 +3405,7 @@ pub fn validateExpertFormatAgainstWeights(w: *const LoadedQwen4Weights, cfg: con
     }
 }
 
-/// Whether every matrix has a kernel for every row count up to `limits.max_rows`.
+/// Whether every matrix has a kernel for every row count up to `limits`.
 pub fn servesRows(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits) LoadModelError!bool {
     checkServable(w, cfg, limits, null) catch |err| switch (err) {
         error.UnsupportedLinearLayout => return false,
@@ -3412,7 +3414,7 @@ pub fn servesRows(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serv
     return true;
 }
 
-fn checkServable(w:*const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
+fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
     try validateExpertFormatAgainstWeights(w, cfg, refusal_out);
     var nb: [320]u8 = undefined;
     var lb: [256]u8 = undefined;
@@ -3482,7 +3484,7 @@ fn checkServable(w:*const LoadedQwen4Weights, cfg: config.Config, limits: ServeL
 
         // 1. MTP observe steps (pass `MTP_SPLITK_FLOATS` split-K scratch).
         var mtp = trunk;
-        mtp.rows = @min(limits.max_rows, drafter_mtp.MAX_OBSERVE_ROWS);
+        mtp.rows = @min(limits.max_rows, limits.max_observe_rows);
         mtp.splitk_floats = linear_dispatch.MTP_SPLITK_FLOATS;
         mtp.seen_len = 0;
         try mtp.checkBlock(MtpTensorBlock, t, t.prefix);

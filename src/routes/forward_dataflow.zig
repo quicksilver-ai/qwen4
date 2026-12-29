@@ -3767,6 +3767,11 @@ pub const ScratchPeak = struct {
         return need;
     }
 
+    /// Whether `after` more bytes behind any prompt step fit without a larger arena.
+    pub fn fitsAfterPrefill(self: ScratchPeak, after: u64) bool {
+        return self.prefill_kept + after <= self.needBytes();
+    }
+
     pub fn arenaBytes(self: ScratchPeak) u64 {
         return alignUp4096(self.needBytes() + MARGIN);
     }
