@@ -4189,6 +4189,8 @@ fn encodeMoeUnifiedM1Core(
                 .out = out,
             });
         },
+        // No loader for this format yet.
+        .hint4v2_s16d16 => return error.UnifiedMoePreconditionFailed,
         .oq4e => {
             const q4 = moe.experts.q4_g64;
             const sg = moe.shared_gate.affine;
@@ -4482,6 +4484,8 @@ fn encodeMoeUnifiedVerifyCore(
                 .out = out,
             });
         },
+        // No loader for this format yet.
+        .hint4v2_s16d16 => return error.UnifiedMoePreconditionFailed,
         .oq4e => {
             // Form 1 (`M = 2..16`) uses verbatim `nax_bf16.moe_decode` with no inline router prologue.
             if (r_logits != null) return error.UnifiedMoePreconditionFailed;
