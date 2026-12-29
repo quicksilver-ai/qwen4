@@ -2267,6 +2267,21 @@ pub fn setMissingHsacoRefusal(sibling_path: ?[]const u8, model_dir: []const u8, 
     }
 }
 
+pub fn formatHsacoOrigin(
+    dst: []u8,
+    source: HsacoSource,
+    sibling_path: ?[]const u8,
+    model_dir: []const u8,
+    arch: RdnaArch,
+) []const u8 {
+    const file_name = arch.hsacoBundleFileName();
+    return switch (source) {
+        .sibling => formatRefusalInto(dst, "sibling:{s}", .{sibling_path orelse file_name}),
+        .embedded => formatRefusalInto(dst, "embedded:{s}", .{file_name}),
+        .model_pack => formatRefusalInto(dst, "model_pack:{s}/{s}", .{ model_dir, file_name }),
+    };
+}
+
 fn clearRefusal() void {
     rdna_refusal_len = 0;
 }
@@ -2542,6 +2557,8 @@ pub const RdnaExecutor = struct {
             return error.HsacoBundleMissing;
         };
         const hsaco_slice: []const u8 = chosen_hsaco.bytes;
+        var hsaco_origin_buf: [512]u8 = @splat(0);
+        const hsaco_origin = formatHsacoOrigin(&hsaco_origin_buf, chosen_hsaco.source, hsaco_path_owned, model_dir, arch);
 
         // Fail-closed load-time kernarg ABI verification (#186): compare every required kernel's
         // declared visible kernarg size against the HSACO ELF64 metadata (rejects both too-short
@@ -2555,16 +2572,16 @@ pub const RdnaExecutor = struct {
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidHsacoFormat => {
-                setRefusal("HSACO bundle {s} has invalid ELF64/AMDGPU metadata", .{hsaco_path_owned orelse arch.hsacoBundleFileName()});
+                setRefusal("HSACO bundle ({s}) has invalid ELF64/AMDGPU metadata", .{hsaco_origin});
                 return error.InvalidHsacoFormat;
             },
             error.KernelSymbolMissing => {
-                setRefusal("HSACO bundle {s} missing kernarg metadata for required kernel {s}", .{ hsaco_path_owned orelse arch.hsacoBundleFileName(), abi_mismatch.name });
+                setRefusal("HSACO bundle ({s}) missing kernarg metadata for required kernel {s}", .{ hsaco_origin, abi_mismatch.name });
                 return error.KernelSymbolMissing;
             },
             error.KernargSizeMismatch => {
-                setRefusal("HSACO bundle {s} kernarg ABI mismatch for {s}: host expects {d} B, HSACO declares {d} B", .{
-                    hsaco_path_owned orelse arch.hsacoBundleFileName(),
+                setRefusal("HSACO bundle ({s}) kernarg ABI mismatch for {s}: host expects {d} B, HSACO declares {d} B", .{
+                    hsaco_origin,
                     abi_mismatch.name,
                     abi_mismatch.expected_bytes,
                     abi_mismatch.actual_bytes,
@@ -2591,7 +2608,7 @@ pub const RdnaExecutor = struct {
         var pipelines_by_id: std.enums.EnumArray(rdna_contracts.KernelId, ?qs.Pipeline) = .initFill(null);
         for (requiredHsacoKernelsForArch(arch)) |kname| {
             var p = ctx.dev.compileKernel(.hsaco, hsaco_slice, kname, .fast) catch {
-                setRefusal("HSACO bundle {s} rejected for symbol {s} (wrong chip or invalid bundle)", .{ hsaco_path_owned orelse arch.hsacoBundleFileName(), kname });
+                setRefusal("HSACO bundle ({s}) rejected for symbol {s} (wrong chip or invalid bundle)", .{ hsaco_origin, kname });
                 return error.KernelSymbolMissing;
             };
             errdefer p.deinit();
@@ -12003,4 +12020,14 @@ test "rdna_executor: missing HSACO refusal preserves 120-byte paths and truncate
     try std.testing.expect(trunc.len <= small_buf.len);
     try std.testing.expect(std.mem.endsWith(u8, trunc, "..."));
     try std.testing.expect(std.mem.startsWith(u8, trunc, "missing HSACO bundle "));
+
+    // S2: HSACO refusal origin names source and only includes sibling path when source == .sibling.
+    var origin_buf: [512]u8 = @splat(0);
+    const o_sib = formatHsacoOrigin(&origin_buf, .sibling, sib_path, model_dir, .gfx1151);
+    try std.testing.expectEqualStrings("sibling:" ++ sib_path, o_sib);
+    const o_emb = formatHsacoOrigin(&origin_buf, .embedded, sib_path, model_dir, .gfx1151);
+    try std.testing.expectEqualStrings("embedded:qwen4_rdna_gfx1151.hsaco", o_emb);
+    try std.testing.expect(std.mem.indexOf(u8, o_emb, sib_path) == null);
+    const o_mod = formatHsacoOrigin(&origin_buf, .model_pack, sib_path, model_dir, .gfx1201);
+    try std.testing.expectEqualStrings("model_pack:" ++ model_dir ++ "/qwen4_rdna_gfx1201.hsaco", o_mod);
 }
