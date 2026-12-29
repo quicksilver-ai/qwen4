@@ -219,9 +219,12 @@ pub const Qwen4EngineRuntime = struct {
     running_cnt: u32 = 0,
     decode_tps: f64 = 0.0,
     prefill_tps: f64 = 0.0,
-    worker: ?std.Thread = null,
+    worker: std.Thread = undefined,
     worker_tid: std.atomic.Value(u64) = .init(0),
     gate: lifecycle.KillableRef = .{},
+    /// Only `EngineHandles` changes these two.
+    worker_finishes_close: bool = false,
+    handle: ?lifecycle.Handle = null,
     sampler_scratch: SamplerScratch = .{},
     prompt_logits_dump_path: ?[]u8 = null,
     dump_poisoned: bool = false,
@@ -406,7 +409,7 @@ pub const Qwen4EngineRuntime = struct {
             out_verdict.* = Verdict.refuse(.failed, "out of memory");
             return null;
         };
-        rt.worker = std.Thread.spawn(.{}, workerMain, .{rt}) catch {
+        rt.worker = std.Thread.spawn(.{}, workerEntry, .{rt}) catch {
             if (rt.prompt_logits_dump_path) |dp| alloc.free(dp);
             rt.queue.deinit(alloc);
             vtable_mod.vtable.close.?(mh);
@@ -445,11 +448,6 @@ pub const Qwen4EngineRuntime = struct {
         return rt;
     }
 
-    fn cancelAllLocked(self: *Qwen4EngineRuntime) void {
-        if (self.running_req) |req| req.cancelled.store(true, .release);
-        for (self.queue.items) |req| req.cancelled.store(true, .release);
-    }
-
     fn hasActiveIdLocked(self: *const Qwen4EngineRuntime, id: u64) bool {
         if (self.running_req) |req| {
             if (req.id == id) return true;
@@ -460,46 +458,26 @@ pub const Qwen4EngineRuntime = struct {
         return false;
     }
 
-    fn drainQueuedLocked(self: *Qwen4EngineRuntime) std.ArrayListUnmanaged(*QueuedReq) {
-        const drained = self.queue;
-        self.queue = .empty;
-        return drained;
-    }
-
-    fn finishDrainedCancelled(self: *Qwen4EngineRuntime, drained: *std.ArrayListUnmanaged(*QueuedReq)) void {
-        const zero_stats: Stats = .{};
-        for (drained.items) |req| {
-            emitFinished(req.sink, req.id, .cancelled, &zero_stats, Verdict.ok);
-            self.freeReq(req);
-        }
-        drained.deinit(self.allocator);
-    }
-
-    fn beginShutdownAndDrain(self: *Qwen4EngineRuntime) void {
+    /// The worker sends the `finished` event of every request, also of those that still wait.
+    pub fn refuseNewWork(self: *Qwen4EngineRuntime) void {
         self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
         self.closing = true;
         if (self.running_req) |req| req.cancelled.store(true, .release);
-        var drained = self.drainQueuedLocked();
+        for (self.queue.items) |req| req.cancelled.store(true, .release);
         self.cond.broadcast(io);
-        self.mu.unlock(io);
-
-        self.finishDrainedCancelled(&drained);
     }
 
-    fn destroyAfterDrain(self: *Qwen4EngineRuntime) void {
+    pub fn onWorker(self: *const Qwen4EngineRuntime) bool {
+        return self.worker_tid.load(.acquire) == std.Thread.getCurrentId();
+    }
+
+    pub fn destroy(self: *Qwen4EngineRuntime) void {
         vtable_mod.vtable.close.?(self.model_handle);
         if (self.prompt_logits_dump_path) |dp| self.allocator.free(dp);
-        self.prompt_logits_dump_path = null;
         self.sampler_scratch.deinit(self.allocator);
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
-        g_model_slot.release();
-    }
-
-    fn close(self: *Qwen4EngineRuntime) void {
-        self.beginShutdownAndDrain();
-        if (self.worker) |t| t.join();
-        self.destroyAfterDrain();
     }
 
     fn submit(self: *Qwen4EngineRuntime, id: u64, r: *const Request, sink: Sink) Verdict {
@@ -625,7 +603,7 @@ pub const Qwen4EngineRuntime = struct {
         return Verdict.ok;
     }
 
-    fn cancel(self: *Qwen4EngineRuntime, id: u64) void {
+    pub fn cancel(self: *Qwen4EngineRuntime, id: u64) void {
         var removed: ?*QueuedReq = null;
         self.mu.lockUncancelable(io);
         if (self.running_req) |req| {
@@ -3345,6 +3323,11 @@ pub const Qwen4EngineRuntime = struct {
         emitFinished(req.sink, req.id, finish_reason, &stats, Verdict.ok);
     }
 
+    fn workerEntry(self: *Qwen4EngineRuntime) void {
+        self.workerMain();
+        EngineHandles.workerEnded(self);
+    }
+
     fn workerMain(self: *Qwen4EngineRuntime) void {
         self.worker_tid.store(@intCast(std.Thread.getCurrentId()), .release);
         while (true) {
@@ -3398,56 +3381,7 @@ fn fmtSliceI16(buf: []u8, vals: []const i16) []const u8 {
     return buf[0..pos];
 }
 
-/// Single owner of live C-ABI engine handles (#42):
-/// maps opaque `*anyopaque` handles through `qslifecycle.SlotTable` (generation-checked)
-/// and gates every concurrent entry on `Qwen4EngineRuntime.gate` (`qslifecycle.KillableRef`).
-const EngineHandles = struct {
-    var table: lifecycle.SlotTable(*Qwen4EngineRuntime) = .{};
-
-    fn register(rt: *Qwen4EngineRuntime) error{OutOfMemory}!*anyopaque {
-        const h = try table.acquire(std.heap.smp_allocator, rt);
-        std.debug.assert(h.toU64() != 0);
-        return @ptrFromInt(h.toU64());
-    }
-
-    fn decode(e: *anyopaque) lifecycle.Handle {
-        return lifecycle.Handle.fromU64(@intFromPtr(e));
-    }
-
-    fn acquireCb(slot_rt: **Qwen4EngineRuntime, _: void) ?*Qwen4EngineRuntime {
-        const rt = slot_rt.*;
-        return if (rt.gate.tryAcquire()) rt else null;
-    }
-
-    fn acquireLive(e: *anyopaque) ?*Qwen4EngineRuntime {
-        return table.withLocked(decode(e), {}, acquireCb) orelse return null;
-    }
-
-    fn releaseLive(rt: *Qwen4EngineRuntime) void {
-        rt.gate.release(io);
-    }
-
-    fn beginCloseCb(slot_rt: **Qwen4EngineRuntime, _: void) ?*Qwen4EngineRuntime {
-        const rt = slot_rt.*;
-        const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-        const w_tid = rt.worker_tid.load(.acquire);
-        if (w_tid != 0 and cur_tid == w_tid) {
-            std.debug.assert(false);
-            return null;
-        }
-        return if (rt.gate.beginClose()) rt else null;
-    }
-
-    fn closeHandle(e: *anyopaque) void {
-        const h = decode(e);
-        const rt = (table.withLocked(h, {}, beginCloseCb) orelse return) orelse return;
-        rt.beginShutdownAndDrain();
-        if (rt.worker) |t| t.join();
-        rt.gate.waitDrained(io);
-        _ = table.retire(h);
-        rt.destroyAfterDrain();
-    }
-};
+const EngineHandles = qe_abi.EngineHandles(Qwen4EngineRuntime, &g_model_slot, io);
 
 fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
     return vtable_mod.vtable.probe.?(model_dir, config_json, out);
@@ -3540,7 +3474,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
 fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
     const rt = Qwen4EngineRuntime.open(o, info, out) orelse return null;
     return EngineHandles.register(rt) catch {
-        rt.close();
+        EngineHandles.closeUnregistered(rt);
         out.* = Verdict.refuse(.failed, "out of memory");
         return null;
     };
@@ -3564,9 +3498,7 @@ fn cSubmit(e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) V
 }
 
 fn cCancel(e: *anyopaque, id: u64) callconv(.c) void {
-    const rt = EngineHandles.acquireLive(e) orelse return;
-    defer EngineHandles.releaseLive(rt);
-    rt.cancel(id);
+    EngineHandles.cancel(e, id);
 }
 
 fn cStatus(e: *anyopaque, out: *Status) callconv(.c) void {
@@ -4249,9 +4181,7 @@ test "engine_entry: [review-fix] cancel and close signal a running request poppe
 
     // Close cancellation path must cancel BOTH running and queued requests.
     running_req.cancelled.store(false, .release);
-    rt.mu.lockUncancelable(io);
-    rt.cancelAllLocked();
-    rt.mu.unlock(io);
+    rt.refuseNewWork();
     try testing.expect(running_req.cancelled.load(.acquire));
     try testing.expect(queued_req.cancelled.load(.acquire));
 }
@@ -4780,12 +4710,10 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     try testing.expect(v_after.isOk());
     try testing.expectEqual(@as(usize, 16), rt.queue.items.len);
 
-    // 3. Draining queued requests on close emits .finished(.cancelled) for every waiting item.
-    rt.mu.lockUncancelable(io);
-    rt.closing = true;
-    var drained = rt.drainQueuedLocked();
-    rt.mu.unlock(io);
-    rt.finishDrainedCancelled(&drained);
+    // 3. After a close has begun, the worker sends .finished(.cancelled) for every waiting item and ends.
+    rt.refuseNewWork();
+    try testing.expectEqual(@as(u32, 1), rec.finished);
+    rt.workerMain();
     try testing.expectEqual(@as(usize, 0), rt.queue.items.len);
     try testing.expectEqual(@as(u32, 17), rec.finished);
     try testing.expectEqual(Reason.cancelled, rec.last_reason);
