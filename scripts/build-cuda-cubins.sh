@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Reproducible AOT `.cubin` builder for `quicksilver-ai/qwen4` CUDA Qwen4-35B-A3B NVFP4 executor.
+# Reproducible AOT `.cubin` builder for `quicksilver-ai/qwen4` CUDA executors (NVFP4 + HINT2-HINT8 v2).
 #
-# Compiles every CUDA translation unit required by `src/cuda_executor.zig`, `src/cuda_prefill.zig`,
-# and `src/cuda_mtp.zig` from a Basalt v0.11.0 (`14a54d72`, MIT — see `THIRD-PARTY-BASALT.txt`)
-# source tree with the exact per-file `--use_fast_math` flags specified in Basalt's
-# `cmake/core_libs.cmake` and `cmake/cpu_prefill_libs.cmake`.
+# Compiles:
+#   1. All 36 Basalt v0.11.0 (`14a54d72`, MIT — see `THIRD-PARTY-BASALT.txt`) CUDA translation
+#      units with the exact per-file `--use_fast_math` contract from `cmake/core_libs.cmake`
+#      and `cmake/cpu_prefill_libs.cmake` (skipped when `--hint-only` is passed).
+#   2. All 4 in-repo HINT2–HINT8 v2 CUDA translation units (`groups/qwen4_cuda/kernels/hint_*.cu`)
+#      strictly with IEEE-754 arithmetic (NEVER `--use_fast_math`), supporting universal SM75+
+#      WMMA INT8 as well as Blackwell `sm_120a` (RTX 5090 / PRO 6000) and `sm_121a` (DGX Spark GB10).
 #
 # Usage:
-#   scripts/build-cuda-cubins.sh <basalt_src_dir> <output_cubin_dir> [sm_120a]
+#   scripts/build-cuda-cubins.sh <basalt_src_dir> <output_cubin_dir> [sm_120a|sm_121a|sm_75]
+#   scripts/build-cuda-cubins.sh --hint-only <output_cubin_dir> [sm_120a|sm_121a|sm_75]
 #
 # Environment overrides:
 #   NVCC  Path to `nvcc` (defaults to `nvcc` on PATH)
@@ -16,9 +20,12 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-    echo "usage: $0 <basalt_src_dir> <output_cubin_dir> [arch=sm_120a]" >&2
+    echo "usage: $0 <basalt_src_dir|--hint-only> <output_cubin_dir> [arch=sm_120a]" >&2
     exit 2
 fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BASALT_SRC="$1"
 OUT_DIR="$2"
@@ -26,25 +33,30 @@ ARCH="${3:-sm_120a}"
 NVCC="${NVCC:-$(command -v nvcc)}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 
-if [ ! -f "$BASALT_SRC/cmake/core_libs.cmake" ]; then
-    echo "error: '$BASALT_SRC' does not look like a Basalt source tree" >&2
+HINT_ONLY=0
+if [ "$BASALT_SRC" = "--hint-only" ]; then
+    HINT_ONLY=1
+elif [ ! -f "$BASALT_SRC/cmake/core_libs.cmake" ]; then
+    echo "error: '$BASALT_SRC' does not look like a Basalt source tree (pass --hint-only to build only HINT2-8 cubins)" >&2
     exit 1
 fi
 
 mkdir -p "$OUT_DIR"
 
-COMMON_FLAGS=(
+# Strict-IEEE in-repo HINT2–HINT8 v2 units (NEVER `--use_fast_math`; portable SM75+ / sm_120a / sm_121a).
+HINT_STRICT_FLAGS=(
     -std=c++20
     -O3
     --cubin
     -arch="$ARCH"
-    --extended-lambda
-    -I"$BASALT_SRC/include"
-    -I"$BASALT_SRC/src"
-    -I"$BASALT_SRC/src/models/qwen4exp/kernels"
-    -I"$BASALT_SRC/src/models/qwen4exp/prefill"
-    -I"$BASALT_SRC/src/kernels/cuda"
-    -I"$BASALT_SRC/src/prefill"
+    -I"$REPO_ROOT/groups/qwen4_cuda/kernels"
+)
+
+HINT_STRICT_UNITS=(
+    "groups/qwen4_cuda/kernels/hint_fwht256_quant.cu"
+    "groups/qwen4_cuda/kernels/hint_dense.cu"
+    "groups/qwen4_cuda/kernels/hint_moe.cu"
+    "groups/qwen4_cuda/kernels/hint_ple_v2.cu"
 )
 
 # Exact per-file `--use_fast_math` contract from Basalt v0.11.0 `cmake/core_libs.cmake`
@@ -92,7 +104,20 @@ STRICT_UNITS=(
     "src/prefill/moe_fp4.cu"
 )
 
-compile_one() {
+compile_hint_one() {
+    local rel="$1"
+    local src="$REPO_ROOT/$rel"
+    local stem
+    stem="$(basename "$rel" .cu)"
+    local out="$OUT_DIR/${stem}.cubin"
+    if [ ! -f "$src" ]; then
+        echo "error: missing HINT2-8 CUDA source: $src" >&2
+        return 1
+    fi
+    "$NVCC" "${HINT_STRICT_FLAGS[@]}" -o "$out" "$src"
+}
+
+compile_basalt_one() {
     local rel="$1"
     local fm="$2"
     local src="$BASALT_SRC/$rel"
@@ -103,18 +128,29 @@ compile_one() {
         echo "error: missing CUDA source: $src" >&2
         return 1
     fi
+    local common_flags=(
+        -std=c++20
+        -O3
+        --cubin
+        -arch="$ARCH"
+        --extended-lambda
+        -I"$BASALT_SRC/include"
+        -I"$BASALT_SRC/src"
+        -I"$BASALT_SRC/src/models/qwen4exp/kernels"
+        -I"$BASALT_SRC/src/models/qwen4exp/prefill"
+        -I"$BASALT_SRC/src/kernels/cuda"
+        -I"$BASALT_SRC/src/prefill"
+    )
     if [ "$fm" = "1" ]; then
-        "$NVCC" "${COMMON_FLAGS[@]}" --use_fast_math -o "$out" "$src"
+        "$NVCC" "${common_flags[@]}" --use_fast_math -o "$out" "$src"
     else
-        "$NVCC" "${COMMON_FLAGS[@]}" -o "$out" "$src"
+        "$NVCC" "${common_flags[@]}" -o "$out" "$src"
     fi
 }
 
 pids=()
-run_unit() {
-    local rel="$1"
-    local fm="$2"
-    compile_one "$rel" "$fm" &
+enqueue() {
+    "$@" &
     pids+=($!)
     if [ "${#pids[@]}" -ge "$JOBS" ]; then
         wait "${pids[0]}"
@@ -122,15 +158,25 @@ run_unit() {
     fi
 }
 
-for u in "${FAST_MATH_UNITS[@]}"; do
-    run_unit "$u" 1
+built_count=0
+for u in "${HINT_STRICT_UNITS[@]}"; do
+    enqueue compile_hint_one "$u"
+    built_count=$((built_count + 1))
 done
-for u in "${STRICT_UNITS[@]}"; do
-    run_unit "$u" 0
-done
+
+if [ "$HINT_ONLY" = "0" ]; then
+    for u in "${FAST_MATH_UNITS[@]}"; do
+        enqueue compile_basalt_one "$u" 1
+        built_count=$((built_count + 1))
+    done
+    for u in "${STRICT_UNITS[@]}"; do
+        enqueue compile_basalt_one "$u" 0
+        built_count=$((built_count + 1))
+    done
+fi
 
 for pid in "${pids[@]}"; do
     wait "$pid"
 done
 
-echo "Built $(( ${#FAST_MATH_UNITS[@]} + ${#STRICT_UNITS[@]} )) cubins in $OUT_DIR ($ARCH)"
+echo "Built $built_count cubins in $OUT_DIR ($ARCH)"

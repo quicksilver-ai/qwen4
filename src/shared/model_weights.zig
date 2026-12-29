@@ -3390,6 +3390,7 @@ pub fn validateExpertFormatAgainstWeights(w: *const LoadedQwen4Weights, cfg: con
         const matches = switch (cfg.hint8.expert_format) {
             .hint4l_g16 => l.moe.experts == .hint4l,
             .hint8 => l.moe.experts == .hint8,
+            .hint2_v2, .hint3_v2, .hint4_v2, .hint5_v2, .hint6_v2, .hint_v2_mixed => false,
             .unspecified => true,
         };
         if (!matches) {

@@ -150,13 +150,288 @@ pub const Hint8ExpertFormat = enum {
     unspecified,
     hint8,
     hint4l_g16,
+    hint2_v2,
+    hint3_v2,
+    hint4_v2,
+    hint5_v2,
+    hint6_v2,
+    hint_v2_mixed,
 
     pub fn jsonName(self: Hint8ExpertFormat) []const u8 {
         return switch (self) {
             .unspecified => "unspecified",
             .hint8 => "hint8",
             .hint4l_g16 => "hint4l-g16",
+            .hint2_v2 => "hint2v2-g8-m5",
+            .hint3_v2 => "hint3v2-g16-m8",
+            .hint4_v2 => "hint4v2-g16-m8",
+            .hint5_v2 => "hint5v2-g16-m8",
+            .hint6_v2 => "hint6v2-g16-m8",
+            .hint_v2_mixed => "hint-v2-mixed",
         };
+    }
+
+    pub fn isHintV2(self: Hint8ExpertFormat) bool {
+        return switch (self) {
+            .hint2_v2, .hint3_v2, .hint4_v2, .hint5_v2, .hint6_v2, .hint_v2_mixed => true,
+            .unspecified, .hint8, .hint4l_g16 => false,
+        };
+    }
+};
+
+pub const HINT4V2_S16D16_TABLE = "halfbits-s384-o192-ns16-nd16-b13-d18-abs";
+
+/// Canonical HINT2–HINT8 v2 bit-width descriptor (`turbonax/docs/formats/hint-v2.md`).
+pub const HintV2Width = enum(u8) {
+    hint2 = 2,
+    hint3 = 3,
+    hint4 = 4,
+    hint5 = 5,
+    hint6 = 6,
+    hint8 = 8,
+
+    pub fn bits(self: HintV2Width) u8 {
+        return @intFromEnum(self);
+    }
+
+    pub fn fromBits(b: u32) ?HintV2Width {
+        return switch (b) {
+            2 => .hint2,
+            3 => .hint3,
+            4 => .hint4,
+            5 => .hint5,
+            6 => .hint6,
+            8 => .hint8,
+            else => null,
+        };
+    }
+
+    pub fn groupSize(self: HintV2Width) u32 {
+        return switch (self) {
+            .hint2 => 8,
+            .hint3, .hint4, .hint5, .hint6 => 16,
+            .hint8 => 256,
+        };
+    }
+
+    pub fn codeBytesPerBlock(self: HintV2Width) u32 {
+        return @as(u32, self.bits()) * 32;
+    }
+
+    pub fn mscalesBytesPerBlock(self: HintV2Width) u32 {
+        return switch (self) {
+            .hint2 => 20,
+            .hint3, .hint4, .hint5, .hint6 => 16,
+            .hint8 => 0,
+        };
+    }
+
+    pub fn bytesPerBlock(self: HintV2Width) u32 {
+        return self.codeBytesPerBlock() + self.mscalesBytesPerBlock() + 4;
+    }
+
+    pub fn formatId(self: HintV2Width) []const u8 {
+        return switch (self) {
+            .hint2 => "hint2v2-g8-m5",
+            .hint3 => "hint3v2-g16-m8",
+            .hint4 => "hint4v2-g16-m8",
+            .hint5 => "hint5v2-g16-m8",
+            .hint6 => "hint6v2-g16-m8",
+            .hint8 => "hint8",
+        };
+    }
+
+    pub fn expertLayoutId(self: HintV2Width) []const u8 {
+        return switch (self) {
+            .hint2 => "L2G8M5-H256-B256F-V2",
+            .hint3 => "L3G16M8-H256-B256F-V2",
+            .hint4 => "L4G16M8-H256-B256F-V2",
+            .hint5 => "L5G16M8-H256-B256F-V2",
+            .hint6 => "L6G16M8-H256-B256F-V2",
+            .hint8 => "I8-H256-B256F",
+        };
+    }
+
+    pub fn trunkLayoutId(self: HintV2Width) []const u8 {
+        return switch (self) {
+            .hint2 => "L2G8M5-H256-B256F-RM-V2",
+            .hint3 => "L3G16M8-H256-B256F-RM-V2",
+            .hint4 => "L4G16M8-H256-B256F-RM-V2",
+            .hint5 => "L5G16M8-H256-B256F-RM-V2",
+            .hint6 => "L6G16M8-H256-B256F-RM-V2",
+            .hint8 => "I8-H256-B256F",
+        };
+    }
+
+    pub fn canonicalTableName(self: HintV2Width) ?[]const u8 {
+        return switch (self) {
+            .hint2 => "halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs",
+            .hint3 => "halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs",
+            .hint4 => HINT4V2_S16D16_TABLE,
+            .hint5 => "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs",
+            .hint6 => "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs",
+            .hint8 => null,
+        };
+    }
+
+    pub fn kScaleHex(self: HintV2Width) ?[]const u8 {
+        return switch (self) {
+            .hint2 => "0x1.77b426p+15",
+            .hint3 => "0x1.9225a0p+14",
+            .hint4 => "0x1.0f06b0p+14",
+            .hint5 => "0x1.7e9caap+13",
+            .hint6 => "0x1.7f7e50p+13",
+            .hint8 => null,
+        };
+    }
+
+    pub fn kShiftHex(self: HintV2Width) ?[]const u8 {
+        return switch (self) {
+            .hint2 => "0x1.623c24p+2",
+            .hint3 => "0x1.be8cfap+0",
+            .hint4 => "0x1.4a1c1ep+0",
+            .hint5 => "0x1.cfb9c8p-1",
+            .hint6 => "0x1.4099bap-1",
+            .hint8 => null,
+        };
+    }
+
+    pub fn toExpertFormat(self: HintV2Width) Hint8ExpertFormat {
+        return switch (self) {
+            .hint2 => .hint2_v2,
+            .hint3 => .hint3_v2,
+            .hint4 => .hint4_v2,
+            .hint5 => .hint5_v2,
+            .hint6 => .hint6_v2,
+            .hint8 => .hint8,
+        };
+    }
+
+    pub fn parseFormatId(s: []const u8) ?HintV2Width {
+        inline for ([_]HintV2Width{ .hint2, .hint3, .hint4, .hint5, .hint6, .hint8 }) |w| {
+            if (std.mem.eql(u8, s, w.formatId())) return w;
+        }
+        return null;
+    }
+
+    pub fn parseTableName(s: []const u8) ?HintV2Width {
+        inline for ([_]HintV2Width{ .hint2, .hint3, .hint4, .hint5, .hint6 }) |w| {
+            if (std.mem.eql(u8, s, w.canonicalTableName().?)) return w;
+        }
+        return null;
+    }
+
+    pub fn parseTrunkLayoutId(s: []const u8) ?HintV2Width {
+        inline for ([_]HintV2Width{ .hint2, .hint3, .hint4, .hint5, .hint6, .hint8 }) |w| {
+            if (std.mem.eql(u8, s, w.trunkLayoutId())) return w;
+        }
+        return null;
+    }
+
+    pub fn parseExpertLayoutId(s: []const u8) ?HintV2Width {
+        inline for ([_]HintV2Width{ .hint2, .hint3, .hint4, .hint5, .hint6, .hint8 }) |w| {
+            if (std.mem.eql(u8, s, w.expertLayoutId())) return w;
+        }
+        return null;
+    }
+};
+
+pub const MixedExpertWidths = struct {
+    primary: HintV2Width,
+    down: HintV2Width,
+};
+
+pub fn isRetiredS4D4Id(s: []const u8) bool {
+    if (s.len < 4) return false;
+    var i: usize = 0;
+    while (i + 4 <= s.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(s[i .. i + 4], "s4d4")) return true;
+    }
+    return false;
+}
+
+/// Returns true iff `s` is a retired legacy block-major 2-D trunk layout ID (`L{B}...-H256-B256F-V2`
+/// without `-RM-V2`). Readers MUST refuse these by name instead of reading selectors transposed.
+pub fn isLegacyBlockMajorTrunkLayout(s: []const u8) bool {
+    inline for ([_]HintV2Width{ .hint2, .hint3, .hint4, .hint5, .hint6 }) |w| {
+        if (std.mem.eql(u8, s, w.expertLayoutId())) return true;
+    }
+    return false;
+}
+
+/// Parses mixed expert format `"hint{B}+down{D}v2-g16-m8"` (`B, D in 3..6`, `B != D`).
+/// Refuses mixing 2-bit (`G8M5`) with 3..6-bit (`G16M8`) or `B == D`.
+pub fn parseMixedExpertFormatId(s: []const u8) ?MixedExpertWidths {
+    if (s.len != 20) return null;
+    if (!std.mem.startsWith(u8, s, "hint")) return null;
+    if (!std.mem.eql(u8, s[5..10], "+down")) return null;
+    if (!std.mem.eql(u8, s[11..], "v2-g16-m8")) return null;
+    if (s[4] < '3' or s[4] > '6' or s[10] < '3' or s[10] > '6') return null;
+    const b: u32 = s[4] - '0';
+    const d: u32 = s[10] - '0';
+    if (b == d) return null;
+    return .{
+        .primary = HintV2Width.fromBits(b) orelse return null,
+        .down = HintV2Width.fromBits(d) orelse return null,
+    };
+}
+
+/// Parses mixed expert layout `"L{B}+D{D}G16M8-H256-B256F-V2"` (`B, D in 3..6`, `B != D`).
+pub fn parseMixedExpertLayoutId(s: []const u8) ?MixedExpertWidths {
+    if (s.len != 24) return null;
+    if (s[0] != 'L') return null;
+    if (!std.mem.eql(u8, s[2..4], "+D")) return null;
+    if (!std.mem.eql(u8, s[5..], "G16M8-H256-B256F-V2")) return null;
+    if (s[1] < '3' or s[1] > '6' or s[4] < '3' or s[4] > '6') return null;
+    const b: u32 = s[1] - '0';
+    const d: u32 = s[4] - '0';
+    if (b == d) return null;
+    return .{
+        .primary = HintV2Width.fromBits(b) orelse return null,
+        .down = HintV2Width.fromBits(d) orelse return null,
+    };
+}
+
+pub const PleNgramQuantFormat = enum(u8) {
+    unspecified = 0,
+    hint4l_g16 = 1,
+    hint4xl_g16_m8 = 2,
+    hint4v2_s16d16 = 3,
+
+    pub fn jsonName(self: PleNgramQuantFormat) []const u8 {
+        return switch (self) {
+            .unspecified => "unspecified",
+            .hint4l_g16 => "L4G16-B128F",
+            .hint4xl_g16_m8 => "L4G16M8-B128F",
+            .hint4v2_s16d16 => "L4G16M8-B128F-V2",
+        };
+    }
+
+    pub fn expectedRowBytes(self: PleNgramQuantFormat) ?u64 {
+        return switch (self) {
+            .unspecified => null,
+            .hint4l_g16 => 72,
+            .hint4xl_g16_m8, .hint4v2_s16d16 => 76,
+        };
+    }
+};
+
+/// Value-copied HINT2–HINT8 v2 pack configuration parsed from `hint_v2` / `hint4l_quant`.
+pub const HintV2Config = struct {
+    enabled: bool = false,
+    trunk_width: ?HintV2Width = null,
+    expert_width: ?HintV2Width = null,
+    expert_down_width: ?HintV2Width = null,
+    trunk_emit_as_hint8: bool = false,
+    experts_emit_as_hint8: bool = false,
+
+    pub fn effectiveExpertDownWidth(self: HintV2Config) ?HintV2Width {
+        return self.expert_down_width orelse self.expert_width;
+    }
+
+    pub fn isMixedExperts(self: HintV2Config) bool {
+        if (self.expert_width == null or self.expert_down_width == null) return false;
+        return self.expert_width.? != self.expert_down_width.?;
     }
 };
 
@@ -223,6 +498,7 @@ pub const Config = struct {
     ple_conv_kernel: u32 = 4,
     ple_table_dir_buf: [128]u8 = @splat(0),
     ple_table_dir_len: usize = 0,
+    ple_ngram_quant: PleNgramQuantFormat = .unspecified,
 
     // Query-Sparse Attention (QSA)
     qsa: qsa_geom.QsaGeometry = .{},
@@ -238,6 +514,7 @@ pub const Config = struct {
 
     // Quantization metadata
     hint8: Hint8Quant = .{},
+    hint_v2: HintV2Config = .{},
     affine: AffineQuant = .{},
 
     pub fn isFullAttnLayer(self: Config, layer: u32) bool {
@@ -345,6 +622,12 @@ pub const ParseError = error{
     UnsupportedQuantMode,
     /// `hint4l_quant.expert_format` is missing, non-string, unsupported, or contradictory.
     InvalidExpertFormat,
+    /// `hint_v2` / `hint4_v2` metadata is malformed, inconsistent, or names a retired `s4d4` ID.
+    InvalidHintV2Config,
+    /// 2-D trunk layout uses a legacy block-major ID (`L{B}...-H256-B256F-V2`) instead of `-RM-V2`.
+    InvalidTrunkLayout,
+    /// `ple_ngram_quant` is invalid, retired, or carries a mismatched `lut`.
+    InvalidPleNgramQuant,
     /// `ple_ngram_table.dir` is not one plain folder name.
     InvalidPleTableDir,
     /// `config.json` exists but cannot be read.
@@ -390,11 +673,103 @@ fn getF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
     };
 }
 
-fn parseExpertFormatValue(v: std.json.Value) ParseError!Hint8ExpertFormat {
+const ParsedExpertFormat = struct {
+    fmt: Hint8ExpertFormat,
+    primary_width: ?HintV2Width = null,
+    down_width: ?HintV2Width = null,
+};
+
+fn parseExpertFormatValue(v: std.json.Value) ParseError!ParsedExpertFormat {
     if (v != .string) return error.InvalidExpertFormat;
-    if (std.mem.eql(u8, v.string, "hint4l-g16")) return .hint4l_g16;
-    if (std.mem.eql(u8, v.string, "hint8")) return .hint8;
+    if (isRetiredS4D4Id(v.string)) return error.InvalidHintV2Config;
+    if (std.mem.eql(u8, v.string, "hint4l-g16")) return .{ .fmt = .hint4l_g16 };
+    if (std.mem.eql(u8, v.string, "hint8")) return .{ .fmt = .hint8, .primary_width = .hint8, .down_width = .hint8 };
+    if (HintV2Width.parseFormatId(v.string)) |w| {
+        return .{ .fmt = w.toExpertFormat(), .primary_width = w, .down_width = w };
+    }
+    if (parseMixedExpertFormatId(v.string)) |mix| {
+        return .{ .fmt = .hint_v2_mixed, .primary_width = mix.primary, .down_width = mix.down };
+    }
     return error.InvalidExpertFormat;
+}
+
+const ValidatedHintV2Rec = struct {
+    width: HintV2Width,
+    emit_as_hint8: bool,
+};
+
+fn validateHintV2Record(
+    rec_val: std.json.Value,
+    is_trunk: bool,
+) ParseError!ValidatedHintV2Rec {
+    if (rec_val != .object) return error.InvalidHintV2Config;
+    const rec = rec_val.object;
+
+    const tbl_v = rec.get("table") orelse return error.InvalidHintV2Config;
+    if (tbl_v != .string) return error.InvalidHintV2Config;
+    if (isRetiredS4D4Id(tbl_v.string)) return error.InvalidHintV2Config;
+    const w = HintV2Width.parseTableName(tbl_v.string) orelse return error.InvalidHintV2Config;
+
+    if (rec.get("bits")) |bv| {
+        const b = if (bv == .integer and bv.integer >= 0) std.math.cast(u32, bv.integer) else null;
+        if (b == null or b.? != w.bits()) return error.InvalidHintV2Config;
+    }
+    if (rec.get("format")) |fv| {
+        if (fv != .string) return error.InvalidHintV2Config;
+        if (isRetiredS4D4Id(fv.string)) return error.InvalidHintV2Config;
+        if (!std.mem.eql(u8, fv.string, w.formatId())) return error.InvalidHintV2Config;
+    }
+    if (rec.get("layout")) |lv| {
+        if (lv != .string) return if (is_trunk) error.InvalidTrunkLayout else error.InvalidHintV2Config;
+        if (isRetiredS4D4Id(lv.string)) return error.InvalidHintV2Config;
+        if (is_trunk) {
+            if (isLegacyBlockMajorTrunkLayout(lv.string)) return error.InvalidTrunkLayout;
+            if (!std.mem.eql(u8, lv.string, w.trunkLayoutId())) return error.InvalidTrunkLayout;
+        } else {
+            if (!std.mem.eql(u8, lv.string, w.expertLayoutId())) return error.InvalidHintV2Config;
+        }
+    }
+    if (rec.get("packing")) |pv| {
+        if (pv != .string or !std.mem.eql(u8, pv.string, "b256-plane")) return error.InvalidHintV2Config;
+    }
+    if (rec.get("k_scale_hex")) |sv| {
+        if (sv != .string or !std.mem.eql(u8, sv.string, w.kScaleHex().?)) return error.InvalidHintV2Config;
+    }
+    if (rec.get("k_shift_hex")) |dv| {
+        if (dv != .string or !std.mem.eql(u8, dv.string, w.kShiftHex().?)) return error.InvalidHintV2Config;
+    }
+
+    var emit_i8 = false;
+    if (rec.get("emit_as_hint8")) |ev| {
+        if (ev != .bool) return error.InvalidHintV2Config;
+        emit_i8 = ev.bool;
+    }
+    return .{ .width = w, .emit_as_hint8 = emit_i8 };
+}
+
+fn parsePleNgramQuantValue(pq_val: ?std.json.Value) ParseError!PleNgramQuantFormat {
+    const pv = pq_val orelse return .unspecified;
+    if (pv != .object) return error.InvalidPleNgramQuant;
+    const obj = pv.object;
+    const fv = obj.get("format") orelse return error.InvalidPleNgramQuant;
+    if (fv != .string or fv.string.len == 0) return error.InvalidPleNgramQuant;
+    if (isRetiredS4D4Id(fv.string)) return error.InvalidPleNgramQuant;
+
+    const lut_opt: ?[]const u8 = if (obj.get("lut")) |lv| blk: {
+        if (lv == .null) break :blk null;
+        if (lv != .string or lv.string.len == 0) return error.InvalidPleNgramQuant;
+        if (isRetiredS4D4Id(lv.string)) return error.InvalidPleNgramQuant;
+        break :blk lv.string;
+    } else null;
+
+    if (std.mem.eql(u8, fv.string, "L4G16-B128F")) return .hint4l_g16;
+    if (std.mem.eql(u8, fv.string, "L4G16M8-B128F")) return .hint4xl_g16_m8;
+    if (std.mem.eql(u8, fv.string, "L4G16M8-B128F-V2")) {
+        const lut = lut_opt orelse return error.InvalidPleNgramQuant;
+        if (!std.mem.eql(u8, lut, HINT4V2_S16D16_TABLE)) return error.InvalidPleNgramQuant;
+        return .hint4v2_s16d16;
+    }
+    return error.InvalidPleNgramQuant;
 }
 
 fn parseQuantMode(obj: std.json.ObjectMap, fallback: AffineQuantMode) ParseError!AffineQuantMode {
@@ -654,6 +1029,8 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         }
     }
 
+    cfg.ple_ngram_quant = try parsePleNgramQuantValue(root.get("ple_ngram_quant") orelse text_obj.get("ple_ngram_quant"));
+
     if (getU32(text_obj, "indexer_n_heads") orelse getU32(root, "indexer_n_heads")) |v| cfg.qsa.n_heads = v;
     if (getU32(text_obj, "indexer_head_dim") orelse getU32(root, "indexer_head_dim")) |v| cfg.qsa.head_dim = v;
     if (getU32(text_obj, "indexer_budget") orelse getU32(root, "indexer_budget")) |v| cfg.qsa.budget = v;
@@ -687,39 +1064,173 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     // Detect pack format (`hint8`, `rdna`, `cuda`, or `oq4e`).
     const h4_val = root.get("hint4l_quant") orelse text_obj.get("hint4l_quant");
     const h8_val = root.get("hint8_quant") orelse text_obj.get("hint8_quant");
+    const hv2_val = root.get("hint_v2") orelse text_obj.get("hint_v2");
+    const h4v2_val = root.get("hint4_v2") orelse text_obj.get("hint4_v2");
     const has_gguf = root.get("gguf_quant") != null or text_obj.get("gguf_quant") != null or
         root.get("rdna") != null or text_obj.get("rdna") != null;
     const has_cuda = root.get("cuda") != null or text_obj.get("cuda") != null or
         root.get("basalt_nvfp4") != null or text_obj.get("basalt_nvfp4") != null;
-    if (h4_val != null or h8_val != null) {
-        cfg.pack_format = .hint8;
+    if (h4_val != null or h8_val != null or hv2_val != null) {
+        cfg.pack_format = if (has_cuda) .cuda else .hint8;
         cfg.hint8.enabled = true;
-        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.hint8);
+        cfg.gdn_state_f32 = gdnStateF32ForTrunk(if (has_cuda) .cuda else .hint8);
 
-        var parsed_ef: Hint8ExpertFormat = .unspecified;
+        var parsed_ef: ParsedExpertFormat = .{ .fmt = .unspecified };
+        var parsed_trunk_fmt_w: ?HintV2Width = null;
+        var h4_trunk_layout_str: ?[]const u8 = null;
+        var h4_expert_layout_str: ?[]const u8 = null;
+
         if (h4_val) |hv| {
             if (hv != .object) return error.InvalidExpertFormat;
             const ef_v = hv.object.get("expert_format") orelse return error.InvalidExpertFormat;
             parsed_ef = try parseExpertFormatValue(ef_v);
             if (getU32(hv.object, "block_size")) |bs| cfg.hint8.block_size = bs;
             if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
+
+            if (hv.object.get("trunk_format")) |tf_v| {
+                if (tf_v != .string) return error.InvalidHintV2Config;
+                if (isRetiredS4D4Id(tf_v.string)) return error.InvalidHintV2Config;
+                parsed_trunk_fmt_w = HintV2Width.parseFormatId(tf_v.string) orelse return error.InvalidHintV2Config;
+            }
+            if (hv.object.get("trunk_layout")) |tl_v| {
+                if (tl_v != .string) return error.InvalidTrunkLayout;
+                if (isRetiredS4D4Id(tl_v.string)) return error.InvalidHintV2Config;
+                if (isLegacyBlockMajorTrunkLayout(tl_v.string)) return error.InvalidTrunkLayout;
+                h4_trunk_layout_str = tl_v.string;
+                const lay_w = HintV2Width.parseTrunkLayoutId(tl_v.string) orelse return error.InvalidTrunkLayout;
+                if (parsed_trunk_fmt_w) |tfw| {
+                    if (tfw != lay_w) return error.InvalidTrunkLayout;
+                } else {
+                    parsed_trunk_fmt_w = lay_w;
+                }
+            }
+            if (hv.object.get("expert_layout")) |el_v| {
+                if (el_v != .string) return error.InvalidHintV2Config;
+                if (isRetiredS4D4Id(el_v.string)) return error.InvalidHintV2Config;
+                h4_expert_layout_str = el_v.string;
+                if (!std.mem.eql(u8, el_v.string, "L4G16-H256-B256F")) {
+                    if (parsed_ef.fmt == .hint4l_g16) return error.InvalidHintV2Config;
+                    if (HintV2Width.parseExpertLayoutId(el_v.string)) |ew| {
+                        if (parsed_ef.primary_width != null and
+                            (parsed_ef.primary_width.? != ew or parsed_ef.down_width.? != ew))
+                        {
+                            return error.InvalidHintV2Config;
+                        }
+                    } else if (parseMixedExpertLayoutId(el_v.string)) |mix| {
+                        if (parsed_ef.fmt != .hint_v2_mixed or
+                            parsed_ef.primary_width.? != mix.primary or
+                            parsed_ef.down_width.? != mix.down)
+                        {
+                            return error.InvalidHintV2Config;
+                        }
+                    } else {
+                        return error.InvalidHintV2Config;
+                    }
+                }
+            }
         }
         if (h8_val) |hv| {
             if (hv != .object) return error.InvalidExpertFormat;
             if (hv.object.get("expert_format")) |ef_v| {
                 const h8_ef = try parseExpertFormatValue(ef_v);
-                if (parsed_ef != .unspecified and parsed_ef != h8_ef) return error.InvalidExpertFormat;
+                if (parsed_ef.fmt != .unspecified and parsed_ef.fmt != h8_ef.fmt) return error.InvalidExpertFormat;
                 parsed_ef = h8_ef;
-            } else if (parsed_ef == .unspecified) {
-                parsed_ef = .hint8;
+            } else if (parsed_ef.fmt == .unspecified) {
+                parsed_ef = .{ .fmt = .hint8, .primary_width = .hint8, .down_width = .hint8 };
             }
             if (h4_val == null) {
                 if (getU32(hv.object, "block_size")) |bs| cfg.hint8.block_size = bs;
                 if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
             }
         }
-        cfg.hint8.expert_format = parsed_ef;
-        cfg.hint8.is_hint4l_experts = (parsed_ef == .hint4l_g16);
+
+        if (h4v2_val) |hv| {
+            const v4 = try validateHintV2Record(hv, false);
+            if (v4.width != .hint4) return error.InvalidHintV2Config;
+        }
+
+        if (hv2_val) |hv| {
+            if (hv != .object) return error.InvalidHintV2Config;
+            cfg.hint_v2.enabled = true;
+
+            if (hv.object.get("trunk")) |t_rec| {
+                if (t_rec != .object) return error.InvalidHintV2Config;
+                if (t_rec.object.get("down_proj") != null) return error.InvalidHintV2Config;
+                const tr = try validateHintV2Record(t_rec, true);
+                cfg.hint_v2.trunk_width = tr.width;
+                cfg.hint_v2.trunk_emit_as_hint8 = tr.emit_as_hint8;
+                const want_tf: HintV2Width = if (tr.emit_as_hint8) .hint8 else tr.width;
+                if (parsed_trunk_fmt_w) |tfw| {
+                    if (tfw != want_tf) return error.InvalidHintV2Config;
+                }
+                if (h4_trunk_layout_str) |tls| {
+                    if (!std.mem.eql(u8, tls, want_tf.trunkLayoutId())) return error.InvalidTrunkLayout;
+                }
+            }
+
+            if (hv.object.get("experts")) |e_rec| {
+                if (e_rec != .object) return error.InvalidHintV2Config;
+                const er = try validateHintV2Record(e_rec, false);
+                var down_w: HintV2Width = er.width;
+                if (e_rec.object.get("down_proj")) |d_rec| {
+                    const dr = try validateHintV2Record(d_rec, false);
+                    if (dr.width == er.width) return error.InvalidHintV2Config;
+                    // Cannot mix 2-bit (G8M5) with 3..6-bit (G16M8) in --down-bits.
+                    if ((er.width == .hint2) != (dr.width == .hint2)) return error.InvalidHintV2Config;
+                    down_w = dr.width;
+                }
+                cfg.hint_v2.expert_width = er.width;
+                cfg.hint_v2.expert_down_width = down_w;
+                cfg.hint_v2.experts_emit_as_hint8 = er.emit_as_hint8;
+
+                if (h4_val != null) {
+                    if (er.emit_as_hint8) {
+                        if (parsed_ef.fmt != .hint8) return error.InvalidHintV2Config;
+                    } else if (down_w != er.width) {
+                        if (parsed_ef.fmt != .hint_v2_mixed or
+                            parsed_ef.primary_width != er.width or
+                            parsed_ef.down_width != down_w)
+                        {
+                            return error.InvalidHintV2Config;
+                        }
+                    } else {
+                        if (parsed_ef.fmt != er.width.toExpertFormat()) return error.InvalidHintV2Config;
+                    }
+                    if (h4_expert_layout_str) |els| {
+                        if (er.emit_as_hint8) {
+                            if (!std.mem.eql(u8, els, "I8-H256-B256F")) return error.InvalidHintV2Config;
+                        } else if (down_w != er.width) {
+                            const mix = parseMixedExpertLayoutId(els) orelse return error.InvalidHintV2Config;
+                            if (mix.primary != er.width or mix.down != down_w) return error.InvalidHintV2Config;
+                        } else {
+                            if (!std.mem.eql(u8, els, er.width.expertLayoutId())) return error.InvalidHintV2Config;
+                        }
+                    }
+                } else {
+                    parsed_ef = if (er.emit_as_hint8)
+                        .{ .fmt = .hint8, .primary_width = .hint8, .down_width = .hint8 }
+                    else if (down_w != er.width)
+                        .{ .fmt = .hint_v2_mixed, .primary_width = er.width, .down_width = down_w }
+                    else
+                        .{ .fmt = er.width.toExpertFormat(), .primary_width = er.width, .down_width = er.width };
+                }
+            }
+        } else {
+            if (parsed_ef.fmt.isHintV2()) {
+                cfg.hint_v2.enabled = true;
+                cfg.hint_v2.expert_width = parsed_ef.primary_width;
+                cfg.hint_v2.expert_down_width = parsed_ef.down_width;
+            }
+            if (parsed_trunk_fmt_w) |tfw| {
+                if (tfw != .hint8) {
+                    cfg.hint_v2.enabled = true;
+                }
+                cfg.hint_v2.trunk_width = tfw;
+            }
+        }
+
+        cfg.hint8.expert_format = parsed_ef.fmt;
+        cfg.hint8.is_hint4l_experts = (parsed_ef.fmt == .hint4l_g16);
     } else if (has_gguf) {
         cfg.pack_format = .rdna;
         cfg.gdn_state_f32 = gdnStateF32ForTrunk(.rdna);
@@ -1010,4 +1521,127 @@ test "config (#98): expert_format and GDN state precision come from stated field
         error.InvalidExpertFormat,
         parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\"},\"hint8_quant\":{\"expert_format\":\"hint8\"}}"),
     );
+}
+
+test "config (#357): parses HINT2-HINT8 v2 canonical -RM-V2 trunk, mixed down_proj, PLE V2, and refuses legacy/s4d4" {
+    const testing = std.testing;
+    const base_text =
+        \\"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}
+    ;
+
+    // 1. Canonical HINT4-E2-P4 pack (HINT4 -RM-V2 trunk + HINT2 G8M5 experts + L4G16M8-B128F-V2 PLE).
+    const json_h4_e2 = "{" ++ base_text ++
+        \\,"hint4l_quant":{"trunk_format":"hint4v2-g16-m8","trunk_layout":"L4G16M8-H256-B256F-RM-V2",
+        \\"expert_format":"hint2v2-g8-m5","expert_layout":"L2G8M5-H256-B256F-V2","block_size":256,"hadamard":256}
+        \\,"hint_v2":{"trunk":{"bits":4,"format":"hint4v2-g16-m8","layout":"L4G16M8-H256-B256F-RM-V2",
+        \\"packing":"b256-plane","table":"halfbits-s384-o192-ns16-nd16-b13-d18-abs",
+        \\"k_scale_hex":"0x1.0f06b0p+14","k_shift_hex":"0x1.4a1c1ep+0"},
+        \\"experts":{"bits":2,"format":"hint2v2-g8-m5","layout":"L2G8M5-H256-B256F-V2",
+        \\"packing":"b256-plane","table":"halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs",
+        \\"k_scale_hex":"0x1.77b426p+15","k_shift_hex":"0x1.623c24p+2"}}
+        \\,"ple_ngram_quant":{"format":"L4G16M8-B128F-V2","lut":"halfbits-s384-o192-ns16-nd16-b13-d18-abs"}}
+    ;
+    const cfg_h4_e2 = try parseConfigJson(testing.allocator, json_h4_e2);
+    try testing.expect(cfg_h4_e2.hint_v2.enabled);
+    try testing.expectEqual(@as(?HintV2Width, .hint4), cfg_h4_e2.hint_v2.trunk_width);
+    try testing.expectEqual(@as(?HintV2Width, .hint2), cfg_h4_e2.hint_v2.expert_width);
+    try testing.expectEqual(@as(?HintV2Width, .hint2), cfg_h4_e2.hint_v2.effectiveExpertDownWidth());
+    try testing.expect(!cfg_h4_e2.hint_v2.isMixedExperts());
+    try testing.expectEqual(Hint8ExpertFormat.hint2_v2, cfg_h4_e2.hint8.expert_format);
+    try testing.expectEqual(PleNgramQuantFormat.hint4v2_s16d16, cfg_h4_e2.ple_ngram_quant);
+    try testing.expectEqual(@as(?u64, 76), cfg_h4_e2.ple_ngram_quant.expectedRowBytes());
+
+    // 2. Mixed --down-bits pack: HINT5 trunk + HINT3 gate_up + HINT5 down_proj.
+    const json_mixed = "{" ++ base_text ++
+        \\,"hint4l_quant":{"trunk_format":"hint5v2-g16-m8","trunk_layout":"L5G16M8-H256-B256F-RM-V2",
+        \\"expert_format":"hint3+down5v2-g16-m8","expert_layout":"L3+D5G16M8-H256-B256F-V2"}
+        \\,"hint_v2":{"trunk":{"bits":5,"format":"hint5v2-g16-m8","layout":"L5G16M8-H256-B256F-RM-V2",
+        \\"packing":"b256-plane","table":"halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs"},
+        \\"experts":{"bits":3,"format":"hint3v2-g16-m8","layout":"L3G16M8-H256-B256F-V2",
+        \\"packing":"b256-plane","table":"halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs",
+        \\"down_proj":{"bits":5,"format":"hint5v2-g16-m8","layout":"L5G16M8-H256-B256F-V2",
+        \\"packing":"b256-plane","table":"halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs"}}}}
+    ;
+    const cfg_mix = try parseConfigJson(testing.allocator, json_mixed);
+    try testing.expect(cfg_mix.hint_v2.isMixedExperts());
+    try testing.expectEqual(@as(?HintV2Width, .hint5), cfg_mix.hint_v2.trunk_width);
+    try testing.expectEqual(@as(?HintV2Width, .hint3), cfg_mix.hint_v2.expert_width);
+    try testing.expectEqual(@as(?HintV2Width, .hint5), cfg_mix.hint_v2.effectiveExpertDownWidth());
+    try testing.expectEqual(Hint8ExpertFormat.hint_v2_mixed, cfg_mix.hint8.expert_format);
+
+    // 3. Fail-closed: legacy block-major trunk layout IDs refused with error.InvalidTrunkLayout!
+    try testing.expectError(
+        error.InvalidTrunkLayout,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"hint4l_quant":{"trunk_format":"hint4v2-g16-m8","trunk_layout":"L4G16M8-H256-B256F-V2","expert_format":"hint4v2-g16-m8"}}
+        ),
+    );
+    try testing.expectError(
+        error.InvalidTrunkLayout,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"hint4l_quant":{"trunk_format":"hint2v2-g8-m5","trunk_layout":"L2G8M5-H256-B256F-V2","expert_format":"hint2v2-g8-m5"}}
+        ),
+    );
+    try testing.expectError(
+        error.InvalidTrunkLayout,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"hint4l_quant":{"trunk_format":"hint6v2-g16-m8","expert_format":"hint4v2-g16-m8"}
+            \\,"hint_v2":{"trunk":{"bits":6,"format":"hint6v2-g16-m8","layout":"L6G16M8-H256-B256F-V2",
+            \\"packing":"b256-plane","table":"halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs"}}}
+        ),
+    );
+
+    // 4. Fail-closed: retired `s4d4` IDs refused everywhere!
+    try testing.expectError(
+        error.InvalidHintV2Config,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"hint4l_quant":{"expert_format":"hint4v2-s4d4","trunk_format":"hint8"}}
+        ),
+    );
+    try testing.expectError(
+        error.InvalidHintV2Config,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"hint4l_quant":{"expert_format":"hint4v2-g16-m8","trunk_format":"hint8"}
+            \\,"hint_v2":{"experts":{"bits":4,"table":"halfbits-s4d4-abs"}}}
+        ),
+    );
+    try testing.expectError(
+        error.InvalidPleNgramQuant,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"ple_ngram_quant":{"format":"L4G16M8-B128F-S4D4","lut":"halfbits-s4d4-abs"}}
+        ),
+    );
+
+    // 5. Fail-closed: non-canonical `-w4` table name, mixing 2-bit with 3..6-bit in --down-bits, duplicate down_bits.
+    try testing.expectError(
+        error.InvalidHintV2Config,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"hint4l_quant":{"expert_format":"hint4v2-g16-m8"}
+            \\,"hint_v2":{"experts":{"bits":4,"table":"halfbits-w4-s384-o192-ns16-nd16-b13-d18-abs"}}}
+        ),
+    );
+    try testing.expectError(
+        error.InvalidExpertFormat,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"hint4l_quant":{"expert_format":"hint2+down4v2-g16-m8"}}
+        ),
+    );
+    try testing.expectError(
+        error.InvalidHintV2Config,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++
+            \\,"hint4l_quant":{"expert_format":"hint4v2-g16-m8"}
+            \\,"hint_v2":{"experts":{"bits":4,"table":"halfbits-s384-o192-ns16-nd16-b13-d18-abs",
+            \\"down_proj":{"bits":4,"table":"halfbits-s384-o192-ns16-nd16-b13-d18-abs"}}}}
+        ),
+    );
+
+    // 6. Width byte-accounting invariants (`hint-v2.md` table).
+    try testing.expectEqual(@as(u32, 88), HintV2Width.hint2.bytesPerBlock());
+    try testing.expectEqual(@as(u32, 116), HintV2Width.hint3.bytesPerBlock());
+    try testing.expectEqual(@as(u32, 148), HintV2Width.hint4.bytesPerBlock());
+    try testing.expectEqual(@as(u32, 180), HintV2Width.hint5.bytesPerBlock());
+    try testing.expectEqual(@as(u32, 212), HintV2Width.hint6.bytesPerBlock());
+    try testing.expectEqual(@as(u32, 260), HintV2Width.hint8.bytesPerBlock());
 }

@@ -248,7 +248,7 @@ test "routes/cuda: validates SM120 .basalt NVFP4 route, kernel-group catalog, an
     try testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
     try testing.expectEqual(@as(u32, 30), sum.gdn_layers);
     try testing.expectEqual(@as(usize, 6), sum.turbonax_groups.len);
-    try testing.expectEqual(@as(usize, 13), sum.qwen4_model_graphs.len);
+    try testing.expectEqual(@as(usize, 16), sum.qwen4_model_graphs.len);
 
     const dec_gdn = qwen4.routes.layerPlanForRoute(.cuda, cfg, 1, false);
     try testing.expect(dec_gdn.has_ple);

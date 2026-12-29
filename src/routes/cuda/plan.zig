@@ -64,7 +64,79 @@ pub const QWEN4_CUDA_GRAPHS = [_][]const u8{
     "cuda_mtp_q8_0_batched_prefill",
     "cuda_mtp_q2_0_decode_draft",
     "cuda_async_window_commit",
+    "cuda_hint_v2_dense_decode_prefill",
+    "cuda_hint_v2_moe_decode_prefill",
+    "cuda_hint_v2_ple_gather",
 };
+
+/// Canonical 6-pack HINT2–HINT8 v2 release matrix (`quicksilver-ai/qwen4#357`).
+pub const CanonicalHintV2Pack = enum {
+    hint8_e6_p4,
+    hint8_e5_p4,
+    hint8_e4_p4,
+    hint6_e4_p4,
+    hint5_e3_p4,
+    hint4_e2_p4,
+
+    pub fn name(self: CanonicalHintV2Pack) []const u8 {
+        return switch (self) {
+            .hint8_e6_p4 => "HINT8-E6-P4",
+            .hint8_e5_p4 => "HINT8-E5-P4",
+            .hint8_e4_p4 => "HINT8-E4-P4",
+            .hint6_e4_p4 => "HINT6-E4-P4",
+            .hint5_e3_p4 => "HINT5-E3-P4",
+            .hint4_e2_p4 => "HINT4-E2-P4",
+        };
+    }
+
+    pub fn spec(self: CanonicalHintV2Pack) HintV2PackSpec {
+        return switch (self) {
+            .hint8_e6_p4 => .{ .trunk_width = .hint8, .expert_gate_up_width = .hint6, .expert_down_width = .hint6 },
+            .hint8_e5_p4 => .{ .trunk_width = .hint8, .expert_gate_up_width = .hint5, .expert_down_width = .hint5 },
+            .hint8_e4_p4 => .{ .trunk_width = .hint8, .expert_gate_up_width = .hint4, .expert_down_width = .hint4 },
+            .hint6_e4_p4 => .{ .trunk_width = .hint6, .expert_gate_up_width = .hint4, .expert_down_width = .hint4 },
+            .hint5_e3_p4 => .{ .trunk_width = .hint5, .expert_gate_up_width = .hint3, .expert_down_width = .hint3 },
+            .hint4_e2_p4 => .{ .trunk_width = .hint4, .expert_gate_up_width = .hint2, .expert_down_width = .hint2 },
+        };
+    }
+};
+
+/// Width specification for a HINT2–HINT8 CUDA pack (supports uniform & mixed `--down-bits`).
+pub const HintV2PackSpec = struct {
+    trunk_width: config.HintV2Width,
+    expert_gate_up_width: config.HintV2Width,
+    expert_down_width: config.HintV2Width,
+    ple_format: config.PleNgramQuantFormat = .hint4v2_s16d16,
+
+    pub fn fromConfig(cfg: config.Config) HintV2PackSpec {
+        const trunk_w = cfg.hint_v2.trunk_width orelse .hint8;
+        const exp_w = cfg.hint_v2.expert_width orelse .hint8;
+        const down_w = cfg.hint_v2.effectiveExpertDownWidth() orelse exp_w;
+        const ple_f = if (cfg.ple_ngram_quant != .unspecified) cfg.ple_ngram_quant else .hint4v2_s16d16;
+        return .{
+            .trunk_width = trunk_w,
+            .expert_gate_up_width = exp_w,
+            .expert_down_width = down_w,
+            .ple_format = ple_f,
+        };
+    }
+
+    /// Bytes per single routed expert (`gate_up_proj [2*I_moe, H]` + `down_proj [H, I_moe]`).
+    /// For Qwen4-35B-A3B (`H=2048, I_moe=512`), every tensor slice is an exact 16 KiB page multiple.
+    pub fn bytesPerRoutedExpert(self: HintV2PackSpec, hidden_size: u32, moe_inter: u32) u64 {
+        const gate_up_blocks: u64 = (@as(u64, moe_inter) * 2) * (@as(u64, hidden_size) / 256);
+        const down_blocks: u64 = @as(u64, hidden_size) * (@as(u64, moe_inter) / 256);
+        return gate_up_blocks * @as(u64, self.expert_gate_up_width.bytesPerBlock()) +
+            down_blocks * @as(u64, self.expert_down_width.bytesPerBlock());
+    }
+};
+
+/// Total published Qwen4-35B-A3B PLE n-gram rows across all 16 heads (`11_520_258_048 / 72`).
+pub const PLE_PUBLISHED_TOTAL_ROWS: u64 = 160_003_584;
+
+/// Total 256-weight blocks across Qwen4-35B-A3B quantized 2-D trunk + shared-expert linears
+/// (30 GDN layers x 131,072 + 10 QSA layers x 106,496 + 40 shared experts x 12,288).
+pub const QWEN4_TRUNK_2D_BLOCKS: u64 = 5_488_640;
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
@@ -227,6 +299,87 @@ pub fn buildMemoryPlanWithResidentExperts(
     return plan;
 }
 
+/// Upfront VRAM + Host RSS memory breakdown for all HINT2–HINT8 v2 CUDA packs
+/// (`HINT8-E6-P4`, `HINT8-E5-P4`, `HINT8-E4-P4`, `HINT6-E4-P4`, `HINT5-E3-P4`, `HINT4-E2-P4`,
+/// and custom/mixed `--down-bits` compositions).
+pub fn computeCudaHintV2MemoryBreakdown(
+    cfg: config.Config,
+    pack: HintV2PackSpec,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+) CudaMemoryBreakdown {
+    const base = computeCudaMemoryBreakdown(cfg, context_window, max_concurrent, include_mtp);
+
+    const per_expert_bytes = pack.bytesPerRoutedExpert(cfg.hidden_size, cfg.moe_intermediate_size);
+    const experts_bytes: u64 = @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts) * per_expert_bytes;
+    const trunk_quant_bytes: u64 = QWEN4_TRUNK_2D_BLOCKS * @as(u64, pack.trunk_width.bytesPerBlock());
+    const trunk_fixed_bytes: u64 = 130_175_488 + 509_552_640 + 353_740_800;
+    const emb_hot_bytes: u64 = @as(u64, EMB_HOT_ROWS) * ((@as(u64, cfg.hidden_size) / 32) * 34);
+    const weights_vram = alignUp(experts_bytes + trunk_quant_bytes + trunk_fixed_bytes + emb_hot_bytes, 4096);
+    const fixed_weights_vram = alignUp(trunk_quant_bytes + trunk_fixed_bytes + emb_hot_bytes, 4096);
+    const min_expert_stream_vram = alignUp(@as(u64, cfg.num_experts) * per_expert_bytes, 4096);
+    const fixed_non_expert_vram = fixed_weights_vram + base.slot_state_vram_bytes +
+        base.decode_scratch_vram_bytes + base.prefill_scratch_vram_bytes + base.mtp_vram_bytes;
+
+    const ple_row_bytes: u64 = pack.ple_format.expectedRowBytes() orelse 76;
+    const ple_host: u64 = if (cfg.has_ple) alignUp(PLE_PUBLISHED_TOTAL_ROWS * ple_row_bytes, 4096) else 0;
+
+    return .{
+        .weights_vram_bytes = weights_vram,
+        .fixed_weights_vram_bytes = fixed_weights_vram,
+        .min_expert_stream_vram_bytes = min_expert_stream_vram,
+        .per_slot_vram_bytes = base.per_slot_vram_bytes,
+        .slot_state_vram_bytes = base.slot_state_vram_bytes,
+        .decode_scratch_vram_bytes = base.decode_scratch_vram_bytes,
+        .prefill_scratch_vram_bytes = base.prefill_scratch_vram_bytes,
+        .mtp_vram_bytes = base.mtp_vram_bytes,
+        .host_pinned_emb_bytes = base.host_pinned_emb_bytes,
+        .host_ple_mmap_bytes = ple_host,
+        .total_vram_bytes = weights_vram + base.slot_state_vram_bytes + base.decode_scratch_vram_bytes +
+            base.prefill_scratch_vram_bytes + base.mtp_vram_bytes,
+        .min_streamable_vram_bytes = fixed_non_expert_vram + min_expert_stream_vram,
+        .total_host_bytes = base.host_pinned_emb_bytes + ple_host,
+    };
+}
+
+pub fn buildHintV2MemoryPlan(
+    cfg: config.Config,
+    pack: HintV2PackSpec,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+) memory_plan.Error!memory_plan.MemoryPlan {
+    return buildHintV2MemoryPlanWithResidentExperts(cfg, pack, context_window, max_concurrent, include_mtp, null);
+}
+
+pub fn buildHintV2MemoryPlanWithResidentExperts(
+    cfg: config.Config,
+    pack: HintV2PackSpec,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    resident_experts_opt: ?u64,
+) memory_plan.Error!memory_plan.MemoryPlan {
+    if (max_concurrent == 0 or max_concurrent > MAX_CONCURRENT_SLOTS) {
+        return error.SizeOverflow;
+    }
+    const bd = computeCudaHintV2MemoryBreakdown(cfg, pack, context_window, max_concurrent, include_mtp);
+    const total_experts: u64 = @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts);
+    const per_expert_bytes = pack.bytesPerRoutedExpert(cfg.hidden_size, cfg.moe_intermediate_size);
+    const weights_vram: u64 = if (resident_experts_opt) |res| blk: {
+        const clamped = @min(res, total_experts);
+        break :blk alignUp(bd.fixed_weights_vram_bytes + clamped * per_expert_bytes, 4096);
+    } else bd.weights_vram_bytes;
+    var plan = try memory_plan.MemoryPlan.init(4096, false);
+    try plan.add(.weights, weights_vram);
+    try plan.add(.slot_state, bd.slot_state_vram_bytes);
+    try plan.add(.scratch, bd.decode_scratch_vram_bytes + bd.prefill_scratch_vram_bytes);
+    try plan.add(.drafter, bd.mtp_vram_bytes);
+    try plan.add(.staging, bd.host_pinned_emb_bytes + bd.host_ple_mmap_bytes);
+    return plan;
+}
+
 pub fn buildMemoryPlan(
     cfg: config.Config,
     context_window: u32,
@@ -345,4 +498,79 @@ test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, binds SM120 graphs, a
     var wrong_layers = cfg;
     wrong_layers.num_hidden_layers = 32;
     try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(wrong_layers));
+}
+
+test "routes/cuda (#357): HINT2-HINT8 6-pack VRAM + host RSS planner, SSD 16 KiB expert alignment, and mixed --down-bits" {
+    const cfg = config.Config{
+        .model_type = "qwen4_moe",
+        .pack_format = .cuda,
+        .vocab_size = SUPPORTED_VOCAB_SIZE,
+        .hidden_size = SUPPORTED_HIDDEN_SIZE,
+        .num_hidden_layers = SUPPORTED_NUM_LAYERS,
+        .num_attention_heads = SUPPORTED_Q_HEADS,
+        .num_key_value_heads = SUPPORTED_KV_HEADS,
+        .head_dim = SUPPORTED_HEAD_DIM,
+        .full_attention_interval = 4,
+        .has_ple = true,
+        .num_experts = SUPPORTED_MOE_EXPERTS,
+        .num_experts_per_tok = SUPPORTED_MOE_TOPK,
+        .moe_intermediate_size = SUPPORTED_MOE_INTER,
+        .shared_expert_intermediate_size = SUPPORTED_SHARED_INTER,
+    };
+
+    const packs = [_]CanonicalHintV2Pack{
+        .hint8_e6_p4,
+        .hint8_e5_p4,
+        .hint8_e4_p4,
+        .hint6_e4_p4,
+        .hint5_e3_p4,
+        .hint4_e2_p4,
+    };
+
+    var prev_vram: u64 = std.math.maxInt(u64);
+    for (packs) |p| {
+        const sp = p.spec();
+        // Every routed expert blob must be an exact 16 KiB Apple/NVMe page multiple (`hint-v2.md`).
+        const exp_bytes = sp.bytesPerRoutedExpert(cfg.hidden_size, cfg.moe_intermediate_size);
+        try std.testing.expectEqual(@as(u64, 0), exp_bytes % 16384);
+
+        const bd = computeCudaHintV2MemoryBreakdown(cfg, sp, 32768, 1, true);
+        // Strictly monotonically decreasing VRAM from HINT8-E6-P4 down to HINT4-E2-P4.
+        try std.testing.expect(bd.total_vram_bytes < prev_vram);
+        prev_vram = bd.total_vram_bytes;
+
+        // Host RSS holds 76 B/row L4G16M8-B128F-V2 PLE (~11.33 GiB) + 515 MiB pinned Q8_0 embeddings.
+        try std.testing.expect(bd.host_ple_mmap_bytes > (11 << 30));
+        try std.testing.expect(bd.host_ple_mmap_bytes < (12 << 30));
+        try std.testing.expect(bd.total_host_bytes > (11 << 30));
+
+        const plan = try buildHintV2MemoryPlan(cfg, sp, 32768, 1, true);
+        try std.testing.expectEqual(bd.total_vram_bytes, plan.loadBytes());
+    }
+
+    // Concrete VRAM envelopes at B=1 @ 32K + MTP:
+    // - HINT8-E6-P4 (~28.8 GiB) fits on 32 GiB RTX 5090 / 96 GiB PRO 6000 / 128 GiB GB10.
+    // - HINT8-E4-P4 (~20.8 GiB) fits on 24–32 GiB GPUs.
+    // - HINT5-E3-P4 (~16.5 GiB) fits comfortably on 24 GiB GPUs.
+    // - HINT4-E2-P4 (~12.7 GiB) fits cleanly inside a 16 GiB GPU!
+    const bd_e6 = computeCudaHintV2MemoryBreakdown(cfg, CanonicalHintV2Pack.hint8_e6_p4.spec(), 32768, 1, true);
+    const bd_e4 = computeCudaHintV2MemoryBreakdown(cfg, CanonicalHintV2Pack.hint8_e4_p4.spec(), 32768, 1, true);
+    const bd_e3 = computeCudaHintV2MemoryBreakdown(cfg, CanonicalHintV2Pack.hint5_e3_p4.spec(), 32768, 1, true);
+    const bd_e2 = computeCudaHintV2MemoryBreakdown(cfg, CanonicalHintV2Pack.hint4_e2_p4.spec(), 32768, 1, true);
+    try std.testing.expect(bd_e6.total_vram_bytes < (31 << 30));
+    try std.testing.expect(bd_e4.total_vram_bytes < (22 << 30));
+    try std.testing.expect(bd_e3.total_vram_bytes < (18 << 30));
+    try std.testing.expect(bd_e2.total_vram_bytes < (14 << 30));
+
+    // Mixed --down-bits (`HINT5` trunk + `HINT3` gate_up + `HINT5` down_proj) lies strictly
+    // between uniform `HINT5-E3-P4` and `HINT5` trunk + `HINT5` experts.
+    const mixed_sp: HintV2PackSpec = .{
+        .trunk_width = .hint5,
+        .expert_gate_up_width = .hint3,
+        .expert_down_width = .hint5,
+    };
+    const bd_mix = computeCudaHintV2MemoryBreakdown(cfg, mixed_sp, 32768, 1, true);
+    const bd_e5 = computeCudaHintV2MemoryBreakdown(cfg, CanonicalHintV2Pack.hint8_e5_p4.spec(), 32768, 1, true);
+    try std.testing.expect(bd_mix.total_vram_bytes > bd_e3.total_vram_bytes);
+    try std.testing.expect(bd_mix.total_vram_bytes < bd_e5.total_vram_bytes);
 }
