@@ -79,6 +79,13 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
     },
     .{
+        .name = "prompt_reuse",
+        .kind = .boolean,
+        .default_json = "true",
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Keep the last conversation, so that its next turn reads only the new text. The first answer is the same as with false; a later one can differ slightly, by rounding.",
+    },
+    .{
         .name = "prefill_precision",
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(PrefillPrecision.auto)}),
@@ -298,6 +305,8 @@ pub const EngineOptions = struct {
     /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
     /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
     draft_model: ?[]u8 = null,
+    /// Keep the last conversation for its next turn (#80). False also gives its memory back.
+    prompt_reuse: bool = true,
     /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
     /// Owned by `allocator` when non-null; release with `deinit`.
     prompt_logits_dump: ?[]u8 = null,
@@ -327,6 +336,7 @@ pub const ParseError = error{
     InvalidPromptLogitsDumpValue,
     InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
+    InvalidPromptReuseValue,
     InvalidPrefillPrecisionValue,
     InvalidKvCacheValue,
     InvalidDecodePrecisionValue,
@@ -358,6 +368,12 @@ pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     const raw = requested orelse DEFAULT_PREFILL_CHUNK;
     const ctx = @max(context_window, 1);
     return @min(raw, ctx);
+}
+
+/// Prompt rows from `pos` to the end of its chunk. Chunks end at multiples of `chunk`, also for a prompt that
+/// is not read from its start, so that it has the steps of one that is.
+pub fn rowsInChunk(pos: u32, chunk: u32) u32 {
+    return chunk - pos % chunk;
 }
 
 /// Resolves an optional `draft_model` option string against `model_dir`.
@@ -417,6 +433,7 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "ple_cache_mb")) return error.InvalidPleCacheMbValue;
             if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
             if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
+            if (std.mem.eql(u8, bad_key, "prompt_reuse")) return error.InvalidPromptReuseValue;
             if (std.mem.eql(u8, bad_key, "copy_trace")) return error.InvalidCopyTraceValue;
             return error.UnknownOptionKey;
         },
@@ -461,6 +478,8 @@ pub fn parseOptionsJsonWithDiag(
             if (dm_trim.len > 0) {
                 opts.draft_model = try allocator.dupe(u8, dm_trim);
             }
+        } else if (std.mem.eql(u8, k, "prompt_reuse")) {
+            opts.prompt_reuse = v.bool;
         } else if (std.mem.eql(u8, k, "prompt_logits_dump")) {
             if (v.string.len == 0) {
                 setDiagForKey(diag, k, "engine option \"prompt_logits_dump\" must be a non-empty path string", .{});
@@ -696,6 +715,11 @@ test "route: ENGINE_OPTIONS passes checkOptionSpecs and parseOptionsJsonWithDiag
     try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prompt_logits_dump\":\"\"}", &diag));
     try testing.expectEqualStrings("prompt_logits_dump", diag.key());
     try testing.expect(std.mem.indexOf(u8, diag.message(), "non-empty") != null);
+
+    try testing.expect((try parseOptionsJson(testing.allocator, "{}")).prompt_reuse);
+    try testing.expect(!(try parseOptionsJson(testing.allocator, "{\"prompt_reuse\":false}")).prompt_reuse);
+    try testing.expectError(error.InvalidPromptReuseValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prompt_reuse\":\"no\"}", &diag));
+    try testing.expectEqualStrings("prompt_reuse", diag.key());
 
     // Route-scoped option (`draft_model` applies_to=["hint8"]) with a valid path value is accepted
     // regardless of `route` pin (`oq4e`).

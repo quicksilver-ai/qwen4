@@ -1650,12 +1650,12 @@ pub const Qwen4EngineRuntime = struct {
             emitFinished(req.sink, req.id, .failed, &stats, alloc_v);
             return;
         }
-        var slot_open = true;
         var keep_slot_cache = false;
-        defer if (slot_open) {
+        // Runs after every finish event below, so that the caller does not wait for the reset of the slot.
+        defer {
             const keep: u32 = if (keep_slot_cache and eff_cache.keep) 1 else 0;
             vtable_mod.vtable.free_slot.?(self.model_handle, seq, keep, eff_cache.key);
-        };
+        }
         if (req.prompt_logprobs and cached != 0) {
             emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "prompt_logprobs requires uncached prefill"));
             return;
@@ -1695,7 +1695,7 @@ pub const Qwen4EngineRuntime = struct {
             vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
         else
             null;
-        const df2_win: usize = vtable_mod.dflash2SlidingWindow(self.model_handle);
+        const df2_win: usize = vtable_mod.dflash2KeepRows(self.model_handle, slot);
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, use_spec);
         vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, use_spec and spec_drafter_kind == .mtp);
 
@@ -1711,7 +1711,6 @@ pub const Qwen4EngineRuntime = struct {
         var last_logits: ?[]const f32 = null;
         var last_logits_buf: ?[]f32 = null;
         defer if (last_logits_buf) |b| self.allocator.free(b);
-        if (pos >= req.prompt.len) pos = if (req.prompt.len > 0) req.prompt.len - 1 else 0;
 
         if (dump_active) {
             const vocab_u: usize = @intCast(self.model_info.vocab_size);
@@ -1814,7 +1813,7 @@ pub const Qwen4EngineRuntime = struct {
                     emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
                     return;
                 }
-                const end = @min(pos + chunk_sz, req.prompt.len);
+                const end = @min(pos + route_mod.rowsInChunk(@intCast(pos), @intCast(chunk_sz)), req.prompt.len);
                 const is_last = (end == req.prompt.len);
                 const rem_after_chunk = req.prompt.len - end;
                 if (use_spec and df2_win > 0) {
@@ -1867,16 +1866,12 @@ pub const Qwen4EngineRuntime = struct {
         if (req.sink.event(req.sink.ctx, req.id, &pf_ev) == .stop) {
             const rsn: Reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
             keep_slot_cache = (rsn == .stop);
-            slot_open = false;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and eff_cache.keep) 1 else 0, eff_cache.key);
             emitFinished(req.sink, req.id, rsn, &stats, Verdict.ok);
             return;
         }
 
         if (req.max_tokens == 0) {
             keep_slot_cache = true;
-            slot_open = false;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (eff_cache.keep) 1 else 0, eff_cache.key);
             emitFinished(req.sink, req.id, .length, &stats, Verdict.ok);
             return;
         }
@@ -3318,8 +3313,6 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         keep_slot_cache = (finish_reason == .stop or finish_reason == .length);
-        slot_open = false;
-        vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and eff_cache.keep) 1 else 0, eff_cache.key);
         emitFinished(req.sink, req.id, finish_reason, &stats, Verdict.ok);
     }
 
@@ -3484,6 +3477,13 @@ fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
 }
 
+/// The model of an open engine, for a test that reads its state in an event of a running request.
+pub fn modelForTest(e: *anyopaque) ?*anyopaque {
+    const rt = EngineHandles.acquireLive(e) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    return rt.model_handle;
+}
+
 /// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
 pub fn mtpChainedScratchStatsForTest(e: *anyopaque) ?vtable_mod.MtpChainedScratchStats {
     const rt = EngineHandles.acquireLive(e) orelse return null;
@@ -3528,6 +3528,19 @@ fn cReportJson(e: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callcon
     return 0;
 }
 
+/// Frees the copy of the last conversation (#80). While a request runs it frees nothing and returns 0,
+/// because that request may use the copy. 0 can also mean that there was nothing to free. So after a 0, a host
+/// that needs the memory asks again when `status` shows no running request.
+fn cTrim(e: *anyopaque, _: u64) callconv(.c) u64 {
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    // The worker takes a request only under this lock.
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    if (rt.running_req != null) return 0;
+    return vtable_mod.trimLastTurn(rt.model_handle);
+}
+
 pub fn makeQwen4EngineTable() Engine {
     return .{
         .size = @sizeOf(Engine),
@@ -3542,7 +3555,7 @@ pub fn makeQwen4EngineTable() Engine {
         .status = cStatus,
         .memory = cMemory,
         .report_json = cReportJson,
-        .trim = null,
+        .trim = cTrim,
         .media_rows = null,
         .embed = null,
         .decide = null,

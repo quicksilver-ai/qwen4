@@ -791,6 +791,45 @@ fn allocObservePairScratch(
     };
 }
 
+/// The index keys that are not pooled yet after a row in the middle of a prompt step. They can lie in two passes.
+const RawKeyTap = struct {
+    /// The positions `first..end`, one row of `dst` each.
+    first: u32,
+    end: u32,
+    dst: qs.Tensor,
+
+    /// Copies the rows of a pass whose keys `keys` start at `pos`.
+    fn encode(self: RawKeyTap, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, keys: qs.Tensor, pos: u32, rows: u32) MtpError!void {
+        const lo = @max(self.first, pos);
+        const hi = @min(self.end, pos + rows);
+        if (lo >= hi) return;
+        const width = self.dst.shape[1];
+        const row_bytes = @as(usize, @intCast(width)) * 2;
+        const dims = [_]i32{ @intCast(hi - lo), width };
+        try qs_ops.ops.copyStrided(dev, cache, enc, try viewAs(try keys.advanceBytes((lo - pos) * row_bytes), &dims, .bfloat16), try viewAs(try self.dst.advanceBytes((lo - self.first) * row_bytes), &dims, .bfloat16));
+    }
+};
+
+/// The cursor that the drafter would have if the step ended after `tap.row` rows, and the keys that it needs then.
+/// `cur` is the cursor before the first pair, which is at `first_pos`.
+fn tapObserve(tap: *forward_dataflow.StateTap, cur: spec_decode.MtpCursorState, first_pos: u32, pos_offset: u32, ratio: u32) MtpError!RawKeyTap {
+    const end = pos_offset + tap.row;
+    const pairs = end - first_pos;
+    const keys = cur.qsa_tail_len + pairs;
+    const open = keys % ratio;
+    if (open > pairs) return error.InvalidShape;
+    var at = cur;
+    if (at.head_seq_offset == 0 and at.head_pos_base < 0) at.head_pos_base = @intCast(first_pos);
+    at.head_seq_offset += pairs;
+    at.qsa_nb_cached += keys / ratio;
+    at.qsa_tail_len = open;
+    at.last_pos = end - 1;
+    at.has_last_stream = true;
+    at.draft_k0_valid = false;
+    tap.mtp_cursor = at;
+    return .{ .first = end - open, .end = end, .dst = tap.mtp_tail orelse return error.InvalidShape };
+}
+
 /// Makes ZERO CPU writes into `scratch` (all host-staged inputs come from `tok_ids_host`, `offs_host`,
 /// `ones_lr_host`, `two_s_host` outside any overlaid/rewound `ScratchCursor`).
 pub fn encodeMtpObservePairs(
@@ -809,6 +848,7 @@ pub fn encodeMtpObservePairs(
     offs_host: ?qs.Tensor,
     ones_lr_host: ?qs.Tensor,
     two_s_host: ?qs.Tensor,
+    raw_keys: ?RawKeyTap,
 ) MtpError!void {
     if (tok_ids_host.shape[0] <= 0) return;
     const s_i32: i32 = tok_ids_host.shape[0];
@@ -882,6 +922,7 @@ pub fn encodeMtpObservePairs(
     // reads already-synced `qsa_k` and writes `(qsa_k_pool, qsa_k_raw_tail)` — disjoint buffers, so
     // no barrier is needed between them (#67 item 4).
     try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, obs.k_rot, obs.v_bhsd, mtp_st.k_cache, mtp_st.v_cache, cur.head_seq_offset);
+    if (raw_keys) |keys| try keys.encode(dev, pcache.raw, enc, obs.qsa_k, abs_pos_offset, s_u32);
 
     try encodeQsaAppendRawKeysWithScratch(
         dev,
@@ -922,6 +963,7 @@ pub fn encodeObserveTrunk(
     h_stream: qs.Tensor, // [m, hc * h] bf16
     tokens: []const u32,
     pos_offset: u32,
+    tap_opt: ?*forward_dataflow.StateTap,
 ) MtpError!spec_decode.MtpCursorState {
     var cur = mtp_st.cursorState();
     if (tokens.len == 0) return cur;
@@ -944,12 +986,17 @@ pub fn encodeObserveTrunk(
     _ = active_route;
     const max_obs_chunk: usize = mtp_st.observe_rows;
     var qsa_offs_cursor: usize = 0;
-    if (pos_offset > 0 and cur.has_last_stream and cur.last_pos + 1 == pos_offset) {
+    const continues = pos_offset > 0 and cur.has_last_stream and cur.last_pos + 1 == pos_offset;
+    const raw_keys: ?RawKeyTap = if (tap_opt) |tap|
+        try tapObserve(tap, if (continues) cur else .{}, if (continues) pos_offset else pos_offset + 1, pos_offset, ratio)
+    else
+        null;
+    if (continues) {
         if (m_u32 == 1) {
             const t_view = try viewAs(host.tok_ids, &.{1}, .int32);
             const nb_before = cur.qsa_nb_cached;
             const offs_sl = try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32);
-            try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, mtp_st.last_stream, t_view, pos_offset, offs_sl, host.ones_lr, host.two_s);
+            try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, mtp_st.last_stream, t_view, pos_offset, offs_sl, host.ones_lr, host.two_s, null);
             qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
         } else {
             // Pair 0 uses `mtp_st.last_stream` + `tokens[0]`; pairs 1..m-1 use `h_stream[0..m-1]` + `tokens[1..m]`.
@@ -957,7 +1004,7 @@ pub fn encodeObserveTrunk(
                 const t0_view = try viewAs(host.tok_ids, &.{1}, .int32);
                 const nb_before = cur.qsa_nb_cached;
                 const offs_sl = try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32);
-                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, mtp_st.last_stream, t0_view, pos_offset, offs_sl, host.ones_lr, host.two_s);
+                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, mtp_st.last_stream, t0_view, pos_offset, offs_sl, host.ones_lr, host.two_s, raw_keys);
                 qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
                 enc.memoryBarrierBuffers();
                 scratch.rewind(obs_mark);
@@ -975,7 +1022,7 @@ pub fn encodeObserveTrunk(
                 else
                     null;
                 const nb_before = cur.qsa_nb_cached;
-                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, h_sl, t_sl, pos_offset + 1 + @as(u32, @intCast(ci)), offs_sl, host.ones_lr, host.two_s);
+                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, h_sl, t_sl, pos_offset + 1 + @as(u32, @intCast(ci)), offs_sl, host.ones_lr, host.two_s, raw_keys);
                 qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
                 enc.memoryBarrierBuffers();
                 scratch.rewind(obs_mark);
@@ -998,7 +1045,7 @@ pub fn encodeObserveTrunk(
                 else
                     null;
                 const nb_before = cur.qsa_nb_cached;
-                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, h_sl, t_sl, pos_offset + 1 + @as(u32, @intCast(ci)), offs_sl, host.ones_lr, host.two_s);
+                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, h_sl, t_sl, pos_offset + 1 + @as(u32, @intCast(ci)), offs_sl, host.ones_lr, host.two_s, raw_keys);
                 qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
                 enc.memoryBarrierBuffers();
                 scratch.rewind(obs_mark);
@@ -1009,9 +1056,13 @@ pub fn encodeObserveTrunk(
         }
     }
 
-    const last_off_b: usize = @as(usize, m_u32 - 1) * @as(usize, @intCast(kh)) * 2;
-    const last_row = try viewAs(try h_stream.advanceBytes(last_off_b), &.{ 1, kh }, .bfloat16);
+    const row_b: usize = @as(usize, @intCast(kh)) * 2;
+    const last_row = try viewAs(try h_stream.advanceBytes((m_u32 - 1) * row_b), &.{ 1, kh }, .bfloat16);
     try qs_ops.ops.copyStrided(dev, pcache.raw, enc, last_row, mtp_st.last_stream);
+    if (tap_opt) |tap| {
+        const tap_row = try viewAs(try h_stream.advanceBytes((tap.row - 1) * row_b), &.{ 1, kh }, .bfloat16);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, tap_row, tap.mtp_last_stream orelse return error.InvalidShape);
+    }
     enc.memoryBarrierBuffers();
     cur.last_pos = pos_offset + m_u32 - 1;
     cur.has_last_stream = true;
@@ -2486,6 +2537,7 @@ pub fn encodeMtpCommit(
             try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32),
             host.ones_lr,
             host.two_s,
+            null,
         );
         qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
     }
@@ -2516,6 +2568,7 @@ pub fn encodeMtpCommit(
             try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{@intCast(@max(max_new_b, 1))}, .int32),
             host.ones_lr,
             host.two_s,
+            null,
         );
         enc.memoryBarrierBuffers();
     }
@@ -3166,7 +3219,7 @@ test "drafter_mtp: encodeObserveTrunk and encodeMtpCommit never mutate MtpSlotSt
     const mtp_st_ro: *const spec_decode.MtpSlotState = &mtp_st;
     try testing.expectError(
         error.ArenaOutOfMemory,
-        encodeObserveTrunk(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, .hint8, mtp_st_ro, h_stream, &toks, 0),
+        encodeObserveTrunk(dev, fc_dispatch.FcCache.runtimeOnly(&pcache), &enc, &sc_cur, host, &weights, &mtp_w, cfg, .hint8, mtp_st_ro, h_stream, &toks, 0, null),
     );
     try testing.expectEqual(before, mtp_st.cursorState());
 
