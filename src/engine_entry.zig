@@ -3692,7 +3692,8 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const route_opt = schema.find("route") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, route_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", route_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 4), route_opt.choices.len);
+    try std.testing.expectEqual(@as(usize, 5), route_opt.choices.len);
+    try std.testing.expectEqualStrings("cuda_basalt", route_opt.choices[4]);
 
     const chunk_opt = schema.find("prefill_chunk") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, chunk_opt.kind);

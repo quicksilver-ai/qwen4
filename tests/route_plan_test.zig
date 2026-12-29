@@ -224,3 +224,42 @@ test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and
     bad_ple_k.ple_conv_kernel = 6;
     try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_ple_k));
 }
+
+test "routes/cuda: validates SM120 .basalt NVFP4 route, kernel-group catalog, and fail-closed refusals" {
+    const cfg = qwen4.config.Config{
+        .model_type = "qwen4_moe",
+        .pack_format = .cuda_basalt,
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .has_ple = true,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+    };
+    const sum = try qwen4.routes.validateAndSummarizeRoute(.cuda_basalt, cfg);
+    try testing.expectEqual(qwen4.route.ActiveRoute.cuda_basalt, sum.active_route);
+    try testing.expectEqual(@as(u32, 40), sum.num_layers);
+    try testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
+    try testing.expectEqual(@as(u32, 30), sum.gdn_layers);
+    try testing.expectEqual(@as(usize, 6), sum.turbonax_groups.len);
+    try testing.expectEqual(@as(usize, 13), sum.qwen4_model_graphs.len);
+
+    const dec_gdn = qwen4.routes.layerPlanForRoute(.cuda_basalt, cfg, 1, false);
+    try testing.expect(dec_gdn.has_ple);
+    try testing.expectEqualStrings("cuda_gdn_mid_chain_decode", dec_gdn.attn_or_gdn_graph);
+    try testing.expectEqualStrings("cuda_moe_nvfp4_shared_overlap_decode", dec_gdn.mlp_or_moe_graph);
+
+    const pre_qsa = qwen4.routes.layerPlanForRoute(.cuda_basalt, cfg, 3, true);
+    try testing.expectEqualStrings("cuda_qsa_chunked_prefill", pre_qsa.attn_or_gdn_graph);
+    try testing.expectEqualStrings("cuda_moe_nvfp4_zero_drain_prefill", pre_qsa.mlp_or_moe_graph);
+
+    // Route cross-mismatch refusals.
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(makeHint8Config()));
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(makeOq4eConfig()));
+}

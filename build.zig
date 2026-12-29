@@ -195,6 +195,12 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const qwen4_cuda_mod = b.addModule("qwen4_cuda", .{
+        .root_source_file = b.path("groups/qwen4_cuda/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // ── Single-source build-time AOT `.metallib` covering ALL served qwen4 + turbonax kernels ──
     // Reuse the exact target modules on macOS hosts with matching CPU arch (including explicit
     // deployment targets like `-Dtarget=aarch64-macos.26.2` or `-Dtarget=aarch64-macos.15.0`!)
@@ -230,6 +236,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
                 .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4_cuda", .module = qwen4_cuda_mod },
             },
         });
         const aot_metallib_exe = b.addExecutable(.{
@@ -333,6 +340,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
             .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            .{ .name = "qwen4_cuda", .module = qwen4_cuda_mod },
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
         },
     });

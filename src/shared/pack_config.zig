@@ -31,6 +31,8 @@ const std = @import("std");
 const qf = @import("quickformats");
 const config = @import("../config.zig");
 const rdna_plan = @import("../routes/rdna/plan.zig");
+const cuda_plan = @import("../routes/cuda/plan.zig");
+const basalt_pack = @import("basalt_pack.zig");
 const ple_hash = @import("ple_hash.zig");
 const gguf_weights = @import("gguf_weights.zig");
 const pack_fs = @import("pack_fs.zig");
@@ -39,6 +41,7 @@ const Allocator = std.mem.Allocator;
 
 pub const SourceKind = enum {
     gguf,
+    cuda_basalt,
     safetensors_disk_config,
     host_config_json,
 };
@@ -351,7 +354,21 @@ pub fn loadPackConfig(
         return loadFromGgufPack(allocator, &pack, model_dir, gguf_names, diag);
     }
 
-    // Path 3: Non-empty `model_dir` without `*.gguf` (Safetensors) -> disk `config.json` ONLY.
+    // Path 2b: Non-empty `model_dir` containing `*.basalt` -> Basalt NVFP4 pack metadata.
+    const basalt_names = pack.listBySuffix(allocator, ".basalt") catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            diag.setRefusalFmt("failed to list .basalt packs in '{s}'", .{model_dir});
+            return error.WeightsUnreadable;
+        },
+    };
+    defer pack_fs.freeNames(allocator, basalt_names);
+
+    if (basalt_names.len > 0) {
+        return loadFromBasaltPack(allocator, &pack, model_dir, basalt_names[0], diag);
+    }
+
+    // Path 3: Non-empty `model_dir` without `*.gguf` or `*.basalt` (Safetensors) -> disk `config.json` ONLY.
     if (std.mem.trim(u8, host_config_json, " \t\r\n").len > 0) {
         diag.setIgnoredFmt("qwen4[pack_config]: Safetensors pack; ignored host Open.config_json", .{});
     }
@@ -373,6 +390,66 @@ pub fn loadPackConfig(
         .source = .safetensors_disk_config,
         .raw_config_json = cfg_bytes,
         .owns_raw_config_json = true,
+    };
+}
+
+fn loadFromBasaltPack(
+    allocator: Allocator,
+    pack: *const pack_fs.ModelPack,
+    model_dir: []const u8,
+    basalt_name: []const u8,
+    diag: *PackConfigDiag,
+) LoadError!LoadedPackConfig {
+    var shard = pack.openShard(basalt_name) catch {
+        diag.setRefusalFmt("failed to open .basalt pack '{s}' in '{s}'", .{ basalt_name, model_dir });
+        return error.WeightsUnreadable;
+    };
+    defer shard.close();
+
+    var why: basalt_pack.Why = .{};
+    var bp = basalt_pack.Pack.open(allocator, shard, &why) catch |err| {
+        diag.setRefusalFmt("invalid .basalt pack '{s}': {s}", .{ basalt_name, why.message() });
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed => error.WeightsUnreadable,
+            error.InvalidPack => error.BadMagic,
+            error.UnsupportedPack => error.UnsupportedVersion,
+        };
+    };
+    defer bp.deinit();
+
+    var cfg = config.Config{
+        .model_type = "qwen4_moe",
+        .pack_format = .cuda_basalt,
+        .vocab_size = cuda_plan.SUPPORTED_VOCAB_SIZE,
+        .hidden_size = cuda_plan.SUPPORTED_HIDDEN_SIZE,
+        .num_hidden_layers = @intCast(bp.experts.len),
+        .num_attention_heads = cuda_plan.SUPPORTED_Q_HEADS,
+        .num_key_value_heads = cuda_plan.SUPPORTED_KV_HEADS,
+        .head_dim = cuda_plan.SUPPORTED_HEAD_DIM,
+        .full_attention_interval = 4,
+        .max_position_embeddings = GGUF_REPLACEMENTS.DEFAULT_CONTEXT_LENGTH,
+        .rms_norm_eps = cuda_plan.SUPPORTED_RMS_EPS,
+        .rope_theta = GGUF_REPLACEMENTS.DEFAULT_ROPE_FREQ_BASE,
+        .has_ple = bp.ple.present,
+        .ple_conv_kernel = cuda_plan.SUPPORTED_PLE_CONV_KERNEL,
+        .num_experts = bp.experts_per_layer,
+        .num_experts_per_tok = cuda_plan.SUPPORTED_MOE_TOPK,
+        .moe_intermediate_size = cuda_plan.SUPPORTED_MOE_INTER,
+        .shared_expert_intermediate_size = cuda_plan.SUPPORTED_SHARED_INTER,
+        .num_nextn_predict_layers = if (bp.mtp != null) 1 else 0,
+        .gdn_state_f32 = true,
+    };
+    cfg.eos_token_ids[0] = GGUF_REPLACEMENTS.DEFAULT_TOK_EOS_TOKEN_ID;
+    cfg.eos_token_ids[1] = GGUF_REPLACEMENTS.DEFAULT_PLE_EOS_TOKEN_ID;
+    cfg.num_eos_tokens = 2;
+
+    return .{
+        .cfg = cfg,
+        .ple_ngram = null,
+        .source = .cuda_basalt,
+        .raw_config_json = "",
+        .owns_raw_config_json = false,
     };
 }
 

@@ -451,6 +451,7 @@ fn trunkFormatForVariant(v: SyntheticVariant) config.TrunkFormat {
         .hint8 => .hint8,
         .oq4e => if (v.expert_kind == .bf16) .bf16 else .oq4e,
         .rdna_gguf => .rdna_gguf,
+        .cuda_basalt => .cuda_basalt,
     };
 }
 
@@ -474,7 +475,7 @@ fn buildSyntheticWeights(
             return switch (r) {
                 .hint8 => allocHint8Linear(a, n, k),
                 .oq4e => allocQ4G64Linear(a, n, k),
-                .rdna_gguf => error.UnsupportedRoute,
+                .rdna_gguf, .cuda_basalt => error.UnsupportedRoute,
             };
         }
     }.f;

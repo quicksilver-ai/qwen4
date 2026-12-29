@@ -1,0 +1,16 @@
+recipe:
+  schema: 2
+  description: "Qwen4 base NVIDIA CUDA Blackwell serving recipe"
+
+target:
+  vendor: nvidia
+  os: linux
+  arch: x86_64
+  required_features: [fp4, fp8, tma, tensor_cores]
+
+serve:
+  context: 32768
+  max_concurrent: 1
+  engine_options:
+    route: cuda_basalt
+    prefill_chunk: 4096
