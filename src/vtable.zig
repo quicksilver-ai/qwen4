@@ -749,9 +749,19 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             handle.engine.decode_precision == .q4_0,
             handle.engine.suppress_mask,
         ) catch |err| switch (err) {
-            error.RdnaHsaUnavailable => null,
+            error.RdnaHsaUnavailable => blk: {
+                const detail = rdna_exec.lastRefusal();
+                if (detail.len > 0) {
+                    var msg_buf: [1024]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4[rdna]: opening in config-only mode: {s}", .{detail}) catch detail;
+                    const log_msg = LogMsg.from(1, msg);
+                    o.host.log(o.host.ctx, &log_msg);
+                    std.log.warn("{s}", .{msg});
+                }
+                break :blk null;
+            },
             else => {
-                var msg_buf: [320]u8 = undefined;
+                var msg_buf: [1024]u8 = undefined;
                 const detail = rdna_exec.lastRefusal();
                 const msg = if (detail.len > 0)
                     std.fmt.bufPrint(&msg_buf, "qwen4 RdnaExecutor.init failed: {s}", .{detail}) catch detail
@@ -1110,7 +1120,7 @@ pub fn prefillSliceAt(
         return verdictFromSlotError(err);
     };
     if (h.rdna_gpu == null and h.gpu == null) {
-        return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+        return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     }
 
     h.engine.beginStep(slot, expected_pos, delta) catch |err| {
@@ -1265,7 +1275,7 @@ pub fn prefillAllLogitsSlice(
         h.publishSnapshots();
         return Verdict.ok;
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     if (tokens.len > gpu.prefill_chunk) return Verdict.named(.failed, "BatchTooLarge");
 
     const MetalRunner = struct {
@@ -1321,7 +1331,7 @@ pub fn decodeStepSlice(
     out_row.* = null;
     h.engine.checkStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
     if (h.rdna_gpu == null and h.gpu == null) {
-        return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+        return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     }
     h.engine.beginStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
     if (executorSlotPos(h, slot)) |exec_pos| {
@@ -1555,7 +1565,7 @@ pub fn verifyLinearSlice(
         h.publishSnapshots();
         return Verdict.ok;
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     const max_d = @max(gpu.maxDraftTokens(), gpu.maxCopyDraftTokens());
     if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, max_d)) |refusal| {
         return refusal;
@@ -1738,7 +1748,7 @@ pub fn draftSpeculativeTree(
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     const cap = @min(max_draft, gpu.maxDraftTokens());
     if (cap == 0) {
         out_tree.* = spec_tree.SpecTree.fromLinearChain(root_token, &.{}) catch unreachable;
@@ -1779,7 +1789,7 @@ pub fn verifySpeculativeTree(
         h.publishSnapshots();
         return Verdict.ok;
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     gpu.validateVerifyTree(slot, tree, out_verify_argmax.len, null, null, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
@@ -1807,7 +1817,7 @@ pub fn verifySpeculativeTreeLogits(
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     if (out_verify_logits.len < tree.len) return Verdict.refuse(.failed, "out_verify_logits buffer too small");
     gpu.validateVerifyTree(slot, tree, null, out_verify_logits.len, null, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
@@ -1841,7 +1851,7 @@ pub fn verifySpeculativeTreeTopK(
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     const need = @as(usize, tree.len) * @as(usize, k_req);
     if (out_vals.len < need or out_ids.len < need) return Verdict.refuse(.failed, "out_verify_topk buffer too small");
     gpu.validateVerifyTree(slot, tree, null, null, k_req, @min(out_vals.len, out_ids.len)) catch |err| return verdictFromPreGpuError(err);
@@ -2077,7 +2087,7 @@ pub fn commitSpeculative(
         h.publishSnapshots();
         return Verdict.ok;
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     gpu.validateCommitSpeculative(slot, accepted, verified_tokens, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
@@ -2116,7 +2126,7 @@ pub fn commitSpeculativeTree(
         }
         return commitSpeculative(model, slot, accepted, verified_tokens);
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
@@ -2168,7 +2178,7 @@ pub fn verifyCommitAndDraftNextTree(
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.checkStep(slot, null, tree.len) catch |err| return verdictFromSlotError(err);
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     gpu.validateVerifyCommitAndDraftNextTree(slot, tree, end_tokens, rem_budget, max_tokens_rem, host_has_model_mask) catch |err| {
         return verdictFromPreGpuError(err);
     };
@@ -2214,7 +2224,7 @@ pub fn commitAndDraftNextTree(
     const h: *Handle = @ptrCast(@alignCast(model));
     const delta: u32 = accepted + 1;
     h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
     gpu.validateDraftSpeculativeTree(slot) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
@@ -2288,7 +2298,7 @@ pub fn commitAndDraftNextMtp(
         h.publishSnapshots();
         return Verdict.ok;
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
@@ -2408,7 +2418,7 @@ pub fn commitAndDraftVerifyNextMtp(
             out_next_n_draft,
         );
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     const cap = @min(next_max_draft, gpu.maxDraftTokens());
     gpu.validateCommitAndDraftVerifyNextMtp(
         slot,
@@ -2480,7 +2490,7 @@ pub fn commitAndDraftVerifyNextMtpLazy(
             out_next_n_draft,
         );
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     const cap = @min(next_max_draft, gpu.maxDraftTokens());
     gpu.validateCommitAndDraftVerifyNextMtp(
         slot,

@@ -225,11 +225,17 @@ The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, 
 
 The engine talks to the GPU through `libhsa-runtime64.so`, the HSA runtime library of ROCm. HSA (Heterogeneous System Architecture) is the low-level GPU interface that ROCm supplies. The engine does not use the HIP runtime, Vulkan or CUDA.
 
-Before you run the engine, you compile the GPU kernels into one HSACO file (see [Build](#build)). An HSACO file (HSA code object) holds the GPU machine code for one chip. The engine loads this file when it starts. It compiles no GPU code at run time. The engine's start messages show this as `rt_jit=0`.
+When the LLVM tools (`clang`, `llvm-mc`, `ld.lld`, `llvm-readelf`) are present at build time (and in the Linux release archive), `libqwen4.so` embeds precompiled AOT HSACO (HSA code object) bundles for both `gfx1151` and `gfx1201`. The engine loads the bundle for your chip when it starts and compiles no GPU code at run time (`rt_jit=0` on the `qwen4 route=` start line).
 
 Quicksilver calls its AMD backend `rdna4`. This backend runs both tested chips, `gfx1151` (RDNA 3.5) included. For this reason, the AMD recipes and the `rdna4` entry in `quickpack.yaml` cover both chips.
 
-The engine looks for `qwen4_rdna_<chip>.hsaco` in the folder that holds `libqwen4.so`. If the file is not there, the engine looks in the model folder. If the engine finds no file, or the file does not load on your chip, the engine refuses to open the model.
+At open time, the engine resolves the HSACO bundle in strict precedence:
+
+1. A sibling `qwen4_rdna_<chip>.hsaco` beside `libqwen4.so` (explicit operator or dev override; overrides the embedded bundle).
+2. The built-in embedded AOT HSACO bundle compiled into `libqwen4.so`.
+3. A fallback `qwen4_rdna_<chip>.hsaco` in the model folder (checked only when no sibling file exists and `libqwen4.so` was built without embedded bundles).
+
+If no bundle is found, or the bundle fails ABI verification or does not load on your chip, the engine refuses to open the model. On startup, the `qwen4[rdna_hsaco]:` line reports the exact chip, source, size, and SHA-256 (`arch=<chip> source=<sibling|embedded|model_pack> bytes=<N> sha256=<hex>`).
 
 ### Requirements
 
@@ -317,6 +323,7 @@ This command uses the context length of the Strix Halo recipe. The R9700 recipe 
 Check the start messages:
 
 - The start line that contains `qwen4 route=` must show `route=rdna_gguf` and `gpu=rdna35-hsa-gfx1151` or `gpu=rdna4-hsa-gfx1201`.
+- A line that starts with `qwen4[rdna_hsaco]:` reports the loaded HSACO bundle source (`source=sibling`, `source=embedded`, or `source=model_pack`), size, and SHA-256.
 - A line that starts with `qwen4[route_audit]:` must also show `route=rdna_gguf`.
 
 If the `qwen4 route=` line shows `gpu=config-only`, the engine did not get the GPU. For example, ROCm or access to `/dev/kfd` is missing, or the GPU is not `gfx1151` or a `gfx12` chip. In this mode, the engine opens the model but refuses every request, and it prints no `qwen4[route_audit]:` line.

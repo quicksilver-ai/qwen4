@@ -2224,16 +2224,47 @@ const DlInfo = extern struct {
 
 extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
 
-var rdna_refusal_buf: [256]u8 = @splat(0);
+var rdna_refusal_buf: [1024]u8 = @splat(0);
 var rdna_refusal_len: usize = 0;
 
 pub fn lastRefusal() []const u8 {
     return rdna_refusal_buf[0..rdna_refusal_len];
 }
 
+/// Formats a refusal diagnostic into `dst`, never returning empty on overflow: if the formatted
+/// message exceeds `dst.len`, writes the prefix that fit plus a trailing `"..."` marker.
+pub fn formatRefusalInto(dst: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    var w: std.Io.Writer = .fixed(dst);
+    w.print(fmt, args) catch {
+        const marker = "...";
+        if (dst.len >= marker.len) {
+            const keep = @min(w.end, dst.len - marker.len);
+            @memcpy(dst[keep .. keep + marker.len], marker);
+            return dst[0 .. keep + marker.len];
+        }
+        return dst[0..w.end];
+    };
+    return w.buffered();
+}
+
 fn setRefusal(comptime fmt: []const u8, args: anytype) void {
-    const s = std.fmt.bufPrint(&rdna_refusal_buf, fmt, args) catch rdna_refusal_buf[0..0];
+    const s = formatRefusalInto(&rdna_refusal_buf, fmt, args);
     rdna_refusal_len = s.len;
+}
+
+pub fn setMissingHsacoRefusal(sibling_path: ?[]const u8, model_dir: []const u8, arch: RdnaArch) void {
+    const file_name = arch.hsacoBundleFileName();
+    if (sibling_path) |sib| {
+        setRefusal(
+            "missing HSACO bundle {s} (also checked {s}/{s}; install clang, llvm-mc, ld.lld, and llvm-readelf — or ROCm LLVM — and rebuild with -Dprecompile-rdna=true, or place {s} beside libqwen4.so)",
+            .{ sib, model_dir, file_name, file_name },
+        );
+    } else {
+        setRefusal(
+            "missing HSACO bundle {s} (checked {s}/{s}; install clang, llvm-mc, ld.lld, and llvm-readelf — or ROCm LLVM — and rebuild with -Dprecompile-rdna=true, or place {s} beside libqwen4.so)",
+            .{ file_name, model_dir, file_name, file_name },
+        );
+    }
 }
 
 fn clearRefusal() void {
@@ -2444,7 +2475,13 @@ pub const RdnaExecutor = struct {
         if (active_route != .rdna_gguf) return error.InvalidRoute;
         _ = try rdna_plan.validateAndSummarize(cfg);
 
-        var ctx = try gpu_device.openRdnaContext(allocator);
+        var open_err: gpu_device.Refusal = .{};
+        var ctx = gpu_device.openRdnaContextDetailed(allocator, &open_err) catch |err| {
+            if (open_err.slice().len > 0) {
+                setRefusal("RDNA backend unavailable: {s}", .{open_err.slice()});
+            }
+            return err;
+        };
         errdefer ctx.deinit();
 
         var arch_buf: [64]u8 = @splat(0);
@@ -2501,10 +2538,7 @@ pub const RdnaExecutor = struct {
             }
         }
         const chosen_hsaco = selectHsacoBundle(hsaco_sibling_owned, embedded_opt, hsaco_pack_owned) orelse {
-            setRefusal(
-                "missing HSACO bundle {s} (install clang, llvm-mc, ld.lld, and llvm-readelf — or ROCm LLVM — and rebuild with -Dprecompile-rdna=true, or place {s} beside libqwen4.so)",
-                .{ hsaco_path_owned orelse arch.hsacoBundleFileName(), arch.hsacoBundleFileName() },
-            );
+            setMissingHsacoRefusal(hsaco_path_owned, model_dir, arch);
             return error.HsacoBundleMissing;
         };
         const hsaco_slice: []const u8 = chosen_hsaco.bytes;
@@ -11937,4 +11971,36 @@ test "rdna_executor: embeddedHsacoForArch matches precompile-rdna state and pass
             try rdna_hsaco_abi.verifyKernargSizes(a, bytes, requiredHsacoAbiForArch(arch), &mismatch);
         }
     }
+}
+
+test "rdna_executor: missing HSACO refusal preserves 120-byte paths and truncates oversized messages with marker" {
+    clearRefusal();
+    defer clearRefusal();
+
+    // 120-byte sibling path and 120-byte model directory path must fit intact with model-folder
+    // path and install hint preserved (previously overflowed 256 B buffer and dropped to empty).
+    const long_dir = "/opt/quicksilver/store/packages/qwen4/linux-x86_64-rdna4/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sib_path = long_dir ++ "/qwen4_rdna_gfx1151.hsaco";
+    try std.testing.expect(sib_path.len >= 120);
+    const model_dir = "/var/lib/quicksilver/models/qwen4-35b-a3b-ud-q4km/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    try std.testing.expect(model_dir.len >= 120);
+
+    setMissingHsacoRefusal(sib_path, model_dir, .gfx1151);
+    const msg = lastRefusal();
+    try std.testing.expect(msg.len > 0);
+    try std.testing.expect(!std.mem.endsWith(u8, msg, "..."));
+    try std.testing.expect(std.mem.indexOf(u8, msg, sib_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, model_dir) != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "-Dprecompile-rdna=true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "beside libqwen4.so") != null);
+
+    // Oversized message must truncate with "..." marker and never drop to empty.
+    var huge_path: [1200]u8 = @splat('x');
+    huge_path[0] = '/';
+    var small_buf: [128]u8 = @splat(0);
+    const trunc = formatRefusalInto(&small_buf, "missing HSACO bundle {s}", .{&huge_path});
+    try std.testing.expect(trunc.len > 3);
+    try std.testing.expect(trunc.len <= small_buf.len);
+    try std.testing.expect(std.mem.endsWith(u8, trunc, "..."));
+    try std.testing.expect(std.mem.startsWith(u8, trunc, "missing HSACO bundle "));
 }

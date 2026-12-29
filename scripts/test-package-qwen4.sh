@@ -70,6 +70,8 @@ with tarfile.open(archive, "r:gz") as tf:
     packed = {n: tf.extractfile(n).read() for n in names if n.startswith("recipes/")}
     assert "recipes/rdna4/default.yaml" in source
     assert packed == source, f"packed recipes {sorted(packed)}, source tree {sorted(source)}"
+    assert "chat_template.jinja" in names, "the archive has no chat_template.jinja"
+    assert tf.extractfile("chat_template.jinja").read() == (repo / "chat_template.jinja").read_bytes()
 PY
   }
 
