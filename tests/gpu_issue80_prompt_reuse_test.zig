@@ -1591,29 +1591,39 @@ test "#80: turns with and without drafting can follow each other" {
                 }
             }
 
-            // Turn 2 starts at 512 and makes its own copy inside a step, at 1088. The drafter of turn 1 changes
-            // nothing in it: turn 3 has the same steps, so the main model has the same bits.
-            const all = try Reads.text(a, 1300);
-            const turn2 = try a.dupe(u32, all[0..1203]);
-            for (turn2[1200..]) |*t| t.* ^= 1;
-            var third: [2]Answer = undefined;
-            var states: [2]DrafterState = @splat(.{ .a = a });
-            for ([_]bool{ false, true }, &third, &states) |first_plain, *answer, *state| {
-                errdefer std.debug.print("three turns, the first one plain {}\n", .{first_plain});
-                _ = try model.run(try std.mem.concat(a, u32, &.{ all[0..600], &.{ 7, 8, 9 } }), .{ .cold = true, .history_len = 600 }, .{ .no_drafts = first_plain });
-                const second = try model.run(turn2, .{ .history_len = 1200 }, .{});
-                answer.* = try model.run(all, .{ .history_len = 1200 }, .{ .state = state });
-                if (state.failed) |err| return err;
-                try testing.expectEqual([_]u32{ 512, 1088 }, [_]u32{ second.cached, answer.cached });
-                try testing.expect(second.drafted > 0 and answer.drafted > 0);
+            // Turn 2 starts at 512, drafts, and makes its own copy inside a step. Turn 3 starts there, with and
+            // without drafts. Whether turn 1 drafted changes no step, so the main model has the same bits.
+            const H = 2500;
+            const all = try Reads.text(a, H + 100);
+            const turn2 = try a.dupe(u32, all[0 .. H + 3]);
+            for (turn2[H..]) |*t| t.* ^= 1;
+            const turn1 = try std.mem.concat(a, u32, &.{ all[0..600], &.{ 7, 8, 9 } });
+            var third: [2][2]Answer = undefined;
+            var states: [2][2]DrafterState = @splat(@splat(.{ .a = a }));
+            for ([_]bool{ false, true }, 0..) |first_plain, i| {
+                _ = try model.run(turn1, .{ .cold = true, .history_len = 600 }, .{ .no_drafts = first_plain });
+                const second = try model.run(turn2, .{ .history_len = H }, .{});
+                try testing.expectEqual(@as(u32, 512), second.cached);
+                try testing.expect(second.drafted > 0);
+                for ([_]bool{ false, true }, 0..) |third_plain, k| {
+                    errdefer std.debug.print("three turns: plain {}, drafts, plain {}\n", .{ first_plain, third_plain });
+                    third[i][k] = try model.run(all, .{ .history_len = H }, .{ .no_drafts = third_plain, .state = &states[i][k] });
+                    if (states[i][k].failed) |err| return err;
+                    try testing.expectEqual(@as(u32, keptAt(H)), third[i][k].cached);
+                    try testing.expectEqual(!third_plain, third[i][k].drafted > 0);
+                }
             }
-            for (states[0].parts.items, states[1].parts.items) |x, y| {
-                errdefer std.debug.print("{s} differs\n", .{x.name});
-                if (!x.drafter) try testing.expect(std.mem.eql(u8, x.bytes, y.bytes));
+            for (0..2) |k| {
+                for (states[0][k].parts.items, states[1][k].parts.items) |x, y| {
+                    if (x.drafter) continue;
+                    const at = std.mem.indexOfDiff(u8, x.bytes, y.bytes) orelse continue;
+                    std.debug.print("three turns, plain third {}: {s} differs at byte {d} of {d}: {d} and {d}\n", .{ k == 1, x.name, at, x.bytes.len, x.bytes[at], y.bytes[at] });
+                    return error.TestUnexpectedResult;
+                }
+                try testing.expectEqualSlices(u32, &third[0][k].tokens, &third[1][k].tokens);
             }
-            try testing.expectEqualSlices(u32, &third[0].tokens, &third[1].tokens);
             // After a plain turn 1 the MTP drafter knows the tokens from the start of turn 2 on.
-            try testing.expectEqual(if (model.pack == .oq4e) @as(u32, 512) else 0, states[0].cursor.head_seq_offset - states[1].cursor.head_seq_offset);
+            try testing.expectEqual(if (model.pack == .oq4e) @as(u32, 512) else 0, states[0][0].cursor.head_seq_offset - states[1][0].cursor.head_seq_offset);
         }
     }.run);
 }
