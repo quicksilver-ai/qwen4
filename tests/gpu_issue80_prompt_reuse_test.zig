@@ -1613,7 +1613,12 @@ test "#80: turns with and without drafting can follow each other" {
                     try testing.expectEqual(!third_plain, third[i][k].drafted > 0);
                 }
             }
+            // A fault that both chats share shows only against a run without a copy.
+            const cold = try model.run(all, .{ .cold = true, .keep = false }, .{});
+            try testing.expectEqual(@as(u32, 0), cold.cached);
             for (0..2) |k| {
+                errdefer std.debug.print("three turns, plain third {}\n", .{k == 1});
+                try testing.expectEqualSlices(u32, &cold.tokens, &third[0][k].tokens);
                 for (states[0][k].parts.items, states[1][k].parts.items) |x, y| {
                     if (x.drafter) continue;
                     const at = std.mem.indexOfDiff(u8, x.bytes, y.bytes) orelse continue;
