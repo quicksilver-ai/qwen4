@@ -247,7 +247,7 @@ If no bundle is found, or the bundle fails ABI verification or does not load on 
 - The LLVM tools `clang`, `llvm-mc`, `ld.lld` and `llvm-readelf`, with support for AMD GPU targets. `zig build` uses them to precompile and embed the `gfx1151` and `gfx1201` HSACO bundles into `libqwen4.so`; the standalone HSACO build script uses them too.
 - `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer from a Quicksilver checkout at the commit pinned in `build.zig.zon`. The file `packages/quickserve/README.md` in that checkout gives the build commands.
 
-Both `zig build` and the standalone HSACO build script use `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. They resolve `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
+Both `zig build` and the standalone HSACO build script use `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. They resolve `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection for the standalone HSACO build script, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
 
 ### Model files
 

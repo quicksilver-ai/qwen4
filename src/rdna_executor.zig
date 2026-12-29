@@ -2826,7 +2826,26 @@ pub const RdnaExecutor = struct {
             .{formatRouteAuditLine(&audit_buf, active_route, resolved_chunk, lm_head_t, fallback_guard.fallbackDebugMode(), dflash2_state != null)},
         );
 
-        var exec: RdnaExecutor = .{
+        // Wave 2F: build 36 MiB group-major 2-bit 64K MTP draft-only LM-head screen (`lmh_screen.inc`) when Q4_0.
+        // Used strictly for MTP speculative drafts; target verify always runs the full exact LM head.
+        // Run BEFORE handing ownership to the returned `RdnaExecutor` so the per-resource `errdefer`s
+        // above remain the sole cleanup owner on any open failure (no double-free via `errdefer exec.deinit()`).
+        if (plan.lmh_screen_bytes > 0 and lm_head_t == .q4_0) {
+            if (final_binding.weights.output) |out_w| {
+                const draft_q4_bytes: usize = @as(usize, LMH_DRAFT_ROWS) * 64 * 18;
+                if (out_w.len >= draft_q4_bytes) {
+                    const q4_host = try allocator.alloc(u8, draft_q4_bytes);
+                    defer allocator.free(q4_host);
+                    try weights_arena.buf.copyToHost(ctx.queue, q4_host, out_w.off);
+                    const scr_host = try allocator.alloc(u8, @intCast(LMH_SCREEN_TOTAL_BYTES));
+                    defer allocator.free(scr_host);
+                    buildLmhScreenQ4(scr_host, q4_host, LMH_DRAFT_CHUNKS);
+                    try state_arena.buf.copyFromHost(ctx.queue, @intCast(plan.stateLmhScreenOffset(conc)), scr_host);
+                }
+            }
+        }
+
+        return .{
             .allocator = allocator,
             .cfg = cfg,
             .ple_ngram = ple_ngram,
@@ -2856,26 +2875,6 @@ pub const RdnaExecutor = struct {
             .dflash2 = dflash2_state,
             .mtp = mtp_binding,
         };
-        errdefer exec.deinit();
-
-        // Wave 2F: build 36 MiB group-major 2-bit 64K MTP draft-only LM-head screen (`lmh_screen.inc`) when Q4_0.
-        // Used strictly for MTP speculative drafts; target verify always runs the full exact LM head.
-        if (plan.lmh_screen_bytes > 0 and lm_head_t == .q4_0) {
-            if (exec.final_binding.weights.output) |out_w| {
-                const draft_q4_bytes: usize = @as(usize, LMH_DRAFT_ROWS) * 64 * 18;
-                if (out_w.len >= draft_q4_bytes) {
-                    const q4_host = try allocator.alloc(u8, draft_q4_bytes);
-                    defer allocator.free(q4_host);
-                    try exec.weights_arena.buf.copyToHost(exec.ctx.queue, q4_host, out_w.off);
-                    const scr_host = try allocator.alloc(u8, @intCast(LMH_SCREEN_TOTAL_BYTES));
-                    defer allocator.free(scr_host);
-                    buildLmhScreenQ4(scr_host, q4_host, LMH_DRAFT_CHUNKS);
-                    try exec.state_arena.buf.copyFromHost(exec.ctx.queue, @intCast(plan.stateLmhScreenOffset(conc)), scr_host);
-                }
-            }
-        }
-
-        return exec;
     }
 
     pub fn deinit(self: *RdnaExecutor) void {
