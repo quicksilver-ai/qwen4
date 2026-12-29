@@ -9,6 +9,7 @@
 const std = @import("std");
 const config = @import("../../config.zig");
 const kv_cache = @import("../../kv_cache.zig");
+const served_model = @import("../../shared/served_model.zig");
 const types = @import("../types.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = 512;
@@ -32,26 +33,32 @@ pub const Q8_0_BLOCK_ELEMS: u32 = 32;
 pub const Q8_0_BLOCK_BYTES: u32 = 34;
 pub const Q8_1_BLOCK_ELEMS: u32 = 32;
 pub const Q8_1_BLOCK_BYTES: u32 = 40;
-pub const SUPPORTED_HIDDEN_SIZE: u32 = 2048;
-pub const SUPPORTED_Q_HEADS: u32 = 16;
-pub const SUPPORTED_KV_HEADS: u32 = 2;
-pub const SUPPORTED_HEAD_DIM: u32 = 256;
-pub const SUPPORTED_HC_COUNT: u32 = 4;
-pub const SUPPORTED_HC_LOWRANK: u32 = 256;
-pub const SUPPORTED_MOE_EXPERTS: u32 = 256;
-pub const SUPPORTED_MOE_TOPK: u32 = 8;
-pub const SUPPORTED_MOE_INTER: u32 = 512;
-pub const SUPPORTED_SHARED_INTER: u32 = 512;
-pub const SUPPORTED_ROTARY_DIMS: u32 = 64;
-pub const SUPPORTED_QSA_HEADS: u32 = 4;
-pub const SUPPORTED_QSA_HEAD_DIM: u32 = 128;
-pub const SUPPORTED_QSA_BUDGET: u32 = 2048;
-pub const SUPPORTED_QSA_COMPRESS_RATIO: u32 = 4;
-pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
-pub const SUPPORTED_PLE_NGRAM_SIZE: u32 = 3;
+// The RDNA kernels were built for the same model as the Metal kernels.
+pub const SUPPORTED_HIDDEN_SIZE = served_model.HIDDEN;
+pub const SUPPORTED_Q_HEADS = served_model.HEADS;
+pub const SUPPORTED_KV_HEADS = served_model.KV_HEADS;
+pub const SUPPORTED_HEAD_DIM = served_model.HEAD_DIM;
+pub const SUPPORTED_HC_COUNT = served_model.HC_COUNT;
+pub const SUPPORTED_HC_LOWRANK = served_model.HC_LOWRANK;
+pub const SUPPORTED_MOE_EXPERTS = served_model.MAX_EXPERTS;
+pub const SUPPORTED_MOE_TOPK = served_model.EXPERTS_PER_TOKEN;
+pub const SUPPORTED_MOE_INTER = served_model.EXPERT_INNER;
+pub const SUPPORTED_SHARED_INTER = served_model.EXPERT_INNER;
+pub const SUPPORTED_ROTARY_DIMS = served_model.ROTARY_DIMS;
+pub const SUPPORTED_QSA_HEADS = served_model.INDEX_HEADS;
+pub const SUPPORTED_QSA_HEAD_DIM = served_model.INDEX_HEAD_DIM;
+pub const SUPPORTED_QSA_BUDGET = served_model.INDEX_BUDGET;
+pub const SUPPORTED_QSA_COMPRESS_RATIO = served_model.INDEX_RATIO;
+pub const SUPPORTED_PLE_CONV_KERNEL = served_model.PLE_CONV_WIDTH;
+pub const SUPPORTED_PLE_NGRAM_SIZE = served_model.PLE_NGRAM_SIZE;
 pub const SUPPORTED_PLE_HEADS_PER_NGRAM: u32 = 8;
 pub const SUPPORTED_PLE_HEAD_DIM: u32 = 128;
-pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
+pub const SUPPORTED_RMS_EPS = served_model.NORM_EPS;
+comptime {
+    std.debug.assert(GDN_V_HEADS == served_model.GDN_VALUE_HEADS and GDN_HEAD_DIM == served_model.GDN_HEAD_DIM);
+    std.debug.assert(GDN_CONV_CHANNELS == served_model.GDN_QKV_DIM and GDN_CONV_HISTORY == served_model.GDN_CONV_TAPS - 1);
+    std.debug.assert(MAX_QSA_SPARSE_BUDGET == served_model.INDEX_BUDGET);
+}
 /// Built-in RoPE base frequency inside Wave 1B `k_qsa_qk_rope_kv16` (`gfx1151`).
 pub const WAVE1_QK_ROPE_THETA: f32 = 10_000_000.0;
 /// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
@@ -75,36 +82,14 @@ fn alignUp(v: u64, a: u64) u64 {
 }
 
 /// Single-owner geometry predicate shared between `validateAndSummarize` and `gguf_weights`.
-/// Enforces every fixed dimension baked into the compiled RDNA assembly and portable kernels
-/// (including `hc_lowrank == 256`, `shared_expert_intermediate_size == 512`, `rotaryDims == 64`,
-/// `qsa.{n_heads=4, head_dim=128, budget=2048, compress_ratio=4}`, `rms_norm_eps == 1e-6`, and
-/// `ple_conv_kernel == 4` matching `qs_fusion_ple_conv_add_f32`'s 4-tap read).
+/// The values that the kernels serve are those of `served_model`; the RDNA kernels take exactly 256 experts.
 pub fn isSupportedGeometry(cfg: config.Config) bool {
-    const qsa_ok = (cfg.qsa.n_heads == 0 and cfg.qsa.budget == 0) or
-        (cfg.qsa.n_heads == SUPPORTED_QSA_HEADS and
-            cfg.qsa.head_dim == SUPPORTED_QSA_HEAD_DIM and
-            cfg.qsa.budget == SUPPORTED_QSA_BUDGET and
-            cfg.qsa.compress_ratio == SUPPORTED_QSA_COMPRESS_RATIO);
     return cfg.num_hidden_layers > 0 and
         cfg.vocab_size > 0 and
-        cfg.hidden_size == SUPPORTED_HIDDEN_SIZE and
-        cfg.num_attention_heads == SUPPORTED_Q_HEADS and
-        cfg.num_key_value_heads == SUPPORTED_KV_HEADS and
-        cfg.head_dim == SUPPORTED_HEAD_DIM and
-        cfg.rotaryDims() == SUPPORTED_ROTARY_DIMS and
-        cfg.hc_count == SUPPORTED_HC_COUNT and
-        cfg.hc_lowrank == SUPPORTED_HC_LOWRANK and
-        cfg.isMoe() and
+        served_model.firstUnserved(&cfg) == null and
         cfg.num_experts == SUPPORTED_MOE_EXPERTS and
-        cfg.num_experts_per_tok == SUPPORTED_MOE_TOPK and
-        cfg.moe_intermediate_size == SUPPORTED_MOE_INTER and
-        cfg.shared_expert_intermediate_size == SUPPORTED_SHARED_INTER and
-        qsa_ok and
-        std.math.isFinite(cfg.rms_norm_eps) and
-        @abs(cfg.rms_norm_eps - SUPPORTED_RMS_EPS) <= 1.0e-9 and
         std.math.isFinite(cfg.rope_theta) and
-        cfg.rope_theta > 0.0 and
-        (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
+        cfg.rope_theta > 0.0;
 }
 
 /// Single-owner per-slot GPU state breakdown of `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`): F32 KV, QSA

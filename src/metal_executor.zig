@@ -31,6 +31,7 @@ const pack_fs = @import("shared/pack_fs.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const mw = @import("shared/metal_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
+const served_model = @import("shared/served_model.zig");
 const forward_plan = @import("routes/forward_plan.zig");
 const forward_dataflow = @import("routes/forward_dataflow.zig");
 const gpu_step = @import("routes/gpu_step.zig");
@@ -617,17 +618,14 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 21 (prefill): HcSiluQuantRfPartCore (`with_inj={false, true}`, `sk_cnt=4`).
-    if (st.has_hc_hint8 and cfg.hc_count == 4 and cfg.hidden_size == 2048 and
-        @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS)
-    {
+    const served = served_model.firstUnserved(&cfg) == null;
+    if (st.has_hc_hint8 and served) {
         try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = false, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
         try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = true, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
     }
 
     // Tier-2: QsaDecodePartsCore (ratio=4, kb=512 matching `forward_dataflow.zig`, contiguous strides).
-    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
-        cfg.head_dim == 256 and @max(cfg.qsa.compress_ratio, 1) == 4)
-    {
+    if (st.has_full_attn and served) {
         try pushTask(alloc, &tasks, .{ .qsa_decode_parts = .{
             .ratio = 4,
             .kb = 512,
@@ -648,10 +646,7 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 26b: QsaPrepIdxQCore (`rope_dims=64`, `use_offset=true`, `qk_s1=(idx_heads+1)*idx_dim=640`).
-    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
-        cfg.head_dim == 256 and cfg.qsa.n_heads == turbonax_qsa.graphs.IDX_HEADS and
-        cfg.qsa.head_dim == turbonax_qsa.graphs.IDX_DIM)
-    {
+    if (st.has_full_attn and served) {
         try pushTask(alloc, &tasks, .{ .qsa_prep_idx_q = .{
             .rope_dims = 64,
             .use_offset = true,
@@ -662,10 +657,7 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 26a: QsaSelectPackedCore (all 4 served policies, `ratio=4`).
-    if ((st.has_full_attn or weights.mtp != null) and cfg.num_attention_heads == 16 and
-        cfg.num_key_value_heads == 2 and cfg.head_dim == 256 and
-        @max(cfg.qsa.compress_ratio, 1) == turbonax_qsa.graphs.RATIO_SERVED)
-    {
+    if ((st.has_full_attn or weights.mtp != null) and served) {
         for ([_]turbonax_qsa.SelectPackedPolicy{
             .f16_t512_k512_d8,
             .f32_t512_k512_d11,
@@ -2299,25 +2291,6 @@ pub const MetalExecutor = struct {
         };
     }
 
-    /// Head counts and sizes of a linear attention layer. Every layer shares one slot state, so all
-    /// layers must have the same.
-    const GdnDims = struct {
-        hv: u32,
-        hk: u32,
-        dk: u32,
-        qkv: u32,
-        conv_k: u32,
-
-        /// Null if the output sizes of the projections do not fit together.
-        fn fromProjections(a: u32, z: u32, qkv: u32, conv_k: u32) ?GdnDims {
-            if (a == 0 or z == 0 or z % a != 0 or qkv <= z or conv_k == 0) return null;
-            const dk = z / a;
-            const qk = qkv - z;
-            if (dk > qk / 2 or qk % (2 * dk) != 0) return null;
-            return .{ .hv = a, .hk = qk / (2 * dk), .dk = dk, .qkv = qkv, .conv_k = conv_k };
-        }
-    };
-
     /// Single-owner open planner (`planOpen`): reads every setting once (P21, P22), validates
     /// target/PLE/hash/DFlash2 headers and `verifyReady` before reading weight bytes (P01-P03,
     /// P06-P08, P12, P14, P30, P32), sums weights + PLE + state + scratch + drafter (P09, P27, P31),
@@ -2438,6 +2411,11 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
+        // First of all: the code below multiplies and divides by these values.
+        if (served_model.firstUnserved(&cfg)) |unserved| {
+            model_weights.Refusal.setOpt(refusal_out, "config.json: {f}", .{unserved});
+            return error.ModelValueNotServed;
+        }
         const first_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
@@ -2542,17 +2520,17 @@ pub const MetalExecutor = struct {
             try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads, refusal_out);
         }
 
-        // 5. Infer exact geometry from planned weight headers (no data read).
-        var gdn_hv: u32 = @max(resolved_cfg.num_attention_heads * 2, 4);
-        var gdn_hk: u32 = @max(gdn_hv / 2, 2);
-        var gdn_dk: u32 = @min(resolved_cfg.head_dim, 128);
-        var gdn_qkv_dim: u32 = (2 * gdn_hk + gdn_hv) * gdn_dk;
-        var gdn_conv_k: u32 = 4;
+        // 5. Infer exact geometry from planned weight headers (no data read). `planServableWeightsDetailed`
+        //    has checked the tensors of the linear attention layers against these sizes.
+        const gdn_hv = served_model.GDN_VALUE_HEADS;
+        const gdn_hk = served_model.GDN_KEY_HEADS;
+        const gdn_dk = served_model.GDN_HEAD_DIM;
+        const gdn_qkv_dim = served_model.GDN_QKV_DIM;
+        const gdn_conv_k = served_model.GDN_CONV_TAPS;
         var sh_inter: u32 = @max(resolved_cfg.shared_expert_intermediate_size, resolved_cfg.moe_intermediate_size);
         var ple_emb_dim: u32 = resolved_cfg.hidden_size;
         var ple_k_size: u32 = @max(resolved_cfg.ple_conv_kernel, 2);
         var has_ple_layer = resolved_cfg.has_ple;
-        var gdn_dims: ?GdnDims = null;
         for (weights.layers, 0..) |lw, li| {
             sh_inter = linearOutDim(lw.moe.shared_gate);
             if (forward_dataflow.unifiedMoePackFault(&lw.moe, resolved_cfg, @intCast(sh_inter))) |why| {
@@ -2569,32 +2547,6 @@ pub const MetalExecutor = struct {
                     .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
                 };
             }
-            switch (lw.attn) {
-                .linear => |g| {
-                    const dims = GdnDims.fromProjections(
-                        linearOutDim(g.in_proj_a),
-                        linearOutDim(g.in_proj_z),
-                        linearOutDim(g.in_proj_qkv),
-                        if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4,
-                    ) orelse {
-                        model_weights.Refusal.setOpt(refusal_out, "layer {d}: the sizes of the linear attention projections do not fit together", .{li});
-                        return error.InvalidGeometry;
-                    };
-                    if (gdn_dims) |first| if (!std.meta.eql(first, dims)) {
-                        model_weights.Refusal.setOpt(refusal_out, "layer {d}: the linear attention sizes differ from the layers before it", .{li});
-                        return error.InvalidGeometry;
-                    };
-                    gdn_dims = dims;
-                },
-                .full => {},
-            }
-        }
-        if (gdn_dims) |d| {
-            gdn_hv = d.hv;
-            gdn_hk = d.hk;
-            gdn_dk = d.dk;
-            gdn_qkv_dim = d.qkv;
-            gdn_conv_k = d.conv_k;
         }
 
         const counts = kv_cache.countLayers(resolved_cfg);
@@ -2645,8 +2597,8 @@ pub const MetalExecutor = struct {
         const ple_dilation: u32 = @max(resolved_cfg.ple.ngram_size, 1);
         const ple_state_len: u32 = @max((ple_k_size -| 1) * ple_dilation, 1);
         const ple_c_tot: u32 = @max(resolved_cfg.hc_count, 1) * resolved_cfg.hidden_size;
-        const use_gdn_pingpong = (active_route == .hint8 or active_route == .oq4e) and gdn_hv == 32 and gdn_dk == 128;
-        const conv_hist: i32 = @intCast(@max(gdn_conv_k -| 1, 1));
+        const use_gdn_pingpong = active_route == .hint8 or active_route == .oq4e;
+        const conv_hist: i32 = gdn_conv_k - 1;
 
         // 6. Plan & validate DFlash2 drafter (geometry + headers + exact arena size, P02/P12)
         //    and check `verifyReady` (V01-V06, B1/B2) BEFORE reading any target weights.
@@ -5063,13 +5015,6 @@ pub const MetalExecutor = struct {
     /// Refuses a check step of `m_verify` rows before any GPU work.
     fn checkVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) ExecutorError!void {
         if (m_verify -| 1 > self.maxDraftAt(kv_pos)) return error.VerifyUnsupported;
-        const qsa_blk_sz: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-        const dense_lim = forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio);
-        if (self.active_route == .oq4e and kv_pos >= dense_lim) {
-            if (qsa_blk_sz != 4 or self.cfg.qsa.budget != forward_dataflow.VERIFY_SERVED_QSA_BUDGET) {
-                return error.VerifyUnsupported;
-            }
-        }
     }
 
     fn attentionAt(self: *const MetalExecutor, kv_pos: u32) round_costs.Attention {
@@ -9651,8 +9596,8 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
         .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 1,
-        .ple_conv_kernel = 6,
-        .ple = .{ .ngram_size = 5, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
+        .ple_conv_kernel = 4,
+        .ple = .{ .ngram_size = 3, .heads_per_ngram = 8, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
         .num_experts = 256,
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
@@ -9772,7 +9717,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
             try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_key.weight", .{base}), "BF16", &.{ 4, 2048 });
             try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_query.weight", .{base}), "BF16", &.{ 4, 2048 });
             try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_conv.weight", .{base}), "BF16", &.{ 4, 2048 });
-            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.conv1d.weight", .{base}), "BF16", &.{ 8192, 1, 6 });
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.conv1d.weight", .{base}), "BF16", &.{ 8192, 1, 4 });
         }
     }
 
@@ -9805,7 +9750,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
         .qsa_hd = 128,
         .qsa_blk_sz = 4,
         .has_ple_layer = true,
-        .ple_state_len = 25,
+        .ple_state_len = 9,
         .ple_c_tot = 8192,
         .vocab_size = cfg.vocab_size,
     };
@@ -9814,10 +9759,10 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
 
     // 3. Scratch arena plan for real ctx=32768, chunk=18432 (prefill + verify + decode):
     //    Verify Arm B transient HINT4L unpack (512 MiB gu + 256 MiB dn inside PHASE_MOE) adds 0 bytes!
-    const planned_sc = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, forward_dataflow.FastWeightCaps.all_fast);
+    const planned_sc = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 4, true, 16, forward_dataflow.FastWeightCaps.all_fast);
     var arm_b_caps = forward_dataflow.FastWeightCaps.all_fast;
     arm_b_caps.transient_hint4l_unpack = true;
-    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, arm_b_caps);
+    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 4, true, 16, arm_b_caps);
     try testing.expect(planned_sc > 0);
     try testing.expect(planned_sc < 2200 * 1024 * 1024);
     try testing.expectEqual(planned_sc, planned_sc_b);
