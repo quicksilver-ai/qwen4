@@ -8,7 +8,7 @@ This repository is the canonical reference implementation for standalone Quicksi
    - `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv --engine qwen4` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
    - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
    - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore` with `PleDecodeQ4G32Store`, `PleGateSigCore`, `PleTreeConvAddCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore`, `QkviSplitCore`, `Hint4lUnpackG16U64Core`, `Hint8MoeDecode`, `Q4G64MoeDecode`, `QuantBf16ToQ4G64`, `ArgmaxFiniteF32`, `GpuPrefaultPagesCore`).
-   - All **57** generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
+   - All generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
 2. **Build-Time Single-Source AOT `.metallib` (`rt_jit == 0`)**
    - `src/shared/served_capture.zig` is the single source of truth for both build-time `.metallib` generation (`tools/qwen4_aot_metallib.zig`) and load-time pipeline pre-creation (`MetalExecutor.init`).
@@ -82,7 +82,7 @@ qwen4/
 ├── tools/
 │   ├── qwen4_fusion_gen.zig           # Build-time KGDAG -> Metal 4.0 shader generator
 │   ├── qwen4_aot_metallib.zig         # Single-source build-time AOT qwen4_served.metallib builder
-│   └── qwen4_air_check.zig            # LLVM Metal 4.0 AIR linter (57 shaders: 0 allocas, 0 outlined helpers)
+│   └── qwen4_air_check.zig            # LLVM Metal 4.0 AIR linter (all shaders: 0 allocas, 0 outlined helpers)
 ├── groups/qwen4_model/                # Qwen4-only composable KGDAG cores
 │   ├── quickpack.yaml
 │   ├── backends.tsv

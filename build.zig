@@ -3,7 +3,7 @@
 //!
 //! Zero MLX, zero vendoring: consumes `davidtai/turbonax` (125 generic composable KGDAG
 //! graphs + single-owner LUTs) and Quicksilver (`quickgroup_fusion`, `quicksilver` Metal runtime)
-//! directly via pinned public GitHub packages, and compiles all 12 Qwen4-only model kernels
+//! directly via pinned public GitHub packages, and compiles all Qwen4-only model kernels
 //! (`groups/qwen4_model/`) via `qwen4-fusion-gen`.
 
 const std = @import("std");
@@ -150,7 +150,7 @@ pub fn build(b: *std.Build) void {
     const turbonax_dflash2_mod = turbonax_dep.module("turbonax_dflash2");
     const turbonax_nax_bf16_mod = turbonax_dep.module("turbonax_nax_bf16");
 
-    // Host build-time DAG -> Metal 4.0 shader generator for `groups/qwen4_model/` (12 graphs).
+    // Host build-time DAG -> Metal 4.0 shader generator for `groups/qwen4_model/`.
     const host_target = b.graph.host;
     const qs_host_dep = b.dependency("quicksilver", .{
         .target = host_target,
@@ -369,7 +369,7 @@ pub fn build(b: *std.Build) void {
     // `QWEN4_HOST_TEST` makes `src/shared/gpu_device.zig` refuse every device, so this step can run
     // beside GPU work. `no_gpu_device.c` stops a test that opens a Metal device without that file.
     // A test that needs a device belongs in `tests/gpu_*.zig` and `gpu-test`.
-    const test_step = b.step("test", "Run host unit, recipe, ABI, and 12-graph KGDAG tests for qwen4 (opens no GPU device)");
+    const test_step = b.step("test", "Run host unit, recipe, ABI, and KGDAG tests for qwen4 (opens no GPU device)");
     const host_test = struct {
         /// The root module of a host test must be its own: the guard is linked into it.
         fn guard(owner: *std.Build, m: *std.Build.Module, os: std.Target.Os.Tag) void {
@@ -463,10 +463,12 @@ pub fn build(b: *std.Build) void {
             }),
             .filters = filters,
         });
+        // `engine_options_doc_test.zig` compares the option list of the README with the engine.
+        t.root_module.addAnonymousImport("README.md", .{ .root_source_file = b.path("README.md") });
         addHostTest(b, test_step, t, target_os);
     }
 
-    // ── Metal 4.0 LLVM AIR Lint (all 16 qwen4_model shaders, CPU-only, <1s) ──
+    // ── Metal 4.0 LLVM AIR Lint (all qwen4_model shaders, CPU-only, <1s) ──
     const air_check_unit_tests = addStrictTest(b, runner, .{
         .name = "qwen4-air-check-test",
         .root_module = b.createModule(.{
@@ -565,7 +567,7 @@ pub fn build(b: *std.Build) void {
     run_air_check.setName("qwen4-air-check");
     run_air_check.addDirectoryArg(gen_out_dir);
     _ = run_air_check.addOutputFileArg("qwen4_air_check.ok");
-    const air_check_step = b.step("air-check", "Compile and lint Metal 4.0 LLVM AIR (0 allocas, 0 outlined helpers) for all 16 qwen4_model shaders");
+    const air_check_step = b.step("air-check", "Compile and lint Metal 4.0 LLVM AIR (0 allocas, 0 outlined helpers) for all qwen4_model shaders");
     air_check_step.dependOn(&run_air_check.step);
     if (host_target.result.os.tag == .macos) {
         test_step.dependOn(&run_air_check.step);
@@ -699,7 +701,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_qpk_lock_check.step);
 
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
-    const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for all 12 qwen4_model KGDAG graphs");
+    const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for the qwen4_model KGDAG graphs");
     const gpu_parity_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-model-parity-test",
         .root_module = b.createModule(.{
@@ -1264,7 +1266,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-issue146-parity", "Run Issue #146 qwen4_model kernels GPU parity tests").dependOn(&run_issue146_model_kernels.step);
     b.step("gpu-issue146-compile", "Build gpu-issue146-parity without running it").dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
 
-    // Tight-buffer Metal Shader Validation reach test for all 36 `qwen4_model` contracts (49 graphs).
+    // Tight-buffer Metal Shader Validation reach test for all `qwen4_model` contracts.
     // Env vars are scoped strictly to this run step so validation does not leak into other GPU steps.
     const reach_validation_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-reach-validation-test",
@@ -1285,7 +1287,7 @@ pub fn build(b: *std.Build) void {
     run_reach_validation.setEnvironmentVariable("MTL_SHADER_VALIDATION", "1");
     run_reach_validation.setEnvironmentVariable("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1");
     gpu_step.dependOn(&run_reach_validation.step);
-    b.step("gpu-reach-validation", "Run tight-buffer Metal Shader Validation reach test for all 36 qwen4_model contracts").dependOn(&run_reach_validation.step);
+    b.step("gpu-reach-validation", "Run tight-buffer Metal Shader Validation reach test for all qwen4_model contracts").dependOn(&run_reach_validation.step);
 
     // RDNA producer output-domain GPU test (closes the 36 data-dependent GPU-produced index rows on AMD HSA).
     const rdna_producer_domain_test = addStrictTest(b, runner, .{

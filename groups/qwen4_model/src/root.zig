@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `qwen4_model` — Qwen4-only composable Metal 4.0 KGDAG kernel group (12 graphs).
+//! `qwen4_model` — Qwen4-only composable Metal 4.0 KGDAG kernel group.
 //!
-//! Consumes single-owner HINT4 LUTs from `davidtai/turbonax` and compiles all 12 Qwen4-specific
+//! Consumes single-owner HINT4 LUTs from `davidtai/turbonax` and compiles all Qwen4-specific
 //! model kernels via `quickgroup_fusion` (zero MLX, zero vendored TurboNAX code).
 
 const std = @import("std");

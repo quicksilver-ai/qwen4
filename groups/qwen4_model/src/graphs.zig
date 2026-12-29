@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Composable Qwen4 Model-Specific Kernel-Group DAG Catalog (`qwen4_model`, 12 graphs).
+//! Composable Qwen4 Model-Specific Kernel-Group DAG Catalog (`qwen4_model`).
 //!
 //! Owns ONLY Qwen4-specific kernels (all generic TurboNAX v2 cores live in `davidtai/turbonax`):
 //! - Zero-copy GPU PLE n-gram table gather (`PleGatherCore`, 6 graphs:
