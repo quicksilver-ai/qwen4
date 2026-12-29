@@ -135,9 +135,9 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
             slots[4] = rdna_contracts.BoundSlot.value(u32, &sh.k);
             const val = try rdna_contracts.validateDispatchById(.k_gemv_q8, exec.arch.toTargetChip(), arenas, &slots, sh.m / 2, 32);
             var enc = try cb.beginCompute();
-            try enc.setBuffer(s_arena.buf.raw, yt_off, 0);
-            try enc.setBuffer(w_arena.buf.raw, 0, 1);
-            try enc.setBuffer(s_arena.buf.raw, xt_off, 2);
+            if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, yt_off, 0) else try enc.setBuffer(s_arena.buf.raw, yt_off, 0);
+            if (w_arena.ownerHold()) |h| try enc.setBufferHeld(w_arena.buf.raw, h, 0, 1) else try enc.setBuffer(w_arena.buf.raw, 0, 1);
+            if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, xt_off, 2) else try enc.setBuffer(s_arena.buf.raw, xt_off, 2);
             try enc.setValue(u32, &sh.m, 3);
             try enc.setValue(u32, &sh.k, 4);
             try enc.bindPipeline(val.ticket(), p_b1);
@@ -156,9 +156,9 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
             slots[6] = rdna_contracts.BoundSlot.value(u32, &x_stride);
             const val = try rdna_contracts.validateDispatchById(.k_gemv_q8_b8_exact, exec.arch.toTargetChip(), arenas, &slots, sh.m, 32);
             var enc = try cb.beginCompute();
-            try enc.setBuffer(s_arena.buf.raw, y_ex_off, 0);
-            try enc.setBuffer(w_arena.buf.raw, 0, 1);
-            try enc.setBuffer(s_arena.buf.raw, x_off, 2);
+            if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, y_ex_off, 0) else try enc.setBuffer(s_arena.buf.raw, y_ex_off, 0);
+            if (w_arena.ownerHold()) |h| try enc.setBufferHeld(w_arena.buf.raw, h, 0, 1) else try enc.setBuffer(w_arena.buf.raw, 0, 1);
+            if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, x_off, 2) else try enc.setBuffer(s_arena.buf.raw, x_off, 2);
             try enc.setValue(u32, &sh.m, 3);
             try enc.setValue(u32, &sh.k, 4);
             try enc.setValue(u32, &y_stride, 5);

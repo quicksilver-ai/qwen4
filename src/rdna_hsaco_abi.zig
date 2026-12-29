@@ -212,6 +212,9 @@ pub const WAVE1_GFX1151_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
     .{ .name = "k_gemv_q5k_b4", .expected_visible_kernarg_bytes = 48 },
     // Wave 2P: native gfx1151 B<=4 BF16 GEMV b4_fast (1 kernel)
     .{ .name = "k_gemv_bf16_b4_fast", .expected_visible_kernarg_bytes = 48 },
+    // Wave 2S: ROCm/plasm 63fd4bb gfx1151 B<=4 LM-head + Q8 B4 (2 kernels)
+    .{ .name = "k_lmhead_q4_0_b4_r128", .expected_visible_kernarg_bytes = 48 },
+    .{ .name = "k_gemv_q8_b4_fast", .expected_visible_kernarg_bytes = 48 },
 };
 
 pub const REQUIRED_HSACO_KERNEL_ABI_GFX1151 = REQUIRED_HSACO_KERNEL_ABI ++ WAVE1_GFX1151_HSACO_KERNEL_ABI;

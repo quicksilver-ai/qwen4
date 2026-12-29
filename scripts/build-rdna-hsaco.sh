@@ -242,6 +242,8 @@ if [ "$CHIP" = "gfx1151" ]; then
         k_gemv_q5k_b4
         # Wave 2P native gfx1151 B<=4 BF16 GEMV b4_fast (1 kernel)
         k_gemv_bf16_b4_fast
+        # Wave 2S ROCm/plasm 63fd4bb gfx1151 B<=4 LM-head + Q8 B4 (2 kernels)
+        k_lmhead_q4_0_b4_r128 k_gemv_q8_b4_fast
     )
 elif [ "$CHIP" = "gfx1201" ]; then
     REQUIRED_SYMBOLS+=(

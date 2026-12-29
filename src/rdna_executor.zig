@@ -233,6 +233,8 @@ pub const RdnaMemoryPlan = struct {
     per_slot_dflash2_bytes: u64,
     per_slot_mtp_bytes: u64 = 0,
     per_slot_total_bytes: u64,
+    /// Number of GDN state ring slots (`1` live state + `gdn_ring_slots - 1` verify checkpoints).
+    gdn_ring_slots: u32 = 1 + MAX_DECODE_BATCH,
 
     scratch_emb_off: u64,
     scratch_hc_off: u64,
@@ -288,6 +290,8 @@ pub const RdnaMemoryPlan = struct {
     scratch_lmhead_off: u64,
     scratch_samp_topk_off: u64,
     scratch_argmax_off: u64,
+    scratch_phase_overlay_base: u64 = 0,
+    scratch_phase_overlay_end: u64 = 0,
     scratch_qkv_pipe_stride: u64 = 0,
     scratch_ba_pipe_stride: u64 = 0,
     scratch_bytes: u64,
@@ -322,34 +326,113 @@ pub const RdnaMemoryPlan = struct {
     pub fn scratchLmHeadArgmaxValOffset(self: RdnaMemoryPlan) u64 {
         return self.scratch_argmax_off + 256;
     }
-    pub fn scratchRegionCount() comptime_int {
-        @setEvalBranchQuota(10_000);
-        var n: comptime_int = 0;
-        for (@typeInfo(RdnaMemoryPlan).@"struct".field_names) |fname| {
-            if (std.mem.startsWith(u8, fname, "scratch_") and std.mem.endsWith(u8, fname, "_off")) {
-                n += 1;
-            }
-        }
-        return n;
+    pub const ScratchPhase = enum {
+        persistent,
+        gdn,
+        qsa,
+        ple,
+        moe_h,
+    };
+
+    /// Ordered start offsets of all disjoint persistent scratch regions (treating the 4-phase
+    /// overlay `[scratch_phase_overlay_base, scratch_phase_overlay_end)` as one contiguous block)
+    /// plus sentinel `scratch_bytes`.
+    pub fn scratchRegionBoundaries(self: RdnaMemoryPlan) [29]u64 {
+        return .{
+            self.scratch_emb_off,
+            self.scratch_hc_off,
+            self.scratch_xn_off,
+            self.scratch_q8_off,
+            self.scratch_cur_off,
+            self.scratch_cur_q8_off,
+            self.scratch_hc_lo_off,
+            self.scratch_hc_lo_q8_off,
+            self.scratch_hc_gate_off,
+            self.scratch_hc_rstd_off,
+            self.scratch_qkv_conv_off,
+            self.scratch_mix_q8_off,
+            self.scratch_block_out_off,
+            self.scratch_ple_emb_off,
+            self.scratch_moe_logits_off,
+            self.scratch_moe_ids_off,
+            self.scratch_moe_w_off,
+            self.scratch_moe_einfo_off,
+            self.scratch_moe_ypair_off,
+            self.scratch_moe_meta_off,
+            self.scratch_shexp_q8_off,
+            self.scratch_shexp_out_off,
+            self.scratch_shexp_up_off,
+            self.scratch_shexp_gate_off,
+            self.scratch_phase_overlay_base,
+            self.scratch_lmhead_off,
+            self.scratch_samp_topk_off,
+            self.scratch_argmax_off,
+            self.scratch_bytes,
+        };
     }
 
-    /// Ordered start offsets of all disjoint `scratch_*_off` regions plus sentinel `scratch_bytes`
-    /// (comptime-derived from `RdnaMemoryPlan` fields so no scratch region can be omitted, #142 review b).
-    pub fn scratchRegionBoundaries(self: RdnaMemoryPlan) [scratchRegionCount() + 1]u64 {
-        @setEvalBranchQuota(10_000);
-        var out: [scratchRegionCount() + 1]u64 = undefined;
-        comptime var idx: usize = 0;
-        inline for (@typeInfo(RdnaMemoryPlan).@"struct".field_names) |fname| {
-            if (comptime std.mem.startsWith(u8, fname, "scratch_") and std.mem.endsWith(u8, fname, "_off")) {
-                out[idx] = @field(self, fname);
-                idx += 1;
-            }
+    /// Exact remaining byte length inside a single scratch sub-phase (`gdn`, `qsa`, `ple`, `moe_h`)
+    /// or persistent region. Returns 0 if `off` is outside that phase so validation fails closed.
+    pub fn scratchRegionRemainingInPhase(self: RdnaMemoryPlan, phase: ScratchPhase, off: u64) u64 {
+        const end = self.scratch_phase_overlay_end;
+        switch (phase) {
+            .persistent => return self.scratchRegionRemaining(off),
+            .gdn => {
+                const gdn_end = if (self.scratch_qkv_pipe_stride > 0) self.scratch_ple_val_off else end;
+                const bounds = [_]u64{ self.scratch_qkv_off, self.scratch_gdn_scan_off, self.scratch_ba_off, gdn_end };
+                for (0..bounds.len - 1) |i| {
+                    if (off >= bounds[i] and off < bounds[i + 1]) return bounds[i + 1] - off;
+                }
+                return 0;
+            },
+            .qsa => {
+                const bounds = [_]u64{
+                    self.scratch_qsa_qfull_off,
+                    self.scratch_qsa_k_off,
+                    self.scratch_qsa_v_off,
+                    self.scratch_qsa_q_off,
+                    self.scratch_qsa_gate_off,
+                    self.scratch_qsa_iqk_off,
+                    self.scratch_qsa_iq_q_off,
+                    self.scratch_qsa_iq_k_off,
+                    self.scratch_qsa_iq_off,
+                    self.scratch_qsa_scores_off,
+                    self.scratch_qsa_topk_off,
+                    self.scratch_qsa_part_o_off,
+                    self.scratch_qsa_part_ml_off,
+                    self.scratch_qsa_ks_off,
+                    self.scratch_qsa_vs_off,
+                    end,
+                };
+                for (0..bounds.len - 1) |i| {
+                    if (off >= bounds[i] and off < bounds[i + 1]) return bounds[i + 1] - off;
+                }
+                return 0;
+            },
+            .ple => {
+                const bounds = [_]u64{
+                    self.scratch_ple_val_off,
+                    self.scratch_ple_key_off,
+                    self.scratch_ple_query_n_off,
+                    self.scratch_ple_gated_off,
+                    self.scratch_ple_normed_off,
+                    end,
+                };
+                for (0..bounds.len - 1) |i| {
+                    if (off >= bounds[i] and off < bounds[i + 1]) return bounds[i + 1] - off;
+                }
+                return 0;
+            },
+            .moe_h => {
+                if (off >= self.scratch_moe_h_q8_off and off < end) return end - off;
+                return 0;
+            },
         }
-        out[idx] = self.scratch_bytes;
-        return out;
     }
 
     /// Exact remaining byte length of the single scratch region containing `off` (#108).
+    /// Non-overlaid persistent regions are bounded strictly to the next persistent region;
+    /// phase-overlaid regions are bounded strictly within `[scratch_phase_overlay_base, scratch_phase_overlay_end)`.
     /// Returns 0 if `off` is outside `[0, scratch_bytes)` so validation fails closed.
     pub fn scratchRegionRemaining(self: RdnaMemoryPlan, off: u64) u64 {
         const starts = self.scratchRegionBoundaries();
@@ -550,6 +633,17 @@ pub fn computeRdnaMemoryPlanForArch(
     prefill_chunk: u32,
     max_concurrent: u32,
 ) RdnaMemoryPlan {
+    return computeRdnaMemoryPlanForArchEx(arch, cfg, context_window, prefill_chunk, max_concurrent, true);
+}
+
+pub fn computeRdnaMemoryPlanForArchEx(
+    arch: RdnaArch,
+    cfg: config.Config,
+    context_window: u32,
+    prefill_chunk: u32,
+    max_concurrent: u32,
+    include_dflash2: bool,
+) RdnaMemoryPlan {
     _ = max_concurrent;
     const wave1 = arch.usesWave1Prefill();
     const max_outer: u64 = rdna_plan.maxPrefillChunkForChip(arch.toTargetChip());
@@ -561,7 +655,7 @@ pub fn computeRdnaMemoryPlanForArch(
     const head_dim: u64 = @max(cfg.head_dim, 128);
 
     // Single-owner per-slot state layout lives in `routes/rdna/plan.zig` (#69 B1).
-    const slot_layout = rdna_plan.computeRdnaSlotLayoutForChip(arch.toTargetChip(), cfg, context_window);
+    const slot_layout = rdna_plan.computeRdnaSlotLayoutForChipEx(arch.toTargetChip(), cfg, context_window, include_dflash2);
     const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
     const per_slot_kv = slot_layout.kv_bytes;
     const per_slot_qsa_ik = slot_layout.qsa_ik_bytes;
@@ -610,79 +704,21 @@ pub fn computeRdnaMemoryPlanForArch(
     cur = alignUp(cur + dec_only_rows * 4 * hidden * @sizeOf(f32), 4096);
     const hc_rstd_off = cur;
     cur = alignUp(cur + padded_trunk * 4 * @sizeOf(f32), 4096);
-    const qkv_off = cur;
-    const qkv_one_bytes: u64 = if (wave1)
-        alignUp(@max(padded_trunk * GDN_QKVZ_ROW_ELEMS * @sizeOf(u16), MAX_DECODE_BATCH * GDN_QKVZ_ROW_BYTES), 4096)
-    else
-        alignUp(padded_trunk * GDN_QKVZ_ROW_BYTES, 4096);
-    const qkv_pipe_stride: u64 = if (wave1 and moe_chunk > trunk_chunk) qkv_one_bytes else 0;
-    const qkv_bytes: u64 = if (qkv_pipe_stride > 0) qkv_one_bytes * 2 else qkv_one_bytes;
-    cur = alignUp(cur + qkv_bytes, 4096);
     // Single-owner contract reach sizing for `qkv_conv` (`pf_gdn_scan` ceil16 rows on gfx1201, #108;
     // on gfx1151 holds QSA attn output [trunk, 4096] f32 or decode GDN conv [8, 8192] f32).
+    // Kept outside the phase overlay because it is shared across GDN and QSA layers.
     const qkv_conv_off = cur;
     const qkv_conv_bytes: u64 = if (wave1)
         @max(padded_trunk * 4096 * @sizeOf(f32), MAX_DECODE_BATCH * GDN_CONV_CHANNELS * @sizeOf(f32))
     else
         (rdna_contracts.pfGdnScanQkvConvReachBytes(padded_trunk) catch unreachable);
     cur = alignUp(cur + qkv_conv_bytes, 4096);
-    const gdn_scan_off = cur;
-    cur = alignUp(cur + rdna_contracts.PF_GDN_SCAN_H_SCRATCH_BYTES, 4096);
-    const ba_off = cur;
-    const ba_one_bytes: u64 = alignUp(padded_trunk * 256, 4096);
-    const ba_pipe_stride: u64 = if (wave1 and moe_chunk > trunk_chunk) ba_one_bytes else 0;
-    const ba_bytes: u64 = if (ba_pipe_stride > 0) ba_one_bytes * 2 else ba_one_bytes;
-    cur = alignUp(cur + ba_bytes, 4096);
     const mix_q8_off = cur;
     cur = alignUp(cur + padded_trunk * (4096 / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES, 4096);
     const block_out_off = cur;
     cur = alignUp(cur + padded_trunk * hidden * @sizeOf(f32), 4096);
-    // Separate non-overlapping QSA Q/K/V scratch (`E4`):
-    const qsa_qfull_off = cur;
-    cur = alignUp(cur + padded_trunk * 8192 * @sizeOf(f32), 4096);
-    const qsa_k_off = cur;
-    cur = alignUp(cur + padded_trunk * 512 * @sizeOf(f32), 4096);
-    const qsa_v_off = cur;
-    cur = alignUp(cur + padded_trunk * 512 * @sizeOf(f32), 4096);
-    const qsa_q_off = cur;
-    cur = alignUp(cur + padded_trunk * 16 * 256 * @sizeOf(f32), 4096);
-    const qsa_gate_off = cur;
-    cur = alignUp(cur + padded_trunk * 16 * 256 * @sizeOf(f32), 4096);
-    const qsa_iqk_off = cur;
-    cur = alignUp(cur + padded_trunk * INDEXER_ROW_ELEMS * @sizeOf(f32), 4096);
-    const qsa_iq_q_off = cur;
-    cur = alignUp(cur + padded_trunk * 512 * @sizeOf(f32), 4096);
-    const qsa_iq_k_off = cur;
-    cur = alignUp(cur + padded_trunk * 128 * @sizeOf(f32), 4096);
-    const qsa_iq_off = cur;
-    cur = alignUp(cur + padded_trunk * 4 * 128 * @sizeOf(f32), 4096);
-    // Single-owner contract reach sizing for `qsa_scores` and `qsa_part_ml` (#108).
-    const qsa_scores_stride = rdna_contracts.qsaScoresRowStride(n_blocks);
-    const qsa_scores_off = cur;
-    cur = alignUp(cur + (rdna_contracts.qsaTopkScoresReachBytes(padded_trunk, qsa_scores_stride, qsa_scores_stride) catch unreachable), 4096);
-    const qsa_topk_off = cur;
-    cur = alignUp(cur + padded_trunk * 1024 * @sizeOf(u32), 4096);
-    const qsa_part_o_off = cur;
-    cur = alignUp(cur + dec_only_rows * 16 * QSA_SPLIT_CHUNKS * head_dim * @sizeOf(f32), 4096);
-    const qsa_part_ml_off = cur;
-    cur = alignUp(cur + (rdna_contracts.qsaCombinePartMlReachBytes(dec_only_rows) catch unreachable), 4096);
-    const qsa_ks_bytes: u64 = if (arch.usesWave1Prefill()) n_blocks * 4096 * @sizeOf(u16) else 0;
-    const qsa_ks_off = cur;
-    cur = alignUp(cur + qsa_ks_bytes, 4096);
-    const qsa_vs_off = cur;
-    cur = alignUp(cur + qsa_ks_bytes, 4096);
     const ple_emb_off = cur;
     cur = alignUp(cur + padded_moe * hidden * @sizeOf(f32), 4096);
-    const ple_val_off = cur;
-    cur = alignUp(cur + padded_trunk * hidden * @sizeOf(f32), 4096);
-    const ple_key_off = cur;
-    cur = alignUp(cur + padded_trunk * 4 * hidden * @sizeOf(f32), 4096);
-    const ple_query_n_off = cur;
-    cur = alignUp(cur + padded_trunk * 4 * hidden * @sizeOf(f32), 4096);
-    const ple_gated_off = cur;
-    cur = alignUp(cur + padded_trunk * 4 * hidden * @sizeOf(f32), 4096);
-    const ple_normed_off = cur;
-    cur = alignUp(cur + padded_trunk * 4 * hidden * @sizeOf(f32), 4096);
     const moe_logits_off = cur;
     cur = alignUp(cur + padded_trunk * MOE_EXPERTS * @sizeOf(f32), 4096);
     const moe_ids_off = cur;
@@ -691,10 +727,9 @@ pub fn computeRdnaMemoryPlanForArch(
     cur = alignUp(cur + padded_moe * MOE_TOPK * @sizeOf(f32), 4096);
     const moe_einfo_off = cur;
     cur = alignUp(cur + EINFO_BYTES, 4096);
-    const moe_h_q8_off = cur;
-    // Sized for max(Q8_1 640 B, Wave 1A f16 sigma_col 1024 B) per routed slot.
-    const moe_h_slot_bytes: u64 = @max((512 / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES, 512 * @sizeOf(u16));
-    cur = alignUp(cur + padded_moe * MOE_TOPK * moe_h_slot_bytes, 4096);
+    // `moe_ypair` & `moe_meta` stay outside the phase overlay because Wave 1.5 `defer_combine`
+    // keeps them live across layer `l+1`'s trunk pieces, and `blk.40` MTP prefill reads `moe_ypair`
+    // concurrently with `qsa_qfull`.
     const moe_ypair_off = cur;
     const moe_ypair_bytes: u64 = if (wave1)
         @max(padded_moe * MOE_TOPK * hidden * @sizeOf(u16), MAX_DECODE_BATCH * MOE_TOPK * hidden * @sizeOf(f32))
@@ -705,6 +740,7 @@ pub fn computeRdnaMemoryPlanForArch(
     cur = alignUp(cur + padded_moe * MOE_TOPK * 16 + 4096, 4096);
     const shexp_q8_off = cur;
     // Sized for max(Q8_1 640 B, Wave 1A f16 sigma_col 1024 B) per row.
+    const moe_h_slot_bytes: u64 = @max((512 / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES, 512 * @sizeOf(u16));
     cur = alignUp(cur + padded_trunk * moe_h_slot_bytes, 4096);
     const shexp_out_off = cur;
     cur = alignUp(cur + padded_moe * hidden * @sizeOf(f32), 4096);
@@ -712,6 +748,97 @@ pub fn computeRdnaMemoryPlanForArch(
     cur = alignUp(cur + MAX_DECODE_BATCH * 512 * @sizeOf(f32), 4096);
     const shexp_gate_off = cur;
     cur = alignUp(cur + padded_moe * 16, 4096);
+
+    // Phase-overlaid scratch (`perf-lens-slc-residency` / `perf-lens-memory-hierarchy`):
+    // Four strictly mutually-exclusive execution sub-phases share physical scratch pages starting at
+    // `phase_overlay_base` (saving ~449 MiB on gfx1151 and ~113 MiB on gfx1201 while keeping the hot
+    // working set resident in MALL/LLC):
+    //   - Phase A (GDN): `qkv`, `gdn_scan`, `ba` (only live on GDN layers, never QSA/PLE/MoE-hidden)
+    //   - Phase B (QSA): `qsa_qfull..qsa_vs` (only live on QSA layers and MTP prefill step 5+)
+    //   - Phase C (PLE): `ple_val..ple_normed` (runs before GDN/QSA, writes into `hc`, then dead)
+    //   - Phase D (MoE hidden): `moe_h_q8` (only live between `moe_gu` and `moe_dn`, after trunk pieces)
+    const phase_overlay_base = cur;
+
+    // Phase A: GDN-only scratch
+    var gdn_cur = phase_overlay_base;
+    const qkv_off = gdn_cur;
+    const qkv_one_bytes: u64 = if (wave1)
+        alignUp(@max(padded_trunk * GDN_QKVZ_ROW_ELEMS * @sizeOf(u16), MAX_DECODE_BATCH * GDN_QKVZ_ROW_BYTES), 4096)
+    else
+        alignUp(padded_trunk * GDN_QKVZ_ROW_BYTES, 4096);
+    const qkv_pipe_stride: u64 = if (wave1 and moe_chunk > trunk_chunk) qkv_one_bytes else 0;
+    const qkv_bytes: u64 = if (qkv_pipe_stride > 0) qkv_one_bytes * 2 else qkv_one_bytes;
+    gdn_cur = alignUp(gdn_cur + qkv_bytes, 4096);
+    const gdn_scan_off = gdn_cur;
+    gdn_cur = alignUp(gdn_cur + rdna_contracts.PF_GDN_SCAN_H_SCRATCH_BYTES, 4096);
+    const ba_off = gdn_cur;
+    const ba_one_bytes: u64 = alignUp(padded_trunk * 256, 4096);
+    const ba_pipe_stride: u64 = if (wave1 and moe_chunk > trunk_chunk) ba_one_bytes else 0;
+    const ba_bytes: u64 = if (ba_pipe_stride > 0) ba_one_bytes * 2 else ba_one_bytes;
+    gdn_cur = alignUp(gdn_cur + ba_bytes, 4096);
+
+    // Phase B: QSA-only scratch (`E4` non-overlapping within QSA phase; `qsa_part_o` / `qsa_part_ml`
+    // are strictly decode-only (`B <= MAX_DECODE_BATCH = 8`) on both chips, saving 254 MiB on gfx1201).
+    var qsa_cur = phase_overlay_base;
+    const qsa_qfull_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 8192 * @sizeOf(f32), 4096);
+    const qsa_k_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 512 * @sizeOf(f32), 4096);
+    const qsa_v_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 512 * @sizeOf(f32), 4096);
+    const qsa_q_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 16 * 256 * @sizeOf(f32), 4096);
+    const qsa_gate_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 16 * 256 * @sizeOf(f32), 4096);
+    const qsa_iqk_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * INDEXER_ROW_ELEMS * @sizeOf(f32), 4096);
+    const qsa_iq_q_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 512 * @sizeOf(f32), 4096);
+    const qsa_iq_k_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 128 * @sizeOf(f32), 4096);
+    const qsa_iq_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 4 * 128 * @sizeOf(f32), 4096);
+    // Single-owner contract reach sizing for `qsa_scores` and `qsa_part_ml` (#108).
+    const qsa_scores_stride = rdna_contracts.qsaScoresRowStride(n_blocks);
+    const qsa_scores_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + (rdna_contracts.qsaTopkScoresReachBytes(padded_trunk, qsa_scores_stride, qsa_scores_stride) catch unreachable), 4096);
+    const qsa_topk_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + padded_trunk * 1024 * @sizeOf(u32), 4096);
+    const qsa_part_o_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + MAX_DECODE_BATCH * 16 * QSA_SPLIT_CHUNKS * head_dim * @sizeOf(f32), 4096);
+    const qsa_part_ml_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + (rdna_contracts.qsaCombinePartMlReachBytes(MAX_DECODE_BATCH) catch unreachable), 4096);
+    const qsa_ks_bytes: u64 = if (arch.usesWave1Prefill()) n_blocks * 4096 * @sizeOf(u16) else 0;
+    const qsa_ks_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + qsa_ks_bytes, 4096);
+    const qsa_vs_off = qsa_cur;
+    qsa_cur = alignUp(qsa_cur + qsa_ks_bytes, 4096);
+
+    // Phase C: PLE-only scratch.
+    // On Wave 1.5 pipelined prefill (`qkv_pipe_stride > 0`), `PF_GDN_PIPE` runs `encodeHead(p+1)`
+    // (PLE) while `qkv[bank]` & `ba[bank]` from `encodeGdnIn(p)` are still live before
+    // `encodeGdnScan(p)` reads them; place PLE strictly after `gdn_cur` so GDN and PLE never alias.
+    // On `gfx1151`, `GDN + PLE` still fits inside the QSA overlay footprint (zero extra scratch bytes).
+    var ple_cur = if (qkv_pipe_stride > 0) gdn_cur else phase_overlay_base;
+    const ple_val_off = ple_cur;
+    ple_cur = alignUp(ple_cur + padded_trunk * hidden * @sizeOf(f32), 4096);
+    const ple_key_off = ple_cur;
+    ple_cur = alignUp(ple_cur + padded_trunk * 4 * hidden * @sizeOf(f32), 4096);
+    const ple_query_n_off = ple_cur;
+    ple_cur = alignUp(ple_cur + padded_trunk * 4 * hidden * @sizeOf(f32), 4096);
+    const ple_gated_off = ple_cur;
+    ple_cur = alignUp(ple_cur + padded_trunk * 4 * hidden * @sizeOf(f32), 4096);
+    const ple_normed_off = ple_cur;
+    ple_cur = alignUp(ple_cur + padded_trunk * 4 * hidden * @sizeOf(f32), 4096);
+
+    // Phase D: MoE routed hidden scratch
+    var moe_h_cur = phase_overlay_base;
+    const moe_h_q8_off = moe_h_cur;
+    moe_h_cur = alignUp(moe_h_cur + padded_moe * MOE_TOPK * moe_h_slot_bytes, 4096);
+
+    cur = @max(@max(gdn_cur, qsa_cur), @max(ple_cur, moe_h_cur));
+    const phase_overlay_end = cur;
+
     const lmhead_off = cur;
     cur = alignUp(cur + MAX_DECODE_BATCH * vocab * @sizeOf(f32) + MAX_DECODE_BATCH * ((vocab + 127) / 128) * 16, 4096);
     const samp_topk_off = cur;
@@ -737,6 +864,7 @@ pub fn computeRdnaMemoryPlanForArch(
         .per_slot_dflash2_bytes = per_slot_df,
         .per_slot_mtp_bytes = per_slot_mtp,
         .per_slot_total_bytes = per_slot_total,
+        .gdn_ring_slots = slot_layout.gdn_ring_slots,
         .scratch_emb_off = emb_off,
         .scratch_hc_off = hc_off,
         .scratch_xn_off = xn_off,
@@ -788,6 +916,8 @@ pub fn computeRdnaMemoryPlanForArch(
         .scratch_lmhead_off = lmhead_off,
         .scratch_samp_topk_off = samp_topk_off,
         .scratch_argmax_off = argmax_off,
+        .scratch_phase_overlay_base = phase_overlay_base,
+        .scratch_phase_overlay_end = phase_overlay_end,
         .scratch_qkv_pipe_stride = qkv_pipe_stride,
         .scratch_ba_pipe_stride = ba_pipe_stride,
         .scratch_bytes = cur,
@@ -1376,6 +1506,9 @@ pub const WAVE1_GFX1151_HSACO_KERNELS = [_][:0]const u8{
     "k_gemv_q5k_b4",
     // Wave 2P: native B<=4 BF16 GEMV b4_fast (1)
     "k_gemv_bf16_b4_fast",
+    // Wave 2S: ROCm/plasm 63fd4bb gfx1151 B<=4 LM-head + Q8 B4 (2)
+    "k_lmhead_q4_0_b4_r128",
+    "k_gemv_q8_b4_fast",
 };
 
 pub const REQUIRED_HSACO_KERNELS_GFX1151 = REQUIRED_HSACO_KERNELS ++ WAVE1_GFX1151_HSACO_KERNELS;
@@ -1464,7 +1597,7 @@ fn gdnRingSlotOff(
     if (ring_idx == 0) {
         return @intCast(sl.gdn_state_base_offset + @as(u64, sub_idx) * one_gdn_state);
     }
-    return @intCast(sl.gdn_ckpt_base_offset + @as(u64, sub_idx) * gdn_layer_ckpt_stride + @as(u64, ring_idx) * one_gdn_state);
+    return @intCast(sl.gdn_ckpt_base_offset + @as(u64, sub_idx) * gdn_layer_ckpt_stride + @as(u64, ring_idx - 1) * one_gdn_state);
 }
 
 /// Built-in `blk.<L>` (`L = num_hidden_layers`, e.g. `blk.40`) MTP=3 layer weights and resolved MoE kernels.
@@ -1822,9 +1955,9 @@ pub const DispatchContext = struct {
         }
         rel -= mp.per_slot_gdn_state_bytes;
 
-        // 5. GDN checkpoints: per-checkpoint-slot isolated 2 MiB slice.
+        // 5. GDN checkpoints: per-checkpoint-slot isolated 2 MiB slice (`gdn_ring_slots - 1` slots per layer).
         if (rel < mp.per_slot_gdn_ckpt_bytes) {
-            const active = @as(u64, layout.gdn_layers) * (1 + MAX_DECODE_BATCH) * one_gdn;
+            const active = @as(u64, layout.gdn_layers) * @as(u64, layout.gdn_ring_slots - 1) * one_gdn;
             if (rel >= active) return 0;
             return one_gdn - (rel % one_gdn);
         }
@@ -2072,7 +2205,7 @@ pub fn computeLoadSizingForArch(
     const resolved_chunk = resolvePrefillChunkForArch(arch, prefill_chunk, context_window);
     const conc = try validateConcurrency(max_concurrent);
     try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram);
-    const plan = computeRdnaMemoryPlanForArch(arch, cfg, context_window, resolved_chunk, conc);
+    const plan = computeRdnaMemoryPlanForArchEx(arch, cfg, context_window, resolved_chunk, conc, include_dflash2);
     // No part of this route is `host_budget`, so it does not matter here whether the GPU uses the memory of the host.
     var memory: memory_plan.MemoryPlan = try .init(page, false);
     const aligned_weights = try alignedDeviceWeightBytesForArch(arch, repack_dense_q4, idx);
@@ -2483,7 +2616,7 @@ pub const RdnaExecutor = struct {
             return error.MemoryPlanMismatch;
         }
 
-        const slot_layout = rdna_plan.computeRdnaSlotLayoutForChip(arch.toTargetChip(), cfg, context_window);
+        const slot_layout = rdna_plan.computeRdnaSlotLayoutForChipEx(arch.toTargetChip(), cfg, context_window, dflash2_state != null);
         // Wave 2C: built-in `blk.40` MTP=3 activates on `gfx1151` when present and no external DFlash-2 drafter overrides it.
         const mtp_binding: ?MtpLayerBinding = if (dflash2_state == null)
             try populateMtpLayerBinding(arch, cfg, &tensor_offsets, &idx, slot_layout.full_attn_layers)
@@ -2906,13 +3039,14 @@ pub const RdnaExecutor = struct {
         sl: *const SlotState,
         keep_k: u64,
     ) RdnaExecutorError!void {
-        return encodeRestoreCheckpointsEx(hidden_size, layer_bindings, has_ple_table, sink, sl, keep_k, false);
+        return encodeRestoreCheckpointsEx(hidden_size, layer_bindings, has_ple_table, 1 + MAX_DECODE_BATCH, sink, sl, keep_k, false);
     }
 
     fn encodeRestoreCheckpointsEx(
         hidden_size: u32,
         layer_bindings: []const LayerKernelBinding,
         has_ple_table: bool,
+        gdn_ring_slots: u32,
         sink: anytype,
         sl: *const SlotState,
         keep_k: u64,
@@ -2925,7 +3059,7 @@ pub const RdnaExecutor = struct {
         const one_conv_state: u64 = @as(u64, one_conv_elems) * @sizeOf(f32);
         const one_ple_elems: u32 = PLE_CONV_HISTORY * @as(u32, @intCast(4 * h));
         const one_ple_state: u64 = @as(u64, one_ple_elems) * @sizeOf(f32);
-        const gdn_layer_ckpt_stride: u64 = (1 + MAX_DECODE_BATCH) * one_gdn_state;
+        const gdn_layer_ckpt_stride: u64 = (@as(u64, gdn_ring_slots) - 1) * one_gdn_state;
         const ple_layer_ckpt_stride: u64 = (1 + MAX_DECODE_BATCH) * one_ple_state;
 
         var first_copy = true;
@@ -2933,9 +3067,9 @@ pub const RdnaExecutor = struct {
         for (layer_bindings) |lb| {
             if (!lb.is_full_attn) {
                 n_gdn_layers += 1;
-                if (!skip_gdn_copy) {
+                if (!skip_gdn_copy and keep_k > 0) {
                     const gdn_dst: usize = @intCast(sl.gdn_state_base_offset + @as(u64, lb.sub_idx) * one_gdn_state);
-                    const gdn_src: usize = @intCast(sl.gdn_ckpt_base_offset + @as(u64, lb.sub_idx) * gdn_layer_ckpt_stride + keep_k * one_gdn_state);
+                    const gdn_src: usize = @intCast(sl.gdn_ckpt_base_offset + @as(u64, lb.sub_idx) * gdn_layer_ckpt_stride + (keep_k - 1) * one_gdn_state);
                     var enc = if (first_copy) try sink.begin() else try sink.beginNoBarrier();
                     first_copy = false;
                     const p: CopyStridedParams = .{ .B = 1, .cols = one_gdn_elems, .src_stride = one_gdn_elems, .dst_stride = one_gdn_elems };
@@ -2987,6 +3121,7 @@ pub const RdnaExecutor = struct {
             self.cfg.hidden_size,
             self.layer_bindings,
             self.cfg.has_ple,
+            self.mem_plan.gdn_ring_slots,
             sink,
             sl,
             keep_k,
@@ -3040,7 +3175,7 @@ pub const RdnaExecutor = struct {
         try self.encodeRestoreCheckpointsOnGpu(&sink, sl, keep_k);
         _ = try cb.commitAndWait();
         if (self.arch.usesModernRdna()) {
-            sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + keep_k) % (1 + MAX_DECODE_BATCH));
+            sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + keep_k) % self.mem_plan.gdn_ring_slots);
         }
         sl.ple_prev_tokens = sl.ple_verify_prev[@intCast(keep_k)];
         sl.verify_len = 0;
@@ -3093,7 +3228,7 @@ pub const RdnaExecutor = struct {
         if (max_d == 0 or slot >= self.slots.len or self.slots[slot].pos != 0) return null;
 
         const seed_toks = [_]u32{ 1, 2, 3, 4 };
-        var plain_ms_sum: f32 = 0;
+        var plain_ms_min: f32 = std.math.inf(f32);
         var plain_ok: u32 = 0;
         self.resetSlot(slot) catch return null;
         _ = self.prefill(slot, &seed_toks, 0, true) catch {
@@ -3111,7 +3246,7 @@ pub const RdnaExecutor = struct {
             const t1 = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
             const ms: f32 = @as(f32, @floatFromInt(t1 - t0)) / 1_000_000.0;
             if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
-                plain_ms_sum += ms;
+                plain_ms_min = @min(plain_ms_min, ms);
                 plain_ok += 1;
             }
         }
@@ -3119,7 +3254,7 @@ pub const RdnaExecutor = struct {
             self.resetSlot(slot) catch {};
             return null;
         }
-        const plain_ms = plain_ms_sum / @as(f32, @floatFromInt(plain_ok));
+        const plain_ms = plain_ms_min;
 
         var drafts_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
         var copies_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
@@ -3132,7 +3267,7 @@ pub const RdnaExecutor = struct {
                 self.resetSlot(slot) catch {};
                 return null;
             };
-            var ms_sum: f32 = 0;
+            var ms_min: f32 = std.math.inf(f32);
             var ms_ok: u32 = 0;
             var cur_tok: u32 = 10;
             var prev_n_draft: u32 = 0;
@@ -3162,7 +3297,7 @@ pub const RdnaExecutor = struct {
                 const t1 = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
                 const ms: f32 = @as(f32, @floatFromInt(t1 - t0)) / 1_000_000.0;
                 if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
-                    ms_sum += ms;
+                    ms_min = @min(ms_min, ms);
                     ms_ok += 1;
                 }
                 cur_tok = next_tok_c;
@@ -3171,7 +3306,7 @@ pub const RdnaExecutor = struct {
                 self.resetSlot(slot) catch {};
                 return null;
             }
-            drafts_ms[k] = ms_sum / @as(f32, @floatFromInt(ms_ok));
+            drafts_ms[k] = ms_min;
         }
         drafts_ms[0] = drafts_ms[1];
         self.resetSlot(slot) catch {};
@@ -3467,6 +3602,15 @@ pub const RdnaExecutor = struct {
             try self.uploadTokenEmbeddingsForSlot(slot, tokens, false);
         }
 
+        // Dead-work elimination (`perf-lens-algorithmic-work`): if `next_chunk_tokens` alone fills
+        // the entire DFlash-2 rolling window (`>= DF_WINDOW`), every tap from `tokens` would be
+        // overwritten before decode begins — skip both tap copies and post-chunk absorb CBs.
+        const saved_df_tap = self.slots[slot].df_tap_enabled;
+        if (!is_last_chunk and next_chunk_tokens.len >= rdna_dflash2.DF_WINDOW) {
+            self.slots[slot].df_tap_enabled = false;
+        }
+        defer self.slots[slot].df_tap_enabled = saved_df_tap;
+
         var cb = try self.ctx.beginCommandBuffer(false);
         defer cb.release();
         var dispatches: u32 = 0;
@@ -3524,6 +3668,15 @@ pub const RdnaExecutor = struct {
             const sub_pos = pos_offset + @as(u32, @intCast(done));
             const sub_is_last = is_last_chunk and (done + sub_n == tokens.len);
             if (@as(u64, sub_pos) + sub_n > self.context_window) return error.InvalidTokenCount;
+
+            // Dead-work elimination (`perf-lens-algorithmic-work`): skip DFlash-2 tap capture and
+            // absorb CBs on chunks strictly earlier than the final `DF_WINDOW` prompt tokens.
+            const remaining_after = tokens.len - (done + sub_n);
+            const saved_df_tap = self.slots[slot].df_tap_enabled;
+            if (remaining_after >= rdna_dflash2.DF_WINDOW) {
+                self.slots[slot].df_tap_enabled = false;
+            }
+            defer self.slots[slot].df_tap_enabled = saved_df_tap;
 
             var cb = try self.ctx.beginCommandBuffer(false);
             defer cb.release();
@@ -3805,7 +3958,7 @@ pub const RdnaExecutor = struct {
         out_greedy_argmax: ?[]u32,
     ) RdnaExecutorError!void {
         const total = 1 + draft_tokens.len;
-        if (total > MAX_DECODE_BATCH) return error.BatchTooLarge;
+        if (total > MAX_DECODE_BATCH or total >= self.mem_plan.gdn_ring_slots) return error.BatchTooLarge;
         if (slot >= self.slots.len) return error.InvalidSlot;
         const pos0 = self.slots[slot].pos;
         if (@as(u64, pos0) + total > self.context_window) return error.InvalidTokenCount;
@@ -3978,7 +4131,7 @@ pub const RdnaExecutor = struct {
         _ = try cb.commitAndWait();
 
         if (self.arch.usesModernRdna()) {
-            sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + k) % (1 + MAX_DECODE_BATCH));
+            sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + k) % self.mem_plan.gdn_ring_slots);
         }
         sl.pos = sl.verify_base_pos + k;
         sl.active = true;
@@ -4035,7 +4188,26 @@ pub const RdnaExecutor = struct {
         const root_emb_off: u64 = self.mem_plan.scratch_emb_off;
         const fill_emb_off: u64 = self.mem_plan.scratch_emb_off + @as(u64, h) * @sizeOf(f32);
 
-        if (need_mtp_kv_fill) {
+        const argmax_off = self.mem_plan.scratchLmHeadArgmaxOffset(self.cfg.vocab_size);
+        const gpu_chain_emb: ?TensorRegion = if (self.arch.usesModernRdna()) self.final_binding.weights.token_embd else null;
+        // Bubble elimination (`perf-lens-bubbles`): when Q5_K `token_embd.weight` is already resident
+        // in `weights_arena`, write 4–8 bytes of token IDs instead of reading/dequantizing 8–16 KiB
+        // from GGUF on the CPU, and gather step-0 (+ optional KV-fill) embeddings on GPU inside the
+        // same CB before `encodeMtpStepWith`.
+        const seed_ids_off: u64 = argmax_off + @as(u64, MTP_MAX_DRAFT_TOKENS) * @sizeOf(i32);
+        if (gpu_chain_emb != null) {
+            var seed_ids = [2]i32{ @intCast(next_root_token), 0 };
+            const n_seed: usize = if (need_mtp_kv_fill) blk: {
+                seed_ids[1] = @intCast(verified_tokens[accepted]);
+                break :blk 2;
+            } else 1;
+            const seed_bytes = std.mem.sliceAsBytes(seed_ids[0..n_seed]);
+            if (self.scratch_arena.buf.ptr) |base_ptr| {
+                @memcpy(base_ptr[@intCast(seed_ids_off)..][0..seed_bytes.len], seed_bytes);
+            } else {
+                try self.scratch_arena.buf.copyFromHost(self.ctx.queue, @intCast(seed_ids_off), seed_bytes);
+            }
+        } else if (need_mtp_kv_fill) {
             const pair = [_]u32{ next_root_token, verified_tokens[accepted] };
             if (self.scratch_arena.buf.ptr) |base_ptr| {
                 const emb_dst: [*]f32 = @ptrCast(@alignCast(base_ptr + @as(usize, @intCast(root_emb_off))));
@@ -4063,8 +4235,6 @@ pub const RdnaExecutor = struct {
             }
         }
 
-        const argmax_off = self.mem_plan.scratchLmHeadArgmaxOffset(self.cfg.vocab_size);
-        const gpu_chain_emb: ?TensorRegion = if (self.arch.usesModernRdna()) self.final_binding.weights.token_embd else null;
         var n_gpu_steps: u32 = 1;
         if (gpu_chain_emb != null) {
             n_gpu_steps = 0;
@@ -4081,6 +4251,26 @@ pub const RdnaExecutor = struct {
         defer sink.deinit();
 
         try self.encodeRestoreCheckpointsOnGpu(&sink, sl, k);
+
+        if (gpu_chain_emb) |emb_w| {
+            const pe: EmbedQ5kIdxParams = .{ .vocab = self.cfg.vocab_size, .dim = self.cfg.hidden_size };
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(root_emb_off), 0);
+                try enc.setWeight(emb_w, 1);
+                try enc.setBuf(.scratch, @intCast(seed_ids_off), 2);
+                try enc.setVal(EmbedQ5kIdxParams, &pe, 3);
+                try enc.launchId(.qs_fusion_embed_q5k_idx_f32, self.cfg.hidden_size / 256, 32);
+            }
+            if (need_mtp_kv_fill) {
+                var enc = try sink.beginNoBarrier();
+                try enc.setBuf(.scratch, @intCast(fill_emb_off), 0);
+                try enc.setWeight(emb_w, 1);
+                try enc.setBuf(.scratch, @intCast(seed_ids_off + @sizeOf(i32)), 2);
+                try enc.setVal(EmbedQ5kIdxParams, &pe, 3);
+                try enc.launchId(.qs_fusion_embed_q5k_idx_f32, self.cfg.hidden_size / 256, 32);
+            }
+        }
 
         const h_acc_off = sl.mtp_h_verify_offset + @as(u64, accepted) * one_h_bytes;
         if (need_mtp_kv_fill) {
@@ -4109,7 +4299,7 @@ pub const RdnaExecutor = struct {
         _ = try cb.commitAndWait();
 
         if (self.arch.usesModernRdna()) {
-            sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + k) % (1 + MAX_DECODE_BATCH));
+            sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + k) % self.mem_plan.gdn_ring_slots);
         }
         sl.pos = new_pos;
         sl.active = true;
@@ -4739,9 +4929,11 @@ fn encodeQ8GemvWith(
         }
         return;
     }
-    // Wave 2D (`gfx1151`): `k_gemv_q8_b8_fast` runs uniformly across B=1..8 with identical
-    // 64-lane reduction order (0-ULP #204 bit-exact across B=1..8) and hits ~208 GB/s on Strix Halo.
+    // Wave 2D/2S (`gfx1151`): `k_gemv_q8_b4_fast` for B<=4 (half accumulator work, 0-ULP identical
+    // to `k_gemv_q8_b8_fast` on rows 0..3) and `k_gemv_q8_b8_fast` for B in 5..8.
     if (arch.usesWave1Prefill() and is_q8_b8 and (k % 2048) == 0 and k != rdna_contracts.HC_TOTAL) {
+        const eff_xs: u32 = if (b == 1) 0 else x_stride;
+        const kid: rdna_contracts.KernelId = if (b <= 4) .k_gemv_q8_b4_fast else .k_gemv_q8_b8_fast;
         var enc = if (no_barrier) try sink.beginNoBarrier() else try sink.begin();
         try enc.setBuf(.scratch, @intCast(y_off), 0);
         try enc.setWeight(w, 1);
@@ -4749,8 +4941,8 @@ fn encodeQ8GemvWith(
         try enc.setVal(u32, &m, 3);
         try enc.setVal(u32, &k, 4);
         try enc.setVal(u32, &y_stride, 5);
-        try enc.setVal(u32, &x_stride, 6);
-        try enc.launchId(.k_gemv_q8_b8_fast, m, rdna_contracts.kernelWgX(.k_gemv_q8_b8_fast));
+        try enc.setVal(u32, &eff_xs, 6);
+        try enc.launchId(kid, m, rdna_contracts.kernelWgX(kid));
         return;
     }
     // Wave 2A/2F (`gfx1151`): `k_gemv_q4_0_b4_fast` wins 1.34-1.49x on Q4_0 projections for B in 1..4;
@@ -5956,7 +6148,7 @@ fn encodeHcPreMixQ8With(
 /// Dispatches Form A `qs_fusion_qsa_iprep_f32` + `qs_fusion_qsa_pool_f16` on all RDNA arches.
 /// Returns `nv_max = blk_end = (pos0 + c) / 4`.
 fn encodeQsaIndexPrepAndPoolWith(
-    arch: RdnaArch,
+    _: RdnaArch,
     sink: anytype,
     iqk_off: usize,
     iq_off: usize,
@@ -5970,7 +6162,7 @@ fn encodeQsaIndexPrepAndPoolWith(
     eps: f32,
     iprep_no_barrier: bool,
 ) !u32 {
-    _ = arch;
+    const blk_end = (pos0 + c) / QSA_POOL_STRIDE;
 
     {
         var enc = if (iprep_no_barrier) try sink.beginNoBarrier() else try sink.begin();
@@ -5984,7 +6176,6 @@ fn encodeQsaIndexPrepAndPoolWith(
     }
 
     const blk_start = pos0 / QSA_POOL_STRIDE;
-    const blk_end = (pos0 + c) / QSA_POOL_STRIDE;
     if (blk_end > blk_start) {
         var enc = try sink.begin();
         const p_pl: QsaPoolF16Params = .{
@@ -6350,7 +6541,7 @@ fn encodeWave1PrefillWith(
                 const qkv_b_off: u64 = mp_.scratch_qkv_off + @as(u64, bank_) * mp_.scratch_qkv_pipe_stride;
                 const ba_b_off: u64 = mp_.scratch_ba_off + @as(u64, bank_) * mp_.scratch_ba_pipe_stride;
                 const conv_off: usize = @intCast(sl_.conv_state_base_offset + @as(u64, lb_.sub_idx) * one_conv_state_);
-                const gdn_layer_ckpt_stride: u64 = (1 + MAX_DECODE_BATCH) * one_gdn_state_;
+                const gdn_layer_ckpt_stride: u64 = (@as(u64, mp_.gdn_ring_slots) - 1) * one_gdn_state_;
                 const gdn_st_off: usize = gdnRingSlotOff(sl_, lb_.sub_idx, sl_.gdn_ring_idx, one_gdn_state_, gdn_layer_ckpt_stride);
                 const conv_w = try resolveLayerW(lb_, lb_.weights.ssm_conv1d, dctx_, "blk.{d}.ssm_conv1d.weight", .{l_});
                 var enc = try sink_.begin();
@@ -6750,7 +6941,7 @@ fn encodeWave1PrefillWith(
             // Defer FFN `pf_hc_cn` into the next layer's piece loop when the next layer is not PLE
             // so combine + next-layer pre-attn norm fuse into one pass over piece-local `q8`/`rstd`.
             // Before PLE (Layer 0 -> Layer 1) and on the final layer, flush combine-only `pf_hc_cn`.
-            const defer_combine = (l + 1 < dctx.cfg.num_hidden_layers) and !(dctx.layer_bindings[l + 1].is_ple and dctx.cfg.has_ple);
+            const defer_combine = (l + 1 < dctx.layer_bindings.len) and !(dctx.layer_bindings[l + 1].is_ple and dctx.cfg.has_ple);
             if (defer_combine) {
                 pending_moe_combine = true;
                 prev_has_shexp = has_shexp;
@@ -6875,7 +7066,7 @@ pub fn encodeChunkedForwardWith(
     const n_blocks_cap: u32 = (dctx.context_window + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
     const one_qsa_ip: usize = @intCast(@as(u64, n_blocks_cap) * 128 * @sizeOf(u16));
     const score_stride: u32 = @intCast(rdna_contracts.qsaScoresRowStride(n_blocks_cap));
-    const gdn_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_gdn_state;
+    const gdn_layer_ckpt_stride: usize = (@as(usize, mp.gdn_ring_slots) - 1) * one_gdn_state;
     const conv_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_conv_state;
     const ple_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_ple_state;
     const idx_offs = DispatchGeometry.indexerOutputOffsets(mp);
@@ -7247,7 +7438,7 @@ pub fn encodeChunkedForwardWith(
                     const dst = if (ti + 1 == c)
                         gdn_st_off
                     else
-                        ck_base + (ti + 1) * one_gdn_state;
+                        ck_base + ti * one_gdn_state;
                     try enc.setBuf(.state, dst, @intCast(8 + ti));
                 }
                 try enc.launchId(.k_delta128_b8_fast, 256, 32);
@@ -7423,7 +7614,7 @@ pub fn encodeChunkedForwardWith(
 
             // E4. Fused HC Combine (MoE + Shared Expert) -> updated `res_hc` (`k_hc_comb_norm`)
             {
-                const next_norm_w = if (l + 1 < dctx.cfg.num_hidden_layers)
+                const next_norm_w = if (l + 1 < dctx.layer_bindings.len)
                     try resolveLayerW(&dctx.layer_bindings[l + 1], dctx.layer_bindings[l + 1].weights.hc_attn_norm, dctx, "blk.{d}.hc_attn_norm.weight", .{l + 1})
                 else
                     try resolveFinalW(dctx, dctx.final_binding.weights.output_hc_norm, "output_hc_norm.weight", .{});
@@ -7545,7 +7736,7 @@ fn encodeFastB8StepWith(
     if (dctx.arch.usesModernRdna() and !rdna_plan.isWave1RopeThetaSupported(dctx.cfg.rope_theta)) {
         return error.InvalidLayerGeometry;
     }
-    const gdn_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_gdn_state;
+    const gdn_layer_ckpt_stride: usize = (@as(usize, mp.gdn_ring_slots) - 1) * one_gdn_state;
     const conv_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_conv_state;
     const ple_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_ple_state;
     const one_kv_plane: usize = @intCast(dctx.slot_layout.one_kv_plane_bytes);
@@ -8099,7 +8290,7 @@ fn encodeFastB8StepWith(
                         try enc.setWeight(ssm_a_w, 6);
                         try enc.setWeight(ssm_norm_w, 7);
                         const n_ck: usize = if (use_b4) 4 else MAX_DECODE_BATCH;
-                        const ring_len: u32 = 1 + MAX_DECODE_BATCH;
+                        const ring_len: u32 = mp.gdn_ring_slots;
                         for (0..n_ck) |ti| {
                             const ck_slot: u32 = (sl.gdn_ring_idx + 1 + @as(u32, @intCast(ti))) % ring_len;
                             try enc.setBuf(.state, gdnRingSlotOff(sl, lb.sub_idx, ck_slot, one_gdn_state, gdn_layer_ckpt_stride), @intCast(8 + ti));
@@ -8109,8 +8300,8 @@ fn encodeFastB8StepWith(
                 },
             }
 
-            // Run portable `qs_fusion_gdn_norm_gate_q8_f32` uniformly for ALL B=1..8 (plain, MTP=3, DFlash-2)
-            // so RMSNorm+sigmoid+Q8_1 is 0-ULP identical across every decode and verify path.
+            // Run portable `qs_fusion_gdn_norm_gate_q8_f32` uniformly for ALL B=1..8 (plain, MTP=3, DFlash-2):
+            // uses DPP max/sum reductions (low SGPR count, 0 ds_bpermute stalls) and guarantees 0-ULP #204 parity.
             {
                 var enc = try sink.begin();
                 const p_ng: GdnNormGateQ8Params = .{
@@ -8272,9 +8463,9 @@ fn encodeFastB8StepWith(
             const gu_exp_stride: u32 = @intCast(gu_gate_w.len / MOE_EXPERTS);
             const dn_exp_stride: u32 = @intCast(dn_w.len / MOE_EXPERTS);
 
-            // Phase 4 (concurrent): Wave 2H/2L uses fused `k_moe_gu_*_b8_sr_q8` (eliminates 40x
-            // `k_dec_quant_q8_1` dispatches + 40 AQL barriers vs `b128` + quant) overlapped with
-            // 1-WG `pf_misc_rowdot` and `shexp_dn` (`k_gemv_q4_0_b8_k512`, 2 rows/wave, bit-exact w/ B=8).
+            // Phase 4 (concurrent): fused `k_moe_gu_*_b8_sr_q8` (eliminates 40x `k_dec_quant_q8_1`
+            // dispatches + 40 barriers and amortizes x_q8 loads across 32 rows/WG) overlapped with
+            // `shexp_dn` (`k_gemv_q4_0_b8_k512`, 2 rows/wave, bit-exact w/ B=8).
             var shexp_dn_done = false;
             {
                 const moe_gu_slots: u32 = if (b <= 4) 32 else 64;
@@ -8367,7 +8558,7 @@ fn encodeFastB8StepWith(
             }
 
             {
-                const next_norm_w = if (l + 1 < dctx.cfg.num_hidden_layers)
+                const next_norm_w = if (l + 1 < dctx.layer_bindings.len)
                     try resolveLayerW(&dctx.layer_bindings[l + 1], dctx.layer_bindings[l + 1].weights.hc_attn_norm, dctx, "blk.{d}.hc_attn_norm.weight", .{l + 1})
                 else
                     try resolveFinalW(dctx, dctx.final_binding.weights.output_hc_norm, "output_hc_norm.weight", .{});
@@ -8418,7 +8609,7 @@ fn encodeFastB8StepWith(
             try enc.setVal(u32, &n_chunks, 5);
             try enc.setVal(u32, &x_stride_u32, 6);
             try enc.setVal(u32, &pad_zero, 7);
-            const lm_kid: rdna_contracts.KernelId = if (dctx.arch == .gfx1201 and b <= 4) .k_lmhead_q4_0_b4_r128 else .k_lmhead_q4_0_b8_r128;
+            const lm_kid: rdna_contracts.KernelId = if (b <= 4) .k_lmhead_q4_0_b4_r128 else .k_lmhead_q4_0_b8_r128;
             try enc.launchId(lm_kid, n_chunks, 64);
         }
         {
@@ -8812,8 +9003,8 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     };
 
     try std.testing.expectEqual(@as(usize, 78), REQUIRED_HSACO_KERNELS.len);
-    try std.testing.expectEqual(@as(usize, 57), WAVE1_GFX1151_HSACO_KERNELS.len);
-    try std.testing.expectEqual(@as(usize, 135), REQUIRED_HSACO_KERNELS_GFX1151.len);
+    try std.testing.expectEqual(@as(usize, 59), WAVE1_GFX1151_HSACO_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 137), REQUIRED_HSACO_KERNELS_GFX1151.len);
     const plan = computeRdnaMemoryPlan(cfg, 32768, 512, 2);
 
     // X1: concurrency cap matches MAX_DECODE_BATCH = 8 (refuses > 8 at open).
@@ -9330,7 +9521,7 @@ test "rdna_executor: native Q8_0 trunk + F32 router + PLE norms & barrier pins (
                 try std.testing.expectEqual(m_arg / 2, r.grid_x);
                 if (m_arg == 2048 and k_arg == 512) saw_shexp_dn_q8 += 1;
             }
-            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_fast")) {
+            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b4_fast")) {
                 try std.testing.expectEqual(@as(u32, 64), r.wg_x);
                 const m_arg = r.readU32(24);
                 const k_arg = r.readU32(28);
@@ -9872,15 +10063,29 @@ test "rdna_executor: #108 scratch region sizing fits c=512 part_ml with zero ble
     }
 
     // 2. Single-owner planner sizing:
-    //    - On `gfx1201` (legacy `k_qsa_combine` prefill), fits c=512 `part_ml` strictly before `scratch_qsa_ks_off`.
-    //    - On `gfx1151` (Wave 1/1.5 `pf_qsa_fattn_kv16` prefill), fits decode/verify `MAX_DECODE_BATCH` `part_ml`.
+    //    - Both `gfx1151` and `gfx1201` use single-pass prefill attention (`k_qsa_attn_pf_i8_kv16` /
+    //      `k_qsa_attn_pf_kv16`), so `qsa_part_o` & `qsa_part_ml` are strictly decode-only (`MAX_DECODE_BATCH`),
+    //      saving 254 MiB VRAM on `gfx1201`.
+    //    - Phase-overlaid scratch (`GDN` / `QSA` / `PLE` / `MoE hidden`) keeps intra-phase boundaries
+    //      strictly disjoint and fits inside `[scratch_phase_overlay_base, scratch_phase_overlay_end)`.
     const part_ml_region = mp.scratch_qsa_ks_off - mp.scratch_qsa_part_ml_off;
     try std.testing.expect(part_ml_region >= try rdna_contracts.qsaCombinePartMlReachBytes(MAX_DECODE_BATCH));
-    try std.testing.expectEqual(part_ml_region, mp.scratchRegionRemaining(mp.scratch_qsa_part_ml_off));
+    try std.testing.expectEqual(part_ml_region, mp.scratchRegionRemainingInPhase(.qsa, mp.scratch_qsa_part_ml_off));
     const mp_1201 = computeRdnaMemoryPlanForArch(.gfx1201, fx.cfg, 32768, 512, 2);
     const part_ml_region_1201 = mp_1201.scratch_qsa_ks_off - mp_1201.scratch_qsa_part_ml_off;
-    try std.testing.expect(part_ml_region_1201 >= try rdna_contracts.qsaCombinePartMlReachBytes(512));
-    try std.testing.expectEqual(part_ml_region_1201, mp_1201.scratchRegionRemaining(mp_1201.scratch_qsa_part_ml_off));
+    try std.testing.expect(part_ml_region_1201 >= try rdna_contracts.qsaCombinePartMlReachBytes(MAX_DECODE_BATCH));
+    try std.testing.expectEqual(part_ml_region_1201, mp_1201.scratchRegionRemainingInPhase(.qsa, mp_1201.scratch_qsa_part_ml_off));
+    try std.testing.expect(mp_1201.scratch_bytes < 512 * 1024 * 1024); // overlay + decode-only part_o/ml saves >360 MiB
+    // MTP-only (no DFlash-2) saves 310 MiB/slot vs DFlash-2 layout.
+    const mp_mtp_only = computeRdnaMemoryPlanForArchEx(.gfx1151, fx.cfg, 32768, 8192, 1, false);
+    try std.testing.expectEqual(@as(u32, 5), mp_mtp_only.gdn_ring_slots);
+    try std.testing.expectEqual(@as(u64, 0), mp_mtp_only.per_slot_dflash2_bytes);
+    try std.testing.expect(mp_mtp_only.per_slot_gdn_ckpt_bytes < mp.per_slot_gdn_ckpt_bytes);
+    // PF_GDN_PIPE invariant: when double-buffered QKV/BA pipelining is active (`qkv_pipe_stride > 0`),
+    // PLE scratch must not alias live GDN QKV/BA banks (`encodeHead(p+1)` runs between `encodeGdnIn(p)`
+    // and `encodeGdnScan(p)`).
+    try std.testing.expect(mp_mtp_only.scratch_qkv_pipe_stride > 0);
+    try std.testing.expect(mp_mtp_only.scratch_ple_val_off >= mp_mtp_only.scratch_ba_off + mp_mtp_only.scratch_ba_pipe_stride * 2);
 
     // 3. Full c=512 prefill passes every view-region contract (Wave 2M k_qsa_attn_pf_i8_kv16 on gfx1151).
     {
@@ -10004,7 +10209,7 @@ test "rdna_executor (#111 B3/B4/B5/P1-7): GPU zero/restore, env ignored, sizing 
         const one_gdn: usize = GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32);
         const one_conv: usize = GDN_CONV_HISTORY * GDN_CONV_CHANNELS * @sizeOf(f32);
         const one_ple: usize = PLE_CONV_HISTORY * 4 * 2048 * @sizeOf(f32);
-        try std.testing.expectEqual(@as(usize, @intCast(fx.slots[0].gdn_ckpt_base_offset)) + 3 * one_gdn, recs[0].buf_slots[1].?.off);
+        try std.testing.expectEqual(@as(usize, @intCast(fx.slots[0].gdn_ckpt_base_offset)) + 2 * one_gdn, recs[0].buf_slots[1].?.off);
         try std.testing.expectEqual(@as(usize, @intCast(fx.slots[0].ple_ckpt_base_offset)) + 3 * one_ple, recs[1].buf_slots[1].?.off);
         try std.testing.expectEqual(@as(usize, @intCast(fx.slots[0].conv_ckpt_base_offset)) + 3 * one_conv, recs[2].buf_slots[1].?.off);
     }
@@ -10229,9 +10434,8 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
     const mp12_16k = computeRdnaMemoryPlanForArch(.gfx1201, fx.cfg, 16384, 512, 1);
     const mp11_16k = computeRdnaMemoryPlanForArch(.gfx1151, fx.cfg, 16384, 512, 1);
     try std.testing.expectEqual(mp12_16k.scratch_qsa_ks_off, mp12_16k.scratch_qsa_vs_off);
-    try std.testing.expectEqual(mp12_16k.scratch_qsa_vs_off, mp12_16k.scratch_ple_emb_off);
     try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), mp11_16k.scratch_qsa_vs_off - mp11_16k.scratch_qsa_ks_off);
-    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), mp11_16k.scratch_ple_emb_off - mp11_16k.scratch_qsa_vs_off);
+    try std.testing.expect(mp11_16k.scratch_phase_overlay_end - mp11_16k.scratch_qsa_vs_off >= 32 * 1024 * 1024);
 
     // 2. Full Wave 1 prefill (c=13, non-multiple-of-4 boundary) launches all expected Wave 1A + 1B kernels,
     //    zero legacy c512 kernels, and exact barrier/overlap ordering (B6).
@@ -10883,7 +11087,7 @@ test "rdna_executor: Wave 2A/2B gfx1151 B=4 decode winners, lossless Q8_0/Q4_0 3
                 }
                 if (std.mem.eql(u8, r.kernel, "k_gemv_q4_0_b4_fast")) saw_q4_b4 += 1;
                 if (std.mem.startsWith(u8, r.kernel, "k_moe_gu_") and r.grid_x == 48 * 16) saw_moe_gu_48 += 1;
-                if (std.mem.eql(u8, r.kernel, "k_lmhead_q4_0_b8_r128") or std.mem.eql(u8, r.kernel, "qs_llm_argmax_partials_f32")) saw_argmax += 1;
+                if (std.mem.eql(u8, r.kernel, "k_lmhead_q4_0_b4_r128") or std.mem.eql(u8, r.kernel, "k_lmhead_q4_0_b8_r128") or std.mem.eql(u8, r.kernel, "qs_llm_argmax_partials_f32")) saw_argmax += 1;
                 if (std.mem.eql(u8, r.kernel, "k_lmh_screen_b1") or std.mem.eql(u8, r.kernel, "k_lmh_pick") or std.mem.eql(u8, r.kernel, "k_head_pick_toph")) saw_draft_screen += 1;
             }
             try std.testing.expect(saw_bf16 >= 4);
@@ -11033,20 +11237,21 @@ test "rdna_executor: Wave 2C built-in blk.40 MTP=3 prefill (with chunk boundary)
     try addT(a, &fx.idx, &fx.offsets, &fx.weights_cap, "blk.2.ffn_gate_inp_shexp.weight", .f32, f32B(2048));
     fx.weights_cap = alignUp(fx.weights_cap, 65_536);
 
-    // Recompute slot layout & memory plan with `num_nextn_predict_layers = 1`.
-    const sl_1151 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1151, fx.cfg, 4096);
+    // Recompute slot layout & memory plan with `num_nextn_predict_layers = 1` (MTP=3 mode: `include_dflash2 = false`).
+    const sl_1151 = rdna_plan.computeRdnaSlotLayoutForChipEx(.gfx1151, fx.cfg, 4096, false);
     try std.testing.expectEqual(@as(u32, 1), sl_1151.mtp_attn_layers);
     try std.testing.expect(sl_1151.mtp_bytes >= (2 + MAX_DECODE_BATCH) * 8192 * 4);
-    const sl_1201 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1201, fx.cfg, 4096);
+    const sl_1201 = rdna_plan.computeRdnaSlotLayoutForChipEx(.gfx1201, fx.cfg, 4096, false);
     try std.testing.expectEqual(@as(u32, 1), sl_1201.mtp_attn_layers);
     try std.testing.expect(sl_1201.mtp_bytes >= (2 + MAX_DECODE_BATCH) * 8192 * 4);
 
-    fx.mp = computeRdnaMemoryPlanForArch(.gfx1151, fx.cfg, 4096, 512, 1);
+    fx.mp = computeRdnaMemoryPlanForArchEx(.gfx1151, fx.cfg, 4096, 512, 1, false);
     initSlotStates(fx.mp, fx.slots);
     const mtp_b = (try populateMtpLayerBinding(.gfx1151, fx.cfg, &fx.offsets, &fx.idx, sl_1151.full_attn_layers)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(sl_1151.full_attn_layers, mtp_b.state_idx);
 
     var dctx = fx.dctx();
+    dctx.slot_layout = sl_1151;
     dctx.mtp_binding = mtp_b;
     const arenas = fx.arenas();
 
@@ -11155,7 +11360,7 @@ test "rdna_executor: Wave 2C built-in blk.40 MTP=3 prefill (with chunk boundary)
             {
                 saw_h_capture += 1;
             }
-            if (std.mem.eql(u8, r.kernel, "k_lmhead_q4_0_b8_r128") or std.mem.eql(u8, r.kernel, "qs_llm_argmax_partials_f32")) saw_argmax += 1;
+            if (std.mem.eql(u8, r.kernel, "k_lmhead_q4_0_b4_r128") or std.mem.eql(u8, r.kernel, "k_lmhead_q4_0_b8_r128") or std.mem.eql(u8, r.kernel, "qs_llm_argmax_partials_f32")) saw_argmax += 1;
             if (std.mem.eql(u8, r.kernel, "k_lmh_screen_b1") or std.mem.eql(u8, r.kernel, "k_lmh_pick") or std.mem.eql(u8, r.kernel, "k_head_pick_toph")) saw_draft_screen += 1;
         }
         try std.testing.expectEqual(@as(u32, 1), saw_h_capture);
@@ -11297,11 +11502,12 @@ test "rdna_executor (R9700 gfx1201): full prefill, decode B=1, and greedy verify
     try addT(a, &fx.idx, &fx.offsets, &fx.weights_cap, "blk.2.ffn_gate_inp_shexp.weight", .f32, 2048 * 4);
     fx.weights_cap = alignUp(fx.weights_cap, 65_536);
 
-    const sl_1201 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1201, fx.cfg, 4096);
-    fx.mp = computeRdnaMemoryPlanForArch(.gfx1201, fx.cfg, 4096, 512, 1);
+    const sl_1201 = rdna_plan.computeRdnaSlotLayoutForChipEx(.gfx1201, fx.cfg, 4096, false);
+    fx.mp = computeRdnaMemoryPlanForArchEx(.gfx1201, fx.cfg, 4096, 512, 1, false);
     initSlotStates(fx.mp, fx.slots);
     const mtp_b = (try populateMtpLayerBinding(.gfx1201, fx.cfg, &fx.offsets, &fx.idx, sl_1201.full_attn_layers)) orelse return error.TestUnexpectedResult;
     var dctx_mtp = fx.dctx();
+    dctx_mtp.slot_layout = sl_1201;
     dctx_mtp.mtp_binding = mtp_b;
     const arenas_mtp = fx.arenas();
     const argmax_off: usize = @intCast(fx.mp.scratchLmHeadArgmaxOffset(fx.cfg.vocab_size));

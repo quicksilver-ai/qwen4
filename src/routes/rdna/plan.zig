@@ -136,6 +136,9 @@ pub const RdnaSlotLayout = struct {
     mtp_attn_layers: u32 = 0,
     gdn_layers: u32,
     ple_layers: u32,
+    /// Number of GDN state ring slots (`1` live state + `gdn_ring_slots - 1` verify checkpoints):
+    /// `5` (`1 + 4`) for MTP=3 / plain decode, `9` (`1 + 8`) when DFlash-2 is attached.
+    gdn_ring_slots: u32 = 1 + MAX_DECODE_BATCH,
     /// Per-layer unit sizes (single owner for `stateRegionRemaining`, #142 review a).
     one_kv_plane_bytes: u64,
     one_qsa_ik_bytes: u64,
@@ -158,6 +161,15 @@ pub const RdnaSlotLayout = struct {
 };
 
 pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, context_window: u32) RdnaSlotLayout {
+    return computeRdnaSlotLayoutForChipEx(chip, cfg, context_window, true);
+}
+
+pub fn computeRdnaSlotLayoutForChipEx(
+    chip: TargetChip,
+    cfg: config.Config,
+    context_window: u32,
+    include_dflash2: bool,
+) RdnaSlotLayout {
     const ctx: u64 = @max(context_window, 1);
     const hidden: u64 = @max(cfg.hidden_size, 256);
     const kv_heads: u64 = @max(cfg.num_key_value_heads, 1);
@@ -171,13 +183,11 @@ pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, contex
         if (cfg.isPleLayer(@intCast(l))) n_ple += 1;
     }
 
-    // Wave 1B `QSA_KV_F16` on `gfx1151`: F16 KV cache padded up to whole 4-token blocks
-    // (`ceil4(ctx)`) so `pf_qsa_fattn_kv16` mode 1 can always read whole 4-token blocks safely.
-    // `gfx1201` keeps F32 KV cache until verified live on RDNA 4 hardware.
-    // Wave 2C (`gfx1151`): when built-in `blk.40` MTP (`num_nextn_predict_layers > 0`) is present,
-    // reserve +1 QSA KV/IK/IP layer (`state_idx = n_full`) plus `mtp_h` / `mtp_h_tmp` / `mtp_h_verify[0..7]`
-    // (320 KiB/slot for `hidden=2048`).
-    const n_mtp_attn: u32 = if (usesModernRdna(chip) and cfg.num_nextn_predict_layers > 0) 1 else 0;
+    // Wave 1B `QSA_KV_F16` on `gfx1151` & `gfx1201`: F16 KV cache padded up to whole 4-token blocks
+    // (`ceil4(ctx)`). When built-in `blk.40` MTP (`num_nextn_predict_layers > 0`) is present and
+    // no external DFlash-2 drafter overrides it, reserve +1 QSA KV/IK/IP layer (`state_idx = n_full`)
+    // plus `mtp_h` / `mtp_h_tmp` / `mtp_h_verify[0..7]` (320 KiB/slot for `hidden=2048`).
+    const n_mtp_attn: u32 = if (!include_dflash2 and usesModernRdna(chip) and cfg.num_nextn_predict_layers > 0) 1 else 0;
     const n_qsa_total: u64 = @as(u64, n_full) + @as(u64, n_mtp_attn);
     const kv_elem_bytes: u64 = if (usesModernRdna(chip)) @sizeOf(u16) else @sizeOf(f32);
     const kv_rows: u64 = if (usesModernRdna(chip)) alignUp(ctx, QSA_POOL_STRIDE) else ctx;
@@ -188,17 +198,25 @@ pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, contex
     const per_slot_qsa_ik = alignUp(n_qsa_total * one_qsa_ik, 4096);
     const one_qsa_idx = n_blocks * 128 * @sizeOf(u16);
     const per_slot_qsa_idx = alignUp(n_qsa_total * one_qsa_idx, 4096);
+    // Single-owner GDN ring sizing: slot 0 lives in `gdn_state`, slots `1..gdn_ckpt_slots` live in
+    // `gdn_ckpt` (zero dead slot-0 allocation). MTP=3 / plain decode uses `B <= 4` (`4` ckpts = 240 MiB/slot);
+    // DFlash-2 uses `B <= 8` (`8` ckpts = 480 MiB/slot).
+    const gdn_ckpt_slots: u32 = if (include_dflash2) MAX_DECODE_BATCH else 4;
+    const gdn_ring_slots: u32 = 1 + gdn_ckpt_slots;
     const one_gdn_state = @as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32);
     const per_slot_gdn_state = alignUp(@as(u64, n_gdn) * one_gdn_state, 4096);
-    const per_slot_gdn_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_gdn_state, 4096);
+    const per_slot_gdn_ckpt = alignUp(@as(u64, n_gdn) * @as(u64, gdn_ckpt_slots) * one_gdn_state, 4096);
     const one_conv_state = @as(u64, GDN_CONV_HISTORY) * GDN_CONV_CHANNELS * @sizeOf(f32);
     const per_slot_conv = alignUp(@as(u64, n_gdn) * one_conv_state, 4096);
     const per_slot_conv_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_conv_state, 4096);
     const one_ple_state = @as(u64, PLE_CONV_HISTORY) * (4 * hidden) * @sizeOf(f32);
     const per_slot_ple = alignUp(@as(u64, n_ple) * one_ple_state, 4096);
     const per_slot_ple_ckpt = alignUp(@as(u64, n_ple) * (1 + MAX_DECODE_BATCH) * one_ple_state, 4096);
-    const per_slot_df = alignUp(5 * 2 * DFLASH2_WINDOW * DFLASH2_KV_HEADS * DFLASH2_HEAD_DIM * @sizeOf(f32) +
-        MAX_DECODE_BATCH * DFLASH2_TAPS * hidden * @sizeOf(f32), 4096);
+    const per_slot_df: u64 = if (include_dflash2)
+        alignUp(5 * 2 * DFLASH2_WINDOW * DFLASH2_KV_HEADS * DFLASH2_HEAD_DIM * @sizeOf(f32) +
+            MAX_DECODE_BATCH * DFLASH2_TAPS * hidden * @sizeOf(f32), 4096)
+    else
+        0;
     const per_slot_mtp: u64 = if (n_mtp_attn > 0)
         alignUp((2 + MAX_DECODE_BATCH) * 4 * hidden * @sizeOf(f32), 4096)
     else
@@ -213,6 +231,7 @@ pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, contex
         .mtp_attn_layers = n_mtp_attn,
         .gdn_layers = n_gdn,
         .ple_layers = n_ple,
+        .gdn_ring_slots = gdn_ring_slots,
         .one_kv_plane_bytes = one_kv_plane,
         .one_qsa_ik_bytes = one_qsa_ik,
         .one_qsa_idx_bytes = one_qsa_idx,

@@ -6034,7 +6034,7 @@ fn testArenas(w: u64, st: u64, sc: u64) ArenaBounds {
     };
 }
 
-test "rdna_contracts: exhaustiveness covers all 143 dispatched trunk + Wave 1/1.5/2A-2P + R9700 + DFlash-2 kernels and rejects unknown kernels" {
+test "rdna_contracts: exhaustiveness covers all 143 dispatched trunk + Wave 1/1.5/2A-2S + R9700 + DFlash-2 kernels and rejects unknown kernels" {
     try std.testing.expectEqual(@as(usize, 143), DISPATCHED_TRUNK_KERNELS.len);
     var n_u32: usize = 0;
     var n_u32_kv64: usize = 0;
