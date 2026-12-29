@@ -775,6 +775,7 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
     exec.dflash2 = null;
     exec.dflash2_slots = &.{};
     exec.weights.mtp = null;
+    exec.weights.lm_head = .{ .bf16 = undefined };
     var layers = [_]qwen4.model_weights.LayerTensors{undefined};
     layers[0].moe.experts = .{ .hint8 = undefined };
     exec.weights.layers = &layers;
