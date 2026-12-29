@@ -39,6 +39,7 @@ const gguf = @import("shared/gguf_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const suppress_mod = @import("shared/suppress.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const rdna_dflash2 = @import("rdna_dflash2.zig");
 const memory_plan = @import("memory_plan.zig");
@@ -1571,6 +1572,8 @@ pub const RdnaExecutor = struct {
     final_binding: FinalKernelBinding,
     slots: []SlotState,
     suppress_mask: ?[]const bool = null,
+    last_draft_suppressed_rows: u32 = 0,
+    last_verify_suppressed_rows: u32 = 0,
     dflash2: ?rdna_dflash2.RdnaDFlash2State = null,
     last_receipt: ?StepReceipt = null,
 
@@ -2558,7 +2561,7 @@ pub const RdnaExecutor = struct {
             std.mem.sliceAsBytes(&ids),
             @intCast(df.scratch_plan.argmax_idx_off),
         );
-        try self.resolveGpuArgmaxWithSuppress(ids[0..cap], out_draft_tokens[0..cap]);
+        self.last_draft_suppressed_rows = try self.resolveGpuArgmaxWithSuppress(ids[0..cap], out_draft_tokens[0..cap]);
         self.last_receipt = .{
             .cmd_bufs = 1,
             .host_sync_drains = 0,
@@ -2573,7 +2576,7 @@ pub const RdnaExecutor = struct {
         self: *RdnaExecutor,
         raw_ids: []const i32,
         out_tokens: []u32,
-    ) RdnaExecutorError!void {
+    ) RdnaExecutorError!u32 {
         const Reader = struct {
             exec: *RdnaExecutor,
             fn readRow(ctx: *@This(), row_idx: usize) RdnaExecutorError![]const f32 {
@@ -2590,7 +2593,7 @@ pub const RdnaExecutor = struct {
             }
         };
         var reader: Reader = .{ .exec = self };
-        try resolveGreedyTokensFromGpuArgmax(
+        return try resolveGreedyTokensFromGpuArgmax(
             raw_ids,
             self.cfg.vocab_size,
             self.suppress_mask,
@@ -2623,7 +2626,8 @@ pub const RdnaExecutor = struct {
         try self.uploadTokenEmbeddingsForSlot(slot, chain[0..total], true);
 
         const mp = self.mem_plan;
-        const use_gpu_argmax = out_greedy_argmax != null and self.dflash2 != null;
+        const use_gpu_argmax = out_greedy_argmax != null;
+        if (use_gpu_argmax and self.dflash2 == null) return error.InvalidShape;
         var cb = try self.ctx.beginCommandBuffer(false);
         defer cb.release();
         var dispatches: u32 = 0;
@@ -2634,28 +2638,14 @@ pub const RdnaExecutor = struct {
         _ = try cb.commitAndWait();
 
         if (out_greedy_argmax) |am_dst| {
-            if (use_gpu_argmax) {
-                const df = &self.dflash2.?;
-                var ids: [MAX_DECODE_BATCH]i32 = undefined;
-                try df.scratch_arena.buf.copyToHost(
-                    self.ctx.queue,
-                    std.mem.sliceAsBytes(ids[0..total]),
-                    @intCast(df.scratch_plan.argmax_idx_off),
-                );
-                try self.resolveGpuArgmaxWithSuppress(ids[0..total], am_dst[0..total]);
-            } else {
-                const v_elems = total * @as(usize, self.cfg.vocab_size);
-                try self.scratch_arena.buf.copyToHost(
-                    self.ctx.queue,
-                    std.mem.sliceAsBytes(self.logits_buf[0..v_elems]),
-                    @intCast(mp.scratch_lmhead_off),
-                );
-                const vocab: usize = @intCast(self.cfg.vocab_size);
-                for (0..total) |i| {
-                    const row = self.logits_buf[i * vocab ..][0..vocab];
-                    am_dst[i] = try selectGreedyTokenFromLogits(row, self.suppress_mask);
-                }
-            }
+            const df = &self.dflash2.?;
+            var ids: [MAX_DECODE_BATCH]i32 = undefined;
+            try df.scratch_arena.buf.copyToHost(
+                self.ctx.queue,
+                std.mem.sliceAsBytes(ids[0..total]),
+                @intCast(df.scratch_plan.argmax_idx_off),
+            );
+            self.last_verify_suppressed_rows = try self.resolveGpuArgmaxWithSuppress(ids[0..total], am_dst[0..total]);
         } else {
             const v_elems = total * @as(usize, self.cfg.vocab_size);
             try self.scratch_arena.buf.copyToHost(
@@ -3107,11 +3097,6 @@ fn selectTopKFromFullLogits(
     return filled;
 }
 
-inline fn isTokenSuppressed(suppress_mask: ?[]const bool, tok: u32) bool {
-    const sm = suppress_mask orelse return false;
-    return tok < sm.len and sm[tok];
-}
-
 /// Exact greedy argmax over one full-vocab F32 row honoring the executor-owned `suppress_mask`
 /// and failing closed (`error.NonFiniteLogits`) on `+inf` or when no finite allowed token exists.
 pub fn selectGreedyTokenFromLogits(
@@ -3128,6 +3113,7 @@ pub fn selectGreedyTokenFromLogits(
 /// Validates GPU greedy argmax IDs and, whenever the raw argmax lands on a token in the
 /// executor-owned `suppress_mask`, re-scans only that row's full logits so greedy drafting and
 /// verification match plain decoding with zero extra GPU work on the common unsuppressed path (#243).
+/// Returns a bitmask of rows whose raw GPU argmax hit the mask and triggered a row readback.
 pub fn resolveGreedyTokensFromGpuArgmax(
     raw_ids: []const i32,
     vocab_size: u32,
@@ -3135,15 +3121,18 @@ pub fn resolveGreedyTokensFromGpuArgmax(
     out_tokens: []u32,
     reader_ctx: anytype,
     comptime readRowFn: fn (@TypeOf(reader_ctx), usize) RdnaExecutorError![]const f32,
-) RdnaExecutorError!void {
+) RdnaExecutorError!u32 {
     try gpu_token_ids.read(raw_ids, vocab_size, out_tokens);
-    if (suppress_mask == null) return;
+    if (suppress_mask == null) return 0;
+    var hit_rows_mask: u32 = 0;
     for (out_tokens, 0..) |*tok, row_idx| {
-        if (isTokenSuppressed(suppress_mask, tok.*)) {
+        if (suppress_mod.isSuppressedOutputToken(tok.*, vocab_size, suppress_mask)) {
+            if (row_idx < 32) hit_rows_mask |= (@as(u32, 1) << @intCast(row_idx));
             const row = try readRowFn(reader_ctx, row_idx);
             tok.* = try selectGreedyTokenFromLogits(row, suppress_mask);
         }
     }
+    return hit_rows_mask;
 }
 
 pub fn encodeSampTopkWith(
@@ -7695,7 +7684,8 @@ test "rdna_executor #243: executor owns suppress_mask and plain/draft/verify gre
     // 1. Red-first unmasked: GPU argmax & host scan both pick the planted reserved tokens.
     var unmasked_reader: MockReader = .{ .rows = &rows };
     var unmasked_gpu: [3]u32 = undefined;
-    try resolveGreedyTokensFromGpuArgmax(&raw_gpu_ids, vocab, null, &unmasked_gpu, &unmasked_reader, MockReader.readRow);
+    const unmasked_hits = try resolveGreedyTokensFromGpuArgmax(&raw_gpu_ids, vocab, null, &unmasked_gpu, &unmasked_reader, MockReader.readRow);
+    try std.testing.expectEqual(@as(u32, 0), unmasked_hits);
     try std.testing.expectEqual(@as(u32, reserved_tok), unmasked_gpu[0]);
     try std.testing.expectEqual(@as(u32, tied_reserved_tok), unmasked_gpu[1]);
     try std.testing.expectEqual(@as(u32, 4), unmasked_gpu[2]);
@@ -7708,7 +7698,8 @@ test "rdna_executor #243: executor owns suppress_mask and plain/draft/verify gre
     //    (`selectGreedyTokenFromLogits`) all return the EXACT same first allowed token!
     var masked_reader: MockReader = .{ .rows = &rows };
     var masked_gpu: [3]u32 = undefined;
-    try resolveGreedyTokensFromGpuArgmax(&raw_gpu_ids, vocab, &mask, &masked_gpu, &masked_reader, MockReader.readRow);
+    const masked_hits = try resolveGreedyTokensFromGpuArgmax(&raw_gpu_ids, vocab, &mask, &masked_gpu, &masked_reader, MockReader.readRow);
+    try std.testing.expectEqual(@as(u32, 0b011), masked_hits);
     try std.testing.expectEqual(@as(u32, allowed_tok), masked_gpu[0]);
     try std.testing.expectEqual(@as(u32, allowed_tok), masked_gpu[1]);
     try std.testing.expectEqual(@as(u32, 4), masked_gpu[2]);

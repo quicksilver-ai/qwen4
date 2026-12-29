@@ -496,3 +496,168 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
         }
     }
 }
+
+test "gpu rdna suppress mask (#243): plain decodeStepTopK vs DFlash-2 greedy draft/verify parity" {
+    const model_dir_z = std.c.getenv("QWEN4_RDNA_MODEL_DIR") orelse return error.SkipZigTest;
+    const draft_dir_z = std.c.getenv("QWEN4_RDNA_DRAFT_DIR") orelse return error.SkipZigTest;
+    const model_dir = std.mem.span(model_dir_z);
+    const draft_dir = std.mem.span(draft_dir_z);
+
+    const alloc = std.testing.allocator;
+    var opts_buf: [512]u8 = undefined;
+    const opts_json = try std.fmt.bufPrint(
+        &opts_buf,
+        "{{\"route\":\"rdna_gguf\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}",
+        .{draft_dir},
+    );
+
+    var cfg_diag: pack_config.PackConfigDiag = .{};
+    var eng = try engine_mod.Engine.openFromDirWithDiag(alloc, .{
+        .model_dir = model_dir,
+        .host_config_json = "",
+        .options_json = opts_json,
+        .context_window = 32768,
+        .max_concurrent = 1,
+    }, &cfg_diag);
+    defer eng.close();
+
+    var exec = try rdna_exec.RdnaExecutor.init(
+        alloc,
+        model_dir,
+        eng.cfg,
+        eng.ple_ngram,
+        eng.active_route,
+        eng.context_window,
+        eng.prefill_chunk,
+        1,
+        @as(u64, 112080) * 1024 * 1024,
+        eng.draft_model,
+        eng.suppress_mask,
+    );
+    defer exec.deinit();
+
+    const vocab: usize = @intCast(exec.cfg.vocab_size);
+    const n_steps: usize = 32;
+    const orig_mask = exec.suppress_mask;
+    defer exec.suppress_mask = orig_mask;
+
+    const mask_prompt = try alloc.alloc(u32, 64);
+    defer alloc.free(mask_prompt);
+    for (mask_prompt, 0..) |*p, i| {
+        p.* = 200 + @as(u32, @intCast((i * 131 + 7) % 10000));
+    }
+
+    // 1. Unmasked plain greedy (32 tokens) -> collect tokens that appear in the trajectory.
+    exec.suppress_mask = null;
+    try exec.resetSlot(0);
+    exec.setSlotDFlash2TapEnabled(0, false);
+    const pf_unmasked = try exec.prefill(0, mask_prompt, 0, true);
+    var unmasked_plain: [n_steps + 1]u32 = undefined;
+    unmasked_plain[0] = try rdna_exec.selectGreedyTokenFromLogits(pf_unmasked, null);
+    for (0..n_steps) |s| {
+        var v_arr: [1]f32 = undefined;
+        var id_arr: [1]i32 = undefined;
+        try exec.decodeStepTopK(0, unmasked_plain[s], 1, &v_arr, &id_arr);
+        unmasked_plain[s + 1] = @intCast(id_arr[0]);
+    }
+
+    // Also record one unmasked DFlash-2 speculative round so we include tokens that appear in
+    // draft row >= 1 and verify row >= 1, guaranteeing row-offset >= 1 readback is exercised.
+    try exec.resetSlot(0);
+    exec.setSlotDFlash2TapEnabled(0, true);
+    const pf_unmasked_spec = try exec.prefill(0, mask_prompt, 0, true);
+    const unmasked_root = try rdna_exec.selectGreedyTokenFromLogits(pf_unmasked_spec, null);
+    var unmasked_draft: [7]u32 = undefined;
+    var unmasked_verify: [8]u32 = undefined;
+    const n_unmasked_draft = try exec.runGreedySpeculativeRound(0, unmasked_root, 7, &unmasked_draft, &unmasked_verify);
+
+    // 2. Clone the real model suppress mask and add tokens from steps 1..n_steps plus unmasked
+    //    draft/verify rows >= 1 (keeping step 0 allowed so round 0 starts from the same root!).
+    const extended_mask = try alloc.alloc(bool, vocab);
+    defer alloc.free(extended_mask);
+    if (orig_mask) |om| {
+        @memcpy(extended_mask[0..@min(vocab, om.len)], om[0..@min(vocab, om.len)]);
+        if (om.len < vocab) @memset(extended_mask[om.len..], false);
+    } else {
+        @memset(extended_mask, false);
+    }
+    for (unmasked_plain[1..]) |tok| {
+        if (tok < vocab and tok != unmasked_plain[0]) extended_mask[tok] = true;
+    }
+    if (n_unmasked_draft > 1) {
+        for (unmasked_draft[1..n_unmasked_draft]) |tok| {
+            if (tok < vocab and tok != unmasked_plain[0]) extended_mask[tok] = true;
+        }
+        for (unmasked_verify[1 .. 1 + n_unmasked_draft]) |tok| {
+            if (tok < vocab and tok != unmasked_plain[0]) extended_mask[tok] = true;
+        }
+    }
+    exec.suppress_mask = extended_mask;
+
+    // 3. Masked plain greedy: 32 tokens via `decodeStepTopK` (k=1).
+    try exec.resetSlot(0);
+    exec.setSlotDFlash2TapEnabled(0, false);
+    const pf_plain_m = try exec.prefill(0, mask_prompt, 0, true);
+    var masked_plain: [n_steps + 1]u32 = undefined;
+    masked_plain[0] = try rdna_exec.selectGreedyTokenFromLogits(pf_plain_m, exec.suppress_mask);
+    try std.testing.expect(!extended_mask[masked_plain[0]]);
+    for (0..n_steps) |s| {
+        var v_arr: [1]f32 = undefined;
+        var id_arr: [1]i32 = undefined;
+        try exec.decodeStepTopK(0, masked_plain[s], 1, &v_arr, &id_arr);
+        const tok: u32 = @intCast(id_arr[0]);
+        try std.testing.expect(!extended_mask[tok]);
+        masked_plain[s + 1] = tok;
+    }
+
+    // 4. Masked DFlash-2 greedy speculative: `runGreedySpeculativeRound` + `commitSpeculativeRound`.
+    try exec.resetSlot(0);
+    exec.setSlotDFlash2TapEnabled(0, true);
+    const pf_spec_m = try exec.prefill(0, mask_prompt, 0, true);
+    var cur_root = try rdna_exec.selectGreedyTokenFromLogits(pf_spec_m, exec.suppress_mask);
+    try std.testing.expectEqual(masked_plain[0], cur_root);
+    var masked_spec: [n_steps + 1]u32 = undefined;
+    masked_spec[0] = cur_root;
+    var spec_step: usize = 0;
+    var draft_hits_ge1: u32 = 0;
+    var verify_hits_ge1: u32 = 0;
+    while (spec_step < n_steps) {
+        var draft_buf: [7]u32 = undefined;
+        var verify_buf: [8]u32 = undefined;
+        const n_draft = try exec.runGreedySpeculativeRound(0, cur_root, 7, &draft_buf, &verify_buf);
+        try std.testing.expect(n_draft >= 2);
+        draft_hits_ge1 |= (exec.last_draft_suppressed_rows & ~@as(u32, 1));
+        verify_hits_ge1 |= (exec.last_verify_suppressed_rows & ~@as(u32, 1));
+        for (draft_buf[0..n_draft]) |dt| try std.testing.expect(!extended_mask[dt]);
+        for (verify_buf[0 .. 1 + n_draft]) |vt| try std.testing.expect(!extended_mask[vt]);
+
+        var accepted: u32 = 0;
+        var verified: [8]u32 = undefined;
+        verified[0] = cur_root;
+        var next_root: u32 = verify_buf[0];
+        for (0..1 + n_draft) |r| {
+            const vtok = verify_buf[r];
+            if (spec_step + r < n_steps) {
+                masked_spec[spec_step + r + 1] = vtok;
+            }
+            if (r < n_draft and vtok == draft_buf[r]) {
+                accepted += 1;
+                verified[r + 1] = draft_buf[r];
+            } else {
+                next_root = vtok;
+                break;
+            }
+            if (r == n_draft) next_root = vtok;
+        }
+        try exec.commitSpeculativeRound(0, accepted, verified[0 .. 1 + accepted]);
+        spec_step += 1 + accepted;
+        cur_root = next_root;
+    }
+    std.debug.print(
+        "[243-GPU] masked plain vs DFlash-2 greedy (32 steps): draft_row>=1_hit_mask=0x{x} verify_row>=1_hit_mask=0x{x}\n",
+        .{ draft_hits_ge1, verify_hits_ge1 },
+    );
+    try std.testing.expect(draft_hits_ge1 != 0);
+    try std.testing.expect(verify_hits_ge1 != 0);
+    try std.testing.expectEqualSlices(u32, masked_plain[0 .. n_steps + 1], masked_spec[0 .. n_steps + 1]);
+}
