@@ -36,17 +36,240 @@ HOST_KEY="$(uname -s)-$(uname -m)"
 VERSION="$(awk '/^  version: / {print $2; exit}' "$ROOT/quickpack.yaml")"
 
 if [ "$HOST_KEY" != "Darwin-arm64" ]; then
-  if [ "$MODE" = "native" ]; then
-    echo "SKIP test-package-qwen4 --native (requires Darwin-arm64, got $HOST_KEY)"
+  if [ "$HOST_KEY" != "Linux-x86_64" ]; then
+    if [ "$MODE" = "native" ]; then
+      echo "SKIP test-package-qwen4 --native (requires Darwin-arm64 or Linux-x86_64, got $HOST_KEY)"
+      exit 0
+    fi
+    rc=0
+    out="$(bash "$ROOT/scripts/package-qwen4.sh" 2>&1)" || rc=$?
+    if [ "$rc" -eq 2 ] && grep -Fq "requires a Darwin-arm64 host" <<< "$out"; then
+      pass "L1 package-qwen4.sh fails closed on unsupported host ($HOST_KEY)"
+    else
+      fail "L1 non-Darwin refusal" "rc=$rc out=$out"
+    fi
+    echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
+    [ "$FAIL" -eq 0 ]
     exit 0
   fi
+
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-qwen4.XXXXXX")"
+  trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+
+  check_layout_linux() {
+    local repo="$1" archive="$2" listed
+    listed="$(bash "$repo/scripts/package-qwen4.sh" --list-files linux-x86_64-rdna4-gfx1151-gfx1201)"
+    python3 - "$repo" "$archive" "$listed" <<'PY'
+import pathlib, sys, tarfile
+
+repo, archive, listed = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3].splitlines()
+with tarfile.open(archive, "r:gz") as tf:
+    names = [m.name for m in tf.getmembers()]
+    assert names == listed, f"archive has {names}, the script lists {listed}"
+    source = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / "recipes").rglob("*") if p.suffix in (".yaml", ".yml")}
+    packed = {n: tf.extractfile(n).read() for n in names if n.startswith("recipes/")}
+    assert "recipes/rdna4/default.yaml" in source
+    assert packed == source, f"packed recipes {sorted(packed)}, source tree {sorted(source)}"
+PY
+  }
+
+  if [ "$MODE" = "native" ]; then
+    OUT_DIR="$TMP/out"
+    rc=0
+    out="$(bash "$ROOT/scripts/package-qwen4.sh" --out-dir "$OUT_DIR" linux-x86_64-rdna4-gfx1151-gfx1201 2>&1)" || rc=$?
+    printf '%s\n' "$out"
+    archive="$OUT_DIR/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz"
+    if [ "$rc" -eq 0 ] && [ -f "$archive" ] && [ -f "${archive}.sha256" ] && [ -f "${archive}.meta.json" ]; then
+      check_layout_linux "$ROOT" "$archive"
+      python3 - "$archive" "${archive}.meta.json" <<'PY'
+import hashlib, json, sys, tarfile
+
+archive, meta_path = sys.argv[1], sys.argv[2]
+meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
+
+h = hashlib.sha256()
+with open(archive, "rb") as f:
+    for chunk in iter(lambda: f.read(65536), b""):
+        h.update(chunk)
+assert meta["sha256"] == h.hexdigest()
+assert meta["os"] == "linux"
+assert meta["arch"] == "x86_64"
+assert "min_os" not in meta
+assert meta["backend"] == "rdna4"
+assert meta["gpu_families"] == ["gfx1151", "gfx1201"]
+assert meta["required_features"] == ["wave32", "wmma_bf16", "wmma_int8"]
+assert meta["abi"] == {"engine_abi": 2, "model_abi": 3}
+assert len(meta["binaries"]) == 1
+assert meta["binaries"][0]["path"] == "zig-out/lib/libqwen4.so"
+assert len(meta["toolchain"]["aot_rdna_bundles"]) == 2
+
+with tarfile.open(archive, "r:gz") as tf:
+    for m in tf.getmembers():
+        assert m.isfile() and not m.issym() and not m.islnk()
+    so_bytes = tf.extractfile("zig-out/lib/libqwen4.so").read()
+    assert hashlib.sha256(so_bytes).hexdigest() == meta["binaries"][0]["sha256"]
+PY
+      pass "N1 native Linux package-qwen4.sh built, verified ELF64/embedded HSACOs/dlopen smoke, and matched #1641 schema"
+      if bash "$ROOT/scripts/test-qsrv-options.sh" "$QSRV" "$archive"; then
+        pass "N2 a real qsrv lists and checks the engine options of the Linux archive"
+      else
+        fail "N2 Linux engine options with a real qsrv" "see above"
+      fi
+    else
+      fail "N1 native Linux package-qwen4.sh" "rc=$rc"
+    fi
+    echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
+    [ "$FAIL" -eq 0 ]
+    exit 0
+  fi
+
+  # Unit mode on Linux-x86_64:
+  # L1: default Darwin target still fails closed on Linux.
   rc=0
   out="$(bash "$ROOT/scripts/package-qwen4.sh" 2>&1)" || rc=$?
   if [ "$rc" -eq 2 ] && grep -Fq "requires a Darwin-arm64 host" <<< "$out"; then
-    pass "L1 package-qwen4.sh fails closed on non-Darwin host ($HOST_KEY)"
+    pass "L1 package-qwen4.sh default Metal target fails closed on Linux ($HOST_KEY)"
   else
     fail "L1 non-Darwin refusal" "rc=$rc out=$out"
   fi
+
+  # L2..L5: isolated sandbox + real compiled ELF64 x86_64 stub .so.
+  SANDBOX="$TMP/repo"
+  mkdir -p "$SANDBOX/scripts"
+  cp "$ROOT/scripts/package-qwen4.sh" "$SANDBOX/scripts/package-qwen4.sh"
+  chmod 755 "$SANDBOX/scripts/package-qwen4.sh"
+  cp "$ROOT/quickpack.yaml" "$SANDBOX/quickpack.yaml"
+  cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
+  cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
+  cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
+  cp -R "$ROOT/recipes" "$SANDBOX/recipes"
+
+  FIXTURES="$TMP/fixtures"
+  mkdir -p "$FIXTURES"
+  cat > "$FIXTURES/stub.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint64_t reserved[8];
+} FakeEngine;
+/* Minimal 64-byte ELF64 LE EM_AMDGPU (224 = 0xe0) marker payload for unit test. */
+#define AMDGPU_ELF { 0x7f,'E','L','F', 2,1,1,0, 0,0,0,0,0,0,0,0, 3,0, 0xe0,0, 1,0,0,0 }
+#ifdef WITH_HSACO
+__attribute__((used)) static const uint8_t hsaco_1[64] = AMDGPU_ELF;
+__attribute__((used)) static const uint8_t hsaco_2[64] = AMDGPU_ELF;
+#endif
+int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
+    if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
+    FakeEngine e;
+    memset(&e, 0, sizeof(e));
+    e.size = (uint32_t)sizeof(FakeEngine);
+    e.version = ENGINE_VERSION;
+    memcpy(out_table, &e, sizeof(e));
+    *out_written = (uint32_t)sizeof(FakeEngine);
+    return 0;
+}
+EOF
+
+  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_ok.so" "$FIXTURES/stub.c"
+  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=2 -o "$FIXTURES/libqwen4_no_hsaco.so" "$FIXTURES/stub.c"
+  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=1 -DWITH_HSACO -o "$FIXTURES/libqwen4_bad_abi.so" "$FIXTURES/stub.c"
+  /usr/bin/cc -shared -fPIC -Wl,-rpath,/opt/forbidden -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_bad_rpath.so" "$FIXTURES/stub.c"
+
+  python3 - "$FIXTURES" <<'PY'
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+(d / "rdna_aot_ok.json").write_text(json.dumps({
+    "enabled": True,
+    "engine_abi": 2,
+    "model_abi": 3,
+    "engine_struct_size": 72,
+    "bundles": [
+        {"chip": "gfx1151", "name": "qwen4_rdna_gfx1151.hsaco", "bytes": 64, "sha256": "a" * 64},
+        {"chip": "gfx1201", "name": "qwen4_rdna_gfx1201.hsaco", "bytes": 64, "sha256": "b" * 64},
+    ],
+}, indent=2) + "\n", encoding="utf-8")
+(d / "rdna_aot_disabled.json").write_text(json.dumps({
+    "enabled": False,
+    "engine_abi": 2,
+    "model_abi": 3,
+    "engine_struct_size": 72,
+    "bundles": [],
+}, indent=2) + "\n", encoding="utf-8")
+(d / "THIRD-PARTY-TURBONAX-NOTICE.txt").write_text("TurboNAX NOTICE (mock)\nmlx-serve\n", encoding="utf-8")
+(d / "LICENSE-MIT").write_text("MIT License (mock)\n", encoding="utf-8")
+PY
+
+  FAKE_ZIG="$TMP/fake-zig"
+  cat > "$FAKE_ZIG" <<'SH'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "version" ]; then
+  echo "0.17.1-mock"
+  exit 0
+fi
+if [ -n "${FAKE_ZIG_ARGS_LOG:-}" ]; then
+  printf '%s\n' "$@" > "$FAKE_ZIG_ARGS_LOG"
+fi
+prefix=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+mkdir -p "$prefix/lib" "$prefix/share/qwen4"
+cp "$FAKE_ZIG_SO" "$prefix/lib/libqwen4.so"
+chmod 755 "$prefix/lib/libqwen4.so"
+cp "$FAKE_ZIG_AOT_JSON" "$prefix/share/qwen4/rdna-aot-identity.json"
+cp "$(dirname "$FAKE_ZIG_AOT_JSON")/THIRD-PARTY-TURBONAX-NOTICE.txt" "$prefix/share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt"
+cp "$(dirname "$FAKE_ZIG_AOT_JSON")/LICENSE-MIT" "$prefix/share/qwen4/LICENSE-MIT"
+SH
+  chmod 755 "$FAKE_ZIG"
+
+  OUT1="$TMP/out1"
+  OUT2="$TMP/out2"
+  ARGS_LOG="$TMP/zig-args.txt"
+  rc=0
+  out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_SO="$FIXTURES/libqwen4_ok.so" FAKE_ZIG_AOT_JSON="$FIXTURES/rdna_aot_ok.json" FAKE_ZIG_ARGS_LOG="$ARGS_LOG" \
+    bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT1" linux-x86_64-rdna4-gfx1151-gfx1201 2>&1)" || rc=$?
+  rc2=0
+  ZIG="$FAKE_ZIG" FAKE_ZIG_SO="$FIXTURES/libqwen4_ok.so" FAKE_ZIG_AOT_JSON="$FIXTURES/rdna_aot_ok.json" \
+    bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT2" linux-x86_64-rdna4-gfx1151-gfx1201 >/dev/null 2>&1 || rc2=$?
+  arc1="$OUT1/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz"
+  arc2="$OUT2/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz"
+  if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] && cmp "$arc1" "$arc2" \
+     && grep -Fqx -- "-Dtarget=x86_64-linux-gnu" "$ARGS_LOG" \
+     && grep -Fqx -- "-Dprecompile-rdna=true" "$ARGS_LOG" \
+     && grep -Fq "dlopen smoke PASS" <<< "$out"; then
+    check_layout_linux "$SANDBOX" "$arc1"
+    pass "L2 Linux happy path: deterministic archive, exact #1641 .meta.json schema, embedded HSACOs, and dlopen smoke"
+  else
+    fail "L2 Linux happy path" "rc=$rc rc2=$rc2 out=$out"
+  fi
+
+  for pair in \
+    "L3:$FIXTURES/libqwen4_no_hsaco.so:$FIXTURES/rdna_aot_ok.json:embedded AMDGPU HSACO bundles" \
+    "L4:$FIXTURES/libqwen4_bad_abi.so:$FIXTURES/rdna_aot_ok.json:Engine.version=1, expected 2" \
+    "L5:$FIXTURES/libqwen4_bad_rpath.so:$FIXTURES/rdna_aot_ok.json:forbidden DT_RPATH/DT_RUNPATH" \
+    "L6:$FIXTURES/libqwen4_ok.so:$FIXTURES/rdna_aot_disabled.json:AOT RDNA HSACO precompilation must be enabled"
+  do
+    IFS=':' read -r label so_path aot_path want_msg <<< "$pair"
+    OUT_NEG="$TMP/out-$label"
+    rc=0
+    out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_SO="$so_path" FAKE_ZIG_AOT_JSON="$aot_path" \
+      bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_NEG" linux-x86_64-rdna4-gfx1151-gfx1201 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] && [ ! -e "$OUT_NEG/qwen4-${VERSION}-linux-x86_64-rdna4-gfx1151-gfx1201.tar.gz" ] \
+       && grep -Fq "$want_msg" <<< "$out"; then
+      pass "$label Linux fail-closed check ($want_msg)"
+    else
+      fail "$label Linux fail-closed check" "rc=$rc out=$out"
+    fi
+  done
+
   echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
   [ "$FAIL" -eq 0 ]
   exit 0

@@ -334,7 +334,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         });
         if (has_gguf) {
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, opts.prefill_chunk, conc, opts.draft_model) catch |err| {
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, opts.prefill_chunk, conc, opts.draft_model, opts.decode_precision == .q4_0) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
             return Verdict.ok;

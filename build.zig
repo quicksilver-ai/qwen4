@@ -65,6 +65,11 @@ pub fn build(b: *std.Build) void {
         "precompile-metal",
         "Build-time AOT Metal precompilation for Quicksilver + qwen4 served kernels (default: true on macOS)",
     ) orelse (target.result.os.tag == .macos);
+    const precompile_rdna_opt = b.option(
+        bool,
+        "precompile-rdna",
+        "Build-time AOT RDNA gfx1151/gfx1201 HSACO precompilation embedded in libqwen4.so (default: auto on Linux x86_64 when clang+lld are present)",
+    );
     const kernel_debug_hook = b.option(
         bool,
         "kernel-debug-hook",
@@ -324,6 +329,122 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // ── Build-time AOT RDNA HSACO embedding (`gfx1151` + `gfx1201`) for Linux x86_64 ──
+    // Export Quicksilver's generated `qs_fus__llm_greedy_argmax_f32` portable C++14 unit
+    // verbatim from the pinned `quicksilver` dependency for `scripts/build-rdna-hsaco.sh`.
+    const rdna_export_argmax_exe = b.addExecutable(.{
+        .name = "rdna-export-argmax",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/rdna_export_argmax.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") },
+                .{ .name = "quickgroup_catalog", .module = catalog_host_mod },
+            },
+        }),
+    });
+    const run_rdna_export_argmax = b.addRunArtifact(rdna_export_argmax_exe);
+    const argmax_unit_lp = run_rdna_export_argmax.addOutputFileArg("qs_fus__llm_greedy_argmax_f32.qk.hpp");
+
+    const host_is_linux_x86_64 = b.graph.host.result.os.tag == .linux and
+        target.result.os.tag == .linux and
+        target.result.cpu.arch == .x86_64;
+    const host_has_rdna_llvm = host_is_linux_x86_64 and blk_llvm: {
+        const has_clang = b.findProgram(.{ .names = &.{ "clang-19", "/opt/rocm/llvm/bin/clang", "clang" } }) != null;
+        const has_lld = b.findProgram(.{ .names = &.{ "ld.lld-19", "/opt/rocm/llvm/bin/ld.lld", "ld.lld" } }) != null;
+        const has_mc = b.findProgram(.{ .names = &.{ "llvm-mc-19", "/opt/rocm/llvm/bin/llvm-mc", "llvm-mc" } }) != null;
+        const has_readelf = b.findProgram(.{ .names = &.{ "llvm-readelf-19", "/opt/rocm/llvm/bin/llvm-readelf", "llvm-readelf" } }) != null;
+        break :blk_llvm has_clang and has_lld and has_mc and has_readelf;
+    };
+    const rdna_aot_enabled = if (precompile_rdna_opt) |req|
+        (req and host_is_linux_x86_64)
+    else
+        host_has_rdna_llvm;
+
+    const rdna_aot_outputs: struct {
+        zig_src: std.Build.LazyPath,
+        identity_json: std.Build.LazyPath,
+    } = if (rdna_aot_enabled) blk_rdna: {
+        const g11_cmd = b.addSystemCommand(&.{"/bin/bash"});
+        g11_cmd.setName("qwen4-rdna-hsaco-gfx1151");
+        g11_cmd.addFileArg(b.path("scripts/build-rdna-hsaco.sh"));
+        g11_cmd.addDirectoryArg(qs_dep.path("."));
+        g11_cmd.addArg("gfx1151");
+        const g11_hsaco = g11_cmd.addOutputFileArg("qwen4_rdna_gfx1151.hsaco");
+        g11_cmd.addFileArg(argmax_unit_lp);
+
+        const g12_cmd = b.addSystemCommand(&.{"/bin/bash"});
+        g12_cmd.setName("qwen4-rdna-hsaco-gfx1201");
+        g12_cmd.addFileArg(b.path("scripts/build-rdna-hsaco.sh"));
+        g12_cmd.addDirectoryArg(qs_dep.path("."));
+        g12_cmd.addArg("gfx1201");
+        const g12_hsaco = g12_cmd.addOutputFileArg("qwen4_rdna_gfx1201.hsaco");
+        g12_cmd.addFileArg(argmax_unit_lp);
+
+        const host_qs_mod = qs_host_dep.module("quicksilver");
+        const host_abi_mod = b.createModule(.{
+            .root_source_file = abi_root,
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "fsopen", .module = host_qs_mod.import_table.get("fsopen").? },
+                .{ .name = "plugin_boundary", .module = host_qs_mod.import_table.get("plugin_boundary").? },
+                .{ .name = "qsyaml", .module = host_qs_mod.import_table.get("quickformats").?.import_table.get("qsyaml").? },
+            },
+        });
+        const rdna_aot_exe = b.addExecutable(.{
+            .name = "qwen4-rdna-aot",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/qwen4_rdna_aot.zig"),
+                .target = host_target,
+                .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "quickengine_abi", .module = host_abi_mod },
+                },
+            }),
+        });
+        const rdna_aot_cmd = b.addRunArtifact(rdna_aot_exe);
+        rdna_aot_cmd.setName("qwen4-rdna-aot");
+        const rdna_out_dir = rdna_aot_cmd.addOutputDirectoryArg("qwen4_served_rdna_hsaco");
+        rdna_aot_cmd.addFileArg(g11_hsaco);
+        rdna_aot_cmd.addFileArg(g12_hsaco);
+        break :blk_rdna .{
+            .zig_src = rdna_out_dir.path(b, "qwen4_served_rdna_hsaco.zig"),
+            .identity_json = rdna_out_dir.path(b, "qwen4_rdna_aot_identity.json"),
+        };
+    } else blk_rdna_stub: {
+        const stub_wf = b.addWriteFiles();
+        break :blk_rdna_stub .{
+            .zig_src = stub_wf.add("qwen4_served_rdna_hsaco.zig",
+                \\// SPDX-License-Identifier: Apache-2.0
+                \\pub const enabled: bool = false;
+                \\pub const gfx1151_hsaco: []const u8 = &.{};
+                \\pub const gfx1201_hsaco: []const u8 = &.{};
+                \\pub const gfx1151_sha256: []const u8 = "";
+                \\pub const gfx1201_sha256: []const u8 = "";
+                \\
+            ),
+            .identity_json = stub_wf.add("qwen4_rdna_aot_identity.json",
+                \\{
+                \\  "enabled": false,
+                \\  "bundles": []
+                \\}
+                \\
+            ),
+        };
+    };
+    const rdna_aot_identity_step = b.step("rdna-aot-identity", "Install qwen4 AOT RDNA HSACO identity JSON receipt and linked third-party notices");
+    rdna_aot_identity_step.dependOn(&b.addInstallFile(rdna_aot_outputs.identity_json, "share/qwen4/rdna-aot-identity.json").step);
+    rdna_aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("NOTICE"), "share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt").step);
+    rdna_aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("LICENSE-MIT"), "share/qwen4/LICENSE-MIT").step);
+
+    const served_rdna_hsaco_mod = b.createModule(.{
+        .root_source_file = rdna_aot_outputs.zig_src,
+        .target = target,
+        .optimize = optimize,
+    });
+
     const qwen4_mod = b.addModule("qwen4", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -350,6 +471,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
+            .{ .name = "qwen4_served_rdna_hsaco", .module = served_rdna_hsaco_mod },
         },
     });
 
@@ -1286,22 +1408,6 @@ pub fn build(b: *std.Build) void {
     run_rdna_producer_domain.setCwd(b.path("."));
     b.step("gpu-rdna-producer-domain", "Run AMD RDNA producer output-domain GPU test (router/group/dedup/qsa_topk)").dependOn(&run_rdna_producer_domain.step);
 
-    // Export Quicksilver's generated `qs_fus__llm_greedy_argmax_f32` portable C++14 unit
-    // verbatim from the pinned `quicksilver` dependency for `scripts/build-rdna-hsaco.sh`.
-    const rdna_export_argmax_exe = b.addExecutable(.{
-        .name = "rdna-export-argmax",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/rdna_export_argmax.zig"),
-            .target = host_target,
-            .optimize = .ReleaseFast,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") },
-                .{ .name = "quickgroup_catalog", .module = catalog_host_mod },
-            },
-        }),
-    });
-    const run_rdna_export_argmax = b.addRunArtifact(rdna_export_argmax_exe);
-    const argmax_unit_lp = run_rdna_export_argmax.addOutputFileArg("qs_fus__llm_greedy_argmax_f32.qk.hpp");
     const install_argmax_unit = b.addInstallFile(argmax_unit_lp, "share/qs_fus__llm_greedy_argmax_f32.qk.hpp");
     b.step("rdna-argmax-unit", "Export pinned quicksilver's generated qs_fus__llm_greedy_argmax_f32.qk.hpp for build-rdna-hsaco.sh").dependOn(&install_argmax_unit.step);
 

@@ -44,7 +44,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = std.fmt.comptimePrint("{d}", .{DEFAULT_PREFILL_CHUNK}),
         .min_int = 0,
         .max_int = std.math.maxInt(u32),
-        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). With 0 the engine takes the largest of {d} to {d} that fits the memory budget (or the device's limit without a budget); AMD always uses at most {d}.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], DEFAULT_PREFILL_CHUNK }),
+        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). With 0 the engine takes the largest of {d} to {d} that fits the memory budget (or the device's limit without a budget); AMD uses up to 8192 on gfx1151 and {d} on gfx1201.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], DEFAULT_PREFILL_CHUNK }),
     },
     .{
         .name = "prefill_router",

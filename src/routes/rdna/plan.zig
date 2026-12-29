@@ -61,17 +61,10 @@ pub const WAVE1_QK_ROPE_THETA: f32 = 10_000_000.0;
 /// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
 pub const EINFO_BYTES: u64 = 65_536;
 
-/// Single-owner predicate for Wave 1 (`ROCm/plasm` `63fd4bb`) FP16-WMMA prefill + F16 KV cache.
-/// Enabled on verified `gfx1151` (Strix Halo) only; `gfx1201` keeps legacy `c512` F32-KV kernels
-/// until verified live on RDNA 4 hardware.
+/// Single-owner predicate for Wave 1 (`ROCm/plasm` `63fd4bb`) `PF_MOE_C=8192` pipelined prefill
+/// (`gfx1151` Strix Halo). `gfx1201` (R9700) uses `c512` F16-KV prefill kernels.
 pub fn usesWave1Prefill(chip: TargetChip) bool {
     return chip == .gfx1151;
-}
-
-/// Both gfx1151 and gfx1201 support F16 KV, BF16 router, opt-in Q4_0 repack, built-in blk.40 MTP=3, and modern decode kernels.
-pub fn usesModernRdna(chip: TargetChip) bool {
-    _ = chip;
-    return true;
 }
 
 /// Maximum prefill outer chunk size supported by `chip`:
@@ -183,14 +176,15 @@ pub fn computeRdnaSlotLayoutForChipEx(
         if (cfg.isPleLayer(@intCast(l))) n_ple += 1;
     }
 
+    _ = chip;
     // Wave 1B `QSA_KV_F16` on `gfx1151` & `gfx1201`: F16 KV cache padded up to whole 4-token blocks
     // (`ceil4(ctx)`). When built-in `blk.40` MTP (`num_nextn_predict_layers > 0`) is present and
     // no external DFlash-2 drafter overrides it, reserve +1 QSA KV/IK/IP layer (`state_idx = n_full`)
     // plus `mtp_h` / `mtp_h_tmp` / `mtp_h_verify[0..7]` (320 KiB/slot for `hidden=2048`).
-    const n_mtp_attn: u32 = if (!include_dflash2 and usesModernRdna(chip) and cfg.num_nextn_predict_layers > 0) 1 else 0;
+    const n_mtp_attn: u32 = if (!include_dflash2 and cfg.num_nextn_predict_layers > 0) 1 else 0;
     const n_qsa_total: u64 = @as(u64, n_full) + @as(u64, n_mtp_attn);
-    const kv_elem_bytes: u64 = if (usesModernRdna(chip)) @sizeOf(u16) else @sizeOf(f32);
-    const kv_rows: u64 = if (usesModernRdna(chip)) alignUp(ctx, QSA_POOL_STRIDE) else ctx;
+    const kv_elem_bytes: u64 = @sizeOf(u16);
+    const kv_rows: u64 = alignUp(ctx, QSA_POOL_STRIDE);
     const one_kv_plane = kv_rows * kv_heads * head_dim * kv_elem_bytes;
     const per_slot_kv = alignUp(n_qsa_total * 2 * one_kv_plane, 4096);
     const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;

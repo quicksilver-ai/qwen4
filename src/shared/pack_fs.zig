@@ -195,6 +195,14 @@ pub fn readOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize
     };
 }
 
+/// Reads an optional sibling override file without logging a warning when absent.
+pub fn readOptionalOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize) Error!?[]u8 {
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = max_bytes }) catch |err| {
+        if (err == error.NotFound) return null;
+        return report(path, "", err);
+    };
+}
+
 /// Forwards `MSLGT001` prompt-logits dump operations to `quickengine_abi.logits_dump`,
 /// the single owner of the `MSLGT001` format and its `fsopen` file I/O (#64, #78).
 pub fn validatePromptLogitsDumpPath(allocator: Allocator, path: []const u8) !void {

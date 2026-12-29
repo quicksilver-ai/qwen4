@@ -196,6 +196,290 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
     }
 }
 
+fn verifyFusedQ4LmHeadBitEquality(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaExecutor) !void {
+    const vocab: u32 = 248320;
+    const k: u32 = 2048;
+    const nb: u32 = k / 32; // 64
+    const w_rb: usize = @as(usize, nb) * 18; // 1152 B/row
+    const x_rb: usize = @as(usize, nb) * 40; // 2560 B/row
+    const n_chunks: u32 = (vocab + 127) / 128; // 1940
+    const max_b: u32 = 8;
+
+    const p_lm4 = exec.pipelines_by_id.get(.k_lmhead_q4_0_b4_r128) orelse return error.KernelSymbolMissing;
+    const p_lm8 = exec.pipelines_by_id.get(.k_lmhead_q4_0_b8_r128) orelse return error.KernelSymbolMissing;
+    const p_part = exec.pipelines_by_id.get(.qs_llm_argmax_partials_f32) orelse return error.KernelSymbolMissing;
+    const p_gemv4 = exec.pipelines_by_id.get(.k_gemv_q4_0_b4_fast) orelse return error.KernelSymbolMissing;
+    const p_argmax = exec.pipelines_by_id.get(.qs_fus__llm_greedy_argmax_f32) orelse return error.KernelSymbolMissing;
+    const p_samp = exec.pipelines_by_id.get(.k_qsa_samp_topk) orelse return error.KernelSymbolMissing;
+
+    const w_bytes: usize = @as(usize, vocab) * w_rb;
+    const x_bytes: usize = @as(usize, max_b) * x_rb;
+    const w_host = try alloc.alloc(u8, w_bytes);
+    defer alloc.free(w_host);
+    const x_host = try alloc.alloc(u8, x_bytes);
+    defer alloc.free(x_host);
+
+    // Fill Q4_0 weights with deterministic bounded values (`d in [-0.08, 0.08]`), then plant
+    // exact bit-identical winning rows (`d = +0.5`, all nibbles = 15 -> +7) so every planted pair
+    // produces strictly highest, bit-identical logits for positive x rows!
+    var prng = std.Random.DefaultPrng.init(0xB4_F05E_D040_1234);
+    const rng = prng.random();
+    for (0..vocab) |r| {
+        const row = w_host[r * w_rb ..][0..w_rb];
+        for (0..nb) |bi| {
+            const blk = row[bi * 18 ..][0..18];
+            const sc: f32 = (rng.float(f32) - 0.5) * 0.16;
+            std.mem.writeInt(u16, blk[0..2], f32ToF16(sc), .little);
+            for (0..16) |j| blk[2 + j] = rng.int(u8);
+        }
+    }
+    for (0..max_b) |t| {
+        const xrow = x_host[t * x_rb ..][0..x_rb];
+        for (0..nb) |bi| {
+            const blk = xrow[bi * 40 ..][0..40];
+            const d: f32 = 0.05 + rng.float(f32) * 0.10;
+            std.mem.writeInt(u32, blk[0..4], @bitCast(d), .little);
+            std.mem.writeInt(u32, blk[4..8], 0, .little);
+            for (0..32) |i| {
+                // Keep rows 0..3 positive so planted positive-weight tie rows win cleanly;
+                // rows 4..7 signed random to also test natural non-planted winners + ties.
+                const qv: i8 = if (t < 4)
+                    @intCast(rng.intRangeAtMost(i32, 10, 127))
+                else
+                    @intCast(rng.intRangeAtMost(i32, -127, 127));
+                blk[8 + i] = @bitCast(qv);
+            }
+        }
+    }
+
+    // Plant exact bit-identical tie rows with distinct magnitudes per case:
+    //   Case A (intra-chunk adjacent): tokens (137, 138) in chunk 1 -> lowest ID 137 must win!
+    //   Case B (intra-chunk edges):    tokens (128, 255) in chunk 1 -> lowest ID 128 must win!
+    //   Case C (cross-chunk extremes): tokens (5, 248319) in chunks 0 & 1939 -> lowest ID 5 must win!
+    //   Case D (4-way cross-chunk):    tokens (1024, 2048, 3072, 131072) -> lowest ID 1024 must win!
+    const plantRow = struct {
+        fn set(w: []u8, rb: usize, n_blk: u32, row_idx: usize, scale: f32) void {
+            const dst = w[row_idx * rb ..][0..rb];
+            for (0..n_blk) |bi| {
+                const blk = dst[bi * 18 ..][0..18];
+                std.mem.writeInt(u16, blk[0..2], f32ToF16(scale), .little);
+                @memset(blk[2..18], 0xFF); // nibbles (15, 15) -> (+7, +7)
+            }
+        }
+    }.set;
+
+    var w_arena = try exec.ctx.createArena(std.mem.alignForward(usize, w_bytes, 4096));
+    defer w_arena.deinit();
+
+    const logits_bytes: usize = @as(usize, max_b) * @as(usize, vocab) * 4;
+    const pval_bytes: usize = @as(usize, max_b) * @as(usize, n_chunks) * 4;
+    const pid_bytes: usize = @as(usize, max_b) * @as(usize, n_chunks) * 4;
+    const samp_bytes: usize = @as(usize, max_b) * 512 * 8;
+
+    const x_off: usize = 0;
+    const logits_off: usize = std.mem.alignForward(usize, x_off + x_bytes, 4096);
+    const pval_off: usize = std.mem.alignForward(usize, logits_off + logits_bytes, 4096);
+    const pid_off: usize = std.mem.alignForward(usize, pval_off + pval_bytes, 4096);
+    const fused_idx_off: usize = std.mem.alignForward(usize, pid_off + pid_bytes, 256);
+    const fused_val_off: usize = std.mem.alignForward(usize, fused_idx_off + 256, 256);
+    const ref_idx_off: usize = std.mem.alignForward(usize, fused_val_off + 256, 256);
+    const ref_val_off: usize = std.mem.alignForward(usize, ref_idx_off + 256, 256);
+    const samp_off: usize = std.mem.alignForward(usize, ref_val_off + 256, 4096);
+    const s_total: usize = std.mem.alignForward(usize, samp_off + samp_bytes, 4096);
+
+    var s_arena = try exec.ctx.createArena(s_total);
+    defer s_arena.deinit();
+    try s_arena.buf.copyFromHost(exec.ctx.queue, x_off, x_host);
+
+    const arenas: rdna_contracts.ArenaBounds = .{
+        .weights_id = @intFromPtr(w_arena.buf.raw),
+        .weights_cap = w_arena.capacity(),
+        .state_id = 1,
+        .state_cap = 4096,
+        .scratch_id = @intFromPtr(s_arena.buf.raw),
+        .scratch_cap = s_arena.capacity(),
+    };
+
+    const TieCase = struct { label: []const u8, rows: []const usize, want_winner_pos: ?u32 };
+    const tie_cases = [_]TieCase{
+        .{ .label = "random_no_tie", .rows = &.{}, .want_winner_pos = null },
+        .{ .label = "intra_chunk_adj_137_138", .rows = &.{ 137, 138 }, .want_winner_pos = 137 },
+        .{ .label = "intra_chunk_edge_128_255", .rows = &.{ 128, 255 }, .want_winner_pos = 128 },
+        .{ .label = "cross_chunk_5_248319", .rows = &.{ 5, 248319 }, .want_winner_pos = 5 },
+        .{ .label = "cross_chunk_4way_1024", .rows = &.{ 1024, 2048, 3072, 131072 }, .want_winner_pos = 1024 },
+    };
+
+    const q4_grid: u32 = if (exec.arch.usesWave1Prefill()) vocab / 4 else vocab;
+    const q4_wg: u32 = rdna_contracts.kernelWgXForArch(.k_gemv_q4_0_b4_fast, exec.arch.toTargetChip());
+    const y_stride: u32 = vocab * 4;
+    const x_stride: u32 = @intCast(x_rb);
+    const pad_zero: u32 = 0;
+
+    std.debug.print("\n[B4-LMHEAD] Fused k_lmhead_q4_0_b{{4,8}}_r128 + partials vs k_gemv_q4_0_b4_fast + argmax/samp_topk (M={d}, K={d}):\n", .{ vocab, k });
+    // Keep a clean copy of the tie rows we overwrite so each case stays independent.
+    var saved_rows = try alloc.alloc(u8, 4 * w_rb);
+    defer alloc.free(saved_rows);
+
+    for (tie_cases) |tc| {
+        for (tc.rows, 0..) |ridx, i| {
+            @memcpy(saved_rows[i * w_rb ..][0..w_rb], w_host[ridx * w_rb ..][0..w_rb]);
+            plantRow(w_host, w_rb, nb, ridx, 0.5);
+        }
+        defer for (tc.rows, 0..) |ridx, i| {
+            @memcpy(w_host[ridx * w_rb ..][0..w_rb], saved_rows[i * w_rb ..][0..w_rb]);
+        };
+        try w_arena.buf.copyFromHost(exec.ctx.queue, 0, w_host);
+
+        for ([_]u32{ 4, 8 }) |b| {
+            var cb = try exec.ctx.beginCommandBuffer(false);
+            defer cb.release();
+
+            // 1. Fused k_lmhead_q4_0_b{4,8}_r128 + qs_llm_argmax_partials_f32
+            {
+                const lm_kid: rdna_contracts.KernelId = if (b <= 4) .k_lmhead_q4_0_b4_r128 else .k_lmhead_q4_0_b8_r128;
+                const p_lm = if (b <= 4) p_lm4 else p_lm8;
+                var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+                slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, pval_off, pval_bytes);
+                slots[1] = rdna_contracts.BoundSlot.buffer(.scratch, pid_off, pid_bytes);
+                slots[2] = rdna_contracts.BoundSlot.buffer(.weights, 0, w_bytes);
+                slots[3] = rdna_contracts.BoundSlot.buffer(.scratch, x_off, x_bytes);
+                slots[4] = rdna_contracts.BoundSlot.value(u32, &vocab);
+                slots[5] = rdna_contracts.BoundSlot.value(u32, &n_chunks);
+                slots[6] = rdna_contracts.BoundSlot.value(u32, &x_stride);
+                slots[7] = rdna_contracts.BoundSlot.value(u32, &pad_zero);
+                const val = try rdna_contracts.validateDispatchById(lm_kid, exec.arch.toTargetChip(), arenas, &slots, n_chunks, 64);
+                var enc = try cb.beginCompute();
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, pval_off, 0) else try enc.setBuffer(s_arena.buf.raw, pval_off, 0);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, pid_off, 1) else try enc.setBuffer(s_arena.buf.raw, pid_off, 1);
+                if (w_arena.ownerHold()) |h| try enc.setBufferHeld(w_arena.buf.raw, h, 0, 2) else try enc.setBuffer(w_arena.buf.raw, 0, 2);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, x_off, 3) else try enc.setBuffer(s_arena.buf.raw, x_off, 3);
+                try enc.setValue(u32, &vocab, 4);
+                try enc.setValue(u32, &n_chunks, 5);
+                try enc.setValue(u32, &x_stride, 6);
+                try enc.setValue(u32, &pad_zero, 7);
+                try enc.bindPipeline(val.ticket(), p_lm);
+                try enc.launchThreadgroups(val.ticket(), .{ n_chunks, 1, 1 }, .{ 64, 1, 1 });
+                enc.end();
+            }
+            {
+                const p_ap: rdna_exec.QsArgmaxPartialsParams = .{ .B = b, .N = n_chunks };
+                var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+                slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, pval_off, pval_bytes);
+                slots[1] = rdna_contracts.BoundSlot.buffer(.scratch, pid_off, pid_bytes);
+                slots[2] = rdna_contracts.BoundSlot.buffer(.scratch, fused_idx_off, 256);
+                slots[3] = rdna_contracts.BoundSlot.buffer(.scratch, fused_val_off, 256);
+                slots[4] = rdna_contracts.BoundSlot.value(rdna_exec.QsArgmaxPartialsParams, &p_ap);
+                const val = try rdna_contracts.validateDispatchById(.qs_llm_argmax_partials_f32, exec.arch.toTargetChip(), arenas, &slots, b, 256);
+                var enc = try cb.beginCompute();
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, pval_off, 0) else try enc.setBuffer(s_arena.buf.raw, pval_off, 0);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, pid_off, 1) else try enc.setBuffer(s_arena.buf.raw, pid_off, 1);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, fused_idx_off, 2) else try enc.setBuffer(s_arena.buf.raw, fused_idx_off, 2);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, fused_val_off, 3) else try enc.setBuffer(s_arena.buf.raw, fused_val_off, 3);
+                try enc.setValue(rdna_exec.QsArgmaxPartialsParams, &p_ap, 4);
+                try enc.bindPipeline(val.ticket(), p_part);
+                try enc.launchThreadgroups(val.ticket(), .{ b, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+            }
+
+            // 2. Reference: k_gemv_q4_0_b4_fast (1 or 2 halves of 4 rows) -> qs_fus__llm_greedy_argmax_f32 & k_qsa_samp_topk
+            var row_base: u32 = 0;
+            while (row_base < b) : (row_base += 4) {
+                const y_sub = logits_off + @as(usize, row_base) * y_stride;
+                const x_sub = x_off + @as(usize, row_base) * x_stride;
+                var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+                slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, y_sub, 4 * @as(usize, y_stride));
+                slots[1] = rdna_contracts.BoundSlot.buffer(.weights, 0, w_bytes);
+                slots[2] = rdna_contracts.BoundSlot.buffer(.scratch, x_sub, 4 * @as(usize, x_stride));
+                slots[3] = rdna_contracts.BoundSlot.value(u32, &vocab);
+                slots[4] = rdna_contracts.BoundSlot.value(u32, &k);
+                slots[5] = rdna_contracts.BoundSlot.value(u32, &y_stride);
+                slots[6] = rdna_contracts.BoundSlot.value(u32, &x_stride);
+                const val = try rdna_contracts.validateDispatchById(.k_gemv_q4_0_b4_fast, exec.arch.toTargetChip(), arenas, &slots, q4_grid, q4_wg);
+                var enc = try cb.beginCompute();
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, y_sub, 0) else try enc.setBuffer(s_arena.buf.raw, y_sub, 0);
+                if (w_arena.ownerHold()) |h| try enc.setBufferHeld(w_arena.buf.raw, h, 0, 1) else try enc.setBuffer(w_arena.buf.raw, 0, 1);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, x_sub, 2) else try enc.setBuffer(s_arena.buf.raw, x_sub, 2);
+                try enc.setValue(u32, &vocab, 3);
+                try enc.setValue(u32, &k, 4);
+                try enc.setValue(u32, &y_stride, 5);
+                try enc.setValue(u32, &x_stride, 6);
+                try enc.bindPipeline(val.ticket(), p_gemv4);
+                try enc.launchThreadgroups(val.ticket(), .{ q4_grid, 1, 1 }, .{ q4_wg, 1, 1 });
+                enc.end();
+            }
+            {
+                const p_am: rdna_exec.QsArgmaxParams = .{ .B = b, .V = vocab };
+                var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+                slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, logits_off, logits_bytes);
+                slots[1] = rdna_contracts.BoundSlot.buffer(.scratch, ref_idx_off, 256);
+                slots[2] = rdna_contracts.BoundSlot.buffer(.scratch, ref_val_off, 256);
+                slots[3] = rdna_contracts.BoundSlot.value(rdna_exec.QsArgmaxParams, &p_am);
+                const val = try rdna_contracts.validateDispatchById(.qs_fus__llm_greedy_argmax_f32, exec.arch.toTargetChip(), arenas, &slots, b, 256);
+                var enc = try cb.beginCompute();
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, logits_off, 0) else try enc.setBuffer(s_arena.buf.raw, logits_off, 0);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, ref_idx_off, 1) else try enc.setBuffer(s_arena.buf.raw, ref_idx_off, 1);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, ref_val_off, 2) else try enc.setBuffer(s_arena.buf.raw, ref_val_off, 2);
+                try enc.setValue(rdna_exec.QsArgmaxParams, &p_am, 3);
+                try enc.bindPipeline(val.ticket(), p_argmax);
+                try enc.launchThreadgroups(val.ticket(), .{ b, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+            }
+            {
+                var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+                slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, logits_off, logits_bytes);
+                slots[1] = rdna_contracts.BoundSlot.buffer(.scratch, samp_off, samp_bytes);
+                slots[2] = rdna_contracts.BoundSlot.value(u32, &vocab);
+                slots[3] = rdna_contracts.BoundSlot.value(u32, &b);
+                slots[4] = rdna_contracts.BoundSlot.value(u32, &pad_zero);
+                slots[5] = rdna_contracts.BoundSlot.value(u32, &pad_zero);
+                const val = try rdna_contracts.validateDispatchById(.k_qsa_samp_topk, exec.arch.toTargetChip(), arenas, &slots, b, 1024);
+                var enc = try cb.beginCompute();
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, logits_off, 0) else try enc.setBuffer(s_arena.buf.raw, logits_off, 0);
+                if (s_arena.ownerHold()) |h| try enc.setBufferHeld(s_arena.buf.raw, h, samp_off, 1) else try enc.setBuffer(s_arena.buf.raw, samp_off, 1);
+                try enc.setValue(u32, &vocab, 2);
+                try enc.setValue(u32, &b, 3);
+                try enc.setValue(u32, &pad_zero, 4);
+                try enc.setValue(u32, &pad_zero, 5);
+                try enc.bindPipeline(val.ticket(), p_samp);
+                try enc.launchThreadgroups(val.ticket(), .{ b, 1, 1 }, .{ 1024, 1, 1 });
+                enc.end();
+            }
+            _ = try cb.commitAndWait();
+
+            var fused_idx: [8]i32 = undefined;
+            var fused_val: [8]f32 = undefined;
+            var ref_idx: [8]i32 = undefined;
+            var ref_val: [8]f32 = undefined;
+            var samp_raw: [8 * 1024]u32 = undefined;
+            try s_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(fused_idx[0..b]), fused_idx_off);
+            try s_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(fused_val[0..b]), fused_val_off);
+            try s_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(ref_idx[0..b]), ref_idx_off);
+            try s_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(ref_val[0..b]), ref_val_off);
+            try s_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(samp_raw[0 .. @as(usize, b) * 1024]), samp_off);
+
+            for (0..b) |t| {
+                const row_u32 = samp_raw[t * 1024 ..][0..1024];
+                const samp_ids = row_u32[0..512];
+                const samp_vals: []const f32 = @as([*]const f32, @ptrCast(row_u32[512..1024].ptr))[0..512];
+                var tk_val: [1]f32 = undefined;
+                var tk_idx: [1]i32 = undefined;
+                _ = try rdna_exec.selectTopKFromSamp512(samp_ids, samp_vals, vocab, 1, null, &tk_val, &tk_idx);
+
+                try std.testing.expectEqual(ref_idx[t], fused_idx[t]);
+                try std.testing.expectEqual(@as(u32, @bitCast(ref_val[t])), @as(u32, @bitCast(fused_val[t])));
+                try std.testing.expectEqual(tk_idx[0], fused_idx[t]);
+                try std.testing.expectEqual(@as(u32, @bitCast(tk_val[0])), @as(u32, @bitCast(fused_val[t])));
+                if (t < 4) {
+                    if (tc.want_winner_pos) |want_id| {
+                        try std.testing.expectEqual(@as(i32, @intCast(want_id)), fused_idx[t]);
+                    }
+                }
+            }
+            std.debug.print("  case={s:<26} B={d}: 0-ULP bit-equal (val+idx) fused==argmax==samp_topk (row0 idx={d} val={d:.5})\n", .{ tc.label, b, fused_idx[0], fused_val[0] });
+        }
+    }
+}
+
 const LogitCmp = struct {
     t1a: u32,
     t2a: u32,
@@ -290,14 +574,15 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
     const draft_dir_z = std.c.getenv("QWEN4_RDNA_DRAFT_DIR") orelse return error.SkipZigTest;
     const model_dir = std.mem.span(model_dir_z);
     const draft_dir = std.mem.span(draft_dir_z);
+    const decode_prec: []const u8 = if (std.c.getenv("QWEN4_RDNA_DECODE_PRECISION")) |p| std.mem.span(p) else "auto";
 
     var counting: host_memory.CountingAllocator = .{ .parent = std.testing.allocator };
     const alloc = counting.allocator();
     var opts_buf: [512]u8 = undefined;
     const opts_json = try std.fmt.bufPrint(
         &opts_buf,
-        "{{\"route\":\"rdna_gguf\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}",
-        .{draft_dir},
+        "{{\"route\":\"rdna_gguf\",\"prefill_chunk\":512,\"decode_precision\":\"{s}\",\"draft_model\":\"{s}\"}}",
+        .{ decode_prec, draft_dir },
     );
 
     var cfg_diag: pack_config.PackConfigDiag = .{};
@@ -330,8 +615,13 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
     const vocab: usize = @intCast(exec.cfg.vocab_size);
     const hc_elems: usize = 4 * @as(usize, exec.cfg.hidden_size);
 
-    // 0. Kernel-level 0-ULP proof across all 9 Qwen4 Q8_0 shapes (including M=248320 LM head).
-    try verifyQ8B8ExactKernelShapes(alloc, &exec);
+    // 0. Kernel-level 0-ULP proof across all 9 Qwen4 Q8_0 shapes (gfx1151 k_gemv_q8_b8_exact).
+    if (exec.pipelines_by_id.get(.k_gemv_q8_b8_exact) != null) {
+        try verifyQ8B8ExactKernelShapes(alloc, &exec);
+    }
+    // 0b. B4: Bit-exact proof of fused `k_lmhead_q4_0_b{4,8}_r128` + `qs_llm_argmax_partials_f32`
+    //     vs `k_gemv_q4_0_b4_fast` + `qs_fus__llm_greedy_argmax_f32` / `k_qsa_samp_topk` (including exact ties).
+    try verifyFusedQ4LmHeadBitEquality(alloc, &exec);
 
     // Build deterministic 2560-token prompt (> 2048 so QSA sparse attention is active).
     const prompt_len: usize = 2560;
@@ -506,13 +796,14 @@ test "gpu rdna suppress mask (#243): plain decodeStepTopK vs DFlash-2 greedy dra
     const draft_dir_z = std.c.getenv("QWEN4_RDNA_DRAFT_DIR") orelse return error.SkipZigTest;
     const model_dir = std.mem.span(model_dir_z);
     const draft_dir = std.mem.span(draft_dir_z);
+    const decode_prec: []const u8 = if (std.c.getenv("QWEN4_RDNA_DECODE_PRECISION")) |p| std.mem.span(p) else "auto";
 
     const alloc = std.testing.allocator;
     var opts_buf: [512]u8 = undefined;
     const opts_json = try std.fmt.bufPrint(
         &opts_buf,
-        "{{\"route\":\"rdna_gguf\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}",
-        .{draft_dir},
+        "{{\"route\":\"rdna_gguf\",\"prefill_chunk\":512,\"decode_precision\":\"{s}\",\"draft_model\":\"{s}\"}}",
+        .{ decode_prec, draft_dir },
     );
 
     var cfg_diag: pack_config.PackConfigDiag = .{};
