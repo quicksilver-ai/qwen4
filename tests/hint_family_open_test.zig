@@ -116,16 +116,100 @@ const Pack = struct {
         unreachable;
     }
 
-    /// The weights are a hole in the file, so they take no space on the disk.
     fn write(self: Pack, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
         try dir.writeFile(io, .{ .sub_path = "config.json", .data = self.config_json });
-        const header = try hint_layout.header(a, self.entries);
-        var len: u64 = header.len;
-        for (self.entries) |e| len += hint_layout.byteLen(e);
-        try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = header });
-        var file = try dir.openFile(io, "model.safetensors", .{ .mode = .read_write });
-        defer file.close(io);
-        try file.setLength(io, len);
+        try writeTensors(a, io, dir, self.entries, "");
+    }
+};
+
+/// `values` are the bytes of the first tensors. The others are a hole in the file, so they take no space on the disk.
+fn writeTensors(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, entries: []const Entry, values: []const u8) !void {
+    const header = try hint_layout.header(a, entries);
+    var len: u64 = header.len;
+    for (entries) |e| len += hint_layout.byteLen(e);
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = try std.mem.concat(a, u8, &.{ header, values }) });
+    var file = try dir.openFile(io, "model.safetensors", .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setLength(io, len);
+}
+
+/// HINT8-E4-P4 as it is published (`OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4`, revision f45f70aa): config.json without
+/// the levels of the table, the statistics and the vision part, and every tensor but the 333 of the vision part.
+const Hint8E4P4 = struct {
+    const CONFIG = @embedFile("hint8_e4_p4_config.json");
+    const TENSORS = 1941 - 333;
+    const TABLE_DIR = "Qwen4-35B-A3B-NGRAM-HINT4";
+    const TABLE_SHARDS = 128;
+    const TABLE_SHARD_ROWS = 1250028;
+    const PLE = "model.language_model.layers.1.ple.";
+
+    fn hyperConnection(l: *hint_layout.List, base: []const u8, with_inject: bool) !void {
+        try l.add("{s}.hc_norm.weight", .{base}, "BF16", &.{8192});
+        try l.hint8(try std.fmt.allocPrint(l.a, "{s}.input_mix_weight_down", .{base}), 256, 8192);
+        try l.add("{s}.input_mix_weight_up.weight", .{base}, "I8", &.{ 8192, 256 });
+        try l.add("{s}.input_mix_weight_up.scales", .{base}, "F32", &.{8192});
+        if (with_inject) try l.add("{s}.block_inject_weight.weight", .{base}, "BF16", &.{ 4, 8192 });
+    }
+
+    fn matrix(l: *hint_layout.List, base: []const u8, name: []const u8, n: u64, k: u64) !void {
+        try l.hint8(try std.fmt.allocPrint(l.a, "{s}.{s}", .{ base, name }), n, k);
+    }
+
+    fn layer(l: *hint_layout.List, base: []const u8, full_attention: bool, hint4_experts: bool) !void {
+        for ([_][]const u8{ "attn", "mlp" }) |part| try hyperConnection(l, try std.fmt.allocPrint(l.a, "{s}.{s}_hyper_connection", .{ base, part }), true);
+        if (full_attention) {
+            try matrix(l, base, "self_attn.q_proj", 8192, 2048);
+            try matrix(l, base, "self_attn.k_proj", 512, 2048);
+            try matrix(l, base, "self_attn.v_proj", 512, 2048);
+            try matrix(l, base, "self_attn.o_proj", 2048, 4096);
+            try matrix(l, base, "self_attn.indexer.index_qk_proj", 640, 2048);
+            for ([_][]const u8{ "q_norm", "k_norm" }) |n| try l.add("{s}.self_attn.{s}.weight", .{ base, n }, "BF16", &.{256});
+            for ([_][]const u8{ "q", "k" }) |n| try l.add("{s}.self_attn.indexer.{s}_layernorm.weight", .{ base, n }, "BF16", &.{128});
+        } else {
+            try matrix(l, base, "linear_attn.in_proj_qkv", 8192, 2048);
+            try matrix(l, base, "linear_attn.in_proj_z", 4096, 2048);
+            try matrix(l, base, "linear_attn.out_proj", 2048, 4096);
+            for ([_][]const u8{ "a", "b" }) |n| try l.add("{s}.linear_attn.in_proj_{s}.weight", .{ base, n }, "BF16", &.{ 32, 2048 });
+            try l.add("{s}.linear_attn.conv1d.weight", .{base}, "BF16", &.{ 8192, 1, 4 });
+            try l.add("{s}.linear_attn.A_log", .{base}, "BF16", &.{32});
+            try l.add("{s}.linear_attn.dt_bias", .{base}, "BF16", &.{32});
+            try l.add("{s}.linear_attn.norm.weight", .{base}, "BF16", &.{128});
+        }
+        try l.add("{s}.mlp.gate.weight", .{base}, "BF16", &.{ 256, 2048 });
+        for ([_][]const u8{ "gate_up_proj", "down_proj" }, [_]u64{ 1024, 2048 }, [_]u64{ 2048, 512 }) |bank, n, k| {
+            try l.add("{s}.mlp.experts.{s}.weight", .{ base, bank }, if (hint4_experts) "U8" else "I8", &.{ 256, n, if (hint4_experts) k / 2 else k });
+            if (hint4_experts) try l.add("{s}.mlp.experts.{s}.mscales", .{ base, bank }, "U8", &.{ 256, n, k / 16 });
+            try l.add("{s}.mlp.experts.{s}.scales", .{ base, bank }, "F32", &.{ 256, n, k / 256 });
+        }
+        try matrix(l, base, "mlp.shared_expert.gate_proj", 512, 2048);
+        try matrix(l, base, "mlp.shared_expert.up_proj", 512, 2048);
+        try matrix(l, base, "mlp.shared_expert.down_proj", 2048, 512);
+        try l.add("{s}.mlp.shared_expert_gate.weight", .{base}, "BF16", &.{ 1, 2048 });
+    }
+
+    /// The hash of the engrams comes first, because its values are in the file.
+    fn entries(a: std.mem.Allocator) ![]const Entry {
+        var l: hint_layout.List = .{ .a = a };
+        try l.add(PLE ++ "ple_embedding.layer_multipliers", .{}, "I64", &.{3});
+        try l.add(PLE ++ "ple_embedding.ngram_heads_offsets", .{}, "I64", &.{16});
+        try l.add(PLE ++ "ple_embedding.ngram_heads_vocab_sizes", .{}, "I64", &.{16});
+        try l.hint8(PLE ++ "key_proj", 8192, 2048);
+        try l.hint8(PLE ++ "value_proj", 2048, 2048);
+        for ([_][]const u8{ "norm_key", "norm_query", "norm_conv" }) |n| try l.add(PLE ++ "{s}.weight", .{n}, "BF16", &.{8192});
+        try l.add(PLE ++ "conv1d.weight", .{}, "BF16", &.{ 8192, 1, 4 });
+
+        try l.add("model.language_model.embed_tokens.weight", .{}, "BF16", &.{ 248320, 2048 });
+        try l.hint8("lm_head", 248320, 2048);
+        try hyperConnection(&l, "model.language_model.hyper_connection_mixer", false);
+        for (0..40) |i| try layer(&l, try std.fmt.allocPrint(a, "model.language_model.layers.{d}", .{i}), i % 4 == 3, true);
+
+        try l.hint8("mtp.fc_embedding", 2048, 2048);
+        try l.hint8("mtp.fc_hidden", 2048, 2048);
+        try l.add("mtp.pre_fc_norm_embedding.weight", .{}, "BF16", &.{2048});
+        try l.add("mtp.pre_fc_norm_hidden.weight", .{}, "BF16", &.{8192});
+        try hyperConnection(&l, "mtp.hyper_connection_mixer", false);
+        try layer(&l, "mtp.layers.0", true, false);
+        return l.items.items;
     }
 };
 
@@ -145,8 +229,10 @@ const Answers = struct {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try pack.write(a, io, tmp.dir);
-        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        return ofFolder(a, try tmp.dir.realPathFileAlloc(io, ".", a), pack.config_json);
+    }
 
+    fn ofFolder(a: std.mem.Allocator, model_dir: []const u8, config_json: []const u8) !Answers {
         // The same answer on every machine, also on one without a GPU.
         qwen4.gpu_device.host_test_machine = @import("host_no_device_test.zig").machine("applegpu_g17s", "Apple M5 Max", "27.2");
         defer qwen4.gpu_device.host_test_machine = null;
@@ -155,7 +241,7 @@ const Answers = struct {
         const request: vt_mod.Open = .{
             .model_dir = vt_mod.Str.of(model_dir),
             .model_type = vt_mod.Str.of("qwen4_moe"),
-            .config_json = vt_mod.Str.of(pack.config_json),
+            .config_json = vt_mod.Str.of(config_json),
             .context = 4096,
             .max_concurrent = 1,
             .memory_budget = 0,
@@ -172,9 +258,9 @@ const Answers = struct {
         if (handle) |h| vt.close.?(h);
         return .{
             .load_bytes = if (loaded.isOk()) null else try a.dupe(u8, loaded.whySlice()),
-            .plan_open = try plan(a, model_dir, pack.config_json),
+            .plan_open = try plan(a, model_dir, config_json),
             .open = if (handle != null) null else try a.dupe(u8, verdict.whySlice()),
-            .config_refused = if (qwen4.config.parseConfigJson(a, pack.config_json)) |_| false else |_| true,
+            .config_refused = if (qwen4.config.parseConfigJson(a, config_json)) |_| false else |_| true,
         };
     }
 
@@ -232,6 +318,53 @@ test "HINT family: every pair of trunk and expert format is served, or refused b
         got.show("trunk {s}, experts {s}", .{ trunk.name(), expert.name() });
     };
     try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "HINT family: the published HINT8-E4-P4 opens, with its engram table in the folder beside it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    try tmp.dir.createDirPath(io, Hint8E4P4.TABLE_DIR);
+    var model = try tmp.dir.openDir(io, "model", .{});
+    defer model.close(io);
+    var table = try tmp.dir.openDir(io, Hint8E4P4.TABLE_DIR, .{});
+    defer table.close(io);
+    const model_dir = try model.realPathFileAlloc(io, ".", a);
+
+    const cfg = try qwen4.config.parseConfigJson(a, Hint8E4P4.CONFIG);
+    const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    try testing.expectEqual(@as(u64, Hint8E4P4.TABLE_SHARDS * Hint8E4P4.TABLE_SHARD_ROWS), hash.total_rows);
+    const values = try std.mem.concat(a, i64, &.{ hash.multipliers[0..3], hash.offsets[0..16], hash.vocab[0..16] });
+
+    const entries = try Hint8E4P4.entries(a);
+    try testing.expectEqual(@as(usize, Hint8E4P4.TENSORS), entries.len);
+    try model.writeFile(io, .{ .sub_path = "config.json", .data = Hint8E4P4.CONFIG });
+    try writeTensors(a, io, model, entries, std.mem.sliceAsBytes(values));
+
+    // Without the table the pack is refused, not opened without engrams.
+    const alone = try Answers.ofFolder(a, model_dir, Hint8E4P4.CONFIG);
+    errdefer alone.show("the pack without its table", .{});
+    try testing.expect(alone.refusedNaming(&.{ Hint8E4P4.TABLE_DIR, "PLE", "ple" }));
+
+    var rows: hint_layout.List = .{ .a = a };
+    for (0..Hint8E4P4.TABLE_SHARDS) |i| {
+        try rows.add(Hint8E4P4.PLE ++ "ple_embedding.ngram_embedding.shard_{d}.weight", .{i}, "U8", &.{ Hint8E4P4.TABLE_SHARD_ROWS, 76 });
+    }
+    try writeTensors(a, io, table, rows.items.items, "");
+    const got = try Answers.ofFolder(a, model_dir, Hint8E4P4.CONFIG);
+    errdefer got.show("the published pack", .{});
+    try testing.expect(got.accepted());
+
+    var refusal: qwen4.model_weights.Refusal = .{};
+    var plan = try qwen4.metal_executor.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal);
+    defer plan.deinit();
+    try testing.expect(plan.verify_ready);
+    try testing.expectEqual(qwen4.config.Hint8ExpertFormat.hint4v2_s16d16, plan.resolved_cfg.hint8.expert_format);
+    try testing.expect(plan.memory.bytes(.ple_table) >= hash.total_rows * 76);
 }
 
 test "HINT family: config.json and the weights must name the same format" {
