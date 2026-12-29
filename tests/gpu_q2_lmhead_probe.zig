@@ -19,7 +19,6 @@ const engine_mod = qwen4.engine;
 const metal_executor = qwen4.metal_executor;
 const forward_dataflow = qwen4.routes.forward_dataflow;
 const gpu_step = qwen4.routes.gpu_step;
-const spec_tree = qwen4.spec_tree;
 const call_telemetry = qwen4.call_telemetry;
 
 const N_STEPS: usize = 64;
@@ -71,11 +70,14 @@ fn readPromptIds(path: []const u8, max_len: usize) ![]u32 {
     return try ids.toOwnedSlice(alloc);
 }
 
-fn argmaxRowF32(row: []const f32) struct { id: u32, val: f32, second: f32 } {
+fn argmaxRowF32(row: []const f32, suppress_mask: ?[]const u8) struct { id: u32, val: f32, second: f32 } {
     var best_i: usize = 0;
     var best_v: f32 = -std.math.inf(f32);
     var second_v: f32 = -std.math.inf(f32);
     for (row, 0..) |v, i| {
+        if (suppress_mask) |sm| {
+            if (sm[i] != 0) continue;
+        }
         if (v > best_v) {
             second_v = best_v;
             best_v = v;
@@ -87,24 +89,33 @@ fn argmaxRowF32(row: []const f32) struct { id: u32, val: f32, second: f32 } {
     return .{ .id = @intCast(best_i), .val = best_v, .second = second_v };
 }
 
-/// Runs one read-only M=1 tree_verify step to capture the exact `mix_final` BF16 hidden state
-/// and greedy argmax token ID without mutating slot KV/GDN state.
-fn captureMixFinalRow0(
+/// Runs one normal M=1 `.decode_batch` step (advancing slot state identically to `runDecodeStepTopK`),
+/// capturing exact GPU top-2 logits/IDs and the exact `mix_final` (`[2048]` BF16) fed to `lm_head`.
+fn decodeStepTopKAndCaptureMixFinal(
     exec: *metal_executor.MetalExecutor,
     token: u32,
     ple_ptr: ?*const qwen4.ple_hash.NgramHash,
     out_row0_bf16: *[K_DIM]u16,
-) !u32 {
-    const tree = try spec_tree.SpecTree.fromLinearChain(token, &.{});
+    out_vals: *[2]f32,
+    out_ids: *[2]i32,
+) !void {
     const sl = &exec.slot_states[0];
+    const one = [_]u32{token};
+    const vocab: i32 = @intCast(exec.cfg.vocab_size);
     var tel: call_telemetry.CallTelemetry = .{};
 
     try exec.scratch_arena.reset();
-    const part_val = try exec.scratch_arena.allocTensor(&.{ 1, 64 }, .float32);
-    const part_idx = try exec.scratch_arena.allocTensor(&.{ 1, 64 }, .int32);
-    const out_ids = try exec.scratch_arena.allocTensor(&.{1}, .int32);
-    const nf_flag = try exec.scratch_arena.allocTensor(&.{1}, .uint32);
-    nf_flag.hostSlice(u32).?[0] = 0;
+    const tk_nonfinite = try exec.scratch_arena.allocTensor(&.{1}, .uint32);
+    tk_nonfinite.hostSlice(u32).?[0] = 0;
+    const tk_part_val = try exec.scratch_arena.allocTensor(&.{ 1, 64 * 2 }, .float32);
+    const tk_part_idx = try exec.scratch_arena.allocTensor(&.{ 1, 64 * 2 }, .int32);
+    const tk_out_val = try exec.scratch_arena.allocTensor(&.{ 1, 2 }, .float32);
+    const tk_out_idx = try exec.scratch_arena.allocTensor(&.{ 1, 2 }, .int32);
+
+    const cached_ple_opt: ?forward_dataflow.PleCachedStepInput = if (exec.ple_disk) |pd| .{
+        .ple_disk = pd,
+        .pregathered = null,
+    } else null;
 
     const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
         exec.ctx.dev,
@@ -112,14 +123,14 @@ fn captureMixFinalRow0(
         &exec.weights,
         exec.cfg,
         exec.active_route,
-        .tree_verify,
-        tree.tokens[0..tree.len],
+        .decode_batch,
+        &one,
         null,
-        &tree,
+        null,
         sl,
         true,
         null,
-        null,
+        cached_ple_opt,
         ple_ptr,
         exec.hint4l_thresholds,
     );
@@ -128,7 +139,7 @@ fn captureMixFinalRow0(
     errdefer step.abort();
     var enc = &step.enc;
 
-    const lm_mode = forward_dataflow.selectLmHeadOutputMode(exec.weights.lm_head, 1, false, null);
+    const lm_mode = forward_dataflow.selectLmHeadOutputMode(exec.weights.lm_head, 1, false, 2);
     const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
         exec.ctx.dev,
         exec.fcCache(),
@@ -141,31 +152,60 @@ fn captureMixFinalRow0(
         &exec.weights,
         exec.cfg,
         exec.active_route,
-        .tree_verify,
-        tree.tokens[0..tree.len],
+        .decode_batch,
+        &one,
         sl,
         lm_mode,
         &tel,
     );
     enc.memoryBarrierBuffers();
 
-    const logits_bf16 = meta.logits_bf16 orelse return error.InvalidShape;
-    _ = try qwen4_model.dispatch.encodeArgmaxFiniteBf16(exec.ctx.dev, &exec.ctx.pipelines, enc, .{
-        .logits = logits_bf16,
-        .part_val = part_val,
-        .part_idx = part_idx,
-        .out_ids = out_ids,
-        .nonfinite_flag = nf_flag,
-        .dst_offset = 0,
-        .suppress_mask = exec.weights.suppressMaskGpuOpt(),
-    });
+    if (lm_mode == .bf16_only) {
+        const logits_bf16 = meta.logits_bf16 orelse return error.InvalidShape;
+        _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(exec.ctx.dev, &exec.ctx.pipelines, enc, .{
+            .logits = logits_bf16,
+            .part_val = tk_part_val,
+            .part_idx = tk_part_idx,
+            .out_val = tk_out_val,
+            .out_idx = tk_out_idx,
+            .nonfinite_flag = tk_nonfinite,
+            .k_req = 2,
+            .suppress_mask = exec.weights.suppressMaskGpuOpt(),
+        });
+    } else {
+        var logits_m = try qs.Tensor.initContiguous(
+            sl.logits_f32.mtlBuf(),
+            sl.logits_f32.byteOffset(),
+            sl.logits_f32.hostPtr(),
+            &.{ meta.lm_rows, vocab },
+            .float32,
+        );
+        logits_m.owner = sl.logits_f32.owner;
+        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(exec.ctx.dev, &exec.ctx.pipelines, enc, .{
+            .logits = logits_m,
+            .part_val = tk_part_val,
+            .part_idx = tk_part_idx,
+            .out_val = tk_out_val,
+            .out_idx = tk_out_idx,
+            .nonfinite_flag = tk_nonfinite,
+            .k_req = 2,
+            .suppress_mask = exec.weights.suppressMaskGpuOpt(),
+        });
+    }
 
     _ = try step.commitAndWait();
-    if (nf_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+    if (tk_nonfinite.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+
+    const gv = tk_out_val.hostSlice(f32) orelse return error.InvalidShape;
+    const gi = tk_out_idx.hostSlice(i32) orelse return error.InvalidShape;
+    @memcpy(out_vals, gv[0..2]);
+    @memcpy(out_ids, gi[0..2]);
 
     const mixed_s = prep.sc.mixed.hostSlice(u16) orelse return error.InvalidShape;
     @memcpy(out_row0_bf16, mixed_s[0..K_DIM]);
-    return @intCast(out_ids.hostSlice(i32).?[0]);
+
+    sl.applyForwardStepMeta(&meta, 1);
+    try prep.plan.expected_calls.verify(&tel);
 }
 
 /// Jacobi eigendecomposition of symmetric `N x N` matrix `A` (modifies `A` in-place to diagonal,
@@ -174,52 +214,47 @@ fn symmetricEigen(comptime N: usize, a: *[N][N]f64, evals: *[N]f64, evecs: *[N][
     for (0..N) |i| {
         for (0..N) |j| evecs[i][j] = if (i == j) 1.0 else 0.0;
     }
-    var iter: usize = 0;
-    while (iter < 60) : (iter += 1) {
+    var sweep: usize = 0;
+    while (sweep < 20) : (sweep += 1) {
         var max_off: f64 = 0.0;
-        var p: usize = 0;
-        var q: usize = 1;
-        for (0..N) |i| {
-            for (i + 1..N) |j| {
-                const v = @abs(a[i][j]);
-                if (v > max_off) {
-                    max_off = v;
-                    p = i;
-                    q = j;
+        for (0..N) |p| {
+            for (p + 1..N) |q| {
+                const apq = a[p][q];
+                const v = @abs(apq);
+                if (v > max_off) max_off = v;
+                if (v < 1e-13) continue;
+                const app = a[p][p];
+                const aqq = a[q][q];
+                const tau = (aqq - app) / (2.0 * apq);
+                const t = if (tau >= 0.0)
+                    1.0 / (tau + @sqrt(1.0 + tau * tau))
+                else
+                    -1.0 / (-tau + @sqrt(1.0 + tau * tau));
+                const c = 1.0 / @sqrt(1.0 + t * t);
+                const s = t * c;
+
+                a[p][p] = app - t * apq;
+                a[q][q] = aqq + t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for (0..N) |k| {
+                    if (k == p or k == q) continue;
+                    const akp = a[k][p];
+                    const akq = a[k][q];
+                    a[k][p] = c * akp - s * akq;
+                    a[p][k] = a[k][p];
+                    a[k][q] = s * akp + c * akq;
+                    a[q][k] = a[k][q];
+                }
+                for (0..N) |k| {
+                    const vkp = evecs[k][p];
+                    const vkq = evecs[k][q];
+                    evecs[k][p] = c * vkp - s * vkq;
+                    evecs[k][q] = s * vkp + c * vkq;
                 }
             }
         }
         if (max_off < 1e-12) break;
-        const app = a[p][p];
-        const aqq = a[q][q];
-        const apq = a[p][q];
-        const tau = (aqq - app) / (2.0 * apq);
-        const t = if (tau >= 0.0)
-            1.0 / (tau + @sqrt(1.0 + tau * tau))
-        else
-            -1.0 / (-tau + @sqrt(1.0 + tau * tau));
-        const c = 1.0 / @sqrt(1.0 + t * t);
-        const s = t * c;
-
-        a[p][p] = app - t * apq;
-        a[q][q] = aqq + t * apq;
-        a[p][q] = 0.0;
-        a[q][p] = 0.0;
-        for (0..N) |k| {
-            if (k == p or k == q) continue;
-            const akp = a[k][p];
-            const akq = a[k][q];
-            a[k][p] = c * akp - s * akq;
-            a[p][k] = a[k][p];
-            a[k][q] = s * akp + c * akq;
-            a[q][k] = a[k][q];
-        }
-        for (0..N) |k| {
-            const vkp = evecs[k][p];
-            const vkq = evecs[k][q];
-            evecs[k][p] = c * vkp - s * vkq;
-            evecs[k][q] = s * vkp + c * vkq;
-        }
     }
     for (0..N) |i| evals[i] = a[i][i];
     for (0..N) |i| {
@@ -310,6 +345,7 @@ const NUM_BOUNDS = @typeInfo(BoundKind).@"enum".field_names.len;
 const SharedAnalysis = struct {
     is_hint8: bool,
     vocab: usize,
+    suppress_mask: ?[]const u8,
     h8_wq: []const i8,
     h8_ws: []const f32,
     q6_wq: []const u32,
@@ -430,6 +466,11 @@ inline fn dotSimd2048(a: *const [K_DIM]f32, b: *const [K_DIM]f32) f32 {
     return @reduce(.Add, acc0 + acc1);
 }
 
+inline fn boundSurvivesBf16(u: f32, zb: f32) bool {
+    const eps: f32 = 1e-4 * (1.0 + @abs(u));
+    return bf16BitsToF32(qs.f32ToBf16(u + eps)) >= zb;
+}
+
 fn analysisWorker(sh: *const SharedAnalysis, start_row: usize, end_row: usize, acc: *ThreadAcc) void {
     var w: [K_DIM]f32 = undefined;
     var w_hat: [K_DIM]f32 = undefined;
@@ -443,6 +484,9 @@ fn analysisWorker(sh: *const SharedAnalysis, start_row: usize, end_row: usize, a
     var e_proj: [PCA_R]f32 = undefined;
 
     for (start_row..end_row) |n| {
+        if (sh.suppress_mask) |sm| {
+            if (sm[n] != 0) continue;
+        }
         dequantExactRow(sh, n, &w);
         dequantQ2Row(sh, n, &w_hat, &ws_q2);
 
@@ -537,29 +581,29 @@ fn analysisWorker(sh: *const SharedAnalysis, start_row: usize, end_row: usize, a
                 b0_inf += e_inf_grp[g] * xg1;
                 b3_g64 += r_grp[g] * sh.x_grp_norm2[t][g];
             }
-            if (z_hat + b0_ws >= zb) acc.surv[@intFromEnum(BoundKind.b0_ws_l1)][t] += 1;
-            if (z_hat + b0_inf >= zb) acc.surv[@intFromEnum(BoundKind.b0_exact_linf_l1)][t] += 1;
-            if (z_hat + r_global * sh.x_norm2[t] >= zb) acc.surv[@intFromEnum(BoundKind.b1_global_l2)][t] += 1;
+            if (boundSurvivesBf16(z_hat + b0_ws, zb)) acc.surv[@intFromEnum(BoundKind.b0_ws_l1)][t] += 1;
+            if (boundSurvivesBf16(z_hat + b0_inf, zb)) acc.surv[@intFromEnum(BoundKind.b0_exact_linf_l1)][t] += 1;
+            if (boundSurvivesBf16(z_hat + r_global * sh.x_norm2[t], zb)) acc.surv[@intFromEnum(BoundKind.b1_global_l2)][t] += 1;
 
             var b2_blk: f32 = 0.0;
             for (0..N_BLK256) |b| b2_blk += r_blk[b] * sh.x_blk_norm2[t][b];
-            if (z_hat + b2_blk >= zb) acc.surv[@intFromEnum(BoundKind.b2_blk256_l2)][t] += 1;
-            if (z_hat + b3_g64 >= zb) acc.surv[@intFromEnum(BoundKind.b3_grp64_l2)][t] += 1;
+            if (boundSurvivesBf16(z_hat + b2_blk, zb)) acc.surv[@intFromEnum(BoundKind.b2_blk256_l2)][t] += 1;
+            if (boundSurvivesBf16(z_hat + b3_g64, zb)) acc.surv[@intFromEnum(BoundKind.b3_grp64_l2)][t] += 1;
 
             const z_lloyd = dotSimd2048(&w_lloyd, xt);
-            if (z_lloyd + r_lloyd * sh.x_norm2[t] >= zb) acc.surv[@intFromEnum(BoundKind.b4_lloyd2_l2)][t] += 1;
+            if (boundSurvivesBf16(z_lloyd + r_lloyd * sh.x_norm2[t], zb)) acc.surv[@intFromEnum(BoundKind.b4_lloyd2_l2)][t] += 1;
 
             const corr1: f32 = e_proj[0] * sh.x_proj[t][0];
             var corr16: f32 = corr1;
             for (1..16) |r| corr16 += e_proj[r] * sh.x_proj[t][r];
             var corr32: f32 = corr16;
             for (16..PCA_R) |r| corr32 += e_proj[r] * sh.x_proj[t][r];
-            if (z_hat + corr1 + r_perp_1 * sh.x_perp_r1[t] >= zb) acc.surv[@intFromEnum(BoundKind.b5_pca1_l2)][t] += 1;
-            if (z_hat + corr16 + r_perp_16 * sh.x_perp_r16[t] >= zb) acc.surv[@intFromEnum(BoundKind.b5_pca16_l2)][t] += 1;
-            if (z_hat + corr32 + r_perp_32 * sh.x_perp_r32[t] >= zb) acc.surv[@intFromEnum(BoundKind.b6_pca32_l2)][t] += 1;
+            if (boundSurvivesBf16(z_hat + corr1 + r_perp_1 * sh.x_perp_r1[t], zb)) acc.surv[@intFromEnum(BoundKind.b5_pca1_l2)][t] += 1;
+            if (boundSurvivesBf16(z_hat + corr16 + r_perp_16 * sh.x_perp_r16[t], zb)) acc.surv[@intFromEnum(BoundKind.b5_pca16_l2)][t] += 1;
+            if (boundSurvivesBf16(z_hat + corr32 + r_perp_32 * sh.x_perp_r32[t], zb)) acc.surv[@intFromEnum(BoundKind.b6_pca32_l2)][t] += 1;
 
             const z_q4 = dotSimd2048(&w_q4, xt);
-            if (z_q4 + r_q4 * sh.x_norm2[t] >= zb) acc.surv[@intFromEnum(BoundKind.b7_q4_l2)][t] += 1;
+            if (boundSurvivesBf16(z_q4 + r_q4 * sh.x_norm2[t], zb)) acc.surv[@intFromEnum(BoundKind.b7_q4_l2)][t] += 1;
         }
     }
 }
@@ -607,8 +651,9 @@ pub fn main() !void {
         "[Q2PROBE_PREFILL] pack={s} ctx={d} rt_jit={d}\n",
         .{ pack_label, prompt_ids.len, exec.last_runtime_compile_count },
     );
+    const suppress_mask_slice: ?[]const u8 = if (exec.weights.suppressMaskGpuOpt()) |t| t.hostSlice(u8) else null;
     const pf_logits: [*]const f32 = @ptrCast(@alignCast(exec.logitsRowPtr(0, 0) orelse return error.MissingLogits));
-    var cur_tok: u32 = argmaxRowF32(pf_logits[0..vocab]).id;
+    var cur_tok: u32 = argmaxRowF32(pf_logits[0..vocab], suppress_mask_slice).id;
 
     // Capture exact mix_final `[2048]` BF16 and exact top-1/top-2 GPU logits over 64 real greedy steps.
     var captured_x_bf16 = try alloc.alloc([K_DIM]u16, N_STEPS);
@@ -618,15 +663,12 @@ pub fn main() !void {
     var best_id: [N_STEPS]u32 = undefined;
 
     for (0..N_STEPS) |s| {
-        const cap_tok0 = try captureMixFinalRow0(&exec, cur_tok, ple_ptr, &captured_x_bf16[s]);
-
         var top_v: [2]f32 = undefined;
         var top_i: [2]i32 = undefined;
-        _ = try exec.runDecodeStepTopK(0, cur_tok, 2, &top_v, &top_i, ple_ptr, &tel);
+        try decodeStepTopKAndCaptureMixFinal(&exec, cur_tok, ple_ptr, &captured_x_bf16[s], &top_v, &top_i);
         z_best[s] = top_v[0];
         z_second[s] = top_v[1];
         best_id[s] = @intCast(top_i[0]);
-        if (best_id[s] != cap_tok0) return error.VerifyMismatch;
         cur_tok = best_id[s];
     }
 
@@ -635,21 +677,21 @@ pub fn main() !void {
     if (is_h8) {
         var rot_arena = try exec.ctx.createArena(2 * 1024 * 1024);
         defer rot_arena.deinit();
-        const x_in_t = try rot_arena.allocTensor(&.{ N_STEPS, K_DIM }, .bfloat16);
-        const x_rot_t = try rot_arena.allocTensor(&.{ N_STEPS, K_DIM }, .bfloat16);
+        const x_in_t = try rot_arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
+        const x_rot_t = try rot_arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
         const src_u16 = x_in_t.hostSlice(u16).?;
-        for (0..N_STEPS) |t| @memcpy(src_u16[t * K_DIM .. (t + 1) * K_DIM], &captured_x_bf16[t]);
-        var cb = try exec.ctx.beginCommandBuffer(false);
-        var enc = try cb.beginComputeConcurrent();
-        _ = try qwen4.fc_dispatch.encodeHint8Rot(exec.ctx.dev, exec.fcCache(), &enc, .{
-            .x = x_in_t,
-            .x_rot = x_rot_t,
-        });
-        enc.end();
-        _ = try cb.commitAndWait();
         const rot_u16 = x_rot_t.hostSlice(u16).?;
         for (0..N_STEPS) |t| {
-            for (0..K_DIM) |k| x_f32[t][k] = bf16BitsToF32(rot_u16[t * K_DIM + k]);
+            @memcpy(src_u16, &captured_x_bf16[t]);
+            var cb = try exec.ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try qwen4.fc_dispatch.encodeHint8Rot(exec.ctx.dev, exec.fcCache(), &enc, .{
+                .x = x_in_t,
+                .x_rot = x_rot_t,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (0..K_DIM) |k| x_f32[t][k] = bf16BitsToF32(rot_u16[k]);
         }
     } else {
         for (0..N_STEPS) |t| {
@@ -757,6 +799,7 @@ pub fn main() !void {
     const sh: SharedAnalysis = .{
         .is_hint8 = is_h8,
         .vocab = vocab,
+        .suppress_mask = suppress_mask_slice,
         .h8_wq = if (is_h8) exec.weights.lm_head.hint8.w_q.hostSlice(i8).? else &.{},
         .h8_ws = if (is_h8) exec.weights.lm_head.hint8.w_s.hostSlice(f32).? else &.{},
         .q6_wq = if (!is_h8) exec.weights.lm_head.affine.w_q.hostSlice(u32).? else &.{},
@@ -937,6 +980,7 @@ pub fn main() !void {
     inline for (@typeInfo(BoundKind).@"enum".field_names, @typeInfo(BoundKind).@"enum".field_values) |fld_name, bi| {
         var arr = surv_tot[bi];
         std.mem.sort(u32, &arr, {}, std.sort.asc(u32));
+        if (arr[0] == 0 and cpu_match == N_STEPS) return error.InvalidBound;
         var sum_s: u64 = 0;
         var le32: usize = 0;
         var le256: usize = 0;
