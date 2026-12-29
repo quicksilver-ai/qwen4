@@ -28,7 +28,7 @@ The first two commands install `qpk`, the package manager of Quicksilver. The [q
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Three packs are ready to use: HINT4L, HINT8, and the [oQ4e pack](#the-oq4e-pack). Each one has its own `--variant`. HINT4L and HINT8 also need the n-gram table, a separate download:
+A pack is a folder with the model weights, the tokenizer and the chat template. Two packs are ready to use with version 0.1.0: HINT4L and HINT8. Each one has its own `--variant`. Both need the n-gram table, a third download. A third pack, the [oQ4e pack](#the-oq4e-pack), needs a newer version.
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
@@ -49,7 +49,12 @@ hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL --revision c0611f75563f85f
 
 #### The oQ4e pack
 
-The pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) holds its own n-gram table, so it is one download. Start it in the folder `qwen4-serve` with `--variant oq4e`:
+The pack [mlx-community/Qwen4-35B-A3B-oQ4e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) has no `tokenizer.json` and no chat template. **It does not work with `qwen4@0.1.0` from [Install](#install).** It needs both of these, and no release has them yet:
+
+- This package at commit [`adcc7423`](https://github.com/quicksilver-ai/qwen4/commit/adcc7423) or newer, which brings the chat template.
+- `qsrv` at Quicksilver commit [`98d814f8`](https://github.com/quicksilver-ai/quicksilver/commit/98d814f8ef93d83b6530b2f899c7808036028e70) or newer, which reads the tokenizer from `tiktoken.model`. To build it, see the [quickserve README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickserve/README.md).
+
+Until the next release, build this package from a checkout and start the server there, as in [Usage](#usage). The pack holds its own n-gram table, so it is one download:
 
 ```sh
 hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --revision b2ba2a33a33b9885ec2795ad418bcf54735499d1 \
@@ -57,7 +62,9 @@ hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --revision b2ba2a33a33b9885ec27
 qsrv --variant oq4e --model ~/models/Qwen4-35B-A3B-oQ4e-mtp --served-model-name qwen4
 ```
 
-This pack needs a `qsrv` built from Quicksilver commit [`98d814f8`](https://github.com/quicksilver-ai/quicksilver/commit/98d814f8ef93d83b6530b2f899c7808036028e70) or newer. An older `qsrv` does not start it, because the pack has no `tokenizer.json` and no chat template. The newer one reads the tokenizer from `tiktoken.model` and takes the chat template from this package. Its start messages then contain the line `chat template: chat_template.jinja of the engine package`.
+Check the start messages for the line `chat template: chat_template.jinja of the engine package`.
+
+Known limit: with this pack, the engine does not block all special tokens that an answer should never contain ([#334](https://github.com/quicksilver-ai/qwen4/issues/334)).
 
 ### Start the server
 
@@ -198,7 +205,7 @@ qsrv --engine ./zig-out/lib/libqwen4.dylib --variant oq4e  --model /path/to/Qwen
   --chat-template ./chat_template.jinja
 ```
 
-If `--engine` names a library file, `qsrv` does not look for the chat template of this package. The [oQ4e pack](#the-oq4e-pack) has no chat template, so the last command names the file. An engine that `qpk` installed does not need this option.
+If `--engine` names a library file, `qsrv` does not look for the chat template of this package. The [oQ4e pack](#the-oq4e-pack) has no chat template, so the last command names the file. Without `--engine`, `qsrv` takes the package in the current folder and finds the template itself.
 
 Enable DFlash2 branching-tree drafting or in-checkpoint MTP drafting (supported on `routes/hint8` verify-ready packs; on formats that cannot verify such as `routes/oq4e`, a valid `draft_model` folder opens cleanly without DFlash2 and reports the reason in the startup line, while broken or unreadable draft folders still refuse naming the path). Relative `draft_model` paths are resolved lexically against `model_dir` (through a symlinked model directory, `../` refers to the sibling beside the symlink, not its target):
 
