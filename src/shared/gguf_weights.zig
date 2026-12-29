@@ -635,7 +635,6 @@ fn validateQwen4GgufContract(
     const v: u64 = cfg.vocab_size;
     const n_exp: u64 = cfg.num_experts;
     const moe_inter: u64 = cfg.moe_intermediate_size;
-    const require_qsa_indexer = cfg.qsa.n_heads > 0 and cfg.qsa.budget > 0;
 
     _ = try validateTensorSpec(idx, "token_embd.weight", .{ .d2 = .{ h, v } }, .rdna_native, check_types);
 
@@ -683,13 +682,10 @@ fn validateQwen4GgufContract(
             _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 256 }, .{ .exact = .f32 }, check_types);
             _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 256 }, .{ .exact = .f32 }, check_types);
 
-            const iq_name = std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_proj.weight", .{l}) catch return error.MissingRequiredTensor;
-            if (require_qsa_indexer or idx.get(iq_name) != null) {
-                _ = try validateTensorSpec(idx, iq_name, .{ .d2 = .{ h, 512 } }, .{ .role = .indexer_q }, check_types);
-                _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_proj.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 128 } }, .{ .role = .indexer_k }, check_types);
-                _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 128 }, .{ .exact = .f32 }, check_types);
-                _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 128 }, .{ .exact = .f32 }, check_types);
-            }
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_proj.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 512 } }, .{ .role = .indexer_q }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_proj.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 128 } }, .{ .role = .indexer_k }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 128 }, .{ .exact = .f32 }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 128 }, .{ .exact = .f32 }, check_types);
         } else {
             _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_qkv_gate.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 12288 } }, .{ .role = .gdn_in }, check_types);
             _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_beta_alpha.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 64 } }, .{ .role = .gdn_ba }, check_types);
