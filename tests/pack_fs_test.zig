@@ -231,6 +231,7 @@ test "#45: a folder in place of an optional file is refused, not treated as miss
     }.run;
     const cases = [_]struct { name: []const u8, read: *const fn ([]const u8) anyerror!void, want: anyerror }{
         .{ .name = "tokenizer.json", .read = readMask, .want = error.TokenizerReadFailed },
+        .{ .name = "tiktoken.model", .read = readMask, .want = error.TokenizerReadFailed },
         .{ .name = "chat_template.jinja", .read = readMask, .want = error.ChatTemplateReadFailed },
         .{ .name = "tokenizer_config.json", .read = readMask, .want = error.TokenizerConfigReadFailed },
         .{ .name = "generation_config.json", .read = openEngine, .want = error.ConfigReadFailed },
