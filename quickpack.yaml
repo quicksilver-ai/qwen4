@@ -4,7 +4,7 @@ package:
   kind: model
   license: Apache-2.0
   language: zig
-  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_plugin_init_v2 runner: Metal (HINT8 / oq4e), NVIDIA CUDA Blackwell (cuda_basalt), and AMD RDNA Direct-ROCr HSA (rdna_gguf) routes"
+  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_plugin_init_v2 runner: Metal (HINT8 / oq4e), NVIDIA CUDA Blackwell (cuda), and AMD RDNA Direct-ROCr HSA (rdna) routes"
 
 entrypoints:
   metal:

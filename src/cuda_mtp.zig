@@ -775,8 +775,10 @@ pub const MtpDrafter = struct {
         const kv_total = 2 * kv_code_bytes + 2 * kv_scale_bytes;
         var kv_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, kv_total, .device_local, exec.hc);
         errdefer kv_buf.deinit();
-        try ce_mod.zeroDeviceBuf(exec.stream, kv_buf, staging);
         const kv_base = try cuda.bufferDeviceAddress(kv_buf);
+        if (!ce_mod.zeroDeviceRange(kv_base, kv_buf.len)) {
+            try ce_mod.zeroDeviceBuf(exec.stream, kv_buf, staging);
+        }
 
         // Dense attention cap (always >= 8192 so q4_moe::draft_attn_chunk runs)
         const cap = @max(@as(usize, 8192), (exec.max_cells + 63) & ~@as(usize, 63));
@@ -795,7 +797,10 @@ pub const MtpDrafter = struct {
         const wo = WorkOffsets.compute(attn_scratch_stride);
         var work_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, wo.total, .device_local, exec.hc);
         errdefer work_buf.deinit();
-        try ce_mod.zeroDeviceBuf(exec.stream, work_buf, staging);
+        const work_base_init = try cuda.bufferDeviceAddress(work_buf);
+        if (!ce_mod.zeroDeviceRange(work_base_init, work_buf.len)) {
+            try ce_mod.zeroDeviceBuf(exec.stream, work_buf, staging);
+        }
 
         var host_io = try qs.Buffer.allocDomainWithHoldContext(exec.dev, HIO_TOTAL, .host_pinned, exec.hc);
         errdefer host_io.deinit();
@@ -997,10 +1002,14 @@ pub const MtpDrafter = struct {
     }
 
     /// Resets the drafter's KV cache and tier state so a new request starts cleanly.
+    /// Uses device-side `cuMemsetD8_v2` (<1 ms even at 1M context, zero PCIe traffic).
     pub fn reset(self: *MtpDrafter) !void {
-        const staging = try self.exec.gpa.alloc(u8, 4 << 20);
-        defer self.exec.gpa.free(staging);
-        try ce_mod.zeroDeviceBuf(self.exec.stream, self.kv_buf, staging);
+        try self.exec.syncMainStream();
+        if (!ce_mod.zeroDeviceRange(self.kv_k_q, self.kv_buf.len)) {
+            const staging = try self.exec.gpa.alloc(u8, 4 << 20);
+            defer self.exec.gpa.free(staging);
+            try ce_mod.zeroDeviceBuf(self.exec.stream, self.kv_buf, staging);
+        }
         self.tier2_recent = 0;
         self.tier = if (self.has_tier2) 0 else 1;
     }

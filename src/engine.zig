@@ -103,7 +103,7 @@ pub const Engine = struct {
     }
 
     /// Opens a Qwen4 engine from `params.model_dir`, calling single-owner `pack_config.loadPackConfig`
-    /// once per open and resolving the execution route (`auto`, `hint8`, `oq4e`, or `rdna_gguf`)
+    /// once per open and resolving the execution route (`auto`, `hint8`, `oq4e`, or `rdna`)
     /// fail-closed.
     pub fn openFromDir(allocator: Allocator, params: OpenParams) OpenError!Engine {
         var diag: pack_config.PackConfigDiag = .{};
@@ -130,9 +130,9 @@ pub const Engine = struct {
         const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
         const resolved_context = try memory_plan.contextLength(cfg, params.context_window);
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
-        const resolved_chunk = if (active_route == .rdna_gguf)
+        const resolved_chunk = if (active_route == .rdna)
             @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
-        else if (active_route == .cuda_basalt)
+        else if (active_route == .cuda)
             @min(raw_chunk, routes.cuda.MAX_PREFILL_CHUNK)
         else
             raw_chunk;

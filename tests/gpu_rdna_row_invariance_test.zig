@@ -294,7 +294,7 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
     var opts_buf: [512]u8 = undefined;
     const opts_json = try std.fmt.bufPrint(
         &opts_buf,
-        "{{\"route\":\"rdna_gguf\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}",
+        "{{\"route\":\"rdna\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}",
         .{draft_dir},
     );
 

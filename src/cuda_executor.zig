@@ -544,6 +544,55 @@ pub const RopeTab = extern struct {
     _pad0: i32 = 0,
 };
 
+pub const SamplerParams = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    top_k: i32 = 20,
+    top_p: f32 = 0.95,
+    min_p: f32 = 0.0,
+    temperature: f32 = 1.0,
+    think_temperature: f32 = -1.0,
+    think_close_id: i32 = -1,
+    think_close_seq: [4]i32 = .{ -1, -1, -1, -1 },
+    think_close_seq_n: i32 = 0,
+    min_keep: i32 = 1,
+    tfs_z: f32 = 0.0,
+    typical_p: f32 = 0.0,
+    top_a: f32 = 0.0,
+    xtc_prob: f32 = 0.0,
+    xtc_thresh: f32 = 0.1,
+    dyna_low: f32 = 0.0,
+    dyna_high: f32 = 0.0,
+    dyna_exp: f32 = 1.0,
+    smooth_factor: f32 = 0.0,
+    smooth_curve: f32 = 1.0,
+    penalty_last_n: i32 = 0,
+    penalty_repeat: f32 = 1.0,
+    penalty_freq: f32 = 0.0,
+    penalty_present: f32 = 0.0,
+    seed: u64 = 0,
+    counter: u64 = 0,
+    row_offsets: u64 = 0,
+    row_seeds: u64 = 0,
+    row_counters: u64 = 0,
+    greedy: bool = false,
+    _pad_greedy: [7]u8 = @splat(0),
+    logit_bias: u64 = 0,
+    allow_mask: u64 = 0,
+    top_ids: u64 = 0,
+    n_top: i32 = 0,
+    draw_drafts: bool = false,
+    _pad_draw: [3]u8 = @splat(0),
+    drafts: u64 = 0,
+    q_ids: u64 = 0,
+    q_p: u64 = 0,
+    q_n: i32 = 0,
+    n_drawn: i32 = 0,
+};
+
+pub inline fn sampledK(top_k: i32) i32 {
+    return if (top_k > 0 and top_k < @as(i32, @intCast(N_VOCAB))) top_k else @as(i32, @intCast(N_VOCAB));
+}
+
 pub const AttnArgs = extern struct {
     pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     q: u64 = 0,
@@ -643,6 +692,14 @@ comptime {
     std.debug.assert(@offsetOf(GdnCommitSeg, "h") == 40);
     std.debug.assert(@offsetOf(GdnCommitSeg, "C") == 72);
     std.debug.assert(@offsetOf(GdnCommitSeg, "single_in_place") == 92);
+    std.debug.assert(@sizeOf(SamplerParams) == 216);
+    std.debug.assert(@alignOf(SamplerParams) == 8);
+    std.debug.assert(@offsetOf(SamplerParams, "seed") == 104);
+    std.debug.assert(@offsetOf(SamplerParams, "greedy") == 144);
+    std.debug.assert(@offsetOf(SamplerParams, "logit_bias") == 152);
+    std.debug.assert(@offsetOf(SamplerParams, "draw_drafts") == 180);
+    std.debug.assert(@offsetOf(SamplerParams, "drafts") == 184);
+    std.debug.assert(@offsetOf(SamplerParams, "n_drawn") == 212);
 }
 
 // Note: C++ MP has alignof=64 (TmaDesc is alignas(64)) and sizeof=576!
@@ -838,6 +895,9 @@ const CUDA_STEP_KERNELS = [_][:0]const u8{
     "_ZN6basalt7kernels46_GLOBAL__N__ec37f70b_13_qsa_select_cu_8b384e3123block_scores_seg_kernelENS0_11QsaSegTableEPKfPKiilPfi",
     "_ZN6basalt7kernels6q4_moe48_GLOBAL__N__d48d7388_15_qsa_dec_attn_cu_393adede11verify_attnILi1ELi8ELi4ELb1EEEvNS2_8AttnArgsE",
     "_ZN6basalt7kernels6q4_moe48_GLOBAL__N__d48d7388_15_qsa_dec_attn_cu_393adede11verify_attnILi2ELi4ELi1ELb1EEEvNS2_8AttnArgsE",
+    // 114..115: Stochastic GPU sampling (`sampler.cubin`: top_k <= 32 bitonic split + top_k <= 64 one-block)
+    "_ZN6basalt7kernels43_GLOBAL__N__76ec4c2a_10_sampler_cu_ba63258419sampler_sort_kernelEPKfiPKiiNS0_13SamplerParamsEiiP4int2PjPiS5_iPfPKS6_",
+    "_ZN6basalt7kernels43_GLOBAL__N__76ec4c2a_10_sampler_cu_ba63258424sampler_one_block_kernelEPKfiPKiiNS0_13SamplerParamsEPiS5_iPf",
 };
 
 fn validateCudaStepDims(
@@ -953,6 +1013,8 @@ pub const Kernels = struct {
     i8p_screen: [MAX_VERIFY_T]qs.Pipeline,
     i8p_rows: [MAX_VERIFY_T]qs.Pipeline,
     sampler_greedy_cluster: qs.Pipeline,
+    sampler_sort: qs.Pipeline,
+    sampler_one_block: qs.Pipeline,
     gdn_commit_begin: qs.Pipeline,
     gdn_commit_layers: qs.Pipeline,
     qsa_commit_layers: qs.Pipeline,
@@ -1153,6 +1215,8 @@ pub const Kernels = struct {
             .i8p_screen = i8p_screen,
             .i8p_rows = i8p_rows,
             .sampler_greedy_cluster = try load(&cache, &loaded, dev, gpa, "sampler.cubin", K[97], cluster8_pdl),
+            .sampler_sort = try load(&cache, &loaded, dev, gpa, "sampler.cubin", K[114], plain),
+            .sampler_one_block = try load(&cache, &loaded, dev, gpa, "sampler.cubin", K[115], plain),
             .gdn_commit_begin = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[98], plain),
             .gdn_commit_layers = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[99], plain),
             .qsa_commit_layers = try load(&cache, &loaded, dev, gpa, "native_qsa_indexer.cubin", K[100], plain),
@@ -1565,6 +1629,12 @@ const CuMemsetFns = struct {
     }
 };
 
+/// Fast device-side zeroing (`cuMemsetD8_v2`, <1 ms even at 1M context). Returns `false` if
+/// unavailable so callers can fall back to `zeroDeviceBuf`.
+pub fn zeroDeviceRange(addr: u64, bytes: usize) bool {
+    return CuMemsetFns.zeroRange(addr, bytes);
+}
+
 // ============================================================================
 // CudaExecutor
 // ============================================================================
@@ -1708,6 +1778,10 @@ pub const CudaExecutor = struct {
         head_logits: usize,
         head_vscratch: usize,
         out_tok: usize,
+        // Stochastic GPU sampler scratch (zeroed at init; `sampler_done` self-resets per row)
+        sampler_cand: usize,
+        sampler_done: usize,
+        sampler_row_params: usize,
         // Commit control + staging
         commit_ctl: usize,
         commit_data: usize,
@@ -1791,6 +1865,9 @@ pub const CudaExecutor = struct {
             w.head_logits = take(&cur, MAX_BATCH_B * N_VOCAB * 4);
             w.head_vscratch = take(&cur, 2 * 262144);
             w.out_tok = take(&cur, MAX_BATCH_B * 4);
+            w.sampler_cand = take(&cur, MAX_BATCH_B * 64 * 64 * 8);
+            w.sampler_done = take(&cur, MAX_BATCH_B * 4);
+            w.sampler_row_params = take(&cur, MAX_BATCH_B * @sizeOf(SamplerParams));
             w.commit_ctl = take(&cur, 32 * 11 * 4);
             w.commit_data = take(&cur, 512);
             w.total = (cur + 4095) & ~@as(usize, 4095);
@@ -2114,9 +2191,9 @@ pub const CudaExecutor = struct {
             try d_ple_slots_buf.copyFromHost(stream, 0, std.mem.sliceAsBytes(host_pslots));
         }
 
-        // Workspace + pinned host IO (256 KiB: [0..step_upload_bytes) header, 0x3E000 commit, 0x3F000 out_tok).
+        // Workspace + pinned host IO (256 KiB: [0..step_upload_bytes) header, 0x3D000 sampler params, 0x3E000 commit, 0x3F000 out_tok, 0x3F400 out_sampled).
         const wo = WorkOffsets.compute(max_blocks);
-        std.debug.assert(wo.step_upload_bytes <= HIO_COMMIT);
+        std.debug.assert(wo.step_upload_bytes <= HIO_SAMPLER_PARAMS);
         var work_buf = try qs.Buffer.allocDomainWithHoldContext(dev, wo.total, .device_local, hc);
         errdefer work_buf.deinit();
         const work_base = try cuda.bufferDeviceAddress(work_buf);
@@ -2374,8 +2451,10 @@ pub const CudaExecutor = struct {
     }
 
     const HIO_BYTES: usize = 262144;
+    const HIO_SAMPLER_PARAMS: usize = 0x3D000;
     const HIO_COMMIT: usize = 0x3E000;
     const HIO_OUT_TOK: usize = 0x3F000;
+    const HIO_OUT_SAMPLED: usize = 0x3F400;
 
     pub inline fn wptr(self: *const CudaExecutor, off: usize) u64 {
         return self.work_base + off;
@@ -2418,7 +2497,7 @@ pub const CudaExecutor = struct {
         }
     }
 
-    fn syncMainStream(self: *CudaExecutor) !void {
+    pub fn syncMainStream(self: *CudaExecutor) !void {
         var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
         defer cmd.release();
         _ = try cmd.commitAndWait();
@@ -2589,11 +2668,72 @@ pub const CudaExecutor = struct {
         self.batch_graphs[b - 1] = g;
     }
 
+    fn encodeSamplerSort(
+        self: *const CudaExecutor,
+        ce: StepEnc,
+        n_rows: usize,
+        pv: SamplerParams,
+        k: i32,
+        out_addr: u64,
+        prow_addr: u64,
+    ) qs.Error!void {
+        const logits_p = self.wptr(self.wo.head_logits);
+        const n_vocab_i32: i32 = @intCast(N_VOCAB);
+        const n_blocks_i32: i32 = @intCast((N_VOCAB + 4095) / 4096);
+        const cand_p = self.wptr(self.wo.sampler_cand);
+        const done_p = self.wptr(self.wo.sampler_done);
+        const zero64: u64 = 0;
+        const zero32: i32 = 0;
+        try ce.bind(self.kernels.sampler_sort);
+        try ce.setVal(&logits_p, 0);
+        try ce.setVal(&n_vocab_i32, 1);
+        try ce.setVal(&zero64, 2);
+        try ce.setVal(&zero32, 3);
+        try ce.setVal(&pv, 4);
+        try ce.setVal(&k, 5);
+        try ce.setVal(&n_blocks_i32, 6);
+        try ce.setVal(&cand_p, 7);
+        try ce.setVal(&done_p, 8);
+        try ce.setVal(&out_addr, 9);
+        try ce.setVal(&zero64, 10);
+        try ce.setVal(&zero32, 11);
+        try ce.setVal(&zero64, 12);
+        try ce.setVal(&prow_addr, 13);
+        try ce.launch(.{ @intCast(n_blocks_i32), @intCast(n_rows), 1 }, .{ 512, 1, 1 });
+    }
+
+    fn encodeSamplerOneBlock(
+        self: *const CudaExecutor,
+        ce: StepEnc,
+        logits_addr: u64,
+        n_rows: usize,
+        p: SamplerParams,
+        out_addr: u64,
+    ) qs.Error!void {
+        const n_vocab_i32: i32 = @intCast(N_VOCAB);
+        const zero64: u64 = 0;
+        const zero32: i32 = 0;
+        try ce.bind(self.kernels.sampler_one_block);
+        try ce.setVal(&logits_addr, 0);
+        try ce.setVal(&n_vocab_i32, 1);
+        try ce.setVal(&zero64, 2);
+        try ce.setVal(&zero32, 3);
+        try ce.setVal(&p, 4);
+        try ce.setVal(&out_addr, 5);
+        try ce.setVal(&zero64, 6);
+        try ce.setVal(&zero32, 7);
+        try ce.setVal(&zero64, 8);
+        try ce.launch(.{ @intCast(n_rows), 1, 1 }, .{ 1024, 1, 1 });
+    }
+
     /// Executes one multi-slot batched decode step for `1 <= slots.len <= MAX_BATCH_B` active slots.
-    /// - When `slots.len == 1 and slots[0] == 0 and out_logits_opt == null`, routes directly to the
-    ///   proven zero-overhead solo `stepToken` CUDA Graph.
+    /// - When `slots.len == 1 and slots[0] == 0`, routes directly to the proven solo `stepTokenEx`
+    ///   CUDA Graph (works for both `max_slots == 1` and `max_slots > 1`, greedy, GPU-sampled, and full-logits).
     /// - Otherwise runs the captured segmented `batch_graphs[b - 1]` CUDA Graph updating all `b`
     ///   slots' GDN, QSA KV/indexer, and PLE states in place with strict slot isolation.
+    /// - When `row_samplers_opt` is non-null (and `out_logits_opt == null`), dynamically sets
+    ///   `screen_k = max_k` (`2..64`) with ZERO graph recapture and appends `sampler_sort` (`top_k <= 32`)
+    ///   or `sampler_one_block` (`33..64`) right after the graph in the same CommandBuffer.
     /// - When `out_logits_opt` is non-null, sets `screen_k = 0` so `i8p_rows` computes exact logits
     ///   across the full vocabulary and copies `[b * N_VOCAB]` f32 into `out_logits_opt.?`.
     pub fn decodeBatchSlots(
@@ -2604,9 +2744,24 @@ pub const CudaExecutor = struct {
         out_tokens: []i32,
         out_logits_opt: ?[]f32,
     ) !void {
+        return self.decodeBatchSlotsEx(slots, tokens, positions, out_tokens, null, out_logits_opt);
+    }
+
+    pub fn decodeBatchSlotsEx(
+        self: *CudaExecutor,
+        slots: []const u32,
+        tokens: []const i32,
+        positions: []const i32,
+        out_tokens: []i32,
+        row_samplers_opt: ?[]const SamplerParams,
+        out_logits_opt: ?[]f32,
+    ) !void {
         const b = slots.len;
         if (b < 1 or b > MAX_BATCH_B or tokens.len != b or positions.len != b or out_tokens.len < b) {
             return error.InvalidShape;
+        }
+        if (row_samplers_opt) |rs| {
+            if (rs.len != b) return error.InvalidShape;
         }
         if (out_logits_opt) |lg| {
             if (lg.len < b * N_VOCAB) return error.InvalidShape;
@@ -2622,13 +2777,36 @@ pub const CudaExecutor = struct {
             if (positions[i] < 0 or @as(usize, @intCast(positions[i])) >= self.max_cells) return error.InvalidShape;
         }
 
-        // Preserve exact proven B=1 solo fast path on slot 0 with zero overhead.
-        if (b == 1 and slots[0] == 0 and out_logits_opt == null) {
-            out_tokens[0] = try self.stepToken(tokens[0], positions[0]);
+        // Preserve exact proven B=1 solo fast path on slot 0 (works even when `max_slots == 1`).
+        if (b == 1 and slots[0] == 0) {
+            const sp_opt: ?SamplerParams = if (row_samplers_opt) |rs| rs[0] else null;
+            out_tokens[0] = try self.stepTokenEx(tokens[0], positions[0], sp_opt, out_logits_opt);
             return;
         }
 
         try self.ensureBatchGraph(b);
+
+        var row_params: [MAX_BATCH_B]SamplerParams = undefined;
+        var max_k: i32 = 1;
+        var has_gpu_sampled = false;
+        if (out_logits_opt == null) {
+            if (row_samplers_opt) |rs| {
+                for (0..b) |row| {
+                    var p = rs[row];
+                    p.counter = @intCast(positions[row]);
+                    const k = sampledK(p.top_k);
+                    if (p.greedy or p.temperature <= 0.0 or k <= 1 or p.min_p >= 1.0) {
+                        p.greedy = true;
+                        p.temperature = 0.0;
+                    } else {
+                        if (k > 64) return error.InvalidShape;
+                        if (k > max_k) max_k = k;
+                        has_gpu_sampled = true;
+                    }
+                    row_params[row] = p;
+                }
+            }
+        }
 
         const hio_u8 = self.host_io.sliceAs(u8, HIO_BYTES).?;
         const hio_i32 = self.host_io.sliceAs(i32, HIO_BYTES / 4).?;
@@ -2683,22 +2861,60 @@ pub const CudaExecutor = struct {
         for (0..b) |row| {
             @atomicStore(i32, &hio_i32[HIO_OUT_TOK / 4 + row], -1, .release);
         }
-        const screen_k_val: i32 = if (out_logits_opt != null) 0 else 1;
+        const screen_k_val: i32 = if (out_logits_opt != null) 0 else if (has_gpu_sampled) max_k else 1;
         @atomicStore(i32, &hio_i32[self.wo.screen_k / 4], screen_k_val, .seq_cst);
 
         // Drain any prior async speculative commit on slot 0 before launching the batch graph.
         try self.drainCommit();
 
-        {
+        if (has_gpu_sampled) {
+            if (max_k <= 32) {
+                try self.work_buf.copyFromHost(self.stream, self.wo.sampler_row_params, std.mem.sliceAsBytes(row_params[0..b]));
+            }
+            const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
+            var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try self.batch_graphs[b - 1].?.replay(&enc, &.{});
+            const ce = StepEnc.init(&enc, validated);
+            if (max_k <= 32) {
+                try self.encodeSamplerSort(ce, b, .{}, 0, self.hptr(HIO_OUT_TOK), self.wptr(self.wo.sampler_row_params));
+            } else {
+                const logits_base = self.wptr(self.wo.head_logits);
+                for (0..b) |row| {
+                    if (row_params[row].greedy or row_params[row].temperature <= 0.0) continue;
+                    try self.encodeSamplerOneBlock(
+                        ce,
+                        logits_base + @as(u64, row * N_VOCAB * 4),
+                        1,
+                        row_params[row],
+                        self.hptr(HIO_OUT_TOK) + @as(u64, row * 4),
+                    );
+                }
+            }
+            enc.end();
+            _ = try cmd.commitAndWait();
+            for (0..b) |row| {
+                out_tokens[row] = @atomicLoad(i32, &hio_i32[HIO_OUT_TOK / 4 + row], .acquire);
+                if (out_tokens[row] < 0) return error.InvalidShape;
+            }
+        } else {
             var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
             defer cmd.release();
             var enc = try cmd.beginCompute();
             try self.batch_graphs[b - 1].?.replay(&enc, &.{});
             enc.end();
-            try cmd.commitAsync();
-        }
-        for (0..b) |row| {
-            out_tokens[row] = try spinWaitNonNeg(&hio_i32[HIO_OUT_TOK / 4 + row]);
+            if (out_logits_opt != null) {
+                _ = try cmd.commitAndWait();
+                for (0..b) |row| {
+                    out_tokens[row] = @atomicLoad(i32, &hio_i32[HIO_OUT_TOK / 4 + row], .acquire);
+                }
+            } else {
+                try cmd.commitAsync();
+                for (0..b) |row| {
+                    out_tokens[row] = try spinWaitNonNeg(&hio_i32[HIO_OUT_TOK / 4 + row]);
+                }
+            }
         }
 
         const plan_err_ptr = &self.plan_err_buf.sliceAs(u32, 1).?[0];
@@ -2720,10 +2936,48 @@ pub const CudaExecutor = struct {
     /// For `T == 1`, GDN state, QSA indexer, and PLE history are updated in place; for `T > 1`,
     /// call `commitWindow(tokens, pos0, n_keep)` once acceptance is known.
     pub fn verifyWindow(self: *CudaExecutor, tokens: []const i32, pos0: i32, out_tokens: []i32) !void {
+        return self.verifyWindowEx(tokens, pos0, out_tokens, null, null);
+    }
+
+    /// Runs a verify window with optional GPU stochastic sampling (`sampler_opt`, `top_k in 1..64`)
+    /// or exact full-vocab logits readout (`out_logits_opt`).
+    /// - Greedy (`sampler_opt == null` or `greedy/temperature <= 0/top_k == 1` and `out_logits_opt == null`):
+    ///   100% unchanged fast path (`screen_k = 1`, `sampler_greedy_cluster`, zero extra kernels).
+    /// - Sampled (`top_k in 2..64`, `out_logits_opt == null`):
+    ///   writes `screen_k = k` with zero graph recapture, appends `sampler_sort` (`k <= 32`) or
+    ///   `sampler_one_block` (`33..64`) in the same CommandBuffer targeting `HIO_OUT_SAMPLED` with
+    ///   `pv.counter = pos0` (row `t` draws `Philox(seed, pos0 + t)`).
+    pub fn verifyWindowEx(
+        self: *CudaExecutor,
+        tokens: []const i32,
+        pos0: i32,
+        out_tokens: []i32,
+        sampler_opt: ?SamplerParams,
+        out_logits_opt: ?[]f32,
+    ) !void {
         const t = tokens.len;
         if (t < 1 or t > MAX_VERIFY_T or out_tokens.len < t) return error.InvalidShape;
         if (pos0 < 0 or @as(usize, @intCast(pos0)) + t > self.max_cells) return error.InvalidShape;
+        if (out_logits_opt) |lg| {
+            if (lg.len < t * N_VOCAB) return error.InvalidShape;
+        }
         try self.ensureVerifyGraph(t);
+
+        var sp: SamplerParams = .{};
+        var samp_k: i32 = 1;
+        var use_gpu_sampler = false;
+        if (out_logits_opt == null) {
+            if (sampler_opt) |in_sp| {
+                const k = sampledK(in_sp.top_k);
+                if (!in_sp.greedy and in_sp.temperature > 0.0 and k > 1 and in_sp.min_p < 1.0) {
+                    if (k > 64) return error.InvalidShape;
+                    sp = in_sp;
+                    sp.counter = @intCast(pos0);
+                    samp_k = k;
+                    use_gpu_sampler = true;
+                }
+            }
+        }
 
         const hio_u8 = self.host_io.sliceAs(u8, HIO_BYTES).?;
         const hio_i32 = self.host_io.sliceAs(i32, HIO_BYTES / 4).?;
@@ -2759,29 +3013,61 @@ pub const CudaExecutor = struct {
         @memset(hio_u8[self.wo.mid_cnt ..][0..8192], 0);
         for (0..t) |row| {
             @atomicStore(i32, &hio_i32[HIO_OUT_TOK / 4 + row], -1, .release);
+            if (use_gpu_sampler) {
+                @atomicStore(i32, &hio_i32[HIO_OUT_SAMPLED / 4 + row], -1, .release);
+            }
         }
-        @atomicStore(i32, &hio_i32[self.wo.screen_k / 4], 1, .seq_cst);
+        const screen_k_val: i32 = if (out_logits_opt != null) 0 else if (use_gpu_sampler) samp_k else 1;
+        @atomicStore(i32, &hio_i32[self.wo.screen_k / 4], screen_k_val, .seq_cst);
 
         // Wait for any previous async commit on `commit_stream` before launching the verify graph
         // (normally already finished ~1 ms earlier while MTP drafted on `self.stream`).
         try self.drainCommit();
 
-        // Replay the pre-baked T-row verify CUDA Graph asynchronously and poll pinned `hio_out_tok`
-        // directly (avoids Completer-thread condvar wake latency while preserving watchdog safety).
-        {
+        // Replay the pre-baked T-row verify CUDA Graph asynchronously and poll pinned output directly.
+        if (use_gpu_sampler) {
+            const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
+            var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try self.verify_graphs[t - 1].?.replay(&enc, &.{});
+            const ce = StepEnc.init(&enc, validated);
+            if (samp_k <= 32) {
+                try self.encodeSamplerSort(ce, t, sp, samp_k, self.hptr(HIO_OUT_SAMPLED), 0);
+            } else {
+                try self.encodeSamplerOneBlock(ce, self.wptr(self.wo.head_logits), t, sp, self.hptr(HIO_OUT_SAMPLED));
+            }
+            enc.end();
+            try cmd.commitAsync();
+            for (0..t) |row| {
+                out_tokens[row] = try spinWaitNonNeg(&hio_i32[HIO_OUT_SAMPLED / 4 + row]);
+            }
+        } else {
             var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
             defer cmd.release();
             var enc = try cmd.beginCompute();
             try self.verify_graphs[t - 1].?.replay(&enc, &.{});
             enc.end();
-            try cmd.commitAsync();
-        }
-        for (0..t) |row| {
-            out_tokens[row] = try spinWaitNonNeg(&hio_i32[HIO_OUT_TOK / 4 + row]);
+            if (out_logits_opt != null) {
+                _ = try cmd.commitAndWait();
+                for (0..t) |row| {
+                    out_tokens[row] = @atomicLoad(i32, &hio_i32[HIO_OUT_TOK / 4 + row], .acquire);
+                }
+            } else {
+                try cmd.commitAsync();
+                for (0..t) |row| {
+                    out_tokens[row] = try spinWaitNonNeg(&hio_i32[HIO_OUT_TOK / 4 + row]);
+                }
+            }
         }
 
         const plan_err_ptr = &self.plan_err_buf.sliceAs(u32, 1).?[0];
         if (@atomicLoad(u32, plan_err_ptr, .acquire) != 0) return error.InvalidShape;
+
+        if (out_logits_opt) |lg| {
+            const bytes = t * N_VOCAB * @sizeOf(f32);
+            try self.work_buf.copyToHost(self.stream, std.mem.sliceAsBytes(lg[0 .. t * N_VOCAB])[0..bytes], self.wo.head_logits);
+        }
         self.last_verify_t = t;
     }
 
@@ -2822,8 +3108,19 @@ pub const CudaExecutor = struct {
     /// Runs one single-token decode step (all 40 layers + LM head + greedy sampler) via the
     /// captured CUDA Graph and returns the greedy argmax next token ID.
     pub fn stepToken(self: *CudaExecutor, token_id: i32, pos: i32) !i32 {
+        return self.stepTokenEx(token_id, pos, null, null);
+    }
+
+    /// Runs one single-token decode step with optional GPU stochastic sampling or full-vocab logits.
+    pub fn stepTokenEx(
+        self: *CudaExecutor,
+        token_id: i32,
+        pos: i32,
+        sampler_opt: ?SamplerParams,
+        out_logits_opt: ?[]f32,
+    ) !i32 {
         var out: [1]i32 = undefined;
-        try self.verifyWindow(&.{token_id}, pos, &out);
+        try self.verifyWindowEx(&.{token_id}, pos, &out, sampler_opt, out_logits_opt);
         try self.commitWindow(&.{token_id}, pos, 1);
         return out[0];
     }
@@ -5090,4 +5387,16 @@ test "cuda_executor: PLE n-gram hash and IQ4_NL dequant match Basalt" {
     dequantIq4NlRow(&blk, &out);
     try std.testing.expectEqual(@as(f32, -127.0), out[0]);
     try std.testing.expectEqual(@as(f32, 1.0), out[16]);
+}
+
+test "cuda_executor: SamplerParams matches Basalt ABI and sampledK bounds" {
+    try std.testing.expectEqual(@as(usize, 216), @sizeOf(SamplerParams));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(SamplerParams));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(SamplerParams, "seed"));
+    try std.testing.expectEqual(@as(usize, 144), @offsetOf(SamplerParams, "greedy"));
+    try std.testing.expectEqual(@as(usize, 152), @offsetOf(SamplerParams, "logit_bias"));
+    try std.testing.expectEqual(@as(usize, 212), @offsetOf(SamplerParams, "n_drawn"));
+    try std.testing.expectEqual(@as(i32, 20), sampledK(20));
+    try std.testing.expectEqual(@as(i32, @intCast(N_VOCAB)), sampledK(0));
+    try std.testing.expectEqual(@as(i32, @intCast(N_VOCAB)), sampledK(-1));
 }

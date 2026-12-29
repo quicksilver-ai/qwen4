@@ -2103,12 +2103,12 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v_mm.code);
     }
 
-    // 3. B3: rdna_gguf defaults .resident and refuses explicit ple_mode="cached" fail-closed.
+    // 3. B3: rdna defaults .resident and refuses explicit ple_mode="cached" fail-closed.
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         const gguf_cfg_json =
-            \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+            \\{"model_type":"qwen4_moe","rdna":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
             \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
             \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
         ;
@@ -2117,7 +2117,7 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
 
         var eng_rdna = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
             .model_dir = gguf_dir,
-            .options_json = "{\"route\":\"rdna_gguf\"}",
+            .options_json = "{\"route\":\"rdna\"}",
             .context_window = 8192,
             .max_concurrent = 1,
         });
@@ -2126,7 +2126,7 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
 
         try testing.expectError(error.UnsupportedPleModeForRoute, qwen4.engine.Engine.openFromDir(testing.allocator, .{
             .model_dir = gguf_dir,
-            .options_json = "{\"route\":\"rdna_gguf\",\"ple_mode\":\"cached\"}",
+            .options_json = "{\"route\":\"rdna\",\"ple_mode\":\"cached\"}",
             .context_window = 8192,
             .max_concurrent = 1,
         }));
@@ -2147,7 +2147,7 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
             .max_concurrent = 1,
             .memory_budget = 0,
             .settings_json = .{},
-            .options_json = vt_mod.Str.of("{\"route\":\"rdna_gguf\",\"ple_mode\":\"cached\"}"),
+            .options_json = vt_mod.Str.of("{\"route\":\"rdna\",\"ple_mode\":\"cached\"}"),
             .host = &host,
         };
         try testing.expectEqual(vt_mod.Verdict.Code.unsupported, vt.load_bytes.?(&o_rdna_bad, &lb_rdna).code);

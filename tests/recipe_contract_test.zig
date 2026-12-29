@@ -43,9 +43,9 @@ const RDNA_RECIPE_SPECS = [_]struct {
     expected_route: ?[]const u8,
     expected_prefill_chunk: ?u32,
 }{
-    .{ .stem = "default", .path = "recipes/rdna4/default.yaml", .parent = null, .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
-    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
-    .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
+    .{ .stem = "default", .path = "recipes/rdna4/default.yaml", .parent = null, .expected_route = "rdna", .expected_prefill_chunk = 512 },
+    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "rdna", .expected_prefill_chunk = 512 },
+    .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "rdna", .expected_prefill_chunk = 512 },
 };
 
 const CUDA_RECIPE_SPECS = [_]struct {
@@ -55,10 +55,10 @@ const CUDA_RECIPE_SPECS = [_]struct {
     expected_route: ?[]const u8,
     expected_prefill_chunk: ?u32,
 }{
-    .{ .stem = "default", .path = "recipes/cuda/default.yaml", .parent = null, .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
-    .{ .stem = "sm120-rtx5090", .path = "recipes/cuda/sm120-rtx5090.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
-    .{ .stem = "sm120-rtx-pro-6000", .path = "recipes/cuda/sm120-rtx-pro-6000.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
-    .{ .stem = "sm121-gb10", .path = "recipes/cuda/sm121-gb10.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
+    .{ .stem = "default", .path = "recipes/cuda/default.yaml", .parent = null, .expected_route = "cuda", .expected_prefill_chunk = 2560 },
+    .{ .stem = "sm120-rtx5090", .path = "recipes/cuda/sm120-rtx5090.yaml", .parent = "default", .expected_route = "cuda", .expected_prefill_chunk = 2560 },
+    .{ .stem = "sm120-rtx-pro-6000", .path = "recipes/cuda/sm120-rtx-pro-6000.yaml", .parent = "default", .expected_route = "cuda", .expected_prefill_chunk = 2560 },
+    .{ .stem = "sm121-gb10", .path = "recipes/cuda/sm121-gb10.yaml", .parent = "default", .expected_route = "cuda", .expected_prefill_chunk = 2560 },
 };
 
 const FORBIDDEN_TOKENS = [_][]const u8{

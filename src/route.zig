@@ -75,7 +75,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "draft_model",
         .kind = .path,
         .default_json = "\"\"",
-        .applies_to = &.{ "hint8", "rdna_gguf" },
+        .applies_to = &.{ "hint8", "rdna" },
         .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
     },
     .{
@@ -120,15 +120,15 @@ pub const RequestedRoute = enum {
     auto,
     hint8,
     oq4e,
-    rdna_gguf,
-    cuda_basalt,
+    rdna,
+    cuda,
 
     pub fn parse(s: []const u8) ?RequestedRoute {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "hint8")) return .hint8;
         if (std.mem.eql(u8, s, "oq4e")) return .oq4e;
-        if (std.mem.eql(u8, s, "rdna_gguf")) return .rdna_gguf;
-        if (std.mem.eql(u8, s, "cuda_basalt")) return .cuda_basalt;
+        if (std.mem.eql(u8, s, "rdna")) return .rdna;
+        if (std.mem.eql(u8, s, "cuda")) return .cuda;
         return null;
     }
 
@@ -137,8 +137,8 @@ pub const RequestedRoute = enum {
             .auto => "auto",
             .hint8 => "hint8",
             .oq4e => "oq4e",
-            .rdna_gguf => "rdna_gguf",
-            .cuda_basalt => "cuda_basalt",
+            .rdna => "rdna",
+            .cuda => "cuda",
         };
     }
 };
@@ -146,15 +146,15 @@ pub const RequestedRoute = enum {
 pub const ActiveRoute = enum {
     hint8,
     oq4e,
-    rdna_gguf,
-    cuda_basalt,
+    rdna,
+    cuda,
 
     pub fn name(self: ActiveRoute) []const u8 {
         return switch (self) {
             .hint8 => "hint8",
             .oq4e => "oq4e",
-            .rdna_gguf => "rdna_gguf",
-            .cuda_basalt => "cuda_basalt",
+            .rdna => "rdna",
+            .cuda => "cuda",
         };
     }
 };
@@ -162,8 +162,8 @@ pub const ActiveRoute = enum {
 pub const PackFormat = enum {
     hint8,
     oq4e,
-    rdna_gguf,
-    cuda_basalt,
+    rdna,
+    cuda,
     unknown,
 };
 
@@ -330,7 +330,7 @@ pub const ParseError = error{
 pub fn formatRouterStartup(active: ActiveRoute, requested: ?PrefillRouter, buf: []u8) []const u8 {
     return switch (active) {
         .hint8 => (requested orelse DEFAULT_PREFILL_ROUTER).name(),
-        .oq4e, .rdna_gguf, .cuda_basalt => if (requested == .int8)
+        .oq4e, .rdna, .cuda => if (requested == .int8)
             std.fmt.bufPrint(buf, "bf16 (prefill_router=int8 does not apply to {s})", .{active.name()}) catch "bf16"
         else
             "bf16",
@@ -482,19 +482,19 @@ pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat) ResolveError!Ac
     return switch (pack) {
         .hint8 => switch (requested) {
             .auto, .hint8 => .hint8,
-            .oq4e, .rdna_gguf, .cuda_basalt => error.RoutePackMismatch,
+            .oq4e, .rdna, .cuda => error.RoutePackMismatch,
         },
         .oq4e => switch (requested) {
             .auto, .oq4e => .oq4e,
-            .hint8, .rdna_gguf, .cuda_basalt => error.RoutePackMismatch,
+            .hint8, .rdna, .cuda => error.RoutePackMismatch,
         },
-        .rdna_gguf => switch (requested) {
-            .auto, .rdna_gguf => .rdna_gguf,
-            .hint8, .oq4e, .cuda_basalt => error.RoutePackMismatch,
+        .rdna => switch (requested) {
+            .auto, .rdna => .rdna,
+            .hint8, .oq4e, .cuda => error.RoutePackMismatch,
         },
-        .cuda_basalt => switch (requested) {
-            .auto, .cuda_basalt => .cuda_basalt,
-            .hint8, .oq4e, .rdna_gguf => error.RoutePackMismatch,
+        .cuda => switch (requested) {
+            .auto, .cuda => .cuda,
+            .hint8, .oq4e, .rdna => error.RoutePackMismatch,
         },
         .unknown => error.UnsupportedPackFormat,
     };
@@ -505,26 +505,26 @@ pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     return switch (pack) {
         .hint8 => switch (requested) {
             .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L pack (use route=hint8 or route=auto)",
-            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L pack (requires GGUF pack)",
-            .cuda_basalt => "qwen4: route=cuda_basalt refused HINT8/HINT4L pack (requires .basalt NVFP4 pack)",
+            .rdna => "qwen4: route=rdna refused HINT8/HINT4L pack (requires GGUF pack)",
+            .cuda => "qwen4: route=cuda refused HINT8/HINT4L pack (requires .basalt NVFP4 pack)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
             .hint8 => "qwen4: route=hint8 refused non-HINT8 affine/BF16 pack (use route=oq4e or route=auto)",
-            .rdna_gguf => "qwen4: route=rdna_gguf refused MLX affine/BF16 pack (requires GGUF pack)",
-            .cuda_basalt => "qwen4: route=cuda_basalt refused MLX affine/BF16 pack (requires .basalt NVFP4 pack)",
+            .rdna => "qwen4: route=rdna refused MLX affine/BF16 pack (requires GGUF pack)",
+            .cuda => "qwen4: route=cuda refused MLX affine/BF16 pack (requires .basalt NVFP4 pack)",
             else => "qwen4: unexpected route resolution error",
         },
-        .rdna_gguf => switch (requested) {
-            .hint8 => "qwen4: route=hint8 refused RDNA GGUF pack (use route=rdna_gguf or route=auto)",
-            .oq4e => "qwen4: route=oq4e refused RDNA GGUF pack (use route=rdna_gguf or route=auto)",
-            .cuda_basalt => "qwen4: route=cuda_basalt refused RDNA GGUF pack (requires .basalt NVFP4 pack)",
+        .rdna => switch (requested) {
+            .hint8 => "qwen4: route=hint8 refused RDNA GGUF pack (use route=rdna or route=auto)",
+            .oq4e => "qwen4: route=oq4e refused RDNA GGUF pack (use route=rdna or route=auto)",
+            .cuda => "qwen4: route=cuda refused RDNA GGUF pack (requires .basalt NVFP4 pack)",
             else => "qwen4: unexpected route resolution error",
         },
-        .cuda_basalt => switch (requested) {
-            .hint8 => "qwen4: route=hint8 refused CUDA Basalt pack (use route=cuda_basalt or route=auto)",
-            .oq4e => "qwen4: route=oq4e refused CUDA Basalt pack (use route=cuda_basalt or route=auto)",
-            .rdna_gguf => "qwen4: route=rdna_gguf refused CUDA Basalt pack (use route=cuda_basalt or route=auto)",
+        .cuda => switch (requested) {
+            .hint8 => "qwen4: route=hint8 refused CUDA NVFP4 pack (use route=cuda or route=auto)",
+            .oq4e => "qwen4: route=oq4e refused CUDA NVFP4 pack (use route=cuda or route=auto)",
+            .rdna => "qwen4: route=rdna refused CUDA NVFP4 pack (use route=cuda or route=auto)",
             else => "qwen4: unexpected route resolution error",
         },
         .unknown => "qwen4: pack has neither HINT8/HINT4L nor supported affine/BF16 Qwen4 markers",
@@ -662,7 +662,7 @@ test "route: ENGINE_OPTIONS passes checkOptionSpecs and parseOptionsJsonWithDiag
     try testing.expectEqualStrings("route", diag.key());
     try testing.expect(std.mem.indexOf(u8, diag.message(), "hint8") != null);
     try testing.expect(std.mem.indexOf(u8, diag.message(), "oq4e") != null);
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "rdna_gguf") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "rdna") != null);
 
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":0}", &diag));
     try testing.expectEqualStrings("prefill_chunk", diag.key());
@@ -716,9 +716,9 @@ test "route: prefill_router parsing, validation, and startup formatting" {
     try testing.expectEqualStrings("bf16", formatRouterStartup(.oq4e, null, &buf));
     try testing.expectEqualStrings("bf16", formatRouterStartup(.oq4e, .bf16, &buf));
     try testing.expectEqualStrings("bf16 (prefill_router=int8 does not apply to oq4e)", formatRouterStartup(.oq4e, .int8, &buf));
-    try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna_gguf, null, &buf));
-    try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna_gguf, .bf16, &buf));
-    try testing.expectEqualStrings("bf16 (prefill_router=int8 does not apply to rdna_gguf)", formatRouterStartup(.rdna_gguf, .int8, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna, null, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna, .bf16, &buf));
+    try testing.expectEqualStrings("bf16 (prefill_router=int8 does not apply to rdna)", formatRouterStartup(.rdna, .int8, &buf));
 }
 
 test "route: self-registered precision options parse, default to auto, and fail closed on invalid values" {

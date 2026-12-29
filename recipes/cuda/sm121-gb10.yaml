@@ -16,5 +16,5 @@ serve:
   context: 131072
   max_concurrent: 16
   engine_options:
-    route: cuda_basalt
+    route: cuda
     prefill_chunk: 2560

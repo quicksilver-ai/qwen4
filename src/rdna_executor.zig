@@ -1494,7 +1494,7 @@ pub fn formatRouteAuditLine(
 ) []const u8 {
     return std.fmt.bufPrint(
         buf,
-        "qwen4[route_audit]: route={s} prefill_chunk={d} prefill_router=bf16 trunk_moe=rdna_gguf mtp_moe=off dflash2={s} lm_head={s} q2_lm_head=off fallback_debug={s} rt_jit=0",
+        "qwen4[route_audit]: route={s} prefill_chunk={d} prefill_router=bf16 trunk_moe=rdna mtp_moe=off dflash2={s} lm_head={s} q2_lm_head=off fallback_debug={s} rt_jit=0",
         .{
             @tagName(active_route),
             prefill_chunk,
@@ -1502,7 +1502,7 @@ pub fn formatRouteAuditLine(
             @tagName(lm_head_type),
             @tagName(fallback_mode),
         },
-    ) catch "qwen4[route_audit]: route=rdna_gguf rt_jit=0";
+    ) catch "qwen4[route_audit]: route=rdna rt_jit=0";
 }
 
 pub const LoadSizing = struct {
@@ -1622,7 +1622,7 @@ pub const RdnaExecutor = struct {
         draft_model_path: ?[]const u8,
     ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
-        if (active_route != .rdna_gguf) return error.InvalidRoute;
+        if (active_route != .rdna) return error.InvalidRoute;
         _ = try rdna_plan.validateAndSummarize(cfg);
 
         var ctx = try gpu_device.openRdnaContext(allocator);
@@ -5752,7 +5752,7 @@ fn buildSyntheticDispatchFixture(
     }
 } {
     const cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
+        .pack_format = .rdna,
         .hidden_size = 2048,
         .num_hidden_layers = 2,
         .num_attention_heads = 16,
@@ -5873,7 +5873,7 @@ fn buildSyntheticDispatchFixture(
 
 test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X1-X3 contracts" {
     const cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
+        .pack_format = .rdna,
         .hidden_size = 2048,
         .num_hidden_layers = 40,
         .num_attention_heads = 16,
@@ -6920,14 +6920,14 @@ test "rdna_executor: #108 scratch region sizing fits c=512 part_ml with zero ble
 
 test "rdna_executor: formatRouteAuditLine matches Metal route_audit contract with rt_jit=0" {
     var buf: [256]u8 = undefined;
-    const line_off = formatRouteAuditLine(&buf, .rdna_gguf, 512, .q8_0, .off, false);
+    const line_off = formatRouteAuditLine(&buf, .rdna, 512, .q8_0, .off, false);
     try std.testing.expectEqualStrings(
-        "qwen4[route_audit]: route=rdna_gguf prefill_chunk=512 prefill_router=bf16 trunk_moe=rdna_gguf mtp_moe=off dflash2=off lm_head=q8_0 q2_lm_head=off fallback_debug=off rt_jit=0",
+        "qwen4[route_audit]: route=rdna prefill_chunk=512 prefill_router=bf16 trunk_moe=rdna mtp_moe=off dflash2=off lm_head=q8_0 q2_lm_head=off fallback_debug=off rt_jit=0",
         line_off,
     );
-    const line_on = formatRouteAuditLine(&buf, .rdna_gguf, 512, .q8_0, .warn, true);
+    const line_on = formatRouteAuditLine(&buf, .rdna, 512, .q8_0, .warn, true);
     try std.testing.expectEqualStrings(
-        "qwen4[route_audit]: route=rdna_gguf prefill_chunk=512 prefill_router=bf16 trunk_moe=rdna_gguf mtp_moe=off dflash2=dflash2_q8_0 lm_head=q8_0 q2_lm_head=off fallback_debug=warn rt_jit=0",
+        "qwen4[route_audit]: route=rdna prefill_chunk=512 prefill_router=bf16 trunk_moe=rdna mtp_moe=off dflash2=dflash2_q8_0 lm_head=q8_0 q2_lm_head=off fallback_debug=warn rt_jit=0",
         line_on,
     );
 }
@@ -6949,7 +6949,7 @@ test "rdna_executor (#111 B3/B4/B5/P1-7): GPU zero/restore, env ignored, sizing 
 
     // 2. B4 red-first: planLoadBytes invokes rdna_plan.validateAndSummarize (refuses invalid geometry before IO).
     const bad_cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
+        .pack_format = .rdna,
         .hidden_size = 4096, // invalid for fixed 2048 RDNA kernels
         .num_hidden_layers = 4,
         .num_attention_heads = 16,
@@ -7085,7 +7085,7 @@ test "rdna_executor (#69): embStageBufElems >= MAX_DECODE_BATCH and stateArenaBy
     try std.testing.expectEqual(@as(usize, 512 * 2048), embStageBufElems(512, 2048));
 
     const cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
+        .pack_format = .rdna,
         .hidden_size = 2048,
         .num_hidden_layers = 4,
         .num_attention_heads = 16,

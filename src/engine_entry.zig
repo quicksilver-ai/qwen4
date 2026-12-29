@@ -308,18 +308,18 @@ pub const Qwen4EngineRuntime = struct {
         };
     }
 
-    fn isCudaBasaltOpen(o: *const Open) bool {
+    fn isCudaOpen(o: *const Open) bool {
         const alloc = std.heap.page_allocator;
         if (o.options_json.len > 0) {
             if (route_mod.parseOptionsJson(alloc, o.options_json.slice())) |parsed_const| {
                 var parsed = parsed_const;
                 defer parsed.deinit(alloc);
-                if (parsed.route == .cuda_basalt) return true;
+                if (parsed.route == .cuda) return true;
                 if (parsed.route != .auto) return false;
             } else |_| {}
         }
         const cfg_s = o.config_json.slice();
-        if (std.mem.indexOf(u8, cfg_s, "\"cuda_basalt\"") != null) return true;
+        if (std.mem.indexOf(u8, cfg_s, "\"cuda\"") != null or std.mem.indexOf(u8, cfg_s, "\"basalt_nvfp4\"") != null) return true;
         const mdir = o.model_dir.slice();
         if (mdir.len > 0) {
             if (pack_fs.ModelPack.open(alloc, mdir)) |pack_const| {
@@ -337,7 +337,7 @@ pub const Qwen4EngineRuntime = struct {
     fn openInSlot(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
         const alloc = std.heap.smp_allocator;
         const requested_conc = o.max_concurrent;
-        const is_cuda_route = isCudaBasaltOpen(o);
+        const is_cuda_route = isCudaOpen(o);
         var open_eff = o.*;
         if (!is_cuda_route) {
             open_eff.max_concurrent = 1;
@@ -1087,6 +1087,30 @@ pub const Qwen4EngineRuntime = struct {
             noSamplingPenalties(sampling);
     }
 
+    /// True when a CUDA request can be sampled directly on GPU (`sampler_greedy_cluster`,
+    /// `sampler_sort` for `top_k <= 32`, or `sampler_one_block` for `top_k <= 64`) with zero
+    /// `[248320]` D2H logits copy.
+    fn canUseCudaGpuSampler(sampling: Sampling, logprobs: u32) bool {
+        if (logprobs != 0 or !noSamplingPenalties(sampling)) return false;
+        if (isGreedySampling(sampling)) return true;
+        return sampling.temperature > 0.0 and
+            sampling.top_k >= 1 and
+            sampling.top_k <= MAX_GPU_TOPK and
+            sampling.min_p < 1.0;
+    }
+
+    fn makeCudaSamplerSpec(sampling: Sampling, seed: u64) vtable_mod.CudaSamplerSpec {
+        const greedy = isGreedySampling(sampling);
+        return .{
+            .temperature = if (greedy) 0.0 else sampling.temperature,
+            .top_p = sampling.top_p,
+            .top_k = sampling.top_k,
+            .min_p = sampling.min_p,
+            .seed = seed,
+            .greedy = greedy,
+        };
+    }
+
     /// Single-owner plain-decode GPU Top-K / argmax selector (`k_req in 1..64`):
     /// - Returns `1` for greedy decode (routes through `decodeStepTopK(..., k_req=1)` in the
     ///   final command buffer so neither `verifyFiniteLogits` nor CPU argmax scans `V` logits).
@@ -1619,6 +1643,7 @@ pub const Qwen4EngineRuntime = struct {
         eos_i32: []const i32,
         rem: u32,
         forced_tok: ?u32,
+        req_seed: u64,
         rng: *std.Random.DefaultPrng,
         stats: *Stats,
         kv_pos: *u32,
@@ -1638,11 +1663,15 @@ pub const Qwen4EngineRuntime = struct {
         var d_logits: ?[]const f32 = null;
         var best_val: [1]f32 = undefined;
         var best_id: [1]i32 = undefined;
+        var cuda_tok: u32 = 0;
+        const on_cuda_gpu = vtable_mod.usesCudaExecutor(self.model_handle) and canUseCudaGpuSampler(req.sampling, req.logprobs);
         // As in plain decode: for a greedy token the GPU picks it, and no logits come to the host.
-        const on_gpu = vtable_mod.supportsGpuTopK(self.model_handle) and
+        const on_gpu = !on_cuda_gpu and vtable_mod.supportsGpuTopK(self.model_handle) and
             gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size) == 1;
         const t_plain0 = nowNs();
-        const dv = if (on_gpu)
+        const dv = if (on_cuda_gpu)
+            vtable_mod.decodeStepCudaSampled(self.model_handle, slot, cur_root, makeCudaSamplerSpec(req.sampling, req_seed), &cuda_tok)
+        else if (on_gpu)
             vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, 1, &best_val, &best_id)
         else
             vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
@@ -1659,7 +1688,7 @@ pub const Qwen4EngineRuntime = struct {
             }
             return .{ .stopped = .cancelled };
         }
-        const t1: u32 = forced_tok orelse if (on_gpu) @intCast(best_id[0]) else self.sampleNextToken(d_logits, req.sampling, rng);
+        const t1: u32 = forced_tok orelse if (on_cuda_gpu) cuda_tok else if (on_gpu) @intCast(best_id[0]) else self.sampleNextToken(d_logits, req.sampling, rng);
         if (round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
@@ -1744,12 +1773,14 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
+        const is_cuda_exec = vtable_mod.usesCudaExecutor(self.model_handle);
+        const cuda_fast_sample = is_cuda_exec and canUseCudaGpuSampler(req.sampling, req.logprobs);
         const use_spec = !req.no_drafts and
             !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
             noSamplingPenalties(req.sampling) and
-            (req.sampling.temperature <= 0.0 or has_df2_tree) and
+            (req.sampling.temperature <= 0.0 or has_df2_tree or cuda_fast_sample) and
             req.logprobs == 0;
         const spec_drafter_kind = if (use_spec) (vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp) else .mtp;
         // Always take the ladder measured at engine open (for both cold and prefix-cached requests);
@@ -1769,9 +1800,12 @@ pub const Qwen4EngineRuntime = struct {
         const ple_before = vtable_mod.pleCacheStats(self.model_handle);
         var logged_ple_summary = false;
         const t0 = nowNs();
+        const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t0);
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
         var pos: usize = cached;
         var last_logits: ?[]const f32 = null;
+        var cuda_prefill_tok: u32 = 0;
+        var has_cuda_prefill_tok = false;
         var last_logits_buf: ?[]f32 = null;
         defer if (last_logits_buf) |b| self.allocator.free(b);
         if (pos >= req.prompt.len) pos = if (req.prompt.len > 0) req.prompt.len - 1 else 0;
@@ -1891,7 +1925,23 @@ pub const Qwen4EngineRuntime = struct {
                     .rem_after_chunk = rem_after_chunk,
                     .next_emit_logits = !is_last and (next_end == req.prompt.len),
                 };
-                const pf_v = vtable_mod.prefillSliceAt(
+                const pf_v = if (cuda_fast_sample) blk_pf: {
+                    const sp_opt: ?vtable_mod.CudaSamplerSpec = if (is_last and !isGreedySampling(req.sampling))
+                        makeCudaSamplerSpec(req.sampling, req_seed)
+                    else
+                        null;
+                    const v = vtable_mod.prefillSliceAtCudaFast(
+                        self.model_handle,
+                        slot,
+                        req.prompt[pos..end],
+                        null,
+                        is_last,
+                        sp_opt,
+                        &cuda_prefill_tok,
+                    );
+                    if (v.isOk() and is_last) has_cuda_prefill_tok = true;
+                    break :blk_pf v;
+                } else vtable_mod.prefillSliceAt(
                     self.model_handle,
                     slot,
                     req.prompt[pos..end],
@@ -1944,11 +1994,10 @@ pub const Qwen4EngineRuntime = struct {
             return;
         }
 
-        const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         var rng = std.Random.DefaultPrng.init(req_seed);
         var tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
         var cur_logits = last_logits;
-        var next_tok = tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &rng));
+        var next_tok = tg_state.apply(if (has_cuda_prefill_tok) cuda_prefill_tok else self.sampleNextToken(cur_logits, req.sampling, &rng));
         var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
         var emitted: u32 = 0;
         const ctx_win: u32 = self.model_info.context_window;
@@ -2137,7 +2186,7 @@ pub const Qwen4EngineRuntime = struct {
                             const had_pre_plan = next_rs_plan_opt != null;
                             next_rs_plan_opt = null;
                             const forced_t = tg_state.apply(0);
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, forced_t, &rng, &stats, &kv_pos, &emitted, had_pre_plan)) {
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, forced_t, req_seed, &rng, &stats, &kv_pos, &emitted, had_pre_plan)) {
                                 .continued => |t1| {
                                     cur_root = t1;
                                     continue;
@@ -2160,7 +2209,11 @@ pub const Qwen4EngineRuntime = struct {
                             next_rs_plan_opt = null;
                             stats.rounds += 1;
                             var d_logits: ?[]const f32 = null;
-                            const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
+                            var last_cuda_tok: u32 = 0;
+                            const dv = if (cuda_fast_sample)
+                                vtable_mod.decodeStepCudaSampled(self.model_handle, slot, cur_root, makeCudaSamplerSpec(req.sampling, req_seed), &last_cuda_tok)
+                            else
+                                vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
                             if (!dv.isOk()) {
                                 emitFinished(req.sink, req.id, .failed, &stats, dv);
                                 return;
@@ -2170,7 +2223,7 @@ pub const Qwen4EngineRuntime = struct {
                                 finish_reason = .cancelled;
                                 break;
                             }
-                            const last_t = tg_state.apply(self.sampleNextToken(d_logits, req.sampling, &rng));
+                            const last_t = tg_state.apply(if (cuda_fast_sample) last_cuda_tok else self.sampleNextToken(d_logits, req.sampling, &rng));
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
                                 break;
@@ -2200,7 +2253,7 @@ pub const Qwen4EngineRuntime = struct {
                                 .plain => {
                                     next_mtp_draft_opt = null;
                                     next_mtp_verified_opt = null;
-                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
+                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, false)) {
                                         .continued => |t1| {
                                             _ = tg_state.apply(t1);
                                             cur_root = t1;
@@ -2237,7 +2290,7 @@ pub const Qwen4EngineRuntime = struct {
                                         }
                                     }
                                     if (!copy_ok) {
-                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                             .continued => |t1| {
                                                 _ = tg_state.apply(t1);
                                                 cur_root = t1;
@@ -2350,7 +2403,7 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2502,7 +2555,7 @@ pub const Qwen4EngineRuntime = struct {
                             next_mtp_verified_opt = null;
                             n_draft = @min(pre_draft.len, d_lim);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2551,20 +2604,32 @@ pub const Qwen4EngineRuntime = struct {
                                 finish_reason = .cancelled;
                                 break;
                             }
-                        } else if (use_chained_greedy) {
-                            // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
+                        } else if (is_cuda_exec or use_chained_greedy) {
+                            // D3: 1-CB chained GPU-argmax (or CUDA lossless GPU stochastic) draft -> verify -> finite check.
                             next_mtp_draft_opt = null;
                             next_mtp_verified_opt = null;
                             const t_ch0 = nowNs();
-                            const ch_v = vtable_mod.runGreedySpeculativeRound(
-                                self.model_handle,
-                                slot,
-                                cur_root,
-                                d_lim,
-                                &draft_buf,
-                                &target_argmax,
-                                &n_draft,
-                            );
+                            const ch_v = if (is_cuda_exec)
+                                vtable_mod.runCudaSpeculativeRound(
+                                    self.model_handle,
+                                    slot,
+                                    cur_root,
+                                    d_lim,
+                                    if (isGreedySampling(req.sampling)) null else makeCudaSamplerSpec(req.sampling, req_seed),
+                                    &draft_buf,
+                                    &target_argmax,
+                                    &n_draft,
+                                )
+                            else
+                                vtable_mod.runGreedySpeculativeRound(
+                                    self.model_handle,
+                                    slot,
+                                    cur_root,
+                                    d_lim,
+                                    &draft_buf,
+                                    &target_argmax,
+                                    &n_draft,
+                                );
                             const ch_dt = nowNs() -| t_ch0;
                             tot_chain_ns += ch_dt;
                             tot_verify_ns += ch_dt;
@@ -2577,7 +2642,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2610,7 +2675,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -3281,6 +3346,24 @@ pub const Qwen4EngineRuntime = struct {
                         pipe_inflight = 0;
                     }
                     next_tok = applied_tok;
+                } else if (cuda_fast_sample) {
+                    var cuda_tok: u32 = 0;
+                    const t_dg0 = nowNs();
+                    const dv = vtable_mod.decodeStepCudaSampled(
+                        self.model_handle,
+                        slot,
+                        next_tok,
+                        makeCudaSamplerSpec(req.sampling, req_seed),
+                        &cuda_tok,
+                    );
+                    plain_dec_gpu_ns += nowNs() -| t_dg0;
+                    if (!dv.isOk()) {
+                        emitFinished(req.sink, req.id, .failed, &stats, dv);
+                        return;
+                    }
+                    kv_pos += 1;
+                    next_tok = tg_state.apply(cuda_tok);
+                    plain_steps += 1;
                 } else {
                     const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
                         gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
@@ -3396,6 +3479,7 @@ pub const Qwen4EngineRuntime = struct {
         kv_pos: u32,
         emitted: u32,
         pending_tok: u32,
+        seed: u64,
         decode_t0_ns: u64,
         stats: Stats,
         tool_gate: ToolGateState,
@@ -3495,8 +3579,11 @@ pub const Qwen4EngineRuntime = struct {
                 const slot: u32 = @intCast(seq);
 
                 const t_pf0 = nowNs();
+                const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf0);
+                const use_cuda_fast_pf = canUseCudaGpuSampler(req.sampling, req.logprobs);
                 var pos: usize = 0;
                 var last_logits: ?[]const f32 = null;
+                var pf_cuda_tok: u32 = 0;
                 var pf_failed: ?Verdict = null;
                 var pf_cancelled = false;
                 while (pos < req.prompt.len) {
@@ -3507,15 +3594,26 @@ pub const Qwen4EngineRuntime = struct {
                     const end = @min(pos + chunk_sz, req.prompt.len);
                     const is_last = (end == req.prompt.len);
                     var row_opt: ?[]const f32 = null;
-                    const pf_v = vtable_mod.prefillSliceAt(
-                        self.model_handle,
-                        slot,
-                        req.prompt[pos..end],
-                        @intCast(pos),
-                        is_last,
-                        null,
-                        &row_opt,
-                    );
+                    const pf_v = if (use_cuda_fast_pf)
+                        vtable_mod.prefillSliceAtCudaFast(
+                            self.model_handle,
+                            slot,
+                            req.prompt[pos..end],
+                            @intCast(pos),
+                            is_last,
+                            if (is_last and !isGreedySampling(req.sampling)) makeCudaSamplerSpec(req.sampling, req_seed) else null,
+                            &pf_cuda_tok,
+                        )
+                    else
+                        vtable_mod.prefillSliceAt(
+                            self.model_handle,
+                            slot,
+                            req.prompt[pos..end],
+                            @intCast(pos),
+                            is_last,
+                            null,
+                            &row_opt,
+                        );
                     if (!pf_v.isOk()) {
                         pf_failed = pf_v;
                         break;
@@ -3542,10 +3640,9 @@ pub const Qwen4EngineRuntime = struct {
                     continue;
                 }
 
-                const seed: u64 = if (req.sampling.seed != 0) req.sampling.seed else (req.id ^ 0x9e3779b97f4a7c15);
-                var rng = std.Random.DefaultPrng.init(seed);
+                var rng = std.Random.DefaultPrng.init(req_seed);
                 var tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
-                const tok0 = tg_state.apply(self.sampleNextToken(last_logits, req.sampling, &rng));
+                const tok0 = tg_state.apply(if (use_cuda_fast_pf) pf_cuda_tok else self.sampleNextToken(last_logits, req.sampling, &rng));
 
                 if (req.max_tokens == 0 or self.shouldStopBeforeEmit(req, tok0)) {
                     const reason: Reason = if (req.max_tokens == 0) .length else .stop;
@@ -3588,6 +3685,7 @@ pub const Qwen4EngineRuntime = struct {
                     .kv_pos = kv_pos0,
                     .emitted = 1,
                     .pending_tok = tok0,
+                    .seed = req_seed,
                     .decode_t0_ns = nowNs(),
                     .stats = stats,
                     .tool_gate = tg_state,
@@ -3606,8 +3704,8 @@ pub const Qwen4EngineRuntime = struct {
                 if (active_len != 1) break :blk_spec false;
                 const a = &active[0];
                 if (!vtable_mod.canRunCudaSpeculativeSlot(self.model_handle, a.slot)) break :blk_spec false;
-                if (a.req.no_drafts or a.req.sampling.temperature != 0.0 or !noSamplingPenalties(a.req.sampling)) break :blk_spec false;
-                if (a.req.logprobs > 0 or a.tool_gate.isForcing()) break :blk_spec false;
+                if (a.req.no_drafts or !canUseCudaGpuSampler(a.req.sampling, a.req.logprobs)) break :blk_spec false;
+                if (a.tool_gate.isForcing()) break :blk_spec false;
                 const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
                 break :blk_spec d_lim > 0;
             };
@@ -3622,11 +3720,16 @@ pub const Qwen4EngineRuntime = struct {
                     var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
                     var verify_buf: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
                     var n_draft: u32 = 0;
-                    const rv = vtable_mod.runGreedySpeculativeRound(
+                    const solo_sp_opt: ?vtable_mod.CudaSamplerSpec = if (isGreedySampling(a.req.sampling))
+                        null
+                    else
+                        makeCudaSamplerSpec(a.req.sampling, a.seed);
+                    const rv = vtable_mod.runCudaSpeculativeRound(
                         self.model_handle,
                         a.slot,
                         a.pending_tok,
                         d_lim,
+                        solo_sp_opt,
                         draft_buf[0..d_lim],
                         verify_buf[0 .. d_lim + 1],
                         &n_draft,
@@ -3638,7 +3741,10 @@ pub const Qwen4EngineRuntime = struct {
                     } else if (n_draft == 0) {
                         // Fallback single token step
                         var out_one: [1]u32 = undefined;
-                        const dv = vtable_mod.decodeStepBatchTop1Cuda(self.model_handle, &.{a.slot}, &.{a.pending_tok}, &out_one);
+                        const dv = if (solo_sp_opt) |sp|
+                            vtable_mod.decodeStepBatchSampledCuda(self.model_handle, &.{a.slot}, &.{a.pending_tok}, &.{sp}, &out_one)
+                        else
+                            vtable_mod.decodeStepBatchTop1Cuda(self.model_handle, &.{a.slot}, &.{a.pending_tok}, &out_one);
                         if (!dv.isOk()) {
                             a.finish_reason = .failed;
                             a.verdict = dv;
@@ -3736,26 +3842,40 @@ pub const Qwen4EngineRuntime = struct {
             } else {
                 // Multi-slot batched step (`B = 1..16`)
                 var need_full_logits = false;
+                var any_gpu_sampled = false;
                 var slot_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
                 var seq_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u64 = undefined;
                 var in_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                var sp_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]vtable_mod.CudaSamplerSpec = undefined;
                 for (active[0..active_len], 0..) |*a, i| {
                     slot_buf[i] = a.slot;
                     seq_buf[i] = a.seq;
                     in_tok_buf[i] = a.pending_tok;
-                    if (a.req.sampling.temperature > 0.0 or !noSamplingPenalties(a.req.sampling) or a.req.logprobs > 0) {
+                    if (!canUseCudaGpuSampler(a.req.sampling, a.req.logprobs)) {
                         need_full_logits = true;
+                    } else {
+                        sp_buf[i] = makeCudaSamplerSpec(a.req.sampling, a.seed);
+                        if (!sp_buf[i].greedy) any_gpu_sampled = true;
                     }
                 }
 
                 if (!need_full_logits) {
                     var next_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
-                    const dv = vtable_mod.decodeStepBatchTop1Cuda(
-                        self.model_handle,
-                        slot_buf[0..active_len],
-                        in_tok_buf[0..active_len],
-                        next_tok_buf[0..active_len],
-                    );
+                    const dv = if (any_gpu_sampled)
+                        vtable_mod.decodeStepBatchSampledCuda(
+                            self.model_handle,
+                            slot_buf[0..active_len],
+                            in_tok_buf[0..active_len],
+                            sp_buf[0..active_len],
+                            next_tok_buf[0..active_len],
+                        )
+                    else
+                        vtable_mod.decodeStepBatchTop1Cuda(
+                            self.model_handle,
+                            slot_buf[0..active_len],
+                            in_tok_buf[0..active_len],
+                            next_tok_buf[0..active_len],
+                        );
                     if (!dv.isOk()) {
                         for (active[0..active_len]) |*a| {
                             a.finish_reason = .failed;
@@ -3998,7 +4118,7 @@ fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     var open_eff = o.*;
-    if (!Qwen4EngineRuntime.isCudaBasaltOpen(o)) {
+    if (!Qwen4EngineRuntime.isCudaOpen(o)) {
         open_eff.max_concurrent = 1;
     }
     return vtable_mod.vtable.load_bytes.?(&open_eff, bytes);
@@ -4251,7 +4371,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(os.OptionKind.choice, route_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", route_opt.default_json);
     try std.testing.expectEqual(@as(usize, 5), route_opt.choices.len);
-    try std.testing.expectEqualStrings("cuda_basalt", route_opt.choices[4]);
+    try std.testing.expectEqualStrings("cuda", route_opt.choices[4]);
 
     const chunk_opt = schema.find("prefill_chunk") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, chunk_opt.kind);
@@ -4283,7 +4403,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqualStrings("\"\"", draft_opt.default_json);
     try std.testing.expectEqual(@as(usize, 2), draft_opt.applies_to.len);
     try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
-    try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[1]);
+    try std.testing.expectEqualStrings("rdna", draft_opt.applies_to[1]);
 
     const dump_opt = schema.find("prompt_logits_dump") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);

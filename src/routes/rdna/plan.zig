@@ -477,7 +477,7 @@ pub const LayerTensorFormats = struct {
 /// Refuses non-GGUF packs, non-MoE configs, and any geometry unsupported by the fixed RDNA
 /// assembly kernels fail-closed (`error.RoutePackMismatch` / `error.InvalidLayerGeometry`).
 pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
-    if (cfg.pack_format != .rdna_gguf) {
+    if (cfg.pack_format != .rdna) {
         return error.RoutePackMismatch;
     }
     if (!isSupportedGeometry(cfg)) {
@@ -485,7 +485,7 @@ pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.Rout
     }
     const counts = kv_cache.countLayers(cfg);
     return .{
-        .active_route = .rdna_gguf,
+        .active_route = .rdna,
         .pack_format = cfg.pack_format,
         .num_layers = cfg.num_hidden_layers,
         .full_attn_layers = counts.full_attn_layers,
@@ -561,7 +561,7 @@ pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.Lay
 
 test "routes/rdna/plan (#108): sparse budget <= 2048 accepted, > 2048 refused before open" {
     var cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
+        .pack_format = .rdna,
         .hidden_size = 2048,
         .num_hidden_layers = 4,
         .num_attention_heads = 16,

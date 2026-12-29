@@ -1251,7 +1251,7 @@ test "gguf_weights: parses GGUF v3 header with IQ4_XS, Q4_K, Q5_K, Q6_K, Q4_0, B
 test "gguf_weights: E11 role-format gate accepts real Qwen4 layout and refuses unsupported per-tensor formats" {
     const a = std.testing.allocator;
     const cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
+        .pack_format = .rdna,
         .hidden_size = 2048,
         .num_hidden_layers = 4, // 3 GDN + 1 QSA (layer 3)
         .num_attention_heads = 16,

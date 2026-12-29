@@ -11,7 +11,7 @@ serve:
   context: 32768
   max_concurrent: 1
   engine_options:
-    route: cuda_basalt
+    route: cuda
     prefill_chunk: 2560
   defaults:
     temperature: 0.0

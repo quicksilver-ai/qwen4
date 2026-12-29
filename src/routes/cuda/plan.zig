@@ -160,8 +160,12 @@ pub fn computeCudaMemoryBreakdown(
 
     // Shared decode/batch workspace (`work_buf` sized for MAX_BATCH_B=16 + batch seg tables).
     const decode_scratch_vram: u64 = if (slots > 1) (128 << 20) else (96 << 20);
-    // Overlaid `PrefillState.buf` (373 MiB after `o.R` half-overlap and `moe_Dm` overlay).
-    const prefill_scratch_vram: u64 = 373 << 20;
+    // Overlaid `PrefillState.buf`: 373 MiB up to 128K; grows with `qsa_sel_scores` + `part_scratch` at 512K..1M.
+    const sel_scores_bytes: u64 = @max(256 * @max(max_blocks, 4096) * 4, @as(u64, 24 << 20));
+    const parts_max: u64 = (@max(max_blocks, 4096) + 4095) / 4096;
+    const part_scratch_bytes: u64 = if (parts_max > 1) 256 * parts_max * 513 * 8 else 0;
+    const qsa_overlay_extra: u64 = alignUp(sel_scores_bytes + @max(part_scratch_bytes, @as(u64, 16 << 20)), 4096);
+    const prefill_scratch_vram: u64 = @max(@as(u64, 373 << 20), (260 << 20) + qsa_overlay_extra);
     const mtp_kv_vram: u64 = kv_q_bytes * 2 + kv_s_bytes * 2;
     const mtp_cap: u64 = @max(@as(u64, 8192), alignUp(ctx, 64));
     const mtp_attn_scratch: u64 = ((mtp_cap + 63) / 64) * 16 * (256 + 2) * 4;
@@ -208,7 +212,7 @@ pub fn buildMemoryPlan(
 }
 
 pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
-    if (cfg.pack_format != .cuda_basalt) {
+    if (cfg.pack_format != .cuda) {
         return error.RoutePackMismatch;
     }
     if (!isSupportedGeometry(cfg)) {
@@ -216,8 +220,8 @@ pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.Rout
     }
     const counts = try types.checkLayerCounts(cfg);
     return .{
-        .active_route = .cuda_basalt,
-        .pack_format = .cuda_basalt,
+        .active_route = .cuda,
+        .pack_format = .cuda,
         .num_layers = cfg.num_hidden_layers,
         .full_attn_layers = counts.full_attn_layers,
         .gdn_layers = counts.gdn_layers,
@@ -258,7 +262,7 @@ pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.Lay
 test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, binds SM120 graphs, and computes discrete MemoryPlan" {
     const cfg = config.Config{
         .model_type = "qwen4_moe",
-        .pack_format = .cuda_basalt,
+        .pack_format = .cuda,
         .vocab_size = SUPPORTED_VOCAB_SIZE,
         .hidden_size = SUPPORTED_HIDDEN_SIZE,
         .num_hidden_layers = SUPPORTED_NUM_LAYERS,

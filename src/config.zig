@@ -142,8 +142,8 @@ pub const TrunkFormat = enum {
     hint8,
     oq4e,
     bf16,
-    rdna_gguf,
-    cuda_basalt,
+    rdna,
+    cuda,
 };
 
 pub const Hint8ExpertFormat = enum {
@@ -167,7 +167,7 @@ pub const Hint8ExpertFormat = enum {
 pub fn gdnStateF32ForTrunk(trunk: TrunkFormat) bool {
     return switch (trunk) {
         .hint8 => false,
-        .oq4e, .bf16, .rdna_gguf, .cuda_basalt => true,
+        .oq4e, .bf16, .rdna, .cuda => true,
     };
 }
 
@@ -684,12 +684,12 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     // retain `"float32"` from the base model while serving BF16 GDN state).
     cfg.gdn_state_f32 = gdnStateF32ForTrunk(.bf16);
 
-    // Detect pack format (`hint8`, `rdna_gguf`, `cuda_basalt`, or `oq4e`).
+    // Detect pack format (`hint8`, `rdna`, `cuda`, or `oq4e`).
     const h4_val = root.get("hint4l_quant") orelse text_obj.get("hint4l_quant");
     const h8_val = root.get("hint8_quant") orelse text_obj.get("hint8_quant");
     const has_gguf = root.get("gguf_quant") != null or text_obj.get("gguf_quant") != null or
-        root.get("rdna_gguf") != null or text_obj.get("rdna_gguf") != null;
-    const has_cuda_basalt = root.get("cuda_basalt") != null or text_obj.get("cuda_basalt") != null or
+        root.get("rdna") != null or text_obj.get("rdna") != null;
+    const has_cuda = root.get("cuda") != null or text_obj.get("cuda") != null or
         root.get("basalt_nvfp4") != null or text_obj.get("basalt_nvfp4") != null;
     if (h4_val != null or h8_val != null) {
         cfg.pack_format = .hint8;
@@ -721,11 +721,11 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         cfg.hint8.expert_format = parsed_ef;
         cfg.hint8.is_hint4l_experts = (parsed_ef == .hint4l_g16);
     } else if (has_gguf) {
-        cfg.pack_format = .rdna_gguf;
-        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.rdna_gguf);
-    } else if (has_cuda_basalt) {
-        cfg.pack_format = .cuda_basalt;
-        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.cuda_basalt);
+        cfg.pack_format = .rdna;
+        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.rdna);
+    } else if (has_cuda) {
+        cfg.pack_format = .cuda;
+        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.cuda);
     } else if (root.get("quantization") orelse text_obj.get("quantization") orelse root.get("quantization_config") orelse text_obj.get("quantization_config")) |qv| {
         if (qv == .object) {
             cfg.pack_format = .oq4e;

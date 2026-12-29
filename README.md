@@ -97,7 +97,7 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 - **Zero MLX:** `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
 - **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via pinned dependencies (`quickpack.yaml` + `build.zig.zon`).
 - **Build-Time AOT `.metallib` (`rt_jit == 0`):** Every served KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
-- **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna_gguf`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
+- **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
   - **`routes/hint8` (INT8 NAX + HINT4L-G16 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (~35.9–36.3 GiB peak memory budget on 35B-A3B, zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
   - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, F16 scales or biases are refused, except in a Q4-G64 embedding. INT8 only in sparse attention (prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144), zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
   - `src/route.zig` enforces fail-closed route-pack matching: pinning `--variant hint8` on an `oQ4e` pack (or `--variant oq4e` on a `HINT8`/`HINT4L` pack) refuses cleanly at `open()` before allocating GPU memory.
@@ -158,10 +158,10 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 
 ### Engine Options (`serve.engine_options` / `--engine-options`)
 
-- `route` (`"auto"` | `"hint8"` | `"oq4e"` | `"rdna_gguf"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed. `rdna_gguf` is the AMD route (see [AMD GPUs (Linux)](#amd-gpus-linux)).
+- `route` (`"auto"` | `"hint8"` | `"oq4e"` | `"rdna"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed. `rdna` is the AMD route (see [AMD GPUs (Linux)](#amd-gpus-linux)).
 - `prefill_chunk` (integer `>= 1`, default `512`): maximum tokens processed per prefill chunk. Values larger than the active `context` are clamped to `context`. `BufferPlan` sizes the scratch arena from `(context, prefill_chunk)` at load and refuses fail-closed if the memory budget is insufficient.
 - `prefill_router` (`"bf16"` | `"int8"`, default `"bf16"`): expert selection scores while reading the prompt. `int8` is faster with several requests; `bf16` is closer to the unquantized model. Applies to HINT8 and HINT4L packs; other packs start normally and always use `bf16`. The startup line shows the scores in use (`router=...`).
-- `ple_mode` (`"auto"` | `"resident"` | `"cached"`, default `"auto"`): where the per-layer embedding (PLE) table lives. `resident` loads all of it into GPU memory; `cached` leaves it on disk and reads the rows that a prompt needs, which uses less memory but reads long prompts more slowly. `auto` is `resident` if the whole load plan with the table fits the memory budget, otherwise `cached`; without a budget it uses the device's memory limit. The log line `qwen4[ple]` shows the mode and the reason. The `rdna_gguf` route always loads the table and refuses `cached`.
+- `ple_mode` (`"auto"` | `"resident"` | `"cached"`, default `"auto"`): where the per-layer embedding (PLE) table lives. `resident` loads all of it into GPU memory; `cached` leaves it on disk and reads the rows that a prompt needs, which uses less memory but reads long prompts more slowly. `auto` is `resident` if the whole load plan with the table fits the memory budget, otherwise `cached`; without a budget it uses the device's memory limit. The log line `qwen4[ple]` shows the mode and the reason. The `rdna` route always loads the table and refuses `cached`.
 - `ple_cache_mb` (integer `>= 0`, default `256`): most memory, in MiB, for PLE rows kept in `cached` mode. `0` keeps none.
 
 ## Diagnostics, AIR Verification & Safety
@@ -206,7 +206,7 @@ qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT4L
 
 ## AMD GPUs (Linux)
 
-The `rdna_gguf` route runs Qwen4 on AMD GPUs under x86_64 Linux. A route is the execution path that the engine uses for one model format. The `rdna_gguf` route reads GGUF model files. GGUF is the model file format of llama.cpp. One model can be split into several GGUF files, called shards. This route runs only the Qwen4-35B-A3B mixture-of-experts (MoE) model. Dense Qwen4 models do not run on AMD GPUs (see [Model files](#model-files)).
+The `rdna` route runs Qwen4 on AMD GPUs under x86_64 Linux. A route is the execution path that the engine uses for one model format. The `rdna` route reads GGUF model files. GGUF is the model file format of llama.cpp. One model can be split into several GGUF files, called shards. This route runs only the Qwen4-35B-A3B mixture-of-experts (MoE) model. Dense Qwen4 models do not run on AMD GPUs (see [Model files](#model-files)).
 
 ### Tested GPUs
 
@@ -246,7 +246,7 @@ The HSACO build script uses `clang-19` if it is on your `PATH`, otherwise `/opt/
 
 The tested model is Qwen4-35B-A3B in GGUF format, quantization `UD-Q4_K_M`, split into two shards. This README names no download location for it.
 
-The `rdna_gguf` route accepts only this model:
+The `rdna` route accepts only this model:
 
 - The GGUF metadata must give `general.architecture = "qwen4exp"`.
 - The model must be the Qwen4-35B-A3B MoE model. The engine compares the model shape with the fixed shapes of its kernels, and refuses all other shapes.
@@ -314,8 +314,8 @@ This command uses the context length of the Strix Halo recipe. The R9700 recipe 
 
 Check the start messages:
 
-- The line that starts with `qwen4 route=` must show `route=rdna_gguf` and `gpu=rdna35-hsa-gfx1151` or `gpu=rdna4-hsa-gfx1201`.
-- A line that starts with `qwen4[route_audit]:` must also show `route=rdna_gguf`.
+- The line that starts with `qwen4 route=` must show `route=rdna` and `gpu=rdna35-hsa-gfx1151` or `gpu=rdna4-hsa-gfx1201`.
+- A line that starts with `qwen4[route_audit]:` must also show `route=rdna`.
 
 If the `qwen4 route=` line shows `gpu=config-only`, the engine did not get the GPU. For example, ROCm or access to `/dev/kfd` is missing, or the GPU is not `gfx1151` or a `gfx12` chip. In this mode, the engine opens the model but refuses every request, and it prints no `qwen4[route_audit]:` line.
 
@@ -327,9 +327,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"temperature":0}'
 ```
 
-These engine options (`--engine-options`, one JSON object) apply to the `rdna_gguf` route:
+These engine options (`--engine-options`, one JSON object) apply to the `rdna` route:
 
-- `route`: the default `auto` selects `rdna_gguf` when the model folder holds `.gguf` files. To pin the route, give `{"route":"rdna_gguf"}`. The engine refuses `hint8` and `oq4e` for a GGUF model folder.
+- `route`: the default `auto` selects `rdna` when the model folder holds `.gguf` files. To pin the route, give `{"route":"rdna"}`. The engine refuses `hint8` and `oq4e` for a GGUF model folder.
 - `draft_model`: the folder of an optional DFlash2 draft model (see [Unified `quickdraft` Speculative Drafting](#unified-quickdraft-speculative-drafting--branching-tree-verification)). This folder holds `config.json` and `model.safetensors`. Give an absolute path or a path relative to the model folder. An empty string turns drafting off. With drafting on, the `qwen4[route_audit]:` line shows `dflash2=dflash2_q8_0`. The test results in [Tested GPUs](#tested-gpus) do not include drafting.
 - `prefill_chunk`: this route reads the prompt in chunks of 512 tokens or fewer. The engine uses 512 in place of a larger value.
 - `prefill_router` does not apply to this route. The engine ignores it. The start line contains `router=bf16`.
@@ -339,12 +339,12 @@ This example pins the route and turns on drafting:
 ```bash
 qsrv --engine ./zig-out/lib/libqwen4.so --model /path/to/model-dir \
   --context 32768 --max-concurrent 1 --port 8080 --served-model-name qwen4 \
-  --engine-options '{"route":"rdna_gguf","draft_model":"/path/to/draft-model-dir"}'
+  --engine-options '{"route":"rdna","draft_model":"/path/to/draft-model-dir"}'
 ```
 
 ### Recipes
 
-A recipe is a YAML file that gives `qsrv` serving settings for one type of machine (see [Serving Recipes](#purely-declarative-schema-2-serving-recipes-recipesmetal)). The AMD recipes are in `recipes/rdna4/`. Each one targets AMD GPUs on Linux x86_64 and sets `route: rdna_gguf`, `prefill_chunk: 512` and `max_concurrent: 1`.
+A recipe is a YAML file that gives `qsrv` serving settings for one type of machine (see [Serving Recipes](#purely-declarative-schema-2-serving-recipes-recipesmetal)). The AMD recipes are in `recipes/rdna4/`. Each one targets AMD GPUs on Linux x86_64 and sets `route: rdna`, `prefill_chunk: 512` and `max_concurrent: 1`.
 
 | Recipe | Target | `context` |
 | --- | --- | --- |

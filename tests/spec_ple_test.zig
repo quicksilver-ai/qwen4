@@ -65,14 +65,14 @@ test "ple_storage: single-owner PleMode policy and exact speculative snapshot/re
     try testing.expectEqual(@as(?Option, null), Option.parse("mmap"));
     try testing.expectEqual(@as(?Option, null), Option.parse("CACHED"));
 
-    // rdna_gguf always loads the table; the other routes keep the option.
+    // rdna always loads the table; the other routes keep the option.
     for ([_]Option{ .auto, .resident, .cached }) |option| {
         try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .hint8));
         try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .oq4e));
     }
-    try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.auto, .rdna_gguf));
-    try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.resident, .rdna_gguf));
-    try testing.expectError(error.UnsupportedPleModeForRoute, ple_storage.pleModeForRoute(.cached, .rdna_gguf));
+    try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.auto, .rdna));
+    try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.resident, .rdna));
+    try testing.expectError(error.UnsupportedPleModeForRoute, ple_storage.pleModeForRoute(.cached, .rdna));
 
     // Exact speculative history snapshot & restore
     var tracker = ple_storage.PleHistoryTracker.init(4, 151645);

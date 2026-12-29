@@ -74,7 +74,7 @@ Precision selection is decoupled from recipe names via three orthogonal self-reg
 | `kv_cache` | `"auto"` (default), `"bf16"` | `auto` / `bf16`: wired (BF16 KV cache). Other values (incl. `q8_5`): **Refused**. | `auto` / `bf16`: wired (BF16 KV cache). Other values: **Refused**. | Schema/open fail-closed refusal (Q8.5 KV not wired yet) |
 | `decode_precision` | `"auto"` (default), `"int8"`, `"bf16"` | `auto` / `int8`: wired (FWHT-256 NAX / HINT4L). `bf16`: **Refused**. | `auto` / `bf16`: wired (Row-exact affine Q4/Q6/Q8). `int8`: **Refused**. | `error.UnsupportedPrecisionCombination` (never falls back) |
 
-Additional complementary `ENGINE_OPTIONS` keys (`src/route.zig`): `route` (`auto|hint8|oq4e|rdna_gguf`), `prefill_chunk` (`>= 1`, default `512`), `prefill_router` (`bf16|int8`, HINT8/HINT4L only), `ple_mode` (`auto|resident|cached`), `ple_cache_mb` (`>= 0`, default `256`), `draft_model` (DFlash2 directory), and `prompt_logits_dump` (`MSLGT001` diagnostic dump path).
+Additional complementary `ENGINE_OPTIONS` keys (`src/route.zig`): `route` (`auto|hint8|oq4e|rdna|cuda`), `prefill_chunk` (`>= 1`, default `512`), `prefill_router` (`bf16|int8`, HINT8/HINT4L only), `ple_mode` (`auto|resident|cached`), `ple_cache_mb` (`>= 0`, default `256`), `draft_model` (DFlash2 directory), and `prompt_logits_dump` (`MSLGT001` diagnostic dump path).
 
 ### `qsrv` Usage Examples
 

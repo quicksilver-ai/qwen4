@@ -10,7 +10,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "3517b19dc6b93705a9dd6dbbd7df9a12d38f2ce6c790635d957bdfcd0b8d6c36"
+    resolution: "e7e2279730d7537754250d06a077f403ba9ef1929f36d00e17e7401fb997c6ad"
     packages: {}
   metal/macos/arm64:
     backend: metal
@@ -21,7 +21,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "2004b25db3d5f1b16cccf19b227b088f82a5fd8ad25815b4928234964c5a7141"
+    resolution: "9710a609c1416c943a58c11fd617020af50d4d16180e2aa0bb454a4024c08df7"
     packages: {}
   rdna4/linux/x86_64:
     backend: rdna4
@@ -32,5 +32,5 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "20a96a0974ce73126b795d1ac2b1fb260562d9dafdd659109350198de3df2b29"
+    resolution: "18beace41b36a23341c77296764fa54156c42aa83e74631e9cca403357bdacec"
     packages: {}
