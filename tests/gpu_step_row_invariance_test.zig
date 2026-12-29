@@ -727,7 +727,13 @@ fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
             }
 
             var picks: [8]u32 = undefined;
-            _ = try exec.verifySpeculativeTree(1, &tree, &picks, &nh, &tel);
+            var out_ptrs: [8]?[]const f32 = @splat(null);
+            const check_f32_logits = (round % 2 == 1);
+            if (check_f32_logits) {
+                _ = try exec.verifySpeculativeTreeLogits(1, &tree, out_ptrs[0..n], &nh, &tel);
+            } else {
+                _ = try exec.verifySpeculativeTree(1, &tree, &picks, &nh, &tel);
+            }
             const from = drafted.kv_pos;
             var wrong_rows: usize = 0;
             var first_wrong: u32 = 99;
@@ -735,8 +741,11 @@ fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
                 var t: qwen4.call_telemetry.CallTelemetry = .{};
                 _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
                 const want = plain.logits_f32.hostSlice(f32).?[0..VOCAB];
-                const got = drafted.logits_f32.hostSlice(f32).?[row * VOCAB ..][0..VOCAB];
-                if (!std.mem.eql(u32, @ptrCast(want), @ptrCast(got)) or bestToken(want) != picks[row]) {
+                const mismatch = if (check_f32_logits) blk_m: {
+                    const got = out_ptrs[row] orelse return error.MissingVerifyLogits;
+                    break :blk_m !std.mem.eql(u32, @ptrCast(want), @ptrCast(got));
+                } else bestToken(want) != picks[row];
+                if (mismatch) {
                     wrong_rows += 1;
                     first_wrong = @min(first_wrong, row);
                 }
