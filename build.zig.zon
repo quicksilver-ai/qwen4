@@ -19,15 +19,15 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: main 9ea0f1ac, batches 45 to 65.
+        // One quicksilver for this package and turbonax: main d9f26bfb, batches 45 to 68.
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/9ea0f1ac8425b1f402407a0813ba8ee455a05d7b.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSMwCVLwOlhePLxq7CSc7bYXXOtcQpsxMEMZKOsHJG",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/d9f26bfb66bb05551ea757ce66ca86aedfd28c14.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM_SmMgNOpPxbQY9lXAGTHhZSL020TT0aZ7bA4gMk",
         },
-        // turbonax main 9dbc4e5b (batch 27) with its quicksilver pin moved to 9ea0f1ac.
+        // turbonax main eb383e7a (batch 30) with its quicksilver pin moved to d9f26bfb.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/24048bc4163ad27ac168d1af7ad26344f674c890.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxCQ6qgF3mNztNUFxXY_mUXx4jUxGlRNGwnXFVWba",
+            .url = "https://github.com/davidtai/turbonax/archive/515385272416d14b798f35171470dc387b215cd1.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxF_8qwEq834xZqOeWd5nQQjZXgtDC2_M8CMEAU0w",
         },
     },
 }
