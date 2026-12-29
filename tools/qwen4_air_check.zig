@@ -24,7 +24,7 @@ const ShaderSpec = struct {
     max_outlined: usize = 0,
 };
 
-/// Canonical 17 `qwen4_model` KGDAG shaders. Adding a new graph to `groups/qwen4_model/src/graphs.zig`
+/// The 54 `qwen4_model` KGDAG shaders. Adding a new graph to `groups/qwen4_model/src/graphs.zig`
 /// without updating this table fails closed because the directory scan verifies exact coverage.
 const EXPECTED_SHADERS = [_]ShaderSpec{
     // PLE n-gram table gather, gate activation & tree dilated conv add (10 graphs)
@@ -77,6 +77,10 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_topk_finite_f32_stage1_k1" },
     .{ .graph_id = "qwen4_topk_finite_f32_stage2" },
     .{ .graph_id = "qwen4_topk_finite_f32_stage2_k1" },
+    // Stage-1 deterministic BF16 `uint4` argmax & Top-K (K <= 64) + minimal-SMEM K=1 (3 graphs)
+    .{ .graph_id = "qwen4_argmax_finite_bf16_stage1" },
+    .{ .graph_id = "qwen4_topk_finite_bf16_stage1" },
+    .{ .graph_id = "qwen4_topk_finite_bf16_stage1_k1" },
     // M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared (2 graphs)
     .{ .graph_id = "qwen4_hint8_moe_decode_s1" },
     .{ .graph_id = "qwen4_hint8_moe_decode_s2_wsum_shared" },
