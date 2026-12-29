@@ -1713,7 +1713,7 @@ pub const Qwen4EngineRuntime = struct {
             vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
         else
             null;
-        const df2_win: usize = vtable_mod.dflash2SlidingWindow(self.model_handle);
+        const df2_win: usize = vtable_mod.dflash2KeepRows(self.model_handle, slot);
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, use_spec);
         vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, use_spec and spec_drafter_kind == .mtp);
 
@@ -1831,21 +1831,15 @@ pub const Qwen4EngineRuntime = struct {
                     emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
                     return;
                 }
-                // The chunks start again after the copy for the next turn. So a request that resumes there
-                // computes the same chunks, and gives the same tokens, as this one.
-                const end = vtable_mod.capturePointIn(self.model_handle, slot, pos, @min(pos + chunk_sz, req.prompt.len));
+                const end = @min(pos + route_mod.rowsInChunk(@intCast(pos), @intCast(chunk_sz)), req.prompt.len);
                 const is_last = (end == req.prompt.len);
                 const rem_after_chunk = req.prompt.len - end;
                 if (use_spec and df2_win > 0) {
-                    vtable_mod.setSlotDFlash2TapEnabled(
-                        self.model_handle,
-                        slot,
-                        vtable_mod.dflash2NeedsChunk(self.model_handle, slot, pos, end, req.prompt.len, df2_win),
-                    );
+                    vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, rem_after_chunk < df2_win);
                 }
                 // Pass the plain next chunk; `MetalExecutor` owns `planPrefillSplit` (1A/1B split
                 // and skipping 1-token final-chunk async prefetch) via `planLookaheadPrefetchSlice`.
-                const next_end = vtable_mod.capturePointIn(self.model_handle, slot, end, @min(end + chunk_sz, req.prompt.len));
+                const next_end = @min(end + chunk_sz, req.prompt.len);
                 const lookahead: vtable_mod.PrefillLookahead = .{
                     .next_tokens = if (!is_last) req.prompt[end..next_end] else &.{},
                     .rem_after_chunk = rem_after_chunk,

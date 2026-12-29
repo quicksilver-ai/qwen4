@@ -1969,7 +1969,7 @@ test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the
     const Planned = struct { chunk: u32, bytes: u64, mode: Mode };
     const planFor = struct {
         fn run(dir: []const u8, c: qwen4.config.Config, mode: qwen4.ple_storage.PleModeOption, ctx: u32, chunk: ?u32, budget: u64, device_limit: u64) !Planned {
-            var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, dir, c, .hint8, mode, 1, ctx, chunk, .bf16, 1, budget, device_limit, null, null, true, null, null);
+            var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, dir, c, .hint8, mode, 1, ctx, chunk, .bf16, true, 1, budget, device_limit, null, null, true, null, null);
             defer plan.deinit();
             try testing.expectEqual(plan.memory.loadBytes(), plan.ple_choice.?.plan_bytes);
             // A larger chunk that was tried and did not fit leaves nothing behind.
@@ -2044,7 +2044,7 @@ test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the
     // A size that the pack cannot run is skipped.
     {
         const smallest = route.DEFAULT_PREFILL_CHUNK;
-        var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, context, smallest, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, context, smallest, .bf16, true, 1, 0, 0, null, null, true, null, null);
         defer plan.deinit();
         try testing.expectEqual(smallest, plan.largest_served_chunk);
         plan.largest_served_chunk = 4096;
@@ -2083,7 +2083,7 @@ test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, wi
         .{ .chunk = 8192, .rows = 2048 },
         .{ .chunk = 18432, .rows = 4096 },
     }) |tc| {
-        var p = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, tc.chunk, .bf16, 1, 0, 0, null, null, true, null, null);
+        var p = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, tc.chunk, .bf16, true, 1, 0, 0, null, null, true, null, null);
         defer p.deinit();
         if (p.mtp_observe_rows != tc.rows) {
             std.debug.print("chunk {d}: passes of {d} rows, expected {d}\n", .{ tc.chunk, p.mtp_observe_rows, tc.rows });
@@ -2104,7 +2104,7 @@ test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, wi
         // A plan that grows to this chunk chooses the same passes: the chunks tried before and after it do not count.
         if (tc.chunk < qwen4.route.DEFAULT_PREFILL_CHUNK) continue;
         const limit = p.memory.loadBytes() + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES;
-        var grown = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, null, .bf16, 1, limit, 0, null, null, true, null, null);
+        var grown = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, null, .bf16, true, 1, limit, 0, null, null, true, null, null);
         defer grown.deinit();
         try testing.expectEqual(tc.chunk, grown.resolved_chunk);
         try testing.expectEqual(p.mtp_observe_rows, grown.mtp_observe_rows);

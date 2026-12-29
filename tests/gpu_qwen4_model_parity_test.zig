@@ -15019,6 +15019,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 offs_ref,
                 ones_all,
                 two_s,
+                null,
             );
             enc.memoryBarrierBuffers();
             sc.rewind(sc_base);
@@ -15047,6 +15048,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 o_lo,
                 ones_256,
                 two_s,
+                null,
             );
             enc.memoryBarrierBuffers();
             sc.rewind(sc_base);
@@ -15066,6 +15068,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 o_hi,
                 ones_256,
                 two_s,
+                null,
             );
             enc.end();
             _ = try cb.commitAndWait();

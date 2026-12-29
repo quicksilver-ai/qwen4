@@ -83,7 +83,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .kind = .boolean,
         .default_json = "true",
         .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Keep the last conversation, so that its next turn reads only the new text. The prompt is then processed in two pieces, so an answer can differ slightly from one with false.",
+        .help = "Keep the last conversation, so that its next turn reads only the new text. The first answer is the same as with false; a later one can differ slightly, by rounding.",
     },
     .{
         .name = "prefill_precision",
@@ -365,6 +365,12 @@ pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     const raw = requested orelse DEFAULT_PREFILL_CHUNK;
     const ctx = @max(context_window, 1);
     return @min(raw, ctx);
+}
+
+/// Prompt rows from `pos` to the end of its chunk. Chunks end at multiples of `chunk`, also for a prompt that
+/// is not read from its start, so that it has the steps of one that is.
+pub fn rowsInChunk(pos: u32, chunk: u32) u32 {
+    return chunk - pos % chunk;
 }
 
 /// Resolves an optional `draft_model` option string against `model_dir`.

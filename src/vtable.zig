@@ -28,6 +28,7 @@ const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const turn_state = @import("turn_state.zig");
 const TurnSnapshot = @import("quickcache").TurnSnapshot;
 
 pub const model_abi_version = model_vtable.model_abi_version;
@@ -137,11 +138,10 @@ const Handle = struct {
     metrics_snap: AtomicQuad = .{},
     /// The last conversation, for its next turn (#80). Only used with `gpu`.
     turn: TurnSnapshot,
-    /// The copy that a running request still has to make.
+    /// The copy that a prompt step of a running request will make.
     pending_capture: ?PendingCapture = null,
 
-    /// `tail`: the prompt tokens after `at`.
-    const PendingCapture = struct { slot: u32, at: u32, tail: u32, handle: u64 };
+    const PendingCapture = struct { slot: u32, handle: u64 };
 
     fn reusesTurns(self: *const Handle) bool {
         return self.gpu != null and self.engine.prompt_reuse;
@@ -155,6 +155,7 @@ const Handle = struct {
             self.turn.invalidate();
             return null;
         }
+        if (prompt.len <= self.turn.tokens.items.len + turn_state.MIN_NEW_ROWS) return null;
         const hit = self.turn.take(prompt, hint.key) orelse return null;
         const pos = hit.point.token_pos;
         const restored = g.restoreTurn(hit.slot, hit.point.recurrent_handle) catch |err| blk: {
@@ -173,30 +174,24 @@ const Handle = struct {
     fn planCapture(self: *Handle, slot: u32, cached: u32, prompt: []const u32, hint: *const CacheHint) void {
         if (!self.reusesTurns() or !hint.keep) return;
         const prompt_len = std.math.cast(u32, prompt.len) orelse return;
-        const at = TurnSnapshot.capturePoint(prompt_len, hint.history_len);
-        // The kept copy is already that far.
-        if (at <= cached) return;
-        const handle = self.turn.beginCapture(slot, hint.key, prompt[0..at]) catch return;
-        self.pending_capture = .{ .slot = slot, .at = at, .tail = prompt_len - at, .handle = handle };
-    }
-
-    /// The position in the next `delta` tokens of `slot` at which the copy is due.
-    fn captureDue(self: *const Handle, slot: u32, pos: u32, delta: u32) ?u32 {
-        const p = self.pending_capture orelse return null;
-        return if (p.slot == slot and p.at > pos and p.at - pos <= delta) p.at else null;
-    }
-
-    fn capture(self: *Handle) void {
-        const p = self.pending_capture orelse return;
-        self.pending_capture = null;
         const g = if (self.gpu) |*g| g else return;
-        if (g.captureTurn(p.slot, p.handle, p.tail)) {
-            self.turn.finishCapture(p.handle) catch self.turn.evict(p.slot);
-        } else |err| {
-            // The slot itself is fine.
+        // Without a later place, the copy that this turn started from stays.
+        const at = g.turnCopyPoint(cached, prompt_len, TurnSnapshot.capturePoint(prompt_len, hint.history_len)) orelse return;
+        const handle = self.turn.beginCapture(slot, hint.key, prompt[0..at]) catch return;
+        g.planTurn(slot, at, prompt_len, handle) catch |err| {
             std.log.warn("qwen4: no copy for the next turn: {s}", .{@errorName(err)});
-            self.turn.evict(p.slot);
-        }
+            self.turn.invalidate();
+            return;
+        };
+        self.pending_capture = .{ .slot = slot, .handle = handle };
+    }
+
+    /// After a prompt step of `slot`: whether it made the copy.
+    fn noteCapture(self: *Handle, slot: u32) void {
+        const p = self.pending_capture orelse return;
+        if (p.slot != slot or !self.gpu.?.turnCopied(p.handle)) return;
+        self.pending_capture = null;
+        self.turn.finishCapture(p.handle) catch self.turn.evict(slot);
     }
 
     /// The PLE mode in use, or the option if no executor holds the weights.
@@ -1206,26 +1201,12 @@ pub fn prefillSliceAt(
     if (h.rdna_gpu == null and h.gpu == null) {
         return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     }
-    const pos_offset = h.engine.slots[slot].seq_len;
-    if (h.captureDue(slot, pos_offset, delta)) |at| {
-        const before: usize = at - pos_offset;
-        // The last token gives the logits, so the copy always comes before it.
-        if (before < tokens.len) {
-            const to_cut: ?PrefillLookahead = if (lookahead) |la| .{
-                .next_tokens = tokens[before..],
-                .rem_after_chunk = tokens.len - before + la.rem_after_chunk,
-                .next_emit_logits = is_last_chunk,
-            } else null;
-            const v = prefillSliceAt(model, slot, tokens[0..before], null, false, to_cut, out_row);
-            if (!v.isOk()) return v;
-            return prefillSliceAt(model, slot, tokens[before..], null, is_last_chunk, lookahead, out_row);
-        }
-    }
 
     h.engine.beginStep(slot, expected_pos, delta) catch |err| {
         if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
         return verdictFromSlotError(err);
     };
+    const pos_offset = h.engine.slots[slot].seq_len;
     if (executorSlotPos(h, slot)) |exec_pos| {
         if (exec_pos != pos_offset) {
             if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
@@ -1251,19 +1232,12 @@ pub fn prefillSliceAt(
     }
     const gpu = &h.gpu.?;
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    const at_cut = h.captureDue(slot, pos_offset, delta) != null;
-    // The drafter also needs its window of rows before the copy, not only the one before the end of the prompt.
-    var step_lookahead = lookahead;
-    if (step_lookahead) |*la| if (h.pending_capture) |p| {
-        const end = pos_offset + delta;
-        if (p.slot == slot and p.at >= end) la.rem_after_chunk = @min(la.rem_after_chunk, p.at - end);
-    };
     _ = gpu.runForwardStepWithLookahead(
         slot,
         tokens,
         .prefill,
         is_last_chunk,
-        step_lookahead,
+        lookahead,
         ple_ptr,
         &h.engine.telemetry,
     ) catch |err| {
@@ -1279,27 +1253,9 @@ pub fn prefillSliceAt(
     if (is_last_chunk) {
         out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     }
-    if (at_cut) h.capture();
+    h.noteCapture(slot);
     h.publishSnapshots();
     return Verdict.ok;
-}
-
-/// Where the prefill chunk `start..end` of `slot` should end: at the copy for the next turn if that is
-/// inside it, else at `end`.
-pub fn capturePointIn(model: *anyopaque, slot: u32, start: usize, end: usize) usize {
-    const h: *Handle = @ptrCast(@alignCast(model));
-    const p = h.pending_capture orelse return end;
-    return if (p.slot == slot and p.at > start and p.at < end) p.at else end;
-}
-
-/// Whether DFlash2 must see the prefill chunk of `slot` that ends at `end`: the drafter keeps a window
-/// of the last tokens, once for this request and once for the copy for the next turn.
-pub fn dflash2NeedsChunk(model: *anyopaque, slot: u32, start: usize, end: usize, prompt_len: usize, window: usize) bool {
-    if (prompt_len - end < window) return true;
-    const h: *Handle = @ptrCast(@alignCast(model));
-    const p = h.pending_capture orelse return false;
-    if (p.slot != slot or p.at <= start) return false;
-    return p.at <= end or p.at - end < window;
 }
 
 /// Frees the copy of the last conversation. Returns its bytes. No request may run.
@@ -1860,6 +1816,14 @@ pub fn setSlotDFlash2TapEnabled(model: *anyopaque, slot: u32, enabled: bool) voi
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| g.setSlotDFlash2TapEnabled(slot, enabled);
     if (h.rdna_gpu) |*r| r.setSlotDFlash2TapEnabled(slot, enabled);
+}
+
+/// How many rows of the end of the prompt of `slot` DFlash2 must see (`0` when DFlash2 is not loaded).
+pub fn dflash2KeepRows(model: *anyopaque, slot: u32) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.dflash2KeepRows(slot);
+    if (h.rdna_gpu) |*r| return r.dflash2SlidingWindow();
+    return 0;
 }
 
 /// Returns DFlash2's sliding window length (`0` when DFlash2 is not loaded).

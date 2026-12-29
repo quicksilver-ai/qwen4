@@ -2,10 +2,11 @@
 //! Prompt reuse between chat turns (#80): the engine keeps the state of the last conversation, and a
 //! next prompt that starts with the same tokens skips them.
 //!
-//! A turn that reuses must give the same tokens as the same prompt with `cold = true`, which never
-//! reuses, if both compute the prompt in the same chunks. With other chunks the GPU uses other kernels
-//! and rounds differently, and then two cold runs can differ too. Turn 2 never contains the answer of turn 1 unchanged, because a chat template drops the
-//! thinking. So `history_len` marks the part of the prompt that the next turn repeats.
+//! A first turn has the bits of the same prompt with `prompt_reuse` false. A turn that starts from a copy at a
+//! chunk border has the bits of the same prompt with `cold = true`, which never reuses, because both read it in
+//! the same steps. From a copy inside a step the prompt has other steps, so the GPU rounds differently.
+//! Turn 2 never contains the answer of turn 1 unchanged, because a chat template drops the thinking. So
+//! `history_len` marks the part of the prompt that the next turn repeats.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -167,7 +168,12 @@ const Pack = enum {
         if (self.hasDFlash2()) {
             try synth_pack.writeDFlash2Pack(a, io, try std.fs.path.join(a, &.{ path, "drafter" }), VOCAB, 0xDF20_0000);
         }
+        const ngram_base = 4000;
+        const table = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, ngram_base, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
         return synth_pack.writeMtpPack(a, io, path, .{
+            .max_context = 32768,
+            // As the real packs. `hint8` has the MTP block instead, and the writer has no pack with both.
+            .ple = if (self == .hint8) null else .{ .ngram_vocab_size_base = ngram_base, .table_rows = @intCast(table.total_rows) },
             .vocab = VOCAB,
             .layers = 4,
             .structured_lm_head = false,
@@ -178,10 +184,10 @@ const Pack = enum {
 
     fn options(self: Pack) []const u8 {
         return switch (self) {
-            .oq4e => "{\"route\":\"oq4e\"}",
-            .oq4e_ple_cached => "{\"route\":\"oq4e\",\"ple_mode\":\"cached\"}",
-            .hint8, .hint4l => "{\"route\":\"hint8\",\"draft_model\":\"\"}",
-            .hint8_dflash2, .hint4l_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"drafter\"}",
+            .oq4e => "{\"route\":\"oq4e\",\"prefill_chunk\":512}",
+            .oq4e_ple_cached => "{\"route\":\"oq4e\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
+            .hint8, .hint4l => "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512}",
+            .hint8_dflash2, .hint4l_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"drafter\",\"prefill_chunk\":512}",
         };
     }
 };
@@ -204,6 +210,10 @@ fn withPack(pack: Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void
 }
 
 fn withPackOptions(pack: Pack, options: []const u8, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
+    return withPackContext(pack, options, CONTEXT, run);
+}
+
+fn withPackContext(pack: Pack, options: []const u8, context: u32, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
@@ -227,7 +237,7 @@ fn withPackOptions(pack: Pack, options: []const u8, run: *const fn (std.mem.Allo
         .model_dir = qwen4.vtable.Str.of(model_dir),
         .model_type = qwen4.vtable.Str.of("qwen4_moe"),
         .config_json = qwen4.vtable.Str.of(config),
-        .context = CONTEXT,
+        .context = context,
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
@@ -302,7 +312,7 @@ test "#80: prompt reuse takes no slow path that the same request without it does
     var failed: usize = 0;
     for ([_]Pack{ .hint8, .hint4l }) |pack| {
         SlowPaths.reused = 0;
-        try withPackOptions(pack, "{\"route\":\"hint8\",\"draft_model\":\"\",\"prompt_reuse\":false}", struct {
+        try withPackOptions(pack, "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512,\"prompt_reuse\":false}", struct {
             fn run(a: std.mem.Allocator, model: *Model) !void {
                 try SlowPaths.conversations(a, model, false);
             }
@@ -339,8 +349,25 @@ test "#80: prompt reuse takes no slow path that the same request without it does
 }
 
 /// 600 to 603: every remainder of the 4-token attention blocks. Attention turns sparse above 2051
-/// tokens: with 2030 and 2050 that happens in the new part, with 2051 at the seam, then before it.
-const HISTORIES = [_]u32{ 33, 600, 601, 602, 603, 2030, 2050, 2051, 2052, 2500 };
+/// tokens: with 2030 and 2050 that happens in the new part, then before it. With 33 nothing can be kept. With 600
+/// to 603, 1150 and 2130 the copy is at a chunk border, with the others inside a step.
+const HISTORIES = [_]u32{ 33, 570, 600, 601, 602, 603, 1150, 2030, 2050, 2051, 2052, 2130, 2500 };
+
+/// Where turn 1 of `Conversation` keeps its state, with chunks of 512.
+fn keptAt(history: u32) u32 {
+    return switch (history) {
+        33 => 0,
+        570 => 448,
+        600...603 => 512,
+        1150 => 1024,
+        2030 => 1920,
+        2050, 2051, 2052 => 1984,
+        2130 => 2048,
+        2500 => 2432,
+        2650 => 2560,
+        else => unreachable,
+    };
+}
 
 test "#80: the answers of the test pack show a wrong history" {
     // Without this, equal answers in the other tests would prove nothing.
@@ -377,29 +404,26 @@ test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             var wrong: usize = 0;
-            var chunk_effect: usize = 0;
+            var other_steps: usize = 0;
             for (HISTORIES) |history| {
                 for ([_]u32{ 1, 3, 40 }) |new| {
                     const talk = try Conversation.init(a, history, new);
                     _ = try model.ask(talk.turn1, .{ .cold = true, .keep = true, .history_len = history });
                     const warm = try model.ask(talk.turn2, .{ .history_len = history });
-                    // A cold run that also stops at `history` to make its copy.
-                    const split = try model.ask(talk.turn2, .{ .cold = true, .keep = true, .history_len = history });
                     const cold = try model.ask(talk.turn2, .{ .cold = true, .keep = false });
-                    try testing.expectEqual(@as(u32, 0), split.cached);
                     try testing.expectEqual(@as(u32, 0), cold.cached);
-                    const same = std.mem.eql(u32, &split.tokens, &warm.tokens);
-                    if (!same or warm.cached != history) {
+                    const same = std.mem.eql(u32, &cold.tokens, &warm.tokens);
+                    // From a chunk border both runs have the same steps. From another place they round differently;
+                    // "the state of a resumed turn" bounds that.
+                    const same_steps = keptAt(history) % 512 == 0;
+                    if (warm.cached != keptAt(history) or (same_steps and !same)) {
                         std.debug.print("WRONG history {d} new {d}: cached {d}, same tokens {}\n", .{ history, new, warm.cached, same });
                         wrong += 1;
                     }
-                    if (!std.mem.eql(u32, &split.tokens, &cold.tokens)) {
-                        std.debug.print("CHUNK history {d} new {d}: two cold runs differ by the chunk boundary\n", .{ history, new });
-                        chunk_effect += 1;
-                    }
+                    if (!same_steps and !same) other_steps += 1;
                 }
             }
-            std.debug.print("CHUNK total {d} of {d}\n", .{ chunk_effect, HISTORIES.len * 3 });
+            std.debug.print("[#80] {s}: other tokens after a copy inside a step: {d}\n", .{ @tagName(model.pack), other_steps });
             try testing.expectEqual(@as(usize, 0), wrong);
         }
     }.run);
@@ -408,16 +432,15 @@ test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
 test "#80: a third turn reuses what the second one added" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
-            // 512 is the prefill chunk, so the cold run has the same chunks as the three turns.
-            const talk = try Conversation.init(a, 512, 200);
-            const turn3 = try std.mem.concat(a, u32, &.{ talk.turn2[0..690], &.{ 7, 8, 9 } });
-            _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = 512 });
-            const second = try model.ask(talk.turn2, .{ .history_len = 690 });
+            const talk = try Conversation.init(a, 600, 510);
+            const turn3 = try std.mem.concat(a, u32, &.{ talk.turn2[0..1100], &.{ 7, 8, 9 } });
+            _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = 600 });
+            const second = try model.ask(talk.turn2, .{ .history_len = 1100 });
             try testing.expectEqual(@as(u32, 512), second.cached);
-            const warm = try model.ask(turn3, .{ .history_len = 690 });
-            const cold = try model.ask(turn3, .{ .cold = true, .history_len = 690 });
+            const warm = try model.ask(turn3, .{ .history_len = 1100 });
+            const cold = try model.ask(turn3, .{ .cold = true, .history_len = 1100 });
             try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
-            try testing.expectEqual(@as(u32, 690), warm.cached);
+            try testing.expectEqual(@as(u32, 1024), warm.cached);
         }
     }.run);
 }
@@ -433,13 +456,11 @@ const DrafterState = struct {
     n_drafts: u32 = 0,
     failed: ?anyerror = null,
 
-    const Part = struct { name: []const u8, drafter: bool, bf16: bool, bytes: []const u8 };
+    const Part = struct { name: []const u8, drafter: bool, dtype: qs.DType, bytes: []const u8 };
 
     fn read(self: *DrafterState, model: *anyopaque) !void {
         const sl = &qwen4.vtable.executorForTest(model).slot_states[0];
-        const ms = &sl.mtp.?;
         self.kv_pos = sl.kv_pos;
-        self.cursor = ms.cursorState();
         try self.rows("logits", false, sl.logits_f32, 0, 1);
         for (sl.gdn_states, sl.gdn_conv_states, 0..) |state, conv, gi| {
             const alt = sl.gdnBufIdx(gi) == 1;
@@ -453,6 +474,10 @@ const DrafterState = struct {
             try self.rows("qsa pool", false, pool, 0, nb);
             try self.rows("qsa tail", false, tail, 0, tail_len);
         }
+        // Empty with DFlash2 and without drafts.
+        const ms = if (sl.mtp) |*ms| ms else return;
+        self.cursor = ms.cursorState();
+        if (!self.cursor.has_last_stream) return;
         try self.kv("mtp k", true, ms.k_cache, ms.head_seq_offset);
         try self.kv("mtp v", true, ms.v_cache, ms.head_seq_offset);
         try self.rows("mtp qsa pool", true, ms.qsa_k_pool, 0, ms.qsa_nb_cached);
@@ -464,19 +489,19 @@ const DrafterState = struct {
         try testing.expect(qwen4.vtable.draftLinearStep(model, 0, root, 4, &self.drafts, null, &self.n_drafts).isOk());
     }
 
-    fn add(self: *DrafterState, name: []const u8, drafter: bool, bf16: bool, bytes: []const u8) !void {
-        try self.parts.append(self.a, .{ .name = name, .drafter = drafter, .bf16 = bf16, .bytes = try self.a.dupe(u8, bytes) });
+    fn add(self: *DrafterState, name: []const u8, drafter: bool, dtype: qs.DType, bytes: []const u8) !void {
+        try self.parts.append(self.a, .{ .name = name, .drafter = drafter, .dtype = dtype, .bytes = try self.a.dupe(u8, bytes) });
     }
 
     fn whole(self: *DrafterState, name: []const u8, drafter: bool, t: qs.Tensor) !void {
-        try self.add(name, drafter, t.dtype == .bfloat16, t.hostSlice(u8).?);
+        try self.add(name, drafter, t.dtype, t.hostSlice(u8).?);
     }
 
     /// `n` rows of a tensor whose first dimension is the row.
     fn rows(self: *DrafterState, name: []const u8, drafter: bool, t: qs.Tensor, from: usize, n: usize) !void {
         const bytes = t.hostSlice(u8).?;
         const row = bytes.len / @as(usize, @intCast(t.shape[0]));
-        try self.add(name, drafter, t.dtype == .bfloat16, bytes[from * row ..][0 .. n * row]);
+        try self.add(name, drafter, t.dtype, bytes[from * row ..][0 .. n * row]);
     }
 
     /// The first `n` positions of a KV cache `[1, heads, positions, width]`, one part for each head.
@@ -484,88 +509,250 @@ const DrafterState = struct {
         const bytes = t.hostSlice(u8).?;
         const heads: usize = @intCast(t.shape[1]);
         const row = bytes.len / heads / @as(usize, @intCast(t.shape[2]));
-        for (0..heads) |h| try self.add(name, drafter, true, bytes[h * bytes.len / heads ..][0 .. n * row]);
+        for (0..heads) |h| try self.add(name, drafter, t.dtype, bytes[h * bytes.len / heads ..][0 .. n * row]);
     }
 
-    /// The number of parts that differ in a bit, and the largest relative error of a part of the drafter.
-    /// Prints the size of each difference.
-    fn differences(self: *const DrafterState, other: *const DrafterState, what: []const u8) !struct { model: usize, drafter: usize, drafter_error: f64 } {
+    const Differences = struct {
+        /// Parts that differ in a bit.
+        model: usize = 0,
+        drafter: usize = 0,
+        /// The largest relative error of a part, and its name.
+        model_error: f64 = 0,
+        model_worst: []const u8 = "none",
+        drafter_error: f64 = 0,
+    };
+
+    fn differences(self: *const DrafterState, other: *const DrafterState) !Differences {
         try testing.expectEqual(self.parts.items.len, other.parts.items.len);
-        var drafter_error: f64 = 0;
-        var model: usize = 0;
-        var drafter: usize = 0;
+        var out: Differences = .{};
         for (self.parts.items, other.parts.items) |x, y| {
             try testing.expectEqual(x.bytes.len, y.bytes.len);
             if (std.mem.eql(u8, x.bytes, y.bytes)) continue;
-            if (x.drafter) drafter += 1 else model += 1;
-            if (!x.bf16) continue;
-            const p: []align(1) const u16 = std.mem.bytesAsSlice(u16, x.bytes);
-            const q: []align(1) const u16 = std.mem.bytesAsSlice(u16, y.bytes);
-            var first: ?usize = null;
             var err: f64 = 0;
             var sum: f64 = 0;
-            for (p, q, 0..) |b, c, i| {
-                const v: f64 = @as(f32, @bitCast(@as(u32, b) << 16));
-                const d: f64 = v - @as(f32, @bitCast(@as(u32, c) << 16));
-                if (b != c and first == null) first = i;
+            const width: usize = if (x.dtype == .bfloat16) 2 else 4;
+            for (0..x.bytes.len / width) |i| {
+                const v = value(x, i);
+                const d = v - value(y, i);
                 err += d * d;
                 sum += v * v;
             }
             const relative = @sqrt(err / @max(sum, 1e-30));
-            if (x.drafter) drafter_error = @max(drafter_error, relative);
-            std.debug.print("[#80 drafter] {s}: {s} differs from value {d} of {d} on, relative error {d:.6}\n", .{ what, x.name, first.?, p.len, relative });
+            if (x.drafter) {
+                out.drafter += 1;
+                out.drafter_error = @max(out.drafter_error, relative);
+            } else {
+                out.model += 1;
+                if (relative > out.model_error) {
+                    out.model_error = relative;
+                    out.model_worst = x.name;
+                }
+            }
         }
-        return .{ .model = model, .drafter = drafter, .drafter_error = drafter_error };
+        return out;
+    }
+
+    fn value(p: Part, i: usize) f64 {
+        if (p.dtype == .bfloat16) return @as(f32, @bitCast(@as(u32, std.mem.bytesAsSlice(u16, p.bytes)[i]) << 16));
+        return std.mem.bytesAsSlice(f32, p.bytes)[i];
     }
 };
+
+/// Runs of the same prompts in models that are opened one after the other.
+const Reads = struct {
+    const Case = struct { history: u32, opener: u32 };
+    /// With chunks of 512: a copy inside the first step, at a border, inside a later step, and none.
+    const SMALL = [_]Case{ .{ .history = 570, .opener = 3 }, .{ .history = 600, .opener = 3 }, .{ .history = 2130, .opener = 4 }, .{ .history = 2500, .opener = 3 }, .{ .history = 33, .opener = 3 } };
+    /// One step for the prompt, as in the 16K cell, and an opener that is too long for the DFlash2 rows of the copy.
+    const LARGE = [_]Case{ .{ .history = 2500, .opener = 3 }, .{ .history = 2500, .opener = 300 }, .{ .history = 17721, .opener = 4 } };
+    const NEW = 300;
+
+    /// Outlives the models.
+    var memory: std.heap.ArenaAllocator = undefined;
+    var cases: []const Case = undefined;
+    var states: [2][LARGE.len + SMALL.len][2]DrafterState = undefined;
+    var answers: [2][LARGE.len + SMALL.len][2]Answer = undefined;
+    var turn: usize = 0;
+
+    fn text(a: std.mem.Allocator, n: usize) ![]u32 {
+        const out = try a.alloc(u32, n);
+        for (out, 0..) |*t, i| t.* = @intCast((i * 17 + i / 512 + 11) % VOCAB);
+        return out;
+    }
+
+    fn options(a: std.mem.Allocator, pack: Pack, chunk: u32, reuse: bool) ![]const u8 {
+        const own = pack.options();
+        const end = std.mem.indexOf(u8, own, "\"prefill_chunk\"").?;
+        return std.fmt.allocPrint(a, "{s}\"prefill_chunk\":{d},\"prompt_reuse\":{}}}", .{ own[0..end], chunk, reuse });
+    }
+
+    /// Reads `prompt` from its start, with a step that ends at `cut`, and makes no copy. The engine is idle.
+    fn readCut(handle: *anyopaque, prompt: []const u32, cut: u32, no_drafts: bool, state: *DrafterState) !void {
+        const vt = qwen4.vtable.loadVtableV3();
+        var slot: u64 = 0;
+        var cached: u32 = 0;
+        const hint: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+        try testing.expect(vt.alloc_slot.?(handle, 1, qwen4.vtable.Span(u32).of(prompt), &hint, &slot, &cached).isOk());
+        defer vt.free_slot.?(handle, slot, 0, 0);
+        qwen4.vtable.setSlotMtpObserveEnabled(handle, @intCast(slot), !no_drafts and qwen4.vtable.executorForTest(handle).dflash2 == null);
+        var row: ?[]const f32 = null;
+        if (cut > 0) try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), prompt[0..cut], false, &row).isOk());
+        try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), prompt[cut..], true, &row).isOk());
+        try state.read(handle);
+    }
+
+    fn firstTurns(a: std.mem.Allocator, model: *Model) !void {
+        for (cases, 0..) |c, i| for ([_]bool{ false, true }, 0..) |no_drafts, k| {
+            const state = &states[turn][i][k];
+            state.* = .{ .a = memory.allocator() };
+            const prompt = try text(a, c.history + c.opener);
+            answers[turn][i][k] = try model.run(prompt, .{ .cold = true, .history_len = c.history }, .{ .no_drafts = no_drafts, .max_tokens = 32, .state = state });
+            if (state.failed) |err| return err;
+        };
+    }
+};
+
+test "#80: a first turn has the bits of a run without prompt reuse" {
+    fixLadder();
+    defer _ = unsetenv(LADDER);
+    Reads.memory = .init(testing.allocator);
+    defer Reads.memory.deinit();
+    const a = Reads.memory.allocator();
+    var wrong: usize = 0;
+    var drafted: u64 = 0;
+    for (std.enums.values(Pack)) |pack| for ([_]u32{ 512, 18432 }) |chunk| {
+        Reads.cases = if (chunk == 512) &Reads.SMALL else &Reads.LARGE;
+        for ([_]bool{ false, true }, 0..) |reuse, i| {
+            Reads.turn = i;
+            try withPackContext(pack, try Reads.options(a, pack, chunk, reuse), 20480, Reads.firstTurns);
+        }
+        for (Reads.cases, 0..) |c, i| for (0..2) |k| {
+            const d = try Reads.states[1][i][k].differences(&Reads.states[0][i][k]);
+            const x = &Reads.answers[1][i][k];
+            const y = &Reads.answers[0][i][k];
+            const same_answer = std.mem.eql(u32, &x.tokens, &y.tokens) and x.drafted == y.drafted and x.accepted == y.accepted;
+            drafted += x.drafted;
+            if (d.model == 0 and d.drafter == 0 and same_answer) continue;
+            wrong += 1;
+            std.debug.print("[#80 first turn] {s} chunk {d} history {d} opener {d}, {s}: {d} model parts ({s} {d:.6}) and {d} drafter parts differ, same answer {}, drafts {d}/{d} against {d}/{d}\n", .{
+                @tagName(pack), chunk, c.history, c.opener, if (k == 0) "drafts" else "plain", d.model, d.model_worst, d.model_error, d.drafter, same_answer, x.accepted, x.drafted, y.accepted, y.drafted,
+            });
+        };
+    };
+    std.debug.print("[#80 first turn] {d} wrong, {d} tokens drafted\n", .{ wrong, drafted });
+    try testing.expect(drafted > 0);
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "#80: the state of a resumed turn against a cold run of the same tokens" {
+    fixLadder();
+    defer _ = unsetenv(LADDER);
+    Reads.memory = .init(testing.allocator);
+    defer Reads.memory.deinit();
+    const a = Reads.memory.allocator();
+    const secondTurns = struct {
+        fn run(ma: std.mem.Allocator, model: *Model) !void {
+            for (Reads.cases) |c| for ([_]bool{ false, true }) |no_drafts| {
+                const all = try Reads.text(ma, c.history + Reads.NEW + c.opener);
+                const turn1 = try ma.dupe(u32, all[0 .. c.history + c.opener]);
+                for (turn1[c.history..]) |*t| t.* ^= 1;
+                const hint: qwen4.vtable.CacheHint = .{ .history_len = c.history + Reads.NEW };
+                var states: [4]DrafterState = @splat(.{ .a = ma });
+                _ = try model.run(turn1,.{ .cold = true, .history_len = c.history }, .{ .no_drafts = no_drafts });
+                const warm = try model.run(all, hint, .{ .no_drafts = no_drafts, .max_tokens = 32, .state = &states[0] });
+                const cold = try model.run(all, .{ .cold = true, .keep = false }, .{ .no_drafts = no_drafts, .max_tokens = 32, .state = &states[1] });
+                // Control: one other token just before the place that the turn starts from.
+                const other = try ma.dupe(u32, all);
+                if (warm.cached > 0) other[warm.cached - 1] ^= 1;
+                _ = try model.run(other, .{ .cold = true, .keep = false }, .{ .no_drafts = no_drafts, .max_tokens = 1, .state = &states[2] });
+                for (&states) |*s| if (s.failed) |err| return err;
+
+                const handle = abi.modelForTest(model.handle).?;
+                const chunk = qwen4.vtable.executorForTest(handle).prefill_chunk;
+                try Reads.readCut(handle, all, warm.cached, no_drafts, &states[3]);
+                const cut = try states[3].differences(&states[1]);
+                const d = try states[0].differences(&states[1]);
+                const control = try states[2].differences(&states[1]);
+                const same = std.mem.eql(u32, &warm.tokens, &cold.tokens);
+                std.debug.print("[#80 second turn] {s} chunk {d} history {d} opener {d}, {s}: starts at {d}; {d} model parts differ, at most {s} {d:.6}, {d} drafter parts {d:.6}; without a copy but with these steps {d} parts, {s} {d:.6}, drafter {d:.6}; control {s} {d:.6}; 32 tokens equal {}; drafts {d}/{d} against {d}/{d}\n", .{
+                    @tagName(model.pack), chunk, c.history, c.opener, if (no_drafts) "plain" else "drafts", warm.cached, d.model, d.model_worst, d.model_error, d.drafter, d.drafter_error, cut.model, cut.model_worst, cut.model_error, cut.drafter_error, control.model_worst, control.model_error, same, warm.accepted, warm.drafted, cold.accepted, cold.drafted,
+                });
+                try testing.expectEqual(c.history > 33, warm.cached > 0);
+                try testing.expectEqual(states[1].cursor, states[0].cursor);
+                if (warm.cached % chunk == 0) {
+                    try testing.expectEqual(@as(usize, 0), d.model + d.drafter);
+                    try testing.expect(same);
+                } else {
+                    // The copy itself changes no bit: a prompt that is cut there without one has the same state. Two
+                    // things depend on the number of rows in the step of turn 1, which is longer than the first one of
+                    // the cut prompt. With small chunks it has other kernels. And on oQ4e the MTP drafter rounds its
+                    // KV cache and pooled keys differently in passes of another length (#145).
+                    if (chunk > 512) for (states[0].parts.items, states[3].parts.items) |x, y| {
+                        if (std.mem.eql(u8, x.bytes, y.bytes)) continue;
+                        const is_oq4e = model.pack == .oq4e or model.pack == .oq4e_ple_cached;
+                        const by_pass = for ([_][]const u8{ "mtp k", "mtp v", "mtp qsa pool" }) |name| {
+                            if (std.mem.eql(u8, x.name, name)) break true;
+                        } else false;
+                        errdefer std.debug.print("[#80 second turn] {s} is not that of a cut prompt\n", .{x.name});
+                        try testing.expect(is_oq4e and by_pass);
+                    };
+                    try testing.expect(d.model_error <= 2 * cut.model_error and d.drafter_error <= 2 * cut.drafter_error);
+                    try testing.expect(control.model_error > d.model_error);
+                }
+            };
+        }
+    }.run;
+    for (std.enums.values(Pack)) |pack| for ([_]u32{ 512, 18432 }) |chunk| {
+        errdefer std.debug.print("pack {s}, chunk {d}\n", .{ @tagName(pack), chunk });
+        Reads.cases = if (chunk == 512) &Reads.SMALL else &Reads.LARGE;
+        try withPackContext(pack, try Reads.options(a, pack, chunk, true), 20480, secondTurns);
+    };
+}
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-test "#80: the MTP drafter of a resumed turn has the bits of a cold run with the same cuts" {
-    // Fixed round times, so that every round drafts.
-    const ladder = "MLX_SERVE_QWEN4_ROUND_LADDER";
-    _ = setenv(ladder, "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,10.6,10.7,10.8,10.9,11", 1);
-    defer _ = unsetenv(ladder);
+const LADDER = "MLX_SERVE_QWEN4_ROUND_LADDER";
+
+/// Fixed round times, so that every round drafts, and as many tokens in each run.
+fn fixLadder() void {
+    _ = setenv(LADDER, "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,10.6,10.7,10.8,10.9,11", 1);
+}
+
+test "#80: the MTP drafter of a resumed turn has the bits of a cold run with the same steps" {
+    fixLadder();
+    defer _ = unsetenv(LADDER);
     // HINT packs draft with DFlash2; the test of its rings does the same for them.
     for ([_]Pack{ .oq4e, .oq4e_ple_cached }) |pack| {
         errdefer std.debug.print("pack {s}\n", .{@tagName(pack)});
         try withPack(pack, struct {
             fn run(a: std.mem.Allocator, model: *Model) !void {
-                // The first cut is a chunk border too, so a cold run has both cuts. The second one is 5 tokens
-                // before the end, as an opener is.
-                for ([_]u32{ 512, 2560 }) |history| {
+                // The copy is at a chunk border, but for 570.
+                for ([_]u32{ 570, 600, 2650 }) |history| {
                     const talk = try Conversation.init(a, history, 264);
-                    const hint: qwen4.vtable.CacheHint = .{ .history_len = history + 259 };
-                    var cold_hint = hint;
-                    cold_hint.cold = true;
-                    var states: [3]DrafterState = @splat(.{ .a = a });
-
+                    var states: [2]DrafterState = @splat(.{ .a = a });
                     _ = try model.run(talk.turn1, .{ .cold = true, .history_len = history }, .{ .max_tokens = 32 });
-                    const warm = try model.run(talk.turn2, hint, .{ .max_tokens = 32, .state = &states[0] });
-                    const split = try model.run(talk.turn2, cold_hint, .{ .max_tokens = 32, .state = &states[1] });
-                    // As with `prompt_reuse` false: no cut, and the last token is a step of its own.
-                    const whole = try model.run(talk.turn2, .{ .cold = true, .keep = false }, .{ .max_tokens = 32, .state = &states[2] });
+                    const warm = try model.run(talk.turn2, .{ .history_len = history + 259 }, .{ .max_tokens = 32, .state = &states[0] });
+                    const cold = try model.run(talk.turn2, .{ .cold = true, .keep = false }, .{ .max_tokens = 32, .state = &states[1] });
                     for (&states) |*s| if (s.failed) |err| return err;
-                    try testing.expectEqual([_]u32{ history, 0, 0 }, [_]u32{ warm.cached, split.cached, whole.cached });
+                    try testing.expectEqual([_]u32{ keptAt(history), 0 }, [_]u32{ warm.cached, cold.cached });
 
-                    const same_cut = try states[0].differences(&states[1], "resumed, cold with the same cuts");
-                    const no_cut = try states[0].differences(&states[2], "resumed, cold without a cut");
-                    std.debug.print("[#80 drafter] {s}, history {d}: against the same cuts {d} model and {d} drafter parts differ, 32 tokens equal {}; without a cut {d} and {d}, 32 tokens equal {}; first drafts {any} {any} {any}\n", .{
-                        @tagName(model.pack),                                history, same_cut.model,  same_cut.drafter,
-                        std.mem.eql(u32, &warm.tokens, &split.tokens),       no_cut.model, no_cut.drafter, std.mem.eql(u32, &warm.tokens, &whole.tokens),
-                        states[0].drafts[0..states[0].n_drafts], states[1].drafts[0..states[1].n_drafts], states[2].drafts[0..states[2].n_drafts],
+                    const d = try states[0].differences(&states[1]);
+                    std.debug.print("[#80 drafter] {s}, history {d}: {d} model and {d} drafter parts differ, at most {d:.6}; 32 tokens equal {}; first drafts {any} {any}\n", .{
+                        @tagName(model.pack),                          history,                                 d.model,                                 d.drafter, d.drafter_error,
+                        std.mem.eql(u32, &warm.tokens, &cold.tokens), states[0].drafts[0..states[0].n_drafts], states[1].drafts[0..states[1].n_drafts],
                     });
                     try testing.expectEqual(@as(usize, 32), warm.len);
-                    try testing.expectEqualSlices(u32, &split.tokens, &warm.tokens);
-                    try testing.expectEqual(@as(usize, 0), same_cut.model + same_cut.drafter);
-                    try testing.expect(states[0].n_drafts > 0);
-                    try testing.expectEqual(states[1].drafts, states[0].drafts);
-                    try testing.expect(warm.drafted > 0);
-                    try testing.expectEqual([_]u64{ split.drafted, split.accepted }, [_]u64{ warm.drafted, warm.accepted });
-                    // Other cuts only round differently. A wrong input of the drafter would give an error near 1.
-                    try testing.expect(no_cut.drafter_error < 0.2);
-                    // The drafter has seen every token, whatever the cuts are.
+                    try testing.expect(states[0].n_drafts > 0 and warm.drafted > 0);
+                    if (keptAt(history) % 512 == 0) {
+                        try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
+                        try testing.expectEqual(@as(usize, 0), d.model + d.drafter);
+                        try testing.expectEqual(states[1].drafts, states[0].drafts);
+                        try testing.expectEqual([_]u64{ cold.drafted, cold.accepted }, [_]u64{ warm.drafted, warm.accepted });
+                    }
+                    // Other steps only round differently. A wrong input of the drafter would give an error near 1.
+                    try testing.expect(d.drafter_error < 0.2);
+                    // The drafter has seen every token.
                     for (&states) |*s| {
                         try testing.expectEqual(states[0].cursor, s.cursor);
                         try testing.expectEqual(s.kv_pos, s.cursor.last_pos + 1);
@@ -598,18 +785,18 @@ fn copiedBuffers(a: std.mem.Allocator, sl: *const exec.SlotGpuState, ds: *const 
     return out.items;
 }
 
-/// The whole copy, as `captureTurn` makes it, but it waits for the GPU.
-fn captureNow(ctx: *qs.Context, turn: *TurnState, handle: u64, sl: *const exec.SlotGpuState, ds: *const drafter_dflash2.DFlash2SlotState) !void {
-    try turn.begin(sl, ds);
+/// The whole copy as a step makes it that starts there.
+fn captureNow(ctx: *qs.Context, turn: *TurnState, sl: *const exec.SlotGpuState, ds: *const drafter_dflash2.DFlash2SlotState) !void {
+    try turn.copyBefore(sl);
     var cb = try ctx.beginCommandBuffer(false);
     errdefer cb.release();
     var enc = try cb.beginComputeConcurrent();
     errdefer enc.end();
-    try turn.encodeGdn(ctx.dev, &ctx.pipelines, &enc, sl);
-    if (turn.df2 != null) try turn.encodeRings(ctx.dev, &ctx.pipelines, &enc, ds);
+    try qwen4.routes.forward_dataflow.encodeGdnStateTap(ctx.dev, &ctx.pipelines, &enc, sl, turn.tap(0));
+    try turn.encodeRings(ctx.dev, &ctx.pipelines, &enc, ds);
     enc.end();
     _ = try cb.commitAndWait();
-    turn.handle = handle;
+    turn.setRings(ds);
 }
 
 test "#80: the copy holds every buffer and length of a slot" {
@@ -692,8 +879,7 @@ test "#80: the copy holds every buffer and length of a slot" {
         fillRandom(r, t);
         w.* = try a.dupe(u8, t.hostSlice(u8).?);
     }
-    try captureNow(&ctx, &turn, 9, sl, ds);
-    try testing.expectEqual(@as(u64, 9), turn.handle);
+    try captureNow(&ctx, &turn, sl, ds);
 
     // The rest of the turn changes everything.
     for (sl.gdn_states, sl.gdn_states_alt.?) |x, y| {
@@ -732,8 +918,8 @@ test "#80: the copy holds every buffer and length of a slot" {
 
     // Drafters that have not seen all tokens are not copied, and start empty after `restore`.
     ms.last_pos = 21;
-    ds.ctx_len = 15;
-    try captureNow(&ctx, &turn, 10, sl, ds);
+    ds.ctx_len = 0;
+    try captureNow(&ctx, &turn, sl, ds);
     try turn.restore(sl, ds);
     try testing.expect(!ms.has_last_stream);
     try testing.expectEqual(@as(u32, 0), ds.ctx_len);
@@ -842,7 +1028,7 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
             try testing.expect(guest.slot != first.slot);
             _ = try on.prefill(a, guest, other.turn1);
             const second = try on.begin(talk.turn2, hint);
-            try testing.expectEqual(Slots.Turn{ .slot = first.slot, .cached = H }, second);
+            try testing.expectEqual(Slots.Turn{ .slot = first.slot, .cached = 512 }, second);
             // The logits, not only the tokens, are the same.
             try testing.expectEqualSlices(u8, want, try on.prefill(a, second, talk.turn2));
             on.end(guest, true);
@@ -850,7 +1036,7 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
 
             // A turn that failed is not kept, even if the caller asks for it.
             const failed = try on.begin(talk.turn2, hint);
-            try testing.expectEqual(@as(u32, H), failed.cached);
+            try testing.expectEqual(@as(u32, 512), failed.cached);
             try qwen4.vtable.poisonSlotForTest(on.handle, @intCast(failed.slot));
             on.end(failed, true);
             const after = try on.begin(talk.turn2, hint);
@@ -866,7 +1052,7 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
             on.end(x, true);
             on.end(y, true);
             const y2 = try on.begin(other.turn2, hint);
-            try testing.expectEqual(Slots.Turn{ .slot = y.slot, .cached = H }, y2);
+            try testing.expectEqual(Slots.Turn{ .slot = y.slot, .cached = 512 }, y2);
             on.end(y2, false);
 
             // A kept slot loses its copy to a turn in the other slot. The next conversation there starts from zero.
@@ -909,7 +1095,7 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
             on.end(missed, false);
         }
 
-        const off_options = if (pack == .oq4e) "{\"route\":\"oq4e\",\"prompt_reuse\":false}" else "{\"route\":\"hint8\",\"draft_model\":\"\",\"prompt_reuse\":false}";
+        const off_options = if (pack == .oq4e) "{\"route\":\"oq4e\",\"prefill_chunk\":512,\"prompt_reuse\":false}" else "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512,\"prompt_reuse\":false}";
         var off = try Slots.open(a, model_dir, config, off_options, 2);
         defer off.vt.close.?(off.handle);
         try testing.expect(!off.info.hasPrefixCache());
@@ -924,17 +1110,56 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
     }
 }
 
-/// The bytes of the DFlash2 rings, then head, length and first position.
-fn ringBytes(a: std.mem.Allocator, k: []const qs.Tensor, v: []const qs.Tensor, cursor: [3]u32) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for ([_][]const qs.Tensor{ k, v }) |rings| {
-        for (rings) |t| try out.appendSlice(a, t.hostSlice(u8).?);
-    }
-    try out.appendSlice(a, std.mem.asBytes(&cursor));
-    return out.items;
-}
+/// The rows of DFlash2 rings for the tokens `first..first + n`. Where a row lies in the ring does not matter.
+const Rings = struct {
+    first: u32,
+    n: u32,
+    /// All tensors and heads of the first token, then of the second one.
+    bytes: []const u8,
 
-test "#80: the DFlash2 rings are the same, copied after the first token or at once, resumed or cold" {
+    fn init(a: std.mem.Allocator, k: []const qs.Tensor, v: []const qs.Tensor, head: u32, n: u32, first: u32) !Rings {
+        var out: std.ArrayList(u8) = .empty;
+        for (0..n) |i| for ([_][]const qs.Tensor{ k, v }) |rings| for (rings) |t| {
+            const all = t.hostSlice(u8).?;
+            const heads: usize = @intCast(t.shape[0]);
+            const cap: usize = @intCast(t.shape[1]);
+            const row = all.len / heads / cap;
+            for (0..heads) |h| try out.appendSlice(a, all[(h * cap + (head + i) % cap) * row ..][0..row]);
+        };
+        return .{ .first = first, .n = n, .bytes = out.items };
+    }
+
+    fn afterFirstRound(on: *Slots, a: std.mem.Allocator, prompt: []const u32, hint: qwen4.vtable.CacheHint, cached: u32, keep: bool) !Rings {
+        const ds = &qwen4.vtable.executorForTest(on.handle).dflash2_slots[0];
+        const turn = try on.begin(prompt, hint);
+        try testing.expectEqual(cached, turn.cached);
+        _ = try on.prefill(a, turn, prompt);
+        var drafts: [7]u32 = undefined;
+        var checked: [8]u32 = undefined;
+        var n: u32 = 0;
+        try testing.expect(qwen4.vtable.runGreedySpeculativeRound(on.handle, @intCast(turn.slot), 5, 4, &drafts, &checked, &n).isOk());
+        try testing.expect(n > 0 and ds.pending_append_rows == 0);
+        const rings: Rings = try .init(a, ds.k_rings, ds.v_rings, ds.head, ds.ctx_len, ds.base_pos);
+        on.end(turn, keep);
+        return rings;
+    }
+
+    /// Both have `n` tokens in common, with the same bits.
+    fn expectSame(self: *const Rings, other: *const Rings, n: u32) !void {
+        const from = @max(self.first, other.first);
+        try testing.expectEqual(n, @min(self.first + self.n, other.first + other.n) - from);
+        const row = self.bytes.len / self.n;
+        const x = self.bytes[(from - self.first) * row ..][0 .. n * row];
+        const y = other.bytes[(from - other.first) * row ..][0 .. n * row];
+        for (0..n) |i| {
+            if (std.mem.eql(u8, x[i * row ..][0..row], y[i * row ..][0..row])) continue;
+            std.debug.print("[#80 rings] token {d} differs, first of {d}..{d}\n", .{ from + i, from, from + n });
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+test "#80: the DFlash2 rings are the same with and without a copy, and resumed or cold" {
     // A wrong ring gives bad drafts, not wrong tokens, so the other tests cannot see it.
     const io = std.Io.Threaded.global_single_threaded.io();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
@@ -952,48 +1177,41 @@ test "#80: the DFlash2 rings are the same, copied after the first token or at on
     defer tmp.cleanup();
     const config = try Pack.write(.hint8_dflash2, a, io, tmp.dir);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    // One step for the whole history, as with a real pack.
-    var on = try Slots.open(a, model_dir, config, "{\"route\":\"hint8\",\"draft_model\":\"drafter\",\"prefill_chunk\":4096}", 1);
+    var on = try Slots.open(a, model_dir, config, Pack.options(.hint8_dflash2), 1);
     defer on.vt.close.?(on.handle);
-    const ex = qwen4.vtable.executorForTest(on.handle);
-    const ds = &ex.dflash2_slots[0];
+    const ds = &qwen4.vtable.executorForTest(on.handle).dflash2_slots[0];
 
-    const H = 2500;
+    // The copy is at a chunk border, so a resumed turn has the bits of a cold one.
+    const H = 2650;
+    const at = keptAt(H);
+    const no_copy: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
     const cold: qwen4.vtable.CacheHint = .{ .cold = true, .history_len = H };
     const short = try Conversation.init(a, H, 3);
-    const long = try Conversation.init(a, H, exec.TURN_TAIL_MAX + 1);
-    // Every row of the rings is in use.
-    try testing.expect(ds.ring_cap <= H);
+    const long = try Conversation.init(a, H, exec.TURN_TAP_ROWS);
+    try testing.expect(ds.ring_cap <= at);
 
-    var copies: [2][]const u8 = undefined;
-    for ([_][]const u32{ short.turn1, long.turn2 }, &copies, 0..) |prompt, *copy, i| {
-        const turn = try on.begin(prompt, cold);
-        _ = try on.prefill(a, turn, prompt);
-        try testing.expectEqual(i == 0, ex.turn_rings_due != null);
-        on.end(turn, true);
-        const state = &ex.turn.?.state;
+    // The rings of the slot in the first drafting round, with and without a copy to make.
+    for ([_][]const u32{ short.turn1, long.turn2 }, [_]u32{ ds.sliding_window, 0 }) |prompt, whole_window| {
+        const plain = try Rings.afterFirstRound(&on, a, prompt, no_copy, 0, false);
+        const live = try Rings.afterFirstRound(&on, a, prompt, cold, 0, true);
+        const end: u32 = @intCast(prompt.len);
+        try testing.expectEqual([_]u32{ end, ds.sliding_window }, [_]u32{ plain.first + plain.n, plain.n });
+        try plain.expectSame(&live, plain.n);
+
+        // The copy ends at its place. A long opener leaves it a shorter window.
+        const state = &qwen4.vtable.executorForTest(on.handle).turn.?.state;
         const c = state.df2.?;
-        copy.* = try ringBytes(a, state.df2_k, state.df2_v, .{ c.head, c.ctx_len, c.base_pos });
-        try testing.expectEqual(@as(u32, H), c.base_pos + c.ctx_len);
-    }
-    try testing.expectEqualSlices(u8, copies[1], copies[0]);
+        const copy = try Rings.init(a, state.df2_k, state.df2_v, c.head, c.ctx_len, c.base_pos);
+        try testing.expectEqual(at, copy.first + copy.n);
+        if (whole_window > 0) try testing.expectEqual(whole_window, copy.n);
+        try copy.expectSame(&plain, at - plain.first);
 
-    // The rings of the slot in the first drafting round of turn 2.
-    var live: [2][]const u8 = undefined;
-    for ([_]qwen4.vtable.CacheHint{ .{ .history_len = H }, cold }, &live, 0..) |hint, *rings, i| {
-        const turn = try on.begin(short.turn2, hint);
-        try testing.expectEqual(@as(u32, if (i == 0) H else 0), turn.cached);
-        _ = try on.prefill(a, turn, short.turn2);
-        var drafts: [7]u32 = undefined;
-        var checked: [8]u32 = undefined;
-        var n: u32 = 0;
-        try testing.expect(qwen4.vtable.runGreedySpeculativeRound(on.handle, @intCast(turn.slot), 5, 4, &drafts, &checked, &n).isOk());
-        try testing.expect(n > 0 and ds.pending_append_rows == 0);
-        try testing.expectEqual(@as(u32, @intCast(short.turn2.len)), ds.absLen());
-        rings.* = try ringBytes(a, ds.k_rings, ds.v_rings, .{ ds.head, ds.ctx_len, ds.base_pos });
-        on.end(turn, false);
+        const warm = try Rings.afterFirstRound(&on, a, short.turn2, .{ .history_len = H }, at, false);
+        const again = try Rings.afterFirstRound(&on, a, short.turn2, no_copy, 0, false);
+        try testing.expectEqual(@as(u32, @intCast(short.turn2.len)), warm.first + warm.n);
+        try again.expectSame(&warm, warm.n);
+        if (whole_window > 0) try testing.expectEqual(again.n, warm.n);
     }
-    try testing.expectEqualSlices(u8, live[1], live[0]);
 }
 
 test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn is right" {
@@ -1022,7 +1240,7 @@ test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn
             const freed = trim(model.handle, 0);
             try testing.expect(freed > H * @sizeOf(u32));
             try testing.expectEqual(@as(u64, 0), trim(model.handle, 0));
-            for ([_]u32{ 0, H }) |cached| {
+            for ([_]u32{ 0, keptAt(H) }) |cached| {
                 const next = try model.ask(talk.turn2, hint);
                 try testing.expectEqual(cached, next.cached);
                 try testing.expectEqualSlices(u32, &cold.tokens, &next.tokens);
@@ -1084,9 +1302,8 @@ test "#80: a turn that ends with plain steps pending on the GPU is kept, and the
                     try testing.expect(qwen4.vtable.finishPlainGreedyStep(on.handle, 0, &token).isOk());
                 }
                 try testing.expectEqual(@as(usize, c.submitted - c.finished), ex.pending_plain_len);
-                // The slot changes under a pending step, so nothing is copied from or to it.
+                // The slot changes under a pending step, so nothing is copied to it.
                 const kept = ex.turn.?.state.handle;
-                try testing.expectError(error.PlainPipeInFlight, ex.captureTurn(0, kept + 1, 3));
                 try testing.expectError(error.PlainPipeInFlight, ex.restoreTurn(0, kept));
 
                 on.end(first, true);
@@ -1094,7 +1311,7 @@ test "#80: a turn that ends with plain steps pending on the GPU is kept, and the
                 try testing.expect(!state.dirty and !state.plain_pipe_discarded and state.kv_pos == 0);
 
                 const next = try on.begin(talk.turn2, if (same_chat) .{ .history_len = H } else cold);
-                try testing.expectEqual(@as(u32, if (same_chat) H else 0), next.cached);
+                try testing.expectEqual(@as(u32, if (same_chat) keptAt(H) else 0), next.cached);
                 try testing.expectEqualSlices(u8, want, try on.prefill(a, next, talk.turn2));
                 on.end(next, false);
             }
@@ -1112,7 +1329,7 @@ test "#80: a plain answer that the host stops is kept, although its next step is
             try testing.expectEqual(abi.Reason.stop, stopped.reason);
             const discarded = abi.lastPlainDiscardedStepsForTest(model.handle);
             const warm = try model.run(talk.turn2, .{ .history_len = H }, .{ .no_drafts = true });
-            try testing.expectEqual(@as(u32, H), warm.cached);
+            try testing.expectEqual(keptAt(H), warm.cached);
             try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
             // Without a discarded step this would test nothing. With PLE rows from disk no step runs ahead.
             try testing.expectEqual(model.pack != .oq4e_ple_cached, discarded > 0);
@@ -1123,7 +1340,7 @@ test "#80: a plain answer that the host stops is kept, although its next step is
 test "#80: turns with and without drafting can follow each other" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
-            for ([_]u32{ 33, 601 }) |history| {
+            for ([_]u32{ 601, 1150 }) |history| {
                 const talk = try Conversation.init(a, history, 1);
                 const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = history });
                 for ([_]bool{ false, true }) |first_plain| {
@@ -1131,7 +1348,7 @@ test "#80: turns with and without drafting can follow each other" {
                         errdefer std.debug.print("history {d}, plain {} then {}\n", .{ history, first_plain, second_plain });
                         _ = try model.run(talk.turn1, .{ .cold = true, .history_len = history }, .{ .no_drafts = first_plain });
                         const warm = try model.run(talk.turn2, .{ .history_len = history }, .{ .no_drafts = second_plain });
-                        try testing.expectEqual(history, warm.cached);
+                        try testing.expectEqual(keptAt(history), warm.cached);
                         try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
                     }
                 }
@@ -1148,12 +1365,12 @@ test "#80: nothing is reused when the prompt or the hint does not allow it" {
             const edited = try a.dupe(u32, talk.turn2);
             edited[5] ^= 1;
             const edited_last = try a.dupe(u32, talk.turn2);
-            edited_last[H - 1] ^= 1;
+            edited_last[comptime keptAt(H) - 1] ^= 1;
             const keep: qwen4.vtable.CacheHint = .{ .cold = true, .keep = true, .history_len = H };
             const cases = [_]struct { name: []const u8, first: qwen4.vtable.CacheHint, prompt: []const u32, second: qwen4.vtable.CacheHint }{
                 .{ .name = "an early message changed", .first = keep, .prompt = edited, .second = .{ .history_len = H } },
                 .{ .name = "the last kept token changed", .first = keep, .prompt = edited_last, .second = .{ .history_len = H } },
-                .{ .name = "the prompt is only the history", .first = keep, .prompt = talk.turn2[0..H], .second = .{} },
+                .{ .name = "too few tokens after the copy", .first = keep, .prompt = talk.turn2[0 .. keptAt(H) + 64], .second = .{} },
                 .{ .name = "the prompt is shorter", .first = keep, .prompt = talk.turn2[0 .. H - 100], .second = .{} },
                 .{ .name = "turn 2 asks for a cold start", .first = keep, .prompt = talk.turn2, .second = .{ .cold = true, .history_len = H } },
                 .{ .name = "turn 1 was not to be kept", .first = .{ .cold = true, .keep = false, .history_len = H }, .prompt = talk.turn2, .second = .{ .history_len = H } },

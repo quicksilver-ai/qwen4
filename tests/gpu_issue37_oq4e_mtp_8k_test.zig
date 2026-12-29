@@ -1331,6 +1331,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                     h_stream,
                     toks,
                     0,
+                    null,
                 );
                 // Must NOT have mutated `st` prior to `commitAndWait` + `applyCursorState` (#67 item 3).
                 try std.testing.expectEqual(before, st.cursorState());

@@ -5,8 +5,9 @@
 //! The KV caches and the pooled QSA keys are only appended to, so they stay in the slot, and the copy
 //! holds their lengths. `TurnSnapshot` decides when the copy may be used.
 //!
-//! A first turn must not get slower, so the first token does not wait for the copy. The CPU copies less
-//! than 1 MB (`begin`). The GPU copies the rest between two steps (`encodeGdn`, `encodeRings`).
+//! The prompt runs in the same steps, with the same bits, as without the copy. The step that contains
+//! `copyPoint` writes the state there as well (`forward_dataflow.StateTap`). The DFlash2 rings follow after
+//! the first token (`encodeRings`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -14,12 +15,41 @@ const qs = @import("quicksilver");
 const qs_ops = @import("quickgroup_ops_host");
 const metal_executor = @import("metal_executor.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
+const spec_decode = @import("shared/spec_decode.zig");
+const route = @import("route.zig");
+const StateTap = @import("routes/forward_dataflow.zig").StateTap;
 
 const ExecutorError = metal_executor.ExecutorError;
 const SlotGpuState = metal_executor.SlotGpuState;
 const SlotStateSpec = metal_executor.SlotStateSpec;
 const StateArenaSink = metal_executor.StateArenaSink;
 const DFlash2SlotState = drafter_dflash2.DFlash2SlotState;
+
+/// The fewest tokens that the next turn reads in its first step. With fewer, the step would use the slower
+/// kernels for a few rows, which the same prompt without reuse does not.
+pub const MIN_NEW_ROWS: u32 = StateTap.BLOCK;
+
+/// The prompt step that contains the copy.
+pub const CopyPoint = struct {
+    start: u32,
+    end: u32,
+    /// `start`: the state before the step.
+    at: u32,
+};
+
+/// Where a prompt that is read from `start` on copies its state: the last place that the next turn can start
+/// from, at least `MIN_NEW_ROWS` before the end of the shared `history` and before the end of the step. Null if
+/// that is not after `start`. The steps end at multiples of `chunk`, and the last token is a step of its own.
+pub fn copyPoint(start: u32, prompt_len: u32, history: u32, chunk: u32) ?CopyPoint {
+    const limit = history -| MIN_NEW_ROWS;
+    if (limit <= start or history >= prompt_len) return null;
+    const step_start = @max(start, limit - limit % chunk);
+    const step_end = @min(@as(u64, limit) + route.rowsInChunk(limit, chunk), prompt_len - 1);
+    const rows = @min(limit, step_end -| StateTap.BLOCK) -| step_start;
+    const at: u32 = @intCast(step_start + rows / StateTap.BLOCK * StateTap.BLOCK);
+    if (at <= start) return null;
+    return .{ .start = step_start, .end = @intCast(step_end), .at = at };
+}
 
 pub const TurnState = struct {
     gdn: []qs.Tensor,
@@ -42,16 +72,9 @@ pub const TurnState = struct {
     ple_prev_valid: bool = false,
     /// Null if the drafter had not seen all tokens before `kv_pos`, for example without drafting.
     df2: ?Df2Cursor = null,
-    mtp: ?MtpCursor = null,
+    mtp: ?spec_decode.MtpCursorState = null,
 
     const Df2Cursor = struct { head: u32, ctx_len: u32, base_pos: u32 };
-    const MtpCursor = struct {
-        qsa_nb_cached: u32,
-        qsa_tail_len: u32,
-        head_pos_base: i32,
-        head_seq_offset: u32,
-        last_pos: u32,
-    };
 
     /// The arena bytes of `init`, from the same code.
     pub fn planBytes(allocator: Allocator, spec: SlotStateSpec) ExecutorError!u64 {
@@ -118,10 +141,20 @@ pub const TurnState = struct {
         self.* = undefined;
     }
 
-    /// Copies the small parts and all lengths. `df2` is the DFlash2 state of the same slot. The caller
-    /// then has the GPU copy the rest, and sets `handle`: until then the copy is a mix of two turns.
-    pub fn begin(self: *TurnState, sl: *const SlotGpuState, df2: ?*const DFlash2SlotState) error{InvalidShape}!void {
-        self.handle = 0;
+    /// The buffers for a step that writes the state after its first `row` rows.
+    pub fn tap(self: *const TurnState, row: u32) StateTap {
+        return .{
+            .row = row,
+            .gdn = self.gdn,
+            .gdn_conv = self.gdn_conv,
+            .ple_conv = self.ple_conv,
+            .mtp_last_stream = self.mtp_last_stream,
+            .mtp_tail = self.mtp_tail,
+        };
+    }
+
+    /// For a tap at row 0, before the step: copies the small parts and all lengths. The step copies the rest.
+    pub fn copyBefore(self: *TurnState, sl: *const SlotGpuState) error{InvalidShape}!void {
         for (self.qsa_tails, sl.qsa_k_raw_tails) |dst, src| try copy(dst, src);
         @memcpy(self.qsa_tail_lens, sl.qsa_k_tail_lens);
         @memcpy(self.qsa_nb, sl.qsa_nb_cached);
@@ -132,31 +165,27 @@ pub const TurnState = struct {
         self.ple_prev_valid = sl.ple_prev_valid;
         self.kv_pos = sl.kv_pos;
 
-        self.df2 = null;
-        if (df2) |ds| if (self.df2_k.len > 0 and ds.pending_append_rows == 0 and ds.absLen() == sl.kv_pos) self.setRings(ds);
         self.mtp = null;
-        if (sl.mtp) |ms| if (self.mtp_last_stream != null and ms.has_last_stream and ms.last_pos + 1 == sl.kv_pos) {
+        if (sl.mtp) |*ms| if (self.mtp_last_stream != null and ms.has_last_stream and ms.last_pos + 1 == sl.kv_pos) {
             try copy(self.mtp_last_stream.?, ms.last_stream);
             try copy(self.mtp_tail.?, ms.qsa_k_raw_tail);
-            self.mtp = .{
-                .qsa_nb_cached = ms.qsa_nb_cached,
-                .qsa_tail_len = ms.qsa_tail_len,
-                .head_pos_base = ms.head_pos_base,
-                .head_seq_offset = ms.head_seq_offset,
-                .last_pos = ms.last_pos,
-            };
+            self.mtp = ms.cursorState();
+            self.mtp.?.draft_k0_valid = false;
         };
     }
 
-    /// Copies the GDN state and its conv history. The next step may write to the slot's buffers, so this
-    /// must be submitted before it.
-    pub fn encodeGdn(self: *const TurnState, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sl: *const SlotGpuState) qs.Error!void {
-        for (self.gdn, self.gdn_conv, 0..) |state, conv, gi| {
-            const alt = sl.gdnBufIdx(gi) == 1;
-            if (alt and (sl.gdn_states_alt == null or sl.gdn_conv_states_alt == null)) return error.InvalidShape;
-            try qs_ops.ops.copyStrided(dev, cache, enc, if (alt) sl.gdn_states_alt.?[gi].raw else sl.gdn_states[gi].raw, state);
-            try qs_ops.ops.copyStrided(dev, cache, enc, if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi], conv);
-        }
+    /// For a tap inside a step, after the step: the lengths at token `at`, where no block of QSA keys is open.
+    /// `prev_toks`: the last tokens before `at`.
+    pub fn setLengthsInside(self: *TurnState, sl: *const SlotGpuState, at: u32, keys_per_block: u32, prev_toks: [8]u32, mtp: ?spec_decode.MtpCursorState) void {
+        const blocks = at / keys_per_block;
+        @memset(self.qsa_tail_lens, 0);
+        @memset(self.qsa_nb, blocks);
+        for (self.qsa_q_len, sl.qsa_k_pool_q_len) |*dst, now| dst.* = @min(now, blocks);
+        self.ple_conv_valid = sl.ple_conv_valid;
+        self.ple_prev_valid = sl.ple_prev_valid;
+        self.ple_prev_toks = prev_toks;
+        self.mtp = mtp;
+        self.kv_pos = at;
     }
 
     /// Copies the DFlash2 rings. `setRings` says which rows of them are valid.
@@ -207,12 +236,7 @@ pub const TurnState = struct {
             if (self.mtp) |c| {
                 try copy(ms.last_stream, self.mtp_last_stream.?);
                 try copy(ms.qsa_k_raw_tail, self.mtp_tail.?);
-                ms.qsa_nb_cached = c.qsa_nb_cached;
-                ms.qsa_tail_len = c.qsa_tail_len;
-                ms.head_pos_base = c.head_pos_base;
-                ms.head_seq_offset = c.head_seq_offset;
-                ms.last_pos = c.last_pos;
-                ms.has_last_stream = true;
+                ms.applyCursorState(c);
             }
         }
         sl.kv_pos = self.kv_pos;
@@ -225,3 +249,33 @@ pub const TurnState = struct {
         @memcpy(to, from);
     }
 };
+
+test "turn_state: copyPoint leaves a block before the end of the history and of the step" {
+    const expect = std.testing.expectEqualDeep;
+    // The 16K cell in one step: 17,721 tokens of history and an opener of 4.
+    try expect(@as(?CopyPoint, .{ .start = 0, .end = 17724, .at = 17600 }), copyPoint(0, 17725, 17721, 18432));
+    // The same with chunks of 512: inside the step 17408..17724.
+    try expect(@as(?CopyPoint, .{ .start = 17408, .end = 17724, .at = 17600 }), copyPoint(0, 17725, 17721, 512));
+    // Too close to the start.
+    try expect(@as(?CopyPoint, null), copyPoint(0, 200, 127, 512));
+    try expect(@as(?CopyPoint, .{ .start = 0, .end = 199, .at = 64 }), copyPoint(0, 200, 128, 512));
+    try expect(@as(?CopyPoint, null), copyPoint(576, 700, 690, 512));
+    // The history ends just after a border: the step before it has the copy, or the border itself.
+    try expect(@as(?CopyPoint, .{ .start = 0, .end = 512, .at = 448 }), copyPoint(0, 600, 570, 512));
+    try expect(@as(?CopyPoint, .{ .start = 512, .end = 599, .at = 512 }), copyPoint(0, 600, 590, 512));
+    // A resumed turn: its first step ends at the border of a cold one.
+    try expect(@as(?CopyPoint, .{ .start = 512, .end = 899, .at = 832 }), copyPoint(448, 900, 896, 512));
+
+    for ([_]u32{ 1, 100, 512, 4096 }) |chunk| for ([_]u32{ 0, 64, 448, 500 }) |start| {
+        for (start + 1..1400) |history_usize| for ([_]u32{ 1, 4, 65, 200 }) |opener| {
+            const history: u32 = @intCast(history_usize);
+            const p = copyPoint(start, history + opener, history, chunk) orelse continue;
+            try std.testing.expect(p.at > start and p.at + MIN_NEW_ROWS <= history);
+            try std.testing.expect(p.start >= start and p.start <= p.at and p.at < p.end and p.end < history + opener);
+            try std.testing.expect(p.start == start or p.start % chunk == 0);
+            try std.testing.expect(p.end % chunk == 0 or p.end == history + opener - 1);
+            try std.testing.expect(p.end - p.start <= chunk);
+            if (p.at > p.start) try std.testing.expect((p.at - p.start) % StateTap.BLOCK == 0 and p.at + StateTap.BLOCK <= p.end);
+        };
+    };
+}
