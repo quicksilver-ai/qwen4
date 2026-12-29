@@ -3659,7 +3659,7 @@ pub const CudaExecutor = struct {
             const n_rows: i32 = N_VOCAB;
             const ld: i32 = N_VOCAB;
             const null_p: u64 = 0;
-            const k_list_cap: u32 = 2048;
+            const k_list_cap: u32 = 1024; // i8p_head.cu: kListCap = 1024 (__shared__ uint32_t list[1024])
             const n_vocab_u32: u32 = @intCast(N_VOCAB);
             var rows_grid: u32 = self.sm_count * 4;
             if (@as(u64, rows_grid) * k_list_cap < n_vocab_u32) rows_grid = (n_vocab_u32 + k_list_cap - 1) / k_list_cap;
@@ -5308,7 +5308,7 @@ pub const CudaExecutor = struct {
             const n_rows: i32 = N_VOCAB;
             const ld: i32 = N_VOCAB;
             const null_p: u64 = 0;
-            const k_list_cap: u32 = 2048;
+            const k_list_cap: u32 = 1024; // i8p_head.cu: kListCap = 1024 (__shared__ uint32_t list[1024])
             const n_vocab_u32: u32 = @intCast(N_VOCAB);
             var rows_grid: u32 = self.sm_count * 4;
             if (@as(u64, rows_grid) * k_list_cap < n_vocab_u32) rows_grid = (n_vocab_u32 + k_list_cap - 1) / k_list_cap;
