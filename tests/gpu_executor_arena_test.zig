@@ -32,8 +32,8 @@ test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HIN
         .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 1,
-        .ple_conv_kernel = 6,
-        .ple = .{ .ngram_size = 5, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
+        .ple_conv_kernel = 4,
+        .ple = .{ .ngram_size = 3, .heads_per_ngram = 8, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
         .num_experts = 256,
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
@@ -59,14 +59,14 @@ test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HIN
         .qsa_hd = 128,
         .qsa_blk_sz = 4,
         .has_ple_layer = true,
-        .ple_state_len = 25,
+        .ple_state_len = 9,
         .ple_c_tot = 8192,
         .vocab_size = cfg.vocab_size,
     };
     const planned_st = try metal_executor.planStateArenaBytes(alloc, state_spec);
     var arm_b_caps = forward_dataflow.FastWeightCaps.all_fast;
     arm_b_caps.transient_hint4l_unpack = true;
-    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, arm_b_caps);
+    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 4, true, 16, arm_b_caps);
 
     var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
     defer ctx.deinit();
@@ -98,10 +98,10 @@ test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HIN
             .gdn_dk = 128,
             .sh_inter = 512,
             .ple_emb_dim = 2048,
-            .ple_k_size = 6,
+            .ple_k_size = 4,
             .has_ple = true,
             .ple_n_heads = 16,
-            .ple_ngram_size = 6,
+            .ple_ngram_size = 3,
             .emit_logits = true,
             .fast_caps = arm_b_caps,
         });

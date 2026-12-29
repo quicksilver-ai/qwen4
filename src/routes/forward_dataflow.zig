@@ -26,6 +26,7 @@ const qwen4_model = @import("qwen4_model");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const model_weights = @import("../shared/model_weights.zig");
+const served_model = @import("../shared/served_model.zig");
 const linear_dispatch = @import("../shared/linear_dispatch.zig");
 const fc_dispatch = @import("../shared/fc_dispatch.zig");
 const quickweights = @import("../shared/quickweights.zig");
@@ -83,6 +84,8 @@ pub const DataflowError = qs.Error ||
         PleRowsMissing,
         PromptLogitsSinkFailed,
         UnsupportedLmHeadOutputMode,
+        /// A value of the model that no kernel serves (`served_model`). The open refuses it with its name.
+        ModelValueNotServed,
     };
 
 pub const VerifyRefusalKind = enum {
@@ -92,6 +95,7 @@ pub const VerifyRefusalKind = enum {
     unsupported_gdn_geometry,
     missing_gdn_scales,
     unsupported_full_attn_geometry,
+    model_value_not_served,
     unsupported_context_window,
     layer_gdn_not_verify_ready,
     layer_full_attn_not_verify_ready,
@@ -119,13 +123,10 @@ pub const VerifyCheck = union(enum) {
 };
 
 fn layerGdnGeometryMatches(cfg: config.Config, g: *const model_weights.GdnTensorBlock) bool {
-    const gdn_hv: i32 = linearOutDim(g.in_proj_a);
-    if (gdn_hv != 32) return false;
-    const z_dim: i32 = linearOutDim(g.in_proj_z);
-    if (z_dim != 32 * 128) return false;
-    const qkv_dim: i32 = linearOutDim(g.in_proj_qkv);
-    if (qkv_dim != (2 * 16 + 32) * 128) return false;
-    return cfg.hidden_size == 2048;
+    return linearOutDim(g.in_proj_a) == served_model.GDN_VALUE_HEADS and
+        linearOutDim(g.in_proj_z) == served_model.GDN_GATE_DIM and
+        linearOutDim(g.in_proj_qkv) == served_model.GDN_QKV_DIM and
+        cfg.hidden_size == served_model.HIDDEN;
 }
 
 pub fn layerSupportsVerifyGdn(
@@ -147,22 +148,13 @@ pub fn layerSupportsVerifyGdn(
         @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
 }
 
-pub const VERIFY_SERVED_QSA_BUDGET: u32 = turbonax_qsa.graphs.PREFILL_TOPK_CAP * turbonax_qsa.verify_tree_sdpa.RATIO_SERVED;
-
 pub fn layerSupportsVerifyFullAttn(
     active_route: route.ActiveRoute,
     cfg: config.Config,
     f: *const model_weights.FullAttnTensorBlock,
 ) bool {
     return active_route == .hint8 and
-        cfg.num_attention_heads == 16 and
-        cfg.num_key_value_heads == 2 and
-        cfg.head_dim == 256 and
-        cfg.rotaryDims() == 64 and
-        cfg.qsa.n_heads == 4 and
-        cfg.qsa.head_dim == 128 and
-        cfg.qsa.compress_ratio == 4 and
-        cfg.qsa.budget == VERIFY_SERVED_QSA_BUDGET and
+        served_model.firstUnserved(&cfg) == null and
         f.joined_qkvi != null and
         f.o_proj == .hint8;
 }
@@ -182,11 +174,7 @@ fn layerFitsOq4eGdn(cfg: config.Config, g: *const model_weights.GdnTensorBlock) 
 
 /// Whether the fused oQ4e full attention kernels take the weights of this layer.
 fn layerFitsOq4eFullAttn(cfg: config.Config, f: *const model_weights.FullAttnTensorBlock) bool {
-    return cfg.hidden_size == 2048 and
-        cfg.num_attention_heads == turbonax_qsa.oq4e_attn_decode.HQ and
-        cfg.num_key_value_heads == turbonax_qsa.oq4e_attn_decode.KH and
-        cfg.head_dim == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
-        cfg.rotaryDims() == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
+    return served_model.firstUnserved(&cfg) == null and
         model_weights.isAffineQ8G64(f.q_proj) and
         model_weights.isAffineQ8G64(f.k_proj) and
         model_weights.isAffineQ8G64(f.v_proj) and
@@ -207,10 +195,6 @@ pub fn layerSupportsVerifyFullAttnOq4e(
     f: *const model_weights.FullAttnTensorBlock,
 ) bool {
     return layerFitsOq4eFullAttn(cfg, f) and
-        cfg.qsa.n_heads == 4 and
-        cfg.qsa.head_dim == 128 and
-        cfg.qsa.compress_ratio == 4 and
-        cfg.qsa.budget == VERIFY_SERVED_QSA_BUDGET and
         f.q_norm_f32 != null and
         f.k_norm_f32 != null and
         weights.attn_rope_inv_freq_f32 != null;
@@ -219,6 +203,15 @@ pub fn layerSupportsVerifyFullAttnOq4e(
 /// The pack for which `step_kernels` chooses the kernels (delegates to `DecoderProfile.resolve`).
 pub fn kernelPack(active_route: route.ActiveRoute, weights: *const model_weights.LoadedQwen4Weights) step_kernels.Pack {
     return DecoderProfile.resolve(active_route, .{}, weights).stepKernelPack() orelse .hint8;
+}
+
+/// The open refuses such a config before it asks for the drafter, so only a direct call gets this.
+fn unservedValue(cfg: config.Config) ?VerifyRefusal {
+    const unserved = served_model.firstUnserved(&cfg) orelse return null;
+    return .{ .kind = .model_value_not_served, .detail = switch (unserved) {
+        .value => |v| v.row.name,
+        .rope_type => "rope_type",
+    } };
 }
 
 /// oQ4e-specific verify readiness check (isolated from HINT8 `verifyReady`).
@@ -234,12 +227,7 @@ pub fn verifyReadyOq4e(
     if (weights.layers.len == 0) {
         return .{ .unsupported = .{ .kind = .missing_layers, .detail = "no layers loaded" } };
     }
-    if (cfg.hidden_size != 2048 or cfg.num_attention_heads != 16 or cfg.num_key_value_heads != 2 or
-        cfg.head_dim != 256 or cfg.rotaryDims() != 64 or cfg.qsa.n_heads != 4 or cfg.qsa.head_dim != 128 or
-        cfg.qsa.compress_ratio != 4 or cfg.qsa.budget != VERIFY_SERVED_QSA_BUDGET)
-    {
-        return .{ .unsupported = .{ .kind = .unsupported_full_attn_geometry, .detail = "oQ4e verify requires h=2048, hq=16, hkv=2, hd=256, rope=64, qsa=4x128/4 budget=2048" } };
-    }
+    if (unservedValue(cfg)) |refusal| return .{ .unsupported = refusal };
     if (weights.attn_rope_inv_freq_f32 == null) {
         return .{ .unsupported = .{ .kind = .unsupported_full_attn_geometry, .detail = "oQ4e verify requires attn_rope_inv_freq_f32" } };
     }
@@ -304,12 +292,7 @@ pub fn verifyReady(
     if (weights.gdn_q_scale_bf16 == null or weights.gdn_k_scale_bf16 == null) {
         return .{ .unsupported = .{ .kind = .missing_gdn_scales, .detail = "missing gdn_q_scale_bf16 or gdn_k_scale_bf16" } };
     }
-    if (cfg.num_attention_heads != 16 or cfg.num_key_value_heads != 2 or cfg.head_dim != 256 or
-        cfg.rotaryDims() != 64 or cfg.qsa.n_heads != 4 or cfg.qsa.head_dim != 128 or
-        cfg.qsa.compress_ratio != 4 or cfg.qsa.budget != VERIFY_SERVED_QSA_BUDGET)
-    {
-        return .{ .unsupported = .{ .kind = .unsupported_full_attn_geometry, .detail = "full attention requires hq=16, hkv=2, hd=256, rope=64, qsa=4x128/4 budget=2048" } };
-    }
+    if (unservedValue(cfg)) |refusal| return .{ .unsupported = refusal };
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
         return .{ .unsupported = .{
             .kind = .unsupported_context_window,
@@ -1773,8 +1756,8 @@ test "forward_dataflow: every HINT prompt piece without its own GDN path splits 
 }
 
 fn hasTurbonaxQsa(cfg: config.Config) bool {
-    return cfg.num_attention_heads == 16 and
-        cfg.num_key_value_heads == 2 and
+    return cfg.num_attention_heads == served_model.HEADS and
+        cfg.num_key_value_heads == served_model.KV_HEADS and
         cfg.head_dim == turbonax_qsa.graphs.HEAD_DIM and
         cfg.qsa.n_heads == turbonax_qsa.graphs.IDX_HEADS and
         cfg.qsa.head_dim == turbonax_qsa.graphs.IDX_DIM and
@@ -2938,7 +2921,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const lm_rows: i32 = if (spec.regime == .prefill) 1 else m;
 
     const eps_ok = @as(u32, @bitCast(spec.cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
-    const has_tnx_hc = spec.active_route == .hint8 and eps_ok and spec.cfg.hc_count == 4 and spec.cfg.hidden_size == 2048 and spec.cfg.hc_lowrank == 256;
+    const hidden_ok = spec.cfg.hidden_size == served_model.HIDDEN;
+    const has_tnx_hc = spec.active_route == .hint8 and eps_ok and hidden_ok and
+        spec.cfg.hc_count == served_model.HC_COUNT and spec.cfg.hc_lowrank == served_model.HC_LOWRANK;
     const fast_hc = has_tnx_hc and spec.fast_caps.joined_hc;
     // `final_mixer` at `emit_logits` with `regime != .prefill` and `m > HC_DEC_MAX_M`
     // has `deferred != null` and `inj_out == null`, which falls back to `encodeHcWrite + encodeHcRead`.
@@ -2960,19 +2945,17 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         1;
     const need_lin_rot = spec.tokens_in_step <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM or
         (spec.active_route == .hint8 and spec.tokens_in_step < HINT4L_UNPACK_MIN_M);
+    const gdn_ok = spec.gdn_hk == served_model.GDN_KEY_HEADS and spec.gdn_hv == served_model.GDN_VALUE_HEADS and spec.gdn_dk == served_model.GDN_HEAD_DIM;
     const has_tnx_gdn_dec_1disp = spec.active_route == .hint8 and
         (turbonax_gdn.gdn_unified.isServedDecodeTl(@intCast(spec.tokens_in_step)) or
             (spec.regime == .tree_verify and
                 (turbonax_gdn.gdn_unified.isServedVerifyTl(@intCast(spec.tokens_in_step)) or
                     turbonax_gdn.gdn_unified.isServedTreeTl(@intCast(spec.tokens_in_step))))) and
-        spec.cfg.hidden_size == 2048 and
-        spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
+        hidden_ok and gdn_ok;
     const has_tnx_gdn_small_pre = spec.active_route == .hint8 and
         spec.tokens_in_step > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
-        spec.tokens_in_step < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
-        spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
-    const gdn_piece_rows: ?u32 = if (spec.active_route == .hint8 and spec.regime != .tree_verify and
-        spec.cfg.hidden_size == 2048 and spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128)
+        spec.tokens_in_step < turbonax_gdn.wy_prep.MIN_SEQ_LEN and gdn_ok;
+    const gdn_piece_rows: ?u32 = if (spec.active_route == .hint8 and spec.regime != .tree_verify and hidden_ok and gdn_ok)
         gdnPieceFirstRows(spec.tokens_in_step)
     else
         null;
@@ -2980,10 +2963,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const fast_gdn = has_tnx_gdn and spec.fast_caps.joined_gdn;
     const need_legacy_gdn = !fast_gdn;
     const need_gdn_bf16_gate = need_legacy_gdn or spec.active_route != .hint8;
-    const has_joined_qkvi = spec.active_route == .hint8 and
-        spec.cfg.num_attention_heads == 16 and spec.cfg.num_key_value_heads == 2 and
-        spec.cfg.head_dim == 256 and spec.cfg.qsa.n_heads == 4 and spec.cfg.qsa.head_dim == 128 and
-        spec.cfg.hidden_size == 2048;
+    const has_joined_qkvi = spec.active_route == .hint8 and hidden_ok and has_tnx_qsa;
     const has_attn_rope_angles = has_joined_qkvi and spec.tokens_in_step <= turbonax_qsa.qsa_unified.ATTN_PREP_JOINED_MAX_S;
     const fast_qkvi = has_joined_qkvi and spec.tokens_in_step > 12 and spec.fast_caps.joined_qkvi;
     const fast_l267_qkv_prep = fast_qkvi and
@@ -6615,6 +6595,8 @@ fn prepareForwardStepImpl(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedForwardStep {
+    // The open checks this too, but a step can be called without one.
+    if (served_model.firstUnserved(&cfg) != null) return error.ModelValueNotServed;
     const m_u32: u32 = if (verify_tree_opt) |vt|
         vt.len
     else if (tokens_opt) |toks|
@@ -12634,7 +12616,15 @@ test "forward_dataflow: the fused oQ4e layers take Q8-G64 weights only (#146)" {
             return .{ .bf16 = w };
         }
     };
-    const cfg: config.Config = .{ .hidden_size = 2048, .num_attention_heads = 16, .num_key_value_heads = 2, .head_dim = 256 };
+    const cfg: config.Config = .{
+        .hidden_size = 2048,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+    };
     const z: qs.Tensor = .{};
 
     const gdn: model_weights.GdnTensorBlock = .{
@@ -12718,6 +12708,10 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         .full_attention_interval = 4,
         .gdn_state_f32 = false,
         .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
         .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
     };
 
@@ -12806,13 +12800,14 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
     // Baseline: shipped HINT4L pack is verify-ready up to MAX_NB_HIST blocks (262,144 tokens).
     try testing.expect(verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST) == .ready);
 
-    // B1: QSA indexer budget != 2048 -> refused naming unsupported_full_attn_geometry.
+    // B1: QSA indexer budget != 2048 -> refused naming the value.
     {
         var cfg_b1 = base_cfg;
         cfg_b1.qsa.budget = 1024;
         const r = verifyReady(.hint8, cfg_b1, &base_w, 8192);
         try testing.expect(r == .unsupported);
-        try testing.expectEqual(VerifyRefusalKind.unsupported_full_attn_geometry, r.unsupported.kind);
+        try testing.expectEqual(VerifyRefusalKind.model_value_not_served, r.unsupported.kind);
+        try testing.expectEqualStrings("indexer_budget", r.unsupported.detail);
     }
 
     // B2: Context window exceeding BF16 verify_score_decode MAX_NB_HIST -> refused naming unsupported_context_window.
@@ -13001,7 +12996,8 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         cfg_v05g.head_dim = 128;
         const r = verifyReady(.hint8, cfg_v05g, &base_w, 8192);
         try testing.expect(r == .unsupported);
-        try testing.expectEqual(VerifyRefusalKind.unsupported_full_attn_geometry, r.unsupported.kind);
+        try testing.expectEqual(VerifyRefusalKind.model_value_not_served, r.unsupported.kind);
+        try testing.expectEqualStrings("head_dim", r.unsupported.detail);
     }
 }
 

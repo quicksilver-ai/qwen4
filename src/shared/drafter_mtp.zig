@@ -26,6 +26,7 @@ const qwen4_model = @import("qwen4_model");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const model_weights = @import("model_weights.zig");
+const served_model = @import("served_model.zig");
 const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_decode = @import("spec_decode.zig");
@@ -1420,13 +1421,7 @@ fn alignUp4096(v: u64) u64 {
 /// Single-owner config eligibility for sparse QSA attention during MTP drafting, shared verbatim
 /// by `requiredChainedScratchBytes` and `encodeMtpDraftChain` (`#139` B2).
 pub fn canUseSparseMtpDraftConfig(cfg: config.Config, active_route: route.ActiveRoute) bool {
-    const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-    return (active_route == .hint8 or active_route == .oq4e) and
-        cfg.num_attention_heads == 16 and
-        cfg.num_key_value_heads == 2 and
-        cfg.head_dim == 256 and
-        qsa_blk_sz == 4 and
-        cfg.qsa.budget == forward_dataflow.VERIFY_SERVED_QSA_BUDGET;
+    return (active_route == .hint8 or active_route == .oq4e) and served_model.firstUnserved(&cfg) == null;
 }
 
 /// Largest `n_splits` that `QsaDecodeTreeSplitPlan.init` can return for `cfg`/`active_route`/`context_window`,
@@ -3373,7 +3368,7 @@ test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper 
     // copy buffer!), and `requiredChainedScratchBytes` strictly covers both `o_proj_hint8` values
     // and fused oQ4e dense/sparse + Q2 LM-head branches.
     var dense_cfg = cfg;
-    dense_cfg.qsa.budget = 1024; // != VERIFY_SERVED_QSA_BUDGET -> canUseSparseMtpDraftConfig == false
+    dense_cfg.qsa.budget = 1024; // not served -> canUseSparseMtpDraftConfig == false
     try testing.expect(!canUseSparseMtpDraftConfig(dense_cfg, .hint8));
     const dense_32k = requiredChainedScratchBytes(.{
         .cfg = dense_cfg,

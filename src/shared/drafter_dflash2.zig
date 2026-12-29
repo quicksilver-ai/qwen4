@@ -671,17 +671,22 @@ pub const DFlash2OpenPlan = struct {
     scratch_forms: ScratchForms,
 };
 
+fn hasServedSizes(cfg: *const DFlash2Config) bool {
+    const g = turbonax_dflash2.graphs;
+    return cfg.hidden_size == g.SUPPORTED_HIDDEN and cfg.num_attention_heads == g.SUPPORTED_HQ and
+        cfg.num_key_value_heads == g.SUPPORTED_HKV and cfg.head_dim == g.SUPPORTED_HEAD_DIM and
+        cfg.intermediate_size == g.SUPPORTED_INTER and cfg.is_causal;
+}
+
 /// Validates DFlash2 geometry against the served `turbonax_dflash2` kernels before any target
 /// weight bytes are read (P12).
 pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
-    if (cfg.hidden_size != 2048 or cfg.num_attention_heads != 16 or
-        cfg.num_key_value_heads != 2 or cfg.head_dim != 128 or
-        cfg.intermediate_size != 6144 or !cfg.is_causal)
-    {
+    if (!hasServedSizes(&cfg)) {
+        const g = turbonax_dflash2.graphs;
         model_weights.Refusal.setOpt(
             refusal_out,
-            "dflash2 unsupported geometry: hidden={d} hq={d} hkv={d} hd={d} inter={d} causal={} (expected 2048/16/2/128/6144/true)",
-            .{ cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, cfg.is_causal },
+            "dflash2 unsupported geometry: hidden={d} hq={d} hkv={d} hd={d} inter={d} causal={} (expected {d}/{d}/{d}/{d}/{d}/true)",
+            .{ cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, cfg.is_causal, g.SUPPORTED_HIDDEN, g.SUPPORTED_HQ, g.SUPPORTED_HKV, g.SUPPORTED_HEAD_DIM, g.SUPPORTED_INTER },
         );
         return error.UnsupportedDFlash2Geometry;
     }
@@ -1428,9 +1433,7 @@ pub fn encodeAppendContext(
     n_rows: u32,
 ) DFlash2Error!DFlash2SlotState.RingWritePlan {
     const cfg = &w.config;
-    if (cfg.hidden_size != 2048 or cfg.num_key_value_heads != 2 or cfg.head_dim != 128) {
-        return error.UnsupportedDFlash2Geometry;
-    }
+    if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
     if (taps.len != cfg.num_target_layers) return error.InvalidShape;
     const plan = try slot.planAppend(n_rows);
     const keep_in: u32 = plan.first_len + plan.wrap_len;
@@ -1673,12 +1676,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
     force_q4_row_inv: bool,
 ) DFlash2Error!qs.Tensor {
     const cfg = &w.config;
-    if (cfg.hidden_size != 2048 or cfg.num_attention_heads != 16 or
-        cfg.num_key_value_heads != 2 or cfg.head_dim != 128 or
-        cfg.intermediate_size != 6144 or !cfg.is_causal)
-    {
-        return error.UnsupportedDFlash2Geometry;
-    }
+    if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
     if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
 
     const h: i32 = @intCast(cfg.hidden_size);
