@@ -942,12 +942,13 @@ pub const DeferredHcWrite = struct {
 
 pub const HC_DEC_MAX_M: u32 = 64;
 
-/// Transient HINT4L gate_up unpack descriptor (`[E, N, K]` int8) co-scheduled with
+/// Transient HINT4L / HINT4v2 gate_up unpack descriptor (`[E, N, K]` int8) co-scheduled with
 /// compute-bound prefill GEMMs (`o_proj`, `router|shared_s1`, `shared_down|moe_s1`).
 pub const OverlapHint4lUnpack = struct {
     w_pack: qs.Tensor,
     m_scales: qs.Tensor,
     q_out: qs.Tensor,
+    format: turbonax_nax_int8.Hint4PromptFormat = .hint4l,
 };
 
 /// Fail-closed check before unpacked Coop Stage-1: if transient HINT4L `gate_up` unpack was
@@ -987,14 +988,28 @@ fn encodeHint4lUnpackFull(
     u: OverlapHint4lUnpack,
     max_tgs: u32,
 ) DataflowError!void {
-    _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, cache, enc, .{
-        .w_pack = u.w_pack,
-        .m_scales = u.m_scales,
-        .q_out = u.q_out,
-        .total_rows = @intCast(@as(i64, u.w_pack.shape[0]) * @as(i64, u.w_pack.shape[1])),
-        .k_dim = @intCast(u.w_pack.shape[2] * 2),
-        .max_tgs = max_tgs,
-    });
+    const total_rows: u32 = @intCast(@as(i64, u.w_pack.shape[0]) * @as(i64, u.w_pack.shape[1]));
+    const k_dim: u32 = @intCast(u.w_pack.shape[2] * 2);
+    if (u.format == .hint4l) {
+        _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, cache, enc, .{
+            .w_pack = u.w_pack,
+            .m_scales = u.m_scales,
+            .q_out = u.q_out,
+            .total_rows = total_rows,
+            .k_dim = k_dim,
+            .max_tgs = max_tgs,
+        });
+    } else {
+        _ = try turbonax_nax_int8.encodeHint4v2Unpack(dev, cache, enc, .{
+            .format = u.format,
+            .w_pack = u.w_pack,
+            .m_scales = u.m_scales,
+            .q_out = u.q_out,
+            .total_rows = total_rows,
+            .k_dim = k_dim,
+            .grid_blocks = max_tgs,
+        });
+    }
 }
 
 fn encodeHint4lUnpackHalf(
@@ -1011,20 +1026,35 @@ fn encodeHint4lUnpackHalf(
     const k_half: i32 = u.w_pack.shape[2];
     const k_dim: u32 = @intCast(k_half * 2);
     const k_ms: i32 = u.m_scales.shape[2];
+    const m_elem_bytes: u64 = if (u.format.isMs8Bit()) 1 else 8;
+    const m_dtype: qs.DType = if (u.format.isMs8Bit()) .uint8 else .uint64;
     const w_off: usize = if (half == 0) 0 else @intCast(@as(u64, @intCast(half_e)) * @as(u64, @intCast(n_dim)) * @as(u64, @intCast(k_half)));
-    const m_off: usize = if (half == 0) 0 else @intCast(@as(u64, @intCast(half_e)) * @as(u64, @intCast(n_dim)) * @as(u64, @intCast(k_ms)) * 8);
+    const m_off: usize = if (half == 0) 0 else @intCast(@as(u64, @intCast(half_e)) * @as(u64, @intCast(n_dim)) * @as(u64, @intCast(k_ms)) * m_elem_bytes);
     const q_off: usize = if (half == 0) 0 else @intCast(@as(u64, @intCast(half_e)) * @as(u64, @intCast(n_dim)) * @as(u64, k_dim));
     const w_slice = try viewAs(try u.w_pack.advanceBytes(w_off), &.{ half_e, n_dim, k_half }, .uint8);
-    const m_slice = try viewAs(try u.m_scales.advanceBytes(m_off), &.{ half_e, n_dim, k_ms }, .uint64);
+    const m_slice = try viewAs(try u.m_scales.advanceBytes(m_off), &.{ half_e, n_dim, k_ms }, m_dtype);
     const q_slice = try viewAs(try u.q_out.advanceBytes(q_off), &.{ half_e, n_dim, @intCast(k_dim) }, .int8);
-    _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, cache, enc, .{
-        .w_pack = w_slice,
-        .m_scales = m_slice,
-        .q_out = q_slice,
-        .total_rows = @intCast(@as(i64, half_e) * @as(i64, n_dim)),
-        .k_dim = k_dim,
-        .max_tgs = max_tgs,
-    });
+    const half_rows: u32 = @intCast(@as(i64, half_e) * @as(i64, n_dim));
+    if (u.format == .hint4l) {
+        _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, cache, enc, .{
+            .w_pack = w_slice,
+            .m_scales = m_slice,
+            .q_out = q_slice,
+            .total_rows = half_rows,
+            .k_dim = k_dim,
+            .max_tgs = max_tgs,
+        });
+    } else {
+        _ = try turbonax_nax_int8.encodeHint4v2Unpack(dev, cache, enc, .{
+            .format = u.format,
+            .w_pack = w_slice,
+            .m_scales = m_slice,
+            .q_out = q_slice,
+            .total_rows = half_rows,
+            .k_dim = k_dim,
+            .grid_blocks = max_tgs,
+        });
+    }
 }
 
 pub const Oq4eGdnDecodeScratch = struct {
@@ -1652,6 +1682,8 @@ pub const FastWeightCaps = struct {
     coop_moe: bool = false,
     oq4e_compact_moe: bool = false,
     transient_hint4l_unpack: bool = false,
+    /// Loaded weights use HINT4v2 (`16s x 16d`) routed experts (single-owner Coop/unpack floor `512`).
+    hint4v2_experts: bool = false,
     nax_qsa: bool = false,
     affine_embed: bool = false,
     affine_q8_hc: bool = false,
@@ -1738,6 +1770,12 @@ pub const FastWeightCaps = struct {
                         caps.transient_hint4l_unpack = true;
                     }
                     break :blk_h4 has_scales;
+                },
+                .hint4v2_s16d16 => |e| blk_v2_16: {
+                    const has_scales = e.gu_s_enb != null and e.dn_s_enb != null;
+                    if (has_scales) caps.transient_hint4l_unpack = true;
+                    caps.hint4v2_experts = true;
+                    break :blk_v2_16 has_scales;
                 },
                 else => false,
             };
@@ -2022,6 +2060,15 @@ pub const Hint4lThresholds = struct {
     }
 };
 
+/// Single-owner Coop/unpack minimum token threshold shared by `buildScratchBufferPlan`,
+/// `initLayerUnpackOverlap`, and `encodeBlockMoe` so scratch planning and dispatch never diverge:
+///   - HINT4v2 (`is_v2 == true`): always `model_weights.HINT4V2_INLINE_MIN_M` (`512`), ignoring
+///     `MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M` (both `< 512` and `> 512`).
+///   - HINT4L (`is_v2 == false`): `hint4l_unpack_min_m` (default `512`, env-overridable for tests).
+pub fn effectiveHint4CoopMinM(is_v2: bool, hint4l_unpack_min_m: u32) u32 {
+    return if (is_v2) model_weights.HINT4V2_INLINE_MIN_M else hint4l_unpack_min_m;
+}
+
 pub fn configuredUnpackMinM() u32 {
     const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M") orelse return HINT4L_UNPACK_MIN_M;
     const s = std.mem.sliceTo(raw, 0);
@@ -2087,7 +2134,7 @@ pub fn selectInlineHint4lStage2Variant(m_u32: u32) turbonax_nax_int8.moe_coop_b2
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
-        tokens_in_step <= turbonax_nax_int8.moe_det5_finalize.DET5_MAX_M and
+        tokens_in_step <= model_weights.COOP_B256_MAX_SERVED_ROWS and
         cfg.hidden_size == turbonax_nax_int8.moe_coop_b256.K_DIM and
         cfg.moe_intermediate_size == turbonax_nax_int8.moe_coop_b256.INTER_DIM and
         cfg.num_experts == turbonax_nax_int8.prefill_route_sort.E_DIM and
@@ -3038,8 +3085,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.cfg.hidden_size == turbonax_nax_int8.moe_dense_stage1.K_DIM and
         spec.sh_inter == turbonax_nax_int8.moe_dense_stage1.INTER_DIM;
     const unpack_min_m = if (spec.hint4l_thresholds) |t| t.unpack_min_m else configuredUnpackMinM();
+    const eff_coop_min_m = effectiveHint4CoopMinM(spec.fast_caps.hint4v2_experts, unpack_min_m);
     const has_coop = hasCoopB256Moe(spec.active_route, spec.tokens_in_step, spec.cfg) and
-        (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= unpack_min_m);
+        (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= eff_coop_min_m);
     const fast_coop = has_coop and spec.fast_caps.coop_moe;
     const has_oq4e_compact_moe = hasOq4eCompactMoe(spec.active_route, spec.tokens_in_step, spec.cfg);
     const fast_oq4e_compact_moe = has_oq4e_compact_moe and spec.fast_caps.oq4e_compact_moe;
@@ -3943,10 +3991,17 @@ pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config
             if (!isServedUnifiedRouterDims(cfg)) return "HINT4L experts need hidden_size 2048, num_experts 256 and num_experts_per_tok 8";
             if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4L experts are missing";
         },
+        .hint4v2_s16d16 => |e| {
+            if (!isServedUnifiedRouterDims(cfg)) return "HINT4v2 s16d16 experts need hidden_size 2048, num_experts 256 and num_experts_per_tok 8";
+            if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4v2 s16d16 experts are missing";
+        },
     }
     if (moe.router != .bf16) return "mlp.gate must be BF16";
     if (moe.shared_expert_gate != .bf16 or moe.shared_expert_gate.bf16.dtype != .bfloat16) return "mlp.shared_expert_gate must be BF16";
     if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return "the projections of mlp.shared_expert must be INT8";
+    // Note (#312): unified M=1..16 kernels accept `moe_intermediate_size` in steps of 256,
+    // while HINT4v2 prompt kernels (`M > 16`) require `inter=512` (enforced at open in
+    // `model_weights.checkExperts`).
     if (cfg.moe_intermediate_size == 0 or cfg.moe_intermediate_size % 256 != 0 or cfg.moe_intermediate_size > 16384)
         return "moe_intermediate_size must be a multiple of 256, at most 16384";
     if (sh_inter <= 0 or @mod(sh_inter, 256) != 0 or sh_inter > 16384)
@@ -3967,6 +4022,55 @@ pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config
 ///     (`H != 2048` / `E != 256` / `TOPK != 8`), returns `null` to preserve synthetic fallback tests.
 ///   - `.q4_g64` (`oQ4e`, `M = 1..16`): returns `.oq4e` when all unified preconditions hold,
 ///     or `null` on non-served synthetic shapes.
+/// Single-owner view over all 4-bit HINT4 routed expert formats (`.hint4l`,
+/// `.hint4v2_s16d16`) shared by `M = 1..16` unified decode/verify, `M = 17..511` hybrid, and
+/// `M >= 512` inline Coop B256.
+const Hint4ExpertViews = struct {
+    gu_w: qs.Tensor,
+    gu_m: qs.Tensor,
+    gu_s_enb: ?qs.Tensor,
+    gu_w_i8: ?qs.Tensor,
+    dn_w: qs.Tensor,
+    dn_m: qs.Tensor,
+    dn_s_enb: ?qs.Tensor,
+    dn_w_i8: ?qs.Tensor,
+    unified_pack: turbonax_nax_int8.MoeUnifiedPack,
+    prompt_fmt: turbonax_nax_int8.Hint4PromptFormat,
+    is_v2: bool,
+
+    fn from(ex: model_weights.RoutedExpertsTensor) ?Hint4ExpertViews {
+        return switch (ex) {
+            .hint4l => |e| .{
+                .gu_w = e.gu_w,
+                .gu_m = e.gu_m,
+                .gu_s_enb = e.gu_s_enb,
+                .gu_w_i8 = e.gu_w_i8,
+                .dn_w = e.dn_w,
+                .dn_m = e.dn_m,
+                .dn_s_enb = e.dn_s_enb,
+                .dn_w_i8 = e.dn_w_i8,
+                .unified_pack = .hint4l,
+                .prompt_fmt = .hint4l,
+                .is_v2 = false,
+            },
+            .hint4v2_s16d16 => |e| .{
+                .gu_w = e.gu_w,
+                .gu_m = e.gu_m,
+                .gu_s_enb = e.gu_s_enb,
+                .gu_w_i8 = null,
+                .dn_w = e.dn_w,
+                .dn_m = e.dn_m,
+                .dn_s_enb = e.dn_s_enb,
+                .dn_w_i8 = null,
+                .unified_pack = .hint4v2_s16d16,
+                .prompt_fmt = .hint4v2_s16d16,
+                .is_v2 = true,
+            },
+            else => null,
+        };
+    }
+};
+
 pub fn resolveValidatedUnifiedMoePack(
     moe: *const model_weights.MoeTensorBlock,
     cfg: config.Config,
@@ -3976,11 +4080,14 @@ pub fn resolveValidatedUnifiedMoePack(
 ) DataflowError!?turbonax_nax_int8.MoeUnifiedPack {
     switch (moe.experts) {
         .bf16 => return null,
-        .hint4l, .hint8 => {
-            const pack: turbonax_nax_int8.MoeUnifiedPack = if (moe.experts == .hint4l) .hint4l else .hint8;
+        .hint4l, .hint4v2_s16d16, .hint8 => {
+            const pack: turbonax_nax_int8.MoeUnifiedPack = if (Hint4ExpertViews.from(moe.experts)) |h4|
+                h4.unified_pack
+            else
+                .hint8;
             if (!MoeServingPolicy.useUnifiedMoe(pack, m_u32)) return null;
             // Preserve synthetic non-served HINT8 toy fixtures (e.g. H=256, E=16/128, TOPK=2/4)
-            // while failing closed for EVERY served HINT8 M=1..4 shape and ALL HINT4L M=1..16 shapes.
+            // while failing closed for EVERY served HINT8 M=1..4 shape and ALL HINT4L/HINT4v2 M=1..16 shapes.
             if (pack == .hint8 and !isServedUnifiedRouterDims(cfg)) return null;
             if (!ctx.has_moe_u_act or !ctx.has_moe_u_sw_f32 or !ctx.has_rot_bf16 or !ctx.has_r_logits_bf16 or !ctx.has_wsg_t) {
                 return error.UnifiedMoePreconditionFailed;
@@ -4005,8 +4112,9 @@ pub fn resolveValidatedUnifiedMoePack(
     }
 }
 
-/// Returns the unified MoE KGDAG pack (`.hint8`, `.hint4l`, or `.oq4e`) when `moe` + `cfg` + `m_u32`
-/// satisfy every `turbonax_nax_int8.moe_unified` S1/S2 contract precondition AND `MoeServingPolicy`.
+/// Returns the unified MoE KGDAG pack (`.hint8`, `.hint4l`, `.hint4v2_s16d16`, or `.oq4e`)
+/// when `moe` + `cfg` + `m_u32` satisfy every `turbonax_nax_int8.moe_unified` S1/S2 contract precondition
+/// AND `MoeServingPolicy`.
 pub fn moeUnifiedPack(
     moe: *const model_weights.MoeTensorBlock,
     cfg: config.Config,
@@ -4030,12 +4138,13 @@ pub fn moeUnifiedPack(
             if (moe.shared_expert_gate != .bf16) return null;
             break :blk_h8 .hint8;
         },
-        .hint4l => |e| blk_h4: {
+        .hint4l, .hint4v2_s16d16 => blk_h4: {
+            const h4 = Hint4ExpertViews.from(moe.experts).?;
             if ((k_dim % 1024) != 0 or (inter % 256) != 0 or inter > 16384 or (ns % 256) != 0 or ns > 16384) return null;
-            if (e.gu_s_enb == null or e.dn_s_enb == null) return null;
+            if (h4.gu_s_enb == null or h4.dn_s_enb == null) return null;
             if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return null;
             if (moe.shared_expert_gate != .bf16) return null;
-            break :blk_h4 .hint4l;
+            break :blk_h4 h4.unified_pack;
         },
         .q4_g64 => blk_oq: {
             if ((k_dim % 512) != 0 or (inter % 512) != 0 or (ns % 256) != 0) return null;
@@ -4129,13 +4238,13 @@ fn encodeMoeUnifiedM1Core(
                 .out = out,
             });
         },
-        .hint4l => {
-            const e4 = moe.experts.hint4l;
+        .hint4l, .hint4v2_s16d16 => {
+            const e4 = Hint4ExpertViews.from(moe.experts).?;
             const sgu = moe.shared_gate_up.?.hint8;
             const sdn = moe.shared_down.hint8;
             if (r_logits) |rl| {
                 _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, .{
-                    .pack = .hint4l,
+                    .pack = pack,
                     .k_dim = k_dim,
                     .inter = inter,
                     .ns = sh_inter,
@@ -4154,7 +4263,7 @@ fn encodeMoeUnifiedM1Core(
                 });
             } else {
                 _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
-                    .pack = .hint4l,
+                    .pack = pack,
                     .k_dim = k_dim,
                     .inter = inter,
                     .ns = sh_inter,
@@ -4172,7 +4281,7 @@ fn encodeMoeUnifiedM1Core(
             }
             enc.memoryBarrierBuffers();
             _ = try fc_dispatch.encodeMoeUnifiedDecodeS2(dev, pcache, enc, .{
-                .pack = .hint4l,
+                .pack = pack,
                 .h_dim = k_dim,
                 .inter = inter,
                 .ns = sh_inter,
@@ -4450,12 +4559,12 @@ fn encodeMoeUnifiedVerifyCore(
                 .out = out,
             });
         },
-        .hint4l => {
-            const e4 = moe.experts.hint4l;
+        .hint4l, .hint4v2_s16d16 => {
+            const e4 = Hint4ExpertViews.from(moe.experts).?;
             const sgu = moe.shared_gate_up.?.hint8;
             const sdn = moe.shared_down.hint8;
             _ = try fc_dispatch.encodeMoeUnifiedVerify(dev, pcache, enc, .{
-                .pack = .hint4l,
+                .pack = pack,
                 .m_rows = m_u32,
                 .k_dim = k_dim,
                 .h_dim = k_dim,
@@ -5277,7 +5386,7 @@ fn encodeMoeM1Impl(
                 }
                 break :blk_oq mixed;
             },
-            .hint8, .hint4l => blk_h: {
+            .hint8, .hint4l, .hint4v2_s16d16 => blk_h: {
                 const x_rot = lin_sc_h.rot_bf16.?;
                 const use_fused_rot_router = wsg_t != null and
                     h_u32 == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
@@ -5615,6 +5724,7 @@ fn encodeMoeM1Impl(
     const max_m_tiles: u32 = @max(num_e, 1);
 
     switch (moe.experts) {
+        .hint4v2_s16d16 => return error.UnsupportedLinearLayout,
         .hint8, .hint4l => {
             const xq = lin_sc_h.quant_i8.?;
             const xs = lin_sc_h.quant_s.?;
@@ -7568,7 +7678,7 @@ const BlockLoopState = struct {
 
 /// Per-layer transient HINT4L -> INT8 unpack overlap state hoisted before Attention/GDN.
 const LayerUnpackOverlap = struct {
-    transient_h4l: ?@FieldType(model_weights.RoutedExpertsTensor, "hint4l") = null,
+    transient_h4l: ?Hint4ExpertViews = null,
     use_inline_h4l_s1: bool = false,
     use_inline_h4l_s2: bool = false,
     gu_unpack_opt: ?OverlapHint4lUnpack = null,
@@ -8103,31 +8213,51 @@ fn prepareLayerUnpackOverlap(
     const inline_s1_eligible = bctx.inline_s1_eligible;
     const inline_s2_eligible = bctx.inline_s2_eligible;
 
-    const transient_h4l: ?@FieldType(model_weights.RoutedExpertsTensor, "hint4l") = switch (moe.experts) {
-        .hint4l => |e| if ((e.gu_w_i8 == null or e.dn_w_i8 == null) and
-            m_u32 >= unpack_min_m and
-            e.gu_s_enb != null and e.dn_s_enb != null and
-            ((inline_s2_eligible and e.dn_w_i8 == null) or sc.moe_h4l_dn_i8 != null) and
-            ((inline_s1_eligible and e.gu_w_i8 == null) or sc.moe_h4l_gu_i8 != null) and
+    const transient_h4l: ?Hint4ExpertViews = blk_th4: {
+        const h4 = Hint4ExpertViews.from(moe.experts) orelse break :blk_th4 null;
+        // Single-owner Coop/unpack floor (matches `buildScratchBufferPlan` and `encodeBlockMoe`):
+        // HINT4v2 queries `turbonax_nax_int8.selectHint4PromptPath` directly across `512..63488`.
+        const eff_min_m: u32 = effectiveHint4CoopMinM(h4.is_v2, unpack_min_m);
+        const base_ok = m_u32 >= eff_min_m and
+            h4.gu_s_enb != null and h4.dn_s_enb != null and
             sc.coop_tiles != null and hasCoopB256Moe(active_route, m_u32, cfg) and
             sc.r_scores.dtype == .bfloat16 and sc.r_sg.dtype == .bfloat16 and
-            sc.lin_sc_h.quant_i8 != null and sc.lin_sc_h.quant_s != null)
-            e
-        else
-            null,
-        else => null,
+            sc.lin_sc_h.quant_i8 != null and sc.lin_sc_h.quant_s != null;
+        if (!base_ok) break :blk_th4 null;
+        if (h4.is_v2) {
+            const s1_path = turbonax_nax_int8.selectHint4PromptPath(.stage1, m_u32) catch break :blk_th4 null;
+            const s2_path = turbonax_nax_int8.selectHint4PromptPath(.stage2, m_u32) catch break :blk_th4 null;
+            if (s1_path == .hybrid or s2_path == .hybrid) break :blk_th4 null;
+            const v2_s1_ok = (s1_path == .coop_s1_ko32_f2 or s1_path == .coop_s1_ko64_f1) or sc.moe_h4l_gu_i8 != null;
+            const v2_s2_ok = (s2_path == .coop_s2_bm32 or s2_path == .coop_s2_bm64) or sc.moe_h4l_dn_i8 != null;
+            if (v2_s1_ok and v2_s2_ok) break :blk_th4 h4;
+            break :blk_th4 null;
+        }
+        if ((h4.gu_w_i8 == null or h4.dn_w_i8 == null) and
+            ((inline_s2_eligible and h4.dn_w_i8 == null) or sc.moe_h4l_dn_i8 != null) and
+            ((inline_s1_eligible and h4.gu_w_i8 == null) or sc.moe_h4l_gu_i8 != null))
+        {
+            break :blk_th4 h4;
+        }
+        break :blk_th4 null;
     };
-    const use_inline_h4l_s1 = if (transient_h4l) |e|
-        (e.gu_w_i8 == null and inline_s1_eligible)
-    else
-        false;
-    const use_inline_h4l_s2 = if (transient_h4l) |e|
-        (e.dn_w_i8 == null and inline_s2_eligible)
-    else
-        false;
+    const use_inline_h4l_s1 = if (transient_h4l) |e| blk_is1: {
+        if (e.is_v2) {
+            const p = turbonax_nax_int8.selectHint4PromptPath(.stage1, m_u32) catch break :blk_is1 false;
+            break :blk_is1 (p == .coop_s1_ko32_f2 or p == .coop_s1_ko64_f1);
+        }
+        break :blk_is1 (e.gu_w_i8 == null and inline_s1_eligible);
+    } else false;
+    const use_inline_h4l_s2 = if (transient_h4l) |e| blk_is2: {
+        if (e.is_v2) {
+            const p = turbonax_nax_int8.selectHint4PromptPath(.stage2, m_u32) catch break :blk_is2 false;
+            break :blk_is2 (p == .coop_s2_bm32 or p == .coop_s2_bm64);
+        }
+        break :blk_is2 (e.dn_w_i8 == null and inline_s2_eligible);
+    } else false;
     const gu_unpack_opt: ?OverlapHint4lUnpack = if (transient_h4l) |e|
         if (!use_inline_h4l_s1 and e.gu_w_i8 == null and sc.moe_h4l_gu_i8 != null)
-            .{ .w_pack = e.gu_w, .m_scales = e.gu_m, .q_out = sc.moe_h4l_gu_i8.? }
+            .{ .w_pack = e.gu_w, .m_scales = e.gu_m, .q_out = sc.moe_h4l_gu_i8.?, .format = e.prompt_fmt }
         else
             null
     else
@@ -10625,7 +10755,7 @@ fn encodeBlockMoe(
         const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, m_u32);
         var fused_r_logits: ?qs.Tensor = null;
         const x_for_moe: qs.Tensor = switch (u_pack) {
-            .hint8, .hint4l => blk_hr: {
+            .hint8, .hint4l, .hint4v2_s16d16 => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
                 _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
                     .x_in = mixed,
@@ -10773,10 +10903,16 @@ fn encodeBlockMoe(
             telemetry.record(.moe_stage1);
             telemetry.record(.moe_stage2);
         } else {
+        const h4_views_opt = Hint4ExpertViews.from(moe.experts);
+        const h4_is_v2 = h4_views_opt != null and h4_views_opt.?.is_v2;
+        const hyb_upper_m: u32 = effectiveHint4CoopMinM(h4_is_v2, unpack_min_m);
+        const v2_hyb_ok: bool = !h4_is_v2 or ((turbonax_nax_int8.selectHint4PromptPath(.stage1, m_u32) catch null) == .hybrid and
+            (turbonax_nax_int8.selectHint4PromptPath(.stage2, m_u32) catch null) == .hybrid);
         const use_hint4l_smallm_w4a16 = profile.usesHint8Nax() and
-            step_kernels.experts(.hint4l, m_u32) == null and
+            v2_hyb_ok and
+            step_kernels.experts(profile.stepKernelPack() orelse .hint4l, m_u32) == null and
             m_u32 >= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MIN_M and
-            m_u32 < unpack_min_m and
+            m_u32 < hyb_upper_m and
             m_u32 <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
             sc.hyb_active_exp != null and sc.hyb_exp_off != null and
             sc.hyb_num_active != null and sc.hyb_sorted_pair != null and
@@ -10789,9 +10925,9 @@ fn encodeBlockMoe(
             topk == turbonax_nax_int8.hint4l_moe_hybrid.S1_TOPK and
             r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
             lin_sc_h.rot_bf16 != null and
-            moe.experts == .hint4l and
-            moe.experts.hint4l.gu_s_enb != null and
-            moe.experts.hint4l.dn_s_enb != null and
+            h4_views_opt != null and
+            h4_views_opt.?.gu_s_enb != null and
+            h4_views_opt.?.dn_s_enb != null and
             moe.shared_down == .hint8;
         const use_dense_stage1_shared =
             profile.usesHint8Nax() and
@@ -11016,12 +11152,12 @@ fn encodeBlockMoe(
         }
 
         if (use_hint4l_smallm_w4a16) {
-            // Wave 11 Hybrid Hot/Cold HINT4L-G16 MoE dispatch for `17 <= M <= 511` (`T_HOT=4`,
+            // Wave 11 Hybrid Hot/Cold HINT4L / HINT4v2 MoE dispatch for `17 <= M <= 511` (`T_HOT=4`,
             // sorted layout: `encodeMoeGroupSmallMHybrid` -> concurrent `ColdS1 + HotS1` ->
             // `SwigluRot` -> concurrent `ColdS2 + HotS2` -> `SumTopkSharedInv`).
             // `1 <= M <= 16` is owned exclusively by Form 2 `moe_unified` (enforced fail-closed above).
             const x_rot_all = lin_sc_h.rot_bf16.?;
-            const e = moe.experts.hint4l;
+            const e = h4_views_opt.?;
             const r_scores_2d = try viewAs(r_scores, &.{ m, 8 }, .bfloat16);
             const r_sg_1d = try viewAs(r_sg, &.{m}, .bfloat16);
             const hyb_ae = sc.hyb_active_exp.?;
@@ -11073,6 +11209,7 @@ fn encodeBlockMoe(
                 .sorted_pair = hyb_sp,
                 .hot_meta = hyb_hm,
                 .y = moe_y1_t,
+                .format = e.prompt_fmt,
             });
             _ = try turbonax_nax_int8.hint4l_moe_hybrid.encodeHint4lMoeHotS1(dev, pcache.raw, enc, .{
                 .x_rot = x_rot_all,
@@ -11083,6 +11220,7 @@ fn encodeBlockMoe(
                 .hot_tiles = hyb_ht,
                 .hot_meta = hyb_hm,
                 .y = moe_y1_t,
+                .format = e.prompt_fmt,
             });
             enc.memoryBarrierBuffers();
             _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache.raw, enc, .{
@@ -11103,6 +11241,7 @@ fn encodeBlockMoe(
                 .scores = r_scores_2d,
                 .hot_meta = hyb_hm,
                 .y = hyb_y2,
+                .format = e.prompt_fmt,
             });
             _ = try turbonax_nax_int8.hint4l_moe_hybrid.encodeHint4lMoeHotS2(dev, pcache.raw, enc, .{
                 .act_rot = moe_mid,
@@ -11114,6 +11253,7 @@ fn encodeBlockMoe(
                 .hot_tiles = hyb_ht,
                 .hot_meta = hyb_hm,
                 .y = hyb_y2,
+                .format = e.prompt_fmt,
             });
             enc.memoryBarrierBuffers();
             _ = try turbonax_nax_int8.sum_topk_shared.encodeSumTopkSharedInv(dev, pcache.raw, enc, .{
@@ -11140,8 +11280,9 @@ fn encodeBlockMoe(
                     }
                     break :blk_cw null;
                 },
-                .hint4l => |e| {
-                    if (e.gu_w_i8 != null and e.gu_s_enb != null and e.dn_w_i8 != null and e.dn_s_enb != null) {
+                .hint4l, .hint4v2_s16d16 => {
+                    const e = Hint4ExpertViews.from(moe.experts).?;
+                    if (!e.is_v2 and e.gu_w_i8 != null and e.gu_s_enb != null and e.dn_w_i8 != null and e.dn_s_enb != null) {
                         break :blk_cw .{ .w_gu = e.gu_w_i8.?, .ws_gu = e.gu_s_enb.?, .w_dn = e.dn_w_i8.?, .ws_dn = e.dn_s_enb.? };
                     }
                     if (transient_h4l != null) {
@@ -11228,6 +11369,7 @@ fn encodeBlockMoe(
                         .w_pack = e.dn_w,
                         .m_scales = e.dn_m,
                         .q_out = sc.moe_h4l_dn_i8.?,
+                        .format = e.prompt_fmt,
                     }, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
                 }
             }
@@ -11255,6 +11397,7 @@ fn encodeBlockMoe(
                     .tcount = tcount,
                     .rmap = rmap,
                     .act_sw = moe_mid,
+                    .format = e.prompt_fmt,
                 });
             } else {
                 try verifyTransientGuUnpacked(gu_unpack_opt != null, unpack.gu_half0_unpacked, unpack.gu_half1_unpacked);
@@ -11307,6 +11450,14 @@ fn encodeBlockMoe(
 
             if (use_inline_h4l_s2) {
                 const e = transient_h4l.?;
+                const s2_variant: turbonax_nax_int8.moe_coop_b256.Stage2BmVariant = if (e.is_v2)
+                    switch (try turbonax_nax_int8.selectHint4PromptPath(.stage2, m_u32)) {
+                        .coop_s2_bm32 => .bm32,
+                        .coop_s2_bm64 => .bm64,
+                        else => return error.UnsupportedLinearLayout,
+                    }
+                else
+                    selectInlineHint4lStage2Variant(m_u32);
                 _ = try turbonax_nax_int8.encodeMoeCoopStage2Det5Hint4lB256(dev, pcache.raw, enc, .{
                     .act_q = coop_mid_q,
                     .w_dn_pack = e.dn_w,
@@ -11321,7 +11472,8 @@ fn encodeBlockMoe(
                     .ovf_idx = det5_ovf_idx,
                     .ovf_val = det5_ovf_val,
                     .ovf_cnt = det5_ovf_cnt,
-                    .variant = selectInlineHint4lStage2Variant(m_u32),
+                    .variant = s2_variant,
+                    .format = e.prompt_fmt,
                 });
             } else {
                 _ = try turbonax_nax_int8.encodeMoeCoopStage2Det5B256(dev, pcache.raw, enc, .{
@@ -11442,6 +11594,7 @@ fn encodeBlockMoe(
                 .plan = route_plan,
             });
         } else {
+        if (h4_views_opt != null and h4_views_opt.?.is_v2) return error.UnsupportedLinearLayout;
         const needs_mid_quant = switch (moe.experts) {
             .hint8, .hint4l => true,
             else => false,
@@ -11492,6 +11645,7 @@ fn encodeBlockMoe(
         }
         const max_m_tiles: u32 = @max((m_u32 + 31) / 32, 1);
         switch (moe.experts) {
+            .hint4v2_s16d16 => return error.UnsupportedLinearLayout,
             .hint8, .hint4l => {
                 // Quantize mixed -> (xq, xs) if not already populated by router / shared_gate
                 const xq = lin_sc_h.quant_i8.?;
@@ -13732,7 +13886,7 @@ test "forward_dataflow: SlotDataflowState.applyQsaCursors single-owner writeback
 test "forward_dataflow: MoeServingPolicy edge table (HINT8/HINT4L/oQ4e)" {
     const testing = std.testing;
     // Out-of-range widths (0 and >16) always return false across every pack.
-    for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint8, .hint4l, .oq4e }) |pk| {
+    for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint8, .hint4l, .hint4v2_s16d16, .oq4e }) |pk| {
         try testing.expect(!MoeServingPolicy.useUnifiedMoe(pk, 0));
         try testing.expect(!MoeServingPolicy.useUnifiedMoe(pk, 17));
     }
@@ -13745,11 +13899,12 @@ test "forward_dataflow: MoeServingPolicy edge table (HINT8/HINT4L/oQ4e)" {
     try testing.expect(!MoeServingPolicy.useUnifiedMoe(.hint8, 9));
     try testing.expect(!MoeServingPolicy.useUnifiedMoe(.hint8, 16));
 
-    // HINT4L: Form 2 unified across all 1..16 rows.
+    // HINT4L / HINT4v2 (s16d16): Form 2 unified across all 1..16 rows.
     var rows: u32 = 1;
     while (rows <= 16) : (rows += 1) {
         try testing.expectEqual(rows <= 4, MoeServingPolicy.useUnifiedMoe(.hint8, rows));
         try testing.expect(MoeServingPolicy.useUnifiedMoe(.hint4l, rows));
+        try testing.expect(MoeServingPolicy.useUnifiedMoe(.hint4v2_s16d16, rows));
         try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, rows));
     }
 
@@ -13759,23 +13914,26 @@ test "forward_dataflow: MoeServingPolicy edge table (HINT8/HINT4L/oQ4e)" {
     try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, 16));
     try testing.expectEqual(@as(u32, 4), MoeServingPolicy.maxUnifiedM(.hint8));
     try testing.expectEqual(@as(u32, 16), MoeServingPolicy.maxUnifiedM(.hint4l));
+    try testing.expectEqual(@as(u32, 16), MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16));
     try testing.expectEqual(@as(u32, 1), MoeServingPolicy.maxUnifiedM(.oq4e));
 
     // #250 Router-in-S1 edge table (restricted to timed rows; untimed rows keep standalone router):
     //   - HINT8: M in {1, 2, 4} (`M=3` and `M=5..16` -> false)
-    //   - HINT4L: M in 1..8 (`M=9..16` -> false)
+    //   - HINT4L / HINT4v2 (s16d16): M in 1..8 (`M=9..16` -> false)
     //   - oQ4e: M == 1 ONLY (`M=2..16` Form 1 -> false)
-    for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint8, .hint4l, .oq4e }) |pk| {
+    for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint8, .hint4l, .hint4v2_s16d16, .oq4e }) |pk| {
         try testing.expect(!MoeServingPolicy.useFusedRouterInS1(pk, 0));
         try testing.expect(!MoeServingPolicy.useFusedRouterInS1(pk, 17));
     }
     try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint8, 3));
     try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint4l, 9));
     try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint4l, 16));
+    try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint4v2_s16d16, 9));
     rows = 1;
     while (rows <= 16) : (rows += 1) {
         try testing.expectEqual(rows == 1 or rows == 2 or rows == 4, MoeServingPolicy.useFusedRouterInS1(.hint8, rows));
         try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(.hint4l, rows));
+        try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(.hint4v2_s16d16, rows));
         try testing.expectEqual(rows == 1, MoeServingPolicy.useFusedRouterInS1(.oq4e, rows));
     }
 }
@@ -13848,16 +14006,43 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
         .has_wsg_t = false,
     };
 
-    // ── HINT4L: unified across M = 1..16; M = 17 returns null (hybrid/coop domain). ──
+    const base_h4v2_s16d16_moe: model_weights.MoeTensorBlock = .{
+        .router = .{ .bf16 = dummy.t(&.{ 2048, 256 }, .bfloat16) },
+        .experts = .{ .hint4v2_s16d16 = .{
+            .gu_w = dummy.t(&.{ 256, 1024, 1024 }, .uint8),
+            .gu_m = dummy.t(&.{ 256, 1024, 128 }, .uint8),
+            .gu_s = dummy.t(&.{ 256, 8, 1024 }, .float32),
+            .gu_s_enb = dummy.t(&.{ 256, 1024, 8 }, .float32),
+            .dn_w = dummy.t(&.{ 256, 2048, 256 }, .uint8),
+            .dn_m = dummy.t(&.{ 256, 2048, 32 }, .uint8),
+            .dn_s = dummy.t(&.{ 256, 2, 2048 }, .float32),
+            .dn_s_enb = dummy.t(&.{ 256, 2048, 2 }, .float32),
+        } },
+        .shared_gate = dummy.h8(512, 2048),
+        .shared_up = dummy.h8(512, 2048),
+        .shared_gate_up = dummy.h8(1024, 2048),
+        .shared_down = dummy.h8(2048, 512),
+        .shared_expert_gate = .{ .bf16 = dummy.t(&.{ 1, 2048 }, .bfloat16) },
+    };
+
+    // ── HINT4L / HINT4v2 (s16d16): unified across M = 1..16; M = 17 returns null (hybrid/coop domain). ──
     for (1..17) |m| {
         try testing.expectEqual(
             @as(?turbonax_nax_int8.MoeUnifiedPack, .hint4l),
             try resolveValidatedUnifiedMoePack(&base_h4l_moe, base_cfg, @intCast(m), 512, base_ctx),
         );
+        try testing.expectEqual(
+            @as(?turbonax_nax_int8.MoeUnifiedPack, .hint4v2_s16d16),
+            try resolveValidatedUnifiedMoePack(&base_h4v2_s16d16_moe, base_cfg, @intCast(m), 512, base_ctx),
+        );
     }
     try testing.expectEqual(
         @as(?turbonax_nax_int8.MoeUnifiedPack, null),
         try resolveValidatedUnifiedMoePack(&base_h4l_moe, base_cfg, 17, 512, empty_ctx),
+    );
+    try testing.expectEqual(
+        @as(?turbonax_nax_int8.MoeUnifiedPack, null),
+        try resolveValidatedUnifiedMoePack(&base_h4v2_s16d16_moe, base_cfg, 17, 512, empty_ctx),
     );
 
     // ── HINT8: unified across M = 1..4; M = 5..16 returns null (main's small-M kernel); M = 17 returns null. ──
@@ -13885,10 +14070,12 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
         );
     }
 
-    // ── Shared refusal matrix for BOTH HINT4L (M=1..16) and served HINT8 (M=1..4). ──
+    // ── Shared refusal matrix for HINT4L, HINT4v2 (s16d16) (M=1..16) and served HINT8 (M=1..4). ──
     const cases = [_]struct { moe: *const model_weights.MoeTensorBlock, m_probe: u32 }{
         .{ .moe = &base_h4l_moe, .m_probe = 4 },
         .{ .moe = &base_h4l_moe, .m_probe = 16 },
+        .{ .moe = &base_h4v2_s16d16_moe, .m_probe = 4 },
+        .{ .moe = &base_h4v2_s16d16_moe, .m_probe = 16 },
         .{ .moe = &base_h8_moe, .m_probe = 1 },
         .{ .moe = &base_h8_moe, .m_probe = 4 },
     };

@@ -51,10 +51,11 @@ pub const Pack = struct {
     entries: []const Entry,
 };
 
-pub const ExpertKind = enum { hint8, hint4l };
+pub const ExpertKind = enum { hint8, hint4l, hint4v2_s16d16 };
 
 pub const HINT8_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
 pub const HINT4L_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"trunk_layout\":\"I8-H256-B256F\",\"expert_layout\":\"L4G16-H256-B256F\",\"block_size\":256,\"hadamard\":256}";
+pub const HINT4V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint4_v2\":{\"table\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\"}";
 
 /// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
 pub const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false };
@@ -174,6 +175,14 @@ pub fn model(a: Allocator, o: Model) !Pack {
                 try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 1024, 8 });
                 try l.add("{s}.mlp.experts.down_proj", .{lb}, "U8", &.{ o.experts, 2048, 256 });
                 try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U64", &.{ o.experts, 2048, 2 });
+                try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
+            },
+            .hint4v2_s16d16 => {
+                try l.add("{s}.mlp.experts.gate_up_proj", .{lb}, "U8", &.{ o.experts, 1024, 1024 });
+                try l.add("{s}.mlp.experts.gate_up_proj.mscales", .{lb}, "U8", &.{ o.experts, 1024, 128 });
+                try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 1024, 8 });
+                try l.add("{s}.mlp.experts.down_proj", .{lb}, "U8", &.{ o.experts, 2048, 256 });
+                try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U8", &.{ o.experts, 2048, 32 });
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
         }

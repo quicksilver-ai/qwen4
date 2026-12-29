@@ -168,8 +168,18 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
         windows[ti * 3 + 2] = if (ti >= 2) tokens[ti - 2] else if (ti == 1) prev_ctx_arr[1] else prev_ctx_arr[0];
     }
 
-    const formats = [_]qwen4.metal_weights.WrappedPleFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8, .q4_g32 };
-    for (formats) |fmt| {
+    const formats = [_]struct {
+        fmt: qwen4.metal_weights.WrappedPleFormat,
+        decl: qwen4.config.PleNgramQuantFormat,
+    }{
+        .{ .fmt = .bf16, .decl = .unspecified },
+        .{ .fmt = .hint4l_g16, .decl = .hint4l_g16 },
+        .{ .fmt = .hint4xl_g16_m8, .decl = .hint4xl_g16_m8 },
+        .{ .fmt = .q4_g32, .decl = .unspecified },
+        .{ .fmt = .hint4v2_s16d16, .decl = .hint4v2_s16d16 },
+    };
+    for (formats) |fspec| {
+        const fmt = fspec.fmt;
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
 
@@ -234,7 +244,7 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
             const rb: usize = switch (fmt) {
                 .bf16 => dim * 2,
                 .hint4l_g16 => 72,
-                .hint4xl_g16_m8 => 76,
+                .hint4xl_g16_m8, .hint4v2_s16d16 => 76,
                 .q4_g32 => unreachable,
             };
             const dtype_s: []const u8 = if (fmt == .bf16) "BF16" else "U8";
@@ -257,7 +267,7 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
                         const sc: f32 = 0.03125 * @as(f32, @floatFromInt(1 + (ri % 9)));
                         std.mem.writeInt(u32, row[68..72], @bitCast(sc), .little);
                     },
-                    .hint4xl_g16_m8 => {
+                    .hint4xl_g16_m8, .hint4v2_s16d16 => {
                         for (0..64) |bi| row[bi] = @truncate((ri * 23 + bi * 11) ^ 0xC3);
                         for (0..8) |gi| row[64 + gi] = @truncate((ri * 7 + gi * 29) % 256);
                         const sc: f32 = 0.015625 * @as(f32, @floatFromInt(1 + (ri % 11)));
@@ -283,10 +293,14 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
         var idx = try ckpt.indexCheckpointDir(a, dir_path);
         defer idx.deinit();
 
-        const pd = try ple_storage.PleDiskTable.create(a, &idx, "model.layers.1", 4);
+        const pd = try ple_storage.PleDiskTable.createForFormat(a, &idx, "model.layers.1", 4, fspec.decl);
         defer pd.destroy();
         try testing.expectEqual(fmt, pd.format);
         try testing.expectEqual(@as(u64, total_rows), pd.total_rows);
+        // Verify row-width mismatch refusal when declared V2 format contradicts a 72 B/row table.
+        if (fmt == .hint4l_g16) {
+            try testing.expectError(error.ByteLengthMismatch, qwen4.metal_weights.planWrappedPleTableAnyWithFormat(&idx, "model.layers.1", .hint4v2_s16d16, null));
+        }
 
         const out_sync_lin = try a.alloc(u16, m * n_heads * dim);
         defer a.free(out_sync_lin);
@@ -829,4 +843,22 @@ test "ple_storage: PleDiskTable serves two concurrent requests safely with PleRo
     try testing.expectError(error.PleRowWidthMismatch, pd_shared.gatherLinear(&nh, prev, &one_tok, 64, &bad_out));
     const one_win = [_]u32{ 42, eos, eos };
     try testing.expectError(error.PleRowWidthMismatch, pd_shared.gatherWindows(&nh, &one_win, 1, 64, &bad_out));
+}
+
+test "ple_storage: HINT4v2 s16d16 (4096) level formula matches exact SHA-256 table digest" {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+
+    // s16d16: 256 selectors x 16 codes = 4096 int8 entries
+    var s16d16_tbl: [4096]u8 = undefined;
+    for (0..256) |sel| {
+        for (0..16) |code| {
+            const lv = ple_storage.decodeHint4v2S16D16Level(@intCast(sel), @intCast(code));
+            try testing.expect(lv >= -127 and lv <= 127);
+            s16d16_tbl[sel * 16 + code] = @bitCast(lv);
+        }
+    }
+    var s16d16_dig: [32]u8 = undefined;
+    Sha256.hash(&s16d16_tbl, &s16d16_dig, .{});
+    const s16d16_hex = std.fmt.bytesToHex(s16d16_dig, .lower);
+    try testing.expectEqualStrings("0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e", &s16d16_hex);
 }

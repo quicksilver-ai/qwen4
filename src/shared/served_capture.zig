@@ -619,7 +619,7 @@ fn buildSyntheticWeights(
     const ple_row_bytes: u64 = switch (v.ple_format) {
         .bf16 => 128 * 2,
         .hint4l_g16 => 72,
-        .hint4xl_g16_m8 => 76,
+        .hint4xl_g16_m8, .hint4v2_s16d16 => 76,
         .q4_g32 => 80,
     };
     const ple_nh = try ple_hash.NgramHash.init(
@@ -974,8 +974,15 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             ple_ps[48 + h] = @intCast(h * 16);
         }
         ple_ps[80] = 3;
+        const ple_toks = try pf_arena.allocTensor(&.{ 3, 3 }, .uint32);
         const ple_out = try pf_arena.allocTensor(&.{ 3, 8, 128 }, .bfloat16);
-        for ([_]qwen4_model.dispatch.PleRowFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8, .q4_g32 }) |pfmt| {
+        for ([_]qwen4_model.dispatch.PleRowFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8, .q4_g32, .hint4v2_s16d16 }) |pfmt| {
+            _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+                .table = ple_tbl,
+                .toks = ple_toks,
+                .params_i64 = ple_p81,
+                .out = ple_out,
+            }, .{ .total_tokens = 3, .n_heads = 8, .dim = 128, .ngram_sz = 3, .format = pfmt });
             _ = try qwen4_model.dispatch.encodePleGatherDevice(ctx.dev, &ctx.pipelines, &enc, .{
                 .table = ple_tbl,
                 .ids_2d = ple_ids,
@@ -2339,6 +2346,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         if (filter_route == null or filter_route.? == .hint8) {
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint8, moe_cap_spec);
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint4l, moe_cap_spec);
+            _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint4v2_s16d16, moe_cap_spec);
+            try turbonax_nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4l);
+            try turbonax_nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4v2_s16d16);
         }
         if (filter_route == null or filter_route.? == .oq4e) {
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .oq4e, moe_cap_spec);
@@ -3581,4 +3591,50 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
     for (captured.items) |it| {
         try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__qsa_attn_gate_epi_quant_i8"));
     }
+}
+
+test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, and unpack kernels" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+
+    const static_expected = [_][]const u8{
+        "qs_fus__qwen4_ple_gather_host_hint4v2_s16d16",
+        "qs_fus__qwen4_ple_gather_dev_hint4v2_s16d16",
+        "qs_fus__nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
+        "qs_fus__nax_int8_hint4v2_s16d16_unpack_g16_i8",
+    };
+    var missing: usize = 0;
+    for (static_expected) |want| {
+        var found = false;
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, want)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print("served_capture: missing expected HINT4v2 kernel {s}\n", .{want});
+            missing += 1;
+        }
+    }
+    for ([_]turbonax_nax_int8.Hint4PromptFormat{ .hint4l, .hint4v2_s16d16 }) |fmt| {
+        for (turbonax_nax_int8.hint4PromptBundles(fmt)) |b| {
+            var found = false;
+            for (captured.items) |it| {
+                if (std.mem.eql(u8, it.fn_name, b.fn_name_z)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                std.debug.print("served_capture: missing expected HINT4 prompt kernel {s}\n", .{b.fn_name_z});
+                missing += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
 }

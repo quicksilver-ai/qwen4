@@ -149,13 +149,70 @@ pub const Hint8ExpertFormat = enum {
     unspecified,
     hint8,
     hint4l_g16,
+    hint4v2_s16d16,
 
     pub fn jsonName(self: Hint8ExpertFormat) []const u8 {
         return switch (self) {
             .unspecified => "unspecified",
             .hint8 => "hint8",
             .hint4l_g16 => "hint4l-g16",
+            .hint4v2_s16d16 => "hint4v2-g16-m8",
         };
+    }
+
+    pub fn isHint4(self: Hint8ExpertFormat) bool {
+        return switch (self) {
+            .hint4l_g16, .hint4v2_s16d16 => true,
+            .unspecified, .hint8 => false,
+        };
+    }
+
+    pub fn isHint4v2(self: Hint8ExpertFormat) bool {
+        return self == .hint4v2_s16d16;
+    }
+};
+
+pub const HINT4V2_S16D16_TABLE = "halfbits-s384-o192-ns16-nd16-b13-d18-abs";
+
+pub const PleNgramQuantFormat = enum(u8) {
+    unspecified = 0,
+    hint4l_g16 = 1,
+    hint4xl_g16_m8 = 2,
+    hint4v2_s16d16 = 3,
+
+    pub fn jsonName(self: PleNgramQuantFormat) []const u8 {
+        return switch (self) {
+            .unspecified => "unspecified",
+            .hint4l_g16 => "L4G16-B128F",
+            .hint4xl_g16_m8 => "L4G16M8-B128F",
+            .hint4v2_s16d16 => "L4G16M8-B128F-V2",
+        };
+    }
+
+    pub fn expectedRowBytes(self: PleNgramQuantFormat) ?u64 {
+        return switch (self) {
+            .unspecified => null,
+            .hint4l_g16 => 72,
+            .hint4xl_g16_m8, .hint4v2_s16d16 => 76,
+        };
+    }
+};
+
+pub const ParseRefusal = struct {
+    buf: [512]u8 = @splat(0),
+    len: usize = 0,
+
+    pub fn slice(self: *const ParseRefusal) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn setFmt(self: *ParseRefusal, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..0];
+        self.len = s.len;
+    }
+
+    pub fn setOpt(opt: ?*ParseRefusal, comptime fmt: []const u8, args: anytype) void {
+        if (opt) |r| r.setFmt(fmt, args);
     }
 };
 
@@ -225,6 +282,7 @@ pub const Config = struct {
     ple_conv_kernel: u32 = 4,
     ple_table_dir_buf: [128]u8 = @splat(0),
     ple_table_dir_len: usize = 0,
+    ple_ngram_quant: PleNgramQuantFormat = .unspecified,
 
     // Query-Sparse Attention (QSA)
     qsa: qsa_geom.QsaGeometry = .{},
@@ -341,6 +399,10 @@ pub const ParseError = error{
     UnsupportedQuantMode,
     /// `hint4l_quant.expert_format` is missing, non-string, unsupported, or contradictory.
     InvalidExpertFormat,
+    /// `hint4_v2.table` is missing, non-string, unknown, or contradicts `hint4l_quant.expert_format`.
+    InvalidHint4v2Table,
+    /// `ple_ngram_quant` (`format`, `lut`, or `row_bytes`) is unsupported or contradictory.
+    InvalidPleNgramQuant,
     /// `ple_ngram_table.dir` is not one plain folder name.
     InvalidPleTableDir,
     /// `config.json` exists but cannot be read.
@@ -386,11 +448,147 @@ fn getF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
     };
 }
 
-fn parseExpertFormatValue(v: std.json.Value) ParseError!Hint8ExpertFormat {
-    if (v != .string) return error.InvalidExpertFormat;
+fn parseExpertFormatValue(v: std.json.Value, refusal_out: ?*ParseRefusal) ParseError!Hint8ExpertFormat {
+    if (v != .string) {
+        ParseRefusal.setOpt(refusal_out, "config.json: hint4l_quant.expert_format must be a string", .{});
+        return error.InvalidExpertFormat;
+    }
     if (std.mem.eql(u8, v.string, "hint4l-g16")) return .hint4l_g16;
+    if (std.mem.eql(u8, v.string, "hint4v2-g16-m8")) return .hint4v2_s16d16;
     if (std.mem.eql(u8, v.string, "hint8")) return .hint8;
+    ParseRefusal.setOpt(
+        refusal_out,
+        "config.json: unsupported hint4l_quant.expert_format=\"{s}\" (expected \"hint4l-g16\", \"hint4v2-g16-m8\", or \"hint8\")",
+        .{v.string},
+    );
     return error.InvalidExpertFormat;
+}
+
+fn parseHint4v2Table(
+    h4v2_val: ?std.json.Value,
+    ef: Hint8ExpertFormat,
+    refusal_out: ?*ParseRefusal,
+) ParseError!void {
+    const expects_v2 = ef.isHint4v2();
+    const hv = h4v2_val orelse {
+        if (expects_v2) {
+            ParseRefusal.setOpt(
+                refusal_out,
+                "config.json: hint4l_quant.expert_format=\"{s}\" requires hint4_v2.table",
+                .{ef.jsonName()},
+            );
+            return error.InvalidHint4v2Table;
+        }
+        return;
+    };
+    if (hv != .object) {
+        ParseRefusal.setOpt(refusal_out, "config.json: hint4_v2 must be a JSON object", .{});
+        return error.InvalidHint4v2Table;
+    }
+    const tv = hv.object.get("table") orelse {
+        ParseRefusal.setOpt(refusal_out, "config.json: hint4_v2.table is missing", .{});
+        return error.InvalidHint4v2Table;
+    };
+    if (tv != .string or tv.string.len == 0) {
+        ParseRefusal.setOpt(refusal_out, "config.json: hint4_v2.table must be a non-empty string", .{});
+        return error.InvalidHint4v2Table;
+    }
+    const table_ef: Hint8ExpertFormat = if (std.mem.eql(u8, tv.string, HINT4V2_S16D16_TABLE))
+        .hint4v2_s16d16
+    else {
+        ParseRefusal.setOpt(
+            refusal_out,
+            "config.json: unsupported hint4_v2.table=\"{s}\" (supported: \"{s}\")",
+            .{ tv.string, HINT4V2_S16D16_TABLE },
+        );
+        return error.InvalidHint4v2Table;
+    };
+    if (!expects_v2 or table_ef != ef) {
+        ParseRefusal.setOpt(
+            refusal_out,
+            "config.json: hint4_v2.table=\"{s}\" contradicts hint4l_quant.expert_format=\"{s}\"",
+            .{ tv.string, ef.jsonName() },
+        );
+        return error.InvalidHint4v2Table;
+    }
+}
+
+fn parsePleNgramQuant(
+    pq_val: ?std.json.Value,
+    refusal_out: ?*ParseRefusal,
+) ParseError!PleNgramQuantFormat {
+    const pv = pq_val orelse return .unspecified;
+    if (pv != .object) {
+        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant must be a JSON object", .{});
+        return error.InvalidPleNgramQuant;
+    }
+    const obj = pv.object;
+    const fv = obj.get("format") orelse {
+        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.format is missing", .{});
+        return error.InvalidPleNgramQuant;
+    };
+    if (fv != .string or fv.string.len == 0) {
+        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.format must be a non-empty string", .{});
+        return error.InvalidPleNgramQuant;
+    }
+    const fmt_str = fv.string;
+    const lut_opt: ?[]const u8 = if (obj.get("lut")) |lv| blk: {
+        if (lv == .null) break :blk null;
+        if (lv != .string or lv.string.len == 0) {
+            ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.lut must be a non-empty string", .{});
+            return error.InvalidPleNgramQuant;
+        }
+        break :blk lv.string;
+    } else null;
+
+    const resolved: PleNgramQuantFormat = if (std.mem.eql(u8, fmt_str, "L4G16M8-B128F-V2")) blk: {
+        const lut = lut_opt orelse {
+            ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.format=\"L4G16M8-B128F-V2\" requires lut=\"{s}\"", .{HINT4V2_S16D16_TABLE});
+            return error.InvalidPleNgramQuant;
+        };
+        if (!std.mem.eql(u8, lut, HINT4V2_S16D16_TABLE)) {
+            ParseRefusal.setOpt(refusal_out, "config.json: unsupported ple_ngram_quant.lut=\"{s}\" for format=\"{s}\" (expected \"{s}\")", .{ lut, fmt_str, HINT4V2_S16D16_TABLE });
+            return error.InvalidPleNgramQuant;
+        }
+        break :blk .hint4v2_s16d16;
+    } else if (std.mem.eql(u8, fmt_str, "L4G16-B128F")) blk: {
+        if (lut_opt) |lut| {
+            if (!std.mem.eql(u8, lut, "HINT4_LUT_G16")) {
+                ParseRefusal.setOpt(refusal_out, "config.json: unsupported ple_ngram_quant.lut=\"{s}\" for format=\"{s}\" (expected \"HINT4_LUT_G16\")", .{ lut, fmt_str });
+                return error.InvalidPleNgramQuant;
+            }
+        }
+        break :blk .hint4l_g16;
+    } else if (std.mem.eql(u8, fmt_str, "L4G16M8-B128F")) blk: {
+        if (lut_opt) |lut| {
+            if (!std.mem.eql(u8, lut, "HINT4_LUT_G16_M8")) {
+                ParseRefusal.setOpt(refusal_out, "config.json: unsupported ple_ngram_quant.lut=\"{s}\" for format=\"{s}\" (expected \"HINT4_LUT_G16_M8\")", .{ lut, fmt_str });
+                return error.InvalidPleNgramQuant;
+            }
+        }
+        break :blk .hint4xl_g16_m8;
+    } else {
+        ParseRefusal.setOpt(refusal_out, "config.json: unsupported ple_ngram_quant.format=\"{s}\"", .{fmt_str});
+        return error.InvalidPleNgramQuant;
+    };
+
+    if (obj.get("row_bytes")) |rbv| {
+        const rb = getU32(obj, "row_bytes") orelse {
+            _ = rbv;
+            ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.row_bytes must be a positive integer", .{});
+            return error.InvalidPleNgramQuant;
+        };
+        const want = resolved.expectedRowBytes().?;
+        if (rb != want) {
+            ParseRefusal.setOpt(
+                refusal_out,
+                "config.json: ple_ngram_quant.row_bytes={d} contradicts format=\"{s}\" (expected {d})",
+                .{ rb, fmt_str, want },
+            );
+            return error.InvalidPleNgramQuant;
+        }
+    }
+    return resolved;
 }
 
 fn parseQuantMode(obj: std.json.ObjectMap, fallback: AffineQuantMode) ParseError!AffineQuantMode {
@@ -517,6 +715,10 @@ pub fn loadQuantConfigFromPack(allocator: Allocator, pack: *const pack_fs.ModelP
 /// Parses Qwen4 `config.json` and determines pack format (`hint8` vs `oq4e`).
 /// Note: `Config.model_type` is assigned a static canonical string slice (no lifetime coupling to `raw`).
 pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config {
+    return parseConfigJsonWithRefusal(allocator, raw, null);
+}
+
+pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal_out: ?*ParseRefusal) ParseError!Config {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
@@ -683,6 +885,8 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     // Detect pack format (`hint8`, `rdna_gguf`, or `oq4e`).
     const h4_val = root.get("hint4l_quant") orelse text_obj.get("hint4l_quant");
     const h8_val = root.get("hint8_quant") orelse text_obj.get("hint8_quant");
+    const h4v2_val = root.get("hint4_v2") orelse text_obj.get("hint4_v2");
+    cfg.ple_ngram_quant = try parsePleNgramQuant(root.get("ple_ngram_quant") orelse text_obj.get("ple_ngram_quant"), refusal_out);
     const has_gguf = root.get("gguf_quant") != null or text_obj.get("gguf_quant") != null or
         root.get("rdna_gguf") != null or text_obj.get("rdna_gguf") != null;
     if (h4_val != null or h8_val != null) {
@@ -692,17 +896,33 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
 
         var parsed_ef: Hint8ExpertFormat = .unspecified;
         if (h4_val) |hv| {
-            if (hv != .object) return error.InvalidExpertFormat;
-            const ef_v = hv.object.get("expert_format") orelse return error.InvalidExpertFormat;
-            parsed_ef = try parseExpertFormatValue(ef_v);
+            if (hv != .object) {
+                ParseRefusal.setOpt(refusal_out, "config.json: hint4l_quant must be a JSON object", .{});
+                return error.InvalidExpertFormat;
+            }
+            const ef_v = hv.object.get("expert_format") orelse {
+                ParseRefusal.setOpt(refusal_out, "config.json: hint4l_quant.expert_format is missing", .{});
+                return error.InvalidExpertFormat;
+            };
+            parsed_ef = try parseExpertFormatValue(ef_v, refusal_out);
             if (getU32(hv.object, "block_size")) |bs| cfg.hint8.block_size = bs;
             if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
         }
         if (h8_val) |hv| {
-            if (hv != .object) return error.InvalidExpertFormat;
+            if (hv != .object) {
+                ParseRefusal.setOpt(refusal_out, "config.json: hint8_quant must be a JSON object", .{});
+                return error.InvalidExpertFormat;
+            }
             if (hv.object.get("expert_format")) |ef_v| {
-                const h8_ef = try parseExpertFormatValue(ef_v);
-                if (parsed_ef != .unspecified and parsed_ef != h8_ef) return error.InvalidExpertFormat;
+                const h8_ef = try parseExpertFormatValue(ef_v, refusal_out);
+                if (parsed_ef != .unspecified and parsed_ef != h8_ef) {
+                    ParseRefusal.setOpt(
+                        refusal_out,
+                        "config.json: hint4l_quant.expert_format=\"{s}\" contradicts hint8_quant.expert_format=\"{s}\"",
+                        .{ parsed_ef.jsonName(), h8_ef.jsonName() },
+                    );
+                    return error.InvalidExpertFormat;
+                }
                 parsed_ef = h8_ef;
             } else if (parsed_ef == .unspecified) {
                 parsed_ef = .hint8;
@@ -712,8 +932,21 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
                 if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
             }
         }
+        try parseHint4v2Table(h4v2_val, parsed_ef, refusal_out);
+        if (parsed_ef.isHint4v2() and cfg.ple_ngram_quant != .unspecified) {
+            if (cfg.ple_ngram_quant != .hint4v2_s16d16) {
+                ParseRefusal.setOpt(
+                    refusal_out,
+                    "config.json: ple_ngram_quant=\"{s}\" contradicts hint4l_quant.expert_format=\"{s}\"",
+                    .{ cfg.ple_ngram_quant.jsonName(), parsed_ef.jsonName() },
+                );
+                return error.InvalidPleNgramQuant;
+            }
+        }
         cfg.hint8.expert_format = parsed_ef;
-        cfg.hint8.is_hint4l_experts = (parsed_ef == .hint4l_g16);
+        cfg.hint8.is_hint4l_experts = parsed_ef.isHint4();
+    } else if (h4v2_val != null) {
+        try parseHint4v2Table(h4v2_val, .unspecified, refusal_out);
     } else if (has_gguf) {
         cfg.pack_format = .rdna_gguf;
         cfg.gdn_state_f32 = gdnStateF32ForTrunk(.rdna_gguf);
@@ -1022,4 +1255,116 @@ test "config (#98): expert_format and GDN state precision come from stated field
         error.InvalidExpertFormat,
         parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\"},\"hint8_quant\":{\"expert_format\":\"hint8\"}}"),
     );
+}
+
+test "config: HINT4v2 s16d16 hint4_v2.table and ple_ngram_quant parsing + fail-closed named refusals" {
+    const testing = std.testing;
+    const base_text =
+        \\"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"mamba_ssm_dtype":"float32",
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}
+    ;
+
+    // 1. Valid locked HINT4v2 s16d16 pack + s16d16 PLE.
+    {
+        const json = "{" ++ base_text ++
+            ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\",\"block_size\":256,\"hadamard\":256}" ++
+            ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}" ++
+            ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"" ++ HINT4V2_S16D16_TABLE ++ "\",\"row_bytes\":76}}";
+        const cfg = try parseConfigJson(testing.allocator, json);
+        try testing.expectEqual(route.PackFormat.hint8, cfg.pack_format);
+        try testing.expectEqual(Hint8ExpertFormat.hint4v2_s16d16, cfg.hint8.expert_format);
+        try testing.expect(cfg.hint8.is_hint4l_experts);
+        try testing.expectEqual(PleNgramQuantFormat.hint4v2_s16d16, cfg.ple_ngram_quant);
+        try testing.expect(!cfg.gdn_state_f32);
+    }
+
+    // 2. Retired s4d4 expert_format (`hint4v2-g16`) and PLE format (`L4G16-B128F-V2`) MUST be refused by name.
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++
+            ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16\"}" ++
+            ",\"hint4_v2\":{\"table\":\"halfbits-s384-o192-ns4-nd4-b3-d08-rel\"}}";
+        try testing.expectError(error.InvalidExpertFormat, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4v2-g16") != null);
+    }
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++
+            ",\"ple_ngram_quant\":{\"format\":\"L4G16-B128F-V2\",\"lut\":\"halfbits-s384-o192-ns4-nd4-b3-d08-rel\",\"row_bytes\":72}}";
+        try testing.expectError(error.InvalidPleNgramQuant, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "L4G16-B128F-V2") != null);
+    }
+
+    // 3. Unknown hint4_v2.table (including retired b11 and s4d4 tables) MUST be refused naming the unknown table.
+    for ([_][]const u8{ "halfbits-s384-o192-b11", "halfbits-s384-o192-ns4-nd4-b3-d08-rel" }) |bad_tbl| {
+        var r: ParseRefusal = .{};
+        const json = try std.fmt.allocPrint(testing.allocator, "{{{s},\"hint4l_quant\":{{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}},\"hint4_v2\":{{\"table\":\"{s}\"}}}}", .{ base_text, bad_tbl });
+        defer testing.allocator.free(json);
+        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), bad_tbl) != null);
+    }
+
+    // 4. Missing hint4_v2.table when expert_format is hint4v2-g16-m8 MUST be refused.
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++ ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}}";
+        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4_v2.table") != null);
+    }
+
+    // 5. Unknown or mismatched ple_ngram_quant.lut / row_bytes MUST be refused naming the offending value.
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++
+            ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}" ++
+            ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}" ++
+            ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"bogus-ple-lut\",\"row_bytes\":76}}";
+        try testing.expectError(error.InvalidPleNgramQuant, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "bogus-ple-lut") != null);
+    }
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++
+            ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"" ++ HINT4V2_S16D16_TABLE ++ "\",\"row_bytes\":72}}";
+        try testing.expectError(error.InvalidPleNgramQuant, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "row_bytes=72") != null);
+    }
+
+    // 6. HINT4v2 expert_format MUST refuse a mismatched legacy ple_ngram_quant.
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++
+            ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}" ++
+            ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}" ++
+            ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F\",\"row_bytes\":76}}";
+        try testing.expectError(error.InvalidPleNgramQuant, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "L4G16M8-B128F") != null);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4v2-g16-m8") != null);
+    }
+
+    // 7. Non-object hint4_v2, hint4_v2 with non-v2 expert_format, and hint4_v2 without hint4l_quant MUST be refused.
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++
+            ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}" ++
+            ",\"hint4_v2\":42}";
+        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "JSON object") != null);
+    }
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++
+            ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16\"}" ++
+            ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}}";
+        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4l-g16") != null);
+    }
+    {
+        var r: ParseRefusal = .{};
+        const json = "{" ++ base_text ++
+            ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}}";
+        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), HINT4V2_S16D16_TABLE) != null);
+    }
 }
