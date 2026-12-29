@@ -8,7 +8,7 @@ This repository is the canonical reference implementation for standalone Quicksi
    - `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv --engine qwen4` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
    - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
    - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore` with `PleDecodeQ4G32Store`, `PleGateSigCore`, `PleTreeConvAddCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore`, `QkviSplitCore`, `Hint4lUnpackG16U64Core`, `Hint8MoeDecode`, `Q4G64MoeDecode`, `QuantBf16ToQ4G64`, `ArgmaxFiniteF32`, `GpuPrefaultPagesCore`).
-   - All **54** generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
+   - All **57** generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
 2. **Build-Time Single-Source AOT `.metallib` (`rt_jit == 0`)**
    - `src/shared/served_capture.zig` is the single source of truth for both build-time `.metallib` generation (`tools/qwen4_aot_metallib.zig`) and load-time pipeline pre-creation (`MetalExecutor.init`).
@@ -40,7 +40,7 @@ This repository is the canonical reference implementation for standalone Quicksi
      - **MTP (`src/shared/drafter_mtp.zig`, `MtpController`):** In-checkpoint Lightning MTP drafter supporting depth `1..7`.
      - **DFlash2 (`src/shared/drafter_dflash2.zig`, `DFlash2Controller`):** Zero-MLX 5-layer sliding-window GQA block-parallel drafter (`turbonax_dflash2` `DynConv`, `KvNormRope`, `QkvNormRope`, `AttnPartSp`/`AttnPart` + `AttnMerge`, `Swiglu`), optional load-time Q4-G64 heavy-projection quantization (`MLX_SERVE_QWEN4_DFLASH2_BITS=4`, keeping `dyn_conv.kernel_projection` and `candidate_selector.hidden_projection` in BF16), plus `candidate_selector` + `buildBestFirstTreeEv` branching-tree construction (`W=3..8`) mirroring the `mlx-serve` reference implementation.
    - **Strictly Read-Only Branching-Tree Verify:**
-     - `draftStep` and `verifyStep` (`W=2..8`) never mutate live GPU slot state.
+     - `draftStep` and the verify steps (`verifyLinearChain`, `verifySpeculativeTree`; `W=2..8`) never mutate live GPU slot state.
      - **PLE:** Composable 0-alloca `PleTreeConvAddCore` (`groups/qwen4_model/kernels/ple_tree_conv_add.qkh.hpp`: `PleTreeConvTapDotLoader` → `PleTreeConvAddCore` → `PleTreeConvResidualStore`).
      - **GDN:** `turbonax_gdn.encodeStepSplit4VerifyTree2Disp` (unified split-4 branching-tree verify + per-layer replay prework `pk`, `pv`, `pg`, `conv_in`).
      - **Full Attention / QSA:** `turbonax_qsa.encodeDecodePartsTree` (ancestor bitmasks `ancb`, split plan `QsaDecodeTreeSplitPlan`) for sparse QSA. Dense masked tree SDPA uses `fc_dispatch.encodeQsaDenseSdpaUnified` (`tree_mask`) or `qwen4_model.dispatch.encodeDenseSdpaTreeD256` (`anc_masks`), as `QsaServingPolicy` selects (`src/routes/forward_dataflow.zig`).
@@ -57,11 +57,13 @@ This repository is the canonical reference implementation for standalone Quicksi
    - Recipes **never overwrite KGDAGs** (`math_order`, shader overrides, and `min_*`/`max_*` predicates are explicitly forbidden and mutant-tested). Every KGDAG variant is static and build-time AOT-compiled into `qwen4_served.metallib` (`rt_jit == 0`).
 
 ```
-recipes/metal/default.yaml                  (Apple Silicon base: context=16384, route=auto)
+recipes/metal/default.yaml                  (Apple Silicon base: context=16384; no route, so the engine default auto)
  └── recipes/metal/apple10.yaml             (extends: default — M5 Metal 4 NAX: context=32768)
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (prefill_chunk: 18432)
       ├── recipes/metal/apple10@hint8.yaml                (pins route: hint8)
       │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (prefill_chunk: 18432 + route: hint8)
+      ├── recipes/metal/apple10@hint4l.yaml               (pins route: hint8)
+      │    └── recipes/metal/apple10-m5-ultra-512@hint4l.yaml (prefill_chunk: 18432 + route: hint8)
       └── recipes/metal/apple10@oq4e.yaml                 (pins route: oq4e)
            └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (prefill_chunk: 18432 + route: oq4e)
 ```
@@ -80,7 +82,7 @@ qwen4/
 ├── tools/
 │   ├── qwen4_fusion_gen.zig           # Build-time KGDAG -> Metal 4.0 shader generator
 │   ├── qwen4_aot_metallib.zig         # Single-source build-time AOT qwen4_served.metallib builder
-│   └── qwen4_air_check.zig            # LLVM Metal 4.0 AIR linter (33 shaders: 0 allocas, 0 outlined helpers)
+│   └── qwen4_air_check.zig            # LLVM Metal 4.0 AIR linter (57 shaders: 0 allocas, 0 outlined helpers)
 ├── groups/qwen4_model/                # Qwen4-only composable KGDAG cores
 │   ├── quickpack.yaml
 │   ├── backends.tsv
