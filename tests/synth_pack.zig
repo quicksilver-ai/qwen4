@@ -120,16 +120,6 @@ pub fn addSynthBf16Tensor(
     });
 }
 
-pub fn addSynthHcBlock(alloc: std.mem.Allocator, list: *std.ArrayList(SynthTensor), base: []const u8, with_inject: bool) !void {
-    var kb: [256]u8 = undefined;
-    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.hc_norm.weight", .{base}), &.{ 4, 256 }, 1.0);
-    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.input_mix_weight_down.weight", .{base}), &.{ 64, 1024 }, 0.05);
-    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.input_mix_weight_up.weight", .{base}), &.{ 1024, 64 }, 0.05);
-    if (with_inject) {
-        try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.block_inject_weight.weight", .{base}), &.{ 4, 1024 }, 0.5);
-    }
-}
-
 pub fn addSynthHcBlock2048(alloc: std.mem.Allocator, list: *std.ArrayList(SynthTensor), base: []const u8, with_inject: bool, hint8: bool) !void {
     var kb: [256]u8 = undefined;
     try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.hc_norm.weight", .{base}), &.{ 4, 2048 }, 1.0);

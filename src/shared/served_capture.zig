@@ -927,6 +927,34 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .nonfinite_flag = am_nf,
             .k_req = 1,
         });
+        // Capture BF16 `uint4` Stage-1 Argmax & TopK (`k=20`, `k=1`) for direct BF16 LM-head paths (`rt_jit == 0`).
+        const am_logits_bf16 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits_bf16,
+            .part_val = am_pv,
+            .part_idx = am_pi,
+            .out_ids = am_out,
+            .nonfinite_flag = am_nf,
+            .dst_offset = 0,
+        });
+        _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits_bf16,
+            .part_val = tk_pv,
+            .part_idx = tk_pi,
+            .out_val = tk_ov,
+            .out_idx = tk_oi,
+            .nonfinite_flag = am_nf,
+            .k_req = 20,
+        });
+        _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits_bf16,
+            .part_val = tk1_pv,
+            .part_idx = tk1_pi,
+            .out_val = tk1_ov,
+            .out_idx = tk1_oi,
+            .nonfinite_flag = am_nf,
+            .k_req = 1,
+        });
         // Capture all 3 `encodePleGatherDevice` (`PleDeviceIdsHashLoader`) variants + `embedTakeTile`
         // for 1-CB chained draft -> verify (`rt_jit == 0` across every PLE format & route).
         const ple_tbl = try pf_arena.allocTensor(&.{ 16, 512 }, .uint64);
@@ -1183,8 +1211,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .conv_kernel_size = 2,
             .conv_group_size = 16,
         };
-        const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, v.active_route, 2048);
-        const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, v.active_route, drafter_dflash2.MAX_BLOCK_SIZE);
+        const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, .all_hint8, 2048);
+        const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, .all_hint8, cfg.vocab_size);
         const scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
             cfg,
             v.active_route,
@@ -1956,7 +1984,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .tree_verify,
                     null,
                     &slot_d3,
-                    true,
+                    .bf16_only,
                     &tel_d3,
                 );
                 d3_enc.end();
@@ -2294,6 +2322,14 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
     }
 
+    // 4c. Capture all 24 served `turbonax_nax_int8` GEMV bundles (including direct BF16 LM-head
+    //     `fast1_m{1,4,5,6}_bf16`) so load-time `prewarmGemvFc` hits 100% AOT (`rt_jit == 0`).
+    if (filter_route == null or filter_route.? == .hint8) {
+        for (turbonax_nax_int8.dispatch.allServedBundles()) |bundle| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        }
+    }
+
     // 5. Capture & warm EVERY served `turbonax_nax_bf16` bundle (Q8-G64, Q8-G128, Q6-G64, Q4-G32
     //    affine matmul + KGDAG embed_gather + splitk_accum) AND all 18 affine Q8-G64 2-launch HC
     //    bundles so `routes/oq4e` runs with `rt_jit == 0` across every decode/verify width M=1..16.
@@ -2366,12 +2402,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             };
         }
         // Capture unified oQ4e Dense SDPA Plan 2 (`>= 1024` keys), standalone BF16 gate epilogue,
-        // and HC L1 Q8-G64 no-write/no-inj (used by MTP final mixer) so `rt_jit == 0`.
+        // and the HC Q8-G64 kernels of every row count that the engine loads, so `rt_jit == 0`.
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &ctx.pipelines, .plan2, false, false);
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &ctx.pipelines, .plan2, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16);
         _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &ctx.pipelines, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, 1);
         _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &ctx.pipelines, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, 8);
-        _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &ctx.pipelines, .q8g64, false, false, 1);
+        for (1..turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS + 1) |m| {
+            for ([_]bool{ false, true }) |with_inj| {
+                for ([_]bool{ false, true }) |with_write| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &ctx.pipelines, .q8g64, with_write, with_inj, @intCast(m));
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, .q8g64, with_inj, @intCast(m));
+            }
+        }
         // Pre-warm sparse QSA verify + MTP sparse draft bundles for `routes/oq4e` (`rt_jit == 0` past 2K).
         for ([_]qs.KernelBundle{
             turbonax_qsa.verify_score_decode.SCORE_DECODE_BUNDLE,
@@ -2411,6 +2454,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             const oq2_wb2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
             const oq2_mask = try oq2_arena.allocTensor(&.{@intCast(q2_vocab)}, .uint8);
             const oq2_x_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
+            const oq2_y_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_vocab) }, .bfloat16);
             const oq2_x_f16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
             const max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
             const oq2_ov = try oq2_arena.allocTensor(&.{ 8, max_tgs, 4 }, .float32);
@@ -2456,6 +2500,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
                 var xv = try qs.Tensor.initContiguous(oq2_x_bf16.mtlBuf(), oq2_x_bf16.byteOffset(), oq2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
                 xv.owner = oq2_x_bf16.owner;
+                var yv_bf16 = try qs.Tensor.initContiguous(oq2_y_bf16.mtlBuf(), oq2_y_bf16.byteOffset(), oq2_y_bf16.hostPtr(), &.{ cm, @intCast(q2_vocab) }, .bfloat16);
+                yv_bf16.owner = oq2_y_bf16.owner;
+                // Capture oQ4e `.bfloat16` `encodeQ6G64` LM-head kernels (`r1/r2/r3/r4_rps4_bf16`) so `.bf16_only` hits `rt_jit == 0`.
+                try forward_dataflow.encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &oq2_enc, xv, lm_q6, yv_bf16);
+                oq2_enc.memoryBarrierBuffers();
                 var xf = try qs.Tensor.initContiguous(oq2_x_f16.mtlBuf(), oq2_x_f16.byteOffset(), oq2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
                 xf.owner = oq2_x_f16.owner;
                 var idv = try qs.Tensor.initContiguous(oq2_ids.mtlBuf(), oq2_ids.byteOffset(), oq2_ids.hostPtr(), &.{cm}, .int32);
@@ -2880,8 +2929,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         .kv_positions = &.{0},
     };
     var cfg = makeConfig(v.ple_k4);
-    // Match served HINT8+DFlash2 BF16 GDN state so `M=1` uses `use_gdn_1disp` and `M=13..16`
-    // uses `use_gdn_small_pre` with zero GDN fallback; below we also sweep ALL `M=1..16` on
+    // Match served HINT8+DFlash2 BF16 GDN state, so every `M=1..16` has a fast GDN path; below we also sweep `M=1..16` on
     // full-attention layers so every integer `1 <= M <= 16` is proven zero-fallback through MoE.
     cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
     const ple_nh = try ple_hash.NgramHash.init(
@@ -2969,8 +3017,8 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
 
     const tok_ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     // 1. Real hybrid (3 GDN + 1 FullAttn) HINT8 trunk: plain decode (M=1), read-only verify (M=2..8),
-    //    and short prefill (M=13..16) all execute with zero SLOW_FALLBACK under `.strict` mode.
-    for ([_]usize{ 1, 13, 14, 15, 16 }) |m| {
+    //    and prompt pieces (M=2..16) all execute with zero SLOW_FALLBACK under `.strict` mode.
+    for (1..17) |m| {
         var slot: forward_dataflow.SlotDataflowState = .{
             .gdn_states = &gdn_states,
             .gdn_conv_states = &gdn_convs,
@@ -3381,7 +3429,28 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
     try std.testing.expect(has_cast_f32_bf16);
 }
 
-test "served_capture: captures #208/#250 unified dense tree SDPA and all 55 surviving unified KGDAG graphs" {
+test "served_capture: captures every unified HC kernel in turbonax's tables" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    const hc = turbonax_hc.hc_unified;
+    var want: [hc.L1_TABLE.len + hc.L2_TABLE.len][]const u8 = undefined;
+    for (hc.L1_TABLE, want[0..hc.L1_TABLE.len]) |row, *w| w.* = row.bundle.fn_name_z;
+    for (hc.L2_TABLE, want[hc.L1_TABLE.len..]) |row, *w| w.* = row.bundle.fn_name_z;
+    var missing: usize = 0;
+    for (want) |name| {
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, name)) break;
+        } else {
+            std.debug.print("served_capture: missing HC kernel {s}\n", .{name});
+            missing += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
+}
+
+test "served_capture: captures #208/#250 unified dense tree SDPA and the unified MoE, GDN and QSA graphs" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
@@ -3437,19 +3506,6 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and all 55 surv
         "qs_fus__qsa_pool_k_prep_with_tail_bf16",
         "qs_fus__qsa_pool_k_prep_with_tail_dyn_bf16",
         "qs_fus__qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
-        // HC unified
-        "qs_fus__hc_unified_l1_hint8_noinj",
-        "qs_fus__hc_unified_l1_hint8_inj",
-        "qs_fus__hc_unified_l1_hint8_write_noinj",
-        "qs_fus__hc_unified_l1_hint8_write_inj",
-        "qs_fus__hc_unified_l2_hint8_noinj",
-        "qs_fus__hc_unified_l2_hint8_inj",
-        "qs_fus__hc_unified_l1_q8g64_noinj",
-        "qs_fus__hc_unified_l1_q8g64_inj",
-        "qs_fus__hc_unified_l1_q8g64_write_noinj",
-        "qs_fus__hc_unified_l1_q8g64_write_inj",
-        "qs_fus__hc_unified_l2_q8g64_noinj",
-        "qs_fus__hc_unified_l2_q8g64_inj",
         // Batch 15 (#212) oQ4e wins + unified F32 GDN gate across M=1..16, M=17..63, M>=64
         "qs_fus__nax_bf16_row_exact_bf16_r1_rps1_bf16",
         "qs_fus__gdn_oq4e_decode_step_s1_f32",

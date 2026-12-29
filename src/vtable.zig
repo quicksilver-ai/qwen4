@@ -133,8 +133,6 @@ const Handle = struct {
     engine: engine_mod.Engine,
     gpu: ?metal_exec.MetalExecutor = null,
     rdna_gpu: ?rdna_exec.RdnaExecutor = null,
-    eos_buf: [8]u32,
-    eos_len: usize,
     mem_snap: AtomicTriple = .{},
     metrics_snap: AtomicQuad = .{},
     /// The last conversation, for its next turn (#80). Only used with `gpu`.
@@ -289,6 +287,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
+        error.TooManyEndTokens => withDetail(.unsupported, std.fmt.comptimePrint("the model has more than {d} end tokens (eos_token_id or GGUF tokenizer)", .{config_mod.MAX_END_TOKENS}), detail),
         error.TooManyGdnLayers => withDetail(.unsupported, "qwen4 checkpoint exceeds maximum supported GDN layers (128)", detail),
         error.DFlash2DirNotFound => withDetail(.failed, "qwen4 draft_model directory is not readable", detail),
         error.DFlash2ConfigNotFound => withDetail(.failed, "qwen4 draft_model config.json not found", detail),
@@ -386,8 +385,6 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         return verdictFromOpenError(err, &refusal);
     };
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
-    const raw_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
-    const resolved_chunk = if (active == .rdna_gguf) @min(raw_chunk, routes_mod.rdna.MAX_PREFILL_CHUNK) else raw_chunk;
 
     // Single-owner RDNA GGUF byte plan (#69): validate config + GGUF weights and compute exact
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
@@ -402,7 +399,8 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         });
         if (has_gguf) {
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, resolved_chunk, conc, opts.draft_model) catch |err| {
+            const chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win); // `planLoadBytes` limits it to 512
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
             return Verdict.ok;
@@ -425,7 +423,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             device_limit = gpu_device.memoryLimitBytes(dev);
         }
         // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
-        // here, as in `open`; it does not refuse the plan.
+        // and the prefill chunk here, as in `open`; it does not refuse the plan.
         const auto_limit: ple_storage.MemoryLimit = .of(o.memory_budget, device_limit);
         var plan = metal_exec.MetalExecutor.planOpenWithOptions(
             alloc,
@@ -435,7 +433,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             ple_mode,
             opts.ple_cache_mb,
             ctx_win,
-            resolved_chunk,
+            opts.prefill_chunk,
             opts.effectivePrefillRouter(),
             opts.prompt_reuse,
             conc,
@@ -651,21 +649,10 @@ fn assembleHandle(
 }
 
 fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?metal_exec.MetalExecutor) Handle {
-    var eos_buf: [8]u32 = @splat(0);
-    var eos_len: usize = 0;
-    if (eng.cfg.num_eos_tokens > 0) {
-        eos_len = @min(@as(usize, eng.cfg.num_eos_tokens), eos_buf.len);
-        @memcpy(eos_buf[0..eos_len], eng.cfg.eos_token_ids[0..eos_len]);
-    } else {
-        eos_buf[0] = eng.cfg.ngram_eos;
-        eos_len = 1;
-    }
     return .{
         .allocator = alloc,
         .engine = eng,
         .gpu = gpu_opt,
-        .eos_buf = eos_buf,
-        .eos_len = eos_len,
         .turn = .init(alloc),
     };
 }
@@ -747,7 +734,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 return error.ModelHasNoWeights;
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
-            return metal_exec.MetalExecutor.initWithOptions(
+            const gpu = metal_exec.MetalExecutor.initWithOptions(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
@@ -755,7 +742,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 e.ple_mode,
                 e.ple_cache_mb,
                 e.context_window,
-                e.prefill_chunk,
+                e.prefill_chunk_requested,
                 e.prefill_router,
                 e.prompt_reuse,
                 @intCast(e.slots.len),
@@ -765,12 +752,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 e.draft_model,
                 self.refusal,
             ) catch |err| switch (err) {
-                error.HostTestWithoutGpu => null,
+                error.HostTestWithoutGpu => return null,
                 else => {
                     const v = verdictFromOpenError(err, self.refusal);
                     const why = v.whySlice();
                     var msg_buf: [512]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
+                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d}): {s}", .{ e.context_window, why }) catch "qwen4 MetalExecutor.init failed";
                     const log_msg = LogMsg.from(2, msg);
                     self.o.host.log(self.o.host.ctx, &log_msg);
                     switch (err) {
@@ -781,6 +768,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                     return err;
                 },
             };
+            e.prefill_chunk = gpu.prefill_chunk;
+            return gpu;
         }
     };
 
@@ -826,6 +815,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             @intCast(handle.engine.slots.len),
             o.memory_budget,
             handle.engine.draft_model,
+            handle.engine.suppress_mask,
         ) catch |err| switch (err) {
             error.RdnaHsaUnavailable => null,
             else => {
@@ -1020,7 +1010,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .owns_tokenizer = 0,
         .owns_template = 0,
     };
-    out_info.setEos(handle.eos_buf[0..handle.eos_len]);
+    comptime std.debug.assert(config_mod.MAX_END_TOKENS <= @min(model_vtable.MAX_MODEL_EOS, MAX_INFO_EOS)); // setEos cuts a longer list
+    out_info.setEos(handle.engine.cfg.endTokens());
     handle.publishSnapshots();
     out_verdict.* = Verdict.ok;
     return handle;
@@ -1886,7 +1877,7 @@ pub fn draftSpeculativeTree(
     slot: u32,
     root_token: u32,
     max_draft: u32,
-    stop_tokens: []const u32,
+    end_tokens: []const i32,
     out_tree: *spec_tree.SpecTree,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -1899,7 +1890,7 @@ pub fn draftSpeculativeTree(
     }
     gpu.validateDraftSpeculativeTree(slot) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
-    out_tree.* = gpu.draftSpeculativeTree(slot, root_token, cap, stop_tokens, &h.engine.telemetry) catch |err| {
+    out_tree.* = gpu.draftSpeculativeTree(slot, root_token, cap, end_tokens, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal draftSpeculativeTree failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -2024,7 +2015,7 @@ pub fn decodeStepTopK(
                 return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
             }
         }
-        r.decodeStepTopK(slot, token, k_req, h.engine.suppress_mask, out_vals[0..k_req], out_ids[0..k_req]) catch |err| {
+        r.decodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req]) catch |err| {
             std.log.err("qwen4 rdna decodeStepTopK failed: {s}", .{@errorName(err)});
             h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));
@@ -2297,7 +2288,7 @@ pub fn verifyCommitAndDraftNextTree(
     model: *anyopaque,
     slot: u32,
     tree: *const spec_tree.SpecTree,
-    eos_tokens: []const u32,
+    end_tokens: []const i32,
     rem_budget: u32,
     max_tokens_rem: u32,
     think_end_tok: u32,
@@ -2308,7 +2299,7 @@ pub fn verifyCommitAndDraftNextTree(
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.checkStep(slot, null, tree.len) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    gpu.validateVerifyCommitAndDraftNextTree(slot, tree, eos_tokens, rem_budget, max_tokens_rem, host_has_model_mask) catch |err| {
+    gpu.validateVerifyCommitAndDraftNextTree(slot, tree, end_tokens, rem_budget, max_tokens_rem, host_has_model_mask) catch |err| {
         return verdictFromPreGpuError(err);
     };
     h.engine.beginStep(slot, null, tree.len) catch |err| return verdictFromSlotError(err);
@@ -2317,7 +2308,7 @@ pub fn verifyCommitAndDraftNextTree(
     out_res.* = gpu.verifyCommitAndDraftNextTree(
         slot,
         tree,
-        eos_tokens,
+        end_tokens,
         rem_budget,
         max_tokens_rem,
         think_end_tok,
@@ -2347,7 +2338,7 @@ pub fn commitAndDraftNextTree(
     accepted_path: []const u32,
     next_root_token: u32,
     next_max_draft: u32,
-    stop_tokens: []const u32,
+    end_tokens: []const i32,
     out_next_tree: *spec_tree.SpecTree,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -2366,7 +2357,7 @@ pub fn commitAndDraftNextTree(
         accepted_path,
         next_root_token,
         cap,
-        stop_tokens,
+        end_tokens,
         ple_ptr,
         &h.engine.telemetry,
     ) catch |err| {
@@ -2490,7 +2481,7 @@ pub fn commitAndDraftVerifyNextMtpLazy(
     accepted_path: []const u32,
     next_root_token: u32,
     next_max_draft: u32,
-    eos_ids: []const u32,
+    end_tokens: []const i32,
     allow_lazy_predraft: bool,
     out_next_draft: []u32,
     out_next_verify_argmax: []u32,
@@ -2519,7 +2510,7 @@ pub fn commitAndDraftVerifyNextMtpLazy(
         accepted_path,
         next_root_token,
         cap,
-        eos_ids,
+        end_tokens,
         allow_lazy_predraft,
         out_next_draft,
         out_next_verify_argmax,

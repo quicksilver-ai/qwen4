@@ -71,6 +71,9 @@ pub const Engine = struct {
     ple_cache_mb: ?u32 = null,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
+    /// The chunk that the options ask for. If it is null, the Metal load plan picks the chunk.
+    prefill_chunk_requested: ?u32,
+    /// The chunk in use. `open` replaces it with the chunk of the Metal load plan.
     prefill_chunk: u32,
     /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
     /// resolving it here too would join a relative `model_dir` twice.
@@ -162,6 +165,7 @@ pub const Engine = struct {
             .ple_cache_mb = opts.ple_cache_mb,
             .summary = summary,
             .context_window = resolved_context,
+            .prefill_chunk_requested = opts.prefill_chunk,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
             .prefill_router_requested = opts.prefill_router,

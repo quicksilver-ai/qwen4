@@ -160,6 +160,11 @@ pub const DFlash2Config = struct {
         return self.target_layer_ids[0..self.num_target_layers];
     }
 
+    /// The most context rows that wait for one append: the prompt rows up to the first draft, whatever the chunk.
+    pub fn maxWaitingRows(self: *const DFlash2Config) u32 {
+        return self.sliding_window;
+    }
+
     pub fn draftCount(self: *const DFlash2Config) u32 {
         return @min(self.block_size -| 1, spec_decode.MAX_DRAFT_TOKENS);
     }
@@ -663,6 +668,7 @@ pub const DFlash2OpenPlan = struct {
     q4_job_count: u32,
     has_selector: bool,
     all_q4: bool,
+    scratch_forms: ScratchForms,
 };
 
 /// Validates DFlash2 geometry against the served `turbonax_dflash2` kernels before any target
@@ -882,6 +888,7 @@ pub fn planWeightsMeta(
         .q4_job_count = q4_len,
         .has_selector = planned.selector != null,
         .all_q4 = all_q4,
+        .scratch_forms = .of(&planned),
     };
 }
 
@@ -897,66 +904,217 @@ pub fn planWeightsArenaBytes(
     return meta.exact_bytes;
 }
 
-/// Exact upper-bound scratch bytes needed by `encodeAppendContext` for `max_rows` (P27).
-pub fn maxAppendScratchBytes(cfg: DFlash2Config, active_route: route.ActiveRoute, max_rows: u32) u64 {
-    const keep_in: u64 = @min(max_rows, cfg.sliding_window);
-    if (keep_in == 0) return 0;
-    const a256 = struct {
-        fn f(n: u64) u64 {
-            return std.mem.alignForward(u64, n, 256);
-        }
-    }.f;
-    const h: u64 = cfg.hidden_size;
-    const cat_cols: u64 = @as(u64, cfg.num_target_layers) * h;
-    const hkv: u64 = cfg.num_key_value_heads;
-    const d: u64 = cfg.head_dim;
-    const kv_dim: u64 = 2 * hkv * d;
-    const n_layers: u64 = @max(cfg.num_hidden_layers, 1);
+/// Which weights need the HINT8 rotation and quantization buffers. All else about the scratch follows from the config.
+pub const ScratchForms = struct {
+    fc_hint8: bool,
+    kv_hint8: bool,
+    qkv_hint8: bool,
+    down_hint8: bool,
+    selector_hint8: bool,
 
-    var total: u64 = a256(8); // host pos_arr[2] i32
-    total += a256(keep_in * cat_cols * 2); // cat_buf
-    total += a256(keep_in * h * 2) * 2; // fc_out, ctx_hid
-    if (active_route == .hint8) {
-        total += a256(keep_in * cat_cols * 2) + a256(keep_in * cat_cols) + a256((cat_cols / 256) * keep_in * 4);
-        total += a256(keep_in * h * 2) + a256(keep_in * h) + a256((h / 256) * keep_in * 4);
+    pub const all_hint8: ScratchForms = .{ .fc_hint8 = true, .kv_hint8 = true, .qkv_hint8 = true, .down_hint8 = true, .selector_hint8 = true };
+
+    pub fn of(w: *const DFlash2Weights) ScratchForms {
+        return .{
+            .fc_hint8 = w.fc == .hint8,
+            .kv_hint8 = w.layers.len > 0 and w.layers[0].kv_proj == .hint8,
+            .qkv_hint8 = w.layers.len > 0 and w.layers[0].qkv_proj == .hint8,
+            .down_hint8 = w.layers.len > 0 and w.layers[0].mlp_down == .hint8,
+            .selector_hint8 = if (w.selector) |s| s.hidden_projection == .hint8 else false,
+        };
     }
-    const per_layer = a256(keep_in * kv_dim * 2) + 2 * a256(hkv * keep_in * d * 2);
-    // `encodeAppendContext` runs up to 16 layers horizontally when scratch allows, else 1 layer.
-    total += per_layer * @min(n_layers, 16);
-    return std.mem.alignForward(u64, total, 4096);
+};
+
+fn allocLinearScratch(sc: *ScratchCursor, is_hint8: bool, m: i32, k: i32) qs.Error!linear_dispatch.LinearScratch {
+    if (!is_hint8) return .{};
+    return .{
+        .rot_bf16 = try sc.allocTensor(&.{ m, k }, .bfloat16),
+        .quant_i8 = try sc.allocTensor(&.{ m, k }, .int8),
+        .quant_s = try sc.allocTensor(&.{ @divExact(k, 256), m }, .float32),
+    };
 }
 
-/// Exact upper-bound scratch bytes needed by `encodeDraftBlock` for `max_q_len` (`<= MAX_BLOCK_SIZE`, P27).
-pub fn maxDraftScratchBytes(cfg: DFlash2Config, active_route: route.ActiveRoute, max_q_len: u32) u64 {
-    const m: u64 = @min(@max(max_q_len, 2), MAX_BLOCK_SIZE);
-    const a256 = struct {
-        fn f(n: u64) u64 {
-            return std.mem.alignForward(u64, n, 256);
-        }
-    }.f;
-    const h: u64 = cfg.hidden_size;
-    const hq: u64 = cfg.num_attention_heads;
-    const hkv: u64 = cfg.num_key_value_heads;
-    const d: u64 = cfg.head_dim;
-    const inter: u64 = cfg.intermediate_size;
-    const qkv_dim: u64 = (hq + 2 * hkv) * d;
-    const conv_groups: u64 = if (cfg.conv_group_size > 0) h / cfg.conv_group_size else 0;
-    const dyn_cols: u64 = 2 * @as(u64, cfg.conv_kernel_size) * conv_groups;
-    const max_splits: u64 = 32;
+/// The most layers whose K and V rows `encodeAppendContext` makes at the same time.
+const MAX_PARALLEL_LAYERS = 16;
 
-    var total: u64 = a256(4) + a256(20) + a256(m * h * 2); // host q_pos, attn_meta, normed_out
-    total += a256(m * h * 2) * 5; // x_cur, x_nxt, conv_y0, attn_out, o_out
-    if (dyn_cols > 0) total += a256(m * dyn_cols * 2);
-    total += a256(m * qkv_dim * 2) + a256(hq * m * d * 2) + 2 * a256(hkv * m * d * 2);
-    total += a256(max_splits * m * hq * d * 4) + a256(max_splits * m * hq * 2 * 4);
-    total += a256(m * 2 * inter * 2) + a256(m * inter * 2);
-    if (active_route == .hint8) {
-        total += a256(m * h * 2) + a256(m * h) + a256((h / 256) * m * 4);
-        total += a256(m * inter * 2) + a256(m * inter) + a256((inter / 256) * m * 4);
+const AppendScratch = struct {
+    cat: qs.Tensor,
+    fc_out: qs.Tensor,
+    ctx_hid: qs.Tensor,
+    fc_lin: linear_dispatch.LinearScratch,
+    kv_lin: linear_dispatch.LinearScratch,
+    /// One for each layer if they fit, else one for all.
+    kv_raw: [MAX_PARALLEL_LAYERS]qs.Tensor,
+    parallel: bool,
+};
+
+/// The buffers of `encodeAppendContext` for `m` rows, for the encoder and for the plan.
+fn allocAppendScratch(sc: *ScratchCursor, cfg: *const DFlash2Config, forms: ScratchForms, m: i32) qs.Error!AppendScratch {
+    const h: i32 = @intCast(cfg.hidden_size);
+    const cat_cols: i32 = @as(i32, @intCast(cfg.num_target_layers)) * h;
+    const kv_dim: i32 = @intCast(2 * cfg.num_key_value_heads * cfg.head_dim);
+    var s: AppendScratch = undefined;
+    s.cat = try sc.allocTensor(&.{ m, cat_cols }, .bfloat16);
+    s.fc_out = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    s.ctx_hid = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    s.fc_lin = try allocLinearScratch(sc, forms.fc_hint8, m, cat_cols);
+    s.kv_lin = try allocLinearScratch(sc, forms.kv_hint8, m, h);
+    const n_layers: usize = cfg.num_hidden_layers;
+    const per_layer_bytes: usize =
+        std.mem.alignForward(usize, @as(usize, @intCast(m)) * @as(usize, @intCast(kv_dim)) * 2, 256) + 1024;
+    s.parallel = n_layers > 1 and n_layers <= MAX_PARALLEL_LAYERS and
+        (if (sc.arena) |ar| ar.capacity() -| sc.offset else std.math.maxInt(usize)) >= per_layer_bytes * n_layers;
+    for (0..if (s.parallel) n_layers else 1) |li| s.kv_raw[li] = try sc.allocTensor(&.{ m, kv_dim }, .bfloat16);
+    return s;
+}
+
+/// Scratch bytes of `encodeAppendContext` for `max_rows`.
+pub fn maxAppendScratchBytes(cfg: DFlash2Config, forms: ScratchForms, max_rows: u32) u64 {
+    const rows = @min(max_rows, cfg.maxWaitingRows());
+    if (rows == 0) return 0;
+    var sc = ScratchCursor.initPlan();
+    _ = allocAppendScratch(&sc, &cfg, forms, @intCast(rows)) catch unreachable;
+    return std.mem.alignForward(u64, sc.high_water, 4096);
+}
+
+const HiddenScratch = struct {
+    x_cur: qs.Tensor,
+    x_nxt: qs.Tensor,
+    conv_y0: qs.Tensor,
+    dyn_flat: ?qs.Tensor,
+    qkv_buf: qs.Tensor,
+    q_heads: qs.Tensor,
+    kb: qs.Tensor,
+    vb: qs.Tensor,
+    attn_out: qs.Tensor,
+    attn_part: qs.Tensor,
+    attn_ml: qs.Tensor,
+    o_out: qs.Tensor,
+    gu_buf: qs.Tensor,
+    act_buf: qs.Tensor,
+    lin_h: linear_dispatch.LinearScratch,
+    lin_i: linear_dispatch.LinearScratch,
+};
+
+/// The buffers of `encodeDraftHidden`, for the encoder and for the plan.
+fn allocHiddenScratch(sc: *ScratchCursor, cfg: *const DFlash2Config, forms: ScratchForms, q_len: u32, splits: u32) qs.Error!HiddenScratch {
+    const h: i32 = @intCast(cfg.hidden_size);
+    const hq: i32 = @intCast(cfg.num_attention_heads);
+    const hkv: i32 = @intCast(cfg.num_key_value_heads);
+    const d: i32 = @intCast(cfg.head_dim);
+    const inter: i32 = @intCast(cfg.intermediate_size);
+    const m: i32 = @intCast(q_len);
+    const conv_groups: u32 = if (cfg.conv_group_size > 0) cfg.hidden_size / cfg.conv_group_size else 0;
+    const dyn_cols: i32 = @intCast(2 * cfg.conv_kernel_size * conv_groups); // 64
+    const n_splits: i32 = @intCast(splits);
+    var s: HiddenScratch = undefined;
+    s.x_cur = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    s.x_nxt = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    s.conv_y0 = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    s.dyn_flat = if (dyn_cols > 0) try sc.allocTensor(&.{ m, dyn_cols }, .bfloat16) else null;
+    s.qkv_buf = try sc.allocTensor(&.{ m, (hq + 2 * hkv) * d }, .bfloat16);
+    s.q_heads = try sc.allocTensor(&.{ hq, m, d }, .bfloat16);
+    s.kb = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
+    s.vb = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
+    s.attn_out = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    s.attn_part = try sc.allocTensor(&.{ n_splits, m * hq, d }, .float32);
+    s.attn_ml = try sc.allocTensor(&.{ n_splits, m * hq, 2 }, .float32);
+    s.o_out = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    s.gu_buf = try sc.allocTensor(&.{ m, 2 * inter }, .bfloat16);
+    s.act_buf = try sc.allocTensor(&.{ m, inter }, .bfloat16);
+    s.lin_h = try allocLinearScratch(sc, forms.qkv_hint8, m, h);
+    s.lin_i = try allocLinearScratch(sc, forms.down_hint8, m, inter);
+    return s;
+}
+
+fn q2ThreadgroupCount(vocab: u32) i32 {
+    return @intCast(@max(
+        turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(vocab),
+        turbonax_nax_int8.q2_lm_head.numTgsForGemv(vocab),
+    ));
+}
+
+/// The buffers of the Q2 LM head for `n` rows. oQ4e needs no maxima and sums; the selector takes no `top_lps`.
+fn allocQ2Scratch(sc: *ScratchCursor, n: i32, h: i32, vocab: u32, with_sums: bool, with_top_lps: bool) qs.Error!forward_dataflow.Q2LmHeadScratch {
+    const tgs = q2ThreadgroupCount(vocab);
+    return .{
+        .x_rot_f16 = try sc.allocTensor(&.{ n, h }, .float16),
+        .out_v = try sc.allocTensor(&.{ n, tgs, 4 }, .float32),
+        .out_i = try sc.allocTensor(&.{ n, tgs, 4 }, .int32),
+        .out_max = if (with_sums) try sc.allocTensor(&.{ n, tgs }, .float32) else null,
+        .out_sum = if (with_sums) try sc.allocTensor(&.{ n, tgs }, .float32) else null,
+        .top_lps = if (with_top_lps) try sc.allocTensor(&.{n}, .float32) else null,
+        .part_val = try sc.allocTensor(&.{ n, 64 }, .float32),
+        .part_idx = try sc.allocTensor(&.{ n, 64 }, .int32),
+    };
+}
+
+const FullHeadScratch = struct {
+    lm_bf16: qs.Tensor,
+    lm_f32: qs.Tensor,
+    lin: linear_dispatch.LinearScratch,
+    part_val: qs.Tensor,
+    part_idx: qs.Tensor,
+};
+
+/// The buffers of the full LM head, for a trunk without a Q2 head.
+fn allocFullHeadScratch(sc: *ScratchCursor, n: i32, h: i32, vocab: u32, is_hint8: bool) qs.Error!FullHeadScratch {
+    return .{
+        .lm_bf16 = try sc.allocTensor(&.{ n, @intCast(vocab) }, .bfloat16),
+        .lm_f32 = try sc.allocTensor(&.{ n, @intCast(vocab) }, .float32),
+        .lin = try allocLinearScratch(sc, is_hint8, n, h),
+        .part_val = try sc.allocTensor(&.{ n, 64 }, .float32),
+        .part_idx = try sc.allocTensor(&.{ n, 64 }, .int32),
+    };
+}
+
+const SelectorScratch = struct {
+    hp: qs.Tensor,
+    unary: qs.Tensor,
+    hp_lin: linear_dispatch.LinearScratch,
+    q2: forward_dataflow.Q2LmHeadScratch,
+};
+
+/// The buffers of `encodeDraftSelectorHead`.
+fn allocSelectorScratch(sc: *ScratchCursor, cfg: *const DFlash2Config, forms: ScratchForms, n: i32, vocab: u32) qs.Error!SelectorScratch {
+    const h: i32 = @intCast(cfg.hidden_size);
+    return .{
+        .hp = try sc.allocTensor(&.{ n, @intCast(cfg.selector_rank) }, .bfloat16),
+        .unary = try sc.allocTensor(&.{ n, @intCast(selectorTopK(cfg)) }, .float32),
+        .hp_lin = try allocLinearScratch(sc, forms.selector_hint8, n, h),
+        .q2 = try allocQ2Scratch(sc, n, h, vocab, true, false),
+    };
+}
+
+fn selectorTopK(cfg: *const DFlash2Config) u32 {
+    return @min(@max(cfg.selector_top_k, 1), MAX_SELECTOR_TOP_K);
+}
+
+/// Scratch bytes of one draft of up to `MAX_BLOCK_SIZE` rows, with any context length and any head of the trunk.
+pub fn maxDraftScratchBytes(cfg: DFlash2Config, forms: ScratchForms, vocab: u32) u64 {
+    const h: i32 = @intCast(cfg.hidden_size);
+    var splits: u32 = @max(2, defaultAttnSplitWant());
+    for (2..cfg.sliding_window + MAX_BLOCK_SIZE + 1) |keys| {
+        const sp = turbonax_dflash2.planAttnSplits(@intCast(keys), 0) catch continue;
+        splits = @max(splits, sp.splits);
     }
-    // LM-head / Q2 rerank / selector buffers (upper-bounded for max_q_len <= 8).
-    total += a256(m * @as(u64, cfg.vocab_size) * 4);
-    return std.mem.alignForward(u64, total, 4096);
+    var peak: usize = 0;
+    for (2..MAX_BLOCK_SIZE + 1) |q_len| {
+        const n: i32 = @intCast(q_len - 1);
+        var sc = ScratchCursor.initPlan();
+        _ = sc.allocTensor(&.{ @intCast(q_len), h }, .bfloat16) catch unreachable; // `normed_out`
+        const base = sc.save();
+        _ = allocHiddenScratch(&sc, &cfg, forms, @intCast(q_len), splits) catch unreachable;
+        sc.rewind(base);
+        _ = allocQ2Scratch(&sc, n, h, vocab, true, true) catch unreachable;
+        sc.rewind(base);
+        _ = allocFullHeadScratch(&sc, n, h, vocab, true) catch unreachable;
+        sc.rewind(base);
+        _ = allocSelectorScratch(&sc, &cfg, forms, n, vocab) catch unreachable;
+        peak = @max(peak, sc.high_water);
+    }
+    // The flag that a caller may leave to the encoder.
+    return std.mem.alignForward(u64, peak + 512, 4096);
 }
 
 /// Executes queued load-time BF16 -> Q4-G64 quantization jobs for DFlash2 weights on GPU.
@@ -1287,17 +1445,14 @@ pub fn encodeAppendContext(
     const h: i32 = @intCast(cfg.hidden_size);
     const h_u32: u32 = cfg.hidden_size;
     const n_taps: u32 = @intCast(cfg.num_target_layers);
-    const cat_cols: i32 = @intCast(n_taps * h_u32);
     const m: i32 = @intCast(keep_in);
-    const hkv: i32 = @intCast(cfg.num_key_value_heads);
-    const d: i32 = @intCast(cfg.head_dim);
-    const kv_dim: i32 = 2 * hkv * d;
 
     const base_off = sc.offset;
     defer sc.rewind(base_off);
+    const s = try allocAppendScratch(sc, cfg, .of(w), m);
 
     // 1. Concatenate trailing `keep_in` rows across all `num_target_layers` taps -> `[keep_in, n_taps * H] bf16`.
-    const cat_buf = try sc.allocTensor(&.{ m, cat_cols }, .bfloat16);
+    const cat_buf = s.cat;
     const src_row_off_b: usize = @as(usize, drop_in) * @as(usize, h_u32) * 2;
     var src_taps: [MAX_TARGET_LAYERS]qs.Tensor = undefined;
     for (0..n_taps) |ti| {
@@ -1307,15 +1462,10 @@ pub fn encodeAppendContext(
     enc.memoryBarrierBuffers();
 
     // 2. fc ([keep_in, 10240] -> [keep_in, 2048]) + hidden_norm -> ctx_hid [keep_in, 2048]
-    const fc_out = try sc.allocTensor(&.{ m, h }, .bfloat16);
-    const ctx_hid = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    const fc_out = s.fc_out;
+    const ctx_hid = s.ctx_hid;
     var fc_cache: linear_dispatch.ActCache = .{};
-    const fc_lin_sc: linear_dispatch.LinearScratch = if (w.fc == .hint8) .{
-        .rot_bf16 = try sc.allocTensor(&.{ m, cat_cols }, .bfloat16),
-        .quant_i8 = try sc.allocTensor(&.{ m, cat_cols }, .int8),
-        .quant_s = try sc.allocTensor(&.{ @divExact(cat_cols, 256), m }, .float32),
-    } else .{};
-    try linear_dispatch.encodeLinear(dev, pcache, enc, cat_buf, w.fc, fc_out, &fc_cache, fc_lin_sc);
+    try linear_dispatch.encodeLinear(dev, pcache, enc, cat_buf, w.fc, fc_out, &fc_cache, s.fc_lin);
     enc.memoryBarrierBuffers();
     try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
     enc.memoryBarrierBuffers();
@@ -1324,19 +1474,10 @@ pub fn encodeAppendContext(
     //    All `L` layers read the exact same `ctx_hid` and write disjoint rings `k_rings[li]` /
     //    `v_rings[li]`, so when scratch headroom allows (`L <= 16`) we execute all `L` layers
     //    horizontally in 2 concurrent waves (2 barriers total instead of `2 * L`, 0-ULP exact).
-    const kv_lin_sc: linear_dispatch.LinearScratch = if (w.layers[0].kv_proj == .hint8) .{
-        .rot_bf16 = try sc.allocTensor(&.{ m, h }, .bfloat16),
-        .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
-        .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
-    } else .{};
+    const kv_lin_sc = s.kv_lin;
     const kv_rope_ring_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle);
 
     var ctx_cache: linear_dispatch.ActCache = .{};
-    const n_layers = w.layers.len;
-    const per_layer_bytes: usize =
-        std.mem.alignForward(usize, @as(usize, keep_in) * @as(usize, @intCast(kv_dim)) * 2, 256) + 1024;
-    const can_parallel_layers = n_layers > 1 and n_layers <= 16 and
-        (if (sc.arena) |ar| ar.capacity() -| sc.offset else std.math.maxInt(usize)) >= per_layer_bytes * n_layers;
 
     const ring_spec: turbonax_dflash2.KvNormRopeRingSpec = .{
         .b_len = keep_in,
@@ -1346,12 +1487,8 @@ pub fn encodeAppendContext(
         .rope_theta = cfg.rope_theta,
     };
 
-    if (can_parallel_layers) {
-        var kv_raws: [16]qs.Tensor = undefined;
-        for (0..n_layers) |li| {
-            kv_raws[li] = try sc.allocTensor(&.{ m, kv_dim }, .bfloat16);
-        }
-
+    if (s.parallel) {
+        const kv_raws = &s.kv_raw;
         // Wave 3a: all `L` `kv_proj` GEMMs concurrently (layer 0 populates `ctx_cache` for `.hint8`, reused by layers `1..L-1`).
         for (w.layers, 0..) |lw, li| {
             try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, lw.kv_proj, kv_raws[li], &ctx_cache, kv_lin_sc);
@@ -1373,7 +1510,7 @@ pub fn encodeAppendContext(
         }
         enc.memoryBarrierBuffers();
     } else {
-        const kv_raw = try sc.allocTensor(&.{ m, kv_dim }, .bfloat16);
+        const kv_raw = s.kv_raw[0];
 
         for (w.layers, 0..) |lw, li| {
             try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, lw.kv_proj, kv_raw, &ctx_cache, kv_lin_sc);
@@ -1550,48 +1687,33 @@ pub fn encodeDraftHiddenWithQ4Mode(
     if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
 
     const h: i32 = @intCast(cfg.hidden_size);
-    const hq: i32 = @intCast(cfg.num_attention_heads);
-    const hkv: i32 = @intCast(cfg.num_key_value_heads);
-    const d: i32 = @intCast(cfg.head_dim);
-    const inter: i32 = @intCast(cfg.intermediate_size);
     const m: i32 = @intCast(q_len);
     const n_draft_i32: i32 = @intCast(q_len - 1);
-    const qkv_dim: i32 = (hq + 2 * hkv) * d; // 2560
-    const conv_groups: u32 = if (cfg.conv_group_size > 0) cfg.hidden_size / cfg.conv_group_size else 0;
-    const dyn_cols: i32 = @intCast(2 * cfg.conv_kernel_size * conv_groups); // 64
 
     const base_off = sc.offset;
     defer sc.rewind(base_off);
+    const s = try allocHiddenScratch(sc, cfg, .of(w), q_len, attn_plan.splits);
 
     // 1. Embed `[anchor, mask x (q_len-1)]` via trunk `embed_tokens` -> `x_cur [q_len, 2048] bf16`.
-    var x_cur = try sc.allocTensor(&.{ m, h }, .bfloat16);
-    var x_nxt = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    var x_cur = s.x_cur;
+    var x_nxt = s.x_nxt;
     const normed = try viewAs(normed_out, &.{ m, h }, .bfloat16);
-    const conv_y0 = try sc.allocTensor(&.{ m, h }, .bfloat16);
-    const dyn_flat = if (dyn_cols > 0) try sc.allocTensor(&.{ m, dyn_cols }, .bfloat16) else null;
-    const qkv_buf = try sc.allocTensor(&.{ m, qkv_dim }, .bfloat16);
-    const q_heads = try sc.allocTensor(&.{ hq, m, d }, .bfloat16);
-    const kb = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
-    const vb = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
-    const attn_out = try sc.allocTensor(&.{ m, h }, .bfloat16);
-    const attn_part = try sc.allocTensor(&.{ @intCast(attn_plan.splits), m * hq, d }, .float32);
-    const attn_ml = try sc.allocTensor(&.{ @intCast(attn_plan.splits), m * hq, 2 }, .float32);
-    const o_out = try sc.allocTensor(&.{ m, h }, .bfloat16);
-    const gu_buf = try sc.allocTensor(&.{ m, 2 * inter }, .bfloat16);
-    const act_buf = try sc.allocTensor(&.{ m, inter }, .bfloat16);
-
-    const lin_sc_h: linear_dispatch.LinearScratch = if (w.layers[0].qkv_proj == .hint8) .{
-        .rot_bf16 = try sc.allocTensor(&.{ m, h }, .bfloat16),
-        .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
-        .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
-        .q4_force_row_inv = force_q4_row_inv,
-    } else .{ .q4_force_row_inv = force_q4_row_inv };
-    const lin_sc_i: linear_dispatch.LinearScratch = if (w.layers[0].mlp_down == .hint8) .{
-        .rot_bf16 = try sc.allocTensor(&.{ m, inter }, .bfloat16),
-        .quant_i8 = try sc.allocTensor(&.{ m, inter }, .int8),
-        .quant_s = try sc.allocTensor(&.{ @divExact(inter, 256), m }, .float32),
-        .q4_force_row_inv = force_q4_row_inv,
-    } else .{ .q4_force_row_inv = force_q4_row_inv };
+    const conv_y0 = s.conv_y0;
+    const dyn_flat = s.dyn_flat;
+    const qkv_buf = s.qkv_buf;
+    const q_heads = s.q_heads;
+    const kb = s.kb;
+    const vb = s.vb;
+    const attn_out = s.attn_out;
+    const attn_part = s.attn_part;
+    const attn_ml = s.attn_ml;
+    const o_out = s.o_out;
+    const gu_buf = s.gu_buf;
+    const act_buf = s.act_buf;
+    var lin_sc_h = s.lin_h;
+    lin_sc_h.q4_force_row_inv = force_q4_row_inv;
+    var lin_sc_i = s.lin_i;
+    lin_sc_i.q4_force_row_inv = force_q4_row_inv;
 
     // Resolve all AOT-compiled `turbonax_dflash2` PSOs once before the 5-layer loop.
     const qkv_rope_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_bundle);
@@ -1844,7 +1966,6 @@ pub fn encodeDraftBlock(
     const h: i32 = @intCast(cfg.hidden_size);
     const m: i32 = @intCast(q_len);
     const n_draft_i32: i32 = @intCast(q_len - 1);
-    const vocab: i32 = @intCast(trunk_cfg.vocab_size);
 
     const base_off = sc.offset;
     defer sc.rewind(base_off);
@@ -1869,20 +1990,7 @@ pub fn encodeDraftBlock(
 
     if (weights.lm_head == .hint8 and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
-        const max_tgs: i32 = @intCast(@max(
-            turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab),
-            turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab),
-        ));
-        const q2_sc: forward_dataflow.Q2LmHeadScratch = .{
-            .x_rot_f16 = try sc.allocTensor(&.{ n_draft_i32, h }, .float16),
-            .out_v = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .float32),
-            .out_i = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .int32),
-            .out_max = try sc.allocTensor(&.{ n_draft_i32, max_tgs }, .float32),
-            .out_sum = try sc.allocTensor(&.{ n_draft_i32, max_tgs }, .float32),
-            .top_lps = try sc.allocTensor(&.{n_draft_i32}, .float32),
-            .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
-            .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
-        };
+        const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, true, true);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
             pcache,
@@ -1898,18 +2006,8 @@ pub fn encodeDraftBlock(
         // Wire fast Q2-G64 + exact Q6-G64 Top-32 rerank greedy argmax on oQ4e (matching `drafter_mtp.zig`),
         // eliminating full 248K BF16 -> F32 cast + argmax on every DFlash2 draft block (`#208`, `#207`).
         const q2 = &weights.lm_head_q2.?;
-        const max_tgs: i32 = @intCast(@max(
-            turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab),
-            turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab),
-        ));
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
-        const q2_sc: forward_dataflow.Q2LmHeadScratch = .{
-            .x_rot_f16 = try sc.allocTensor(&.{ n_draft_i32, h }, .float16),
-            .out_v = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .float32),
-            .out_i = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .int32),
-            .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
-            .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
-        };
+        const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, false, false);
         try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
             dev,
             pcache,
@@ -1925,25 +2023,17 @@ pub fn encodeDraftBlock(
         if (weights.lm_head == .hint8) {
             try forward_dataflow.guardSlowFallbackRaw(.dflash2_lm_head_no_q2, h >= 2048, null, @intCast(n_draft_i32), "hint8", "dflash2_full_248k_lm_head");
         }
-        const lm_bf16 = try sc.allocTensor(&.{ n_draft_i32, vocab }, .bfloat16);
-        const lm_f32 = try sc.allocTensor(&.{ n_draft_i32, vocab }, .float32);
+        const s = try allocFullHeadScratch(sc, n_draft_i32, h, trunk_cfg.vocab_size, weights.lm_head == .hint8);
         var lm_cache: linear_dispatch.ActCache = .{};
-        const lm_sc: linear_dispatch.LinearScratch = if (weights.lm_head == .hint8) .{
-            .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
-            .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
-            .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-        } else .{};
-        try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, lm_bf16, &lm_cache, lm_sc);
+        try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, s.lm_bf16, &lm_cache, s.lin);
         enc.memoryBarrierBuffers();
-        try qs_ops.ops.cast(dev, pcache.raw, enc, lm_bf16, lm_f32);
+        try qs_ops.ops.cast(dev, pcache.raw, enc, s.lm_bf16, s.lm_f32);
         enc.memoryBarrierBuffers();
-        const part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32);
-        const part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32);
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
         _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache.raw, enc, .{
-            .logits = lm_f32,
-            .part_val = part_val,
-            .part_idx = part_idx,
+            .logits = s.lm_f32,
+            .part_val = s.part_val,
+            .part_idx = s.part_idx,
             .out_ids = dst_ids,
             .nonfinite_flag = nf,
             .dst_offset = 0,
@@ -2014,53 +2104,31 @@ pub fn encodeDraftSelectorHeadWithConfig(
     const sel = w.selector orelse return error.UnsupportedDFlash2Geometry;
     if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
     const cfg = &w.config;
-    const k_sel: u32 = @min(@max(cfg.selector_top_k, 1), 16);
+    const k_sel = selectorTopK(cfg);
     const k_sel_i32: i32 = @intCast(k_sel);
     const n_draft: u32 = q_len - 1;
     const n_draft_i32: i32 = @intCast(n_draft);
-    const h: i32 = @intCast(cfg.hidden_size);
-    const rank_i32: i32 = @intCast(cfg.selector_rank);
     const rk_i32: i32 = @intCast(n_draft * k_sel);
     const rkk_i32: i32 = @intCast(n_draft * k_sel * k_sel);
 
     const base_off = sc.offset;
     defer sc.rewind(base_off);
 
-    const hp = try sc.allocTensor(&.{ n_draft_i32, rank_i32 }, .bfloat16);
-    const unary_2d = try sc.allocTensor(&.{ n_draft_i32, k_sel_i32 }, .float32);
+    const q2 = &weights.lm_head_q2.?;
+    const s = try allocSelectorScratch(sc, cfg, .of(w), n_draft_i32, q2.vocab);
+    const hp = s.hp;
+    const unary_2d = s.unary;
     const cands_2d = try viewAs(out_cands_i32, &.{ n_draft_i32, k_sel_i32 }, .int32);
     const cands_1d = try viewAs(out_cands_i32, &.{rk_i32}, .int32);
     const unary_1d = try viewAs(unary_2d, &.{rk_i32}, .float32);
     const anchor_1d = try viewAs(draft_ids_gpu, &.{1}, .int32);
     const probs_1d = try viewAs(out_probs_f32, &.{rkk_i32}, .float32);
 
-    const hp_lin_sc: linear_dispatch.LinearScratch = if (sel.hidden_projection == .hint8) .{
-        .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
-        .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
-        .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-    } else .{};
-
-    const q2 = &weights.lm_head_q2.?;
-    const max_tgs: i32 = @intCast(@max(
-        turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab),
-        turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab),
-    ));
-    const q2_sc: forward_dataflow.Q2LmHeadScratch = .{
-        .x_rot_f16 = try sc.allocTensor(&.{ n_draft_i32, h }, .float16),
-        .out_v = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .float32),
-        .out_i = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .int32),
-        .out_max = try sc.allocTensor(&.{ n_draft_i32, max_tgs }, .float32),
-        .out_sum = try sc.allocTensor(&.{ n_draft_i32, max_tgs }, .float32),
-        .top_lps = null,
-        .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
-        .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
-    };
-
     // Concurrent wave: both `hidden_projection` and 248K Q2-G64 Top-K LM-Head read `h_draft`
     // read-only with non-overlapping outputs; no barrier between them lets Metal 4.0 overlap
     // `hidden_projection` behind the LM-Head!
     var hp_cache: linear_dispatch.ActCache = .{};
-    try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, sel.hidden_projection, hp, &hp_cache, hp_lin_sc);
+    try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, sel.hidden_projection, hp, &hp_cache, s.hp_lin);
 
     try forward_dataflow.encodeQ2LmHeadTopK(
         dev,
@@ -2073,7 +2141,7 @@ pub fn encodeDraftSelectorHeadWithConfig(
         cands_2d,
         unary_2d,
         nonfinite_flag,
-        q2_sc,
+        s.q2,
     );
     enc.memoryBarrierBuffers();
 

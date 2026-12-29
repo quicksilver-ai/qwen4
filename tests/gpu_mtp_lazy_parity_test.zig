@@ -157,7 +157,7 @@ fn argmaxF32Slice(xs: []const f32) u32 {
     return @intCast(best_i);
 }
 
-fn greedyVerify(active_tokens: []const u32, verify_argmax: []const u32, eos: []const u32) !struct { accepted: u32, bonus: u32, eos_hit: bool } {
+fn greedyVerify(active_tokens: []const u32, verify_argmax: []const u32, eos: []const i32) !struct { accepted: u32, bonus: u32, eos_hit: bool } {
     const v = try qwen4.spec_decode.verifyLinearGreedy(active_tokens[0], active_tokens[1..], verify_argmax, eos);
     return .{ .accepted = v.accepted, .bonus = v.bonus_token, .eos_hit = v.stopped_on_eos };
 }
@@ -693,7 +693,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
         // ── Review Recipes B3: force EVERY `k_commit in 1..5` (`accepted in 0..4`) on the KEPT lazy
         //    draft path crossing QSA block boundary `p0 = 2055 -> 2056+` and verify 0-ULP parity vs `#237`. ──
         {
-            const eos_f = [_]u32{ 999, 1000 };
+            const eos_f = [_]i32{ 999, 1000 };
             for (0..5) |forced_acc_us| {
                 const forced_acc: u32 = @intCast(forced_acc_us);
                 const k_c: u32 = forced_acc + 1;
@@ -727,7 +727,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 for (0..5) |vi| b0_f.verify_argmax.hostSlice(i32).?[vi] = @intCast(synth_va[vi]);
                 b0_f.verify_nonfinite.hostSlice(u32).?[0] = 0;
                 b0_f.draft_nonfinite.hostSlice(u32).?[0] = 0;
-                for (eos_f, 0..) |e, ei| b0_f.eos_ids.hostSlice(u32).?[ei] = e;
+                for (eos_f, 0..) |e, ei| b0_f.eos_ids.hostSlice(u32).?[ei] = @intCast(e);
 
                 const da0 = &exec.mtp_draft_arenas[0].?;
                 try da0.reset();
@@ -807,7 +807,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
         }
 
         const first_tok = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
-        const eos_ids = [_]u32{ 999, 1000 };
+        const eos_ids = [_]i32{ 999, 1000 };
 
         // Round 0: both slots run identical chained draft+verify (`d = 4`, `active_len = 5`).
         var d0: [4]u32 = @splat(0);

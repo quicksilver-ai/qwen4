@@ -114,9 +114,9 @@ fn emitOneGraph(
     qs_kernel_h: []const u8,
     turbonax_luts_h: []const u8,
     units: []const LoadedUnit,
-    comptime root: tree.Root,
-    comptime math_mode_ident: []const u8,
+    comptime entry: qwen4_model_graphs.GraphEntry,
 ) !void {
+    const root = entry.graph.single;
     const abi = comptime blk: {
         @setEvalBranchQuota(200_000);
         break :blk params.deriveRootAbiLayout(root, .metal);
@@ -143,6 +143,7 @@ fn emitOneGraph(
                 if (node.epilogue) |e| addNode(arr, n, e);
             }
         };
+        if (entry.base_header) |h| Helper.add(&hdrs, &count, h);
         Helper.add(&hdrs, &count, root.contract().cpp_header);
         switch (root) {
             .map => |mp| {
@@ -196,7 +197,7 @@ fn emitOneGraph(
         "pub const {s}_metal_fn: [:0]const u8 = \"qs_fus__{s}\";\n" ++
             "pub const {s}_metal_msl: []const u8 = @embedFile(\"{s}\");\n" ++
             "pub const {s}_metal_math_mode: qs.types.MathMode = .{s};\n",
-        .{ rid, rid, rid, fname, rid, math_mode_ident },
+        .{ rid, rid, rid, fname, rid, entry.math_mode },
     );
 }
 
@@ -260,8 +261,7 @@ pub fn main(init: std.process.Init) !void {
             qs_kernel_h,
             turbonax_luts_h,
             units.items,
-            entry.graph.single,
-            entry.math_mode,
+            entry,
         );
     }
 

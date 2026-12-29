@@ -841,10 +841,14 @@ fn writeHintHeaderDir(
 }
 
 fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidden_size: u32, num_layers: u32, omit_key: ?[]const u8) !void {
-    const pack = try hint_layout.drafter(a, .{ .hidden_size = hidden_size, .layers = num_layers });
+    return writeDrafterHeaderDir(a, dir, io, .{ .hidden_size = hidden_size, .layers = num_layers }, omit_key);
+}
+
+fn writeDrafterHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, o: hint_layout.Drafter, omit_key: ?[]const u8) !void {
+    const pack = try hint_layout.drafter(a, o);
     var entries: std.ArrayList(HdrEntry) = .empty;
     for (pack.entries) |e| {
-        if (omit_key) |o| if (std.mem.eql(u8, o, e.name)) continue;
+        if (omit_key) |key| if (std.mem.eql(u8, key, e.name)) continue;
         try entries.append(a, e);
     }
     try testing.expectEqual(pack.entries.len - @intFromBool(omit_key != null), entries.items.len);
@@ -1539,7 +1543,158 @@ test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots Loa
     try testing.expect(plan.memory.bytes(.weights) > 0);
 }
 
-test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with route and rows" {
+test "planOpen: the scratch arena holds a full DFlash2 window of prompt rows for every chunk" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    // Five taps, like the drafter we ship. This small trunk has only four layers, so one is named three times.
+    try writeDrafterHeaderDir(a, df2_tmp.dir, io, .{ .layers = 2, .target_layers = &.{ 0, 1, 2, 2, 2 } }, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var failed: u32 = 0;
+    for ([_]SynthExpertKind{ .hint8, .hint4l }) |kind| {
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const section = if (kind == .hint8) HINT8_EXPERTS_SECTION else HINT4L_EXPERTS_SECTION;
+        const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHintHeaderDirCustom(a, model_tmp.dir, io, 256, section, kind));
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        for ([_]u32{ 4096, 32768 }) |context| for ([_]u32{ 64, 256, 512, 2048 }) |chunk| {
+            var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, context, chunk, 1, 0, null, null, true, df2_dir, null);
+            defer plan.deinit();
+
+            // The prompt rows wait until the first draft, up to the window. `encodeAppendContext` then takes these
+            // buffers, with one layer at a time as its smallest form. BF16 weights become Q4, which needs no more.
+            const dc = plan.df2_plan.?.config;
+            const rows: i32 = @intCast(dc.sliding_window);
+            const h: i32 = @intCast(dc.hidden_size);
+            var cur = qwen4.drafter_dflash2.ScratchCursor.initPlan();
+            _ = try cur.allocTensor(&.{2}, .int32); // the positions
+            _ = try cur.allocTensor(&.{ rows, @as(i32, @intCast(dc.num_target_layers)) * h }, .bfloat16); // the taps side by side
+            _ = try cur.allocTensor(&.{ rows, h }, .bfloat16); // fc
+            _ = try cur.allocTensor(&.{ rows, h }, .bfloat16); // hidden_norm
+            _ = try cur.allocTensor(&.{ rows, @intCast(2 * dc.num_key_value_heads * dc.head_dim) }, .bfloat16); // K and V
+
+            const arena_bytes = plan.memory.bytes(.scratch);
+            if (cur.high_water > arena_bytes) {
+                std.debug.print("{t} context {d} chunk {d}: the arena has {d} KiB, {d} waiting rows need {d} KiB\n", .{ kind, context, chunk, arena_bytes / 1024, dc.sliding_window, cur.high_water / 1024 });
+                failed += 1;
+            }
+        };
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "planOpen: a small DFlash2 window leaves room for the commit behind the check" {
+    const df2 = qwen4.drafter_dflash2;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // With 8 rows and the most taps, the commit takes more than the context. The draft still takes more than both.
+    var taps: [df2.MAX_TARGET_LAYERS]u32 = @splat(2);
+    taps[0] = 0;
+    taps[1] = 1;
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDrafterHeaderDir(a, df2_tmp.dir, io, .{ .layers = 2, .target_layers = &taps, .window = 8 }, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 1024, 8, 1, 0, null, null, true, df2_dir, null);
+    defer plan.deinit();
+
+    const dp = plan.df2_plan.?;
+    const context = df2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows());
+    const commit = exec_mod.MetalExecutor.planDFlash2CommitBytes(plan.resolved_cfg, plan.active_route, @intCast(plan.state_spec.gdn_layers), @intCast(plan.state_spec.full_attn_layers), dp.config) + context;
+    try testing.expect(commit > context);
+    try testing.expect(plan.drafter_chained_scratch_bytes >= commit);
+    try testing.expect(plan.scratch_need_bytes >= plan.drafter_chained_scratch_bytes);
+}
+
+fn onePromptRow(plan: *const exec_mod.MetalExecutor.OpenPlan) qwen4.routes.forward_dataflow.StepScratchSpec {
+    return .{
+        .cfg = plan.resolved_cfg,
+        .active_route = plan.active_route,
+        .regime = .prefill,
+        .tokens_in_step = 1,
+        .qsa_nb = plan.qsa_pool_blocks,
+        .gdn_hv = plan.gdn_hv,
+        .gdn_hk = plan.gdn_hk,
+        .gdn_dk = plan.gdn_dk,
+        .sh_inter = plan.sh_inter,
+        .ple_emb_dim = plan.ple_emb_dim,
+        .ple_k_size = plan.ple_k_size,
+        .has_ple = plan.has_ple_layer,
+        .ple_n_heads = plan.ple_n_heads,
+        .ple_ngram_size = @max(plan.resolved_cfg.ple.ngram_size, 2),
+        .emit_logits = true,
+        .fast_caps = plan.fast_caps,
+        .prefill_router = plan.load_opts.prefill_router,
+    };
+}
+
+test "planOpen: no prompt step and no check needs more scratch than the arena has, at any row count" {
+    const fd = qwen4.routes.forward_dataflow;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var failed: u32 = 0;
+    for ([_]SynthExpertKind{ .hint8, .hint4l }) |kind| {
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const section = if (kind == .hint8) HINT8_EXPERTS_SECTION else HINT4L_EXPERTS_SECTION;
+        const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHintHeaderDirCustom(a, model_tmp.dir, io, 256, section, kind));
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        for ([_]u32{ 32768, 131072 }) |context| for ([_]u32{ 600, 2052, 2300 }) |chunk| {
+            var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, context, chunk, 1, 0, null, null, true, null, null);
+            defer plan.deinit();
+            var spec = onePromptRow(&plan);
+            var worst: struct { rows: u32 = 0, bytes: u64 = 0 } = .{};
+            for ([_]struct { @TypeOf(spec.regime), u32 }{ .{ .prefill, chunk }, .{ .tree_verify, exec_mod.MAX_STEP_TOKENS } }) |steps| {
+                spec.regime = steps[0];
+                for (1..steps[1] + 1) |rows| {
+                    spec.tokens_in_step = @intCast(rows);
+                    const bytes = fd.exactStepScratchBytes(spec);
+                    if (bytes > worst.bytes) worst = .{ .rows = @intCast(rows), .bytes = bytes };
+                }
+            }
+            const arena_bytes = plan.memory.bytes(.scratch);
+            if (worst.bytes > arena_bytes) {
+                std.debug.print("{t} context {d} chunk {d}: the arena has {d} KiB, a step of {d} rows needs {d} KiB\n", .{ kind, context, chunk, arena_bytes / 1024, worst.rows, worst.bytes / 1024 });
+                failed += 1;
+            }
+        };
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "ScratchPeak: a pass that goes on where it stopped answers each chunk like a pass of its own" {
+    const fd = qwen4.routes.forward_dataflow;
+    var cfg: qwen4.config.Config = .{ .vocab_size = 248320, .hidden_size = 2048, .num_attention_heads = 16, .num_key_value_heads = 2, .head_dim = 256 };
+    cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    const spec: fd.StepScratchSpec = .{ .cfg = cfg, .active_route = .hint8, .regime = .prefill, .tokens_in_step = 1, .qsa_nb = 8192, .gdn_hv = 32, .gdn_hk = 16, .gdn_dk = 128, .sh_inter = 512, .ple_emb_dim = 1024, .ple_k_size = 2, .has_ple = true, .ple_n_heads = 16, .ple_ngram_size = 2, .emit_logits = true, .fast_caps = .all_fast };
+    const extras: fd.ScratchExtras = .{ .alone = 1, .after_verify = 60 << 20, .after_prefill = 60 << 20 };
+    var one = fd.ScratchPeak.init(spec, 64, extras);
+    for ([_]u32{ 64, 512, 2052, 3000 }) |chunk| {
+        one.extendPrefill(chunk);
+        var fresh = fd.ScratchPeak.init(spec, 64, extras);
+        fresh.extendPrefill(chunk);
+        try testing.expectEqual(fresh.needBytes(), one.needBytes());
+    }
+}
+
+test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with the weight formats and rows" {
     const df2 = qwen4.drafter_dflash2;
     const df2_cfg: df2.DFlash2Config = .{
         .hidden_size = 2048,
@@ -1551,13 +1706,16 @@ test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale
         .sliding_window = 512,
         .num_target_layers = 5,
     };
-    const app_h8 = df2.maxAppendScratchBytes(df2_cfg, .hint8, 256);
-    const app_o4 = df2.maxAppendScratchBytes(df2_cfg, .oq4e, 256);
-    const drf_h8 = df2.maxDraftScratchBytes(df2_cfg, .hint8, df2.MAX_BLOCK_SIZE);
-    const drf_o4 = df2.maxDraftScratchBytes(df2_cfg, .oq4e, df2.MAX_BLOCK_SIZE);
-    try testing.expect(app_h8 > app_o4 and app_o4 > 0);
-    try testing.expect(drf_h8 > drf_o4 and drf_o4 > 0);
-    try testing.expectEqual(@as(u64, 0), df2.maxAppendScratchBytes(df2_cfg, .hint8, 0));
+    const plain: df2.ScratchForms = .{ .fc_hint8 = false, .kv_hint8 = false, .qkv_hint8 = false, .down_hint8 = false, .selector_hint8 = false };
+    const app_h8 = df2.maxAppendScratchBytes(df2_cfg, .all_hint8, 256);
+    const app_plain = df2.maxAppendScratchBytes(df2_cfg, plain, 256);
+    // The rotated taps in BF16 and INT8, and the same for the context rows.
+    try testing.expect(app_h8 >= app_plain + 256 * (5 * 2048 + 2048) * 3);
+    // A tiny vocabulary, so that the full LM head does not hide the transformer.
+    try testing.expect(df2.maxDraftScratchBytes(df2_cfg, .all_hint8, 256) > df2.maxDraftScratchBytes(df2_cfg, plain, 256));
+    try testing.expectEqual(@as(u64, 0), df2.maxAppendScratchBytes(df2_cfg, .all_hint8, 0));
+    // No more rows wait than the window has.
+    try testing.expectEqual(df2.maxAppendScratchBytes(df2_cfg, plain, 512), df2.maxAppendScratchBytes(df2_cfg, plain, 4096));
 }
 
 test "planOpen P30: checkServable exercises MTP matrices with zero split-K scratch for 1..hc rows" {
@@ -1791,6 +1949,193 @@ test "planOpen (#61): ple_mode auto is resident if the whole load plan fits the 
     o.memory_budget = 1;
     try testing.expect(load_bytes(&o, &bytes).isOk());
     try testing.expectEqual(cached.memory.loadBytes(), bytes);
+}
+
+test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the limit with the reserve, and load_bytes agrees" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const route = qwen4.route;
+    const Mode = qwen4.ple_storage.PleMode;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDirOpts(a, tmp.dir, io, true, 8);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    const context: u32 = 32768;
+
+    const Planned = struct { chunk: u32, bytes: u64, mode: Mode };
+    const planFor = struct {
+        fn run(dir: []const u8, c: qwen4.config.Config, mode: qwen4.ple_storage.PleModeOption, ctx: u32, chunk: ?u32, budget: u64, device_limit: u64) !Planned {
+            var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, dir, c, .hint8, mode, 1, ctx, chunk, .bf16, 1, budget, device_limit, null, null, true, null, null);
+            defer plan.deinit();
+            try testing.expectEqual(plan.memory.loadBytes(), plan.ple_choice.?.plan_bytes);
+            // A larger chunk that was tried and did not fit leaves nothing behind.
+            try testing.expectEqual(plan.resolved_chunk, plan.scratch_peak.prefill_rows);
+            try testing.expectEqual(plan.scratch_need_bytes, plan.scratch_peak.needBytes());
+            return .{ .chunk = plan.resolved_chunk, .bytes = plan.memory.loadBytes(), .mode = plan.resolved_ple_mode };
+        }
+    }.run;
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&host_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    var o: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(cfg_json),
+        .context = context,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    const load_bytes = vt_mod.loadVtableV3().load_bytes.?;
+
+    for ([_]struct { mode: qwen4.ple_storage.PleModeOption, json: []const u8 }{
+        .{ .mode = .resident, .json = "{\"prefill_chunk\":0,\"ple_cache_mb\":1,\"ple_mode\":\"resident\"}" },
+        .{ .mode = .cached, .json = "{\"prefill_chunk\":0,\"ple_cache_mb\":1,\"ple_mode\":\"cached\"}" },
+    }) |m| {
+        o.options_json = vt_mod.Str.of(m.json);
+        for (route.PREFILL_CHUNKS, 0..) |size, i| {
+            const set = try planFor(model_dir, cfg, m.mode, context, size, 0, 0);
+            try testing.expectEqual(size, set.chunk);
+            const limit = set.bytes + if (size == route.DEFAULT_PREFILL_CHUNK) 0 else route.PREFILL_CHUNK_RESERVE_BYTES;
+            const next = route.PREFILL_CHUNKS[i -| 1];
+            // The plan at the limit is the same as with the option set to that size.
+            try testing.expectEqual(set, try planFor(model_dir, cfg, m.mode, context, null, limit, 0));
+            // Without a budget, the limit of the device counts.
+            try testing.expectEqual(set, try planFor(model_dir, cfg, m.mode, context, null, 0, limit));
+            const below = planFor(model_dir, cfg, m.mode, context, null, limit - 1, 0);
+            if (size == route.DEFAULT_PREFILL_CHUNK)
+                try testing.expectError(error.MemoryBudgetExceeded, below)
+            else
+                try testing.expectEqual(next, (try below).chunk);
+
+            for ([_]u64{ limit, limit - 1 }) |budget| {
+                var bytes: u64 = 0;
+                o.memory_budget = budget;
+                try testing.expect(load_bytes(&o, &bytes).isOk());
+                const opened = planFor(model_dir, cfg, m.mode, context, null, budget, 0) catch {
+                    try testing.expectEqual(set.bytes, bytes); // `open` refuses, and the server sees why
+                    continue;
+                };
+                try testing.expectEqual(opened.bytes, bytes);
+            }
+        }
+        // No limit is known.
+        try testing.expectEqual(route.PREFILL_CHUNK_WITHOUT_LIMIT, (try planFor(model_dir, cfg, m.mode, context, null, 0, 0)).chunk);
+    }
+
+    // An option wins, even if a larger chunk fits.
+    const plenty: u64 = 1 << 40;
+    try testing.expectEqual(@as(u32, 1000), (try planFor(model_dir, cfg, .resident, context, 1000, plenty, 0)).chunk);
+    // A chunk is never longer than the context, and a size cut to the context is still tried.
+    for ([_]u32{ 256, 512, 1000, 5000, 16384 }) |ctx| {
+        try testing.expectEqual(ctx, (try planFor(model_dir, cfg, .resident, ctx, null, plenty, 0)).chunk);
+    }
+
+    // A size that the pack cannot run is skipped.
+    {
+        const smallest = route.DEFAULT_PREFILL_CHUNK;
+        var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, context, smallest, .bf16, 1, 0, 0, null, null, true, null, null);
+        defer plan.deinit();
+        try testing.expectEqual(smallest, plan.largest_served_chunk);
+        plan.largest_served_chunk = 4096;
+        try plan.growChunk(.of(plenty, 0));
+        try testing.expectEqual(@as(u32, 4096), plan.resolved_chunk);
+        try testing.expectEqual((try planFor(model_dir, cfg, .resident, context, 4096, 0, 0)).bytes, plan.memory.loadBytes());
+    }
+
+    // `ple_mode` auto: the table goes first. At the limit of the resident plan with the smallest chunk
+    // the table stays in memory; one byte less makes it cached, and the chunk may use the free memory.
+    const small = try planFor(model_dir, cfg, .resident, context, route.DEFAULT_PREFILL_CHUNK, 0, 0);
+    try testing.expectEqual(small, try planFor(model_dir, cfg, .auto, context, null, small.bytes, 0));
+    const cached = try planFor(model_dir, cfg, .auto, context, null, small.bytes - 1, 0);
+    try testing.expectEqual(Mode.cached, cached.mode);
+}
+
+test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, without more scratch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const fd = qwen4.routes.forward_dataflow;
+    const mtp = qwen4.drafter_mtp;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeOq4eHeaderDir(a, tmp.dir, io, .{});
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    const context: u32 = 32768;
+    var failed: u32 = 0;
+    for ([_]struct { chunk: u32, rows: u32 }{
+        .{ .chunk = 100, .rows = 256 },
+        .{ .chunk = 512, .rows = 256 },
+        .{ .chunk = 2048, .rows = 512 },
+        .{ .chunk = 8192, .rows = 2048 },
+        .{ .chunk = 18432, .rows = 4096 },
+    }) |tc| {
+        var p = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, tc.chunk, .bf16, 1, 0, 0, null, null, true, null, null);
+        defer p.deinit();
+        if (p.mtp_observe_rows != tc.rows) {
+            std.debug.print("chunk {d}: passes of {d} rows, expected {d}\n", .{ tc.chunk, p.mtp_observe_rows, tc.rows });
+            failed += 1;
+        }
+        var spec: mtp.MtpScratchSpec = .{ .cfg = p.resolved_cfg, .active_route = .oq4e, .max_prefill_chunk = tc.chunk, .context_window = context, .sh_inter = p.sh_inter };
+        const with_256 = mtp.requiredChainedScratchBytes(spec);
+        spec.observe_rows = p.mtp_observe_rows;
+        const planned = mtp.requiredChainedScratchBytes(spec);
+        try testing.expectEqual(planned, p.drafter_chained_scratch_bytes);
+        // The passes of the plan fit into the arena that passes of 256 rows need.
+        for ([_]u64{ with_256, planned }) |after| {
+            var peak = fd.ScratchPeak.init(onePromptRow(&p), 1, .{ .after_prefill = after });
+            peak.extendPrefill(tc.chunk);
+            try testing.expect(peak.needBytes() <= p.scratch_need_bytes);
+        }
+
+        // A plan that grows to this chunk chooses the same passes: the chunks tried before and after it do not count.
+        if (tc.chunk < qwen4.route.DEFAULT_PREFILL_CHUNK) continue;
+        const limit = p.memory.loadBytes() + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES;
+        var grown = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, null, .bf16, 1, limit, 0, null, null, true, null, null);
+        defer grown.deinit();
+        try testing.expectEqual(tc.chunk, grown.resolved_chunk);
+        try testing.expectEqual(p.mtp_observe_rows, grown.mtp_observe_rows);
+        try testing.expectEqual(p.drafter_chained_scratch_bytes, grown.drafter_chained_scratch_bytes);
+        try testing.expectEqual(p.memory.loadBytes(), grown.memory.loadBytes());
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "servesRows: a layout without a kernel for that many rows is no error, a matrix of the wrong size is one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    var planned = try mw.planServableWeightsDetailed(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, .{});
+    defer planned.deinit();
+    const profile = M5_ULTRA.profile;
+    try testing.expect(try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 18432 }));
+
+    // A matrix of the wrong size is an error for every chunk, not a reason to take a smaller one.
+    const gate = &planned.weights.layers[0].moe.shared_gate.affine;
+    gate.bits = 4;
+    gate.group_size = 32;
+    try testing.expectError(error.InvalidDimensions, mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 1 }));
+
+    // The right size for 4 bits and groups of 32, but no kernel for 2 rows.
+    gate.w_q.shape[1] = 2048 * 4 / 32;
+    gate.scales.shape[1] = 2048 / 32;
+    gate.biases.shape[1] = 2048 / 32;
+    try testing.expect(try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 1 }));
+    try testing.expect(!try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 2 }));
 }
 
 test "vtable (#177): load_bytes, context_for and open use one context length, never more than the model's maximum" {
@@ -3569,14 +3914,12 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
     };
     const dcfg: df2.DFlash2Config = .{};
     const stage_bytes = exec_mod.MetalExecutor.planDf21SyncStageBytes(4, df2.MAX_BLOCK_SIZE, 16);
-    const wave1_gather_bytes = exec_mod.MetalExecutor.planDf21SyncWave1GatherBytes(
-        10,
-        @max(cfg.qsa.head_dim, 128),
-        dcfg.num_target_layers,
-        dcfg.hidden_size,
-    );
+    const commit_bytes = exec_mod.MetalExecutor.planDFlash2CommitBytes(cfg, .hint8, 30, 10, dcfg);
     try testing.expectEqual(@as(u64, 15_376), stage_bytes);
-    try testing.expectEqual(@as(u64, 184_320), wave1_gather_bytes);
+    // The gathered keys and taps alone, as #274 counts them.
+    try testing.expect(commit_bytes >= 184_320);
+    // As shipped: BF16 weights that become Q4. And a drafter with HINT8 weights.
+    const q4: df2.ScratchForms = .{ .fc_hint8 = false, .kv_hint8 = false, .qkv_hint8 = false, .down_hint8 = false, .selector_hint8 = false };
 
     const Case = struct {
         label: []const u8,
@@ -3602,57 +3945,11 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
     const contexts = [_]u32{ 4096, 16384, 131072, 1048576 };
 
     for (packs) |pk| {
-        const drf_b = df2.maxDraftScratchBytes(dcfg, pk.route, df2.MAX_BLOCK_SIZE);
-        for (contexts) |ctx| {
+        for ([_]df2.ScratchForms{ q4, .all_hint8 }) |forms| for (contexts) |ctx| {
+            const window = df2.maxAppendScratchBytes(dcfg, forms, dcfg.maxWaitingRows());
+            const round = @max(window, df2.maxDraftScratchBytes(dcfg, forms, cfg.vocab_size));
             const chunks = [_]u32{ 512, @min(ctx, 18432) };
             for (chunks) |chunk| {
-                const max_append_rows = @min(dcfg.sliding_window, @max(chunk, exec_mod.MAX_STEP_TOKENS));
-                const app_b = df2.maxAppendScratchBytes(dcfg, pk.route, max_append_rows);
-                const chained_b = app_b + drf_b;
-                const standalone_before = app_b;
-                const standalone_after = @max(app_b + wave1_gather_bytes, drf_b) + stage_bytes;
-
-                const sc_before = fd.computeExecutorScratchBytesFull(
-                    cfg,
-                    pk.route,
-                    ctx,
-                    chunk,
-                    64,
-                    32,
-                    16,
-                    128,
-                    512,
-                    1024,
-                    2,
-                    true,
-                    16,
-                    pk.fast_caps,
-                    standalone_before,
-                    chained_b,
-                    .bf16,
-                );
-                const sc_after = fd.computeExecutorScratchBytesFullWithVerifyStage(
-                    cfg,
-                    pk.route,
-                    ctx,
-                    chunk,
-                    64,
-                    32,
-                    16,
-                    128,
-                    512,
-                    1024,
-                    2,
-                    true,
-                    16,
-                    pk.fast_caps,
-                    standalone_after,
-                    chained_b,
-                    .bf16,
-                    stage_bytes,
-                );
-                try testing.expect(sc_after >= sc_before);
-                try testing.expect(sc_after >= standalone_after);
                 const qsa_nb: u32 = @max((@max(ctx, chunk) + 3) / 4, 16);
                 const ver8_spec: fd.StepScratchSpec = .{
                     .cfg = cfg,
@@ -3674,17 +3971,13 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
                     .prefill_router = .bf16,
                 };
                 const ver8_need = std.mem.alignForward(u64, stage_bytes + fd.exactStepScratchBytes(ver8_spec), 4096);
-                try testing.expect(sc_after >= ver8_need);
+                var peak = fd.ScratchPeak.init(ver8_spec, exec_mod.MAX_STEP_TOKENS, .{ .alone = stage_bytes + round, .before_verify = stage_bytes, .after_verify = round });
+                peak.extendPrefill(chunk);
+                try testing.expect(peak.needBytes() >= ver8_need);
+                try testing.expect(peak.needBytes() >= stage_bytes + fd.exactStepPersistentBytes(ver8_spec) + window);
 
-                std.debug.print(
-                    "[plan-274] pack={s} ctx={d} chunk={d} standalone_before={d} standalone_after={d} sc_before={d} sc_after={d} delta={d}\n",
-                    .{ pk.label, ctx, chunk, standalone_before, standalone_after, sc_before, sc_after, sc_after - sc_before },
-                );
+                std.debug.print("[scratch] pack={s} hint8_drafter={} ctx={d} chunk={d} window={d} arena={d}\n", .{ pk.label, forms.fc_hint8, ctx, chunk, window, peak.arenaBytes() });
             }
-        }
+        };
     }
 }
-
-
-
-

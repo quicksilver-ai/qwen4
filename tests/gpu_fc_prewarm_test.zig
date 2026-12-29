@@ -281,9 +281,10 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h8, pcache.count());
         // Derive expected HINT8 prewarm count from serving policy helpers (non-policy base + MoE Form 2 + QSA gate epi):
-        // base = 239 (241 with k32; incl. turbonax#264 QsaPoolKPrepWithTailDyn), MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
+        // base = 244 (246 with k32; incl. turbonax#264 QsaPoolKPrepWithTailDyn + turbonax#263 5 BF16 LM-head BM in {4..8}),
+        // MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
         // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
-        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 241 else 239;
+        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 246 else 244;
         const expected_h8: usize = h8_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -421,7 +422,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h4l, pcache.count());
         // Derive expected HINT4L prewarm count from serving policy helpers (2 fewer legacy hint8_moe tasks than HINT8 base).
-        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 239 else 237;
+        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
         const expected_h4l: usize = h4l_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -580,11 +581,11 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // + 2 gdn_norm_gate_u_bf16 + 8 other qsa_unified incl. turbonax#264 PoolKPrepWithTailDyn + 16 hc_l1_unified),
         // q8_single = 3 unique shapes ((2048,4096) out/o_proj + (8192,2048) ple.key_proj
         // + (2048,2048) ple.value_proj) * Q8G64_KERNEL_ROWS.len (=18 for {1, 2, 4, 5, 6, 7} after turbonax#255),
-        // HC L2 .q8g64 = 2 (unspecialized x 2 inj after turbonax#243),
+        // HC L2 .q8g64 = 6 (1 unspecialized kernel, and those of 3 and 6 rows from turbonax#272, x 2 inj),
         // MoE Form 1 = expected_oq_moe (=9, incl. #250 Router-in-S1 & both _m4 GateUp PSOs),
         // QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
         const q8_single_count: usize = 3 * turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len;
-        const hc_l2_q8_count: usize = 2;
+        const hc_l2_q8_count: usize = 6;
         const expected_oq: usize = 37 + q8_single_count + hc_l2_q8_count +
             @as(usize, expected_oq_moe) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;
@@ -2349,7 +2350,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             0,
             fast_caps,
         );
-        const df2_scratch = df2.maxDraftScratchBytes(df2_cfg, .hint8, df2.MAX_BLOCK_SIZE) + 32 * 1024 * 1024;
+        const df2_scratch = df2.maxDraftScratchBytes(df2_cfg, .of(&df2_w), cfg.vocab_size) + 32 * 1024 * 1024;
         const mtp_scratch = qwen4.drafter_mtp.requiredChainedScratchBytes(.{
             .cfg = cfg,
             .active_route = .hint8,

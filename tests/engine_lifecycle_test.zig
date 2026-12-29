@@ -129,7 +129,7 @@ test "engine: fails closed on malformed generation_config.json while allowing mi
     }));
 }
 
-test "engine: prefill_chunk defaults to 512, respects recipe option, clamps to context, and fails closed on bad values" {
+test "engine: prefill_chunk defaults to 512 without weights, respects recipe option, clamps to context, and fails closed on bad values" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -164,10 +164,10 @@ test "engine: prefill_chunk defaults to 512, respects recipe option, clamps to c
     defer e_clamp.close();
     try testing.expectEqual(@as(u32, 4096), e_clamp.prefill_chunk);
 
-    // Invalid prefill_chunk (0 / string / unknown key) fails closed
+    // Invalid prefill_chunk (negative / string / unknown key) fails closed
     try testing.expectError(error.InvalidPrefillChunkValue, qwen4.engine.Engine.openFromDir(testing.allocator, .{
         .model_dir = dir_path,
-        .options_json = "{\"prefill_chunk\":0}",
+        .options_json = "{\"prefill_chunk\":-1}",
     }));
     try testing.expectError(error.InvalidPrefillChunkValue, qwen4.engine.Engine.openFromDir(testing.allocator, .{
         .model_dir = dir_path,

@@ -297,11 +297,17 @@ pub fn encodeLinear(
             const m_u32: u32 = @intCast(m);
             const n_u32: u32 = @intCast(n_out);
             const k_u32: u32 = @intCast(k_in);
-            const lm_head_check_m: u32 = if (y_out.dtype == .float32) @min(m_u32, 8) else m_u32;
+            const is_large_n_lm = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
+            // F32 LM-head accepts all `1..MAX_COMPILED_F32_BM` chunks; BF16 LM-head is non-contiguous
+            // (`{1, 4..8}`, keeping `2, 3` on F32) so only unchunked exact-`m_u32` pairs take direct BF16.
+            const lm_head_check_m: u32 = if (y_out.dtype == .float32)
+                @min(m_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)
+            else
+                m_u32;
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
             const use_main_gemv = m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
-                (is_lm_head or (y_out.dtype == .bfloat16 and n_u32 <= turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N));
+                (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
             if (use_main_gemv or m <= 4) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
@@ -319,8 +325,12 @@ pub fn encodeLinear(
                 };
                 if (use_main_gemv) {
                     qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
-                    // F32 GEMV (`bm9..bm12`) is retired: chunk F32 rows at `<= 8` through `bm1..bm8`.
-                    const max_chunk: u32 = if (y_out.dtype == .float32) 8 else turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+                    // Large-N LM-head GEMV (both `.float32` and `.bfloat16`) chunks at `<= MAX_COMPILED_F32_BM` (`8`)
+                    // because F32 `bm9..bm12` are retired and large-N BF16 LM-head serves `bm1..bm8`.
+                    const max_chunk: u32 = if (y_out.dtype == .float32 or is_lm_head)
+                        turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM
+                    else
+                        turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
                     if (m_u32 <= max_chunk) {
                         const gemv_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
                             .x_in = x_rot,

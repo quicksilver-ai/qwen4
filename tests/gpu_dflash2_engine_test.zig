@@ -203,11 +203,31 @@ const Server = struct {
 
 const TEXT = 96;
 
+/// Prompts of 1 to 66 tokens, and of 514 to 526, which leave a piece of 1 to 13 after a prompt step of 512. In strict
+/// mode a request fails at the first step that enters a slow path. No step may build a pipeline. Run it on a new
+/// server, before other requests can build one.
+fn shortPrompts(s: *Server, dev: qs.Device, prompt: []const u32) !void {
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    for (1..80) |i| {
+        const len = if (i <= 66) i else i + 447;
+        const compiled = dev.runtimeCompileCount();
+        const late = qwen4.fc_dispatch.lateFcSpecializations();
+        const plain = try s.ask(prompt[0..len], 12, &.{}, false);
+        s.check("strict, plain, prompt of", len, &plain, plain.text(), .length);
+        const got = try s.ask(prompt[0..len], 12, &.{}, true);
+        s.check("strict, with drafts, prompt of", len, &got, plain.text(), .length);
+        const built = dev.runtimeCompileCount() - compiled + qwen4.fc_dispatch.lateFcSpecializations() - late;
+        if (built == 0) continue;
+        s.wrong += 1;
+        std.debug.print("[df2 engine] {s}, prompt of {d}: {d} pipelines built while serving\n", .{ s.name, len, built });
+    }
+}
+
 fn runPack(kind: layout.ExpertKind) !void {
     var probe = try qs.Context.init(alloc);
-    const has_nax = probe.dev.vt.kind == .metal and probe.dev.info.supportsNax();
-    probe.deinit();
-    if (!has_nax) return error.SkipZigTest;
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
 
     const io = std.Io.Threaded.global_single_threaded.io();
     const name = @tagName(kind);
@@ -254,6 +274,7 @@ fn runPack(kind: layout.ExpertKind) !void {
     {
         var s = try Server.open(name, model_dir, try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir}), 4096);
         defer s.close();
+        try shortPrompts(&s, probe.dev, &prompt);
         var drafted: u64 = 0;
         var accepted: u64 = 0;
         // Answers that run over 800, 1024 and 2052 tokens.
