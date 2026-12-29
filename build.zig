@@ -1353,6 +1353,23 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-real-pack-rounds", "Compare served draft rounds with plain decode on the pack in QWEN4_REAL_PACK").dependOn(&run_real_pack_rounds.step);
     b.step("gpu-real-pack-rounds-compile", "Build gpu-real-pack-rounds without running it").dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
 
+    // Exact-bound survivor-count probe for #207 item 5 (zero timing; needs QWEN4_PROBE_PACK; not in gpu-test).
+    const q2_lmhead_probe_exe = b.addExecutable(.{
+        .name = "qwen4-gpu-q2-lmhead-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_q2_lmhead_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+    });
+    b.step("gpu-q2-lmhead-probe-compile", "Build qwen4-gpu-q2-lmhead-probe without running it").dependOn(&b.addInstallArtifact(q2_lmhead_probe_exe, .{}).step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
