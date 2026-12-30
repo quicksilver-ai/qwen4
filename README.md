@@ -46,7 +46,7 @@ The first two commands install `qpk`, the package manager of Quicksilver. The [q
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Four packs work: HINT4L, HINT8, [HINT8-E4-P4](#the-hint8-e4-p4-pack) and the [oQ4e pack](#the-oq4e-pack). HINT4L and HINT8 need the n-gram table below, a separate download. HINT8-E4-P4 needs its own n-gram table. The oQ4e pack holds its own table. HINT8-E4-P4 needs a newer commit of this package than version 0.1.0 has. The oQ4e pack needs newer commits of this package and of `qsrv`.
+A pack is a folder with the model weights, the tokenizer and the chat template. These packs work: HINT4L, HINT8, the six [P4 packs](#the-p4-packs) and the [oQ4e pack](#the-oq4e-pack). HINT4L and HINT8 need the n-gram table below, a separate download. The P4 packs need another n-gram table. The oQ4e pack holds its own table. The P4 packs need newer commits of this package than version 0.1.0 has. The oQ4e pack needs newer commits of this package and of `qsrv`.
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
@@ -65,16 +65,21 @@ hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL --revision c0611f75563f85f
   --local-dir ~/models/Qwen4-35B-A3B-NGRAM-HINT4XL
 ```
 
-#### The HINT8-E4-P4 pack
+#### The P4 packs
 
-HINT8-E4-P4 has 8-bit trunk weights, 4-bit experts and a 4-bit n-gram table. **It does not work with `qwen4@0.1.0` from [Install](#install).** It needs this package at commit [`484c3662`](https://github.com/quicksilver-ai/qwen4/commit/484c3662d9be27e9304c38afb11aa906f129cd6f) or newer. With the steps of [Until the first release](#until-the-first-release) you have it.
+In the name of a P4 pack, the first number is the bits of the trunk weights and the number after E is the bits of the experts. All six have a 4-bit n-gram table (P4). **They do not work with `qwen4@0.1.0` from [Install](#install).** HINT8-E4-P4 needs this package at commit [`484c3662`](https://github.com/quicksilver-ai/qwen4/commit/484c3662d9be27e9304c38afb11aa906f129cd6f) or newer. The other five need commit [`0e93bcf9`](https://github.com/quicksilver-ai/qwen4/commit/0e93bcf9a8be3d25617dd65950b18c9cce37521d) or newer. With the steps of [Until the first release](#until-the-first-release) you have both.
 
 | Download | Hugging Face repository | Revision | Size |
 | --- | --- | --- | --- |
+| HINT8-E6-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4) | `079217480b682c3eca2f890efc8b9d639494fba8` | 31.9 GB |
+| HINT8-E5-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4) | `3331e3f58cceb328142d3118116b4259376ecc60` | 27.8 GB |
 | HINT8-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `afca1cd1b0638bc652f1fed06256f9a12c2b0061` | 23.8 GB |
+| HINT6-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT6-E4-P4) | `bbc9e82c670b70e37d3c521369e1ef21ea2dcebb` | 23.4 GB |
+| HINT5-E3-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT5-E3-P4) | `2da0eee26887e1beee001b9bd0890d2572dd51a3` | 19.1 GB |
+| HINT4-E2-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT4-E2-P4) | `d68926072ff1f4d31e46d73707b72d0e779e8249` | 15.3 GB |
 | n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) | `3693e23751847fdcdd75baa83be232c9b1d72fce` | 12.2 GB |
 
-This table is not the HINT4XL table of HINT4L and HINT8. Put it beside the pack with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4`. The engine compares the SHA-256 of its file `ple_ngram_table.json` with the value in the `config.json` of the pack, and does not open the pack if they differ. Start the server in `qwen4-serve` with the `hint8` variant:
+One copy of the table serves all six packs. It is not the HINT4XL table of HINT4L and HINT8. Put it beside the pack with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4`. The engine compares the SHA-256 of its file `ple_ngram_table.json` with the value in the `config.json` of the pack, and does not open the pack if they differ. All six packs use the `hint8` variant. For example, start the server for HINT8-E4-P4 in `qwen4-serve`:
 
 ```sh
 hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision afca1cd1b0638bc652f1fed06256f9a12c2b0061 \
@@ -83,8 +88,6 @@ hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 --revision 3693e23751847fdcd
   --local-dir ~/models/Qwen4-35B-A3B-NGRAM-HINT4
 qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4
 ```
-
-The other packs of this family (HINT8-E5-P4, HINT8-E6-P4, HINT6-E4-P4, HINT5-E3-P4 and HINT4-E2-P4) are published, but the development branch `feat/dflash2-trunk` does not serve them. They open only on the test branch `test/349-all-packs-served`, which is not for use ([#349](https://github.com/quicksilver-ai/qwen4/issues/349)).
 
 #### The oQ4e pack
 
@@ -152,7 +155,7 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 - **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
 - **Build-Time AOT `.metallib` (`rt_jit == 0`, Metal):** Every served Metal KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna_gguf`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
-  - **`routes/hint8` (INT8 NAX + HINT4L-G16 or HINT4v2 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
+  - **`routes/hint8` (INT8 NAX or HINT4v2 to HINT6v2 trunk + HINT4L-G16 or HINT2v2 to HINT6v2 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
   - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, F16 scales or biases are refused, except in a Q4-G64 embedding. INT8 only in sparse attention (prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144), zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
   - `src/route.zig` enforces fail-closed route-pack matching: pinning `--variant hint8` on an `oQ4e` pack (or `--variant oq4e` on a `HINT8`/`HINT4L` pack) refuses cleanly at `open()` before allocating GPU memory.
 
@@ -214,11 +217,11 @@ In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such
 
 - `route` (`"auto"` | `"hint8"` | `"oq4e"` | `"rdna_gguf"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed. `rdna_gguf` is the AMD route (see [AMD GPUs (Linux)](#amd-gpus-linux)).
 - `prefill_chunk` (integer `>= 0`, default `512`): most prompt tokens read in one step, never more than the active `context`. A larger chunk reads long prompts faster but needs more scratch memory, and a cancelled request stops only at the end of a chunk. With `0` the Metal engine takes the largest of 512, 2048, 4096, 8192 and 18432 that leaves 1 GiB of the memory budget free (without a budget: of the device's memory limit; if no limit is known, 2048). It skips a size that the model pack cannot run. The choice between `resident` and `cached` for `ple_mode` comes first. A value that you set is used as it is, and the load is refused if it does not fit the budget. Different chunk sizes can give different text; with one size, the same prompt always gives the same result. The startup line shows the size in use (`chunk=...`).
-- `prefill_router` (`"bf16"` | `"int8"`, default `"bf16"`): expert selection scores while reading the prompt. `int8` is faster with several requests; `bf16` is closer to the unquantized model. Applies to HINT8 and HINT4L packs; other packs start normally and always use `bf16`. The startup line shows the scores in use (`router=...`).
+- `prefill_router` (`"bf16"` | `"int8"`, default `"bf16"`): expert selection scores while reading the prompt. `int8` is faster with several requests; `bf16` is closer to the unquantized model. Applies to the packs of the `hint8` route: HINT8, HINT4L and the P4 packs; other packs start normally and always use `bf16`. The startup line shows the scores in use (`router=...`).
 - `prompt_reuse` (`true` | `false`, default `true`): keeps the last conversation, so that its next turn reads only the new text and the last 64 to 191 tokens before it. It holds one copy of the recurrent state (32 to 72 MiB, counted in the memory budget). A prompt reuses the copy only when it starts with the kept tokens and has more than 64 tokens after them; otherwise it starts from zero. The first answer is the same as with `false`. A later answer can differ slightly, because the start of its prompt was computed in other steps; that is rounding, not an error. After a turn without drafts, the first drafts of the next turn can be less accurate; the text is not affected. Applies to the Metal routes.
 - `ple_mode` (`"auto"` | `"resident"` | `"cached"`, default `"auto"`): where the per-layer embedding (PLE) table lives. `resident` loads all of it into GPU memory; `cached` leaves it on disk and reads the rows that a prompt needs, which uses less memory but reads long prompts more slowly. `auto` is `resident` if the whole load plan with the table fits the memory budget, otherwise `cached`; without a budget it uses the device's memory limit. The log line `qwen4[ple]` shows the mode and the reason. The `rdna_gguf` route always loads the table and refuses `cached`.
 - `ple_cache_mb` (integer `>= 0`, default `256`): most memory, in MiB, for PLE rows kept in `cached` mode. `0` keeps none.
-- `draft_model` (path, default `""`): the DFlash2 draft model folder, relative to the model folder. Empty turns DFlash2 off. If the folder is missing, the Metal engine starts without it, but the AMD engine does not start. Only HINT8, HINT4L and `rdna_gguf` packs draft with it. With an oQ4e pack, the engine still checks the folder and does not start if the draft model is broken or does not fit the model.
+- `draft_model` (path, default `""`): the DFlash2 draft model folder, relative to the model folder. Empty turns DFlash2 off. If the folder is missing, the Metal engine starts without it, but the AMD engine does not start. Only HINT8, HINT4L, the P4 packs and `rdna_gguf` packs draft with it. With an oQ4e pack, the engine still checks the folder and does not start if the draft model is broken or does not fit the model.
 - `prefill_precision` (`"auto"` | `"bf16"` | `"int8"`, default `"auto"`): checks the number format for reading the prompt. This option and the next two change nothing: the engine refuses to start if the pack does not run in the format that you name. [The precision flags](docs/kgdag-architecture.md#orthogonal-fail-closed-precision-flags-srcroutezig-engine_options) show which pack runs in which format. On the `rdna_gguf` route, `prefill_precision` and `decode_precision` accept only `auto`.
 - `kv_cache` (`"auto"` | `"bf16"`, default `"auto"`): checks the number format of the attention cache.
 - `decode_precision` (`"auto"` | `"bf16"` | `"int8"`, default `"auto"`): checks the number format for writing the answer.
