@@ -115,6 +115,8 @@ pub fn warmModelFixedFcPipelines(
         unified_moe_shapes: std.ArrayListUnmanaged(UnifiedMoeKey) = .empty,
         gdn_bf16_shapes: std.ArrayListUnmanaged(GdnBf16Key) = .empty,
         has_any_hint8: bool = false,
+        has_hint4l_prompt: bool = false,
+        has_hint4v2_s16d16_prompt: bool = false,
         has_gdn_d1d_joined: bool = false,
         has_gdn_norm_gate_rot: bool = false,
         has_hc_l2_u2v: bool = false,
@@ -312,6 +314,11 @@ pub fn warmModelFixedFcPipelines(
                 },
                 .hint4l => {
                     self.has_any_hint8 = true;
+                    self.has_hint4l_prompt = true;
+                },
+                .hint4v2_s16d16 => {
+                    self.has_any_hint8 = true;
+                    self.has_hint4v2_s16d16_prompt = true;
                 },
                 .bf16 => {},
             }
@@ -501,6 +508,7 @@ pub fn warmModelFixedFcPipelines(
         qsa_select_packed: struct { policy: turbonax_qsa.SelectPackedPolicy, ratio: u32 },
         // Epic #208 Unified KGDAG Prewarm Tasks (MoE, GDN, QSA, HC)
         moe_unified_pack: UnifiedMoeKey,
+        hint4_prompt_pack: turbonax_nax_int8.Hint4PromptFormat,
         gdn_norm_gate_u_bf16: turbonax_gdn.NormGateUnifiedBf16FcKey,
         gdn_norm_gate_u_rot: turbonax_gdn.NormGateUnifiedRotFcKey,
         gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
@@ -680,10 +688,12 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Epic #208 Unified MoE (`prewarmMoeUnifiedPack` derives `max_m` directly from `MoeServingPolicy`:
-    // HINT8 M=1..4, HINT4L M=1..16, oQ4e Form 1 M=1 unified + M=2..16 verbatim nax_bf16.moe_decode).
+    // HINT8 M=1..4, HINT4L/HINT4v2 M=1..16, oQ4e Form 1 M=1 unified + M=2..16 verbatim nax_bf16.moe_decode).
     for (st.unified_moe_shapes.items) |um| {
         try pushTask(alloc, &tasks, .{ .moe_unified_pack = um });
     }
+    if (st.has_hint4l_prompt) try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = .hint4l });
+    if (st.has_hint4v2_s16d16_prompt) try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = .hint4v2_s16d16 });
 
     // Epic #208 Unified GDN (`GdnNormGateUnifiedCore` + `GdnStepSplit4Core` BF16).
     const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);
@@ -884,6 +894,7 @@ pub fn warmModelFixedFcPipelines(
                 .qsa_prep_idx_q => |pi| _ = try turbonax_qsa.prewarmPrepIdxQFc(d, pc, pi.rope_dims, pi.use_offset, pi.qk_s1, pi.qk_s2, pi.pos_s0),
                 .qsa_select_packed => |sp| _ = try turbonax_qsa.prewarmSelectPackedFc(d, pc, sp.policy, sp.ratio),
                 .moe_unified_pack => |um| _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(d, pc, um.pack, um.spec),
+                .hint4_prompt_pack => |fmt| try turbonax_nax_int8.prewarmHint4Prompt(d, pc, fmt),
                 .gdn_norm_gate_u_bf16 => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(d, pc, gk),
                 .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
@@ -1025,6 +1036,8 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     LazyVerdictMismatch,
     /// The PLE table folder is configured and present, but cannot be read.
     PleTableUnreadable,
+    /// `ple_ngram_table.sha256` is set, and `ple_ngram_table.json` is missing or its SHA-256 disagrees.
+    PleTableDigestMismatch,
     OutOfMemory,
 };
 
@@ -2264,6 +2277,57 @@ pub const MetalExecutor = struct {
         return err;
     }
 
+    fn externalPleEnvDir() ?[]const u8 {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE") orelse return null;
+        const s = std.mem.span(raw);
+        return if (s.len > 0) s else null;
+    }
+
+    fn setMissingPleTableRefusal(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: *const config.Config,
+        refusal_out: ?*model_weights.Refusal,
+    ) void {
+        const ple_li: u32 = cfg.ple_layer_idx orelse 1;
+        if (externalPleEnvDir()) |env_dir| {
+            if (cfg.pleTableRepo()) |repo| {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx={d}; download '{s}' into it or unset MLX_SERVE_QWEN4_NGRAM_TABLE",
+                    .{ env_dir, ple_li, repo },
+                );
+            } else {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx={d}",
+                    .{ env_dir, ple_li },
+                );
+            }
+            return;
+        }
+        if (cfg.pleTableDir()) |dir| {
+            if (pack_fs.pleTableLookupPaths(allocator, model_dir, dir)) |paths| {
+                defer paths.deinit(allocator);
+                if (cfg.pleTableRepo()) |repo| {
+                    model_weights.Refusal.setOpt(
+                        refusal_out,
+                        "PLE table '{s}' not found in '{s}' or '{s}'; download '{s}' as '{s}' beside the model folder, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                        .{ dir, paths.inside, paths.beside, repo, dir },
+                    );
+                } else {
+                    model_weights.Refusal.setOpt(
+                        refusal_out,
+                        "PLE table '{s}' not found in '{s}' or '{s}'; place it there or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                        .{ dir, paths.inside, paths.beside },
+                    );
+                }
+                return;
+            } else |_| {}
+        }
+        model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{ple_li});
+    }
+
     /// Opens the PLE table folder from `MLX_SERVE_QWEN4_NGRAM_TABLE`, or else from `config.json`.
     /// Returns null if none is configured, or the configured one is absent or holds no weights.
     /// A folder that the operator named must exist.
@@ -2273,10 +2337,7 @@ pub const MetalExecutor = struct {
         cfg: *const config.Config,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!?ckpt.CheckpointIndex {
-        const env_dir: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |raw|
-            (if (std.mem.span(raw).len > 0) std.mem.span(raw) else null)
-        else
-            null;
+        const env_dir = externalPleEnvDir();
         const shown = env_dir orelse cfg.pleTableDir() orelse return null;
         const open = struct {
             fn run(alloc: Allocator, env: ?[]const u8, model: []const u8, name: []const u8) pack_fs.Error!?pack_fs.ModelPack {
@@ -2284,11 +2345,42 @@ pub const MetalExecutor = struct {
                 return pack_fs.openPleTable(alloc, model, name);
             }
         }.run;
-        const pack = (open(allocator, env_dir, model_dir, shown) catch |err| {
+        var pack = (open(allocator, env_dir, model_dir, shown) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be opened: {s}", .{ shown, @errorName(err) });
             return error.PleTableUnreadable;
         }) orelse return null;
+        if (cfg.pleTableSha256()) |want_hex| {
+            errdefer pack.deinit();
+            const manifest_bytes = (pack.readOptional(allocator, "ple_ngram_table.json", 1024 * 1024) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "PLE table folder '{s}': cannot read ple_ngram_table.json: {s}",
+                    .{ shown, @errorName(err) },
+                );
+                return error.PleTableUnreadable;
+            }) orelse {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "PLE table folder '{s}': missing ple_ngram_table.json (required by config.json ple_ngram_table.sha256={s}...)",
+                    .{ shown, want_hex[0..12] },
+                );
+                return error.PleTableDigestMismatch;
+            };
+            defer allocator.free(manifest_bytes);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(manifest_bytes, &digest, .{});
+            const got_hex = std.fmt.bytesToHex(digest, .lower);
+            if (!std.mem.eql(u8, &got_hex, want_hex)) {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "PLE table folder '{s}': ple_ngram_table.json sha256 mismatch (expected {s}..., got {s}...)",
+                    .{ shown, want_hex[0..12], got_hex[0..12] },
+                );
+                return error.PleTableDigestMismatch;
+            }
+        }
         return ckpt.indexCheckpointPack(allocator, pack) catch |err| switch (err) {
             error.NoSafetensorsFound => null,
             error.OutOfMemory => error.OutOfMemory,
@@ -2510,7 +2602,7 @@ pub const MetalExecutor = struct {
                 const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
                 for (ext_prefixes) |epfx| {
                     const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
-                    if (try mw.planWrappedPleTableAnyWithRefusal(ext_idx, lbase, refusal_out)) |res| {
+                    if (try mw.planWrappedPleTableAnyForConfig(ext_idx, lbase, resolved_cfg, refusal_out)) |res| {
                         // The scale goes to the weights arena, after everything from the checkpoint.
                         var sink = model_weights.WeightSink.forPlanFrom(planned_w.planned_bytes, refusal_out);
                         try weights.takePleTable(&sink, res, false, &.{ .{ .idx = ext_idx, .layer_base = lbase }, .{ .idx = &idx, .layer_base = own_base } });
@@ -2530,7 +2622,7 @@ pub const MetalExecutor = struct {
         const ple_row_bytes = weights.ple_row_bytes;
         const has_ple_table = weights.ple_has_table;
         if (resolved_cfg.has_ple and !has_ple_table) {
-            model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{resolved_cfg.ple_layer_idx orelse 1});
+            setMissingPleTableRefusal(allocator, model_dir, &resolved_cfg, refusal_out);
             return error.MissingPleTable;
         }
         const ple_n_heads: u32 = if (ple_ngram) |nh| nh.n_heads else @max(resolved_cfg.ple.heads_per_ngram * @max(resolved_cfg.ple.ngram_size -| 1, 1), 1);
@@ -3031,15 +3123,15 @@ pub const MetalExecutor = struct {
             ple_from = .{ .idx = ext_idx, .layer_base = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable };
             if (ple_resident) ple_arena_opt = try ctx.createArena(@intCast(memory.bytes(.ple_table)));
             const found = if (ple_resident)
-                try mw.loadWrappedPleTableAnyWithRefusal(&ple_arena_opt.?, ext_idx, ple_from.layer_base, refusal_out)
+                try mw.loadWrappedPleTableAnyForConfig(&ple_arena_opt.?, ext_idx, ple_from.layer_base, resolved_cfg, refusal_out)
             else
-                try mw.planWrappedPleTableAnyWithRefusal(ext_idx, ple_from.layer_base, refusal_out);
+                try mw.planWrappedPleTableAnyForConfig(ext_idx, ple_from.layer_base, resolved_cfg, refusal_out);
             var sink = model_weights.WeightSink.forLoad(&weights_arena, refusal_out);
             try weights.takePleTable(&sink, found orelse return error.MissingPleTable, ple_resident, &.{ ple_from, .{ .idx = idx, .layer_base = own_base } });
             if (ple_arena_opt) |*pa| _ = pa.buf.wire();
         }
         if (!ple_resident and resolved_cfg.has_ple) {
-            ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, ple_from.idx, ple_from.layer_base, null, open_plan.ple_cache_plan);
+            ple_disk_opt = try ple_storage.PleDiskTable.createWithPlanForConfig(allocator, ple_from.idx, ple_from.layer_base, null, open_plan.ple_cache_plan, resolved_cfg);
             const pd = ple_disk_opt.?;
             if (pd.cacheBytes() != memory.bytes(.ple_cache)) return error.PleCachePlanMismatch;
             ple_prefetch_buf = try allocator.alloc(u16, @intCast(memory.bytes(.ple_read_ahead) / @sizeOf(u16)));
@@ -3376,6 +3468,7 @@ pub const MetalExecutor = struct {
         const trunk_moe_tag: []const u8 = if (weights.layers.len > 0) @tagName(weights.layers[0].moe.experts) else "none";
         const mtp_moe_tag: []const u8 = if (weights.mtp) |mw_b| switch (mw_b.moe.experts) {
             .hint4l => "hint4l_fast_dec",
+            .hint4v2_s16d16 => "hint4v2_s16d16_fast_dec",
             .q4_g64 => "q4_g64_fast_dec",
             .hint8 => "hint8_fast_dec",
             .bf16 => "bf16_generic_SLOW",

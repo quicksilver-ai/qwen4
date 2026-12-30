@@ -9,11 +9,12 @@
 //       * `PleHostToksHashLoader`: unpacked `[total_tokens, ngram_size]` tree/linear token windows
 //       * `PleDeviceIdsHashLoader`: lazy device `ids_2d [B, W] int32` + `prev_hist [B, ngram_sz - 1] uint32`
 //   - Swappable `Binding::store_t` row-format decoders (consuming single-owner LUTs from `davidtai/turbonax`):
-//       * `PleDecodeBf16Store`       (`fmt=0`: raw BF16 table)
-//       * `PleDecodeHint4lG16Store`  (`fmt=1`: 72 B/row L4G16-B128F, `qs_hint4_lut_g16[256]`)
-//       * `PleDecodeHint4xlG16M8Store` (`fmt=2`: 76 B/row L4G16M8-B128F, `qs_hint4_lut_g16_m8[4096]`)
-//       * `PleDecodeQ4G32Store`      (`fmt=3`: 80 B/row interleaved MLX affine Q4-G32/G64:
-//                                     64 B packed u4 + 8 B bf16 scales[4] + 8 B bf16 biases[4])
+//       * `PleDecodeBf16Store`          (`fmt=0`: raw BF16 table)
+//       * `PleDecodeHint4lG16Store`     (`fmt=1`: 72 B/row L4G16-B128F, `qs_hint4_lut_g16[256]`)
+//       * `PleDecodeHint4xlG16M8Store`  (`fmt=2`: 76 B/row L4G16M8-B128F, `qs_hint4_lut_g16_m8[4096]`)
+//       * `PleDecodeQ4G32Store`         (`fmt=3`: 80 B/row interleaved MLX affine Q4-G32/G64:
+//                                        64 B packed u4 + 8 B bf16 scales[4] + 8 B bf16 biases[4])
+//       * `PleDecodeHint4v2S16D16Store` (`fmt=4`: 76 B/row L4G16M8-B128F-V2, zero-LUT halfbits-s384-o192-ns16-nd16-b13-d18-abs)
 //
 // Resident table is wrapped as `uint64 [pages, 512]` (8 B/elem) so 11–32 GiB tables stay below
 // Quicksilver's `op_contract.index_limit` (`maxInt(u32)` elements = 32 GiB).
@@ -340,6 +341,101 @@ struct PleDecodeQ4G32Store {
             const uint cb = uint(tb[row_off + ulong(i >> 1)]);
             const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
             out[out_base + ulong(i)] = bfloat(float(code) * sc + bi);
+        }
+    }
+#endif
+};
+
+/// `Binding::store_t` HINT4v2 L4G16M8-B128F-V2 76 B/row decoder (`fmt=4`), zero LUT memory.
+/// Exact `halfbits-s384-o192-ns16-nd16-b13-d18-abs` formula lifted verbatim from `Hint4HalfBitsS16D16Levels`:
+///   `h = float(half_from_bits(((code & 7) * 384 + 192) | ((code & 8) << 12)))`
+///   `lv = rint(fma(h, s, d))`, `out = bfloat(sc * lv)`.
+struct PleDecodeHint4v2S16D16Store {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_u32 v, QS_CONST_REF(CtxT) ctx) {
+        qs_bf16 out;
+        out.bits = (qs_u16)v;
+        ctx.qs__op_out[ctx.col_idx] = out;
+        return out;
+    }
+
+#if defined(__METAL_VERSION__)
+    static QS_DEVICE QS_FORCEINLINE uint load_u32_unaligned(const device uchar* b, ulong o) {
+        return uint(b[o]) | (uint(b[o + 1ul]) << 8) | (uint(b[o + 2ul]) << 16) | (uint(b[o + 3ul]) << 24);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_sd(uint sel, thread float& s, thread float& d) {
+        constexpr float kScale = 0x1.0f06b0p+14f;
+        constexpr float kShift = 0x1.4a1c1ep+0f;
+        s = float((sel & 0xFu) + 13u) * kScale;
+        d = metal::fma(float(sel >> 4u), 2.0f * kShift, -15.0f * kShift);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void decode_and_store(
+        QS_CONST_REF(Bindings) b,
+        ulong row_off,
+        ulong out_base,
+        uint dim,
+        uint lane
+    ) {
+        const device uchar* tb = reinterpret_cast<const device uchar*>(b.qs__op_table);
+        device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
+        uint sel_lo = 0u;
+        uint sel_hi = 0u;
+        uint sc_bits = 0u;
+        if (lane == 0u) {
+            if ((row_off & 3ul) == 0ul) {
+                const device uint* meta = reinterpret_cast<const device uint*>(tb + row_off + 64ul);
+                sel_lo = meta[0];
+                sel_hi = meta[1];
+                sc_bits = meta[2];
+            } else {
+                sel_lo = load_u32_unaligned(tb, row_off + 64ul);
+                sel_hi = load_u32_unaligned(tb, row_off + 68ul);
+                sc_bits = load_u32_unaligned(tb, row_off + 72ul);
+            }
+        }
+        sel_lo = simd_broadcast(sel_lo, ushort(0));
+        sel_hi = simd_broadcast(sel_hi, ushort(0));
+        sc_bits = simd_broadcast(sc_bits, ushort(0));
+        const float sc = as_type<float>(sc_bits);
+
+        if (dim == 128u && (row_off & 1ul) == 0ul) {
+            const uint g = lane >> 2u;
+            const uint sel = (((g < 4u) ? sel_lo : sel_hi) >> ((g & 3u) * 8u)) & 0xFFu;
+            float s, d;
+            decode_sd(sel, s, d);
+
+            const ushort packed = *reinterpret_cast<const device ushort*>(tb + row_off + ulong(lane * 2u));
+            const uint4 codes(
+                uint(packed & 0xFu),
+                uint((packed >> 4u) & 0xFu),
+                uint((packed >> 8u) & 0xFu),
+                uint(packed >> 12u)
+            );
+            const ushort4 h_bits = ushort4(((codes & 7u) * 384u + 192u) | ((codes & 8u) << 12u));
+            const float4 lv = float4(int4(metal::rint(metal::fma(float4(as_type<half4>(h_bits)), s, d))));
+            const vec<bfloat, 4> out4(
+                bfloat(sc * lv.x),
+                bfloat(sc * lv.y),
+                bfloat(sc * lv.z),
+                bfloat(sc * lv.w)
+            );
+            *reinterpret_cast<device vec<bfloat, 4>*>(out + out_base + ulong(lane * 4u)) = out4;
+            return;
+        }
+
+        for (uint i = lane; i < dim; i += 32u) {
+            const uint g = i >> 4u;
+            const uint cb = uint(tb[row_off + ulong(i >> 1u)]);
+            const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4u);
+            const uint sel = (((g < 4u) ? sel_lo : sel_hi) >> ((g & 3u) * 8u)) & 0xFFu;
+            float s, d;
+            decode_sd(sel, s, d);
+            const ushort h_bits = ushort(((code & 7u) * 384u + 192u) | ((code & 8u) << 12u));
+            const float lv = float(int(metal::rint(metal::fma(float(as_type<half>(h_bits)), s, d))));
+            out[out_base + ulong(i)] = bfloat(sc * lv);
         }
     }
 #endif

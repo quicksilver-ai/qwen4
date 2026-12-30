@@ -1047,6 +1047,109 @@ test "planOpen (#44): the PLE table that config.json names is loaded from the fo
     try testing.expect(std.mem.indexOf(u8, r.slice(), "/nonexistent-ple-table") != null);
 }
 
+test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only MLX_SERVE_QWEN4_NGRAM_TABLE when set" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    try tmp.dir.createDirPath(io, "empty-env-table");
+    var model = try tmp.dir.openDir(io, "model", .{});
+    defer model.close(io);
+    const base_json = try writeOq4eHeaderDir(a, model, io, .{ .omit_ple_table = true });
+    const model_dir = try model.realPathFileAlloc(io, ".", a);
+    const parent_dir = std.fs.path.dirname(model_dir).?;
+    const env_dir = try tmp.dir.realPathFileAlloc(io, "empty-env-table", a);
+    const env_dir_z = try std.fmt.allocPrintSentinel(a, "{s}", .{env_dir}, 0);
+
+    const inside_hint4 = try std.fs.path.join(a, &.{ model_dir, "Qwen4-35B-A3B-NGRAM-HINT4" });
+    const beside_hint4 = try std.fs.path.join(a, &.{ parent_dir, "Qwen4-35B-A3B-NGRAM-HINT4" });
+    const inside_plain = try std.fs.path.join(a, &.{ model_dir, "NGRAM-TABLE" });
+    const beside_plain = try std.fs.path.join(a, &.{ parent_dir, "NGRAM-TABLE" });
+
+    // 1. Both dir and repo configured, neither folder exists: full message names dir, both paths, and repo.
+    {
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4\",\"dir\":\"Qwen4-35B-A3B-NGRAM-HINT4\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; download 'OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4' as 'Qwen4-35B-A3B-NGRAM-HINT4' beside the model folder, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{ inside_hint4, beside_hint4 },
+        );
+        try testing.expectEqualStrings(want, r.slice());
+    }
+
+    // 2. Only dir configured (no repo): full message names dir and both paths.
+    {
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"dir\":\"NGRAM-TABLE\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; place it there or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{ inside_plain, beside_plain },
+        );
+        try testing.expectEqualStrings(want, r.slice());
+    }
+
+    // 3. MLX_SERVE_QWEN4_NGRAM_TABLE set (empty folder): names ONLY the env path (and repo if configured), NOT the two config paths.
+    {
+        _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", env_dir_z.ptr, 1);
+        defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4\",\"dir\":\"Qwen4-35B-A3B-NGRAM-HINT4\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx=1; download 'OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4' into it or unset MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{env_dir},
+        );
+        try testing.expectEqualStrings(want, r.slice());
+        try testing.expect(std.mem.indexOf(u8, r.slice(), inside_hint4) == null);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), beside_hint4) == null);
+    }
+
+    // 4. Neither env nor ple_ngram_table.dir set: keeps generic refusal.
+    {
+        const cfg = try qwen4.config.parseConfigJson(a, base_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        try testing.expectEqualStrings(
+            "config has PLE layers (ple_layer_idx=1) but no PLE ngram embedding table was found",
+            r.slice(),
+        );
+    }
+}
+
 test "vtable (#45): weights that cannot be read refuse load_bytes and open, instead of a start without weights" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2182,15 +2285,16 @@ test "vtable (#177): load_bytes, context_for and open use one context length, ne
             .max_concurrent = 1,
             .memory_budget = 0,
             .settings_json = .{},
-            // A chunk above every context here: it must follow the clamped context, not the requested one.
-            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":65536}"),
+            // A served chunk above every clamped context below 1M (<= COOP_B256_MAX_SERVED_ROWS=63488):
+            // it must follow the clamped context, not the requested one.
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":63488}"),
             .host = &host,
         };
         var out_ctx: u32 = 0;
         try testing.expect(vt.context_for.?(&o, &out_ctx).isOk());
         try testing.expectEqual(tc.expected, out_ctx);
 
-        const chunk = qwen4.route.resolvePrefillChunk(65536, tc.expected);
+        const chunk = qwen4.route.resolvePrefillChunk(qwen4.model_weights.COOP_B256_MAX_SERVED_ROWS, tc.expected);
         var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, tc.expected, chunk, 1, 0, null, null, true, null, null);
         defer plan.deinit();
         var bytes: u64 = 0;
@@ -3122,6 +3226,372 @@ test "planOpen (#98): HINT4L, HINT8 with section, HINT8 without section, and exp
         try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
         try testing.expect(std.mem.indexOf(u8, v.whySlice(), "hint4l_quant.expert_format") != null);
     }
+
+    // 5a. Retired s4d4 expert_format (`hint4v2-g16`) is refused through vtable naming `"hint4v2-g16"`.
+    {
+        const retired_s4d4_cfg =
+            \\{"model_type":"qwen4_moe","vocab_size":512,"hidden_size":2048,"num_hidden_layers":4,
+            \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+            \\"hint4l_quant":{"trunk_format":"hint8","expert_format":"hint4v2-g16"},
+            \\"hint4_v2":{"table":"halfbits-s384-o192-ns4-nd4-b3-d08-rel"}}
+        ;
+        const open_req: vt_mod.Open = .{
+            .model_dir = .{},
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(retired_s4d4_cfg),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = .{},
+            .host = &host,
+        };
+        var out_bytes: u64 = 0;
+        const v = vt.load_bytes.?(&open_req, &out_bytes);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "hint4v2-g16") != null);
+    }
+
+    // 5b. HINT4v2 s16d16 pack (`hint4v2-g16-m8` + `halfbits-s384-o192-ns16-nd16-b13-d18-abs` + U8 mscales) plans cleanly.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = try writeVerifyReadyHintHeaderDirCustom(a, tmp.dir, io, 256, hint_layout.HINT4V2_S16D16_SECTION, .hint4v2_s16d16);
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        try testing.expectEqual(qwen4.config.Hint8ExpertFormat.hint4v2_s16d16, cfg.hint8.expert_format);
+        var refusal: qwen4.model_weights.Refusal = .{};
+        var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal);
+        defer plan.deinit();
+        try testing.expectEqual(qwen4.config.Hint8ExpertFormat.hint4v2_s16d16, plan.resolved_cfg.hint8.expert_format);
+        try testing.expect(plan.verify_ready);
+        try testing.expect(plan.fast_caps.coop_moe);
+        try testing.expect(plan.fast_caps.transient_hint4l_unpack);
+    }
+
+    // 5c. Unknown hint4_v2.table is refused through vtable naming the offending table string.
+    {
+        const bad_table_cfg =
+            \\{"model_type":"qwen4_moe","vocab_size":512,"hidden_size":2048,"num_hidden_layers":4,
+            \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+            \\"hint4l_quant":{"trunk_format":"hint8","expert_format":"hint4v2-g16-m8"},
+            \\"hint4_v2":{"table":"halfbits-s384-o192-b11"}}
+        ;
+        const open_req: vt_mod.Open = .{
+            .model_dir = .{},
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(bad_table_cfg),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = .{},
+            .host = &host,
+        };
+        var out_bytes: u64 = 0;
+        const v = vt.load_bytes.?(&open_req, &out_bytes);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "halfbits-s384-o192-b11") != null);
+    }
+
+    // 5d. Contradiction: s16d16 config (`hint4v2-g16-m8`) with U64 mscales (`.hint4l` tensors) is refused naming both.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = try writeVerifyReadyHintHeaderDirCustom(a, tmp.dir, io, 256, hint_layout.HINT4V2_S16D16_SECTION, .hint4l);
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var refusal: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.ExpertFormatMismatch,
+            qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal),
+        );
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "expert_format=\"hint4v2-g16-m8\"") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "found hint4l") != null);
+    }
+
+    // 5e. HINT4v2 row limits (B1 + F2 tile cap 63488 + transient unpack up to 18432+): single-owner turbonax
+    //     Coop B256 tile cap (`b256MaxTiles(M * 8) <= 8192` -> `63488`) allows auto chunk-0 to select 18432 on
+    //     large Macs, accepts 511 / 512 / 5120 / 8192 / 18432 / 63488 with scratch sized by the plan, and
+    //     refuses 63489 by name at open. Also pins HINT4L Coop B256 scratch at 63488 (enabled) vs 63489 (disabled).
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = try writeVerifyReadyHintHeaderDirCustom(a, tmp.dir, io, 256, hint_layout.HINT4V2_S16D16_SECTION, .hint4v2_s16d16);
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+        // Exact Coop B256 tile cap: 63488 MUST be accepted and 63489 MUST be refused by name.
+        try testing.expectEqual(@as(u32, 63488), qwen4.model_weights.HINT4V2_MAX_SERVED_ROWS);
+        {
+            var refusal: qwen4.model_weights.Refusal = .{};
+            var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 63488, 63488, 1, 0, null, null, true, null, &refusal);
+            defer plan.deinit();
+            try testing.expectEqual(@as(u32, 63488), plan.resolved_chunk);
+        }
+        {
+            var refusal: qwen4.model_weights.Refusal = .{};
+            try testing.expectError(
+                error.UnsupportedLinearLayout,
+                qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 63489, 63489, 1, 0, null, null, true, null, &refusal),
+            );
+            try testing.expect(std.mem.indexOf(u8, refusal.slice(), "63488") != null);
+        }
+        // HINT4L / HINT8 Coop B256 open check and scratch planning share the exact same 63488 tile-cap ceiling (B1).
+        {
+            var tmp_h4l = testing.tmpDir(.{});
+            defer tmp_h4l.cleanup();
+            const h4l_cfg_json = try writeVerifyReadyHintHeaderDirCustom(a, tmp_h4l.dir, io, 256, hint_layout.HINT4L_SECTION, .hint4l);
+            const h4l_dir_path = try tmp_h4l.dir.realPathFileAlloc(io, ".", a);
+            const h4l_cfg = try qwen4.config.parseConfigJson(a, h4l_cfg_json);
+            {
+                var refusal: qwen4.model_weights.Refusal = .{};
+                var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, h4l_dir_path, h4l_cfg, .hint8, 63488, 63488, 1, 0, null, null, true, null, &refusal);
+                defer plan.deinit();
+                try testing.expectEqual(@as(u32, 63488), plan.resolved_chunk);
+            }
+            {
+                var refusal: qwen4.model_weights.Refusal = .{};
+                try testing.expectError(
+                    error.UnsupportedLinearLayout,
+                    qwen4.metal_executor.MetalExecutor.planOpen(a, h4l_dir_path, h4l_cfg, .hint8, 63489, 63489, 1, 0, null, null, true, null, &refusal),
+                );
+                try testing.expect(std.mem.indexOf(u8, refusal.slice(), "63488") != null);
+            }
+            // HINT8 experts also use Coop B256 on routes/hint8 and share the same 63488 cap.
+            var tmp_h8 = testing.tmpDir(.{});
+            defer tmp_h8.cleanup();
+            const h8_cfg_json = try writeVerifyReadyHintHeaderDirCustom(
+                a,
+                tmp_h8.dir,
+                io,
+                256,
+                "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}",
+                .hint8,
+            );
+            const h8_dir_path = try tmp_h8.dir.realPathFileAlloc(io, ".", a);
+            const h8_cfg = try qwen4.config.parseConfigJson(a, h8_cfg_json);
+            {
+                var refusal: qwen4.model_weights.Refusal = .{};
+                var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, h8_dir_path, h8_cfg, .hint8, 63488, 63488, 1, 0, null, null, true, null, &refusal);
+                defer plan.deinit();
+                try testing.expectEqual(@as(u32, 63488), plan.resolved_chunk);
+            }
+            {
+                var refusal: qwen4.model_weights.Refusal = .{};
+                try testing.expectError(
+                    error.UnsupportedLinearLayout,
+                    qwen4.metal_executor.MetalExecutor.planOpen(a, h8_dir_path, h8_cfg, .hint8, 63489, 63489, 1, 0, null, null, true, null, &refusal),
+                );
+                try testing.expect(std.mem.indexOf(u8, refusal.slice(), "63488") != null);
+            }
+            var h4l_caps = qwen4.routes.forward_dataflow.FastWeightCaps.all_fast;
+            h4l_caps.transient_hint4l_unpack = true;
+            const sp_ok = qwen4.routes.forward_dataflow.buildScratchBufferPlan(.{
+                .cfg = cfg,
+                .active_route = .hint8,
+                .regime = .prefill,
+                .tokens_in_step = 63488,
+                .qsa_nb = 8192,
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = 512,
+                .ple_emb_dim = 2048,
+                .ple_k_size = 4,
+                .has_ple = false,
+                .ple_n_heads = 0,
+                .ple_ngram_size = 0,
+                .emit_logits = true,
+                .fast_caps = h4l_caps,
+            });
+            const sp_over = qwen4.routes.forward_dataflow.buildScratchBufferPlan(.{
+                .cfg = cfg,
+                .active_route = .hint8,
+                .regime = .prefill,
+                .tokens_in_step = 63489,
+                .qsa_nb = 8192,
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = 512,
+                .ple_emb_dim = 2048,
+                .ple_k_size = 4,
+                .has_ple = false,
+                .ple_n_heads = 0,
+                .ple_ngram_size = 0,
+                .emit_logits = true,
+                .fast_caps = h4l_caps,
+            });
+            try testing.expect(sp_ok.plan.slots[sp_ok.coop_tiles].enabled);
+            try testing.expect(!sp_over.plan.slots[sp_over.coop_tiles].enabled);
+        }
+
+        // Auto chunk (`null` / chunk 0) on a large Mac (512 GiB) picks the standard 18432 recipe chunk.
+        {
+            var refusal: qwen4.model_weights.Refusal = .{};
+            var plan = try qwen4.metal_executor.MetalExecutor.planOpenWithOptions(
+                a,
+                dir_path,
+                cfg,
+                .hint8,
+                .auto,
+                null,
+                32768,
+                null,
+                qwen4.route.DEFAULT_PREFILL_ROUTER,
+                true,
+                1,
+                0,
+                512 * 1024 * 1024 * 1024,
+                null,
+                null,
+                true,
+                null,
+                &refusal,
+            );
+            defer plan.deinit();
+            try testing.expectEqual(@as(u32, 18432), plan.resolved_chunk);
+            try testing.expectEqual(@as(u32, 18432), plan.largest_served_chunk);
+        }
+
+        // Boundary chunks 511 (Hybrid), 512..5120 (Inline Coop), 8192 & 18432 (Unpack + DirectB256) ALL plan cleanly.
+        for ([_]u32{ 511, 512, 5120, 8192, 18432 }) |ok_chunk| {
+            var refusal: qwen4.model_weights.Refusal = .{};
+            var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 32768, ok_chunk, 1, 0, null, null, true, null, &refusal);
+            defer plan.deinit();
+            try testing.expectEqual(ok_chunk, plan.resolved_chunk);
+        }
+    }
+
+    // 5f. HINT4v2 U8 PLE format MUST be declared (B2): undeclared 76 B/row U8 PLE tables on a v2 pack
+    //     are refused by name (never guessed as legacy hint4xl_g16_m8), while declared v2 PLE loads cleanly.
+    {
+        const ple_section = hint_layout.HINT4V2_S16D16_SECTION ++ ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"" ++ qwen4.config.HINT4V2_S16D16_TABLE ++ "\",\"row_bytes\":76}";
+        const buildU8PlePack = struct {
+            fn f(alloc: std.mem.Allocator, dir: std.Io.Dir, io_in: std.Io, qsec: []const u8) ![]const u8 {
+                const pack = try hint_layout.model(alloc, .{
+                    .experts = 256,
+                    .kind = .hint4v2_s16d16,
+                    .quant_section = qsec,
+                    .ple_rows = 64,
+                });
+                const patched = try alloc.dupe(hint_layout.Entry, pack.entries);
+                for (patched) |*e| {
+                    if (std.mem.endsWith(u8, e.name, ".ple.ple_embedding.weight")) {
+                        e.dtype = "U8";
+                        e.shape = try alloc.dupe(u64, &.{ 64, 76 });
+                    }
+                }
+                try dir.writeFile(io_in, .{ .sub_path = "config.json", .data = pack.config_json });
+                try writeHeaderOnlySafetensors(alloc, dir, io_in, "model.safetensors", patched);
+                return pack.config_json;
+            }
+        }.f;
+
+        // Undeclared U8 PLE on v2 pack MUST fail closed naming `ple_ngram_quant`.
+        {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const cfg_json = try buildU8PlePack(a, tmp.dir, io, hint_layout.HINT4V2_S16D16_SECTION);
+            const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+            const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+            var refusal: qwen4.model_weights.Refusal = .{};
+            try testing.expectError(
+                error.InvalidPleNgramQuant,
+                qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal),
+            );
+            try testing.expect(std.mem.indexOf(u8, refusal.slice(), "ple_ngram_quant") != null);
+        }
+
+        // Declared matching v2 PLE plans cleanly with the exact v2 WrappedPleFormat.
+        {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const cfg_json = try buildU8PlePack(a, tmp.dir, io, ple_section);
+            const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+            const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+            var refusal: qwen4.model_weights.Refusal = .{};
+            var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal);
+            defer plan.deinit();
+            const ple_res = (try qwen4.metal_weights.planWrappedPleTableAnyForConfig(&plan.idx, "model.language_model.layers.1", cfg, &refusal)).?;
+            try testing.expectEqual(qwen4.metal_weights.WrappedPleFormat.hint4v2_s16d16, ple_res.format);
+        }
+    }
+}
+
+test "planOpen: HINT4v2 Coop scratch ignores MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M > 512 (F3)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+
+    const prev_raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M");
+    const prev_copy: ?[:0]u8 = if (prev_raw) |p| try a.dupeSentinel(u8, std.mem.sliceTo(p, 0), 0) else null;
+    defer {
+        if (prev_copy) |pc| {
+            _ = c_env.setenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M", pc.ptr, 1);
+        } else {
+            _ = c_env.unsetenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M");
+        }
+    }
+    try testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M", "4096", 1));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHintHeaderDirCustom(a, tmp.dir, io, 256, hint_layout.HINT4V2_S16D16_SECTION, .hint4v2_s16d16);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    var refusal: qwen4.model_weights.Refusal = .{};
+    var plan = try qwen4.metal_executor.MetalExecutor.planOpen(a, dir_path, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal);
+    defer plan.deinit();
+
+    // v2 pack at M = 512 MUST still plan Coop scratch (`coop_tiles` enabled) even with env > 512.
+    const sp_v2 = qwen4.routes.forward_dataflow.buildScratchBufferPlan(.{
+        .cfg = plan.resolved_cfg,
+        .active_route = .hint8,
+        .regime = .prefill,
+        .tokens_in_step = 512,
+        .qsa_nb = 1024,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 4,
+        .has_ple = false,
+        .ple_n_heads = 0,
+        .ple_ngram_size = 0,
+        .emit_logits = true,
+        .fast_caps = plan.fast_caps,
+        .hint4l_thresholds = null,
+    });
+    try testing.expect(sp_v2.plan.slots[sp_v2.coop_tiles].enabled);
+
+    // Non-v2 HINT4L pack still respects the test env override (no Coop scratch below 4096).
+    var h4l_caps = qwen4.routes.forward_dataflow.FastWeightCaps.all_fast;
+    h4l_caps.transient_hint4l_unpack = true;
+    const sp_h4l = qwen4.routes.forward_dataflow.buildScratchBufferPlan(.{
+        .cfg = plan.resolved_cfg,
+        .active_route = .hint8,
+        .regime = .prefill,
+        .tokens_in_step = 512,
+        .qsa_nb = 1024,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 4,
+        .has_ple = false,
+        .ple_n_heads = 0,
+        .ple_ngram_size = 0,
+        .emit_logits = true,
+        .fast_caps = h4l_caps,
+        .hint4l_thresholds = null,
+    });
+    try testing.expect(!sp_h4l.plan.slots[sp_h4l.coop_tiles].enabled);
 }
 
 fn writeHint8WithPleHeaderDir(
@@ -3979,5 +4449,261 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
                 std.debug.print("[scratch] pack={s} hint8_drafter={} ctx={d} chunk={d} window={d} arena={d}\n", .{ pk.label, forms.fc_hint8, ctx, chunk, window, peak.arenaBytes() });
             }
         };
+    }
+}
+
+test "vtable (#327-polish): ple_ngram_table.sha256, PLE verdict .unsupported, and HINT4v2 format texts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var hctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&hctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    const ple_section = hint_layout.HINT4V2_S16D16_SECTION ++
+        ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"" ++ qwen4.config.HINT4V2_S16D16_TABLE ++ "\",\"row_bytes\":76}";
+
+    // Helper: create a model dir with no inline PLE weights and a sibling external PLE table dir.
+    const buildExtPlePack = struct {
+        fn f(
+            alloc: std.mem.Allocator,
+            root_dir: std.Io.Dir,
+            io_in: std.Io,
+            table_dir_name: []const u8,
+            extra_section: []const u8,
+            table_json_bytes: ?[]const u8,
+        ) !struct { model_dir: []u8, cfg_json: []const u8 } {
+            try root_dir.createDirPath(io_in, "pack");
+            try root_dir.createDirPath(io_in, table_dir_name);
+            var pack_dir = try root_dir.openDir(io_in, "pack", .{});
+            defer pack_dir.close(io_in);
+            var tbl_dir = try root_dir.openDir(io_in, table_dir_name, .{});
+            defer tbl_dir.close(io_in);
+
+            const pack = try hint_layout.model(alloc, .{
+                .experts = 256,
+                .kind = .hint4v2_s16d16,
+                .quant_section = extra_section,
+                .ple_rows = 64,
+            });
+            var main_entries: std.ArrayList(hint_layout.Entry) = .empty;
+            var tbl_entries: std.ArrayList(hint_layout.Entry) = .empty;
+            for (pack.entries) |e| {
+                if (std.mem.endsWith(u8, e.name, ".ple.ple_embedding.weight")) {
+                    var te = e;
+                    te.dtype = "U8";
+                    te.shape = try alloc.dupe(u64, &.{ 64, 76 });
+                    try tbl_entries.append(alloc, te);
+                } else {
+                    try main_entries.append(alloc, e);
+                }
+            }
+            try pack_dir.writeFile(io_in, .{ .sub_path = "config.json", .data = pack.config_json });
+            try writeHeaderOnlySafetensors(alloc, pack_dir, io_in, "model.safetensors", main_entries.items);
+            try writeHeaderOnlySafetensors(alloc, tbl_dir, io_in, "model.safetensors", tbl_entries.items);
+            if (table_json_bytes) |jb| {
+                try tbl_dir.writeFile(io_in, .{ .sub_path = "ple_ngram_table.json", .data = jb });
+            }
+            return .{
+                .model_dir = try pack_dir.realPathFileAlloc(io_in, ".", alloc),
+                .cfg_json = pack.config_json,
+            };
+        }
+    }.f;
+
+    const tbl_json_good = "{\"format\":\"L4G16M8-B128F-V2\",\"row_bytes\":76,\"shards\":1}\n";
+    var good_hash_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(tbl_json_good, &good_hash_raw, .{});
+    const good_hex = std.fmt.bytesToHex(good_hash_raw, .lower);
+
+    const tbl_json_bad = "{\"format\":\"L4G16M8-B128F\",\"row_bytes\":76,\"shards\":1}\n";
+    var bad_hash_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(tbl_json_bad, &bad_hash_raw, .{});
+    const bad_hex = std.fmt.bytesToHex(bad_hash_raw, .lower);
+
+    // 1. Found 1: matching ple_ngram_table.sha256 opens cleanly.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const sec = try std.fmt.allocPrint(a, "{s},\"ple_ngram_table\":{{\"dir\":\"NGRAM-HINT4\",\"sha256\":\"{s}\"}}", .{ ple_section, good_hex });
+        const built = try buildExtPlePack(a, tmp.dir, io, "NGRAM-HINT4", sec, tbl_json_good);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(built.model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(built.cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const v = vt.load_bytes.?(&o, &bytes);
+        try testing.expect(v.isOk());
+    }
+
+    // 2. Found 1: different ple_ngram_table.json bytes -> refused (.unsupported), naming folder and both short digests.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const sec = try std.fmt.allocPrint(a, "{s},\"ple_ngram_table\":{{\"dir\":\"NGRAM-HINT4\",\"sha256\":\"{s}\"}}", .{ ple_section, good_hex });
+        const built = try buildExtPlePack(a, tmp.dir, io, "NGRAM-HINT4", sec, tbl_json_bad);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(built.model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(built.cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const v = vt.load_bytes.?(&o, &bytes);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "NGRAM-HINT4") != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), good_hex[0..12]) != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), bad_hex[0..12]) != null);
+    }
+
+    // 3. Found 1: missing ple_ngram_table.json when config names sha256 -> refused (.unsupported), naming folder and file.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const sec = try std.fmt.allocPrint(a, "{s},\"ple_ngram_table\":{{\"dir\":\"NGRAM-HINT4\",\"sha256\":\"{s}\"}}", .{ ple_section, good_hex });
+        const built = try buildExtPlePack(a, tmp.dir, io, "NGRAM-HINT4", sec, null);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(built.model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(built.cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const v = vt.load_bytes.?(&o, &bytes);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "NGRAM-HINT4") != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "ple_ngram_table.json") != null);
+    }
+
+    // 4. Found 1: pack WITHOUT ple_ngram_table.sha256 opens as today without ple_ngram_table.json.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const sec = ple_section ++ ",\"ple_ngram_table\":{\"dir\":\"NGRAM-HINT4\"}";
+        const built = try buildExtPlePack(a, tmp.dir, io, "NGRAM-HINT4", sec, null);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(built.model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(built.cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        try testing.expect(vt.load_bytes.?(&o, &bytes).isOk());
+    }
+
+    // 5. hunt-1231cp #2: detectPleFormat declaration contradictions return Verdict.Code.unsupported through vtable.
+    {
+        const bad_cases = [_]struct { qsec: []const u8, dtype: []const u8, width: u64 }{
+            // Undeclared U8 PLE on HINT4v2
+            .{ .qsec = hint_layout.HINT4V2_S16D16_SECTION, .dtype = "U8", .width = 76 },
+            // Declared width mismatch (76 declared, 72 in header)
+            .{ .qsec = ple_section, .dtype = "U8", .width = 72 },
+            // Declaration against BF16 PLE table
+            .{ .qsec = ple_section, .dtype = "BF16", .width = 128 },
+        };
+        for (bad_cases) |bc| {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const pack = try hint_layout.model(a, .{
+                .experts = 256,
+                .kind = .hint4v2_s16d16,
+                .quant_section = bc.qsec,
+                .ple_rows = 64,
+            });
+            const patched = try a.dupe(hint_layout.Entry, pack.entries);
+            for (patched) |*e| {
+                if (std.mem.endsWith(u8, e.name, ".ple.ple_embedding.weight")) {
+                    e.dtype = bc.dtype;
+                    e.shape = try a.dupe(u64, &.{ 64, bc.width });
+                }
+            }
+            try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+            try writeHeaderOnlySafetensors(a, tmp.dir, io, "model.safetensors", patched);
+            const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+            const o: vt_mod.Open = .{
+                .model_dir = vt_mod.Str.of(dir_path),
+                .model_type = vt_mod.Str.of("qwen4_moe"),
+                .config_json = vt_mod.Str.of(pack.config_json),
+                .context = 4096,
+                .max_concurrent = 1,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+                .host = &host,
+            };
+            var bytes: u64 = 0;
+            const v = vt.load_bytes.?(&o, &bytes);
+            try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        }
+    }
+
+    // 6. hunt-1231cp #3: start line, report props, decoder_profile, and hint8 layerPlan name HINT4v2 accurately.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const pack = try hint_layout.model(a, .{
+            .experts = 256,
+            .kind = .hint4v2_s16d16,
+            .quant_section = hint_layout.HINT4V2_S16D16_SECTION,
+        });
+        const cfg_json = pack.config_json;
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+        const cfg_only_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var verdict: vt_mod.Verdict = .{};
+        const h = vt.open.?(&o, &info, &verdict) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        const startup = std.mem.sliceTo(&info.startup, 0);
+        try testing.expect(std.mem.indexOf(u8, startup, "experts=hint4v2-g16-m8") != null);
+
+        var rbuf: [1024]u8 = undefined;
+        const rlen = vt.report_json.?(h, .props, &rbuf, rbuf.len);
+        const props = rbuf[0..rlen];
+        try testing.expect(std.mem.indexOf(u8, props, "\"experts\":\"hint4v2-g16-m8\"") != null);
+
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        const lp_dec = qwen4.routes.hint8.layerPlan(cfg, 0, false);
+        const lp_pre = qwen4.routes.hint8.layerPlan(cfg, 0, true);
+        try testing.expect(std.mem.indexOf(u8, lp_dec.mlp_or_moe_graph, "hint4v2_s16d16") != null);
+        try testing.expect(std.mem.indexOf(u8, lp_pre.mlp_or_moe_graph, "hint4v2_s16d16") != null);
     }
 }

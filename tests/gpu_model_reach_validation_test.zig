@@ -121,10 +121,11 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all contracts" {
         if (!(try commitAndDetectInvalid(&cb, &msg_buf)).invalid) return error.ShaderValidationNotActive;
     }
 
-    // 1-2. PLE Gather Host & Device (all 4 formats = 8 graphs; hits last row 19 at exact min row_bytes).
+    // 1-2. PLE Gather Host & Device (all 5 formats = 10 graphs; hits last row 19 at exact min row_bytes).
     for ([_]struct { f: d.PleRowFormat, rb: usize }{
         .{ .f = .bf16, .rb = 256 }, .{ .f = .hint4l_g16, .rb = 72 },
         .{ .f = .hint4xl_g16_m8, .rb = 76 }, .{ .f = .q4_g32, .rb = 80 },
+        .{ .f = .hint4v2_s16d16, .rb = 76 },
     }) |cf| {
         const tbl_u64: i32 = @intCast((20 * cf.rb + 7) / 8);
         var cb = try ctx.beginCommandBuffer(false);
