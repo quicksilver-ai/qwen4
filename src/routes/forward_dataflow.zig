@@ -4721,9 +4721,8 @@ pub const MoeServingPolicy = step_kernels.MoeServingPolicy;
 ///        NO HINT prompt chunk of any size ever dispatches `qsa_attn_gate_epi_quant_i8` (zero launches,
 ///        excluded from prewarm and served capture).
 ///   3. Sparse Merge (`useLegacyHintMerge1Row`):
-///      - HINT `rows == 1`: `turbonax_qsa.encodeDecodeMerge` -> `memoryBarrierBuffers()` ->
-///        `fc_dispatch.encodeQsaAttnGateEpilogue(.fwht256_rot)`.
-///      - oQ4e (all rows) and HINT `rows >= 2`: `fc_dispatch.encodeQsaDecodeMergeGate`.
+///      - oQ4e (all rows) and HINT (all rows, including `rows == 1` after `turbonax-hintopt-qsa-merge1-r3`
+///        proved `-23.10%` at `NS=64` and `-22.59%` at `NS=65`): `fc_dispatch.encodeQsaDecodeMergeGate`.
 ///   4. PoolK (`usePoolKWithTail` / `selectPoolKDispatch`):
 ///      - `n_new == 0`: `.tail_copy_only` (direct `qs_ops.ops.copyStrided` into `raw_tail`).
 ///      - `n_new > 0 && n_new == n_new_clamped && can_unified_geom`: `.unified_with_tail`
@@ -4778,7 +4777,9 @@ pub const QsaServingPolicy = struct {
     }
 
     pub fn useLegacyHintMerge1Row(is_hint: bool, rows: u32) bool {
-        return is_hint and rows == 1;
+        _ = is_hint;
+        _ = rows;
+        return false;
     }
 
     pub fn usePoolKWithTail(n_new: u32) bool {
@@ -10770,8 +10771,7 @@ fn encodeBlockFullAttn(
                             });
                             did_fused_merge_gate = true;
                         } else {
-                            // Non-verify `m_u32 == 1` HINT sparse merge (`QsaServingPolicy.useLegacyHintMerge1Row(true, m_u32)`):
-                            // retains `encodeDecodeMerge` -> `encodeQsaAttnGateEpilogue(.fwht256_rot)`.
+                            // Fallback when `encodeQsaDecodeMergeGate` is ineligible (`!did_oq4e_prep_qk and !hint_rot_epi_ok`).
                             _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
                                 .pacc = pacc_act,
                                 .pml = pml_act,
@@ -15037,8 +15037,9 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
         try testing.expect(!QsaServingPolicy.useLegacyHintDenseSdpa(false, rows, 799));
         try testing.expect(!QsaServingPolicy.useLegacyHintDenseSdpa(false, rows, 800));
 
-        // Rule 3: Sparse Merge (`is_hint and rows == 1` -> legacy DecodeMerge + AttnGateEpilogue; else MergeGate).
-        try testing.expectEqual(rows == 1, QsaServingPolicy.useLegacyHintMerge1Row(true, rows));
+        // Rule 3: Sparse Merge (fused `encodeQsaDecodeMergeGate` for all rows on both oQ4e and HINT;
+        // `turbonax-hintopt-qsa-merge1-r3` proved `-23.10%` at NS=64 and `-22.59%` at NS=65).
+        try testing.expect(!QsaServingPolicy.useLegacyHintMerge1Row(true, rows));
         try testing.expect(!QsaServingPolicy.useLegacyHintMerge1Row(false, rows));
     }
 

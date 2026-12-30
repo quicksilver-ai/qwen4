@@ -2128,6 +2128,7 @@ pub fn encodeMtpDraftChain(
             }
             const attn_sdpa = ds.attn_sdpa.?;
             const lin_sc_attn = ds.lin_sc_attn;
+            var did_fused_merge_gate = false;
             if (use_sparse) {
                 const sp = ds.sparse_attn.?;
                 if (n_extra_blk == 0) {
@@ -2187,20 +2188,29 @@ pub fn encodeMtpDraftChain(
                     .plan = tree_plan,
                 });
                 enc.memoryBarrierBuffers();
-                // MTP draft is strictly 1-row; `QsaServingPolicy.useLegacyHintMerge1Row(true, 1) == true`
-                // keeps `encodeDecodeMerge` -> `encodeQsaAttnGateEpilogue(.fwht256_rot)` on HINT.
-                std.debug.assert(forward_dataflow.QsaServingPolicy.useLegacyHintMerge1Row(true, 1));
-                const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
-                    tree_plan.kb * tree_plan.ratio + 1,
-                    tree_plan.kb,
-                    tree_plan.ratio,
-                );
-                _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
-                    .pacc = try viewAs(sp.pacc, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
-                    .pml = try viewAs(sp.pml, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
-                    .out = attn_sdpa,
-                    .plan = merge_plan,
-                });
+                if (can_joined_prep and f.o_proj == .hint8 and !forward_dataflow.QsaServingPolicy.useLegacyHintMerge1Row(true, 1)) {
+                    _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
+                        .pacc = sp.pacc,
+                        .pml = sp.pml,
+                        .gate_in = qkvi_buf_opt.?,
+                        .x_rot = lin_sc_attn.rot_bf16.?,
+                        .epilogue = .fwht256_rot,
+                        .gate_mode = .raw_exact_exp,
+                    });
+                    did_fused_merge_gate = true;
+                } else {
+                    const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
+                        tree_plan.kb * tree_plan.ratio + 1,
+                        tree_plan.kb,
+                        tree_plan.ratio,
+                    );
+                    _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
+                        .pacc = try viewAs(sp.pacc, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
+                        .pml = try viewAs(sp.pml, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
+                        .out = attn_sdpa,
+                        .plan = merge_plan,
+                    });
+                }
             } else {
                 var k_act = mtp_st.k_cache;
                 k_act.shape[2] = @intCast(total_kv);
@@ -2213,14 +2223,16 @@ pub fn encodeMtpDraftChain(
             // Output gate * attn_out -> o_proj
             if (can_joined_prep and f.o_proj == .hint8) {
                 const x_rot = lin_sc_attn.rot_bf16.?;
-                _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
-                    .attn_out = attn_sdpa,
-                    .gate_in = qkvi_buf_opt.?,
-                    .x_rot = x_rot,
-                    .epilogue = .fwht256_rot,
-                    .gate_mode = .raw_exact_exp,
-                });
-                enc.memoryBarrierBuffers();
+                if (!did_fused_merge_gate) {
+                    _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
+                        .attn_out = attn_sdpa,
+                        .gate_in = qkvi_buf_opt.?,
+                        .x_rot = x_rot,
+                        .epilogue = .fwht256_rot,
+                        .gate_mode = .raw_exact_exp,
+                    });
+                    enc.memoryBarrierBuffers();
+                }
                 var o_cache: linear_dispatch.ActCache = .{ .x_rot_bf16 = x_rot };
                 try linear_dispatch.encodeLinear(dev, pcache, enc, x_rot, f.o_proj, br_out, &o_cache, lin_sc_attn);
             } else {
