@@ -18,15 +18,15 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: feat/quickstream-cuda-vram 06bd042d9a (CUDA graphs + quickstream GPU VRAM streaming & sticky-prefix pool).
+        // One quicksilver for this package and turbonax: feat/quickstream-cuda-vram 77e0856fc3 (CUDA graphs + quickstream O(1) LRU + hostRegister zero-copy PCIe DMA).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/06bd042d9a2dddbde5c11d63fde665de40b41aba.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM2zgJwPrVCEdmYMh_miyMzdJHKnuQdIgsn-wsVez",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/77e0856fc35826c6e7e45a8911674aeca5ab1b5e.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM6gUKAPXBwlSnHYHlh1aDL5vLkUy7wx92oWeMmgB",
         },
-        // turbonax feat/quickstream-cuda-vram-pin 164173d7 (aligned to quicksilver 06bd042d9a).
+        // turbonax feat/quickstream-cuda-vram-pin 8394b8e6 (aligned to quicksilver 77e0856fc3).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/164173d7f77358083c60b20ef2c57c7f2e103b5b.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxMz_qAFnILxoG40VUXyg0UNf2ehjedrgn_PF7zEC",
+            .url = "https://github.com/davidtai/turbonax/archive/8394b8e686a1692ec3fcd65e4c4db6fcd1d31312.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxMb_qAGOgY-nduEwyNt_A1kGRZZ0QHcUJPv3A4mj",
         },
     },
 }

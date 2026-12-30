@@ -2020,9 +2020,20 @@ pub const PrefillState = struct {
 
         var normed = false;
         const T_i64: i64 = @intCast(T);
-        var prev_streamed = false;
-        if (exec.vram_streamer) |*vs| vs.enablePrefillStickyPrefix();
-        defer if (exec.vram_streamer) |*vs| vs.enableDecodeGlobalLru();
+        var prev_fallback_streamed = false;
+        const use_double_buf: bool = if (exec.vram_streamer) |*vs| vs.double_buf_active else false;
+        const first_spilled: usize = if (exec.vram_streamer) |*vs| vs.prefill_sticky_groups else N_LAYERS;
+        var prefetched_db: [2]?@import("cuda_vram_stream.zig").DoubleBufPrefillLaunch = .{ null, null };
+
+        // Kick off layer `first_spilled` DMA BEFORE sticky layers even finish executing on GPU!
+        // `buf[0]` (`[sticky_slabs .. sticky_slabs + 256)`) is disjoint from sticky layers `0..first_spilled-1`,
+        // so DMA(first_spilled) overlaps 100% with Sticky(0..first_spilled-1) + Attn(first_spilled).
+        if (use_double_buf and first_spilled < N_LAYERS) {
+            const vs = &exec.vram_streamer.?;
+            if (vs.experts_host_registered) {
+                prefetched_db[0] = try vs.enqueueDoubleBufferedPrefillLayer(first_spilled, 0, false);
+            }
+        }
 
         for (0..N_LAYERS) |l| {
             const la = &exec.layers[l];
@@ -2223,11 +2234,37 @@ pub const PrefillState = struct {
             }
 
             // 4. Single-launch FLAT NVFP4 across all 256 experts (exact FP32 H -> exact 0-ULP parity!)
-            // Contiguous 1:1 resident layers run directly in the unbroken CB with zero flushes
-            // and zero DMA; only non-contiguous / spilled layers stream via `dma_stream`.
+            // - Contiguous 1:1 resident layers (`l < first_spilled` or 100% resident): zero-flush, zero-DMA.
+            // - Multi-chunk spilled layers (`use_double_buf` & `l >= first_spilled`): true double-buffered
+            //   `buf 0 / buf 1` contiguous 16 MiB super-chunk DMA overlapped with `MoE(l-1) + Attn(l)`.
+            // - Single-chunk fallback: per-expert `preparePrefillLayer` with double-buffered `blobs[2]`.
             var prefill_blobs_addr: u64 = 0;
-            const stream_this_layer: bool = if (exec.vram_streamer) |*vs| !vs.isContiguous1to1Layer(l) else false;
-            if (stream_this_layer) {
+            var layer_exp_base: u64 = exp_base + @as(u64, l * N_EXPERT) * blob_bytes;
+            const stream_double_buf: bool = use_double_buf and l >= first_spilled;
+            const stream_fallback: bool = !stream_double_buf and (if (exec.vram_streamer) |*vs| !vs.isContiguous1to1Layer(l) else false);
+            var cur_db_buf: u1 = 0;
+
+            if (stream_double_buf) {
+                const vs = &exec.vram_streamer.?;
+                cur_db_buf = @intCast((l - first_spilled) & 1);
+                const wait_prev_buf = (l >= first_spilled + 2);
+                enc.end();
+                enc_open = false;
+                try cmd.commitAsync();
+                cmd.release();
+                cmd_open = false;
+
+                const db = prefetched_db[cur_db_buf] orelse try vs.enqueueDoubleBufferedPrefillLayer(l, cur_db_buf, wait_prev_buf);
+                prefetched_db[cur_db_buf] = null;
+                try vs.waitPrefillLayerOnCompute(exec.stream, db.fence);
+                layer_exp_base = db.base_addr;
+
+                cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
+                cmd_open = true;
+                enc = try cmd.beginCompute();
+                enc_open = true;
+                ce = PrefillEnc.init(&enc, ticket);
+            } else if (stream_fallback) {
                 const vs = &exec.vram_streamer.?;
                 enc.end();
                 enc_open = false;
@@ -2235,7 +2272,8 @@ pub const PrefillState = struct {
                 cmd.release();
                 cmd_open = false;
 
-                prefill_blobs_addr = try vs.preparePrefillLayer(l, exec.stream, prev_streamed);
+                prefill_blobs_addr = try vs.preparePrefillLayer(l, exec.stream, prev_fallback_streamed);
+                layer_exp_base = 0;
 
                 cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
                 cmd_open = true;
@@ -2251,7 +2289,6 @@ pub const PrefillState = struct {
             const dm_addr = self.ptr(self.o.moe_Dm);
             const a4h_addr = self.ptr(self.o.moe_a4h);
             const gsh_addr = self.ptr(self.o.moe_gsh);
-            const layer_exp_base = if (prefill_blobs_addr != 0) 0 else exp_base + @as(u64, l * N_EXPERT) * blob_bytes;
             const max_blk: u32 = @intCast((tk + 2 * FP4_TILE_TOKENS - 1) / (2 * FP4_TILE_TOKENS) + N_EXPERT);
 
             const gu: Fp4GemmArgs = .{
@@ -2352,7 +2389,35 @@ pub const PrefillState = struct {
                 normed = true;
             }
 
-            if (stream_this_layer) {
+            if (stream_double_buf) {
+                const vs = &exec.vram_streamer.?;
+                enc.end();
+                enc_open = false;
+                if (l == N_LAYERS - 1) {
+                    _ = try cmd.commitAndWait();
+                    cmd.release();
+                    cmd_open = false;
+                } else {
+                    try cmd.commitAsync();
+                    cmd.release();
+                    cmd_open = false;
+                    try vs.recordDoubleBufferedMoeDone(exec.stream, cur_db_buf);
+
+                    // Immediately enqueue next layer's zero-copy DMA into the opposite buffer
+                    // (`1 - cur_db_buf`) so it overlaps 100% with `MoE(l) + Attn(l + 1)` on GPU!
+                    if (vs.experts_host_registered) {
+                        const next_buf: u1 = 1 - cur_db_buf;
+                        const next_wait_prev = (l >= first_spilled + 1);
+                        prefetched_db[next_buf] = try vs.enqueueDoubleBufferedPrefillLayer(l + 1, next_buf, next_wait_prev);
+                    }
+
+                    cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
+                    cmd_open = true;
+                    enc = try cmd.beginCompute();
+                    enc_open = true;
+                    ce = PrefillEnc.init(&enc, ticket);
+                }
+            } else if (stream_fallback) {
                 const vs = &exec.vram_streamer.?;
                 enc.end();
                 enc_open = false;
@@ -2373,7 +2438,7 @@ pub const PrefillState = struct {
                     enc_open = true;
                     ce = PrefillEnc.init(&enc, ticket);
                 }
-                prev_streamed = true;
+                prev_fallback_streamed = true;
             }
         }
 
@@ -2387,7 +2452,8 @@ pub const PrefillState = struct {
             cmd_open = false;
         }
         if (exec.vram_streamer) |*vs| {
-            if (prev_streamed) {
+            // Inside a prompt session, `endPrefillSession` syncs residency ONCE after all chunks.
+            if (!vs.in_prefill_session and prev_fallback_streamed) {
                 const d_res_addr = try cuda.bufferDeviceAddress(exec.d_res_buf);
                 try vs.syncFullResidencyToDevice(exec.stream, d_res_addr);
             }

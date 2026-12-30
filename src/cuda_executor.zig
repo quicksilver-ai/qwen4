@@ -2909,17 +2909,20 @@ pub const CudaExecutor = struct {
                 try sg.layer_pre[l].replay(&enc, &.{});
                 enc.end();
                 enc_open = false;
-                _ = try cmd.commitAndWait();
+                try cmd.commitAsync();
                 cmd.release();
                 cmd_open = false;
+                // Piggyback the tiny (`<= 512 B`) `router_ids` D2H copy onto `self.stream`
+                // before the single stream sync, eliminating the extra `dma_stream` sync on miss.
+                try cuda.copyD2HAsync(self.stream, vs.routerIdsHostBytes(n_tok), self.wptr(self.wo.router_ids));
+                try cuda.streamSynchronize(self.stream);
                 vs.decode_layer_syncs += 1;
 
                 const missed = (@atomicLoad(u32, plan_err_ptr, .acquire) != 0);
                 if (missed) {
-                    _ = try vs.resolveDecodeLayerMisses(
+                    _ = try vs.resolveDecodeLayerMissesFromHost(
                         l,
                         n_tok,
-                        self.wptr(self.wo.router_ids),
                         d_res_addr,
                         self.stream,
                     );
@@ -2975,6 +2978,9 @@ pub const CudaExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidShape;
         if (slot == 0) try self.drainCommit();
         try self.warmPrefill();
+        const is_multi_chunk = (tokens.len > cuda_prefill.CHUNK_MAX);
+        if (self.vram_streamer) |*vs| try vs.beginPrefillSession(is_multi_chunk, self.stream);
+        defer if (self.vram_streamer) |*vs| vs.endPrefillSession(self.stream, self.d_res_buf) catch {};
         try self.prefill_state.?.prefillTokensSlot(self, slot, tokens, pos0);
     }
 
@@ -2992,6 +2998,9 @@ pub const CudaExecutor = struct {
         if (slot == 0) try self.drainCommit();
         try self.warmPrefill();
         const n = prompt.len - 1;
+        const is_multi_chunk = (n > cuda_prefill.CHUNK_MAX);
+        if (self.vram_streamer) |*vs| try vs.beginPrefillSession(is_multi_chunk, self.stream);
+        defer if (self.vram_streamer) |*vs| vs.endPrefillSession(self.stream, self.d_res_buf) catch {};
         var offset: usize = 0;
         while (offset < n) {
             const chunk_len: usize = @min(cuda_prefill.CHUNK_MAX, n - offset);

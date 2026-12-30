@@ -3336,7 +3336,7 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
                 ple_st.allocated_bytes,
                 h.engine.cfg.num_hidden_layers,
                 h.engine.context_window,
-                h.gpu != null or h.rdna_gpu != null,
+                h.gpu != null or h.rdna_gpu != null or h.cuda_gpu != null,
             },
         ) catch "",
         .metrics => blk_m: {
