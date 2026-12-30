@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/853bd91948bd437088ba882ce93002214ca51928.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM4KISQMZB24xbIALBBAAt6MnRkM1KoYwR0w8dIJP",
         },
-        // turbonax batch 44 (548e0f36 = main + #354 ab-first + #365 packed GDN-in rot-first).
+        // turbonax batch 44 + #160 e (484ea79f: 4-row rps2 Q8/Q6 QMV).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/548e0f36ab16982c68677b3482456da569248a7c.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxMZXdwLn5SD2ZdXKJ5YMecvvI-Smd74GdO_B54cM",
+            .url = "https://github.com/davidtai/turbonax/archive/484ea79fc3a70c2dc277df9359d4173b68d6b551.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxN9fdwKozNrBnG3C4u4jqc0nTHoDP9aovSGiMqyn",
         },
     },
 }
