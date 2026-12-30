@@ -390,6 +390,17 @@ pub fn build(b: *std.Build) void {
     }
     const rdna_aot_enabled = if (precompile_rdna_opt) |req| req else host_has_rdna_llvm;
 
+    const qs_hint_dep = b.dependency("quicksilver_rdna_hint", .{});
+    const hint_v2_mod = b.createModule(.{
+        .root_source_file = qs_hint_dep.path("packages/groups/formats/hint_v2.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = fusion_mod.import_table.get("quickgroup_common_header").? },
+            .{ .name = "op_contract", .module = qs_mod.import_table.get("op_contract").? },
+        },
+    });
+
     const rdna_aot_outputs: struct {
         zig_src: std.Build.LazyPath,
         identity_json: std.Build.LazyPath,
@@ -403,6 +414,7 @@ pub fn build(b: *std.Build) void {
         g11_cmd.addArg("gfx1151");
         const g11_hsaco = g11_cmd.addOutputFileArg("qwen4_rdna_gfx1151.hsaco");
         g11_cmd.addFileArg(argmax_unit_lp);
+        g11_cmd.addDirectoryArg(qs_hint_dep.path("."));
 
         const g12_cmd = b.addSystemCommand(&.{"/bin/bash"});
         g12_cmd.setName("qwen4-rdna-hsaco-gfx1201");
@@ -412,6 +424,7 @@ pub fn build(b: *std.Build) void {
         g12_cmd.addArg("gfx1201");
         const g12_hsaco = g12_cmd.addOutputFileArg("qwen4_rdna_gfx1201.hsaco");
         g12_cmd.addFileArg(argmax_unit_lp);
+        g12_cmd.addDirectoryArg(qs_hint_dep.path("."));
 
         // S9: Register every Form A unit, every shared/ABI header they include, and every
         // Form B `.s` kernel in `qs_dep` as explicit file inputs so any local edit invalidates
@@ -434,6 +447,32 @@ pub fn build(b: *std.Build) void {
         for (form_a_inputs) |rel| {
             g11_cmd.addFileInput(qs_dep.path(rel));
             g12_cmd.addFileInput(qs_dep.path(rel));
+        }
+        const hint_inputs = [_][]const u8{
+            "packages/groups/common/include/qs_kernel.h",
+            "packages/groups/formats/kernels/qs_hint_v2_params.h",
+            "packages/groups/formats/kernels/qs_hint_v2_decode.h",
+            "packages/groups/formats/kernels/qs_rdna_hint_wmma.h",
+            "packages/groups/formats/kernels/qs_rdna_hint_dec.h",
+            "packages/groups/formats/kernels/qs_formats_hint_v2_unpack.qk.hpp",
+            "packages/groups/formats/kernels/qs_formats_hint_rot.qk.hpp",
+            "packages/groups/rdna_matmul/kernels/qs_rdna_hint_gemv.qk.hpp",
+            "packages/groups/rdna_matmul/kernels/qs_rdna_hint_wmma_i8.qk.hpp",
+            "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_dec.qk.hpp",
+            "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_wmma_i8.qk.hpp",
+        };
+        for (hint_inputs) |rel| {
+            g11_cmd.addFileInput(qs_hint_dep.path(rel));
+            g12_cmd.addFileInput(qs_hint_dep.path(rel));
+        }
+        const hint_hf_asm_names = [_][]const u8{
+            "pf_gdn_scan_hf.s",
+            "k_delta128_cb_hf.s",
+            "k_delta128_b4_fast_hf.s",
+        };
+        for (hint_hf_asm_names) |name| {
+            g11_cmd.addFileInput(qs_hint_dep.path(b.fmt("packages/groups/rdna_recurrent/kernels/gfx1151/{s}", .{name})));
+            g12_cmd.addFileInput(qs_hint_dep.path(b.fmt("packages/groups/rdna_recurrent/kernels/gfx1201/{s}", .{name})));
         }
         const rdna_asm_groups = [_][]const u8{
             "rdna_sampling",
@@ -580,6 +619,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
             .{ .name = "qwen4_served_rdna_hsaco", .module = served_rdna_hsaco_mod },
+            .{ .name = "hint_v2", .module = hint_v2_mod },
         },
     });
 

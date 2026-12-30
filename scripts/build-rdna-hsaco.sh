@@ -17,8 +17,8 @@
 # (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the 4th argument.
 set -euo pipefail
 
-if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 <quicksilver_root> <gfx1151|gfx1201> <output.hsaco> [argmax_unit.qk.hpp]" >&2
+if [ "$#" -lt 3 ] || [ "$#" -gt 5 ]; then
+    echo "usage: $0 <quicksilver_root> <gfx1151|gfx1201> <output.hsaco> [argmax_unit.qk.hpp] [hint_qs_root]" >&2
     exit 2
 fi
 
@@ -26,6 +26,7 @@ QS_ROOT="$1"
 CHIP="$2"
 OUT_HSACO="$3"
 ARGMAX_UNIT="${4:-}"
+HINT_QS_ROOT="${5:-$QS_ROOT}"
 
 case "$CHIP" in
     gfx1151|gfx1201) ;;
@@ -118,14 +119,17 @@ FORM_A_UNITS=(
 compile_form_a() {
     local src="$1"
     local base="$2"
+    local extra_inc="${3:-$QS_ROOT/packages/groups/formats/kernels}"
+    local common_inc="${4:-$QS_ROOT/packages/groups/common/include}"
     local s_out="$TMP_DIR/${base}.s"
     local obj="$TMP_DIR/${base}.o"
     "$CLANG" -x hip --offload-arch="$CHIP" --cuda-device-only --no-offload-new-driver \
         -cuid="$base" \
         -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
-        -fno-fast-math -ffp-contract=off \
-        -I "$QS_ROOT/packages/groups/common/include" \
+        -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee \
+        -I "$common_inc" \
         -I "$QS_ROOT/src/metal" \
+        -I "$extra_inc" \
         -I "$(dirname "$src")" \
         "$src" -o "$s_out"
     "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$s_out" -o "$obj"
@@ -139,6 +143,56 @@ for rel in "${FORM_A_UNITS[@]}"; do
         exit 1
     fi
     compile_form_a "$src" "forma_$(basename "$rel" .qk.hpp)"
+done
+
+# 2a. Assemble HF-head-order GDN kernels (`pf_gdn_scan_hf`, `k_delta128_{cb,b4_fast}_hf`)
+#     when split from $QS_ROOT, and compile HINT2-8 v2 + universal INT8 WMMA Form A units
+if [ "$HINT_QS_ROOT" != "$QS_ROOT" ]; then
+    for hf_k in pf_gdn_scan_hf k_delta128_cb_hf k_delta128_b4_fast_hf; do
+        HINT_ASM_S="$HINT_QS_ROOT/packages/groups/rdna_recurrent/kernels/$CHIP/${hf_k}.s"
+        if [ ! -f "$HINT_ASM_S" ]; then
+            echo "error: missing HINT Form B kernel: $HINT_ASM_S" >&2
+            exit 1
+        fi
+        HINT_ASM_OBJ="$TMP_DIR/hint_${hf_k}.o"
+        if [ "$CHIP" = "gfx1151" ]; then
+            "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -mattr=+wavefrontsize32 -filetype=obj "$HINT_ASM_S" -o "$HINT_ASM_OBJ"
+        else
+            "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$HINT_ASM_S" -o "$HINT_ASM_OBJ"
+        fi
+        OBJS+=("$HINT_ASM_OBJ")
+    done
+fi
+
+HINT_FORM_A_UNITS=(
+    "packages/groups/formats/kernels/qs_formats_hint_v2_unpack.qk.hpp"
+    "packages/groups/formats/kernels/qs_formats_hint_rot.qk.hpp"
+    "packages/groups/rdna_matmul/kernels/qs_rdna_hint_gemv.qk.hpp"
+    "packages/groups/rdna_matmul/kernels/qs_rdna_hint_wmma_i8.qk.hpp"
+    "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_dec.qk.hpp"
+    "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_wmma_i8.qk.hpp"
+)
+
+for rel in "${HINT_FORM_A_UNITS[@]}"; do
+    src="$HINT_QS_ROOT/$rel"
+    if [ ! -f "$src" ]; then
+        echo "error: missing HINT Form A kernel unit: $src" >&2
+        exit 1
+    fi
+    base="hint_$(basename "$rel" .qk.hpp)"
+    compile_form_a "$src" "$base" "$HINT_QS_ROOT/packages/groups/formats/kernels" "$HINT_QS_ROOT/packages/groups/common/include"
+    s_out="$TMP_DIR/${base}.s"
+    spills="$(grep -c 'private_segment_fixed_size: [^0]' "$s_out" || true)"
+    if [ "$spills" -ne 0 ]; then
+        echo "error: HINT kernel unit $rel has $spills non-zero spill descriptors on $CHIP" >&2
+        exit 1
+    fi
+    n_k="$(grep -c '\.amdhsa_kernel ' "$s_out" || true)"
+    n_d3="$(grep -c '\.amdhsa_float_denorm_mode_16_64 3' "$s_out" || true)"
+    if [ "$n_k" -eq 0 ] || [ "$n_k" -ne "$n_d3" ]; then
+        echo "error: HINT kernel unit $rel missing .amdhsa_float_denorm_mode_16_64 3 ($n_d3/$n_k) on $CHIP" >&2
+        exit 1
+    fi
 done
 
 # 2b. Compile Quicksilver's KGDAG-generated `qs_fus__llm_greedy_argmax_f32` unit
@@ -202,6 +256,47 @@ REQUIRED_SYMBOLS=(
     qs_fusion_moe_router_f32 qs_fusion_swiglu_q8_f32 qs_fusion_rowdot_f32
     qs_fusion_gemv_bf16_f32 qs_fusion_gemv_f32_f32 qs_fusion_rmsnorm_q8_f32 qs_fusion_df_qk_norm_rope_f32
     qs_fusion_copy_strided_f32 qs_fus__llm_greedy_argmax_f32
+    # HINT2-8 v2 unpack, served FWHT-256 rot/quant/aux, W8A8 decode GEMV/MoE, and universal INT8 WMMA
+    pf_gdn_scan_hf k_delta128_cb_hf k_delta128_b4_fast_hf
+    qs_fmt_hint_v2_unpack_b2_i8 qs_fmt_hint_v2_unpack_b3_i8 qs_fmt_hint_v2_unpack_b4_i8
+    qs_fmt_hint_v2_unpack_b5_i8 qs_fmt_hint_v2_unpack_b6_i8
+    qs_fmt_hint_fwht256_quant_i8_w4 qs_fmt_hint_swiglu_fwht256_quant_i8_w4
+    qs_fmt_hint_scale_silu_fwht256_quant_i8 qs_fmt_hint_gdn_norm_gate_fwht256_q8
+    qs_fmt_hint_hc_comb_norm_f32 qs_fmt_hint_hc_comb_norm_fwht256_q8
+    qs_fmt_hint_gemm_f32_f32 qs_fmt_hint_mtp_eh_add_f32 qs_fmt_hint_embed_bf16_idx_f32
+    qs_fmt_hint_inject_f32 qs_fmt_hint_gemm_f32_tall qs_fmt_hint_router_bf16_m4
+    qs_rdna_hint_gemv_q8_b4_m1 qs_rdna_hint_gemv_q8_b5_m1 qs_rdna_hint_gemv_q8_b6_m1 qs_rdna_hint_gemv_q8_b8_m1
+    qs_rdna_hint_gemv_q8_b4_f32 qs_rdna_hint_gemv_q8_b5_f32 qs_rdna_hint_gemv_q8_b6_f32 qs_rdna_hint_gemv_q8_b8_f32
+    qs_rdna_hint_gemv_q8_b4_k64 qs_rdna_hint_gemv_q8_b5_k64 qs_rdna_hint_gemv_q8_b6_k64 qs_rdna_hint_gemv_q8_b8_k64
+    qs_rdna_hint_hc_up_mix_q8_b4_m1 qs_rdna_hint_hc_up_mix_q8_b5_m1 qs_rdna_hint_hc_up_mix_q8_b6_m1 qs_rdna_hint_hc_up_mix_q8_b8_m1
+    qs_rdna_hint_hc_up_mix_q8_b4_m4 qs_rdna_hint_hc_up_mix_q8_b5_m4 qs_rdna_hint_hc_up_mix_q8_b6_m4 qs_rdna_hint_hc_up_mix_q8_b8_m4
+    qs_rdna_hint_hc_up_mix_q8_b4_f32 qs_rdna_hint_hc_up_mix_q8_b5_f32 qs_rdna_hint_hc_up_mix_q8_b6_f32 qs_rdna_hint_hc_up_mix_q8_b8_f32
+    qs_rdna_hint_pack_lmh_s4 qs_rdna_hint_lmh_draft_s4_m1
+    qs_rdna_hint_gemm_wmma_b4_i8 qs_rdna_hint_gemm_wmma_b5_i8 qs_rdna_hint_gemm_wmma_b6_i8 qs_rdna_hint_gemm_wmma_b8_i8
+    qs_rdna_hint_gemm_wmma_b4_i8_t128 qs_rdna_hint_gemm_wmma_b5_i8_t128 qs_rdna_hint_gemm_wmma_b6_i8_t128 qs_rdna_hint_gemm_wmma_b8_i8_t128
+    qs_rdna_hint_gemm_wmma_b4_i8_m128_k256
+    qs_rdna_hint_hc_up_mix_b4_i8 qs_rdna_hint_hc_up_mix_b5_i8 qs_rdna_hint_hc_up_mix_b6_i8 qs_rdna_hint_hc_up_mix_b8_i8
+    qs_rdna_hint_moe_gu_q8_b2_k64 qs_rdna_hint_moe_gu_q8_b3_k64 qs_rdna_hint_moe_gu_q8_b4_k64
+    qs_rdna_hint_moe_gu_q8_b5_k64 qs_rdna_hint_moe_gu_q8_b6_k64 qs_rdna_hint_moe_gu_q8_b8_k64
+    qs_rdna_hint_moe_dn_q8_b2_w1 qs_rdna_hint_moe_dn_q8_b3_w1 qs_rdna_hint_moe_dn_q8_b4_w1
+    qs_rdna_hint_moe_dn_q8_b5_w1 qs_rdna_hint_moe_dn_q8_b6_w1 qs_rdna_hint_moe_dn_q8_b8_w1
+    qs_rdna_hint_moe_gu_dedup_q8_b2_k32 qs_rdna_hint_moe_gu_dedup_q8_b3_k32 qs_rdna_hint_moe_gu_dedup_q8_b4_k32
+    qs_rdna_hint_moe_gu_dedup_q8_b5_k32 qs_rdna_hint_moe_gu_dedup_q8_b6_k32 qs_rdna_hint_moe_gu_dedup_q8_b8_k32
+    qs_rdna_hint_moe_dn_dedup_q8_b2_k32 qs_rdna_hint_moe_dn_dedup_q8_b3_k32 qs_rdna_hint_moe_dn_dedup_q8_b4_k32
+    qs_rdna_hint_moe_dn_dedup_q8_b5_k32 qs_rdna_hint_moe_dn_dedup_q8_b6_k32 qs_rdna_hint_moe_dn_dedup_q8_b8_k32
+    qs_rdna_hint_moe_tiles qs_rdna_hint_moe_group_any
+    qs_rdna_hint_moe_gu_wmma_b2_i8_k256 qs_rdna_hint_moe_gu_wmma_b3_i8_k256 qs_rdna_hint_moe_gu_wmma_b4_i8_k256
+    qs_rdna_hint_moe_gu_wmma_b5_i8_k256 qs_rdna_hint_moe_gu_wmma_b6_i8_k256 qs_rdna_hint_moe_gu_wmma_b8_i8_k256
+    qs_rdna_hint_moe_dn_wmma_b2_i8_k256 qs_rdna_hint_moe_dn_wmma_b3_i8_k256 qs_rdna_hint_moe_dn_wmma_b4_i8_k256
+    qs_rdna_hint_moe_dn_wmma_b5_i8_k256 qs_rdna_hint_moe_dn_wmma_b6_i8_k256 qs_rdna_hint_moe_dn_wmma_b8_i8_k256
+    qs_rdna_hint_moe_gu_wmma_b2_i8_t32_k256 qs_rdna_hint_moe_gu_wmma_b3_i8_t32_k256 qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256
+    qs_rdna_hint_moe_gu_wmma_b5_i8_t32_k256 qs_rdna_hint_moe_gu_wmma_b6_i8_t32_k256 qs_rdna_hint_moe_gu_wmma_b8_i8_t32_k256
+    qs_rdna_hint_moe_dn_wmma_b2_i8_t32_k256 qs_rdna_hint_moe_dn_wmma_b3_i8_t32_k256 qs_rdna_hint_moe_dn_wmma_b4_i8_t32_k256
+    qs_rdna_hint_moe_dn_wmma_b5_i8_t32_k256 qs_rdna_hint_moe_dn_wmma_b6_i8_t32_k256 qs_rdna_hint_moe_dn_wmma_b8_i8_t32_k256
+    qs_rdna_hint_moe_gu_wmma_b2_i8_t64_n128_k128 qs_rdna_hint_moe_gu_wmma_b3_i8_t64_n128_k128 qs_rdna_hint_moe_gu_wmma_b4_i8_t64_n128_k128
+    qs_rdna_hint_moe_gu_wmma_b5_i8_t64_n128_k128 qs_rdna_hint_moe_gu_wmma_b6_i8_t64_n128_k128 qs_rdna_hint_moe_gu_wmma_b8_i8_t64_n128_k128
+    qs_rdna_hint_moe_dn_wmma_b2_i8_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b3_i8_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b4_i8_t64_n128_k128
+    qs_rdna_hint_moe_dn_wmma_b5_i8_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b6_i8_t64_n128_k128 qs_rdna_hint_moe_dn_wmma_b8_i8_t64_n128_k128
 )
 
 if [ "$CHIP" = "gfx1151" ]; then

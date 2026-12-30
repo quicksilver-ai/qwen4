@@ -12,5 +12,5 @@ serve:
   context: 16384
   max_concurrent: 1
   engine_options:
-    route: rdna_gguf
+    route: auto
     prefill_chunk: 512

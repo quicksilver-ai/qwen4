@@ -28,6 +28,11 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
         },
+        // Source-only pin for RDNA HINT2-8 Wave 1-3 kernels (quicksilver#2276) until turbonax bumps past batch 80.
+        .quicksilver_rdna_hint = .{
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/9903faa4c2c1a46dd01de75e634d05161ea50e8e.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM3NJTAOgXkJCQw9drgCayaemk4nE8aBMA10s2PMe",
+        },
         // turbonax batch 42 (5be6c4b0).
         .turbonax = .{
             .url = "https://github.com/davidtai/turbonax/archive/5be6c4b019b998058b25af3c03e7313c6b6f7580.tar.gz",

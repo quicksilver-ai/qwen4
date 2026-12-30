@@ -1,0 +1,4383 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Direct-ROCr HSA Single-CommandBuffer (`cmd_bufs == 1`, `rt_jit == 0`)
+//! End-to-End AMD RDNA (`gfx1151` Strix Halo & `gfx1201` R9700) HINT2–HINT8 Executor.
+//!
+//! Runs SafeTensors HINT2–HINT8 packs (`HINT8-E4-P4`, `HINT8-E5-P4`, `HINT8-E6-P4`,
+//! `HINT6-E4-P4`, `HINT5-E3-P4`, `HINT4-E2-P4`, plain `HINT8`) with:
+//!   - Single-owner `hint_policy.selectHintRegime` driving dispatch & scratch sizing
+//!   - Universal INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) on both `gfx1151` & `gfx1201` with `0 B` weight unpack scratch
+//!   - Shared `ple_storage.PleDiskTable` (`L4G16M8-B128F-V2`, `0 B` GPU VRAM)
+//!   - Host-resident `embed_tokens` (`BF16`, saves `0.947 GiB` GPU VRAM)
+//!   - Dynamic VRAM budget enforcement (zero hardcoded pack-name allow/deny lists)
+//!   - Full `prefillAllLogits` (`MSLGT001` KLD dump), `prefill`, `decodeStep`, `decodeStepTopK`, `resetSlot`, `rewindSlot`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const qs = @import("quicksilver");
+const served_rdna_hsaco = @import("qwen4_served_rdna_hsaco");
+const fusion = @import("quickgroup_fusion");
+const kg_llm = @import("quickgroup_llm");
+const rdna_attn = @import("quickgroup_rdna_attn");
+const op_contract = qs.op_contract;
+
+const config = @import("config.zig");
+const route = @import("route.zig");
+const memory_plan = @import("memory_plan.zig");
+const rdna_plan = @import("routes/rdna/plan.zig");
+const hint_policy = @import("routes/rdna/hint_policy.zig");
+const rdna_exec = @import("rdna_executor.zig");
+const rdna_hint_weights = @import("shared/rdna_hint_weights.zig");
+const model_weights = @import("shared/model_weights.zig");
+const ple_hash = @import("shared/ple_hash.zig");
+const ple_storage = @import("shared/ple_storage.zig");
+const spec_decode = @import("shared/spec_decode.zig");
+const gpu_token_ids = @import("shared/gpu_token_ids.zig");
+const forward_dataflow = @import("routes/forward_dataflow.zig");
+
+pub const PromptLogitsSink = forward_dataflow.PromptLogitsSink;
+pub const RdnaArch = rdna_exec.RdnaArch;
+
+const H: u32 = 2048;
+const HC_C: u32 = 4;
+const HC_DIM: u32 = H * HC_C; // 8192
+const MOE_E: u32 = 256;
+const MOE_TOPK: u32 = 8;
+const MOE_INTER: u32 = 512;
+const GDN_V_HEADS: u32 = 32;
+const GDN_CONV_CH: u32 = 8192;
+const GDN_QKVZ_ELEMS: u32 = 12288;
+const QSA_KEEP_BLOCKS: u32 = 512;
+const QSA_SPLIT_CHUNKS: u32 = 33;
+const QSA_SCALE: f32 = 0.0625;
+const SAMP_TOPK: usize = 512;
+const PLE_CONV_MAX_B: u32 = 8;
+const MTP_MAX_DRAFT_TOKENS: u32 = 3;
+const LMH_DRAFT_ROWS: u32 = 65536;
+const EINFO_BYTES: u64 = rdna_plan.EINFO_BYTES;
+
+fn align256(v: u64) u64 {
+    return (v + 255) & ~@as(u64, 255);
+}
+
+// Kernel ABI param structs matching quicksilver `qs_formats_hint_rot.qk.hpp`,
+// `qs_rdna_hint_gemv.qk.hpp`, `qs_rdna_hint_wmma_i8.qk.hpp`,
+// `qs_rdna_hint_moe_dec.qk.hpp`, and `qs_rdna_hint_moe_wmma_i8.qk.hpp`.
+const QsHintRotParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    M: u32,
+    K: u32,
+    x_row_stride: u32,
+    y_row_stride: u32,
+};
+
+const QsHintGdnNormGateParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    B: u32,
+    v_heads: u32,
+    out_row_stride_elems: u32,
+    out_offset_elems: u32,
+    z_row_stride_elems: u32,
+    dst_row_stride_elems: u32,
+    eps: f32,
+    _pad: u32 = 0,
+};
+
+const QsHintHcCombNormParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    B: u32,
+    dim: u32,
+    inject_stride_elems: u32,
+    shexp_gate_stride_elems: u32,
+    has_shexp: u32,
+    write_norm: u32,
+    eps: f32,
+    _pad: u32 = 0,
+};
+
+const QsRdnaHintGemvParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    M: u32,
+    N: u32,
+    K: u32,
+    x_stride: u32,
+    y_stride: u32,
+    y_col_off: u32,
+};
+
+const QsRdnaHintWmmaParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    M: u32,
+    N: u32,
+    K: u32,
+    y_stride: u32,
+    y_col_off: u32,
+    _pad: u32 = 0,
+};
+
+const QsRdnaHintHcUpMixParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    M: u32,
+    dim: u32,
+};
+
+const QsRdnaHintMoeDecParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    M: u32,
+    N: u32,
+    K: u32,
+    top_k: u32,
+    x_stride: u32,
+    y_stride: u32,
+};
+
+const QsRdnaHintMoeWmmaParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    N: u32,
+    K: u32,
+    max_tiles: u32,
+    _pad: u32 = 0,
+};
+
+const QsRdnaHintMoeTilesParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    n_experts: u32,
+    bm: u32,
+    max_tiles: u32,
+    _pad: u32 = 0,
+};
+
+const QsRdnaHintMoeGroupAnyParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    C: u32,
+    K: u32,
+    E: u32,
+    _pad: u32 = 0,
+};
+
+const QsHintMtpEhAddParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    M: u32,
+    dim: u32,
+};
+
+const QsHintEmbedIdxParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    vocab_limit: u32,
+    dim: u32,
+};
+
+const QsArgmaxParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    B: u32,
+    V: u32,
+};
+
+const QsRdnaHintLmhS4Params = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    N: u32,
+    K: u32,
+    src_n: u32,
+    _pad: u32 = 0,
+};
+
+const QsRdnaHintLmhArgmaxParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+    M: u32,
+    N: u32,
+    K: u32,
+    n_parts: u32,
+};
+
+const InitHcParams = fusion.rdna_qwen4_aux_ref.InitHcParams;
+const HcNormQ8Params = fusion.rdna_qwen4_aux_ref.HcNormQ8Params;
+const RmsNormQ8Params = fusion.rdna_qwen4_aux_ref.RmsNormQ8Params;
+const Conv4SiluParams = fusion.rdna_qwen4_aux_ref.Conv4SiluParams;
+const PleGateParams = fusion.rdna_qwen4_aux_ref.PleGateParams;
+const PleConvAddParams = fusion.rdna_decode_ops_ref.PleConvAddParams;
+const QsaIprepParams = fusion.rdna_qwen4_aux_ref.QsaIprepParams;
+const QsaPoolF16Params = fusion.rdna_qwen4_aux_ref.QsaPoolF16Params;
+const MoeRouterParams = fusion.rdna_qwen4_aux_ref.MoeRouterParams;
+const MoeGroupParams = fusion.rdna_routing_ref.MoeGroupParams;
+const MoeDedupParams = fusion.rdna_routing_ref.MoeDedupParams;
+const RowDotParams = fusion.rdna_qwen4_aux_ref.RowDotParams;
+const GemvBf16Params = fusion.rdna_qwen4_aux_ref.GemvBf16Params;
+const CopyStridedParams = fusion.rdna_qwen4_aux_ref.CopyStridedParams;
+
+const HintArg = enum { out };
+const HintRoute = enum { rdna4 };
+
+const HINT_SERVED_KERNELS = [_][:0]const u8{
+    // Served FWHT-256 rot/quant/aux kernels (16)
+    "qs_fmt_hint_fwht256_quant_i8_w4",
+    "qs_fmt_hint_swiglu_fwht256_quant_i8_w4",
+    "qs_fmt_hint_swiglu_fwht256_quant_i8_w1",
+    "qs_fmt_hint_scale_silu_fwht256_quant_i8",
+    "qs_fmt_hint_gdn_norm_gate_fwht256_q8",
+    "qs_fmt_hint_hc_comb_norm_f32",
+    "qs_fmt_hint_hc_comb_norm_inj_f32",
+    "qs_fmt_hint_hc_comb_norm_fwht256_q8",
+    "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8",
+    "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8",
+    "qs_fmt_hint_hc_comb_moe16_norm_inj_f32",
+    "qs_fmt_hint_gemm_f32_f32",
+    "qs_fmt_hint_mtp_eh_add_f32",
+    "qs_fmt_hint_embed_bf16_idx_f32",
+    "qs_fmt_hint_inject_f32",
+    "qs_fmt_hint_gemm_f32_tall",
+    "qs_fmt_hint_gemm_bf16_tall",
+    "qs_fmt_hint_router_bf16_m4",
+    // Served W8A8 dense GEMV, HC up-mix, fused LM-head argmax, and S4 draft LM-head kernels (35)
+    "qs_rdna_hint_gemv_q8_b4_m1",
+    "qs_rdna_hint_gemv_q8_b5_m1",
+    "qs_rdna_hint_gemv_q8_b6_m1",
+    "qs_rdna_hint_gemv_q8_b8_m1",
+    "qs_rdna_hint_gemv_q8_b4_f32",
+    "qs_rdna_hint_gemv_q8_b5_f32",
+    "qs_rdna_hint_gemv_q8_b6_f32",
+    "qs_rdna_hint_gemv_q8_b8_f32",
+    "qs_rdna_hint_gemv_q8_b4_k64",
+    "qs_rdna_hint_gemv_q8_b5_k64",
+    "qs_rdna_hint_gemv_q8_b6_k64",
+    "qs_rdna_hint_gemv_q8_b8_k64",
+    "qs_rdna_hint_gemv_q8_b4_r4",
+    "qs_rdna_hint_gemv_q8_b5_r4",
+    "qs_rdna_hint_gemv_q8_b6_r4",
+    "qs_rdna_hint_gemv_q8_b8_r4",
+    "qs_rdna_hint_hc_up_mix_q8_b4_m1",
+    "qs_rdna_hint_hc_up_mix_q8_b5_m1",
+    "qs_rdna_hint_hc_up_mix_q8_b6_m1",
+    "qs_rdna_hint_hc_up_mix_q8_b8_m1",
+    "qs_rdna_hint_hc_up_mix_q8_b4_m4",
+    "qs_rdna_hint_hc_up_mix_q8_b5_m4",
+    "qs_rdna_hint_hc_up_mix_q8_b6_m4",
+    "qs_rdna_hint_hc_up_mix_q8_b8_m4",
+    "qs_rdna_hint_hc_up_mix_q8_b4_f32",
+    "qs_rdna_hint_hc_up_mix_q8_b5_f32",
+    "qs_rdna_hint_hc_up_mix_q8_b6_f32",
+    "qs_rdna_hint_hc_up_mix_q8_b8_f32",
+    "qs_rdna_hint_pack_lmh_s4",
+    "qs_rdna_hint_pack_lmh_s4_b4",
+    "qs_rdna_hint_pack_lmh_s4_b5",
+    "qs_rdna_hint_pack_lmh_s4_b6",
+    "qs_rdna_hint_lmh_draft_s4_m1",
+    "qs_rdna_hint_lmh_draft_s4_argmax_m1",
+    "qs_rdna_hint_lmhead_argmax_b4",
+    "qs_rdna_hint_lmhead_argmax_b5",
+    "qs_rdna_hint_lmhead_argmax_b6",
+    "qs_rdna_hint_lmhead_argmax_b8",
+    "qs_rdna_hint_lmhead_argmax_reduce",
+    // Served dense INT8 WMMA + fused HC up-mix kernels (13)
+    "qs_rdna_hint_gemm_wmma_b4_i8",
+    "qs_rdna_hint_gemm_wmma_b5_i8",
+    "qs_rdna_hint_gemm_wmma_b6_i8",
+    "qs_rdna_hint_gemm_wmma_b8_i8",
+    "qs_rdna_hint_gemm_wmma_b4_i8_t128",
+    "qs_rdna_hint_gemm_wmma_b5_i8_t128",
+    "qs_rdna_hint_gemm_wmma_b6_i8_t128",
+    "qs_rdna_hint_gemm_wmma_b8_i8_t128",
+    "qs_rdna_hint_gemm_wmma_b4_i8_m128_k256",
+    "qs_rdna_hint_gemm_wmma_b4_i8_n256_k128",
+    "qs_rdna_hint_gemm_wmma_b5_i8_n256_k128",
+    "qs_rdna_hint_gemm_wmma_b6_i8_n256_k128",
+    "qs_rdna_hint_gemm_wmma_b8_i8_n256_k128",
+    "qs_rdna_hint_hc_up_mix_b4_i8",
+    "qs_rdna_hint_hc_up_mix_b5_i8",
+    "qs_rdna_hint_hc_up_mix_b6_i8",
+    "qs_rdna_hint_hc_up_mix_b8_i8",
+    "qs_rdna_hint_hc_up_mix_rn_b4_i8",
+    "qs_rdna_hint_hc_up_mix_rn_b5_i8",
+    "qs_rdna_hint_hc_up_mix_rn_b6_i8",
+    "qs_rdna_hint_hc_up_mix_rn_b8_i8",
+    // Served W8A8 MoE decode/verify kernels (30)
+    "qs_rdna_hint_moe_gu_q8_b2_k64",
+    "qs_rdna_hint_moe_gu_q8_b3_k64",
+    "qs_rdna_hint_moe_gu_q8_b4_k64",
+    "qs_rdna_hint_moe_gu_q8_b5_k64",
+    "qs_rdna_hint_moe_gu_q8_b6_k64",
+    "qs_rdna_hint_moe_gu_q8_b8_k64",
+    "qs_rdna_hint_moe_gu_dedup_q8_b2_k32",
+    "qs_rdna_hint_moe_gu_dedup_q8_b3_k32",
+    "qs_rdna_hint_moe_gu_dedup_q8_b4_k32",
+    "qs_rdna_hint_moe_gu_dedup_q8_b5_k32",
+    "qs_rdna_hint_moe_gu_dedup_q8_b6_k32",
+    "qs_rdna_hint_moe_gu_dedup_q8_b8_k32",
+    "qs_rdna_hint_moe_gu_dedup_q8_b2_r4",
+    "qs_rdna_hint_moe_gu_dedup_q8_b3_r4",
+    "qs_rdna_hint_moe_gu_dedup_q8_b4_r4",
+    "qs_rdna_hint_moe_gu_dedup_q8_b5_r4",
+    "qs_rdna_hint_moe_gu_dedup_q8_b6_r4",
+    "qs_rdna_hint_moe_gu_dedup_q8_b8_r4",
+    "qs_rdna_hint_moe_dn_q8_b2_w1",
+    "qs_rdna_hint_moe_dn_q8_b3_w1",
+    "qs_rdna_hint_moe_dn_q8_b4_w1",
+    "qs_rdna_hint_moe_dn_q8_b5_w1",
+    "qs_rdna_hint_moe_dn_q8_b6_w1",
+    "qs_rdna_hint_moe_dn_q8_b8_w1",
+    "qs_rdna_hint_moe_dn_dedup_q8_b2_k32",
+    "qs_rdna_hint_moe_dn_dedup_q8_b3_k32",
+    "qs_rdna_hint_moe_dn_dedup_q8_b4_k32",
+    "qs_rdna_hint_moe_dn_dedup_q8_b5_k32",
+    "qs_rdna_hint_moe_dn_dedup_q8_b6_k32",
+    "qs_rdna_hint_moe_dn_dedup_q8_b8_k32",
+    // Served grouped MoE INT8 WMMA + FP16 combine kernels (45)
+    "qs_rdna_hint_moe_tiles",
+    "qs_rdna_hint_moe_group_any",
+    "qs_rdna_hint_moe_combine_f16",
+    "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b3_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b5_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b6_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b8_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b2_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b3_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b4_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b5_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b6_i8_k256",
+    "qs_rdna_hint_moe_dn_wmma_b8_i8_k256",
+    "qs_rdna_hint_moe_gu_wmma_b2_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b3_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b4_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b5_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b6_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b8_i8_t32_k256",
+    "qs_rdna_hint_moe_dn_wmma_b2_i8_t32_k256",
+    "qs_rdna_hint_moe_dn_wmma_b3_i8_t32_k256",
+    "qs_rdna_hint_moe_dn_wmma_b4_i8_t32_k256",
+    "qs_rdna_hint_moe_dn_wmma_b5_i8_t32_k256",
+    "qs_rdna_hint_moe_dn_wmma_b6_i8_t32_k256",
+    "qs_rdna_hint_moe_dn_wmma_b8_i8_t32_k256",
+    "qs_rdna_hint_moe_gu_wmma_b2_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_gu_wmma_b3_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_gu_wmma_b4_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_gu_wmma_b5_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_gu_wmma_b6_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_gu_wmma_b8_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b2_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b3_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b4_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b5_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b6_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b8_i8_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b2_y16_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b3_y16_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b4_y16_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128",
+    "qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128",
+    // Lifted Form A & Form B kernels
+    "qs_fusion_init_hc_f32",
+    "qs_fusion_hc_norm_q8_f32",
+    "qs_fusion_rmsnorm_q8_f32",
+    "qs_fusion_conv4_silu_f32",
+    "pf_conv_c",
+    "qs_fusion_ple_gate_f32",
+    "qs_fusion_ple_conv_add_f32",
+    "pf_misc_ple_conv",
+    "qs_fusion_qsa_iprep_f32",
+    "qs_fusion_qsa_pool_f16",
+    "qs_fusion_moe_router_f32",
+    "qs_fusion_moe_dedup_u32",
+    "qs_fusion_pf_gemm_moe_group_u32",
+    "pf_moe_group",
+    "qs_fusion_rowdot_f32",
+    "qs_fusion_gemv_bf16_f32",
+    "k_gemv_bf16_b4_fast",
+    "k_gemv_bf16_b8_fast",
+    "k_router_dedup_b8",
+    "qs_fusion_copy_strided_f32",
+    "pf_gemm_bf16_router_c512",
+    "pf_gemm_bf16_router_c2048",
+    "pf_gemm_moe_combine",
+    "pf_gdn_scan_hf",
+    "k_delta128_cb_hf",
+    "k_delta128_b4_fast_hf",
+    "k_qsa_qk_rope_kv16",
+    "k_qsa_score",
+    "k_qsa_topk",
+    "k_qsa_attn_kv16",
+    "k_qsa_combine",
+    "k_qsa_attn_pf_i8_kv16",
+    "k_qsa_attn_pf_kv16",
+    "k_qsa_samp_topk",
+    "qs_fus__llm_greedy_argmax_f32",
+};
+
+const HINT_DISPATCH_CONTRACT: op_contract.OpContract(HintArg, HintRoute, void, void) = .{
+    .args = .init(.{
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = .exact(1),
+            .dtypes = op_contract.DTypeSet.only(.uint8),
+            .dtype_as = null,
+            .layout = .init(.{ .rdna4 = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+            .align_bytes = 1,
+        },
+    }),
+    .index = .init(.{ .rdna4 = .{ .width = .u32, .counts = .elements } }),
+    .kernels = .init(.{ .rdna4 = &HINT_SERVED_KERNELS }),
+    .dims = struct {
+        fn ok(_: *const op_contract.Facts(HintArg), _: void) op_contract.Error!op_contract.Need(HintArg, void) {
+            return .{ .dims = {}, .elems = .init(.{ .out = 1 }) };
+        }
+    }.ok,
+};
+
+fn validateHintContract(arena_cap: u64) op_contract.Error!op_contract.Validated(HintRoute, void) {
+    var shape: [op_contract.MAX_DIMS]i32 = @splat(0);
+    var strides: [op_contract.MAX_DIMS]i64 = @splat(0);
+    shape[0] = @intCast(@min(arena_cap, @as(u64, std.math.maxInt(i32))));
+    strides[0] = 1;
+    var facts: op_contract.Facts(HintArg) = .initFill(null);
+    facts.set(.out, .{
+        .dtype = .uint8,
+        .ndim = 1,
+        .shape = shape,
+        .strides = strides,
+        .buffer_id = 1,
+        .byte_offset = 0,
+    });
+    const val = try op_contract.validate(&HINT_DISPATCH_CONTRACT, .rdna4, &facts, {});
+    return val;
+}
+
+pub const HintScratchLayout = struct {
+    emb_off: u64, // [C, 2048] f32
+    ple_emb_off: u64, // [C, 2048] f32
+    res_hc_off: u64, // [C, 8192] f32
+    xn_off: u64, // [C, 8192] f32
+    hc_rstd_off: u64, // [C, 4] f32 (per-stream inv_rms for zero-xn prefill HC up-mix!)
+    hc_mid_off: u64, // [C, 256] f32
+    hc_gate_off: u64, // [C, 8192] f32
+    inject_off: u64, // [C, 16] f32 (ping-pong buf 0 for fused 4-stream inject partials)
+    inject_off_b: u64, // [C, 16] f32 (ping-pong buf 1)
+    cur_f32_off: u64, // [C, 2048] f32
+    rot_f32_off: u64, // [C, 8192] f32 (shared for K=256..8192)
+    rot_q_off: u64, // [C, 8192] i8 (shared for WMMA A)
+    rot_s_off: u64, // [C, 32] f32 (shared for WMMA A scales)
+    qkvz_off: u64, // [C, 12288] f32 (GDN QKVZ; reused for QSA Qfull/K/V/iqk)
+    qkv_conv_off: u64, // [C, 8192] f32 (GDN conv & out; reused for QSA attn_out)
+    ba_off: u64, // [C, 64] f32
+    gdn_normed_off: u64, // [C, 4096] f32
+    // QSA
+    qsa_q_off: u64, // [C, 4096] f32
+    qsa_gate_off: u64, // [C, 4096] f32
+    qsa_k_off: u64, // [C, 512] f32
+    qsa_v_off: u64, // [C, 512] f32
+    qsa_iqk_off: u64, // [C, 640] f32
+    qsa_iq_off: u64, // [C, 512] f32
+    qsa_scores_off: u64, // [C, score_stride] f32
+    qsa_topk_off: u64, // [C, 512] u32
+    qsa_part_o_off: u64, // [8, 16, 33, 256] f32
+    qsa_part_ml_off: u64, // [8, 16, 33, 2] f32
+    // PLE
+    ple_key_off: u64, // [C, 8192] f32
+    ple_val_off: u64, // [C, 2048] f32
+    ple_gated_off: u64, // [C, 8192] f32
+    ple_normed_off: u64, // [C, 8192] f32
+    ple_query_n_off: u64, // [C, 8192] f32
+    // MoE + Shared expert
+    block_out_off: u64, // [C, 2048] f32
+    moe_logits_off: u64, // [C, 256] f32
+    moe_ids_off: u64, // [C, 8] u32
+    moe_w_off: u64, // [C, 8] f32
+    moe_einfo_off: u64, // 64 KiB (einfo + tile_counts + tiles_16 + tiles_32)
+    moe_tile_cnt_off: u64, // 256 B (qs_rdna_hint_moe_tiles tile_count[0])
+    moe_tiles_off: u64, // [(E + C*K/16), 4] u32 (qs_rdna_hint_moe_tiles worklist)
+    moe_slot_tok_off: u64, // [C*8] u32
+    moe_slot_w_off: u64, // [C*8] f32
+    moe_tok_slot_off: u64, // [C*8] u32
+    moe_gu_off: u64, // [C*8, 1024] f32
+    moe_mid_rot_off: u64, // [C*8, 512] f32 (decode) or i8+s (prefill)
+    moe_mid_s_off: u64, // [C*8, 2] f32
+    moe_ypair_off: u64, // [C*8, 2048] f32
+    shexp_gu_off: u64, // [C, 1024] f32
+    shexp_out_off: u64, // [C, 2048] f32
+    shexp_gate_off: u64, // [C, 4] f32 (16B stride matching hc_comb)
+    // Output
+    lmhead_off: u64, // [8, vocab] f32
+    samp_out_off: u64, // [8, 512] {f32, u32} = 32 KiB
+    argmax_out_off: u64, // 256 B ([8] i32)
+    argmax_val_off: u64, // 256 B ([8] f32)
+    dummy_q8_off: u64, // 256 B dummy for write_q8=0
+    total_bytes: u64,
+    score_stride: u32,
+
+    pub fn compute(c_max: u32, context_window: u32, vocab_size: u32) HintScratchLayout {
+        const c: u64 = @max(c_max, 8);
+        const max_blocks: u32 = @max((context_window + 3) / 4, 1);
+        const score_stride: u32 = (max_blocks + 31) & ~@as(u32, 31);
+
+        var cur: u64 = 0;
+        const alloc = struct {
+            fn f(p: *u64, bytes: u64) u64 {
+                const o = align256(p.*);
+                p.* = o + bytes;
+                return o;
+            }
+        }.f;
+
+        var s: HintScratchLayout = undefined;
+        s.score_stride = score_stride;
+        s.emb_off = alloc(&cur, c * H * 4);
+        s.ple_emb_off = alloc(&cur, c * H * 4);
+        s.res_hc_off = alloc(&cur, c * HC_DIM * 4);
+        s.xn_off = alloc(&cur, c * HC_DIM * 4);
+        s.hc_rstd_off = alloc(&cur, c * HC_C * 4);
+        s.hc_mid_off = alloc(&cur, c * 256 * 4);
+        s.hc_gate_off = 0; // retired by fused hc_up_mix
+        s.inject_off = alloc(&cur, c * 16 * 4);
+        s.inject_off_b = alloc(&cur, c * 16 * 4);
+        s.cur_f32_off = alloc(&cur, c * H * 4);
+        s.rot_f32_off = alloc(&cur, 8 * HC_DIM * 4); // M <= 8 GEMV only (saves 128 MiB at C=4096!)
+        s.rot_q_off = alloc(&cur, c * HC_DIM);
+        s.rot_s_off = alloc(&cur, c * (HC_DIM / 256) * 4);
+        s.qkvz_off = alloc(&cur, c * GDN_QKVZ_ELEMS * 4);
+        const c_gdn: u64 = ((c + 15) / 16) * 16;
+        s.qkv_conv_off = alloc(&cur, c_gdn * GDN_CONV_CH * 4);
+        s.ba_off = alloc(&cur, c * 64 * 4);
+        s.gdn_normed_off = 0; // retired by fused gdn_norm_gate_fwht256
+        s.qsa_q_off = alloc(&cur, c * 4096 * 4);
+        s.qsa_gate_off = alloc(&cur, c * 4096 * 4);
+        s.qsa_k_off = alloc(&cur, c * 512 * 4);
+        s.qsa_v_off = alloc(&cur, c * 512 * 4);
+        s.qsa_iqk_off = alloc(&cur, c * 640 * 4);
+        s.qsa_iq_off = alloc(&cur, c * 512 * 4);
+        s.qsa_scores_off = alloc(&cur, @min(c, 512) * @as(u64, score_stride) * 4);
+        s.qsa_topk_off = alloc(&cur, c * 1024 * 4);
+        s.qsa_part_o_off = alloc(&cur, 8 * 16 * QSA_SPLIT_CHUNKS * 256 * 4);
+        s.qsa_part_ml_off = alloc(&cur, 8 * 4224 + 256);
+        s.ple_key_off = alloc(&cur, c * HC_DIM * 4);
+        s.ple_val_off = alloc(&cur, c * H * 4);
+        s.ple_gated_off = alloc(&cur, c * HC_DIM * 4);
+        s.ple_normed_off = alloc(&cur, c * HC_DIM * 4);
+        s.ple_query_n_off = alloc(&cur, c * HC_DIM * 4);
+        s.block_out_off = alloc(&cur, c * H * 4);
+        s.moe_logits_off = alloc(&cur, c * MOE_E * 4);
+        s.moe_ids_off = alloc(&cur, c * MOE_TOPK * 4);
+        s.moe_w_off = alloc(&cur, c * MOE_TOPK * 4);
+        s.moe_einfo_off = alloc(&cur, EINFO_BYTES);
+        s.moe_tile_cnt_off = alloc(&cur, 256);
+        s.moe_tiles_off = alloc(&cur, (MOE_E + (c * MOE_TOPK) / 16 + 1) * 16);
+        s.moe_slot_tok_off = alloc(&cur, c * MOE_TOPK * 4);
+        s.moe_slot_w_off = alloc(&cur, c * MOE_TOPK * 4);
+        s.moe_tok_slot_off = alloc(&cur, c * MOE_TOPK * 4);
+        s.moe_gu_off = alloc(&cur, c * MOE_TOPK * (2 * MOE_INTER) * 4);
+        s.moe_mid_rot_off = alloc(&cur, @max(c * MOE_TOPK * MOE_INTER, 8 * MOE_TOPK * MOE_INTER * 4));
+        s.moe_mid_s_off = alloc(&cur, c * MOE_TOPK * (MOE_INTER / 256) * 4);
+        s.moe_ypair_off = alloc(&cur, c * MOE_TOPK * H * 4);
+        s.shexp_gu_off = alloc(&cur, c * (2 * MOE_INTER) * 4);
+        s.shexp_out_off = alloc(&cur, c * H * 4);
+        s.shexp_gate_off = alloc(&cur, c * 4 * 4);
+        s.lmhead_off = alloc(&cur, 8 * @as(u64, vocab_size) * 4);
+        s.samp_out_off = alloc(&cur, 8 * SAMP_TOPK * 8);
+        s.argmax_out_off = alloc(&cur, 256);
+        s.argmax_val_off = alloc(&cur, 256);
+        s.dummy_q8_off = alloc(&cur, 256);
+        s.total_bytes = align256(cur);
+        return s;
+    }
+};
+
+pub const SlotState = struct {
+    pos: u32 = 0,
+    active: bool = false,
+    verify_len: u32 = 0,
+    verify_base_pos: u32 = 0,
+    gdn_ring_idx: u32 = 0,
+    ple_prev_tokens: [2]u32 = .{ 0, 0 },
+    ple_verify_prev: [5][2]u32 = @splat(.{ 0, 0 }),
+    kv_base_off: u64 = 0,
+    qsa_ik_base_off: u64 = 0,
+    qsa_idx_base_off: u64 = 0,
+    gdn_state_base_off: u64 = 0,
+    gdn_ckpt_base_off: u64 = 0,
+    conv_state_base_off: u64 = 0,
+    conv_ckpt_base_off: u64 = 0,
+    ple_state_base_off: u64 = 0,
+    ple_ckpt_base_off: u64 = 0,
+    mtp_h_off: u64 = 0,
+    mtp_h_tmp_off: u64 = 0,
+    mtp_h_verify_off: u64 = 0,
+    mtp_h_valid: bool = false,
+    mtp_h_pos: u32 = 0,
+    mtp_observe_enabled: bool = true,
+};
+
+pub const RdnaHintExecutorError = rdna_hint_weights.LoadError || rdna_exec.RdnaExecutorError || op_contract.Error || error{
+    PleDiskReadFailed,
+    PleRowOutOfBounds,
+    PleRowWidthMismatch,
+};
+
+pub const RdnaHintExecutor = struct {
+    allocator: Allocator,
+    ctx: qs.Context,
+    arch: RdnaArch,
+    cfg: config.Config,
+    weights: rdna_hint_weights.RdnaHintWeights,
+    state_arena: qs.Arena,
+    scratch_arena: qs.Arena,
+    embed64k_arena: ?qs.Arena = null,
+    embed64k_rows: u32 = 0,
+    lmh_draft_s4_arena: ?qs.Arena = null,
+    lmh_draft_s4_s_off: u64 = 0,
+    lmh_draft_s4_rows: u32 = 0,
+    slot_layout: rdna_plan.RdnaSlotLayout,
+    scratch: HintScratchLayout,
+    state_zero_row_off: u64,
+    context_window: u32,
+    prefill_chunk: u32,
+    slots: []SlotState,
+    ple_ngram: ?ple_hash.NgramHash,
+    suppress_mask: ?[]const bool,
+    memory: memory_plan.MemoryPlan,
+
+    // Compiled pipelines (strictly launched kernels only)
+    p_fwht_q8: qs.Pipeline,
+    p_swiglu_fwht_q8: qs.Pipeline,
+    p_swiglu_fwht_q8_w1: qs.Pipeline,
+    p_scalesilu_fwht_q8: qs.Pipeline,
+    p_gdn_norm_fwht_q8: qs.Pipeline,
+    p_hc_comb_f32: qs.Pipeline,
+    p_hc_comb_inj_f32: qs.Pipeline,
+    p_hc_comb_fwht_q8: qs.Pipeline,
+    p_hc_comb_fwht_inj_q8: qs.Pipeline,
+    p_hc_comb_moe16_fwht_inj_q8: qs.Pipeline,
+    p_hc_comb_moe16_inj_f32: qs.Pipeline,
+    p_hc_up_mix_wmma: qs.Pipeline,
+    p_hc_up_mix_rn_wmma: qs.Pipeline,
+    p_hc_up_mix_q8_m1: qs.Pipeline,
+    p_hc_up_mix_q8_m4: qs.Pipeline,
+    p_hc_up_mix_q8: qs.Pipeline,
+    p_dense_gemv_q8: qs.Pipeline,
+    p_dense_gemv_q8_m1: qs.Pipeline,
+    p_dense_gemv_q8_k64: qs.Pipeline,
+    p_dense_gemv_q8_r4: qs.Pipeline,
+    p_dense_wmma_64: qs.Pipeline,
+    p_dense_wmma_128: qs.Pipeline,
+    p_dense_wmma_n256_k128: qs.Pipeline,
+    p_dense_wmma_b4_m128_k256: ?qs.Pipeline,
+    p_lmhead_argmax: qs.Pipeline,
+    p_lmhead_argmax_reduce: qs.Pipeline,
+    p_moe_dec_gu_q8_k64: qs.Pipeline,
+    p_moe_dec_gu_dedup_q8_k32: qs.Pipeline,
+    p_moe_dec_gu_dedup_q8_r4: qs.Pipeline,
+    p_moe_dec_dn_q8_w1: qs.Pipeline,
+    p_moe_dec_dn_dedup_q8_k32: qs.Pipeline,
+    p_pack_lmh_s4: qs.Pipeline,
+    p_lmh_draft_s4_m1: qs.Pipeline,
+    p_lmh_draft_s4_argmax_m1: qs.Pipeline,
+    p_moe_dedup: qs.Pipeline,
+    p_moe_tiles: qs.Pipeline,
+    p_moe_wmma_gu_16: qs.Pipeline,
+    p_moe_wmma_dn_16: qs.Pipeline,
+    p_moe_wmma_gu_32: qs.Pipeline,
+    p_moe_wmma_dn_32: qs.Pipeline,
+    p_moe_wmma_gu_64_n128: qs.Pipeline,
+    p_moe_wmma_dn_64_n128: qs.Pipeline,
+    p_moe_wmma_dn_64_n128_y16: qs.Pipeline,
+    p_moe_combine_f16: qs.Pipeline,
+    p_pf_moe_group_c2048: ?qs.Pipeline,
+    p_moe_group_any: qs.Pipeline,
+    p_mtp_eh_add: qs.Pipeline,
+    p_embed_bf16_idx: qs.Pipeline,
+    p_inject_f32: qs.Pipeline,
+    p_gemm_f32_tall: qs.Pipeline,
+    p_gemm_bf16_tall: qs.Pipeline,
+    p_router_bf16_m4: qs.Pipeline,
+    p_gemv_bf16_fast: qs.Pipeline,
+    p_gemv_bf16_b8_fast: qs.Pipeline,
+    p_router_dedup_b8: qs.Pipeline,
+    // MTP-specific HINT8 pipelines (mtp.* weights are always pure HINT8 even on HINT4/5/6 packs!)
+    p_mtp_dense_gemv_q8: qs.Pipeline,
+    p_mtp_dense_gemv_q8_m1: qs.Pipeline,
+    p_mtp_dense_gemv_q8_k64: qs.Pipeline,
+    p_mtp_dense_gemv_q8_r4: qs.Pipeline,
+    p_mtp_dense_wmma_64: qs.Pipeline,
+    p_mtp_dense_wmma_128: qs.Pipeline,
+    p_mtp_dense_wmma_n256_k128: qs.Pipeline,
+    p_mtp_hc_up_mix_wmma: qs.Pipeline,
+    p_mtp_hc_up_mix_rn_wmma: qs.Pipeline,
+    p_mtp_hc_up_mix_q8_m1: qs.Pipeline,
+    p_mtp_hc_up_mix_q8_m4: qs.Pipeline,
+    p_mtp_hc_up_mix_q8: qs.Pipeline,
+    p_mtp_moe_dec_gu_q8_k64: qs.Pipeline,
+    p_mtp_moe_dec_dn_q8_w1: qs.Pipeline,
+    // Lifted pipelines
+    p_init_hc: qs.Pipeline,
+    p_hc_norm: qs.Pipeline,
+    p_rmsnorm: qs.Pipeline,
+    p_conv4_silu: qs.Pipeline,
+    p_pf_conv_c: qs.Pipeline,
+    p_ple_gate: qs.Pipeline,
+    p_ple_conv_add: qs.Pipeline,
+    p_pf_ple_conv: qs.Pipeline,
+    p_qsa_qk_rope: qs.Pipeline,
+    p_qsa_iprep: qs.Pipeline,
+    p_qsa_pool: qs.Pipeline,
+    p_qsa_score: qs.Pipeline,
+    p_qsa_topk: qs.Pipeline,
+    p_qsa_attn_dec: qs.Pipeline,
+    p_qsa_combine: qs.Pipeline,
+    p_qsa_attn_pf: qs.Pipeline,
+    p_gdn_scan: qs.Pipeline,
+    p_gdn_cb_hf: qs.Pipeline,
+    p_gdn_b4_hf: qs.Pipeline,
+    p_moe_router: qs.Pipeline,
+    p_moe_group: qs.Pipeline,
+    p_moe_combine: qs.Pipeline,
+    p_pf_router: qs.Pipeline,
+    p_gemv_bf16: qs.Pipeline,
+    p_gemv_f32: qs.Pipeline,
+    p_rowdot: qs.Pipeline,
+    p_copy_strided: qs.Pipeline,
+    p_samp_topk: qs.Pipeline,
+    p_argmax: qs.Pipeline,
+
+    // Host staging buffers
+    emb_stage_buf: []f32,
+    ple_bf16_buf: []u16,
+    ple_f32_buf: []f32,
+    logits_buf: []f32,
+    samp_host_buf: []u32,
+    round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
+    startup_tag_buf: [64]u8 = @splat(0),
+    startup_tag_len: usize = 0,
+    last_receipt: rdna_exec.StepReceipt = .{},
+    prompt_logits_sink: ?PromptLogitsSink = null,
+
+    /// Single-owner GPU & MemoryPlan byte calculation shared identically by `planLoadBytes` and `init` (N5).
+    pub const HintExecBytePlan = struct {
+        resolved_chunk: u32,
+        slot_layout: rdna_plan.RdnaSlotLayout,
+        state_zero_off: u64,
+        state_total: u64,
+        scratch: HintScratchLayout,
+        base_gpu_need: u64,
+        embed64k_rows: u32,
+        embed64k_bytes: u64,
+        lmh_draft_s4_rows: u32,
+        lmh_draft_s4_q_bytes: u64,
+        lmh_draft_s4_bytes: u64,
+        ple_resident: bool,
+        ple_mem_bytes: u64,
+        memory: memory_plan.MemoryPlan,
+    };
+
+    pub fn computeExecBytePlan(
+        chip: rdna_plan.TargetChip,
+        cfg: config.Config,
+        w_plan: rdna_hint_weights.HintPlanSummary,
+        context_window: u32,
+        prefill_chunk_opt: ?u32,
+        max_concurrent: u32,
+        eff_budget: u64,
+    ) RdnaHintExecutorError!HintExecBytePlan {
+        const max_chunk = hint_policy.maxHintPrefillChunk(chip);
+        const req_chunk = prefill_chunk_opt orelse max_chunk;
+        const resolved_chunk = @min(@max(if (req_chunk == 0) max_chunk else req_chunk, 1), @min(max_chunk, context_window));
+        const slot_layout = rdna_plan.computeRdnaSlotLayoutForChipEx(chip, cfg, context_window, false);
+        const state_zero_off = align256(slot_layout.total_bytes * @as(u64, max_concurrent));
+        const state_total = align256(state_zero_off + 4096);
+        const scratch = HintScratchLayout.compute(resolved_chunk, context_window, cfg.vocab_size);
+        const base_gpu_need = w_plan.gpu_weight_bytes + state_total + scratch.total_bytes;
+
+        var embed64k_rows: u32 = 0;
+        var embed64k_bytes: u64 = 0;
+        if (w_plan.has_mtp and slot_layout.mtp_attn_layers > 0) {
+            const rows: u32 = @min(cfg.vocab_size, LMH_DRAFT_ROWS);
+            const e64_b: u64 = align256(@as(u64, rows) * @as(u64, H) * 2);
+            if (eff_budget == 0 or base_gpu_need + e64_b <= eff_budget) {
+                embed64k_rows = rows;
+                embed64k_bytes = e64_b;
+            }
+        }
+
+        var lmh_draft_s4_rows: u32 = 0;
+        var lmh_draft_s4_q_bytes: u64 = 0;
+        var lmh_draft_s4_bytes: u64 = 0;
+        if (w_plan.has_mtp and slot_layout.mtp_attn_layers > 0 and cfg.hidden_size == H and
+            (w_plan.trunk_bits == 4 or w_plan.trunk_bits == 5 or w_plan.trunk_bits == 6 or w_plan.trunk_bits == 8))
+        {
+            const s4_rows: u32 = @min(cfg.vocab_size, LMH_DRAFT_ROWS);
+            const s4_q: u64 = align256(@as(u64, s4_rows) * @as(u64, H / 2));
+            const s4_s: u64 = align256(@as(u64, H / 256) * @as(u64, s4_rows) * 4);
+            const s4_tot: u64 = s4_q + s4_s;
+            if (eff_budget == 0 or base_gpu_need + embed64k_bytes + s4_tot <= eff_budget) {
+                lmh_draft_s4_rows = s4_rows;
+                lmh_draft_s4_q_bytes = s4_q;
+                lmh_draft_s4_bytes = s4_tot;
+            }
+        }
+
+        var ple_resident = false;
+        var ple_mem_bytes: u64 = w_plan.ple_cache_bytes;
+        if (w_plan.has_ple and w_plan.ple_resident_eligible and w_plan.ple_raw_bytes > 0) {
+            // On discrete GPUs (`gfx1201`), `PleResidentTable` lives in host RAM (`0 B` GPU VRAM, `.host_budget`),
+            // while on unified memory (`gfx1151`) it shares `eff_budget` with GPU allocations.
+            const fits_budget = (chip != .gfx1151) or (eff_budget == 0) or
+                (base_gpu_need + embed64k_bytes + lmh_draft_s4_bytes + w_plan.ple_raw_bytes <= eff_budget);
+            if (fits_budget) {
+                ple_resident = true;
+                ple_mem_bytes = w_plan.ple_raw_bytes;
+            }
+        }
+
+        var mem = try memory_plan.MemoryPlan.init(4096, chip == .gfx1151);
+        try mem.add(.weights, w_plan.gpu_weight_bytes + embed64k_bytes + lmh_draft_s4_bytes);
+        try mem.add(.slot_state, state_total);
+        try mem.add(.scratch, scratch.total_bytes);
+        try mem.add(.ple_cache, ple_mem_bytes);
+
+        return .{
+            .resolved_chunk = resolved_chunk,
+            .slot_layout = slot_layout,
+            .state_zero_off = state_zero_off,
+            .state_total = state_total,
+            .scratch = scratch,
+            .base_gpu_need = base_gpu_need,
+            .embed64k_rows = embed64k_rows,
+            .embed64k_bytes = embed64k_bytes,
+            .lmh_draft_s4_rows = lmh_draft_s4_rows,
+            .lmh_draft_s4_q_bytes = lmh_draft_s4_q_bytes,
+            .lmh_draft_s4_bytes = lmh_draft_s4_bytes,
+            .ple_resident = ple_resident,
+            .ple_mem_bytes = ple_mem_bytes,
+            .memory = mem,
+        };
+    }
+
+    pub fn checkBudgetFromPlan(
+        plan: HintExecBytePlan,
+        w_plan: rdna_hint_weights.HintPlanSummary,
+        chip: rdna_plan.TargetChip,
+        eff_budget: u64,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaHintExecutorError!void {
+        if (eff_budget > 0 and plan.base_gpu_need > eff_budget) {
+            model_weights.Refusal.setOpt(
+                refusal,
+                "HINT{d}-E{d} on {s} requires {d:.2} GiB GPU VRAM (weights={d:.2}, state={d:.2}, scratch={d:.2}) exceeding budget {d:.2} GiB",
+                .{
+                    w_plan.trunk_bits,
+                    w_plan.expert_bits,
+                    @tagName(chip),
+                    @as(f64, @floatFromInt(plan.base_gpu_need)) / (1024.0 * 1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(w_plan.gpu_weight_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(plan.state_total)) / (1024.0 * 1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(plan.scratch.total_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(eff_budget)) / (1024.0 * 1024.0 * 1024.0),
+                },
+            );
+            return error.MemoryBudgetExceeded;
+        }
+    }
+
+    /// Single-owner effective VRAM budget shared by `planLoadBytes` (`cLoadBytes`) and `init` (`open`):
+    /// uses the explicit `requested_budget` when non-zero, otherwise falls back to `dev_vram` (0 = unlimited).
+    pub fn effectiveBudget(dev_vram: u64, requested_budget: u64) u64 {
+        return ple_storage.MemoryLimit.of(requested_budget, dev_vram).bytes;
+    }
+
+    /// Single-owner load-bytes planner used by `vtable.cLoadBytes` on Linux RDNA HINT2–8 packs
+    /// (shares `effectiveBudget` + `computeExecBytePlan` with `init` so both agree byte-for-byte
+    /// including optional MTP caches under `--memory-budget-mb`).
+    pub fn planLoadBytes(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk_opt: ?u32,
+        max_concurrent: u32,
+        memory_budget: u64,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaHintExecutorError!u64 {
+        if (!rdna_plan.isSupportedGeometry(cfg)) return error.InvalidGeometry;
+        const dev_info: struct { chip: rdna_plan.TargetChip, vram: u64 } = blk: {
+            var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch break :blk .{ .chip = .gfx1201, .vram = 0 };
+            defer ctx.deinit();
+            var arch_buf: [64]u8 = @splat(0);
+            const arch = RdnaArch.fromArchName(ctx.dev.archName(&arch_buf)) orelse break :blk .{ .chip = .gfx1201, .vram = 0 };
+            const vram = ctx.dev.recommendedWorkingSetBytes() catch 0;
+            break :blk .{ .chip = arch.toTargetChip(), .vram = vram };
+        };
+        const ple_cache_mb = ple_cache_mb_opt orelse (if (dev_info.chip == .gfx1151) @as(u32, 2048) else ple_storage.DEFAULT_PLE_CACHE_MB);
+        const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
+        const eff_budget = effectiveBudget(dev_info.vram, memory_budget);
+        const plan = try computeExecBytePlan(dev_info.chip, cfg, w_plan, context_window, prefill_chunk_opt, max_concurrent, eff_budget);
+        return plan.memory.loadBytes();
+    }
+
+    pub fn init(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_ngram_in: ?ple_hash.NgramHash,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk_opt: ?u32,
+        max_concurrent: u32,
+        memory_budget: u64,
+        suppress_mask: ?[]const bool,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaHintExecutorError!RdnaHintExecutor {
+        if (!rdna_plan.isSupportedGeometry(cfg)) return error.InvalidGeometry;
+        if (!served_rdna_hsaco.enabled) return error.HsacoBundleMissing;
+
+        var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch return error.RdnaHsaUnavailable;
+        errdefer ctx.deinit();
+
+        var arch_buf: [64]u8 = @splat(0);
+        const arch = RdnaArch.fromArchName(ctx.dev.archName(&arch_buf)) orelse return error.UnsupportedTargetChip;
+        const chip = arch.toTargetChip();
+        const ple_cache_mb = ple_cache_mb_opt orelse (if (chip == .gfx1151) @as(u32, 2048) else ple_storage.DEFAULT_PLE_CACHE_MB);
+
+        // 1. Single-owner byte plan + dynamic VRAM budget check BEFORE any GPU allocation.
+        const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
+        const dev_vram = ctx.dev.recommendedWorkingSetBytes() catch 0;
+        const eff_budget = effectiveBudget(dev_vram, memory_budget);
+
+        const exec_plan = try computeExecBytePlan(chip, cfg, w_plan, context_window, prefill_chunk_opt, max_concurrent, eff_budget);
+        try checkBudgetFromPlan(exec_plan, w_plan, chip, eff_budget, refusal);
+
+        const resolved_chunk = exec_plan.resolved_chunk;
+        const slot_layout = exec_plan.slot_layout;
+        const state_zero_off = exec_plan.state_zero_off;
+        const state_total = exec_plan.state_total;
+        const scratch = exec_plan.scratch;
+
+        // 2. Load weights + shared PLE disk table + apply checkpoint PLE hash overrides.
+        var ple_nh = ple_ngram_in;
+        var weights = try rdna_hint_weights.loadWeights(
+            allocator,
+            &ctx,
+            model_dir,
+            cfg,
+            ple_cache_mb,
+            exec_plan.ple_resident,
+            eff_budget,
+            if (ple_nh != null) &ple_nh.? else null,
+            refusal,
+        );
+        errdefer weights.deinit();
+
+        var state_arena = ctx.createArena(@intCast(state_total)) catch |err| {
+            std.log.err("rdna_hint: state_arena alloc ({d} B) failed: {s}", .{ state_total, @errorName(err) });
+            return err;
+        };
+        errdefer state_arena.deinit();
+        var scratch_arena = ctx.createArena(@intCast(scratch.total_bytes)) catch |err| {
+            std.log.err("rdna_hint: scratch_arena alloc ({d} B) failed: {s}", .{ scratch.total_bytes, @errorName(err) });
+            return err;
+        };
+        errdefer scratch_arena.deinit();
+
+        // Optional 256 MiB GPU 64K BF16 embed cache for 1-CB chained 3-step MTP drafting!
+        var embed64k_arena: ?qs.Arena = null;
+        var embed64k_rows: u32 = 0;
+        errdefer if (embed64k_arena) |*a| a.deinit();
+        if (exec_plan.embed64k_bytes > 0 and weights.mtp != null) {
+            if (ctx.createArena(@intCast(exec_plan.embed64k_bytes))) |a_ok| {
+                var a = a_ok;
+                if (a.buf.copyFromHost(
+                    ctx.queue,
+                    0,
+                    std.mem.sliceAsBytes(weights.embed_bf16_host[0 .. @as(usize, exec_plan.embed64k_rows) * H]),
+                )) |_| {
+                    embed64k_arena = a;
+                    embed64k_rows = exec_plan.embed64k_rows;
+                } else |err| {
+                    std.log.warn("rdna_hint: embed64k copy failed ({s}); falling back to host gather", .{@errorName(err)});
+                    a.deinit();
+                }
+            } else |err| {
+                std.log.warn("rdna_hint: embed64k alloc ({d} B) skipped ({s}); falling back to host gather", .{ exec_plan.embed64k_bytes, @errorName(err) });
+            }
+        }
+
+        // Zero permanent 4 KiB tail zero-row in state_arena.
+        var zero_row: [4096]u8 = @splat(0);
+        try state_arena.buf.copyFromHost(ctx.queue, state_zero_off, &zero_row);
+
+        // 3. Compile embedded HSACO pipelines for target chip.
+        const hsaco: []const u8 = switch (arch) {
+            .gfx1151 => served_rdna_hsaco.gfx1151_hsaco,
+            .gfx1201 => served_rdna_hsaco.gfx1201_hsaco,
+        };
+        if (hsaco.len == 0) return error.HsacoBundleMissing;
+
+        const c = struct {
+            fn f(dev: qs.Device, bin: []const u8, name: [:0]const u8) qs.Error!qs.Pipeline {
+                return dev.compileKernel(.hsaco, bin, name, .fast);
+            }
+        }.f;
+
+        const tb = weights.trunk_bits;
+        const eb = weights.expert_bits;
+        const p_dense_gemv_q8 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8KernelName(tb));
+        const p_dense_gemv_q8_m1 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8M1KernelName(tb));
+        const p_dense_gemv_q8_k64 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8K64KernelName(tb));
+        const p_dense_gemv_q8_r4 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8R4KernelName(tb));
+        const p_hc_up_mix_wmma = try c(ctx.dev, hsaco, try hint_policy.hcUpMixWmmaKernelName(tb));
+        const p_hc_up_mix_rn_wmma = try c(ctx.dev, hsaco, try hint_policy.hcUpMixRnWmmaKernelName(tb));
+        const p_hc_up_mix_q8_m1 = try c(ctx.dev, hsaco, try hint_policy.hcUpMixQ8M1KernelName(tb));
+        const p_hc_up_mix_q8_m4 = try c(ctx.dev, hsaco, try hint_policy.hcUpMixQ8M4KernelName(tb));
+        const p_hc_up_mix_q8 = try c(ctx.dev, hsaco, try hint_policy.hcUpMixQ8KernelName(tb));
+        const p_dense_wmma_64 = try c(ctx.dev, hsaco, try hint_policy.denseWmma64KernelName(tb));
+        const p_dense_wmma_128 = try c(ctx.dev, hsaco, try hint_policy.denseWmma128KernelName(tb));
+        const p_dense_wmma_n256_k128 = try c(ctx.dev, hsaco, try hint_policy.denseWmmaN256K128KernelName(tb));
+        const p_dense_wmma_b4_m128_k256: ?qs.Pipeline = if (tb == 4)
+            try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b4_i8_m128_k256")
+        else
+            null;
+        const p_lmhead_argmax = try c(ctx.dev, hsaco, try hint_policy.lmheadArgmaxKernelName(tb));
+        const p_lmhead_argmax_reduce = try c(ctx.dev, hsaco, "qs_rdna_hint_lmhead_argmax_reduce");
+        const p_moe_dec_gu_q8_k64 = try c(ctx.dev, hsaco, try hint_policy.moeDecGuQ8K64KernelName(eb));
+        const p_moe_dec_gu_dedup_q8_k32 = try c(ctx.dev, hsaco, try hint_policy.moeDecGuDedupQ8K32KernelName(eb));
+        const p_moe_dec_gu_dedup_q8_r4 = try c(ctx.dev, hsaco, try hint_policy.moeDecGuDedupQ8R4KernelName(eb));
+        const p_moe_dec_dn_q8_w1 = try c(ctx.dev, hsaco, try hint_policy.moeDecDnQ8W1KernelName(eb));
+        const p_moe_dec_dn_dedup_q8_k32 = try c(ctx.dev, hsaco, try hint_policy.moeDecDnDedupQ8K32KernelName(eb));
+        const p_pack_lmh_s4 = try c(ctx.dev, hsaco, try hint_policy.packLmhS4KernelName(tb));
+        const p_lmh_draft_s4_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_lmh_draft_s4_m1");
+        const p_lmh_draft_s4_argmax_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_lmh_draft_s4_argmax_m1");
+        const p_moe_dedup = try c(ctx.dev, hsaco, "qs_fusion_moe_dedup_u32");
+        const p_moe_tiles = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_tiles");
+        const p_moe_wmma_gu_16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu16KernelName(eb));
+        const p_moe_wmma_dn_16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn16KernelName(eb));
+        const p_moe_wmma_gu_32 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu32KernelName(eb));
+        const p_moe_wmma_dn_32 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn32KernelName(eb));
+        const p_moe_wmma_gu_64_n128 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu64N128KernelName(eb));
+        const p_moe_wmma_dn_64_n128 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn64N128KernelName(eb));
+        const p_moe_wmma_dn_64_n128_y16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn64N128Y16KernelName(eb));
+        const p_moe_combine_f16 = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_combine_f16");
+        const p_pf_moe_group_c2048: ?qs.Pipeline = if (arch == .gfx1151)
+            try c(ctx.dev, hsaco, "pf_moe_group")
+        else
+            null;
+        const p_qsa_attn_pf = try c(ctx.dev, hsaco, if (arch == .gfx1151) "k_qsa_attn_pf_i8_kv16" else "k_qsa_attn_pf_kv16");
+        const p_gemv_bf16_fast = try c(ctx.dev, hsaco, if (arch == .gfx1151) "k_gemv_bf16_b4_fast" else "k_gemv_bf16_b8_fast");
+        const p_gemv_bf16_b8_fast = try c(ctx.dev, hsaco, "k_gemv_bf16_b8_fast");
+        const p_router_dedup_b8 = try c(ctx.dev, hsaco, "k_router_dedup_b8");
+
+        // 4. Initialize slots & host staging buffers.
+        const slots = try allocator.alloc(SlotState, max_concurrent);
+        errdefer allocator.free(slots);
+        for (slots, 0..) |*sl, i| {
+            const base: u64 = @as(u64, @intCast(i)) * slot_layout.total_bytes;
+            var o = base;
+            sl.* = .{};
+            sl.kv_base_off = o;
+            o += slot_layout.kv_bytes;
+            sl.qsa_ik_base_off = o;
+            o += slot_layout.qsa_ik_bytes;
+            sl.qsa_idx_base_off = o;
+            o += slot_layout.qsa_idx_bytes;
+            sl.gdn_state_base_off = o;
+            o += slot_layout.gdn_state_bytes;
+            sl.gdn_ckpt_base_off = o;
+            o += slot_layout.gdn_ckpt_bytes;
+            sl.conv_state_base_off = o;
+            o += slot_layout.conv_bytes;
+            sl.conv_ckpt_base_off = o;
+            o += slot_layout.conv_ckpt_bytes;
+            sl.ple_state_base_off = o;
+            o += slot_layout.ple_bytes;
+            sl.ple_ckpt_base_off = o;
+            o += slot_layout.ple_ckpt_bytes;
+            o += slot_layout.dflash2_bytes;
+            sl.mtp_h_off = o;
+            sl.mtp_h_tmp_off = o + @as(u64, HC_DIM) * 4;
+            sl.mtp_h_verify_off = o + 2 * @as(u64, HC_DIM) * 4;
+        }
+
+        const emb_stage_buf = try allocator.alloc(f32, @as(usize, @max(resolved_chunk, 8)) * H);
+        errdefer allocator.free(emb_stage_buf);
+        const ple_bf16_buf = try allocator.alloc(u16, @as(usize, @max(resolved_chunk, 8)) * H);
+        errdefer allocator.free(ple_bf16_buf);
+        const ple_f32_buf = try allocator.alloc(f32, @as(usize, @max(resolved_chunk, 8)) * H);
+        errdefer allocator.free(ple_f32_buf);
+        const logits_buf = try allocator.alloc(f32, 8 * @as(usize, cfg.vocab_size));
+        errdefer allocator.free(logits_buf);
+        const samp_host_buf = try allocator.alloc(u32, 8 * SAMP_TOPK * 2);
+        errdefer allocator.free(samp_host_buf);
+
+        var lmh_draft_s4_arena: ?qs.Arena = null;
+        var lmh_draft_s4_s_off: u64 = 0;
+        var lmh_draft_s4_rows: u32 = 0;
+        errdefer if (lmh_draft_s4_arena) |*a| a.deinit();
+        if (exec_plan.lmh_draft_s4_bytes > 0 and weights.mtp != null and weights.lm_head.k == H) {
+            const s4_rows = exec_plan.lmh_draft_s4_rows;
+            const s4_q_bytes = exec_plan.lmh_draft_s4_q_bytes;
+            const s4_total = exec_plan.lmh_draft_s4_bytes;
+            if (ctx.createArena(@intCast(s4_total))) |a_ok| {
+                var a = a_ok;
+                errdefer a.deinit();
+                const val_pack = try validateHintContract(@max(weights.arena.buf.len, s4_total));
+                const pack_ticket = val_pack.ticket();
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(pack_ticket, p_pack_lmh_s4);
+                    const pp: QsRdnaHintLmhS4Params = .{ .N = s4_rows, .K = H, .src_n = weights.lm_head.n };
+                    if (tb == 8) {
+                        try enc.setBuffer(weights.arena.buf.raw, weights.lm_head.w_off, 0);
+                        try enc.setBuffer(weights.arena.buf.raw, weights.lm_head.s_off, 1);
+                        try enc.setBuffer(a.buf.raw, 0, 2);
+                        try enc.setBuffer(a.buf.raw, s4_q_bytes, 3);
+                        try enc.setValue(QsRdnaHintLmhS4Params, &pp, 4);
+                    } else {
+                        try enc.setBuffer(weights.arena.buf.raw, weights.lm_head.w_off, 0);
+                        try enc.setBuffer(weights.arena.buf.raw, weights.lm_head.m_off, 1);
+                        try enc.setBuffer(weights.arena.buf.raw, weights.lm_head.s_off, 2);
+                        try enc.setBuffer(a.buf.raw, 0, 3);
+                        try enc.setBuffer(a.buf.raw, s4_q_bytes, 4);
+                        try enc.setValue(QsRdnaHintLmhS4Params, &pp, 5);
+                    }
+                    try enc.launchThreadgroups(pack_ticket, .{ s4_rows, 1, 1 }, .{ 128, 1, 1 });
+                    enc.end();
+                }
+                _ = try cb.commitAndWait();
+                lmh_draft_s4_arena = a;
+                lmh_draft_s4_s_off = s4_q_bytes;
+                lmh_draft_s4_rows = s4_rows;
+            } else |err| {
+                std.log.warn("rdna_hint: lmh_draft_s4 alloc ({d} B) skipped ({s}); using trunk lm_head", .{ s4_total, @errorName(err) });
+            }
+        }
+
+        // Actual memory plan matches `exec_plan.memory` byte-for-byte whenever optional MTP caches succeed.
+        var mem = exec_plan.memory;
+        if ((embed64k_arena == null and exec_plan.embed64k_bytes > 0) or
+            (lmh_draft_s4_arena == null and exec_plan.lmh_draft_s4_bytes > 0))
+        {
+            mem = try memory_plan.MemoryPlan.init(4096, arch == .gfx1151);
+            try mem.add(.weights, weights.gpu_bytes +
+                (if (embed64k_arena) |a| a.buf.len else 0) +
+                (if (lmh_draft_s4_arena) |a| a.buf.len else 0));
+            try mem.add(.slot_state, state_total);
+            try mem.add(.scratch, scratch.total_bytes);
+            try mem.add(.ple_cache, exec_plan.ple_mem_bytes);
+        }
+
+        var exec: RdnaHintExecutor = .{
+            .allocator = allocator,
+            .ctx = ctx,
+            .arch = arch,
+            .cfg = cfg,
+            .weights = weights,
+            .state_arena = state_arena,
+            .scratch_arena = scratch_arena,
+            .embed64k_arena = embed64k_arena,
+            .embed64k_rows = embed64k_rows,
+            .lmh_draft_s4_arena = lmh_draft_s4_arena,
+            .lmh_draft_s4_s_off = lmh_draft_s4_s_off,
+            .lmh_draft_s4_rows = lmh_draft_s4_rows,
+            .slot_layout = slot_layout,
+            .scratch = scratch,
+            .state_zero_row_off = state_zero_off,
+            .context_window = context_window,
+            .prefill_chunk = resolved_chunk,
+            .slots = slots,
+            .ple_ngram = ple_nh,
+            .suppress_mask = suppress_mask,
+            .memory = mem,
+            .p_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_fwht256_quant_i8_w4"),
+            .p_swiglu_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_swiglu_fwht256_quant_i8_w4"),
+            .p_swiglu_fwht_q8_w1 = try c(ctx.dev, hsaco, "qs_fmt_hint_swiglu_fwht256_quant_i8_w1"),
+            .p_scalesilu_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_scale_silu_fwht256_quant_i8"),
+            .p_gdn_norm_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_gdn_norm_gate_fwht256_q8"),
+            .p_hc_comb_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_f32"),
+            .p_hc_comb_inj_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_inj_f32"),
+            .p_hc_comb_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_fwht256_q8"),
+            .p_hc_comb_fwht_inj_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8"),
+            .p_hc_comb_moe16_fwht_inj_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8"),
+            .p_hc_comb_moe16_inj_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_moe16_norm_inj_f32"),
+            .p_hc_up_mix_wmma = p_hc_up_mix_wmma,
+            .p_hc_up_mix_rn_wmma = p_hc_up_mix_rn_wmma,
+            .p_hc_up_mix_q8_m1 = p_hc_up_mix_q8_m1,
+            .p_hc_up_mix_q8_m4 = p_hc_up_mix_q8_m4,
+            .p_hc_up_mix_q8 = p_hc_up_mix_q8,
+            .p_dense_gemv_q8 = p_dense_gemv_q8,
+            .p_dense_gemv_q8_m1 = p_dense_gemv_q8_m1,
+            .p_dense_gemv_q8_k64 = p_dense_gemv_q8_k64,
+            .p_dense_gemv_q8_r4 = p_dense_gemv_q8_r4,
+            .p_dense_wmma_64 = p_dense_wmma_64,
+            .p_dense_wmma_128 = p_dense_wmma_128,
+            .p_dense_wmma_n256_k128 = p_dense_wmma_n256_k128,
+            .p_dense_wmma_b4_m128_k256 = p_dense_wmma_b4_m128_k256,
+            .p_lmhead_argmax = p_lmhead_argmax,
+            .p_lmhead_argmax_reduce = p_lmhead_argmax_reduce,
+            .p_moe_dec_gu_q8_k64 = p_moe_dec_gu_q8_k64,
+            .p_moe_dec_gu_dedup_q8_k32 = p_moe_dec_gu_dedup_q8_k32,
+            .p_moe_dec_gu_dedup_q8_r4 = p_moe_dec_gu_dedup_q8_r4,
+            .p_moe_dec_dn_q8_w1 = p_moe_dec_dn_q8_w1,
+            .p_moe_dec_dn_dedup_q8_k32 = p_moe_dec_dn_dedup_q8_k32,
+            .p_pack_lmh_s4 = p_pack_lmh_s4,
+            .p_lmh_draft_s4_m1 = p_lmh_draft_s4_m1,
+            .p_lmh_draft_s4_argmax_m1 = p_lmh_draft_s4_argmax_m1,
+            .p_moe_dedup = p_moe_dedup,
+            .p_moe_tiles = p_moe_tiles,
+            .p_moe_wmma_gu_16 = p_moe_wmma_gu_16,
+            .p_moe_wmma_dn_16 = p_moe_wmma_dn_16,
+            .p_moe_wmma_gu_32 = p_moe_wmma_gu_32,
+            .p_moe_wmma_dn_32 = p_moe_wmma_dn_32,
+            .p_moe_wmma_gu_64_n128 = p_moe_wmma_gu_64_n128,
+            .p_moe_wmma_dn_64_n128 = p_moe_wmma_dn_64_n128,
+            .p_moe_wmma_dn_64_n128_y16 = p_moe_wmma_dn_64_n128_y16,
+            .p_moe_combine_f16 = p_moe_combine_f16,
+            .p_pf_moe_group_c2048 = p_pf_moe_group_c2048,
+            .p_moe_group_any = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_group_any"),
+            .p_mtp_eh_add = try c(ctx.dev, hsaco, "qs_fmt_hint_mtp_eh_add_f32"),
+            .p_embed_bf16_idx = try c(ctx.dev, hsaco, "qs_fmt_hint_embed_bf16_idx_f32"),
+            .p_inject_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_inject_f32"),
+            .p_gemm_f32_tall = try c(ctx.dev, hsaco, "qs_fmt_hint_gemm_f32_tall"),
+            .p_gemm_bf16_tall = try c(ctx.dev, hsaco, "qs_fmt_hint_gemm_bf16_tall"),
+            .p_router_bf16_m4 = try c(ctx.dev, hsaco, "qs_fmt_hint_router_bf16_m4"),
+            .p_gemv_bf16_fast = p_gemv_bf16_fast,
+            .p_gemv_bf16_b8_fast = p_gemv_bf16_b8_fast,
+            .p_router_dedup_b8 = p_router_dedup_b8,
+            .p_mtp_dense_gemv_q8 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_f32"),
+            .p_mtp_dense_gemv_q8_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_m1"),
+            .p_mtp_dense_gemv_q8_k64 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_k64"),
+            .p_mtp_dense_gemv_q8_r4 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_r4"),
+            .p_mtp_dense_wmma_64 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8"),
+            .p_mtp_dense_wmma_128 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_t128"),
+            .p_mtp_dense_wmma_n256_k128 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_n256_k128"),
+            .p_mtp_hc_up_mix_wmma = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_b8_i8"),
+            .p_mtp_hc_up_mix_rn_wmma = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_rn_b8_i8"),
+            .p_mtp_hc_up_mix_q8_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_m1"),
+            .p_mtp_hc_up_mix_q8_m4 = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_m4"),
+            .p_mtp_hc_up_mix_q8 = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_f32"),
+            .p_mtp_moe_dec_gu_q8_k64 = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_gu_q8_b8_k64"),
+            .p_mtp_moe_dec_dn_q8_w1 = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_dn_q8_b8_w1"),
+            .p_init_hc = try c(ctx.dev, hsaco, "qs_fusion_init_hc_f32"),
+            .p_hc_norm = try c(ctx.dev, hsaco, "qs_fusion_hc_norm_q8_f32"),
+            .p_rmsnorm = try c(ctx.dev, hsaco, "qs_fusion_rmsnorm_q8_f32"),
+            .p_conv4_silu = try c(ctx.dev, hsaco, "qs_fusion_conv4_silu_f32"),
+            .p_pf_conv_c = try c(ctx.dev, hsaco, "pf_conv_c"),
+            .p_ple_gate = try c(ctx.dev, hsaco, "qs_fusion_ple_gate_f32"),
+            .p_ple_conv_add = try c(ctx.dev, hsaco, "qs_fusion_ple_conv_add_f32"),
+            .p_pf_ple_conv = try c(ctx.dev, hsaco, "pf_misc_ple_conv"),
+            .p_qsa_qk_rope = try c(ctx.dev, hsaco, "k_qsa_qk_rope_kv16"),
+            .p_qsa_iprep = try c(ctx.dev, hsaco, "qs_fusion_qsa_iprep_f32"),
+            .p_qsa_pool = try c(ctx.dev, hsaco, "qs_fusion_qsa_pool_f16"),
+            .p_qsa_score = try c(ctx.dev, hsaco, "k_qsa_score"),
+            .p_qsa_topk = try c(ctx.dev, hsaco, "k_qsa_topk"),
+            .p_qsa_attn_dec = try c(ctx.dev, hsaco, "k_qsa_attn_kv16"),
+            .p_qsa_combine = try c(ctx.dev, hsaco, "k_qsa_combine"),
+            .p_qsa_attn_pf = p_qsa_attn_pf,
+            .p_gdn_scan = try c(ctx.dev, hsaco, "pf_gdn_scan_hf"),
+            .p_gdn_cb_hf = try c(ctx.dev, hsaco, "k_delta128_cb_hf"),
+            .p_gdn_b4_hf = try c(ctx.dev, hsaco, "k_delta128_b4_fast_hf"),
+            .p_moe_router = try c(ctx.dev, hsaco, "qs_fusion_moe_router_f32"),
+            .p_moe_group = try c(ctx.dev, hsaco, "qs_fusion_pf_gemm_moe_group_u32"),
+            .p_moe_combine = try c(ctx.dev, hsaco, "pf_gemm_moe_combine"),
+            .p_pf_router = try c(ctx.dev, hsaco, if (arch == .gfx1151) "pf_gemm_bf16_router_c2048" else "pf_gemm_bf16_router_c512"),
+            .p_gemv_bf16 = try c(ctx.dev, hsaco, "qs_fusion_gemv_bf16_f32"),
+            .p_gemv_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_gemm_f32_f32"),
+            .p_rowdot = try c(ctx.dev, hsaco, "qs_fusion_rowdot_f32"),
+            .p_copy_strided = try c(ctx.dev, hsaco, "qs_fusion_copy_strided_f32"),
+            .p_samp_topk = try c(ctx.dev, hsaco, "k_qsa_samp_topk"),
+            .p_argmax = try c(ctx.dev, hsaco, "qs_fus__llm_greedy_argmax_f32"),
+            .emb_stage_buf = emb_stage_buf,
+            .ple_bf16_buf = ple_bf16_buf,
+            .ple_f32_buf = ple_f32_buf,
+            .logits_buf = logits_buf,
+            .samp_host_buf = samp_host_buf,
+        };
+        const tag = std.fmt.bufPrint(&exec.startup_tag_buf, "rdna-hint{d}-e{d}-{s}", .{ tb, eb, arch.chipTag() }) catch "rdna-hint";
+        exec.startup_tag_len = tag.len;
+
+        // Zero slot 0 state cleanly on open.
+        for (0..max_concurrent) |si| try exec.resetSlot(@intCast(si));
+        return exec;
+    }
+
+    pub fn deinit(self: *RdnaHintExecutor) void {
+        self.p_fwht_q8.deinit();
+        self.p_swiglu_fwht_q8.deinit();
+        self.p_swiglu_fwht_q8_w1.deinit();
+        self.p_scalesilu_fwht_q8.deinit();
+        self.p_gdn_norm_fwht_q8.deinit();
+        self.p_hc_comb_f32.deinit();
+        self.p_hc_comb_inj_f32.deinit();
+        self.p_hc_comb_fwht_q8.deinit();
+        self.p_hc_comb_fwht_inj_q8.deinit();
+        self.p_hc_comb_moe16_fwht_inj_q8.deinit();
+        self.p_hc_comb_moe16_inj_f32.deinit();
+        self.p_hc_up_mix_wmma.deinit();
+        self.p_hc_up_mix_rn_wmma.deinit();
+        self.p_hc_up_mix_q8_m1.deinit();
+        self.p_hc_up_mix_q8_m4.deinit();
+        self.p_hc_up_mix_q8.deinit();
+        self.p_dense_gemv_q8.deinit();
+        self.p_dense_gemv_q8_m1.deinit();
+        self.p_dense_gemv_q8_k64.deinit();
+        self.p_dense_gemv_q8_r4.deinit();
+        self.p_dense_wmma_64.deinit();
+        self.p_dense_wmma_128.deinit();
+        self.p_dense_wmma_n256_k128.deinit();
+        if (self.p_dense_wmma_b4_m128_k256) |*p| p.deinit();
+        self.p_lmhead_argmax.deinit();
+        self.p_lmhead_argmax_reduce.deinit();
+        self.p_moe_dec_gu_q8_k64.deinit();
+        self.p_moe_dec_gu_dedup_q8_k32.deinit();
+        self.p_moe_dec_gu_dedup_q8_r4.deinit();
+        self.p_moe_dec_dn_q8_w1.deinit();
+        self.p_moe_dec_dn_dedup_q8_k32.deinit();
+        self.p_pack_lmh_s4.deinit();
+        self.p_lmh_draft_s4_m1.deinit();
+        self.p_lmh_draft_s4_argmax_m1.deinit();
+        self.p_moe_dedup.deinit();
+        self.p_moe_tiles.deinit();
+        self.p_moe_wmma_gu_16.deinit();
+        self.p_moe_wmma_dn_16.deinit();
+        self.p_moe_wmma_gu_32.deinit();
+        self.p_moe_wmma_dn_32.deinit();
+        self.p_moe_wmma_gu_64_n128.deinit();
+        self.p_moe_wmma_dn_64_n128.deinit();
+        self.p_moe_wmma_dn_64_n128_y16.deinit();
+        self.p_moe_combine_f16.deinit();
+        if (self.p_pf_moe_group_c2048) |*p| p.deinit();
+        self.p_moe_group_any.deinit();
+        self.p_mtp_eh_add.deinit();
+        self.p_embed_bf16_idx.deinit();
+        self.p_inject_f32.deinit();
+        self.p_gemm_f32_tall.deinit();
+        self.p_gemm_bf16_tall.deinit();
+        self.p_router_bf16_m4.deinit();
+        self.p_gemv_bf16_fast.deinit();
+        self.p_gemv_bf16_b8_fast.deinit();
+        self.p_router_dedup_b8.deinit();
+        self.p_mtp_dense_gemv_q8.deinit();
+        self.p_mtp_dense_gemv_q8_m1.deinit();
+        self.p_mtp_dense_gemv_q8_k64.deinit();
+        self.p_mtp_dense_gemv_q8_r4.deinit();
+        self.p_mtp_dense_wmma_64.deinit();
+        self.p_mtp_dense_wmma_128.deinit();
+        self.p_mtp_dense_wmma_n256_k128.deinit();
+        self.p_mtp_hc_up_mix_wmma.deinit();
+        self.p_mtp_hc_up_mix_rn_wmma.deinit();
+        self.p_mtp_hc_up_mix_q8_m1.deinit();
+        self.p_mtp_hc_up_mix_q8_m4.deinit();
+        self.p_mtp_hc_up_mix_q8.deinit();
+        self.p_mtp_moe_dec_gu_q8_k64.deinit();
+        self.p_mtp_moe_dec_dn_q8_w1.deinit();
+        self.p_init_hc.deinit();
+        self.p_hc_norm.deinit();
+        self.p_rmsnorm.deinit();
+        self.p_conv4_silu.deinit();
+        self.p_pf_conv_c.deinit();
+        self.p_ple_gate.deinit();
+        self.p_ple_conv_add.deinit();
+        self.p_pf_ple_conv.deinit();
+        self.p_qsa_qk_rope.deinit();
+        self.p_qsa_iprep.deinit();
+        self.p_qsa_pool.deinit();
+        self.p_qsa_score.deinit();
+        self.p_qsa_topk.deinit();
+        self.p_qsa_attn_dec.deinit();
+        self.p_qsa_combine.deinit();
+        self.p_qsa_attn_pf.deinit();
+        self.p_gdn_scan.deinit();
+        self.p_gdn_cb_hf.deinit();
+        self.p_gdn_b4_hf.deinit();
+        self.p_moe_router.deinit();
+        self.p_moe_group.deinit();
+        self.p_moe_combine.deinit();
+        self.p_pf_router.deinit();
+        self.p_gemv_bf16.deinit();
+        self.p_gemv_f32.deinit();
+        self.p_rowdot.deinit();
+        self.p_copy_strided.deinit();
+        self.p_samp_topk.deinit();
+        self.p_argmax.deinit();
+        self.allocator.free(self.samp_host_buf);
+        self.allocator.free(self.logits_buf);
+        self.allocator.free(self.ple_f32_buf);
+        self.allocator.free(self.ple_bf16_buf);
+        self.allocator.free(self.emb_stage_buf);
+        self.allocator.free(self.slots);
+        if (self.lmh_draft_s4_arena) |*a| a.deinit();
+        if (self.embed64k_arena) |*a| a.deinit();
+        self.scratch_arena.deinit();
+        self.state_arena.deinit();
+        self.weights.deinit();
+        self.ctx.deinit();
+    }
+
+    pub fn startupTag(self: *const RdnaHintExecutor) []const u8 {
+        return self.startup_tag_buf[0..self.startup_tag_len];
+    }
+
+    pub fn maxDraftTokens(self: *const RdnaHintExecutor) u32 {
+        return if (self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0) MTP_MAX_DRAFT_TOKENS else 0;
+    }
+
+    pub fn activeDrafterKind(self: *const RdnaHintExecutor) ?spec_decode.DrafterKind {
+        return if (self.maxDraftTokens() > 0) .mtp else null;
+    }
+
+    pub fn maxDraftAt(self: *const RdnaHintExecutor, kv_pos: u32) u32 {
+        const cap = self.maxDraftTokens();
+        if (cap == 0 or kv_pos >= self.context_window) return 0;
+        const rem = self.context_window - kv_pos;
+        return @min(cap, rem -| 1);
+    }
+
+    pub fn setSlotMtpObserveEnabled(self: *RdnaHintExecutor, slot: u32, enabled: bool) void {
+        if (slot < self.slots.len) self.slots[slot].mtp_observe_enabled = enabled;
+    }
+
+    pub fn getMtpRoundLadder(self: *const RdnaHintExecutor) ?spec_decode.quickdraft.RoundLadder {
+        return self.round_ladder;
+    }
+
+    fn gdnRingSlotOff(self: *const RdnaHintExecutor, sl: SlotState, gdn_idx: u32, ring_idx: u32) u64 {
+        const one_gdn = self.slot_layout.one_gdn_state_bytes;
+        if (ring_idx == 0) return sl.gdn_state_base_off + @as(u64, gdn_idx) * one_gdn;
+        const ck_slots: u64 = self.slot_layout.gdn_ring_slots - 1;
+        return sl.gdn_ckpt_base_off + (@as(u64, gdn_idx) * ck_slots + @as(u64, ring_idx - 1)) * one_gdn;
+    }
+
+    pub fn logitsRow(self: *const RdnaHintExecutor, row: usize) ?[]const f32 {
+        const vocab: usize = self.cfg.vocab_size;
+        if (row >= 8) return null;
+        return self.logits_buf[row * vocab ..][0..vocab];
+    }
+
+    pub fn resetSlot(self: *RdnaHintExecutor, slot: u32) RdnaHintExecutorError!void {
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot];
+        sl.pos = 0;
+        sl.active = false;
+        sl.verify_len = 0;
+        sl.verify_base_pos = 0;
+        sl.gdn_ring_idx = 0;
+        sl.mtp_h_valid = false;
+        sl.mtp_h_pos = 0;
+        sl.ple_prev_tokens = .{ self.cfg.ngram_eos, self.cfg.ngram_eos };
+
+        // GPU zero GDN + conv + PLE live state using permanent 4 KiB zero row via copy_strided.
+        const val = try validateHintContract(self.state_arena.buf.len);
+        const ticket = val.ticket();
+        var cb = try self.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        const regions = [_]struct { off: u64, bytes: u64 }{
+            .{ .off = sl.gdn_state_base_off, .bytes = self.slot_layout.gdn_state_bytes },
+            .{ .off = sl.conv_state_base_off, .bytes = self.slot_layout.conv_bytes },
+            .{ .off = sl.ple_state_base_off, .bytes = self.slot_layout.ple_bytes },
+        };
+        for (regions) |reg| {
+            if (reg.bytes == 0) continue;
+            const n_rows: u32 = @intCast(reg.bytes / 4096);
+            if (n_rows == 0) continue;
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_copy_strided);
+            try enc.setBuffer(self.state_arena.buf.raw, reg.off, 0);
+            try enc.setBuffer(self.state_arena.buf.raw, self.state_zero_row_off, 1);
+            const p: CopyStridedParams = .{ .B = n_rows, .cols = 1024, .src_stride = 0, .dst_stride = 1024 };
+            try enc.setValue(CopyStridedParams, &p, 2);
+            try enc.launchThreadgroups(ticket, .{ n_rows * 4, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+        }
+        _ = try cb.commitAndWait();
+    }
+
+    pub fn rewindSlot(self: *RdnaHintExecutor, slot: u32, new_len: u32) RdnaHintExecutorError!void {
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot];
+        if (new_len == sl.pos) return;
+        if (new_len == 0) return self.resetSlot(slot);
+        return error.RewindOutOfVerifyWindow;
+    }
+
+    fn uploadEmbeddings(self: *RdnaHintExecutor, slot: u32, tokens: []const u32) RdnaHintExecutorError!void {
+        const m = tokens.len;
+        for (tokens, 0..) |tok, i| {
+            self.weights.gatherEmbedRowF32(tok, self.emb_stage_buf[i * H ..][0..H]);
+        }
+        try self.scratch_arena.buf.copyFromHost(
+            self.ctx.queue,
+            self.scratch.emb_off,
+            std.mem.sliceAsBytes(self.emb_stage_buf[0 .. m * H]),
+        );
+
+        if (self.cfg.has_ple) {
+            if (self.weights.ple_resident) |*pr| {
+                const nh = &(self.ple_ngram orelse return error.MissingPleTable);
+                var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(self.cfg.ngram_eos);
+                prev_ctx[0] = self.slots[slot].ple_prev_tokens[0];
+                prev_ctx[1] = self.slots[slot].ple_prev_tokens[1];
+                try pr.gatherLinearF32(nh, prev_ctx, tokens, self.ple_f32_buf[0 .. m * H]);
+                try self.scratch_arena.buf.copyFromHost(
+                    self.ctx.queue,
+                    self.scratch.ple_emb_off,
+                    std.mem.sliceAsBytes(self.ple_f32_buf[0 .. m * H]),
+                );
+            } else if (self.weights.ple_disk) |pd| {
+                const nh = &(self.ple_ngram orelse return error.MissingPleTable);
+                var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(self.cfg.ngram_eos);
+                prev_ctx[0] = self.slots[slot].ple_prev_tokens[0];
+                prev_ctx[1] = self.slots[slot].ple_prev_tokens[1];
+                try pd.gatherLinear(nh, prev_ctx, tokens, 128, self.ple_bf16_buf[0 .. m * H]);
+                for (self.ple_bf16_buf[0 .. m * H], self.ple_f32_buf[0 .. m * H]) |b16, *dst| {
+                    dst.* = @bitCast(@as(u32, b16) << 16);
+                }
+                try self.scratch_arena.buf.copyFromHost(
+                    self.ctx.queue,
+                    self.scratch.ple_emb_off,
+                    std.mem.sliceAsBytes(self.ple_f32_buf[0 .. m * H]),
+                );
+            }
+        }
+    }
+
+    fn encodeHintDenseExt(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        m: u32,
+        w: rdna_hint_weights.HintTensorRef,
+        y_off: u64,
+        y_stride: u32,
+        y_col_off: u32,
+        max_n_rows: ?u32,
+        use_wmma: bool,
+        concurrent: bool,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        const is_mtp_b8 = (w.bits == 8 and self.weights.trunk_bits != 8);
+        const eff_n: u32 = if (max_n_rows) |cap| @min(w.n, cap) else w.n;
+        var enc = if (concurrent) try cb.beginComputeConcurrent() else try cb.beginCompute();
+        if (use_wmma) {
+            const spec = try hint_policy.selectDenseWmma(self.arch.toTargetChip(), w.bits, m);
+            const pipe = switch (spec.variant) {
+                .tile_64x64 => if (is_mtp_b8) self.p_mtp_dense_wmma_64 else self.p_dense_wmma_64,
+                .tile_128x128 => if (is_mtp_b8) self.p_mtp_dense_wmma_128 else self.p_dense_wmma_128,
+                .tile_128x64_k256 => self.p_dense_wmma_b4_m128_k256 orelse return error.UnsupportedHintWidth,
+            };
+            try enc.bindPipeline(ticket, pipe);
+            try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_q_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_s_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.w_off, 2);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.m_off, 3);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.s_off, 4);
+            try enc.setBuffer(self.scratch_arena.buf.raw, y_off, 5);
+            const p: QsRdnaHintWmmaParams = .{ .M = m, .N = w.n, .K = w.k, .y_stride = y_stride, .y_col_off = y_col_off };
+            try enc.setValue(QsRdnaHintWmmaParams, &p, 6);
+            const gx: u32 = ((eff_n + spec.bn - 1) / spec.bn) * ((m + spec.bm - 1) / spec.bm);
+            try enc.launchThreadgroups(ticket, .{ gx, 1, 1 }, .{ spec.tg_x, 1, 1 });
+        } else if (eff_n <= 8192 and w.k >= 2048) {
+            try enc.bindPipeline(ticket, if (is_mtp_b8) self.p_mtp_dense_gemv_q8_k64 else self.p_dense_gemv_q8_k64);
+            try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_q_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_s_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.w_off, 2);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.m_off, 3);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.s_off, 4);
+            try enc.setBuffer(self.scratch_arena.buf.raw, y_off, 5);
+            const p: QsRdnaHintGemvParams = .{ .M = m, .N = w.n, .K = w.k, .x_stride = w.k, .y_stride = y_stride, .y_col_off = y_col_off };
+            try enc.setValue(QsRdnaHintGemvParams, &p, 6);
+            try enc.launchThreadgroups(ticket, .{ eff_n, 1, 1 }, .{ 64, 1, 1 });
+        } else if (m == 1) {
+            try enc.bindPipeline(ticket, if (is_mtp_b8) self.p_mtp_dense_gemv_q8_m1 else self.p_dense_gemv_q8_m1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_q_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_s_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.w_off, 2);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.m_off, 3);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.s_off, 4);
+            try enc.setBuffer(self.scratch_arena.buf.raw, y_off, 5);
+            const p: QsRdnaHintGemvParams = .{ .M = 1, .N = w.n, .K = w.k, .x_stride = w.k, .y_stride = y_stride, .y_col_off = y_col_off };
+            try enc.setValue(QsRdnaHintGemvParams, &p, 6);
+            try enc.launchThreadgroups(ticket, .{ (eff_n + 1) / 2, 1, 1 }, .{ 32, 1, 1 });
+        } else {
+            try enc.bindPipeline(ticket, if (is_mtp_b8) self.p_mtp_dense_gemv_q8 else self.p_dense_gemv_q8);
+            try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_q_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_s_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.w_off, 2);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.m_off, 3);
+            try enc.setBuffer(self.weights.arena.buf.raw, w.s_off, 4);
+            try enc.setBuffer(self.scratch_arena.buf.raw, y_off, 5);
+            const p: QsRdnaHintGemvParams = .{ .M = m, .N = w.n, .K = w.k, .x_stride = w.k, .y_stride = y_stride, .y_col_off = y_col_off };
+            try enc.setValue(QsRdnaHintGemvParams, &p, 6);
+            try enc.launchThreadgroups(ticket, .{ (eff_n + 7) / 8, 1, 1 }, .{ 128, 1, 1 });
+        }
+        enc.end();
+        dispatches.* += 1;
+    }
+
+    fn encodeHintDense(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        m: u32,
+        w: rdna_hint_weights.HintTensorRef,
+        y_off: u64,
+        y_stride: u32,
+        y_col_off: u32,
+        use_wmma: bool,
+        concurrent: bool,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        return self.encodeHintDenseExt(cb, ticket, m, w, y_off, y_stride, y_col_off, null, use_wmma, concurrent, dispatches);
+    }
+
+    fn encodeFwht(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        m: u32,
+        k: u32,
+        x_off: u64,
+        x_stride: u32,
+        quant_i8: bool,
+        concurrent: bool,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        _ = quant_i8;
+        var enc = if (concurrent) try cb.beginComputeConcurrent() else try cb.beginCompute();
+        const p: QsHintRotParams = .{ .M = m, .K = k, .x_row_stride = x_stride, .y_row_stride = k };
+        try enc.bindPipeline(ticket, self.p_fwht_q8);
+        try enc.setBuffer(self.scratch_arena.buf.raw, x_off, 0);
+        try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_q_off, 1);
+        try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_s_off, 2);
+        try enc.setValue(QsHintRotParams, &p, 3);
+        const n_blks: u32 = m * (k / 256);
+        try enc.launchThreadgroups(ticket, .{ (n_blks + 3) / 4, 1, 1 }, .{ 128, 1, 1 });
+        enc.end();
+        dispatches.* += 1;
+    }
+
+    fn encodeSwigluFwht(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        m_rows: u32,
+        k: u32,
+        x_off: u64,
+        x_stride: u32,
+        dst_q_off: u64,
+        dst_s_off: u64,
+        concurrent: bool,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        var enc = if (concurrent) try cb.beginComputeConcurrent() else try cb.beginCompute();
+        const p: QsHintRotParams = .{ .M = m_rows, .K = k, .x_row_stride = x_stride, .y_row_stride = k };
+        const n_blks: u32 = m_rows * (k / 256);
+        if (n_blks <= 128) {
+            try enc.bindPipeline(ticket, self.p_swiglu_fwht_q8_w1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, x_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, dst_q_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, dst_s_off, 2);
+            try enc.setValue(QsHintRotParams, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ n_blks, 1, 1 }, .{ 32, 1, 1 });
+        } else {
+            try enc.bindPipeline(ticket, self.p_swiglu_fwht_q8);
+            try enc.setBuffer(self.scratch_arena.buf.raw, x_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, dst_q_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, dst_s_off, 2);
+            try enc.setValue(QsHintRotParams, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ (n_blks + 3) / 4, 1, 1 }, .{ 128, 1, 1 });
+        }
+        enc.end();
+        dispatches.* += 1;
+    }
+
+    fn encodeGemvBf16Fast(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        b: u32,
+        m_out: u32,
+        k_in: u32,
+        y_off: u64,
+        w_bf16_off: u64,
+        x_off: u64,
+        y_stride_elems: u32,
+        x_stride_elems: u32,
+        concurrent: bool,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        const use_b4 = (b <= 4 and self.arch == .gfx1151);
+        const y_stride_b: u32 = if (self.arch == .gfx1151 and b == 1) 0 else y_stride_elems * 4;
+        const x_stride_b: u32 = if (self.arch == .gfx1151 and b == 1) 0 else x_stride_elems * 4;
+        var enc = if (concurrent) try cb.beginComputeConcurrent() else try cb.beginCompute();
+        try enc.bindPipeline(ticket, if (use_b4) self.p_gemv_bf16_fast else self.p_gemv_bf16_b8_fast);
+        try enc.setBuffer(self.scratch_arena.buf.raw, y_off, 0);
+        try enc.setBuffer(self.weights.arena.buf.raw, w_bf16_off, 1);
+        try enc.setBuffer(self.scratch_arena.buf.raw, x_off, 2);
+        try enc.setValue(u32, &m_out, 3);
+        try enc.setValue(u32, &k_in, 4);
+        try enc.setValue(u32, &y_stride_b, 5);
+        try enc.setValue(u32, &x_stride_b, 6);
+        try enc.launchThreadgroups(ticket, .{ m_out, 1, 1 }, .{ 128, 1, 1 });
+        enc.end();
+        dispatches.* += 1;
+    }
+
+    fn encodeHcPreMixFrom(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        m: u32,
+        hc: rdna_hint_weights.RdnaHintHcWeights,
+        res_hc_src_off: u64,
+        inj_dst_off: u64,
+        do_norm: bool,
+        xn_rot_ready: bool,
+        rstd_ready: bool,
+        with_inject: bool,
+        use_wmma: bool,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        const s = self.scratch;
+        const is_mtp_b8 = (hc.hc_up.bits == 8 and self.weights.trunk_bits != 8);
+        if (do_norm) {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_hc_norm);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, res_hc_src_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_norm_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.dummy_q8_off, 3);
+            const p: HcNormQ8Params = .{ .B = m, .dim = H, .write_q8 = 0, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(HcNormQ8Params, &p, 4);
+            try enc.launchThreadgroups(ticket, .{ m * HC_C, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        if (with_inject) {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_inject_f32);
+            try enc.setBuffer(self.scratch_arena.buf.raw, inj_dst_off, 0);
+            try enc.setBuffer(self.weights.arena.buf.raw, hc.inject_bf16_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 2);
+            const p: GemvBf16Params = .{ .B = m, .M = HC_C, .K = HC_DIM, .y_stride_elems = HC_C, .x_stride_elems = HC_DIM };
+            try enc.setValue(GemvBf16Params, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ m, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        // xn [m, 8192] -> FWHT (skipped when fused hc_comb_norm_fwht already wrote rot!) -> hc_dn [256, 8192]
+        if (!xn_rot_ready) {
+            try self.encodeFwht(cb, ticket, m, HC_DIM, s.xn_off, HC_DIM, use_wmma, with_inject, dispatches);
+        }
+        try self.encodeHintDense(cb, ticket, m, hc.hc_dn, s.hc_mid_off, 256, 0, use_wmma, with_inject and xn_rot_ready, dispatches);
+
+        // hc_mid [m, 256] -> silu(0.25*x) + FWHT + i8 quant -> fused hc_up_mix [8192, 256] -> cur_f32 [m, 2048]
+        // (ZERO hc_gate [m, 8192] DRAM write or read!)
+        {
+            var enc = try cb.beginCompute();
+            const p: QsHintRotParams = .{ .M = m, .K = 256, .x_row_stride = 256, .y_row_stride = 256 };
+            try enc.bindPipeline(ticket, self.p_scalesilu_fwht_q8);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.hc_mid_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 2);
+            try enc.setValue(QsHintRotParams, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ m, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginCompute();
+            const p: QsRdnaHintHcUpMixParams = .{ .M = m, .dim = H };
+            if (use_wmma and rstd_ready) {
+                try enc.bindPipeline(ticket, if (is_mtp_b8) self.p_mtp_hc_up_mix_rn_wmma else self.p_hc_up_mix_rn_wmma);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.w_off, 2);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.m_off, 3);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.s_off, 4);
+                try enc.setBuffer(self.scratch_arena.buf.raw, res_hc_src_off, 5);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 6);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.hc_rstd_off, 7);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_norm_off, 8);
+                try enc.setValue(QsRdnaHintHcUpMixParams, &p, 9);
+                const gx: u32 = ((m + 63) / 64) * (H / 64);
+                try enc.launchThreadgroups(ticket, .{ gx, 1, 1 }, .{ 128, 1, 1 });
+            } else if (use_wmma) {
+                try enc.bindPipeline(ticket, if (is_mtp_b8) self.p_mtp_hc_up_mix_wmma else self.p_hc_up_mix_wmma);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.w_off, 2);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.m_off, 3);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.s_off, 4);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 5);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 6);
+                try enc.setValue(QsRdnaHintHcUpMixParams, &p, 7);
+                const gx: u32 = ((m + 63) / 64) * (H / 64);
+                try enc.launchThreadgroups(ticket, .{ gx, 1, 1 }, .{ 128, 1, 1 });
+            } else if (m == 1) {
+                try enc.bindPipeline(ticket, if (is_mtp_b8) self.p_mtp_hc_up_mix_q8_m1 else self.p_hc_up_mix_q8_m1);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.w_off, 2);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.m_off, 3);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.s_off, 4);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 5);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 6);
+                try enc.setValue(QsRdnaHintHcUpMixParams, &p, 7);
+                try enc.launchThreadgroups(ticket, .{ H / 2, 1, 1 }, .{ 32, 1, 1 });
+            } else if (m <= 4) {
+                try enc.bindPipeline(ticket, if (is_mtp_b8) self.p_mtp_hc_up_mix_q8_m4 else self.p_hc_up_mix_q8_m4);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.w_off, 2);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.m_off, 3);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.s_off, 4);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 5);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 6);
+                try enc.setValue(QsRdnaHintHcUpMixParams, &p, 7);
+                try enc.launchThreadgroups(ticket, .{ H / 2, 1, 1 }, .{ 32, 1, 1 });
+            } else {
+                try enc.bindPipeline(ticket, if (is_mtp_b8) self.p_mtp_hc_up_mix_q8 else self.p_hc_up_mix_q8);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.w_off, 2);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.m_off, 3);
+                try enc.setBuffer(self.weights.arena.buf.raw, hc.hc_up.s_off, 4);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 5);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 6);
+                try enc.setValue(QsRdnaHintHcUpMixParams, &p, 7);
+                try enc.launchThreadgroups(ticket, .{ H / 8, 1, 1 }, .{ 128, 1, 1 });
+            }
+            enc.end();
+            dispatches.* += 1;
+        }
+        // Rotate cur_f32 [m, 2048] -> rot_q/rot_s (4-wave packed!)
+        try self.encodeFwht(cb, ticket, m, H, s.cur_f32_off, H, true, false, dispatches);
+    }
+
+    fn encodeHcPreMix(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        m: u32,
+        hc: rdna_hint_weights.RdnaHintHcWeights,
+        inj_dst_off: u64,
+        do_norm: bool,
+        xn_rot_ready: bool,
+        rstd_ready: bool,
+        with_inject: bool,
+        use_wmma: bool,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        return self.encodeHcPreMixFrom(cb, ticket, m, hc, self.scratch.res_hc_off, inj_dst_off, do_norm, xn_rot_ready, rstd_ready, with_inject, use_wmma, dispatches);
+    }
+
+    /// Populates built-in HINT8 MTP layer (`state_idx = full_attn_layers = 10`) KV + QSA IK/IP
+    /// caches for `m_p` positions `pos0 .. pos0 + m_p - 1` (KV-fill only: skips `q_proj`, attn,
+    /// `o_proj`, MoE, `final_hc`, `lm_head`). Preserves trunk `s.res_hc_off`, `s.lmhead_off`, `s.samp_out_off`.
+    fn encodeMtpPrefillPiece(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        slot: u32,
+        m_p: u32,
+        pos0: u32,
+        emb_src_off: u64,
+        h_in_state: bool,
+        h_src_off: u64,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        const mtp = self.weights.mtp orelse return;
+        if (m_p == 0 or self.slot_layout.mtp_attn_layers == 0) return;
+        const s = self.scratch;
+        const sl = self.slots[slot];
+        const chip = self.arch.toTargetChip();
+        const use_wmma_m = hint_policy.selectHintRegime(chip, .dense, 8, m_p) == .wmma_inline_i8;
+        const use_wmma_4m = hint_policy.selectHintRegime(chip, .dense, 8, m_p * 4) == .wmma_inline_i8;
+
+        // 1. RMSNorm emb ([m_p, 2048]) & h_in ([m_p, 8192]) concurrently.
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_rmsnorm);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, emb_src_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.pre_fc_norm_emb_f32_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.dummy_q8_off, 3);
+            const p: RmsNormQ8Params = .{ .B = m_p, .dim = H, .write_q8 = 0, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(RmsNormQ8Params, &p, 4);
+            try enc.launchThreadgroups(ticket, .{ m_p, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginComputeConcurrent();
+            try enc.bindPipeline(ticket, self.p_hc_norm);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 0);
+            try enc.setBuffer(if (h_in_state) self.state_arena.buf.raw else self.scratch_arena.buf.raw, h_src_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.pre_fc_norm_hid_f32_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.dummy_q8_off, 3);
+            const p: HcNormQ8Params = .{ .B = m_p, .dim = H, .write_q8 = 0, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(HcNormQ8Params, &p, 4);
+            try enc.launchThreadgroups(ticket, .{ m_p * HC_C, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+
+        // 2. fc_emb(fwht(en)) -> s.block_out_off [m_p, 2048]; fc_hid(fwht(hn)) -> s.qkv_conv_off [m_p*4, 2048]
+        try self.encodeFwht(cb, ticket, m_p, H, s.cur_f32_off, H, use_wmma_m, false, dispatches);
+        try self.encodeHintDense(cb, ticket, m_p, mtp.fc_emb, s.block_out_off, H, 0, use_wmma_m, false, dispatches);
+
+        try self.encodeFwht(cb, ticket, m_p * HC_C, H, s.xn_off, H, use_wmma_4m, false, dispatches);
+        try self.encodeHintDense(cb, ticket, m_p * HC_C, mtp.fc_hid, s.qkv_conv_off, H, 0, use_wmma_4m, false, dispatches);
+
+        // 3. res_hc_mtp = hp + ep -> s.ple_key_off [m_p, 8192] (preserves trunk s.res_hc_off!)
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_mtp_eh_add);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_key_off, 2);
+            const p: QsHintMtpEhAddParams = .{ .M = m_p, .dim = H };
+            try enc.setValue(QsHintMtpEhAddParams, &p, 3);
+            const total4 = m_p * HC_C * (H / 4);
+            try enc.launchThreadgroups(ticket, .{ (total4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+
+        // 4. mtp.layer.attn_hc pre-mix -> s.cur_f32_off + rot
+        try self.encodeHcPreMixFrom(cb, ticket, m_p, mtp.layer.attn_hc, s.ple_key_off, s.inject_off, true, false, false, false, use_wmma_m, dispatches);
+
+        // 5. K, V, Indexer QK only (skip Q!) -> KV16 + QSA IK/IP at state_idx = full_attn_layers (10)
+        try self.encodeHintDense(cb, ticket, m_p, mtp.layer.k_proj, s.qsa_k_off, 512, 0, use_wmma_m, false, dispatches);
+        try self.encodeHintDense(cb, ticket, m_p, mtp.layer.v_proj, s.qsa_v_off, 512, 0, use_wmma_m, true, dispatches);
+        try self.encodeHintDense(cb, ticket, m_p, mtp.layer.index_qk, s.qsa_iqk_off, 640, 0, use_wmma_m, true, dispatches);
+
+        const mtp_qsa_idx: u64 = self.slot_layout.full_attn_layers;
+        const one_kv_plane = self.slot_layout.one_kv_plane_bytes;
+        const kv_off = sl.kv_base_off + mtp_qsa_idx * (one_kv_plane * 2);
+        const ik_off = sl.qsa_ik_base_off + mtp_qsa_idx * self.slot_layout.one_qsa_ik_bytes;
+        const ip_off = sl.qsa_idx_base_off + mtp_qsa_idx * self.slot_layout.one_qsa_idx_bytes;
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_qsa_qk_rope);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_q_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_gate_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_k_off, 3);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_v_off, 4);
+            try enc.setBuffer(self.state_arena.buf.raw, kv_off, 5);
+            try enc.setBuffer(self.state_arena.buf.raw, kv_off + one_kv_plane, 6);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.q_norm_f32_off, 7);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.k_norm_f32_off, 8);
+            try enc.setValue(@TypeOf(pos0), &pos0, 9);
+            try enc.setValue(@TypeOf(m_p), &m_p, 10);
+            try enc.launchThreadgroups(ticket, .{ m_p * 18, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginComputeConcurrent();
+            try enc.bindPipeline(ticket, self.p_qsa_iprep);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_iqk_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_iq_off, 1);
+            try enc.setBuffer(self.state_arena.buf.raw, ik_off, 2);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.idx_q_norm_f32_off, 3);
+            const p: QsaIprepParams = .{ .B = m_p, .pos0 = pos0, .rope_theta = self.cfg.rope_theta, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(QsaIprepParams, &p, 4);
+            try enc.launchThreadgroups(ticket, .{ m_p * 5, 1, 1 }, .{ 128, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        const first_blk = pos0 / 4;
+        const last_full_blk = (pos0 + m_p) / 4;
+        if (last_full_blk > first_blk) {
+            const n_pool = last_full_blk - first_blk;
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_qsa_pool);
+            try enc.setBuffer(self.state_arena.buf.raw, ip_off, 0);
+            try enc.setBuffer(self.state_arena.buf.raw, ik_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.idx_k_norm_f32_off, 2);
+            const p: QsaPoolF16Params = .{ .first_block = first_blk, .n_blocks = n_pool, .rope_theta = self.cfg.rope_theta, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(QsaPoolF16Params, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ n_pool, 1, 1 }, .{ 128, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+    }
+
+    /// Single-token (`B=1`) built-in HINT8 MTP step at `pos`:
+    ///   - `do_lm_head == false`: KV-fill only (skips `q_proj`, attn, `o_proj`, MoE, `final_hc`, `lm_head`)
+    ///   - `do_lm_head == true`: full 1-layer MTP QSA+MoE -> saves `h_next` into `sl.mtp_h_tmp_off` ->
+    ///     `mtp.final_hc` + 64K draft `lm_head` (`trunk_bits`) + `qs_fus__llm_greedy_argmax_f32` -> `argmax_out_off`.
+    fn encodeMtpStep(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        slot: u32,
+        pos: u32,
+        h_in_off: u64,
+        emb_off: u64,
+        do_lm_head: bool,
+        argmax_out_off: u64,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        const mtp = self.weights.mtp orelse return error.InvalidRoute;
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        if (pos >= self.context_window) return error.InvalidTokenCount;
+
+        const s = self.scratch;
+        const sl = self.slots[slot];
+        const one_tok: u32 = 1;
+
+        // 1. RMSNorm emb ([1, 2048]) & h_in ([1, 8192]) concurrently.
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_rmsnorm);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, emb_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.pre_fc_norm_emb_f32_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.dummy_q8_off, 3);
+            const p: RmsNormQ8Params = .{ .B = 1, .dim = H, .write_q8 = 0, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(RmsNormQ8Params, &p, 4);
+            try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginComputeConcurrent();
+            try enc.bindPipeline(ticket, self.p_hc_norm);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 0);
+            try enc.setBuffer(self.state_arena.buf.raw, h_in_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.pre_fc_norm_hid_f32_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.dummy_q8_off, 3);
+            const p: HcNormQ8Params = .{ .B = 1, .dim = H, .write_q8 = 0, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(HcNormQ8Params, &p, 4);
+            try enc.launchThreadgroups(ticket, .{ HC_C, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+
+        // 2. fc_emb(fwht(en)) -> ep [1, 2048]; fc_hid(fwht(hn)) -> hp [4, 2048]
+        try self.encodeFwht(cb, ticket, 1, H, s.cur_f32_off, H, false, false, dispatches);
+        try self.encodeHintDense(cb, ticket, 1, mtp.fc_emb, s.block_out_off, H, 0, false, false, dispatches);
+
+        try self.encodeFwht(cb, ticket, HC_C, H, s.xn_off, H, false, false, dispatches);
+        try self.encodeHintDense(cb, ticket, HC_C, mtp.fc_hid, s.qkv_conv_off, H, 0, false, false, dispatches);
+
+        // 3. res_hc = hp + ep -> s.res_hc_off [1, 8192]
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_mtp_eh_add);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 2);
+            const p: QsHintMtpEhAddParams = .{ .M = 1, .dim = H };
+            try enc.setValue(QsHintMtpEhAddParams, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ (HC_DIM / 4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+
+        // 4. mtp.layer.attn_hc pre-mix
+        try self.encodeHcPreMix(cb, ticket, 1, mtp.layer.attn_hc, s.inject_off, true, false, false, do_lm_head, false, dispatches);
+
+        // 5. Q/K/V/Indexer QK (concurrent!)
+        if (do_lm_head) {
+            try self.encodeHintDense(cb, ticket, 1, mtp.layer.q_proj, s.qkvz_off, 8192, 0, false, false, dispatches);
+            try self.encodeHintDense(cb, ticket, 1, mtp.layer.k_proj, s.qsa_k_off, 512, 0, false, true, dispatches);
+        } else {
+            try self.encodeHintDense(cb, ticket, 1, mtp.layer.k_proj, s.qsa_k_off, 512, 0, false, false, dispatches);
+        }
+        try self.encodeHintDense(cb, ticket, 1, mtp.layer.v_proj, s.qsa_v_off, 512, 0, false, true, dispatches);
+        try self.encodeHintDense(cb, ticket, 1, mtp.layer.index_qk, s.qsa_iqk_off, 640, 0, false, true, dispatches);
+
+        const mtp_qsa_idx: u64 = self.slot_layout.full_attn_layers;
+        const one_kv_plane = self.slot_layout.one_kv_plane_bytes;
+        const kv_off = sl.kv_base_off + mtp_qsa_idx * (one_kv_plane * 2);
+        const ik_off = sl.qsa_ik_base_off + mtp_qsa_idx * self.slot_layout.one_qsa_ik_bytes;
+        const ip_off = sl.qsa_idx_base_off + mtp_qsa_idx * self.slot_layout.one_qsa_idx_bytes;
+
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_qsa_qk_rope);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_q_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_gate_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_k_off, 3);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_v_off, 4);
+            try enc.setBuffer(self.state_arena.buf.raw, kv_off, 5);
+            try enc.setBuffer(self.state_arena.buf.raw, kv_off + one_kv_plane, 6);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.q_norm_f32_off, 7);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.k_norm_f32_off, 8);
+            try enc.setValue(@TypeOf(pos), &pos, 9);
+            try enc.setValue(@TypeOf(one_tok), &one_tok, 10);
+            try enc.launchThreadgroups(ticket, .{ 18, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginComputeConcurrent();
+            try enc.bindPipeline(ticket, self.p_qsa_iprep);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_iqk_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_iq_off, 1);
+            try enc.setBuffer(self.state_arena.buf.raw, ik_off, 2);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.idx_q_norm_f32_off, 3);
+            const p: QsaIprepParams = .{ .B = 1, .pos0 = pos, .rope_theta = self.cfg.rope_theta, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(QsaIprepParams, &p, 4);
+            try enc.launchThreadgroups(ticket, .{ 5, 1, 1 }, .{ 128, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        const first_blk = pos / 4;
+        const last_full_blk = (pos + 1) / 4;
+        if (last_full_blk > first_blk) {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_qsa_pool);
+            try enc.setBuffer(self.state_arena.buf.raw, ip_off, 0);
+            try enc.setBuffer(self.state_arena.buf.raw, ik_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.idx_k_norm_f32_off, 2);
+            const p: QsaPoolF16Params = .{ .first_block = first_blk, .n_blocks = last_full_blk - first_blk, .rope_theta = self.cfg.rope_theta, .eps = self.cfg.rms_norm_eps };
+            try enc.setValue(QsaPoolF16Params, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ last_full_blk - first_blk, 1, 1 }, .{ 128, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+
+        if (!do_lm_head) return;
+
+        // 6. Sparse QSA Score/TopK + Attn + Combine + O-proj
+        const nv_grp: u32 = (pos + 1) / 4;
+        if (nv_grp > QSA_KEEP_BLOCKS) {
+            const score_grid_x = rdna_attn.qsaScoreGridX(self.arch.usesWave1Prefill(), 1, nv_grp) catch return error.InvalidShape;
+            {
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(ticket, self.p_qsa_score);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_iq_off, 0);
+                try enc.setBuffer(self.state_arena.buf.raw, ip_off, 1);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_scores_off, 2);
+                try enc.setValue(@TypeOf(pos), &pos, 3);
+                try enc.setValue(@TypeOf(one_tok), &one_tok, 4);
+                try enc.setValue(@TypeOf(s.score_stride), &s.score_stride, 5);
+                try enc.setValue(@TypeOf(nv_grp), &nv_grp, 6);
+                try enc.launchThreadgroups(ticket, .{ score_grid_x, 1, 1 }, .{ 128, 1, 1 });
+                enc.end();
+                dispatches.* += 1;
+            }
+            {
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(ticket, self.p_qsa_topk);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_scores_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_topk_off, 1);
+                try enc.setValue(@TypeOf(pos), &pos, 2);
+                try enc.setValue(@TypeOf(one_tok), &one_tok, 3);
+                try enc.setValue(@TypeOf(s.score_stride), &s.score_stride, 4);
+                try enc.setValue(@TypeOf(nv_grp), &nv_grp, 5);
+                try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+                enc.end();
+                dispatches.* += 1;
+            }
+        }
+        const scale: f32 = QSA_SCALE;
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_qsa_attn_dec);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_q_off, 0);
+            try enc.setBuffer(self.state_arena.buf.raw, kv_off, 1);
+            try enc.setBuffer(self.state_arena.buf.raw, kv_off + one_kv_plane, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_topk_off, 3);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_part_o_off, 4);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_part_ml_off, 5);
+            try enc.setValue(@TypeOf(pos), &pos, 6);
+            try enc.setValue(@TypeOf(one_tok), &one_tok, 7);
+            try enc.setValue(@TypeOf(scale), &scale, 8);
+            try enc.launchThreadgroups(ticket, .{ 2 * QSA_SPLIT_CHUNKS, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_qsa_combine);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_gate_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_part_o_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_part_ml_off, 3);
+            try enc.setValue(@TypeOf(pos), &pos, 4);
+            try enc.setValue(@TypeOf(one_tok), &one_tok, 5);
+            try enc.launchThreadgroups(ticket, .{ 16, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        try self.encodeFwht(cb, ticket, 1, 4096, s.qkv_conv_off, 4096, false, false, dispatches);
+        try self.encodeHintDense(cb, ticket, 1, mtp.layer.o_proj, s.block_out_off, H, 0, false, false, dispatches);
+
+        // 7. Fused HC Combine + MLP HC Norm + Next Inject Partials + FWHT (i8) -> MLP HC Pre-Mix
+        {
+            var enc = try cb.beginCompute();
+            const p: QsHintHcCombNormParams = .{
+                .B = 1,
+                .dim = H,
+                .inject_stride_elems = HC_C,
+                .shexp_gate_stride_elems = 4,
+                .has_shexp = 0,
+                .write_norm = 1,
+                .eps = self.cfg.rms_norm_eps,
+            };
+            try enc.bindPipeline(ticket, self.p_hc_comb_fwht_inj_q8);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.inject_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_out_off, 3);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 4);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.mlp_hc.hc_norm_off, 5);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 6);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 7);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 8);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.mlp_hc.inject_bf16_off, 9);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.inject_off_b, 10);
+            try enc.setValue(QsHintHcCombNormParams, &p, 11);
+            try enc.launchThreadgroups(ticket, .{ HC_C, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        try self.encodeHcPreMix(cb, ticket, 1, mtp.layer.mlp_hc, s.inject_off_b, false, true, false, false, false, dispatches);
+
+        // 8. Router + Shared Expert + Routed MoE (HINT8 W8A8 v_dot4_i32_iu8!)
+        try self.encodeGemvBf16Fast(cb, ticket, 1, MOE_E, H, s.moe_logits_off, mtp.layer.router_bf16_off, s.cur_f32_off, MOE_E, H, false, dispatches);
+        try self.encodeHintDense(cb, ticket, 1, mtp.layer.shexp_gate_proj, s.shexp_gu_off, 1024, 0, false, true, dispatches);
+        try self.encodeHintDense(cb, ticket, 1, mtp.layer.shexp_up_proj, s.shexp_gu_off, 1024, 512, false, true, dispatches);
+        {
+            var enc = try cb.beginComputeConcurrent();
+            try enc.bindPipeline(ticket, self.p_rowdot);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 1);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.shexp_gate_f32_off, 2);
+            const p: RowDotParams = .{ .B = 1, .K = H, .out_stride_elems = 4 };
+            try enc.setValue(RowDotParams, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_moe_router);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_logits_off, 2);
+            const p: MoeRouterParams = .{ .B = 1 };
+            try enc.setValue(MoeRouterParams, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_mtp_moe_dec_gu_q8_k64);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 2);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.exp_gu.w_off, 3);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.exp_gu.m_off, 4);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.exp_gu.s_off, 5);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_gu_off, 6);
+            const p: QsRdnaHintMoeDecParams = .{ .M = 1, .N = 1024, .K = H, .top_k = MOE_TOPK, .x_stride = H, .y_stride = 1024 };
+            try enc.setValue(QsRdnaHintMoeDecParams, &p, 7);
+            try enc.launchThreadgroups(ticket, .{ MOE_TOPK * 1024, 1, 1 }, .{ 64, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        try self.encodeSwigluFwht(cb, ticket, MOE_TOPK, MOE_INTER, s.moe_gu_off, 1024, s.moe_mid_rot_off, s.moe_mid_s_off, false, dispatches);
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_mtp_moe_dec_dn_q8_w1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_rot_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_s_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 3);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.exp_dn.w_off, 4);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.exp_dn.m_off, 5);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.layer.exp_dn.s_off, 6);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 7);
+            const p: QsRdnaHintMoeDecParams = .{ .M = 1, .N = H, .K = MOE_INTER, .top_k = MOE_TOPK, .x_stride = MOE_INTER, .y_stride = H };
+            try enc.setValue(QsRdnaHintMoeDecParams, &p, 8);
+            try enc.launchThreadgroups(ticket, .{ H / 2, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        try self.encodeSwigluFwht(cb, ticket, 1, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, dispatches);
+        try self.encodeHintDense(cb, ticket, 1, mtp.layer.shexp_down_proj, s.shexp_out_off, H, 0, false, false, dispatches);
+
+        // 9. Combine MoE + Shexp -> res_hc + final_hc_norm -> xn; save h_next -> sl.mtp_h_tmp_off
+        {
+            var enc = try cb.beginCompute();
+            const p: QsHintHcCombNormParams = .{
+                .B = 1,
+                .dim = H,
+                .inject_stride_elems = 16,
+                .shexp_gate_stride_elems = 4,
+                .has_shexp = 1,
+                .write_norm = 1,
+                .eps = self.cfg.rms_norm_eps,
+            };
+            try enc.bindPipeline(ticket, self.p_hc_comb_inj_f32);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.inject_off_b, 2);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_out_off, 3);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 4);
+            try enc.setBuffer(self.weights.arena.buf.raw, mtp.final_hc_norm_off, 5);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 6);
+            try enc.setValue(QsHintHcCombNormParams, &p, 7);
+            try enc.launchThreadgroups(ticket, .{ HC_C, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_copy_strided);
+            try enc.setBuffer(self.state_arena.buf.raw, sl.mtp_h_tmp_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 1);
+            const p: CopyStridedParams = .{ .B = 1, .cols = HC_DIM, .src_stride = HC_DIM, .dst_stride = HC_DIM };
+            try enc.setValue(CopyStridedParams, &p, 2);
+            try enc.launchThreadgroups(ticket, .{ HC_DIM / 256, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+
+        // 10. MTP Final HC + Fused 64K Draft-Only S4 LM Head + GPU Argmax!
+        const mtp_final_hc: rdna_hint_weights.RdnaHintHcWeights = .{
+            .hc_norm_off = mtp.final_hc_norm_off,
+            .hc_dn = mtp.final_hc_dn,
+            .hc_up = mtp.final_hc_up,
+            .inject_bf16_off = 0,
+        };
+        try self.encodeHcPreMix(cb, ticket, 1, mtp_final_hc, s.inject_off, false, false, false, false, false, dispatches);
+        const draft_rows: u32 = @min(self.cfg.vocab_size, LMH_DRAFT_ROWS);
+        if (self.lmh_draft_s4_arena) |s4a| {
+            const n_parts: u32 = (self.lmh_draft_s4_rows + 31) / 32;
+            const part_idx_off = s.lmhead_off + align256(@as(u64, n_parts) * 4);
+            const p_am: QsRdnaHintLmhArgmaxParams = .{ .M = 1, .N = self.lmh_draft_s4_rows, .K = H, .n_parts = n_parts };
+            {
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(ticket, self.p_lmh_draft_s4_argmax_m1);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                try enc.setBuffer(s4a.buf.raw, 0, 2);
+                try enc.setBuffer(s4a.buf.raw, self.lmh_draft_s4_s_off, 3);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.lmhead_off, 4);
+                try enc.setBuffer(self.scratch_arena.buf.raw, part_idx_off, 5);
+                try enc.setValue(QsRdnaHintLmhArgmaxParams, &p_am, 6);
+                try enc.launchThreadgroups(ticket, .{ n_parts, 1, 1 }, .{ 128, 1, 1 });
+                enc.end();
+                dispatches.* += 1;
+            }
+            {
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(ticket, self.p_lmhead_argmax_reduce);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.lmhead_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, part_idx_off, 1);
+                try enc.setBuffer(self.scratch_arena.buf.raw, argmax_out_off, 2);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.argmax_val_off, 3);
+                try enc.setValue(QsRdnaHintLmhArgmaxParams, &p_am, 4);
+                try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                dispatches.* += 1;
+            }
+        } else {
+            try self.encodeHintDenseExt(cb, ticket, 1, self.weights.lm_head, s.lmhead_off, draft_rows, 0, draft_rows, false, false, dispatches);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_argmax);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.lmhead_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, argmax_out_off, 1);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.argmax_val_off, 2);
+            const p: QsArgmaxParams = .{ .B = 1, .V = draft_rows };
+            try enc.setValue(QsArgmaxParams, &p, 3);
+            try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+    }
+
+
+    fn runForwardChunk(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        m: u32,
+        pos0: u32,
+        lm_rows: u32, // 0 = no lm_head, 1 = last token only, m = all tokens (<= 8)
+        run_samp_topk: bool,
+        is_verify: bool,
+        run_argmax: bool,
+        logits_dst_row: usize,
+        defer_mtp_prefill: bool,
+    ) RdnaHintExecutorError!void {
+        const s = self.scratch;
+        const sl = &self.slots[slot];
+        const chip = self.arch.toTargetChip();
+        const use_dense_wmma = hint_policy.selectHintRegime(chip, .dense, self.weights.trunk_bits, m) == .wmma_inline_i8;
+        const use_moe_wmma = hint_policy.selectHintRegime(chip, .moe, self.weights.expert_bits, m) == .wmma_inline_i8;
+
+        const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
+        const ticket = val.ticket();
+        var cb = try self.ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var dispatches: u32 = 0;
+
+        // 0a. MTP boundary carry (`pos0 > 0`, pair `(sl.mtp_h_off [pos0-1], emb[0] [pos0])`)
+        //     BEFORE `init_hc` overwrites `res_hc_off`.
+        if (!is_verify and self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0 and
+            sl.mtp_observe_enabled and pos0 > 0 and sl.mtp_h_valid and sl.mtp_h_pos == pos0 - 1)
+        {
+            try self.encodeMtpPrefillPiece(&cb, ticket, slot, 1, pos0 - 1, s.emb_off, true, sl.mtp_h_off, &dispatches);
+        }
+
+        // 0b. Broadcast emb [m, 2048] -> res_hc [m, 4, 2048]
+        {
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_init_hc);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+            try enc.setBuffer(self.scratch_arena.buf.raw, s.emb_off, 1);
+            const p: InitHcParams = .{ .B = m, .dim = H };
+            try enc.setValue(InitHcParams, &p, 2);
+            try enc.launchThreadgroups(ticket, .{ (m * H + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches += 1;
+        }
+
+        const one_kv_plane = self.slot_layout.one_kv_plane_bytes;
+        const one_kv_layer = one_kv_plane * 2;
+        const one_qsa_ik = self.slot_layout.one_qsa_ik_bytes;
+        const one_qsa_ip = self.slot_layout.one_qsa_idx_bytes;
+        const one_conv_state = self.slot_layout.one_conv_state_bytes;
+        const one_ple_state = self.slot_layout.one_ple_state_bytes;
+
+        var gdn_idx: u32 = 0;
+        var qsa_idx: u32 = 0;
+        var ple_idx: u32 = 0;
+        var hc_norm_ready = false;
+        var xn_rot_ready = false;
+        var hc_rstd_ready = false;
+        var inj_ping: u1 = 0;
+        var inj_stride: u32 = 4;
+        var inj_ready = false;
+
+        for (self.weights.layers, 0..) |layer, li| {
+            // Optional PLE injection BEFORE layer attn_hc
+            if (layer.has_ple and self.cfg.has_ple) {
+                try self.encodeFwht(&cb, ticket, m, H, s.ple_emb_off, H, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(&cb, ticket, m, layer.ple_key, s.ple_key_off, HC_DIM, 0, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(&cb, ticket, m, layer.ple_val, s.ple_val_off, H, 0, use_dense_wmma, true, &dispatches);
+
+                // Norm key & query
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_hc_norm);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_key_off, 1);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_norm_key_f32_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.dummy_q8_off, 3);
+                    const p: HcNormQ8Params = .{ .B = m, .dim = H, .write_q8 = 0, .eps = self.cfg.rms_norm_eps };
+                    try enc.setValue(HcNormQ8Params, &p, 4);
+                    try enc.launchThreadgroups(ticket, .{ m * HC_C, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                {
+                    var enc = try cb.beginComputeConcurrent();
+                    try enc.bindPipeline(ticket, self.p_hc_norm);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_query_n_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 1);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_norm_query_f32_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.dummy_q8_off, 3);
+                    const p: HcNormQ8Params = .{ .B = m, .dim = H, .write_q8 = 0, .eps = self.cfg.rms_norm_eps };
+                    try enc.setValue(HcNormQ8Params, &p, 4);
+                    try enc.launchThreadgroups(ticket, .{ m * HC_C, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                // PLE Gate
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_ple_gate);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_query_n_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_val_off, 3);
+                    const p: PleGateParams = .{ .B = m, .dim = H };
+                    try enc.setValue(PleGateParams, &p, 4);
+                    try enc.launchThreadgroups(ticket, .{ m * HC_C, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                // PLE Norm Conv
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_hc_norm);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off, 1);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_norm_conv_f32_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.dummy_q8_off, 3);
+                    const p: HcNormQ8Params = .{ .B = m, .dim = H, .write_q8 = 0, .eps = self.cfg.rms_norm_eps };
+                    try enc.setValue(HcNormQ8Params, &p, 4);
+                    try enc.launchThreadgroups(ticket, .{ m * HC_C, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                // PLE Conv1d + SiLU + Residual Add into res_hc
+                // Prefill (m > 8): lifted 2-dispatch `pf_misc_ple_conv` (~20x faster than 256x serial loop!)
+                const ple_st_off = sl.ple_state_base_off + @as(u64, ple_idx) * one_ple_state;
+                if (m > 8) {
+                    const mode0: u32 = 0;
+                    const mode1: u32 = 1;
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_pf_ple_conv);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off, 2);
+                        try enc.setBuffer(self.state_arena.buf.raw, ple_st_off, 3);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_conv1d_f16_off, 4);
+                        try enc.setValue(@TypeOf(m), &m, 5);
+                        try enc.setValue(@TypeOf(mode0), &mode0, 6);
+                        try enc.launchThreadgroups(ticket, .{ m * 8, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_pf_ple_conv);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off, 2);
+                        try enc.setBuffer(self.state_arena.buf.raw, ple_st_off, 3);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_conv1d_f16_off, 4);
+                        try enc.setValue(@TypeOf(m), &m, 5);
+                        try enc.setValue(@TypeOf(mode1), &mode1, 6);
+                        try enc.launchThreadgroups(ticket, .{ 8, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                } else {
+                    const ple_ck1_off = sl.ple_ckpt_base_off + @as(u64, ple_idx) * 9 * one_ple_state + one_ple_state;
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_ple_conv_add);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_gated_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ple_normed_off, 2);
+                    try enc.setBuffer(self.state_arena.buf.raw, ple_st_off, 3);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.ple_conv1d_f16_off, 4);
+                    try enc.setBuffer(self.state_arena.buf.raw, if (is_verify) ple_ck1_off else ple_st_off, 5);
+                    const p: PleConvAddParams = .{ .B = m, .channels = HC_DIM, .write_checkpoints = if (is_verify) 1 else 0, ._pad = 0 };
+                    try enc.setValue(PleConvAddParams, &p, 6);
+                    try enc.launchThreadgroups(ticket, .{ HC_DIM / 256, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                hc_norm_ready = false; // res_hc modified in-place
+                xn_rot_ready = false;
+                hc_rstd_ready = false;
+                inj_ready = false;
+                inj_stride = 4;
+                ple_idx += 1;
+            }
+
+            // A. Attention / GDN Hyper-Connection Pre-Mix
+            const attn_inj_off = if (inj_ping == 0) s.inject_off else s.inject_off_b;
+            try self.encodeHcPreMix(&cb, ticket, m, layer.attn_hc, attn_inj_off, !hc_norm_ready, xn_rot_ready, hc_rstd_ready, !inj_ready, use_dense_wmma, &dispatches);
+            if (!inj_ready) inj_stride = 4;
+
+            // B. Sequence Mixer (QSA or GDN)
+            if (layer.is_full_attn) {
+                const kv_off = sl.kv_base_off + @as(u64, qsa_idx) * one_kv_layer;
+                const ik_off = sl.qsa_ik_base_off + @as(u64, qsa_idx) * one_qsa_ik;
+                const ip_off = sl.qsa_idx_base_off + @as(u64, qsa_idx) * one_qsa_ip;
+
+                // Q, K, V, Indexer QK all read current rotated `cur` and write disjoint buffers -> overlap!
+                try self.encodeHintDense(&cb, ticket, m, layer.q_proj, s.qkvz_off, 8192, 0, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(&cb, ticket, m, layer.k_proj, s.qsa_k_off, 512, 0, use_dense_wmma, true, &dispatches);
+                try self.encodeHintDense(&cb, ticket, m, layer.v_proj, s.qsa_v_off, 512, 0, use_dense_wmma, true, &dispatches);
+                try self.encodeHintDense(&cb, ticket, m, layer.index_qk, s.qsa_iqk_off, 640, 0, use_dense_wmma, true, &dispatches);
+
+                // QK-norm + RoPE + F16 KV write
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_qsa_qk_rope);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_q_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_gate_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_k_off, 3);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_v_off, 4);
+                    try enc.setBuffer(self.state_arena.buf.raw, kv_off, 5);
+                    try enc.setBuffer(self.state_arena.buf.raw, kv_off + one_kv_plane, 6);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.q_norm_f32_off, 7);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.k_norm_f32_off, 8);
+                    try enc.setValue(@TypeOf(pos0), &pos0, 9);
+                    try enc.setValue(@TypeOf(m), &m, 10);
+                    try enc.launchThreadgroups(ticket, .{ m * 18, 1, 1 }, .{ 32, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+
+                // QSA Indexer iprep + pool + score + topk (iprep overlaps with qsa_qk_rope!)
+                // ABI (`qs_fusion_rdna_qwen4_aux.qk.hpp`): 0=iqk_in, 1=iq_out, 2=ik_cache, 3=q_norm, 4=p
+                {
+                    var enc = try cb.beginComputeConcurrent();
+                    try enc.bindPipeline(ticket, self.p_qsa_iprep);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_iqk_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_iq_off, 1);
+                    try enc.setBuffer(self.state_arena.buf.raw, ik_off, 2);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.idx_q_norm_f32_off, 3);
+                    const p: QsaIprepParams = .{ .B = m, .pos0 = pos0, .rope_theta = self.cfg.rope_theta, .eps = self.cfg.rms_norm_eps };
+                    try enc.setValue(QsaIprepParams, &p, 4);
+                    try enc.launchThreadgroups(ticket, .{ m * 5, 1, 1 }, .{ 128, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                const end_pos = pos0 + m;
+                const first_blk = pos0 / 4;
+                const last_full_blk = end_pos / 4;
+                if (last_full_blk > first_blk) {
+                    const n_pool = last_full_blk - first_blk;
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_qsa_pool);
+                    try enc.setBuffer(self.state_arena.buf.raw, ip_off, 0);
+                    try enc.setBuffer(self.state_arena.buf.raw, ik_off, 1);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.idx_k_norm_f32_off, 2);
+                    const p: QsaPoolF16Params = .{ .first_block = first_blk, .n_blocks = n_pool, .rope_theta = self.cfg.rope_theta, .eps = self.cfg.rms_norm_eps };
+                    try enc.setValue(QsaPoolF16Params, &p, 3);
+                    try enc.launchThreadgroups(ticket, .{ n_pool, 1, 1 }, .{ 128, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                // QSA sparse indexer score + topk in <= 512-row groups (matches `k_qsa_score` 64-subgroup
+                // batched prologue max `QSA_SCORE_BATCHED_MAX_ROWS = 512` on `gfx1151` for chunk=2048).
+                var g0: u32 = 0;
+                while (g0 < m) : (g0 += 512) {
+                    const nr: u32 = @min(@as(u32, 512), m - g0);
+                    const gp: u32 = pos0 + g0;
+                    const nv_grp: u32 = (gp + nr) / 4;
+                    if (nv_grp <= QSA_KEEP_BLOCKS) continue;
+                    const score_grid_x = rdna_attn.qsaScoreGridX(self.arch.usesWave1Prefill(), nr, nv_grp) catch return error.InvalidShape;
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_qsa_score);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_iq_off + @as(u64, g0) * 512 * 4, 0);
+                        try enc.setBuffer(self.state_arena.buf.raw, ip_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_scores_off, 2);
+                        try enc.setValue(@TypeOf(gp), &gp, 3);
+                        try enc.setValue(@TypeOf(nr), &nr, 4);
+                        try enc.setValue(@TypeOf(s.score_stride), &s.score_stride, 5);
+                        try enc.setValue(@TypeOf(nv_grp), &nv_grp, 6);
+                        try enc.launchThreadgroups(ticket, .{ score_grid_x, 1, 1 }, .{ 128, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_qsa_topk);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_scores_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_topk_off + @as(u64, g0) * 1024 * 4, 1);
+                        try enc.setValue(@TypeOf(gp), &gp, 2);
+                        try enc.setValue(@TypeOf(nr), &nr, 3);
+                        try enc.setValue(@TypeOf(s.score_stride), &s.score_stride, 4);
+                        try enc.setValue(@TypeOf(nv_grp), &nv_grp, 5);
+                        try enc.launchThreadgroups(ticket, .{ nr, 1, 1 }, .{ 1024, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                }
+
+                // QSA Attention (decode/verify vs prefill)
+                const scale: f32 = QSA_SCALE;
+                if (m <= 8) {
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_qsa_attn_dec);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_q_off, 0);
+                        try enc.setBuffer(self.state_arena.buf.raw, kv_off, 1);
+                        try enc.setBuffer(self.state_arena.buf.raw, kv_off + one_kv_plane, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_topk_off, 3);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_part_o_off, 4);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_part_ml_off, 5);
+                        try enc.setValue(@TypeOf(pos0), &pos0, 6);
+                        try enc.setValue(@TypeOf(m), &m, 7);
+                        try enc.setValue(@TypeOf(scale), &scale, 8);
+                        try enc.launchThreadgroups(ticket, .{ m * 2 * QSA_SPLIT_CHUNKS, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_qsa_combine);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_gate_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_part_o_off, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_part_ml_off, 3);
+                        try enc.setValue(@TypeOf(pos0), &pos0, 4);
+                        try enc.setValue(@TypeOf(m), &m, 5);
+                        try enc.launchThreadgroups(ticket, .{ m * 16, 1, 1 }, .{ 32, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                } else {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_qsa_attn_pf);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_q_off, 1);
+                    try enc.setBuffer(self.state_arena.buf.raw, kv_off, 2);
+                    try enc.setBuffer(self.state_arena.buf.raw, kv_off + one_kv_plane, 3);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_gate_off, 4);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qsa_topk_off, 5);
+                    try enc.setValue(@TypeOf(pos0), &pos0, 6);
+                    try enc.setValue(@TypeOf(m), &m, 7);
+                    try enc.setValue(@TypeOf(scale), &scale, 8);
+                    if (self.arch == .gfx1151) {
+                        const zero_u32: u32 = 0;
+                        try enc.setValue(@TypeOf(zero_u32), &zero_u32, 9);
+                        try enc.launchThreadgroups(ticket, .{ ((m + 1) / 2) * 2, 1, 1 }, .{ 128, 1, 1 });
+                    } else {
+                        try enc.launchThreadgroups(ticket, .{ m * 2, 1, 1 }, .{ 256, 1, 1 });
+                    }
+                    enc.end();
+                    dispatches += 1;
+                }
+
+                // O-proj: attn_out [m, 4096] -> FWHT -> o_proj [2048, 4096] -> block_out [m, 2048]
+                try self.encodeFwht(&cb, ticket, m, 4096, s.qkv_conv_off, 4096, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(&cb, ticket, m, layer.o_proj, s.block_out_off, H, 0, use_dense_wmma, false, &dispatches);
+                qsa_idx += 1;
+            } else {
+                const gdn_st_off = self.gdnRingSlotOff(sl.*, gdn_idx, sl.gdn_ring_idx);
+                const conv_st_off = sl.conv_state_base_off + @as(u64, gdn_idx) * one_conv_state;
+
+                // GDN in_proj_qkv + in_proj_ba write disjoint outputs -> overlap!
+                // For prefill (`m > 8`), defer `in_proj_z` to overlap concurrently with `pf_gdn_scan_hf`
+                // (`pf_gdn_scan_hf` does NOT read `z` or write `rot_q`/`rot_s` — 100% disjoint -> hides ~380ms!).
+                try self.encodeHintDense(&cb, ticket, m, layer.in_proj_qkv, s.qkvz_off, GDN_QKVZ_ELEMS, 0, use_dense_wmma, false, &dispatches);
+                if (m <= 8) {
+                    try self.encodeHintDense(&cb, ticket, m, layer.in_proj_z, s.qkvz_off, GDN_QKVZ_ELEMS, 8192, use_dense_wmma, true, &dispatches);
+                }
+
+                // GDN in_proj_ba ([64, 2048] native BF16!) on unrotated cur_f32 [m, 2048] (overlaps with qkv & z!)
+                // Prefill (m > 8): 32x32 tiled BF16 GEMM; Decode/Verify (m <= 8): lifted `k_gemv_bf16_b{4,8}_fast`!
+                if (m > 8) {
+                    var enc = try cb.beginComputeConcurrent();
+                    const p: GemvBf16Params = .{ .B = m, .M = 64, .K = H, .y_stride_elems = 64, .x_stride_elems = H };
+                    try enc.bindPipeline(ticket, self.p_gemm_bf16_tall);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ba_off, 0);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.in_proj_ba_bf16_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 2);
+                    try enc.setValue(GemvBf16Params, &p, 3);
+                    try enc.launchThreadgroups(ticket, .{ ((m + 31) / 32) * (64 / 32), 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                } else {
+                    try self.encodeGemvBf16Fast(&cb, ticket, m, 64, H, s.ba_off, layer.in_proj_ba_bf16_off, s.cur_f32_off, 64, H, true, &dispatches);
+                }
+
+                // Causal conv1d (k=4, hist=3) + SiLU: lifted `pf_conv_c` for prefill (m > 8, ~10x faster!)
+                if (m > 8) {
+                    const mode0: u32 = 0;
+                    const mode1: u32 = 1;
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_pf_conv_c);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off, 1);
+                        try enc.setBuffer(self.state_arena.buf.raw, conv_st_off, 2);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.conv1d_f32_off, 3);
+                        try enc.setValue(@TypeOf(m), &m, 4);
+                        try enc.setValue(@TypeOf(mode0), &mode0, 5);
+                        try enc.launchThreadgroups(ticket, .{ m * 8, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_pf_conv_c);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off, 1);
+                        try enc.setBuffer(self.state_arena.buf.raw, conv_st_off, 2);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.conv1d_f32_off, 3);
+                        try enc.setValue(@TypeOf(m), &m, 4);
+                        try enc.setValue(@TypeOf(mode1), &mode1, 5);
+                        try enc.launchThreadgroups(ticket, .{ 8, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                } else {
+                    const conv_ck1_off = sl.conv_ckpt_base_off + @as(u64, gdn_idx) * 9 * one_conv_state + one_conv_state;
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_conv4_silu);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off, 1);
+                    try enc.setBuffer(self.state_arena.buf.raw, conv_st_off, 2);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.conv1d_f32_off, 3);
+                    try enc.setBuffer(self.state_arena.buf.raw, if (is_verify) conv_ck1_off else conv_st_off, 4);
+                    const p: Conv4SiluParams = .{
+                        .B = m,
+                        .channels = GDN_CONV_CH,
+                        .write_checkpoints = if (is_verify) 1 else 0,
+                        .in_row_stride = GDN_QKVZ_ELEMS,
+                        .out_row_stride = GDN_CONV_CH,
+                    };
+                    try enc.setValue(Conv4SiluParams, &p, 5);
+                    try enc.launchThreadgroups(ticket, .{ GDN_CONV_CH / 256, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+
+                // GDN Recurrence (HF head-order `hk = hv >> 1`):
+                //   - `is_verify` (`m <= 4`): `k_delta128_b4_fast_hf` (read-only live state -> 4 ring ckpts!)
+                //   - `m == 1` (`!is_verify`): `k_delta128_cb_hf` (256 WGs, 4x faster than `pf_gdn_scan_hf`!)
+                //   - `m > 1` (`!is_verify`): `pf_gdn_scan_hf` (chunked prefill scan)
+                if (is_verify) {
+                    const ring_len: u32 = self.slot_layout.gdn_ring_slots;
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_gdn_b4_hf);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off + GDN_CONV_CH * 4, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ba_off, 3);
+                    try enc.setBuffer(self.state_arena.buf.raw, gdn_st_off, 4);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.dt_bias_f32_off, 5);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.a_log_f32_off, 6);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.ssm_norm_f32_off, 7);
+                    for (0..4) |ti| {
+                        const ck_slot: u32 = (sl.gdn_ring_idx + 1 + @as(u32, @intCast(ti))) % ring_len;
+                        try enc.setBuffer(self.state_arena.buf.raw, self.gdnRingSlotOff(sl.*, gdn_idx, ck_slot), @intCast(8 + ti));
+                    }
+                    try enc.launchThreadgroups(ticket, .{ 256, 1, 1 }, .{ 32, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                } else if (m == 1) {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_gdn_cb_hf);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off + GDN_CONV_CH * 4, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.ba_off, 3);
+                    try enc.setBuffer(self.state_arena.buf.raw, gdn_st_off, 4);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.dt_bias_f32_off, 5);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.a_log_f32_off, 6);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.ssm_norm_f32_off, 7);
+                    for (0..4) |si| {
+                        try enc.setBuffer(self.state_arena.buf.raw, gdn_st_off, @intCast(8 + si));
+                    }
+                    try enc.launchThreadgroups(ticket, .{ 256, 1, 1 }, .{ 32, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                } else {
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_gdn_scan);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off + GDN_CONV_CH * 4, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.ba_off, 3);
+                        try enc.setBuffer(self.state_arena.buf.raw, gdn_st_off, 4);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.dt_bias_f32_off, 5);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.a_log_f32_off, 6);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.ssm_norm_f32_off, 7);
+                        try enc.setValue(@TypeOf(m), &m, 8);
+                        try enc.launchThreadgroups(ticket, .{ 64, 1, 1 }, .{ 64, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    // Overlap `in_proj_z` (`rot_{q,s} -> qkvz_off[8192..12288]`) concurrently with `pf_gdn_scan_hf`!
+                    // Both fit in CU LDS simultaneously (`20.7 KiB + 17.4 KiB = 38.1 KiB < 64 KiB`) and touch disjoint buffers.
+                    if (m > 8) {
+                        try self.encodeHintDense(&cb, ticket, m, layer.in_proj_z, s.qkvz_off, GDN_QKVZ_ELEMS, 8192, use_dense_wmma, true, &dispatches);
+                    }
+                }
+
+                // FUSED GDN Output RMSNorm(D=128) * sigmoid(z) + FWHT-256 + i8 quant -> rot_{q,s}!
+                // (ZERO gdn_normed [m, 4096] DRAM round-trip, saves 30 dispatches!)
+                {
+                    var enc = try cb.beginCompute();
+                    const p: QsHintGdnNormGateParams = .{
+                        .B = m,
+                        .v_heads = GDN_V_HEADS,
+                        .out_row_stride_elems = GDN_CONV_CH,
+                        .out_offset_elems = 4096,
+                        .z_row_stride_elems = GDN_QKVZ_ELEMS,
+                        .dst_row_stride_elems = 4096,
+                        .eps = self.cfg.rms_norm_eps,
+                    };
+                    try enc.bindPipeline(ticket, self.p_gdn_norm_fwht_q8);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkv_conv_off, 0);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.ssm_norm_f32_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.qkvz_off + GDN_CONV_CH * 4, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 3);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 4);
+                    try enc.setValue(QsHintGdnNormGateParams, &p, 5);
+                    const n_blks = m * (GDN_V_HEADS / 2);
+                    try enc.launchThreadgroups(ticket, .{ (n_blks + 3) / 4, 1, 1 }, .{ 128, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+
+                // GDN out_proj: rot -> out_proj [2048, 4096] -> block_out [m, 2048]
+                try self.encodeHintDense(&cb, ticket, m, layer.gdn_out, s.block_out_off, H, 0, use_dense_wmma, false, &dispatches);
+                gdn_idx += 1;
+            }
+
+            // C. FUSED HC Combine (Attn/GDN) + Next MLP HC Grouped RMSNorm + Next Inject Partials + FWHT-256 (i8)!
+            //    In prefill (`use_dense_wmma`), writes 16 B/tok `rstd` instead of 32 KB/tok `xn` (`-230 ms`!).
+            {
+                const cur_inj = if (inj_ping == 0) s.inject_off else s.inject_off_b;
+                const next_inj = if (inj_ping == 0) s.inject_off_b else s.inject_off;
+                const use_rstd_c = use_dense_wmma;
+                var enc = try cb.beginCompute();
+                const p: QsHintHcCombNormParams = .{
+                    .B = m,
+                    .dim = H,
+                    .inject_stride_elems = inj_stride,
+                    .shexp_gate_stride_elems = 4,
+                    .has_shexp = 0,
+                    .write_norm = if (use_rstd_c) 2 else 1,
+                    .eps = self.cfg.rms_norm_eps,
+                };
+                try enc.bindPipeline(ticket, self.p_hc_comb_fwht_inj_q8);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 1);
+                try enc.setBuffer(self.scratch_arena.buf.raw, cur_inj, 2);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_out_off, 3);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 4);
+                try enc.setBuffer(self.weights.arena.buf.raw, layer.mlp_hc.hc_norm_off, 5);
+                try enc.setBuffer(self.scratch_arena.buf.raw, if (use_rstd_c) s.hc_rstd_off else s.xn_off, 6);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 7);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 8);
+                try enc.setBuffer(self.weights.arena.buf.raw, layer.mlp_hc.inject_bf16_off, 9);
+                try enc.setBuffer(self.scratch_arena.buf.raw, next_inj, 10);
+                try enc.setValue(QsHintHcCombNormParams, &p, 11);
+                try enc.launchThreadgroups(ticket, .{ m * HC_C, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                dispatches += 1;
+                inj_ping ^= 1;
+                inj_stride = 16;
+                inj_ready = true;
+            }
+
+            // D. MLP Hyper-Connection Pre-Mix (xn/rstd, rot_q/rot_s, AND inject partials already ready!)
+            const mlp_inj_off = if (inj_ping == 0) s.inject_off else s.inject_off_b;
+            try self.encodeHcPreMix(&cb, ticket, m, layer.mlp_hc, mlp_inj_off, false, true, use_dense_wmma, false, use_dense_wmma, &dispatches);
+
+            // E1. MoE Router (lifted `k_gemv_bf16_b{4,8}_fast` for M <= 8; striped for prefill) + Shared Expert!
+            if (m <= 8) {
+                try self.encodeGemvBf16Fast(&cb, ticket, m, MOE_E, H, s.moe_logits_off, layer.router_bf16_off, s.cur_f32_off, MOE_E, H, false, &dispatches);
+            } else {
+                const router_stripe: u32 = if (self.arch == .gfx1151) 2048 else 512;
+                const router_grid: u32 = if (self.arch == .gfx1151) 256 else 64;
+                var r0: u32 = 0;
+                while (r0 < m) : (r0 += router_stripe) {
+                    const sub_r: u32 = @min(router_stripe, m - r0);
+                    var enc = if (r0 == 0) try cb.beginCompute() else try cb.beginComputeConcurrent();
+                    try enc.bindPipeline(ticket, self.p_pf_router);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off + @as(u64, r0) * H * 4, 0);
+                    try enc.setValue(@TypeOf(sub_r), &sub_r, 1);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.router_bf16_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_logits_off + @as(u64, r0) * MOE_E * 4, 3);
+                    try enc.launchThreadgroups(ticket, .{ router_grid, 1, 1 }, .{ 128, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+            }
+            // E2. Shared Expert projections + gate dot overlap concurrently with router!
+            try self.encodeHintDense(&cb, ticket, m, layer.shexp_gate_proj, s.shexp_gu_off, 1024, 0, use_dense_wmma, true, &dispatches);
+            try self.encodeHintDense(&cb, ticket, m, layer.shexp_up_proj, s.shexp_gu_off, 1024, 512, use_dense_wmma, true, &dispatches);
+            {
+                var enc = try cb.beginComputeConcurrent();
+                try enc.bindPipeline(ticket, self.p_rowdot);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.cur_f32_off, 1);
+                try enc.setBuffer(self.weights.arena.buf.raw, layer.shexp_gate_f32_off, 2);
+                const p: RowDotParams = .{ .B = m, .K = H, .out_stride_elems = 4 };
+                try enc.setValue(RowDotParams, &p, 3);
+                try enc.launchThreadgroups(ticket, .{ m, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                dispatches += 1;
+            }
+
+            // E3. Routed MoE (M <= 4: fused 1-dispatch `k_router_dedup_b8` + 4-row/WG zero-LDS `moe_gu_dedup_r4`
+            //                 + w1 SwiGLU+FWHT + zero-LDS `moe_dn_dedup_k32`; M = 5..8: k64 gu + w1 dn;
+            //                 M > 8: grouped INT8 WMMA with fused FP16 `moe_ypair` combine in E4!)
+            var fuse_moe16 = false;
+            if (!use_moe_wmma) {
+                if (m <= 4) {
+                    const uid_off = s.moe_einfo_off;
+                    const umask_off = s.moe_einfo_off + 256;
+                    const uslots_off = s.moe_einfo_off + 512;
+                    // Single-dispatch fused Top-8 Softmax + Dedup + Bitonic Sort (replaces router + dedup!)
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_router_dedup_b8);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_logits_off, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, uid_off, 3);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, umask_off, 4);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, uslots_off, 5);
+                        try enc.setValue(u32, &m, 6);
+                        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    // Zero-LDS 4-row/WG deduplicated Gate+Up (`(m * top_k) * 256` WGs, `tg_x=128`, 0-ULP M=1 == M=2..4!)
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_moe_dec_gu_dedup_q8_r4);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, uid_off, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, umask_off, 3);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, uslots_off, 4);
+                        try enc.setBuffer(self.state_arena.buf.raw, self.state_zero_row_off, 5);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.w_off, 6);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.m_off, 7);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.s_off, 8);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_gu_off, 9);
+                        const p: QsRdnaHintMoeDecParams = .{ .M = m, .N = 1024, .K = H, .top_k = MOE_TOPK, .x_stride = H, .y_stride = 1024 };
+                        try enc.setValue(QsRdnaHintMoeDecParams, &p, 10);
+                        try enc.launchThreadgroups(ticket, .{ m * MOE_TOPK * (1024 / 4), 1, 1 }, .{ 128, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    // Adaptive 1-wave/WG SwiGLU + FWHT-256 + i8 quant -> moe_mid_rot (i8) + moe_mid_s (f32)
+                    // Overlap Shared Expert SwiGLU+FWHT (`s.shexp_gu_off -> s.rot_q/s`) concurrently!
+                    try self.encodeSwigluFwht(&cb, ticket, m * MOE_TOPK, MOE_INTER, s.moe_gu_off, 1024, s.moe_mid_rot_off, s.moe_mid_s_off, false, &dispatches);
+                    try self.encodeSwigluFwht(&cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
+                    // Zero-LDS deduplicated Down + weighted combine (`2048` WGs) + concurrent Shared Expert Down!
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_moe_dec_dn_dedup_q8_k32);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_rot_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_s_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, uid_off, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, umask_off, 3);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, uslots_off, 4);
+                        try enc.setBuffer(self.state_arena.buf.raw, self.state_zero_row_off, 5);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 6);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.w_off, 7);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.m_off, 8);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.s_off, 9);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 10);
+                        const p: QsRdnaHintMoeDecParams = .{ .M = m, .N = H, .K = MOE_INTER, .top_k = MOE_TOPK, .x_stride = MOE_INTER, .y_stride = H };
+                        try enc.setValue(QsRdnaHintMoeDecParams, &p, 11);
+                        try enc.launchThreadgroups(ticket, .{ H, 1, 1 }, .{ 32, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    try self.encodeHintDense(&cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
+                } else {
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_moe_router);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_logits_off, 2);
+                        const p: MoeRouterParams = .{ .B = m };
+                        try enc.setValue(MoeRouterParams, &p, 3);
+                        try enc.launchThreadgroups(ticket, .{ m, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_moe_dec_gu_q8_k64);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 2);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.w_off, 3);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.m_off, 4);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.s_off, 5);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_gu_off, 6);
+                        const p: QsRdnaHintMoeDecParams = .{ .M = m, .N = 1024, .K = H, .top_k = MOE_TOPK, .x_stride = H, .y_stride = 1024 };
+                        try enc.setValue(QsRdnaHintMoeDecParams, &p, 7);
+                        try enc.launchThreadgroups(ticket, .{ m * MOE_TOPK * 1024, 1, 1 }, .{ 64, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    try self.encodeSwigluFwht(&cb, ticket, m * MOE_TOPK, MOE_INTER, s.moe_gu_off, 1024, s.moe_mid_rot_off, s.moe_mid_s_off, false, &dispatches);
+                    try self.encodeSwigluFwht(&cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
+                    // Down + weighted combine -> block_out [m, 2048] + concurrent Shared Expert Down!
+                    {
+                        var enc = try cb.beginCompute();
+                        try enc.bindPipeline(ticket, self.p_moe_dec_dn_q8_w1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_rot_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_s_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 3);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.w_off, 4);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.m_off, 5);
+                        try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.s_off, 6);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 7);
+                        const p: QsRdnaHintMoeDecParams = .{ .M = m, .N = H, .K = MOE_INTER, .top_k = MOE_TOPK, .x_stride = MOE_INTER, .y_stride = H };
+                        try enc.setValue(QsRdnaHintMoeDecParams, &p, 8);
+                        try enc.launchThreadgroups(ticket, .{ m * (H / 2), 1, 1 }, .{ 32, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
+                    try self.encodeHintDense(&cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
+                }
+            } else {
+                // Top-8 Softmax for prefill (barrier waits on router + shexp_gate/up/rowdot)
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_moe_router);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_logits_off, 2);
+                    const p: MoeRouterParams = .{ .B = m };
+                    try enc.setValue(MoeRouterParams, &p, 3);
+                    try enc.launchThreadgroups(ticket, .{ m, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                // Group tokens by expert into einfo ({off, cnt}[256]), slot_tok, slot_w, tok_slot
+                if (m <= 512) {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_moe_group);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_einfo_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_slot_tok_off, 3);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_slot_w_off, 4);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tok_slot_off, 5);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_einfo_off + 0x800, 6);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_einfo_off + 0x1000, 7);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_einfo_off + 0x3000, 8);
+                    const p: MoeGroupParams = .{ .C = m, .K = MOE_TOPK, .E = MOE_E, ._pad = 0 };
+                    try enc.setValue(MoeGroupParams, &p, 9);
+                    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                } else if (self.p_pf_moe_group_c2048) |p_grp| {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, p_grp);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 1);
+                    try enc.setValue(@TypeOf(m), &m, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_einfo_off, 3);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_slot_tok_off, 4);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_slot_w_off, 5);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tok_slot_off, 6);
+                    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                } else {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_moe_group_any);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ids_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_w_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_einfo_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_slot_tok_off, 3);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_slot_w_off, 4);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tok_slot_off, 5);
+                    const p: QsRdnaHintMoeGroupAnyParams = .{ .C = m, .K = MOE_TOPK, .E = MOE_E };
+                    try enc.setValue(QsRdnaHintMoeGroupAnyParams, &p, 6);
+                    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+
+                // Select measured chip x op x width MoE WMMA tiles (R1); rebuild the 1.7us worklist
+                // before `down` only when `gate_up` and `down` pick different BM values.
+                const moe_gu_spec = try hint_policy.selectMoeWmma(chip, .gate_up, self.weights.expert_bits, m * MOE_TOPK, MOE_E);
+                const moe_dn_spec = try hint_policy.selectMoeWmma(chip, .down, self.weights.expert_bits, m * MOE_TOPK, MOE_E);
+                const max_tiles_gu: u32 = MOE_E + (m * MOE_TOPK) / moe_gu_spec.bm;
+                const max_tiles_dn: u32 = MOE_E + (m * MOE_TOPK) / moe_dn_spec.bm;
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_moe_tiles);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_einfo_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tile_cnt_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tiles_off, 2);
+                    const p: QsRdnaHintMoeTilesParams = .{ .n_experts = MOE_E, .bm = moe_gu_spec.bm, .max_tiles = max_tiles_gu };
+                    try enc.setValue(QsRdnaHintMoeTilesParams, &p, 3);
+                    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                const p_gu = switch (moe_gu_spec.variant) {
+                    .tile_16_k256 => self.p_moe_wmma_gu_16,
+                    .tile_32_k256 => self.p_moe_wmma_gu_32,
+                    .tile_64_n128_k128 => self.p_moe_wmma_gu_64_n128,
+                };
+                const use_y16 = (moe_dn_spec.variant == .tile_64_n128_k128);
+                const p_dn = switch (moe_dn_spec.variant) {
+                    .tile_16_k256 => self.p_moe_wmma_dn_16,
+                    .tile_32_k256 => self.p_moe_wmma_dn_32,
+                    .tile_64_n128_k128 => self.p_moe_wmma_dn_64_n128_y16,
+                };
+
+                // Grouped WMMA Gate+Up -> moe_gu [m*8, 1024]
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, p_gu);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.w_off, 2);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.m_off, 3);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_gu.s_off, 4);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tile_cnt_off, 5);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tiles_off, 6);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_slot_tok_off, 7);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_gu_off, 8);
+                    const p: QsRdnaHintMoeWmmaParams = .{ .N = 1024, .K = H, .max_tiles = max_tiles_gu };
+                    try enc.setValue(QsRdnaHintMoeWmmaParams, &p, 9);
+                    try enc.launchThreadgroups(ticket, .{ max_tiles_gu * (1024 / moe_gu_spec.bn), 1, 1 }, .{ moe_gu_spec.tg_x, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                // SwiGLU + FWHT-256 + B256F quant (4-wave packed!) -> moe_mid_rot (i8) + moe_mid_s (f32)
+                // Overlap Shared Expert SwiGLU+FWHT (`s.shexp_gu_off -> s.rot_q/s`) concurrently!
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_swiglu_fwht_q8);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_gu_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_rot_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_s_off, 2);
+                    const p: QsHintRotParams = .{ .M = m * MOE_TOPK, .K = MOE_INTER, .x_row_stride = 1024, .y_row_stride = MOE_INTER };
+                    try enc.setValue(QsHintRotParams, &p, 3);
+                    const n_blks = m * MOE_TOPK * (MOE_INTER / 256);
+                    try enc.launchThreadgroups(ticket, .{ (n_blks + 3) / 4, 1, 1 }, .{ 128, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                try self.encodeSwigluFwht(&cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
+                // Rebuild worklist if `down` uses a different BM tile than `gate_up`.
+                if (moe_dn_spec.bm != moe_gu_spec.bm) {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_moe_tiles);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_einfo_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tile_cnt_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tiles_off, 2);
+                    const p: QsRdnaHintMoeTilesParams = .{ .n_experts = MOE_E, .bm = moe_dn_spec.bm, .max_tiles = max_tiles_dn };
+                    try enc.setValue(QsRdnaHintMoeTilesParams, &p, 3);
+                    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                // Grouped WMMA Down -> moe_ypair [m*8, 2048] (weighted by slot_w) + concurrent Shared Expert Down!
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, p_dn);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_rot_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_mid_s_off, 1);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.w_off, 2);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.m_off, 3);
+                    try enc.setBuffer(self.weights.arena.buf.raw, layer.exp_dn.s_off, 4);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tile_cnt_off, 5);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tiles_off, 6);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_slot_w_off, 7);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ypair_off, 8);
+                    const p: QsRdnaHintMoeWmmaParams = .{ .N = H, .K = MOE_INTER, .max_tiles = max_tiles_dn };
+                    try enc.setValue(QsRdnaHintMoeWmmaParams, &p, 9);
+                    try enc.launchThreadgroups(ticket, .{ max_tiles_dn * (H / moe_dn_spec.bn), 1, 1 }, .{ moe_dn_spec.tg_x, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                try self.encodeHintDense(&cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
+                // When `use_y16`, fuse FP16 `moe_ypair` combine directly into Step E4 (eliminates `moe_combine_f16` + `block_out`!)
+                if (use_y16) {
+                    fuse_moe16 = true;
+                } else {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_moe_combine);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ypair_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tok_slot_off, 2);
+                    try enc.launchThreadgroups(ticket, .{ m, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+            }
+
+            // E4. FUSED HC Combine (MoE FP16 or block_out + Shared Expert) + Next Layer HC Norm (+ Next Inject + FWHT i8!)
+            const is_last_layer = (li + 1 == self.weights.layers.len);
+            const next_has_ple = !is_last_layer and self.weights.layers[li + 1].has_ple and self.cfg.has_ple;
+            const fuse_next_fwht = !is_last_layer and !next_has_ple;
+            const use_rstd_e4 = fuse_next_fwht and use_dense_wmma;
+            const next_norm_off = if (is_last_layer)
+                self.weights.final_hc_norm_off
+            else
+                self.weights.layers[li + 1].attn_hc.hc_norm_off;
+            {
+                const cur_inj = if (inj_ping == 0) s.inject_off else s.inject_off_b;
+                const next_inj = if (inj_ping == 0) s.inject_off_b else s.inject_off;
+                var enc = try cb.beginCompute();
+                const p: QsHintHcCombNormParams = .{
+                    .B = m,
+                    .dim = H,
+                    .inject_stride_elems = inj_stride,
+                    .shexp_gate_stride_elems = 4,
+                    .has_shexp = 1,
+                    .write_norm = if (use_rstd_e4) 2 else if (next_has_ple) 0 else 1,
+                    .eps = self.cfg.rms_norm_eps,
+                };
+                if (fuse_next_fwht) {
+                    if (fuse_moe16) {
+                        try enc.bindPipeline(ticket, self.p_hc_comb_moe16_fwht_inj_q8);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ypair_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, cur_inj, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_out_off, 3);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 4);
+                        try enc.setBuffer(self.weights.arena.buf.raw, next_norm_off, 5);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, if (use_rstd_e4) s.hc_rstd_off else s.xn_off, 6);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 7);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 8);
+                        try enc.setBuffer(self.weights.arena.buf.raw, self.weights.layers[li + 1].attn_hc.inject_bf16_off, 9);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, next_inj, 10);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tok_slot_off, 11);
+                        try enc.setValue(QsHintHcCombNormParams, &p, 12);
+                    } else {
+                        try enc.bindPipeline(ticket, self.p_hc_comb_fwht_inj_q8);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, cur_inj, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_out_off, 3);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 4);
+                        try enc.setBuffer(self.weights.arena.buf.raw, next_norm_off, 5);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, if (use_rstd_e4) s.hc_rstd_off else s.xn_off, 6);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 7);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 8);
+                        try enc.setBuffer(self.weights.arena.buf.raw, self.weights.layers[li + 1].attn_hc.inject_bf16_off, 9);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, next_inj, 10);
+                        try enc.setValue(QsHintHcCombNormParams, &p, 11);
+                    }
+                } else {
+                    if (fuse_moe16) {
+                        try enc.bindPipeline(ticket, self.p_hc_comb_moe16_inj_f32);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_ypair_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, cur_inj, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_out_off, 3);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 4);
+                        try enc.setBuffer(self.weights.arena.buf.raw, next_norm_off, 5);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 6);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.moe_tok_slot_off, 7);
+                        try enc.setValue(QsHintHcCombNormParams, &p, 8);
+                    } else {
+                        try enc.bindPipeline(ticket, self.p_hc_comb_inj_f32);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 0);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.block_out_off, 1);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, cur_inj, 2);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_out_off, 3);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.shexp_gate_off, 4);
+                        try enc.setBuffer(self.weights.arena.buf.raw, next_norm_off, 5);
+                        try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 6);
+                        try enc.setValue(QsHintHcCombNormParams, &p, 7);
+                    }
+                }
+                try enc.launchThreadgroups(ticket, .{ m * HC_C, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                dispatches += 1;
+                if (fuse_next_fwht) {
+                    inj_ping ^= 1;
+                    inj_stride = 16;
+                    inj_ready = true;
+                } else {
+                    inj_ready = false;
+                    inj_stride = 4;
+                }
+            }
+            hc_norm_ready = !next_has_ple;
+            xn_rot_ready = fuse_next_fwht;
+            hc_rstd_ready = use_rstd_e4;
+        }
+
+        // F0. Save trunk final `res_hc` for built-in MTP (before any MTP piece overwrites scratch).
+        if (self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0) {
+            if (is_verify) {
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(ticket, self.p_copy_strided);
+                try enc.setBuffer(self.state_arena.buf.raw, sl.mtp_h_verify_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off, 1);
+                const p: CopyStridedParams = .{ .B = m, .cols = HC_DIM, .src_stride = HC_DIM, .dst_stride = HC_DIM };
+                try enc.setValue(CopyStridedParams, &p, 2);
+                try enc.launchThreadgroups(ticket, .{ m * (HC_DIM / 256), 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                dispatches += 1;
+            } else {
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(ticket, self.p_copy_strided);
+                try enc.setBuffer(self.state_arena.buf.raw, sl.mtp_h_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.res_hc_off + @as(u64, m - 1) * HC_DIM * 4, 1);
+                const p: CopyStridedParams = .{ .B = 1, .cols = HC_DIM, .src_stride = HC_DIM, .dst_stride = HC_DIM };
+                try enc.setValue(CopyStridedParams, &p, 2);
+                try enc.launchThreadgroups(ticket, .{ HC_DIM / 256, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                dispatches += 1;
+            }
+        }
+
+        // F. Final Hyper-Connection Mixer + LM Head (if lm_rows > 0)
+        if (lm_rows > 0) {
+            const start_row: u32 = m - lm_rows;
+            // Shift tail rows [start_row .. m) to row 0 of xn_off if needed
+            if (start_row > 0) {
+                var enc = try cb.beginCompute();
+                try enc.bindPipeline(ticket, self.p_copy_strided);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 0);
+                try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off + @as(u64, start_row) * HC_DIM * 4, 1);
+                const p: CopyStridedParams = .{ .B = lm_rows, .cols = HC_DIM, .src_stride = HC_DIM, .dst_stride = HC_DIM };
+                try enc.setValue(CopyStridedParams, &p, 2);
+                try enc.launchThreadgroups(ticket, .{ lm_rows * (HC_DIM / 256), 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                dispatches += 1;
+            }
+
+            const final_hc: rdna_hint_weights.RdnaHintHcWeights = .{
+                .hc_norm_off = self.weights.final_hc_norm_off,
+                .hc_dn = self.weights.final_hc_dn,
+                .hc_up = self.weights.final_hc_up,
+                .inject_bf16_off = 0,
+            };
+            // Always use GEMV for lm_rows <= 8 (0-ULP row-invariant!)
+            try self.encodeHcPreMix(&cb, ticket, lm_rows, final_hc, s.inject_off, false, false, false, false, false, &dispatches);
+
+            if (run_argmax and lm_rows <= 4) {
+                // 2-stage fused Target LM-Head + Partial Argmax (eliminates 4 MB F32 logits write/read + p_argmax!)
+                const n_parts: u32 = (self.cfg.vocab_size + 31) / 32;
+                const part_idx_off = s.lmhead_off + align256(@as(u64, lm_rows) * @as(u64, n_parts) * 4);
+                const p_am: QsRdnaHintLmhArgmaxParams = .{ .M = lm_rows, .N = self.cfg.vocab_size, .K = H, .n_parts = n_parts };
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_lmhead_argmax);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_q_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.rot_s_off, 1);
+                    try enc.setBuffer(self.weights.arena.buf.raw, self.weights.lm_head.w_off, 2);
+                    try enc.setBuffer(self.weights.arena.buf.raw, self.weights.lm_head.m_off, 3);
+                    try enc.setBuffer(self.weights.arena.buf.raw, self.weights.lm_head.s_off, 4);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.lmhead_off, 5);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, part_idx_off, 6);
+                    try enc.setValue(QsRdnaHintLmhArgmaxParams, &p_am, 7);
+                    try enc.launchThreadgroups(ticket, .{ n_parts, 1, 1 }, .{ 128, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_lmhead_argmax_reduce);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.lmhead_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, part_idx_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.argmax_out_off, 2);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.argmax_val_off, 3);
+                    try enc.setValue(QsRdnaHintLmhArgmaxParams, &p_am, 4);
+                    try enc.launchThreadgroups(ticket, .{ lm_rows, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+            } else {
+                try self.encodeHintDense(&cb, ticket, lm_rows, self.weights.lm_head, s.lmhead_off, self.cfg.vocab_size, 0, false, false, &dispatches);
+
+                if (run_argmax) {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_argmax);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.lmhead_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.argmax_out_off, 1);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.argmax_val_off, 2);
+                    const p: QsArgmaxParams = .{ .B = lm_rows, .V = self.cfg.vocab_size };
+                    try enc.setValue(QsArgmaxParams, &p, 3);
+                    try enc.launchThreadgroups(ticket, .{ lm_rows, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                } else if (run_samp_topk) {
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_samp_topk);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.lmhead_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.samp_out_off, 1);
+                    const vocab = self.cfg.vocab_size;
+                    const zero_u32: u32 = 0;
+                    try enc.setValue(@TypeOf(vocab), &vocab, 2);
+                    try enc.setValue(@TypeOf(lm_rows), &lm_rows, 3);
+                    try enc.setValue(@TypeOf(zero_u32), &zero_u32, 4);
+                    try enc.setValue(@TypeOf(zero_u32), &zero_u32, 5);
+                    try enc.launchThreadgroups(ticket, .{ lm_rows, 1, 1 }, .{ 1024, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+            }
+        }
+
+        // G. Populate MTP layer KV/QSA caches for `(res_hc[0..m-2], emb[1..m-1])` during prefill!
+        if (!defer_mtp_prefill and !is_verify and m >= 2 and self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0 and sl.mtp_observe_enabled) {
+            try self.encodeMtpPrefillPiece(&cb, ticket, slot, m - 1, pos0, s.emb_off + @as(u64, H) * 4, false, s.res_hc_off, &dispatches);
+        }
+
+        _ = try cb.commitAndWait();
+
+        if (!is_verify and self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0) {
+            sl.mtp_h_valid = true;
+            sl.mtp_h_pos = pos0 + m - 1;
+        }
+
+        if (lm_rows > 0 and !run_argmax) {
+            if (run_samp_topk) {
+                try self.scratch_arena.buf.copyToHost(
+                    self.ctx.queue,
+                    std.mem.sliceAsBytes(self.samp_host_buf[0 .. @as(usize, lm_rows) * SAMP_TOPK * 2]),
+                    s.samp_out_off,
+                );
+            } else {
+                const vocab: usize = self.cfg.vocab_size;
+                try self.scratch_arena.buf.copyToHost(
+                    self.ctx.queue,
+                    std.mem.sliceAsBytes(self.logits_buf[logits_dst_row * vocab ..][0 .. @as(usize, lm_rows) * vocab]),
+                    s.lmhead_off,
+                );
+            }
+        }
+
+        self.last_receipt = .{
+            .cmd_bufs = 1,
+            .host_sync_drains = 0,
+            .rt_jit = 0,
+            .dispatches = dispatches,
+            .tokens_processed = m,
+        };
+    }
+
+    fn advancePlePrev(self: *RdnaHintExecutor, slot: u32, tokens: []const u32) void {
+        if (tokens.len >= 2) {
+            self.slots[slot].ple_prev_tokens = .{ tokens[tokens.len - 2], tokens[tokens.len - 1] };
+        } else if (tokens.len == 1) {
+            self.slots[slot].ple_prev_tokens = .{ self.slots[slot].ple_prev_tokens[1], tokens[0] };
+        }
+    }
+
+    pub fn prefill(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        tokens: []const u32,
+        pos_offset: u32,
+        is_last_chunk: bool,
+    ) RdnaHintExecutorError![]const f32 {
+        if (tokens.len == 0) return error.InvalidTokenCount;
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const max_chunk: usize = @max(@as(usize, self.prefill_chunk), 1);
+
+        var done: usize = 0;
+        while (done < tokens.len) {
+            const sub_n = @min(max_chunk, tokens.len - done);
+            const sub_toks = tokens[done .. done + sub_n];
+            const sub_pos = pos_offset + @as(u32, @intCast(done));
+            if (@as(u64, sub_pos) + sub_n > self.context_window) return error.InvalidTokenCount;
+            const sub_is_last = is_last_chunk and (done + sub_n == tokens.len);
+
+            try self.uploadEmbeddings(slot, sub_toks);
+            try self.runForwardChunk(slot, @intCast(sub_n), sub_pos, if (sub_is_last) 1 else 0, false, false, false, 0, false);
+            self.advancePlePrev(slot, sub_toks);
+            self.slots[slot].pos = sub_pos + @as(u32, @intCast(sub_n));
+            self.slots[slot].active = true;
+            done += sub_n;
+        }
+        return self.logitsRow(0) orelse return error.InvalidTokenCount;
+    }
+
+    /// Evaluates every prompt position's full logits for KLD (`MSLGT001`), running the trunk at
+    /// the real served `self.prefill_chunk` (exercising WMMA!) and projecting the LM head in
+    /// groups of `<= 8` rows (matching `s.lmhead_off` capacity) (N2).
+    pub fn prefillAllLogits(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        tokens: []const u32,
+        pos_offset: u32,
+        sink: PromptLogitsSink,
+    ) RdnaHintExecutorError![]const f32 {
+        if (tokens.len == 0) return error.InvalidTokenCount;
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const max_chunk: usize = @max(@as(usize, self.prefill_chunk), 1);
+        const s = self.scratch;
+        const vocab: usize = self.cfg.vocab_size;
+        const final_hc: rdna_hint_weights.RdnaHintHcWeights = .{
+            .hc_norm_off = self.weights.final_hc_norm_off,
+            .hc_dn = self.weights.final_hc_dn,
+            .hc_up = self.weights.final_hc_up,
+            .inject_bf16_off = 0,
+        };
+
+        var last_stripe_len: usize = 1;
+        var done: usize = 0;
+        while (done < tokens.len) {
+            const sub_n = @min(max_chunk, tokens.len - done);
+            const sub_toks = tokens[done .. done + sub_n];
+            const sub_pos = pos_offset + @as(u32, @intCast(done));
+            if (@as(u64, sub_pos) + sub_n > self.context_window) return error.InvalidTokenCount;
+
+            // 1. Run all trunk layers at the real served chunk size `sub_n` (`defer_mtp_prefill=true`
+            //    keeps `s.xn_off[0..sub_n]` intact with final_hc_norm outputs!).
+            try self.uploadEmbeddings(slot, sub_toks);
+            try self.runForwardChunk(slot, @intCast(sub_n), sub_pos, 0, false, false, false, 0, true);
+
+            // 2. Project final HC mixer + LM head in 8-row stripes directly from `s.xn_off`.
+            const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
+            const ticket = val.ticket();
+            var row0: usize = 0;
+            while (row0 < sub_n) : (row0 += 8) {
+                const stripe: u32 = @intCast(@min(@as(usize, 8), sub_n - row0));
+                last_stripe_len = stripe;
+                var cb = try self.ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var dispatches: u32 = 0;
+                if (row0 > 0) {
+                    // Non-overlapping copy (`row0 >= 8 >= stripe`) into `s.xn_off[0..stripe]`.
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_copy_strided);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.xn_off + @as(u64, row0) * HC_DIM * 4, 1);
+                    const p: CopyStridedParams = .{ .B = stripe, .cols = HC_DIM, .src_stride = HC_DIM, .dst_stride = HC_DIM };
+                    try enc.setValue(CopyStridedParams, &p, 2);
+                    try enc.launchThreadgroups(ticket, .{ stripe * (HC_DIM / 256), 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
+                try self.encodeHcPreMix(&cb, ticket, stripe, final_hc, s.inject_off, false, false, false, false, false, &dispatches);
+                try self.encodeHintDense(&cb, ticket, stripe, self.weights.lm_head, s.lmhead_off, self.cfg.vocab_size, 0, false, false, &dispatches);
+                _ = try cb.commitAndWait();
+
+                try self.scratch_arena.buf.copyToHost(
+                    self.ctx.queue,
+                    std.mem.sliceAsBytes(self.logits_buf[0 .. @as(usize, stripe) * vocab]),
+                    s.lmhead_off,
+                );
+                sink.on_rows(sink.ctx, done + row0, stripe, self.logits_buf[0 .. @as(usize, stripe) * vocab]) catch return error.PromptLogitsSinkFailed;
+            }
+
+            // 3. Complete deferred MTP KV prefill from untouched `s.res_hc_off` + `s.emb_off`.
+            if (sub_n >= 2 and self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0 and self.slots[slot].mtp_observe_enabled) {
+                var cb_mtp = try self.ctx.beginCommandBuffer(false);
+                defer cb_mtp.release();
+                var dispatches: u32 = 0;
+                try self.encodeMtpPrefillPiece(&cb_mtp, ticket, slot, @intCast(sub_n - 1), sub_pos, s.emb_off + @as(u64, H) * 4, false, s.res_hc_off, &dispatches);
+                _ = try cb_mtp.commitAndWait();
+            }
+
+            self.advancePlePrev(slot, sub_toks);
+            self.slots[slot].pos = sub_pos + @as(u32, @intCast(sub_n));
+            self.slots[slot].active = true;
+            done += sub_n;
+        }
+        return self.logitsRow(last_stripe_len - 1) orelse return error.InvalidTokenCount;
+    }
+
+    pub fn decodeStep(
+        self: *RdnaHintExecutor,
+        slot_ids: []const u32,
+        tokens: []const u32,
+    ) RdnaHintExecutorError!void {
+        if (slot_ids.len == 0 or slot_ids.len != tokens.len) return error.InvalidTokenCount;
+        if (slot_ids.len > 8) return error.BatchTooLarge;
+
+        for (slot_ids, tokens, 0..) |sid, tok, si| {
+            if (sid >= self.slots.len) return error.InvalidSlot;
+            const pos = self.slots[sid].pos;
+            if (pos >= self.context_window) return error.InvalidTokenCount;
+            const one = [_]u32{tok};
+            try self.uploadEmbeddings(sid, &one);
+            try self.runForwardChunk(sid, 1, pos, 1, false, false, false, si, false);
+            self.advancePlePrev(sid, &one);
+            self.slots[sid].pos = pos + 1;
+            self.slots[sid].active = true;
+        }
+    }
+
+    pub fn decodeStepTopK(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        token: u32,
+        k_req: u32,
+        out_vals: []f32,
+        out_ids: []i32,
+    ) RdnaHintExecutorError!void {
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const pos = self.slots[slot].pos;
+        if (pos >= self.context_window) return error.InvalidTokenCount;
+        const k_usize: usize = @intCast(k_req);
+        if (k_usize == 0 or k_usize > SAMP_TOPK or out_vals.len < k_usize or out_ids.len < k_usize) return error.InvalidShape;
+
+        const one = [_]u32{token};
+        try self.uploadEmbeddings(slot, &one);
+        try self.runForwardChunk(slot, 1, pos, 1, true, false, false, 0, false);
+        self.advancePlePrev(slot, &one);
+        self.slots[slot].pos = pos + 1;
+        self.slots[slot].active = true;
+
+        const vocab = self.cfg.vocab_size;
+        const n_cand: usize = @min(@as(usize, vocab), SAMP_TOPK);
+        const samp_ids: []const u32 = self.samp_host_buf[0..n_cand];
+        const samp_vals_ptr: [*]const f32 = @ptrCast(self.samp_host_buf[SAMP_TOPK..].ptr);
+        const samp_vals: []const f32 = samp_vals_ptr[0..n_cand];
+        const found = try rdna_exec.selectTopKFromSamp512(
+            samp_ids,
+            samp_vals,
+            vocab,
+            k_usize,
+            self.suppress_mask,
+            out_vals[0..k_usize],
+            out_ids[0..k_usize],
+        );
+        if (found < k_usize) return error.NonFiniteLogits;
+    }
+
+    // -------------------------------------------------------------------------
+    // Built-in HINT8 MTP=3 Speculative Decoding (`draft`, `verify`, `commit`)
+    // -------------------------------------------------------------------------
+
+    fn encodeRestoreCheckpointsOnGpu(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        sl: *const SlotState,
+        k: u32,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        const one_conv = self.slot_layout.one_conv_state_bytes;
+        const one_ple = self.slot_layout.one_ple_state_bytes;
+        const conv_cols: u32 = @intCast(one_conv / 4);
+        const ple_cols: u32 = @intCast(one_ple / 4);
+
+        for (0..self.slot_layout.gdn_layers) |gi| {
+            const dst = sl.conv_state_base_off + @as(u64, gi) * one_conv;
+            const src = sl.conv_ckpt_base_off + (@as(u64, gi) * 9 + @as(u64, k)) * one_conv;
+            var enc = if (gi == 0) try cb.beginCompute() else try cb.beginComputeConcurrent();
+            try enc.bindPipeline(ticket, self.p_copy_strided);
+            try enc.setBuffer(self.state_arena.buf.raw, dst, 0);
+            try enc.setBuffer(self.state_arena.buf.raw, src, 1);
+            const p: CopyStridedParams = .{ .B = 1, .cols = conv_cols, .src_stride = conv_cols, .dst_stride = conv_cols };
+            try enc.setValue(CopyStridedParams, &p, 2);
+            try enc.launchThreadgroups(ticket, .{ conv_cols / 256, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+        for (0..self.slot_layout.ple_layers) |pi| {
+            const dst = sl.ple_state_base_off + @as(u64, pi) * one_ple;
+            const src = sl.ple_ckpt_base_off + (@as(u64, pi) * 9 + @as(u64, k)) * one_ple;
+            var enc = try cb.beginComputeConcurrent();
+            try enc.bindPipeline(ticket, self.p_copy_strided);
+            try enc.setBuffer(self.state_arena.buf.raw, dst, 0);
+            try enc.setBuffer(self.state_arena.buf.raw, src, 1);
+            const p: CopyStridedParams = .{ .B = 1, .cols = ple_cols, .src_stride = ple_cols, .dst_stride = ple_cols };
+            try enc.setValue(CopyStridedParams, &p, 2);
+            try enc.launchThreadgroups(ticket, .{ ple_cols / 256, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches.* += 1;
+        }
+    }
+
+    fn encodeEmbedGatherIdx(
+        self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
+        embed_arena: qs.Arena,
+        dst_emb_off: u64,
+        tok_id_off: u64,
+        dispatches: *u32,
+    ) RdnaHintExecutorError!void {
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(ticket, self.p_embed_bf16_idx);
+        try enc.setBuffer(self.scratch_arena.buf.raw, dst_emb_off, 0);
+        try enc.setBuffer(embed_arena.buf.raw, 0, 1);
+        try enc.setBuffer(self.scratch_arena.buf.raw, tok_id_off, 2);
+        const p: QsHintEmbedIdxParams = .{ .vocab_limit = self.embed64k_rows, .dim = H };
+        try enc.setValue(QsHintEmbedIdxParams, &p, 3);
+        try enc.launchThreadgroups(ticket, .{ (H + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        dispatches.* += 1;
+    }
+
+    pub fn draftStep(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        last_token: u32,
+        max_draft: u32,
+        out_draft_tokens: []u32,
+    ) RdnaHintExecutorError!u32 {
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot];
+        const cap = @min(@min(max_draft, self.maxDraftTokens()), @as(u32, @intCast(out_draft_tokens.len)));
+        if (cap == 0 or !sl.mtp_h_valid or sl.pos == 0) return 0;
+
+        const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
+        const ticket = val.ticket();
+
+        // 1-CB chained MTP drafting when 64K GPU BF16 embed cache is resident!
+        if (self.embed64k_arena) |e64| {
+            var produced: u32 = 0;
+            while (produced < cap and (sl.pos - 1) + produced < self.context_window) : (produced += 1) {}
+            if (produced == 0) return 0;
+
+            self.weights.gatherEmbedRowF32(last_token, self.emb_stage_buf[0..H]);
+            try self.scratch_arena.buf.copyFromHost(
+                self.ctx.queue,
+                self.scratch.emb_off,
+                std.mem.sliceAsBytes(self.emb_stage_buf[0..H]),
+            );
+
+            var cb = try self.ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var dispatches: u32 = 0;
+            for (0..produced) |di| {
+                const mtp_pos: u32 = (sl.pos - 1) + @as(u32, @intCast(di));
+                if (di > 0) {
+                    try self.encodeEmbedGatherIdx(&cb, ticket, e64, self.scratch.emb_off, self.scratch.argmax_out_off + @as(u64, di - 1) * 4, &dispatches);
+                }
+                const h_in_off: u64 = if (di == 0) sl.mtp_h_off else sl.mtp_h_tmp_off;
+                try self.encodeMtpStep(&cb, ticket, slot, mtp_pos, h_in_off, self.scratch.emb_off, true, self.scratch.argmax_out_off + @as(u64, di) * 4, &dispatches);
+            }
+            _ = try cb.commitAndWait();
+
+            var ids: [MTP_MAX_DRAFT_TOKENS]i32 = undefined;
+            try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(ids[0..produced]), self.scratch.argmax_out_off);
+            try gpu_token_ids.read(ids[0..produced], self.cfg.vocab_size, out_draft_tokens[0..produced]);
+            return produced;
+        }
+
+        var cur_tok = last_token;
+        var produced: u32 = 0;
+
+        for (0..cap) |di| {
+            const mtp_pos: u32 = (sl.pos - 1) + @as(u32, @intCast(di));
+            if (mtp_pos >= self.context_window) break;
+
+            self.weights.gatherEmbedRowF32(cur_tok, self.emb_stage_buf[0..H]);
+            try self.scratch_arena.buf.copyFromHost(
+                self.ctx.queue,
+                self.scratch.emb_off,
+                std.mem.sliceAsBytes(self.emb_stage_buf[0..H]),
+            );
+
+            var cb = try self.ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var dispatches: u32 = 0;
+            const h_in_off: u64 = if (di == 0) sl.mtp_h_off else sl.mtp_h_tmp_off;
+            try self.encodeMtpStep(&cb, ticket, slot, mtp_pos, h_in_off, self.scratch.emb_off, true, self.scratch.argmax_out_off, &dispatches);
+            _ = try cb.commitAndWait();
+
+            var id_i32: [1]i32 = undefined;
+            try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(&id_i32), self.scratch.argmax_out_off);
+            var next_tok: [1]u32 = undefined;
+            try gpu_token_ids.read(&id_i32, self.cfg.vocab_size, &next_tok);
+            out_draft_tokens[di] = next_tok[0];
+            cur_tok = next_tok[0];
+            produced += 1;
+        }
+        return produced;
+    }
+
+    fn runVerifyChain(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        root_token: u32,
+        draft_tokens: []const u32,
+        out_verify_argmax: ?[]u32,
+    ) RdnaHintExecutorError!void {
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot];
+        const m_usize: usize = 1 + draft_tokens.len;
+        if (m_usize > 4) return error.BatchTooLarge;
+        const m: u32 = @intCast(m_usize);
+        if (@as(u64, sl.pos) + m > self.context_window) return error.InvalidTokenCount;
+
+        var toks: [4]u32 = undefined;
+        toks[0] = root_token;
+        for (draft_tokens, 0..) |dt, i| toks[1 + i] = dt;
+
+        // Track PLE prev-token history for every verify prefix length `0..m`.
+        sl.ple_verify_prev[0] = sl.ple_prev_tokens;
+        for (0..m_usize) |i| {
+            sl.ple_verify_prev[i + 1] = .{ sl.ple_verify_prev[i][1], toks[i] };
+        }
+        sl.verify_base_pos = sl.pos;
+        sl.verify_len = m;
+
+        try self.uploadEmbeddings(slot, toks[0..m_usize]);
+        const want_argmax = out_verify_argmax != null;
+        try self.runForwardChunk(slot, m, sl.pos, m, false, true, want_argmax, 0, false);
+
+        if (out_verify_argmax) |dst| {
+            var ids: [4]i32 = undefined;
+            try self.scratch_arena.buf.copyToHost(
+                self.ctx.queue,
+                std.mem.sliceAsBytes(ids[0..m_usize]),
+                self.scratch.argmax_out_off,
+            );
+            try gpu_token_ids.read(ids[0..m_usize], self.cfg.vocab_size, dst[0..m_usize]);
+        }
+    }
+
+    pub fn verifyLinearChain(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        root_token: u32,
+        draft_tokens: []const u32,
+    ) RdnaHintExecutorError!void {
+        try self.runVerifyChain(slot, root_token, draft_tokens, null);
+    }
+
+    pub fn verifyLinearChainGreedy(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        root_token: u32,
+        draft_tokens: []const u32,
+        out_verify_argmax: []u32,
+    ) RdnaHintExecutorError!void {
+        try self.runVerifyChain(slot, root_token, draft_tokens, out_verify_argmax[0 .. 1 + draft_tokens.len]);
+    }
+
+    pub fn runGreedySpeculativeRound(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        root_token: u32,
+        max_draft: u32,
+        out_draft_tokens: []u32,
+        out_verify_argmax: []u32,
+    ) RdnaHintExecutorError!u32 {
+        const n_draft = try self.draftStep(slot, root_token, max_draft, out_draft_tokens);
+        if (n_draft == 0) return 0;
+        try self.runVerifyChain(slot, root_token, out_draft_tokens[0..n_draft], out_verify_argmax[0 .. 1 + n_draft]);
+        return n_draft;
+    }
+
+    pub fn commitSpeculativeRound(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+    ) RdnaHintExecutorError!void {
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const sl = &self.slots[slot];
+        const k: u32 = accepted + 1;
+        if (sl.verify_len == 0 or k > sl.verify_len) return error.RewindOutOfVerifyWindow;
+
+        const new_pos: u32 = sl.verify_base_pos + k;
+        const need_mtp_kv_fill = self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0 and
+            sl.verify_len > 1 and k == sl.verify_len and accepted > 0 and verified_tokens.len >= k and new_pos >= 2;
+        const one_h_bytes: u64 = @as(u64, HC_DIM) * 4;
+
+        if (need_mtp_kv_fill) {
+            self.weights.gatherEmbedRowF32(verified_tokens[accepted], self.emb_stage_buf[0..H]);
+            try self.scratch_arena.buf.copyFromHost(
+                self.ctx.queue,
+                self.scratch.emb_off,
+                std.mem.sliceAsBytes(self.emb_stage_buf[0..H]),
+            );
+        }
+
+        const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
+        const ticket = val.ticket();
+        var cb = try self.ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var dispatches: u32 = 0;
+
+        try self.encodeRestoreCheckpointsOnGpu(&cb, ticket, sl, k, &dispatches);
+
+        if (self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0) {
+            if (need_mtp_kv_fill) {
+                const h_prev_off = sl.mtp_h_verify_off + @as(u64, accepted - 1) * one_h_bytes;
+                try self.encodeMtpStep(&cb, ticket, slot, new_pos - 2, h_prev_off, self.scratch.emb_off, false, self.scratch.argmax_out_off, &dispatches);
+            }
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, self.p_copy_strided);
+            try enc.setBuffer(self.state_arena.buf.raw, sl.mtp_h_off, 0);
+            try enc.setBuffer(self.state_arena.buf.raw, sl.mtp_h_verify_off + @as(u64, accepted) * one_h_bytes, 1);
+            const p: CopyStridedParams = .{ .B = 1, .cols = HC_DIM, .src_stride = HC_DIM, .dst_stride = HC_DIM };
+            try enc.setValue(CopyStridedParams, &p, 2);
+            try enc.launchThreadgroups(ticket, .{ HC_DIM / 256, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            dispatches += 1;
+        }
+
+        _ = try cb.commitAndWait();
+
+        sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + k) % self.slot_layout.gdn_ring_slots);
+        sl.pos = new_pos;
+        sl.active = true;
+        sl.ple_prev_tokens = sl.ple_verify_prev[k];
+        sl.verify_len = 0;
+        if (self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0 and sl.pos > 0) {
+            sl.mtp_h_valid = true;
+            sl.mtp_h_pos = sl.pos - 1;
+        }
+        self.last_receipt = .{
+            .cmd_bufs = 1,
+            .host_sync_drains = 0,
+            .rt_jit = 0,
+            .dispatches = dispatches,
+            .tokens_processed = k,
+        };
+    }
+
+    pub fn commitAndDraftNextMtp(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+        next_root_token: u32,
+        next_max_draft: u32,
+        out_next_draft: []u32,
+    ) RdnaHintExecutorError!u32 {
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const cap = @min(@min(next_max_draft, self.maxDraftTokens()), @as(u32, @intCast(out_next_draft.len)));
+        if (cap == 0) {
+            try self.commitSpeculativeRound(slot, accepted, verified_tokens);
+            return 0;
+        }
+        const sl = &self.slots[slot];
+        const k: u32 = accepted + 1;
+        if (sl.verify_len == 0 or k > sl.verify_len) return error.RewindOutOfVerifyWindow;
+        const new_pos: u32 = sl.verify_base_pos + k;
+        if (new_pos == 0 or new_pos - 1 >= self.context_window) {
+            try self.commitSpeculativeRound(slot, accepted, verified_tokens);
+            return 0;
+        }
+
+        const need_mtp_kv_fill = sl.verify_len > 1 and k == sl.verify_len and accepted > 0 and verified_tokens.len >= k and new_pos >= 2;
+        const one_h_bytes: u64 = @as(u64, HC_DIM) * 4;
+        const root_emb_off: u64 = self.scratch.emb_off;
+        const fill_emb_off: u64 = self.scratch.emb_off + @as(u64, H) * 4;
+
+        self.weights.gatherEmbedRowF32(next_root_token, self.emb_stage_buf[0..H]);
+        if (need_mtp_kv_fill) {
+            self.weights.gatherEmbedRowF32(verified_tokens[accepted], self.emb_stage_buf[H .. 2 * H]);
+            try self.scratch_arena.buf.copyFromHost(
+                self.ctx.queue,
+                root_emb_off,
+                std.mem.sliceAsBytes(self.emb_stage_buf[0 .. 2 * H]),
+            );
+        } else {
+            try self.scratch_arena.buf.copyFromHost(
+                self.ctx.queue,
+                root_emb_off,
+                std.mem.sliceAsBytes(self.emb_stage_buf[0..H]),
+            );
+        }
+
+        const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
+        const ticket = val.ticket();
+        const h_acc_off = sl.mtp_h_verify_off + @as(u64, accepted) * one_h_bytes;
+
+        // 1-CB chained commit + optional KV-fill + ALL 3 MTP drafts when 64K embed cache is resident!
+        if (self.embed64k_arena) |e64| {
+            var produced: u32 = 0;
+            while (produced < cap and (new_pos - 1) + produced < self.context_window) : (produced += 1) {}
+            {
+                var cb = try self.ctx.beginCommandBuffer(true);
+                defer cb.release();
+                var dispatches: u32 = 0;
+
+                try self.encodeRestoreCheckpointsOnGpu(&cb, ticket, sl, k, &dispatches);
+                if (need_mtp_kv_fill) {
+                    const h_prev_off = sl.mtp_h_verify_off + @as(u64, accepted - 1) * one_h_bytes;
+                    try self.encodeMtpStep(&cb, ticket, slot, new_pos - 2, h_prev_off, fill_emb_off, false, self.scratch.argmax_out_off, &dispatches);
+                }
+                for (0..produced) |di| {
+                    const mtp_pos: u32 = (new_pos - 1) + @as(u32, @intCast(di));
+                    if (di > 0) {
+                        try self.encodeEmbedGatherIdx(&cb, ticket, e64, root_emb_off, self.scratch.argmax_out_off + @as(u64, di - 1) * 4, &dispatches);
+                    }
+                    const h_in_off: u64 = if (di == 0) h_acc_off else sl.mtp_h_tmp_off;
+                    try self.encodeMtpStep(&cb, ticket, slot, mtp_pos, h_in_off, root_emb_off, true, self.scratch.argmax_out_off + @as(u64, di) * 4, &dispatches);
+                }
+                _ = try cb.commitAndWait();
+            }
+
+            sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + k) % self.slot_layout.gdn_ring_slots);
+            sl.pos = new_pos;
+            sl.active = true;
+            sl.ple_prev_tokens = sl.ple_verify_prev[k];
+            sl.verify_len = 0;
+            sl.mtp_h_valid = true;
+            sl.mtp_h_pos = new_pos - 1;
+
+            if (produced > 0) {
+                var ids: [MTP_MAX_DRAFT_TOKENS]i32 = undefined;
+                try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(ids[0..produced]), self.scratch.argmax_out_off);
+                try gpu_token_ids.read(ids[0..produced], self.cfg.vocab_size, out_next_draft[0..produced]);
+            }
+            return produced;
+        }
+
+        {
+            var cb = try self.ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var dispatches: u32 = 0;
+
+            try self.encodeRestoreCheckpointsOnGpu(&cb, ticket, sl, k, &dispatches);
+
+            if (need_mtp_kv_fill) {
+                const h_prev_off = sl.mtp_h_verify_off + @as(u64, accepted - 1) * one_h_bytes;
+                try self.encodeMtpStep(&cb, ticket, slot, new_pos - 2, h_prev_off, fill_emb_off, false, self.scratch.argmax_out_off, &dispatches);
+            }
+            // Fuse draft step 0 into the commit CB (`h_next -> sl.mtp_h_tmp_off`).
+            try self.encodeMtpStep(&cb, ticket, slot, new_pos - 1, h_acc_off, root_emb_off, true, self.scratch.argmax_out_off, &dispatches);
+            _ = try cb.commitAndWait();
+        }
+
+        sl.gdn_ring_idx = @intCast((@as(u64, sl.gdn_ring_idx) + k) % self.slot_layout.gdn_ring_slots);
+        sl.pos = new_pos;
+        sl.active = true;
+        sl.ple_prev_tokens = sl.ple_verify_prev[k];
+        sl.verify_len = 0;
+        sl.mtp_h_valid = true;
+        sl.mtp_h_pos = new_pos - 1;
+
+        var id_i32: [1]i32 = undefined;
+        try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(&id_i32), self.scratch.argmax_out_off);
+        var tok0: [1]u32 = undefined;
+        try gpu_token_ids.read(&id_i32, self.cfg.vocab_size, &tok0);
+        out_next_draft[0] = tok0[0];
+        var produced: u32 = 1;
+        var cur_tok = tok0[0];
+
+        // Draft steps 1..cap-1 using `sl.mtp_h_tmp_off`.
+        for (1..cap) |di| {
+            const mtp_pos: u32 = (new_pos - 1) + @as(u32, @intCast(di));
+            if (mtp_pos >= self.context_window) break;
+
+            self.weights.gatherEmbedRowF32(cur_tok, self.emb_stage_buf[0..H]);
+            try self.scratch_arena.buf.copyFromHost(
+                self.ctx.queue,
+                root_emb_off,
+                std.mem.sliceAsBytes(self.emb_stage_buf[0..H]),
+            );
+
+            var cb = try self.ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var dispatches: u32 = 0;
+            try self.encodeMtpStep(&cb, ticket, slot, mtp_pos, sl.mtp_h_tmp_off, root_emb_off, true, self.scratch.argmax_out_off, &dispatches);
+            _ = try cb.commitAndWait();
+
+            try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(&id_i32), self.scratch.argmax_out_off);
+            var next_t: [1]u32 = undefined;
+            try gpu_token_ids.read(&id_i32, self.cfg.vocab_size, &next_t);
+            out_next_draft[di] = next_t[0];
+            cur_tok = next_t[0];
+            produced += 1;
+        }
+        return produced;
+    }
+
+    pub fn ensureMtpRoundLadder(self: *RdnaHintExecutor, slot: u32) ?spec_decode.quickdraft.RoundLadder {
+        if (self.round_ladder) |lad| return lad;
+        if (self.activeDrafterKind() != .mtp) return null;
+        if (std.c.getenv("MLX_SERVE_QWEN4_ROUND_LADDER")) |raw| {
+            const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+            if (s.len > 0) {
+                if (spec_decode.quickdraft.RoundLadder.parseFixed(s)) |parsed| {
+                    self.round_ladder = parsed;
+                    return parsed;
+                } else |_| {}
+            }
+        }
+        const max_d = @min(self.maxDraftTokens(), spec_decode.MAX_DRAFT_TOKENS);
+        if (max_d == 0 or slot >= self.slots.len or self.slots[slot].pos != 0) return null;
+
+        const seed_toks = [_]u32{ 1, 2, 3, 4 };
+        var plain_ms_min: f32 = std.math.inf(f32);
+        var plain_ok: u32 = 0;
+        self.resetSlot(slot) catch return null;
+        _ = self.prefill(slot, &seed_toks, 0, true) catch {
+            self.resetSlot(slot) catch {};
+            return null;
+        };
+        var tmp_v = [_]f32{0};
+        var tmp_i = [_]i32{0};
+        for (0..5) |rep| {
+            const t0 = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
+            self.decodeStepTopK(slot, @intCast(5 + rep), 1, &tmp_v, &tmp_i) catch {
+                self.resetSlot(slot) catch {};
+                return null;
+            };
+            const t1 = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
+            const ms: f32 = @as(f32, @floatFromInt(t1 - t0)) / 1_000_000.0;
+            if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
+                plain_ms_min = @min(plain_ms_min, ms);
+                plain_ok += 1;
+            }
+        }
+        if (plain_ok == 0) {
+            self.resetSlot(slot) catch {};
+            return null;
+        }
+        const plain_ms = plain_ms_min;
+
+        var drafts_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
+        var copies_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
+        copies_ms[0] = plain_ms;
+        var d_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+        var a_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+        for (1..max_d + 1) |k| {
+            self.resetSlot(slot) catch return null;
+            _ = self.prefill(slot, &seed_toks, 0, true) catch {
+                self.resetSlot(slot) catch {};
+                return null;
+            };
+            var ms_min: f32 = std.math.inf(f32);
+            var ms_ok: u32 = 0;
+            var cur_tok: u32 = 10;
+            var prev_n_draft: u32 = 0;
+            for (0..4) |rep| {
+                const t0 = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
+                if (prev_n_draft == k) {
+                    self.verifyLinearChainGreedy(slot, cur_tok, d_buf[0..k], a_buf[0 .. k + 1]) catch {
+                        self.resetSlot(slot) catch {};
+                        return null;
+                    };
+                } else {
+                    const n_d = self.runGreedySpeculativeRound(slot, cur_tok, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1]) catch {
+                        self.resetSlot(slot) catch {};
+                        return null;
+                    };
+                    if (n_d == 0) {
+                        self.resetSlot(slot) catch {};
+                        return null;
+                    }
+                }
+                const ctoks = [_]u32{cur_tok};
+                const next_tok_c = a_buf[0];
+                prev_n_draft = self.commitAndDraftNextMtp(slot, 0, &ctoks, next_tok_c, @intCast(k), d_buf[0..k]) catch {
+                    self.resetSlot(slot) catch {};
+                    return null;
+                };
+                const t1 = std.Io.Clock.awake.now(std.Options.debug_io).nanoseconds;
+                const ms: f32 = @as(f32, @floatFromInt(t1 - t0)) / 1_000_000.0;
+                if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
+                    ms_min = @min(ms_min, ms);
+                    ms_ok += 1;
+                }
+                cur_tok = next_tok_c;
+            }
+            if (ms_ok == 0) {
+                self.resetSlot(slot) catch {};
+                return null;
+            }
+            drafts_ms[k] = ms_min;
+        }
+        drafts_ms[0] = drafts_ms[1];
+        self.resetSlot(slot) catch {};
+
+        const lad: spec_decode.quickdraft.RoundLadder = .{
+            .plain = plain_ms,
+            .copies = copies_ms,
+            .drafts = drafts_ms,
+            .block = max_d,
+        };
+        self.round_ladder = lad;
+        return lad;
+    }
+};
+
+test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses over-budget packs (N4/N5)" {
+    const t = std.testing;
+
+    var cfg: config.Config = .{};
+    cfg.vocab_size = 248320;
+    cfg.hidden_size = 2048;
+    cfg.num_hidden_layers = 40;
+    cfg.full_attention_interval = 4;
+    cfg.has_ple = true;
+    cfg.ple_layer_idx = 1;
+    cfg.num_nextn_predict_layers = 1;
+    cfg.hint8.enabled = true;
+    cfg.hint8.trunk_bits = 8;
+    cfg.hint8.expert_bits = 6;
+
+    const w_plan_mtp: rdna_hint_weights.HintPlanSummary = .{
+        .gpu_weight_bytes = 28 * 1024 * 1024 * 1024,
+        .host_embed_bytes = 947 * 1024 * 1024,
+        .ple_cache_bytes = 256 * 1024 * 1024,
+        .has_ple = true,
+        .has_mtp = true,
+        .trunk_bits = 8,
+        .expert_bits = 6,
+        .prefix = "model.language_model",
+    };
+
+    // 1. With unlimited budget (0) on Halo, MTP caches (256 MiB embed64k + 66 MiB lmh_draft_s4) are included!
+    const plan_unlim = try RdnaHintExecutor.computeExecBytePlan(.gfx1151, cfg, w_plan_mtp, 32768, null, 1, 0);
+    const want_e64: u64 = align256(@as(u64, LMH_DRAFT_ROWS) * @as(u64, H) * 2); // 256 MiB
+    const want_s4: u64 = align256(@as(u64, LMH_DRAFT_ROWS) * @as(u64, H / 2)) +
+        align256(@as(u64, H / 256) * @as(u64, LMH_DRAFT_ROWS) * 4); // 66 MiB
+    try t.expectEqual(want_e64, plan_unlim.embed64k_bytes);
+    try t.expectEqual(want_s4, plan_unlim.lmh_draft_s4_bytes);
+    const w_plan_nomtp = rdna_hint_weights.HintPlanSummary{
+        .gpu_weight_bytes = w_plan_mtp.gpu_weight_bytes,
+        .host_embed_bytes = w_plan_mtp.host_embed_bytes,
+        .ple_cache_bytes = w_plan_mtp.ple_cache_bytes,
+        .has_ple = true,
+        .has_mtp = false,
+        .trunk_bits = 8,
+        .expert_bits = 6,
+        .prefix = "model.language_model",
+    };
+    const plan_nomtp = try RdnaHintExecutor.computeExecBytePlan(.gfx1151, cfg, w_plan_nomtp, 32768, null, 1, 0);
+    try t.expectEqual(@as(u64, 0), plan_nomtp.embed64k_bytes);
+    try t.expectEqual(@as(u64, 0), plan_nomtp.lmh_draft_s4_bytes);
+    try t.expectEqual(plan_nomtp.memory.loadBytes() + want_e64 + want_s4, plan_unlim.memory.loadBytes());
+
+    // 2. Dynamic VRAM budget refusal from planned bytes (e.g. HINT8-E6 on 32 GiB R9700).
+    const plan_r9700 = try RdnaHintExecutor.computeExecBytePlan(.gfx1201, cfg, w_plan_mtp, 32768, 1024, 1, plan_unlim.base_gpu_need);
+    // Budget 1 byte below base_gpu_need MUST refuse with MemoryBudgetExceeded!
+    var refusal: model_weights.Refusal = .{};
+    try t.expectError(
+        error.MemoryBudgetExceeded,
+        RdnaHintExecutor.checkBudgetFromPlan(plan_r9700, w_plan_mtp, .gfx1201, plan_r9700.base_gpu_need - 1, &refusal),
+    );
+    try t.expect(std.mem.indexOf(u8, refusal.slice(), "exceeding budget") != null);
+    // Exact base_gpu_need budget passes base check and omits optional MTP caches cleanly!
+    const plan_tight = try RdnaHintExecutor.computeExecBytePlan(.gfx1201, cfg, w_plan_mtp, 32768, 1024, 1, plan_r9700.base_gpu_need);
+    try RdnaHintExecutor.checkBudgetFromPlan(plan_tight, w_plan_mtp, .gfx1201, plan_r9700.base_gpu_need, null);
+    try t.expectEqual(@as(u64, 0), plan_tight.embed64k_bytes);
+    try t.expectEqual(@as(u64, 0), plan_tight.lmh_draft_s4_bytes);
+
+    // 3. R2: explicit `--memory-budget-mb` strictly between `base_gpu_need` and `base_gpu_need + 322 MiB`
+    //    on a device with huge VRAM (e.g. 96 GiB Halo or 64 GiB discrete): `effectiveBudget` honours
+    //    the requested budget so `planLoadBytes` (`cLoadBytes`) and `init` drop the optional MTP caches
+    //    and agree that `loadBytes() <= budget` instead of refusing a pack `init` can open.
+    const huge_dev_vram: u64 = 96 * 1024 * 1024 * 1024;
+    try t.expectEqual(huge_dev_vram, RdnaHintExecutor.effectiveBudget(huge_dev_vram, 0));
+    const mid_budget_drop_both: u64 = plan_r9700.base_gpu_need + 32 * 1024 * 1024; // < base + 66 MiB
+    try t.expectEqual(mid_budget_drop_both, RdnaHintExecutor.effectiveBudget(huge_dev_vram, mid_budget_drop_both));
+    const plan_mid_both = try RdnaHintExecutor.computeExecBytePlan(
+        .gfx1201,
+        cfg,
+        w_plan_mtp,
+        32768,
+        1024,
+        1,
+        RdnaHintExecutor.effectiveBudget(huge_dev_vram, mid_budget_drop_both),
+    );
+    try t.expectEqual(@as(u64, 0), plan_mid_both.embed64k_bytes);
+    try t.expectEqual(@as(u64, 0), plan_mid_both.lmh_draft_s4_bytes);
+    try t.expect(plan_mid_both.memory.loadBytes() <= mid_budget_drop_both);
+    try RdnaHintExecutor.checkBudgetFromPlan(plan_mid_both, w_plan_mtp, .gfx1201, mid_budget_drop_both, null);
+
+    // Budget between base + 256 MiB and base + 322 MiB keeps embed64k (256 MiB) and drops s4 (66 MiB),
+    // still staying <= budget (whereas ignoring memory_budget would add 322 MiB and exceed budget!).
+    const mid_budget_drop_s4: u64 = plan_r9700.base_gpu_need + want_e64 + 16 * 1024 * 1024;
+    const plan_mid_s4 = try RdnaHintExecutor.computeExecBytePlan(
+        .gfx1201,
+        cfg,
+        w_plan_mtp,
+        32768,
+        1024,
+        1,
+        RdnaHintExecutor.effectiveBudget(huge_dev_vram, mid_budget_drop_s4),
+    );
+    try t.expectEqual(want_e64, plan_mid_s4.embed64k_bytes);
+    try t.expectEqual(@as(u64, 0), plan_mid_s4.lmh_draft_s4_bytes);
+    try t.expect(plan_mid_s4.memory.loadBytes() <= mid_budget_drop_s4);
+    try RdnaHintExecutor.checkBudgetFromPlan(plan_mid_s4, w_plan_mtp, .gfx1201, mid_budget_drop_s4, null);
+    // And without passing memory_budget (using huge_dev_vram), loadBytes() WOULD have exceeded mid_budget_drop_s4!
+    const plan_no_budget = try RdnaHintExecutor.computeExecBytePlan(
+        .gfx1201,
+        cfg,
+        w_plan_mtp,
+        32768,
+        1024,
+        1,
+        RdnaHintExecutor.effectiveBudget(huge_dev_vram, 0),
+    );
+    try t.expect(plan_no_budget.memory.loadBytes() > mid_budget_drop_s4);
+}

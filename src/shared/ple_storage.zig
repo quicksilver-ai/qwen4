@@ -77,9 +77,9 @@ pub const ResolveModeError = error{
     UnsupportedPleModeForRoute,
 };
 
-/// `rdna_gguf` always loads the table, so there `auto` means `resident`, and `cached` is refused.
+/// `rdna_gguf` and `rdna_hint` always load the table, so there `auto` means `resident`, and `cached` is refused.
 pub fn pleModeForRoute(requested: PleModeOption, active_route: route.ActiveRoute) ResolveModeError!PleModeOption {
-    if (active_route != .rdna_gguf) return requested;
+    if (active_route != .rdna_gguf and active_route != .rdna_hint) return requested;
     return if (requested == .cached) error.UnsupportedPleModeForRoute else .resident;
 }
 

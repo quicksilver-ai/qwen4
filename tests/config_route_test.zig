@@ -68,7 +68,8 @@ test "routes x packs: end-to-end auto selection and fail-closed cross-route pin 
     try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_oq4e.route, hint8_cfg.pack_format, .metal));
     try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_rdna.route, hint8_cfg.pack_format, .metal));
     try testing.expectError(error.UnsupportedBackend, route.resolveRoute(opt_auto.route, hint8_cfg.pack_format, .cuda));
-    try testing.expectError(error.UnsupportedBackend, route.resolveRoute(opt_auto.route, hint8_cfg.pack_format, .rdna));
+    try testing.expectEqual(route.ActiveRoute.rdna_hint, try route.resolveRoute(opt_auto.route, hint8_cfg.pack_format, .rdna));
+    try testing.expectEqual(route.ActiveRoute.rdna_hint, try route.resolveRoute(opt_hint8.route, hint8_cfg.pack_format, .rdna));
 
     try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(opt_auto.route, oq4e_cfg.pack_format, .metal));
     try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(opt_oq4e.route, oq4e_cfg.pack_format, .metal));

@@ -10,6 +10,7 @@ pub const gpu_step = @import("gpu_step.zig");
 pub const hint8 = @import("hint8/plan.zig");
 pub const oq4e = @import("oq4e/plan.zig");
 pub const rdna = @import("rdna/plan.zig");
+pub const rdna_hint = @import("rdna/hint_policy.zig");
 
 const config = @import("../config.zig");
 const route = @import("../route.zig");
@@ -19,7 +20,7 @@ pub fn validateAndSummarizeRoute(
     cfg: config.Config,
 ) types.ValidationError!types.RouteManifestSummary {
     return switch (active) {
-        .hint8 => hint8.validateAndSummarize(cfg),
+        .hint8, .rdna_hint => hint8.validateAndSummarize(cfg),
         .oq4e => oq4e.validateAndSummarize(cfg),
         .rdna_gguf => rdna.validateAndSummarize(cfg),
     };
@@ -32,7 +33,7 @@ pub fn layerPlanForRoute(
     is_prefill: bool,
 ) types.LayerGraphBinding {
     return switch (active) {
-        .hint8 => hint8.layerPlan(cfg, layer_idx, is_prefill),
+        .hint8, .rdna_hint => hint8.layerPlan(cfg, layer_idx, is_prefill),
         .oq4e => oq4e.layerPlan(cfg, layer_idx, is_prefill),
         .rdna_gguf => rdna.layerPlan(cfg, layer_idx, is_prefill),
     };
