@@ -1265,6 +1265,16 @@ test "model_weights (#349): config.json and the kernels mean the same by a HINT 
     try testing.expect(servesHintV2Experts(.hint4v2_s16d16));
 }
 
+/// Scales `[N]` of a matrix with one block as `[1, N]`.
+fn oneBlockScalesTo2d(s: *qs.Tensor) void {
+    if (s.ndim != 1) return;
+    s.ndim = 2;
+    s.shape[1] = s.shape[0];
+    s.shape[0] = 1;
+    s.strides[0] = s.shape[1];
+    s.strides[1] = 1;
+}
+
 /// The HINT v2 format whose codes give `row_bytes` for a row of `k` weights.
 fn hintV2FormatOfRow(row_bytes: i32, k: u32) ?config.Hint8ExpertFormat {
     if (row_bytes <= 0 or k == 0 or k % 256 != 0) return null;
@@ -1453,13 +1463,7 @@ pub fn loadLinearTensorWithQuant(
         var s = try sink.loadTensorAsF32(idx, std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight);
         count_out.* += 2;
         bytes_out.* += m.nbytes() + s.nbytes();
-        if (s.ndim == 1) {
-            s.ndim = 2;
-            s.shape[1] = s.shape[0];
-            s.shape[0] = 1;
-            s.strides[0] = s.shape[1];
-            s.strides[1] = 1;
-        }
+        oneBlockScalesTo2d(&s);
         const n: u32 = @intCast(@max(w.shape[0], 0));
         const k: u32 = if (s.ndim == 2 and s.shape[0] > 0) @intCast(s.shape[0] * 256) else 0;
         const format = (if (w.ndim == 2 and s.ndim == 2 and s.shape[1] == w.shape[0]) hintV2FormatOfRow(w.shape[1], k) else null) orelse {
@@ -1822,12 +1826,100 @@ fn resolveLinearWeightKey(idx: *const ckpt.CheckpointIndex, base: []const u8, bu
     return null;
 }
 
+/// Matrices of one format and one `K`, and the matrix of all their rows.
+pub fn JoinedLinears(comptime N: usize) type {
+    return struct { parts: [N]LinearTensor, joined: LinearTensor };
+}
+
+/// Puts the scales `[blocks, n]` of a matrix at the rows from `row` on of the joined scales `[blocks, total]`.
+fn copyScalesIntoRows(joined: []f32, total: usize, row: usize, part: []const f32, n: usize) void {
+    for (0..part.len / n) |block| @memcpy(joined[block * total + row ..][0..n], part[block * n ..][0..n]);
+}
+
+/// `tryLoadJoinedHint8Group` for a packed trunk: codes and selectors are loaded once, into the joined tensors, and each
+/// matrix is a view of its rows. Null if the matrices cannot be joined; the loader of one matrix then refuses it by name.
+fn tryLoadJoinedHintV2Group(
+    comptime N: usize,
+    sink: *WeightSink,
+    idx: *const ckpt.CheckpointIndex,
+    bases: [N][]const u8,
+    expected_ns: ?[N]u64,
+    expected_k: ?u64,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!?JoinedLinears(N) {
+    var nb: [320]u8 = undefined;
+    var format: config.Hint8ExpertFormat = .unspecified;
+    var k: u32 = 0;
+    var row_bytes: u64 = 0;
+    var selectors: u64 = 0;
+    var ns: [N]u32 = undefined;
+    var total: u64 = 0;
+    for (bases, 0..) |base, i| {
+        const w = (idx.get(std.fmt.bufPrint(&nb, "{s}.weight", .{base}) catch return null) orelse return null).entry;
+        const m = (idx.get(std.fmt.bufPrint(&nb, "{s}.mscales", .{base}) catch return null) orelse return null).entry;
+        const s = (idx.get(std.fmt.bufPrint(&nb, "{s}.scales", .{base}) catch return null) orelse return null).entry;
+        if (!std.mem.eql(u8, w.dtype, "U8") or !std.mem.eql(u8, m.dtype, "U8") or w.ndim != 2 or m.ndim != 2) return null;
+        const n = std.math.cast(u32, w.shape[0]) orelse return null;
+        const blocks: u64 = if (s.ndim == 2 and s.shape[1] == n) s.shape[0] else if (s.ndim == 1 and s.shape[0] == n) 1 else return null;
+        const cols = std.math.cast(u32, std.math.mul(u64, blocks, 256) catch return null) orelse return null;
+        const f = hintV2FormatOfRow(std.math.cast(i32, w.shape[1]) orelse return null, cols) orelse return null;
+        if (n == 0 or m.shape[0] != n or m.shape[1] != blocks * f.hintV2().?.selector_bytes) return null;
+        if (expected_ns) |want| if (n != want[i]) return null;
+        if (expected_k) |want| if (cols != want) return null;
+        if (i == 0) {
+            format = f;
+            k = cols;
+            row_bytes = w.shape[1];
+            selectors = m.shape[1];
+        } else if (f != format or cols != k) return null;
+        if ((total * row_bytes) % qs.arena.ARENA_ALIGN != 0 or (total * selectors) % qs.arena.ARENA_ALIGN != 0) return null;
+        ns[i] = n;
+        total += n;
+    }
+
+    const rows = std.math.cast(i32, total) orelse return null;
+    const w_all = try sink.allocTensor(&.{ rows, @intCast(row_bytes) }, .uint8);
+    const m_all = try sink.allocTensor(&.{ rows, @intCast(selectors) }, .uint8);
+    const s_all = try sink.allocTensor(&.{ @intCast(k / 256), rows }, .float32);
+    bytes_out.* += w_all.nbytes() + m_all.nbytes() + s_all.nbytes();
+    var parts: [N]LinearTensor = undefined;
+    var row: u32 = 0;
+    for (bases, ns, &parts) |base, n, *part| {
+        const w = try slice2dRowView(w_all, row, n);
+        const m = try slice2dRowView(m_all, row, n);
+        try sink.loadTensorInto(w, idx, std.fmt.bufPrint(&nb, "{s}.weight", .{base}) catch return error.MissingRequiredWeight);
+        try sink.loadTensorInto(m, idx, std.fmt.bufPrint(&nb, "{s}.mscales", .{base}) catch return error.MissingRequiredWeight);
+        var s = try sink.loadTensorAsF32(idx, std.fmt.bufPrint(&nb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight);
+        oneBlockScalesTo2d(&s);
+        count_out.* += 3;
+        bytes_out.* += s.nbytes();
+        if (!sink.isPlan()) {
+            const dst = s_all.hostSlice(f32) orelse return error.HostSliceUnavailable;
+            const src = s.hostSlice(f32) orelse return error.HostSliceUnavailable;
+            copyScalesIntoRows(dst, @intCast(total), row, src, n);
+        }
+        part.* = .{ .hint_v2 = .{ .format = format, .w_q = w, .w_m = m, .w_s = s } };
+        row += n;
+    }
+    return .{ .parts = parts, .joined = .{ .hint_v2 = .{ .format = format, .w_q = w_all, .w_m = m_all, .w_s = s_all } } };
+}
+
+test "model_weights (#349): the scales of joined matrices keep their block and row" {
+    // Two blocks, matrices of 2 and 3 rows. A scale is 10 * block + row.
+    var joined: [10]f32 = @splat(-1);
+    copyScalesIntoRows(&joined, 5, 0, &.{ 0, 1, 10, 11 }, 2);
+    copyScalesIntoRows(&joined, 5, 2, &.{ 2, 3, 4, 12, 13, 14 }, 3);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1, 2, 3, 4, 10, 11, 12, 13, 14 }, &joined);
+}
+
 /// Zero-copy joined HINT8 group loader: allocates ONE contiguous `[sum(N_i), K]` int8 `w_q`
 /// tensor in `weights_arena`, streams each constituent tensor directly from SafeTensors into
 /// its 256-byte-aligned row slice of `joined.w_q` (zero duplicate `w_q` bytes, zero `memcpy`),
 /// and builds both individual `[K/256, N_i]` f32 scales and the joined `[K/256, sum(N_i)]` f32
 /// scales. Returns `null` if any constituent is not a compatible 2D `I8` HINT8 weight.
-fn tryLoadJoinedHint8Group(
+/// The matrices of a packed trunk go to `tryLoadJoinedHintV2Group`.
+pub fn tryLoadJoinedHint8Group(
     comptime N: usize,
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
@@ -1837,10 +1929,13 @@ fn tryLoadJoinedHint8Group(
     active_route: route.ActiveRoute,
     count_out: *u32,
     bytes_out: *u64,
-) LoadModelError!?struct { parts: [N]LinearTensor, joined: LinearTensor } {
+) LoadModelError!?JoinedLinears(N) {
     if (active_route != .hint8) return null;
 
     var w_bufs: [N][320]u8 = undefined;
+    if (resolveLinearWeightKey(idx, bases[0], &w_bufs[0])) |key| if (std.mem.eql(u8, idx.get(key).?.entry.dtype, "U8")) {
+        return tryLoadJoinedHintV2Group(N, sink, idx, bases, expected_ns, expected_k, count_out, bytes_out);
+    };
     var w_keys: [N][]const u8 = undefined;
     var part_ns: [N]u64 = undefined;
     var k_dim: u64 = 0;
@@ -1921,9 +2016,7 @@ fn tryLoadJoinedHint8Group(
         if (!sink.isPlan()) {
             const ws_dst = joined_ws.hostSlice(f32) orelse return error.HostSliceUnavailable;
             const ws_src = s.hostSlice(f32) orelse return error.HostSliceUnavailable;
-            for (0..kb) |bi| {
-                @memcpy(ws_dst[bi * n_tot_u + row_off .. bi * n_tot_u + row_off + ni], ws_src[bi * ni .. (bi + 1) * ni]);
-            }
+            copyScalesIntoRows(ws_dst, n_tot_u, row_off, ws_src, ni);
         }
         parts[i] = .{ .hint8 = .{ .w_q = part_wq, .w_s = s } };
         row_off += ni;
@@ -4098,6 +4191,8 @@ fn loadModelWeightsWithSink(
     var lm_head_q2_opt: ?LmHeadQ2 = null;
     const q2_lm_dims: ?struct { vocab: u32, k: u32 } = if (lm_head == .hint8)
         .{ .vocab = @intCast(lm_head.hint8.w_q.shape[0]), .k = @intCast(lm_head.hint8.w_q.shape[1]) }
+    else if (lm_head == .hint_v2)
+        .{ .vocab = linearRows(lm_head), .k = linearInCols(lm_head) }
     else if (active_route == .oq4e and isAffineQ6G64(lm_head))
         .{
             .vocab = @intCast(lm_head.affine.w_q.shape[0]),

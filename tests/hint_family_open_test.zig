@@ -522,6 +522,60 @@ test "HINT family: HINT6-E4-P4, HINT5-E3-P4 and HINT4-E2-P4 open, or are refused
     try checkPublished(&.{ .{ .hint6, .hint4 }, .{ .hint5, .hint3 }, .{ .hint4, .hint2 } });
 }
 
+test "HINT family: the groups of a packed trunk are joined, and one matrix that does not fit is not" {
+    const mw = qwen4.model_weights;
+    const LAYER = "model.language_model.layers.";
+    for ([_]Format{ .hint4, .hint5, .hint6 }) |trunk| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const entries = try a.dupe(Entry, try Hint8E4P4.entries(a, trunk, .hint4));
+        try writeTensors(a, io, tmp.dir, entries, "");
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        var idx = try qwen4.checkpoint_loader.indexCheckpointDir(a, dir);
+        const bits = trunk.bits().?;
+
+        var sink = mw.WeightSink.forPlan(null);
+        var count: u32 = 0;
+        var bytes: u64 = 0;
+        const attn = [4][]const u8{ LAYER ++ "3.self_attn.q_proj", LAYER ++ "3.self_attn.k_proj", LAYER ++ "3.self_attn.v_proj", LAYER ++ "3.self_attn.indexer.index_qk_proj" };
+        const qkvi = (try mw.tryLoadJoinedHint8Group(4, &sink, &idx, attn, .{ 8192, 512, 512, 640 }, 2048, .hint8, &count, &bytes)).?;
+        const all = qkvi.joined.hint_v2;
+        try testing.expectEqualSlices(i32, &.{ 9856, @intCast(256 * bits) }, all.w_q.shape[0..2]);
+        try testing.expectEqualSlices(i32, &.{ 9856, 128 }, all.w_m.shape[0..2]);
+        try testing.expectEqualSlices(i32, &.{ 8, 9856 }, all.w_s.shape[0..2]);
+        try testing.expectEqual(qwen4.config.Hint8ExpertFormat.hintV2OfBits(bits).?, all.format);
+        for (qkvi.parts, [_]i32{ 8192, 512, 512, 640 }) |part, n| {
+            try testing.expectEqualSlices(i32, &.{ n, @intCast(256 * bits) }, part.hint_v2.w_q.shape[0..2]);
+            try testing.expectEqualSlices(i32, &.{ 8, n }, part.hint_v2.w_s.shape[0..2]);
+        }
+        try testing.expectEqual(@as(u32, 12), count);
+        // The codes and selectors are there once, the scales twice.
+        try testing.expectEqual(@as(u64, 9856 * (256 * bits + 128) + 2 * 4 * 8 * 9856), bytes);
+
+        for ([_][2][]const u8{
+            .{ LAYER ++ "0.linear_attn.in_proj_qkv", LAYER ++ "0.linear_attn.in_proj_z" },
+            .{ LAYER ++ "0.mlp.shared_expert.gate_proj", LAYER ++ "0.mlp.shared_expert.up_proj" },
+            .{ Hint8E4P4.PLE ++ "key_proj", Hint8E4P4.PLE ++ "value_proj" },
+        }) |pair| {
+            const got = try mw.tryLoadJoinedHint8Group(2, &sink, &idx, pair, null, null, .hint8, &count, &bytes);
+            errdefer std.debug.print("{s} trunk: {s} is not joined\n", .{ trunk.name(), pair[0] });
+            try testing.expect(got != null and got.?.joined == .hint_v2);
+        }
+
+        // A matrix of another width in the group.
+        for (entries) |*e| if (std.mem.eql(u8, e.name, LAYER ++ "3.self_attn.v_proj.weight")) {
+            e.shape = try a.dupe(u64, &.{ 512, 256 * @as(u64, if (bits == 4) 5 else 4) });
+        };
+        try writeTensors(a, io, tmp.dir, entries, "");
+        var mixed = try qwen4.checkpoint_loader.indexCheckpointDir(a, dir);
+        try testing.expect(try mw.tryLoadJoinedHint8Group(4, &sink, &mixed, attn, null, null, .hint8, &count, &bytes) == null);
+    }
+}
+
 test "HINT family: the width of the experts changes the memory of the weights, and nothing else" {
     // Prompt steps at the borders of the expert kernels. The unpacked experts are INT8 for every width.
     const ROWS = [_]u32{ 1, 16, 17, 511, 512, 63488 };
