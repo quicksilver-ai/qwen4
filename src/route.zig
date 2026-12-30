@@ -41,10 +41,10 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
     .{
         .name = "prefill_chunk",
         .kind = .integer,
-        .default_json = std.fmt.comptimePrint("{d}", .{DEFAULT_PREFILL_CHUNK}),
+        .default_json = "0",
         .min_int = 0,
         .max_int = std.math.maxInt(u32),
-        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). With 0 the engine takes the largest of {d} to {d} that fits the memory budget (or the device's limit without a budget); AMD always uses at most {d}.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], DEFAULT_PREFILL_CHUNK }),
+        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). 0 (default) takes the largest of {d} to {d} supported by the active backend that leaves 1 GiB of the memory budget free (or the device's limit without a budget; {d} if no limit is known); AMD: {d}.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], PREFILL_CHUNK_WITHOUT_LIMIT, DEFAULT_PREFILL_CHUNK }),
     },
     .{
         .name = "prefill_router",
@@ -209,11 +209,12 @@ pub const PackFormat = enum {
     unknown,
 };
 
-/// The prefill chunk without an option. It is also the smallest size that a load plan picks.
+/// The smallest prefill chunk size and safe floor when no auto-chunk planner overrides `0`.
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 
-/// The sizes that the Metal load plan tries with the option at 0, the smallest first. A large chunk
-/// reads a long prompt faster, but needs more scratch memory (`MetalExecutor.OpenPlan.growChunk`).
+/// The sizes that auto-chunking (`prefill_chunk = 0`, default) tries, smallest first. A large chunk
+/// reads a long prompt faster, but needs more scratch memory (`selectAutoPrefillChunk`,
+/// `MetalExecutor.OpenPlan.growChunk`).
 pub const PREFILL_CHUNKS = [_]u32{ DEFAULT_PREFILL_CHUNK, 2048, 4096, 8192, 18432 };
 
 /// A chunk above the smallest one must leave this much of the memory limit free, because a running
@@ -325,8 +326,8 @@ pub fn det5CoopY2AccOverflowsSlc(tokens: u32, hidden_size: u32) bool {
 pub const EngineOptions = struct {
     route: RequestedRoute = .auto,
     /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
-    /// When `null` (the option is 0), the Metal load plan picks one of `PREFILL_CHUNKS`.
-    prefill_chunk: ?u32 = DEFAULT_PREFILL_CHUNK,
+    /// `null` (default, or explicit `0`) enables auto-chunking across the active backend's load plan.
+    prefill_chunk: ?u32 = null,
     /// Where the PLE table lives; `planOpen` resolves `auto`.
     ple_mode: ple_storage.PleModeOption = .auto,
     /// Optional in-process PLE hot-row cache ceiling in MiB (`0` disables the cache; default `256` MiB in `cached` mode).
@@ -401,12 +402,39 @@ pub const ResolveError = error{
 };
 
 /// Resolves the effective prefill chunk size from an optional requested chunk and `context_window`.
-/// `null` uses `DEFAULT_PREFILL_CHUNK` (`512`); a Metal load plan may then pick a larger one. A chunk
+/// `null` (auto) starts at `DEFAULT_PREFILL_CHUNK` (`512`) so a backend load plan (`growChunk` /
+/// `selectAutoPrefillChunk`) can grow it up to the largest size that fits available memory. A chunk
 /// larger than `context_window` is clamped to `context_window` (never refused as an error).
 pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     const raw = requested orelse DEFAULT_PREFILL_CHUNK;
     const ctx = @max(context_window, 1);
     return @min(raw, ctx);
+}
+
+/// Platform-agnostic auto prefill chunk selector shared across all backends (`prefill_chunk = 0`).
+/// Starts at `initial_chunk` and climbs `candidates` (ascending) while each size is served by the
+/// pack (`<= largest_served_chunk`) and fits within `limit_bytes` with `PREFILL_CHUNK_RESERVE_BYTES`
+/// to spare (or up to `PREFILL_CHUNK_WITHOUT_LIMIT` when `limit_bytes == 0`).
+pub fn selectAutoPrefillChunk(
+    candidates: []const u32,
+    initial_chunk: u32,
+    context_window: u32,
+    largest_served_chunk: u32,
+    limit_bytes: u64,
+    ctx: anytype,
+    comptime loadBytesForChunk: anytype,
+) !u32 {
+    var chosen: u32 = initial_chunk;
+    for (candidates) |size| {
+        if (limit_bytes == 0 and size > PREFILL_CHUNK_WITHOUT_LIMIT) break;
+        const chunk = resolvePrefillChunk(size, context_window);
+        if (chunk <= chosen) continue;
+        if (chunk > largest_served_chunk) break;
+        const load_bytes = try loadBytesForChunk(ctx, chunk);
+        if (limit_bytes > 0 and load_bytes +| PREFILL_CHUNK_RESERVE_BYTES > limit_bytes) break;
+        chosen = chunk;
+    }
+    return chosen;
 }
 
 /// Prompt rows from `pos` to the end of its chunk. Chunks end at multiples of `chunk`, also for a prompt that
@@ -645,9 +673,10 @@ pub fn refusalReason(requested: RequestedRoute, pack: PackFormat, backend: Backe
 test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e, and valid prefill_chunk" {
     const testing = std.testing;
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "")).route);
-    try testing.expectEqual(@as(?u32, DEFAULT_PREFILL_CHUNK), (try parseOptionsJson(testing.allocator, "")).prefill_chunk);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "")).prefill_chunk);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "   \n\t ")).route);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "{}")).route);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "{}")).prefill_chunk);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "{\"route\":\"auto\"}")).route);
     try testing.expectEqual(RequestedRoute.hint8, (try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\"}")).route);
     try testing.expectEqual(RequestedRoute.oq4e, (try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\"}")).route);
@@ -924,4 +953,29 @@ test "route: DET5 coop_y2_acc SLC diagnostic reports footprint without altering 
     try testing.expectEqual(@as(u64, 150_994_944), det5CoopY2AccBytes(18432, 2048));
     try testing.expect(det5CoopY2AccOverflowsSlc(18432, 2048));
     try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
+}
+
+test "route: selectAutoPrefillChunk climbs candidates within memory reserve and clamps to context and largest_served_chunk" {
+    const testing = std.testing;
+    const FakeModel = struct {
+        base_bytes: u64,
+        bytes_per_tok: u64,
+        fn loadBytes(self: @This(), chunk: u32) !u64 {
+            return self.base_bytes + @as(u64, chunk) * self.bytes_per_tok;
+        }
+    };
+    const model = FakeModel{ .base_bytes = 22 << 30, .bytes_per_tok = 128 << 10 }; // ~128 KiB/tok
+    const ladder = [_]u32{ 512, 2048, 4096, 8192, 16384 };
+
+    // Generous 96 GiB limit -> reaches full 16384.
+    try testing.expectEqual(@as(u32, 16384), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 96 << 30, model, FakeModel.loadBytes));
+    // Tight 24 GiB limit (22 GiB base + 1 GiB reserve leaves 1 GiB -> 8192 needs 1 GiB, fits; 16384 needs 2 GiB, stops at 8192).
+    try testing.expectEqual(@as(u32, 8192), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 24 << 30, model, FakeModel.loadBytes));
+    // Very tight 23 GiB limit -> stops at floor 512.
+    try testing.expectEqual(@as(u32, 512), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 23 << 30, model, FakeModel.loadBytes));
+    // Unknown limit (0) -> stops at PREFILL_CHUNK_WITHOUT_LIMIT (2048).
+    try testing.expectEqual(@as(u32, PREFILL_CHUNK_WITHOUT_LIMIT), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 0, model, FakeModel.loadBytes));
+    // Small context (4096) clamps candidate; largest_served_chunk (3000) stops before unserved 4096 (keeping 2048).
+    try testing.expectEqual(@as(u32, 4096), try selectAutoPrefillChunk(&ladder, 512, 4096, 16384, 96 << 30, model, FakeModel.loadBytes));
+    try testing.expectEqual(@as(u32, 2048), try selectAutoPrefillChunk(&ladder, 512, 131072, 3000, 96 << 30, model, FakeModel.loadBytes));
 }

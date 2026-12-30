@@ -375,6 +375,52 @@ pub fn loadBytesForServe(o: *const Open, bytes: *u64) Verdict {
     return loadBytesImpl(o, true, bytes);
 }
 
+/// Single-owner RDNA prefill chunk resolver shared by `load_bytes` and `open`: delegates
+/// `prefill_chunk == null` (auto `0`) to `route.selectAutoPrefillChunk` with RDNA's ladder.
+fn resolveRdnaPrefillChunk(
+    alloc: std.mem.Allocator,
+    model_dir: []const u8,
+    cfg: config_mod.Config,
+    ple_ngram: ?@import("shared/ple_hash.zig").NgramHash,
+    ctx_win: u32,
+    requested: ?u32,
+    conc: u32,
+    draft_model: ?[]const u8,
+    memory_budget: u64,
+) !u32 {
+    const base = @min(route_mod.resolvePrefillChunk(requested, ctx_win), routes_mod.rdna.MAX_PREFILL_CHUNK);
+    if (requested != null) return base;
+    const Probe = struct {
+        alloc: std.mem.Allocator,
+        model_dir: []const u8,
+        cfg: config_mod.Config,
+        ple_ngram: ?@import("shared/ple_hash.zig").NgramHash,
+        ctx_win: u32,
+        conc: u32,
+        draft_model: ?[]const u8,
+        fn loadBytes(p: @This(), chunk: u32) !u64 {
+            return rdna_exec.RdnaExecutor.planLoadBytes(p.alloc, p.model_dir, p.cfg, p.ple_ngram, p.ctx_win, chunk, p.conc, p.draft_model);
+        }
+    };
+    return route_mod.selectAutoPrefillChunk(
+        &routes_mod.rdna.PREFILL_CHUNKS,
+        base,
+        ctx_win,
+        routes_mod.rdna.MAX_PREFILL_CHUNK,
+        memory_budget,
+        Probe{
+            .alloc = alloc,
+            .model_dir = model_dir,
+            .cfg = cfg,
+            .ple_ngram = ple_ngram,
+            .ctx_win = ctx_win,
+            .conc = conc,
+            .draft_model = draft_model,
+        },
+        Probe.loadBytes,
+    );
+}
+
 fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict {
     var refusal: model_weights.Refusal = .{};
     const alloc = std.heap.page_allocator;
@@ -430,7 +476,9 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             return verdictFromOpenError(err, &refusal);
         });
         if (has_gguf) {
-            const chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win); // `planLoadBytes` limits it to 512
+            const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, opts.prefill_chunk, conc, opts.draft_model, o.memory_budget) catch |err| {
+                return verdictFromRdnaError(err, &refusal);
+            };
             bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
@@ -848,6 +896,22 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             return err;
         });
     if (has_gguf) {
+        const rdna_chunk = resolveRdnaPrefillChunk(
+            alloc,
+            o.model_dir.slice(),
+            handle.engine.cfg,
+            handle.engine.ple_ngram,
+            handle.engine.context_window,
+            handle.engine.prefill_chunk_requested,
+            @intCast(handle.engine.slots.len),
+            handle.engine.draft_model,
+            o.memory_budget,
+        ) catch |err| {
+            const rdna_refusal: model_weights.Refusal = .{};
+            out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
+            return err;
+        };
+        handle.engine.prefill_chunk = rdna_chunk;
         handle.rdna_gpu = rdna_exec.RdnaExecutor.init(
             alloc,
             o.model_dir.slice(),
@@ -855,7 +919,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.ple_ngram,
             handle.engine.active_route,
             handle.engine.context_window,
-            handle.engine.prefill_chunk,
+            rdna_chunk,
             @intCast(handle.engine.slots.len),
             o.memory_budget,
             handle.engine.draft_model,

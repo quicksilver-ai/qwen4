@@ -3651,7 +3651,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
 
     const chunk_opt = schema.find("prefill_chunk") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, chunk_opt.kind);
-    try std.testing.expectEqualStrings("512", chunk_opt.default_json);
+    try std.testing.expectEqualStrings("0", chunk_opt.default_json);
     try std.testing.expectEqual(@as(?i64, 0), chunk_opt.min_int);
     try std.testing.expectEqual(@as(?i64, std.math.maxInt(u32)), chunk_opt.max_int);
 

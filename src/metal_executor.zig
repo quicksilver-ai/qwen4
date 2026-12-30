@@ -2380,16 +2380,25 @@ pub const MetalExecutor = struct {
         }
 
         /// Takes the largest size of `route.PREFILL_CHUNKS` that the pack can run and that fits `limit`
-        /// with `route.PREFILL_CHUNK_RESERVE_BYTES` to spare. If none does, the chunk stays as it is.
+        /// with `route.PREFILL_CHUNK_RESERVE_BYTES` to spare, delegating to the single platform-agnostic
+        /// `route.selectAutoPrefillChunk` owner. If none does, the chunk stays as it is.
         pub fn growChunk(self: *OpenPlan, limit: ple_storage.MemoryLimit) ExecutorError!void {
-            for (route.PREFILL_CHUNKS) |size| {
-                if (limit.bytes == 0 and size > route.PREFILL_CHUNK_WITHOUT_LIMIT) return;
-                const chunk = route.resolvePrefillChunk(size, self.context_window);
-                if (chunk <= self.resolved_chunk) continue;
-                if (chunk > self.largest_served_chunk) return;
-                const sizes = try self.sizesFor(chunk);
-                if (limit.bytes > 0 and sizes.memory.loadBytes() +| route.PREFILL_CHUNK_RESERVE_BYTES > limit.bytes) return;
-                self.setChunk(sizes);
+            const Probe = struct {
+                fn loadBytes(plan: *OpenPlan, chunk: u32) ExecutorError!u64 {
+                    return (try plan.sizesFor(chunk)).memory.loadBytes();
+                }
+            };
+            const chosen = try route.selectAutoPrefillChunk(
+                &route.PREFILL_CHUNKS,
+                self.resolved_chunk,
+                self.context_window,
+                self.largest_served_chunk,
+                limit.bytes,
+                self,
+                Probe.loadBytes,
+            );
+            if (chosen > self.resolved_chunk) {
+                self.setChunk(try self.sizesFor(chosen));
             }
         }
     };

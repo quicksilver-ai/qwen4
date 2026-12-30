@@ -56,7 +56,7 @@ test "engine options: a missing, double, changed or unknown item in the README i
     const a = std.testing.allocator;
     var buf: [512]u8 = undefined;
     const list = "\n### Engine Options (";
-    const chunk = "- `prefill_chunk` (integer `>= 0`, default `512`): ";
+    const chunk = "- `prefill_chunk` (integer `>= 0`, default `0`): ";
     const Case = struct { old: []const u8, new: []const u8, expected: []const u8 };
     for ([_]Case{
         .{ .old = chunk, .new = "", .expected = chunk },
