@@ -1040,6 +1040,109 @@ test "planOpen (#44): the PLE table that config.json names is loaded from the fo
     try testing.expect(std.mem.indexOf(u8, r.slice(), "/nonexistent-ple-table") != null);
 }
 
+test "planOpen: MissingPleTable names dir, both lookup paths and repo, or only MLX_SERVE_QWEN4_NGRAM_TABLE when set" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    try tmp.dir.createDirPath(io, "empty-env-table");
+    var model = try tmp.dir.openDir(io, "model", .{});
+    defer model.close(io);
+    const base_json = try writeOq4eHeaderDir(a, model, io, .{ .omit_ple_table = true });
+    const model_dir = try model.realPathFileAlloc(io, ".", a);
+    const parent_dir = std.fs.path.dirname(model_dir).?;
+    const env_dir = try tmp.dir.realPathFileAlloc(io, "empty-env-table", a);
+    const env_dir_z = try std.fmt.allocPrintSentinel(a, "{s}", .{env_dir}, 0);
+
+    const inside_hint4 = try std.fs.path.join(a, &.{ model_dir, "Qwen4-35B-A3B-NGRAM-HINT4" });
+    const beside_hint4 = try std.fs.path.join(a, &.{ parent_dir, "Qwen4-35B-A3B-NGRAM-HINT4" });
+    const inside_plain = try std.fs.path.join(a, &.{ model_dir, "NGRAM-TABLE" });
+    const beside_plain = try std.fs.path.join(a, &.{ parent_dir, "NGRAM-TABLE" });
+
+    // 1. Both dir and repo configured, neither folder exists: full message names dir, both paths, and repo.
+    {
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4\",\"dir\":\"Qwen4-35B-A3B-NGRAM-HINT4\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "PLE table 'Qwen4-35B-A3B-NGRAM-HINT4' not found in '{s}' or '{s}'; download 'OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4' as 'Qwen4-35B-A3B-NGRAM-HINT4' beside the model folder, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{ inside_hint4, beside_hint4 },
+        );
+        try testing.expectEqualStrings(want, r.slice());
+    }
+
+    // 2. Only dir configured (no repo): full message names dir and both paths.
+    {
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"dir\":\"NGRAM-TABLE\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "PLE table 'NGRAM-TABLE' not found in '{s}' or '{s}'; place it there or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{ inside_plain, beside_plain },
+        );
+        try testing.expectEqualStrings(want, r.slice());
+    }
+
+    // 3. MLX_SERVE_QWEN4_NGRAM_TABLE set (empty folder): names ONLY the env path (and repo if configured), NOT the two config paths.
+    {
+        _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", env_dir_z.ptr, 1);
+        defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+        const cfg_json = try std.mem.concat(a, u8, &.{
+            "{\"ple_ngram_table\":{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4\",\"dir\":\"Qwen4-35B-A3B-NGRAM-HINT4\"},",
+            base_json[1..],
+        });
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        const want = try std.fmt.allocPrint(
+            a,
+            "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx=1; download 'OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4' into it or unset MLX_SERVE_QWEN4_NGRAM_TABLE",
+            .{env_dir},
+        );
+        try testing.expectEqualStrings(want, r.slice());
+        try testing.expect(std.mem.indexOf(u8, r.slice(), inside_hint4) == null);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), beside_hint4) == null);
+    }
+
+    // 4. Neither env nor ple_ngram_table.dir set: keeps generic refusal.
+    {
+        const cfg = try qwen4.config.parseConfigJson(a, base_json);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.MissingPleTable,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r),
+        );
+        try testing.expectEqualStrings(
+            "config has PLE layers (ple_layer_idx=1) but no PLE ngram embedding table was found",
+            r.slice(),
+        );
+    }
+}
+
 test "vtable (#45): weights that cannot be read refuse load_bytes and open, instead of a start without weights" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

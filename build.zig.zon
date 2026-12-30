@@ -17,6 +17,8 @@
         "LICENSE",
         "NOTICE",
         "THIRD-PARTY-MLX.txt",
+        // The host tests embed it.
+        "README.md",
     },
     .dependencies = .{
         // One quicksilver for this package and turbonax: main d9f26bfb (batch 68).

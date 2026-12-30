@@ -3773,12 +3773,11 @@ test "served_capture: HINT4 unpack co-schedule grid_blocks per window across M=5
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = if (tc.is_v2) .hint4v2_s16d16 else .hint4xl_g16_m8,
-            .ple_k4 = true,
             .ple_emb_dim = 1024,
             .ms = &.{tc.m},
             .kv_positions = &.{0},
         };
-        var cfg = makeConfig(v.ple_k4);
+        var cfg = makeConfig();
         cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
         cfg.hint8.expert_format = if (tc.is_v2) .hint4v2_s16d16 else .hint4l_g16;
         cfg.hint8.is_hint4l_experts = true;

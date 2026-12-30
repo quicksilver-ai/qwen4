@@ -2269,6 +2269,57 @@ pub const MetalExecutor = struct {
         return err;
     }
 
+    fn externalPleEnvDir() ?[]const u8 {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE") orelse return null;
+        const s = std.mem.span(raw);
+        return if (s.len > 0) s else null;
+    }
+
+    fn setMissingPleTableRefusal(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: *const config.Config,
+        refusal_out: ?*model_weights.Refusal,
+    ) void {
+        const ple_li: u32 = cfg.ple_layer_idx orelse 1;
+        if (externalPleEnvDir()) |env_dir| {
+            if (cfg.pleTableRepo()) |repo| {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx={d}; download '{s}' into it or unset MLX_SERVE_QWEN4_NGRAM_TABLE",
+                    .{ env_dir, ple_li, repo },
+                );
+            } else {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "MLX_SERVE_QWEN4_NGRAM_TABLE='{s}' has no PLE ngram embedding table for ple_layer_idx={d}",
+                    .{ env_dir, ple_li },
+                );
+            }
+            return;
+        }
+        if (cfg.pleTableDir()) |dir| {
+            if (pack_fs.pleTableLookupPaths(allocator, model_dir, dir)) |paths| {
+                defer paths.deinit(allocator);
+                if (cfg.pleTableRepo()) |repo| {
+                    model_weights.Refusal.setOpt(
+                        refusal_out,
+                        "PLE table '{s}' not found in '{s}' or '{s}'; download '{s}' as '{s}' beside the model folder, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                        .{ dir, paths.inside, paths.beside, repo, dir },
+                    );
+                } else {
+                    model_weights.Refusal.setOpt(
+                        refusal_out,
+                        "PLE table '{s}' not found in '{s}' or '{s}'; place it there or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                        .{ dir, paths.inside, paths.beside },
+                    );
+                }
+                return;
+            } else |_| {}
+        }
+        model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{ple_li});
+    }
+
     /// Opens the PLE table folder from `MLX_SERVE_QWEN4_NGRAM_TABLE`, or else from `config.json`.
     /// Returns null if none is configured, or the configured one is absent or holds no weights.
     /// A folder that the operator named must exist.
@@ -2278,10 +2329,7 @@ pub const MetalExecutor = struct {
         cfg: *const config.Config,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!?ckpt.CheckpointIndex {
-        const env_dir: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |raw|
-            (if (std.mem.span(raw).len > 0) std.mem.span(raw) else null)
-        else
-            null;
+        const env_dir = externalPleEnvDir();
         const shown = env_dir orelse cfg.pleTableDir() orelse return null;
         const open = struct {
             fn run(alloc: Allocator, env: ?[]const u8, model: []const u8, name: []const u8) pack_fs.Error!?pack_fs.ModelPack {
@@ -2552,7 +2600,7 @@ pub const MetalExecutor = struct {
         const ple_row_bytes = weights.ple_row_bytes;
         const has_ple_table = weights.ple_has_table;
         if (resolved_cfg.has_ple and !has_ple_table) {
-            model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{resolved_cfg.ple_layer_idx orelse 1});
+            setMissingPleTableRefusal(allocator, model_dir, &resolved_cfg, refusal_out);
             return error.MissingPleTable;
         }
         const ple_n_heads: u32 = if (ple_ngram) |nh| nh.n_heads else @max(resolved_cfg.ple.heads_per_ngram * @max(resolved_cfg.ple.ngram_size -| 1, 1), 1);

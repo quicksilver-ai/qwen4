@@ -299,6 +299,15 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         });
     }
 
+    const hint4PromptPackCount = struct {
+        fn count(fmt: turbonax_nax_int8.Hint4PromptFormat) usize {
+            // Mirrors `turbonax_nax_int8.prewarmHint4Prompt`: `hint4PromptBundles(fmt)` (4 hybrid
+            // M=17..511 + 4 inline Coop B256 M=512..7168) plus `hint4v2UnpackBundle(fmt)` when served.
+            const unpack_n: usize = if (turbonax_nax_int8.hint4v2UnpackBundle(fmt)) |_| 1 else |_| 0;
+            return turbonax_nax_int8.hint4PromptBundles(fmt).len + unpack_n;
+        }
+    }.count;
+
     // 2. HINT4L synthetic Qwen4-35B-A3B real-pack layout (HINT4L experts + HINT8 shared expert & HC + BF16 router, Q2 LM head)
     {
         var pcache = qs.PipelineCache.init(alloc);
@@ -411,6 +420,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         moe_spec_h4l.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l);
         const h4l_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4l, moe_spec_h4l);
         try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)), h4l_moe_warmed);
+        try turbonax_nax_int8.prewarmHint4Prompt(ctx.dev, &pcache, .hint4l);
         var m_hc: u32 = 1;
         while (m_hc <= 8) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
@@ -422,10 +432,12 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h4l, pcache.count());
-        // Derive expected HINT4L prewarm count from serving policy helpers (2 fewer legacy hint8_moe tasks than HINT8 base).
+        // Derive expected HINT4L prewarm count from serving policy helpers + turbonax's prompt pack
+        // (2 fewer legacy hint8_moe tasks than HINT8 base; prompt pack = 4 hybrid + 4 inline Coop).
         const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
         const expected_h4l: usize = h4l_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
+            hint4PromptPackCount(.hint4l) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h4l, n_h4l);
         if (served_aot.enabled) {
@@ -434,6 +446,148 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         }
         std.debug.print("[qwen4-208-warm] HINT4L: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
             n_h4l, moe_spec_h4l.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
+        });
+    }
+
+    // 2b. HINT4v2 synthetic Qwen4-35B-A3B real-pack layout (HINT4v2 s16d16 experts + HINT8 shared expert & HC + BF16 router, Q2 LM head)
+    {
+        var pcache = qs.PipelineCache.init(alloc);
+        defer pcache.deinit();
+        var layers = [_]model_weights.LayerTensors{
+            .{
+                .hc_attn = h8Hc(),
+                .hc_mlp = h8Hc(),
+                .attn = .{ .linear = .{
+                    .in_proj_qkv = h8Lin(8192, 2048),
+                    .in_proj_z = h8Lin(4096, 2048),
+                    .in_proj_a = bf16Lin(32, 2048),
+                    .in_proj_b = bf16Lin(32, 2048),
+                    .in_proj_qkvz = h8Lin(12288, 2048),
+                    .in_proj_ab_t = .{ .raw = dummyTensor(&.{ 2048, 64 }, .bfloat16) },
+                    .out_proj = h8Lin(2048, 4096),
+                    .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
+                    .a_log = dummyTensor(&.{32}, .float32),
+                    .a_log_bf16 = dummyTensor(&.{32}, .bfloat16),
+                    .dt_bias = dummyTensor(&.{32}, .bfloat16),
+                    .norm_w = dummyTensor(&.{128}, .bfloat16),
+                } },
+                .moe = .{
+                    .router = bf16Lin(256, 2048),
+                    .experts = .{ .hint4v2_s16d16 = .{
+                        .gu_w = dummyTensor(&.{ 256, 1024, 1024 }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 128 }, .uint8),
+                        .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
+                        .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
+                        .dn_w = dummyTensor(&.{ 256, 2048, 256 }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 32 }, .uint8),
+                        .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
+                        .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
+                    } },
+                    .shared_gate = h8Lin(512, 2048),
+                    .shared_up = h8Lin(512, 2048),
+                    .shared_gate_up = h8Lin(1024, 2048),
+                    .shared_down = h8Lin(2048, 512),
+                    .shared_expert_gate = bf16Lin(1, 2048),
+                },
+                .ple = .{
+                    .key_proj = h8Lin(8192, 2048),
+                    .value_proj = h8Lin(2048, 2048),
+                    .joined_kv = h8Lin(10240, 2048),
+                    .norm_key = dummyTensor(&.{128}, .bfloat16),
+                    .norm_query = dummyTensor(&.{128}, .bfloat16),
+                    .norm_conv = dummyTensor(&.{128}, .bfloat16),
+                    .conv_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
+                },
+            },
+            .{
+                .hc_attn = h8Hc(),
+                .hc_mlp = h8Hc(),
+                .attn = .{ .full = .{
+                    .q_proj = h8Lin(8192, 2048),
+                    .k_proj = h8Lin(512, 2048),
+                    .v_proj = h8Lin(512, 2048),
+                    .o_proj = h8Lin(2048, 4096),
+                    .q_norm = dummyTensor(&.{256}, .bfloat16),
+                    .k_norm = dummyTensor(&.{256}, .bfloat16),
+                    .idx_qk = h8Lin(640, 2048),
+                    .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
+                    .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
+                    .joined_qkvi = h8Lin(9856, 2048),
+                } },
+                .moe = .{
+                    .router = bf16Lin(256, 2048),
+                    .experts = .{ .hint4v2_s16d16 = .{
+                        .gu_w = dummyTensor(&.{ 256, 1024, 1024 }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 128 }, .uint8),
+                        .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
+                        .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
+                        .dn_w = dummyTensor(&.{ 256, 2048, 256 }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 32 }, .uint8),
+                        .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
+                        .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
+                    } },
+                    .shared_gate = h8Lin(512, 2048),
+                    .shared_up = h8Lin(512, 2048),
+                    .shared_gate_up = h8Lin(1024, 2048),
+                    .shared_down = h8Lin(2048, 512),
+                    .shared_expert_gate = bf16Lin(1, 2048),
+                },
+                .ple = null,
+            },
+        };
+        var w: model_weights.LoadedQwen4Weights = undefined;
+        w.final_mixer = h8Hc();
+        w.layers = &layers;
+        w.mtp = null;
+        w.lm_head = h8Lin(248320, 2048);
+        w.lm_head_q2 = .{
+            .wq_q2 = dummyTensor(&.{ 248320, 128 }, .uint32),
+            .ws_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
+            .wb_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
+            .suppress_mask = dummyTensor(&.{248320}, .uint8),
+            .vocab = 248320,
+            .k_dim = 2048,
+        };
+
+        const rt0 = runtimeCompileCount(ctx.dev);
+        const miss0 = catalog.precompiled_catalog.missCount();
+        const t0 = gpu_step.monotonicNowNs();
+        const n_h4v2 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
+        const t1 = gpu_step.monotonicNowNs();
+        const rt1 = runtimeCompileCount(ctx.dev);
+        const miss1 = catalog.precompiled_catalog.missCount();
+        const count_after_h4v2 = pcache.count();
+        var moe_spec_h4v2 = moe_spec;
+        moe_spec_h4v2.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16);
+        const h4v2_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4v2_s16d16, moe_spec_h4v2);
+        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16)), h4v2_moe_warmed);
+        try turbonax_nax_int8.prewarmHint4Prompt(ctx.dev, &pcache, .hint4v2_s16d16);
+        _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_nax_int8.hint4v2UnpackBundle(.hint4v2_s16d16));
+        var m_hc: u32 = 1;
+        while (m_hc <= 8) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                for ([_]bool{ false, true }) |ww| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .hint8, ww, wi, m_hc);
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_hc);
+            }
+        }
+        _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
+        try testing.expectEqual(count_after_h4v2, pcache.count());
+        // Derive expected HINT4v2 prewarm count from serving policy helpers + turbonax's prompt pack
+        // (4 hybrid + 4 inline Coop + 1 transient unpack bundle).
+        const h4v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
+        const expected_h4v2: usize = h4v2_base +
+            @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16)) +
+            hint4PromptPackCount(.hint4v2_s16d16) +
+            forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
+        try testing.expectEqual(expected_h4v2, n_h4v2);
+        if (served_aot.enabled) {
+            try testing.expectEqual(rt0, rt1);
+            try testing.expectEqual(miss0, miss1);
+        }
+        std.debug.print("[qwen4-208-warm] HINT4v2: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
+            n_h4v2, moe_spec_h4v2.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
         });
     }
 

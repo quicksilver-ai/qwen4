@@ -18,7 +18,7 @@ const config = @import("../config.zig");
 /// Caller-owned stack buffer for load/plan refusal diagnostics (`#40`, `#127`).
 /// Each load or plan call owns its own `Refusal` on the stack — zero thread-local or shared state.
 pub const Refusal = struct {
-    buf: [320]u8 = undefined,
+    buf: [1024]u8 = @splat(0),
     len: usize = 0,
 
     pub fn slice(self: *const Refusal) []const u8 {
@@ -1031,9 +1031,9 @@ test "metal_weights: ShardFileCache opens each shard once across many positional
     try testing.expectError(error.ShardOpenFailed, cache.readExactAt(1, 0, &buf));
 }
 
-test "metal_weights (#327-polish): Refusal.setFmt marks >320-byte truncation with trailing ..." {
+test "metal_weights (#327-polish): Refusal.setFmt marks >1024-byte truncation with trailing ..." {
     const testing = std.testing;
-    var long_path: [300]u8 = undefined;
+    var long_path: [1024]u8 = undefined;
     @memset(&long_path, 'a');
     var r: Refusal = .{};
     r.setFmt("PLE table folder '{s}' cannot be opened: NotFound", .{long_path});
