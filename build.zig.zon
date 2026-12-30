@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/d9f26bfb66bb05551ea757ce66ca86aedfd28c14.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM_SmMgNOpPxbQY9lXAGTHhZSL020TT0aZ7bA4gMk",
         },
-        // turbonax main 45420525 (Batch 34: HINT2-6 experts, HINT4-6 trunk GEMV, Q2 LM-head, and Unified HC decode).
+        // DO NOT MERGE before turbonax#334 (8b481272: main 45420525 plus the MoE router on the stored matrix) is in turbonax main.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/45420525e6770ac028811628c6885a0844461c7e.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxD-gaQJBwPiUQLjVT1ML2-ltf1xBiFpqowRci9BV",
+            .url = "https://github.com/davidtai/turbonax/archive/8b481272a516af0038965b99a8d93aa99d6812b3.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxFEiagK-sgchfihFKqW0TQL-YGGy7Txi4LBRuyat",
         },
     },
 }

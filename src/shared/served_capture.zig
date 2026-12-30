@@ -2880,6 +2880,24 @@ test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120
     try std.testing.expect(saw_s2_direct_bm64);
 }
 
+test "served_capture (#349): the MoE router is in the kernel archive for both forms of its matrix" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    for ([_][]const u8{
+        "qs_fus__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+        "qs_fus__nax_int8_moe_rot_router_gate_k2048_e256_bf16",
+    }) |name| {
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, name)) break;
+        } else {
+            std.debug.print("not captured: {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "served_capture: warmServedPipelines does not mutate process-global fallback_debug_mode for concurrent live model (#43)" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
