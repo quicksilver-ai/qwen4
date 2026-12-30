@@ -2188,7 +2188,7 @@ pub fn encodeMtpDraftChain(
                     .plan = tree_plan,
                 });
                 enc.memoryBarrierBuffers();
-                if (can_joined_prep and f.o_proj == .hint8 and !forward_dataflow.QsaServingPolicy.useLegacyHintMerge1Row(true, 1)) {
+                if (can_joined_prep and f.o_proj == .hint8) {
                     _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
                         .pacc = sp.pacc,
                         .pml = sp.pml,

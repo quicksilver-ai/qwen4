@@ -4720,8 +4720,8 @@ pub const MoeServingPolicy = step_kernels.MoeServingPolicy;
 ///      - ALL HINT prompt chunks (`M >= 13`): `turbonax_qsa.encodeAttnGateMulQuantPrefill` permanently.
 ///        NO HINT prompt chunk of any size ever dispatches `qsa_attn_gate_epi_quant_i8` (zero launches,
 ///        excluded from prewarm and served capture).
-///   3. Sparse Merge (`useLegacyHintMerge1Row`):
-///      - oQ4e (all rows) and HINT (all rows, including `rows == 1` after `turbonax-hintopt-qsa-merge1-r3`
+///   3. Sparse Merge:
+///      - oQ4e and HINT (all rows, including `rows == 1` after `turbonax-hintopt-qsa-merge1-r3`
 ///        proved `-23.10%` at `NS=64` and `-22.59%` at `NS=65`): `fc_dispatch.encodeQsaDecodeMergeGate`.
 ///   4. PoolK (`usePoolKWithTail` / `selectPoolKDispatch`):
 ///      - `n_new == 0`: `.tail_copy_only` (direct `qs_ops.ops.copyStrided` into `raw_tail`).
@@ -4774,12 +4774,6 @@ pub const QsaServingPolicy = struct {
 
     pub fn useMainAttnGateMulQuantPrefill(rows: u32) bool {
         return hintGateEpilogue(rows) == .main_attn_gate_mul_quant_prefill;
-    }
-
-    pub fn useLegacyHintMerge1Row(is_hint: bool, rows: u32) bool {
-        _ = is_hint;
-        _ = rows;
-        return false;
     }
 
     pub fn usePoolKWithTail(n_new: u32) bool {
@@ -10094,36 +10088,14 @@ fn encodeBlockFullAttn(
                     });
                     enc.memoryBarrierBuffers();
                     const x_rot = lin_sc_attn.rot_bf16.?;
-                    if (QsaServingPolicy.useLegacyHintMerge1Row(true, m_u32)) {
-                        const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
-                            tree_plan.kb * tree_plan.ratio + 1,
-                            tree_plan.kb,
-                            tree_plan.ratio,
-                        );
-                        _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
-                            .pacc = try viewAs(pacc_v, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
-                            .pml = try viewAs(pml_v, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
-                            .out = attn_sdpa,
-                            .plan = merge_plan,
-                        });
-                        enc.memoryBarrierBuffers();
-                        _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
-                            .attn_out = attn_sdpa,
-                            .gate_in = qkvi_buf,
-                            .x_rot = x_rot,
-                            .epilogue = .fwht256_rot,
-                            .gate_mode = .raw_exact_exp,
-                        });
-                    } else {
-                        _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
-                            .pacc = pacc_v,
-                            .pml = pml_v,
-                            .gate_in = qkvi_buf,
-                            .x_rot = x_rot,
-                            .epilogue = .fwht256_rot,
-                            .gate_mode = .raw_exact_exp,
-                        });
-                    }
+                    _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
+                        .pacc = pacc_v,
+                        .pml = pml_v,
+                        .gate_in = qkvi_buf,
+                        .x_rot = x_rot,
+                        .epilogue = .fwht256_rot,
+                        .gate_mode = .raw_exact_exp,
+                    });
                 } else {
                     if (check_kernels.?.dense != .sdpa_tree) return error.VerifyUnsupported;
                     const x_rot = lin_sc_attn.rot_bf16.?;
@@ -10759,7 +10731,7 @@ fn encodeBlockFullAttn(
                                 .gate_mode = .pre_sigmoid_bf16,
                             });
                             did_fused_merge_gate = true;
-                        } else if (hint_rot_epi_ok and !QsaServingPolicy.useLegacyHintMerge1Row(true, m_u32)) {
+                        } else if (hint_rot_epi_ok) {
                             const q_proj_gate_src: qs.Tensor = if (use_joined_qkvi) sc.attn_qkvi.? else attn_q_full.?;
                             _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
                                 .pacc = pacc_act,
@@ -15036,11 +15008,6 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
         try testing.expectEqual(expected_hint_800[idx], QsaServingPolicy.useLegacyHintDenseSdpa(true, rows, 800));
         try testing.expect(!QsaServingPolicy.useLegacyHintDenseSdpa(false, rows, 799));
         try testing.expect(!QsaServingPolicy.useLegacyHintDenseSdpa(false, rows, 800));
-
-        // Rule 3: Sparse Merge (fused `encodeQsaDecodeMergeGate` for all rows on both oQ4e and HINT;
-        // `turbonax-hintopt-qsa-merge1-r3` proved `-23.10%` at NS=64 and `-22.59%` at NS=65).
-        try testing.expect(!QsaServingPolicy.useLegacyHintMerge1Row(true, rows));
-        try testing.expect(!QsaServingPolicy.useLegacyHintMerge1Row(false, rows));
     }
 
     // Rule 2: HINT Prompt Epilogue — pin that NO HINT chunk of ANY size (`1..65536`) routes to
