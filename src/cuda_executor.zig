@@ -2059,20 +2059,17 @@ pub const CudaExecutor = struct {
         const wo = WorkOffsets.compute(max_blocks);
         std.debug.assert(wo.step_upload_bytes <= HIO_SAMPLER_PARAMS);
 
-        const sel_scores_est: usize = @max(256 * @max(max_blocks, 4096) * 4, @as(usize, 24 << 20));
-        const parts_max_est: usize = (@max(max_blocks, 4096) + 4095) / 4096;
-        const part_scratch_est: usize = if (parts_max_est > 1) 256 * parts_max_est * 513 * 8 else 0;
-        const prefill_est: usize = @max(@as(usize, 373 << 20), (260 << 20) + sel_scores_est + @max(part_scratch_est, @as(usize, 16 << 20)));
+        const prefill_est_resident: usize = cuda_prefill.requiredWorkspaceBytes(cuda_prefill.CHUNK_MAX, max_blocks);
+        const prefill_est_streaming: usize = cuda_prefill.requiredWorkspaceBytes(cuda_prefill.STREAMING_CHUNK_MAX, max_blocks);
         const mtp_kv_est: usize = align256(kv_q_bytes) * 2 + align256(kv_s_bytes) * 2;
         const mtp_cap_est: usize = @max(@as(usize, 8192), (max_cells + 63) & ~@as(usize, 63));
         const mtp_attn_est: usize = ((mtp_cap_est + 63) / 64) * 16 * (256 + 2) * 4;
         const mtp_est: usize = if (pack.mtp != null) (44 << 20) + (227 << 20) + mtp_kv_est + mtp_attn_est + (24 << 20) else 0;
         const per_slot_est: usize = N_GDN_LAYERS * GDN_STATE_BYTES + N_QSA_LAYERS * qsa_layer_stride + PLE_HIST_LEN * HC_DIM * @sizeOf(f32);
-        const remaining_fixed_vram: usize =
+        const base_remaining_fixed: usize =
             max_slots * per_slot_est +
             n_pages * @sizeOf(i32) +
             wo.total +
-            prefill_est +
             mtp_est +
             total_slots * (@sizeOf(i32) + @sizeOf(u64));
         // Include `.host_pinned` buffers (`emb_buf` + `stage_buf_a/b`) because `dev.ledger()`
@@ -2081,14 +2078,26 @@ pub const CudaExecutor = struct {
             dense_buf.len + dense_i8_buf.len + hc_fp8_buf.len + head_i8_buf.len + emb_hot_buf.len +
             emb_buf.len + stage_buf_a.len + stage_buf_b.len;
 
-        const vram_plan = try cuda_vram_stream.CudaVramStreamer.planBudget(
+        // First test full residency at standard `CHUNK_MAX = 2560` (0% change to resident fast path);
+        // if streaming is required, re-plan with `STREAMING_CHUNK_MAX = 5120` to halve PCIe traffic!
+        var vram_plan = try cuda_vram_stream.CudaVramStreamer.planBudget(
             dev,
             already_allocated_vram,
-            remaining_fixed_vram,
+            base_remaining_fixed + prefill_est_resident,
             @intCast(blob_bytes),
             total_slots,
             explicit_vram_budget_bytes,
         );
+        if (vram_plan.streaming_enabled) {
+            vram_plan = try cuda_vram_stream.CudaVramStreamer.planBudget(
+                dev,
+                already_allocated_vram,
+                base_remaining_fixed + prefill_est_streaming,
+                @intCast(blob_bytes),
+                total_slots,
+                explicit_vram_budget_bytes,
+            );
+        }
         const expert_upload_bytes: usize = if (vram_plan.streaming_enabled)
             vram_plan.resident_vram_bytes
         else
@@ -2913,9 +2922,9 @@ pub const CudaExecutor = struct {
                 cmd.release();
                 cmd_open = false;
                 // Piggyback the tiny (`<= 512 B`) `router_ids` D2H copy onto `self.stream`
-                // before the single stream sync, eliminating the extra `dma_stream` sync on miss.
+                // and spin-poll `layer_sync_ev` (avoids Linux futex sleep jitter across 39 layers!).
                 try cuda.copyD2HAsync(self.stream, vs.routerIdsHostBytes(n_tok), self.wptr(self.wo.router_ids));
-                try cuda.streamSynchronize(self.stream);
+                try vs.syncComputeStreamFast(self.stream);
                 vs.decode_layer_syncs += 1;
 
                 const missed = (@atomicLoad(u32, plan_err_ptr, .acquire) != 0);
@@ -2978,7 +2987,8 @@ pub const CudaExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidShape;
         if (slot == 0) try self.drainCommit();
         try self.warmPrefill();
-        const is_multi_chunk = (tokens.len > cuda_prefill.CHUNK_MAX);
+        const chunk_max = self.prefill_state.?.chunk_cap;
+        const is_multi_chunk = (tokens.len > chunk_max);
         if (self.vram_streamer) |*vs| try vs.beginPrefillSession(is_multi_chunk, self.stream);
         defer if (self.vram_streamer) |*vs| vs.endPrefillSession(self.stream, self.d_res_buf) catch {};
         try self.prefill_state.?.prefillTokensSlot(self, slot, tokens, pos0);
@@ -2998,12 +3008,13 @@ pub const CudaExecutor = struct {
         if (slot == 0) try self.drainCommit();
         try self.warmPrefill();
         const n = prompt.len - 1;
-        const is_multi_chunk = (n > cuda_prefill.CHUNK_MAX);
+        const chunk_max = self.prefill_state.?.chunk_cap;
+        const is_multi_chunk = (n > chunk_max);
         if (self.vram_streamer) |*vs| try vs.beginPrefillSession(is_multi_chunk, self.stream);
         defer if (self.vram_streamer) |*vs| vs.endPrefillSession(self.stream, self.d_res_buf) catch {};
         var offset: usize = 0;
         while (offset < n) {
-            const chunk_len: usize = @min(cuda_prefill.CHUNK_MAX, n - offset);
+            const chunk_len: usize = @min(chunk_max, n - offset);
             const has_mtp = @typeInfo(@TypeOf(mtp)) != .null and (if (@typeInfo(@TypeOf(mtp)) == .optional) mtp != null else true);
             try self.prefill_state.?.prefillChunkSlot(self, slot, prompt[offset .. offset + chunk_len], pos0 + offset, has_mtp);
             if (@typeInfo(@TypeOf(mtp)) == .optional) {

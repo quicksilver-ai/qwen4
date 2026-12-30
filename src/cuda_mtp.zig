@@ -1383,12 +1383,12 @@ pub const MtpDrafter = struct {
     fn prefillBatched(self: *MtpDrafter, r_rows_dev: u64, next_tokens: []const i32, cell0: usize) !bool {
         const ps = &(self.exec.prefill_state orelse return false);
         const n = next_tokens.len;
-        if (n < 64 or n > prefill_mod.CHUNK_MAX) return false;
+        if (n < 64 or n > ps.chunk_cap) return false;
         const sv = ps.scratchView();
         const nsm: usize = @intCast(sv.sms);
 
         // Carve scratch inside PrefillState's o.region past the upper half of widened FP32 `o.R` (zero extra VRAM!)
-        const r_overflow: usize = prefill_mod.CHUNK_MAX * HC_DIM * @sizeOf(u16);
+        const r_overflow: usize = ps.chunk_cap * HC_DIM * @sizeOf(u16);
         if (sv.region_bytes <= r_overflow) return false;
         const hc_max_t: usize = 512;
         const align256 = struct {

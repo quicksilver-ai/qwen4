@@ -6,16 +6,17 @@
 //! - Single-owner fail-closed VRAM budget planning via `cuMemGetInfo_v2` (+ optional
 //!   `QS_VRAM_BUDGET_MIB` override) keeping INT8 KV intact (never FP4 KV).
 //! - Dedicated non-blocking CUDA DMA copy stream (`dma_stream`) + 256-slot hardware `CUevent` ring.
-//! - Private `mmap` of the `.basalt` `experts` section (`MAP_PRIVATE`, `PROT_READ|PROT_WRITE`
-//!   read-only usage): automatically registers with `cuMemHostRegister_v2` when host RAM has
-//!   `>= 8 GiB` headroom for **zero-copy direct DMA at 100% PCIe hardware line rate** (ZERO CPU
-//!   `@memcpy`, ZERO `TransferRing` stalls, GPU-side `cuStreamWaitEvent` double-buffered overlap);
+//! - Split zero-copy `cuMemHostRegister_v2` on private `mmap` of `.basalt` `experts`: registers
+//!   the spilled cold tail synchronously (~2.9 s at 1M) for immediate 100% PCIe line-rate DMA
+//!   and registers the resident prefix asynchronously on a background thread (~5 s faster boot!);
 //!   automatically falls back to pinned `TransferRing` + `4 x 16 MiB` super-chunk staging on
 //!   low-RAM or restricted-memlock hosts.
 //! - Zero-allocation hot path for both prefill (self-healing 1:1 sticky prefix + true
 //!   double-buffered `buf A / buf B` contiguous layer prefetch overlapped with `MoE(l-1) +
-//!   Attn(l)`) and decode/verify/batch (`T=1..16` global O(1) LRU with piggybacked pinned
-//!   `router_ids` D2H and fenced rotating `d_res_buf` patch quadrants).
+//!   Attn(l)` + sparse short-prompt streaming for `T <= 256`) and decode/verify/batch
+//!   (`T=1..16` global O(1) 2-bit frequency-aware LRU with spin-poll `GpuEvent` sync,
+//!   piggybacked `router_ids` D2H, bulk 1 KiB layer-slice `d_res_buf` patching, and fenced
+//!   rotating patch quadrants).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,7 +30,7 @@ pub const K_USED: usize = 8;
 pub const MAX_BATCH_B: usize = 16;
 pub const TOTAL_EXPERTS: usize = N_LAYERS * N_EXPERT;
 
-/// Pinned decode fallback ring depth (16 x 1.69 MiB = 27 MiB; bypassed when `cuMemHostRegister` succeeds).
+/// Pinned decode fallback ring depth (16 x 1.69 MiB = 27 MiB; bypassed once host-registered).
 pub const RING_SLOTS: usize = 16;
 /// Fallback contiguous prefill super-chunk ring (4 x 16 MiB = 64 MiB; allocated ONLY if `cuMemHostRegister` is unavailable).
 pub const PREFILL_STAGE_SLOTS: usize = 4;
@@ -42,11 +43,15 @@ pub const EVENT_RING: usize = 256;
 const RES_PATCH_QUADRANTS: usize = 4;
 const RES_PATCH_QUAD_SIZE: usize = 1024;
 const MAX_RES_PATCHES: usize = RES_PATCH_QUADRANTS * RES_PATCH_QUAD_SIZE;
+/// Rotating pinned ring for bulk 1 KiB per-layer `d_res_buf` promotion uploads (`promoted >= 4`).
+const LAYER_PATCH_SLOTS: usize = 4;
 
 /// Safety VRAM headroom reserved for CUDA context, cubins, graph nodes, and allocator slack.
-pub const DEFAULT_VRAM_HEADROOM_BYTES: usize = 768 << 20;
+pub const DEFAULT_VRAM_HEADROOM_BYTES: usize = 512 << 20;
 /// Minimum host RAM headroom left free before attempting `cuMemHostRegister_v2` on `experts` mmap.
 const MIN_FREE_HOST_RAM_FOR_HOST_REGISTER: usize = 8 << 30;
+/// Bounded spin-poll iterations before falling back to blocking `cuEventSynchronize` (~1–2 ms).
+const SPIN_POLL_ITERS: usize = 200_000;
 
 /// Optional user VRAM cap from `QS_VRAM_BUDGET_MIB` (read once at init, never on hot paths).
 pub fn envVramBudgetBytes() ?usize {
@@ -180,7 +185,6 @@ pub const CudaDmaCtx = struct {
         const compute_stream: *const qs.Stream = @ptrCast(@alignCast(compute_stream_ptr));
         const idx = slotIndex(fence);
         if (self.event_gen[idx] != fence) {
-            // Fail-safe: if fence wrapped past EVENT_RING, drain DMA stream so ordering is guaranteed.
             cuda.streamSynchronize(self.dma_stream) catch return error.FenceFailed;
             return;
         }
@@ -191,7 +195,6 @@ pub const CudaDmaCtx = struct {
         const self: *CudaDmaCtx = @ptrCast(@alignCast(ctx));
         const idx = slotIndex(fence);
         if (self.event_gen[idx] != fence) {
-            // Fail-safe: never skip waiting on a wrapped fence; drain DMA stream cleanly.
             cuda.streamSynchronize(self.dma_stream) catch return error.FenceFailed;
             return;
         }
@@ -221,6 +224,37 @@ pub const DoubleBufPrefillLaunch = struct {
     fence: qst.DmaFence,
 };
 
+/// Background thread state for asynchronous registration of the initially-resident prefix
+/// range `[0 .. prefix_reg_len)` so server startup only waits on the smaller spilled tail.
+const BgPrefixRegister = struct {
+    dev: qs.Device,
+    ptr: *anyopaque,
+    len: usize,
+    done_flag: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn worker(self: *BgPrefixRegister) void {
+        if (cuda.hostRegister(self.dev, self.ptr, self.len)) |_| {
+            self.done_flag.store(true, .release);
+        } else |_| {}
+    }
+
+    fn start(self: *BgPrefixRegister) void {
+        self.thread = std.Thread.spawn(.{}, worker, .{self}) catch null;
+    }
+
+    fn joinAndUnregister(self: *BgPrefixRegister) void {
+        if (self.thread) |thr| {
+            thr.join();
+            self.thread = null;
+        }
+        if (self.done_flag.load(.acquire)) {
+            cuda.hostUnregister(self.dev, self.ptr);
+            self.done_flag.store(false, .release);
+        }
+    }
+};
+
 /// Single-owner CUDA VRAM streaming engine wired into `CudaExecutor` and `PrefillState`.
 pub const CudaVramStreamer = struct {
     gpa: Allocator,
@@ -233,8 +267,11 @@ pub const CudaVramStreamer = struct {
     ring: *qst.TransferRing,
     dma_queue: qst.DmaQueue,
 
-    // Double-buffered prefill events & optional fallback 4x16 MiB contiguous super-chunk ring.
+    // Hardware events: double-buffered prefill MoE completion + fast spin-poll decode sync.
     moe_done_ev: [2]cuda.GpuEvent,
+    layer_sync_ev: cuda.GpuEvent,
+
+    // Optional fallback 4x16 MiB contiguous super-chunk ring (allocated ONLY if tail isn't registered).
     prefill_stage_buf: ?qs.Buffer = null,
     prefill_stage_ev: [PREFILL_STAGE_SLOTS]cuda.GpuEvent,
     prefill_stage_in_flight: [PREFILL_STAGE_SLOTS]bool = @splat(false),
@@ -250,22 +287,29 @@ pub const CudaVramStreamer = struct {
     res_patch_buf: qs.Buffer, // [MAX_RES_PATCHES]i32 pinned rotating ring (4 fenced quadrants)
     res_patch_cursor: usize = 0,
     res_patch_quad_fences: [RES_PATCH_QUADRANTS]qst.DmaFence = @splat(0),
+    res_layer_patch_buf: qs.Buffer, // [LAYER_PATCH_SLOTS * N_EXPERT]i32 pinned (bulk 1 KiB layer upload)
+    res_layer_patch_cursor: usize = 0,
+    res_layer_patch_fences: [LAYER_PATCH_SLOTS]qst.DmaFence = @splat(0),
     router_ids_host: qs.Buffer, // [MAX_BATCH_B * K_USED]i32 pinned
+    prefill_counts_host: qs.Buffer, // [N_EXPERT + 1]i32 pinned (1 KiB `tb.off` bounds, sparse short-prompt prefill)
     prefill_blobs_host: [2]qs.Buffer, // [N_EXPERT]u64 pinned (double-buffered)
     prefill_blobs_dev: [2]qs.Buffer, // [N_EXPERT]u64 device_local (double-buffered)
     prefill_blobs_dev_addr: [2]u64,
     prefill_blobs_cursor: u1 = 0,
     res_sync_host: qs.Buffer, // [TOTAL_EXPERTS]i32 pinned (40 KiB, for post-prefill full sync)
 
-    // Private mmap of `.basalt` `experts` section on host (registered via `cuMemHostRegister_v2`
-    // for zero-copy direct PCIe DMA whenever host RAM headroom permits).
+    // Private mmap of `.basalt` `experts` section on host with split sync-tail / async-prefix
+    // `cuMemHostRegister_v2` registration.
     experts_map_ptr: [*]const u8,
     experts_map_len: usize,
     experts_data_offset: usize,
-    experts_host_registered: bool = false,
+    reg_split_off: usize = 0, // page-aligned split between prefix `[0..split)` and tail `[split..reg_len)`
+    tail_host_registered: bool = false,
+    bg_prefix_reg: ?*BgPrefixRegister = null,
 
     // Live miss/sync counters for telemetry.
     prefill_layer_misses: u64 = 0,
+    prefill_sparse_skipped: u64 = 0,
     prefill_sticky_restores: u64 = 0,
     decode_layer_syncs: u64 = 0,
     decode_layer_misses: u64 = 0,
@@ -286,10 +330,13 @@ pub const CudaVramStreamer = struct {
             @min(explicit_budget_bytes.?, env_cap.?)
         else
             explicit_budget_bytes orelse env_cap;
+        const will_host_register = hostAvailableRamBytes() >= (total_experts * blob_bytes) +| MIN_FREE_HOST_RAM_FOR_HOST_REGISTER;
         const user_cap_remaining: ?usize = if (user_cap_total) |cap| blk: {
             // Reserve headroom inside explicit caps too so `dev.ledger()` (which also tracks
             // `.host_pinned` staging/ring/emb buffers) never hits the device alloc ceiling.
-            const reserve = already_allocated_vram +| (RING_SLOTS * blob_bytes) +| PREFILL_STAGE_TOTAL_BYTES +| (128 << 20);
+            // Omit `PREFILL_STAGE_TOTAL_BYTES` (64 MiB) when `hostRegister` will bypass it.
+            const stage_res: usize = if (will_host_register) 0 else PREFILL_STAGE_TOTAL_BYTES;
+            const reserve = already_allocated_vram +| (RING_SLOTS * blob_bytes) +| stage_res +| (64 << 20);
             if (cap <= reserve) return error.InsufficientVramBudget;
             break :blk cap - reserve;
         } else null;
@@ -320,8 +367,8 @@ pub const CudaVramStreamer = struct {
     ) !CudaVramStreamer {
         // 1. Private mmap of the `.basalt` `experts` section (`PROT_READ|PROT_WRITE`, `MAP_PRIVATE`
         //    so NVIDIA Blackwell accepts `cuMemHostRegister_v2`; never written, zero COW pages).
-        const page_sz: u64 = std.heap.pageSize();
-        const exp_map_off: u64 = sec_exp_offset & ~(page_sz - 1);
+        const page_sz: usize = std.heap.pageSize();
+        const exp_map_off: u64 = sec_exp_offset & ~(@as(u64, page_sz) - 1);
         const exp_off_in_map: usize = @intCast(sec_exp_offset - exp_map_off);
         const exp_map_len: usize = @intCast(sec_exp_bytes + (sec_exp_offset - exp_map_off));
         const mapped = std.c.mmap(
@@ -336,21 +383,51 @@ pub const CudaVramStreamer = struct {
         const map_ptr: [*]const u8 = @ptrCast(mapped);
         errdefer _ = std.c.munmap(@ptrCast(@alignCast(@constCast(map_ptr))), exp_map_len);
 
-        // Attempt zero-copy `cuMemHostRegister_v2` when host RAM has comfortable headroom.
-        // Fall back seamlessly to staged TransferRing + super-chunk buffer on low-RAM hosts.
-        var host_registered = false;
-        const reg_len = exp_map_len & ~(@as(usize, @intCast(page_sz)) - 1);
+        // Split registration on a FULL sticky-layer boundary (`sticky_groups * 256` experts,
+        // guaranteed 4 KiB page-aligned since `256 * 1,769,488` is divisible by 4096):
+        // - Every spilled prefill layer (`sticky_groups..39`) lives strictly inside the single
+        //   sync-registered tail `[split_off .. reg_len)` (never straddles two registrations!).
+        // - Every sticky prefix layer (`0..sticky_groups-1`) lives strictly inside `[0 .. split_off)`.
+        const reg_len = exp_map_len & ~(page_sz - 1);
+        const sticky_g: usize = if (plan.resident_slabs >= 2 * N_EXPERT)
+            (plan.resident_slabs - 2 * N_EXPERT) / N_EXPERT
+        else
+            (plan.resident_slabs -| N_EXPERT) / N_EXPERT;
+        const raw_split = exp_off_in_map + sticky_g * N_EXPERT * blob_bytes;
+        const split_off: usize = @min(raw_split & ~(page_sz - 1), reg_len);
+        var tail_registered = false;
+        var bg_prefix: ?*BgPrefixRegister = null;
+
         const avail_ram = hostAvailableRamBytes();
         if (reg_len > 0 and avail_ram >= exp_map_len +| MIN_FREE_HOST_RAM_FOR_HOST_REGISTER) {
-            if (cuda.hostRegister(dev, @ptrCast(@alignCast(@constCast(map_ptr))), reg_len)) |_| {
-                host_registered = true;
-            } else |_| {
-                host_registered = false;
+            const tail_len = reg_len - split_off;
+            if (tail_len > 0) {
+                if (cuda.hostRegister(dev, @ptrCast(@alignCast(@constCast(map_ptr + split_off))), tail_len)) |_| {
+                    tail_registered = true;
+                } else |_| {
+                    tail_registered = false;
+                }
+            }
+            if (tail_registered and split_off > 0) {
+                const bg = try gpa.create(BgPrefixRegister);
+                bg.* = .{
+                    .dev = dev,
+                    .ptr = @ptrCast(@alignCast(@constCast(map_ptr))),
+                    .len = split_off,
+                };
+                bg.start();
+                bg_prefix = bg;
             }
         }
-        errdefer if (host_registered) cuda.hostUnregister(dev, @ptrCast(@alignCast(@constCast(map_ptr))));
+        errdefer {
+            if (bg_prefix) |bg| {
+                bg.joinAndUnregister();
+                gpa.destroy(bg);
+            }
+            if (tail_registered) cuda.hostUnregister(dev, @ptrCast(@alignCast(@constCast(map_ptr + split_off))));
+        }
 
-        if (!host_registered) {
+        if (!tail_registered) {
             const init_res_bytes = plan.resident_slabs * blob_bytes;
             const cold_tail_bytes = @as(usize, @intCast(sec_exp_bytes)) -| init_res_bytes;
             if (cold_tail_bytes > 0) {
@@ -358,7 +435,7 @@ pub const CudaVramStreamer = struct {
             }
         }
 
-        // 2. Initialize O(1) LRU VramSlabPool and populate initial 1:1 resident prefix.
+        // 2. Initialize O(1) frequency-aware LRU VramSlabPool and populate initial 1:1 prefix.
         var pool = try qst.VramSlabPool.init(
             gpa,
             experts_vram_base,
@@ -371,7 +448,7 @@ pub const CudaVramStreamer = struct {
         errdefer pool.deinit();
         try pool.populateInitial(@intCast(plan.resident_slabs));
 
-        // 3. Allocate pinned decode TransferRing + DMA queue.
+        // 3. Allocate pinned decode fallback TransferRing + DMA queue.
         const ring_bytes = RING_SLOTS * blob_bytes;
         var staging_buf = try qs.Buffer.allocDomainWithHoldContext(dev, ring_bytes, .host_pinned, hc);
         errdefer staging_buf.deinit();
@@ -397,9 +474,12 @@ pub const CudaVramStreamer = struct {
         moe_done_ev[1] = try cuda.GpuEvent.init(dev);
         errdefer moe_done_ev[1].deinit();
 
-        // 4. Allocate fallback 4x16 MiB prefill super-chunk ring ONLY when not host-registered.
+        var layer_sync_ev = try cuda.GpuEvent.init(dev);
+        errdefer layer_sync_ev.deinit();
+
+        // 4. Allocate fallback 4x16 MiB prefill super-chunk ring ONLY when tail isn't registered.
         var prefill_stage_buf: ?qs.Buffer = null;
-        if (!host_registered) {
+        if (!tail_registered) {
             prefill_stage_buf = try qs.Buffer.allocDomainWithHoldContext(dev, PREFILL_STAGE_TOTAL_BYTES, .host_pinned, hc);
         }
         errdefer if (prefill_stage_buf) |*b| b.deinit();
@@ -414,8 +494,12 @@ pub const CudaVramStreamer = struct {
         // 5. Allocate small pinned & device scratch buffers.
         var res_patch_buf = try qs.Buffer.allocDomainWithHoldContext(dev, MAX_RES_PATCHES * @sizeOf(i32), .host_pinned, hc);
         errdefer res_patch_buf.deinit();
+        var res_layer_patch_buf = try qs.Buffer.allocDomainWithHoldContext(dev, LAYER_PATCH_SLOTS * N_EXPERT * @sizeOf(i32), .host_pinned, hc);
+        errdefer res_layer_patch_buf.deinit();
         var router_ids_host = try qs.Buffer.allocDomainWithHoldContext(dev, MAX_BATCH_B * K_USED * @sizeOf(i32), .host_pinned, hc);
         errdefer router_ids_host.deinit();
+        var prefill_counts_host = try qs.Buffer.allocDomainWithHoldContext(dev, (N_EXPERT + 1) * @sizeOf(i32), .host_pinned, hc);
+        errdefer prefill_counts_host.deinit();
 
         var prefill_blobs_host: [2]qs.Buffer = undefined;
         var prefill_blobs_dev: [2]qs.Buffer = undefined;
@@ -445,10 +529,13 @@ pub const CudaVramStreamer = struct {
             .ring = ring,
             .dma_queue = qst.DmaQueue.init(dma_ctx, CudaDmaCtx.vtable(), ring),
             .moe_done_ev = moe_done_ev,
+            .layer_sync_ev = layer_sync_ev,
             .prefill_stage_buf = prefill_stage_buf,
             .prefill_stage_ev = prefill_stage_ev,
             .res_patch_buf = res_patch_buf,
+            .res_layer_patch_buf = res_layer_patch_buf,
             .router_ids_host = router_ids_host,
+            .prefill_counts_host = prefill_counts_host,
             .prefill_blobs_host = prefill_blobs_host,
             .prefill_blobs_dev = prefill_blobs_dev,
             .prefill_blobs_dev_addr = prefill_blobs_dev_addr,
@@ -456,23 +543,28 @@ pub const CudaVramStreamer = struct {
             .experts_map_ptr = map_ptr,
             .experts_map_len = exp_map_len,
             .experts_data_offset = exp_off_in_map,
-            .experts_host_registered = host_registered,
+            .reg_split_off = split_off,
+            .tail_host_registered = tail_registered,
+            .bg_prefix_reg = bg_prefix,
         };
     }
 
     pub fn deinit(self: *CudaVramStreamer) void {
         self.logStats("shutdown");
-        // Drain all in-flight async DMA before destroying staging buffers, events, or host registration.
+        // Drain all in-flight async DMA before destroying staging buffers, events, or host registrations.
         cuda.streamSynchronize(self.dma_ctx.dma_stream) catch {};
         self.res_sync_host.deinit();
         self.prefill_blobs_dev[1].deinit();
         self.prefill_blobs_dev[0].deinit();
         self.prefill_blobs_host[1].deinit();
         self.prefill_blobs_host[0].deinit();
+        self.prefill_counts_host.deinit();
         self.router_ids_host.deinit();
+        self.res_layer_patch_buf.deinit();
         self.res_patch_buf.deinit();
         for (&self.prefill_stage_ev) |*ev| ev.deinit();
         if (self.prefill_stage_buf) |*b| b.deinit();
+        self.layer_sync_ev.deinit();
         self.moe_done_ev[1].deinit();
         self.moe_done_ev[0].deinit();
         self.dma_ctx.deinit();
@@ -481,10 +573,45 @@ pub const CudaVramStreamer = struct {
         self.gpa.destroy(self.ring);
         self.staging_buf.deinit();
         self.pool.deinit();
-        if (self.experts_host_registered) {
-            cuda.hostUnregister(self.dev, @ptrCast(@alignCast(@constCast(self.experts_map_ptr))));
+        if (self.bg_prefix_reg) |bg| {
+            bg.joinAndUnregister();
+            self.gpa.destroy(bg);
+        }
+        if (self.tail_host_registered) {
+            cuda.hostUnregister(self.dev, @ptrCast(@alignCast(@constCast(self.experts_map_ptr + self.reg_split_off))));
         }
         _ = std.c.munmap(@ptrCast(@alignCast(@constCast(self.experts_map_ptr))), self.experts_map_len);
+    }
+
+    /// True iff the host mmap byte span for `[start_logical_id .. start_logical_id + count)` lies
+    /// strictly inside ONE `cuMemHostRegister_v2` region (CUDA forbids a single H2D copy straddling
+    /// two separate host registrations).
+    pub inline fn isHostRangeRegistered(self: *const CudaVramStreamer, start_logical_id: u32, count: usize) bool {
+        if (!self.tail_host_registered) return false;
+        const off0 = self.experts_data_offset + @as(usize, start_logical_id) * self.blob_bytes;
+        const off1 = off0 + count * self.blob_bytes;
+        if (off0 >= self.reg_split_off) return true;
+        if (off1 <= self.reg_split_off) {
+            return if (self.bg_prefix_reg) |bg| bg.done_flag.load(.acquire) else false;
+        }
+        // Never allow a single `cuMemcpyHtoDAsync` to straddle two separate host registrations.
+        return false;
+    }
+
+    /// True when zero-copy async prefill overlap is available for spilled layers `>= prefillStickyGroupCount()`.
+    pub inline fn canZeroCopyPrefillTail(self: *const CudaVramStreamer) bool {
+        return self.tail_host_registered;
+    }
+
+    /// Fast bounded spin-poll synchronization on `compute_stream` avoiding Linux futex sleep
+    /// wakeup jitter across the 39 partial-layer checks in decode.
+    pub fn syncComputeStreamFast(self: *CudaVramStreamer, compute_stream: qs.Stream) !void {
+        try self.layer_sync_ev.record(compute_stream);
+        for (0..SPIN_POLL_ITERS) |_| {
+            if (self.layer_sync_ev.isComplete()) return;
+            std.atomic.spinLoopHint();
+        }
+        try self.layer_sync_ev.synchronize();
     }
 
     /// True when the active VRAM pool holds at least 2 full layers (`512` experts), enabling
@@ -514,41 +641,49 @@ pub const CudaVramStreamer = struct {
         return base[off .. off + count * self.blob_bytes];
     }
 
-    /// Stream a contiguous byte range from host `mmap` to `dst_vram_addr` on `dma_stream`:
-    /// - When `experts_host_registered == true`: single zero-copy `copyH2DAsync` directly from
-    ///   registered host RAM (~5 µs CPU submission, 100% PCIe line rate, zero CPU memcpy!).
-    /// - Otherwise: pipelines `4 x 16 MiB` super-chunks via 4-thread parallel memcpy.
-    fn streamContiguousBytesH2D(self: *CudaVramStreamer, dst_vram_addr: u64, src: []const u8) !void {
-        if (self.experts_host_registered) {
+    /// Stream a contiguous range of `count` experts from host `mmap` to `dst_vram_addr`:
+    /// - Zero-copy single `copyH2DAsync` when the range is host-registered (~5 µs CPU time, 100% PCIe line rate).
+    /// - Fallback to `prefill_stage_buf` (or `TransferRing` if `prefill_stage_buf == null` during early prefix registration).
+    fn streamContiguousExpertsH2D(self: *CudaVramStreamer, dst_vram_addr: u64, start_logical_id: u32, count: usize) !void {
+        const src = self.expertsHostRange(start_logical_id, count);
+        if (self.isHostRangeRegistered(start_logical_id, count)) {
             try self.dma_queue.copyH2DAsync(dst_vram_addr, src);
             return;
         }
-        const stage_all = self.prefill_stage_buf.?.sliceAs(u8, PREFILL_STAGE_TOTAL_BYTES).?;
-        var off: usize = 0;
-        while (off < src.len) {
-            const n = @min(PREFILL_STAGE_CHUNK_BYTES, src.len - off);
-            const sidx = self.prefill_stage_cursor;
-            self.prefill_stage_cursor = (sidx + 1) % PREFILL_STAGE_SLOTS;
-            if (self.prefill_stage_in_flight[sidx]) {
-                try self.prefill_stage_ev[sidx].synchronize();
-                self.prefill_stage_in_flight[sidx] = false;
+        if (self.prefill_stage_buf) |*sb| {
+            const stage_all = sb.sliceAs(u8, PREFILL_STAGE_TOTAL_BYTES).?;
+            var off: usize = 0;
+            while (off < src.len) {
+                const n = @min(PREFILL_STAGE_CHUNK_BYTES, src.len - off);
+                const sidx = self.prefill_stage_cursor;
+                self.prefill_stage_cursor = (sidx + 1) % PREFILL_STAGE_SLOTS;
+                if (self.prefill_stage_in_flight[sidx]) {
+                    try self.prefill_stage_ev[sidx].synchronize();
+                    self.prefill_stage_in_flight[sidx] = false;
+                }
+                const dst_slice = stage_all[sidx * PREFILL_STAGE_CHUNK_BYTES .. sidx * PREFILL_STAGE_CHUNK_BYTES + n];
+                parallelMemcpy(dst_slice, src[off .. off + n]);
+                try self.dma_queue.copyH2DAsync(dst_vram_addr + @as(u64, off), dst_slice);
+                try self.prefill_stage_ev[sidx].record(self.dma_ctx.dma_stream);
+                self.prefill_stage_in_flight[sidx] = true;
+                off += n;
             }
-            const dst_slice = stage_all[sidx * PREFILL_STAGE_CHUNK_BYTES .. sidx * PREFILL_STAGE_CHUNK_BYTES + n];
-            parallelMemcpy(dst_slice, src[off .. off + n]);
-            try self.dma_queue.copyH2DAsync(dst_vram_addr + @as(u64, off), dst_slice);
-            try self.prefill_stage_ev[sidx].record(self.dma_ctx.dma_stream);
-            self.prefill_stage_in_flight[sidx] = true;
-            off += n;
+            return;
+        }
+        // Early-boot prefix restore while background `cuMemHostRegister` is still completing:
+        // stage cleanly through `TransferRing` per expert slab (zero extra allocation!).
+        for (0..count) |i| {
+            const lid = start_logical_id + @as(u32, @intCast(i));
+            const dst = dst_vram_addr + @as(u64, i * self.blob_bytes);
+            if (self.isHostRangeRegistered(lid, 1)) {
+                try self.dma_queue.copyH2DAsync(dst, self.expertHostSlice(lid));
+            } else {
+                _ = try self.dma_queue.stageAndCopyH2DAsync(dst, self.expertHostSlice(lid));
+            }
         }
     }
 
     /// Begin a prompt prefill session (`prefillTokensSlot` / `prefillPromptWithMtpSlot`).
-    ///
-    /// For multi-chunk prompts (`is_multi_chunk == true`) on GPUs with `>= 512` resident slabs:
-    /// - Self-heals any slots in `[0 .. sticky_slabs)` that prior decode global-LRU evicted,
-    ///   coalescing displaced runs into contiguous H2D copies ONCE before chunk 0.
-    /// - Locks `[0 .. sticky_slabs)` via `setStickyPrefix` and enables double-buffered `buf A / B`
-    ///   contiguous layer streaming for tail layers `sticky_groups .. 39`.
     pub fn beginPrefillSession(self: *CudaVramStreamer, is_multi_chunk: bool, compute_stream: qs.Stream) !void {
         self.in_prefill_session = true;
         self.prefill_buf_dirty = false;
@@ -578,10 +713,7 @@ pub const CudaVramStreamer = struct {
                     s += 1;
                 }
                 const run_len: usize = s - run_start;
-                try self.streamContiguousBytesH2D(
-                    self.pool.slotDeviceAddr(run_start),
-                    self.expertsHostRange(run_start, run_len),
-                );
+                try self.streamContiguousExpertsH2D(self.pool.slotDeviceAddr(run_start), run_start, run_len);
                 self.prefill_sticky_restores += run_len;
                 restored_any = true;
             }
@@ -612,8 +744,6 @@ pub const CudaVramStreamer = struct {
         }
     }
 
-    /// Release sticky prefix for decode so all resident VRAM slots serve as a global Zipfian LRU
-    /// cache across all 40 layers (maximizing decode hit rate and throughput).
     pub fn enableDecodeGlobalLru(self: *CudaVramStreamer) void {
         self.pool.setStickyPrefix(0) catch {};
     }
@@ -631,17 +761,16 @@ pub const CudaVramStreamer = struct {
 
     /// Double-buffered contiguous prefill DMA for spilled layer `l` into alternating VRAM buffer
     /// `buf_idx` (`0` or `1`) inside `[sticky_slabs .. sticky_slabs + 512)`.
-    /// When `experts_host_registered == true`, uses GPU-side `cuStreamWaitEvent(dma_stream,
-    /// moe_done_ev[buf_idx])` + single zero-copy `copyH2DAsync` — ZERO host syncs across all 40
-    /// layers and 100% compute/DMA hardware overlap!
     pub fn enqueueDoubleBufferedPrefillLayer(
         self: *CudaVramStreamer,
         l: usize,
         buf_idx: u1,
         wait_prev_buf_moe: bool,
     ) !DoubleBufPrefillLaunch {
+        const lid_start: u32 = @intCast(l * N_EXPERT);
+        const zero_copy = self.isHostRangeRegistered(lid_start, N_EXPERT);
         if (wait_prev_buf_moe) {
-            if (self.experts_host_registered) {
+            if (zero_copy) {
                 try self.moe_done_ev[buf_idx].waitOnStream(self.dma_ctx.dma_stream);
             } else {
                 try self.moe_done_ev[buf_idx].synchronize();
@@ -650,31 +779,36 @@ pub const CudaVramStreamer = struct {
         const start_slot: u32 = self.pool.sticky_slabs + @as(u32, buf_idx) * @as(u32, @intCast(N_EXPERT));
         try self.pool.assignContiguousGroup(@intCast(l), start_slot);
         const dst_base = self.pool.slotDeviceAddr(start_slot);
-        try self.streamContiguousBytesH2D(dst_base, self.expertsHostRange(@intCast(l * N_EXPERT), N_EXPERT));
+        try self.streamContiguousExpertsH2D(dst_base, lid_start, N_EXPERT);
         const fence = try self.dma_queue.recordFence();
         self.prefill_layer_misses += N_EXPERT;
         self.prefill_buf_dirty = true;
         return .{ .base_addr = dst_base, .fence = fence };
     }
 
-    /// Make `compute_stream` wait on GPU (zero host stall) for a double-buffered layer DMA fence.
     pub fn waitPrefillLayerOnCompute(self: *CudaVramStreamer, compute_stream: qs.Stream, fence: qst.DmaFence) !void {
         var cs = compute_stream;
         try self.dma_queue.waitOnCompute(@ptrCast(&cs), fence);
     }
 
-    /// Record completion of double-buffered prefill layer `l`'s MoE GEMMs on `compute_stream`.
     pub fn recordDoubleBufferedMoeDone(self: *CudaVramStreamer, compute_stream: qs.Stream, buf_idx: u1) !void {
         try self.moe_done_ev[buf_idx].record(compute_stream);
     }
 
-    /// Fallback per-expert prefill streamer for single-chunk prompts or ultra-small pools
-    /// (`active_slabs < 512`), using double-buffered `prefill_blobs_host/dev` (zero race!).
+    /// Pinned host slice (`1028 B`) for `tb.off[0..257]` sparse short-prompt prefill (`T <= 256`).
+    pub fn prefillCountsHostBytes(self: *CudaVramStreamer) []u8 {
+        return std.mem.sliceAsBytes(self.prefill_counts_host.sliceAs(i32, N_EXPERT + 1).?);
+    }
+
+    /// Fallback / single-chunk per-expert prefill streamer. When `use_sparse_counts == true`,
+    /// reads `tb.off[0..257]` (`prefill_counts_host`, populated on `compute_stream`) and skips
+    /// every expert with `off[e + 1] == off[e]` (0 routed tokens) — cutting short-prompt DMA by 40%–85%!
     pub fn preparePrefillLayer(
         self: *CudaVramStreamer,
         l: usize,
         compute_stream: qs.Stream,
         wait_prev_moe: bool,
+        use_sparse_counts: bool,
     ) !u64 {
         // Synchronize previous layer's MoE BEFORE writing host/device blobs or evicting VRAM slots.
         if (wait_prev_moe) try self.moe_done_ev[0].synchronize();
@@ -684,6 +818,7 @@ pub const CudaVramStreamer = struct {
         const layer_base_id: u32 = @intCast(l * N_EXPERT);
         const h_blobs = self.prefill_blobs_host[bidx].sliceAs(u64, N_EXPERT).?;
         const dev_blobs_addr = self.prefill_blobs_dev_addr[bidx];
+        const offs = self.prefill_counts_host.sliceAs(i32, N_EXPERT + 1).?;
 
         if (self.pool.isGroupFullyResident(@intCast(l))) {
             for (0..N_EXPERT) |e| {
@@ -697,8 +832,13 @@ pub const CudaVramStreamer = struct {
             return dev_blobs_addr;
         }
 
-        // Pass 1: pin all currently-resident experts of layer `l` so they cannot be evicted.
+        // Pass 1: pin all currently-resident active experts of layer `l`.
         for (0..N_EXPERT) |e| {
+            if (use_sparse_counts and offs[e + 1] == offs[e]) {
+                h_blobs[e] = 0;
+                self.prefill_sparse_skipped += 1;
+                continue;
+            }
             const lid = layer_base_id + @as(u32, @intCast(e));
             if (self.pool.lookup(lid)) |slot| {
                 _ = self.pool.pin(lid);
@@ -706,9 +846,10 @@ pub const CudaVramStreamer = struct {
             }
         }
 
-        // Pass 2: promote and H2D-stream all missing experts of layer `l` (zero-copy when registered).
+        // Pass 2: promote and zero-copy H2D-stream only active missing experts of layer `l`.
         var layer_misses: u64 = 0;
         for (0..N_EXPERT) |e| {
+            if (use_sparse_counts and offs[e + 1] == offs[e]) continue;
             const lid = layer_base_id + @as(u32, @intCast(e));
             switch (try self.pool.acquireOrEvict(lid)) {
                 .hit => |slot| {
@@ -717,7 +858,7 @@ pub const CudaVramStreamer = struct {
                 .miss_promote => |m| {
                     _ = self.pool.pin(lid);
                     const dst_addr = self.pool.slotDeviceAddr(m.slot);
-                    if (self.experts_host_registered) {
+                    if (self.isHostRangeRegistered(lid, 1)) {
                         try self.dma_queue.copyH2DAsync(dst_addr, self.expertHostSlice(lid));
                     } else {
                         _ = try self.dma_queue.stageAndCopyH2DAsync(dst_addr, self.expertHostSlice(lid));
@@ -737,14 +878,11 @@ pub const CudaVramStreamer = struct {
         return dev_blobs_addr;
     }
 
-    /// Record completion of fallback per-expert prefill layer `l`'s MoE GEMMs and release pins.
     pub fn recordPrefillMoeDone(self: *CudaVramStreamer, compute_stream: qs.Stream) !void {
         try self.moe_done_ev[0].record(compute_stream);
         self.pool.unpinAll();
     }
 
-    /// Upload the full 40 KiB `pool.residency` mirror to `d_res_buf` after prefill so decode
-    /// `route_plan` sees the exact post-prefill VRAM residency directory.
     pub fn syncFullResidencyToDevice(
         self: *CudaVramStreamer,
         compute_stream: qs.Stream,
@@ -756,18 +894,13 @@ pub const CudaVramStreamer = struct {
         const fence = try self.dma_queue.recordFence();
         var cs = compute_stream;
         try self.dma_queue.waitOnCompute(@ptrCast(&cs), fence);
-        // Ensure host `res_sync_host` is safe to reuse on subsequent prefills.
         try self.dma_queue.syncFence(fence);
     }
 
-    /// Pinned host slice where `replayStreamingBody` piggybacks `router_ids` D2H directly on
-    /// `compute_stream` (eliminating the extra `dma_stream` D2H + `streamSynchronize` round-trip).
     pub fn routerIdsHostBytes(self: *CudaVramStreamer, n_tok: usize) []u8 {
         return std.mem.sliceAsBytes(self.router_ids_host.sliceAs(i32, MAX_BATCH_B * K_USED).?[0 .. n_tok * K_USED]);
     }
 
-    /// Allocate one safe slot in `res_patch_buf`, syncing the quadrant's prior DMA fence if
-    /// wrapping into a quadrant whose H2D copies might still be in flight.
     inline fn nextPatchSlot(self: *CudaVramStreamer) !usize {
         const idx = self.res_patch_cursor;
         if ((idx % RES_PATCH_QUAD_SIZE) == 0) {
@@ -783,7 +916,8 @@ pub const CudaVramStreamer = struct {
     }
 
     /// Resolve a `plan_err != 0` miss on decode/verify/batch layer `l` using `router_ids_host`
-    /// already populated on `compute_stream` before `streamSynchronize` (zero extra D2H sync!).
+    /// already populated on `compute_stream` before `syncComputeStreamFast` (zero extra D2H sync!).
+    /// Batches promotions into one 1 KiB contiguous layer-slice H2D when `promoted >= 4`.
     pub fn resolveDecodeLayerMissesFromHost(
         self: *CudaVramStreamer,
         l: usize,
@@ -804,10 +938,11 @@ pub const CudaVramStreamer = struct {
             }
         }
 
-        // Pass 2: promote and zero-copy H2D-stream each unique missed expert, patching affected
-        // 4-byte `d_res_buf` entries from fenced rotating quadrants.
+        // Pass 2: promote and zero-copy H2D-stream each unique missed expert.
         const patches = self.res_patch_buf.sliceAs(i32, MAX_RES_PATCHES).?;
         var promoted: usize = 0;
+        var promoted_lids: [MAX_BATCH_B * K_USED]u32 = undefined;
+        var promoted_slots: [MAX_BATCH_B * K_USED]i32 = undefined;
         var touched_quads: u4 = 0;
 
         for (ids) |eid_i32| {
@@ -818,12 +953,14 @@ pub const CudaVramStreamer = struct {
                 .miss_promote => |m| {
                     _ = self.pool.pin(lid);
                     const dst_addr = self.pool.slotDeviceAddr(m.slot);
-                    if (self.experts_host_registered) {
+                    if (self.isHostRangeRegistered(lid, 1)) {
                         try self.dma_queue.copyH2DAsync(dst_addr, self.expertHostSlice(lid));
                     } else {
                         _ = try self.dma_queue.stageAndCopyH2DAsync(dst_addr, self.expertHostSlice(lid));
                     }
 
+                    // Patch evicted foreign-layer entry immediately (skip if evicted from layer `l`
+                    // and we'll bulk-upload layer `l`'s full slice, or always safe to patch `-1`).
                     if (m.evicted_logical_id) |ev_id| {
                         const idx = try self.nextPatchSlot();
                         touched_quads |= (@as(u4, 1) << @intCast(idx / RES_PATCH_QUAD_SIZE));
@@ -833,13 +970,8 @@ pub const CudaVramStreamer = struct {
                             std.mem.sliceAsBytes(patches[idx .. idx + 1]),
                         );
                     }
-                    const idx2 = try self.nextPatchSlot();
-                    touched_quads |= (@as(u4, 1) << @intCast(idx2 / RES_PATCH_QUAD_SIZE));
-                    patches[idx2] = @intCast(m.slot);
-                    try self.dma_queue.copyH2DAsync(
-                        d_res_addr + @as(u64, lid) * @sizeOf(i32),
-                        std.mem.sliceAsBytes(patches[idx2 .. idx2 + 1]),
-                    );
+                    promoted_lids[promoted] = lid;
+                    promoted_slots[promoted] = @intCast(m.slot);
                     promoted += 1;
                 },
             }
@@ -847,7 +979,39 @@ pub const CudaVramStreamer = struct {
 
         self.decode_layer_misses += promoted;
         if (promoted > 0) {
+            var used_layer_slot: ?usize = null;
+            if (promoted >= 4) {
+                // Bulk 1 KiB contiguous upload for layer `l`'s entire `d_res_buf` slice (1 op instead of up to 128!).
+                const ls = self.res_layer_patch_cursor;
+                self.res_layer_patch_cursor = (ls + 1) % LAYER_PATCH_SLOTS;
+                if (self.res_layer_patch_fences[ls] != 0) {
+                    try self.dma_queue.syncFence(self.res_layer_patch_fences[ls]);
+                    self.res_layer_patch_fences[ls] = 0;
+                }
+                const all_layer = self.res_layer_patch_buf.sliceAs(i32, LAYER_PATCH_SLOTS * N_EXPERT).?;
+                const dst_slice = all_layer[ls * N_EXPERT .. (ls + 1) * N_EXPERT];
+                @memcpy(dst_slice, self.pool.residency[l * N_EXPERT .. (l + 1) * N_EXPERT]);
+                try self.dma_queue.copyH2DAsync(
+                    d_res_addr + @as(u64, layer_base_id) * @sizeOf(i32),
+                    std.mem.sliceAsBytes(dst_slice),
+                );
+                used_layer_slot = ls;
+            } else {
+                for (0..promoted) |i| {
+                    const idx2 = try self.nextPatchSlot();
+                    touched_quads |= (@as(u4, 1) << @intCast(idx2 / RES_PATCH_QUAD_SIZE));
+                    patches[idx2] = promoted_slots[i];
+                    try self.dma_queue.copyH2DAsync(
+                        d_res_addr + @as(u64, promoted_lids[i]) * @sizeOf(i32),
+                        std.mem.sliceAsBytes(patches[idx2 .. idx2 + 1]),
+                    );
+                }
+            }
+
             const fence = try self.dma_queue.recordFence();
+            if (used_layer_slot) |ls| {
+                self.res_layer_patch_fences[ls] = fence;
+            }
             for (0..RES_PATCH_QUADRANTS) |q| {
                 if ((touched_quads & (@as(u4, 1) << @intCast(q))) != 0) {
                     self.res_patch_quad_fences[q] = fence;
@@ -865,11 +1029,11 @@ pub const CudaVramStreamer = struct {
         const total_exp_gib = @as(f64, @floatFromInt(self.plan.total_slabs * self.plan.slab_bytes)) / (1024.0 * 1024.0 * 1024.0);
         const pct = 100.0 * @as(f64, @floatFromInt(self.plan.resident_slabs)) / @as(f64, @floatFromInt(self.plan.total_slabs));
         const pf_mode: []const u8 = if (self.canDoubleBufferPrefill()) "double-buf 2x256" else "single-buf";
-        const dma_mode: []const u8 = if (self.experts_host_registered) "zero-copy cuMemHostRegister" else "staged TransferRing";
+        const dma_mode: []const u8 = if (self.tail_host_registered) "zero-copy split cuMemHostRegister" else "staged TransferRing";
         const sticky_g = self.prefillStickyGroupCount();
         const win_slabs = self.plan.resident_slabs -| (sticky_g * N_EXPERT);
         std.log.info(
-            "quickstream(cuda): VRAM streaming ACTIVE — {d}/{d} experts resident ({d:.1}%, {d:.2}/{d:.2} GiB VRAM; prefill sticky={d}/{d} layers + {d} window slabs [{s}], decode=global O(1) LRU), {d} spilled ({s})",
+            "quickstream(cuda): VRAM streaming ACTIVE — {d}/{d} experts resident ({d:.1}%, {d:.2}/{d:.2} GiB VRAM; prefill sticky={d}/{d} layers + {d} window slabs [{s}], decode=global O(1) 2-bit LFU-LRU), {d} spilled ({s})",
             .{ self.plan.resident_slabs, self.plan.total_slabs, pct, res_gib, total_exp_gib, sticky_g, N_LAYERS, win_slabs, pf_mode, self.plan.spilled_slabs, dma_mode },
         );
     }
@@ -878,7 +1042,7 @@ pub const CudaVramStreamer = struct {
         const h2d_gib = @as(f64, @floatFromInt(self.dma_queue.telemetry.h2d_bytes)) / (1024.0 * 1024.0 * 1024.0);
         const hr_pct = 100.0 * self.pool.telemetry.hitRate();
         std.log.info(
-            "quickstream(cuda)[{s}]: slab_hit_rate={d:.2}% (hits={d} misses={d} promotions={d} evictions={d}) dma_h2d={d:.2} GiB ({d} ops, ring_stalls={d}) prefill_misses={d} sticky_restores={d} decode_syncs={d} decode_misses={d}",
+            "quickstream(cuda)[{s}]: slab_hit_rate={d:.2}% (hits={d} misses={d} promotions={d} evictions={d}) dma_h2d={d:.2} GiB ({d} ops, ring_stalls={d}) prefill_misses={d} sparse_skipped={d} sticky_restores={d} decode_syncs={d} decode_misses={d}",
             .{
                 tag,
                 hr_pct,
@@ -890,6 +1054,7 @@ pub const CudaVramStreamer = struct {
                 self.dma_queue.telemetry.h2d_ops,
                 self.dma_queue.telemetry.ring_stalls,
                 self.prefill_layer_misses,
+                self.prefill_sparse_skipped,
                 self.prefill_sticky_restores,
                 self.decode_layer_syncs,
                 self.decode_layer_misses,

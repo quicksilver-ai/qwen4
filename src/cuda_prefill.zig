@@ -46,6 +46,14 @@ const NATIVE_TYPE_Q8_0 = ce_mod.NATIVE_TYPE_Q8_0;
 const Q8_0_ROW_BYTES_2048 = ce_mod.Q8_0_ROW_BYTES_2048;
 
 pub const CHUNK_MAX: usize = 2560;
+/// Larger chunk cap used when `quickstream` VRAM streaming is active: doubles tokens per
+/// chunk (`2560 -> 5120`) to halve total spilled-layer PCIe DMA traffic across long prompts!
+pub const STREAMING_CHUNK_MAX: usize = 5120;
+
+/// Single-owner exact byte footprint (`buf` + pinned `ple_emb_buf`) for `PrefillState.init`.
+pub fn requiredWorkspaceBytes(t_max: usize, max_blocks: usize) usize {
+    return PrefillOffsets.compute(t_max, max_blocks).total + t_max * N_EMBD * @sizeOf(f32);
+}
 const FP4_MAX_EXPERTS: usize = 16;
 const FP4_TILE_TOKENS: usize = 64;
 const FP4_K_TILE: usize = 128;
@@ -831,6 +839,7 @@ pub const PrefillState = struct {
     buf: qs.Buffer,
     base: u64,
     o: PrefillOffsets,
+    chunk_cap: usize,
     sms: i32,
 
     // Host staging buffers (pinned for direct zero-copy GPU read in PLE!)
@@ -846,28 +855,29 @@ pub const PrefillState = struct {
         var kernels = try PrefillKernels.init(exec.dev, gpa, cubin_dir);
         errdefer kernels.deinit();
 
-        const o = PrefillOffsets.compute(CHUNK_MAX, exec.max_blocks);
+        const cap: usize = if (exec.vram_streamer != null) STREAMING_CHUNK_MAX else CHUNK_MAX;
+        const o = PrefillOffsets.compute(cap, exec.max_blocks);
         var buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, o.total, .device_local, exec.hc);
         errdefer buf.deinit();
 
         // Pre-zero the small `zeros_dev` slice once so GPU kernels can zero `qsa_rq_count` and
         // `tb.cnt` inside the same CB with zero host syncs.
         {
-            const z = try gpa.alloc(u8, CHUNK_MAX * @sizeOf(i32));
+            const z = try gpa.alloc(u8, cap * @sizeOf(i32));
             defer gpa.free(z);
             @memset(z, 0);
             try buf.copyFromHost(exec.stream, o.zeros_dev, z);
         }
 
-        const tok_host = try gpa.alloc(i32, CHUNK_MAX);
+        const tok_host = try gpa.alloc(i32, cap);
         errdefer gpa.free(tok_host);
-        const steps_host = try gpa.alloc(i32, CHUNK_MAX * QSA_STEP_COUNT);
+        const steps_host = try gpa.alloc(i32, cap * QSA_STEP_COUNT);
         errdefer gpa.free(steps_host);
-        const ple_rows_host = try gpa.alloc([ce_mod.PLE_N_HEADS]u32, CHUNK_MAX);
+        const ple_rows_host = try gpa.alloc([ce_mod.PLE_N_HEADS]u32, cap);
         errdefer gpa.free(ple_rows_host);
-        var ple_emb_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, CHUNK_MAX * N_EMBD * @sizeOf(f32), .host_pinned, exec.hc);
+        var ple_emb_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, cap * N_EMBD * @sizeOf(f32), .host_pinned, exec.hc);
         errdefer ple_emb_buf.deinit();
-        const ple_emb_host = ple_emb_buf.sliceAs(f32, CHUNK_MAX * N_EMBD).?;
+        const ple_emb_host = ple_emb_buf.sliceAs(f32, cap * N_EMBD).?;
 
         const sms: i32 = @intCast(exec.sm_count);
 
@@ -877,6 +887,7 @@ pub const PrefillState = struct {
             .buf = buf,
             .base = try cuda.bufferDeviceAddress(buf),
             .o = o,
+            .chunk_cap = cap,
             .sms = sms,
             .tok_host = tok_host,
             .steps_host = steps_host,
@@ -1336,8 +1347,8 @@ pub const PrefillState = struct {
         var s0: usize = 0;
         while (s0 < T) {
             const nb = @min(sb_max, T - s0);
-            // Leave the first 64 MiB of `o.region` untouched: widened FP32 `o.R` overflows there.
-            var cur = self.o.region + CHUNK_MAX * HC_DIM * @sizeOf(u16);
+            // Leave the widened FP32 `o.R` overflow area (`chunk_cap * HC_DIM * 2`) untouched.
+            var cur = self.o.region + self.chunk_cap * HC_DIM * @sizeOf(u16);
             const key_addr = self.ptr(PrefillOffsets.take(&cur, nb * HC_DIM * @sizeOf(f32)));
             const qn_addr = self.ptr(PrefillOffsets.take(&cur, nb * HC_DIM * @sizeOf(f32)));
             const val_addr = self.ptr(PrefillOffsets.take(&cur, nb * N_EMBD * @sizeOf(f32)));
@@ -1884,7 +1895,7 @@ pub const PrefillState = struct {
     pub fn prefillTokensSlot(self: *PrefillState, exec: *ce_mod.CudaExecutor, slot: usize, tokens: []const i32, pos0_start: usize) !void {
         var offset: usize = 0;
         while (offset < tokens.len) {
-            const chunk_len = @min(CHUNK_MAX, tokens.len - offset);
+            const chunk_len = @min(self.chunk_cap, tokens.len - offset);
             try self.prefillChunkSlot(exec, slot, tokens[offset .. offset + chunk_len], pos0_start + offset, false);
             offset += chunk_len;
         }
@@ -1902,7 +1913,7 @@ pub const PrefillState = struct {
         const T = tokens.len;
         if (T == 0) return;
         if (slot >= exec.slot_states.len) return error.InvalidShape;
-        if (T > CHUNK_MAX or pos0 + T > exec.max_cells) return error.InvalidShape;
+        if (T > self.chunk_cap or pos0 + T > exec.max_cells) return error.InvalidShape;
         const ticket = try validatePrefillContract(self.buf.raw, self.buf.len);
 
         // 1. Prepare host QSA step records, token IDs, and PLE n-gram row indices.
@@ -2030,7 +2041,7 @@ pub const PrefillState = struct {
         // so DMA(first_spilled) overlaps 100% with Sticky(0..first_spilled-1) + Attn(first_spilled).
         if (use_double_buf and first_spilled < N_LAYERS) {
             const vs = &exec.vram_streamer.?;
-            if (vs.experts_host_registered) {
+            if (vs.canZeroCopyPrefillTail()) {
                 prefetched_db[0] = try vs.enqueueDoubleBufferedPrefillLayer(first_spilled, 0, false);
             }
         }
@@ -2272,7 +2283,15 @@ pub const PrefillState = struct {
                 cmd.release();
                 cmd_open = false;
 
-                prefill_blobs_addr = try vs.preparePrefillLayer(l, exec.stream, prev_fallback_streamed);
+                // On short chunks (`T <= 256`), read back the immutable 1 KiB `tb.off[0..257]`
+                // prefix-sum bounds so `preparePrefillLayer` skips every expert with 0 routed tokens!
+                const use_sparse = (T <= 256);
+                if (use_sparse) {
+                    try cuda.copyD2HAsync(exec.stream, vs.prefillCountsHostBytes(), tb.off);
+                    try vs.syncComputeStreamFast(exec.stream);
+                }
+
+                prefill_blobs_addr = try vs.preparePrefillLayer(l, exec.stream, prev_fallback_streamed, use_sparse);
                 layer_exp_base = 0;
 
                 cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
@@ -2405,7 +2424,7 @@ pub const PrefillState = struct {
 
                     // Immediately enqueue next layer's zero-copy DMA into the opposite buffer
                     // (`1 - cur_db_buf`) so it overlaps 100% with `MoE(l) + Attn(l + 1)` on GPU!
-                    if (vs.experts_host_registered) {
+                    if (vs.canZeroCopyPrefillTail()) {
                         const next_buf: u1 = 1 - cur_db_buf;
                         const next_wait_prev = (l >= first_spilled + 1);
                         prefetched_db[next_buf] = try vs.enqueueDoubleBufferedPrefillLayer(l + 1, next_buf, next_wait_prev);
