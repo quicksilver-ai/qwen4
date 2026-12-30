@@ -2421,11 +2421,12 @@ pub const TrunkPart = enum { gdn, attn, ple, hyper_connection, shared_expert };
 /// Whether a step of `rows` rows unpacks this part of a packed trunk to INT8, one matrix at a time, for the prompt
 /// kernels of HINT8. Shorter steps read the packed matrices. Dispatch, prewarm and scratch must all ask here.
 pub fn trunkIsUnpacked(part: TrunkPart, rows: u32) bool {
-    return rows > switch (part) {
-        .gdn, .attn, .ple => turbonax_nax_int8.dispatch.MAX_COMPILED_BM,
-        .hyper_connection => turbonax_hc.hc_unified.MAX_M_ROWS,
+    return switch (part) {
+        .gdn, .attn, .ple => linear_dispatch.trunkLinearNeedsUnpack(rows),
+        // `encodeHcReadFused` runs the decode kernels in slices of 8 rows up to here.
+        .hyper_connection => rows > HC_DEC_MAX_M,
         // The unified MoE kernels compute the shared expert together with the experts.
-        .shared_expert => turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M,
+        .shared_expert => rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M,
     };
 }
 
@@ -13146,10 +13147,10 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
         const experts_unpacked = m_val >= 512;
         try testing.expectEqual(experts_unpacked, sp.plan.slots[sp.moe_h4l_gu_i8].enabled);
         try testing.expectEqual(experts_unpacked, sp.plan.slots[sp.moe_h4l_dn_i8].enabled);
+        if (!experts_unpacked) continue;
         inline for (@typeInfo(@TypeOf(sp.trunk_i8)).@"struct".field_names) |name| {
             try testing.expectEqual(packed_trunk, sp.plan.slots[@field(sp.trunk_i8, name)].enabled);
         }
-        if (!experts_unpacked) continue;
 
         // Simulate `allocAll` offsets at 4096-byte alignment to prove exact byte-range disjointness.
         const simOffsets = struct {
@@ -13226,7 +13227,7 @@ test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scr
         .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
     };
     const MiB = 1024 * 1024;
-    for ([_]u32{ 1, 12, 13, 16, 17, 511, 512, 5120, 18432 }) |rows| {
+    for ([_]u32{ 1, 12, 13, 16, 17, 64, 65, 511, 512, 5120, 18432 }) |rows| {
         var total: [2]u64 = undefined;
         for ([_]bool{ false, true }, &total) |packed_trunk, *bytes| {
             var caps = FastWeightCaps.all_fast;
@@ -13257,11 +13258,10 @@ test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scr
             };
             bytes.* = phases[PHASE_PERSISTENT] + std.mem.max(u64, phases[1..]);
 
-            // The packed kernels end at 12 rows, those of the hyper connections and the shared expert at 16.
+            const last_packed: TrunkUnpackSlots(u32) = .{ .gdn = 12, .attn = 12, .ple = 12, .shared_gu = 16, .shared_dn = 16, .hc_down = 64, .hc_up = 64 };
             inline for (@typeInfo(@TypeOf(sp.trunk_i8)).@"struct".field_names) |name| {
-                const last_packed: u32 = if (@hasField(struct { gdn: u0, attn: u0, ple: u0 }, name)) 12 else 16;
                 errdefer std.debug.print("trunk_i8.{s}, {d} rows\n", .{ name, rows });
-                try testing.expectEqual(packed_trunk and rows > last_packed, sp.plan.slots[@field(sp.trunk_i8, name)].enabled);
+                try testing.expectEqual(packed_trunk and rows > @field(last_packed, name), sp.plan.slots[@field(sp.trunk_i8, name)].enabled);
             }
         }
         const added = total[1] - total[0];
