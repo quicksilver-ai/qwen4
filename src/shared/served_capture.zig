@@ -2374,6 +2374,14 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         for (turbonax_nax_int8.dispatch.allServedBundles()) |bundle| {
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
         }
+        for ([_]turbonax_hc.HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |hq| {
+            for ([_]bool{ false, true }) |with_inj| {
+                for ([_]bool{ false, true }) |with_write| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_write, with_inj, 1);
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, 1);
+            }
+        }
     }
 
     // 5. Capture & warm EVERY served `turbonax_nax_bf16` bundle (Q8-G64, Q8-G128, Q6-G64, Q4-G32
