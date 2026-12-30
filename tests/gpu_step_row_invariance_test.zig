@@ -27,7 +27,7 @@ const VOCAB = 1024;
 const CTX_WIN = 20480;
 const PLE_EMB = 1024;
 
-const Experts = enum { hint8, hint4l };
+const Experts = enum { hint8, hint4l, hint4v2 };
 
 fn fillBf16(t: qs.Tensor, r: std.Random, center: f32, amp: f32) void {
     for (t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
@@ -51,6 +51,12 @@ const Model = struct {
 
     fn i8Rand(self: Model, dims: []const i32) !qs.Tensor {
         const t = try self.a.allocTensor(dims, .int8);
+        self.r.bytes(t.hostSlice(u8).?);
+        return t;
+    }
+
+    fn u8Rand(self: Model, dims: []const i32) !qs.Tensor {
+        const t = try self.a.allocTensor(dims, .uint8);
         self.r.bytes(t.hostSlice(u8).?);
         return t;
     }
@@ -149,21 +155,19 @@ const Model = struct {
 
     fn moe(self: Model, ctx: *qs.Context, kind: Experts) !mw.MoeTensorBlock {
         const a = self.a;
-        const router = try self.bf16(&.{ 2048, 256 }, 0, 0.15);
-        const router_ek = try self.transposed(router);
+        const router = try self.bf16(&.{ 256, 2048 }, 0, 0.15);
         const sg = try self.bf16(&.{ 1, 2048 }, 0, 0.04);
         const router_q = try a.allocTensor(&.{ 256, 2048 }, .int8);
         const router_s = try a.allocTensor(&.{ 8, 256 }, .float32);
         const sg_rot = try a.allocTensor(&.{2048}, .float32);
         var s = try qwen4.routes.gpu_step.StepScope.begin(ctx, null);
         errdefer s.abort();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router_ek, .q = router_q, .s = router_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router, .q = router_q, .s = router_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = sg, .x_rot = try view(sg_rot, 0, &.{ 1, 2048 }, .float32) });
         _ = try s.commitAndWait();
         const gu = try self.h8(1024, 2048, 0.0006);
         return .{
             .router = .{ .bf16 = router },
-            .router_ek = router_ek,
             .router_q = router_q,
             .router_s = router_s,
             .sg_rot_f32 = sg_rot,
@@ -173,6 +177,17 @@ const Model = struct {
                     .gu_s = try self.f32Const(&.{ 256, 8, 1024 }, 0.0006),
                     .dn_w = try self.i8Rand(&.{ 256, 2048, 512 }),
                     .dn_s = try self.f32Const(&.{ 256, 2, 2048 }, 0.0006),
+                } },
+                .hint4v2 => .{ .hint_v2 = .{
+                    .format = .hint4v2_s16d16,
+                    .gu_w = try self.u8Rand(&.{ 256, 1024, 1024 }),
+                    .gu_m = try self.u8Rand(&.{ 256, 1024, 128 }),
+                    .gu_s = try self.f32Const(&.{ 256, 8, 1024 }, 0.0015),
+                    .gu_s_enb = try self.f32Const(&.{ 256, 1024, 8 }, 0.0015),
+                    .dn_w = try self.u8Rand(&.{ 256, 2048, 256 }),
+                    .dn_m = try self.u8Rand(&.{ 256, 2048, 32 }),
+                    .dn_s = try self.f32Const(&.{ 256, 2, 2048 }, 0.0015),
+                    .dn_s_enb = try self.f32Const(&.{ 256, 2048, 2 }, 0.0015),
                 } },
                 .hint4l => blk: {
                     const gu_w = try a.allocTensor(&.{ 256, 1024, 1024 }, .uint8);
@@ -783,6 +798,10 @@ test "step row invariance: verify step against plain decode, HINT8 experts" {
 
 test "step row invariance: verify step against plain decode, HINT4L experts" {
     try runAll(.hint4l);
+}
+
+test "step row invariance: verify step against plain decode, HINT4v2 experts" {
+    try runAll(.hint4v2);
 }
 
 // Edges of the serving rules (#208): the tests above start at a few token counts and use one tree. These start on both

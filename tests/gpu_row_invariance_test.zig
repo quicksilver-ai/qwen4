@@ -61,12 +61,12 @@ const Diff = struct {
     }
 };
 
-test "row invariance: GDN step, StepSplit4Decode2Disp alone against StepSplit4VerifyLinear2Disp" {
+test "row invariance: GDN input matrix and step, one row of plain decode against a linear verify step" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    var arena = try ctx.createArena(64 * 1024 * 1024);
+    var arena = try ctx.createArena(96 * 1024 * 1024);
     defer arena.deinit();
     var prng = std.Random.DefaultPrng.init(0x84_0001);
     const r = prng.random();
@@ -108,6 +108,12 @@ test "row invariance: GDN step, StepSplit4Decode2Disp alone against StepSplit4Ve
         }
     }
 
+    const in_q = try arena.allocTensor(&.{ 12288, 2048 }, .int8);
+    const in_s = try arena.allocTensor(&.{ 8, 12288 }, .float32);
+    r.bytes(in_q.hostSlice(u8).?);
+    for (in_s.hostSlice(f32).?) |*v| v.* = (0.5 + 0.5 * r.float(f32)) * 0.0025;
+    const in_alone = try arena.allocTensor(&.{ MAX_M, 12288 }, .bfloat16);
+
     // Plain decode: 8 steps of one row, each on the state of the step before.
     var conv: [MAX_M + 1]qs.Tensor = undefined;
     var state: [MAX_M + 1]qs.Tensor = undefined;
@@ -119,20 +125,31 @@ test "row invariance: GDN step, StepSplit4Decode2Disp alone against StepSplit4Ve
         state[i + 1] = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
         const a = try arena.allocTensor(&.{ 1, 1, 32 }, .bfloat16);
         const b = try arena.allocTensor(&.{ 1, 1, 32 }, .bfloat16);
-        const x_rot = try arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
+        // A packed trunk takes the gate inputs from this kernel.
+        const packed_a = try arena.allocTensor(&.{ 1, 1, 32 }, .bfloat16);
+        const packed_b = try arena.allocTensor(&.{ 1, 1, 32 }, .bfloat16);
         const row = try rowsView(qkvz, i, 1, 12288);
         var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
         errdefer s.abort();
-        _ = try turbonax_gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &s.enc, .{
+        _ = try qwen4.fc_dispatch.encodeGdnInInlineRot(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &s.enc, .{
             .x = try rowsView(x, i, 1, 2048),
+            .w_q = in_q,
+            .w_s = in_s,
             .w_ab = w_ab,
-            .x_rot = x_rot,
+            .qkvz_out = try rowsView(in_alone, i, 1, 12288),
             .a_out = a,
             .b_out = b,
         });
+        _ = try turbonax_gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &s.enc, .{
+            .x = try rowsView(x, i, 1, 2048),
+            .w_ab = w_ab,
+            .x_rot = try arena.allocTensor(&.{ 1, 2048 }, .bfloat16),
+            .a_out = packed_a,
+            .b_out = packed_b,
+        });
         s.enc.memoryBarrierBuffers();
         const y_tmp = try arena.allocTensor(&.{ 1, 1, 32, 128 }, .bfloat16);
-        _ = try turbonax_gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &s.enc, .{
+        _ = try qwen4.fc_dispatch.encodeGdnDecodeStep(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &s.enc, .{
             .step = .{
                 .qkv = row,
                 .a_in = a,
@@ -158,8 +175,11 @@ test "row invariance: GDN step, StepSplit4Decode2Disp alone against StepSplit4Ve
             .eps = 1e-6,
         });
         _ = try s.commitAndWait();
+        try std.testing.expectEqualSlices(u16, packed_a.hostSlice(u16).?, a.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, packed_b.hostSlice(u16).?, b.hostSlice(u16).?);
     }
 
+    var in_d: Diff = .{ .family = "GDN input matrix" };
     var out: Diff = .{ .family = "GDN output" };
     var row0: Diff = .{ .family = "GDN output, row 0 only (same state)" };
     var conv_d: Diff = .{ .family = "GDN conv state after the step" };
@@ -173,6 +193,11 @@ test "row invariance: GDN step, StepSplit4Decode2Disp alone against StepSplit4Ve
         var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
         errdefer s.abort();
         const y_tmp = try arena.allocTensor(&.{ 1, mi, 32, 128 }, .bfloat16);
+        const in_step = try arena.allocTensor(&.{ mi, 12288 }, .bfloat16);
+        var act: qwen4.linear_dispatch.ActCache = .{};
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &s.enc, try rowsView(x, 0, mi, 2048), .{ .hint8 = .{ .w_q = in_q, .w_s = in_s } }, in_step, &act, .{
+            .rot_bf16 = try arena.allocTensor(&.{ mi, 2048 }, .bfloat16),
+        });
         _ = try turbonax_gdn.encodeStepSplit4VerifyLinear2Disp(ctx.dev, &ctx.pipelines, &s.enc, .{
             .step = .{
                 .qkv = rows,
@@ -200,12 +225,13 @@ test "row invariance: GDN step, StepSplit4Decode2Disp alone against StepSplit4Ve
             .eps = 1e-6,
         });
         _ = try s.commitAndWait();
+        in_d.add(m, in_alone.hostSlice(u16).?[0 .. m * 12288], in_step.hostSlice(u16).?);
         out.add(m, y_alone.hostSlice(u16).?[0 .. m * 4096], y.hostSlice(u16).?);
         row0.add(m, y_alone.hostSlice(u16).?[0..4096], y.hostSlice(u16).?[0..4096]);
         conv_d.add(m, conv[m].hostSlice(u16).?, conv_out.hostSlice(u16).?);
         state_d.add(m, state[m].hostSlice(u16).?, state_out.hostSlice(u16).?);
     }
-    const results = [_]*const Diff{ &row0, &out, &conv_d, &state_d };
+    const results = [_]*const Diff{ &in_d, &row0, &out, &conv_d, &state_d };
     var failed = false;
     for (results) |d| d.finish() catch {
         failed = true;
@@ -580,10 +606,8 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
     @memset(dn_s.hostSlice(f32).?, 0.0015);
     @memset(dn_s_enb.hostSlice(f32).?, 0.0015);
 
-    const r_ke = try allocBf(&w_arena, 2048, 256, 0x8465, 0.04);
-    @memset(r_ke.bf16.hostSlice(u16).?, 0);
-    const r_ek = try w_arena.allocTensor(&.{ 256, 2048 }, .bfloat16);
-    @memset(r_ek.hostSlice(u16).?, 0);
+    const router = try allocBf(&w_arena, 256, 2048, 0x8465, 0.04);
+    @memset(router.bf16.hostSlice(u16).?, 0);
     const r_q = try w_arena.allocTensor(&.{ 256, 2048 }, .int8);
     const r_s = try w_arena.allocTensor(&.{ 8, 256 }, .float32);
     const seg_bf = try allocBf(&w_arena, 1, 2048, 0x8466, 0.04);
@@ -592,7 +616,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = r_ek, .q = r_q, .s = r_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = router.bf16, .q = r_q, .s = r_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{
             .x = seg_bf.bf16,
             .x_rot = try qs.Tensor.initContiguous(sg_rot.mtlBuf(), sg_rot.byteOffset(), sg_rot.hostPtr(), &.{ 1, 2048 }, .float32),
@@ -606,8 +630,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
     @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[0 .. 512 * 2048], sh_g.hint8.w_q.hostSlice(i8).?);
     @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[512 * 2048 ..], sh_u.hint8.w_q.hostSlice(i8).?);
     const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-        .router = r_ke,
-        .router_ek = r_ek,
+        .router = router,
         .router_q = r_q,
         .router_s = r_s,
         .sg_rot_f32 = sg_rot,

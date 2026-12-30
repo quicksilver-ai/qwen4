@@ -586,6 +586,44 @@ pub fn encodeMoeUnifiedDecodeS1FusedRouter(
     return res;
 }
 
+/// Stage 1 for `encodeMoeUnifiedDecodeS2MidFused`, which rotates the activations itself.
+pub fn encodeMoeUnifiedDecodeS1FusedRouterNoMid(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.MoeUnifiedS1RouterSpec,
+) !turbonax_nax_int8.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1FusedRouterNoMid(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_unified_decode_s1_router");
+    return res;
+}
+
+pub fn encodeMoeUnifiedDecodeS2MidFused(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.MoeUnifiedS2MidFusedSpec,
+) !turbonax_nax_int8.DispatchResult {
+    return turbonax_nax_int8.encodeMoeUnifiedDecodeS2MidFused(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const before = cache.count();
+            _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(dev, cache.raw, spec.pack, .{
+                .k_dim = spec.h_dim,
+                .h_dim = spec.h_dim,
+                .inter = spec.inter,
+                .ns = spec.ns,
+                .e_dim = spec.e_dim,
+                .max_m = 1,
+                .shared_format = spec.shared_format,
+            });
+            checkLateCacheGrowth(cache, before, "moe_unified_decode_s2_mid");
+            return turbonax_nax_int8.encodeMoeUnifiedDecodeS2MidFused(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 pub fn encodeMoeUnifiedDecodeS2(
     dev: qs.Device,
     cache: FcCache,
@@ -647,6 +685,80 @@ pub fn encodeGdnNormGateUnifiedQuant(
     const res = try turbonax_gdn.encodeNormGateUnifiedQuantFc(dev, cache.raw, enc, spec);
     checkLateCacheGrowth(cache, before, "gdn_norm_gate_unified_quant");
     return res;
+}
+
+pub fn encodeGdnInInlineRot(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.GdnInInlineRotM1Spec,
+) !turbonax_gdn.GdnInInlineRotM1Result {
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeGdnInInlineRotM1(dev, cache.raw, enc, spec);
+    return turbonax_gdn.encodeGdnInInlineRotM1Fc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const n: u32 = @intCast(spec.w_q.shape[0]);
+            const k: u32 = @intCast(spec.w_q.shape[1]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_in_inline_rot n={d} k={d}", .{ n, k });
+            try turbonax_gdn.prewarmGdnInInlineRotM1Fc(dev, cache.raw, n, k);
+            return turbonax_gdn.encodeGdnInInlineRotM1Fc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+/// The GDN step of plain decode with its norm, gate and output rotation, in one launch or in two. turbonax decides.
+pub fn encodeGdnDecodeStep(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.StepSplit4Decode2DispSpec,
+) !turbonax_gdn.DispatchResult {
+    const step = spec.step;
+    const rows: u32 = @intCast(step.qkv.shape[step.qkv.ndim - 2]);
+    if ((try turbonax_gdn.selectDecodeRoute(rows, spec.epilogue)).route == .step_split4_2disp) {
+        return encodeGdnStepSplit4Decode2Disp(dev, cache, enc, spec);
+    }
+    const one: turbonax_gdn.Decode1DispTl1Spec = .{
+        .qkv = step.qkv,
+        .a_in = step.a_in,
+        .b_in = step.b_in,
+        .conv_state = step.conv_state,
+        .state_in = step.state_in,
+        .conv_w = step.conv_w,
+        .a_log = step.a_log,
+        .dt_bias = step.dt_bias,
+        .q_scale = step.q_scale,
+        .k_scale = step.k_scale,
+        .z_buf = spec.z_buf,
+        .norm_w = spec.norm_w,
+        .x_rot = spec.out,
+        .conv_out = step.conv_out,
+        .state_out = step.state_out,
+        .a_off = step.a_off,
+        .b_off = step.b_off,
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    };
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeDecode1DispTl1(dev, cache.raw, enc, one);
+    return turbonax_gdn.encodeDecode1DispTl1Fc(dev, cache.raw, enc, one) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const key: turbonax_gdn.Decode1DispTl1FcKey = .{
+                .qs_stride = @intCast(step.qkv.shape[step.qkv.ndim - 1]),
+                .ab_stride = @intCast(step.a_in.shape[step.a_in.ndim - 1]),
+                .a_off = step.a_off,
+                .b_off = step.b_off,
+                .z_off = spec.z_off,
+                .z_stride = @intCast(spec.z_buf.shape[spec.z_buf.ndim - 1]),
+                .eps_bits = @bitCast(spec.eps),
+            };
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_decode_1disp_tl1 {any}", .{key});
+            _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(dev, cache.raw, key);
+            return turbonax_gdn.encodeDecode1DispTl1Fc(dev, cache.raw, enc, one);
+        },
+        else => return err,
+    };
 }
 
 pub fn encodeGdnStepSplit4Decode2Disp(

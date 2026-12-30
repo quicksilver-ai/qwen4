@@ -1528,16 +1528,13 @@ test "planOpen (#21): INT8 router copy allocated at load ONLY when prefill_route
     defer plan_i8.deinit();
 
     // Default matches bf16 byte-for-byte.
-    // Under #72 + #21, prefill_router=bf16 retains router_ek ([256, 2048] bf16) for BF16 prefill
-    // routing and allocates zero INT8 router copies; prefill_router=int8 omits router_ek (zero
-    // orphaned [E, K] bytes in weights_arena) and allocates the per-layer INT8 router copy instead.
+    // Both hold one bf16 router per layer; prefill_router=int8 adds the per-layer INT8 copy.
     try testing.expectEqual(plan_def.memory.bytes(.weights), plan_bf.memory.bytes(.weights));
     try testing.expectEqual(plan_def.memory.loadBytes(), plan_bf.memory.loadBytes());
-    const router_ek_bytes: u64 = 256 * 2048 * @sizeOf(u16);
     const router_copy_bytes: u64 = 256 * 2048 + 8 * 256 * @sizeOf(f32) + 2048 * @sizeOf(f32);
     try testing.expectEqual(
         plan_bf.memory.bytes(.weights) + 4 * router_copy_bytes,
-        plan_i8.memory.bytes(.weights) + 4 * router_ek_bytes,
+        plan_i8.memory.bytes(.weights),
     );
 
     for ([_]struct { opts: []const u8, expect_bytes: u64 }{
@@ -2944,7 +2941,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
     }
 }
 
-test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales & router_ek, and cached OpenPlan.idx" {
+test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales, one router per layer, and cached OpenPlan.idx" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3000,8 +2997,7 @@ test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales
     }
 
     // 2. hint8: BF16 MoE scales produce the EXACT same weight bytes as F32 MoE scales
-    //    (zero orphaned raw BF16 scales in weights_arena), and `router_ek` is never permanently
-    //    allocated in weights_arena (`router_ek == null`).
+    //    (zero orphaned raw BF16 scales in weights_arena), and the router stays `[experts, hidden]`.
     {
         var tmp_f32 = testing.tmpDir(.{});
         defer tmp_f32.cleanup();
@@ -3031,11 +3027,9 @@ test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales
 
         // Zero orphaned BF16 scale bytes: arena plan is byte-for-byte identical!
         try testing.expectEqual(pw_f32.planned_bytes, pw_bf16.planned_bytes);
-        // Zero orphaned `router_ek`: every layer's router is transposed directly to `[K, E]`.
         for (pw_f32.weights.layers) |lw| {
-            try testing.expect(lw.moe.router_ek == null);
-            try testing.expectEqual(@as(i32, @intCast(cfg.hidden_size)), lw.moe.router.bf16.shape[0]);
-            try testing.expectEqual(@as(i32, @intCast(cfg.num_experts)), lw.moe.router.bf16.shape[1]);
+            try testing.expectEqual(@as(i32, @intCast(cfg.num_experts)), lw.moe.router.bf16.shape[0]);
+            try testing.expectEqual(@as(i32, @intCast(cfg.hidden_size)), lw.moe.router.bf16.shape[1]);
         }
     }
 }

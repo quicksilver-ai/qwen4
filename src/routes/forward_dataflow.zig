@@ -60,6 +60,8 @@ pub const DataflowError = qs.Error ||
     turbonax_qsa.prep.DispatchError ||
     turbonax_qsa.oq4e_attn_decode.DispatchError ||
     turbonax_gdn.DispatchError ||
+    turbonax_gdn.GdnInRouteError ||
+    turbonax_gdn.GdnInInlineRotDispatchError ||
     turbonax_hc.common.DispatchError ||
     turbonax_quant.DispatchError ||
     turbonax_nax_bf16.row_exact_qmv.DispatchError ||
@@ -251,6 +253,22 @@ pub fn layerSupportsVerifyGdn(
         isHintTrunkLinear(g.out_proj) and
         linearOutDim(g.out_proj) <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
         @mod(linearInDim(g.out_proj), 256) == 0;
+}
+
+/// The kernels of the GDN input for `rows` rows, for dispatch and for load-time prewarm. turbonax decides.
+pub fn gdnInRoute(g: *const model_weights.GdnTensorBlock, rows: u32) turbonax_gdn.GdnInRouteError!turbonax_gdn.GdnInRoute {
+    const qkvz = g.in_proj_qkvz orelse return error.UnsupportedGdnInFormat;
+    const format: turbonax_gdn.GdnInTrunkFormat = switch (qkvz) {
+        .hint8 => .hint8,
+        .hint_v2 => |h| switch (h.format) {
+            .hint4v2_s16d16 => .hint4v2,
+            .hint5v2_s16d16 => .hint5v2,
+            .hint6v2_s16d16 => .hint6v2,
+            else => .unsupported,
+        },
+        else => .unsupported,
+    };
+    return turbonax_gdn.selectGdnInRoute(format, rows);
 }
 
 pub fn layerSupportsVerifyFullAttn(
@@ -4421,7 +4439,7 @@ fn encodeMoeUnifiedM1Core(
                 else => unreachable,
             };
             if (r_logits) |rl| {
-                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, .{
+                var s1: turbonax_nax_int8.MoeUnifiedS1RouterSpec = .{
                     .pack = pack,
                     .shared_format = sh_fmt,
                     .k_dim = k_dim,
@@ -4440,7 +4458,32 @@ fn encodeMoeUnifiedM1Core(
                     .ws_sgu = sgu_s,
                     .sw_scratch_f32 = sw_scratch_f32.?,
                     .act_out = act_out,
-                });
+                };
+                if (turbonax_nax_int8.useFusedMidS2(pack, sh_fmt, 1, inter, sh_inter)) {
+                    s1.act_out = null;
+                    _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouterNoMid(dev, pcache, enc, s1);
+                    enc.memoryBarrierBuffers();
+                    _ = try fc_dispatch.encodeMoeUnifiedDecodeS2MidFused(dev, pcache, enc, .{
+                        .pack = pack,
+                        .shared_format = sh_fmt,
+                        .h_dim = k_dim,
+                        .inter = inter,
+                        .ns = sh_inter,
+                        .e_dim = e_dim,
+                        .sw_in = sw_scratch_f32.?,
+                        .inds = inds,
+                        .scores = scores,
+                        .gate = gate,
+                        .w_q = e4.dn_w,
+                        .w_ms = e4.dn_m,
+                        .w_s = e4.dn_s_enb.?,
+                        .w_sdn = sdn_w,
+                        .ws_sdn = sdn_s,
+                        .out = out,
+                    });
+                    return;
+                }
+                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, s1);
             } else {
                 _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
                     .pack = pack,
@@ -5119,20 +5162,13 @@ pub fn encodeStockRouting(
     topk: u32,
     scratch: linear_dispatch.LinearScratch,
 ) DataflowError!void {
-    const w_raw = switch (moe.router) {
+    const w = switch (moe.router) {
         .bf16 => |t| t,
         else => return error.UnsupportedLinearLayout,
     };
-    const is_ke_layout = w_raw.ndim == 2 and
-        w_raw.shape[0] == x.shape[1] and
-        w_raw.shape[1] == logits.shape[1] and
-        w_raw.shape[0] != w_raw.shape[1];
-    const w_ek_opt: ?qs.Tensor = if (!is_ke_layout) w_raw else moe.router_ek;
     // Without scratch `encodeLinear` would take another kernel, and with it other experts.
-    if (w_ek_opt) |w| {
-        if (scratch.affine_splitk_scratch == null and
-            qs_ops.mlx_nax_gemm.splitKScratchElemsFor(@intCast(x.shape[0]), @intCast(w.shape[0]), @intCast(w.shape[1]), true) > 0) return error.MissingActScratch;
-    }
+    if (scratch.affine_splitk_scratch == null and
+        qs_ops.mlx_nax_gemm.splitKScratchElemsFor(@intCast(x.shape[0]), @intCast(w.shape[0]), @intCast(w.shape[1]), true) > 0) return error.MissingActScratch;
     // A bf16 gate may be stored as a plain vector.
     const gate: model_weights.LinearTensor = switch (moe.shared_expert_gate) {
         .bf16 => |t| .{ .bf16 = try viewAs(t, &.{ 1, x.shape[1] }, .bfloat16) },
@@ -5150,22 +5186,14 @@ pub fn encodeStockRouting(
             }),
             else => try linear_dispatch.encodeLinear(dev, pcache, enc, x, gate, try viewAs(sg_logit, &.{ x.shape[0], 1 }, .bfloat16), &cache, scratch),
         }
-        if (w_ek_opt) |w| {
-            _ = try turbonax_nax_bf16.encodeRowExactBf16Gemv(dev, pcache.raw, enc, .{
-                .x_in = x,
-                .w_nk = w,
-                .y_out = logits,
-            });
-        } else {
-            try qs_ops.ops.bf16GemmNn(dev, pcache.raw, enc, x, w_raw, logits, .mlx);
-        }
+        _ = try turbonax_nax_bf16.encodeRowExactBf16Gemv(dev, pcache.raw, enc, .{
+            .x_in = x,
+            .w_nk = w,
+            .y_out = logits,
+        });
     } else {
         try linear_dispatch.encodeLinear(dev, pcache, enc, x, gate, try viewAs(sg_logit, &.{ x.shape[0], 1 }, .bfloat16), &cache, scratch);
-        if (w_ek_opt) |w| {
-            try linear_dispatch.encodeLinear(dev, pcache, enc, x, .{ .bf16 = w }, logits, &cache, scratch);
-        } else {
-            try qs_ops.ops.bf16GemmNn(dev, pcache.raw, enc, x, w_raw, logits, .mlx);
-        }
+        try linear_dispatch.encodeLinear(dev, pcache, enc, x, moe.router, logits, &cache, scratch);
     }
     enc.memoryBarrierBuffers();
     _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(dev, pcache.raw, enc, .{ .logits = logits, .inds = inds, .scores = scores, .topk = topk });
@@ -5391,7 +5419,7 @@ pub fn encodeHint8SmallMMoe(
     const has_sgu_h8 = moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8;
     const use_sh_gemv = has_sgu_h8 and sc.sh_gu != null;
 
-    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
         .x_in = mixed,
         .w_r = wr_t,
         .w_sg = wsg_t,
@@ -5505,13 +5533,9 @@ fn encodeMoeM1Impl(
         var fused_r_logits: ?qs.Tensor = null;
         const x_for_s1: qs.Tensor = switch (u_pack) {
             .oq4e => blk_oq: {
-                const w_ek = if (wr_t.ndim == 2 and wr_t.shape[0] == @as(i32, @intCast(num_e)) and wr_t.shape[1] == h)
-                    wr_t
-                else
-                    moe.router_ek orelse wr_t;
                 _ = try turbonax_nax_bf16.encodeRowExactBf16Gemv(dev, pcache.raw, enc, .{
                     .x_in = mixed,
-                    .w_nk = w_ek,
+                    .w_nk = wr_t,
                     .y_out = ms.r_logits,
                 });
                 enc.memoryBarrierBuffers();
@@ -5532,9 +5556,9 @@ fn encodeMoeM1Impl(
                 const x_rot = lin_sc_h.rot_bf16.?;
                 const use_fused_rot_router = wsg_t != null and
                     num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-                    wr_t.ndim == 2 and wr_t.shape[0] == h and wr_t.shape[1] == @as(i32, @intCast(num_e));
+                    wr_t.ndim == 2 and wr_t.shape[0] == @as(i32, @intCast(num_e)) and wr_t.shape[1] == h;
                 if (use_fused_rot_router) {
-                    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+                    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
                         .x_in = mixed,
                         .w_r = wr_t,
                         .w_sg = wsg_t.?,
@@ -5600,15 +5624,15 @@ fn encodeMoeM1Impl(
             wsg_t != null and
             lin_sc_h.rot_bf16 != null and
             num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-            wr_t.ndim == 2 and wr_t.shape[0] == h and wr_t.shape[1] == @as(i32, @intCast(num_e));
+            wr_t.ndim == 2 and wr_t.shape[0] == @as(i32, @intCast(num_e)) and wr_t.shape[1] == h;
 
-        // Wave 1: served 35B router pair (`encodeMoeRotRouterGate` + `encodeMoeRouterSoftmax`) on
+        // Wave 1: served 35B router pair (`encodeMoeRotRouterGateEk` + `encodeMoeRouterSoftmax`) on
         // HINT8 MTP (matching the HINT4L/HINT8 M=1 branches, zero extra dispatches on served routes),
         // or `encodeStockRouting` on oQ4e / non-35B shapes, overlapped with shared gate/up.
         var moe_cache: linear_dispatch.ActCache = .{};
         if (use_fused_rot_router) {
             const x_rot = lin_sc_h.rot_bf16.?;
-            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
                 .w_sg = wsg_t.?,
@@ -5700,7 +5724,7 @@ fn encodeMoeM1Impl(
 
         if (use_fused_rot_router) {
             // Wave 1: fused FWHT256 rotation + router logits + shared-gate logit (1 launch).
-            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
                 .w_sg = wsg_t.?,
@@ -8941,27 +8965,45 @@ fn encodeBlockGdn(
                 }
                 enc.memoryBarrierBuffers();
             } else if (!is_readonly_verify and use_gdn_1disp) {
-                // Fast GDN decode path (`GdnStepSplit4Core` TL=1/8 + joined QKVZ + ping-pong BF16 state):
-                // 1) encodeRotAndAbParity -> 2) in_proj_qkvz -> 3) encodeGdnStepSplit4Decode2Disp -> 4) out_proj encodeGemv.
-                // The `Parity` kernel adds the gate inputs in the order of verify, so a check step has
+                // Fast GDN decode path (1 or 8 rows + joined QKVZ + ping-pong BF16 state):
+                // 1) in_proj_qkvz and the gate inputs -> 2) encodeGdnDecodeStep -> 3) out_proj encodeGemv.
+                // Both forms of 1) add the gate inputs in the order of verify, so a check step has
                 // these bits (#84). `encodeRotAndAb` adds them in another order.
-                const x_rot = lin_sc_h.rot_bf16.?;
-                _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache.raw, enc, .{
-                    .x = mixed,
-                    .w_ab = g.in_proj_ab_t.?.raw,
-                    .x_rot = x_rot,
-                    .a_out = try viewAs(gdn_a.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16),
-                    .b_out = try viewAs(gdn_b.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16),
-                });
-                attn_cache.x_rot_bf16 = x_rot;
-                enc.memoryBarrierBuffers();
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, gdn_qkvz.?, &attn_cache, lin_sc_h);
+                const a_out = try viewAs(gdn_a.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16);
+                const b_out = try viewAs(gdn_b.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16);
+                switch (try gdnInRoute(&g, m_u32)) {
+                    .inline_rot_m1 => {
+                        const qkvz = g.in_proj_qkvz.?.hint8;
+                        _ = try fc_dispatch.encodeGdnInInlineRot(dev, pcache, enc, .{
+                            .x = mixed,
+                            .w_q = qkvz.w_q,
+                            .w_s = qkvz.w_s,
+                            .w_ab = g.in_proj_ab_t.?.raw,
+                            .qkvz_out = gdn_qkvz.?,
+                            .a_out = a_out,
+                            .b_out = b_out,
+                        });
+                    },
+                    .rot_and_ab_gemv => {
+                        const x_rot = lin_sc_h.rot_bf16.?;
+                        _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache.raw, enc, .{
+                            .x = mixed,
+                            .w_ab = g.in_proj_ab_t.?.raw,
+                            .x_rot = x_rot,
+                            .a_out = a_out,
+                            .b_out = b_out,
+                        });
+                        attn_cache.x_rot_bf16 = x_rot;
+                        enc.memoryBarrierBuffers();
+                        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, gdn_qkvz.?, &attn_cache, lin_sc_h);
+                    },
+                }
                 enc.memoryBarrierBuffers();
 
                 const y_rot = lin_sc_gdn.rot_bf16.?;
                 const conv_out_dst = gdn_conv_alt_opt orelse try viewAs(gdn_conv_next.?, &.{ 3, 8192 }, .bfloat16);
                 const state_out_dst = gdn_st_alt_opt orelse (if (gdn_st_in.dtype == .bfloat16) gdn_state_next_bf16.? else gdn_state_next.?);
-                _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(dev, pcache, enc, .{
+                _ = try fc_dispatch.encodeGdnDecodeStep(dev, pcache, enc, .{
                     .step = .{
                         .qkv = gdn_qkvz.?,
                         .a_in = gdn_a.?,
@@ -10775,7 +10817,7 @@ fn encodeBlockMoe(
         weights.prefill_router == .bf16 and
         m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         r_logits_mlx != null and
-        moe.router_ek != null;
+        num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM;
 
     // Single-owner unified MoE resolver: fails closed with `error.UnifiedMoePreconditionFailed`
     // for HINT4L (`M = 1..16`) and served HINT8 (`M = 1..4`) if ANY precondition is missing —
@@ -10794,7 +10836,7 @@ fn encodeBlockMoe(
     if (unified_moe_pack) |u_pack| {
         // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208 + #250 Router-in-S1; `MoeServingPolicy`):
         //   - Form 2: HINT4L `M = 1..16`, HINT8 `M = 1..4`: Router Softmax + Top-8 folded into S1 prologue
-        //     (`encodeMoeRotRouterGate -> barrier -> S1+Router -> MidFwht256 -> S2`, skipping standalone
+        //     (`encodeMoeRotRouterGateEk -> barrier -> S1+Router -> MidFwht256 -> S2`, skipping standalone
         //     `encodeMoeRouterSoftmax` + barrier); HINT8 `M = 5..16` routes to `encodeHint8SmallMMoe`.
         //   - Form 1 (oQ4e): `M = 1` Router Top-8 folded into `DecodeS1FusedRouter -> DecodeS2` (skipping
         //     standalone `encodeMoeRouterTopkMlx` + barrier); `M = 2..16` standalone `encodeMoeRouterTopkMlx`
@@ -10804,7 +10846,7 @@ fn encodeBlockMoe(
         const x_for_moe: qs.Tensor = switch (u_pack) {
             .hint8, .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
-                _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+                _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
                     .x_in = mixed,
                     .w_r = wr_t,
                     .w_sg = wsg_t.?,
@@ -10827,13 +10869,9 @@ fn encodeBlockMoe(
                 break :blk_hr x_rot_m;
             },
             .oq4e => blk_or: {
-                const w_ek = if (wr_t.ndim == 2 and wr_t.shape[0] == @as(i32, @intCast(num_e)) and wr_t.shape[1] == h)
-                    wr_t
-                else
-                    moe.router_ek orelse wr_t;
                 _ = try turbonax_nax_bf16.encodeRowExactBf16Gemv(dev, pcache.raw, enc, .{
                     .x_in = mixed,
-                    .w_nk = w_ek,
+                    .w_nk = wr_t,
                     .y_out = r_logits_mlx.?,
                 });
                 enc.memoryBarrierBuffers();
@@ -10990,10 +11028,10 @@ fn encodeBlockMoe(
             r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
             lin_sc_h.rot_bf16 != null)
         {
-            // Composable `turbonax_nax_int8` decode router path (#41 `encodeMoeRotRouterGate` + #44 L29 `encodeMoeRouterSoftmax`).
+            // Composable `turbonax_nax_int8` decode router path (#41 `encodeMoeRotRouterGateEk` + #44 L29 `encodeMoeRouterSoftmax`).
             // Also populates `moe_cache.x_rot_bf16` so `shared_gate`/`shared_up` reuse the H256-rotated activation!
             const x_rot_m = lin_sc_h.rot_bf16.?;
-            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
                 .w_sg = wsg_t.?,
@@ -11081,7 +11119,7 @@ fn encodeBlockMoe(
             enc.memoryBarrierBuffers();
         } else if (use_prefill_router_bf16) {
             // Recipe-selected BF16 prefill router (`prefill_router=bf16`) for HINT8/HINT4L:
-            // scores `mixed @ router_ek^T` in BF16 and selects top-k via stock MLX routing
+            // scores `mixed @ router^T` in BF16 and selects top-k via stock MLX routing
             // while still pre-quantizing `(xq, xs)` concurrently for shared & routed Stage 1.
             if (lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null) {
                 const xq_m = lin_sc_h.quant_i8.?;
@@ -11112,9 +11150,7 @@ fn encodeBlockMoe(
                 null;
             var router_scratch = lin_sc_h;
             router_scratch.affine_splitk_scratch = sc.router_splitk_scratch;
-            var bf16_moe = moe.*;
-            bf16_moe.router = .{ .bf16 = moe.router_ek.? };
-            try encodeStockRouting(dev, pcache, enc, mixed, &bf16_moe, r_logits_mlx.?, r_inds, r_scores, r_sg, topk, router_scratch);
+            try encodeStockRouting(dev, pcache, enc, mixed, moe, r_logits_mlx.?, r_inds, r_scores, r_sg, topk, router_scratch);
             telemetry.record(.moe_router);
             if (gu_unpack_opt) |gu| {
                 if (!unpack.gu_half0_unpacked and !unpack.gu_half1_unpacked) {
@@ -12950,6 +12986,79 @@ test "forward_dataflow (#349): the shared expert may be unpacked beside any step
     };
 }
 
+test "forward_dataflow (#349): one row of an INT8 GDN matrix rotates inside the matrix, and its three outputs share no bytes" {
+    const testing = std.testing;
+    const lin = struct {
+        fn t(dims: []const i32, dtype: qs.DType) qs.Tensor {
+            return qs.Tensor.initContiguous(null, 0, null, dims, dtype) catch unreachable;
+        }
+    };
+    var g: model_weights.GdnTensorBlock = undefined;
+    g.in_proj_qkvz = .{ .hint8 = .{ .w_q = lin.t(&.{ 12288, 2048 }, .int8), .w_s = lin.t(&.{ 8, 12288 }, .float32) } };
+    for (1..18) |rows| {
+        const want: turbonax_gdn.GdnInRoute = if (rows == 1) .inline_rot_m1 else .rot_and_ab_gemv;
+        try testing.expectEqual(want, try gdnInRoute(&g, @intCast(rows)));
+    }
+    for ([_]config.Hint8ExpertFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |format| {
+        g.in_proj_qkvz = .{ .hint_v2 = .{
+            .format = format,
+            .w_q = lin.t(&.{ 12288, 1024 }, .uint8),
+            .w_m = lin.t(&.{ 12288, 128 }, .uint8),
+            .w_s = lin.t(&.{ 8, 12288 }, .float32),
+        } };
+        if (format == .hint3v2_s16d16) {
+            try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
+        } else {
+            try testing.expectEqual(.rot_and_ab_gemv, try gdnInRoute(&g, 1));
+        }
+    }
+    g.in_proj_qkvz = .{ .bf16 = lin.t(&.{ 12288, 2048 }, .bfloat16) };
+    try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
+    g.in_proj_qkvz = null;
+    try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
+
+    const sp = buildScratchBufferPlan(.{
+        .cfg = .{
+            .vocab_size = 248320,
+            .hidden_size = 2048,
+            .num_hidden_layers = 40,
+            .num_attention_heads = 16,
+            .num_key_value_heads = 2,
+            .head_dim = 256,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .num_experts = 256,
+            .num_experts_per_tok = 8,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+        },
+        .active_route = .hint8,
+        .regime = .decode_batch,
+        .tokens_in_step = 1,
+        .qsa_nb = 8192,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 6,
+        .has_ple = false,
+        .ple_n_heads = 16,
+        .ple_ngram_size = 5,
+        .emit_logits = true,
+        .fast_caps = FastWeightCaps.all_fast,
+    });
+    // Slots of one phase never share bytes, nor do they with a slot outside the phases.
+    const outputs = [_]usize{ sp.gdn_qkvz, sp.gdn_a, sp.gdn_b };
+    for (outputs, 0..) |id, i| {
+        try testing.expect(sp.plan.slots[id].enabled);
+        try testing.expectEqual(PHASE_GDN, sp.plan.slots[id].phase);
+        for (outputs[i + 1 ..]) |other| try testing.expect(id != other);
+    }
+    try testing.expectEqual(PHASE_PERSISTENT, sp.plan.slots[sp.mixed].phase);
+}
+
 test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scratch" {
     const testing = std.testing;
     const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
@@ -14103,7 +14212,7 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
     const base_cfg = served_model.withServedSizes(.{});
 
     const base_h4l_moe: model_weights.MoeTensorBlock = .{
-        .router = .{ .bf16 = dummy.t(&.{ 2048, 256 }, .bfloat16) },
+        .router = .{ .bf16 = dummy.t(&.{ 256, 2048 }, .bfloat16) },
         .experts = .{ .hint4l = .{
             .gu_w = dummy.t(&.{ 256, 1024, 1024 }, .uint8),
             .gu_m = dummy.t(&.{ 256, 1024, 8 }, .uint64),
@@ -14121,7 +14230,7 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
         .shared_expert_gate = .{ .bf16 = dummy.t(&.{ 1, 2048 }, .bfloat16) },
     };
     const base_h8_moe: model_weights.MoeTensorBlock = .{
-        .router = .{ .bf16 = dummy.t(&.{ 2048, 256 }, .bfloat16) },
+        .router = .{ .bf16 = dummy.t(&.{ 256, 2048 }, .bfloat16) },
         .experts = .{ .hint8 = .{
             .gu_w = dummy.t(&.{ 256, 1024, 2048 }, .int8),
             .gu_s = dummy.t(&.{ 256, 8, 1024 }, .float32),
@@ -14154,7 +14263,7 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
     };
 
     const base_h4v2_s16d16_moe: model_weights.MoeTensorBlock = .{
-        .router = .{ .bf16 = dummy.t(&.{ 2048, 256 }, .bfloat16) },
+        .router = .{ .bf16 = dummy.t(&.{ 256, 2048 }, .bfloat16) },
         .experts = .{ .hint_v2 = .{
             .format = .hint4v2_s16d16,
             .gu_w = dummy.t(&.{ 256, 1024, 1024 }, .uint8),
@@ -14329,7 +14438,7 @@ test "forward_dataflow: encodeBlockMoe call-site fails closed before GPU dispatc
     const cfg = served_model.withServedSizes(.{});
 
     const h4l_moe: model_weights.MoeTensorBlock = .{
-        .router = .{ .bf16 = dummy.t(dummy_buf, &.{ 2048, 256 }, .bfloat16) },
+        .router = .{ .bf16 = dummy.t(dummy_buf, &.{ 256, 2048 }, .bfloat16) },
         .experts = .{ .hint4l = .{
             .gu_w = dummy.t(dummy_buf, &.{ 256, 1024, 1024 }, .uint8),
             .gu_m = dummy.t(dummy_buf, &.{ 256, 1024, 8 }, .uint64),
@@ -14347,7 +14456,7 @@ test "forward_dataflow: encodeBlockMoe call-site fails closed before GPU dispatc
         .shared_expert_gate = .{ .bf16 = dummy.t(dummy_buf, &.{ 1, 2048 }, .bfloat16) },
     };
     const h8_moe: model_weights.MoeTensorBlock = .{
-        .router = .{ .bf16 = dummy.t(dummy_buf, &.{ 2048, 256 }, .bfloat16) },
+        .router = .{ .bf16 = dummy.t(dummy_buf, &.{ 256, 2048 }, .bfloat16) },
         .experts = .{ .hint8 = .{
             .gu_w = dummy.t(dummy_buf, &.{ 256, 1024, 2048 }, .int8),
             .gu_s = dummy.t(dummy_buf, &.{ 256, 8, 1024 }, .float32),
