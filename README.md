@@ -110,7 +110,7 @@ With DFlash2:
 | HINT5-E3-P4 | 19,690 | 266.5 | 0.90 | 4.75 | 55.7 | 32.80 | 3.76 |
 | HINT4-E2-P4 | 19,958 | 301.6 | 0.89 | 4.30 | 61.0 | 29.25 | 3.33 |
 
-Every pack writes its own text, and drafting speed depends on the text (`HINT4-E2-P4` ranged from 285 to 331 tok/s between prompts), so the drafting rows do not rank the packs. Within each pack, the text is the same with and without DFlash2 under greedy sampling.
+Every pack writes its own text, and drafting speed depends on the text (`HINT4-E2-P4` ranged from 285 to 331 tok/s between prompts), so the drafting rows do not rank the packs.
 
 On other Macs, the engine picks the largest supported chunk (512 to 18,432) that leaves 1 GiB of the memory budget or device limit free, so prompt speed depends on available memory. These Macs are not measured yet.
 
