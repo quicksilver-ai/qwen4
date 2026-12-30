@@ -2102,7 +2102,7 @@ fn loadHcBlock(
 
     var up_jhs_q: ?qs.Tensor = null;
     var up_jhs_s: ?qs.Tensor = null;
-    if (cfg.hc_count == served_model.HC_COUNT and cfg.hidden_size == served_model.HIDDEN and up == .hint8) {
+    if (up == .hint8) {
         const uq = up.hint8.w_q;
         const us = up.hint8.w_s;
         if (uq.ndim == 2 and uq.shape[0] == 8192 and uq.shape[1] == 256 and us.elemCount() == 8192) {
@@ -2137,8 +2137,7 @@ fn loadHcBlock(
     } else null;
 
     var hc_norm_raw: ?qs.Tensor = null;
-    if (cfg.hc_count == served_model.HC_COUNT and cfg.hidden_size == served_model.HIDDEN and cfg.hc_lowrank == served_model.HC_LOWRANK and
-        cfg.norm_convention == .delta and isAffineQ8G64(down) and isAffineQ8G64(up) and
+    if (cfg.norm_convention == .delta and isAffineQ8G64(down) and isAffineQ8G64(up) and
         (inject == null or isAffineQ8G64(inject.?)))
     {
         var raw_cnt: u32 = 0;

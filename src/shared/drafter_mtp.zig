@@ -529,10 +529,9 @@ fn allocHcScratch(
     const n_blks_lr = @max(@divTrunc(lr, 256), 1);
     const ones_lr: ?qs.Tensor = if (ones_lr_host) |ol| try viewAs(ol, &.{ m, lr }, .bfloat16) else null;
     const two_s: ?qs.Tensor = two_s_host;
-    const is_served_hc = (hc == 4 and h == 2048 and lr == 256);
     const m_u32: u32 = @intCast(m);
-    const use_dec_fused = is_served_hc and m_u32 <= forward_dataflow.HC_DEC_MAX_M;
-    const use_pf_fused = is_served_hc and m_u32 > forward_dataflow.HC_DEC_MAX_M;
+    const use_dec_fused = m_u32 <= forward_dataflow.HC_DEC_MAX_M;
+    const use_pf_fused = !use_dec_fused;
     const dec_m: i32 = @intCast(@min(m_u32, turbonax_hc.graphs.SUPPORTED_L2_MAX_BM));
     return .{
         .n4_unit = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
@@ -561,7 +560,7 @@ fn allocHcScratch(
         },
         .down_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 256 }, .float32) else null,
         .inj_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 4 }, .float32) else null,
-        .affine_parts_f32 = if (is_oq4e and is_served_hc and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M)
+        .affine_parts_f32 = if (is_oq4e and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M)
             try scratch.allocTensor(&.{ m, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32)
         else
             null,

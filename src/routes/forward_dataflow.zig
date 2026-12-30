@@ -723,12 +723,6 @@ pub const HcScratch = struct {
     act_s_f32: ?qs.Tensor = null, // [M] f32 (prefill)
 };
 
-/// Shared geometry predicate for the affine Q8-G64 fused Hyper-Connection paths
-/// (used by both `StepScratchPlan` and `encodeHcReadFused`).
-pub fn isAffineQ8HcGeometry(hc_cnt: u32, h_dim: u32, hc_lowrank: u32) bool {
-    return hc_cnt == 4 and h_dim == 2048 and hc_lowrank == 256;
-}
-
 /// Shared weight-block predicate for the affine Q8-G64 fused Hyper-Connection paths
 /// (used by both `FastWeightCaps.fromWeights` and `encodeHcReadFused`).
 pub fn isAffineQ8HcBlock(hc: model_weights.HcTensorBlock, needs_inject: bool) bool {
@@ -1440,7 +1434,7 @@ pub fn encodeOq4eLmHeadDecode(
 /// - Decode/verify & small prefill (`1 <= M <= 64`, matching plugin `MLX_SERVE_QWEN4_HC_DEC_MAX_M=64`):
 ///   `encodeHcL1Unified` -> `encodeHcL2Unified` tiled in `<= 8`-row slices (0-ULP bit-equal to plugin)
 /// - Large prefill (`M > 64`): `encodeHcPrefillDown` -> `encodeHcSiluQuantRfPart` -> `encodeHcUpMixPrefillFromH` (3 launches)
-/// - Falls back to generic `encodeHcWrite` + `encodeHcRead` for `routes/oq4e` or non-(4, 2048, 256) test geometry.
+/// - Falls back to generic `encodeHcWrite` + `encodeHcRead` for weights or scratch that no fused path takes.
 pub fn encodeHcReadFused(
     dev: qs.Device,
     cache: fc_dispatch.FcCache,
@@ -1454,13 +1448,10 @@ pub fn encodeHcReadFused(
     sc: HcScratch,
 ) DataflowError!void {
     const m_u32: u32 = @intCast(h_stream.shape[0]);
-    const hc_cnt: u32 = @intCast(h_stream.shape[1]);
-    const h_dim: u32 = @intCast(h_stream.shape[2]);
 
     // Unified Affine Q8-G64 2-launch fused decode/verify path (`routes/oq4e`, 1 <= M <= 16):
     // bit-exact match to Stock MLX 0.33.0 / oMLX 2-launch HC kernels via `HcL1UnifiedCore` + `HcL2UnifiedCore`.
-    const affine_q8_ok = isAffineQ8HcGeometry(hc_cnt, h_dim, 256) and
-        isAffineQ8HcBlock(hc, inj_out != null);
+    const affine_q8_ok = isAffineQ8HcBlock(hc, inj_out != null);
     if (affine_q8_ok and m_u32 >= 1 and m_u32 <= turbonax_hc.hc_unified.MAX_M_ROWS and
         sc.n4 != null and sc.affine_parts_f32 != null)
     {
@@ -1554,9 +1545,7 @@ pub fn encodeHcReadFused(
         return;
     }
 
-    const eps_ok = @as(u32, @bitCast(eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
-    const weights_ok = hc_cnt == 4 and h_dim == 2048 and eps_ok and
-        hc.down == .hint8 and hc.up == .hint8 and
+    const weights_ok = hc.down == .hint8 and hc.up == .hint8 and
         (inj_out == null or hc.inject_t != null);
 
     if (weights_ok and m_u32 >= 1 and m_u32 <= HC_DEC_MAX_M and
@@ -1670,8 +1659,8 @@ pub fn encodeHcReadFused(
         return;
     }
 
-    // Generic fallback (`routes/oq4e` or non-(4, 2048, 256) synthetic tests).
-    if (hc.down == .hint8 and h_stream.shape[2] >= 2048) {
+    // Generic fallback for weights or scratch that no fused path takes.
+    if (hc.down == .hint8) {
         try fallback_guard.guardSlowFallbackRaw(.hc_legacy_fallback, true, null, @intCast(h_stream.shape[0]), "hint8", "legacy_hc_read_write");
     }
     // Fail closed before encoding any fallback op if the scratch plan disabled legacy HC slots.
@@ -3005,23 +2994,19 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const ple_st_len: i32 = @intCast(@max((spec.ple_k_size -| 1) * @max(spec.ple_ngram_size, 1), 1));
     const lm_rows: i32 = if (spec.regime == .prefill) 1 else m;
 
-    const eps_ok = @as(u32, @bitCast(spec.cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
-    const hidden_ok = spec.cfg.hidden_size == served_model.HIDDEN;
-    const has_tnx_hc = spec.active_route == .hint8 and eps_ok and hidden_ok and
-        spec.cfg.hc_count == served_model.HC_COUNT and spec.cfg.hc_lowrank == served_model.HC_LOWRANK;
+    const has_tnx_hc = spec.active_route == .hint8;
     const fast_hc = has_tnx_hc and spec.fast_caps.joined_hc;
     // `final_mixer` at `emit_logits` with `regime != .prefill` and `m > HC_DEC_MAX_M`
     // has `deferred != null` and `inj_out == null`, which falls back to `encodeHcWrite + encodeHcRead`.
     const final_mixer_needs_legacy_hc = spec.emit_logits and spec.regime != .prefill and spec.tokens_in_step > HC_DEC_MAX_M;
-    const has_affine_hc_geom = spec.active_route == .oq4e and
-        isAffineQ8HcGeometry(spec.cfg.hc_count, spec.cfg.hidden_size, spec.cfg.hc_lowrank);
-    const fast_affine_hc = has_affine_hc_geom and spec.fast_caps.affine_q8_hc;
+    const has_affine_hc = spec.active_route == .oq4e;
+    const fast_affine_hc = has_affine_hc and spec.fast_caps.affine_q8_hc;
     const need_legacy_hc = (!fast_hc and !fast_affine_hc) or (fast_hc and final_mixer_needs_legacy_hc);
     const has_tnx_hc_dec = has_tnx_hc and (spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
     const has_tnx_hc_pre = has_tnx_hc and spec.tokens_in_step > HC_DEC_MAX_M;
-    const has_affine_hc_dec = has_affine_hc_geom and
+    const has_affine_hc_dec = has_affine_hc and
         (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M or spec.emit_logits);
-    const has_affine_hc_pre = has_affine_hc_geom and
+    const has_affine_hc_pre = has_affine_hc and
         spec.tokens_in_step > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
     const hc_affine_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M) m else 1;
     const hc_m_dec: i32 = if (spec.tokens_in_step <= HC_DEC_MAX_M)
@@ -3036,11 +3021,11 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
             (spec.regime == .tree_verify and
                 (turbonax_gdn.gdn_unified.isServedVerifyTl(@intCast(spec.tokens_in_step)) or
                     turbonax_gdn.gdn_unified.isServedTreeTl(@intCast(spec.tokens_in_step))))) and
-        hidden_ok and gdn_ok;
+        gdn_ok;
     const has_tnx_gdn_small_pre = spec.active_route == .hint8 and
         spec.tokens_in_step > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
         spec.tokens_in_step < turbonax_gdn.wy_prep.MIN_SEQ_LEN and gdn_ok;
-    const gdn_piece_rows: ?u32 = if (spec.active_route == .hint8 and spec.regime != .tree_verify and hidden_ok and gdn_ok)
+    const gdn_piece_rows: ?u32 = if (spec.active_route == .hint8 and spec.regime != .tree_verify and gdn_ok)
         gdnPieceFirstRows(spec.tokens_in_step)
     else
         null;
@@ -13434,9 +13419,7 @@ test "forward_dataflow: plan-vs-encoder mismatch fails closed with VerifyUnsuppo
         }
     }.f;
 
-    // 1. Shared HC affine predicate checks: geometry + Q8-G64 block dimensions & inject.
-    try testing.expect(isAffineQ8HcGeometry(4, 2048, 256));
-    try testing.expect(!isAffineQ8HcGeometry(4, 2048, 128));
+    // 1. Shared HC affine predicate checks: Q8-G64 block dimensions & inject.
     const good_hc: model_weights.HcTensorBlock = .{
         .hc_norm = makeT(&.{ 4, 2048 }, .bfloat16),
         .down = makeAffine(256, 8192, 8, 64),
