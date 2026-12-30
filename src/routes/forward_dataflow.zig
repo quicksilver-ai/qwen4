@@ -12238,6 +12238,90 @@ fn encodeBlockMoe(
         enc.memoryBarrierBuffers();
 }
 
+/// Dispatches the served final LM-head projection (`lm_rows` rows of `[vocab]` from `mix_final`).
+/// Single owner for the `.hint8`/`.hint_v2` BF16 vs direct-F32 selection (`linear_dispatch.hintV2UsesMainGemv`
+/// governs `.hint_v2` above `MAX_COMPILED_BM` so `M = 13..64` `decode_batch` stays on chunked F32 GEMV
+/// without a 485 MiB trunk unpack scratch). Returns `true` when the direct-F32 path ran.
+pub fn encodeServedLmHead(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    lm_head_kind: decoder_profile.LmHeadKind,
+    lm_head: model_weights.LinearTensor,
+    mix_final: qs.Tensor,
+    logits_bf16_t: qs.Tensor,
+    slot_logits_f32: qs.Tensor,
+    lin_final: linear_dispatch.LinearScratch,
+    lm_rows: i32,
+    vocab: i32,
+    h_u32: u32,
+    lm_mode: LmHeadOutputMode,
+) DataflowError!bool {
+    var lm_cache: linear_dispatch.ActCache = .{};
+    const n_lm: u32 = @intCast(vocab);
+    const lm_rows_u32: u32 = @intCast(lm_rows);
+    const lm_chunk_m: u32 = @min(lm_rows_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM);
+    const oq4e_q6_direct = lm_head_kind == .oq4e_q6_g64 and
+        lm_rows >= 1 and lm_rows <= 16 and
+        model_weights.isAffineQ6G64(lm_head) and
+        h_u32 >= 256 and @mod(h_u32, 256) == 0;
+    // Single-owner `isServedLmHeadPair(..., .bfloat16)` governs direct BF16 HINT8/HINT4L LM head
+    // (`M in {1, 4, 5, 6, 7, 8}`; `M in {2, 3}` and chunked `M in {9..12}` stay on FP32 so remainder
+    // chunks never hit an unserved `M=2, 3` BF16 pair).
+    const hint8_bf16_served = isHintTrunkLinear(lm_head) and
+        lm_rows >= 1 and
+        lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)) and
+        turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
+    const hint8_f32_served = !hint8_bf16_served and
+        lm_rows > 1 and
+        isHintTrunkLinear(lm_head) and
+        ((lm_head != .hint_v2 and
+            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
+            turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32)) or
+            (lm_head == .hint_v2 and lin_final.rot_bf16 != null and
+                linear_dispatch.hintV2UsesMainGemv(lm_rows_u32, n_lm, h_u32, .float32)));
+
+    switch (lm_mode) {
+        .bf16_only => {
+            if (oq4e_q6_direct) {
+                try encodeOq4eLmHeadDecode(dev, pcache.raw, enc, mix_final, lm_head, logits_bf16_t);
+                return false;
+            } else if (hint8_bf16_served) {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, lm_head, logits_bf16_t, &lm_cache, lin_final);
+                return false;
+            } else if (hint8_f32_served) {
+                const dst_logits = try viewAs(slot_logits_f32, &.{ lm_rows, vocab }, .float32);
+                try encodeHint8LmHeadDirectF32ToBf16(dev, pcache, enc, mix_final, lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
+                return true;
+            } else {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, lm_head, logits_bf16_t, &lm_cache, lin_final);
+                return false;
+            }
+        },
+        .f32_host => {
+            const dst_logits = try viewAs(slot_logits_f32, &.{ lm_rows, vocab }, .float32);
+            if (oq4e_q6_direct) {
+                try encodeOq4eLmHeadDecode(dev, pcache.raw, enc, mix_final, lm_head, dst_logits);
+                return true;
+            } else if (hint8_bf16_served) {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, lm_head, logits_bf16_t, &lm_cache, lin_final);
+                enc.memoryBarrierBuffers();
+                try qs_ops.ops.cast(dev, pcache.raw, enc, logits_bf16_t, dst_logits);
+                return false;
+            } else if (hint8_f32_served) {
+                try encodeHint8LmHeadDirectF32Rounded(dev, pcache, enc, mix_final, lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
+                return true;
+            } else {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, lm_head, logits_bf16_t, &lm_cache, lin_final);
+                enc.memoryBarrierBuffers();
+                try qs_ops.ops.cast(dev, pcache.raw, enc, logits_bf16_t, dst_logits);
+                return false;
+            }
+        },
+        .none => return error.InvalidShape,
+    }
+}
+
 /// Canonical Block 7: Final Hyper-Connection Mixer + LM Head driven by `bctx.profile.lm_head_kind`.
 /// For prefill (`m > 1`), slices only the final token row `m - 1` (`[1, hc, h]`) so we never waste
 /// `M - 1` rows of `[vocab]` compute or scratch; decode/verify emits all `m` rows (`0..m-1`).
@@ -12356,69 +12440,23 @@ fn encodeFinalLmHead(
         res.prof_split_active = true;
     }
     {
-        var lm_cache: linear_dispatch.ActCache = .{};
         const logits_bf16_t = logits_bf16 orelse return error.InvalidShape;
-        const n_lm: u32 = @intCast(vocab);
-        const lm_rows_u32: u32 = @intCast(lm_rows);
-        const lm_chunk_m: u32 = @min(lm_rows_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM);
-        const oq4e_q6_direct = profile.lm_head_kind == .oq4e_q6_g64 and
-            lm_rows >= 1 and lm_rows <= 16 and
-            model_weights.isAffineQ6G64(weights.lm_head) and
-            h_u32 >= 256 and @mod(h_u32, 256) == 0;
-        // Single-owner `isServedLmHeadPair(..., .bfloat16)` governs direct BF16 HINT8/HINT4L LM head
-        // (`M in {1, 4, 5, 6, 7, 8}`; `M in {2, 3}` and chunked `M in {9..12}` stay on FP32 so remainder
-        // chunks never hit an unserved `M=2, 3` BF16 pair).
-        const hint8_bf16_served = isHintTrunkLinear(weights.lm_head) and
-            lm_rows >= 1 and
-            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)) and
-            turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
-        const hint8_f32_served = !hint8_bf16_served and
-            lm_rows > 1 and
-            isHintTrunkLinear(weights.lm_head) and
-            (lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) or
-                (weights.lm_head == .hint_v2 and lin_final.rot_bf16 != null)) and
-            turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32);
-
-        switch (lm_mode) {
-            .bf16_only => {
-                if (oq4e_q6_direct) {
-                    try encodeOq4eLmHeadDecode(dev, pcache.raw, lm_enc, mix_final, weights.lm_head, logits_bf16_t);
-                    res.prof_lm_direct_f32 = false;
-                } else if (hint8_bf16_served) {
-                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
-                    res.prof_lm_direct_f32 = false;
-                } else if (hint8_f32_served) {
-                    const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-                    try encodeHint8LmHeadDirectF32ToBf16(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
-                    res.prof_lm_direct_f32 = true;
-                } else {
-                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
-                    res.prof_lm_direct_f32 = false;
-                }
-                res.logits_bf16 = logits_bf16_t;
-            },
-            .f32_host => {
-                const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-                if (oq4e_q6_direct) {
-                    try encodeOq4eLmHeadDecode(dev, pcache.raw, lm_enc, mix_final, weights.lm_head, dst_logits);
-                    res.prof_lm_direct_f32 = true;
-                } else if (hint8_bf16_served) {
-                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
-                    lm_enc.memoryBarrierBuffers();
-                    try qs_ops.ops.cast(dev, pcache.raw, lm_enc, logits_bf16_t, dst_logits);
-                    res.prof_lm_direct_f32 = false;
-                } else if (hint8_f32_served) {
-                    try encodeHint8LmHeadDirectF32Rounded(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
-                    res.prof_lm_direct_f32 = true;
-                } else {
-                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
-                    lm_enc.memoryBarrierBuffers();
-                    try qs_ops.ops.cast(dev, pcache.raw, lm_enc, logits_bf16_t, dst_logits);
-                    res.prof_lm_direct_f32 = false;
-                }
-            },
-            .none => return error.InvalidShape,
-        }
+        res.prof_lm_direct_f32 = try encodeServedLmHead(
+            dev,
+            pcache,
+            lm_enc,
+            profile.lm_head_kind,
+            weights.lm_head,
+            mix_final,
+            logits_bf16_t,
+            slot_state.logits_f32,
+            lin_final,
+            lm_rows,
+            vocab,
+            h_u32,
+            lm_mode,
+        );
+        if (lm_mode == .bf16_only) res.logits_bf16 = logits_bf16_t;
     }
     if (do_lm_split) {
         const tm_lm = try step_opt.?.commitAndReopen(ctx_opt.?);
@@ -13404,8 +13442,8 @@ test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scr
         try testing.expect(added <= 25 * MiB);
     }
 
-    // Hyper connections without the fused kernels, and engrams wider than the model.
-    for ([_]u32{ 12, 13 }) |rows| {
+    // Hyper connections without the fused kernels (12, 13, 65 rows), and engrams wider than the model.
+    for ([_]u32{ 12, 13, 65 }) |rows| {
         var caps = FastWeightCaps.all_fast;
         caps.joined_hc = false;
         caps.packed_trunk = true;

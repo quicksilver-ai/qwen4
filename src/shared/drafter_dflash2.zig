@@ -2026,10 +2026,12 @@ pub fn encodeDraftBlock(
         }
         const s = try allocFullHeadScratch(sc, n_draft_i32, h, trunk_cfg.vocab_size, is_hint_lm);
         var lm_cache: linear_dispatch.ActCache = .{};
-        // Packed-trunk `.hint_v2` LM-head has no 485 MiB trunk unpack slot; for `n_draft in {2, 3}`
-        // (where BF16 248K LM-head is unserved) dispatch directly into served F32 `s.lm_f32`.
+        // Packed-trunk `.hint_v2` LM-head has no 485 MiB trunk unpack slot; route row counts
+        // unserved in BF16 (e.g. `n_draft in {2, 3}` on 248K) to served F32 `s.lm_f32` via the
+        // single-owner `linear_dispatch.hintV2UsesMainGemv` policy.
         const use_direct_f32 = weights.lm_head == .hint_v2 and
-            !turbonax_nax_int8.dispatch.isServedLmHeadPair(@intCast(n_draft_i32), @intCast(trunk_cfg.vocab_size), @intCast(h), .bfloat16);
+            !linear_dispatch.hintV2UsesMainGemv(@intCast(n_draft_i32), @intCast(trunk_cfg.vocab_size), @intCast(h), .bfloat16) and
+            linear_dispatch.hintV2UsesMainGemv(@intCast(n_draft_i32), @intCast(trunk_cfg.vocab_size), @intCast(h), .float32);
         if (use_direct_f32) {
             try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, s.lm_f32, &lm_cache, s.lin);
             enc.memoryBarrierBuffers();

@@ -519,3 +519,175 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT6-E4-P4" {
     try runPackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16);
 }
+
+test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-bit" {
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    if (qwen4.linear_dispatch.hintTrunkFormat(.hint4v2_s16d16) == null) return error.SkipZigTest;
+
+    const fd = qwen4.routes.forward_dataflow;
+    const N: i32 = 248320;
+    const K: i32 = 2048;
+    const MAX_M: i32 = 64;
+    const K_BLOCKS: i32 = @divExact(K, 256); // 8
+    const ROW_BYTES: i32 = K_BLOCKS * 128; // 4-bit s16d16: 4 planes * 32 B * 8 blocks = 1024 B
+    const M_COLS: i32 = @divExact(K, 16); // 128
+
+    // Pin scratch plan for decode_batch M=13 and M=64 with packed trunk:
+    // rot_bf16 covers all M rows and legacy final_mixer unpacks_hc is enabled without a 485 MiB lm_head unpack slot.
+    var cfg = qwen4.config.Config{};
+    cfg.vocab_size = @intCast(N);
+    cfg.hidden_size = @intCast(K);
+    cfg.hc_count = 4;
+    cfg.hc_lowrank = 256;
+    cfg.num_hidden_layers = 40;
+    for ([_]u32{ 13, 64 }) |rows| {
+        var caps = fd.FastWeightCaps.all_fast;
+        caps.packed_trunk = true;
+        const sp = fd.buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .decode_batch,
+            .tokens_in_step = rows,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 6,
+            .has_ple = false,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = caps,
+        });
+        try std.testing.expect(sp.plan.slots[sp.lin_h.rot].enabled);
+        try std.testing.expectEqual(@as(usize, @intCast(rows * K * 2)), sp.plan.slots[sp.lin_h.rot].elemBytes());
+        // With `FastWeightCaps.all_fast` (`joined_hc == true`), `M <= HC_DEC_MAX_M (64)` uses fused HC
+        // and keeps `trunk_i8.hc_{down,up}` disabled (0 extra HC unpack scratch); `lm_head` uses
+        // chunked F32 GEMV (`trunk_i8 == null`).
+        try std.testing.expect(!sp.plan.slots[sp.trunk_i8.hc_down].enabled);
+        try std.testing.expect(!sp.plan.slots[sp.trunk_i8.hc_up].enabled);
+        try std.testing.expect(qwen4.linear_dispatch.hintV2UsesMainGemv(rows, @intCast(N), @intCast(K), .float32));
+    }
+
+    var arena = try ctx.createArena(512 * 1024 * 1024);
+    defer arena.deinit();
+    const w_q = try arena.allocTensor(&.{ N, ROW_BYTES }, .uint8);
+    const w_m = try arena.allocTensor(&.{ N, M_COLS }, .uint8);
+    const w_s = try arena.allocTensor(&.{ K_BLOCKS, N }, .float32);
+    const x_all = try arena.allocTensor(&.{ MAX_M, K }, .bfloat16);
+    const rot_buf = try arena.allocTensor(&.{ MAX_M, K }, .bfloat16);
+    const logits_bf16 = try arena.allocTensor(&.{ MAX_M, N }, .bfloat16);
+    const logits_f32 = try arena.allocTensor(&.{ MAX_M, N }, .float32);
+
+    var prng = std.Random.DefaultPrng.init(0x248320_1364);
+    const rand = prng.random();
+    rand.bytes(w_q.hostSlice(u8).?);
+    rand.bytes(w_m.hostSlice(u8).?);
+    for (w_s.hostSlice(f32).?) |*s| s.* = 0.0005 + rand.float(f32) * 0.002;
+    for (x_all.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+
+    const lm_head: qwen4.model_weights.LinearTensor = .{
+        .hint_v2 = .{
+            .format = .hint4v2_s16d16,
+            .w_q = w_q,
+            .w_m = w_m,
+            .w_s = w_s,
+        },
+    };
+    const pcache = qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines);
+
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+
+    // Reference: 1-row M=1 served BF16 LM-head path for all 64 rows in one command buffer.
+    const ref_f32 = try alloc.alloc(f32, @as(usize, @intCast(MAX_M)) * @as(usize, @intCast(N)));
+    defer alloc.free(ref_f32);
+    const ref_bf16 = try alloc.alloc(u16, @as(usize, @intCast(MAX_M)) * @as(usize, @intCast(N)));
+    defer alloc.free(ref_bf16);
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const x_row_b: usize = @as(usize, @intCast(K)) * 2;
+        const y_bf16_row_b: usize = @as(usize, @intCast(N)) * 2;
+        const y_f32_row_b: usize = @as(usize, @intCast(N)) * 4;
+        const rot_1 = try qs.Tensor.initContiguous(rot_buf.mtlBuf(), rot_buf.byteOffset(), rot_buf.hostPtr(), &.{ 1, K }, .bfloat16);
+        for (0..@as(usize, @intCast(MAX_M))) |r| {
+            if (r > 0) enc.memoryBarrierBuffers();
+            const x_1 = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset() + r * x_row_b, null, &.{ 1, K }, .bfloat16);
+            const bf16_1 = try qs.Tensor.initContiguous(logits_bf16.mtlBuf(), logits_bf16.byteOffset() + r * y_bf16_row_b, null, &.{ 1, N }, .bfloat16);
+            const f32_1 = try qs.Tensor.initContiguous(logits_f32.mtlBuf(), logits_f32.byteOffset() + r * y_f32_row_b, null, &.{ 1, N }, .float32);
+            const used_f32 = try fd.encodeServedLmHead(
+                ctx.dev,
+                pcache,
+                &enc,
+                .hint8_i8,
+                lm_head,
+                x_1,
+                bf16_1,
+                f32_1,
+                .{ .rot_bf16 = rot_1, .trunk_i8 = null },
+                1,
+                N,
+                @intCast(K),
+                .f32_host,
+            );
+            try std.testing.expect(!used_f32);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+        @memcpy(ref_f32, logits_f32.hostSlice(f32).?);
+        @memcpy(ref_bf16, logits_bf16.hostSlice(u16).?);
+    }
+
+    // Verify decode_batch M=13 (chunks 8+5) and M=64 (8x8) with trunk_i8=null match M=1 0-ULP!
+    var nonzero: usize = 0;
+    for ([_]i32{ 13, 64 }) |rows| {
+        const elems: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(N));
+        @memset(logits_f32.hostSlice(f32).?[0..elems], @bitCast(@as(u32, 0x7FC00000)));
+        @memset(logits_bf16.hostSlice(u16).?[0..elems], 0xDEAD);
+
+        const x_m = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset(), null, &.{ rows, K }, .bfloat16);
+        const rot_m = try qs.Tensor.initContiguous(rot_buf.mtlBuf(), rot_buf.byteOffset(), null, &.{ rows, K }, .bfloat16);
+        const bf16_m = try qs.Tensor.initContiguous(logits_bf16.mtlBuf(), logits_bf16.byteOffset(), null, &.{ rows, N }, .bfloat16);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const used_f32 = try fd.encodeServedLmHead(
+            ctx.dev,
+            pcache,
+            &enc,
+            .hint8_i8,
+            lm_head,
+            x_m,
+            bf16_m,
+            logits_f32,
+            .{ .rot_bf16 = rot_m, .trunk_i8 = null },
+            rows,
+            N,
+            @intCast(K),
+            .f32_host,
+        );
+        try std.testing.expect(used_f32);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_f32 = logits_f32.hostSlice(f32).?[0..elems];
+        const got_bf16 = logits_bf16.hostSlice(u16).?[0..elems];
+        for (got_f32, ref_f32[0..elems], got_bf16, ref_bf16[0..elems], 0..) |g, w, gb, wb, idx| {
+            try std.testing.expect(std.math.isFinite(g));
+            if (g != 0.0) nonzero += 1;
+            if (@as(u32, @bitCast(g)) != @as(u32, @bitCast(w)) or gb != wb) {
+                std.debug.print("[hintv2 lm_head M={d}] mismatch at idx={d} (row={d} col={d}): got={d} (0x{x:0>8}, bf16=0x{x:0>4}) want={d} (0x{x:0>8}, bf16=0x{x:0>4})\n", .{
+                    rows, idx, idx / @as(usize, @intCast(N)), idx % @as(usize, @intCast(N)), g, @as(u32, @bitCast(g)), gb, w, @as(u32, @bitCast(w)), wb,
+                });
+                return error.LogitBitMismatch;
+            }
+        }
+    }
+    try std.testing.expect(nonzero > 1000);
+    std.debug.print("[hintv2 lm_head] decode_batch M=13 and M=64 (N=248320, K=2048, trunk_i8=null) 0-ULP bit-identical to M=1 ({d} nonzero logits)\n", .{nonzero});
+}
