@@ -1472,9 +1472,92 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
         var r: Round = .{};
         try testing.expectError(error.NonFiniteLogits, r.verify(&exec, 0, &chain, 7, &ple_nh, &tel));
         try testing.expect(exec.prepared_df2_commit == null);
+        try testing.expectEqual(@as(u64, 4), exec.df2_prepared_dropped);
         try testing.expectEqual(kv_before, exec.slot_states[0].kv_pos);
         try testing.expectEqual(ds_before.head, exec.dflash2_slots[0].head);
         try testing.expectEqual(ds_before.ctx_len, exec.dflash2_slots[0].ctx_len);
+        fm_s[0] = saved;
+
+        // Both slots again from the same prompt, for the two cases below.
+        exec.resetSlotStateForce(0);
+        exec.resetSlotStateForce(1);
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, &ple_nh, &tel);
+        _ = try exec.runForwardStep(1, &prompt, .prefill, true, &ple_nh, &tel);
+        _ = try exec.draftSpeculativeTree(0, 17, 7, &.{}, &tel);
+        _ = try exec.draftSpeculativeTree(1, 17, 7, &.{}, &tel);
+
+        // A draft limit above the drafter's three drafts (block of 4): the tree may branch up to the limit.
+        {
+            const cfg_before = exec.dflash2.?.config;
+            const selector_before = exec.dflash2_selector_cfg;
+            defer exec.dflash2.?.config = cfg_before;
+            defer exec.dflash2_selector_cfg = selector_before;
+            exec.dflash2.?.config.block_size = 4;
+            var selector = qwen4.drafter_dflash2.configuredSelector();
+            selector.budget.max_nodes = 8;
+            selector.budget.min_nodes = 8;
+            exec.dflash2_selector_cfg = selector;
+
+            const used = exec.df2_prepared_used;
+            try r.verify(&exec, 1, &chain, 0, &ple_nh, &tel);
+            const want = try Round.commit(&exec, 1, &chain, &.{ 0, 1, 2 }, &ple_nh, &tel);
+            try r.verify(&exec, 0, &chain, 3, &ple_nh, &tel);
+            const got = try Round.commit(&exec, 0, &chain, &.{ 0, 1, 2 }, &ple_nh, &tel);
+            try testing.expectEqual(used + 1, exec.df2_prepared_used);
+            try testing.expect(want.len > 4);
+            try testing.expectEqualSlices(u32, want.tokens[0..want.len], got.tokens[0..got.len]);
+            try testing.expectEqualSlices(i16, want.parents[0..want.len], got.parents[0..got.len]);
+        }
+
+        // The drafter's window of 2048, just below the step from 32 to 48 keys per attention split. The splits are
+        // planned for up to 2036 + 8 + 8 keys. With 1 to 4 accepted rows the keys stay at 32 per split.
+        {
+            const cfg_before = exec.dflash2.?.config;
+            var slots_before: [2]qwen4.drafter_dflash2.DFlash2SlotState = undefined;
+            var tensors_before: [2][2]qs.Tensor = undefined;
+            var rings = try exec.ctx.createArena(8 * 1024 * 1024);
+            defer rings.deinit();
+            for (exec.dflash2_slots, &slots_before, &tensors_before) |*ds, *d, *t| {
+                d.* = ds.*;
+                t.* = .{ ds.k_rings[0], ds.v_rings[0] };
+                ds.k_rings[0] = try rings.allocTensor(&.{ 2, 2048, 128 }, .bfloat16);
+                ds.v_rings[0] = try rings.allocTensor(&.{ 2, 2048, 128 }, .bfloat16);
+                fillBf16(ds.k_rings[0].hostSlice(u16).?, 0xF301, 0.5);
+                fillBf16(ds.v_rings[0].hostSlice(u16).?, 0xF302, 1.0);
+            }
+            defer for (exec.dflash2_slots, slots_before, tensors_before) |*ds, d, t| {
+                ds.* = d;
+                ds.k_rings[0] = t[0];
+                ds.v_rings[0] = t[1];
+            };
+            exec.dflash2.?.config.sliding_window = 2048;
+            defer exec.dflash2.?.config = cfg_before;
+
+            for (1..9) |k| {
+                for (exec.dflash2_slots) |*ds| {
+                    ds.ring_cap = 2048;
+                    ds.sliding_window = 2048;
+                    ds.head = 0;
+                    ds.ctx_len = 2036;
+                    ds.base_pos = 0;
+                }
+                const path = ([_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 })[0..k];
+                try r.verify(&exec, 1, &chain, 0, &ple_nh, &tel);
+                const want = try Round.commit(&exec, 1, &chain, path, &ple_nh, &tel);
+                var want_probs: [7 * 16 * 16]f32 = undefined;
+                @memcpy(&want_probs, exec.last_df2_probs.?.hostSlice(f32).?);
+
+                try r.verify(&exec, 0, &chain, 7, &ple_nh, &tel);
+                const stage = exec.prepared_df2_commit.?.stage;
+                const got = try Round.commit(&exec, 0, &chain, path, &ple_nh, &tel);
+                try testing.expect(exec.prepared_df2_commit == null);
+                try testing.expectEqualSlices(f32, &want_probs, exec.last_df2_probs.?.hostSlice(f32).?);
+                try testing.expectEqual(@as(i32, if (k <= 4) 32 else 48), stage.attn_meta.hostSlice(i32).?[3]);
+                try testing.expectEqual(@as(u32, 64), stage.next.?.splits);
+                try testing.expectEqualSlices(u32, want.tokens[0..want.len], got.tokens[0..got.len]);
+                try assertActiveRingsBitExact(&exec);
+            }
+        }
     }
 
     // ── Part E: >64 EOS tokens falls back cleanly to 2-wait path & host check honors index >= 64 ──

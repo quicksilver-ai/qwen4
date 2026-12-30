@@ -6346,7 +6346,7 @@ pub const MetalExecutor = struct {
 
         const t_before_commit_ns = gpu_step.monotonicNowNs();
         var prepared: ?PreparedDf2Commit = null;
-        errdefer if (prepared) |*p| p.drop();
+        errdefer if (prepared) |*p| self.dropDf2Commit(p);
         const tm = if (df2_stage) |stage| blk: {
             if (!meta.vc_gdn_replay_valid) return error.NoActiveVerifyCapture;
             try step.commitAsyncFinal();
@@ -6635,11 +6635,6 @@ pub const MetalExecutor = struct {
         draft_step: gpu_step.StepScope,
         /// Behind the scratch of `waves`.
         sc: drafter_dflash2.ScratchCursor,
-
-        fn drop(self: *PreparedDf2Commit) void {
-            self.commit_step.abort();
-            self.draft_step.abort();
-        }
     };
 
     /// Reserves the buffers of a commit of up to `m_verify` rows, in front of everything else that the command
@@ -6928,10 +6923,18 @@ pub const MetalExecutor = struct {
         );
     }
 
-    fn expandDf2NextTree(self: *MetalExecutor, stage: *const Df2CommitStage, next: *const Df2NextDraft, root: u32, end_tokens: []const i32) spec_tree.SpecTree {
+    /// `max_draft` limits the tokens of the tree. It can be above the drafter's depth, and the tree is then wider.
+    fn expandDf2NextTree(
+        self: *MetalExecutor,
+        stage: *const Df2CommitStage,
+        next: *const Df2NextDraft,
+        max_draft: u32,
+        root: u32,
+        end_tokens: []const i32,
+    ) spec_tree.SpecTree {
         const sel_cfg = self.dflash2SelectorConfig();
         var budget = sel_cfg.budget;
-        budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(next.max_draft + 1)));
+        budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(max_draft + 1)));
         budget.min_nodes = @min(sel_cfg.budget.min_nodes, budget.max_nodes);
         self.fused_commit_draft_rounds += 1;
         self.last_df2_probs = next.probs;
@@ -6954,7 +6957,7 @@ pub const MetalExecutor = struct {
 
     /// Whether the round that checks `tree` can prepare its commit and a next draft of `next_max_draft` tokens.
     fn canPrepareDf2Commit(self: *const MetalExecutor, slot: u32, tree: *const spec_tree.SpecTree, next_max_draft: u32) bool {
-        if (next_max_draft == 0 or self.commit_profile_mode != .off or self.verify_profile_enabled) return false;
+        if (next_max_draft == 0 or self.dflash2DraftCount() == 0 or self.commit_profile_mode != .off or self.verify_profile_enabled) return false;
         if (!self.canVerifyCommitAndDraftNextTree(slot, tree, 0, false)) return false;
         if (self.dflash2_slots[slot].pending_append_rows > 0) return false;
         return @as(u64, self.slot_states[slot].kv_pos) + tree.len + next_max_draft + 1 <= self.context_window;
@@ -6987,19 +6990,23 @@ pub const MetalExecutor = struct {
 
     fn dropPreparedDf2Commit(self: *MetalExecutor) void {
         if (self.prepared_df2_commit) |*p| {
-            p.drop();
+            self.dropDf2Commit(p);
             self.prepared_df2_commit = null;
-            self.df2_prepared_dropped += 1;
         }
     }
 
+    fn dropDf2Commit(self: *MetalExecutor, p: *PreparedDf2Commit) void {
+        p.commit_step.abort();
+        p.draft_step.abort();
+        self.df2_prepared_dropped += 1;
+    }
+
     /// Takes the prepared commit if it is the one that `commitAndDraftNextTree` would encode now.
-    fn takePreparedDf2Commit(self: *MetalExecutor, slot: u32, k_commit: u32, next_max_draft: u32) ?PreparedDf2Commit {
+    fn takePreparedDf2Commit(self: *MetalExecutor, slot: u32, next_max_draft: u32) ?PreparedDf2Commit {
         const p = self.prepared_df2_commit orelse return null;
         const vc = &self.slot_states[slot].verify_capture.?;
-        const avail = self.context_window -| (p.base_pos + k_commit + 1);
-        const max_draft = @min(@min(next_max_draft, avail), @min(spec_decode.MAX_DRAFT_TOKENS, self.dflash2DraftCount()));
-        if (p.slot != slot or p.base_pos != vc.active_kv_pos or p.stage.active_len != vc.active_len or p.stage.next.?.max_draft != max_draft) return null;
+        if (p.slot != slot or p.base_pos != vc.active_kv_pos or p.stage.active_len != vc.active_len) return null;
+        if (p.stage.next.?.max_draft != @min(next_max_draft, self.dflash2DraftCount())) return null;
         self.prepared_df2_commit = null;
         return p;
     }
@@ -7011,12 +7018,13 @@ pub const MetalExecutor = struct {
         path: []const u32,
         verified_tokens: []const u32,
         next_root_token: u32,
+        next_max_draft: u32,
         end_tokens: []const i32,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
         var p = prepared;
-        errdefer p.drop();
+        errdefer self.dropDf2Commit(&p);
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
         const slot = p.slot;
@@ -7062,7 +7070,7 @@ pub const MetalExecutor = struct {
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         try self.finalizeDf2Commit(slot, &p.waves, p.base_pos, k_commit, verified_tokens, ple_ngram, !next.finite(self.cfg.vocab_size));
-        const next_tree = self.expandDf2NextTree(stage, next, next_root_token, end_tokens);
+        const next_tree = self.expandDf2NextTree(stage, next, next_max_draft, next_root_token, end_tokens);
         self.df2_prepared_used += 1;
 
         const rcpt: gpu_step.StepReceipt = .{
@@ -7413,7 +7421,7 @@ pub const MetalExecutor = struct {
                 (gpu_q_pos == @as(i32, @intCast(ds.absLen())) and std.mem.eql(i32, gpu_attn_meta, &expected_attn.meta))
             else |_|
                 false;
-            if (attn_meta_ok and next.finite(self.cfg.vocab_size)) res.next_tree = self.expandDf2NextTree(&stage, next, bonus_token, end_tokens);
+            if (attn_meta_ok and next.finite(self.cfg.vocab_size)) res.next_tree = self.expandDf2NextTree(&stage, next, next.max_draft, bonus_token, end_tokens);
         };
 
         const rcpt: gpu_step.StepReceipt = .{
@@ -7473,8 +7481,9 @@ pub const MetalExecutor = struct {
             break :blk_ap ap;
         } else default_path[0..k_commit];
 
-        if (self.takePreparedDf2Commit(slot, k_commit, next_max_draft)) |prepared| {
-            return self.finishPreparedDf2Commit(prepared, path, verified_tokens, next_root_token, end_tokens, ple_ngram, telemetry);
+        const max_draft = @min(next_max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, self.context_window -| (sl.kv_pos + k_commit + 1)));
+        if (self.takePreparedDf2Commit(slot, max_draft)) |prepared| {
+            return self.finishPreparedDf2Commit(prepared, path, verified_tokens, next_root_token, max_draft, end_tokens, ple_ngram, telemetry);
         }
         return (try self.executeCommitFastPath(
             slot,
