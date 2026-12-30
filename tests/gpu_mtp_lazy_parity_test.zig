@@ -578,7 +578,6 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 try exec.scratch_arena.reset();
                 const mh: qwen4.drafter_mtp.MtpHostScratch = .{
                     .tok_ids = try exec.scratch_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
-                    .qsa_offs = try exec.scratch_arena.allocTensor(&.{4}, .int32),
                 };
                 var sc_ref = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec.scratch_arena);
                 var cb_r = try exec.ctx.beginCommandBuffer(false);
@@ -607,7 +606,6 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 const pool_s0 = sl0.mtp.?.qsa_k_pool.hostSlice(u16).?;
                 const poison_end = @min((nb0 + 2) * qsa_hd, pool_s0.len);
                 if (nb0 * qsa_hd < poison_end) @memset(pool_s0[nb0 * qsa_hd .. poison_end], 0x7fc0);
-                const offs_l = try exec.scratch_arena.allocTensor(&.{4}, .int32);
                 var sc_l = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec.scratch_arena);
                 var cb_l = try exec.ctx.beginCommandBuffer(false);
                 var enc_l = try cb_l.beginComputeConcurrent();
@@ -616,7 +614,6 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                     exec.fcCache(),
                     &enc_l,
                     &sc_l,
-                    offs_l,
                     &exec.weights.mtp.?,
                     cfg,
                     &sl0.mtp.?,

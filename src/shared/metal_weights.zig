@@ -61,6 +61,7 @@ pub fn refuseF16Scales(rec: ckpt.IndexedTensor, refusal_out: ?*Refusal) error{Un
 /// backed by `pack_fs.Shard` (`#44`). Lazily opens each referenced SafeTensors shard
 /// at most once via `CheckpointIndex.openShard` and serves all subsequent reads via
 /// positional `pread` (zero per-chunk `open`/`close` syscalls).
+/// The owner calls `finish` after the last read, before it accepts the weights (#344).
 pub const ShardFileCache = struct {
     allocator: std.mem.Allocator,
     idx: *const ckpt.CheckpointIndex,
@@ -95,7 +96,19 @@ pub const ShardFileCache = struct {
             self.shards[shard_index] = try self.idx.openShard(shard_index);
             self.open_calls += 1;
         }
-        self.shards[shard_index].?.readAt(file_offset, dst) catch return error.ShardReadFailed;
+        const shard = &self.shards[shard_index].?;
+        shard.readAt(file_offset, dst) catch {
+            try self.idx.requireUnchanged(shard_index, shard);
+            return error.ShardReadFailed;
+        };
+    }
+
+    /// Refuses the reads if a shard was rewritten in place since it was indexed. Once per shard and not
+    /// per read, because a PLE table takes about a million reads.
+    pub fn finish(self: *const ShardFileCache) ckpt.OpenShardError!void {
+        for (self.shards, 0..) |*sh_opt, i| {
+            if (sh_opt.*) |*sh| try self.idx.requireUnchanged(@intCast(i), sh);
+        }
     }
 };
 
@@ -530,7 +543,7 @@ pub fn collectPleDiskLayoutForConfig(
     layer_base: []const u8,
     cfg: config.Config,
 ) (LoadTensorError || error{OutOfMemory})!?PleDiskLayout {
-    return collectPleDiskLayoutWithPolicy(allocator, idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2());
+    return collectPleDiskLayoutWithPolicy(allocator, idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHintV2());
 }
 
 fn collectPleDiskLayoutWithPolicy(
@@ -738,6 +751,7 @@ fn loadOrPlanQuantizedPle(
                 r0 += take;
             }
         }
+        if (local_cache) |*cache| try cache.finish();
         return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
     }
     return null;
@@ -800,7 +814,7 @@ pub fn loadWrappedPleTableAnyForConfig(
     cfg: config.Config,
     refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
-    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, null, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, null, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHintV2(), refusal_out);
 }
 
 pub fn loadWrappedPleTableAnyCachedWithFormat(
@@ -822,7 +836,7 @@ pub fn loadWrappedPleTableAnyCachedForConfig(
     cfg: config.Config,
     refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
-    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, shards_opt, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, shards_opt, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHintV2(), refusal_out);
 }
 
 fn loadWrappedPleTableAnyCachedWithPolicy(
@@ -911,7 +925,7 @@ pub fn planWrappedPleTableAnyForConfig(
     cfg: config.Config,
     refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
-    return planWrappedPleTableAnyWithPolicy(idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+    return planWrappedPleTableAnyWithPolicy(idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHintV2(), refusal_out);
 }
 
 fn planWrappedPleTableAnyWithPolicy(
@@ -1029,6 +1043,7 @@ test "metal_weights: ShardFileCache opens each shard once across many positional
     // Out-of-bounds read fails closed with ShardReadFailed.
     try testing.expectError(error.ShardReadFailed, cache.readExactAt(0, file_bytes.len - 16, &buf));
     try testing.expectError(error.ShardOpenFailed, cache.readExactAt(1, 0, &buf));
+    try cache.finish();
 }
 
 test "metal_weights (#327-polish): Refusal.setFmt marks >1024-byte truncation with trailing ..." {

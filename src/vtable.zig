@@ -280,10 +280,13 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.UnsupportedRouteWeightDtype => withDetail(.unsupported, "qwen4 checkpoint weight dtype does not match route/config.json quant section", detail),
-        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be \"hint4l-g16\", \"hint4v2-g16-m8\", or \"hint8\"", detail),
+        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be " ++ config_mod.EXPERT_FORMATS, detail),
+        error.InvalidTrunkFormat => withDetail(.unsupported, "config.json: hint4l_quant.trunk_format must be " ++ config_mod.TRUNK_FORMATS, detail),
+        error.InvalidHintV2Record => withDetail(.unsupported, "config.json: hint_v2 is missing or contradicts hint4l_quant", detail),
         error.InvalidHint4v2Table => withDetail(.unsupported, "config.json: unsupported or mismatched hint4_v2.table", detail),
         error.InvalidPleNgramQuant => withDetail(.unsupported, "config.json: unsupported or mismatched ple_ngram_quant", detail),
         error.ExpertFormatMismatch => withDetail(.unsupported, "config.json: expert_format contradicts loaded expert tensors", detail),
+        error.InvalidLayerGeometry => withDetail(.unsupported, "the model sizes are not supported on this qwen4 route", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
@@ -303,6 +306,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidPleTableSha256 => withDetail(.unsupported, "config.json: ple_ngram_table.sha256 must be a 64-char hex SHA-256 digest", detail),
         error.PleTableDigestMismatch => withDetail(.unsupported, "PLE table manifest ple_ngram_table.json is missing or its SHA-256 disagrees with config.json", detail),
         error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
+        error.WeightFileChanged => withDetail(.failed, "a weight file changed while the model was loading; the log names it", detail),
         error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
         error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
@@ -334,7 +338,6 @@ fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         }
     }.make;
     return switch (err) {
-        error.InvalidLayerGeometry => withDetail(.unsupported, "qwen4 rdna_gguf model geometry is unsupported", detail),
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions do not match config (Engram PLE tables unsupported on rdna_gguf)", detail),
         error.BatchTooLarge => withDetail(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8", detail),
@@ -393,6 +396,8 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
     if (active == .rdna_gguf) {
         _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            refusal.setFmt("{s}", .{routes_mod.rdna.unsupportedValue(cfg, &why)});
             return verdictFromRdnaError(err, &refusal);
         };
         _ = rdna_exec.validateConcurrency(conc) catch |err| {
@@ -2929,6 +2934,19 @@ test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, and load_bytes refuse
     const lv = vt.load_bytes.?(&open_args, &out_bytes);
     try testing.expectEqual(Verdict.Code.failed, lv.code);
     try testing.expect(std.mem.indexOf(u8, lv.whySlice(), "no weights") != null);
+
+    // An unserved value is refused by name, at open and by load_bytes (#312).
+    const four_kv_heads = try std.mem.replaceOwned(u8, testing.allocator, rdna_cfg_json, "\"num_key_value_heads\":2", "\"num_key_value_heads\":4");
+    defer testing.allocator.free(four_kv_heads);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = four_kv_heads });
+    const why = "num_key_value_heads is 4, this engine serves 2";
+    const lv_sizes = vt.load_bytes.?(&open_args, &out_bytes);
+    try testing.expectEqual(Verdict.Code.unsupported, lv_sizes.code);
+    try testing.expectEqualStrings(why, lv_sizes.whySlice());
+    try testing.expect(vt.open.?(&open_args, &info, &verdict) == null);
+    try testing.expectEqual(Verdict.Code.unsupported, verdict.code);
+    try testing.expectEqualStrings(why, verdict.whySlice());
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = rdna_cfg_json });
 
     // 3. Adding a truncated .gguf shard causes cLoadBytes to inspect GGUF weights and refuse fail-closed (#69 P0-3/P0-6).
     try tmp.dir.writeFile(io, .{ .sub_path = "broken.gguf", .data = "GGUF\x03\x00\x00\x00" });

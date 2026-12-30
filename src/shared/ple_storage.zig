@@ -196,7 +196,7 @@ pub const PleFileStore = struct {
     allocator: std.mem.Allocator,
     shards: []pack_fs.Shard,
 
-    pub fn open(allocator: std.mem.Allocator, idx: *const ckpt.CheckpointIndex, shard_indices: []const u32) (error{ ShardOpenFailed, OutOfMemory })!PleFileStore {
+    pub fn open(allocator: std.mem.Allocator, idx: *const ckpt.CheckpointIndex, shard_indices: []const u32) ckpt.OpenShardError!PleFileStore {
         const shards = try allocator.alloc(pack_fs.Shard, shard_indices.len);
         var opened: usize = 0;
         errdefer {

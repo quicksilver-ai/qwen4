@@ -17,6 +17,7 @@ const M5_ULTRA: mw.ServeLimits = .{ .profile = .{ .arch_size = 'd', .gpu_cores =
 const c_env = struct {
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
     extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    extern "c" fn usleep(usec: c_uint) c_int;
 };
 
 const SMALL_SIZE: layout.Size = .{
@@ -366,13 +367,7 @@ test "planOpen: a pack without the MTP drafter that its config.json names gets o
 }
 
 fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u8) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.drafter_dflash2.DFlash2Config } {
-    var cfg: qwen4.drafter_dflash2.DFlash2Config = .{
-        .num_hidden_layers = num_layers,
-        .vocab_size = 512,
-        .conv_kernel_size = 0,
-        .selector_rank = 256,
-    };
-    _ = &cfg;
+    const cfg = qwen4.drafter_dflash2.withServedSizes(.{ .num_hidden_layers = num_layers, .vocab_size = 512, .conv_kernel_size = 0 });
     var idx: ckpt.CheckpointIndex = .{
         .allocator = a,
         .shard_names = &.{},
@@ -576,7 +571,8 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
     for ([_]struct { trunk_vocab: u32, ok: bool }{ .{ .trunk_vocab = 512, .ok = true }, .{ .trunk_vocab = 513, .ok = false } }) |c| {
         r = .{};
-        const result = qwen4.drafter_dflash2.planFromDir(testing.allocator, dir, .hint8, true, 40, c.trunk_vocab, 0, &r);
+        var result = qwen4.drafter_dflash2.planFromDir(testing.allocator, dir, .hint8, true, 40, c.trunk_vocab, 0, &r);
+        defer if (result) |*planned| planned.index.deinit() else |_| {};
         if (c.ok) {
             _ = try result;
         } else if (result) |_| {
@@ -757,28 +753,21 @@ test "planOpen: a HINT4L pack that no MoE step can run is refused at open and sa
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cases = [_]struct { few_experts: bool, topk: u32, why: ?[]const u8 }{
-        .{ .few_experts = false, .topk = 8, .why = null },
-        .{ .few_experts = true, .topk = 8, .why = "num_experts 256" },
-        .{ .few_experts = false, .topk = 4, .why = "num_experts_per_tok 8" },
-    };
-    for (cases, 0..) |c, ci| {
-        errdefer std.debug.print("case {d}\n", .{ci});
+    for ([_]?[]const u8{ null, "num_experts 256" }) |expected| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        const json = if (c.few_experts)
+        const json = if (expected != null)
             try writeVerifyReadyHintHeaderDirCustom(a, tmp.dir, io, 8, HINT4L_EXPERTS_SECTION, .hint4l)
         else
             try writeVerifyReadyHintHeaderDirCustom(a, tmp.dir, io, 256, HINT4L_EXPERTS_SECTION, .hint4l);
-        var cfg = try qwen4.config.parseConfigJson(a, json);
-        cfg.num_experts_per_tok = c.topk;
+        const cfg = try qwen4.config.parseConfigJson(a, json);
         var r: mw.Refusal = .{};
         if (exec_mod.MetalExecutor.planOpen(testing.allocator, try tmp.dir.realPathFileAlloc(io, ".", a), cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &r)) |opened| {
             var plan = opened;
             plan.deinit();
-            try testing.expect(c.why == null);
+            try testing.expect(expected == null);
         } else |err| {
-            const why = c.why orelse return err;
+            const why = expected orelse return err;
             try testing.expectEqual(error.UnsupportedLinearLayout, err);
             try testing.expect(std.mem.indexOf(u8, r.slice(), "layer 0: ") != null);
             try testing.expect(std.mem.indexOf(u8, r.slice(), why) != null);
@@ -1268,7 +1257,7 @@ test "vtable: a GPU without neural accelerators, and a folder without weights, a
     try Case.refused(vt, &open_args, .failed, "the model folder has no weights");
 }
 
-test "planOpen (#44): GDN projection sizes that do not fit together, or differ between layers, are refused" {
+test "planOpen (#44): GDN projections of another size are refused, by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1281,7 +1270,7 @@ test "planOpen (#44): GDN projection sizes that do not fit together, or differ b
         .{ .a = 32, .z = 4096, .qkv = 2048, .ok = false },
         .{ .a = 32, .z = 4096, .qkv = 4096, .ok = false },
         .{ .a = 32, .z = 4096, .qkv = 8200, .ok = false },
-        // Fits together, but the slot state has only one size for all layers.
+        // These sizes fit together, but no kernel has them.
         .{ .a = 16, .z = 2048, .qkv = 4096, .ok = false },
     };
     for (cases) |c| {
@@ -1290,7 +1279,8 @@ test "planOpen (#44): GDN projection sizes that do not fit together, or differ b
         const cfg = try qwen4.config.parseConfigJson(a, try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{ .a = c.a, .z = c.z, .qkv = c.qkv }, false));
         const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
         errdefer std.debug.print("a={d} z={d} qkv={d}\n", .{ c.a, c.z, c.qkv });
-        const result = exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
+        var r: mw.Refusal = .{};
+        const result = exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, &r);
         if (c.ok) {
             var plan = try result;
             plan.deinit();
@@ -1300,8 +1290,10 @@ test "planOpen (#44): GDN projection sizes that do not fit together, or differ b
             return error.TestExpectedError;
         } else |err| {
             // The weight loader itself refuses a tensor with a zero dimension.
-            const want = if (c.a == 0 or c.z == 0) error.DimOutOfRange else error.InvalidGeometry;
+            const zero = c.a == 0 or c.z == 0;
+            const want = if (zero) error.DimOutOfRange else error.InvalidDimensions;
             try testing.expectEqual(@as(anyerror, want), @as(anyerror, err));
+            if (!zero) try testing.expect(std.mem.indexOf(u8, r.slice(), ".layers.1.linear_attn.in_proj_") != null);
         }
     }
 }
@@ -1337,6 +1329,35 @@ test "planOpen P08 & P10: bad PLE hash override and tight memory budget refuse B
             exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 1024, null, null, true, null, null),
         );
     }
+}
+
+test "planOpen (#344): the plan keeps the index of the model and of the drafter, and both refuse a changed file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, df2_dir, null);
+    defer plan.deinit();
+    const indexes = [_]*const ckpt.CheckpointIndex{ &plan.idx, &plan.df2_index.? };
+    var byte: [1]u8 = undefined;
+    for (indexes) |idx| try idx.readShard(0, 0, &byte);
+
+    // The same files again, at a later time.
+    _ = c_env.usleep(20_000);
+    _ = try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io);
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    for (indexes) |idx| try testing.expectError(error.WeightFileChanged, idx.readShard(0, 0, &byte));
 }
 
 test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlash2 refuses before target weight read" {
@@ -1542,18 +1563,7 @@ test "planOpen (#21): INT8 router copy allocated at load ONLY when prefill_route
 }
 
 test "planOpen P31: tree_verify scratch plan hoists verify QSA buffers into BufferPlan" {
-    var cfg: qwen4.config.Config = .{};
-    cfg.hidden_size = 2048;
-    cfg.num_attention_heads = 16;
-    cfg.num_key_value_heads = 2;
-    cfg.head_dim = 256;
-    cfg.hc_count = 4;
-    cfg.hc_lowrank = 256;
-    cfg.num_experts = 256;
-    cfg.num_experts_per_tok = 8;
-    cfg.moe_intermediate_size = 512;
-    cfg.shared_expert_intermediate_size = 512;
-    cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    const cfg = qwen4.served_model.withServedSizes(.{});
 
     const sp = qwen4.routes.forward_dataflow.buildScratchBufferPlan(.{
         .cfg = cfg,
@@ -1784,8 +1794,7 @@ test "planOpen: no prompt step and no check needs more scratch than the arena ha
 
 test "ScratchPeak: a pass that goes on where it stopped answers each chunk like a pass of its own" {
     const fd = qwen4.routes.forward_dataflow;
-    var cfg: qwen4.config.Config = .{ .vocab_size = 248320, .hidden_size = 2048, .num_attention_heads = 16, .num_key_value_heads = 2, .head_dim = 256 };
-    cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = 248320 });
     const spec: fd.StepScratchSpec = .{ .cfg = cfg, .active_route = .hint8, .regime = .prefill, .tokens_in_step = 1, .qsa_nb = 8192, .gdn_hv = 32, .gdn_hk = 16, .gdn_dk = 128, .sh_inter = 512, .ple_emb_dim = 1024, .ple_k_size = 2, .has_ple = true, .ple_n_heads = 16, .ple_ngram_size = 2, .emit_logits = true, .fast_caps = .all_fast };
     const extras: fd.ScratchExtras = .{ .alone = 1, .after_verify = 60 << 20, .after_prefill = 60 << 20 };
     var one = fd.ScratchPeak.init(spec, 64, extras);
@@ -1799,16 +1808,7 @@ test "ScratchPeak: a pass that goes on where it stopped answers each chunk like 
 
 test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with the weight formats and rows" {
     const df2 = qwen4.drafter_dflash2;
-    const df2_cfg: df2.DFlash2Config = .{
-        .hidden_size = 2048,
-        .intermediate_size = 6144,
-        .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
-        .sliding_window = 512,
-        .num_target_layers = 5,
-    };
+    const df2_cfg = df2.withServedSizes(.{ .num_hidden_layers = 4, .sliding_window = 512, .num_target_layers = 5 });
     const plain: df2.ScratchForms = .{ .fc_hint8 = false, .kv_hint8 = false, .qkv_hint8 = false, .down_hint8 = false, .selector_hint8 = false };
     const app_h8 = df2.maxAppendScratchBytes(df2_cfg, .all_hint8, 256);
     const app_plain = df2.maxAppendScratchBytes(df2_cfg, plain, 256);
@@ -2975,6 +2975,7 @@ test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales
                 .q4_g64 => |q| q.w_q.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
                 .affine => |af| af.w_q.nbytes() + af.scales.nbytes() + af.biases.nbytes(),
                 .hint8 => |h8| h8.w_q.nbytes() + h8.w_s.nbytes(),
+                .hint_v2 => |h| h.w_q.nbytes() + h.w_m.nbytes() + h.w_s.nbytes(),
             };
             dup_bytes_saved += sg_bytes;
             switch (lw.attn) {
@@ -2985,6 +2986,7 @@ test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales
                         .q4_g64 => |q| q.w_q.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
                         .affine => |af| af.w_q.nbytes() + af.scales.nbytes() + af.biases.nbytes(),
                         .hint8 => |h8| h8.w_q.nbytes() + h8.w_s.nbytes(),
+                        .hint_v2 => |h| h.w_q.nbytes() + h.w_m.nbytes() + h.w_s.nbytes(),
                     };
                     dup_bytes_saved += qkvz_b;
                 },
@@ -4034,8 +4036,8 @@ test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observ
         .affine_embed = true,
     };
     const cases = [_]Case{
-        .{ .label = "hint8_synth_8e_c512_nople", .route = .hint8, .experts = 8, .topk = 2, .vocab = 512, .chunk = 512, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
-        .{ .label = "hint8_synth_8e_c2048_nople", .route = .hint8, .experts = 8, .topk = 2, .vocab = 512, .chunk = 2048, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
+        .{ .label = "hint8_synth_8e_c512_nople", .route = .hint8, .experts = 8, .topk = 8,.vocab = 512, .chunk = 512, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
+        .{ .label = "hint8_synth_8e_c2048_nople", .route = .hint8, .experts = 8, .topk = 8,.vocab = 512, .chunk = 2048, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
         .{ .label = "hint8_real_256e_c1_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 1, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
         .{ .label = "hint8_real_256e_c63_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 63, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
         .{ .label = "hint8_real_256e_c256_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 256, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
@@ -4048,23 +4050,14 @@ test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observ
     };
 
     for (cases) |tc| {
-        const cfg: qwen4.config.Config = .{
+        const cfg = qwen4.served_model.withServedSizes(.{
             .vocab_size = tc.vocab,
-            .hidden_size = 2048,
             .num_hidden_layers = 40,
-            .num_attention_heads = 16,
-            .num_key_value_heads = 2,
-            .head_dim = 256,
-            .hc_count = 4,
-            .hc_lowrank = 256,
             .has_ple = tc.has_ple,
             .num_experts = tc.experts,
             .num_experts_per_tok = tc.topk,
-            .moe_intermediate_size = 512,
-            .shared_expert_intermediate_size = 512,
-            .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
             .gdn_state_f32 = (tc.route == .oq4e),
-        };
+        });
         const mtp_bytes = mtp.requiredChainedScratchBytes(.{
             .cfg = cfg,
             .active_route = tc.route,
@@ -4118,23 +4111,7 @@ test "planOpen (#262): oQ4e lazy MTP memory budget across 4K, 16K, 128K, 1M (pla
     const mtp = qwen4.drafter_mtp;
     const page: u64 = @import("quicksilver").types.APPLE_PAGE_SIZE;
 
-    const cfg: qwen4.config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .has_ple = true,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-        .gdn_state_f32 = true,
-    };
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true, .gdn_state_f32 = true });
     const oq4e_fast: fd.FastWeightCaps = .{
         .affine_q8_hc = true,
         .oq4e_compact_moe = true,
@@ -4304,7 +4281,204 @@ test "planOpen (#274 B1): DFlash2 1-sync stage bytes are planned at small chunk 
     }
 }
 
-test "planOpen: PLE conv1d refuses width != 4 and dilation (ngram_size) != 3 by name" {
+/// One value per row of `served_model.CONFIG_ROWS` that no kernel serves: the row, the field of the config, the value.
+const UNSERVED = .{
+    .{ "hidden_size", "hidden_size", 1024 },
+    .{ "num_attention_heads", "num_attention_heads", 32 },
+    .{ "num_key_value_heads", "num_key_value_heads", 4 },
+    .{ "head_dim", "head_dim", 512 },
+    .{ "partial_rotary_factor x head_dim", "partial_rotary_factor", 0.5 },
+    .{ "indexer_n_heads", "qsa.n_heads", 8 },
+    .{ "indexer_head_dim", "qsa.head_dim", 256 },
+    .{ "indexer_compress_ratio", "qsa.compress_ratio", 8 },
+    .{ "indexer_budget", "qsa.budget", 4096 },
+    .{ "rms_norm_eps", "rms_norm_eps", 1e-5 },
+    .{ "hc_count", "hc_count", 2 },
+    .{ "hc_lowrank", "hc_lowrank", 512 },
+    .{ "ple_conv_kernel_size", "ple_conv_kernel", 6 },
+    .{ "ngram_size", "ple.ngram_size", 5 },
+    .{ "num_experts", "num_experts", 512 },
+    .{ "num_experts_per_tok", "num_experts_per_tok", 4 },
+    .{ "moe_intermediate_size", "moe_intermediate_size", 768 },
+    .{ "shared_expert_intermediate_size", "shared_expert_intermediate_size", 1024 },
+    .{ "mtp_num_hidden_layers", "num_nextn_predict_layers", 2 },
+};
+
+fn openWith(a: std.mem.Allocator, dir: std.Io.Dir, cfg: qwen4.config.Config, r: *mw.Refusal) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const model_dir = try dir.realPathFileAlloc(io, ".", a);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, r);
+    plan.deinit();
+}
+
+test "planOpen (#312): every config value outside the table is refused by name, without a drafter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const json = try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{}, true);
+    const base = try qwen4.config.parseConfigJson(a, json);
+    try testing.expect(qwen4.served_model.firstUnserved(&base) == null);
+    // The AMD route refuses the same values, from a GGUF. It takes exactly 256 experts.
+    const rdna = qwen4.routes.rdna;
+    var amd_base = base;
+    amd_base.pack_format = .rdna_gguf;
+    amd_base.num_experts = 256;
+    _ = try rdna.validateAndSummarize(amd_base);
+    var why: [160]u8 = undefined;
+    var no_index = amd_base;
+    no_index.qsa.n_heads = 0;
+    no_index.qsa.budget = 0;
+    try testing.expectError(error.InvalidLayerGeometry, rdna.validateAndSummarize(no_index));
+    try testing.expectEqualStrings("indexer_n_heads is 0, this engine serves 4", rdna.unsupportedValue(no_index, &why));
+    inline for (qwen4.served_model.CONFIG_ROWS) |row| {
+        const case = comptime for (UNSERVED) |c| {
+            if (std.mem.eql(u8, c[0], row.name)) break c;
+        } else @compileError("no unserved value for " ++ row.name);
+        errdefer std.debug.print("row {s}\n", .{row.name});
+        var cfg = base;
+        var amd = amd_base;
+        const dot = comptime std.mem.indexOfScalar(u8, case[1], '.');
+        for ([_]*qwen4.config.Config{ &cfg, &amd }) |c| {
+            if (dot) |d| {
+                @field(@field(c, case[1][0..d]), case[1][d + 1 ..]) = case[2];
+            } else @field(c, case[1]) = case[2];
+        }
+        try testing.expectError(error.InvalidLayerGeometry, rdna.validateAndSummarize(amd));
+        try testing.expect(std.mem.startsWith(u8, rdna.unsupportedValue(amd, &why), row.name ++ " is "));
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.ModelValueNotServed, openWith(a, tmp.dir, cfg, &r));
+        try testing.expect(std.mem.startsWith(u8, r.slice(), "config.json: " ++ row.name ++ " is "));
+    }
+
+    const rope = "\"rope_parameters\":{";
+    for ([_]struct { with: []const u8, served: bool }{
+        .{ .with = rope ++ "\"rope_type\":\"default\",", .served = true },
+        .{ .with = rope ++ "\"type\":\"default\",\"mrope_section\":[11,11,10],", .served = true },
+        .{ .with = "\"rope_scaling\":null," ++ rope, .served = true },
+        .{ .with = rope ++ "\"rope_type\":\"yarn\",\"factor\":4,", .served = false },
+        .{ .with = "\"rope_scaling\":{\"type\":\"linear\",\"factor\":2}," ++ rope, .served = false },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.with});
+        const cfg = try qwen4.config.parseConfigJson(a, try std.mem.replaceOwned(u8, a, json, rope, c.with));
+        try testing.expectEqual(c.served, qwen4.served_model.firstUnserved(&cfg) == null);
+        if (c.served) continue;
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.ModelValueNotServed, openWith(a, tmp.dir, cfg, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "RoPE type") != null);
+    }
+}
+
+test "planOpen (#312): tensors of another shape or format are refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Case = struct { kind: SynthExpertKind = .hint8, tensor: []const u8, dtype: []const u8, shape: []const u64, why: []const u8 };
+    for ([_]Case{
+        .{ .tensor = "layers.0.linear_attn.conv1d.weight", .dtype = "BF16", .shape = &.{ 8192, 3 }, .why = "expected [8192, 4]" },
+        .{ .tensor = "layers.0.linear_attn.in_proj_a.weight", .dtype = "BF16", .shape = &.{ 32, 2048, 1 }, .why = "expected a matrix" },
+        .{ .tensor = "layers.0.linear_attn.A_log", .dtype = "F32", .shape = &.{ 1, 32 }, .why = "expected [32]" },
+        .{ .tensor = "layers.3.self_attn.q_norm.weight", .dtype = "BF16", .shape = &.{ 1, 256 }, .why = "expected [256]" },
+        .{ .tensor = "layers.0.mlp.shared_expert_gate.weight", .dtype = "BF16", .shape = &.{ 1, 2048, 2 }, .why = "expected a matrix" },
+        .{ .tensor = "layers.0.mlp.experts.gate_up_proj.scales", .dtype = "F32", .shape = &.{ 4, 8, 1024 }, .why = "expected { 8, 8, 1024 }" },
+        .{ .tensor = "layers.0.mlp.experts.gate_up_proj", .dtype = "BF16", .shape = &.{ 8, 1024, 2048 }, .why = "found bf16" },
+        .{ .tensor = "layers.0.mlp.experts.down_proj", .dtype = "U8", .shape = &.{ 8, 2048, 512 }, .why = "dtype uint8, expected int8" },
+        .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.gate_up_proj.mscales", .dtype = "U64", .shape = &.{ 256, 8, 1024 }, .why = "expected { 256, 1024, 8 }" },
+        .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U64", .shape = &.{ 256, 2, 2048 }, .why = "expected { 256, 2048, 2 }" },
+        .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U32", .shape = &.{ 256, 2048, 2 }, .why = "unsupported dtype pair (uint64, uint32)" },
+        .{ .kind = .hint4v2_s16d16, .tensor = "layers.0.mlp.experts.gate_up_proj.mscales", .dtype = "U8", .shape = &.{ 256, 1024, 8 }, .why = "expected [256, 1024, 128]" },
+        .{ .kind = .hint4v2_s16d16, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U8", .shape = &.{ 256, 2048, 2 }, .why = "expected [256, 2048, 32]" },
+        .{ .kind = .hint4v2_s16d16, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U64", .shape = &.{ 256, 2048, 2 }, .why = "unsupported dtype pair (uint8, uint64)" },
+    }) |c| {
+        errdefer std.debug.print("{s} {s} {any}\n", .{ c.tensor, c.dtype, c.shape });
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const pack = try hint_layout.model(a, .{
+            .experts = if (c.kind == .hint8) 8 else 256,
+            .kind = c.kind,
+            .quant_section = switch (c.kind) {
+                .hint8 => HINT8_EXPERTS_SECTION,
+                .hint4l => HINT4L_EXPERTS_SECTION,
+                .hint4v2_s16d16 => hint_layout.HINT4V2_S16D16_SECTION,
+                else => unreachable,
+            },
+        });
+        const entries = try a.dupe(HdrEntry, pack.entries);
+        var changed: usize = 0;
+        for (entries) |*e| {
+            if (!std.mem.endsWith(u8, e.name, c.tensor)) continue;
+            e.dtype = c.dtype;
+            e.shape = c.shape;
+            changed += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), changed);
+        try writeHeaderOnlySafetensors(a, tmp.dir, io, "model.safetensors", entries);
+        var r: mw.Refusal = .{};
+        try testing.expect(std.meta.isError(openWith(a, tmp.dir, try qwen4.config.parseConfigJson(a, pack.config_json), &r)));
+        errdefer std.debug.print("refusal: {s}\n", .{r.slice()});
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "layers.") != null);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), c.why) != null);
+    }
+}
+
+test "planOpen (#312): formats that only the other route has kernels for are refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // INT8 experts in an oQ4e pack.
+    {
+        var built = try buildSmallIndex(a);
+        const experts = "language_model.model.layers.0.mlp.experts.";
+        try putHeader(&built.idx, a, experts ++ "gate_up_proj.weight", "I8", &.{ SMALL_SIZE.experts, 1024, 2048 });
+        try putHeader(&built.idx, a, experts ++ "gate_up_proj.scales", "F32", &.{ SMALL_SIZE.experts, 1024, 8 });
+        try putHeader(&built.idx, a, experts ++ "down_proj.weight", "I8", &.{ SMALL_SIZE.experts, 2048, 512 });
+        try putHeader(&built.idx, a, experts ++ "down_proj.scales", "F32", &.{ SMALL_SIZE.experts, 2048, 2 });
+        var it = built.idx.tensors.keyIterator();
+        var old: std.ArrayList([]const u8) = .empty;
+        while (it.next()) |k| {
+            if (std.mem.startsWith(u8, k.*, "language_model.model.layers.0.mlp.switch_mlp.")) try old.append(a, k.*);
+        }
+        for (old.items) |k| _ = built.idx.tensors.remove(k);
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.UnsupportedLinearLayout, mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r));
+        errdefer std.debug.print("refusal: {s}\n", .{r.slice()});
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "hint8 experts are not served on route oq4e") != null);
+    }
+
+    // An affine index projection in a HINT8 pack. This route reads every affine matrix as Q4-G64.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const pack = try hint_layout.model(a, .{ .experts = 8, .kind = .hint8, .quant_section = HINT8_EXPERTS_SECTION });
+        const index = ".layers.3.self_attn.indexer.index_qk_proj.";
+        var entries: std.ArrayList(HdrEntry) = .empty;
+        for (pack.entries) |e| {
+            const at = std.mem.indexOf(u8, e.name, index) orelse {
+                try entries.append(a, e);
+                continue;
+            };
+            if (!std.mem.endsWith(u8, e.name, ".weight")) continue;
+            const base = e.name[0 .. at + index.len];
+            try entries.append(a, .{ .name = e.name, .dtype = "U32", .shape = &.{ 640, 256 } });
+            try entries.append(a, .{ .name = try std.mem.concat(a, u8, &.{ base, "scales" }), .dtype = "BF16", .shape = &.{ 640, 32 } });
+            try entries.append(a, .{ .name = try std.mem.concat(a, u8, &.{ base, "biases" }), .dtype = "BF16", .shape = &.{ 640, 32 } });
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+        try writeHeaderOnlySafetensors(a, tmp.dir, io, "model.safetensors", entries.items);
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.UnsupportedLinearLayout, openWith(a, tmp.dir, try qwen4.config.parseConfigJson(a, pack.config_json), &r));
+        errdefer std.debug.print("refusal: {s}\n", .{r.slice()});
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "index_qk_proj: q4_g64 ") != null);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "affine matrices are not served on route hint8") != null);
+    }
+}
+
+test "planOpen: PLE conv1d refuses width != 4 by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4333,56 +4507,14 @@ test "planOpen: PLE conv1d refuses width != 4 and dilation (ngram_size) != 3 by 
         try testing.expect(std.mem.startsWith(u8, r.slice(), conv_name));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "[8192, 4]") != null);
     }
-
-    // Config `ple_conv_kernel_size` != 4 (with width-4 weights) is refused by tensor name.
-    for ([_]u32{ 2, 6 }) |bad_k| {
-        var built = try buildSmallIndex(a);
-        built.cfg.ple_conv_kernel = bad_k;
-        var r: mw.Refusal = .{};
-        try testing.expectError(
-            error.InvalidDimensions,
-            mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
-        );
-        try testing.expect(std.mem.startsWith(u8, r.slice(), conv_name));
-        try testing.expect(std.mem.indexOf(u8, r.slice(), "ple_conv_kernel_size=") != null);
-    }
-
-    // Dilation (`ngram_size`) != 3 is refused by tensor name.
-    for ([_]u32{ 2, 4, 5 }) |bad_dil| {
-        var built = try buildSmallIndex(a);
-        built.cfg.ple.ngram_size = bad_dil;
-        var r: mw.Refusal = .{};
-        try testing.expectError(
-            error.InvalidDimensions,
-            mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
-        );
-        try testing.expect(std.mem.startsWith(u8, r.slice(), conv_name));
-        try testing.expect(std.mem.indexOf(u8, r.slice(), "ngram_size=") != null);
-    }
 }
 
 test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HINT4L) and context (4K, 16K, 128K, 1M)" {
     const fd = qwen4.routes.forward_dataflow;
     const df2 = qwen4.drafter_dflash2;
 
-    const cfg: qwen4.config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .has_ple = true,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-        .gdn_state_f32 = false,
-    };
-    const dcfg: df2.DFlash2Config = .{};
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true, .gdn_state_f32 = false });
+    const dcfg = df2.withServedSizes(.{});
     const stage_bytes = exec_mod.MetalExecutor.planDf21SyncStageBytes(4, df2.MAX_BLOCK_SIZE, 16);
     const commit_bytes = exec_mod.MetalExecutor.planDFlash2CommitBytes(cfg, .hint8, 30, 10, dcfg);
     try testing.expectEqual(@as(u64, 15_376), stage_bytes);
