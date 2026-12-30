@@ -4478,6 +4478,7 @@ fn encodeMoeUnifiedM1Core(
                         .w_ms = e4.dn_m,
                         .w_s = e4.dn_s_enb.?,
                         .w_sdn = sdn_w,
+                        .ms_sdn = sdn_m,
                         .ws_sdn = sdn_s,
                         .out = out,
                     });
