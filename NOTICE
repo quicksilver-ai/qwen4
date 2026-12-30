@@ -12,6 +12,11 @@ Attributions:
   libraries and TurboNAX):
   https://github.com/ml-explore/mlx (MIT, Copyright © 2023-2026 Apple Inc.,
   see THIRD-PARTY-MLX.txt)
+- Reader of tiktoken.model (via Quicksilver quickformats), adapted from:
+  https://github.com/ddalcu/mlx-serve (MIT, Copyright (c) 2026 David Dalcu),
+  whose byte table comes from https://github.com/beamivalice/sushi (MIT,
+  Copyright (c) 2026 Theinruj Toranavikrai, Copyright (c) 2026 David Dalcu).
+  See LICENSE-MIT in the release archive.
 - Qwen4 architectural references (HINT8/HINT4L route and oQ4e BF16 affine route):
   CommunityServe/plugins (qwen4_hint8) and ddalcu/mlx-serve (qwen4_exp).
 - Chat template (chat_template.jinja), written from encoding_qwen4.py of

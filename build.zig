@@ -359,6 +359,10 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // For the list of blocked tokens (`src/shared/suppress.zig`): the template that qsrv takes from this
+    // package when a model folder has none.
+    qwen4_mod.addAnonymousImport("chat_template.jinja", .{ .root_source_file = b.path("chat_template.jinja") });
+
     const lib = b.addLibrary(.{
         .name = "qwen4",
         .linkage = .dynamic,
