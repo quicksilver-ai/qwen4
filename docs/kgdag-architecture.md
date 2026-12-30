@@ -74,7 +74,7 @@ Precision selection is decoupled from recipe names via three orthogonal self-reg
 | `kv_cache` | `"auto"` (default), `"bf16"` | `auto` / `bf16`: wired (BF16 KV cache). Other values (incl. `q8_5`): **Refused**. | `auto` / `bf16`: wired (BF16 KV cache). Other values: **Refused**. | Schema/open fail-closed refusal (Q8.5 KV not wired yet) |
 | `decode_precision` | `"auto"` (default), `"int8"`, `"bf16"` | `auto` / `int8`: wired (FWHT-256 NAX / HINT4L). `bf16`: **Refused**. | `auto` / `bf16`: wired (Row-exact affine Q4/Q6/Q8). `int8`: **Refused**. | `error.UnsupportedPrecisionCombination` (never falls back) |
 
-Additional complementary `ENGINE_OPTIONS` keys (`src/route.zig`): `route` (`auto|hint8|oq4e|rdna_gguf`), `prefill_chunk` (`>= 0`, default `512`; `0` lets the engine pick), `prefill_router` (`bf16|int8`, HINT8/HINT4L only), `ple_mode` (`auto|resident|cached`), `ple_cache_mb` (`>= 0`, default `256`), `draft_model` (DFlash2 directory), `prompt_logits_dump` (`MSLGT001` diagnostic dump path), and `copy_trace` (diagnostic trace line per prompt-copy round).
+All engine options with their values and defaults: [Engine Options](../README.md#engine-options-serveengine_options----engine-options) in the README. A host test compares that list with `ENGINE_OPTIONS`.
 
 ### `qsrv` Usage Examples
 
@@ -118,7 +118,7 @@ flowchart TD
         GDN_BLK["encodeBlockGdn (30 Layers)\nin_proj_qkvzab ->\nDecode/Verify: GdnStepSplit4Core + GdnNormGateUnifiedCore\n  (or oQ4e 1-disp GdnOq4eDecodeStepCore)\nPrefill: GdnWyPrepV6Core -> GdnWyStateOutV6Dv8Core -> NormGate\n-> out_proj"]
         ATTN_BLK["encodeBlockFullAttn (10 Layers)\nqkvi / Group4 Q8 proj -> Prep + Direct KV Write ->\nDense (kv_pos <= 2051): AttnDenseSdpaUnifiedChains + Combine\nSparse (kv_pos >= 2052): PoolKPrepWithTail -> Score/Select\n  -> QsaDecodeParts -> QsaDecodeMergeGate\n-> o_proj"]
         HC_POST["encodeBlockPostAttnHcRead (Pre-MoE)\nHcL1UnifiedCore (fuses Mixer HC Write)\n-> HcL2UnifiedCore [-> encodeHint8Rot on HINT8/4L]"]
-        MOE_BLK["encodeBlockMoe (40 Layers)\nRouter (RowExactBf16Gemv / RotRouterGate)\nMoeServingPolicy: HINT4L M=1..16 & HINT8 M=1..4 Form 2 (S1->MidFwht256->S2)\nHINT8 M=5..16: served Hint8MoeDecodeS1/S2 | oQ4e M=1..16 Form 1"]
+        MOE_BLK["encodeBlockMoe (40 Layers)\nRouter (RowExactBf16Gemv / MoeRotRouterGateEk)\nMoeServingPolicy: HINT4L M=1..16 & HINT8 M=1..4 Form 2 (S1->MidFwht256->S2)\nHINT8 M=5..16: served Hint8MoeDecodeS1/S2 | oQ4e M=1..16 Form 1"]
         DEFER["Defer Post-MoE HC Write\nh_nxt = h_cur + br_out * inj_cur\n(fused into next layer HC L1 or final_mixer)"]
 
         PLE -- "Yes (li == 1)" --> PLE_BLK --> HC_PRE
@@ -278,9 +278,10 @@ flowchart LR
 Thirty of Qwen4-35B-A3B's 40 layers are Gated DeltaNet linear-attention layers (`HK = 16`, `HV = 32`, `DK = 128`, `DV = 128`, `CONV_DIM = 8192`, `conv_k = 4`).
 
 - **Joined Input Projection:** `in_proj_qkvzab` (or joined `in_proj_qkvz` + fused `in_proj_ab_t` on HINT8/HINT4L verify; `RowExactGroup4Q8G64` on oQ4e) projects `mixed [M, 2048]` into QKV (`8192`), gate `z` (`4096`), and decay/beta inputs `a, b` (`32 + 32`).
+- **HINT Input at `M = 1` (`gdnInRoute`):** With an INT8 `in_proj_qkvz`, the matrix kernel rotates the row itself, and `a, b` run beside it without a barrier between them (`fc_dispatch.encodeGdnInInlineRot`). A packed trunk, and every step of 2 or more rows, rotates the row first.
 - **HINT8 / HINT4L Decode & Verify (`GdnStepSplit4Core` -> `GdnNormGateUnifiedCore`):**
   - `GdnStepSplit4Core` (`groups/gdn/kernels/gdn_step_unified_core.qkh.hpp`, **15 served graphs** across `TL = 1..8`; **19 served unified GDN graphs** total including the 4 `GdnNormGateUnifiedCore` graphs) splits `DV = 128` 4-way (`DV_SPLIT = 4`, **`Grid = (4, 32, B) = 128 TGs`**, `TG = (32, 8, 1) = 256`), eliminating the 16-TG / 20%-chip starvation of earlier 1-dispatch kernels while preserving exact 0-ULP row invariance (`kGdn32LaneFloat4SimdSum`).
-  - Supports three comptime modes via `GdnStepSplit4Loader` on BF16 state: `DecodeLinear` (`TL in {1, 8}`), `VerifyFusedAbLinear` (`TL = 2..8`, fused 128-chunk binary-tree `a/b` + replay prework), and `VerifyFusedAbTree` (`TL = 3..8`, DFlash2 branching trees using zero-alloca branchless-select SSA register bank `TreeKeptBank<SlotVec, TL - 2>`).
+  - Supports three comptime modes via `GdnStepSplit4Loader` on BF16 state: `DecodeLinear` (`TL = 8`; one row runs `GdnDecode1DispCore`, which also has the norm, gate and rotation), `VerifyFusedAbLinear` (`TL = 2..8`, fused 128-chunk binary-tree `a/b` + replay prework), and `VerifyFusedAbTree` (`TL = 3..8`, DFlash2 branching trees using zero-alloca branchless-select SSA register bank `TreeKeptBank<SlotVec, TL - 2>`).
   - Writes SLC-resident `y_out` (`8..64 KiB`), consumed immediately by `GdnNormGateUnifiedCore` (`0 B` SMEM, `0` barriers) with swappable store hook: `GdnOutBf16Store` (strided `z_off`/`z_stride` eliminating `stridedSliceCopyBf16`), `GdnOutFwht256RotStore` (HINT decode/verify), or `GdnOutFwht256QuantI8Rps{1,4}Store` (HINT prefill).
 - **oQ4e Decode (`GdnOq4eDecodeStepCore`):** Because oQ4e needs no FWHT-256 rotation before `out_proj`, it fuses Conv1D + SiLU + L2 Q/K norm + F32 decay/beta + packed-btree F32 state recurrence + RMSNorm*sigmoid(z) into **ONE single dispatch** (`Grid = (1, 1, 32)`, `TG = (32, 16, 1) = 512`), achieving ~95% DRAM roofline on the `32 x 128 x 128 x 4 B = 2 MiB` F32 state read/write.
 - **Prefill WY Pipeline (`M > 8`):** All packs share the 2-stage NAX WY chunked recurrence: `GdnWyPrepV6Core` (`BT = 64`, Conv1D + SiLU + Q/K norm + NAX `K@K^T` & `Q@K^T` + Neumann inverse + `W`/`U`) -> `GdnWyStateOutV6Dv8Core` (`DV_SPLIT = 8`, `256` TGs, `<= 8 KiB` SMEM serial chunk scan) -> `GdnNormGateUnifiedCore` -> `out_proj`.
@@ -347,7 +348,7 @@ Ten of Qwen4-35B-A3B's 40 layers are Full-Attention layers with **Query-Sparse A
 - **Sparse Regime (`kv_pos >= 2052`):**
   - **Finalized PoolK Rule (`QsaServingPolicy.selectPoolKDispatch`):** `QsaPoolKPrepWithTailCore` (`0 B` SMEM, `0` barriers, race-free in-place `raw_tail`) collapses the old 3-wave `concat + PoolKPrep + copyStrided` commit into ONE launch whenever `n_new > 0` and `n_new == n_new_clamped` (`.unified_with_tail`). When `n_new == 0` (`.tail_copy_only`), the host dispatches `qs_ops.ops.copyStrided` directly into `raw_tail[t_len .. t_len + k_commit]` across `forward_dataflow.zig`, `metal_executor.zig`, and `drafter_mtp.zig`. When `n_new != n_new_clamped` (pool capacity clamp) or on non-served synthetic geometry, `.legacy_pool_full_fallback` handles the clamp explicitly.
   - `QsaScoreDecodeCore` (`0 B` SMEM) + `QsaSelectPackedCore` (MSD-radix top-512 block selector) pick the top 512 compressed blocks (`2048` tokens).
-  - **Finalized Sparse Merge Rule (`QsaServingPolicy.useLegacyHintMerge1Row`):** `QsaDecodePartsCore` (or `QsaTreeDecSoloMultiq` for branching trees) gathers sparse KV blocks into split partials. On **HINT `rows == 1`** (`useLegacyHintMerge1Row(true, 1) == true`), trunk and MTP run `turbonax_qsa.encodeDecodeMerge` -> `memoryBarrierBuffers()` -> `fc_dispatch.encodeQsaAttnGateEpilogue(.fwht256_rot)`. On **oQ4e (all rows)** and **HINT `rows >= 2`**, `QsaDecodeMergeGateCore` fuses split-KV merge + configurable sigmoid gate + swappable `AttnOutBf16Store` (oQ4e) / `AttnOutFwht256RotStore` (HINT8/HINT4L) (killing 10 separate gate/epilogue dispatches + 10 barriers/step).
+  - **Finalized Sparse Merge Rule:** `QsaDecodePartsCore` (or `QsaTreeDecSoloMultiq` for branching trees) gathers sparse KV blocks into split partials. On **oQ4e** and **HINT** across all decode/verify row counts (`M = 1..8`; `turbonax-hintopt-qsa-merge1-r3` proved `-23.10%` at `NS=64` and `-22.59%` at `NS=65` for `M = 1`), `QsaDecodeMergeGateCore` fuses split-KV merge + configurable sigmoid gate + swappable `AttnOutBf16Store` (oQ4e) / `AttnOutFwht256RotStore` (HINT) (killing 10 separate gate/epilogue dispatches + 10 barriers/step).
   - **Finalized HINT Prompt Epilogue (`QsaServingPolicy.useMainAttnGateMulQuantPrefill`):** ALL HINT prompt chunks (`M >= 13`) permanently dispatch `turbonax_qsa.encodeAttnGateMulQuantPrefill` (`qsa_attn_gate_mul_quant_prefill_bf16`). `qsa_attn_gate_epi_quant_i8` has ZERO launches and is excluded from prewarm and served capture.
 
 ```mermaid
@@ -415,13 +416,13 @@ Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` expert
   - `M = 1` decode: unified 2-launch `MoeUnifiedDecodeS1Core -> barrier -> MoeUnifiedDecodeS2WsumCore` (re-folding `shared_expert_gate` Q8-G64 directly into S1).
   - `M = 2..16` verify: verbatim 2-launch `turbonax_nax_bf16.moe_decode` (`MlxAffineMoeDecodeGateUpCore -> barrier -> MlxAffineMoeDecodeDownCombineCore`, 0-byte AIR diff vs `main`, supporting both Q8-G64 and dense BF16 shared gates, zero duplicated graphs).
 - **Router Prologue:**
-  - **HINT8 / HINT4L:** `MoeRotRouterGateCore` (`Grid = (1 + E/8, M, 1) = (33, M, 1)`, `TG = 256`) fuses `tg_x == 0` FWHT-256 rotation + `shared_expert_gate` dot with `tg_x >= 1` BF16 Router GEMV (`X @ W_R`).
+  - **HINT8 / HINT4L:** `MoeRotRouterGateEkCore` (`Grid = (265, M, 1)`, `TG = 32`) fuses the FWHT-256 rotation (8 groups), the `shared_expert_gate` dot (1 group) and the BF16 router GEMV (256 groups, each one row of the router as the checkpoint stores it, `[256, 2048]`).
   - **oQ4e:** `RowExactBf16GemvCore` (`kSplitK = 1` for `N = 256` router) produces exact `M=1`-identical router logits; `shared_expert_gate` (`[1, 2048]` Q8-G64) is folded directly into Stage 1.
 - **Stage 1 (`MoeUnifiedDecodeS1Core`) — `0 B` SMEM, `0` Barriers Across All 3 Packs:**
   - **HINT4L (Form 2 `M = 1..16`):** `Grid = (M, 256, 9)` (`2,304 * M` TGs), `TG = (32, 2, 1) = 64`, `2` cols/TG, double-buffered software prefetch; writes `swiglu_f32_hint` to SLC-resident `sw_out` f32 (`18 KiB * M`).
   - **HINT8 (Form 2 `M = 1..16`):** `Grid = (M, 64, 9)` (`576 * M` TGs), `TG = (32, 2, 1) = 64`, `8` cols/TG, double-buffered prefetch; writes `sw_out` f32.
   - **oQ4e (Form 1 `M = 1`):** `Grid = (129, 9, 1)` (`1,153` active TGs: `1,152` routed/shared + `1` folded `shared_expert_gate`), `TG = (32, 2, 1) = 64`, `4` cols/TG; writes `swiglu_bf16_mlx` directly to `act_out` bf16 + `gate_out` bf16 (2 dispatches total).
-- **Mid-FWHT (`MoeUnifiedMidFwht256Core`, HINT8 & HINT4L Form 2 `M = 1..16`):** **`0 B` SMEM**, `0` barriers, `TG = (32, 1, 1)` (1 SG holds 256 floats in registers), reads SLC-resident `sw_in` f32 (`18 KiB * M`), runs exact `Fwht256RotEpilogue` (`tnx_sign_mask8_lut` + 256-pt butterfly) -> writes `act_out` bf16 (`9 KiB * M`).
+- **Mid-FWHT (`MoeUnifiedMidFwht256Core`, HINT8 & HINT4L Form 2 `M = 1..16`):** **`0 B` SMEM**, `0` barriers, `TG = (32, 1, 1)` (1 SG holds 256 floats in registers), reads SLC-resident `sw_in` f32 (`18 KiB * M`), runs exact `Fwht256RotEpilogue` (`tnx_sign_mask8_lut` + 256-pt butterfly) -> writes `act_out` bf16 (`9 KiB * M`). For 1 to 4 rows, HINT4v2 experts beside an INT8 shared expert (HINT8-E4-P4) do not launch it: their S2 rotates the activations itself (`useFusedMidS2`), so 2 launches remain. From 5 rows on, the separate launch is faster.
 - **Stage 2 (`MoeUnifiedDecodeS2WsumCore`) — Fused Routed Down + Top-K Weighted Sum + Inline Shared Expert:**
   - **HINT4L (Form 2 `M = 1..16`):** `Grid = (M, 256, 1)` (`256 * M` TGs), `TG = 256`, `8` cols/TG, **`1,088 B` SMEM**, `NB = 2` straight-line unroll.
   - **HINT8 (Form 2 `M = 1..16`):** `Grid = (M, 256, 1)` (`256 * M` TGs), `TG = 64`, `8` cols/TG, **`64 B` SMEM**.
@@ -433,7 +434,7 @@ Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` expert
 ```mermaid
 flowchart TD
     IN_M["Pre-MoE HC Output\nmixed [M, 2048] bf16"]
-    RTR["Router Prologue\nHINT: MoeRotRouterGateCore (33 x M TGs, TG=256)\noQ4e: RowExactBf16GemvCore (N=256, kSplitK=1)"]
+    RTR["Router Prologue\nHINT: MoeRotRouterGateEkCore (265 x M TGs, TG=32)\noQ4e: RowExactBf16GemvCore (N=256, kSplitK=1)"]
     PATH{"Pack & Step Regime"}
 
     subgraph F2["Form 2: HINT8 & HINT4L (M = 1..16, 3 Launches, Zero RoutePack)"]
@@ -466,7 +467,7 @@ flowchart TD
 
 | Core / Kernel | Pack & Width | Grid (`INTER=512, NS=512, H=2048`) | Threadgroup | Static SMEM | Key Design Detail |
 | --- | --- | --- | --- | --- | --- |
-| `MoeRotRouterGateCore` | HINT8/4L `M = 1..16` | `(33, M, 1)` (`1 + E/8`) | `(256, 1, 1)` | `~5 KiB` | Fuses FWHT-256 + `shared_expert_gate` (`tg_x=0`) + BF16 router (`tg_x>=1`) |
+| `MoeRotRouterGateEkCore` | HINT8/4L `M = 1..16` | `(265, M, 1)` (`8 + 1 + E`) | `(32, 1, 1)` | `0 B` | Fuses FWHT-256 (`tg_x<8`) + `shared_expert_gate` (`tg_x=8`) + BF16 router (`tg_x>=9`) |
 | `RowExactBf16GemvCore` | oQ4e router `M = 1..16` | `(1, M, 32)` (`kSplitK=1`) | `(32, 2, 1)` (`64`) | `0 B` | 0-ULP vs Stock MLX `bf16GemmNt(M=1)` across `M=1..16` |
 | `MoeUnifiedDecodeS1Core` | Form 2 HINT4L / HINT8 (`M=1..16`) & Form 1 oQ4e (`M=1`) | H4L: `(M,256,9)` / H8: `(M,64,9)` / oQ4e: `(129,9,1)` `1,153` active | `(32, 2, 1)` (`64`) | **`0 B`** | 0 barriers; `FC_S1_M` binds `M=1..16` on HINT; oQ4e folds `shared_expert_gate` |
 | `MoeUnifiedMidFwht256Core` | Form 2 HINT4L / HINT8 (`M = 1..16`) | `(2, M * 9, 1)` | `(32, 1, 1)` (`32`) | **`0 B`** | 0 barriers; register-only SLC `sw_in` f32 -> `act_out` bf16 |
@@ -560,7 +561,7 @@ All **52 served unified KGDAG graphs** in `davidtai/turbonax#214` (pruned from *
 | `gdn` | `gdn_norm_gate_unified_fwht256_rot_bf16` | HINT8 & HINT4L | `M = 1..12` (decode, verify, short prompt) | `src/routes/forward_dataflow.zig` |
 | `gdn` | `gdn_norm_gate_unified_fwht256_quant_rps1_bf16` | HINT8 & HINT4L | `M = 13..63` (small prefill) | `src/routes/forward_dataflow.zig` |
 | `gdn` | `gdn_norm_gate_unified_fwht256_quant_rps4_bf16` | HINT8 & HINT4L | `M = 64..18432` (WY prefill) | `src/routes/forward_dataflow.zig` |
-| `gdn` | `gdn_step_split4_dec_bf16_tl1` | HINT8 & HINT4L (BF16 state) | `M = 1` (decode) | `src/routes/forward_dataflow.zig` |
+| `gdn` | `gdn_decode_1disp_tl1_fwht256_rot_bf16` (step, norm, gate and output rotation in one launch; `selectDecodeRoute`) | HINT8 & HINT4L (BF16 state) | `M = 1` (decode) | `src/routes/forward_dataflow.zig` |
 | `gdn` | `gdn_step_split4_dec_bf16_tl8` | HINT8 & HINT4L (BF16 state) | `M = 8` (non-verify exact prompt tail) | `src/routes/forward_dataflow.zig` |
 | `gdn` | `gdn_step_split4_ver_lin_bf16_tl2` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 2` | `src/routes/forward_dataflow.zig` |
 | `gdn` | `gdn_step_split4_ver_lin_bf16_tl3` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 3` | `src/routes/forward_dataflow.zig` |
@@ -581,7 +582,7 @@ All **52 served unified KGDAG graphs** in `davidtai/turbonax#214` (pruned from *
 | Group | Form | Pack | Row range | Call site |
 | --- | --- | --- | --- | --- |
 | `qsa` | `qsa_decode_merge_gate_bf16` | oQ4e (sparse + MTP; `pre_sigmoid_bf16`, `row_major_m_hq`) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig`; `src/shared/drafter_mtp.zig` |
-| `qsa` | `qsa_decode_merge_gate_rot_bf16` | HINT8 & HINT4L (sparse verify `M >= 2`; `raw_exact_exp`, `row_major_m_hq`; `M = 1` retains `encodeDecodeMerge` + `encodeQsaAttnGateEpilogue(.fwht256_rot)`) | `M = 2..8` | `src/routes/forward_dataflow.zig` (`QsaServingPolicy.useLegacyHintMerge1Row`) |
+| `qsa` | `qsa_decode_merge_gate_rot_bf16` | HINT (sparse decode `M = 1` + verify `M = 2..8`; `raw_exact_exp`, `row_major_m_hq`) | `M = 1..8` | `src/routes/forward_dataflow.zig`; `src/shared/drafter_mtp.zig` |
 | `qsa` | `qsa_attn_gate_epi_bf16` | oQ4e (standalone gate+transpose) | `M = 1..16` | `src/routes/forward_dataflow.zig` |
 | `qsa` | `qsa_attn_gate_epi_rot_bf16` | HINT8 & HINT4L (all decode/verify/short-tail gate behind legacy dense/sparse: `rpt=1` for `M=1..8`, `rpt=8` for `M=9..12`; replaces deleted `encodeAttnGateMulRot`) | `M = 1..12` | `src/routes/forward_dataflow.zig`; `src/shared/drafter_mtp.zig` (`QsaServingPolicy.hintGateEpilogue`) |
 | `qsa` | `qsa_attn_gate_mul_quant_prefill_bf16` | HINT8 & HINT4L (permanent prompt epilogue; `qsa_attn_gate_epi_quant_i8` has 0 launches & is not prewarmed/captured) | `M >= 13` (prefill `13..18432`) | `src/routes/forward_dataflow.zig` (`QsaServingPolicy.useMainAttnGateMulQuantPrefill`) |

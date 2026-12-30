@@ -41,6 +41,32 @@ fn fillHead(bytes: []u8) void {
     }
 }
 
+fn fillHeadHintV2Weight(bytes: []u8, row_bytes: usize) void {
+    const blocks_per_row: usize = 2048 / 256;
+    const block_bytes: usize = row_bytes / blocks_per_row;
+    const planes: usize = block_bytes / 32;
+    for (0..VOCAB) |t| {
+        const row = bytes[t * row_bytes ..][0..row_bytes];
+        for (0..blocks_per_row) |b| {
+            const blk = row[b * block_bytes ..][0..block_bytes];
+            for (1..planes) |p| {
+                @memcpy(blk[p * 32 ..][0..32], blk[0..32]);
+            }
+        }
+    }
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        for (bytes[t * row_bytes ..][0..row_bytes], bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes]) |x, *y| y.* = ~x;
+    }
+}
+
+fn fillHeadHintV2Mscales(bytes: []u8, row_bytes: usize) void {
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        @memcpy(bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes], bytes[t * row_bytes ..][0..row_bytes]);
+    }
+}
+
 fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
     const has = struct {
         fn f(name: []const u8, part: []const u8) bool {
@@ -61,7 +87,22 @@ fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
     }
     if (!std.mem.eql(u8, e.dtype, "BF16")) {
         r.bytes(bytes);
-        if (has(e.name, "lm_head")) fillHead(bytes);
+        if (has(e.name, "lm_head")) {
+            if (std.mem.eql(u8, e.dtype, "I8")) {
+                fillHead(bytes);
+            } else if (std.mem.endsWith(u8, e.name, ".weight") and e.shape.len == 2) {
+                fillHeadHintV2Weight(bytes, @intCast(e.shape[1]));
+            } else if (std.mem.endsWith(u8, e.name, ".mscales") and e.shape.len == 2) {
+                fillHeadHintV2Mscales(bytes, @intCast(e.shape[1]));
+            }
+        }
+        if (has(e.name, "ple_embedding") and std.mem.eql(u8, e.dtype, "U8") and e.shape.len == 2 and e.shape[1] == 76) {
+            const rows: usize = @intCast(e.shape[0]);
+            for (0..rows) |ri| {
+                const sc: f32 = 0.01 + r.float(f32) * 0.05;
+                std.mem.writeInt(u32, bytes[ri * 76 + 72 ..][0..4], @bitCast(sc), .little);
+            }
+        }
         return;
     }
     const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
@@ -194,6 +235,10 @@ const Server = struct {
 };
 
 fn runCachedPlePack(kind: layout.ExpertKind, cache_mb: u32) !void {
+    return runCachedPlePackWithTrunk(.hint8, kind, cache_mb);
+}
+
+fn runCachedPlePackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind, cache_mb: u32) !void {
     var probe = try qs.Context.init(alloc);
     defer probe.deinit();
     if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
@@ -217,12 +262,33 @@ fn runCachedPlePack(kind: layout.ExpertKind, cache_mb: u32) !void {
         .attention_every = 3,
         .experts = 256,
         .kind = kind,
-        .quant_section = switch (kind) {
+        .trunk_kind = trunk_kind,
+        .quant_section = if (trunk_kind == .hint6v2_s16d16)
+            layout.HINT6_E4_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION
+        else if (trunk_kind == .hint5v2_s16d16)
+            layout.HINT5_E3_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION
+        else if (trunk_kind == .hint4v2_s16d16)
+            layout.HINT4_E2_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION
+        else switch (kind) {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
+            .hint2v2_s4d8 => layout.HINT4_E2_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
+            .hint3v2_s16d16 => layout.HINT5_E3_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
+            .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
+            .hint5v2_s16d16 => layout.HINT5V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
+            .hint6v2_s16d16 => layout.HINT6V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
         },
         .norms = .folded,
         .ple_rows = 1,
+        .ple_format = if (kind == .hint2v2_s4d8 or kind == .hint3v2_s16d16 or kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16) .hint4v2_s16d16 else .bf16,
+    };
+    const v2_served = switch (kind) {
+        .hint2v2_s4d8 => qwen4.model_weights.servesHintV2Experts(.hint2v2_s4d8),
+        .hint3v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint3v2_s16d16),
+        .hint4v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint4v2_s16d16),
+        .hint5v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint5v2_s16d16),
+        .hint6v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint6v2_s16d16),
+        else => true,
     };
     const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
     const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
@@ -231,6 +297,40 @@ fn runCachedPlePack(kind: layout.ExpertKind, cache_mb: u32) !void {
     try writePack(io, drafter_tmp.dir, a, try layout.drafter(a, .{ .vocab = VOCAB, .layers = 1, .target_layers = &.{ 0, 1 }, .conv = true }), 0xDF2_C002);
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const drafter_dir = try drafter_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    if (!v2_served or trunk_kind != .hint8) {
+        var refusal: qwen4.metal_weights.Refusal = .{};
+        if (qwen4.metal_executor.MetalExecutor.planOpenWithOptions(
+            a,
+            model_dir,
+            cfg,
+            .hint8,
+            .cached,
+            cache_mb,
+            2560,
+            512,
+            qwen4.route.DEFAULT_PREFILL_ROUTER,
+            false,
+            1,
+            0,
+            0,
+            &hash,
+            null,
+            true,
+            drafter_dir,
+            &refusal,
+        )) |_| {
+            try std.testing.expect(v2_served);
+        } else |err| {
+            try std.testing.expectEqual(error.UnsupportedLinearLayout, err);
+            if (!v2_served) {
+                try std.testing.expect(std.mem.indexOf(u8, refusal.slice(), "no kernels for experts") != null);
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, refusal.slice(), "no trunk kernels") != null);
+            }
+            return;
+        }
+    }
 
     var prng = std.Random.DefaultPrng.init(0xDF2_C003);
     var prompt: [2100]u32 = undefined;
@@ -335,4 +435,32 @@ test "DFlash2 1-sync with cached PLE (ple_cache_mb=0): bit-exact parity, HINT4L"
 
 test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT8" {
     try runCachedPlePack(.hint8, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT4v2 (cached HINT4v2 table)" {
+    try runCachedPlePack(.hint4v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=0): bit-exact parity, HINT4v2 (cached HINT4v2 table)" {
+    try runCachedPlePack(.hint4v2_s16d16, 0);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT5v2 (cached HINT4v2 table)" {
+    try runCachedPlePack(.hint5v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT6v2 (cached HINT4v2 table)" {
+    try runCachedPlePack(.hint6v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT6-E4-P4 (cached HINT4v2 table)" {
+    try runCachedPlePackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT5-E3-P4 (cached HINT4v2 table)" {
+    try runCachedPlePackWithTrunk(.hint5v2_s16d16, .hint3v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT4-E2-P4 (cached HINT4v2 table)" {
+    try runCachedPlePackWithTrunk(.hint4v2_s16d16, .hint2v2_s4d8, 1);
 }

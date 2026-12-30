@@ -33,6 +33,7 @@ const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const storedRouter = @import("support/stored_router.zig").storedRouter;
 
 fn fillBf16(dst: []u16, seed: u64, scale: f32) void {
     // Fast LUT-backed fill (64 precomputed values) so multi-million-element tensors init in <1ms in Debug.
@@ -1312,7 +1313,7 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
     // Tests both:
     //   1) `encodeMoeRouterTopkGatePrefillI8` at M=64 and M=32 (all-256 tie + rank-8 4-way tie +
     //      softmax-underflow prob==0 tie matching stock MLX 0.33.0)
-    //   2) `encodeMoeRotRouterGate + encodeMoeRouterSoftmax` at M=12 (rank-8 4-way tie)
+    //   2) `encodeMoeRotRouterGateEk + encodeMoeRouterSoftmax` at M=12 (rank-8 4-way tie)
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
@@ -1430,10 +1431,10 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
         }
     }
 
-    // --- Part B: Decode BF16 Router (`encodeMoeRotRouterGate + encodeMoeRouterSoftmax`, M=12) ---
+    // --- Part B: Decode BF16 Router (`encodeMoeRotRouterGateEk + encodeMoeRouterSoftmax`, M=12) ---
     const x_dec = try arena.allocTensor(&.{ 12, 2048 }, .bfloat16);
     const x_rot = try arena.allocTensor(&.{ 12, 2048 }, .bfloat16);
-    const wr_dec = try arena.allocTensor(&.{ 2048, 256 }, .bfloat16);
+    const wr_by_hidden = try arena.allocTensor(&.{ 2048, 256 }, .bfloat16);
     const wsg_dec = try arena.allocTensor(&.{ 2048, 1 }, .bfloat16);
     const r_log = try arena.allocTensor(&.{ 12, 256 }, .bfloat16);
     const r_sg_dec = try arena.allocTensor(&.{12}, .bfloat16);
@@ -1442,17 +1443,18 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
     @memset(x_dec.hostSlice(u16).?, 0);
     for (0..12) |r| @memset(x_dec.hostSlice(u16).?[r * 2048 .. r * 2048 + 32], qs.f32ToBf16(1.0));
     @memset(wsg_dec.hostSlice(u16).?, qs.f32ToBf16(0.01));
-    @memset(wr_dec.hostSlice(u16).?, 0);
+    @memset(wr_by_hidden.hostSlice(u16).?, 0);
     for (0..32) |k| {
-        for ([_]usize{ 10, 20, 30, 40, 50, 60, 70 }) |e| wr_dec.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.5);
-        for ([_]usize{ 5, 100, 200, 250 }) |e| wr_dec.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.25);
+        for ([_]usize{ 10, 20, 30, 40, 50, 60, 70 }) |e| wr_by_hidden.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.5);
+        for ([_]usize{ 5, 100, 200, 250 }) |e| wr_by_hidden.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.25);
     }
+    const wr_dec = try storedRouter(&arena, 256, 2048, wr_by_hidden.hostSlice(u16).?);
     var cb_d = try ctx.beginCommandBuffer(false);
     defer cb_d.release();
     var enc_d = try cb_d.beginComputeConcurrent();
-    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc_d, .{
+    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(ctx.dev, &ctx.pipelines, &enc_d, .{
         .x_in = x_dec,
-        .w_r = wr_dec,
+        .w_r = wr_dec.bf16,
         .w_sg = wsg_dec,
         .x_rot = x_rot,
         .r_logits = r_log,
@@ -2603,18 +2605,11 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
 
     const vocab: usize = 512;
     const ctx_win: u32 = 256;
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(vocab),
-        .hidden_size = 2048,
         .num_hidden_layers = n_layers,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = ctx_win,
         .full_attention_interval = full_interval,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = has_ple,
         .ple_layer_idx = ple_idx,
         .ple_conv_kernel = 4,
@@ -2626,14 +2621,9 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
             .split_parts = 1,
             .seed = 10007,
         },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .hint8 = .{ .is_hint4l_experts = is_hint4l, .block_size = 256, .hadamard = 256 },
-    };
+    });
 
     var w_arena = try ctx.createArena(1280 * 1024 * 1024);
     defer w_arena.deinit();
@@ -2718,23 +2708,11 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
     };
 
     // Router + experts
-    const r_ke = try allocBf(&w_arena, 2048, 256, 0xC410, if (separated_router) 0.005 else 0.04);
+    const router_values = try allocBf(&w_arena, 2048, 256, 0xC410, if (separated_router) 0.005 else 0.04);
+    const router = try storedRouter(&w_arena, 256, 2048, router_values.bf16.hostSlice(u16).?);
     if (separated_router) {
         // Give experts 0..7 a clear positive projection along channels 0..31 so 1-ULP noise never flips top-8.
-        const ke_s = r_ke.bf16.hostSlice(u16).?;
-        for (0..8) |e| {
-            for (0..32) |k| {
-                ke_s[k * 256 + e] = qs.f32ToBf16(0.5);
-            }
-        }
-    }
-    const r_ek = try w_arena.allocTensor(&.{ 256, 2048 }, .bfloat16);
-    {
-        const ke_s = r_ke.bf16.hostSlice(u16).?;
-        const ek_s = r_ek.hostSlice(u16).?;
-        for (0..256) |e| for (0..2048) |k| {
-            ek_s[e * 2048 + k] = ke_s[k * 256 + e];
-        };
+        for (0..8) |e| @memset(router.bf16.hostSlice(u16).?[e * 2048 ..][0..32], qs.f32ToBf16(0.5));
     }
     const r_q = try w_arena.allocTensor(&.{ 256, 2048 }, .int8);
     const r_s = try w_arena.allocTensor(&.{ 8, 256 }, .float32);
@@ -2746,7 +2724,7 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = r_ek, .q = r_q, .s = r_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = router.bf16, .q = r_q, .s = r_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{ .x = seg_bf.bf16, .x_rot = sg_rot_2d });
         enc.end();
         _ = try cb.commitAndWait();
@@ -2837,8 +2815,7 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
     };
 
     const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-        .router = r_ke,
-        .router_ek = r_ek,
+        .router = router,
         .router_q = r_q,
         .router_s = r_s,
         .sg_rot_f32 = sg_rot,

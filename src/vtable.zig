@@ -253,12 +253,14 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.RoutePackMismatch => withDetail(.unsupported, "qwen4 route does not match model pack format", detail),
         error.UnsupportedModelType => withDetail(.unsupported, "unsupported model_type for qwen4", detail),
         error.UnsupportedPackFormat => withDetail(.unsupported, "unsupported qwen4 pack format", detail),
+        error.UnsupportedBackend => withDetail(.unsupported, "qwen4 pack is not supported on this backend", detail),
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json value for 'route'", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json value for 'prefill_chunk'", detail),
         error.InvalidPleModeValue => withDetail(.unsupported, "invalid options_json value for 'ple_mode'", detail),
         error.InvalidPleCacheMbValue => withDetail(.unsupported, "invalid options_json value for 'ple_cache_mb'", detail),
         error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
+        error.InvalidDrafterWindowValue => withDetail(.unsupported, "invalid options_json value for 'drafter_window'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
@@ -271,6 +273,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.ContextTooLong => withDetail(.unsupported, std.fmt.comptimePrint("the context is too long: qwen4 supports at most {d} tokens", .{memory_plan.MAX_CONTEXT}), detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MetalNaxUnavailable, error.NoMetalDevice => withDetail(.unsupported, gpu_device.needs_gpu, detail),
+        error.NoGpuDevice => withDetail(.unsupported, "qwen4: no supported GPU device available", detail),
         error.UnsupportedMacos => withDetail(.unsupported, gpu_device.needs_macos, detail),
         error.ModelHasNoWeights => withDetail(.failed, "the model folder has no weights", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
@@ -280,8 +283,15 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.UnsupportedRouteWeightDtype => withDetail(.unsupported, "qwen4 checkpoint weight dtype does not match route/config.json quant section", detail),
-        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be \"hint4l-g16\" or \"hint8\"", detail),
+        error.InvalidConfigValue => withDetail(.unsupported, "config.json or generation_config.json: a value has the wrong type", detail),
+        error.MissingRequiredField => withDetail(.unsupported, "config.json: a required value is missing", detail),
+        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be " ++ config_mod.EXPERT_FORMATS, detail),
+        error.InvalidTrunkFormat => withDetail(.unsupported, "config.json: hint4l_quant.trunk_format must be " ++ config_mod.TRUNK_FORMATS, detail),
+        error.InvalidHintV2Record => withDetail(.unsupported, "config.json: hint_v2 is missing or contradicts hint4l_quant", detail),
+        error.InvalidHint4v2Table => withDetail(.unsupported, "config.json: unsupported or mismatched hint4_v2.table", detail),
+        error.InvalidPleNgramQuant => withDetail(.unsupported, "config.json: unsupported or mismatched ple_ngram_quant", detail),
         error.ExpertFormatMismatch => withDetail(.unsupported, "config.json: expert_format contradicts loaded expert tensors", detail),
+        error.InvalidLayerGeometry => withDetail(.unsupported, "the model sizes are not supported on this qwen4 route", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
@@ -297,10 +307,17 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
         error.ConfigReadFailed => withDetail(.failed, "config.json or generation_config.json exists but cannot be read", detail),
-        error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name", detail),
+        error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name and ple_ngram_table.repo must be owner/repo", detail),
+        error.InvalidPleTableSha256 => withDetail(.unsupported, "config.json: ple_ngram_table.sha256 must be a 64-char hex SHA-256 digest", detail),
+        error.PleTableDigestMismatch => withDetail(.unsupported, "PLE table manifest ple_ngram_table.json is missing or its SHA-256 disagrees with config.json", detail),
         error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
+        error.WeightFileChanged => withDetail(.failed, "a weight file changed while the model was loading; the log names it", detail),
         error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
-        error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
+        error.TokenizerFileNotFound => withDetail(.failed, "neither tokenizer.json nor tiktoken.model found", detail),
+        error.MalformedRanks => withDetail(.failed, "malformed tiktoken.model: each line must be a base64 token and its rank, and the ranks must count up from 0", detail),
+        error.MissingPretokenizeRegex => withDetail(.failed, "tiktoken.model needs the split regex 'pretokenize_regex' in tokenizer_config.json", detail),
+        error.MissingAddedTokens => withDetail(.failed, "tiktoken.model needs the special tokens 'added_tokens_decoder' in tokenizer_config.json", detail),
+        error.InvalidAddedToken => withDetail(.failed, "tokenizer_config.json: each entry of 'added_tokens_decoder' must be a token id with an object", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
         error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig, error.InvalidTokenizerJson, error.InvalidTokenizerConfigJson, error.InvalidConfigJson => withDetail(.failed, "malformed json", detail),
         error.ConflictingShardMetadata => withDetail(.unsupported, "conflicting metadata across GGUF shards", detail),
@@ -330,7 +347,6 @@ fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         }
     }.make;
     return switch (err) {
-        error.InvalidLayerGeometry => withDetail(.unsupported, "qwen4 rdna_gguf model geometry is unsupported", detail),
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions do not match config (Engram PLE tables unsupported on rdna_gguf)", detail),
         error.BatchTooLarge => withDetail(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8", detail),
@@ -351,6 +367,99 @@ fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 }
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
+    return loadBytesImpl(o, false, bytes);
+}
+
+/// Served `engine_entry` entry point: resolves the route once through `route.resolveRoute` and
+/// clamps concurrency to `ActiveRoute.maxConcurrent()` so `load_bytes` and `open` never disagree.
+pub fn loadBytesForServe(o: *const Open, bytes: *u64) Verdict {
+    return loadBytesImpl(o, true, bytes);
+}
+
+/// Single-owner RDNA prefill chunk resolver shared by `load_bytes` and `open`: delegates
+/// `prefill_chunk == null` (auto `0`) to `route.selectAutoPrefillChunk` with the active chip's ladder.
+fn resolveRdnaPrefillChunkForChip(
+    alloc: std.mem.Allocator,
+    chip: routes_mod.rdna.TargetChip,
+    model_dir: []const u8,
+    cfg: config_mod.Config,
+    ple_ngram: ?@import("shared/ple_hash.zig").NgramHash,
+    ctx_win: u32,
+    requested: ?u32,
+    conc: u32,
+    draft_model: ?[]const u8,
+    drafter_window: ?u32,
+    repack_dense_q4: bool,
+    memory_budget: u64,
+) !u32 {
+    const max_c = routes_mod.rdna.maxPrefillChunkForChip(chip);
+    const chunks = routes_mod.rdna.prefillChunksForChip(chip);
+    const base = @min(route_mod.resolvePrefillChunk(requested, ctx_win), max_c);
+    if (requested != null) return base;
+    const Probe = struct {
+        alloc: std.mem.Allocator,
+        model_dir: []const u8,
+        cfg: config_mod.Config,
+        ple_ngram: ?@import("shared/ple_hash.zig").NgramHash,
+        ctx_win: u32,
+        conc: u32,
+        draft_model: ?[]const u8,
+        drafter_window: ?u32,
+        repack_dense_q4: bool,
+        fn loadBytes(p: @This(), chunk: u32) !u64 {
+            return rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(
+                p.alloc,
+                p.model_dir,
+                p.cfg,
+                p.ple_ngram,
+                p.ctx_win,
+                chunk,
+                p.conc,
+                p.draft_model,
+                p.drafter_window,
+                p.repack_dense_q4,
+            );
+        }
+    };
+    return route_mod.selectAutoPrefillChunk(
+        chunks,
+        base,
+        ctx_win,
+        max_c,
+        memory_budget,
+        Probe{
+            .alloc = alloc,
+            .model_dir = model_dir,
+            .cfg = cfg,
+            .ple_ngram = ple_ngram,
+            .ctx_win = ctx_win,
+            .conc = conc,
+            .draft_model = draft_model,
+            .drafter_window = drafter_window,
+            .repack_dense_q4 = repack_dense_q4,
+        },
+        Probe.loadBytes,
+    );
+}
+
+fn resolveRdnaPrefillChunk(
+    alloc: std.mem.Allocator,
+    model_dir: []const u8,
+    cfg: config_mod.Config,
+    ple_ngram: ?@import("shared/ple_hash.zig").NgramHash,
+    ctx_win: u32,
+    requested: ?u32,
+    conc: u32,
+    draft_model: ?[]const u8,
+    drafter_window: ?u32,
+    repack_dense_q4: bool,
+    memory_budget: u64,
+) !u32 {
+    const chip = rdna_exec.RdnaExecutor.probeHostChip(alloc);
+    return resolveRdnaPrefillChunkForChip(alloc, chip, model_dir, cfg, ple_ngram, ctx_win, requested, conc, draft_model, drafter_window, repack_dense_q4, memory_budget);
+}
+
+fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict {
     var refusal: model_weights.Refusal = .{};
     const alloc = std.heap.page_allocator;
     const model_dir = o.model_dir.slice();
@@ -360,17 +469,21 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         return verdictFromOpenError(err, &refusal);
     };
     defer loaded.deinit(alloc);
-    const cfg = loaded.cfg;
+    var cfg = loaded.cfg;
     var opt_diag: route_mod.options_schema.OptionsDiagnostic = .{};
     var opts = route_mod.parseOptionsJsonWithDiag(alloc, o.options_json.slice(), &opt_diag) catch |err| {
         if (opt_diag.message().len > 0) refusal.setFmt("{s}", .{opt_diag.message()});
         return verdictFromOpenError(err, &refusal);
     };
     defer opts.deinit(alloc);
-    const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
-        refusal.setFmt("{s}", .{route_mod.mismatchReason(opts.route, cfg.pack_format)});
+    const backend = gpu_device.probeBackendKind(&refusal) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
+    const active = route_mod.resolveRoute(opts.route, cfg.pack_format, backend) catch |err| {
+        refusal.setFmt("{s}", .{route_mod.refusalReason(opts.route, cfg.pack_format, backend)});
+        return verdictFromOpenError(err, &refusal);
+    };
+    cfg.gdn_state_f32 = active.settings().gdn_state_f32;
     var prec_diag: [256]u8 = @splat(0);
     _ = routes_mod.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active, cfg, opts, &prec_diag) catch |err| {
         const msg = std.mem.sliceTo(&prec_diag, 0);
@@ -383,12 +496,15 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const ctx_win = memory_plan.contextLength(cfg, o.context) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
-    const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
+    const req_conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
+    const conc: u32 = if (clamp_to_route_max) @min(req_conc, active.maxConcurrent()) else req_conc;
 
     // Single-owner RDNA GGUF byte plan (#69): validate config + GGUF weights and compute exact
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
     if (active == .rdna_gguf) {
         _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            refusal.setFmt("{s}", .{routes_mod.rdna.unsupportedValue(cfg, &why)});
             return verdictFromRdnaError(err, &refusal);
         };
         _ = rdna_exec.validateConcurrency(conc) catch |err| {
@@ -398,7 +514,14 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         });
         if (has_gguf) {
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, opts.prefill_chunk, conc, opts.draft_model, opts.decode_precision == .q4_0) catch |err| {
+            const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, opts.prefill_chunk, conc, opts.draft_model, opts.drafter_window, opts.decode_precision == .q4_0, o.memory_budget) catch |err| {
+                const detail = rdna_exec.lastRefusal();
+                if (detail.len > 0) refusal.setFmt("{s}", .{detail});
+                return verdictFromRdnaError(err, &refusal);
+            };
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model, opts.drafter_window, opts.decode_precision == .q4_0) catch |err| {
+                const detail = rdna_exec.lastRefusal();
+                if (detail.len > 0) refusal.setFmt("{s}", .{detail});
                 return verdictFromRdnaError(err, &refusal);
             };
             return Verdict.ok;
@@ -423,7 +546,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
         // and the prefill chunk here, as in `open`; it does not refuse the plan.
         const auto_limit: ple_storage.MemoryLimit = .of(o.memory_budget, device_limit);
-        var plan = metal_exec.MetalExecutor.planOpenWithOptions(
+        var plan = metal_exec.MetalExecutor.planOpenWithDrafterWindow(
             alloc,
             model_dir,
             cfg,
@@ -437,10 +560,11 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             conc,
             0,
             auto_limit.bytes,
-            null,
+            if (loaded.ple_ngram) |*nh| nh else null,
             dev_profile,
             true, // openDefaultDevice refuses a GPU without neural accelerators
             opts.draft_model,
+            opts.drafter_window,
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -656,11 +780,18 @@ fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?me
 }
 
 fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque {
-    const handle = openHandleWithAllocator(std.heap.page_allocator, o, out_info, out_verdict) catch return null;
+    const handle = openHandleWithAllocator(std.heap.page_allocator, o, false, out_info, out_verdict) catch return null;
     return @ptrCast(handle);
 }
 
-fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
+/// Served `engine_entry` entry point: resolves the route once through `route.resolveRoute` and
+/// clamps concurrency to `ActiveRoute.maxConcurrent()` without any pre-open route guessing.
+pub fn openForServe(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) ?*anyopaque {
+    const handle = openHandleWithAllocator(std.heap.page_allocator, o, true, out_info, out_verdict) catch return null;
+    return @ptrCast(handle);
+}
+
+fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_route_max: bool, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
     var refusal: model_weights.Refusal = .{};
     if (std.mem.trim(u8, o.settings_json.slice(), " \t\r\n").len > 0) {
         out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
@@ -683,6 +814,10 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
     };
     parsed_opts.deinit(alloc);
 
+    const backend = gpu_device.probeBackendKind(&refusal) catch |err| {
+        out_verdict.* = verdictFromOpenError(err, &refusal);
+        return err;
+    };
     var cfg_diag: pack_config.PackConfigDiag = .{};
     const eng = engine_mod.Engine.openFromDirWithDiag(alloc, .{
         .model_dir = o.model_dir.slice(),
@@ -690,6 +825,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .options_json = o.options_json.slice(),
         .context_window = o.context,
         .max_concurrent = conc,
+        .backend = backend,
+        .clamp_to_route_max_concurrent = clamp_to_route_max,
     }, &cfg_diag) catch |err| {
         if (cfg_diag.refusal().len > 0) refusal.setFmt("{s}", .{cfg_diag.refusal()});
         var msg_buf: [512]u8 = undefined;
@@ -732,7 +869,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 return error.ModelHasNoWeights;
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
-            const gpu = metal_exec.MetalExecutor.initWithOptions(
+            const gpu = metal_exec.MetalExecutor.initWithDrafterWindow(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
@@ -748,6 +885,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 ple_mut,
                 e.suppress_mask,
                 e.draft_model,
+                e.drafter_window,
                 self.refusal,
             ) catch |err| switch (err) {
                 error.HostTestWithoutGpu => return null,
@@ -802,17 +940,38 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             return err;
         });
     if (has_gguf) {
-        handle.rdna_gpu = rdna_exec.RdnaExecutor.init(
+        const rdna_chunk = resolveRdnaPrefillChunk(
+            alloc,
+            o.model_dir.slice(),
+            handle.engine.cfg,
+            handle.engine.ple_ngram,
+            handle.engine.context_window,
+            handle.engine.prefill_chunk_requested,
+            @intCast(handle.engine.slots.len),
+            handle.engine.draft_model,
+            handle.engine.drafter_window,
+            handle.engine.decode_precision == .q4_0,
+            o.memory_budget,
+        ) catch |err| {
+            var rdna_refusal: model_weights.Refusal = .{};
+            const detail = rdna_exec.lastRefusal();
+            if (detail.len > 0) rdna_refusal.setFmt("{s}", .{detail});
+            out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
+            return err;
+        };
+        handle.engine.prefill_chunk = rdna_chunk;
+        handle.rdna_gpu = rdna_exec.RdnaExecutor.initWithDrafterWindow(
             alloc,
             o.model_dir.slice(),
             handle.engine.cfg,
             handle.engine.ple_ngram,
             handle.engine.active_route,
             handle.engine.context_window,
-            handle.engine.prefill_chunk_requested,
+            rdna_chunk,
             @intCast(handle.engine.slots.len),
             o.memory_budget,
             handle.engine.draft_model,
+            handle.engine.drafter_window,
             handle.engine.decode_precision == .q4_0,
             handle.engine.suppress_mask,
         ) catch |err| switch (err) {
@@ -837,8 +996,9 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
                 std.log.err("{s}", .{msg});
-                const rdna_refusal: model_weights.Refusal = .{};
-                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded)
+                var rdna_refusal: model_weights.Refusal = .{};
+                if (detail.len > 0) rdna_refusal.setFmt("{s}", .{detail});
+                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded and err != error.InvalidDrafterWindowValue)
                     Verdict.named(.failed, detail)
                 else
                     verdictFromRdnaError(err, &rdna_refusal);
@@ -864,12 +1024,15 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         @as(f64, @floatFromInt(g.pleCacheBytes())) / (1024.0 * 1024.0)
     else
         0;
+    const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
     const prefix = std.fmt.bufPrint(
         startup_buf[0..max_startup_len],
-        "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
+        "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
+            if (has_hint_experts) " experts=" else "",
+            if (has_hint_experts) handle.engine.cfg.hint8.expert_format.jsonName() else "",
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
             handle.engine.prefill_chunk,
@@ -2686,20 +2849,26 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
     var tmp: [1024]u8 = undefined;
     const ple_st = if (h.gpu) |*g| g.pleCacheStats() else ple_storage.PleCacheStats{};
     const s = switch (what) {
-        .props => std.fmt.bufPrint(
-            &tmp,
-            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"ple_mode\":\"{s}\",\"ple_cache_bytes\":{d},\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
-            .{
-                qwen4_version,
-                @tagName(h.engine.active_route),
-                @tagName(h.engine.cfg.pack_format),
-                h.pleModeName(),
-                ple_st.allocated_bytes,
-                h.engine.cfg.num_hidden_layers,
-                h.engine.context_window,
-                h.gpu != null or h.rdna_gpu != null,
-            },
-        ) catch "",
+        .props => blk_p: {
+            const has_hint_experts = h.engine.cfg.pack_format == .hint8 and h.engine.cfg.hint8.expert_format != .unspecified;
+            break :blk_p std.fmt.bufPrint(
+                &tmp,
+                "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\"{s}{s}{s},\"ple_mode\":\"{s}\",\"ple_cache_bytes\":{d},\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
+                .{
+                    qwen4_version,
+                    @tagName(h.engine.active_route),
+                    @tagName(h.engine.cfg.pack_format),
+                    if (has_hint_experts) ",\"experts\":\"" else "",
+                    if (has_hint_experts) h.engine.cfg.hint8.expert_format.jsonName() else "",
+                    if (has_hint_experts) "\"" else "",
+                    h.pleModeName(),
+                    ple_st.allocated_bytes,
+                    h.engine.cfg.num_hidden_layers,
+                    h.engine.context_window,
+                    h.gpu != null or h.rdna_gpu != null,
+                },
+            ) catch "";
+        },
         .metrics => blk_m: {
             const snap = h.metrics_snap.read();
             break :blk_m std.fmt.bufPrint(
@@ -2831,7 +3000,7 @@ test "vtable: [review-fix] failed cOpen cleans up engine without leaks on OOM or
         var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
         var info: QsModelInfo = .{};
         var verdict: Verdict = .{};
-        if (openHandleWithAllocator(fa.allocator(), &open_args, &info, &verdict)) |mh| {
+        if (openHandleWithAllocator(fa.allocator(), &open_args, false, &info, &verdict)) |mh| {
             try testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
             cClose(@ptrCast(mh));
             opened = true;
@@ -3074,6 +3243,44 @@ test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, and load_bytes refuse
     const lv = vt.load_bytes.?(&open_args, &out_bytes);
     try testing.expectEqual(Verdict.Code.failed, lv.code);
     try testing.expect(std.mem.indexOf(u8, lv.whySlice(), "no weights") != null);
+
+    // An unserved value is refused by name, at open and by load_bytes (#312).
+    const four_kv_heads = try std.mem.replaceOwned(u8, testing.allocator, rdna_cfg_json, "\"num_key_value_heads\":2", "\"num_key_value_heads\":4");
+    defer testing.allocator.free(four_kv_heads);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = four_kv_heads });
+    const why = "num_key_value_heads is 4, this engine serves 2";
+    const lv_sizes = vt.load_bytes.?(&open_args, &out_bytes);
+    try testing.expectEqual(Verdict.Code.unsupported, lv_sizes.code);
+    try testing.expectEqualStrings(why, lv_sizes.whySlice());
+    try testing.expect(vt.open.?(&open_args, &info, &verdict) == null);
+    try testing.expectEqual(Verdict.Code.unsupported, verdict.code);
+    try testing.expectEqualStrings(why, verdict.whySlice());
+
+    // The route's own check, which comes before the table, names the value too. So does the reader of `config.json`.
+    const metal_cases = [_]struct { size: []const u8, generation: []const u8 = "{}", why: []const u8 }{
+        .{ .size = "2000", .why = "config.json: hidden_size is 2000, this engine serves 2048" },
+        .{ .size = "\"2048\"", .why = "config.json: hidden_size must be a whole number from 0 to 4294967295, but it is text" },
+        .{ .size = "2048", .generation = "{\"eos_token_id\":[7,\"8\"]}", .why = "generation_config.json: eos_token_id must be a whole number or a list of them, but it is text" },
+    };
+    for (metal_cases) |c| {
+        const json = try std.mem.concat(testing.allocator, u8, &.{
+            "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"vocab_size\":1024,\"num_hidden_layers\":4,\"num_attention_heads\":16," ++
+                "\"num_key_value_heads\":2,\"head_dim\":256,\"hidden_size\":",
+            c.size,
+            "},\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}",
+        });
+        defer testing.allocator.free(json);
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json });
+        try tmp.dir.writeFile(io, .{ .sub_path = "generation_config.json", .data = c.generation });
+        var args = open_args;
+        args.config_json = Str.of(json);
+        args.options_json = .{};
+        try testing.expect(vt.open.?(&args, &info, &verdict) == null);
+        try testing.expectEqual(Verdict.Code.unsupported, verdict.code);
+        try testing.expectEqualStrings(c.why, verdict.whySlice());
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = rdna_cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "generation_config.json", .data = "{}" });
 
     // 3. Adding a truncated .gguf shard causes cLoadBytes to inspect GGUF weights and refuse fail-closed (#69 P0-3/P0-6).
     try tmp.dir.writeFile(io, .{ .sub_path = "broken.gguf", .data = "GGUF\x03\x00\x00\x00" });

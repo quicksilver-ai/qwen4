@@ -480,24 +480,16 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
     // `encodeForwardStepIntoEncoder` (layer + `final_mixer` + `lm_head`) ->
     // `encodeArgmaxFiniteF32` / `encodeTopKFiniteF32` path for `.decode_batch` (M=1) and
     // `.tree_verify` (M=2, 3, 4, 8).
-    const cfg: config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(V_SERVED),
         .hidden_size = @intCast(K_SERVED),
         .num_hidden_layers = 1,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .full_attention_interval = 1,
         .hc_count = @intCast(HC_SERVED),
         .hc_lowrank = @intCast(LR_SERVED),
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .has_ple = false,
         .hint8 = .{ .enabled = true, .is_hint4l_experts = false, .block_size = 256, .hadamard = 256 },
-    };
+    });
 
     // Weight arena: embed_tokens (~1.02 GiB) + lm_head (~510 MiB) + corrupted Q2 (~130 MiB)
     // + 1 full-attn/HINT8-MoE layer (~900 MiB) + HC blocks (~30 MiB).
@@ -583,8 +575,7 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
 
     const E_SERVED: i32 = 256;
     const I_SERVED: i32 = 512;
-    const router_bf = try w_arena.allocTensor(&.{ @intCast(K_SERVED), E_SERVED }, .bfloat16);
-    const router_ek = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED) }, .bfloat16);
+    const router_bf = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED) }, .bfloat16);
     const router_q = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED) }, .int8);
     const router_s = try w_arena.allocTensor(&.{ @intCast(GROUPS_K), E_SERVED }, .float32);
     const sg_rot = try w_arena.allocTensor(&.{@intCast(K_SERVED)}, .float32);
@@ -596,7 +587,6 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
     const exp_dn_s = try w_arena.allocTensor(&.{ E_SERVED, @divExact(I_SERVED, 256), @intCast(K_SERVED) }, .float32);
     const exp_dn_s_enb = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED), @divExact(I_SERVED, 256) }, .float32);
     @memset(router_bf.hostSlice(u16).?, 0);
-    @memset(router_ek.hostSlice(u16).?, 0);
     @memset(router_q.hostSlice(i8).?, 0);
     @memset(router_s.hostSlice(f32).?, 0.0);
     @memset(sg_rot.hostSlice(f32).?, 0.0);
@@ -610,7 +600,6 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
 
     const moe_block: model_weights.MoeTensorBlock = .{
         .router = .{ .bf16 = router_bf },
-        .router_ek = router_ek,
         .router_q = router_q,
         .router_s = router_s,
         .sg_rot_f32 = sg_rot,
@@ -1209,24 +1198,16 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const MAX_M: usize = 10;
-    const cfg: config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(V_SERVED),
         .hidden_size = @intCast(K_SERVED),
         .num_hidden_layers = 1,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .full_attention_interval = 1,
         .hc_count = @intCast(HC_SERVED),
         .hc_lowrank = @intCast(LR_SERVED),
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .has_ple = false,
         .hint8 = .{ .enabled = true, .is_hint4l_experts = false, .block_size = 256, .hadamard = 256 },
-    };
+    });
 
     var w_arena = try ctx.createArena(3072 * 1024 * 1024);
     defer w_arena.deinit();
@@ -1304,8 +1285,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
 
     const E_SERVED: i32 = 256;
     const I_SERVED: i32 = 512;
-    const router_bf = try w_arena.allocTensor(&.{ @intCast(K_SERVED), E_SERVED }, .bfloat16);
-    const router_ek = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED) }, .bfloat16);
+    const router_bf = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED) }, .bfloat16);
     const router_q = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED) }, .int8);
     const router_s = try w_arena.allocTensor(&.{ @intCast(GROUPS_K), E_SERVED }, .float32);
     const sg_rot = try w_arena.allocTensor(&.{@intCast(K_SERVED)}, .float32);
@@ -1317,7 +1297,6 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
     const exp_dn_s = try w_arena.allocTensor(&.{ E_SERVED, @divExact(I_SERVED, 256), @intCast(K_SERVED) }, .float32);
     const exp_dn_s_enb = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED), @divExact(I_SERVED, 256) }, .float32);
     @memset(router_bf.hostSlice(u16).?, 0);
-    @memset(router_ek.hostSlice(u16).?, 0);
     @memset(router_q.hostSlice(i8).?, 0);
     @memset(router_s.hostSlice(f32).?, 0.0);
     @memset(sg_rot.hostSlice(f32).?, 0.0);
@@ -1331,7 +1310,6 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
 
     const moe_block: model_weights.MoeTensorBlock = .{
         .router = .{ .bf16 = router_bf },
-        .router_ek = router_ek,
         .router_q = router_q,
         .router_s = router_s,
         .sg_rot_f32 = sg_rot,

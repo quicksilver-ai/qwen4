@@ -1,0 +1,38 @@
+{
+ "repo": "OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4",
+ "format": {
+  "format": "L4G16M8-B128F-V2",
+  "row_width": 128,
+  "row_bytes": 76,
+  "lut": "halfbits-s384-o192-ns16-nd16-b13-d18-abs",
+  "lut_sha256": "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e",
+  "rotation": "none",
+  "rounding": "gptq",
+  "objective": "per row d^T G_h d (+ 0.01 mean diag damping) over head h's 128 columns of the BF16 source's key_proj Wk and value_proj Wv: G_h = Wk_h^T Wk_h / |Wk|_F^2 + Wv_h^T Wv_h / |Wv|_F^2",
+  "gram": "balanced",
+  "damp": 0.01,
+  "actorder": true,
+  "start_scale_alphas": [
+   0.94,
+   1.0,
+   1.06
+  ],
+  "source": "Qwen/Qwen4-35B-A3B BF16, revision c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "rows": 160003584,
+  "shards": 128,
+  "tool_commit": "0d149e99cb65d83cd37f641881506b2bf0e5baa1"
+ },
+ "rows": 160003584,
+ "shards": 128,
+ "files_sha256": {
+  "model-ple-ngram-hint4v2-s16d16-b13-d18-abs-00001-of-00008.safetensors": "1b83e86faa46b93cd2653eb881dd2bc8146a157499677e918eeafc234773d8c6",
+  "model-ple-ngram-hint4v2-s16d16-b13-d18-abs-00002-of-00008.safetensors": "1def732bd775c9812bef2a311f8fda8f56659d2dd64f9334fa911c904f373bdc",
+  "model-ple-ngram-hint4v2-s16d16-b13-d18-abs-00003-of-00008.safetensors": "dce4fa627a1b866488ce489525e8a9cbe0177b52866332db6fb21e58bcd53f65",
+  "model-ple-ngram-hint4v2-s16d16-b13-d18-abs-00004-of-00008.safetensors": "7dafe8b20c4db40a3515472c31b2cddfaf8ad038d9be8df39b09c0ad57caf1b9",
+  "model-ple-ngram-hint4v2-s16d16-b13-d18-abs-00005-of-00008.safetensors": "1dc67f5179cc5d01dadfd97baf1368143a17b5ab117d6ea80b3eb24394a3cca1",
+  "model-ple-ngram-hint4v2-s16d16-b13-d18-abs-00006-of-00008.safetensors": "b1bb2550055b2cd91b252389b381dad7037f0b4f35a5de25ebebbdbfdf592055",
+  "model-ple-ngram-hint4v2-s16d16-b13-d18-abs-00007-of-00008.safetensors": "e4246cdae44de438b847705a693570d06546064bb5deb88ba341276610589e99",
+  "model-ple-ngram-hint4v2-s16d16-b13-d18-abs-00008-of-00008.safetensors": "6e4967d5c97102b301e5ed7a53e205e40789d97ef473b7e88fc525c0545b27da"
+ },
+ "total_size": 12160272384
+}

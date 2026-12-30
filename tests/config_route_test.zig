@@ -63,20 +63,29 @@ test "routes x packs: end-to-end auto selection and fail-closed cross-route pin 
     const opt_oq4e = try route.parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\"}");
     const opt_rdna = try route.parseOptionsJson(testing.allocator, "{\"route\":\"rdna_gguf\"}");
 
-    try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(opt_auto.route, hint8_cfg.pack_format));
-    try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(opt_hint8.route, hint8_cfg.pack_format));
-    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_oq4e.route, hint8_cfg.pack_format));
-    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_rdna.route, hint8_cfg.pack_format));
+    try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(opt_auto.route, hint8_cfg.pack_format, .metal));
+    try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(opt_hint8.route, hint8_cfg.pack_format, .metal));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_oq4e.route, hint8_cfg.pack_format, .metal));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_rdna.route, hint8_cfg.pack_format, .metal));
+    try testing.expectError(error.UnsupportedBackend, route.resolveRoute(opt_auto.route, hint8_cfg.pack_format, .cuda));
+    try testing.expectError(error.UnsupportedBackend, route.resolveRoute(opt_auto.route, hint8_cfg.pack_format, .rdna));
 
-    try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(opt_auto.route, oq4e_cfg.pack_format));
-    try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(opt_oq4e.route, oq4e_cfg.pack_format));
-    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_hint8.route, oq4e_cfg.pack_format));
-    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_rdna.route, oq4e_cfg.pack_format));
+    try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(opt_auto.route, oq4e_cfg.pack_format, .metal));
+    try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(opt_oq4e.route, oq4e_cfg.pack_format, .metal));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_hint8.route, oq4e_cfg.pack_format, .metal));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_rdna.route, oq4e_cfg.pack_format, .metal));
+    try testing.expectError(error.UnsupportedBackend, route.resolveRoute(opt_auto.route, oq4e_cfg.pack_format, .cuda));
 
-    try testing.expectEqual(route.ActiveRoute.rdna_gguf, try route.resolveRoute(opt_auto.route, rdna_cfg.pack_format));
-    try testing.expectEqual(route.ActiveRoute.rdna_gguf, try route.resolveRoute(opt_rdna.route, rdna_cfg.pack_format));
-    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_hint8.route, rdna_cfg.pack_format));
-    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_oq4e.route, rdna_cfg.pack_format));
+    try testing.expectEqual(route.ActiveRoute.rdna_gguf, try route.resolveRoute(opt_auto.route, rdna_cfg.pack_format, .rdna));
+    try testing.expectEqual(route.ActiveRoute.rdna_gguf, try route.resolveRoute(opt_rdna.route, rdna_cfg.pack_format, .rdna));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_hint8.route, rdna_cfg.pack_format, .rdna));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_oq4e.route, rdna_cfg.pack_format, .rdna));
+    try testing.expectError(error.UnsupportedBackend, route.resolveRoute(opt_auto.route, rdna_cfg.pack_format, .metal));
+
+    // Per-route settings owned by ActiveRoute match trunk GDN state precision.
+    try testing.expectEqual(config.gdnStateF32ForTrunk(.hint8), route.ActiveRoute.hint8.settings().gdn_state_f32);
+    try testing.expectEqual(config.gdnStateF32ForTrunk(.oq4e), route.ActiveRoute.oq4e.settings().gdn_state_f32);
+    try testing.expectEqual(config.gdnStateF32ForTrunk(.rdna_gguf), route.ActiveRoute.rdna_gguf.settings().gdn_state_f32);
 }
 
 test "config: parses realistic Qwen4-35B-A3B-oQ4e-mtp quantization block with per-tensor overrides & prefix resolution" {

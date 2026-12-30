@@ -15,6 +15,7 @@ const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const pack_config = @import("shared/pack_config.zig");
+const served_model = @import("shared/served_model.zig");
 const suppress = @import("shared/suppress.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
@@ -25,6 +26,10 @@ pub const OpenParams = struct {
     /// The requested length, or 0. `Engine.context_window` is the one in use.
     context_window: u32 = 0,
     max_concurrent: u32 = 1,
+    /// Active hardware backend from `gpu_device.probeBackendKind()` (`.cpu` for host-only unit tests).
+    backend: route.BackendKind = .cpu,
+    /// When true (the served `engine_entry` path), clamps `slots.len` to `active_route.maxConcurrent()`.
+    clamp_to_route_max_concurrent: bool = false,
 };
 
 pub const SlotState = struct {
@@ -78,6 +83,8 @@ pub const Engine = struct {
     /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
     /// resolving it here too would join a relative `model_dir` twice.
     draft_model: ?[]u8 = null,
+    /// Optional cap on the drafter's KV/attention window (`null` = drafter's configured window).
+    drafter_window: ?u32 = null,
     prefill_router_requested: ?route.PrefillRouter = null,
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     decode_precision: route.DecodePrecision = .auto,
@@ -123,12 +130,13 @@ pub const Engine = struct {
 
         var loaded = try pack_config.loadPackConfig(allocator, params.model_dir, params.host_config_json, diag);
         defer loaded.deinit(allocator);
-        const cfg = loaded.cfg;
+        var cfg = loaded.cfg;
 
-        const active_route = route.resolveRoute(opts.route, cfg.pack_format) catch |err| {
-            diag.setRefusalFmt("{s}", .{route.mismatchReason(opts.route, cfg.pack_format)});
+        const active_route = route.resolveRoute(opts.route, cfg.pack_format, params.backend) catch |err| {
+            diag.setRefusalFmt("{s}", .{route.refusalReason(opts.route, cfg.pack_format, params.backend)});
             return err;
         };
+        cfg.gdn_state_f32 = active_route.settings().gdn_state_f32;
         var prec_diag: [256]u8 = @splat(0);
         _ = routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active_route, cfg, opts, &prec_diag) catch |err| {
             const msg = std.mem.sliceTo(&prec_diag, 0);
@@ -143,7 +151,15 @@ pub const Engine = struct {
         else
             raw_chunk;
 
-        const summary = try routes.validateAndSummarizeRoute(active_route, cfg);
+        const summary = routes.validateAndSummarizeRoute(active_route, cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            if (active_route == .rdna_gguf) {
+                diag.setRefusalFmt("{s}", .{routes.rdna.unsupportedValue(cfg, &why)});
+            } else if (err == error.InvalidLayerGeometry) {
+                if (served_model.firstUnserved(&cfg)) |unserved| diag.setRefusalFmt("config.json: {f}", .{unserved});
+            }
+            return err;
+        };
 
         var suppress_built = try suppress.buildSuppressMaskFromModelDir(
             allocator,
@@ -155,7 +171,11 @@ pub const Engine = struct {
         );
         errdefer if (suppress_built) |*sb| sb.deinit(allocator);
 
-        const slots = try allocator.alloc(SlotState, params.max_concurrent);
+        const effective_conc: u32 = if (params.clamp_to_route_max_concurrent)
+            @min(params.max_concurrent, active_route.maxConcurrent())
+        else
+            params.max_concurrent;
+        const slots = try allocator.alloc(SlotState, effective_conc);
         @memset(slots, .{});
 
         const draft_model = opts.draft_model;
@@ -172,6 +192,7 @@ pub const Engine = struct {
             .prefill_chunk_requested = opts.prefill_chunk,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
+            .drafter_window = opts.drafter_window,
             .prefill_router_requested = opts.prefill_router,
             .decode_precision = opts.decode_precision,
             .prefill_router = opts.effectivePrefillRouter(),

@@ -21,6 +21,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4_model = @import("qwen4_model");
 const route = @import("../route.zig");
+const config = @import("../config.zig");
 const ple_hash = @import("ple_hash.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
@@ -151,9 +152,38 @@ pub fn rowWidthForFormat(format: mw.WrappedPleFormat, row_bytes: u64) error{PleR
             break :blk @intCast(row_bytes / 2);
         },
         .hint4l_g16 => if (row_bytes == 72) 128 else error.PleRowWidthMismatch,
-        .hint4xl_g16_m8 => if (row_bytes == 76) 128 else error.PleRowWidthMismatch,
+        .hint4xl_g16_m8, .hint4v2_s16d16 => if (row_bytes == 76) 128 else error.PleRowWidthMismatch,
         .q4_g32 => if (row_bytes == 80) 128 else error.PleRowWidthMismatch,
     };
+}
+
+/// Exact IEEE-754 round-to-nearest-even (`rint`) for finite f32 values.
+inline fn rintF32(x: f32) f32 {
+    if (@abs(x) >= 8388608.0) return x;
+    const fl = @floor(x);
+    const frac = x - fl;
+    if (frac > 0.5) return fl + 1.0;
+    if (frac < 0.5) return fl;
+    return if (@mod(fl, 2.0) == 0.0) fl else fl + 1.0;
+}
+
+inline fn halfBitsToF32(code: u8) f32 {
+    const c: u16 = code & 0xF;
+    const h_bits: u16 = ((c & 7) * 384 + 192) | ((c & 8) << 12);
+    const h: f16 = @bitCast(h_bits);
+    return @floatCast(h);
+}
+
+/// Exact 0-ULP HINT4v2 `s16d16` (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`) int8 level decoder.
+/// Uses the literal f64-rounded-once hex-float constants from `HalfBitsShiftLut.table()`
+/// (no runtime/compile-time constant arithmetic; bit-identical to `ple_gather.qkh.hpp`).
+pub fn decodeHint4v2S16D16Level(sel: u8, code: u8) i8 {
+    const kScale: f32 = 0x1.0f06b0p+14;
+    const kShift: f32 = 0x1.4a1c1ep+0;
+    const s: f32 = @as(f32, @floatFromInt((sel & 0xF) + 13)) * kScale;
+    const d: f32 = @mulAdd(f32, @floatFromInt(sel >> 4), 2.0 * kShift, -15.0 * kShift);
+    const lv: f32 = rintF32(@mulAdd(f32, halfBitsToF32(code), s, d));
+    return @intFromFloat(lv);
 }
 
 /// The PLE shard files, held open for on-demand row reads. They are opened through the checkpoint
@@ -166,7 +196,7 @@ pub const PleFileStore = struct {
     allocator: std.mem.Allocator,
     shards: []pack_fs.Shard,
 
-    pub fn open(allocator: std.mem.Allocator, idx: *const ckpt.CheckpointIndex, shard_indices: []const u32) (error{ ShardOpenFailed, OutOfMemory })!PleFileStore {
+    pub fn open(allocator: std.mem.Allocator, idx: *const ckpt.CheckpointIndex, shard_indices: []const u32) ckpt.OpenShardError!PleFileStore {
         const shards = try allocator.alloc(pack_fs.Shard, shard_indices.len);
         var opened: usize = 0;
         errdefer {
@@ -249,6 +279,19 @@ pub fn decodePleRowBf16(
                 const code: usize = if ((i & 1) == 0) (cb & 0xF) else (cb >> 4);
                 const lr: usize = raw_w[64 + g];
                 const lv_i8: i8 = qs_hint4_lut_g16_m8[(lr << 4) + code];
+                out_bf16[i] = ple_hash.bf16Rne(sc * @as(f32, @floatFromInt(lv_i8)));
+            }
+        },
+        .hint4v2_s16d16 => {
+            const expected_dim = try rowWidthForFormat(.hint4v2_s16d16, raw_w.len);
+            if (dim != expected_dim) return error.PleRowWidthMismatch;
+            const sc: f32 = @bitCast(std.mem.readInt(u32, raw_w[72..76], .little));
+            for (0..dim) |i| {
+                const g: usize = i >> 4;
+                const cb: u8 = raw_w[i >> 1];
+                const code: u8 = if ((i & 1) == 0) (cb & 0xF) else (cb >> 4);
+                const sel: u8 = raw_w[64 + g];
+                const lv_i8: i8 = decodeHint4v2S16D16Level(sel, code);
                 out_bf16[i] = ple_hash.bf16Rne(sc * @as(f32, @floatFromInt(lv_i8)));
             }
         },
@@ -751,7 +794,17 @@ pub const PleDiskTable = struct {
         layer_base: []const u8,
         max_workers_opt: ?usize,
     ) PleDiskOpenError!*PleDiskTable {
-        return createWithPlan(allocator, idx, layer_base, max_workers_opt, .{});
+        return createWithPlanForFormat(allocator, idx, layer_base, max_workers_opt, .{}, .unspecified);
+    }
+
+    pub fn createForFormat(
+        allocator: std.mem.Allocator,
+        idx: *const ckpt.CheckpointIndex,
+        layer_base: []const u8,
+        max_workers_opt: ?usize,
+        declared: config.PleNgramQuantFormat,
+    ) PleDiskOpenError!*PleDiskTable {
+        return createWithPlanForFormat(allocator, idx, layer_base, max_workers_opt, .{}, declared);
     }
 
     /// Convenience constructor for tests specifying an exact byte ceiling (`0` disables cache).
@@ -764,14 +817,25 @@ pub const PleDiskTable = struct {
         max_workers_opt: ?usize,
         cache_budget_bytes: u64,
     ) PleDiskOpenError!*PleDiskTable {
-        var layout = (try mw.collectPleDiskLayout(allocator, idx, layer_base)) orelse return error.MissingPleTable;
+        return createWithCacheBytesForFormat(allocator, idx, layer_base, max_workers_opt, cache_budget_bytes, .unspecified);
+    }
+
+    pub fn createWithCacheBytesForFormat(
+        allocator: std.mem.Allocator,
+        idx: *const ckpt.CheckpointIndex,
+        layer_base: []const u8,
+        max_workers_opt: ?usize,
+        cache_budget_bytes: u64,
+        declared: config.PleNgramQuantFormat,
+    ) PleDiskOpenError!*PleDiskTable {
+        var layout = (try mw.collectPleDiskLayoutForFormat(allocator, idx, layer_base, declared)) orelse return error.MissingPleTable;
         defer layout.deinit();
         const width = try rowWidthForFormat(layout.format, layout.row_bytes);
         const table_raw_bytes: u64 = layout.total_rows * layout.row_bytes;
         const capped_budget: u64 = @min(cache_budget_bytes, table_raw_bytes);
         var plan = PleRowCache.planForBytes(capped_budget, layout.total_rows, width);
         plan.head_dim = width;
-        return createWithPlan(allocator, idx, layer_base, max_workers_opt, plan);
+        return createWithPlanForFormat(allocator, idx, layer_base, max_workers_opt, plan, declared);
     }
 
     /// Single-owner constructor consuming the `PleRowCache.Plan` computed by `planOpen`
@@ -784,7 +848,41 @@ pub const PleDiskTable = struct {
         max_workers_opt: ?usize,
         plan: PleRowCache.Plan,
     ) PleDiskOpenError!*PleDiskTable {
-        var layout = (try mw.collectPleDiskLayout(allocator, idx, layer_base)) orelse return error.MissingPleTable;
+        return createWithPlanForFormat(allocator, idx, layer_base, max_workers_opt, plan, .unspecified);
+    }
+
+    pub fn createWithPlanForConfig(
+        allocator: std.mem.Allocator,
+        idx: *const ckpt.CheckpointIndex,
+        layer_base: []const u8,
+        max_workers_opt: ?usize,
+        plan: PleRowCache.Plan,
+        cfg: config.Config,
+    ) PleDiskOpenError!*PleDiskTable {
+        const layout = (try mw.collectPleDiskLayoutForConfig(allocator, idx, layer_base, cfg)) orelse return error.MissingPleTable;
+        return createFromLayoutWithPlan(allocator, idx, max_workers_opt, plan, layout);
+    }
+
+    pub fn createWithPlanForFormat(
+        allocator: std.mem.Allocator,
+        idx: *const ckpt.CheckpointIndex,
+        layer_base: []const u8,
+        max_workers_opt: ?usize,
+        plan: PleRowCache.Plan,
+        declared: config.PleNgramQuantFormat,
+    ) PleDiskOpenError!*PleDiskTable {
+        const layout = (try mw.collectPleDiskLayoutForFormat(allocator, idx, layer_base, declared)) orelse return error.MissingPleTable;
+        return createFromLayoutWithPlan(allocator, idx, max_workers_opt, plan, layout);
+    }
+
+    fn createFromLayoutWithPlan(
+        allocator: std.mem.Allocator,
+        idx: *const ckpt.CheckpointIndex,
+        max_workers_opt: ?usize,
+        plan: PleRowCache.Plan,
+        layout_in: mw.PleDiskLayout,
+    ) PleDiskOpenError!*PleDiskTable {
+        var layout = layout_in;
         defer layout.deinit();
 
         const layout_head_dim = try rowWidthForFormat(layout.format, layout.row_bytes);
@@ -946,7 +1044,7 @@ pub const PleDiskTable = struct {
         // Stack scratch handles up to 4096-byte raw rows (`head_dim <= 2048` BF16; Qwen4 uses 128 -> 256 B).
         var raw_w_buf: [4096]u8 = undefined;
         switch (self.format) {
-            .bf16, .hint4l_g16, .hint4xl_g16_m8 => {
+            .bf16, .hint4l_g16, .hint4xl_g16_m8, .hint4v2_s16d16 => {
                 const rb: usize = @intCast(self.row_bytes);
                 if (rb > raw_w_buf.len) return error.PleDiskReadFailed;
                 const off = sh.w_file_offset + local_row * self.row_bytes;

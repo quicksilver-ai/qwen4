@@ -72,27 +72,18 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
 
     for (pack_cases) |pc| {
         const is_h4l = pc.kind == .hint4l;
-        const cfg: qwen4.config.Config = .{
+        const cfg = qwen4.served_model.withServedSizes(.{
             .vocab_size = VOCAB_U32,
             .hidden_size = H_U32,
             .num_hidden_layers = 1,
-            .num_attention_heads = 16,
-            .num_key_value_heads = 2,
-            .head_dim = 256,
             .max_position_embeddings = 4096,
             .full_attention_interval = 4,
-            .rms_norm_eps = 1e-6,
-            .hc_count = 4,
-            .hc_lowrank = 256,
             .has_ple = false,
             .num_experts = E_U32,
             .num_experts_per_tok = TOPK,
-            .moe_intermediate_size = 512,
-            .shared_expert_intermediate_size = 512,
             .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
-            .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
             .hint8 = .{ .enabled = true, .is_hint4l_experts = is_h4l, .block_size = 256, .hadamard = 256 },
-        };
+        });
 
         // INT8 experts alone take 768 MiB (256 x (1024 x 2048 + 2048 x 512)); the rest is under 128 MiB.
         var w_arena = try ctx.createArena(1024 * 1024 * 1024);
@@ -196,10 +187,6 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
                 }
             }
         }
-        const r_ke = try w_arena.allocTensor(&.{ 2048, 256 }, .bfloat16);
-        for (0..256) |e| {
-            for (0..2048) |k| r_ke.hostSlice(u16).?[k * 256 + e] = r_ek.hostSlice(u16).?[e * 2048 + k];
-        }
         const r_q = try w_arena.allocTensor(&.{ 256, 2048 }, .int8);
         const r_s = try w_arena.allocTensor(&.{ 8, 256 }, .float32);
         const seg_bf = try Helpers.allocBf(&w_arena, 1, 2048, 0x2111, 0.05);
@@ -275,8 +262,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
         @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[0 .. 512 * 2048], sh_g.hint8.w_q.hostSlice(i8).?);
         @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[512 * 2048 ..], sh_u.hint8.w_q.hostSlice(i8).?);
         const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-            .router = .{ .bf16 = r_ke },
-            .router_ek = r_ek,
+            .router = .{ .bf16 = r_ek },
             .router_q = r_q,
             .router_s = r_s,
             .sg_rot_f32 = sg_rot,

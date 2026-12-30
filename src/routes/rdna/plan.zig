@@ -9,6 +9,7 @@
 const std = @import("std");
 const config = @import("../../config.zig");
 const kv_cache = @import("../../kv_cache.zig");
+const served_model = @import("../../shared/served_model.zig");
 const types = @import("../types.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = 512;
@@ -16,6 +17,17 @@ pub const MAX_PREFILL_CHUNK: u32 = 512;
 /// and outer MoE-grouped chunk size (`PF_MOE_C = 8192`).
 pub const WAVE15_TRUNK_CHUNK: u32 = 2048;
 pub const WAVE15_MOE_CHUNK: u32 = 8192;
+/// Supported per-chip RDNA prefill chunk ladders for `route.selectAutoPrefillChunk` (`prefill_chunk = 0`).
+pub const PREFILL_CHUNKS_GFX1151 = [_]u32{ 512, 2048, 4096, WAVE15_MOE_CHUNK };
+pub const PREFILL_CHUNKS_GFX1201 = [_]u32{ MAX_PREFILL_CHUNK };
+pub const PREFILL_CHUNKS = PREFILL_CHUNKS_GFX1201;
+
+pub fn prefillChunksForChip(chip: TargetChip) []const u32 {
+    return switch (chip) {
+        .gfx1151 => &PREFILL_CHUNKS_GFX1151,
+        .gfx1201 => &PREFILL_CHUNKS_GFX1201,
+    };
+}
 pub const MAX_DECODE_BATCH: u32 = 8;
 pub const QSA_POOL_STRIDE: u32 = 4;
 /// Maximum QSA sparse token budget supported by the compiled 33-chunk split-KV kernels
@@ -36,6 +48,8 @@ pub const Q8_0_BLOCK_ELEMS: u32 = 32;
 pub const Q8_0_BLOCK_BYTES: u32 = 34;
 pub const Q8_1_BLOCK_ELEMS: u32 = 32;
 pub const Q8_1_BLOCK_BYTES: u32 = 40;
+// The sizes of the prebuilt RDNA kernels: own numbers, never taken from `served_model`, whose numbers come from the Metal
+// kernels. `isSupportedGeometry` reads that table, so the block below stops the build if one of them differs.
 pub const SUPPORTED_HIDDEN_SIZE: u32 = 2048;
 pub const SUPPORTED_Q_HEADS: u32 = 16;
 pub const SUPPORTED_KV_HEADS: u32 = 2;
@@ -56,6 +70,33 @@ pub const SUPPORTED_PLE_NGRAM_SIZE: u32 = 3;
 pub const SUPPORTED_PLE_HEADS_PER_NGRAM: u32 = 8;
 pub const SUPPORTED_PLE_HEAD_DIM: u32 = 128;
 pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
+comptime {
+    for ([_][2]u32{
+        .{ SUPPORTED_HIDDEN_SIZE, served_model.HIDDEN },
+        .{ SUPPORTED_Q_HEADS, served_model.HEADS },
+        .{ SUPPORTED_KV_HEADS, served_model.KV_HEADS },
+        .{ SUPPORTED_HEAD_DIM, served_model.HEAD_DIM },
+        .{ SUPPORTED_HC_COUNT, served_model.HC_COUNT },
+        .{ SUPPORTED_HC_LOWRANK, served_model.HC_LOWRANK },
+        .{ SUPPORTED_MOE_EXPERTS, served_model.MAX_EXPERTS },
+        .{ SUPPORTED_MOE_TOPK, served_model.EXPERTS_PER_TOKEN },
+        .{ SUPPORTED_MOE_INTER, served_model.EXPERT_INNER },
+        .{ SUPPORTED_SHARED_INTER, served_model.EXPERT_INNER },
+        .{ SUPPORTED_ROTARY_DIMS, served_model.ROTARY_DIMS },
+        .{ SUPPORTED_QSA_HEADS, served_model.INDEX_HEADS },
+        .{ SUPPORTED_QSA_HEAD_DIM, served_model.INDEX_HEAD_DIM },
+        .{ SUPPORTED_QSA_BUDGET, served_model.INDEX_BUDGET },
+        .{ MAX_QSA_SPARSE_BUDGET, served_model.INDEX_BUDGET },
+        .{ SUPPORTED_QSA_COMPRESS_RATIO, served_model.INDEX_RATIO },
+        .{ SUPPORTED_PLE_CONV_KERNEL, served_model.PLE_CONV_WIDTH },
+        .{ SUPPORTED_PLE_NGRAM_SIZE, served_model.PLE_NGRAM_SIZE },
+        .{ @bitCast(SUPPORTED_RMS_EPS), @bitCast(served_model.NORM_EPS) },
+        .{ GDN_V_HEADS, served_model.GDN_VALUE_HEADS },
+        .{ GDN_HEAD_DIM, served_model.GDN_HEAD_DIM },
+        .{ GDN_CONV_CHANNELS, served_model.GDN_QKV_DIM },
+        .{ GDN_CONV_HISTORY, served_model.GDN_CONV_TAPS - 1 },
+    }) |pair| if (pair[0] != pair[1]) @compileError(std.fmt.comptimePrint("the RDNA kernels are built for {d}, served_model says {d}", .{ pair[0], pair[1] }));
+}
 /// Built-in RoPE base frequency inside Wave 1B `k_qsa_qk_rope_kv16` (`gfx1151`).
 pub const WAVE1_QK_ROPE_THETA: f32 = 10_000_000.0;
 /// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
@@ -90,36 +131,22 @@ fn alignUp(v: u64, a: u64) u64 {
 }
 
 /// Single-owner geometry predicate shared between `validateAndSummarize` and `gguf_weights`.
-/// Enforces every fixed dimension baked into the compiled RDNA assembly and portable kernels
-/// (including `hc_lowrank == 256`, `shared_expert_intermediate_size == 512`, `rotaryDims == 64`,
-/// `qsa.{n_heads=4, head_dim=128, budget=2048, compress_ratio=4}`, `rms_norm_eps == 1e-6`, and
-/// `ple_conv_kernel == 4` matching `qs_fusion_ple_conv_add_f32`'s 4-tap read).
+/// The values that the kernels serve are those of `served_model`; the RDNA kernels take exactly 256 experts.
 pub fn isSupportedGeometry(cfg: config.Config) bool {
-    const qsa_ok = (cfg.qsa.n_heads == 0 and cfg.qsa.budget == 0) or
-        (cfg.qsa.n_heads == SUPPORTED_QSA_HEADS and
-            cfg.qsa.head_dim == SUPPORTED_QSA_HEAD_DIM and
-            cfg.qsa.budget == SUPPORTED_QSA_BUDGET and
-            cfg.qsa.compress_ratio == SUPPORTED_QSA_COMPRESS_RATIO);
     return cfg.num_hidden_layers > 0 and
         cfg.vocab_size > 0 and
-        cfg.hidden_size == SUPPORTED_HIDDEN_SIZE and
-        cfg.num_attention_heads == SUPPORTED_Q_HEADS and
-        cfg.num_key_value_heads == SUPPORTED_KV_HEADS and
-        cfg.head_dim == SUPPORTED_HEAD_DIM and
-        cfg.rotaryDims() == SUPPORTED_ROTARY_DIMS and
-        cfg.hc_count == SUPPORTED_HC_COUNT and
-        cfg.hc_lowrank == SUPPORTED_HC_LOWRANK and
-        cfg.isMoe() and
+        served_model.firstUnserved(&cfg) == null and
         cfg.num_experts == SUPPORTED_MOE_EXPERTS and
-        cfg.num_experts_per_tok == SUPPORTED_MOE_TOPK and
-        cfg.moe_intermediate_size == SUPPORTED_MOE_INTER and
-        cfg.shared_expert_intermediate_size == SUPPORTED_SHARED_INTER and
-        qsa_ok and
-        std.math.isFinite(cfg.rms_norm_eps) and
-        @abs(cfg.rms_norm_eps - SUPPORTED_RMS_EPS) <= 1.0e-9 and
         std.math.isFinite(cfg.rope_theta) and
-        cfg.rope_theta > 0.0 and
-        (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
+        cfg.rope_theta > 0.0;
+}
+
+/// The value that makes `isSupportedGeometry` false, as text in `buf`. Empty if it is none of the served values.
+pub fn unsupportedValue(cfg: config.Config, buf: []u8) []const u8 {
+    if (cfg.num_experts != SUPPORTED_MOE_EXPERTS)
+        return std.fmt.bufPrint(buf, "num_experts is {d}, the AMD kernels serve {d}", .{ cfg.num_experts, SUPPORTED_MOE_EXPERTS }) catch "";
+    const value = served_model.firstUnserved(&cfg) orelse return "";
+    return std.fmt.bufPrint(buf, "{f}", .{value}) catch "";
 }
 
 /// Single-owner per-slot GPU state breakdown of `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`): F32 KV, QSA
@@ -608,25 +635,26 @@ pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.Lay
 }
 
 test "routes/rdna/plan (#108): sparse budget <= 2048 accepted, > 2048 refused before open" {
-    var cfg: config.Config = .{
+    var cfg = served_model.withServedSizes(.{
         .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
         .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .vocab_size = 248_320,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .full_attention_interval = 4,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = MAX_QSA_SPARSE_BUDGET, .compress_ratio = 4 },
-    };
+        .qsa = .{ .budget = MAX_QSA_SPARSE_BUDGET },
+    });
     try std.testing.expect(isSupportedGeometry(cfg));
     _ = try validateAndSummarize(cfg);
 
     cfg.qsa.budget = MAX_QSA_SPARSE_BUDGET + 1;
     try std.testing.expect(!isSupportedGeometry(cfg));
     try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg));
+}
+
+test "routes/rdna/plan: per-chip prefill chunk ladders keep gfx1151=8192 and gfx1201=512" {
+    try std.testing.expectEqual(@as(u32, 8192), maxPrefillChunkForChip(.gfx1151));
+    try std.testing.expectEqual(@as(u32, 512), maxPrefillChunkForChip(.gfx1201));
+    const g11 = prefillChunksForChip(.gfx1151);
+    try std.testing.expectEqual(@as(u32, 8192), g11[g11.len - 1]);
+    const g12 = prefillChunksForChip(.gfx1201);
+    try std.testing.expectEqual(@as(u32, 512), g12[g12.len - 1]);
 }

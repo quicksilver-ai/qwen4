@@ -147,6 +147,7 @@ test "fallback_guard: strict refuses real-model sites and ignores synthetic H < 
     defer setFallbackDebugModeForTest(prev);
 
     setFallbackDebugModeForTest(.strict);
+    // Not served configs: the guard reads only the hidden size.
     var small_cfg: config.Config = .{};
     small_cfg.hidden_size = 512;
     try guardSlowFallback(.linear_staging_dense, small_cfg, 0, 16, .hint8, "synthetic");

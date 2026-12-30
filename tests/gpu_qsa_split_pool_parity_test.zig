@@ -22,18 +22,11 @@ fn fillBf16(dst: []u16, seed: u64, scale: f32) void {
 
 test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K split QSA select, and rt_jit == 0" {
     const alloc = std.testing.allocator;
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = 512,
-        .hidden_size = 2048,
         .num_hidden_layers = 4, // L0=GDN, L1=GDN, L2=GDN+PLE, L3=Full-Attn+QSA
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = 4096,
         .full_attention_interval = 4,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 2,
         .ple_conv_kernel = 4,
@@ -45,22 +38,12 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
             .split_parts = 1,
             .seed = 10007,
         },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{
-            .n_heads = 4,
-            .head_dim = 128,
-            .budget = 2048,
-            .compress_ratio = 4,
-        },
         .hint8 = .{
             .is_hint4l_experts = true,
             .block_size = 256,
             .hadamard = 256,
         },
-    };
+    });
     const ctx_win: u32 = 4096;
     const chunk: u32 = 4096;
 
@@ -251,15 +234,7 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
     Helpers.fillF32(dn_s, 0.002);
     Helpers.fillF32(dn_s_enb, 0.002);
 
-    const r_ke = try Helpers.allocBf(&w_arena, 2048, 256, 0xD010, 0.05);
-    const r_ek = try w_arena.allocTensor(&.{ 256, 2048 }, .bfloat16);
-    {
-        const s = r_ke.bf16.hostSlice(u16).?;
-        const d = r_ek.hostSlice(u16).?;
-        for (0..2048) |k| {
-            for (0..256) |e| d[e * 2048 + k] = s[k * 256 + e];
-        }
-    }
+    const router = try Helpers.allocBf(&w_arena, 256, 2048, 0xD010, 0.05);
     const r_q = try w_arena.allocTensor(&.{ 256, 2048 }, .int8);
     const r_s = try w_arena.allocTensor(&.{ 8, 256 }, .float32);
     const seg_bf = try Helpers.allocBf(&w_arena, 1, 2048, 0xD011, 0.05);
@@ -268,7 +243,7 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = r_ek, .q = r_q, .s = r_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = router.bf16, .q = r_q, .s = r_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{
             .x = seg_bf.bf16,
             .x_rot = try qs.Tensor.initContiguous(sg_rot.mtlBuf(), sg_rot.byteOffset(), sg_rot.hostPtr(), &.{ 1, 2048 }, .float32),
@@ -282,8 +257,7 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
     @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[0 .. 512 * 2048], sh_g.hint8.w_q.hostSlice(i8).?);
     @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[512 * 2048 ..], sh_u.hint8.w_q.hostSlice(i8).?);
     const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-        .router = r_ke,
-        .router_ek = r_ek,
+        .router = router,
         .router_q = r_q,
         .router_s = r_s,
         .sg_rot_f32 = sg_rot,

@@ -13,6 +13,8 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 extern "c" fn geteuid() std.c.uid_t;
+extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+extern "c" fn usleep(usec: c_uint) c_int;
 
 const EMPTY_HEADER = "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
 
@@ -127,6 +129,61 @@ test "pack_fs: a name that is not one plain name is refused everywhere" {
     try testing.expectError(error.UnsafeShardName, loader.indexCheckpointDir(a, f.model_dir));
 }
 
+test "pack_fs: ple_ngram_table.repo requires a safe owner/repo id" {
+    for ([_][]const u8{ "OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4", "org/NGRAM-TABLE", "a.b_c-1/d.e_f-2" }) |ok_repo| {
+        const cfg_json = try std.fmt.allocPrint(a,
+            \\{{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+            \\"ple_ngram_table":{{"dir":"NGRAM-TABLE","repo":{f}}}}}
+        , .{std.json.fmt(ok_repo, .{})});
+        defer a.free(cfg_json);
+        const parsed = try qwen4.config.parseConfigJson(a, cfg_json);
+        try testing.expectEqualStrings(ok_repo, parsed.pleTableRepo().?);
+    }
+
+    for ([_][]const u8{ "", "null" }) |empty_case| {
+        const val = if (std.mem.eql(u8, empty_case, "null")) "null" else "\"\"";
+        const cfg_json = try std.fmt.allocPrint(a,
+            \\{{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+            \\"ple_ngram_table":{{"dir":"NGRAM-TABLE","repo":{s}}}}}
+        , .{val});
+        defer a.free(cfg_json);
+        const parsed = try qwen4.config.parseConfigJson(a, cfg_json);
+        try testing.expect(parsed.pleTableRepo() == null);
+    }
+
+    for ([_][]const u8{
+        "no-slash",
+        "/leading",
+        "trailing/",
+        "a/b/c",
+        "../secret",
+        "org/../secret",
+        "org/.",
+        "./repo",
+        "org/bad repo",
+        "org/bad\nrepo",
+        "org\\repo",
+        "org/bad;rm",
+    }) |bad_repo| {
+        const cfg_json = try std.fmt.allocPrint(a,
+            \\{{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+            \\"ple_ngram_table":{{"dir":"NGRAM-TABLE","repo":{f}}}}}
+        , .{std.json.fmt(bad_repo, .{})});
+        defer a.free(cfg_json);
+        var pr: qwen4.config.ParseRefusal = .{};
+        try testing.expectError(error.InvalidPleTableDir, qwen4.config.parseConfigJsonWithRefusal(a, cfg_json, &pr));
+        try testing.expect(std.mem.indexOf(u8, pr.slice(), "ple_ngram_table.repo") != null);
+    }
+
+    const non_str =
+        \\{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+        \\"ple_ngram_table":{"dir":"NGRAM-TABLE","repo":123}}
+    ;
+    var pr_non_str: qwen4.config.ParseRefusal = .{};
+    try testing.expectError(error.InvalidPleTableDir, qwen4.config.parseConfigJsonWithRefusal(a, non_str, &pr_non_str));
+    try testing.expect(std.mem.indexOf(u8, pr_non_str.slice(), "ple_ngram_table.repo") != null);
+}
+
 test "pack_fs: a shard may be a link, as in a Hugging Face snapshot" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -142,6 +199,69 @@ test "pack_fs: a shard may be a link, as in a Hugging Face snapshot" {
     try idx.readShard(rec.shard_index, rec.file_offset, &value);
     try testing.expectError(error.ShardReadFailed, idx.readShard(rec.shard_index, rec.file_offset + 1, &value));
     try testing.expectError(error.ShardOpenFailed, idx.readShard(1, 0, &value));
+}
+
+test "#344: a shard that was replaced or rewritten after it was indexed is refused" {
+    for ([_]enum { replaced, rewritten }{ .replaced, .rewritten }) |change| {
+        errdefer std.debug.print("{t}\n", .{change});
+        var f = try Fixture.init();
+        defer f.deinit();
+        try writeShard(f.tmp.dir, "model/model.safetensors");
+        var idx = try loader.indexCheckpointDir(a, f.model_dir);
+        defer idx.deinit();
+        const rec = idx.get("x").?;
+        var value: [4]u8 = undefined;
+        try idx.readShard(rec.shard_index, rec.file_offset, &value);
+        var open_before = try qwen4.metal_weights.ShardFileCache.init(a, &idx);
+        defer open_before.deinit();
+        try open_before.readExactAt(rec.shard_index, rec.file_offset, &value);
+
+        // The new file has the same header and size. The time tells them apart, so let the clock move.
+        _ = usleep(20_000);
+        switch (change) {
+            .replaced => {
+                try writeShard(f.tmp.dir, "model/download");
+                const old = try std.fs.path.joinZ(a, &.{ f.model_dir, "download" });
+                defer a.free(old);
+                const new = try std.fs.path.joinZ(a, &.{ f.model_dir, "model.safetensors" });
+                defer a.free(new);
+                try testing.expectEqual(@as(c_int, 0), rename(old.ptr, new.ptr));
+                // A file that is already open is still the indexed one.
+                try open_before.readExactAt(rec.shard_index, rec.file_offset, &value);
+                try open_before.finish();
+            },
+            .rewritten => {
+                try writeShard(f.tmp.dir, "model/model.safetensors");
+                try open_before.readExactAt(rec.shard_index, rec.file_offset, &value);
+                try testing.expectError(error.WeightFileChanged, open_before.finish());
+                // A read that fails names the change as its cause.
+                try testing.expectError(error.WeightFileChanged, open_before.readExactAt(rec.shard_index, rec.file_offset + 1, &value));
+            },
+        }
+        try testing.expectError(error.WeightFileChanged, idx.readShard(rec.shard_index, rec.file_offset, &value));
+        var open_after = try qwen4.metal_weights.ShardFileCache.init(a, &idx);
+        defer open_after.deinit();
+        try testing.expectError(error.WeightFileChanged, open_after.readExactAt(rec.shard_index, rec.file_offset, &value));
+        try testing.expectError(error.WeightFileChanged, qwen4.ple_storage.PleFileStore.open(a, &idx, &.{rec.shard_index}));
+    }
+}
+
+test "#344: every ShardFileCache in src is finished" {
+    var src = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walk(a);
+    defer walker.deinit();
+    var caches: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const source = try src.readFileAlloc(io, entry.path, a, .limited(16 * 1024 * 1024));
+        defer a.free(source);
+        errdefer std.debug.print("src/{s}\n", .{entry.path});
+        const made = std.mem.count(u8, source, "ShardFileCache.init(");
+        try testing.expectEqual(made, std.mem.count(u8, source, "try shard_cache.finish();") + std.mem.count(u8, source, "try cache.finish();"));
+        caches += made;
+    }
+    try testing.expect(caches > 0);
 }
 
 test "#44: a shard that is shorter than its header says is refused at index time" {
@@ -174,6 +294,7 @@ test "#45: an unreadable file is refused, not treated as missing" {
     if (geteuid() == 0) return error.SkipZigTest; // root reads everything
     var f = try Fixture.init();
     defer f.deinit();
+    // Not a served config: only the norm convention is read.
     const norm_cfg: qwen4.config.Config = .{ .norm_convention = .unknown };
 
     // Missing files are still "missing".
@@ -231,6 +352,7 @@ test "#45: a folder in place of an optional file is refused, not treated as miss
     }.run;
     const cases = [_]struct { name: []const u8, read: *const fn ([]const u8) anyerror!void, want: anyerror }{
         .{ .name = "tokenizer.json", .read = readMask, .want = error.TokenizerReadFailed },
+        .{ .name = "tiktoken.model", .read = readMask, .want = error.TokenizerReadFailed },
         .{ .name = "chat_template.jinja", .read = readMask, .want = error.ChatTemplateReadFailed },
         .{ .name = "tokenizer_config.json", .read = readMask, .want = error.TokenizerConfigReadFailed },
         .{ .name = "generation_config.json", .read = openEngine, .want = error.ConfigReadFailed },

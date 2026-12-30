@@ -27,7 +27,7 @@ const VOCAB = 1024;
 const CTX_WIN = 20480;
 const PLE_EMB = 1024;
 
-const Experts = enum { hint8, hint4l };
+const Experts = enum { hint8, hint4l, hint4v2 };
 
 fn fillBf16(t: qs.Tensor, r: std.Random, center: f32, amp: f32) void {
     for (t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
@@ -51,6 +51,12 @@ const Model = struct {
 
     fn i8Rand(self: Model, dims: []const i32) !qs.Tensor {
         const t = try self.a.allocTensor(dims, .int8);
+        self.r.bytes(t.hostSlice(u8).?);
+        return t;
+    }
+
+    fn u8Rand(self: Model, dims: []const i32) !qs.Tensor {
+        const t = try self.a.allocTensor(dims, .uint8);
         self.r.bytes(t.hostSlice(u8).?);
         return t;
     }
@@ -149,21 +155,19 @@ const Model = struct {
 
     fn moe(self: Model, ctx: *qs.Context, kind: Experts) !mw.MoeTensorBlock {
         const a = self.a;
-        const router = try self.bf16(&.{ 2048, 256 }, 0, 0.15);
-        const router_ek = try self.transposed(router);
+        const router = try self.bf16(&.{ 256, 2048 }, 0, 0.15);
         const sg = try self.bf16(&.{ 1, 2048 }, 0, 0.04);
         const router_q = try a.allocTensor(&.{ 256, 2048 }, .int8);
         const router_s = try a.allocTensor(&.{ 8, 256 }, .float32);
         const sg_rot = try a.allocTensor(&.{2048}, .float32);
         var s = try qwen4.routes.gpu_step.StepScope.begin(ctx, null);
         errdefer s.abort();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router_ek, .q = router_q, .s = router_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router, .q = router_q, .s = router_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = sg, .x_rot = try view(sg_rot, 0, &.{ 1, 2048 }, .float32) });
         _ = try s.commitAndWait();
         const gu = try self.h8(1024, 2048, 0.0006);
         return .{
             .router = .{ .bf16 = router },
-            .router_ek = router_ek,
             .router_q = router_q,
             .router_s = router_s,
             .sg_rot_f32 = sg_rot,
@@ -173,6 +177,17 @@ const Model = struct {
                     .gu_s = try self.f32Const(&.{ 256, 8, 1024 }, 0.0006),
                     .dn_w = try self.i8Rand(&.{ 256, 2048, 512 }),
                     .dn_s = try self.f32Const(&.{ 256, 2, 2048 }, 0.0006),
+                } },
+                .hint4v2 => .{ .hint_v2 = .{
+                    .format = .hint4v2_s16d16,
+                    .gu_w = try self.u8Rand(&.{ 256, 1024, 1024 }),
+                    .gu_m = try self.u8Rand(&.{ 256, 1024, 128 }),
+                    .gu_s = try self.f32Const(&.{ 256, 8, 1024 }, 0.0015),
+                    .gu_s_enb = try self.f32Const(&.{ 256, 1024, 8 }, 0.0015),
+                    .dn_w = try self.u8Rand(&.{ 256, 2048, 256 }),
+                    .dn_m = try self.u8Rand(&.{ 256, 2048, 32 }),
+                    .dn_s = try self.f32Const(&.{ 256, 2, 2048 }, 0.0015),
+                    .dn_s_enb = try self.f32Const(&.{ 256, 2048, 2 }, 0.0015),
                 } },
                 .hint4l => blk: {
                     const gu_w = try a.allocTensor(&.{ 256, 1024, 1024 }, .uint8);
@@ -430,31 +445,19 @@ const Parts = struct {
 };
 
 fn configFor(n_layers: usize, ple: bool) qwen4.config.Config {
-    return .{
+    return qwen4.served_model.withServedSizes(.{
         .vocab_size = VOCAB,
-        .hidden_size = 2048,
         .num_hidden_layers = @intCast(n_layers),
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = CTX_WIN,
         .full_attention_interval = 2, // layer 0 is GDN, layer 1 is full attention
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = ple,
         .ple_layer_idx = 0,
         .ple_conv_kernel = 4,
         .ple = .{ .ngram_size = 3, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .gdn_state_f32 = false,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         // The config reader sets this flag for the served HINT8 pack too.
         .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
 }
 
 fn pleTable(a: *qs.Arena, r: std.Random, nh: *const qwen4.ple_hash.NgramHash) !qs.Tensor {
@@ -797,6 +800,10 @@ test "step row invariance: verify step against plain decode, HINT4L experts" {
     try runAll(.hint4l);
 }
 
+test "step row invariance: verify step against plain decode, HINT4v2 experts" {
+    try runAll(.hint4v2);
+}
+
 // Edges of the serving rules (#208): the tests above start at a few token counts and use one tree. These start on both
 // sides of every limit at which a step changes its kernels, and compare every node of many trees.
 
@@ -1136,23 +1143,15 @@ const RING = 64;
 
 /// A DFlash2 draft model of one layer with random weights and a candidate selector, so that drafts branch.
 fn draftModel(m: Model, layers: *[1]df2.DFlash2LayerWeights) !df2.DFlash2Weights {
-    var cfg: df2.DFlash2Config = .{
-        .hidden_size = 2048,
+    var cfg = df2.withServedSizes(.{
         .vocab_size = VOCAB,
         .num_hidden_layers = 1,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
-        .intermediate_size = 6144,
         .sliding_window = RING,
         .block_size = 8,
         .mask_token_id = 0,
         .num_target_layers = 2,
-        .conv_kernel_size = 2,
-        .conv_group_size = 16,
-        .selector_rank = 256,
         .selector_top_k = 16,
-    };
+    });
     cfg.target_layer_ids = @splat(0);
     cfg.target_layer_ids[1] = 1;
     const norm = try m.bf16(&.{2048}, 1.0, 0.1);

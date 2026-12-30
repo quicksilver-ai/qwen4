@@ -995,12 +995,8 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
         @memcpy(plain_tail.hostSlice(u16).?[0 .. TAIL_LEN * 128], hist_tail.hostSlice(u16).?);
         const plain_scores = try arena.allocTensor(&.{ 1, 1, @intCast(NB_HIST + N_NEW) }, .float32);
         const plain_ids_all = try arena.allocTensor(&.{ @intCast(M), @intCast(TOPK_BLK) }, .int32);
-        const plain_offs = try arena.allocTensor(&.{@intCast(N_NEW)}, .int32);
-        plain_offs.hostSlice(i32).?[0] = @intCast(NB_HIST * RATIO);
-        plain_offs.hostSlice(i32).?[1] = @intCast((NB_HIST + 1) * RATIO);
 
-        var plain_cfg: qwen4.config.Config = .{};
-        plain_cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = RATIO };
+        const plain_cfg = qwen4.served_model.withServedSizes(.{ .qsa = .{ .compress_ratio = RATIO } });
         const sc_base = arena.offset;
 
         {
@@ -1038,20 +1034,11 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
             // 2. Sequential M=1 plain decode reference (`r = 0..7`).
             var nb_plain: u32 = NB_HIST;
             var tlen_plain: u32 = TAIL_LEN;
-            var off_idx: usize = 0;
             var sc = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&arena, sc_base);
             for (0..M) |ri| {
                 const kraw_adv = if (ri == 0) cand_kraw else try cand_kraw.advanceBytes(ri * 128 * 2);
                 var kraw_r = try qs.Tensor.initContiguous(kraw_adv.mtlBuf(), kraw_adv.byteOffset(), kraw_adv.hostPtr(), &.{ 1, 128 }, .bfloat16);
                 kraw_r.owner = kraw_adv.owner;
-                const will_blk = (tlen_plain + 1) >= RATIO;
-                const off_r: ?qs.Tensor = if (will_blk) blk_o: {
-                    const oa = if (off_idx == 0) plain_offs else try plain_offs.advanceBytes(off_idx * 4);
-                    var ov = try qs.Tensor.initContiguous(oa.mtlBuf(), oa.byteOffset(), oa.hostPtr(), &.{1}, .int32);
-                    ov.owner = oa.owner;
-                    off_idx += 1;
-                    break :blk_o ov;
-                } else null;
                 try qwen4.drafter_mtp.encodeQsaAppendRawKeys(
                     ctx.dev,
                     qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
@@ -1066,7 +1053,6 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                     1,
                     0,
                     plain_cfg,
-                    off_r,
                 );
                 enc.memoryBarrierBuffers();
 
@@ -1266,6 +1252,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
     try std.testing.expectEqual(@as(i32, 128), switch (mtp_w.idx_k.?) {
         .bf16 => |t| t.shape[0],
         .hint8 => |h8| h8.w_q.shape[0],
+        .hint_v2 => |h| h.w_q.shape[0],
         .q4_g64 => |q4| q4.w_q.shape[0],
         .affine => |af| af.w_q.shape[0],
     });
@@ -1310,7 +1297,6 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                 defer sc_arena.deinit();
                 const host: qwen4.drafter_mtp.MtpHostScratch = .{
                     .tok_ids = try sc_arena.allocTensor(&.{@intCast(toks.len)}, .int32),
-                    .qsa_offs = try sc_arena.allocTensor(&.{8}, .int32),
                 };
                 var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&sc_arena);
                 var cb = try ex.ctx.beginCommandBuffer(false);
@@ -1453,7 +1439,6 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                 try cm_arena.reset();
                 const cm_host: qwen4.drafter_mtp.MtpHostScratch = .{
                     .tok_ids = try cm_arena.allocTensor(&.{2}, .int32),
-                    .qsa_offs = try cm_arena.allocTensor(&.{2}, .int32),
                 };
                 var cm_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&cm_arena);
                 var cb = try exec.ctx.beginCommandBuffer(false);

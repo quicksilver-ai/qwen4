@@ -325,10 +325,9 @@ pub const Qwen4EngineRuntime = struct {
     fn openInSlot(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
         const alloc = std.heap.smp_allocator;
         const requested_conc = o.max_concurrent;
-        var open_eff = o.*;
-        open_eff.max_concurrent = 1;
         var minfo: vtable_mod.QsModelInfo = .{};
-        const mh = vtable_mod.vtable.open.?(&open_eff, &minfo, out_verdict) orelse return null;
+        const mh = vtable_mod.openForServe(o, &minfo, out_verdict) orelse return null;
+        const effective_conc: u32 = @max(minfo.max_concurrent, 1);
 
         var parsed_opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch {
             vtable_mod.vtable.close.?(mh);
@@ -419,7 +418,7 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         var startup_bytes = minfo.startup;
-        if (requested_conc > 1) {
+        if (effective_conc == 1 and requested_conc > 1) {
             var warn_buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
             const warn_msg = std.fmt.bufPrint(
                 &warn_buf,
@@ -437,7 +436,7 @@ pub const Qwen4EngineRuntime = struct {
             .caps = caps,
             .threading = .own_thread,
             .context_window = minfo.context_window,
-            .max_concurrent = 1,
+            .max_concurrent = effective_conc,
             .embedding_dims = minfo.embedding_dims,
             .name = minfo.name,
             .version = minfo.version,
@@ -3381,9 +3380,7 @@ fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 }
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
-    var open_eff = o.*;
-    open_eff.max_concurrent = 1;
-    return vtable_mod.vtable.load_bytes.?(&open_eff, bytes);
+    return vtable_mod.loadBytesForServe(o, bytes);
 }
 
 /// Test-only hook invoked inside a speculative round right after verify and right before
@@ -3654,7 +3651,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
 
     const chunk_opt = schema.find("prefill_chunk") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, chunk_opt.kind);
-    try std.testing.expectEqualStrings("512", chunk_opt.default_json);
+    try std.testing.expectEqualStrings("0", chunk_opt.default_json);
     try std.testing.expectEqual(@as(?i64, 0), chunk_opt.min_int);
     try std.testing.expectEqual(@as(?i64, std.math.maxInt(u32)), chunk_opt.max_int);
 
@@ -3684,6 +3681,13 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
     try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[1]);
 
+    const dw_opt = schema.find("drafter_window") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.integer, dw_opt.kind);
+    try std.testing.expectEqualStrings("0", dw_opt.default_json);
+    try std.testing.expectEqual(@as(?i64, 0), dw_opt.min_int);
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(u32)), dw_opt.max_int);
+    try std.testing.expectEqual(@as(usize, 0), dw_opt.applies_to.len);
+
     const dump_opt = schema.find("prompt_logits_dump") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
     try std.testing.expectEqualStrings("\"\"", dump_opt.default_json);
@@ -3712,7 +3716,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(@as(usize, 4), dp_opt.choices.len);
 
     // 3. Host-side validateOptionsJson agrees with direct open() refusal on unknown key, wrong type, invalid choice.
-    try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"prompt_logits_dump\":\"/tmp/kld.bin\",\"copy_trace\":true}", &diag);
+    try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"drafter_window\":512,\"prompt_logits_dump\":\"/tmp/kld.bin\",\"copy_trace\":true}", &diag);
     try std.testing.expectError(error.InvalidOptions, os.validateOptionsJson(alloc, &schema, "{\"bad_flag\":1}", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "bad_flag") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_chunk") != null);
@@ -3738,6 +3742,8 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
         .{ .json = "{\"ple_mode\":\"mmap\"}", .expect_key = "ple_mode", .expect_allowed = "resident" },
         .{ .json = "{\"ple_cache_mb\":-1}", .expect_key = "ple_cache_mb", .expect_allowed = "at least 0" },
         .{ .json = "{\"draft_model\":123}", .expect_key = "draft_model", .expect_allowed = "path string" },
+        .{ .json = "{\"drafter_window\":-1}", .expect_key = "drafter_window", .expect_allowed = "at least 0" },
+        .{ .json = "{\"drafter_window\":\"512\"}", .expect_key = "drafter_window", .expect_allowed = "at least 0" },
         .{ .json = "{\"prompt_logits_dump\":\"\"}", .expect_key = "prompt_logits_dump", .expect_allowed = "non-empty" },
         .{ .json = "{\"copy_trace\":\"true\"}", .expect_key = "copy_trace", .expect_allowed = "true or false" },
         .{ .json = "{\"prefill_chunk\":[[1]]}", .expect_key = "prefill_chunk", .expect_allowed = "at least 0" },
@@ -4534,6 +4540,10 @@ test "engine_entry: #33 submit validates context bounds, Caps.penalties, samplin
     try testing.expectEqual(Verdict.Code.unsupported, v_fp.code);
     const v_pp = rt.submit(5, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .presence_penalty = 0.2 } }, sink);
     try testing.expectEqual(Verdict.Code.unsupported, v_pp.code);
+    // The same for logit_bias: no request can bring back a token that the suppression mask blocks (#334).
+    const bias = [_]engine_abi.Bias{.{ .token = 5, .bias = 100.0 }};
+    const v_lb = rt.submit(13, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .temperature = 0.0, .logit_bias = Span(engine_abi.Bias).of(&bias) } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_lb.code);
 
     // 4. Invalid sampling parameters refused via sampling.validate().
     const v_neg_t = rt.submit(6, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .temperature = -0.5 } }, sink);
@@ -5547,4 +5557,86 @@ test "engine_entry: copy_trace format prints strictly numeric fields (no IDs or 
         Qwen4EngineRuntime.computeCopyTransitionMs(10_500_000, 15.2, null),
         1e-3,
     );
+}
+
+test "engine_entry: openInSlot uses single resolveRoute owner and clamps hint8 with stray basalt file and cuda text to max_concurrent=1" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    // HINT8 config containing extraneous "cuda_basalt" text alongside a stray .basalt file in
+    // model_dir: single-owner PackFormat + resolveRoute must stay on .hint8 with max_concurrent=1.
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","note":"cuda_basalt",
+        \\"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"hint4l_quant":{"expert_format":"hint8","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "stray.basalt", .data = "not-a-cuda-route" });
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn progress(_: *anyopaque, _: Progress, _: i64) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .progress = DummyHost.progress,
+        .wake = DummyHost.wake,
+    };
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 64,
+        .max_concurrent = 4,
+        .memory_budget = 0,
+        .settings_json = Str.of(""),
+        .options_json = Str.of("{\"route\":\"auto\"}"),
+        .host = &host,
+    };
+
+    var info: Info = undefined;
+    var verdict: Verdict = .{};
+    const rt = Qwen4EngineRuntime.openInSlot(&open_req, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer cClose(@ptrCast(rt));
+
+    try testing.expect(verdict.isOk());
+    try testing.expectEqual(@as(u32, 1), info.max_concurrent);
+    try testing.expect(!info.caps.batches);
+    const startup = std.mem.sliceTo(&info.startup, 0);
+    try testing.expect(std.mem.indexOf(u8, startup, "max_concurrent=4") != null);
+    try testing.expect(std.mem.indexOf(u8, startup, "1 request at a time") != null);
+
+    // load_bytes uses the same route owner and backend resolution: gets past route resolution
+    // and fails only because the temporary directory has no weight shards (not .unsupported).
+    var est_bytes: u64 = 0;
+    const lbv = cLoadBytes(&open_req, &est_bytes);
+    try testing.expectEqual(Verdict.Code.failed, lbv.code);
+    try testing.expect(std.mem.indexOf(u8, lbv.whySlice(), "no weights") != null);
+
+    // On a CUDA device without a CUDA-HINT row on trunk, BOTH openInSlot and cLoadBytes refuse
+    // through the same single-owner resolveRoute with .unsupported naming backend cuda.
+    const gpu_device = @import("shared/gpu_device.zig");
+    gpu_device.host_test_machine = .{ .gpu = .{ .backend = .cuda }, .macos = "27.2" };
+    defer gpu_device.host_test_machine = null;
+
+    var cuda_verdict: Verdict = .{};
+    try testing.expect(Qwen4EngineRuntime.openInSlot(&open_req, &info, &cuda_verdict) == null);
+    try testing.expectEqual(Verdict.Code.unsupported, cuda_verdict.code);
+    try testing.expect(std.mem.indexOf(u8, cuda_verdict.whySlice(), "backend cuda") != null);
+
+    const cuda_lbv = cLoadBytes(&open_req, &est_bytes);
+    try testing.expectEqual(Verdict.Code.unsupported, cuda_lbv.code);
+    try testing.expect(std.mem.indexOf(u8, cuda_lbv.whySlice(), "backend cuda") != null);
 }

@@ -240,15 +240,14 @@ const SynthBuilder = struct {
 
     fn moeHint4l(self: SynthBuilder, ctx: *qs.Context) !mw.MoeTensorBlock {
         const a = self.a;
-        const router = try self.bf16(&.{ 2048, 256 }, 0, 0.15);
-        const router_ek = try self.transposed(router);
+        const router = try self.bf16(&.{ 256, 2048 }, 0, 0.15);
         const sg = try self.bf16(&.{ 1, 2048 }, 0, 0.04);
         const router_q = try a.allocTensor(&.{ 256, 2048 }, .int8);
         const router_s = try a.allocTensor(&.{ 8, 256 }, .float32);
         const sg_rot = try a.allocTensor(&.{2048}, .float32);
         var s = try qwen4.routes.gpu_step.StepScope.begin(ctx, null);
         errdefer s.abort();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router_ek, .q = router_q, .s = router_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router, .q = router_q, .s = router_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = sg, .x_rot = try viewTensor(sg_rot, 0, &.{ 1, 2048 }, .float32) });
         _ = try s.commitAndWait();
 
@@ -263,7 +262,6 @@ const SynthBuilder = struct {
         const gu = try self.h8(1024, 2048, 0.0006);
         return .{
             .router = .{ .bf16 = router },
-            .router_ek = router_ek,
             .router_q = router_q,
             .router_s = router_s,
             .sg_rot_f32 = sg_rot,
@@ -310,7 +308,7 @@ fn buildSynthExecutorOpts(
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
 
-    var w_arena = try ctx.createArena(860 * 1024 * 1024);
+    var w_arena = try ctx.createArena(940 * 1024 * 1024);
     errdefer w_arena.deinit();
     var prng = std.Random.DefaultPrng.init(seed);
     const m: SynthBuilder = .{ .a = &w_arena, .r = prng.random() };
@@ -319,19 +317,12 @@ fn buildSynthExecutorOpts(
     const ple_emb_dim: u32 = if (has_ple) opts.ple_emb_dim else 0;
     const ple_conv_k: u32 = if (has_ple) opts.ple_conv_kernel else 0;
 
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = RESET_VOCAB,
-        .hidden_size = 2048,
         .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = RESET_CTX_WIN,
         .full_attention_interval = 4,
-        .rms_norm_eps = 1e-6,
         .ngram_eos = 0,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .ple = .{
             .ngram_size = 3,
             .heads_per_ngram = 4,
@@ -343,14 +334,9 @@ fn buildSynthExecutorOpts(
         .has_ple = has_ple,
         .ple_layer_idx = if (has_ple) 1 else null,
         .ple_conv_kernel = if (has_ple) opts.ple_conv_kernel else 4,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .gdn_state_f32 = false,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
 
     const embed = try m.bf16(&.{ RESET_VOCAB, 2048 }, 0, 0.25);
     const lm_head = try m.h8(RESET_VOCAB, 2048, 0.008);
@@ -417,21 +403,15 @@ fn buildSynthExecutorOpts(
         .gdn_k_scale_bf16 = k_scale,
     };
 
-    var df2_cfg: df2.DFlash2Config = .{
-        .hidden_size = 2048,
+    var df2_cfg = df2.withServedSizes(.{
         .vocab_size = RESET_VOCAB,
         .num_hidden_layers = 1,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
-        .intermediate_size = 256,
         .sliding_window = opts.df2_win,
         .block_size = 8,
         .mask_token_id = 0,
         .num_target_layers = 2,
-        .conv_kernel_size = 2,
-        .conv_group_size = 16,
-    };
+    });
+    const df2_inter: i32 = @intCast(df2_cfg.intermediate_size);
     df2_cfg.target_layer_ids = @splat(0);
     df2_cfg.target_layer_ids[0] = 0;
     df2_cfg.target_layer_ids[1] = 2;
@@ -450,8 +430,8 @@ fn buildSynthExecutorOpts(
         .q_norm = df2_qk_n,
         .k_norm = df2_qk_n,
         .attention_conv = .{ .base_kernel = df2_cbase, .kernel_projection = .{ .bf16 = df2_cproj } },
-        .gate_up_proj = .{ .bf16 = try m.bf16(&.{ 512, 2048 }, 0, 0.04) },
-        .mlp_down = .{ .bf16 = try m.bf16(&.{ 2048, 256 }, 0, 0.04) },
+        .gate_up_proj = .{ .bf16 = try m.bf16(&.{ 2 * df2_inter, 2048 }, 0, 0.04) },
+        .mlp_down = .{ .bf16 = try m.bf16(&.{ 2048, df2_inter }, 0, 0.04) },
         .mlp_conv = .{ .base_kernel = df2_cbase, .kernel_projection = .{ .bf16 = df2_cproj } },
     };
     const df2_w: df2.DFlash2Weights = .{

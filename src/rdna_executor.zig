@@ -32,6 +32,7 @@ const rdna_attn = @import("quickgroup_rdna_attn");
 const op_contract = qs.op_contract;
 
 const config = @import("config.zig");
+const served_model = @import("shared/served_model.zig");
 const route = @import("route.zig");
 const fallback_guard = @import("shared/fallback_guard.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
@@ -2441,6 +2442,17 @@ pub const RdnaExecutor = struct {
         return try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
     }
 
+    /// Probes the active AMD RDNA chip when ROCr HSA is available, falling back to `gfx1201` on hosts without an AMD GPU.
+    pub fn probeHostChip(allocator: Allocator) rdna_plan.TargetChip {
+        if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
+            var ctx = ctx_val;
+            defer ctx.deinit();
+            var arch_buf: [64]u8 = @splat(0);
+            if (RdnaArch.fromArchName(ctx.dev.archName(&arch_buf))) |a| return a.toTargetChip();
+        } else |_| {}
+        return .gfx1201;
+    }
+
     /// Single-owner load-time byte planner for `cLoadBytes` and `RdnaExecutor.init` (#69 P0-3 / B1).
     /// Probes the active AMD chip when ROCr HSA is available, and falls back to `gfx1201` on hosts without a GPU.
     pub fn planLoadBytes(
@@ -2454,11 +2466,54 @@ pub const RdnaExecutor = struct {
         draft_model_path: ?[]const u8,
         repack_dense_q4: bool,
     ) RdnaExecutorError!u64 {
+        return planLoadBytesWithDrafterWindow(
+            allocator,
+            model_dir,
+            cfg,
+            ple_ngram,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            draft_model_path,
+            null,
+            repack_dense_q4,
+        );
+    }
+
+    fn validateDrafterWindow(has_dflash2: bool, drafter_window: ?u32) RdnaExecutorError!void {
+        if (has_dflash2) {
+            _ = route.resolveDrafterWindowChecked(drafter_window, rdna_dflash2.DF_WINDOW, rdna_dflash2.DF_BLOCK_SIZE) catch {
+                var mbuf: [192]u8 = undefined;
+                setRefusal("{s}", .{route.formatDrafterWindowTooSmall(&mbuf, drafter_window.?, rdna_dflash2.DF_BLOCK_SIZE)});
+                return error.InvalidDrafterWindowValue;
+            };
+        } else if (drafter_window) |w| {
+            if (w != 0) {
+                setRefusal("qwen4[rdna]: drafter_window={d} applies to DFlash-2 drafters only (unsupported with MTP or no drafter)", .{w});
+                return error.InvalidDrafterWindowValue;
+            }
+        }
+    }
+
+    pub fn planLoadBytesWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_ngram: ?ple_hash.NgramHash,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        max_concurrent: u32,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        repack_dense_q4: bool,
+    ) RdnaExecutorError!u64 {
+        clearRefusal();
         _ = try rdna_plan.validateAndSummarize(cfg);
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         defer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
+        try validateDrafterWindow(df_path_opt != null, drafter_window);
         var probed_arch: RdnaArch = .gfx1201;
         var page: u64 = std.heap.pageSize();
         if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
@@ -2486,9 +2541,45 @@ pub const RdnaExecutor = struct {
         repack_dense_q4_opt: bool,
         suppress_mask: ?[]const bool,
     ) RdnaExecutorError!RdnaExecutor {
+        return initWithDrafterWindow(
+            allocator,
+            model_dir,
+            cfg,
+            ple_ngram,
+            active_route,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            memory_budget_bytes,
+            draft_model_path,
+            null,
+            repack_dense_q4_opt,
+            suppress_mask,
+        );
+    }
+
+    pub fn initWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_ngram: ?ple_hash.NgramHash,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        repack_dense_q4_opt: bool,
+        suppress_mask: ?[]const bool,
+    ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
-        _ = try rdna_plan.validateAndSummarize(cfg);
+        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
+            return err;
+        };
 
         var open_err: gpu_device.Refusal = .{};
         var ctx = gpu_device.openRdnaContextDetailed(allocator, &open_err) catch |err| {
@@ -2512,6 +2603,7 @@ pub const RdnaExecutor = struct {
         errdefer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
+        try validateDrafterWindow(df_path_opt != null, drafter_window);
         const sizing = try computeLoadSizingForArch(try ctx.dev.pageSize(), arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null, repack_dense_q4);
         const resolved_chunk = sizing.resolved_chunk;
         const conc = sizing.conc;
@@ -2761,7 +2853,7 @@ pub const RdnaExecutor = struct {
                 .in_proj = try effType(arch, repack_dense_q4, &idx, &name_buf, "blk.{d}.{s}", .{ l, if (is_full) "attn_q.weight" else "attn_qkv_gate.weight" }),
                 .out_proj = try effType(arch, repack_dense_q4, &idx, &name_buf, "blk.{d}.{s}", .{ l, if (is_full) "attn_output.weight" else "ssm_out.weight" }),
                 .gdn_ba = if (is_full) .q8_0 else try reqType.get(&idx, &name_buf, "blk.{d}.ssm_beta_alpha.weight", .{l}),
-                .indexer = reqType.opt(&idx, &name_buf, "blk.{d}.indexer.q_proj.weight", .{l}, .bf16),
+                .indexer = if (is_full) try reqType.get(&idx, &name_buf, "blk.{d}.indexer.q_proj.weight", .{l}) else .bf16,
                 .ple = reqType.opt(&idx, &name_buf, "blk.{d}.ple_key.weight", .{l}, .bf16),
                 .router = if (raw_router_t == .f32) .bf16 else raw_router_t,
                 .moe_gu = if (cfg.isMoe()) try reqType.get(&idx, &name_buf, "blk.{d}.ffn_gate_exps.weight", .{l}) else .q4_k,
@@ -2795,7 +2887,7 @@ pub const RdnaExecutor = struct {
         var dflash2_state: ?rdna_dflash2.RdnaDFlash2State = null;
         errdefer if (dflash2_state) |*df| df.deinit();
         if (df_path_opt) |df_path| {
-            dflash2_state = try rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx);
+            dflash2_state = try rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx, drafter_window);
         }
 
         // Every arena exists now. The model must not hold other memory than `load_bytes` promised.
@@ -3771,12 +3863,14 @@ pub const RdnaExecutor = struct {
 
         self.slots[slot].pos = pos_offset + c;
         self.slots[slot].active = true;
-        if (!is_verify and self.dflash2 != null and self.slots[slot].df_tap_enabled) {
-            const sl_df = &self.slots[slot];
-            if (sl_df.df_ring_end < pos_offset) sl_df.df_ring_begin = pos_offset;
-            sl_df.df_ring_end = pos_offset + c;
-            const min_begin = sl_df.df_ring_end -| rdna_dflash2.DF_WINDOW;
-            if (sl_df.df_ring_begin < min_begin) sl_df.df_ring_begin = min_begin;
+        if (!is_verify and self.slots[slot].df_tap_enabled) {
+            if (self.dflash2) |*df| {
+                const sl_df = &self.slots[slot];
+                if (sl_df.df_ring_end < pos_offset) sl_df.df_ring_begin = pos_offset;
+                sl_df.df_ring_end = pos_offset + c;
+                const min_begin = sl_df.df_ring_end -| df.config.sliding_window;
+                if (sl_df.df_ring_begin < min_begin) sl_df.df_ring_begin = min_begin;
+            }
         }
         if (!is_verify and self.mtp != null and self.slots[slot].mtp_observe_enabled) {
             self.slots[slot].mtp_h_valid = true;
@@ -4359,9 +4453,9 @@ pub const RdnaExecutor = struct {
         sl.active = true;
         sl.ple_prev_tokens = sl.ple_verify_prev[k];
         sl.verify_len = 0;
-        if (self.dflash2 != null) {
+        if (self.dflash2) |df| {
             sl.df_ring_end = sl.pos;
-            const min_begin = sl.df_ring_end -| rdna_dflash2.DF_WINDOW;
+            const min_begin = sl.df_ring_end -| df.config.sliding_window;
             if (sl.df_ring_begin < min_begin) sl.df_ring_begin = min_begin;
         }
         if (self.mtp != null and sl.pos > 0) {
@@ -7435,55 +7529,54 @@ pub fn encodeChunkedForwardWith(
             // B3. QSA Indexer GEMM (grid 160 `E1`, interleaved y1 = iqk_off + 2048 `E6`) + iprep + pool + score + top-512
             const ik_off: usize = @intCast(sl.qsa_ik_base_offset + @as(u64, lb.sub_idx) * one_qsa_ik);
             const ip_off: usize = @intCast(sl.qsa_idx_base_offset + @as(u64, lb.sub_idx) * one_qsa_ip);
-            if (resolveLayerWOpt(lb, lb.weights.indexer_q, dctx, "blk.{d}.indexer.q_proj.weight", .{l})) |idx_q_w| {
+            const idx_q_w = try resolveLayerW(lb, lb.weights.indexer_q, dctx, "blk.{d}.indexer.q_proj.weight", .{l});
+            {
+                var enc = try sink.begin();
+                try enc.setBuf(.scratch, @intCast(mp.scratch_cur_off), 0);
+                try enc.setVal(u32, &c, 1);
+                try enc.setWeight(idx_q_w, 2);
+                try enc.setBuf(.scratch, @intCast(idx_offs.q_off), 3);
+                try enc.setWeight(try resolveLayerW(lb, lb.weights.indexer_k, dctx, "blk.{d}.indexer.k_proj.weight", .{l}), 4);
+                try enc.setBuf(.scratch, @intCast(idx_offs.k_off), 5);
+                try enc.launchId(lb.pf_indexer_id, PrefillLaunchSpec.indexer_grid, PrefillLaunchSpec.gemm_wg);
+            }
+            const nv_max = try encodeQsaIndexPrepAndPoolWith(
+                dctx.arch,
+                sink,
+                @intCast(mp.scratch_qsa_iqk_off),
+                @intCast(mp.scratch_qsa_iq_off),
+                ik_off,
+                ip_off,
+                try resolveLayerW(lb, lb.weights.indexer_q_norm, dctx, "blk.{d}.indexer.q_norm.weight", .{l}),
+                try resolveLayerW(lb, lb.weights.indexer_k_norm, dctx, "blk.{d}.indexer.k_norm.weight", .{l}),
+                pos_offset,
+                c,
+                dctx.cfg.rope_theta,
+                dctx.cfg.rms_norm_eps,
+                false,
+            );
+            if (nv_max > QSA_KEEP_BLOCKS) {
                 {
                     var enc = try sink.begin();
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_cur_off), 0);
-                    try enc.setVal(u32, &c, 1);
-                    try enc.setWeight(idx_q_w, 2);
-                    try enc.setBuf(.scratch, @intCast(idx_offs.q_off), 3);
-                    try enc.setWeight(try resolveLayerW(lb, lb.weights.indexer_k, dctx, "blk.{d}.indexer.k_proj.weight", .{l}), 4);
-                    try enc.setBuf(.scratch, @intCast(idx_offs.k_off), 5);
-                    try enc.launchId(lb.pf_indexer_id, PrefillLaunchSpec.indexer_grid, PrefillLaunchSpec.gemm_wg);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iq_off), 0);
+                    try enc.setBuf(.state, ip_off, 1);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_scores_off), 2);
+                    try enc.setVal(u32, &pos_offset, 3);
+                    try enc.setVal(u32, &c, 4);
+                    try enc.setVal(u32, &score_stride, 5);
+                    try enc.setVal(u32, &nv_max, 6);
+                    const score_grid = rdna_attn.qsaScoreGridX(dctx.arch == .gfx1151, c, nv_max) catch return error.InvalidShape;
+                    try enc.launchId(.k_qsa_score, score_grid, 128);
                 }
-                const nv_max = try encodeQsaIndexPrepAndPoolWith(
-                    dctx.arch,
-                    sink,
-                    @intCast(mp.scratch_qsa_iqk_off),
-                    @intCast(mp.scratch_qsa_iq_off),
-                    ik_off,
-                    ip_off,
-                    try resolveLayerW(lb, lb.weights.indexer_q_norm, dctx, "blk.{d}.indexer.q_norm.weight", .{l}),
-                    try resolveLayerW(lb, lb.weights.indexer_k_norm, dctx, "blk.{d}.indexer.k_norm.weight", .{l}),
-                    pos_offset,
-                    c,
-                    dctx.cfg.rope_theta,
-                    dctx.cfg.rms_norm_eps,
-                    false,
-                );
-                if (nv_max > QSA_KEEP_BLOCKS) {
-                    {
-                        const score_grid_x = rdna_attn.qsaScoreGridX(dctx.arch.usesWave1Prefill(), c, nv_max) catch return error.InvalidShape;
-                        var enc = try sink.begin();
-                        try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iq_off), 0);
-                        try enc.setBuf(.state, ip_off, 1);
-                        try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_scores_off), 2);
-                        try enc.setVal(u32, &pos_offset, 3);
-                        try enc.setVal(u32, &c, 4);
-                        try enc.setVal(u32, &score_stride, 5);
-                        try enc.setVal(u32, &nv_max, 6);
-                        try enc.launchId(.k_qsa_score, score_grid_x, 128);
-                    }
-                    {
-                        var enc = try sink.begin();
-                        try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_scores_off), 0);
-                        try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_topk_off), 1);
-                        try enc.setVal(u32, &pos_offset, 2);
-                        try enc.setVal(u32, &c, 3);
-                        try enc.setVal(u32, &score_stride, 4);
-                        try enc.setVal(u32, &nv_max, 5);
-                        try enc.launchId(.k_qsa_topk, c, 1024);
-                    }
+                {
+                    var enc = try sink.begin();
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_scores_off), 0);
+                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_topk_off), 1);
+                    try enc.setVal(u32, &pos_offset, 2);
+                    try enc.setVal(u32, &c, 3);
+                    try enc.setVal(u32, &score_stride, 4);
+                    try enc.setVal(u32, &nv_max, 5);
+                    try enc.launchId(.k_qsa_topk, c, 1024);
                 }
             }
 
@@ -8092,18 +8185,15 @@ fn encodeFastB8StepWith(
             );
 
             // Batched QSA Indexer Q/K BF16 GEMVs (`E9`, `X3`) -> interleaved `[b][640]`, concurrent with Q/K/V
-            const idx_q_opt = resolveLayerWOpt(lb, lb.weights.indexer_q, dctx, "blk.{d}.indexer.q_proj.weight", .{l});
-            const has_indexer = idx_q_opt != null;
-            if (idx_q_opt) |idx_q_w| {
-                try encodeBf16GemvWith(dctx.arch, sink, lb.dec_indexer_id, idx_offs.q_off, idx_q_w, mp.scratch_cur_off, b, 512, h, INDEXER_ROW_ELEMS, h, true);
-                try encodeBf16GemvWith(dctx.arch, sink, lb.dec_indexer_id, idx_offs.k_off, try resolveLayerW(lb, lb.weights.indexer_k, dctx, "blk.{d}.indexer.k_proj.weight", .{l}), mp.scratch_cur_off, b, 128, h, INDEXER_ROW_ELEMS, h, true);
-            }
+            const idx_q_w = try resolveLayerW(lb, lb.weights.indexer_q, dctx, "blk.{d}.indexer.q_proj.weight", .{l});
+            try encodeBf16GemvWith(dctx.arch, sink, lb.dec_indexer_id, idx_offs.q_off, idx_q_w, mp.scratch_cur_off, b, 512, h, INDEXER_ROW_ELEMS, h, true);
+            try encodeBf16GemvWith(dctx.arch, sink, lb.dec_indexer_id, idx_offs.k_off, try resolveLayerW(lb, lb.weights.indexer_k, dctx, "blk.{d}.indexer.k_proj.weight", .{l}), mp.scratch_cur_off, b, 128, h, INDEXER_ROW_ELEMS, h, true);
 
             // Per-slot isolated stateful QSA RoPE/KV, indexer iprep/pool/score/topk, attn & combine (`E8`, `E9`)
             const qn_w = try resolveLayerW(lb, lb.weights.attn_q_norm, dctx, "blk.{d}.attn_q_norm.weight", .{l});
             const kn_w = try resolveLayerW(lb, lb.weights.attn_k_norm, dctx, "blk.{d}.attn_k_norm.weight", .{l});
-            const iqn_w: ?TensorRegion = if (has_indexer) try resolveLayerW(lb, lb.weights.indexer_q_norm, dctx, "blk.{d}.indexer.q_norm.weight", .{l}) else null;
-            const ikn_w: ?TensorRegion = if (has_indexer) try resolveLayerW(lb, lb.weights.indexer_k_norm, dctx, "blk.{d}.indexer.k_norm.weight", .{l}) else null;
+            const iqn_w = try resolveLayerW(lb, lb.weights.indexer_q_norm, dctx, "blk.{d}.indexer.q_norm.weight", .{l});
+            const ikn_w = try resolveLayerW(lb, lb.weights.indexer_k_norm, dctx, "blk.{d}.indexer.k_norm.weight", .{l});
             const scale: f32 = QSA_ATTN_SCALE;
 
             if (is_verify) {
@@ -8128,7 +8218,7 @@ fn encodeFastB8StepWith(
                     try enc.setVal(u32, &b, 10);
                     try enc.launchId(.k_qsa_qk_rope_kv16, b * 18, rdna_contracts.kernelWgX(.k_qsa_qk_rope_kv16));
                 }
-                if (has_indexer) {
+                {
                     const ik_off: usize = @intCast(sl.qsa_ik_base_offset + @as(u64, lb.sub_idx) * one_qsa_ik);
                     const ip_off: usize = @intCast(sl.qsa_idx_base_offset + @as(u64, lb.sub_idx) * one_qsa_ip);
                     const nv_max = try encodeQsaIndexPrepAndPoolWith(
@@ -8138,8 +8228,8 @@ fn encodeFastB8StepWith(
                         @intCast(mp.scratch_qsa_iq_off),
                         ik_off,
                         ip_off,
-                        iqn_w.?,
-                        ikn_w.?,
+                        iqn_w,
+                        ikn_w,
                         pos0,
                         b,
                         dctx.cfg.rope_theta,
@@ -8226,52 +8316,50 @@ fn encodeFastB8StepWith(
                     try enc.launchId(.k_qsa_qk_rope_kv16, 18, rdna_contracts.kernelWgX(.k_qsa_qk_rope_kv16));
                 }
 
-                if (has_indexer) {
-                    const ik_off: usize = @intCast(sl.qsa_ik_base_offset + @as(u64, lb.sub_idx) * one_qsa_ik);
-                    const ip_off: usize = @intCast(sl.qsa_idx_base_offset + @as(u64, lb.sub_idx) * one_qsa_ip);
-                    const iqk_row_off: usize = @intCast(mp.scratch_qsa_iqk_off + @as(u64, si) * idx_offs.row_bytes);
-                    const iq_row_off: usize = @intCast(mp.scratch_qsa_iq_off + @as(u64, si) * 512 * @sizeOf(f32));
-                    const sc_row_off: usize = @intCast(mp.scratch_qsa_scores_off + @as(u64, si) * score_stride * @sizeOf(f32));
+                const ik_off: usize = @intCast(sl.qsa_ik_base_offset + @as(u64, lb.sub_idx) * one_qsa_ik);
+                const ip_off: usize = @intCast(sl.qsa_idx_base_offset + @as(u64, lb.sub_idx) * one_qsa_ip);
+                const iqk_row_off: usize = @intCast(mp.scratch_qsa_iqk_off + @as(u64, si) * idx_offs.row_bytes);
+                const iq_row_off: usize = @intCast(mp.scratch_qsa_iq_off + @as(u64, si) * 512 * @sizeOf(f32));
+                const sc_row_off: usize = @intCast(mp.scratch_qsa_scores_off + @as(u64, si) * score_stride * @sizeOf(f32));
 
-                    // Disjoint inputs/outputs from `qs_fusion_qsa_qk_rope_f32` (both wait on the GEMV barrier above).
-                    const nv_max = try encodeQsaIndexPrepAndPoolWith(
-                        dctx.arch,
-                        sink,
-                        iqk_row_off,
-                        iq_row_off,
-                        ik_off,
-                        ip_off,
-                        iqn_w.?,
-                        ikn_w.?,
-                        tok_pos,
-                        1,
-                        dctx.cfg.rope_theta,
-                        dctx.cfg.rms_norm_eps,
-                        true,
-                    );
-                    if (nv_max > QSA_KEEP_BLOCKS) {
-                        {
-                            const sc_grid = rdna_attn.qsaScoreGridX(dctx.arch.usesWave1Prefill(), one_tok, nv_max) catch return error.InvalidShape;
-                            var enc = try sink.begin();
-                            try enc.setBuf(.scratch, iq_row_off, 0);
-                            try enc.setBuf(.state, ip_off, 1);
-                            try enc.setBuf(.scratch, sc_row_off, 2);
-                            try enc.setVal(u32, &tok_pos, 3);
-                            try enc.setVal(u32, &one_tok, 4);
-                            try enc.setVal(u32, &score_stride, 5);
-                            try enc.setVal(u32, &nv_max, 6);
-                            try enc.launchId(.k_qsa_score, sc_grid, 128);
-                        }
-                        {
-                            var enc = try sink.begin();
-                            try enc.setBuf(.scratch, sc_row_off, 0);
-                            try enc.setBuf(.scratch, topk_row_off, 1);
-                            try enc.setVal(u32, &tok_pos, 2);
-                            try enc.setVal(u32, &one_tok, 3);
-                            try enc.setVal(u32, &score_stride, 4);
-                            try enc.setVal(u32, &nv_max, 5);
-                            try enc.launchId(.k_qsa_topk, 1, 1024);
-                        }
+                // Disjoint inputs/outputs from `qs_fusion_qsa_qk_rope_f32` (both wait on the GEMV barrier above).
+                const nv_max = try encodeQsaIndexPrepAndPoolWith(
+                    dctx.arch,
+                    sink,
+                    iqk_row_off,
+                    iq_row_off,
+                    ik_off,
+                    ip_off,
+                    iqn_w,
+                    ikn_w,
+                    tok_pos,
+                    1,
+                    dctx.cfg.rope_theta,
+                    dctx.cfg.rms_norm_eps,
+                    true,
+                );
+                if (nv_max > QSA_KEEP_BLOCKS) {
+                    {
+                        var enc = try sink.begin();
+                        try enc.setBuf(.scratch, iq_row_off, 0);
+                        try enc.setBuf(.state, ip_off, 1);
+                        try enc.setBuf(.scratch, sc_row_off, 2);
+                        try enc.setVal(u32, &tok_pos, 3);
+                        try enc.setVal(u32, &one_tok, 4);
+                        try enc.setVal(u32, &score_stride, 5);
+                        try enc.setVal(u32, &nv_max, 6);
+                        const score_grid = rdna_attn.qsaScoreGridX(dctx.arch == .gfx1151, 1, nv_max) catch return error.InvalidShape;
+                        try enc.launchId(.k_qsa_score, score_grid, 128);
+                    }
+                    {
+                        var enc = try sink.begin();
+                        try enc.setBuf(.scratch, sc_row_off, 0);
+                        try enc.setBuf(.scratch, topk_row_off, 1);
+                        try enc.setVal(u32, &tok_pos, 2);
+                        try enc.setVal(u32, &one_tok, 3);
+                        try enc.setVal(u32, &score_stride, 4);
+                        try enc.setVal(u32, &nv_max, 5);
+                        try enc.launchId(.k_qsa_topk, 1, 1024);
                     }
                 }
 
@@ -9009,21 +9097,13 @@ fn buildSyntheticDispatchFixture(
         };
     }
 } {
-    const cfg: config.Config = .{
+    const cfg = served_model.withServedSizes(.{
         .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
         .num_hidden_layers = 2,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .vocab_size = 248_320,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .full_attention_interval = 2, // l=0 GDN, l=1 Full-Attn QSA + PLE
         .has_ple = true,
-    };
+    });
     const mp = computeRdnaMemoryPlanForArch(arch, cfg, 4096, 512, n_slots);
 
     var idx: gguf.GgufIndex = .{
@@ -9130,20 +9210,7 @@ fn buildSyntheticDispatchFixture(
 }
 
 test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X1-X3 contracts" {
-    const cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .vocab_size = 248_320,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .full_attention_interval = 4,
-    };
+    const cfg = served_model.withServedSizes(.{ .pack_format = .rdna_gguf, .num_hidden_layers = 40, .vocab_size = 248_320 });
 
     try std.testing.expectEqual(@as(usize, 78), REQUIRED_HSACO_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 59), WAVE1_GFX1151_HSACO_KERNELS.len);
@@ -10293,19 +10360,8 @@ test "rdna_executor (#111 B3/B4/B5/P1-7): GPU zero/restore, env ignored, sizing 
     try std.testing.expectEqualStrings("/srv/df2", opt_path);
 
     // 2. B4 red-first: planLoadBytes invokes rdna_plan.validateAndSummarize (refuses invalid geometry before IO).
-    const bad_cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
-        .hidden_size = 4096, // invalid for fixed 2048 RDNA kernels
-        .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .vocab_size = 1024,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-    };
+    var bad_cfg = served_model.withServedSizes(.{ .pack_format = .rdna_gguf, .num_hidden_layers = 4, .vocab_size = 1024 });
+    bad_cfg.hidden_size = 4096; // invalid for fixed 2048 RDNA kernels
     try std.testing.expectError(
         error.InvalidLayerGeometry,
         RdnaExecutor.planLoadBytes(a, "/nonexistent-must-fail-on-validate", bad_cfg, null, 1024, 512, 1, null, false),
@@ -10429,20 +10485,7 @@ test "rdna_executor (#69): embStageBufElems >= MAX_DECODE_BATCH and stateArenaBy
     try std.testing.expectEqual(@as(usize, 8 * 2048), embStageBufElems(4, 2048));
     try std.testing.expectEqual(@as(usize, 512 * 2048), embStageBufElems(512, 2048));
 
-    const cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
-        .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .vocab_size = 1024,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .full_attention_interval = 4,
-    };
+    const cfg = served_model.withServedSizes(.{ .pack_format = .rdna_gguf, .num_hidden_layers = 4, .vocab_size = 1024 });
     const mp = computeRdnaMemoryPlan(cfg, 4096, 512, 2);
     try std.testing.expectEqual(mp.per_slot_total_bytes * 2 + STATE_ZERO_ROW_BYTES, mp.stateArenaBytes(2));
     try std.testing.expectEqual(mp.per_slot_total_bytes * 2, mp.stateZeroRowOffset(2));

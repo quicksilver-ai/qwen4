@@ -36,6 +36,35 @@ fn fillHead(bytes: []u8) void {
     }
 }
 
+/// Packed-trunk HINTv2 equivalent of `fillHead`: each 256-block repeats plane 0 across all `bits`
+/// planes so every entry is two-level (`0` or `(1<<bits)-1`, exact under Q2), and live rows come in
+/// bitwise-inverted opposite-sign pairs `(t, t + VOCAB/2)` with identical `mscales`.
+fn fillHeadHintV2Weight(bytes: []u8, row_bytes: usize) void {
+    const blocks_per_row: usize = 2048 / 256;
+    const block_bytes: usize = row_bytes / blocks_per_row;
+    const planes: usize = block_bytes / 32;
+    for (0..VOCAB) |t| {
+        const row = bytes[t * row_bytes ..][0..row_bytes];
+        for (0..blocks_per_row) |b| {
+            const blk = row[b * block_bytes ..][0..block_bytes];
+            for (1..planes) |p| {
+                @memcpy(blk[p * 32 ..][0..32], blk[0..32]);
+            }
+        }
+    }
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        for (bytes[t * row_bytes ..][0..row_bytes], bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes]) |x, *y| y.* = ~x;
+    }
+}
+
+fn fillHeadHintV2Mscales(bytes: []u8, row_bytes: usize) void {
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        @memcpy(bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes], bytes[t * row_bytes ..][0..row_bytes]);
+    }
+}
+
 /// Fills one tensor. The sizes keep the outputs of every layer near 1.
 fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
     const has = struct {
@@ -57,7 +86,15 @@ fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
     }
     if (!std.mem.eql(u8, e.dtype, "BF16")) {
         r.bytes(bytes);
-        if (has(e.name, "lm_head")) fillHead(bytes);
+        if (has(e.name, "lm_head")) {
+            if (std.mem.eql(u8, e.dtype, "I8")) {
+                fillHead(bytes);
+            } else if (std.mem.endsWith(u8, e.name, ".weight") and e.shape.len == 2) {
+                fillHeadHintV2Weight(bytes, @intCast(e.shape[1]));
+            } else if (std.mem.endsWith(u8, e.name, ".mscales") and e.shape.len == 2) {
+                fillHeadHintV2Mscales(bytes, @intCast(e.shape[1]));
+            }
+        }
         return;
     }
     const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
@@ -225,12 +262,16 @@ fn shortPrompts(s: *Server, dev: qs.Device, prompt: []const u32) !void {
 }
 
 fn runPack(kind: layout.ExpertKind) !void {
+    return runPackWithTrunk(.hint8, kind);
+}
+
+fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void {
     var probe = try qs.Context.init(alloc);
     defer probe.deinit();
     if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    const name = @tagName(kind);
+    const name = if (trunk_kind == .hint8) @tagName(kind) else if (trunk_kind == .hint4v2_s16d16) "HINT4-E2-P4" else if (trunk_kind == .hint5v2_s16d16) "HINT5-E3-P4" else "HINT6-E4-P4";
     // Trees as large as allowed: the selector otherwise stops early, because no draft of a random model looks good.
     const min_w = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
     _ = setenv(min_w, "8", 1);
@@ -251,12 +292,33 @@ fn runPack(kind: layout.ExpertKind) !void {
         .attention_every = 3,
         .experts = 256,
         .kind = kind,
-        .quant_section = switch (kind) {
+        .trunk_kind = trunk_kind,
+        .quant_section = if (trunk_kind == .hint6v2_s16d16)
+            layout.HINT6_E4_P4_SECTION
+        else if (trunk_kind == .hint5v2_s16d16)
+            layout.HINT5_E3_P4_SECTION
+        else if (trunk_kind == .hint4v2_s16d16)
+            layout.HINT4_E2_P4_SECTION
+        else switch (kind) {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
+            .hint2v2_s4d8 => layout.HINT4_E2_P4_SECTION,
+            .hint3v2_s16d16 => layout.HINT5_E3_P4_SECTION,
+            .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION,
+            .hint5v2_s16d16 => layout.HINT5V2_S16D16_SECTION,
+            .hint6v2_s16d16 => layout.HINT6V2_S16D16_SECTION,
         },
         .norms = .folded,
         .ple_rows = 1,
+    };
+    const is_v2_kind = kind == .hint2v2_s4d8 or kind == .hint3v2_s16d16 or kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16;
+    const v2_served = switch (kind) {
+        .hint2v2_s4d8 => qwen4.model_weights.servesHintV2Experts(.hint2v2_s4d8),
+        .hint3v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint3v2_s16d16),
+        .hint4v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint4v2_s16d16),
+        .hint5v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint5v2_s16d16),
+        .hint6v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint6v2_s16d16),
+        else => true,
     };
     const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
     const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
@@ -266,8 +328,42 @@ fn runPack(kind: layout.ExpertKind) !void {
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const drafter_dir = try drafter_tmp.dir.realPathFileAlloc(io, ".", a);
 
+    if (!v2_served or trunk_kind != .hint8) {
+        var refusal: qwen4.metal_weights.Refusal = .{};
+        if (qwen4.metal_executor.MetalExecutor.planOpenWithOptions(
+            a,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            4096,
+            512,
+            qwen4.route.DEFAULT_PREFILL_ROUTER,
+            false,
+            1,
+            0,
+            0,
+            &hash,
+            null,
+            true,
+            drafter_dir,
+            &refusal,
+        )) |_| {
+            try std.testing.expect(v2_served);
+        } else |err| {
+            try std.testing.expectEqual(error.UnsupportedLinearLayout, err);
+            if (!v2_served) {
+                try std.testing.expect(std.mem.indexOf(u8, refusal.slice(), "no kernels for experts") != null);
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, refusal.slice(), "no trunk kernels") != null);
+            }
+            return;
+        }
+    }
+
     var prng = std.Random.DefaultPrng.init(0xDF2_0003);
-    var prompt: [2200]u32 = undefined;
+    var prompt: [8400]u32 = undefined;
     for (&prompt) |*t| t.* = prng.random().uintLessThan(u32, VOCAB);
 
     var wrong: usize = 0;
@@ -338,6 +434,73 @@ fn runPack(kind: layout.ExpertKind) !void {
         s.check("prompt of 2100, with drafts, in steps of", chunk, &got, plain.text(), .length);
         wrong += s.wrong;
     }
+
+    // For HINT4v2 (s16d16), verify large prompt chunks 4096 (inline Coop), 8192 (transient
+    // `encodeHint4v2Unpack` + DirectB256/Stage2Det5B256), and 18432 (recipe chunk sized by planOpen)
+    // all run in strict mode with zero runtime JIT, zero late FC specializations, plain == drafts,
+    // and identical answers across chunk sizes. Because the engine runs the last prompt token as its
+    // own step, `len = 5122` puts `5121` rows in the first step (crossing Stage 1 5120/5121 while
+    // keeping Stage 2 inline) and `len = 7170` puts `7169` rows in the first step (crossing Stage 2
+    // 7168/7169).
+    if (is_v2_kind) {
+        qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+        defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+
+        var ref_4k: ?Answer = null;
+        var ref_5122: ?Answer = null;
+        var ref_7170: ?Answer = null;
+        var ref_8k: ?Answer = null;
+        for ([_]struct { chunk: u32, ctx: u32, len: usize }{
+            .{ .chunk = 4096, .ctx = 4200, .len = 4096 },
+            .{ .chunk = 8192, .ctx = 8300, .len = 4096 },
+            .{ .chunk = 8192, .ctx = 8300, .len = 5122 },
+            .{ .chunk = 18432, .ctx = 18600, .len = 5122 },
+            .{ .chunk = 8192, .ctx = 8300, .len = 7170 },
+            .{ .chunk = 18432, .ctx = 18600, .len = 7170 },
+            .{ .chunk = 8192, .ctx = 8300, .len = 8192 },
+            .{ .chunk = 18432, .ctx = 18600, .len = 8192 },
+        }) |tc| {
+            var s = try Server.open(name, model_dir, try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":{d},\"draft_model\":\"{s}\"}}", .{ tc.chunk, drafter_dir }), tc.ctx);
+            defer s.close();
+            const compiled = probe.dev.runtimeCompileCount();
+            const late = qwen4.fc_dispatch.lateFcSpecializations();
+            const plain = try s.ask(prompt[0..tc.len], 16, &.{}, false);
+            s.check("large-chunk strict plain", tc.chunk, &plain, plain.text(), .length);
+            const got = try s.ask(prompt[0..tc.len], 16, &.{}, true);
+            s.check("large-chunk strict with drafts", tc.chunk, &got, plain.text(), .length);
+            if (tc.len == 4096) {
+                if (ref_4k) |ref| {
+                    s.check("chunk-8192 vs chunk-4096 (4096 prompt)", tc.chunk, &plain, ref.text(), .length);
+                } else {
+                    ref_4k = plain;
+                }
+            } else if (tc.len == 5122) {
+                if (ref_5122) |ref| {
+                    s.check("chunk-18432 vs chunk-8192 (5122 prompt, first step 5121)", tc.chunk, &plain, ref.text(), .length);
+                } else {
+                    ref_5122 = plain;
+                }
+            } else if (tc.len == 7170) {
+                if (ref_7170) |ref| {
+                    s.check("chunk-18432 vs chunk-8192 (7170 prompt, first step 7169)", tc.chunk, &plain, ref.text(), .length);
+                } else {
+                    ref_7170 = plain;
+                }
+            } else {
+                if (ref_8k) |ref| {
+                    s.check("chunk-18432 vs chunk-8192 (8192 prompt)", tc.chunk, &plain, ref.text(), .length);
+                } else {
+                    ref_8k = plain;
+                }
+            }
+            const built = probe.dev.runtimeCompileCount() - compiled + qwen4.fc_dispatch.lateFcSpecializations() - late;
+            if (built != 0) {
+                s.wrong += 1;
+                std.debug.print("[df2 engine] {s}, chunk-{d} len-{d}: {d} pipelines built while serving\n", .{ name, tc.chunk, tc.len, built });
+            }
+            wrong += s.wrong;
+        }
+    }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
@@ -347,4 +510,195 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
 
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT4L" {
     try runPack(.hint4l);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT4v2 s16d16" {
+    try runPack(.hint4v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT5v2 s16d16" {
+    try runPack(.hint5v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT6v2 s16d16" {
+    try runPack(.hint6v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT6-E4-P4" {
+    try runPackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16);
+}
+
+test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-bit" {
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    if (qwen4.linear_dispatch.hintTrunkFormat(.hint4v2_s16d16) == null) return error.SkipZigTest;
+
+    const fd = qwen4.routes.forward_dataflow;
+    const N: i32 = 248320;
+    const K: i32 = 2048;
+    const MAX_M: i32 = 64;
+    const K_BLOCKS: i32 = @divExact(K, 256); // 8
+    const ROW_BYTES: i32 = K_BLOCKS * 128; // 4-bit s16d16: 4 planes * 32 B * 8 blocks = 1024 B
+    const M_COLS: i32 = @divExact(K, 16); // 128
+
+    // Pin scratch plan for decode_batch M=13 and M=64 with packed trunk:
+    // rot_bf16 covers all M rows and legacy final_mixer unpacks_hc is enabled without a 485 MiB lm_head unpack slot.
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = @intCast(N), .hidden_size = @intCast(K), .num_hidden_layers = 40 });
+    for ([_]u32{ 13, 64 }) |rows| {
+        var caps = fd.FastWeightCaps.all_fast;
+        caps.packed_trunk = true;
+        const sp = fd.buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .decode_batch,
+            .tokens_in_step = rows,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 6,
+            .has_ple = false,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = caps,
+        });
+        try std.testing.expect(sp.plan.slots[sp.lin_h.rot].enabled);
+        try std.testing.expectEqual(@as(usize, @intCast(rows * K * 2)), sp.plan.slots[sp.lin_h.rot].elemBytes());
+        // With `FastWeightCaps.all_fast` (`joined_hc == true`), `M <= HC_DEC_MAX_M (64)` uses fused HC
+        // and keeps `trunk_i8.hc_{down,up}` disabled (0 extra HC unpack scratch); `lm_head` uses
+        // chunked F32 GEMV (`trunk_i8 == null`).
+        try std.testing.expect(!sp.plan.slots[sp.trunk_i8.hc_down].enabled);
+        try std.testing.expect(!sp.plan.slots[sp.trunk_i8.hc_up].enabled);
+        try std.testing.expect(qwen4.linear_dispatch.hintV2UsesMainGemv(rows, @intCast(N), @intCast(K), .float32));
+    }
+
+    var arena = try ctx.createArena(512 * 1024 * 1024);
+    defer arena.deinit();
+    const w_q = try arena.allocTensor(&.{ N, ROW_BYTES }, .uint8);
+    const w_m = try arena.allocTensor(&.{ N, M_COLS }, .uint8);
+    const w_s = try arena.allocTensor(&.{ K_BLOCKS, N }, .float32);
+    const x_all = try arena.allocTensor(&.{ MAX_M, K }, .bfloat16);
+    const rot_buf = try arena.allocTensor(&.{ MAX_M, K }, .bfloat16);
+    const logits_bf16 = try arena.allocTensor(&.{ MAX_M, N }, .bfloat16);
+    const logits_f32 = try arena.allocTensor(&.{ MAX_M, N }, .float32);
+
+    var prng = std.Random.DefaultPrng.init(0x248320_1364);
+    const rand = prng.random();
+    rand.bytes(w_q.hostSlice(u8).?);
+    rand.bytes(w_m.hostSlice(u8).?);
+    for (w_s.hostSlice(f32).?) |*s| s.* = 0.0005 + rand.float(f32) * 0.002;
+    for (x_all.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rand.float(f32) - 0.5) * 0.5);
+
+    const lm_head: qwen4.model_weights.LinearTensor = .{
+        .hint_v2 = .{
+            .format = .hint4v2_s16d16,
+            .w_q = w_q,
+            .w_m = w_m,
+            .w_s = w_s,
+        },
+    };
+    const pcache = qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines);
+
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+
+    // Reference: 1-row M=1 served BF16 LM-head path for all 64 rows in one command buffer.
+    const ref_f32 = try alloc.alloc(f32, @as(usize, @intCast(MAX_M)) * @as(usize, @intCast(N)));
+    defer alloc.free(ref_f32);
+    const ref_bf16 = try alloc.alloc(u16, @as(usize, @intCast(MAX_M)) * @as(usize, @intCast(N)));
+    defer alloc.free(ref_bf16);
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const x_row_b: usize = @as(usize, @intCast(K)) * 2;
+        const y_bf16_row_b: usize = @as(usize, @intCast(N)) * 2;
+        const y_f32_row_b: usize = @as(usize, @intCast(N)) * 4;
+        const rot_1 = try qs.Tensor.initContiguous(rot_buf.mtlBuf(), rot_buf.byteOffset(), rot_buf.hostPtr(), &.{ 1, K }, .bfloat16);
+        for (0..@as(usize, @intCast(MAX_M))) |r| {
+            if (r > 0) enc.memoryBarrierBuffers();
+            const x_1 = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset() + r * x_row_b, null, &.{ 1, K }, .bfloat16);
+            const bf16_1 = try qs.Tensor.initContiguous(logits_bf16.mtlBuf(), logits_bf16.byteOffset() + r * y_bf16_row_b, null, &.{ 1, N }, .bfloat16);
+            const f32_1 = try qs.Tensor.initContiguous(logits_f32.mtlBuf(), logits_f32.byteOffset() + r * y_f32_row_b, null, &.{ 1, N }, .float32);
+            const used_f32 = try fd.encodeServedLmHead(
+                ctx.dev,
+                pcache,
+                &enc,
+                .hint8_i8,
+                lm_head,
+                x_1,
+                bf16_1,
+                f32_1,
+                .{ .rot_bf16 = rot_1, .trunk_i8 = null },
+                1,
+                N,
+                @intCast(K),
+                .f32_host,
+            );
+            try std.testing.expect(!used_f32);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+        @memcpy(ref_f32, logits_f32.hostSlice(f32).?);
+        @memcpy(ref_bf16, logits_bf16.hostSlice(u16).?);
+    }
+
+    // Verify decode_batch M=13 (chunks 8+5) and M=64 (8x8) with trunk_i8=null match M=1 0-ULP!
+    var nonzero: usize = 0;
+    for ([_]i32{ 13, 64 }) |rows| {
+        const elems: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(N));
+        @memset(logits_f32.hostSlice(f32).?[0..elems], @bitCast(@as(u32, 0x7FC00000)));
+        @memset(logits_bf16.hostSlice(u16).?[0..elems], 0xDEAD);
+
+        const x_m = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset(), null, &.{ rows, K }, .bfloat16);
+        const rot_m = try qs.Tensor.initContiguous(rot_buf.mtlBuf(), rot_buf.byteOffset(), null, &.{ rows, K }, .bfloat16);
+        const bf16_m = try qs.Tensor.initContiguous(logits_bf16.mtlBuf(), logits_bf16.byteOffset(), null, &.{ rows, N }, .bfloat16);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const used_f32 = try fd.encodeServedLmHead(
+            ctx.dev,
+            pcache,
+            &enc,
+            .hint8_i8,
+            lm_head,
+            x_m,
+            bf16_m,
+            logits_f32,
+            .{ .rot_bf16 = rot_m, .trunk_i8 = null },
+            rows,
+            N,
+            @intCast(K),
+            .f32_host,
+        );
+        try std.testing.expect(used_f32);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_f32 = logits_f32.hostSlice(f32).?[0..elems];
+        const got_bf16 = logits_bf16.hostSlice(u16).?[0..elems];
+        for (got_f32, ref_f32[0..elems], got_bf16, ref_bf16[0..elems], 0..) |g, w, gb, wb, idx| {
+            try std.testing.expect(std.math.isFinite(g));
+            if (g != 0.0) nonzero += 1;
+            if (@as(u32, @bitCast(g)) != @as(u32, @bitCast(w)) or gb != wb) {
+                std.debug.print("[hintv2 lm_head M={d}] mismatch at idx={d} (row={d} col={d}): got={d} (0x{x:0>8}, bf16=0x{x:0>4}) want={d} (0x{x:0>8}, bf16=0x{x:0>4})\n", .{
+                    rows, idx, idx / @as(usize, @intCast(N)), idx % @as(usize, @intCast(N)), g, @as(u32, @bitCast(g)), gb, w, @as(u32, @bitCast(w)), wb,
+                });
+                return error.LogitBitMismatch;
+            }
+        }
+    }
+    try std.testing.expect(nonzero > 1000);
+    std.debug.print("[hintv2 lm_head] decode_batch M=13 and M=64 (N=248320, K=2048, trunk_i8=null) 0-ULP bit-identical to M=1 ({d} nonzero logits)\n", .{nonzero});
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT5-E3-P4" {
+    try runPackWithTrunk(.hint5v2_s16d16, .hint3v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT4-E2-P4" {
+    try runPackWithTrunk(.hint4v2_s16d16, .hint2v2_s4d8);
 }
