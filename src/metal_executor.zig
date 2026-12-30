@@ -2782,7 +2782,10 @@ pub const MetalExecutor = struct {
         for (weights.layers, 0..) |lw, li| {
             sh_inter = linearOutDim(lw.moe.shared_gate);
             if (forward_dataflow.unifiedMoePackFault(&lw.moe, resolved_cfg, @intCast(sh_inter))) |why| {
-                model_weights.Refusal.setOpt(refusal_out, "layer {d}: {s}", .{ li, why });
+                const shared = lw.moe.shared_down;
+                if (shared == .hint_v2) {
+                    model_weights.Refusal.setOpt(refusal_out, "layer {d}: {s} (experts {s}, shared expert {s})", .{ li, why, resolved_cfg.hint8.expert_format.jsonName(), shared.hint_v2.format.jsonName() });
+                } else model_weights.Refusal.setOpt(refusal_out, "layer {d}: {s}", .{ li, why });
                 return error.UnsupportedLinearLayout;
             }
             if (lw.ple) |pw| {
