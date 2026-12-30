@@ -1791,6 +1791,7 @@ pub fn executePendingMtpQ4Jobs(
             row_off += this_rows;
         }
     }
+    try shard_cache.finish();
     weights.pending_mtp_q4_len = 0;
 }
 

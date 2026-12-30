@@ -1187,6 +1187,7 @@ fn executePendingQ4Jobs(
             row_off += this_rows;
         }
     }
+    try shard_cache.finish();
 }
 
 /// Loads a DFlash2 drafter from the index and the pre-validated `DFlash2OpenPlan` of `planFromDir`
@@ -1223,7 +1224,10 @@ pub fn loadWithPlan(
             var shard_cache = try mw.ShardFileCache.init(self.allocator, self.idx);
             defer shard_cache.deinit();
             var sink = model_weights.WeightSink.forLoadWithShards(a, &shard_cache, null);
-            return loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);
+            var loaded = try loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);
+            errdefer loaded.deinit();
+            try shard_cache.finish();
+            return loaded;
         }
     };
     const PostCtx = struct {

@@ -228,10 +228,14 @@ test "#344: a shard that was replaced or rewritten after it was indexed is refus
                 try testing.expectEqual(@as(c_int, 0), rename(old.ptr, new.ptr));
                 // A file that is already open is still the indexed one.
                 try open_before.readExactAt(rec.shard_index, rec.file_offset, &value);
+                try open_before.finish();
             },
             .rewritten => {
                 try writeShard(f.tmp.dir, "model/model.safetensors");
-                try testing.expectError(error.WeightFileChanged, open_before.readExactAt(rec.shard_index, rec.file_offset, &value));
+                try open_before.readExactAt(rec.shard_index, rec.file_offset, &value);
+                try testing.expectError(error.WeightFileChanged, open_before.finish());
+                // A read that fails names the change as its cause.
+                try testing.expectError(error.WeightFileChanged, open_before.readExactAt(rec.shard_index, rec.file_offset + 1, &value));
             },
         }
         try testing.expectError(error.WeightFileChanged, idx.readShard(rec.shard_index, rec.file_offset, &value));
@@ -240,6 +244,24 @@ test "#344: a shard that was replaced or rewritten after it was indexed is refus
         try testing.expectError(error.WeightFileChanged, open_after.readExactAt(rec.shard_index, rec.file_offset, &value));
         try testing.expectError(error.WeightFileChanged, qwen4.ple_storage.PleFileStore.open(a, &idx, &.{rec.shard_index}));
     }
+}
+
+test "#344: every ShardFileCache in src is finished" {
+    var src = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walk(a);
+    defer walker.deinit();
+    var caches: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const source = try src.readFileAlloc(io, entry.path, a, .limited(16 * 1024 * 1024));
+        defer a.free(source);
+        errdefer std.debug.print("src/{s}\n", .{entry.path});
+        const made = std.mem.count(u8, source, "ShardFileCache.init(");
+        try testing.expectEqual(made, std.mem.count(u8, source, "try shard_cache.finish();") + std.mem.count(u8, source, "try cache.finish();"));
+        caches += made;
+    }
+    try testing.expect(caches > 0);
 }
 
 test "#44: a shard that is shorter than its header says is refused at index time" {

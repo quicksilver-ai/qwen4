@@ -51,23 +51,28 @@ pub const FileId = struct {
     size: u64,
     mtime_ns: i128,
 
+    /// One system call, not `fsopen.fstatFd`, which has no times.
     fn of(fd: fsopen.Fd) Error!FileId {
-        const st = try fsopen.fstatFd(fd);
-        return .{ .dev = st.dev, .ino = st.ino, .size = st.size, .mtime_ns = try mtimeNs(fd) };
-    }
-
-    /// `fsopen.Stat` has no times.
-    fn mtimeNs(fd: fsopen.Fd) Error!i128 {
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
             var stx: linux.Statx = undefined;
-            if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .MTIME = true }, &stx)) != .SUCCESS) return error.Io;
-            return @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec;
+            if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true, .SIZE = true, .MTIME = true }, &stx)) != .SUCCESS) return error.Io;
+            return .{
+                .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor,
+                .ino = stx.ino,
+                .size = stx.size,
+                .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec,
+            };
         }
         var st: std.c.Stat = undefined;
         if (std.c.fstat(fd, &st) != 0) return error.Io;
         const t = st.mtime();
-        return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
+        return .{
+            .dev = @as(u32, @bitCast(st.dev)),
+            .ino = st.ino,
+            .size = @intCast(st.size),
+            .mtime_ns = @as(i128, t.sec) * std.time.ns_per_s + t.nsec,
+        };
     }
 };
 

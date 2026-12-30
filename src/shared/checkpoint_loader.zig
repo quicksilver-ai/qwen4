@@ -66,7 +66,9 @@ pub const CheckpointIndex = struct {
         return shard;
     }
 
-    fn requireUnchanged(self: *const CheckpointIndex, shard_index: u32, shard: *const pack_fs.Shard) OpenShardError!void {
+    /// Refuses an open shard that was written since its header was indexed. A reader of an open shard
+    /// calls this after its last read, before it uses the bytes.
+    pub fn requireUnchanged(self: *const CheckpointIndex, shard_index: u32, shard: *const pack_fs.Shard) OpenShardError!void {
         const now = shard.id() catch return error.ShardOpenFailed;
         if (std.meta.eql(now, self.shard_ids[shard_index])) return;
         std.log.warn("qwen4: '{s}/{s}' changed while the model was loading", .{ shard.dir_path, shard.name });
@@ -77,14 +79,8 @@ pub const CheckpointIndex = struct {
     pub fn readShard(self: *const CheckpointIndex, shard_index: u32, offset: u64, dst: []u8) ReadShardError!void {
         var shard = try self.openShard(shard_index);
         defer shard.close();
-        return self.readOpenShard(shard_index, &shard, offset, dst);
-    }
-
-    /// `readShard` for a shard that `openShard` gave. The check after the read finds a file that was
-    /// rewritten in place since then.
-    pub fn readOpenShard(self: *const CheckpointIndex, shard_index: u32, shard: *const pack_fs.Shard, offset: u64, dst: []u8) ReadShardError!void {
         const read = shard.readAt(offset, dst);
-        try self.requireUnchanged(shard_index, shard);
+        try self.requireUnchanged(shard_index, &shard);
         read catch return error.ShardReadFailed;
     }
 

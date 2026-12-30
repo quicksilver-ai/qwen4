@@ -3677,7 +3677,10 @@ pub fn loadModelWeightsWithOptions(
     var shard_cache = try mw.ShardFileCache.init(allocator, idx);
     defer shard_cache.deinit();
     var sink = WeightSink.forLoadWithShards(arena, &shard_cache, opts.refusal);
-    return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
+    var loaded = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
+    errdefer loaded.deinit();
+    try shard_cache.finish();
+    return loaded;
 }
 
 /// Loads `embed_tokens`:
