@@ -172,7 +172,7 @@ const CudaSlotMeta = struct {
 
 const CudaGpu = if (has_cuda_runtime) struct {
     alloc: std.mem.Allocator,
-    exec: cuda_exec.CudaExecutor,
+    exec: *cuda_exec.CudaExecutor,
     mtp: ?cuda_mtp.MtpDrafter = null,
     memory: memory_plan.MemoryPlan,
     max_slots: u32,
@@ -312,7 +312,9 @@ const CudaGpu = if (has_cuda_runtime) struct {
         );
         if (!memory.fits(memory_budget)) return error.MemoryBudgetExceeded;
 
-        var exec = try cuda_exec.CudaExecutor.initWithSlots(alloc, basalt_path, cubin_dir, ctx_win, conc);
+        const exec = try alloc.create(cuda_exec.CudaExecutor);
+        errdefer alloc.destroy(exec);
+        exec.* = try cuda_exec.CudaExecutor.initWithSlots(alloc, basalt_path, cubin_dir, ctx_win, conc);
         errdefer exec.deinit();
         try exec.warmPrefillWithChunk(prefill_chunk);
         try exec.warmVerifyWindows();
@@ -327,7 +329,7 @@ const CudaGpu = if (has_cuda_runtime) struct {
         errdefer if (mtp) |*m| m.deinit();
         if (has_mtp) {
             if (conc > 1) try exec.warmVerifyBatchBuckets(conc);
-            var m = try cuda_mtp.MtpDrafter.initWithWindow(&exec, drafter_window);
+            var m = try cuda_mtp.MtpDrafter.initWithWindow(exec, drafter_window);
             errdefer m.deinit();
             try m.warm();
             mtp = m;
@@ -370,6 +372,7 @@ const CudaGpu = if (has_cuda_runtime) struct {
         self.alloc.free(self.logits_scratch);
         if (self.mtp) |*m| m.deinit();
         self.exec.deinit();
+        self.alloc.destroy(self.exec);
     }
 
     fn resetSlot(self: *CudaGpu, slot: u32) !void {
@@ -2086,6 +2089,16 @@ pub fn trimLastTurn(model: *anyopaque) u64 {
     const freed = g.trimTurnState() + h.turn.trim();
     h.publishSnapshots();
     return freed;
+}
+
+/// Test-only helper: returns true iff CUDA MTP drafter is bound and its `exec` pointer equals
+/// the live heap-allocated `CudaExecutor` address owned by `CudaGpu` (never a moved stack frame).
+pub fn cudaMtpExecPtrMatchesForTest(model: *anyopaque) bool {
+    if (comptime !has_cuda_runtime) return false;
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const c = if (h.cuda_gpu) |*cg| cg else return false;
+    const m = if (c.mtp) |*md| md else return false;
+    return m.exec == c.exec;
 }
 
 pub fn executorForTest(model: *anyopaque) *metal_exec.MetalExecutor {

@@ -30,6 +30,13 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 const MAX_OUT_TOKS: usize = 64;
 
+/// Clobbers 64 KiB of the caller thread's stack frame after `open()` returns so any use-after-return
+/// pointer into `CudaGpu.init`'s dead stack frame (e.g. `MtpDrafter.exec`) is deterministically exposed.
+noinline fn scrubCallerStack() void {
+    var poison: [65536]u8 = @splat(0xA5);
+    std.mem.doNotOptimizeAway(&poison);
+}
+
 const Answer = struct {
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
@@ -466,8 +473,10 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
         }
 
         // 9. Exact 24-token greedy parity against Basalt v0.11.0 reference (`--kv int8 --spec 6 --greedy`)
-        //    on the Qwen4 chat prompt "What is the capital of France?" (both solo and MTP-drafted).
+        //    on the Qwen4 chat prompt "What is the capital of France?" (both solo and MTP-drafted),
+        //    after clobbering 64 KiB of caller stack to prove `MtpDrafter.exec` never dangles (F1).
         {
+            scrubCallerStack();
             const ref_prompt = [_]u32{
                 248045, 846, 198, 3710, 369, 279, 6511, 314,
                 9338,   30,  248046, 198, 248045, 74455, 198,
@@ -563,6 +572,10 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
         const mh = vt.vtable.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
         defer vt.vtable.close.?(mh);
         try std.testing.expect(verdict.isOk());
+        // F1 regression check: scrub caller stack after `open()` and assert `MtpDrafter.exec`
+        // points to `CudaGpu`'s permanent heap-allocated `CudaExecutor`, never a dead stack frame.
+        scrubCallerStack();
+        try std.testing.expect(vt.cudaMtpExecPtrMatchesForTest(mh));
 
         var seq0: u64 = 0;
         var seq1: u64 = 0;
