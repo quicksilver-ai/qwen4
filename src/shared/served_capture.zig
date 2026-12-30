@@ -2346,9 +2346,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         };
         if (filter_route == null or filter_route.? == .hint8) {
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint8, moe_cap_spec);
-            for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+            for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
                 const u_pack: turbonax_nax_int8.MoeUnifiedPack = switch (fmt) {
                     .hint4l => .hint4l,
+                    .hint3v2_s16d16 => .hint3v2_s16d16,
                     .hint4v2_s16d16 => .hint4v2_s16d16,
                     .hint5v2_s16d16 => .hint5v2_s16d16,
                     .hint6v2_s16d16 => .hint6v2_s16d16,
@@ -2363,13 +2364,16 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     try turbonax_nax_int8.prewarmHintTrunkUnpack(ctx.dev, &ctx.pipelines, fmt);
                 }
             }
-            // Capture served packed-trunk Unified MoE `(experts, shared)` pairs (e.g. `(H4, H6)` for `HINT6-E4-P4`).
-            if (turbonax_nax_int8.HintPromptFormat.hint4v2_s16d16.facts().served_expert_decode and
-                turbonax_nax_int8.HintPromptFormat.hint6v2_s16d16.facts().served_trunk_decode)
-            {
-                var h4_h6_spec = moe_cap_spec;
-                h4_h6_spec.shared_format = .hint6v2_s16d16;
-                _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint4v2_s16d16, h4_h6_spec);
+            // Capture served packed-trunk Unified MoE `(experts, shared)` pairs (`(H4, H6)` and `(H3, H5)`).
+            for ([_]struct { pack: turbonax_nax_int8.MoeUnifiedPack, ef: turbonax_nax_int8.HintPromptFormat, sh: turbonax_nax_int8.HintPromptFormat }{
+                .{ .pack = .hint4v2_s16d16, .ef = .hint4v2_s16d16, .sh = .hint6v2_s16d16 },
+                .{ .pack = .hint3v2_s16d16, .ef = .hint3v2_s16d16, .sh = .hint5v2_s16d16 },
+            }) |pair| {
+                if (pair.ef.facts().served_expert_decode and pair.sh.facts().served_trunk_decode) {
+                    var sh_spec = moe_cap_spec;
+                    sh_spec.shared_format = pair.sh;
+                    _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, pair.pack, sh_spec);
+                }
             }
         }
         if (filter_route == null or filter_route.? == .oq4e) {
@@ -3658,7 +3662,7 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
             missing += 1;
         }
     }
-    for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+    for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         if (!fmt.facts().served_expert_prompt) continue;
         for (turbonax_nax_int8.hintPromptBundles(fmt)) |b| {
             var found = false;

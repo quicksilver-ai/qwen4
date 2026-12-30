@@ -271,7 +271,7 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
     if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    const name = if (trunk_kind == .hint8) @tagName(kind) else "HINT6-E4-P4";
+    const name = if (trunk_kind == .hint8) @tagName(kind) else if (trunk_kind == .hint5v2_s16d16) "HINT5-E3-P4" else "HINT6-E4-P4";
     // Trees as large as allowed: the selector otherwise stops early, because no draft of a random model looks good.
     const min_w = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
     _ = setenv(min_w, "8", 1);
@@ -295,9 +295,12 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
         .trunk_kind = trunk_kind,
         .quant_section = if (trunk_kind == .hint6v2_s16d16)
             layout.HINT6_E4_P4_SECTION
+        else if (trunk_kind == .hint5v2_s16d16)
+            layout.HINT5_E3_P4_SECTION
         else switch (kind) {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
+            .hint3v2_s16d16 => layout.HINT5_E3_P4_SECTION,
             .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION,
             .hint5v2_s16d16 => layout.HINT5V2_S16D16_SECTION,
             .hint6v2_s16d16 => layout.HINT6V2_S16D16_SECTION,
@@ -305,8 +308,9 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
         .norms = .folded,
         .ple_rows = 1,
     };
-    const is_v2_kind = kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16;
+    const is_v2_kind = kind == .hint3v2_s16d16 or kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16;
     const v2_served = switch (kind) {
+        .hint3v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint3v2_s16d16),
         .hint4v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint4v2_s16d16),
         .hint5v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint5v2_s16d16),
         .hint6v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint6v2_s16d16),
@@ -320,46 +324,36 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const drafter_dir = try drafter_tmp.dir.realPathFileAlloc(io, ".", a);
 
-    if (!v2_served) {
-        const eng = entry.loadEngineV2();
-        var info: entry.Info = .{};
-        var v: entry.Verdict = .{};
-        const opts_s = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir});
-        const eh = eng.open.?(&.{
-            .model_dir = vt.Str.of(model_dir),
-            .model_type = vt.Str.of("qwen4_moe"),
-            .config_json = .{},
-            .context = 4096,
-            .max_concurrent = 1,
-            .memory_budget = 0,
-            .settings_json = .{},
-            .options_json = vt.Str.of(opts_s),
-            .host = &Server.host,
-        }, &info, &v);
-        try std.testing.expect(eh == null);
-        try std.testing.expectEqual(entry.Verdict.Code.unsupported, v.code);
-        return;
-    }
-    if (trunk_kind != .hint8) {
-        const eng = entry.loadEngineV2();
-        var info: entry.Info = .{};
-        var v: entry.Verdict = .{};
-        const opts_s = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir});
-        if (eng.open.?(&.{
-            .model_dir = vt.Str.of(model_dir),
-            .model_type = vt.Str.of("qwen4_moe"),
-            .config_json = .{},
-            .context = 4096,
-            .max_concurrent = 1,
-            .memory_budget = 0,
-            .settings_json = .{},
-            .options_json = vt.Str.of(opts_s),
-            .host = &Server.host,
-        }, &info, &v)) |eh| {
-            eng.close.?(eh);
-        } else {
-            try std.testing.expectEqual(entry.Verdict.Code.unsupported, v.code);
-            try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "no trunk kernels") != null);
+    if (!v2_served or trunk_kind != .hint8) {
+        var refusal: qwen4.metal_weights.Refusal = .{};
+        if (qwen4.metal_executor.MetalExecutor.planOpenWithOptions(
+            a,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            4096,
+            512,
+            qwen4.route.DEFAULT_PREFILL_ROUTER,
+            false,
+            1,
+            0,
+            0,
+            &hash,
+            null,
+            true,
+            drafter_dir,
+            &refusal,
+        )) |_| {
+            try std.testing.expect(v2_served);
+        } else |err| {
+            try std.testing.expectEqual(error.UnsupportedLinearLayout, err);
+            if (!v2_served) {
+                try std.testing.expect(std.mem.indexOf(u8, refusal.slice(), "no kernels for experts") != null);
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, refusal.slice(), "no trunk kernels") != null);
+            }
             return;
         }
     }
@@ -528,4 +522,8 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
 
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT6-E4-P4" {
     try runPackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT5-E3-P4" {
+    try runPackWithTrunk(.hint5v2_s16d16, .hint3v2_s16d16);
 }
