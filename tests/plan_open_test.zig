@@ -4690,7 +4690,8 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
     const dcfg = df2.withServedSizes(.{});
     const stage_bytes = exec_mod.MetalExecutor.planDf21SyncStageBytes(4, df2.MAX_BLOCK_SIZE, 16);
     const commit_bytes = exec_mod.MetalExecutor.planDFlash2CommitBytes(cfg, .hint8, 30, 10, dcfg);
-    try testing.expectEqual(@as(u64, 15_376), stage_bytes);
+    // 266,240 bytes of it are for a sampled check of 8 rows with top-k 64.
+    try testing.expectEqual(@as(u64, 277_008), stage_bytes);
     // The gathered keys and taps alone, as #274 counts them.
     try testing.expect(commit_bytes >= 184_320);
     // As shipped: BF16 weights that become Q4. And a drafter with HINT8 weights.

@@ -2325,22 +2325,23 @@ pub const Qwen4EngineRuntime = struct {
                                     req.end_tokens.len,
                                     host_has_model_mask,
                                 );
+                            // The width of the next draft if it is the same for every accepted length, else 0.
+                            const max_possible_kv: u32 = kv_pos + @as(u32, cur_tree.len);
+                            const df2_cap = vtable_mod.dflash2DraftCount(self.model_handle);
+                            const min_next_d_lim = nextSpecDraftLimit(
+                                emitted + @as(u32, cur_tree.len),
+                                req.max_tokens,
+                                max_possible_kv,
+                                ctx_win,
+                                self.maxDraftAt(max_possible_kv),
+                            );
+                            const next_max_draft: u32 = if (df2_cap > 0 and
+                                min_next_d_lim >= df2_cap and
+                                self.maxDraftAt(kv_pos + 1) == self.maxDraftAt(max_possible_kv))
+                                df2_cap
+                            else
+                                0;
                             if (can_df2_1sync) {
-                                const max_possible_kv: u32 = kv_pos + @as(u32, cur_tree.len);
-                                const df2_cap = vtable_mod.dflash2DraftCount(self.model_handle);
-                                const min_next_d_lim = nextSpecDraftLimit(
-                                    emitted + @as(u32, cur_tree.len),
-                                    req.max_tokens,
-                                    max_possible_kv,
-                                    ctx_win,
-                                    self.maxDraftAt(max_possible_kv),
-                                );
-                                const next_max_draft_1sync: u32 = if (df2_cap > 0 and
-                                    min_next_d_lim >= df2_cap and
-                                    self.maxDraftAt(kv_pos + 1) == self.maxDraftAt(max_possible_kv))
-                                    df2_cap
-                                else
-                                    0;
                                 const think_end_arg: u32 = if (tg_state.waitingForThinkEnd()) tg_state.think_end else no_token;
                                 var vcd_res: vtable_mod.VerifyCommitAndDraftTreeResult = undefined;
                                 const t_vr0 = nowNs();
@@ -2352,7 +2353,7 @@ pub const Qwen4EngineRuntime = struct {
                                     rem,
                                     req.max_tokens - emitted,
                                     think_end_arg,
-                                    next_max_draft_1sync,
+                                    next_max_draft,
                                     host_has_model_mask,
                                     &vcd_res,
                                 );
@@ -2376,6 +2377,7 @@ pub const Qwen4EngineRuntime = struct {
                                         req.sampling.top_k,
                                         &stoch_topk_vals,
                                         &stoch_topk_ids,
+                                        if (forced_toks.items.len == 0 and !self.disable_df2_1sync_for_test.load(.acquire)) next_max_draft else 0,
                                     )
                                 else if (is_stochastic_spec)
                                     vtable_mod.verifySpeculativeTreeLogits(
@@ -3434,7 +3436,14 @@ pub fn lastDf21SyncRoundsForTest(handle: *anyopaque) u64 {
     return rt.last_df2_1sync_rounds.load(.acquire);
 }
 
-/// Test-only toggle to disable the 1-sync DFlash2 path for exact 1-sync vs 2-sync A/B parity tests.
+/// How many commits of sampled DFlash2 rounds were prepared during the check, since open.
+pub fn preparedDf2CommitsForTest(handle: *anyopaque) vtable_mod.PreparedDf2Stats {
+    const rt = EngineHandles.acquireLive(handle) orelse return .{};
+    defer EngineHandles.releaseLive(rt);
+    return vtable_mod.preparedDf2Stats(rt.model_handle);
+}
+
+/// Test-only toggle: greedy DFlash2 rounds wait twice, and sampled ones do not prepare their commit.
 pub fn setDisableDf21SyncForTest(handle: *anyopaque, disable: bool) void {
     const rt = EngineHandles.acquireLive(handle) orelse return;
     defer EngineHandles.releaseLive(rt);

@@ -11421,7 +11421,7 @@ fn checkSuppressWiring(tokenizer: []const u8, dir: []const u8) !void {
 
         var tk_v: [3 * 8]f32 = undefined;
         var tk_i: [3 * 8]i32 = undefined;
-        _ = try exec_raw.verifySpeculativeTreeTopK(0, &verify_tree, 8, &tk_v, &tk_i, null, &tel);
+        _ = try exec_raw.verifySpeculativeTreeTopK(0, &verify_tree, 8, &tk_v, &tk_i, 0, null, &tel);
         addWinner(&raw_winners, &n_raw, @intCast(tk_i[0]));
 
         // Unmasked runGreedySpeculativeRound (Q2 ON + Q2 OFF).
@@ -11576,7 +11576,7 @@ fn checkSuppressWiring(tokenizer: []const u8, dir: []const u8) !void {
         // 4b. verifySpeculativeTreeTopK (`metal_executor.zig:2896`) -> zero suppressed tokens across all 3*8 slots.
         var tk_v: [3 * 8]f32 = undefined;
         var tk_i: [3 * 8]i32 = undefined;
-        _ = try exec.verifySpeculativeTreeTopK(0, &verify_tree, 8, &tk_v, &tk_i, null, &tel);
+        _ = try exec.verifySpeculativeTreeTopK(0, &verify_tree, 8, &tk_v, &tk_i, 0, null, &tel);
         for (tk_i) |tid| {
             try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(VOCAB)));
             try std.testing.expect(!host_mask[@intCast(tid)]);

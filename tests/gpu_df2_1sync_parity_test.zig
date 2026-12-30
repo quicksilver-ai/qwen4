@@ -1366,6 +1366,117 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
         df2_norm_s[0] = saved_dn0;
     }
 
+    // ── Part F: a commit prepared during a sampled check (slot 0) against one encoded after sampling (slot 1), for every
+    //    accepted length of a chain and of a branching tree. 72 rows over a window of 64: the ring wraps. ──
+    {
+        exec.resetSlotStateForce(0);
+        exec.resetSlotStateForce(1);
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, &ple_nh, &tel);
+        _ = try exec.runForwardStep(1, &prompt, .prefill, true, &ple_nh, &tel);
+        _ = try exec.draftSpeculativeTree(0, 17, 7, &.{}, &tel);
+        _ = try exec.draftSpeculativeTree(1, 17, 7, &.{}, &tel);
+
+        const Round = struct {
+            vals: [2][8 * 20]f32 = undefined,
+            ids: [2][8 * 20]i32 = undefined,
+
+            fn verify(r: *@This(), e: *qwen4.metal_executor.MetalExecutor, slot: u32, t: *const qwen4.spec_tree.SpecTree, next: u32, nh: *const qwen4.ple_hash.NgramHash, tl: *qwen4.call_telemetry.CallTelemetry) !void {
+                const n = @as(usize, t.len) * 20;
+                _ = try e.verifySpeculativeTreeTopK(slot, t, 20, r.vals[slot][0..n], r.ids[slot][0..n], next, nh, tl);
+            }
+
+            fn commit(e: *qwen4.metal_executor.MetalExecutor, slot: u32, t: *const qwen4.spec_tree.SpecTree, path: []const u32, nh: *const qwen4.ple_hash.NgramHash, tl: *qwen4.call_telemetry.CallTelemetry) !qwen4.spec_tree.SpecTree {
+                var toks: [8]u32 = undefined;
+                for (path, toks[0..path.len]) |node, *tok| tok.* = t.tokens[node];
+                return e.commitAndDraftNextTree(slot, @intCast(path.len - 1), toks[0..path.len], path, 23, 7, &.{}, nh, tl);
+            }
+        };
+        const chain = try qwen4.spec_tree.SpecTree.fromLinearChain(17, &.{ 5, 9, 201, 77, 640, 31, 1000 });
+        const branch = try qwen4.spec_tree.SpecTree.fromNodes(&.{ 17, 5, 9, 201, 77, 640, 31, 1000 }, &.{ -1, 0, 0, 1, 1, 2, 3, 5 });
+        const Case = struct { tree: *const qwen4.spec_tree.SpecTree, path: []const u32 };
+        const cases = [_]Case{
+            .{ .tree = &chain, .path = &.{0} },
+            .{ .tree = &chain, .path = &.{ 0, 1 } },
+            .{ .tree = &branch, .path = &.{ 0, 2 } },
+            .{ .tree = &chain, .path = &.{ 0, 1, 2 } },
+            .{ .tree = &branch, .path = &.{ 0, 2, 5 } },
+            .{ .tree = &branch, .path = &.{ 0, 2, 5, 7 } },
+            .{ .tree = &chain, .path = &.{ 0, 1, 2, 3, 4 } },
+            .{ .tree = &chain, .path = &.{ 0, 1, 2, 3, 4, 5 } },
+            .{ .tree = &chain, .path = &.{ 0, 1, 2, 3, 4, 5, 6 } },
+            .{ .tree = &chain, .path = &.{ 0, 1, 2, 3, 4, 5, 6, 7 } },
+            .{ .tree = &branch, .path = &.{0} },
+            .{ .tree = &branch, .path = &.{ 0, 1, 3, 6 } },
+        };
+        const compiled = exec.ctx.dev.runtimeCompileCount();
+        const late = qwen4.fc_dispatch.lateFcSpecializations();
+        for (cases, 0..) |c, i| {
+            var r: Round = .{};
+            try r.verify(&exec, 1, c.tree, 0, &ple_nh, &tel);
+            try testing.expect(exec.prepared_df2_commit == null);
+            const want = try Round.commit(&exec, 1, c.tree, c.path, &ple_nh, &tel);
+            var want_probs: [7 * 16 * 16]f32 = undefined;
+            @memcpy(&want_probs, exec.last_df2_probs.?.hostSlice(f32).?);
+
+            try r.verify(&exec, 0, c.tree, 7, &ple_nh, &tel);
+            const attn_meta = exec.prepared_df2_commit.?.stage.attn_meta;
+            const got = try Round.commit(&exec, 0, c.tree, c.path, &ple_nh, &tel);
+            try testing.expectEqual(i + 1, exec.df2_prepared_used);
+            try testing.expectEqualSlices(f32, &want_probs, exec.last_df2_probs.?.hostSlice(f32).?);
+            const ds0 = &exec.dflash2_slots[0];
+            const attn = try qwen4.drafter_dflash2.planDraftAttn(ds0, ds0.absLen(), 8, df2_cfg.sliding_window);
+            try testing.expectEqualSlices(i32, &attn.meta, attn_meta.hostSlice(i32).?);
+
+            const n = @as(usize, c.tree.len) * 20;
+            try testing.expectEqualSlices(f32, r.vals[1][0..n], r.vals[0][0..n]);
+            try testing.expectEqualSlices(i32, r.ids[1][0..n], r.ids[0][0..n]);
+            try testing.expectEqualSlices(u32, want.tokens[0..want.len], got.tokens[0..got.len]);
+            try testing.expectEqualSlices(i16, want.parents[0..want.len], got.parents[0..got.len]);
+            try assertTargetStatesBitExact(&exec, ctx_win);
+            try assertActiveRingsBitExact(&exec);
+        }
+        try testing.expect(exec.dflash2_slots[0].base_pos > 0);
+        try testing.expectEqual(compiled, exec.ctx.dev.runtimeCompileCount());
+        try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+
+        // A step on the other slot, a narrower draft and a commit without a draft drop the prepared one.
+        const Drop = enum { other_slot, narrower, no_draft };
+        for ([_]Drop{ .other_slot, .narrower, .no_draft }, 1..) |why, n_dropped| {
+            var r: Round = .{};
+            try r.verify(&exec, 0, &chain, 7, &ple_nh, &tel);
+            if (why == .other_slot) try r.verify(&exec, 1, &chain, 0, &ple_nh, &tel);
+            var trees: [2]?qwen4.spec_tree.SpecTree = @splat(null);
+            for ([_]u32{ 0, 1 }) |slot| {
+                if (slot == 1 and why != .other_slot) try r.verify(&exec, 1, &chain, 0, &ple_nh, &tel);
+                if (why == .no_draft) {
+                    try exec.commitSpeculativeTree(slot, 1, chain.tokens[0..2], &.{ 0, 1 }, &ple_nh, &tel);
+                } else {
+                    trees[slot] = try exec.commitAndDraftNextTree(slot, 1, chain.tokens[0..2], &.{ 0, 1 }, 23, if (why == .narrower) 4 else 7, &.{}, &ple_nh, &tel);
+                }
+            }
+            try testing.expect(exec.prepared_df2_commit == null);
+            try testing.expectEqual(n_dropped, exec.df2_prepared_dropped);
+            try testing.expectEqual(cases.len, exec.df2_prepared_used);
+            if (trees[0]) |*t0| try testing.expectEqualSlices(u32, trees[1].?.tokens[0..trees[1].?.len], t0.tokens[0..t0.len]);
+            try assertTargetStatesBitExact(&exec, ctx_win);
+            try assertActiveRingsBitExact(&exec);
+        }
+
+        // A check that is not finite leaves nothing prepared and the slot where it was.
+        const kv_before = exec.slot_states[0].kv_pos;
+        const ds_before = exec.dflash2_slots[0];
+        const fm_s = exec.weights.final_mixer.hc_norm.hostSlice(u16).?;
+        const saved = fm_s[0];
+        fm_s[0] = 0x7FC0;
+        defer fm_s[0] = saved;
+        var r: Round = .{};
+        try testing.expectError(error.NonFiniteLogits, r.verify(&exec, 0, &chain, 7, &ple_nh, &tel));
+        try testing.expect(exec.prepared_df2_commit == null);
+        try testing.expectEqual(kv_before, exec.slot_states[0].kv_pos);
+        try testing.expectEqual(ds_before.head, exec.dflash2_slots[0].head);
+        try testing.expectEqual(ds_before.ctx_len, exec.dflash2_slots[0].ctx_len);
+    }
+
     // ── Part E: >64 EOS tokens falls back cleanly to 2-wait path & host check honors index >= 64 ──
     {
         exec.resetSlotStateForce(0);

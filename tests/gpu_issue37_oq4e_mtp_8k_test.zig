@@ -729,7 +729,7 @@ test "qwen4 GPU: a refused tree step on oQ4e leaves the slot usable" {
     try std.testing.expect(qwen4.vtable.slotPositionSnapshotForTest(h, sl).usable);
     try std.testing.expectEqual(Code.unsupported, qwen4.vtable.verifySpeculativeTreeLogits(h, sl, &branching, &rows).code);
     try std.testing.expect(qwen4.vtable.slotPositionSnapshotForTest(h, sl).usable);
-    try std.testing.expectEqual(Code.unsupported, qwen4.vtable.verifySpeculativeTreeTopK(h, sl, &branching, 2, &vals, &ids).code);
+    try std.testing.expectEqual(Code.unsupported, qwen4.vtable.verifySpeculativeTreeTopK(h, sl, &branching, 2, &vals, &ids, 0).code);
     try std.testing.expect(qwen4.vtable.slotPositionSnapshotForTest(h, sl).usable);
 
     // Without a DFlash2 selector there is no next tree, so nothing is committed either.

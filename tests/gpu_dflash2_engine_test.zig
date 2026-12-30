@@ -209,6 +209,24 @@ const Server = struct {
     }
 
     fn ask(self: *Server, prompt: []const u32, max_tokens: u32, eos: []const u32, drafts: bool) !Answer {
+        return self.askWith(prompt, max_tokens, eos, drafts, .{ .temperature = 0.0, .seed = 1, .seeded = true });
+    }
+
+    /// A sampled request, first with rounds that encode the commit after sampling, then with prepared commits. The text
+    /// depends on every drafted tree, because the sampler draws one number for each draft that it tests.
+    fn checkPrepared(self: *Server, what: []const u8, n: usize, prompt: []const u32, max_tokens: u32, eos: []const u32, seed: u64) !void {
+        const sampling: entry.Sampling = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .seed = seed, .seeded = true };
+        entry.setDisableDf21SyncForTest(self.eh, true);
+        const want = try self.askWith(prompt, max_tokens, eos, true, sampling);
+        entry.setDisableDf21SyncForTest(self.eh, false);
+        const got = try self.askWith(prompt, max_tokens, eos, true, sampling);
+        self.check(what, n, &got, want.text(), want.reason);
+        if (got.drafted == want.drafted and got.accepted == want.accepted) return;
+        self.wrong += 1;
+        std.debug.print("[df2 engine] {s}, {s} {d}: {d} of {d} drafts accepted, expected {d} of {d}\n", .{ self.name, what, n, got.accepted, got.drafted, want.accepted, want.drafted });
+    }
+
+    fn askWith(self: *Server, prompt: []const u32, max_tokens: u32, eos: []const u32, drafts: bool, sampling: entry.Sampling) !Answer {
         const io = std.Io.Threaded.global_single_threaded.io();
         var a: Answer = .{};
         const v = self.eng.submit.?(self.eh, self.next_id, &.{
@@ -217,7 +235,7 @@ const Server = struct {
             .no_drafts = !drafts,
             .eos = Span.of(eos),
             .cache = .{ .keep = false, .cold = true },
-            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+            .sampling = sampling,
         }, .{ .ctx = @ptrCast(&a), .event = Answer.onEvent });
         try std.testing.expect(v.isOk());
         self.next_id += 1;
@@ -419,6 +437,49 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
         try std.testing.expect(places > 1);
         try std.testing.expect(single_wait[0] > 0);
         try std.testing.expectEqual(@as(u64, 0), single_wait[1]);
+
+        const compiled = probe.dev.runtimeCompileCount();
+        const late = qwen4.fc_dispatch.lateFcSpecializations();
+        const before = entry.preparedDf2CommitsForTest(s.eh);
+        for ([_]usize{ 20, 760, 980, 1990 }) |len| {
+            for (1..7) |seed| try s.checkPrepared("sampled, prompt of", len, prompt[0..len], TEXT, &.{}, seed);
+        }
+        for (1..21) |n| try s.checkPrepared("sampled, max_tokens", n, prompt[0..760], @intCast(n), &.{}, n);
+        const full = entry.preparedDf2CommitsForTest(s.eh);
+        for (0..LIVE) |t| try s.checkPrepared("sampled, end token", t, prompt[0..760], TEXT, &.{@intCast(7 + t * VOCAB / LIVE)}, 100 + t);
+        const ended = entry.preparedDf2CommitsForTest(s.eh);
+        std.debug.print("[df2 engine] {s}: {d} prepared commits used, {d} dropped, {d} of them at end tokens\n", .{ name, ended.used - before.used, ended.dropped - before.dropped, ended.dropped - full.dropped });
+        try std.testing.expect(full.used > before.used + 100);
+        try std.testing.expect(ended.dropped > full.dropped);
+
+        // Cancelled after sampling, with the commit prepared. The requests after it must not see anything of it.
+        const Cancel = struct {
+            s: *Server,
+            fn beforeCommit(ctx: ?*anyopaque, req_id: u64) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.s.eng.cancel.?(self.s.eh, req_id);
+            }
+        };
+        var cancel: Cancel = .{ .s = &s };
+        entry.setTestBeforeCommitHook(s.eh, Cancel.beforeCommit, @ptrCast(&cancel));
+        const cut = try s.askWith(prompt[0..760], TEXT, &.{}, true, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20, .seed = 7, .seeded = true });
+        entry.setTestBeforeCommitHook(s.eh, null, null);
+        try std.testing.expectEqual(entry.Reason.cancelled, cut.reason);
+        try s.checkPrepared("sampled, after a cancelled request, seed", 7, prompt[0..760], TEXT, &.{}, 7);
+        try std.testing.expectEqual(ended.dropped + 1, entry.preparedDf2CommitsForTest(s.eh).dropped);
+        try std.testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
+        try std.testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+        wrong += s.wrong;
+    }
+
+    // A window of three blocks: the drafter's ring is full after a few rounds and wraps every other round.
+    {
+        var s = try Server.open(name, model_dir, try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"drafter_window\":24,\"draft_model\":\"{s}\"}}", .{drafter_dir}), 4096);
+        defer s.close();
+        for ([_]usize{ 5, 20, 2040 }) |len| {
+            for (1..5) |seed| try s.checkPrepared("sampled, window of 24, prompt of", len, prompt[0..len], TEXT, &.{}, seed);
+        }
+        try std.testing.expect(entry.preparedDf2CommitsForTest(s.eh).used > 100);
         wrong += s.wrong;
     }
 
@@ -432,6 +493,7 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
         std.debug.print("[df2 engine] {s}, prompt steps of {d}: plain {d} tokens ({s}), with drafts {d} ({s}), {d} of {d} drafts accepted\n", .{ name, chunk, plain.len, @tagName(plain.reason), got.len, @tagName(got.reason), got.accepted, got.drafted });
         s.check("prompt of 2100 in steps of", chunk, &plain, plain.text(), .length);
         s.check("prompt of 2100, with drafts, in steps of", chunk, &got, plain.text(), .length);
+        for (1..4) |seed| try s.checkPrepared("sampled, prompt of 2100 in steps of", chunk, prompt[0..len], TEXT, &.{}, seed);
         wrong += s.wrong;
     }
 

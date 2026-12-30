@@ -706,7 +706,7 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
     try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.verifySpeculativeTreeLogits(opened.handle, slot_u32, &tree, &v_rows).code);
     try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
 
-    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.verifySpeculativeTreeTopK(opened.handle, slot_u32, &tree, 2, &vals_buf, &ids_buf).code);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.verifySpeculativeTreeTopK(opened.handle, slot_u32, &tree, 2, &vals_buf, &ids_buf, 0).code);
     try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
 
     try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.draftSpeculativeTree(opened.handle, slot_u32, 40, 2, &.{}, &out_tree).code);

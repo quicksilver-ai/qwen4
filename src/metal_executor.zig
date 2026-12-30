@@ -2164,6 +2164,14 @@ pub const MetalExecutor = struct {
     pending_plain_len: usize = 0,
     /// Single-owner in-flight sparse oQ4e lazy MTP pre-draft (`D_N`), strictly read-only on live state.
     pending_mtp_lazy: ?PendingMtpLazy = null,
+    /// The commit that the last sampled check has prepared. It lives in the shared scratch arena, so the start of a step
+    /// on any slot drops it, through `discardPendingMtpLazyForSlot` or `discardPendingMtpLazyAll`.
+    prepared_df2_commit: ?PreparedDf2Commit = null,
+    df2_prepared_used: u64 = 0,
+    df2_prepared_dropped: u64 = 0,
+    /// The candidate probabilities of the last draft that followed a commit, valid until the next step. Tests compare
+    /// their bits, because the drafted tokens hide small differences.
+    last_df2_probs: ?qs.Tensor = null,
     /// Cumulative lazy MTP pre-draft telemetry counters (reported in `step_timing` / `spec_summary`).
     mtp_lazy_built: u64 = 0,
     mtp_lazy_kept: u64 = 0,
@@ -5207,7 +5215,9 @@ pub const MetalExecutor = struct {
     /// Drains and discards any in-flight lazy MTP pre-draft (`D_N`) on `slot`.
     /// Because `D_N` is strictly read-only on live slot state, draining its command buffer leaves
     /// live KV/QSA/GDN/PLE/MTP state 100% untouched (zero rollback required).
+    /// Also drops a prepared DFlash2 commit, of any slot.
     pub fn discardPendingMtpLazyForSlot(self: *MetalExecutor, slot: u32) void {
+        self.dropPreparedDf2Commit();
         if (self.pending_mtp_lazy) |*p| {
             if (p.slot == slot) {
                 _ = p.draft_step.waitSubmitted() catch {};
@@ -5217,6 +5227,7 @@ pub const MetalExecutor = struct {
     }
 
     pub fn discardPendingMtpLazyAll(self: *MetalExecutor) void {
+        self.dropPreparedDf2Commit();
         if (self.pending_mtp_lazy) |*p| {
             _ = p.draft_step.waitSubmitted() catch {};
             self.pending_mtp_lazy = null;
@@ -6069,7 +6080,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        return self.verifySpeculativeTreeImpl(slot, tree, out_verify_argmax, null, null, ple_ngram, telemetry);
+        return self.verifySpeculativeTreeImpl(slot, tree, out_verify_argmax, null, null, 0, ple_ngram, telemetry);
     }
 
     /// Strictly READ-ONLY single-CB branching-tree target verify returning full F32 target logits
@@ -6083,11 +6094,13 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        return self.verifySpeculativeTreeImpl(slot, tree, null, out_verify_logits, null, ple_ngram, telemetry);
+        return self.verifySpeculativeTreeImpl(slot, tree, null, out_verify_logits, null, 0, ple_ngram, telemetry);
     }
 
     /// Strictly READ-ONLY single-CB branching-tree target verify with fused in-CB GPU Top-K
     /// (`k_req in 1..64`) + non-finite check, returning exact sorted `(out_vals, out_ids)`.
+    /// With `next_max_draft > 0` it encodes the commit and a next draft of that width while the check runs, for the
+    /// `commitAndDraftNextTree` that follows. Give 0 if an accepted length could need a narrower draft.
     pub fn verifySpeculativeTreeTopK(
         self: *MetalExecutor,
         slot: u32,
@@ -6095,6 +6108,7 @@ pub const MetalExecutor = struct {
         k_req: u32,
         out_vals: []f32,
         out_ids: []i32,
+        next_max_draft: u32,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
@@ -6104,6 +6118,7 @@ pub const MetalExecutor = struct {
             null,
             null,
             .{ .k_req = k_req, .out_vals = out_vals, .out_ids = out_ids },
+            next_max_draft,
             ple_ngram,
             telemetry,
         );
@@ -6145,6 +6160,7 @@ pub const MetalExecutor = struct {
         out_verify_argmax: ?[]u32,
         out_verify_logits: ?[]?[]const f32,
         out_verify_topk: ?forward_dataflow.TopKOutSpec,
+        next_max_draft: u32,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
@@ -6204,6 +6220,10 @@ pub const MetalExecutor = struct {
             part_val = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .float32);
             part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .int32);
         }
+        const df2_stage: ?Df2CommitStage = if (self.canPrepareDf2Commit(slot, tree, next_max_draft))
+            try self.reserveDf2Commit(slot, m_verify, next_max_draft)
+        else
+            null;
 
         const cached_ple_opt: ?forward_dataflow.PleCachedStepInput = if (self.ple_disk) |pd| .{
             .ple_disk = pd,
@@ -6325,7 +6345,14 @@ pub const MetalExecutor = struct {
         }
 
         const t_before_commit_ns = gpu_step.monotonicNowNs();
-        const tm = try step.commitAndWait();
+        var prepared: ?PreparedDf2Commit = null;
+        errdefer if (prepared) |*p| p.drop();
+        const tm = if (df2_stage) |stage| blk: {
+            if (!meta.vc_gdn_replay_valid) return error.NoActiveVerifyCapture;
+            try step.commitAsyncFinal();
+            prepared = try self.prepareDf2Commit(slot, stage);
+            break :blk try step.waitSubmitted();
+        } else try step.commitAndWait();
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
@@ -6414,6 +6441,7 @@ pub const MetalExecutor = struct {
         };
         self.last_receipt = rcpt;
         self.logStepTiming(if (prep.is_branching_tree) "verify_tree" else "verify_lin", m_verify, kv0, true, rcpt, rt0);
+        self.prepared_df2_commit = prepared;
         return rcpt;
     }
 
@@ -6503,17 +6531,18 @@ pub const MetalExecutor = struct {
         return if (self.dflash2) |dw| dw.config.draftCount() else 0;
     }
 
-    /// Single-owner plan-mode calculation of `verifyCommitAndDraftNextTree` pre-staged scratch
-    /// bytes (`post_stage_off`), mirroring its exact `allocTensor` sequence.
+    /// The most scratch bytes in front of a DFlash2 check that commits or prepares its commit: the inputs and outputs of
+    /// `verifyCommitAndDraftNextTree`, or of a sampled check with the largest top-k, and then `reserveDf2Commit`.
     pub fn planDf21SyncStageBytes(ple_state_len: u32, max_q_len: u32, max_k_sel: u32) u64 {
         var cur = drafter_dflash2.ScratchCursor.initPlan();
         const active_i: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
         _ = cur.allocTensor(&.{80}, .int32) catch unreachable;
         _ = cur.allocTensor(&.{1}, .uint32) catch unreachable;
-        _ = cur.allocTensor(&.{active_i}, .int32) catch unreachable;
-        _ = cur.allocTensor(&.{ active_i, 1 }, .float32) catch unreachable;
-        _ = cur.allocTensor(&.{ active_i, 64 }, .float32) catch unreachable;
-        _ = cur.allocTensor(&.{ active_i, 64 }, .int32) catch unreachable;
+        const k_max: i32 = @intCast(qwen4_model.dispatch.MAX_GPU_TOPK);
+        _ = cur.allocTensor(&.{ active_i, k_max }, .int32) catch unreachable;
+        _ = cur.allocTensor(&.{ active_i, k_max }, .float32) catch unreachable;
+        _ = cur.allocTensor(&.{ active_i, 64 * k_max }, .float32) catch unreachable;
+        _ = cur.allocTensor(&.{ active_i, 64 * k_max }, .int32) catch unreachable;
         _ = cur.allocTensor(&.{active_i}, .int32) catch unreachable;
         _ = cur.allocTensor(&.{1}, .int32) catch unreachable;
         _ = cur.allocTensor(&.{3}, .int32) catch unreachable;
@@ -6549,6 +6578,515 @@ pub const MetalExecutor = struct {
             _ = cur.allocTensor(&.{ rows, @intCast(df2_cfg.hidden_size) }, .bfloat16) catch unreachable;
         }
         return cur.high_water;
+    }
+
+    /// The buffers through which an encoded DFlash2 commit learns the accepted path, and the draft that follows it.
+    /// The greedy round fills them on the GPU, a prepared commit on the host after sampling.
+    const Df2CommitStage = struct {
+        active_len: u32,
+        q_len: u32,
+        path: qs.Tensor,
+        n_path: qs.Tensor,
+        conv_rows: qs.Tensor,
+        ple_rows: qs.Tensor,
+        df2_pos: qs.Tensor,
+        draft_ids: qs.Tensor,
+        q_pos: qs.Tensor,
+        attn_meta: qs.Tensor,
+        next: ?Df2NextDraft,
+        /// The scratch offset behind these buffers.
+        end: usize,
+    };
+
+    const Df2NextDraft = struct {
+        max_draft: u32,
+        k_sel: u32,
+        /// Enough attention splits for every accepted length. The keys per split come from `attn_meta`, so the
+        /// extra splits are empty.
+        splits: u32,
+        cands: qs.Tensor,
+        probs: qs.Tensor,
+        nonfinite: qs.Tensor,
+
+        fn finite(self: *const Df2NextDraft, vocab_size: u32) bool {
+            if (self.nonfinite.hostSlice(u32).?[0] != 0) return false;
+            gpu_token_ids.check(self.cands.hostSlice(i32).?, vocab_size) catch return false;
+            return true;
+        }
+    };
+
+    const Df2CommitWaves = struct {
+        n_full: usize,
+        ple_conv_committed: bool,
+        /// The accepted rows of the target-layer taps, in the order of the path.
+        taps: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor,
+    };
+
+    /// A commit and the next draft that were encoded while the check of a sampled round ran. Neither command buffer
+    /// is submitted before the host knows the accepted path, so dropping them costs no GPU time.
+    pub const PreparedDf2Commit = struct {
+        slot: u32,
+        base_pos: u32,
+        stage: Df2CommitStage,
+        waves: Df2CommitWaves,
+        /// Its encoder stays open: the append must run on the accepted rows alone, because the matrix kernels
+        /// round differently for other row counts.
+        commit_step: gpu_step.StepScope,
+        draft_step: gpu_step.StepScope,
+        /// Behind the scratch of `waves`.
+        sc: drafter_dflash2.ScratchCursor,
+
+        fn drop(self: *PreparedDf2Commit) void {
+            self.commit_step.abort();
+            self.draft_step.abort();
+        }
+    };
+
+    /// Reserves the buffers of a commit of up to `m_verify` rows, in front of everything else that the command
+    /// buffers of the round use in the scratch arena.
+    fn reserveDf2Commit(self: *MetalExecutor, slot: u32, m_verify: u32, next_max_draft: u32) ExecutorError!Df2CommitStage {
+        const sl = &self.slot_states[slot];
+        const dw = &self.dflash2.?;
+        const ds = &self.dflash2_slots[slot];
+        const scratch = &self.scratch_arena;
+        const active_i: i32 = @intCast(m_verify);
+        const ple_state_len: u32 = if (sl.activePleConvState()) |pcs| @intCast(pcs.shape[1]) else 0;
+
+        const max_draft: u32 = @min(next_max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, dw.config.draftCount()));
+        const has_next = max_draft > 0 and
+            (@as(u64, sl.kv_pos) + @as(u64, m_verify) + @as(u64, max_draft) + 1 <= @as(u64, self.context_window));
+        const q_len: u32 = if (has_next) (max_draft + 1) else @max(@as(u32, 2), dw.config.draftCount() + 1);
+
+        const path = try scratch.allocTensor(&.{active_i}, .int32);
+        @memset(path.hostSlice(i32).?, 0);
+        const n_path = try scratch.allocTensor(&.{1}, .int32);
+        n_path.hostSlice(i32).?[0] = 0;
+        const conv_rows = try scratch.allocTensor(&.{3}, .int32);
+        @memset(conv_rows.hostSlice(i32).?, 0);
+        const ple_rows = try scratch.allocTensor(&.{@intCast(@max(ple_state_len, 1))}, .int32);
+        @memset(ple_rows.hostSlice(i32).?, 0);
+        const df2_pos = try scratch.allocTensor(&.{2}, .int32);
+        const draft_ids = try scratch.allocTensor(&.{@intCast(q_len)}, .int32);
+        const dids = draft_ids.hostSlice(i32).?;
+        dids[0] = 0;
+        for (1..q_len) |di| dids[di] = @intCast(dw.config.mask_token_id);
+        const q_pos = try scratch.allocTensor(&.{1}, .int32);
+        const attn_meta = try scratch.allocTensor(&.{5}, .int32);
+
+        var next: ?Df2NextDraft = null;
+        if (has_next) {
+            var splits: u32 = 2;
+            for (1..@as(usize, m_verify) + 1) |kc| {
+                var ds_tmp = ds.*;
+                ds_tmp.commitAppendPlan(try ds_tmp.planAppend(@intCast(kc)));
+                const ap = try drafter_dflash2.planDraftAttn(&ds_tmp, ds_tmp.absLen(), q_len, dw.config.sliding_window);
+                splits = @max(splits, ap.splits);
+            }
+            const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
+            const cands = try scratch.allocTensor(&.{@intCast((q_len - 1) * k_sel)}, .int32);
+            const probs = try scratch.allocTensor(&.{@intCast((q_len - 1) * k_sel * k_sel)}, .float32);
+            const nonfinite = try scratch.allocTensor(&.{1}, .uint32);
+            nonfinite.hostSlice(u32).?[0] = 0;
+            next = .{ .max_draft = max_draft, .k_sel = k_sel, .splits = splits, .cands = cands, .probs = probs, .nonfinite = nonfinite };
+        }
+
+        return .{
+            .active_len = m_verify,
+            .q_len = q_len,
+            .path = path,
+            .n_path = n_path,
+            .conv_rows = conv_rows,
+            .ple_rows = ple_rows,
+            .df2_pos = df2_pos,
+            .draft_ids = draft_ids,
+            .q_pos = q_pos,
+            .attn_meta = attn_meta,
+            .next = next,
+            .end = scratch.offset,
+        };
+    }
+
+    /// Encodes the commit of the path in `stage`, all but the append to the DFlash2 ring.
+    fn encodeDf2CommitWaves(
+        self: *MetalExecutor,
+        enc: *qs.Encoder,
+        sc_cur: *drafter_dflash2.ScratchCursor,
+        slot: u32,
+        stage: *const Df2CommitStage,
+    ) ExecutorError!Df2CommitWaves {
+        const sl = &self.slot_states[slot];
+        const vc = &sl.verify_capture.?;
+        const dw = &self.dflash2.?;
+        const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
+        const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
+        const dev = self.ctx.dev;
+        const pcache = &self.ctx.pipelines;
+        const fc_cache = self.fcCache();
+        const m_verify = stage.active_len;
+        const active_i: i32 = @intCast(m_verify);
+        const base_pos = sl.kv_pos;
+        const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+        const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
+        const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
+
+        // ── Wave 1: All 4 commit subsystems concurrently (they read the accepted path from `stage`) ──
+        // 1. GDN recurrent state + conv1d replay into ping-pong alt buffers (30 layers).
+        for (0..sl.gdn_states.len) |gi| {
+            const gi_idx = sl.gdnBufIdx(gi);
+            const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+            const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+            const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
+            const pk_v = try forward_dataflow.viewAs(vc.gdn_pk[gi], &.{ active_i, 16, 128 }, .float32);
+            const pv_v = try forward_dataflow.viewAs(vc.gdn_pv[gi], &.{ active_i, 32, 128 }, .float32);
+            const pg_v = try forward_dataflow.viewAs(vc.gdn_pg[gi], &.{ active_i, 32, 2 }, .float32);
+            const ci_v = try forward_dataflow.viewAs(vc.gdn_conv_in[gi], &.{ 1, active_i + 3, 8192 }, .bfloat16);
+            const co_v = try forward_dataflow.viewAs(co_raw, &.{ 1, 3, 8192 }, .bfloat16);
+            _ = try turbonax_gdn.encodeDecodeReplay(dev, pcache, enc, .{
+                .state_in = st_in,
+                .pk = pk_v,
+                .pv = pv_v,
+                .pg = pg_v,
+                .path = stage.path,
+                .n_path = stage.n_path,
+                .conv_in = ci_v,
+                .conv_rows = stage.conv_rows,
+                .state_out = st_out,
+                .conv_out = co_v,
+            });
+        }
+
+        // 2. Full-Attention KV + kraw dynamic path gather (10 layers).
+        var full_layers: [128]*const model_weights.FullAttnTensorBlock = undefined;
+        var kraw_list: [128]qs.Tensor = undefined;
+        const hkv: i32 = @intCast(self.cfg.num_key_value_heads);
+        const hd: i32 = @intCast(self.cfg.head_dim);
+        var n_full: usize = 0;
+        for (self.weights.layers) |*lw| {
+            if (lw.attn != .full) continue;
+            full_layers[n_full] = &lw.attn.full;
+            const ck = try forward_dataflow.viewAs(vc.attn_cand_k[n_full], &.{ 1, hkv, active_i, hd }, .bfloat16);
+            const cv = try forward_dataflow.viewAs(vc.attn_cand_v[n_full], &.{ 1, hkv, active_i, hd }, .bfloat16);
+            const kraw_all = try forward_dataflow.viewAs(vc.attn_cand_kraw[n_full], &.{ active_i, @intCast(qsa_hd) }, .bfloat16);
+            const kraw_contig = try sc_cur.allocTensor(&.{ active_i, @intCast(qsa_hd) }, .bfloat16);
+            _ = try qwen4_model.dispatch.encodeKvPathGatherAppendDyn(dev, pcache, enc, .{
+                .cand_k = ck,
+                .cand_v = cv,
+                .cand_kraw = kraw_all,
+                .path = stage.path,
+                .n_path = stage.n_path,
+                .kv_k_dst = sl.kv_k_caches[n_full],
+                .kv_v_dst = sl.kv_v_caches[n_full],
+                .kraw_dst = kraw_contig,
+                .max_k_commit = m_verify,
+                .hkv = @intCast(hkv),
+                .hd = @intCast(hd),
+                .qsa_hd = qsa_hd,
+                .active_len = m_verify,
+                .ctx_win = @intCast(sl.kv_k_caches[n_full].shape[2]),
+                .base_pos = base_pos,
+            });
+            kraw_list[n_full] = kraw_contig;
+            n_full += 1;
+        }
+
+        // 3. PLE rolling conv state gather (Layer 1).
+        var ple_conv_committed = false;
+        if (sl.activePleConvState()) |pcs| {
+            if (vc.ple_conv_cat) |pcat| {
+                const state_len: usize = @intCast(pcs.shape[1]);
+                const c_tot: usize = @intCast(pcs.shape[2]);
+                const pcat_2d = try forward_dataflow.viewAs(pcat, &.{ @intCast(state_len + m_verify), @intCast(c_tot) }, .bfloat16);
+                const pcs_2d = try forward_dataflow.viewAs(pcs, &.{ @intCast(state_len), @intCast(c_tot) }, .bfloat16);
+                _ = try qwen4_model.dispatch.encodeRowGatherBf16(dev, pcache, enc, .{
+                    .src = pcat_2d,
+                    .row_idx = stage.ple_rows,
+                    .dst = pcs_2d,
+                    .src_rows = @intCast(state_len + m_verify),
+                    .n_rows = @intCast(state_len),
+                    .width = @intCast(c_tot),
+                    .device_written_idx = true,
+                });
+                ple_conv_committed = true;
+            }
+        }
+
+        // 4. DFlash2 target-layer taps gather (5 target layers, padded to `active_len` valid rows).
+        var taps: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
+        const h_dim: i32 = @intCast(dw.config.hidden_size);
+        for (0..dw.config.num_target_layers) |ti| {
+            const g_tap = try sc_cur.allocTensor(&.{ active_i, h_dim }, .bfloat16);
+            const src_2d = try forward_dataflow.viewAs(vc.dflash2_taps[ti], &.{ active_i, h_dim }, .bfloat16);
+            _ = try qwen4_model.dispatch.encodeRowGatherBf16(dev, pcache, enc, .{
+                .src = src_2d,
+                .row_idx = stage.path,
+                .dst = g_tap,
+                .src_rows = m_verify,
+                .n_rows = m_verify,
+                .width = @intCast(h_dim),
+                .device_written_idx = true,
+            });
+            taps[ti] = g_tap;
+        }
+
+        enc.memoryBarrierBuffers();
+
+        // ── Wave 2: QSA pool+tail commit. The caller appends the taps to the DFlash2 ring in the same wave. ──
+        for (0..n_full) |idx_f| {
+            _ = try fc_dispatch.encodeQsaPoolKPrepWithTailDyn(dev, fc_cache, enc, .{
+                .raw_tail = sl.qsa_k_raw_tails[idx_f],
+                .k_raw = kraw_list[idx_f],
+                .norm_w = full_layers[idx_f].idx_k_norm,
+                .n_path = stage.n_path,
+                .k_pool = sl.qsa_k_pools[idx_f],
+                .t_len = sl.qsa_k_tail_lens[idx_f],
+                .active_len = m_verify,
+                .ratio = ratio,
+                .nb_cached = sl.qsa_nb_cached[idx_f],
+                .pool_cap = @intCast(sl.qsa_k_pools[idx_f].shape[0]),
+                .rope_dims = qsa_rope_dim,
+                .pos_base = 0,
+                .eps = self.cfg.rms_norm_eps,
+                .rope_theta = self.cfg.rope_theta,
+            });
+        }
+        return .{ .n_full = n_full, .ple_conv_committed = ple_conv_committed, .taps = taps };
+    }
+
+    /// Encodes the draft that follows the commit of `stage`. It only reads the slot.
+    fn encodeDf2NextDraft(
+        self: *MetalExecutor,
+        enc: *qs.Encoder,
+        sc_cur: *drafter_dflash2.ScratchCursor,
+        slot: u32,
+        stage: *const Df2CommitStage,
+        next: *const Df2NextDraft,
+    ) ExecutorError!void {
+        const dw = &self.dflash2.?;
+        const ds = &self.dflash2_slots[slot];
+        try drafter_dflash2.encodeDraftSelectorWithConfig(
+            self.ctx.dev,
+            self.fcCache(),
+            enc,
+            sc_cur,
+            stage.q_pos,
+            stage.attn_meta,
+            .{
+                .meta = .{ 0, 0, @intCast(@max(ds.ring_cap, 1)), 32, @intCast(dw.config.sliding_window) },
+                .splits = next.splits,
+                .eff_ctx_len = 1,
+            },
+            &self.weights,
+            dw,
+            self.cfg,
+            ds,
+            stage.draft_ids,
+            stage.q_len,
+            next.cands,
+            next.probs,
+            next.nonfinite,
+            self.dflash2SelectorConfig(),
+        );
+    }
+
+    /// Moves the slot's cursors past the `k_commit` rows that the GPU has committed.
+    fn finalizeDf2Commit(
+        self: *MetalExecutor,
+        slot: u32,
+        waves: *const Df2CommitWaves,
+        base_pos: u32,
+        k_commit: u32,
+        committed_tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        draft_nonfinite: bool,
+    ) ExecutorError!void {
+        const sl = &self.slot_states[slot];
+        const ds = &self.dflash2_slots[slot];
+        const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+        var pending_nb: [128]u32 = @splat(0);
+        var pending_tl: [128]u32 = @splat(0);
+        for (0..waves.n_full) |idx_f| {
+            const cat_len = sl.qsa_k_tail_lens[idx_f] + k_commit;
+            const pool_cap: u32 = @intCast(sl.qsa_k_pools[idx_f].shape[0]);
+            pending_nb[idx_f] = sl.qsa_nb_cached[idx_f] + @min(cat_len / ratio, pool_cap -| sl.qsa_nb_cached[idx_f]);
+            pending_tl[idx_f] = cat_len % ratio;
+        }
+        try finalizeCommitSlotCursors(
+            sl,
+            &sl.verify_capture.?,
+            null,
+            ds,
+            try ds.planAppend(k_commit),
+            base_pos,
+            k_commit,
+            waves.n_full,
+            pending_nb[0..waves.n_full],
+            pending_tl[0..waves.n_full],
+            waves.ple_conv_committed,
+            ple_ngram,
+            committed_tokens,
+            draft_nonfinite,
+        );
+    }
+
+    fn expandDf2NextTree(self: *MetalExecutor, stage: *const Df2CommitStage, next: *const Df2NextDraft, root: u32, end_tokens: []const i32) spec_tree.SpecTree {
+        const sel_cfg = self.dflash2SelectorConfig();
+        var budget = sel_cfg.budget;
+        budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(next.max_draft + 1)));
+        budget.min_nodes = @min(sel_cfg.budget.min_nodes, budget.max_nodes);
+        self.fused_commit_draft_rounds += 1;
+        self.last_df2_probs = next.probs;
+        return spec_tree.expandBestFirstTree(
+            root,
+            next.cands.hostSlice(i32).?,
+            next.probs.hostSlice(f32).?,
+            @intCast(stage.q_len - 1),
+            @intCast(next.k_sel),
+            budget,
+            sel_cfg.calib,
+            end_tokens,
+        );
+    }
+
+    fn raiseScratchTo(scratch: *qs.Arena, high_water: usize) void {
+        scratch.offset = @max(scratch.offset, high_water);
+        scratch.high_water = @max(scratch.high_water, scratch.offset);
+    }
+
+    /// Whether the round that checks `tree` can prepare its commit and a next draft of `next_max_draft` tokens.
+    fn canPrepareDf2Commit(self: *const MetalExecutor, slot: u32, tree: *const spec_tree.SpecTree, next_max_draft: u32) bool {
+        if (next_max_draft == 0 or self.commit_profile_mode != .off or self.verify_profile_enabled) return false;
+        if (!self.canVerifyCommitAndDraftNextTree(slot, tree, 0, false)) return false;
+        if (self.dflash2_slots[slot].pending_append_rows > 0) return false;
+        return @as(u64, self.slot_states[slot].kv_pos) + tree.len + next_max_draft + 1 <= self.context_window;
+    }
+
+    /// Encodes the commit of the running check and the next draft, without submitting either.
+    fn prepareDf2Commit(self: *MetalExecutor, slot: u32, stage: Df2CommitStage) ExecutorError!PreparedDf2Commit {
+        const scratch = &self.scratch_arena;
+        var commit_step = try gpu_step.StepScope.begin(&self.ctx, null);
+        errdefer commit_step.abort();
+        var sc = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, stage.end);
+        const waves = try self.encodeDf2CommitWaves(&commit_step.enc, &sc, slot, &stage);
+
+        var draft_step = try gpu_step.StepScope.begin(&self.ctx, null);
+        errdefer draft_step.abort();
+        var draft_sc = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, stage.end);
+        try self.encodeDf2NextDraft(&draft_step.enc, &draft_sc, slot, &stage, &stage.next.?);
+        raiseScratchTo(scratch, draft_sc.high_water);
+
+        return .{
+            .slot = slot,
+            .base_pos = self.slot_states[slot].kv_pos,
+            .stage = stage,
+            .waves = waves,
+            .commit_step = commit_step,
+            .draft_step = draft_step,
+            .sc = sc,
+        };
+    }
+
+    fn dropPreparedDf2Commit(self: *MetalExecutor) void {
+        if (self.prepared_df2_commit) |*p| {
+            p.drop();
+            self.prepared_df2_commit = null;
+            self.df2_prepared_dropped += 1;
+        }
+    }
+
+    /// Takes the prepared commit if it is the one that `commitAndDraftNextTree` would encode now.
+    fn takePreparedDf2Commit(self: *MetalExecutor, slot: u32, k_commit: u32, next_max_draft: u32) ?PreparedDf2Commit {
+        const p = self.prepared_df2_commit orelse return null;
+        const vc = &self.slot_states[slot].verify_capture.?;
+        const avail = self.context_window -| (p.base_pos + k_commit + 1);
+        const max_draft = @min(@min(next_max_draft, avail), @min(spec_decode.MAX_DRAFT_TOKENS, self.dflash2DraftCount()));
+        if (p.slot != slot or p.base_pos != vc.active_kv_pos or p.stage.active_len != vc.active_len or p.stage.next.?.max_draft != max_draft) return null;
+        self.prepared_df2_commit = null;
+        return p;
+    }
+
+    /// Writes the accepted path into the prepared commit, submits it with the next draft and reads the results.
+    fn finishPreparedDf2Commit(
+        self: *MetalExecutor,
+        prepared: PreparedDf2Commit,
+        path: []const u32,
+        verified_tokens: []const u32,
+        next_root_token: u32,
+        end_tokens: []const i32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!spec_tree.SpecTree {
+        var p = prepared;
+        errdefer p.drop();
+        const t_start_ns = gpu_step.monotonicNowNs();
+        const rt0 = self.last_runtime_compile_count;
+        const slot = p.slot;
+        const stage = &p.stage;
+        const next = &stage.next.?;
+        const dw = &self.dflash2.?;
+        const ds = &self.dflash2_slots[slot];
+        const k_commit: u32 = @intCast(path.len);
+
+        for (stage.path.hostSlice(i32).?, 0..) |*node, i| node.* = @intCast(path[@min(i, path.len - 1)]);
+        stage.n_path.hostSlice(i32).?[0] = @intCast(k_commit);
+        writeConvRows(stage.conv_rows.hostSlice(i32).?, path);
+        if (self.slot_states[slot].activePleConvState() != null) writePleRows(stage.ple_rows.hostSlice(i32).?, path);
+
+        // At most 8 rows, and the window holds at least the checked rows: all of them stay in the ring.
+        const plan = try ds.planAppend(k_commit);
+        stage.df2_pos.hostSlice(i32).?[0..2].* = .{ @intCast(p.base_pos), @intCast(k_commit) };
+        var ds_next = ds.*;
+        ds_next.commitAppendPlan(plan);
+        const attn = try drafter_dflash2.planDraftAttn(&ds_next, ds_next.absLen(), stage.q_len, dw.config.sliding_window);
+        stage.draft_ids.hostSlice(i32).?[0] = @intCast(next_root_token);
+        stage.q_pos.hostSlice(i32).?[0] = @intCast(ds_next.absLen());
+        stage.attn_meta.hostSlice(i32).?[0..5].* = attn.meta;
+
+        _ = try drafter_dflash2.encodeAppendContext(
+            self.ctx.dev,
+            self.fcCache(),
+            &p.commit_step.enc,
+            &p.sc,
+            stage.df2_pos,
+            dw,
+            ds,
+            p.waves.taps[0..dw.config.num_target_layers],
+            k_commit,
+        );
+        raiseScratchTo(&self.scratch_arena, p.sc.high_water);
+
+        const t_before_commit_ns = gpu_step.monotonicNowNs();
+        try p.commit_step.commitAsyncFinal();
+        const draft_tm = try p.draft_step.commitAndWait();
+        var tm = try p.commit_step.waitSubmitted();
+        tm.end_s = @max(tm.end_s, draft_tm.end_s);
+        const t_after_commit_ns = gpu_step.monotonicNowNs();
+
+        try self.finalizeDf2Commit(slot, &p.waves, p.base_pos, k_commit, verified_tokens, ple_ngram, !next.finite(self.cfg.vocab_size));
+        const next_tree = self.expandDf2NextTree(stage, next, next_root_token, end_tokens);
+        self.df2_prepared_used += 1;
+
+        const rcpt: gpu_step.StepReceipt = .{
+            .active_route = self.active_route,
+            .command_buffers = p.commit_step.total_cbs + p.draft_step.total_cbs,
+            .host_sync_drains = 0,
+            .gpu_elapsed_ms = tm.elapsedMs(),
+            .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
+            .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
+            .total_kernel_calls = telemetry.total(),
+        };
+        self.last_receipt = rcpt;
+        self.logStepTiming("commit_draft_ready", k_commit, p.base_pos, false, rcpt, rt0);
+        return next_tree;
+    }
+
+    /// The rows of the GDN convolution input (three old rows, then the checked ones) that are the state after `path`.
+    fn writeConvRows(dst: []i32, path: []const u32) void {
+        for (dst, path.len..) |*row, i| row.* = @intCast(if (i < 3) i else 3 + path[i - 3]);
+    }
+
+    /// The same for the PLE convolution, whose state has `dst.len` rows.
+    fn writePleRows(dst: []i32, path: []const u32) void {
+        for (dst, path.len..) |*row, i| row.* = @intCast(if (i < dst.len) i else dst.len + path[i - dst.len]);
     }
 
     pub fn canVerifyCommitAndDraftNextTree(
@@ -6631,33 +7169,11 @@ pub const MetalExecutor = struct {
         const vc = &sl.verify_capture.?;
         const dw = &self.dflash2.?;
         const ds = &self.dflash2_slots[slot];
-        const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
-        const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
 
         const m_verify: u32 = tree.len;
         const active_i: i32 = @intCast(m_verify);
         const base_pos: u32 = sl.kv_pos;
-        const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-        const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
-        const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
         const ple_state_len: u32 = if (sl.activePleConvState()) |pcs| @intCast(pcs.shape[1]) else 0;
-
-        const max_draft_clamped: u32 = @min(next_max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, dw.config.draftCount()));
-        const fuse_next_draft = max_draft_clamped > 0 and
-            (@as(u64, base_pos) + @as(u64, m_verify) + @as(u64, max_draft_clamped) + 1 <= @as(u64, self.context_window));
-        const q_len: u32 = if (fuse_next_draft) (max_draft_clamped + 1) else @max(@as(u32, 2), dw.config.draftCount() + 1);
-        const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
-
-        var max_splits: u32 = 2;
-        if (fuse_next_draft) {
-            for (1..@as(usize, m_verify) + 1) |kc| {
-                var ds_tmp = ds.*;
-                const pl = try ds_tmp.planAppend(@intCast(kc));
-                ds_tmp.commitAppendPlan(pl);
-                const ap = try drafter_dflash2.planDraftAttn(&ds_tmp, ds_tmp.absLen(), q_len, dw.config.sliding_window);
-                if (ap.splits > max_splits) max_splits = ap.splits;
-            }
-        }
 
         sl.dirty = true;
         const t_start_ns = gpu_step.monotonicNowNs();
@@ -6696,37 +7212,9 @@ pub const MetalExecutor = struct {
         const tk_part_val = try scratch.allocTensor(&.{ active_i, 64 }, .float32);
         const tk_part_idx = try scratch.allocTensor(&.{ active_i, 64 }, .int32);
 
-        const out_path = try scratch.allocTensor(&.{active_i}, .int32);
-        @memset(out_path.hostSlice(i32).?, 0);
-        const out_n_path = try scratch.allocTensor(&.{1}, .int32);
-        out_n_path.hostSlice(i32).?[0] = 0;
-        const out_conv_rows = try scratch.allocTensor(&.{3}, .int32);
-        @memset(out_conv_rows.hostSlice(i32).?, 0);
-        const out_ple_rows = try scratch.allocTensor(&.{@intCast(@max(ple_state_len, 1))}, .int32);
-        @memset(out_ple_rows.hostSlice(i32).?, 0);
-        const out_df2_pos = try scratch.allocTensor(&.{2}, .int32);
-        const out_df2_draft_ids = try scratch.allocTensor(&.{@intCast(q_len)}, .int32);
-        {
-            const dids = out_df2_draft_ids.hostSlice(i32).?;
-            dids[0] = 0;
-            for (1..q_len) |di| dids[di] = @intCast(dw.config.mask_token_id);
-        }
-        const out_df2_q_pos = try scratch.allocTensor(&.{1}, .int32);
-        const out_df2_attn_meta = try scratch.allocTensor(&.{5}, .int32);
         const out_meta = try scratch.allocTensor(&.{16}, .uint32);
         @memset(out_meta.hostSlice(u32).?, 0);
-
-        var out_cands_i32_opt: ?qs.Tensor = null;
-        var out_probs_f32_opt: ?qs.Tensor = null;
-        var draft_nonfinite_opt: ?qs.Tensor = null;
-        if (fuse_next_draft) {
-            out_cands_i32_opt = try scratch.allocTensor(&.{@intCast((q_len - 1) * k_sel)}, .int32);
-            out_probs_f32_opt = try scratch.allocTensor(&.{@intCast((q_len - 1) * k_sel * k_sel)}, .float32);
-            const dnf = try scratch.allocTensor(&.{1}, .uint32);
-            dnf.hostSlice(u32).?[0] = 0;
-            draft_nonfinite_opt = dnf;
-        }
-        const post_stage_off = scratch.offset;
+        const stage = try self.reserveDf2Commit(slot, m_verify, next_max_draft);
 
         const cached_ple_opt: ?forward_dataflow.PleCachedStepInput = if (self.ple_disk) |pd| .{
             .ple_disk = pd,
@@ -6798,14 +7286,14 @@ pub const MetalExecutor = struct {
             .verify_in_i32 = verify_in_i32,
             .verify_argmax = verify_argmax_gpu,
             .verify_nonfinite = verify_nonfinite,
-            .out_path = out_path,
-            .out_n_path = out_n_path,
-            .out_conv_rows = out_conv_rows,
-            .out_ple_rows = out_ple_rows,
-            .out_df2_pos = out_df2_pos,
-            .out_df2_draft_ids = out_df2_draft_ids,
-            .out_df2_q_pos = out_df2_q_pos,
-            .out_df2_attn_meta = out_df2_attn_meta,
+            .out_path = stage.path,
+            .out_n_path = stage.n_path,
+            .out_conv_rows = stage.conv_rows,
+            .out_ple_rows = stage.ple_rows,
+            .out_df2_pos = stage.df2_pos,
+            .out_df2_draft_ids = stage.draft_ids,
+            .out_df2_q_pos = stage.q_pos,
+            .out_df2_attn_meta = stage.attn_meta,
             .out_meta = out_meta,
             .active_len = m_verify,
             .vocab_size = self.cfg.vocab_size,
@@ -6820,186 +7308,36 @@ pub const MetalExecutor = struct {
             .df2_base_pos = ds.base_pos,
             .df2_ring_cap = ds.ring_cap,
             .df2_sliding_window = dw.config.sliding_window,
-            .df2_q_len = q_len,
+            .df2_q_len = stage.q_len,
             .df2_attn_want = drafter_dflash2.defaultAttnSplitWant(),
         });
 
         // Wave 0 already flushed CB 0 (after L0) and CB 1 (after L19) inside `encodeForwardStepIntoEncoder`,
         // so the GPU is already busy running CB 0/1 while CPU finishes encoding Wave 0's tail + Wave 1..3.
-        // A single buffer barrier orders Wave 0 reads of `prep` before `sc_cur` reuses `[post_stage_off, ...)`
+        // A single buffer barrier orders Wave 0 reads of `prep` before `sc_cur` reuses `[stage.end, ...)`
         // without creating an extra CB boundary drain (`3` CBs total vs `4` in 2-wait).
         enc.memoryBarrierBuffers();
-        var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, post_stage_off);
-
-        // ── Wave 1: All 4 commit subsystems concurrently (device-driven `out_n_path`/`out_path`) ──
-        // 1. GDN recurrent state + conv1d replay into ping-pong alt buffers (30 layers).
-        for (0..sl.gdn_states.len) |gi| {
-            const gi_idx = sl.gdnBufIdx(gi);
-            const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-            const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-            const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
-            const pk_v = try forward_dataflow.viewAs(vc.gdn_pk[gi], &.{ active_i, 16, 128 }, .float32);
-            const pv_v = try forward_dataflow.viewAs(vc.gdn_pv[gi], &.{ active_i, 32, 128 }, .float32);
-            const pg_v = try forward_dataflow.viewAs(vc.gdn_pg[gi], &.{ active_i, 32, 2 }, .float32);
-            const ci_v = try forward_dataflow.viewAs(vc.gdn_conv_in[gi], &.{ 1, active_i + 3, 8192 }, .bfloat16);
-            const co_v = try forward_dataflow.viewAs(co_raw, &.{ 1, 3, 8192 }, .bfloat16);
-            _ = try turbonax_gdn.encodeDecodeReplay(dev, pcache, enc, .{
-                .state_in = st_in,
-                .pk = pk_v,
-                .pv = pv_v,
-                .pg = pg_v,
-                .path = out_path,
-                .n_path = out_n_path,
-                .conv_in = ci_v,
-                .conv_rows = out_conv_rows,
-                .state_out = st_out,
-                .conv_out = co_v,
-            });
-        }
-
-        // 2. Full-Attention KV + kraw dynamic path gather (10 layers).
-        var full_layers: [128]*const model_weights.FullAttnTensorBlock = undefined;
-        var kraw_list: [128]qs.Tensor = undefined;
-        const hkv: i32 = @intCast(self.cfg.num_key_value_heads);
-        const hd: i32 = @intCast(self.cfg.head_dim);
-        var n_full: usize = 0;
-        for (self.weights.layers) |*lw| {
-            if (lw.attn != .full) continue;
-            full_layers[n_full] = &lw.attn.full;
-            const ck = try forward_dataflow.viewAs(vc.attn_cand_k[n_full], &.{ 1, hkv, active_i, hd }, .bfloat16);
-            const cv = try forward_dataflow.viewAs(vc.attn_cand_v[n_full], &.{ 1, hkv, active_i, hd }, .bfloat16);
-            const kraw_all = try forward_dataflow.viewAs(vc.attn_cand_kraw[n_full], &.{ active_i, @intCast(qsa_hd) }, .bfloat16);
-            const kraw_contig = try sc_cur.allocTensor(&.{ active_i, @intCast(qsa_hd) }, .bfloat16);
-            _ = try qwen4_model.dispatch.encodeKvPathGatherAppendDyn(dev, pcache, enc, .{
-                .cand_k = ck,
-                .cand_v = cv,
-                .cand_kraw = kraw_all,
-                .path = out_path,
-                .n_path = out_n_path,
-                .kv_k_dst = sl.kv_k_caches[n_full],
-                .kv_v_dst = sl.kv_v_caches[n_full],
-                .kraw_dst = kraw_contig,
-                .max_k_commit = m_verify,
-                .hkv = @intCast(hkv),
-                .hd = @intCast(hd),
-                .qsa_hd = qsa_hd,
-                .active_len = m_verify,
-                .ctx_win = @intCast(sl.kv_k_caches[n_full].shape[2]),
-                .base_pos = base_pos,
-            });
-            kraw_list[n_full] = kraw_contig;
-            n_full += 1;
-        }
-
-        // 3. PLE rolling conv state gather (Layer 1).
-        var ple_conv_committed = false;
-        if (sl.activePleConvState()) |pcs| {
-            if (vc.ple_conv_cat) |pcat| {
-                const state_len: usize = @intCast(pcs.shape[1]);
-                const c_tot: usize = @intCast(pcs.shape[2]);
-                const pcat_2d = try forward_dataflow.viewAs(pcat, &.{ @intCast(state_len + m_verify), @intCast(c_tot) }, .bfloat16);
-                const pcs_2d = try forward_dataflow.viewAs(pcs, &.{ @intCast(state_len), @intCast(c_tot) }, .bfloat16);
-                _ = try qwen4_model.dispatch.encodeRowGatherBf16(dev, pcache, enc, .{
-                    .src = pcat_2d,
-                    .row_idx = out_ple_rows,
-                    .dst = pcs_2d,
-                    .src_rows = @intCast(state_len + m_verify),
-                    .n_rows = @intCast(state_len),
-                    .width = @intCast(c_tot),
-                    .device_written_idx = true,
-                });
-                ple_conv_committed = true;
-            }
-        }
-
-        // 4. DFlash2 target-layer taps gather (5 target layers, padded to `active_len` valid rows).
-        var df2_taps_gathered: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
-        const h_dim: i32 = @intCast(dw.config.hidden_size);
-        for (0..dw.config.num_target_layers) |ti| {
-            const g_tap = try sc_cur.allocTensor(&.{ active_i, h_dim }, .bfloat16);
-            const src_2d = try forward_dataflow.viewAs(vc.dflash2_taps[ti], &.{ active_i, h_dim }, .bfloat16);
-            _ = try qwen4_model.dispatch.encodeRowGatherBf16(dev, pcache, enc, .{
-                .src = src_2d,
-                .row_idx = out_path,
-                .dst = g_tap,
-                .src_rows = m_verify,
-                .n_rows = m_verify,
-                .width = @intCast(h_dim),
-                .device_written_idx = true,
-            });
-            df2_taps_gathered[ti] = g_tap;
-        }
-
-        enc.memoryBarrierBuffers();
-
-        // ── Wave 2: Device-driven QSA pool+tail commit + DFlash2 circular ring append concurrently ──
-        for (0..n_full) |idx_f| {
-            _ = try fc_dispatch.encodeQsaPoolKPrepWithTailDyn(dev, fc_cache, enc, .{
-                .raw_tail = sl.qsa_k_raw_tails[idx_f],
-                .k_raw = kraw_list[idx_f],
-                .norm_w = full_layers[idx_f].idx_k_norm,
-                .n_path = out_n_path,
-                .k_pool = sl.qsa_k_pools[idx_f],
-                .t_len = sl.qsa_k_tail_lens[idx_f],
-                .active_len = m_verify,
-                .ratio = ratio,
-                .nb_cached = sl.qsa_nb_cached[idx_f],
-                .pool_cap = @intCast(sl.qsa_k_pools[idx_f].shape[0]),
-                .rope_dims = qsa_rope_dim,
-                .pos_base = 0,
-                .eps = self.cfg.rms_norm_eps,
-                .rope_theta = self.cfg.rope_theta,
-            });
-        }
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, stage.end);
+        const waves = try self.encodeDf2CommitWaves(enc, &sc_cur, slot, &stage);
         _ = try drafter_dflash2.encodeAppendContext(
             dev,
             fc_cache,
             enc,
             &sc_cur,
-            out_df2_pos,
+            stage.df2_pos,
             dw,
             ds,
-            df2_taps_gathered[0..dw.config.num_target_layers],
+            waves.taps[0..dw.config.num_target_layers],
             m_verify,
         );
 
         // ── Wave 3: Optional fused Round `N+1` DFlash2 selector draft (100% read-only on slot) ──
-        const sel_cfg = self.dflash2SelectorConfig();
-        if (fuse_next_draft) {
+        if (stage.next) |*next| {
             enc.memoryBarrierBuffers();
-            sc_cur.rewind(post_stage_off);
-            const draft_attn_plan: drafter_dflash2.DraftAttnPlan = .{
-                .meta = .{ 0, 0, @intCast(@max(ds.ring_cap, 1)), 32, @intCast(dw.config.sliding_window) },
-                .splits = max_splits,
-                .eff_ctx_len = 1,
-            };
-            try drafter_dflash2.encodeDraftSelectorWithConfig(
-                dev,
-                fc_cache,
-                enc,
-                &sc_cur,
-                out_df2_q_pos,
-                out_df2_attn_meta,
-                draft_attn_plan,
-                &self.weights,
-                dw,
-                self.cfg,
-                ds,
-                out_df2_draft_ids,
-                q_len,
-                out_cands_i32_opt.?,
-                out_probs_f32_opt.?,
-                draft_nonfinite_opt.?,
-                sel_cfg,
-            );
+            sc_cur.rewind(stage.end);
+            try self.encodeDf2NextDraft(enc, &sc_cur, slot, &stage, next);
         }
-
-        if (sc_cur.high_water > scratch.offset) {
-            scratch.offset = sc_cur.high_water;
-            if (scratch.offset > scratch.high_water) {
-                scratch.high_water = scratch.offset;
-            }
-        }
+        raiseScratchTo(scratch, sc_cur.high_water);
 
         const t_before_commit_ns = gpu_step.monotonicNowNs();
         const tm = try step.commitAndWait();
@@ -7051,7 +7389,7 @@ pub const MetalExecutor = struct {
             .terminal_node = terminal_node,
         };
         try gpu_token_ids.read(verify_argmax_gpu.hostSlice(i32).?[0..m_verify], self.cfg.vocab_size, res.verify_argmax[0..m_verify]);
-        const path_s = out_path.hostSlice(i32).?;
+        const path_s = stage.path.hostSlice(i32).?;
         for (0..k_commit) |pi| {
             const node_i = path_s[pi];
             if (node_i < 0 or @as(u32, @intCast(node_i)) >= m_verify) return error.InvalidAcceptedCount;
@@ -7063,68 +7401,20 @@ pub const MetalExecutor = struct {
             res.emitted[ei] = meta_s[8 + ei];
         }
 
-        var pending_nb: [128]u32 = @splat(0);
-        var pending_tl: [128]u32 = @splat(0);
-        for (0..n_full) |idx_f| {
-            const cat_len = sl.qsa_k_tail_lens[idx_f] + k_commit;
-            const n_new = cat_len / ratio;
-            const rem = cat_len % ratio;
-            const pool_cap: u32 = @intCast(sl.qsa_k_pools[idx_f].shape[0]);
-            const n_new_clamped: u32 = if (sl.qsa_nb_cached[idx_f] < pool_cap) @min(n_new, pool_cap - sl.qsa_nb_cached[idx_f]) else 0;
-            pending_nb[idx_f] = sl.qsa_nb_cached[idx_f] + n_new_clamped;
-            pending_tl[idx_f] = rem;
-        }
-        const df2_commit_plan = try ds.planAppend(k_commit);
-        try finalizeCommitSlotCursors(
-            sl,
-            vc,
-            null,
-            ds,
-            df2_commit_plan,
-            base_pos,
-            k_commit,
-            n_full,
-            pending_nb[0..n_full],
-            pending_tl[0..n_full],
-            ple_conv_committed,
-            ple_ngram,
-            res.committed_tokens[0..k_commit],
-            false,
-        );
+        try self.finalizeDf2Commit(slot, &waves, base_pos, k_commit, res.committed_tokens[0..k_commit], ple_ngram, false);
 
         // Expand Round `N+1` selector tree ONLY when Round `N` continues, GPU `attn_meta`/`q_pos`
         // matches host `planDraftAttn` on the committed slot (#274 B2), and Round `N+1`'s draft is
         // finite with valid candidate IDs. Round `N+1` draft failure NEVER fails Round `N` (#237 B1).
-        if (fuse_next_draft and !stopped_on_eos and hit_think_end == 0) {
-            const gpu_q_pos = out_df2_q_pos.hostSlice(i32).?[0];
-            const gpu_attn_meta = out_df2_attn_meta.hostSlice(i32).?[0..5];
-            const attn_meta_ok = if (drafter_dflash2.planDraftAttn(ds, ds.absLen(), q_len, dw.config.sliding_window)) |expected_attn|
+        if (stage.next) |*next| if (!stopped_on_eos and hit_think_end == 0) {
+            const gpu_q_pos = stage.q_pos.hostSlice(i32).?[0];
+            const gpu_attn_meta = stage.attn_meta.hostSlice(i32).?[0..5];
+            const attn_meta_ok = if (drafter_dflash2.planDraftAttn(ds, ds.absLen(), stage.q_len, dw.config.sliding_window)) |expected_attn|
                 (gpu_q_pos == @as(i32, @intCast(ds.absLen())) and std.mem.eql(i32, gpu_attn_meta, &expected_attn.meta))
             else |_|
                 false;
-            const dnf_flag = draft_nonfinite_opt.?.hostSlice(u32).?[0];
-            const cands_s = out_cands_i32_opt.?.hostSlice(i32).?;
-            const cands_ok = attn_meta_ok and dnf_flag == 0 and blk_ck: {
-                gpu_token_ids.check(cands_s, self.cfg.vocab_size) catch break :blk_ck false;
-                break :blk_ck true;
-            };
-            if (cands_ok) {
-                var eff_budget = sel_cfg.budget;
-                eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(max_draft_clamped + 1)));
-                eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
-                res.next_tree = spec_tree.expandBestFirstTree(
-                    bonus_token,
-                    cands_s,
-                    out_probs_f32_opt.?.hostSlice(f32).?,
-                    @intCast(q_len - 1),
-                    @intCast(k_sel),
-                    eff_budget,
-                    sel_cfg.calib,
-                    end_tokens,
-                );
-                self.fused_commit_draft_rounds += 1;
-            }
-        }
+            if (attn_meta_ok and next.finite(self.cfg.vocab_size)) res.next_tree = self.expandDf2NextTree(&stage, next, bonus_token, end_tokens);
+        };
 
         const rcpt: gpu_step.StepReceipt = .{
             .active_route = self.active_route,
@@ -7183,6 +7473,9 @@ pub const MetalExecutor = struct {
             break :blk_ap ap;
         } else default_path[0..k_commit];
 
+        if (self.takePreparedDf2Commit(slot, k_commit, next_max_draft)) |prepared| {
+            return self.finishPreparedDf2Commit(prepared, path, verified_tokens, next_root_token, end_tokens, ple_ngram, telemetry);
+        }
         return (try self.executeCommitFastPath(
             slot,
             accepted,
@@ -8374,11 +8667,7 @@ pub const MetalExecutor = struct {
             const n_path_t = try scratch.allocTensor(&.{1}, .int32);
             n_path_t.hostSlice(i32).?[0] = @intCast(k_commit);
             const conv_rows_t = try scratch.allocTensor(&.{3}, .int32);
-            const crs = conv_rows_t.hostSlice(i32).?;
-            for (0..3) |ci| {
-                const idx = k_commit + @as(u32, @intCast(ci));
-                crs[ci] = if (idx < 3) @intCast(idx) else @intCast(3 + path[idx - 3]);
-            }
+            writeConvRows(conv_rows_t.hostSlice(i32).?, path);
             n_path_t_opt = n_path_t;
             conv_rows_t_opt = conv_rows_t;
         }
@@ -8388,18 +8677,7 @@ pub const MetalExecutor = struct {
                 if (vc.ple_conv_cat != null) {
                     const state_len: usize = @intCast(pcs.shape[1]);
                     const ple_rows_t = try scratch.allocTensor(&.{@intCast(state_len)}, .int32);
-                    const prs = ple_rows_t.hostSlice(i32).?;
-                    const kc_u: usize = @intCast(k_commit);
-                    if (kc_u < state_len) {
-                        const keep_old: usize = state_len - kc_u;
-                        for (0..keep_old) |dr| prs[dr] = @intCast(kc_u + dr);
-                        for (path, 0..) |node, pi| prs[keep_old + pi] = @intCast(state_len + @as(usize, node));
-                    } else {
-                        for (0..state_len) |dr| {
-                            const node = path[kc_u - state_len + dr];
-                            prs[dr] = @intCast(state_len + @as(usize, node));
-                        }
-                    }
+                    writePleRows(ple_rows_t.hostSlice(i32).?, path);
                     ple_rows_t_opt = ple_rows_t;
                 }
             }
@@ -9300,6 +9578,7 @@ pub const MetalExecutor = struct {
                     var eff_budget = sel_cfg.budget;
                     eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(sn.max_draft_clamped + 1)));
                     eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
+                    self.last_df2_probs = sn.out_probs_f32;
                     const t_tree0_ns = gpu_step.monotonicNowNs();
                     const next_tree = spec_tree.expandBestFirstTree(
                         dt.root_token,

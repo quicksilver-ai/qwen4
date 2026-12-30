@@ -2050,6 +2050,7 @@ pub fn verifySpeculativeTreeLogits(
 
 /// Single-CB READ-ONLY branching-tree target verification with fused in-CB GPU Top-K (`k_req in 1..64`)
 /// + non-finite check, returning exact sorted `(out_vals, out_ids)` of length `tree.len * k_req`.
+/// `next_max_draft > 0` prepares the `commitAndDraftNextTree` that follows, if the executor can.
 pub fn verifySpeculativeTreeTopK(
     model: *anyopaque,
     slot: u32,
@@ -2057,6 +2058,7 @@ pub fn verifySpeculativeTreeTopK(
     k_req: u32,
     out_vals: []f32,
     out_ids: []i32,
+    next_max_draft: u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
@@ -2066,7 +2068,8 @@ pub fn verifySpeculativeTreeTopK(
     gpu.validateVerifyTree(slot, tree,null, null, k_req, @min(out_vals.len, out_ids.len)) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
+    const next_cap = @min(next_max_draft, gpu.maxDraftTokens());
+    _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], next_cap, ple_ptr, &h.engine.telemetry) catch |err| {
         if (err == error.VerifyUnsupported) {
             h.publishSnapshots();
             return Verdict.named(.unsupported, @errorName(err));
@@ -2630,6 +2633,15 @@ pub fn mtpLazyStats(model: *anyopaque) metal_exec.MetalExecutor.MtpLazyStats {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| return g.mtpLazyStats();
     return .{ .built = 0, .kept = 0, .boundary_refused = 0 };
+}
+
+pub const PreparedDf2Stats = struct { used: u64 = 0, dropped: u64 = 0 };
+
+/// How many commits of sampled DFlash2 rounds this model handle has prepared during the check.
+pub fn preparedDf2Stats(model: *anyopaque) PreparedDf2Stats {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return .{ .used = g.df2_prepared_used, .dropped = g.df2_prepared_dropped };
+    return .{};
 }
 
 fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
