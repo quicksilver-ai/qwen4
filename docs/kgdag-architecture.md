@@ -36,12 +36,12 @@ All served KGDAG variants — including the **52 served unified graphs** across 
 
 ## 2. Single-Base Recipe Hierarchy & Orthogonal Precision Flags
 
-Metal serving recipes live in `recipes/metal/*.yaml` (Schema 2). Every base-tier quant variant extends the single Apple10 base (`apple10.yaml`) directly, and the M5 Ultra 512 GiB tier extends each quant variant cleanly (`apple10` -> `apple10@<quant>` -> `apple10-m5-ultra-512@<quant>`), with zero sideways cross-quant chains and zero `@int8`/`@bf16` precision recipes. `@hint4l` exists as an explicit per-quant variant name alongside `@hint8` and `@oq4e` (setting `route: hint8` for HINT4L checkpoints).
+Metal serving recipes live in `recipes/metal/*.yaml` (Schema 2). Every base-tier quant variant extends the single Apple10 base (`apple10.yaml`) directly, and the M5 Ultra 512 GiB tier extends each quant variant cleanly (`apple10` -> `apple10@<quant>` -> `apple10-m5-ultra-512@<quant>`), with zero sideways cross-quant chains and zero `@int8`/`@bf16` precision recipes.
 
-All 9 Metal recipes are validated against Quicksilver's `quickdevice.recipes.loadRecipes` + `devmatch.seal` + `selectChain` (`tests/recipe_contract_test.zig`), enforcing `devmatch.seal` Rule 3 compliance:
+All 7 Metal recipes are validated against Quicksilver's `quickdevice.recipes.loadRecipes` + `devmatch.seal` + `selectChain` (`tests/recipe_contract_test.zig`), enforcing `devmatch.seal` Rule 3 compliance:
 - Every child repeats all parent `target:` predicates (`vendor: apple`, `os: macos`, `arch: arm64`, `gpu_family: apple10`, `required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]`).
 - Forbidden keys (`math_order`, `min_*`, `max_*`, `recipe.name`, top-level `options:`) are rejected fail-closed.
-- `prefill_chunk: 18432` on all four M5 Ultra 512 GiB recipes is honored verbatim (`route.resolvePrefillChunk` never silently clamps it to a smaller SLC threshold; `det5CoopY2AccOverflowsSlc` is strictly diagnostic).
+- `prefill_chunk: 18432` on all three M5 Ultra 512 GiB recipes is honored verbatim (`route.resolvePrefillChunk` never silently clamps it to a smaller SLC threshold; `det5CoopY2AccOverflowsSlc` is strictly diagnostic).
 
 ```mermaid
 flowchart LR
@@ -49,17 +49,14 @@ flowchart LR
     a10["apple10.yaml\nextends: default\ngpu_family=apple10, NAX\ncontext=32768"]
     u512["apple10-m5-ultra-512.yaml\nextends: apple10\nmemory_gb=512, unified\nprefill_chunk=18432"]
 
-    h4l["apple10@hint4l.yaml\nextends: apple10\nroute=hint8"]
     h8["apple10@hint8.yaml\nextends: apple10\nroute=hint8"]
     oq["apple10@oq4e.yaml\nextends: apple10\nroute=oq4e"]
 
-    u512_h4l["apple10-m5-ultra-512@hint4l.yaml\nextends: apple10@hint4l\nmemory_gb=512, route=hint8\nprefill_chunk=18432"]
     u512_h8["apple10-m5-ultra-512@hint8.yaml\nextends: apple10@hint8\nmemory_gb=512, route=hint8\nprefill_chunk=18432"]
     u512_oq["apple10-m5-ultra-512@oq4e.yaml\nextends: apple10@oq4e\nmemory_gb=512, route=oq4e\nprefill_chunk=18432"]
 
     def --> a10
     a10 --> u512
-    a10 --> h4l --> u512_h4l
     a10 --> h8 --> u512_h8
     a10 --> oq --> u512_oq
 ```
@@ -80,10 +77,10 @@ All engine options with their values and defaults: [Engine Options](../README.md
 
 ```bash
 # Auto-select recipe and route from the model pack (canonical defaults: all precision flags = auto)
-qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT4L
+qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4
 
 # Pin a quant recipe variant and explicitly assert orthogonal precision flags
-qsrv --engine qwen4 --variant hint4l --model /path/to/Qwen4-35B-A3B-HINT4L \
+qsrv --engine qwen4 --variant hint8 --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4 \
   --engine-options '{"prefill_precision":"int8","kv_cache":"bf16","decode_precision":"int8"}'
 
 # oQ4e pack with explicit BF16 precision flags and custom chunk size

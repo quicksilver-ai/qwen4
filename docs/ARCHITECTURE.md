@@ -63,8 +63,6 @@ recipes/metal/default.yaml                  (Apple Silicon base: context=16384; 
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (prefill_chunk: 18432)
       ├── recipes/metal/apple10@hint8.yaml                (pins route: hint8)
       │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (prefill_chunk: 18432 + route: hint8)
-      ├── recipes/metal/apple10@hint4l.yaml               (pins route: hint8)
-      │    └── recipes/metal/apple10-m5-ultra-512@hint4l.yaml (prefill_chunk: 18432 + route: hint8)
       └── recipes/metal/apple10@oq4e.yaml                 (pins route: oq4e)
            └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (prefill_chunk: 18432 + route: oq4e)
 ```
