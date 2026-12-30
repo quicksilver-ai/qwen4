@@ -290,54 +290,36 @@ fn runCachedPlePackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKi
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const drafter_dir = try drafter_tmp.dir.realPathFileAlloc(io, ".", a);
 
-    if (!v2_served) {
-        const eng = entry.loadEngineV2();
-        var info: entry.Info = .{};
-        var v: entry.Verdict = .{};
-        const opts_s = try std.fmt.allocPrint(
+    if (!v2_served or trunk_kind != .hint8) {
+        var refusal: qwen4.metal_weights.Refusal = .{};
+        if (qwen4.metal_executor.MetalExecutor.planOpenWithOptions(
             a,
-            "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"ple_mode\":\"cached\",\"ple_cache_mb\":{d},\"draft_model\":\"{s}\"}}",
-            .{ cache_mb, drafter_dir },
-        );
-        const eh = eng.open.?(&.{
-            .model_dir = vt.Str.of(model_dir),
-            .model_type = vt.Str.of("qwen4_moe"),
-            .config_json = .{},
-            .context = 2560,
-            .max_concurrent = 1,
-            .memory_budget = 0,
-            .settings_json = .{},
-            .options_json = vt.Str.of(opts_s),
-            .host = &Server.host,
-        }, &info, &v);
-        try std.testing.expect(eh == null);
-        try std.testing.expectEqual(entry.Verdict.Code.unsupported, v.code);
-        return;
-    }
-    if (trunk_kind != .hint8) {
-        const eng = entry.loadEngineV2();
-        var info: entry.Info = .{};
-        var v: entry.Verdict = .{};
-        const opts_s = try std.fmt.allocPrint(
-            a,
-            "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"ple_mode\":\"cached\",\"ple_cache_mb\":{d},\"draft_model\":\"{s}\"}}",
-            .{ cache_mb, drafter_dir },
-        );
-        if (eng.open.?(&.{
-            .model_dir = vt.Str.of(model_dir),
-            .model_type = vt.Str.of("qwen4_moe"),
-            .config_json = .{},
-            .context = 2560,
-            .max_concurrent = 1,
-            .memory_budget = 0,
-            .settings_json = .{},
-            .options_json = vt.Str.of(opts_s),
-            .host = &Server.host,
-        }, &info, &v)) |eh| {
-            eng.close.?(eh);
-        } else {
-            try std.testing.expectEqual(entry.Verdict.Code.unsupported, v.code);
-            try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "no trunk kernels") != null);
+            model_dir,
+            cfg,
+            .hint8,
+            .cached,
+            cache_mb,
+            2560,
+            512,
+            qwen4.route.DEFAULT_PREFILL_ROUTER,
+            false,
+            1,
+            0,
+            0,
+            &hash,
+            null,
+            true,
+            drafter_dir,
+            &refusal,
+        )) |_| {
+            try std.testing.expect(v2_served);
+        } else |err| {
+            try std.testing.expectEqual(error.UnsupportedLinearLayout, err);
+            if (!v2_served) {
+                try std.testing.expect(std.mem.indexOf(u8, refusal.slice(), "no kernels for experts") != null);
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, refusal.slice(), "no trunk kernels") != null);
+            }
             return;
         }
     }
