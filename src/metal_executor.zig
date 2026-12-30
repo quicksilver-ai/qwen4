@@ -509,7 +509,7 @@ pub fn warmModelFixedFcPipelines(
         qsa_select_packed: struct { policy: turbonax_qsa.SelectPackedPolicy, ratio: u32 },
         // Epic #208 Unified KGDAG Prewarm Tasks (MoE, GDN, QSA, HC)
         moe_unified_pack: UnifiedMoeKey,
-        hint4_prompt_pack: turbonax_nax_int8.Hint4PromptFormat,
+        hint4_prompt_pack: turbonax_nax_int8.HintPromptFormat,
         gdn_norm_gate_u_bf16: turbonax_gdn.NormGateUnifiedBf16FcKey,
         gdn_norm_gate_u_rot: turbonax_gdn.NormGateUnifiedRotFcKey,
         gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
@@ -870,7 +870,7 @@ pub fn warmModelFixedFcPipelines(
                 .qsa_prep_idx_q => |pi| _ = try turbonax_qsa.prewarmPrepIdxQFc(d, pc, pi.rope_dims, pi.use_offset, pi.qk_s1, pi.qk_s2, pi.pos_s0),
                 .qsa_select_packed => |sp| _ = try turbonax_qsa.prewarmSelectPackedFc(d, pc, sp.policy, sp.ratio),
                 .moe_unified_pack => |um| _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(d, pc, um.pack, um.spec),
-                .hint4_prompt_pack => |fmt| try turbonax_nax_int8.prewarmHint4Prompt(d, pc, fmt),
+                .hint4_prompt_pack => |fmt| if (fmt.facts().served_expert_prompt) try turbonax_nax_int8.prewarmHintPrompt(d, pc, fmt),
                 .gdn_norm_gate_u_bf16 => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(d, pc, gk),
                 .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),

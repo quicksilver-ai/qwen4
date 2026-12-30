@@ -136,7 +136,7 @@ pub const FullAttnTensorBlock = struct {
 ///   - `COOP_B256_MAX_SERVED_ROWS` / `HINT4V2_MAX_SERVED_ROWS` (63488): maximum prompt step rows
 ///     accepted by Coop B256 (`b256MaxTiles(M * TOPK) <= max_max_tiles`), sourced directly from
 ///     `turbonax_nax_int8.graphs.COOP_B256_MAX_M` so open checks, `hasCoopB256Moe`, and
-///     `selectHint4PromptPath` share one single owner.
+///     `selectHintPromptPath` share one single owner.
 pub const HINT4V2_INLINE_MIN_M: u32 = @max(
     turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.min_m,
     @max(turbonax_nax_int8.STAGE2_HINT4L_BM32_DOMAIN.min_m, turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.min_m),

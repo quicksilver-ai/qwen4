@@ -299,12 +299,12 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         });
     }
 
-    const hint4PromptPackCount = struct {
-        fn count(fmt: turbonax_nax_int8.Hint4PromptFormat) usize {
-            // Mirrors `turbonax_nax_int8.prewarmHint4Prompt`: `hint4PromptBundles(fmt)` (4 hybrid
+    const hintPromptPackCount = struct {
+        fn count(fmt: turbonax_nax_int8.HintPromptFormat) usize {
+            // Mirrors `turbonax_nax_int8.prewarmHintPrompt`: `hintPromptBundles(fmt)` (4 hybrid
             // M=17..511 + 4 inline Coop B256 M=512..7168) plus `hint4v2UnpackBundle(fmt)` when served.
             const unpack_n: usize = if (turbonax_nax_int8.hint4v2UnpackBundle(fmt)) |_| 1 else |_| 0;
-            return turbonax_nax_int8.hint4PromptBundles(fmt).len + unpack_n;
+            return turbonax_nax_int8.hintPromptBundles(fmt).len + unpack_n;
         }
     }.count;
 
@@ -420,7 +420,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         moe_spec_h4l.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l);
         const h4l_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4l, moe_spec_h4l);
         try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)), h4l_moe_warmed);
-        try turbonax_nax_int8.prewarmHint4Prompt(ctx.dev, &pcache, .hint4l);
+        try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, .hint4l);
         var m_hc: u32 = 1;
         while (m_hc <= 8) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
@@ -437,7 +437,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
         const expected_h4l: usize = h4l_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
-            hint4PromptPackCount(.hint4l) +
+            hintPromptPackCount(.hint4l) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h4l, n_h4l);
         if (served_aot.enabled) {
@@ -561,7 +561,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         moe_spec_h4v2.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16);
         const h4v2_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4v2_s16d16, moe_spec_h4v2);
         try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16)), h4v2_moe_warmed);
-        try turbonax_nax_int8.prewarmHint4Prompt(ctx.dev, &pcache, .hint4v2_s16d16);
+        try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, .hint4v2_s16d16);
         _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_nax_int8.hint4v2UnpackBundle(.hint4v2_s16d16));
         var m_hc: u32 = 1;
         while (m_hc <= 8) : (m_hc += 1) {
@@ -579,7 +579,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         const h4v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
         const expected_h4v2: usize = h4v2_base +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16)) +
-            hint4PromptPackCount(.hint4v2_s16d16) +
+            hintPromptPackCount(.hint4v2_s16d16) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h4v2, n_h4v2);
         if (served_aot.enabled) {
