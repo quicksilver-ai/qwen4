@@ -48,6 +48,19 @@ const RDNA_RECIPE_SPECS = [_]struct {
     .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
 };
 
+const CUDA_RECIPE_SPECS = [_]struct {
+    stem: []const u8,
+    path: []const u8,
+    parent: ?[]const u8,
+    expected_route: ?[]const u8,
+    expected_prefill_chunk: ?u32,
+}{
+    .{ .stem = "default", .path = "recipes/cuda/default.yaml", .parent = null, .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
+    .{ .stem = "sm120-rtx5090", .path = "recipes/cuda/sm120-rtx5090.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
+    .{ .stem = "sm120-rtx-pro-6000", .path = "recipes/cuda/sm120-rtx-pro-6000.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
+    .{ .stem = "sm121-gb10", .path = "recipes/cuda/sm121-gb10.yaml", .parent = "default", .expected_route = "cuda_basalt", .expected_prefill_chunk = 2560 },
+};
+
 const FORBIDDEN_TOKENS = [_][]const u8{
     "math_order",
     "min_memory_gb",
@@ -77,12 +90,26 @@ fn validateRecipeBytes(
         var needle_buf: [128]u8 = undefined;
         const needle = std.fmt.bufPrint(&needle_buf, "extends: {s}", .{par}) catch unreachable;
         if (std.mem.indexOf(u8, bytes, needle) == null) return error.MissingExpectedParent;
-        // Every child of a Metal parent repeats apple/macos/arm64; every child of an RDNA parent repeats amd/linux/x86_64/wave32.
+        // Every child of a Metal parent repeats apple/macos/arm64; RDNA repeats amd/linux/x86_64/wave32;
+        // CUDA repeats nvidia/linux/x86_64/fp4/fp8/tma/tensor_cores.
         const is_rdna = std.mem.indexOf(u8, bytes, "vendor: amd") != null;
+        const is_cuda = std.mem.indexOf(u8, bytes, "vendor: nvidia") != null;
         if (is_rdna) {
             if (std.mem.indexOf(u8, bytes, "os: linux") == null or
                 std.mem.indexOf(u8, bytes, "arch: x86_64") == null or
                 std.mem.indexOf(u8, bytes, "wave32") == null)
+            {
+                return error.ChildViolatesParent;
+            }
+        } else if (is_cuda) {
+            const has_arch = std.mem.indexOf(u8, bytes, "arch: x86_64") != null or
+                std.mem.indexOf(u8, bytes, "arch: arm64") != null;
+            if (std.mem.indexOf(u8, bytes, "os: linux") == null or
+                !has_arch or
+                std.mem.indexOf(u8, bytes, "fp4") == null or
+                std.mem.indexOf(u8, bytes, "fp8") == null or
+                std.mem.indexOf(u8, bytes, "tma") == null or
+                std.mem.indexOf(u8, bytes, "tensor_cores") == null)
             {
                 return error.ChildViolatesParent;
             }
@@ -198,10 +225,15 @@ test "recipe_contract: all four M5 Ultra 512 recipes agree dynamically on prefil
     try testing.expectEqual(base_chunk, oq4e_chunk);
 }
 
-test "recipe_contract: all 3 AMD RDNA schema-2 recipes pass inheritance, feature, and route checks" {
+test "recipe_contract: all 3 AMD RDNA and 2 NVIDIA CUDA schema-2 recipes pass inheritance, feature, and route checks" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     for (RDNA_RECIPE_SPECS) |spec| {
+        const bytes = try cwd.readFileAlloc(io, spec.path, testing.allocator, .limited(64 * 1024));
+        defer testing.allocator.free(bytes);
+        try validateRecipeBytes(bytes, spec.parent, spec.expected_route, spec.expected_prefill_chunk, null);
+    }
+    for (CUDA_RECIPE_SPECS) |spec| {
         const bytes = try cwd.readFileAlloc(io, spec.path, testing.allocator, .limited(64 * 1024));
         defer testing.allocator.free(bytes);
         try validateRecipeBytes(bytes, spec.parent, spec.expected_route, spec.expected_prefill_chunk, null);
@@ -270,8 +302,8 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
     defer set.deinit(testing.allocator);
 
-    // Exact 12 recipes (9 Metal + 3 RDNA4) sealed with zero skipped entries and zero conflicts.
-    try testing.expectEqual(@as(usize, 12), set.recipes.len);
+    // Exact 16 recipes (9 Metal + 3 RDNA4 + 4 CUDA) sealed with zero skipped entries and zero conflicts.
+    try testing.expectEqual(@as(usize, 16), set.recipes.len);
     try testing.expectEqual(@as(usize, 0), set.skipped.len);
 
     // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
@@ -502,6 +534,78 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqual(@as(usize, 1), sel.chain.len);
         try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
     }
+
+    // NVIDIA RTX 5090 (sm_120, 32 GiB discrete) selects `cuda/default` -> `cuda/sm120-rtx5090`.
+    var rtx5090 = try qd.testProfile(testing.allocator, .{
+        .device_id = "nvidia-rtx-5090",
+        .vendor = qd.Vendor.nvidia,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.x86_64,
+        .gpu_family = "sm_120",
+        .vram_gb = 32,
+        .total_memory_bytes = @as(u64, 32) * 1024 * 1024 * 1024,
+        .unified_memory = false,
+        .endpoints = &[_][]const u8{"cuda"},
+        .features = &[_][]const u8{ "fp4", "fp8", "bf16", "fp16", "int8", "tma", "tensor_cores", "flash_attn" },
+    }, .host);
+    defer rtx5090.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &rtx5090, "cuda", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("cuda/sm120-rtx5090", set.recipes[sel.chain[1]].name);
+    }
+
+    // NVIDIA RTX PRO 6000 Blackwell (sm_120, 96 GiB discrete) selects `cuda/default` -> `cuda/sm120-rtx-pro-6000`.
+    var rtx6000 = try qd.testProfile(testing.allocator, .{
+        .device_id = "nvidia-rtx-pro-6000",
+        .vendor = qd.Vendor.nvidia,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.x86_64,
+        .gpu_family = "sm_120",
+        .vram_gb = 96,
+        .total_memory_bytes = @as(u64, 96) * 1024 * 1024 * 1024,
+        .unified_memory = false,
+        .endpoints = &[_][]const u8{"cuda"},
+        .features = &[_][]const u8{ "fp4", "fp8", "bf16", "fp16", "int8", "tma", "tensor_cores", "flash_attn" },
+    }, .host);
+    defer rtx6000.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &rtx6000, "cuda", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("cuda/sm120-rtx-pro-6000", set.recipes[sel.chain[1]].name);
+    }
+
+    // NVIDIA GB10 DGX Spark (sm_121, 128 GiB unified) selects `cuda/default` -> `cuda/sm121-gb10`.
+    var gb10_spark = try qd.testProfile(testing.allocator, .{
+        .device_id = "nvidia-gb10",
+        .vendor = qd.Vendor.nvidia,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.arm64,
+        .gpu_family = "sm_121",
+        .vram_gb = 128,
+        .total_memory_bytes = @as(u64, 128) * 1024 * 1024 * 1024,
+        .unified_memory = true,
+        .endpoints = &[_][]const u8{"cuda"},
+        .features = &[_][]const u8{ "fp4", "fp8", "bf16", "fp16", "int8", "tma", "tensor_cores", "flash_attn" },
+    }, .host);
+    defer gb10_spark.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &gb10_spark, "cuda", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("cuda/sm121-gb10", set.recipes[sel.chain[1]].name);
+    }
 }
 
 test "recipe_contract: exported qs_engine_options_schema_v1 validates every recipe serve.engine_options" {
@@ -537,6 +641,18 @@ test "recipe_contract: exported qs_engine_options_schema_v1 validates every reci
         }
     }
     for (RDNA_RECIPE_SPECS) |spec| {
+        if (spec.expected_route) |r| {
+            const j = try std.fmt.allocPrint(alloc, "{{\"route\":\"{s}\"}}", .{r});
+            defer alloc.free(j);
+            try os.validateOptionsJson(alloc, &schema, j, &diag);
+        }
+        if (spec.expected_prefill_chunk) |c| {
+            const j = try std.fmt.allocPrint(alloc, "{{\"prefill_chunk\":{d}}}", .{c});
+            defer alloc.free(j);
+            try os.validateOptionsJson(alloc, &schema, j, &diag);
+        }
+    }
+    for (CUDA_RECIPE_SPECS) |spec| {
         if (spec.expected_route) |r| {
             const j = try std.fmt.allocPrint(alloc, "{{\"route\":\"{s}\"}}", .{r});
             defer alloc.free(j);

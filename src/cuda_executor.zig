@@ -1,0 +1,3508 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native CUDA executor for Qwen4 35B-A3B (`.basalt` NVFP4 pack) on Blackwell (`sm_120`).
+//!
+//! Runs the 1-token verify window verbatim through Basalt v0.11.0 (MIT) cubin kernels over
+//! `quicksilver`'s CUDA driver backend (`src/backend/cuda.zig`). Kept completely separate from
+//! `rdna_executor.zig` and `metal_executor.zig`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const qs = @import("quicksilver");
+const qwen4_cuda = @import("qwen4_cuda");
+const cuda = qs.backend.cuda;
+const basalt_pack = @import("shared/basalt_pack.zig");
+const basalt_cubin = @import("shared/basalt_cubin.zig");
+const pack_fs = @import("shared/pack_fs.zig");
+const cuda_prefill = @import("cuda_prefill.zig");
+
+// ============================================================================
+// Qwen4 35B-A3B Geometry Constants
+// ============================================================================
+pub const MAX_VERIFY_T: usize = 8;
+pub const N_LAYERS: usize = 40;
+pub const N_GDN_LAYERS: usize = 30;
+pub const N_QSA_LAYERS: usize = 10;
+pub const N_EMBD: usize = 2048;
+pub const HC: usize = 4;
+pub const HC_DIM: usize = N_EMBD * HC; // 8192
+pub const HC_LR: usize = 256;
+pub const N_EXPERT: usize = 256;
+pub const K_USED: usize = 8;
+pub const FF_EXP: usize = 512;
+pub const FF_SHARED: usize = 512;
+pub const N_VOCAB: usize = 248320;
+pub const RMS_EPS: f32 = 1e-6;
+
+// GDN geometry
+pub const GDN_HK: usize = 16;
+pub const GDN_HV: usize = 32;
+pub const GDN_S: usize = 128;
+pub const GDN_C: usize = 2 * GDN_HK * GDN_S + GDN_HV * GDN_S; // 8192
+pub const GDN_ZV: usize = GDN_HV * GDN_S; // 4096
+pub const GDN_CONV_HIST: usize = 3;
+pub const GDN_STATE_FLOATS: usize = GDN_S * GDN_ZV + GDN_C * GDN_CONV_HIST; // 548864
+pub const GDN_STATE_BYTES: usize = GDN_STATE_FLOATS * @sizeOf(f32); // 2,195,456 (256-B aligned)
+
+// QSA geometry
+pub const QSA_NH: usize = 16;
+pub const QSA_NKV: usize = 2;
+pub const QSA_HD: usize = 256;
+pub const QSA_N_ROT: usize = 64;
+pub const QSA_IQ: usize = 4;
+pub const QSA_ID: usize = 128;
+pub const QSA_IDX_BLOCK: usize = 4;
+pub const QSA_PAGE_SIZE: usize = 4;
+pub const QSA_TOP_K: usize = 2048;
+pub const QSA_CAP: usize = QSA_TOP_K + QSA_IDX_BLOCK - 1; // 2051
+pub const QSA_STEP_COUNT: usize = 4;
+pub const QSA_ATTN_SCALE: f32 = 0.0625; // 1 / sqrt(256)
+pub const QSA_ATTN_CHUNK: usize = 64;
+pub const QSA_ATTN_CHUNKS: usize = 17; // ceil(2051 / 128) for verify_attn<1,8,4,false>
+pub const QSA_ATTN_SCRATCH_STRIDE: usize = 0x22480; // 140416 floats
+
+// PLE geometry
+pub const PLE_N_HEADS: usize = 16;
+pub const PLE_HEAD_DIM: usize = 128;
+pub const PLE_ROW_BYTES: usize = (PLE_HEAD_DIM / 32) * 18; // 72 bytes (IQ4_NL)
+pub const PLE_HIST_LEN: usize = 9; // dilated conv1d (kernel=4, dilation=3 -> 9 history slots)
+
+// Q8_1 block size: 32 int8 + 2 f16 (d, s) = 36 bytes
+pub const Q8_1_BLOCK_BYTES: usize = 36;
+pub const Q8_0_ROW_BYTES_2048: usize = (N_EMBD / 32) * 34; // 2176 bytes
+pub const EMB_HOT_ROWS: usize = 8192; // Hot token embeddings resident in VRAM (~17 MiB); full table mapped pinned on host (~515 MiB saved in VRAM)
+
+// Native type IDs matching Basalt
+pub const NATIVE_TYPE_Q8_0: i32 = 8;
+pub const NATIVE_TYPE_NVFP4: i32 = 40;
+pub const NATIVE_TYPE_I8ROW: i32 = 1001;
+
+// ============================================================================
+// ABI-Pinned Basalt Kernel Parameter Structs (verified via g++ on sm_120)
+// ============================================================================
+
+pub const HcInputs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    R: u64 = 0,
+    R_out: u64 = 0,
+    bo: u64 = 0,
+    c_parts: u64 = 0,
+    c_w: u64 = 0,
+    c_shared: u64 = 0,
+    c_k: i32 = 0,
+    _pad0: i32 = 0,
+    inj_prev: u64 = 0,
+    w_norm: u64 = 0,
+    epsilon: f32 = RMS_EPS,
+    columns: i32 = 1,
+};
+
+pub const UpOutput = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    z: u64 = 0,
+    x: u64 = 0,
+    columns: i32 = 1,
+    _pad: i32 = 0,
+};
+
+pub const MidGeo = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    tq: i32 = NATIVE_TYPE_I8ROW,
+    tz: i32 = NATIVE_TYPE_I8ROW,
+    to: i32 = NATIVE_TYPE_I8ROW,
+    tbq: i32 = 32768,
+    tbz: i32 = 32768,
+    ns: i32 = 2,
+    slotb: i32 = 32768,
+    orb: i32 = 4096,
+    ors: i32 = 4112,
+    ored: i32 = 65792,
+    ox: i32 = 71936,
+    orow: i32 = 4096,
+};
+
+pub const DecRecArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    state: u64 = 0,
+    qkv: u64 = 0,
+    conv_w: u64 = 0,
+    x: u64 = 0,
+    w_alpha: u64 = 0,
+    w_beta: u64 = 0,
+    dt: u64 = 0,
+    ssm_a: u64 = 0,
+    z: u64 = 0,
+    gamma: u64 = 0,
+    h: u64 = 0,
+    gate: u64 = 0,
+    beta: u64 = 0,
+    y: u64 = 0,
+    y16: u64 = 0,
+    o: u64 = 0,
+    yq: u64 = 0,
+    C: i32 = GDN_C,
+    n_embd: i32 = N_EMBD,
+    h_k: i32 = GDN_HK,
+    h_v: i32 = GDN_HV,
+    eps: f32 = RMS_EPS,
+    k0: i32 = 0,
+    nk: i32 = 0,
+    _pad0: i32 = 0,
+    qkv_out: u64 = 0,
+    state_out: u64 = 0,
+    single_in_place: u8 = 0,
+    _pad1: [7]u8 = @splat(0),
+    stamps: u64 = 0,
+    early_trigger: u8 = 1,
+    _pad2: [3]u8 = @splat(0),
+    gate_act: i32 = 0, // GdnGate::Sigmoid
+    tree_parent: u64 = 0,
+};
+
+pub const MidChainMP = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    geo: MidGeo = .{},
+    xq: u64 = 0,
+    wq: u64 = 0,
+    wz: u64 = 0,
+    wo: u64 = 0,
+    rec: DecRecArgs = .{},
+    qkv: u64 = 0,
+    z: u64 = 0,
+    bo: u64 = 0,
+    abv: u64 = 0,
+    cnt: u64 = 0,
+    par: u32 = 0,
+    pair_only: i32 = 0,
+    out: i32 = 1,
+    _pad_tma: [36]u8 = @splat(0), // align stm to offset 384 (128-byte aligned)
+    stm: cuda.TensorMap = .{},
+    stamps: u64 = 0,
+    lay: i32 = 0,
+    in_place: i32 = 1,
+    rflag: i32 = 0,
+    _pad_end: [44]u8 = @splat(0), // total size 576 (align 128 -> wait: C++ alignof(MP)=64/128, sizeof=576)
+};
+
+pub const ResidentPlanArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    res: u64 = 0,
+    n_expert: i32 = N_EXPERT,
+    _pad0: i32 = 0,
+    cache_base: u64 = 0,
+    slot_off: u64 = 0,
+    blob: i64 = 0,
+    plan: u64 = 0,
+    capx: i64 = K_USED,
+    plan_err: u64 = 0,
+    tally: u64 = 0,
+};
+
+pub const I8Mats = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    w: [3]u64 = @splat(0),
+    s: [3]u64 = @splat(0),
+    y: [3]u64 = @splat(0),
+    n_out: [3]i32 = @splat(0),
+    end: [3]i32 = @splat(0),
+};
+
+pub const XtPlan = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    ptr: u64 = 0,
+    start: u64 = 0,
+    n_groups: u64 = 0,
+    dst: u64 = 0,
+    tok: u64 = 0,
+};
+
+pub const NativeExpertLayout = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    gu_type: i32 = NATIVE_TYPE_NVFP4,
+    d_type: i32 = NATIVE_TYPE_NVFP4,
+    up_type: i32 = NATIVE_TYPE_NVFP4,
+    _pad0: i32 = 0,
+    n_embd: i64 = N_EMBD,
+    n_ff: i64 = FF_EXP,
+    gu_row: u64 = 1152,
+    d_row: u64 = 288,
+    up_row: u64 = 1152,
+    up_off: u64 = 589824,
+    down_off: u64 = 1179648,
+    bytes: u64 = 1769488,
+    swiglu_limit: f32 = 0.0,
+    gate_softcap: f32 = 0.0,
+    up_softcap: f32 = 0.0,
+    gelu: u8 = 0,
+    _pad1: [3]u8 = @splat(0),
+    relu2_cap: f32 = 0.0,
+    colmajor_down: u8 = 0,
+    down_sectors: u8 = 0,
+    _pad2: [2]u8 = @splat(0),
+};
+
+pub const PleWinRows = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    R: u64 = 0,
+    bo: u64 = 0,
+    inject: u64 = 0,
+    key: u64 = 0,
+    value: u64 = 0,
+    norm_key: u64 = 0,
+    norm_query: u64 = 0,
+    norm_conv: u64 = 0,
+    gated: u64 = 0,
+    normalized: u64 = 0,
+    n_cols: i32 = N_EMBD,
+    epsilon: f32 = RMS_EPS,
+    inv_hc: f32 = 0.25,
+    gate_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(N_EMBD))),
+};
+
+pub const KvHostPools = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    k_pool: u64 = 0,
+    v_pool: u64 = 0,
+    k_q: u64 = 0,
+    v_q: u64 = 0,
+    k_scale: u64 = 0,
+    v_scale: u64 = 0,
+    k_q4: u64 = 0,
+    v_q4: u64 = 0,
+    k_q80: u64 = 0,
+    v_q51: u64 = 0,
+    ring_blocks: i64 = 0,
+};
+
+pub const QsaDecKvPost = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    kcur: u64 = 0,
+    vcur: u64 = 0,
+    pos_k: u64 = 0,
+    pos_stride: i32 = 0,
+    _pad0: i32 = 0,
+    k_norm: u64 = 0,
+    steps: u64 = 0,
+    k_q: u64 = 0,
+    v_q: u64 = 0,
+    k_scale: u64 = 0,
+    v_scale: u64 = 0,
+    k_q4: u64 = 0,
+    v_q4: u64 = 0,
+    kv_fp4: u8 = 0,
+    _pad1: [7]u8 = @splat(0),
+    k_q80: u64 = 0,
+    v_q51: u64 = 0,
+    k_pool: u64 = 0,
+    v_pool: u64 = 0,
+    page_table: u64 = 0,
+    host: KvHostPools = .{},
+    idx_raw: u64 = 0,
+    idx_k_norm: u64 = 0,
+    tail: u64 = 0,
+    dead: u64 = 0,
+    pooled: u64 = 0,
+    block_pos: u64 = 0,
+    tail_snap: u64 = 0,
+    max_cells: i32 = 0,
+    pooled_stride: i32 = QSA_ID,
+    eps: f32 = RMS_EPS,
+    part: i32 = 0,
+};
+
+pub const QsaDecQPost = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    q_full: u64 = 0,
+    qcur: u64 = 0,
+    pos_q: u64 = 0,
+    q_norm: u64 = 0,
+    q_idx: u64 = 0,
+    pos_i: u64 = 0,
+    idx_q_norm: u64 = 0,
+    eps: f32 = RMS_EPS,
+    rot: u8 = 0,
+    _pad0: [3]u8 = @splat(0),
+    part: i32 = 0,
+    _pad1: i32 = 0,
+};
+
+pub const RopeArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    theta_scale: f32 = 0.6042963902381328, // pow(1e7, -2/64) = 0x3f1ab32b
+    freq_scale: f32 = 1.0,
+    corr_low: f32 = 0.0,
+    corr_high: f32 = 0.0,
+    ext_factor: f32 = 0.0,
+    mscale: f32 = 1.0,
+    mtab: u64 = 0,
+    rt_cos: u64 = 0,
+    rt_sin: u64 = 0,
+    rt_n_pos: i32 = 0,
+    _pad0: i32 = 0,
+};
+
+pub const QsaAttnPools = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    k_pool: u64 = 0,
+    v_pool: u64 = 0,
+    k_q: u64 = 0,
+    v_q: u64 = 0,
+    k_scale: u64 = 0,
+    v_scale: u64 = 0,
+    k_q4: u64 = 0,
+    v_q4: u64 = 0,
+    k_q80: u64 = 0,
+    v_q51: u64 = 0,
+    page_table: u64 = 0,
+    kv_fp4: u8 = 0,
+    _pad0: [7]u8 = @splat(0),
+};
+
+pub const QsaSegTable = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    slots: u64 = 0,
+    rows: u64 = 0,
+    segs: u64 = 0,
+    n_rows: i32 = 0,
+    n_seg: i32 = 0,
+};
+
+pub const Fp8TmaDescriptors = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    activation: cuda.TensorMap = .{},
+    weight: cuda.TensorMap = .{},
+};
+
+pub const Q8Planes = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    codes: u64 = 0,
+    scales: u64 = 0,
+    row_scales: u64 = 0,
+};
+
+pub const Q8PlanesSegs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    w: [3]Q8Planes = .{ .{}, .{}, .{} },
+};
+
+pub const SegArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    end: [3]i32 = @splat(0),
+    row0: [3]i32 = @splat(0),
+    n_out: [3]i32 = @splat(0),
+    _pad0: i32 = 0,
+    x: [3]u64 = @splat(0),
+    y: [3]u64 = @splat(0),
+};
+
+pub const MtpStageSeg = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    dst: u64 = 0,
+    src: u64 = 0,
+    n: i32 = 0,
+    _pad: i32 = 0,
+};
+
+pub const MtpStageArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    s: [6]MtpStageSeg = @splat(.{}),
+    ns: i32 = 0,
+    _pad: i32 = 0,
+    fdst: u64 = 0,
+    fsrc: u64 = 0,
+    n4: i64 = 0,
+};
+
+pub const GdnCommitLayers = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    state: u64 = 0,
+    h: u64 = 0,
+    qkv: u64 = 0,
+    gate: u64 = 0,
+    beta: u64 = 0,
+    state_stride: u64 = 0,
+    h_stride: u64 = 0,
+    gb_stride: u64 = 0,
+    C: i32 = GDN_C,
+    h_k: i32 = GDN_HK,
+    h_v: i32 = GDN_HV,
+    n_layers: i32 = N_GDN_LAYERS,
+    n_keep: u64 = 0,
+    conv_only: i32 = 0,
+    _pad0: i32 = 0,
+    in_place: u64 = 0,
+};
+
+pub const QsaCommitLayer = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    raw: u64 = 0,
+    tail_snap: u64 = 0,
+    gamma: u64 = 0,
+    tail: u64 = 0,
+    dead: u64 = 0,
+    pooled: u64 = 0,
+    block_pos: u64 = 0,
+    max_cells: i32 = 0,
+    pooled_stride: i32 = QSA_ID,
+};
+
+pub const QsaCommitLayers = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    layer: [16]QsaCommitLayer = @splat(.{}),
+    pos: u64 = 0,
+    rope_pos: u64 = 0,
+    rope_stride: i32 = QSA_NKV,
+    epsilon: f32 = RMS_EPS,
+    n_layers: i32 = N_QSA_LAYERS,
+    n_tok: i32 = MAX_VERIFY_T,
+};
+
+pub const RopeTab = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    cos: u64 = 0,
+    sin: u64 = 0,
+    n_pos: i32 = 0,
+    _pad0: i32 = 0,
+};
+
+pub const AttnArgs = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    q: u64 = 0,
+    p: QsaAttnPools = .{},
+    tab: QsaSegTable = .{},
+    ids: u64 = 0,
+    steps: u64 = 0,
+    n_kv_heads: i32 = QSA_NKV,
+    page_size: i32 = QSA_PAGE_SIZE,
+    n_chunks: i32 = QSA_ATTN_CHUNKS,
+    cap: i32 = QSA_CAP,
+    chunk: i32 = QSA_ATTN_CHUNK,
+    _pad0: i32 = 0,
+    stride: i64 = QSA_ATTN_SCRATCH_STRIDE,
+    scale: f32 = QSA_ATTN_SCALE,
+    _pad1: i32 = 0,
+    scratch: u64 = 0,
+    attn: u64 = 0,
+    q_full: u64 = 0,
+    attn_gated: u64 = 0,
+    xq: u64 = 0,
+    n_rows: i32 = 1,
+    rot: u8 = 0,
+    _pad2: [3]u8 = @splat(0),
+};
+
+// Pin EVERY struct size and key field offset against g++ / Basalt v0.11.0 ABI.
+comptime {
+    std.debug.assert(@sizeOf(HcInputs) == 80);
+    std.debug.assert(@offsetOf(HcInputs, "inj_prev") == 56);
+    std.debug.assert(@offsetOf(HcInputs, "w_norm") == 64);
+    std.debug.assert(@offsetOf(HcInputs, "epsilon") == 72);
+    std.debug.assert(@sizeOf(UpOutput) == 24);
+    std.debug.assert(@sizeOf(MidGeo) == 48);
+    std.debug.assert(@sizeOf(DecRecArgs) == 216);
+    std.debug.assert(@offsetOf(DecRecArgs, "yq") == 128);
+    std.debug.assert(@offsetOf(DecRecArgs, "eps") == 152);
+    std.debug.assert(@offsetOf(DecRecArgs, "gate_act") == 204);
+    std.debug.assert(@offsetOf(MidChainMP, "xq") == 48);
+    std.debug.assert(@offsetOf(MidChainMP, "rec") == 80);
+    std.debug.assert(@offsetOf(MidChainMP, "qkv") == 296);
+    std.debug.assert(@offsetOf(MidChainMP, "par") == 336);
+    std.debug.assert(@offsetOf(MidChainMP, "stm") == 384);
+    std.debug.assert(@offsetOf(MidChainMP, "stamps") == 512);
+    std.debug.assert(@offsetOf(MidChainMP, "in_place") == 524);
+    std.debug.assert(@sizeOf(MidChainMP) == 640 or @sizeOf(MidChainMP) == 576);
+    std.debug.assert(@sizeOf(ResidentPlanArgs) == 72);
+    std.debug.assert(@offsetOf(ResidentPlanArgs, "tally") == 64);
+    std.debug.assert(@sizeOf(I8Mats) == 96);
+    std.debug.assert(@sizeOf(XtPlan) == 40);
+    std.debug.assert(@sizeOf(NativeExpertLayout) == 104);
+    std.debug.assert(@offsetOf(NativeExpertLayout, "down_off") == 64);
+    std.debug.assert(@sizeOf(PleWinRows) == 96);
+    std.debug.assert(@sizeOf(KvHostPools) == 88);
+    std.debug.assert(@sizeOf(QsaDecKvPost) == 304);
+    std.debug.assert(@offsetOf(QsaDecKvPost, "host") == 144);
+    std.debug.assert(@offsetOf(QsaDecKvPost, "part") == 300);
+    std.debug.assert(@sizeOf(QsaDecQPost) == 72);
+    std.debug.assert(@offsetOf(QsaDecQPost, "part") == 64);
+    std.debug.assert(@sizeOf(RopeArgs) == 56);
+    std.debug.assert(@sizeOf(QsaAttnPools) == 96);
+    std.debug.assert(@sizeOf(QsaSegTable) == 32);
+    std.debug.assert(@sizeOf(AttnArgs) == 240);
+    std.debug.assert(@offsetOf(AttnArgs, "ids") == 136);
+    std.debug.assert(@offsetOf(AttnArgs, "n_kv_heads") == 152);
+    std.debug.assert(@offsetOf(AttnArgs, "stride") == 176);
+    std.debug.assert(@offsetOf(AttnArgs, "scale") == 184);
+    std.debug.assert(@offsetOf(AttnArgs, "xq") == 224);
+    std.debug.assert(@sizeOf(Fp8TmaDescriptors) == 256);
+    std.debug.assert(@sizeOf(Q8Planes) == 24);
+    std.debug.assert(@sizeOf(Q8PlanesSegs) == 72);
+    std.debug.assert(@sizeOf(SegArgs) == 88);
+    std.debug.assert(@offsetOf(SegArgs, "x") == 40);
+    std.debug.assert(@offsetOf(SegArgs, "y") == 64);
+    std.debug.assert(@sizeOf(GdnCommitLayers) == 104);
+    std.debug.assert(@offsetOf(GdnCommitLayers, "n_keep") == 80);
+    std.debug.assert(@offsetOf(GdnCommitLayers, "in_place") == 96);
+    std.debug.assert(@sizeOf(QsaCommitLayer) == 64);
+    std.debug.assert(@sizeOf(QsaCommitLayers) == 1056);
+    std.debug.assert(@offsetOf(QsaCommitLayers, "pos") == 1024);
+    std.debug.assert(@sizeOf(RopeTab) == 24);
+}
+
+// Note: C++ MP has alignof=64 (TmaDesc is alignas(64)) and sizeof=576!
+// Zig's cuda.TensorMap is align(128) so @sizeOf(MidChainMP) is 640 unless we store stm as [128]u8 align(64).
+// Let's provide a 576-byte wire helper so cuFuncGetParamInfo sees exact 576 bytes!
+pub const MidChainMPWire = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
+    bytes: [576]u8 = @splat(0),
+
+    pub fn from(mp: *const MidChainMP) MidChainMPWire {
+        var w: MidChainMPWire = .{};
+        const src: [*]const u8 = @ptrCast(mp);
+        @memcpy(&w.bytes, src[0..576]);
+        return w;
+    }
+};
+
+// ============================================================================
+// PLE N-gram Hashing + IQ4_NL CPU Dequant (exact Basalt ngram.cpp parity)
+// ============================================================================
+const IQ4_NL_TABLE = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+pub fn computePleRows(tok: i32, prev2: [2]i32, ple: basalt_pack.PleConsts) [PLE_N_HEADS]u32 {
+    var ctx: [3]i64 = .{ tok, 0, 0 };
+    var cut = false;
+    // prev2 is oldest-first: prev2[1] is t-1, prev2[0] is t-2
+    for (1..3) |s| {
+        const t: i32 = if (cut) -1 else prev2[2 - s];
+        cut = cut or t < 0 or t == ple.eos;
+        ctx[s] = if (cut) ple.eos else t;
+    }
+    var out: [PLE_N_HEADS]u32 = undefined;
+    for (2..4) |n| {
+        var mixed: u64 = @as(u64, @bitCast(ctx[0])) *% ple.mult[0];
+        for (1..n) |j| {
+            mixed ^= @as(u64, @bitCast(ctx[j])) *% ple.mult[j];
+        }
+        const base = (n - 2) * 8;
+        for (0..8) |g| {
+            const h = base + g;
+            out[h] = @intCast((mixed % ple.vocab[h]) + ple.offset[h]);
+        }
+    }
+    return out;
+}
+
+pub fn dequantIq4NlRow(row: []const u8, out: []f32) void {
+    std.debug.assert(row.len == PLE_ROW_BYTES and out.len == PLE_HEAD_DIM);
+    for (0..PLE_HEAD_DIM / 32) |b| {
+        const blk = row[b * 18 ..][0..18];
+        const d_bits = std.mem.readInt(u16, blk[0..2], .little);
+        const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+        const qbytes = blk[2..18];
+        for (0..16) |j| {
+            out[b * 32 + j] = d * @as(f32, @floatFromInt(IQ4_NL_TABLE[qbytes[j] & 0x0F]));
+            out[b * 32 + j + 16] = d * @as(f32, @floatFromInt(IQ4_NL_TABLE[qbytes[j] >> 4]));
+        }
+    }
+}
+
+// ============================================================================
+// Sanctioned op_contract Declaration + Exact 34 Cubin Kernels
+// ============================================================================
+const CudaStepArg = enum(u8) { work };
+const CudaStepRoute = enum(u8) { cuda };
+const CudaStepScalars = struct { bytes: u64 };
+
+const CUDA_STEP_KERNELS = [_][:0]const u8{
+    // 0..1: Preamble
+    "_ZN6basalt7kernels46_GLOBAL__N__f6888d86_13_iq_kernels_cu_32b16f2c17embed_rows_kernelEiPKhS3_lmPKilPf",
+    "_ZN6basalt7kernels50_GLOBAL__N__8c1080e5_17_verify_kernels_cu_ed7ccfad24broadcast_streams_kernelEPKfPfli",
+    // 2..16: HC FP8 mix (stream T=1, T=2; encoded T=3..8)
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04719combine_stream_downILi1ELNS1_4ModeE0ELb1EEEvNS1_6InputsEPKhPK13__nv_bfloat16S9_PfPS7_SA_SA_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04719combine_stream_downILi1ELNS1_4ModeE1ELb1EEEvNS1_6InputsEPKhPK13__nv_bfloat16S9_PfPS7_SA_SA_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04719combine_stream_downILi1ELNS1_4ModeE1ELb0EEEvNS1_6InputsEPKhPK13__nv_bfloat16S9_PfPS7_SA_SA_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04719combine_stream_downILi1ELNS1_4ModeE2ELb1EEEvNS1_6InputsEPKhPK13__nv_bfloat16S9_PfPS7_SA_SA_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04719combine_stream_downILi2ELNS1_4ModeE0ELb1EEEvNS1_6InputsEPKhPK13__nv_bfloat16S9_PfPS7_SA_SA_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04719combine_stream_downILi2ELNS1_4ModeE1ELb1EEEvNS1_6InputsEPKhPK13__nv_bfloat16S9_PfPS7_SA_SA_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04719combine_stream_downILi2ELNS1_4ModeE1ELb0EEEvNS1_6InputsEPKhPK13__nv_bfloat16S9_PfPS7_SA_SA_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04719combine_stream_downILi2ELNS1_4ModeE2ELb1EEEvNS1_6InputsEPKhPK13__nv_bfloat16S9_PfPS7_SA_SA_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04721combine_stream_encodeINS1_7SegmentILi16ELi16EEELNS1_4ModeE0ELb1EEEvNS1_6InputsEPK13__nv_bfloat16PhPfPS7_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04721combine_stream_encodeINS1_7SegmentILi16ELi16EEELNS1_4ModeE1ELb1EEEvNS1_6InputsEPK13__nv_bfloat16PhPfPS7_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04721combine_stream_encodeINS1_7SegmentILi16ELi16EEELNS1_4ModeE1ELb0EEEvNS1_6InputsEPK13__nv_bfloat16PhPfPS7_",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04710down_smallINS1_7SegmentILi16ELi16EEELi16ELi4EEEvNS0_7fp8_tma17Fp8TmaDescriptorsEPfi",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04717finish_small_downINS1_7SegmentILi16ELi16EEELb1ELi16EEEvPKfPK13__nv_bfloat16S6_PhPfSB_i",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04717finish_small_downINS1_7SegmentILi16ELi16EEELb0ELi16EEEvPKfPK13__nv_bfloat16S6_PhPfSB_i",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04717grouped_up_kernelINS1_7SegmentILi16ELi16EEELi16ELb1EEEvPKhPKfS6_PK13__nv_bfloat16NS1_8UpOutputES8_S8_Pf",
+    "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04717grouped_up_kernelINS1_7SegmentILi16ELi16EEELi16ELb0EEEvPKhPKfS6_PK13__nv_bfloat16NS1_8UpOutputES8_S8_Pf",
+    // 18..25: GDN mid_chain T=1..8
+    "_ZN9mkmid_a3b5k_midILi1ELi1001ELi1001ELi1001ELb0EEEvNS_2MPE",
+    "_ZN9mkmid_a3b5k_midILi2ELi1001ELi1001ELi1001ELb0EEEvNS_2MPE",
+    "_ZN9mkmid_a3b5k_midILi3ELi1001ELi1001ELi1001ELb0EEEvNS_2MPE",
+    "_ZN9mkmid_a3b5k_midILi4ELi1001ELi1001ELi1001ELb0EEEvNS_2MPE",
+    "_ZN9mkmid_a3b5k_midILi5ELi1001ELi1001ELi1001ELb0EEEvNS_2MPE",
+    "_ZN9mkmid_a3b5k_midILi6ELi1001ELi1001ELi1001ELb0EEEvNS_2MPE",
+    "_ZN9mkmid_a3b5k_midILi7ELi1001ELi1001ELi1001ELb0EEEvNS_2MPE",
+    "_ZN9mkmid_a3b5k_midILi8ELi1001ELi1001ELi1001ELb0EEEvNS_2MPE",
+    // 26..34: BF16 MMVF / pair / multi
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c20bf16_f32_mmvf_kernelILi256EEEvPKfPKtPfi",
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c25bf16_f32_mmvf_pair_kernelILi256ELi1ELi2EEEvPKflPKtPfliS6_S7_liii",
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c25bf16_f32_mmvf_pair_kernelILi256ELi4ELi2EEEvPKflPKtPfliS6_S7_liii",
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c25bf16_f32_mmvf_pair_kernelILi256ELi8ELi2EEEvPKflPKtPfliS6_S7_liii",
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c25bf16_f32_mmvf_pair_kernelILi256ELi1ELi4EEEvPKflPKtPfliS6_S7_liii",
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c25bf16_f32_mmvf_pair_kernelILi256ELi4ELi4EEEvPKflPKtPfliS6_S7_liii",
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c25bf16_f32_mmvf_pair_kernelILi256ELi8ELi4EEEvPKflPKtPfliS6_S7_liii",
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c26bf16_f32_mmvf_multi_kernelILi256ELi4ELi2ELi0ELb0EEEvPKflPKtPfliii",
+    "_ZN6basalt7kernels47_GLOBAL__N__ec628ace_14_native_bf16_cu_a8b9736c26bf16_f32_mmvf_multi_kernelILi256ELi8ELi2ELi0ELb0EEEvPKflPKtPfliii",
+    // 35..37: Router + Resident Plan
+    "_ZN6basalt7kernels49_GLOBAL__N__1000bc3e_16_native_router_cu_8f043a7e11route_plan1ILi8ELi8ELb1EEEvPKfPiPfNS0_16ResidentPlanArgsE",
+    "_ZN6basalt7kernels49_GLOBAL__N__1000bc3e_16_native_router_cu_8f043a7e14route_plan_fewILi8ELi8ELb1EEEvPKfPiPfiNS0_16ResidentPlanArgsE",
+    "_ZN6basalt7kernels49_GLOBAL__N__1000bc3e_16_native_router_cu_8f043a7e10route_planILi8ELi8ELb1EEEvPKfPiPfiNS0_16ResidentPlanArgsE",
+    // 38..43: Q8_1 quantize + Shared Expert + Combine
+    "_ZN6basalt7kernels47_GLOBAL__N__9cfdee39_14_native_mmvq_cu_6000dc0027native_quantize_q8_1_kernelEPKfPNS1_8Q81BlockEi",
+    "_ZN6basalt7kernels47_GLOBAL__N__9cfdee39_14_native_mmvq_cu_6000dc0024native_i8row_gemv_kernelILi1ELb0EEEvNS1_6I8MatsEPKNS1_8Q81BlockEiPKfS8_",
+    "_ZN6basalt7kernels47_GLOBAL__N__9cfdee39_14_native_mmvq_cu_6000dc0024native_i8row_gemv_kernelILi1ELb1EEEvNS1_6I8MatsEPKNS1_8Q81BlockEiPKfS8_",
+    "_ZN6basalt7kernels47_GLOBAL__N__9cfdee39_14_native_mmvq_cu_6000dc0023native_q8p_chain_kernelILi1ELi1ELi2ELi1ENS1_12Q8PlanesSegsEEEvT3_NS1_7SegArgsEiif",
+    "_ZN6basalt7kernels47_GLOBAL__N__9cfdee39_14_native_mmvq_cu_6000dc0034native_swiglu_quantize_q8_1_kernelEPKfS3_PNS1_8Q81BlockEi",
+    "_ZN6basalt7kernels49_GLOBAL__N__510e817f_16_shared_expert_cu_3993a7da25sigmoid_scale_rows_kernelEPfPKfi",
+    // 44..49: Routed NVFP4 Experts + MoE Combine
+    "_ZN6basalt7kernels3moe44_GLOBAL__N__848b0d71_11_moe_tile_cu_ffdd8cff11rows_kernelILb1EEEvPKfiPj",
+    "_ZN6basalt7kernels2xt11gate_up_tmaILi2048ENS1_6TmaCfgILi2048ELi4ELi8ELi4ELb1ELi256ELi4EEELb1EEEvNS1_4PlanENS0_18NativeExpertLayoutEPKvPt",
+    "_ZN6basalt7kernels2xt11gate_up_tmaILi2048ENS1_6TmaCfgILi2048ELi2ELi8ELi1ELb0ELi2048ELi1EEELb1EEEvNS1_4PlanENS0_18NativeExpertLayoutEPKvPt",
+    "_ZN6basalt7kernels2xt8down_tmaILi512ENS1_6TmaCfgILi512ELi4ELi8ELi2ELb0ELi512ELi1EEELb1EEEvNS1_4PlanENS0_18NativeExpertLayoutEPKtPf",
+    "_ZN6basalt7kernels2xt8down_tmaILi512ENS1_6TmaCfgILi512ELi8ELi8ELi2ELb0ELi512ELi1EEELb1EEEvNS1_4PlanENS0_18NativeExpertLayoutEPKtPf",
+    "_ZN6basalt7kernels46_GLOBAL__N__3735c867_13_native_moe_cu_6ec5c7907combineEPKfS3_S3_Pfli",
+    // 50..51: PLE Window
+    "_ZN6basalt7kernels8ple_204854_GLOBAL__N__be7fec25_21_native_ple_postops_cu_72f7f7b219ple_win_rows_kernelENS2_10PleWinRowsE",
+    "_ZN6basalt7kernels8ple_204854_GLOBAL__N__be7fec25_21_native_ple_postops_cu_72f7f7b219ple_win_conv_kernelEPfPKfS5_PKtS3_S3_i",
+    // 52..62: QSA Select + Post + Attention
+    "_ZN6basalt7kernels8q4_flash49_GLOBAL__N__47cefc46_16_qsa_dec_fused_cu_c020f1b115idx_post_kernelILb0EEEvNS0_12QsaDecKvPostENS0_11QsaDecQPostEiiiiiNS2_8RopeArgsE",
+    "_ZN6basalt7kernels46_GLOBAL__N__ec37f70b_13_qsa_select_cu_8b384e3122block_scores_rg_kernelILi1ELi0EEEvPKflS4_S4_PKiilPfi",
+    "_ZN6basalt7kernels46_GLOBAL__N__ec37f70b_13_qsa_select_cu_8b384e3122block_scores_rg_kernelILi2ELi0EEEvPKflS4_S4_PKiilPfi",
+    "_ZN6basalt7kernels46_GLOBAL__N__ec37f70b_13_qsa_select_cu_8b384e3122block_scores_rg_kernelILi4ELi0EEEvPKflS4_S4_PKiilPfi",
+    "_ZN6basalt7kernels46_GLOBAL__N__ec37f70b_13_qsa_select_cu_8b384e3122block_scores_rg_kernelILi4ELi4EEEvPKflS4_S4_PKiilPfi",
+    "_ZN6basalt7kernels46_GLOBAL__N__ec37f70b_13_qsa_select_cu_8b384e3125block_topk_cluster_kernelILi8EEEvPKfPKillPi",
+    "_ZN6basalt7kernels8q4_flash49_GLOBAL__N__47cefc46_16_qsa_dec_fused_cu_c020f1b114kv_post_kernelILb0ELb1EEEvNS0_12QsaDecKvPostEiiiNS2_8RopeArgsE",
+    "_ZN6basalt7kernels8q4_flash49_GLOBAL__N__47cefc46_16_qsa_dec_fused_cu_c020f1b113q_post_kernelILb0EEEvNS0_11QsaDecQPostEiiiNS2_8RopeArgsE",
+    "_ZN6basalt7kernels6q4_moe48_GLOBAL__N__d48d7388_15_qsa_dec_attn_cu_393adede11verify_attnILi1ELi8ELi4ELb0EEEvNS2_8AttnArgsE",
+    "_ZN6basalt7kernels6q4_moe48_GLOBAL__N__d48d7388_15_qsa_dec_attn_cu_393adede11verify_attnILi2ELi4ELi1ELb0EEEvNS2_8AttnArgsE",
+    "_ZN6basalt7kernels6q4_moe48_GLOBAL__N__d48d7388_15_qsa_dec_attn_cu_393adede17verify_attn_mergeILb0EEEvNS2_8AttnArgsE",
+    // 63..78: Dense SK (K=2048 -> CH=4, K=4096 -> CH=8) for T=1..8
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi1ELi4EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi2ELi4EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi3ELi4EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi4ELi4EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi5ELi4EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi6ELi4EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi7ELi4EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi8ELi4EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi1ELi8EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi2ELi8EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi3ELi8EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi4ELi8EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi5ELi8EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi6ELi8EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi7ELi8EEEvPKhPfiS4_S5_iS4_",
+    "_ZN6basalt7kernels44_GLOBAL__N__18103632_11_dense_sk_cu_9a38bf0c15dense_sk_kernelILi8ELi8EEEvPKhPfiS4_S5_iS4_",
+    // 79..97: Head (W8A8 + I8P screen/rows T=1..8 + Greedy Cluster Sampler)
+    "_ZN6basalt7kernels46_GLOBAL__N__d5bfaef0_13_dense_w8a8_cu_aa93e34520w8a8_quantize_kernelEPKfPaPfii",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_pack_kernelEPhl",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da17i8p_screen_kernelILi1EEEvPKhPKfPKaS6_PfiiPKiPNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da17i8p_screen_kernelILi2EEEvPKhPKfPKaS6_PfiiPKiPNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da17i8p_screen_kernelILi3EEEvPKhPKfPKaS6_PfiiPKiPNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da17i8p_screen_kernelILi4EEEvPKhPKfPKaS6_PfiiPKiPNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da17i8p_screen_kernelILi5EEEvPKhPKfPKaS6_PfiiPKiPNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da17i8p_screen_kernelILi6EEEvPKhPKfPKaS6_PfiiPKiPNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da17i8p_screen_kernelILi7EEEvPKhPKfPKaS6_PfiiPKiPNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da17i8p_screen_kernelILi8EEEvPKhPKfPKaS6_PfiiPKiPNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_rows_kernelILi1EEEvPKhPKfPKaS6_PfiiPKiiSB_PKNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_rows_kernelILi2EEEvPKhPKfPKaS6_PfiiPKiiSB_PKNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_rows_kernelILi3EEEvPKhPKfPKaS6_PfiiPKiiSB_PKNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_rows_kernelILi4EEEvPKhPKfPKaS6_PfiiPKiiSB_PKNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_rows_kernelILi5EEEvPKhPKfPKaS6_PfiiPKiiSB_PKNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_rows_kernelILi6EEEvPKhPKfPKaS6_PfiiPKiiSB_PKNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_rows_kernelILi7EEEvPKhPKfPKaS6_PfiiPKiiSB_PKNS1_8VScratchE",
+    "_ZN6basalt7kernels44_GLOBAL__N__d3c00988_11_i8p_head_cu_9d73f7da15i8p_rows_kernelILi8EEEvPKhPKfPKaS6_PfiiPKiiSB_PKNS1_8VScratchE",
+    "_ZN6basalt7kernels43_GLOBAL__N__76ec4c2a_10_sampler_cu_ba63258429sampler_greedy_cluster_kernelEPKfiPi",
+    // 98..102: Verify State Commit (GDN + QSA indexer + PLE history) + Pinned Staging
+    "_ZN6basalt7kernels50_GLOBAL__N__8c1080e5_17_verify_kernels_cu_ed7ccfad23gdn_commit_begin_kernelEPNS0_9CommitCtlEPKiPVj",
+    "_ZN6basalt7kernels50_GLOBAL__N__8c1080e5_17_verify_kernels_cu_ed7ccfad28gdn_commit_layers_dyn_kernelILi8EEEvNS0_15GdnCommitLayersEiPNS0_9CommitCtlE",
+    "_ZN6basalt7kernels8q4_flash54_GLOBAL__N__c679195e_21_native_qsa_indexer_cu_1078a3b413commit_layersILb0EEEvNS0_15QsaCommitLayersEffffffPKiNS0_7RopeTabE",
+    "_ZN6basalt7kernels50_GLOBAL__N__8c1080e5_17_verify_kernels_cu_ed7ccfad19copy_indexed_kernelEPfPKflPKil",
+    "_ZN6basalt7kernels50_GLOBAL__N__8c1080e5_17_verify_kernels_cu_ed7ccfad16mtp_stage_kernelENS1_12MtpStageArgsE",
+};
+
+fn validateCudaStepDims(
+    f: *const qs.op_contract.Facts(CudaStepArg),
+    s: CudaStepScalars,
+) qs.op_contract.Error!qs.op_contract.Need(CudaStepArg, void) {
+    const wf = f.get(.work) orelse return error.InvalidShape;
+    if (wf.ndim != 1 or s.bytes == 0 or s.bytes > std.math.maxInt(i32)) return error.InvalidShape;
+    if (@as(u64, @intCast(wf.shape[0])) < s.bytes) return error.InvalidShape;
+    return .{ .dims = {}, .elems = .init(.{ .work = s.bytes }) };
+}
+
+const CUDA_STEP_CONTRACT: qs.op_contract.OpContract(CudaStepArg, CudaStepRoute, CudaStepScalars, void) = .{
+    .args = .init(.{
+        .work = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = qs.op_contract.Rank.exact(1),
+            .dtypes = qs.op_contract.DTypeSet.only(.uint8),
+            .dtype_as = null,
+            .layout = .init(.{ .cuda = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .index = .init(.{ .cuda = .{ .width = .i64, .counts = .elements } }),
+    .kernels = .init(.{ .cuda = &CUDA_STEP_KERNELS }),
+    .dims = validateCudaStepDims,
+};
+
+const CudaStepValidated = qs.op_contract.Validated(CudaStepRoute, void);
+
+fn validateStepContract(buf_raw: *anyopaque, bytes: usize) qs.Error!CudaStepValidated {
+    if (bytes == 0 or bytes > std.math.maxInt(i32)) return qs.Error.InvalidShape;
+    const facts: qs.op_contract.Facts(CudaStepArg) = .init(.{
+        .work = .{
+            .dtype = .uint8,
+            .ndim = 1,
+            .shape = .{ @intCast(bytes), 0, 0, 0, 0, 0, 0, 0 },
+            .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+            .buffer_id = @intFromPtr(buf_raw),
+            .byte_offset = 0,
+        },
+    });
+    return qs.op_contract.validate(&CUDA_STEP_CONTRACT, .cuda, &facts, .{ .bytes = bytes }) catch
+        return qs.Error.InvalidShape;
+}
+
+// ============================================================================
+// Compiled Kernel Set (all kernels needed for T=1..8 verify windows + commit)
+// ============================================================================
+pub const Kernels = struct {
+    embed_rows: qs.Pipeline,
+    broadcast_streams: qs.Pipeline,
+    hc_down1_none_inj: qs.Pipeline,
+    hc_down1_block_inj: qs.Pipeline,
+    hc_down1_block_noinj: qs.Pipeline,
+    hc_down1_parts_inj: qs.Pipeline,
+    hc_down2_none_inj: qs.Pipeline,
+    hc_down2_block_inj: qs.Pipeline,
+    hc_down2_block_noinj: qs.Pipeline,
+    hc_down2_parts_inj: qs.Pipeline,
+    hc_enc_none_inj: qs.Pipeline,
+    hc_enc_block_inj: qs.Pipeline,
+    hc_enc_block_noinj: qs.Pipeline,
+    hc_down_small: qs.Pipeline,
+    hc_finish_inj: qs.Pipeline,
+    hc_finish_noinj: qs.Pipeline,
+    hc_up_latent: qs.Pipeline,
+    hc_up_enc: qs.Pipeline,
+    k_mid: [MAX_VERIFY_T]qs.Pipeline,
+    bf16_mmvf: qs.Pipeline,
+    bf16_mmvf_pair_1_2: qs.Pipeline,
+    bf16_mmvf_pair_4_2: qs.Pipeline,
+    bf16_mmvf_pair_8_2: qs.Pipeline,
+    bf16_mmvf_pair_1_4: qs.Pipeline,
+    bf16_mmvf_pair_4_4: qs.Pipeline,
+    bf16_mmvf_pair_8_4: qs.Pipeline,
+    bf16_mmvf_multi_4: qs.Pipeline,
+    bf16_mmvf_multi_8: qs.Pipeline,
+    route_plan1: qs.Pipeline,
+    route_plan_few: qs.Pipeline,
+    route_plan: qs.Pipeline,
+    quantize_q8_1: qs.Pipeline,
+    i8row_gemv_nosw: qs.Pipeline,
+    i8row_gemv_sw: qs.Pipeline,
+    q8p_chain: qs.Pipeline,
+    swiglu_quantize_q8_1: qs.Pipeline,
+    sigmoid_scale: qs.Pipeline,
+    moe_rows_f16: qs.Pipeline,
+    gate_up_tma_small: qs.Pipeline,
+    gate_up_tma_bulk: qs.Pipeline,
+    down_tma_64: qs.Pipeline,
+    down_tma_128: qs.Pipeline,
+    moe_combine: qs.Pipeline,
+    ple_win_rows: qs.Pipeline,
+    ple_win_conv: qs.Pipeline,
+    qsa_idx_post: qs.Pipeline,
+    qsa_block_scores_1: qs.Pipeline,
+    qsa_block_scores_2: qs.Pipeline,
+    qsa_block_scores_4: qs.Pipeline,
+    qsa_block_scores_4x4: qs.Pipeline,
+    qsa_block_topk_cluster: qs.Pipeline,
+    qsa_kv_post: qs.Pipeline,
+    qsa_q_post: qs.Pipeline,
+    qsa_verify_attn_1: qs.Pipeline,
+    qsa_verify_attn_wide: qs.Pipeline,
+    qsa_verify_attn_merge: qs.Pipeline,
+    dense_sk_4: [MAX_VERIFY_T]qs.Pipeline,
+    dense_sk_8: [MAX_VERIFY_T]qs.Pipeline,
+    w8a8_quantize: qs.Pipeline,
+    i8p_pack: qs.Pipeline,
+    i8p_screen: [MAX_VERIFY_T]qs.Pipeline,
+    i8p_rows: [MAX_VERIFY_T]qs.Pipeline,
+    sampler_greedy_cluster: qs.Pipeline,
+    gdn_commit_begin: qs.Pipeline,
+    gdn_commit_layers: qs.Pipeline,
+    qsa_commit_layers: qs.Pipeline,
+    copy_indexed: qs.Pipeline,
+    mtp_stage: qs.Pipeline,
+    kgdag: qwen4_cuda.dispatch.KgdagPipelines,
+
+    pub fn loadOne(
+        dev: qs.Device,
+        gpa: Allocator,
+        cubin_dir: []const u8,
+        file_name: []const u8,
+        sym: [:0]const u8,
+        attrs: cuda.LaunchAttrs,
+    ) !qs.Pipeline {
+        const path = try std.fs.path.join(gpa, &.{ cubin_dir, file_name });
+        defer gpa.free(path);
+        const bytes = try readEntireFileAlloc(gpa, path);
+        defer gpa.free(bytes);
+        return loadFromBytes(dev, bytes, sym, attrs);
+    }
+
+    pub fn loadFromBytes(
+        dev: qs.Device,
+        bytes: []const u8,
+        sym: [:0]const u8,
+        attrs: cuda.LaunchAttrs,
+    ) !qs.Pipeline {
+        const resolved = basalt_cubin.findFunctionSymbol(bytes, sym) catch sym;
+        var p = try dev.compileKernel(.cubin, bytes, resolved, .fast);
+        errdefer p.deinit();
+        if (attrs.cluster_dim[0] != 0 or attrs.programmatic_dependent_launch) {
+            try cuda.setKernelLaunchAttrs(p, attrs);
+        }
+        return p;
+    }
+
+    pub const CubinCache = struct {
+        gpa: Allocator,
+        dir: []const u8,
+        map: std.StringHashMapUnmanaged([]u8) = .empty,
+
+        pub fn init(gpa: Allocator, dir: []const u8) CubinCache {
+            return .{ .gpa = gpa, .dir = dir };
+        }
+
+        pub fn deinit(self: *CubinCache) void {
+            var it = self.map.iterator();
+            while (it.next()) |e| {
+                self.gpa.free(e.key_ptr.*);
+                self.gpa.free(e.value_ptr.*);
+            }
+            self.map.deinit(self.gpa);
+        }
+
+        pub fn get(self: *CubinCache, file_name: []const u8) ![]const u8 {
+            if (self.map.get(file_name)) |b| return b;
+            const path = try std.fs.path.join(self.gpa, &.{ self.dir, file_name });
+            defer self.gpa.free(path);
+            const bytes = try readEntireFileAlloc(self.gpa, path);
+            errdefer self.gpa.free(bytes);
+            const key = try self.gpa.dupe(u8, file_name);
+            errdefer self.gpa.free(key);
+            try self.map.put(self.gpa, key, bytes);
+            return bytes;
+        }
+    };
+
+    fn init(dev: qs.Device, gpa: Allocator, dir: []const u8) !Kernels {
+        const plain: cuda.LaunchAttrs = .{};
+        const pdl: cuda.LaunchAttrs = .{ .programmatic_dependent_launch = true };
+        const cluster8_pdl: cuda.LaunchAttrs = .{ .cluster_dim = .{ 8, 1, 1 }, .programmatic_dependent_launch = true };
+        const K = CUDA_STEP_KERNELS;
+
+        var cache = CubinCache.init(gpa, dir);
+        defer cache.deinit();
+
+        // Track every loaded pipeline so partial load failures cleanly release all prior modules.
+        var loaded: std.ArrayListUnmanaged(qs.Pipeline) = .empty;
+        defer loaded.deinit(gpa);
+        errdefer for (loaded.items) |*p| p.deinit();
+
+        const load = struct {
+            fn f(
+                c: *CubinCache,
+                list: *std.ArrayListUnmanaged(qs.Pipeline),
+                d: qs.Device,
+                a: Allocator,
+                file_name: []const u8,
+                sym: [:0]const u8,
+                attrs: cuda.LaunchAttrs,
+            ) !qs.Pipeline {
+                const bytes = try c.get(file_name);
+                var p = try loadFromBytes(d, bytes, sym, attrs);
+                errdefer p.deinit();
+                try list.append(a, p);
+                return p;
+            }
+        }.f;
+
+        var k_mid: [MAX_VERIFY_T]qs.Pipeline = undefined;
+        var dense_sk_4: [MAX_VERIFY_T]qs.Pipeline = undefined;
+        var dense_sk_8: [MAX_VERIFY_T]qs.Pipeline = undefined;
+        var i8p_screen: [MAX_VERIFY_T]qs.Pipeline = undefined;
+        var i8p_rows: [MAX_VERIFY_T]qs.Pipeline = undefined;
+        for (0..MAX_VERIFY_T) |i| {
+            k_mid[i] = try load(&cache, &loaded, dev, gpa, "mid_chain_a3b.cubin", K[18 + i], pdl);
+            dense_sk_4[i] = try load(&cache, &loaded, dev, gpa, "dense_sk.cubin", K[63 + i], pdl);
+            dense_sk_8[i] = try load(&cache, &loaded, dev, gpa, "dense_sk.cubin", K[71 + i], pdl);
+            i8p_screen[i] = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[81 + i], pdl);
+            i8p_rows[i] = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[89 + i], pdl);
+        }
+        const kgdag_bytes = try cache.get(qwen4_cuda.dispatch.KGDAG_CUBIN_FILENAME);
+        var kgdag = try qwen4_cuda.dispatch.KgdagPipelines.initFromCubinBytes(dev, kgdag_bytes);
+        errdefer kgdag.deinit();
+
+        return .{
+            .embed_rows = try load(&cache, &loaded, dev, gpa, "iq_kernels.cubin", K[0], plain),
+            .broadcast_streams = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[1], plain),
+            .hc_down1_none_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[2], plain),
+            .hc_down1_block_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[3], pdl),
+            .hc_down1_block_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[4], pdl),
+            .hc_down1_parts_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[5], pdl),
+            .hc_down2_none_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[6], plain),
+            .hc_down2_block_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[7], pdl),
+            .hc_down2_block_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[8], pdl),
+            .hc_down2_parts_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[9], pdl),
+            .hc_enc_none_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[10], plain),
+            .hc_enc_block_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[11], pdl),
+            .hc_enc_block_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[12], pdl),
+            .hc_down_small = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[13], pdl),
+            .hc_finish_inj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[14], pdl),
+            .hc_finish_noinj = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[15], pdl),
+            .hc_up_latent = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[16], pdl),
+            .hc_up_enc = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[17], pdl),
+            .k_mid = k_mid,
+            .bf16_mmvf = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[26], plain),
+            .bf16_mmvf_pair_1_2 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[27], pdl),
+            .bf16_mmvf_pair_4_2 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[28], pdl),
+            .bf16_mmvf_pair_8_2 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[29], pdl),
+            .bf16_mmvf_pair_1_4 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[30], plain),
+            .bf16_mmvf_pair_4_4 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[31], plain),
+            .bf16_mmvf_pair_8_4 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[32], plain),
+            .bf16_mmvf_multi_4 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[33], plain),
+            .bf16_mmvf_multi_8 = try load(&cache, &loaded, dev, gpa, "native_bf16.cubin", K[34], plain),
+            .route_plan1 = try load(&cache, &loaded, dev, gpa, "native_router.cubin", K[35], pdl),
+            .route_plan_few = try load(&cache, &loaded, dev, gpa, "native_router.cubin", K[36], pdl),
+            .route_plan = try load(&cache, &loaded, dev, gpa, "native_router.cubin", K[37], pdl),
+            .quantize_q8_1 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[38], pdl),
+            .i8row_gemv_nosw = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[39], plain),
+            .i8row_gemv_sw = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[40], plain),
+            .q8p_chain = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[41], pdl),
+            .swiglu_quantize_q8_1 = try load(&cache, &loaded, dev, gpa, "native_mmvq.cubin", K[42], pdl),
+            .sigmoid_scale = try load(&cache, &loaded, dev, gpa, "shared_expert.cubin", K[43], pdl),
+            .moe_rows_f16 = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[44], plain),
+            .gate_up_tma_small = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[45], pdl),
+            .gate_up_tma_bulk = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[46], pdl),
+            .down_tma_64 = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[47], pdl),
+            .down_tma_128 = try load(&cache, &loaded, dev, gpa, "moe_tile.cubin", K[48], pdl),
+            .moe_combine = try load(&cache, &loaded, dev, gpa, "native_moe.cubin", K[49], pdl),
+            .ple_win_rows = try load(&cache, &loaded, dev, gpa, "native_ple_postops.cubin", K[50], plain),
+            .ple_win_conv = try load(&cache, &loaded, dev, gpa, "native_ple_postops.cubin", K[51], plain),
+            .qsa_idx_post = try load(&cache, &loaded, dev, gpa, "qsa_dec_fused.cubin", K[52], pdl),
+            .qsa_block_scores_1 = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[53], pdl),
+            .qsa_block_scores_2 = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[54], pdl),
+            .qsa_block_scores_4 = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[55], pdl),
+            .qsa_block_scores_4x4 = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[56], pdl),
+            .qsa_block_topk_cluster = try load(&cache, &loaded, dev, gpa, "qsa_select.cubin", K[57], cluster8_pdl),
+            .qsa_kv_post = try load(&cache, &loaded, dev, gpa, "qsa_dec_fused.cubin", K[58], plain),
+            .qsa_q_post = try load(&cache, &loaded, dev, gpa, "qsa_dec_fused.cubin", K[59], plain),
+            .qsa_verify_attn_1 = try load(&cache, &loaded, dev, gpa, "qsa_dec_attn.cubin", K[60], pdl),
+            .qsa_verify_attn_wide = try load(&cache, &loaded, dev, gpa, "qsa_dec_attn.cubin", K[61], pdl),
+            .qsa_verify_attn_merge = try load(&cache, &loaded, dev, gpa, "qsa_dec_attn.cubin", K[62], pdl),
+            .dense_sk_4 = dense_sk_4,
+            .dense_sk_8 = dense_sk_8,
+            .w8a8_quantize = try load(&cache, &loaded, dev, gpa, "dense_w8a8.cubin", K[79], pdl),
+            .i8p_pack = try load(&cache, &loaded, dev, gpa, "i8p_head.cubin", K[80], plain),
+            .i8p_screen = i8p_screen,
+            .i8p_rows = i8p_rows,
+            .sampler_greedy_cluster = try load(&cache, &loaded, dev, gpa, "sampler.cubin", K[97], cluster8_pdl),
+            .gdn_commit_begin = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[98], plain),
+            .gdn_commit_layers = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[99], plain),
+            .qsa_commit_layers = try load(&cache, &loaded, dev, gpa, "native_qsa_indexer.cubin", K[100], plain),
+            .copy_indexed = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[101], plain),
+            .mtp_stage = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[102], plain),
+            .kgdag = kgdag,
+        };
+    }
+
+    fn deinit(self: *Kernels) void {
+        inline for (comptime std.meta.fieldNames(Kernels)) |name| {
+            const fld = &@field(self, name);
+            if (@TypeOf(fld.*) == qs.Pipeline) {
+                fld.deinit();
+            } else if (@TypeOf(fld.*) == qwen4_cuda.dispatch.KgdagPipelines) {
+                fld.deinit();
+            } else {
+                for (fld) |*p| p.deinit();
+            }
+        }
+    }
+};
+
+pub fn CudaEnc(comptime Route: type) type {
+    return struct {
+        enc: *qs.Encoder,
+        validated: qs.op_contract.Validated(Route, void),
+
+        pub fn init(enc: *qs.Encoder, validated: qs.op_contract.Validated(Route, void)) @This() {
+            return .{ .enc = enc, .validated = validated };
+        }
+        pub inline fn bind(self: @This(), pipe: qs.Pipeline) qs.Error!void {
+            try self.enc.bindPipeline(self.validated.ticket(), pipe);
+            try self.enc.setThreadgroupMemory(0, 0);
+        }
+        pub inline fn setVal(self: @This(), val_ptr: anytype, slot: u32) qs.Error!void {
+            const T = std.meta.Child(@TypeOf(val_ptr));
+            try self.enc.setValue(T, val_ptr, slot);
+        }
+        pub inline fn setShared(self: @This(), len: usize) qs.Error!void {
+            try self.enc.setThreadgroupMemory(len, 0);
+        }
+        pub inline fn launch(self: @This(), grid: [3]u32, block: [3]u32) qs.Error!void {
+            try self.enc.launchThreadgroups(self.validated.ticket(), grid, block);
+        }
+    };
+}
+
+const StepEnc = CudaEnc(CudaStepRoute);
+
+// ============================================================================
+// Per-Layer Resolved Device Addresses
+// ============================================================================
+pub const LayerAddrs = struct {
+    is_qsa: bool = false,
+    gdn_idx: usize = 0,
+    qsa_idx: usize = 0,
+
+    // Hyper-connections
+    hc_attn_norm: u64 = 0,
+    hc_attn_down_codes: u64 = 0,
+    hc_attn_down_scales: u64 = 0,
+    hc_attn_up_codes: u64 = 0,
+    hc_attn_up_scales: u64 = 0,
+    hc_attn_inject: u64 = 0,
+
+    hc_ffn_norm: u64 = 0,
+    hc_ffn_down_codes: u64 = 0,
+    hc_ffn_down_scales: u64 = 0,
+    hc_ffn_up_codes: u64 = 0,
+    hc_ffn_up_scales: u64 = 0,
+    hc_ffn_inject: u64 = 0,
+
+    // GDN weights
+    attn_qkv: u64 = 0,
+    attn_qkv_s: u64 = 0,
+    attn_gate: u64 = 0,
+    attn_gate_s: u64 = 0,
+    ssm_out: u64 = 0,
+    ssm_out_s: u64 = 0,
+    ssm_conv1d: u64 = 0,
+    ssm_alpha: u64 = 0,
+    ssm_beta: u64 = 0,
+    ssm_dt_bias: u64 = 0,
+    ssm_a: u64 = 0,
+    ssm_norm: u64 = 0,
+
+    // QSA weights
+    attn_q: u64 = 0,
+    attn_q_s: u64 = 0,
+    attn_k: u64 = 0,
+    attn_k_s: u64 = 0,
+    attn_v: u64 = 0,
+    attn_v_s: u64 = 0,
+    attn_output: u64 = 0,
+    attn_output_s: u64 = 0,
+    attn_q_norm: u64 = 0,
+    attn_k_norm: u64 = 0,
+    idx_q_proj: u64 = 0,
+    idx_k_proj: u64 = 0,
+    idx_q_i8_w: u64 = 0,
+    idx_q_i8_s: u64 = 0,
+    idx_k_i8_w: u64 = 0,
+    idx_k_i8_s: u64 = 0,
+    idx_q_norm: u64 = 0,
+    idx_k_norm: u64 = 0,
+
+    // MoE + shared expert
+    router: u64 = 0,
+    shexp_gate_inp: u64 = 0,
+    shexp_gate_w: u64 = 0,
+    shexp_gate_s: u64 = 0,
+    shexp_up_w: u64 = 0,
+    shexp_up_s: u64 = 0,
+    shexp_down_w: u64 = 0,
+    shexp_down_s: u64 = 0,
+};
+
+pub const PleAddrs = struct {
+    key_bf16: u64 = 0,
+    value_bf16: u64 = 0,
+    norm_key: u64 = 0,
+    norm_query: u64 = 0,
+    norm_conv: u64 = 0,
+    conv1d_f16: u64 = 0,
+};
+
+pub const HeadAddrs = struct {
+    hc_norm: u64 = 0,
+    hc_down_codes: u64 = 0,
+    hc_down_scales: u64 = 0,
+    hc_up_codes: u64 = 0,
+    hc_up_scales: u64 = 0,
+    head_codes: u64 = 0,
+    head_scales: u64 = 0,
+};
+
+pub const QsaLayerState = struct {
+    k_q: u64,
+    v_q: u64,
+    k_scale: u64,
+    v_scale: u64,
+    idx_tail: u64,
+    idx_dead: u64,
+    idx_pooled: u64,
+    idx_block_pos: u64,
+};
+
+// ============================================================================
+// File Helpers (single-owner `src/shared/pack_fs.zig` boundary, #45)
+// ============================================================================
+pub fn cPreadAll(fd: c_int, offset: u64, dst: []u8) !void {
+    try pack_fs.readFdAt(fd, offset, dst);
+}
+
+/// Reads `dst` from `fd` at `offset` across up to 4 concurrent reader threads to saturate
+/// Linux page-cache copy bandwidth (~16+ GB/s) when staging into page-locked DMA buffers.
+pub fn cPreadParallel(fd: c_int, offset: u64, dst: []u8) !void {
+    if (dst.len < (8 << 20)) return cPreadAll(fd, offset, dst);
+    const n_thr: usize = 4;
+    const Stripe = struct {
+        fd: c_int,
+        offset: u64,
+        dst: []u8,
+        err: ?anyerror = null,
+
+        fn run(s: *@This()) void {
+            cPreadAll(s.fd, s.offset, s.dst) catch |e| {
+                s.err = e;
+            };
+        }
+    };
+    var stripes: [n_thr]Stripe = undefined;
+    var threads: [n_thr]?std.Thread = @splat(null);
+    const chunk = ((dst.len + n_thr - 1) / n_thr + 4095) & ~@as(usize, 4095);
+    for (0..n_thr) |i| {
+        const s0 = @min(i * chunk, dst.len);
+        const e0 = @min(s0 + chunk, dst.len);
+        stripes[i] = .{ .fd = fd, .offset = offset + s0, .dst = dst[s0..e0] };
+        if (i > 0 and s0 < e0) {
+            threads[i] = std.Thread.spawn(.{}, Stripe.run, .{&stripes[i]}) catch null;
+            if (threads[i] == null) stripes[i].run();
+        }
+    }
+    if (stripes[0].dst.len > 0) stripes[0].run();
+    for (1..n_thr) |i| {
+        if (threads[i]) |thr| thr.join();
+    }
+    for (stripes) |s| {
+        if (s.err) |e| return e;
+    }
+}
+
+pub fn readEntireFileAlloc(gpa: Allocator, path: []const u8) ![]u8 {
+    return pack_fs.readOperatorFile(gpa, path, 64 << 20);
+}
+
+/// Uploads a file range into a newly allocated device buffer.
+/// When `staging_alt` is provided (two `.host_pinned` 64 MiB buffers), overlaps background
+/// file reads of the next chunk with full-speed pinned PCIe DMA of the current chunk.
+pub fn uploadFileRange(
+    dev: qs.Device,
+    stream: qs.Stream,
+    hc: *qs.HoldContext,
+    fd: c_int,
+    file_offset: u64,
+    total_bytes: usize,
+    staging: []u8,
+) !qs.Buffer {
+    return uploadFileRangePipelined(dev, stream, hc, fd, file_offset, total_bytes, staging, null);
+}
+
+pub fn uploadFileRangePipelined(
+    dev: qs.Device,
+    stream: qs.Stream,
+    hc: *qs.HoldContext,
+    fd: c_int,
+    file_offset: u64,
+    total_bytes: usize,
+    staging_a: []u8,
+    staging_b_opt: ?[]u8,
+) !qs.Buffer {
+    var buf = try qs.Buffer.allocDomainWithHoldContext(dev, total_bytes, .device_local, hc);
+    errdefer buf.deinit();
+    const chunk_cap = staging_a.len;
+    if (staging_b_opt == null or total_bytes <= chunk_cap) {
+        var off: usize = 0;
+        while (off < total_bytes) {
+            const chunk = @min(chunk_cap, total_bytes - off);
+            try cPreadParallel(fd, file_offset + off, staging_a[0..chunk]);
+            try buf.copyFromHost(stream, off, staging_a[0..chunk]);
+            off += chunk;
+        }
+        return buf;
+    }
+
+    const staging_b = staging_b_opt.?;
+    const bufs = [2][]u8{ staging_a, staging_b[0..@min(chunk_cap, staging_b.len)] };
+    const ReadJob = struct {
+        fd: c_int,
+        offset: u64,
+        dst: []u8,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            cPreadParallel(self.fd, self.offset, self.dst) catch |e| {
+                self.err = e;
+            };
+        }
+    };
+
+    var cur_idx: usize = 0;
+    var off: usize = 0;
+    var cur_len: usize = @min(bufs[0].len, total_bytes);
+    try cPreadParallel(fd, file_offset, bufs[0][0..cur_len]);
+
+    while (off < total_bytes) {
+        const next_off = off + cur_len;
+        const next_idx = cur_idx ^ 1;
+        var next_len: usize = 0;
+        var job: ReadJob = undefined;
+        var reader: ?std.Thread = null;
+        if (next_off < total_bytes) {
+            next_len = @min(bufs[next_idx].len, total_bytes - next_off);
+            job = .{ .fd = fd, .offset = file_offset + next_off, .dst = bufs[next_idx][0..next_len] };
+            reader = std.Thread.spawn(.{}, ReadJob.run, .{&job}) catch null;
+            if (reader == null) {
+                try cPreadAll(fd, job.offset, job.dst);
+            }
+        }
+        const copy_res = buf.copyFromHost(stream, off, bufs[cur_idx][0..cur_len]);
+        if (reader) |thr| thr.join();
+        try copy_res;
+        if (next_off < total_bytes) {
+            if (job.err) |e| return e;
+        }
+        off = next_off;
+        cur_idx = next_idx;
+        cur_len = next_len;
+    }
+    return buf;
+}
+
+pub fn spinWaitNonNeg(slot: *const i32) qs.Error!i32 {
+    var spins: u32 = 0;
+    var t0_ns: i128 = 0;
+    while (true) {
+        const v = @atomicLoad(i32, slot, .acquire);
+        if (v >= 0) return v;
+        std.atomic.spinLoopHint();
+        spins +%= 1;
+        if ((spins & 4095) == 0) {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            const now_ns = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+            if (t0_ns == 0) {
+                t0_ns = now_ns;
+            } else if (now_ns - t0_ns > 20 * 1_000_000_000) {
+                return qs.Error.CommandBufferExecutionFailed;
+            }
+        }
+    }
+}
+
+pub fn zeroDeviceBuf(stream: qs.Stream, buf: qs.Buffer, staging: []u8) !void {
+    @memset(staging, 0);
+    var off: usize = 0;
+    while (off < buf.len) {
+        const chunk = @min(staging.len, buf.len - off);
+        try buf.copyFromHost(stream, off, staging[0..chunk]);
+        off += chunk;
+    }
+}
+
+// ============================================================================
+// CudaExecutor
+// ============================================================================
+pub const CudaExecutor = struct {
+    gpa: Allocator,
+    dev: qs.Device,
+    stream: qs.Stream,
+    hc: *qs.HoldContext,
+    commit_stream: qs.Stream,
+    commit_hc: *qs.HoldContext,
+    commit_cmd: ?qs.CommandBuffer = null,
+    kernels: Kernels,
+    pack: basalt_pack.Pack,
+
+    // Weight VRAM buffers
+    dense_buf: qs.Buffer,
+    dense_i8_buf: qs.Buffer,
+    hc_fp8_buf: qs.Buffer,
+    head_i8_buf: qs.Buffer,
+    emb_buf: qs.Buffer, // Full Q8_0 embedding table in page-locked mapped host memory (saves ~500 MiB VRAM)
+    emb_hot_buf: qs.Buffer, // First EMB_HOT_ROWS (8192) hot rows resident in VRAM (17 MiB)
+    experts_buf: qs.Buffer,
+
+    // Expert residency tables (all 10,240 experts resident 1:1)
+    d_res_buf: qs.Buffer,
+    slot_off_buf: qs.Buffer,
+    plan_err_buf: qs.Buffer,
+
+    // Model state VRAM buffers
+    gdn_state_buf: qs.Buffer,
+    gdn_tmaps: [N_GDN_LAYERS]cuda.TensorMap,
+    qsa_state_buf: qs.Buffer,
+    qsa_page_table_buf: qs.Buffer,
+    qsa_states: [N_QSA_LAYERS]QsaLayerState,
+    ple_hist_buf: qs.Buffer,
+    max_cells: usize,
+    max_blocks: usize,
+
+    // PLE table mmap on host (10.73 GiB IQ4_NL)
+    model_fd: c_int,
+    ple_map_ptr: [*]const u8,
+    ple_map_len: usize,
+    ple_data_offset_in_map: usize,
+
+    // T=1..8 verify workspace VRAM buffer + offsets
+    work_buf: qs.Buffer,
+    work_base: u64,
+    // Pinned host staging for per-window inputs, commit params, and outputs
+    host_io: qs.Buffer,
+    host_io_base: u64,
+    // Pre-recorded CUDA Graphs for T=1..8 verify windows + state commit
+    verify_graphs: [MAX_VERIFY_T]?qs.ReplayGraph = @splat(null),
+    commit_graph: ?qs.ReplayGraph = null,
+    last_verify_t: usize = 0,
+    commit_epoch: i32 = 0,
+
+    // Pre-resolved weight addresses
+    layers: [N_LAYERS]LayerAddrs,
+    ple_addrs: PleAddrs,
+    head_addrs: HeadAddrs,
+    expert_layout: NativeExpertLayout,
+
+    // Token history for PLE n-gram hashing
+    prev_tokens: [2]i32 = .{ -1, -1 },
+    wo: WorkOffsets,
+    cubin_dir_owned: []u8,
+    prefill_state: ?cuda_prefill.PrefillState = null,
+
+    // Workspace layout inside work_buf (all 256-byte aligned)
+    const WorkOffsets = struct {
+        tok: usize,
+        step: usize,
+        pos_q: usize,
+        pos_k: usize,
+        pos_i: usize,
+        mid_cnt: usize,
+        ple_row: usize,
+        screen_k: usize,
+        step_upload_bytes: usize,
+        // Device-local buffers
+        emb: usize,
+        R: usize,
+        mixed: usize,
+        bo: usize,
+        inj: usize,
+        inj2: usize,
+        xq: usize,
+        sh_xq: usize,
+        // HC scratch
+        hc_codes: usize,
+        hc_controls: usize,
+        hc_staged: usize,
+        hc_norm: usize,
+        hc_partials: usize,
+        // GDN mid_chain per-layer commit scratch
+        qkv_L: usize,
+        z: usize,
+        gdn_h_L: usize,
+        gdn_gate_L: usize,
+        gdn_beta_L: usize,
+        mid_abv: usize,
+        // PLE scratch
+        ple_key: usize,
+        ple_val: usize,
+        ple_scratch: usize,
+        ple_hist_snap: usize,
+        // QSA scratch + per-layer indexer commit scratch
+        qfull: usize,
+        qcur: usize,
+        kcur: usize,
+        vcur: usize,
+        qidx: usize,
+        idx_raw_L: usize,
+        idx_tail_snap_L: usize,
+        qsa_scores: usize,
+        qsa_sel: usize,
+        qsa_attn_scratch: usize,
+        qsa_attn_out: usize,
+        qsa_attn_gated: usize,
+        // MoE scratch
+        router_logits: usize,
+        router_ids: usize,
+        router_w: usize,
+        plan: usize,
+        sh_gate: usize,
+        sh_up: usize,
+        sh_g: usize,
+        shared_out: usize,
+        xh16: usize,
+        hit_scratch: usize,
+        parts: usize,
+        // Head scratch
+        head_mixed: usize,
+        head_w8_x: usize,
+        head_w8_s: usize,
+        head_logits: usize,
+        head_vscratch: usize,
+        out_tok: usize,
+        // Commit control + staging
+        commit_ctl: usize,
+        commit_data: usize,
+        total: usize,
+
+        fn compute(max_blocks: usize) WorkOffsets {
+            var cur: usize = 0;
+            const take = struct {
+                fn f(c: *usize, bytes: usize) usize {
+                    const aligned = (c.* + 255) & ~@as(usize, 255);
+                    c.* = aligned + bytes;
+                    return aligned;
+                }
+            }.f;
+            var w: WorkOffsets = undefined;
+            // Contiguous per-window upload header at [0 .. step_upload_bytes) -> 1 single H2D copy!
+            w.tok = take(&cur, MAX_VERIFY_T * 4);
+            w.step = take(&cur, MAX_VERIFY_T * QSA_STEP_COUNT * 4);
+            w.pos_q = take(&cur, MAX_VERIFY_T * QSA_NH * 4);
+            w.pos_k = take(&cur, MAX_VERIFY_T * QSA_NKV * 4);
+            w.pos_i = take(&cur, MAX_VERIFY_T * QSA_IQ * 4);
+            w.mid_cnt = take(&cur, 8192);
+            w.ple_row = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+            w.screen_k = take(&cur, 4);
+            w.step_upload_bytes = (cur + 255) & ~@as(usize, 255);
+            // Device-local workspace buffers (sized for MAX_VERIFY_T = 8)
+            w.emb = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+            w.R = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
+            w.mixed = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+            w.bo = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+            w.inj = take(&cur, MAX_VERIFY_T * HC * 4);
+            w.inj2 = take(&cur, MAX_VERIFY_T * HC * 4);
+            w.xq = take(&cur, MAX_VERIFY_T * (GDN_ZV / 32) * Q8_1_BLOCK_BYTES);
+            w.sh_xq = take(&cur, MAX_VERIFY_T * (N_EMBD / 32) * Q8_1_BLOCK_BYTES);
+            w.hc_codes = take(&cur, MAX_VERIFY_T * HC_DIM);
+            w.hc_controls = take(&cur, MAX_VERIFY_T * (16 * 5 + 1) * 4);
+            w.hc_staged = take(&cur, 2 * HC_DIM * 4);
+            w.hc_norm = take(&cur, MAX_VERIFY_T * HC_DIM * 2);
+            w.hc_partials = take(&cur, HC_LR * 16 * MAX_VERIFY_T * 4);
+            w.qkv_L = take(&cur, N_GDN_LAYERS * MAX_VERIFY_T * GDN_C * 4);
+            w.z = take(&cur, MAX_VERIFY_T * GDN_ZV * 4);
+            w.gdn_h_L = take(&cur, N_GDN_LAYERS * MAX_VERIFY_T * GDN_C * 4);
+            w.gdn_gate_L = take(&cur, N_GDN_LAYERS * MAX_VERIFY_T * GDN_HV * 4);
+            w.gdn_beta_L = take(&cur, N_GDN_LAYERS * MAX_VERIFY_T * GDN_HV * 4);
+            w.mid_abv = take(&cur, GDN_HV * 2 * MAX_VERIFY_T * 4);
+            w.ple_key = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
+            w.ple_val = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+            w.ple_scratch = take(&cur, 2 * MAX_VERIFY_T * HC_DIM * 4);
+            w.ple_hist_snap = take(&cur, MAX_VERIFY_T * PLE_HIST_LEN * HC_DIM * 4);
+            w.qfull = take(&cur, MAX_VERIFY_T * QSA_NH * 2 * QSA_HD * 4);
+            w.qcur = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
+            w.kcur = take(&cur, MAX_VERIFY_T * QSA_NKV * QSA_HD * 4);
+            w.vcur = take(&cur, MAX_VERIFY_T * QSA_NKV * QSA_HD * 4);
+            w.qidx = take(&cur, MAX_VERIFY_T * QSA_IQ * QSA_ID * 4);
+            w.idx_raw_L = take(&cur, N_QSA_LAYERS * MAX_VERIFY_T * QSA_ID * 4);
+            w.idx_tail_snap_L = take(&cur, N_QSA_LAYERS * (QSA_IDX_BLOCK - 1) * QSA_ID * 4);
+            w.qsa_scores = take(&cur, MAX_VERIFY_T * max_blocks * 4);
+            w.qsa_sel = take(&cur, MAX_VERIFY_T * QSA_CAP * 4);
+            w.qsa_attn_scratch = take(&cur, MAX_VERIFY_T * QSA_ATTN_SCRATCH_STRIDE * 4);
+            w.qsa_attn_out = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
+            w.qsa_attn_gated = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
+            w.router_logits = take(&cur, MAX_VERIFY_T * N_EXPERT * 4);
+            w.router_ids = take(&cur, MAX_VERIFY_T * K_USED * 4);
+            w.router_w = take(&cur, MAX_VERIFY_T * K_USED * 4);
+            w.plan = take(&cur, 8192);
+            w.sh_gate = take(&cur, MAX_VERIFY_T * FF_SHARED * 4);
+            w.sh_up = take(&cur, MAX_VERIFY_T * FF_SHARED * 4);
+            w.sh_g = take(&cur, MAX_VERIFY_T * 4);
+            w.shared_out = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+            w.xh16 = take(&cur, MAX_VERIFY_T * N_EMBD * 2);
+            w.hit_scratch = take(&cur, MAX_VERIFY_T * K_USED * FF_EXP * 2);
+            w.parts = take(&cur, MAX_VERIFY_T * K_USED * N_EMBD * 4);
+            w.head_mixed = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
+            w.head_w8_x = take(&cur, MAX_VERIFY_T * N_EMBD);
+            w.head_w8_s = take(&cur, MAX_VERIFY_T * 4);
+            w.head_logits = take(&cur, MAX_VERIFY_T * N_VOCAB * 4);
+            w.head_vscratch = take(&cur, 262144);
+            w.out_tok = take(&cur, MAX_VERIFY_T * 4);
+            w.commit_ctl = take(&cur, 32 * 11 * 4);
+            w.commit_data = take(&cur, 512);
+            w.total = (cur + 4095) & ~@as(usize, 4095);
+            return w;
+        }
+    };
+
+    pub fn init(gpa: Allocator, model_path: []const u8, cubin_dir: []const u8, max_cells: usize) !CudaExecutor {
+        var model_file = try pack_fs.openOperatorFile(gpa, model_path);
+        errdefer model_file.close();
+        const fd = model_file.fd();
+        var why: basalt_pack.Why = .{};
+        var pack = basalt_pack.Pack.open(gpa, model_file, &why) catch |err| {
+            std.debug.print("basalt_pack.open failed: {s}\n", .{why.message()});
+            return err;
+        };
+        errdefer pack.deinit();
+        if (pack.experts.len != N_LAYERS or pack.experts_per_layer != N_EXPERT or !pack.ple.present) {
+            return error.UnsupportedPack;
+        }
+
+        var dev = try qs.Device.initBackend(.cuda);
+        errdefer dev.deinit();
+        var stream = try dev.createStream();
+        errdefer stream.deinit();
+        const hc = try qs.HoldContext.createForQueue(
+            stream.raw,
+            stream.vt.residencyAdd,
+            stream.vt.residencyRemove,
+            stream.vt.residencyCommit,
+            try dev.ledger(),
+        );
+        errdefer hc.destroy();
+
+        var commit_stream = try dev.createStream();
+        errdefer commit_stream.deinit();
+        const commit_hc = try qs.HoldContext.createForQueue(
+            commit_stream.raw,
+            commit_stream.vt.residencyAdd,
+            commit_stream.vt.residencyRemove,
+            commit_stream.vt.residencyCommit,
+            try dev.ledger(),
+        );
+        errdefer commit_hc.destroy();
+
+        var kernels = try Kernels.init(dev, gpa, cubin_dir);
+        errdefer kernels.deinit();
+
+        // Double-buffered 2x 64 MiB page-locked staging buffers for pipelined file read + full-speed PCIe DMA.
+        const stage_bytes: usize = 64 << 20;
+        var stage_buf_a = try qs.Buffer.allocDomainWithHoldContext(dev, stage_bytes, .host_pinned, hc);
+        defer stage_buf_a.deinit();
+        var stage_buf_b = try qs.Buffer.allocDomainWithHoldContext(dev, stage_bytes, .host_pinned, hc);
+        defer stage_buf_b.deinit();
+        const staging = stage_buf_a.sliceAs(u8, stage_bytes).?;
+        const staging_b = stage_buf_b.sliceAs(u8, stage_bytes).?;
+
+        const sec_dense = pack.sections.get("dense") orelse return error.InvalidPack;
+        const sec_i8 = pack.sections.get("dense_i8") orelse return error.InvalidPack;
+        const sec_hc = pack.sections.get("hc_fp8") orelse return error.InvalidPack;
+        const sec_head = pack.sections.get("head_i8") orelse return error.InvalidPack;
+        const sec_exp = pack.sections.get("experts") orelse return error.InvalidPack;
+        const t_emb = pack.tensors.get("token_embd.weight") orelse return error.InvalidPack;
+        const t_ple = pack.tensors.get("per_layer_token_embd.weight") orelse return error.InvalidPack;
+
+        // Start mmap(MAP_POPULATE) of the 10.73 GiB PLE table on a background thread while the
+        // main thread uploads dense/i8/experts to VRAM (hides ~2.5s of cold-start latency).
+        const page = std.heap.pageSize();
+        const ple_map_off = t_ple.data.offset & ~@as(u64, page - 1);
+        const ple_off_in_map: usize = @intCast(t_ple.data.offset - ple_map_off);
+        const ple_map_len: usize = @intCast(t_ple.data.bytes + ple_off_in_map);
+        const PleMapJob = struct {
+            fd: c_int,
+            off: u64,
+            len: usize,
+            ptr: ?[*]const u8 = null,
+
+            fn run(j: *@This()) void {
+                const map_flags: std.c.MAP = comptime if (@hasField(std.c.MAP, "POPULATE"))
+                    .{ .TYPE = .PRIVATE, .POPULATE = true }
+                else
+                    .{ .TYPE = .PRIVATE };
+                const raw = std.c.mmap(null, j.len, .{ .READ = true }, map_flags, j.fd, @intCast(j.off));
+                if (raw != std.c.MAP_FAILED) {
+                    j.ptr = @ptrCast(raw);
+                }
+            }
+        };
+        var ple_job: PleMapJob = .{ .fd = fd, .off = ple_map_off, .len = ple_map_len };
+        const ple_thr = std.Thread.spawn(.{}, PleMapJob.run, .{&ple_job}) catch null;
+        if (ple_thr == null) ple_job.run();
+        var ple_joined = (ple_thr == null);
+        errdefer {
+            if (!ple_joined) {
+                ple_thr.?.join();
+                ple_joined = true;
+            }
+            if (ple_job.ptr) |p| _ = std.c.munmap(@ptrCast(@alignCast(@constCast(p))), ple_map_len);
+        }
+
+        var dense_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_dense.offset, @intCast(sec_dense.bytes), staging, staging_b);
+        errdefer dense_buf.deinit();
+        var dense_i8_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_i8.offset, @intCast(sec_i8.bytes), staging, staging_b);
+        errdefer dense_i8_buf.deinit();
+        var hc_fp8_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_hc.offset, @intCast(sec_hc.bytes), staging, staging_b);
+        errdefer hc_fp8_buf.deinit();
+        var head_i8_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_head.offset, @intCast(sec_head.bytes), staging, staging_b);
+        errdefer head_i8_buf.deinit();
+
+        // Keep full Q8_0 token_embd.weight (~515 MiB) in page-locked mapped host memory and copy
+        // only the first EMB_HOT_ROWS (8,192 rows = 17 MiB) into VRAM, matching Basalt's VRAM budget.
+        const emb_bytes: usize = @intCast(t_emb.data.bytes);
+        var emb_buf = try qs.Buffer.allocDomainWithHoldContext(dev, emb_bytes, .host_pinned, hc);
+        errdefer emb_buf.deinit();
+        try cPreadParallel(fd, t_emb.data.offset, emb_buf.sliceAs(u8, emb_bytes).?);
+        const emb_hot_bytes: usize = @min(emb_bytes, EMB_HOT_ROWS * Q8_0_ROW_BYTES_2048);
+        var emb_hot_buf = try qs.Buffer.allocDomainWithHoldContext(dev, emb_hot_bytes, .device_local, hc);
+        errdefer emb_hot_buf.deinit();
+        try emb_hot_buf.copyFromHost(stream, 0, emb_buf.sliceAs(u8, emb_bytes).?[0..emb_hot_bytes]);
+
+        var experts_buf = try uploadFileRangePipelined(dev, stream, hc, fd, sec_exp.offset, @intCast(sec_exp.bytes), staging, staging_b);
+        errdefer experts_buf.deinit();
+
+        // Pack head_i8 bit-planes in place once at load time.
+        {
+            const validated = try validateStepContract(head_i8_buf.raw, head_i8_buf.len);
+            var cmd = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            const ce = StepEnc.init(&enc, validated);
+            try ce.bind(kernels.i8p_pack);
+            const head_addr = try cuda.bufferDeviceAddress(head_i8_buf);
+            const n_vocab_i64: i64 = N_VOCAB;
+            try ce.setVal(&head_addr, 0);
+            try ce.setVal(&n_vocab_i64, 1);
+            try ce.launch(.{ @intCast((N_VOCAB + 7) / 8), 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            _ = try cmd.commitAndWait();
+        }
+
+        if (!ple_joined) {
+            ple_thr.?.join();
+            ple_joined = true;
+        }
+        const ple_map_ptr = ple_job.ptr orelse return error.ReadFailed;
+
+        // Expert residency tables (100% VRAM resident, identity slots 0..10239).
+        const total_slots = N_LAYERS * N_EXPERT;
+        const blob_bytes: u64 = pack.experts[0].blob_bytes;
+        var d_res_buf = try qs.Buffer.allocDomainWithHoldContext(dev, total_slots * @sizeOf(i32), .device_local, hc);
+        errdefer d_res_buf.deinit();
+        var slot_off_buf = try qs.Buffer.allocDomainWithHoldContext(dev, total_slots * @sizeOf(u64), .device_local, hc);
+        errdefer slot_off_buf.deinit();
+        var plan_err_buf = try qs.Buffer.allocDomainWithHoldContext(dev, 64, .host_pinned, hc);
+        errdefer plan_err_buf.deinit();
+        @memset(plan_err_buf.sliceAs(u32, 16).?, 0);
+        {
+            const res_host = try gpa.alloc(i32, total_slots);
+            defer gpa.free(res_host);
+            const off_host = try gpa.alloc(u64, total_slots);
+            defer gpa.free(off_host);
+            for (0..total_slots) |i| {
+                res_host[i] = @intCast(i);
+                off_host[i] = @as(u64, @intCast(i)) * blob_bytes;
+            }
+            try d_res_buf.copyFromHost(stream, 0, std.mem.sliceAsBytes(res_host));
+            try slot_off_buf.copyFromHost(stream, 0, std.mem.sliceAsBytes(off_host));
+        }
+
+        // GDN state + TMA descriptors for all 30 GDN layers.
+        var gdn_state_buf = try qs.Buffer.allocDomainWithHoldContext(dev, N_GDN_LAYERS * GDN_STATE_BYTES, .device_local, hc);
+        errdefer gdn_state_buf.deinit();
+        try zeroDeviceBuf(stream, gdn_state_buf, staging);
+        var gdn_tmaps: [N_GDN_LAYERS]cuda.TensorMap = undefined;
+        for (0..N_GDN_LAYERS) |gi| {
+            gdn_tmaps[gi] = try cuda.encodeTensorMap2D(
+                dev,
+                cuda.CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
+                gdn_state_buf,
+                gi * GDN_STATE_BYTES,
+                GDN_HV * GDN_S,
+                GDN_S,
+                GDN_HV * GDN_S * 4,
+                GDN_S,
+                GDN_S,
+            );
+        }
+
+        // QSA int8 KV cache + indexer state for all 10 QSA layers.
+        const n_pages = (max_cells + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE;
+        const max_blocks = max_cells / QSA_IDX_BLOCK + 2;
+        const kv_q_bytes = n_pages * QSA_NKV * QSA_PAGE_SIZE * QSA_HD;
+        const kv_s_bytes = n_pages * QSA_NKV * QSA_PAGE_SIZE * (QSA_HD / 64) * 2;
+        const idx_tail_bytes = (QSA_IDX_BLOCK - 1) * QSA_ID * 4;
+        const idx_dead_bytes = QSA_ID * 4;
+        const idx_pooled_bytes = max_blocks * QSA_ID * 4;
+        const idx_bpos_bytes = max_blocks * 4;
+        const align256 = struct {
+            fn f(x: usize) usize {
+                return (x + 255) & ~@as(usize, 255);
+            }
+        }.f;
+        const qsa_layer_stride =
+            align256(kv_q_bytes) * 2 +
+            align256(kv_s_bytes) * 2 +
+            align256(idx_tail_bytes) +
+            align256(idx_dead_bytes) +
+            align256(idx_pooled_bytes) +
+            align256(idx_bpos_bytes);
+        var qsa_state_buf = try qs.Buffer.allocDomainWithHoldContext(dev, N_QSA_LAYERS * qsa_layer_stride, .device_local, hc);
+        errdefer qsa_state_buf.deinit();
+        try zeroDeviceBuf(stream, qsa_state_buf, staging);
+        var qsa_page_table_buf = try qs.Buffer.allocDomainWithHoldContext(dev, n_pages * @sizeOf(i32), .device_local, hc);
+        errdefer qsa_page_table_buf.deinit();
+        {
+            const pt = try gpa.alloc(i32, n_pages);
+            defer gpa.free(pt);
+            for (pt, 0..) |*v, i| v.* = @intCast(i);
+            try qsa_page_table_buf.copyFromHost(stream, 0, std.mem.sliceAsBytes(pt));
+        }
+        var qsa_states: [N_QSA_LAYERS]QsaLayerState = undefined;
+        const qsa_base = try cuda.bufferDeviceAddress(qsa_state_buf);
+        for (0..N_QSA_LAYERS) |qi| {
+            var p = qsa_base + @as(u64, qi) * qsa_layer_stride;
+            qsa_states[qi].k_q = p;
+            p += align256(kv_q_bytes);
+            qsa_states[qi].v_q = p;
+            p += align256(kv_q_bytes);
+            qsa_states[qi].k_scale = p;
+            p += align256(kv_s_bytes);
+            qsa_states[qi].v_scale = p;
+            p += align256(kv_s_bytes);
+            qsa_states[qi].idx_tail = p;
+            p += align256(idx_tail_bytes);
+            qsa_states[qi].idx_dead = p;
+            p += align256(idx_dead_bytes);
+            qsa_states[qi].idx_pooled = p;
+            p += align256(idx_pooled_bytes);
+            qsa_states[qi].idx_block_pos = p;
+        }
+
+        // PLE conv history [3][8192] f32.
+        var ple_hist_buf = try qs.Buffer.allocDomainWithHoldContext(dev, PLE_HIST_LEN * HC_DIM * @sizeOf(f32), .device_local, hc);
+        errdefer ple_hist_buf.deinit();
+        try zeroDeviceBuf(stream, ple_hist_buf, staging);
+
+        // Workspace + pinned host IO (128 KiB: [0..step_upload_bytes) header, 0x1E000 commit, 0x1F000 out_tok).
+        const wo = WorkOffsets.compute(max_blocks);
+        std.debug.assert(wo.step_upload_bytes <= HIO_COMMIT);
+        var work_buf = try qs.Buffer.allocDomainWithHoldContext(dev, wo.total, .device_local, hc);
+        errdefer work_buf.deinit();
+        try zeroDeviceBuf(stream, work_buf, staging);
+        var host_io = try qs.Buffer.allocDomainWithHoldContext(dev, HIO_BYTES, .host_pinned, hc);
+        errdefer host_io.deinit();
+        @memset(host_io.sliceAs(u8, HIO_BYTES).?, 0);
+
+        // Resolve all weight VRAM addresses cleanly from pack tables.
+        const dense_base = try cuda.bufferDeviceAddress(dense_buf);
+        const i8_base = try cuda.bufferDeviceAddress(dense_i8_buf);
+        const hc_base = try cuda.bufferDeviceAddress(hc_fp8_buf);
+        const head_base = try cuda.bufferDeviceAddress(head_i8_buf);
+
+        const addrDense = struct {
+            fn f(pk: *const basalt_pack.Pack, sec_off: u64, base: u64, name: []const u8) !u64 {
+                const t = pk.tensors.get(name) orelse return error.InvalidPack;
+                return base + (t.data.offset - sec_off);
+            }
+        }.f;
+        const addrHc = struct {
+            fn f(pk: *const basalt_pack.Pack, sec_off: u64, base: u64, name: []const u8) !struct { c: u64, s: u64 } {
+                const t = pk.tensors.get(name) orelse return error.InvalidPack;
+                const sc = t.scales orelse return error.InvalidPack;
+                return .{ .c = base + (t.data.offset - sec_off), .s = base + (sc.offset - sec_off) };
+            }
+        }.f;
+        const addrI8 = struct {
+            fn f(pk: *const basalt_pack.Pack, sec_off: u64, base: u64, name: []const u8) !struct { w: u64, s: u64 } {
+                const t = pk.int8.get(name) orelse return error.InvalidPack;
+                const sc = t.scales orelse return error.InvalidPack;
+                return .{ .w = base + (t.data.offset - sec_off), .s = base + (sc.offset - sec_off) };
+            }
+        }.f;
+
+        var layers: [N_LAYERS]LayerAddrs = undefined;
+        var gdn_i: usize = 0;
+        var qsa_i: usize = 0;
+        var nbuf: [128]u8 = undefined;
+        for (0..N_LAYERS) |l| {
+            var la: LayerAddrs = .{};
+            la.is_qsa = (l % 4 == 3);
+            if (la.is_qsa) {
+                la.qsa_idx = qsa_i;
+                qsa_i += 1;
+            } else {
+                la.gdn_idx = gdn_i;
+                gdn_i += 1;
+            }
+            const nm = struct {
+                fn f(b: *[128]u8, layer: usize, suffix: []const u8) []const u8 {
+                    return std.fmt.bufPrint(b, "blk.{d}.{s}", .{ layer, suffix }) catch unreachable;
+                }
+            }.f;
+
+            la.hc_attn_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "hc_attn_norm.weight"));
+            const ad = try addrHc(&pack, sec_hc.offset, hc_base, nm(&nbuf, l, "hc_attn_down.weight"));
+            la.hc_attn_down_codes = ad.c;
+            la.hc_attn_down_scales = ad.s;
+            const au = try addrHc(&pack, sec_hc.offset, hc_base, nm(&nbuf, l, "hc_attn_up.weight"));
+            la.hc_attn_up_codes = au.c;
+            la.hc_attn_up_scales = au.s;
+            la.hc_attn_inject = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "hc_attn_inject.weight"));
+
+            la.hc_ffn_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "hc_ffn_norm.weight"));
+            const fd_hc = try addrHc(&pack, sec_hc.offset, hc_base, nm(&nbuf, l, "hc_ffn_down.weight"));
+            la.hc_ffn_down_codes = fd_hc.c;
+            la.hc_ffn_down_scales = fd_hc.s;
+            const fu_hc = try addrHc(&pack, sec_hc.offset, hc_base, nm(&nbuf, l, "hc_ffn_up.weight"));
+            la.hc_ffn_up_codes = fu_hc.c;
+            la.hc_ffn_up_scales = fu_hc.s;
+            la.hc_ffn_inject = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "hc_ffn_inject.weight"));
+
+            if (la.is_qsa) {
+                const aq = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_q.weight"));
+                la.attn_q = aq.w;
+                la.attn_q_s = aq.s;
+                const ak = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_k.weight"));
+                la.attn_k = ak.w;
+                la.attn_k_s = ak.s;
+                const av = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_v.weight"));
+                la.attn_v = av.w;
+                la.attn_v_s = av.s;
+                const ao = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_output.weight"));
+                la.attn_output = ao.w;
+                la.attn_output_s = ao.s;
+                la.attn_q_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "attn_q_norm.weight"));
+                la.attn_k_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "attn_k_norm.weight"));
+                la.idx_q_proj = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "indexer.q_proj.weight"));
+                la.idx_k_proj = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "indexer.k_proj.weight"));
+                if (addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "indexer.q_proj.weight"))) |iq| {
+                    la.idx_q_i8_w = iq.w;
+                    la.idx_q_i8_s = iq.s;
+                } else |_| {}
+                if (addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "indexer.k_proj.weight"))) |ik| {
+                    la.idx_k_i8_w = ik.w;
+                    la.idx_k_i8_s = ik.s;
+                } else |_| {}
+                la.idx_q_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "indexer.q_norm.weight"));
+                la.idx_k_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "indexer.k_norm.weight"));
+            } else {
+                const aqkv = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_qkv.weight"));
+                la.attn_qkv = aqkv.w;
+                la.attn_qkv_s = aqkv.s;
+                const ag = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_gate.weight"));
+                la.attn_gate = ag.w;
+                la.attn_gate_s = ag.s;
+                const so = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "ssm_out.weight"));
+                la.ssm_out = so.w;
+                la.ssm_out_s = so.s;
+                la.ssm_conv1d = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_conv1d.weight"));
+                la.ssm_alpha = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_alpha.weight"));
+                la.ssm_beta = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_beta.weight"));
+                la.ssm_dt_bias = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_dt.bias"));
+                la.ssm_a = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_a"));
+                la.ssm_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_norm.weight"));
+            }
+
+            la.router = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ffn_gate_inp.weight"));
+            la.shexp_gate_inp = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ffn_gate_inp_shexp.weight"));
+            const sg = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "ffn_gate_shexp.weight"));
+            la.shexp_gate_w = sg.w;
+            la.shexp_gate_s = sg.s;
+            const su = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "ffn_up_shexp.weight"));
+            la.shexp_up_w = su.w;
+            la.shexp_up_s = su.s;
+            const sd = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "ffn_down_shexp.weight"));
+            la.shexp_down_w = sd.w;
+            la.shexp_down_s = sd.s;
+
+            layers[l] = la;
+        }
+
+        const ple_addrs: PleAddrs = .{
+            .key_bf16 = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_key.weight"),
+            .value_bf16 = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_value.weight"),
+            .norm_key = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_norm_key.weight"),
+            .norm_query = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_norm_query.weight"),
+            .norm_conv = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_norm_conv.weight"),
+            .conv1d_f16 = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_conv1d.weight"),
+        };
+
+        const out_hd = try addrHc(&pack, sec_hc.offset, hc_base, "output_hc_down.weight");
+        const out_hu = try addrHc(&pack, sec_hc.offset, hc_base, "output_hc_up.weight");
+        const head_t = pack.int8.get("output.weight") orelse return error.InvalidPack;
+        const head_addrs: HeadAddrs = .{
+            .hc_norm = try addrDense(&pack, sec_dense.offset, dense_base, "output_hc_norm.weight"),
+            .hc_down_codes = out_hd.c,
+            .hc_down_scales = out_hd.s,
+            .hc_up_codes = out_hu.c,
+            .hc_up_scales = out_hu.s,
+            .head_codes = head_base,
+            .head_scales = head_base + (head_t.scales.?.offset - sec_head.offset),
+        };
+
+        const cubin_dir_owned = try gpa.dupe(u8, cubin_dir);
+        errdefer gpa.free(cubin_dir_owned);
+
+        var exec: CudaExecutor = .{
+            .gpa = gpa,
+            .dev = dev,
+            .stream = stream,
+            .hc = hc,
+            .commit_stream = commit_stream,
+            .commit_hc = commit_hc,
+            .kernels = kernels,
+            .pack = pack,
+            .dense_buf = dense_buf,
+            .dense_i8_buf = dense_i8_buf,
+            .hc_fp8_buf = hc_fp8_buf,
+            .head_i8_buf = head_i8_buf,
+            .emb_buf = emb_buf,
+            .emb_hot_buf = emb_hot_buf,
+            .experts_buf = experts_buf,
+            .d_res_buf = d_res_buf,
+            .slot_off_buf = slot_off_buf,
+            .plan_err_buf = plan_err_buf,
+            .gdn_state_buf = gdn_state_buf,
+            .gdn_tmaps = gdn_tmaps,
+            .qsa_state_buf = qsa_state_buf,
+            .qsa_page_table_buf = qsa_page_table_buf,
+            .qsa_states = qsa_states,
+            .ple_hist_buf = ple_hist_buf,
+            .max_cells = max_cells,
+            .max_blocks = max_blocks,
+            .model_fd = fd,
+            .ple_map_ptr = ple_map_ptr,
+            .ple_map_len = ple_map_len,
+            .ple_data_offset_in_map = ple_off_in_map,
+            .work_buf = work_buf,
+            .work_base = try cuda.bufferDeviceAddress(work_buf),
+            .host_io = host_io,
+            .host_io_base = try cuda.bufferDeviceAddress(host_io),
+            .layers = layers,
+            .ple_addrs = ple_addrs,
+            .head_addrs = head_addrs,
+            .expert_layout = .{ .bytes = blob_bytes },
+            .wo = wo,
+            .cubin_dir_owned = cubin_dir_owned,
+        };
+        errdefer exec.deinitGraphs();
+        // Record and bake T=1 verify graph + commit graph once at init (T=2..8 baked on demand or via warmVerifyWindows).
+        try exec.ensureVerifyGraph(1);
+        try exec.ensureCommitGraph();
+        return exec;
+    }
+
+    fn deinitGraphs(self: *CudaExecutor) void {
+        for (&self.verify_graphs) |*og| {
+            if (og.*) |*g| g.deinit();
+            og.* = null;
+        }
+        if (self.commit_graph) |*cg| cg.deinit();
+        self.commit_graph = null;
+    }
+
+    pub fn deinit(self: *CudaExecutor) void {
+        self.drainCommit() catch {};
+        if (self.prefill_state) |*ps| ps.deinit();
+        self.gpa.free(self.cubin_dir_owned);
+        self.deinitGraphs();
+        self.host_io.deinit();
+        self.work_buf.deinit();
+        self.ple_hist_buf.deinit();
+        self.qsa_page_table_buf.deinit();
+        self.qsa_state_buf.deinit();
+        self.gdn_state_buf.deinit();
+        self.plan_err_buf.deinit();
+        self.slot_off_buf.deinit();
+        self.d_res_buf.deinit();
+        self.experts_buf.deinit();
+        self.emb_hot_buf.deinit();
+        self.emb_buf.deinit();
+        self.head_i8_buf.deinit();
+        self.hc_fp8_buf.deinit();
+        self.dense_i8_buf.deinit();
+        self.dense_buf.deinit();
+        _ = std.c.munmap(@ptrCast(@alignCast(@constCast(self.ple_map_ptr))), self.ple_map_len);
+        _ = std.c.close(self.model_fd);
+        self.kernels.deinit();
+        self.commit_hc.destroy();
+        self.commit_stream.deinit();
+        self.hc.destroy();
+        self.stream.deinit();
+        self.dev.deinit();
+        self.pack.deinit();
+    }
+
+    const HIO_BYTES: usize = 131072;
+    const HIO_COMMIT: usize = 0x1E000;
+    const HIO_OUT_TOK: usize = 0x1F000;
+
+    pub inline fn wptr(self: *const CudaExecutor, off: usize) u64 {
+        return self.work_base + off;
+    }
+
+    inline fn hptr(self: *const CudaExecutor, off: usize) u64 {
+        return self.host_io_base + off;
+    }
+
+    /// Device address of the final `[T][HC_DIM]` f32 residual rows written by `verifyWindow`.
+    pub fn lastWindowResidualAddr(self: *const CudaExecutor) u64 {
+        return self.wptr(self.wo.R);
+    }
+
+    /// Gathers one token's PLE n-gram embedding (2048 f32) and advances `prev_tokens`.
+    pub fn pleRow(self: *CudaExecutor, token_id: i32, dst: []f32) void {
+        const ple_rows = computePleRows(token_id, self.prev_tokens, self.pack.ple);
+        self.prev_tokens = .{ self.prev_tokens[1], token_id };
+        const ple_table = self.ple_map_ptr[self.ple_data_offset_in_map..self.ple_map_len];
+        for (0..PLE_N_HEADS) |h| {
+            const row_off = @as(usize, ple_rows[h]) * PLE_ROW_BYTES;
+            dequantIq4NlRow(ple_table[row_off..][0..PLE_ROW_BYTES], dst[h * PLE_HEAD_DIM ..][0..PLE_HEAD_DIM]);
+        }
+    }
+
+    /// Drains any pending async commit on `self.commit_stream` before accessing recurrent/indexer/PLE state.
+    pub fn drainCommit(self: *CudaExecutor) !void {
+        if (self.commit_cmd) |*c| {
+            defer {
+                c.release();
+                self.commit_cmd = null;
+            }
+            _ = try c.wait();
+        }
+    }
+
+    /// Resets all per-request model state (GDN recurrent/conv, QSA KV/indexer, PLE history,
+    /// token history, and commit counters) so the executor can cleanly serve a new request.
+    pub fn reset(self: *CudaExecutor) !void {
+        try self.drainCommit();
+        const staging = try self.gpa.alloc(u8, 16 << 20);
+        defer self.gpa.free(staging);
+        try zeroDeviceBuf(self.stream, self.gdn_state_buf, staging);
+        try zeroDeviceBuf(self.stream, self.qsa_state_buf, staging);
+        try zeroDeviceBuf(self.stream, self.ple_hist_buf, staging);
+        @memset(self.plan_err_buf.sliceAs(u32, 16).?, 0);
+        self.prev_tokens = .{ -1, -1 };
+        self.last_verify_t = 0;
+        self.commit_epoch = 0;
+    }
+
+    /// Eagerly loads prefill cubins and allocates the shared prefill workspace.
+    pub fn warmPrefill(self: *CudaExecutor) !void {
+        if (self.prefill_state == null) {
+            self.prefill_state = try cuda_prefill.PrefillState.init(self, self.cubin_dir_owned);
+        }
+    }
+
+    /// Eagerly captures, instantiates, and uploads a baked `ReplayGraph` onto the GPU
+    /// without executing it, eliminating first-launch graph upload latency from timed decode.
+    pub fn preuploadGraph(self: *CudaExecutor, g: *const qs.ReplayGraph) !void {
+        var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
+        defer cmd.release();
+        var enc = try cmd.beginCompute();
+        try g.replay(&enc, &.{});
+        enc.end();
+    }
+
+    /// Eagerly records, bakes, and uploads all `T = 1..8` verify window CUDA Graphs + the commit graph.
+    pub fn warmVerifyWindows(self: *CudaExecutor) !void {
+        for (1..MAX_VERIFY_T + 1) |t| try self.ensureVerifyGraph(t);
+        try self.ensureCommitGraph();
+    }
+
+    fn ensureVerifyGraph(self: *CudaExecutor, t: usize) !void {
+        if (t < 1 or t > MAX_VERIFY_T) return error.InvalidShape;
+        if (self.verify_graphs[t - 1] != null) return;
+        var g = qs.ReplayGraph.init(self.gpa);
+        errdefer g.deinit();
+        var lanes: std.ArrayListUnmanaged(cuda.GraphLaneSpan) = .empty;
+        defer lanes.deinit(self.gpa);
+        const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
+        var rec_enc: qs.Encoder = .{ .vt = self.stream.vt, .raw = null };
+        try rec_enc.attachRecorder(&g);
+        try self.encodeVerifyWindow(&rec_enc, validated, t, &g, &lanes);
+        try g.bakeReplayBatch();
+        try cuda.setNextReplayGraphLanes(self.stream, lanes.items);
+        errdefer cuda.setNextReplayGraphLanes(self.stream, &.{}) catch {};
+        try self.preuploadGraph(&g);
+        self.verify_graphs[t - 1] = g;
+    }
+
+    pub fn ensureCommitGraph(self: *CudaExecutor) !void {
+        if (self.commit_graph != null) return;
+        var g = qs.ReplayGraph.init(self.gpa);
+        errdefer g.deinit();
+        const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
+        var rec_enc: qs.Encoder = .{ .vt = self.commit_stream.vt, .raw = null };
+        try rec_enc.attachRecorder(&g);
+        try self.encodeCommit(&rec_enc, validated);
+        try g.bakeReplayBatch();
+        {
+            var cmd = try qs.CommandBuffer.beginWithHoldContext(self.commit_stream, false, self.commit_hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try g.replay(&enc, &.{});
+            enc.end();
+        }
+        self.commit_graph = g;
+    }
+
+    /// Runs batched prompt prefill for `tokens` starting at position `pos0`.
+    pub fn prefillTokens(self: *CudaExecutor, tokens: []const i32, pos0: usize) !void {
+        if (tokens.len == 0) return;
+        try self.warmPrefill();
+        try self.prefill_state.?.prefillTokens(self, tokens, pos0);
+    }
+
+    /// Runs batched prompt prefill for `prompt[0 .. prompt.len - 1]` and feeds each chunk's final
+    /// residual rows + next tokens `prompt[c + 1 ..]` into `mtp` (if provided).
+    pub fn prefillPromptWithMtp(self: *CudaExecutor, prompt: []const i32, pos0: usize, mtp: anytype) !void {
+        if (prompt.len <= 1) return;
+        try self.warmPrefill();
+        const n = prompt.len - 1;
+        var offset: usize = 0;
+        while (offset < n) {
+            const chunk_len: usize = @min(cuda_prefill.CHUNK_MAX, n - offset);
+            const has_mtp = @typeInfo(@TypeOf(mtp)) != .null and (if (@typeInfo(@TypeOf(mtp)) == .optional) mtp != null else true);
+            try self.prefill_state.?.prefillChunk(self, prompt[offset .. offset + chunk_len], pos0 + offset, has_mtp);
+            if (@typeInfo(@TypeOf(mtp)) == .optional) {
+                if (mtp) |d| {
+                    try d.prefill(self.prefill_state.?.lastChunkRAddr(), prompt[offset + 1 .. offset + 1 + chunk_len], pos0 + offset);
+                }
+            } else if (@typeInfo(@TypeOf(mtp)) != .null) {
+                try mtp.prefill(self.prefill_state.?.lastChunkRAddr(), prompt[offset + 1 .. offset + 1 + chunk_len], pos0 + offset);
+            }
+            offset += chunk_len;
+        }
+    }
+
+    /// Runs a multi-token verify window (`1 <= tokens.len <= 8`) starting at `pos0` via a single
+    /// captured CUDA Graph and writes the greedy argmax token for each row into `out_tokens[0..T]`.
+    /// For `T == 1`, GDN state, QSA indexer, and PLE history are updated in place; for `T > 1`,
+    /// call `commitWindow(tokens, pos0, n_keep)` once acceptance is known.
+    pub fn verifyWindow(self: *CudaExecutor, tokens: []const i32, pos0: i32, out_tokens: []i32) !void {
+        const t = tokens.len;
+        if (t < 1 or t > MAX_VERIFY_T or out_tokens.len < t) return error.InvalidShape;
+        if (pos0 < 0 or @as(usize, @intCast(pos0)) + t > self.max_cells) return error.InvalidShape;
+        try self.ensureVerifyGraph(t);
+
+        const hio_u8 = self.host_io.sliceAs(u8, HIO_BYTES).?;
+        const hio_i32 = self.host_io.sliceAs(i32, HIO_BYTES / 4).?;
+        const hio_f32 = self.host_io.sliceAs(f32, HIO_BYTES / 4).?;
+
+        // Pack per-window inputs contiguously in pinned host memory.
+        var ple_prev = self.prev_tokens;
+        const ple_table = self.ple_map_ptr[self.ple_data_offset_in_map..self.ple_map_len];
+        for (0..t) |row| {
+            const tok = tokens[row];
+            const pos = pos0 + @as(i32, @intCast(row));
+            const n_kv = pos + 1;
+            const n_bid = @divTrunc(n_kv, @as(i32, QSA_IDX_BLOCK));
+            const width: i32 = @min(n_kv, @as(i32, QSA_CAP));
+            hio_i32[self.wo.tok / 4 + row] = tok;
+            const sb = self.wo.step / 4 + row * QSA_STEP_COUNT;
+            hio_i32[sb + 0] = pos;
+            hio_i32[sb + 1] = n_kv;
+            hio_i32[sb + 2] = n_bid;
+            hio_i32[sb + 3] = width;
+            @memset(hio_i32[self.wo.pos_q / 4 + row * QSA_NH ..][0..QSA_NH], pos);
+            @memset(hio_i32[self.wo.pos_k / 4 + row * QSA_NKV ..][0..QSA_NKV], pos);
+            @memset(hio_i32[self.wo.pos_i / 4 + row * QSA_IQ ..][0..QSA_IQ], pos);
+
+            const ple_rows = computePleRows(tok, ple_prev, self.pack.ple);
+            ple_prev = .{ ple_prev[1], tok };
+            const ple_dst = hio_f32[self.wo.ple_row / 4 + row * N_EMBD ..][0..N_EMBD];
+            for (0..PLE_N_HEADS) |h| {
+                const row_off = @as(usize, ple_rows[h]) * PLE_ROW_BYTES;
+                dequantIq4NlRow(ple_table[row_off..][0..PLE_ROW_BYTES], ple_dst[h * PLE_HEAD_DIM ..][0..PLE_HEAD_DIM]);
+            }
+        }
+        @memset(hio_u8[self.wo.mid_cnt ..][0..8192], 0);
+        for (0..t) |row| {
+            @atomicStore(i32, &hio_i32[HIO_OUT_TOK / 4 + row], -1, .release);
+        }
+        @atomicStore(i32, &hio_i32[self.wo.screen_k / 4], 1, .seq_cst);
+
+        // Wait for any previous async commit on `commit_stream` before launching the verify graph
+        // (normally already finished ~1 ms earlier while MTP drafted on `self.stream`).
+        try self.drainCommit();
+
+        // Replay the pre-baked T-row verify CUDA Graph asynchronously and poll pinned `hio_out_tok`
+        // directly (avoids Completer-thread condvar wake latency while preserving watchdog safety).
+        {
+            var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try self.verify_graphs[t - 1].?.replay(&enc, &.{});
+            enc.end();
+            try cmd.commitAsync();
+        }
+        for (0..t) |row| {
+            out_tokens[row] = try spinWaitNonNeg(&hio_i32[HIO_OUT_TOK / 4 + row]);
+        }
+
+        const plan_err_ptr = &self.plan_err_buf.sliceAs(u32, 1).?[0];
+        if (@atomicLoad(u32, plan_err_ptr, .acquire) != 0) return error.InvalidShape;
+        self.last_verify_t = t;
+    }
+
+    /// Commits the first `n_keep` rows (`1 <= n_keep <= last_verify_t`) of the most recent verify
+    /// window into GDN recurrent/conv state, QSA indexer state, PLE history, and `prev_tokens`.
+    /// Submitted asynchronously on `self.commit_stream` so it overlaps in parallel with MTP drafting.
+    pub fn commitWindow(self: *CudaExecutor, tokens: []const i32, pos0: i32, n_keep: usize) !void {
+        if (n_keep < 1 or n_keep > self.last_verify_t or tokens.len < n_keep) return error.InvalidShape;
+        for (0..n_keep) |i| {
+            self.prev_tokens = .{ self.prev_tokens[1], tokens[i] };
+        }
+        if (self.last_verify_t == 1) return; // T == 1 updated GDN, QSA indexer, and PLE in place.
+
+        try self.drainCommit();
+        try self.ensureCommitGraph();
+        const hio_i32 = self.host_io.sliceAs(i32, HIO_BYTES / 4).?;
+        const cb = HIO_COMMIT / 4;
+        hio_i32[cb + 0] = @intCast(n_keep);
+        hio_i32[cb + 1] = @intCast(n_keep - 1);
+        for (0..MAX_VERIFY_T) |row| {
+            hio_i32[cb + 2 + row] = if (row < n_keep) pos0 + @as(i32, @intCast(row)) else -1;
+        }
+        @memset(hio_i32[cb + 2 + MAX_VERIFY_T ..][0..N_GDN_LAYERS], 0);
+        self.commit_epoch +%= 1;
+        if (self.commit_epoch == 0) self.commit_epoch = 1;
+        hio_i32[cb + 2 + MAX_VERIFY_T + N_GDN_LAYERS] = self.commit_epoch;
+        @atomicStore(i32, &hio_i32[cb + 2 + MAX_VERIFY_T + N_GDN_LAYERS + 1], 0, .seq_cst);
+
+        var cmd = try qs.CommandBuffer.beginWithHoldContext(self.commit_stream, false, self.commit_hc);
+        errdefer cmd.release();
+        var enc = try cmd.beginCompute();
+        try self.commit_graph.?.replay(&enc, &.{});
+        enc.end();
+        try cmd.commitAsync();
+        self.commit_cmd = cmd;
+    }
+
+    /// Runs one single-token decode step (all 40 layers + LM head + greedy sampler) via the
+    /// captured CUDA Graph and returns the greedy argmax next token ID.
+    pub fn stepToken(self: *CudaExecutor, token_id: i32, pos: i32) !i32 {
+        var out: [1]i32 = undefined;
+        try self.verifyWindow(&.{token_id}, pos, &out);
+        try self.commitWindow(&.{token_id}, pos, 1);
+        return out[0];
+    }
+
+    const HcMode = enum { none, block, parts };
+
+    fn encodeVerifyWindow(
+        self: *const CudaExecutor,
+        enc: *qs.Encoder,
+        validated: CudaStepValidated,
+        t: usize,
+        g: *const qs.ReplayGraph,
+        lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan),
+    ) !void {
+        const ce = StepEnc.init(enc, validated);
+        const t_u32: u32 = @intCast(t);
+        const t_i32: i32 = @intCast(t);
+        const ti: usize = t - 1;
+
+        // --- Stage per-window header from pinned host_io -> device work_buf on GPU ---
+        {
+            const n4: usize = self.wo.step_upload_bytes / 16;
+            const stage: MtpStageArgs = .{
+                .ns = 0,
+                .fdst = self.work_base,
+                .fsrc = self.host_io_base,
+                .n4 = @intCast(n4),
+            };
+            const fb: u32 = @intCast(@min((n4 + 255) / 256, 30));
+            try ce.bind(self.kernels.mtp_stage);
+            try ce.setVal(&stage, 0);
+            try ce.launch(.{ fb, 1, 1 }, .{ 256, 1, 1 });
+        }
+
+        // --- Preamble: Q8_0 token embedding (8192 hot VRAM rows + mapped host fallback) + broadcast ---
+        {
+            const emb_addr = try cuda.bufferDeviceAddress(self.emb_buf);
+            const emb_hot_addr = try cuda.bufferDeviceAddress(self.emb_hot_buf);
+            const ty: i32 = NATIVE_TYPE_Q8_0;
+            const n_hot: i64 = EMB_HOT_ROWS;
+            const row_bytes: u64 = Q8_0_ROW_BYTES_2048;
+            const tok_p = self.wptr(self.wo.tok);
+            const n_embd_i64: i64 = N_EMBD;
+            const emb_out = self.wptr(self.wo.emb);
+            try ce.bind(self.kernels.embed_rows);
+            try ce.setVal(&ty, 0);
+            try ce.setVal(&emb_addr, 1);
+            try ce.setVal(&emb_hot_addr, 2);
+            try ce.setVal(&n_hot, 3);
+            try ce.setVal(&row_bytes, 4);
+            try ce.setVal(&tok_p, 5);
+            try ce.setVal(&n_embd_i64, 6);
+            try ce.setVal(&emb_out, 7);
+            try ce.launch(.{ t_u32, 1, 1 }, .{ 128, 1, 1 });
+
+            const r_p = self.wptr(self.wo.R);
+            try qwen4_cuda.dispatch.encodeBroadcastStreams(
+                enc,
+                self.work_buf.raw,
+                self.work_buf.len,
+                self.kernels.kgdag.broadcast_streams,
+                emb_out,
+                r_p,
+                N_EMBD,
+                HC,
+                t_u32,
+            );
+        }
+
+        const rope: RopeArgs = .{};
+        const d_res_base = try cuda.bufferDeviceAddress(self.d_res_buf);
+        const exp_base = try cuda.bufferDeviceAddress(self.experts_buf);
+        const slot_off_addr = try cuda.bufferDeviceAddress(self.slot_off_buf);
+        const plan_err_addr = try cuda.bufferDeviceAddress(self.plan_err_buf);
+        const page_table_addr = try cuda.bufferDeviceAddress(self.qsa_page_table_buf);
+        const gdn_base = try cuda.bufferDeviceAddress(self.gdn_state_buf);
+        const ple_hist_addr = try cuda.bufferDeviceAddress(self.ple_hist_buf);
+        const defer_combine = (t <= 2);
+
+        // --- 40 Transformer Layers ---
+        for (0..N_LAYERS) |l| {
+            const la = &self.layers[l];
+
+            // Layer 1 PLE injection (runs after layer 0's combine, before layer 1's attn HC read).
+            if (l == 1) {
+                try self.encodePle(ce, ple_hist_addr, t);
+            }
+
+            // (A) Attention / Mixer Hyper-Connection Read
+            const attn_mode: HcMode = if (l <= 1) .none else if (defer_combine) .parts else .block;
+            try self.encodeHcRead(
+                ce,
+                t,
+                attn_mode,
+                .{
+                    .R = self.wptr(self.wo.R),
+                    .R_out = self.wptr(self.wo.R),
+                    .bo = self.wptr(self.wo.bo),
+                    .c_parts = if (attn_mode == .parts) self.wptr(self.wo.parts) else 0,
+                    .c_w = if (attn_mode == .parts) self.wptr(self.wo.router_w) else 0,
+                    .c_shared = if (attn_mode == .parts) self.wptr(self.wo.shared_out) else 0,
+                    .c_k = if (attn_mode == .parts) K_USED else 0,
+                    .inj_prev = self.wptr(self.wo.inj2),
+                    .w_norm = la.hc_attn_norm,
+                    .epsilon = RMS_EPS,
+                    .columns = t_i32,
+                },
+                la.hc_attn_down_codes,
+                la.hc_attn_down_scales,
+                la.hc_attn_inject,
+                la.hc_attn_up_codes,
+                la.hc_attn_up_scales,
+                self.wptr(self.wo.mixed),
+                self.wptr(self.wo.inj),
+            );
+
+            // Quantize `mixed[t][N_EMBD]` -> `xq` (Q8_1) for GDN or QSA projections.
+            try self.encodeQuantQ81(ce, self.wptr(self.wo.mixed), self.wptr(self.wo.xq), t_i32 * @as(i32, N_EMBD));
+
+            // (B) Sequence Mixer: GDN (`k_mid<T>`) or QSA
+            if (!la.is_qsa) {
+                const gi = la.gdn_idx;
+                const qkv_p = self.wptr(self.wo.qkv_L + gi * MAX_VERIFY_T * GDN_C * 4);
+                const h_p = self.wptr(self.wo.gdn_h_L + gi * MAX_VERIFY_T * GDN_C * 4);
+                const gate_p = self.wptr(self.wo.gdn_gate_L + gi * MAX_VERIFY_T * GDN_HV * 4);
+                const beta_p = self.wptr(self.wo.gdn_beta_L + gi * MAX_VERIFY_T * GDN_HV * 4);
+                var geo: MidGeo = .{};
+                geo.ox = if (t <= 4) 71936 else 78080;
+                var mp: MidChainMP = .{
+                    .geo = geo,
+                    .xq = self.wptr(self.wo.xq),
+                    .wq = la.attn_qkv,
+                    .wz = la.attn_gate,
+                    .wo = la.ssm_out,
+                    .rec = .{
+                        .state = gdn_base + @as(u64, gi) * GDN_STATE_BYTES,
+                        .qkv = qkv_p,
+                        .conv_w = la.ssm_conv1d,
+                        .x = self.wptr(self.wo.mixed),
+                        .w_alpha = la.ssm_alpha,
+                        .w_beta = la.ssm_beta,
+                        .dt = la.ssm_dt_bias,
+                        .ssm_a = la.ssm_a,
+                        .z = self.wptr(self.wo.z),
+                        .gamma = la.ssm_norm,
+                        .h = h_p,
+                        .gate = gate_p,
+                        .beta = beta_p,
+                        .yq = self.wptr(self.wo.xq),
+                        .C = GDN_C,
+                        .n_embd = N_EMBD,
+                        .h_k = GDN_HK,
+                        .h_v = GDN_HV,
+                        .eps = RMS_EPS,
+                        .early_trigger = 1,
+                        .gate_act = 0,
+                    },
+                    .qkv = qkv_p,
+                    .z = self.wptr(self.wo.z),
+                    .bo = self.wptr(self.wo.bo),
+                    .abv = self.wptr(self.wo.mid_abv),
+                    .cnt = self.wptr(self.wo.mid_cnt),
+                    .par = @intCast(gi & 1),
+                    .pair_only = 0,
+                    .out = 1,
+                    .stm = self.gdn_tmaps[gi],
+                    .stamps = 0,
+                    .lay = @intCast(gi),
+                    .in_place = if (t == 1) 1 else 0,
+                    .rflag = 0,
+                };
+                const wire = MidChainMPWire.from(&mp);
+                try ce.bind(self.kernels.k_mid[ti]);
+                try ce.setVal(&wire, 0);
+                try ce.setShared(101376);
+                try ce.launch(.{ 170, 1, 1 }, .{ 512, 1, 1 });
+            } else {
+                try self.encodeQsa(ce, la, page_table_addr, rope, t, g, lanes);
+            }
+
+            // (C) FFN Hyper-Connection Read (Mode::Block, applies mixer `bo` + `inj` into `R`)
+            try self.encodeHcRead(
+                ce,
+                t,
+                .block,
+                .{
+                    .R = self.wptr(self.wo.R),
+                    .R_out = self.wptr(self.wo.R),
+                    .bo = self.wptr(self.wo.bo),
+                    .inj_prev = self.wptr(self.wo.inj),
+                    .w_norm = la.hc_ffn_norm,
+                    .epsilon = RMS_EPS,
+                    .columns = t_i32,
+                },
+                la.hc_ffn_down_codes,
+                la.hc_ffn_down_scales,
+                la.hc_ffn_inject,
+                la.hc_ffn_up_codes,
+                la.hc_ffn_up_scales,
+                self.wptr(self.wo.mixed),
+                self.wptr(self.wo.inj2),
+            );
+
+            // (D+E+F+G) Exact Basalt multi-stream CUDA Graph DAG:
+            //   Fork immediately after FFN HC Read (before `bf16_mmvf_pair`):
+            //   - Lane 0 (main): (D) bf16_mmvf_pair -> [record ev_rg] -> (E) route_plan -> (G) moe_rows_f16 -> gate_up_tma -> down_tma
+            //   - Lane 1 (side, disable_pdl=true): (F) quantize_q8_1 -> gate+up -> SwiGLU -> down -> [wait ev_rg] -> sigmoid_scale
+            //   Join Lane 1 onto Lane 0 immediately before (H) moe_combine (or next layer's fused HC read).
+            const sh_fork_cmd: u32 = @intCast(g.cmdCount());
+
+            // (D) Router + Shared Expert Gate Scalar (`bf16_f32_mmvf_pair_kernel<256, 1|4|8, 2>`) on Lane 0
+            {
+                const x_p = self.wptr(self.wo.mixed);
+                const ldx: i64 = N_EMBD;
+                const y0 = self.wptr(self.wo.router_logits);
+                const ldy0: i64 = N_EXPERT;
+                const n0: i32 = N_EXPERT;
+                const y1 = self.wptr(self.wo.sh_g);
+                const ldy1: i64 = 1;
+                const n1: i32 = 1;
+                const n_in: i32 = N_EMBD;
+                const pair_pipe = if (t == 1) self.kernels.bf16_mmvf_pair_1_2 else if (t <= 4) self.kernels.bf16_mmvf_pair_4_2 else self.kernels.bf16_mmvf_pair_8_2;
+                try ce.bind(pair_pipe);
+                try ce.setVal(&x_p, 0);
+                try ce.setVal(&ldx, 1);
+                try ce.setVal(&la.router, 2);
+                try ce.setVal(&y0, 3);
+                try ce.setVal(&ldy0, 4);
+                try ce.setVal(&n0, 5);
+                try ce.setVal(&la.shexp_gate_inp, 6);
+                try ce.setVal(&y1, 7);
+                try ce.setVal(&ldy1, 8);
+                try ce.setVal(&n1, 9);
+                try ce.setVal(&n_in, 10);
+                try ce.setVal(&t_i32, 11);
+                try ce.launch(.{ 129, 1, 1 }, .{ 256, 1, 1 });
+            }
+            const rg_done_cmd: u32 = @intCast(g.cmdCount() - 1);
+
+            // (E) Route top-8 + Build Resident NVFP4 Plan on Lane 0 (`route_plan1` / `route_plan_few` / `route_plan`)
+            {
+                const logits_p = self.wptr(self.wo.router_logits);
+                const ids_p = self.wptr(self.wo.router_ids);
+                const w_p = self.wptr(self.wo.router_w);
+                const rpa: ResidentPlanArgs = .{
+                    .res = d_res_base + @as(u64, l * N_EXPERT) * @sizeOf(i32),
+                    .n_expert = N_EXPERT,
+                    .cache_base = exp_base,
+                    .slot_off = slot_off_addr,
+                    .blob = @intCast(self.expert_layout.bytes),
+                    .plan = self.wptr(self.wo.plan),
+                    .capx = MAX_VERIFY_T * K_USED,
+                    .plan_err = plan_err_addr,
+                    .tally = 0,
+                };
+                if (t == 1) {
+                    try ce.bind(self.kernels.route_plan1);
+                    try ce.setVal(&logits_p, 0);
+                    try ce.setVal(&ids_p, 1);
+                    try ce.setVal(&w_p, 2);
+                    try ce.setVal(&rpa, 3);
+                    try ce.launch(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+                } else if (t * K_USED <= 32) {
+                    try ce.bind(self.kernels.route_plan_few);
+                    try ce.setVal(&logits_p, 0);
+                    try ce.setVal(&ids_p, 1);
+                    try ce.setVal(&w_p, 2);
+                    try ce.setVal(&t_i32, 3);
+                    try ce.setVal(&rpa, 4);
+                    try ce.launch(.{ 1, 1, 1 }, .{ 32, t_u32, 1 });
+                } else {
+                    try ce.bind(self.kernels.route_plan);
+                    try ce.setVal(&logits_p, 0);
+                    try ce.setVal(&ids_p, 1);
+                    try ce.setVal(&w_p, 2);
+                    try ce.setVal(&t_i32, 3);
+                    try ce.setVal(&rpa, 4);
+                    try ce.launch(.{ 1, 1, 1 }, .{ 32, 32, 1 });
+                }
+            }
+
+            // (F) Shared Expert on Lane 1 (`disable_pdl = true`, forked before D, waits on D before sigmoid_scale)
+            const sh_start_cmd: u32 = @intCast(g.cmdCount());
+            try self.encodeQuantQ81(ce, self.wptr(self.wo.mixed), self.wptr(self.wo.sh_xq), t_i32 * @as(i32, N_EMBD));
+            if (t == 1) {
+                const m_gu: I8Mats = .{
+                    .w = .{ la.shexp_gate_w, la.shexp_up_w, la.shexp_up_w },
+                    .s = .{ la.shexp_gate_s, la.shexp_up_s, la.shexp_up_s },
+                    .y = .{ self.wptr(self.wo.sh_gate), self.wptr(self.wo.sh_up), self.wptr(self.wo.sh_up) },
+                    .n_out = .{ FF_SHARED, FF_SHARED, FF_SHARED },
+                    .end = .{ 128, 256, 256 },
+                };
+                const x_p = self.wptr(self.wo.sh_xq);
+                const n_in: i32 = N_EMBD;
+                const null_p: u64 = 0;
+                try ce.bind(self.kernels.i8row_gemv_nosw);
+                try ce.setVal(&m_gu, 0);
+                try ce.setVal(&x_p, 1);
+                try ce.setVal(&n_in, 2);
+                try ce.setVal(&null_p, 3);
+                try ce.setVal(&null_p, 4);
+                try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
+
+                const m_dn: I8Mats = .{
+                    .w = .{ la.shexp_down_w, la.shexp_down_w, la.shexp_down_w },
+                    .s = .{ la.shexp_down_s, la.shexp_down_s, la.shexp_down_s },
+                    .y = .{ self.wptr(self.wo.shared_out), self.wptr(self.wo.shared_out), self.wptr(self.wo.shared_out) },
+                    .n_out = .{ N_EMBD, N_EMBD, N_EMBD },
+                    .end = .{ 512, 512, 512 },
+                };
+                const n_in_dn: i32 = FF_SHARED;
+                const g_p = self.wptr(self.wo.sh_gate);
+                const u_p = self.wptr(self.wo.sh_up);
+                try ce.bind(self.kernels.i8row_gemv_sw);
+                try ce.setVal(&m_dn, 0);
+                try ce.setVal(&null_p, 1);
+                try ce.setVal(&n_in_dn, 2);
+                try ce.setVal(&g_p, 3);
+                try ce.setVal(&u_p, 4);
+                try ce.setShared((FF_SHARED / 32) * Q8_1_BLOCK_BYTES); // 576 B
+                try ce.launch(.{ 512, 1, 1 }, .{ 128, 1, 1 });
+            } else {
+                const x_p = self.wptr(self.wo.sh_xq);
+                const g_p = self.wptr(self.wo.sh_gate);
+                const u_p = self.wptr(self.wo.sh_up);
+                const sh_out_p = self.wptr(self.wo.shared_out);
+                const softcap: f32 = 0.0;
+                const ws_gu: Q8PlanesSegs = .{ .w = .{
+                    .{ .codes = la.shexp_gate_w, .scales = 0, .row_scales = la.shexp_gate_s },
+                    .{ .codes = la.shexp_up_w, .scales = 0, .row_scales = la.shexp_up_s },
+                    .{ .codes = la.shexp_up_w, .scales = 0, .row_scales = la.shexp_up_s },
+                } };
+                const sa_gu: SegArgs = .{
+                    .end = .{ 16, 32, 32 },
+                    .row0 = .{ 0, 0, 0 },
+                    .n_out = .{ FF_SHARED, FF_SHARED, FF_SHARED },
+                    .x = .{ x_p, x_p, x_p },
+                    .y = .{ g_p, u_p, u_p },
+                };
+                const n_in_gu: i32 = N_EMBD;
+                try ce.bind(self.kernels.q8p_chain);
+                try ce.setVal(&ws_gu, 0);
+                try ce.setVal(&sa_gu, 1);
+                try ce.setVal(&n_in_gu, 2);
+                try ce.setVal(&t_i32, 3);
+                try ce.setVal(&softcap, 4);
+                try ce.setShared(48768);
+                try ce.launch(.{ 1, 32, 1 }, .{ 64, 1, 1 });
+
+                const n_tot_sw: i32 = t_i32 * @as(i32, FF_SHARED);
+                try ce.bind(self.kernels.swiglu_quantize_q8_1);
+                try ce.setVal(&g_p, 0);
+                try ce.setVal(&u_p, 1);
+                try ce.setVal(&x_p, 2);
+                try ce.setVal(&n_tot_sw, 3);
+                try ce.launch(.{ @intCast(@divTrunc(n_tot_sw + 255, 256)), 1, 1 }, .{ 256, 1, 1 });
+
+                const ws_dn: Q8PlanesSegs = .{ .w = .{
+                    .{ .codes = la.shexp_down_w, .scales = 0, .row_scales = la.shexp_down_s },
+                    .{ .codes = la.shexp_down_w, .scales = 0, .row_scales = la.shexp_down_s },
+                    .{ .codes = la.shexp_down_w, .scales = 0, .row_scales = la.shexp_down_s },
+                } };
+                const sa_dn: SegArgs = .{
+                    .end = .{ 64, 64, 64 },
+                    .row0 = .{ 0, 0, 0 },
+                    .n_out = .{ N_EMBD, N_EMBD, N_EMBD },
+                    .x = .{ x_p, x_p, x_p },
+                    .y = .{ sh_out_p, sh_out_p, sh_out_p },
+                };
+                const n_in_dn: i32 = FF_SHARED;
+                try ce.bind(self.kernels.q8p_chain);
+                try ce.setVal(&ws_dn, 0);
+                try ce.setVal(&sa_dn, 1);
+                try ce.setVal(&n_in_dn, 2);
+                try ce.setVal(&t_i32, 3);
+                try ce.setVal(&softcap, 4);
+                try ce.setShared(48768);
+                try ce.launch(.{ 1, 64, 1 }, .{ 64, 1, 1 });
+            }
+            const sh_sigmoid_cmd: u32 = @intCast(g.cmdCount());
+            {
+                const sh_out_p = self.wptr(self.wo.shared_out);
+                const sh_g_p = self.wptr(self.wo.sh_g);
+                try qwen4_cuda.dispatch.encodeSigmoidScaleRows(
+                    enc,
+                    self.work_buf.raw,
+                    self.work_buf.len,
+                    self.kernels.kgdag.sigmoid_scale_rows,
+                    sh_g_p,
+                    sh_out_p,
+                    N_EMBD,
+                    t_u32,
+                );
+            }
+            const sh_end_cmd: u32 = @intCast(g.cmdCount());
+
+            // (G) Routed NVFP4 Experts (`gate_up_tma` + `down_tma`) on Lane 0
+            {
+                const capx: usize = MAX_VERIFY_T * K_USED;
+                const pl = self.wptr(self.wo.plan);
+                const p_counts = pl;
+                const p_start = pl + 4 * 4;
+                const p_dst = p_start + (capx + 1) * 4;
+                const p_tok = p_dst + capx * 4;
+                const ptr_i32_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~@as(usize, 1);
+                const p_ptr = pl + ptr_i32_off * 4;
+                const xp: XtPlan = .{
+                    .ptr = p_ptr,
+                    .start = p_start,
+                    .n_groups = p_counts,
+                    .dst = p_dst,
+                    .tok = p_tok,
+                };
+                const mixed_p = self.wptr(self.wo.mixed);
+                const xh16_p = self.wptr(self.wo.xh16);
+                const hit_p = self.wptr(self.wo.hit_scratch);
+                const parts_p = self.wptr(self.wo.parts);
+
+                if (t == 1) {
+                    try ce.bind(self.kernels.gate_up_tma_small);
+                    try ce.setVal(&xp, 0);
+                    try ce.setVal(&self.expert_layout, 1);
+                    try ce.setVal(&mixed_p, 2);
+                    try ce.setVal(&hit_p, 3);
+                    try ce.setShared(80000);
+                    try ce.launch(.{ 144, 1, 1 }, .{ 256, 1, 1 });
+                } else {
+                    const words: i32 = t_i32 * @as(i32, N_EMBD / 2);
+                    try ce.bind(self.kernels.moe_rows_f16);
+                    try ce.setVal(&mixed_p, 0);
+                    try ce.setVal(&words, 1);
+                    try ce.setVal(&xh16_p, 2);
+                    try ce.launch(.{ @intCast(@divTrunc(words + 255, 256)), 1, 1 }, .{ 256, 1, 1 });
+
+                    try ce.bind(self.kernels.gate_up_tma_bulk);
+                    try ce.setVal(&xp, 0);
+                    try ce.setVal(&self.expert_layout, 1);
+                    try ce.setVal(&xh16_p, 2);
+                    try ce.setVal(&hit_p, 3);
+                    try ce.setShared(69792);
+                    try ce.launch(.{ 170, 1, 1 }, .{ 96, 1, 1 });
+                }
+
+                if (t <= 2) {
+                    try ce.bind(self.kernels.down_tma_64);
+                    try ce.setVal(&xp, 0);
+                    try ce.setVal(&self.expert_layout, 1);
+                    try ce.setVal(&hit_p, 2);
+                    try ce.setVal(&parts_p, 3);
+                    try ce.setShared(53568);
+                    try ce.launch(.{ 170, 1, 1 }, .{ 160, 1, 1 });
+                } else {
+                    try ce.bind(self.kernels.down_tma_128);
+                    try ce.setVal(&xp, 0);
+                    try ce.setVal(&self.expert_layout, 1);
+                    try ce.setVal(&hit_p, 2);
+                    try ce.setVal(&parts_p, 3);
+                    try ce.setShared(90432);
+                    try ce.launch(.{ 170, 1, 1 }, .{ 288, 1, 1 });
+                }
+            }
+
+            // Join Shared Expert (Lane 1) onto main stream before `moe_combine` (or next layer's fused HC read).
+            try lanes.append(self.gpa, .{
+                .fork_before_cmd = sh_fork_cmd,
+                .start_cmd = sh_start_cmd,
+                .end_cmd = sh_end_cmd,
+                .join_before_cmd = @intCast(g.cmdCount()),
+                .lane = 1,
+                .extra_wait_after_cmd = rg_done_cmd,
+                .extra_wait_before_cmd = sh_sigmoid_cmd,
+                .disable_pdl = true,
+            });
+
+            // (H) Explicit `combine` when not folded into next layer's HC read (always for T>=3, or l==0 / l==39 for T<=2).
+            if (!defer_combine or l == 0 or l == N_LAYERS - 1) {
+                const parts_p = self.wptr(self.wo.parts);
+                const rw_p = self.wptr(self.wo.router_w);
+                const sh_p = self.wptr(self.wo.shared_out);
+                const bo_p = self.wptr(self.wo.bo);
+                try qwen4_cuda.dispatch.encodeMoeCombine(
+                    enc,
+                    self.work_buf.raw,
+                    self.work_buf.len,
+                    self.kernels.kgdag.moe_combine,
+                    parts_p,
+                    rw_p,
+                    sh_p,
+                    bo_p,
+                    N_EMBD,
+                    K_USED,
+                    t_u32,
+                );
+            }
+        }
+
+        // --- Final Output HC Read (writes final R[0..T] in place!) + W8A8 Quantize + Screened I8P Head + Greedy ---
+        try self.encodeHcRead(
+            ce,
+            t,
+            .block,
+            .{
+                .R = self.wptr(self.wo.R),
+                .R_out = self.wptr(self.wo.R),
+                .bo = self.wptr(self.wo.bo),
+                .inj_prev = self.wptr(self.wo.inj2),
+                .w_norm = self.head_addrs.hc_norm,
+                .epsilon = RMS_EPS,
+                .columns = t_i32,
+            },
+            self.head_addrs.hc_down_codes,
+            self.head_addrs.hc_down_scales,
+            0, // no inject
+            self.head_addrs.hc_up_codes,
+            self.head_addrs.hc_up_scales,
+            self.wptr(self.wo.head_mixed),
+            0, // no inject_out
+        );
+        {
+            const hm_p = self.wptr(self.wo.head_mixed);
+            const wx_p = self.wptr(self.wo.head_w8_x);
+            const ws_p = self.wptr(self.wo.head_w8_s);
+            const n_in: i32 = N_EMBD;
+            try ce.bind(self.kernels.w8a8_quantize);
+            try ce.setVal(&hm_p, 0);
+            try ce.setVal(&wx_p, 1);
+            try ce.setVal(&ws_p, 2);
+            try ce.setVal(&n_in, 3);
+            try ce.setVal(&t_i32, 4);
+            try ce.launch(.{ t_u32, 1, 1 }, .{ 256, 1, 1 });
+
+            // Screened exact top-1 LM head (`i8p_screen_kernel<T>` + `i8p_rows_kernel<T>`).
+            const logits_p = self.wptr(self.wo.head_logits);
+            const vscratch_p = self.wptr(self.wo.head_vscratch);
+            const screen_k_p = self.wptr(self.wo.screen_k);
+            const n_rows: i32 = N_VOCAB;
+            const ld: i32 = N_VOCAB;
+            const null_p: u64 = 0;
+            const per_block: i32 = 366;
+            try ce.bind(self.kernels.i8p_screen[ti]);
+            try ce.setVal(&self.head_addrs.head_codes, 0);
+            try ce.setVal(&self.head_addrs.head_scales, 1);
+            try ce.setVal(&wx_p, 2);
+            try ce.setVal(&ws_p, 3);
+            try ce.setVal(&logits_p, 4);
+            try ce.setVal(&n_rows, 5);
+            try ce.setVal(&ld, 6);
+            try ce.setVal(&screen_k_p, 7);
+            try ce.setVal(&vscratch_p, 8);
+            try ce.launch(.{ 510, 1, 1 }, .{ 256, 1, 1 });
+
+            try ce.bind(self.kernels.i8p_rows[ti]);
+            try ce.setVal(&self.head_addrs.head_codes, 0);
+            try ce.setVal(&self.head_addrs.head_scales, 1);
+            try ce.setVal(&wx_p, 2);
+            try ce.setVal(&ws_p, 3);
+            try ce.setVal(&logits_p, 4);
+            try ce.setVal(&n_rows, 5);
+            try ce.setVal(&ld, 6);
+            try ce.setVal(&null_p, 7);
+            try ce.setVal(&per_block, 8);
+            try ce.setVal(&screen_k_p, 9);
+            try ce.setVal(&vscratch_p, 10);
+            try ce.launch(.{ 679, 1, 1 }, .{ 256, 1, 1 });
+
+            // Greedy cluster argmax (8-CTA cluster per token) writing directly to pinned host memory.
+            const out_tok_p = self.hptr(HIO_OUT_TOK);
+            try ce.bind(self.kernels.sampler_greedy_cluster);
+            try ce.setVal(&logits_p, 0);
+            try ce.setVal(&n_rows, 1);
+            try ce.setVal(&out_tok_p, 2);
+            try ce.launch(.{ 8, t_u32, 1 }, .{ 1024, 1, 1 });
+        }
+    }
+
+    fn encodeCommit(
+        self: *const CudaExecutor,
+        enc: *qs.Encoder,
+        validated: CudaStepValidated,
+    ) qs.Error!void {
+        const ce = StepEnc.init(enc, validated);
+        const cd = self.wptr(self.wo.commit_data);
+        const ctl = self.wptr(self.wo.commit_ctl);
+        const epoch_p = cd + (2 + MAX_VERIFY_T + N_GDN_LAYERS) * 4;
+        const begun_p = epoch_p + 4;
+
+        // 0. Stage commit_data (256 B) from pinned host_io -> device work_buf on GPU.
+        {
+            const stage: MtpStageArgs = .{
+                .ns = 0,
+                .fdst = cd,
+                .fsrc = self.hptr(HIO_COMMIT),
+                .n4 = 256 / 16,
+            };
+            try ce.bind(self.kernels.mtp_stage);
+            try ce.setVal(&stage, 0);
+            try ce.launch(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+        }
+
+        // 1. Initialize GDN commit epoch counters.
+        try ce.bind(self.kernels.gdn_commit_begin);
+        try ce.setVal(&ctl, 0);
+        try ce.setVal(&epoch_p, 1);
+        try ce.setVal(&begun_p, 2);
+        try ce.launch(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        // 2. Commit all 10 QSA indexers (restore tail from snapshot + append n_keep rows).
+        var qa: QsaCommitLayers = .{
+            .pos = cd + 2 * 4,
+            .rope_pos = self.wptr(self.wo.pos_k),
+            .rope_stride = QSA_NKV,
+            .epsilon = RMS_EPS,
+            .n_layers = N_QSA_LAYERS,
+            .n_tok = MAX_VERIFY_T,
+        };
+        var qi: usize = 0;
+        for (0..N_LAYERS) |l| {
+            const la = &self.layers[l];
+            if (!la.is_qsa) continue;
+            const st = &self.qsa_states[qi];
+            qa.layer[qi] = .{
+                .raw = self.wptr(self.wo.idx_raw_L + qi * MAX_VERIFY_T * QSA_ID * 4),
+                .tail_snap = self.wptr(self.wo.idx_tail_snap_L + qi * (QSA_IDX_BLOCK - 1) * QSA_ID * 4),
+                .gamma = la.idx_k_norm,
+                .tail = st.idx_tail,
+                .dead = st.idx_dead,
+                .pooled = st.idx_pooled,
+                .block_pos = st.idx_block_pos,
+                .max_cells = @intCast(self.max_cells),
+                .pooled_stride = QSA_ID,
+            };
+            qi += 1;
+        }
+        const theta_scale: f32 = 0.6042963902381328;
+        const freq_scale: f32 = 1.0;
+        const zero_f32: f32 = 0.0;
+        const mscale: f32 = 1.0;
+        const null_u64: u64 = 0;
+        const rt: RopeTab = .{};
+        try ce.bind(self.kernels.qsa_commit_layers);
+        try ce.setVal(&qa, 0);
+        try ce.setVal(&theta_scale, 1);
+        try ce.setVal(&freq_scale, 2);
+        try ce.setVal(&zero_f32, 3);
+        try ce.setVal(&zero_f32, 4);
+        try ce.setVal(&zero_f32, 5);
+        try ce.setVal(&mscale, 6);
+        try ce.setVal(&null_u64, 7);
+        try ce.setVal(&rt, 8);
+        try ce.launch(.{ N_QSA_LAYERS, 1, 1 }, .{ 256, 1, 1 });
+
+        // 3. Restore PLE conv history to snapshot `n_keep - 1`.
+        const ple_hist_addr = try cuda.bufferDeviceAddress(self.ple_hist_buf);
+        const ple_snap_addr = self.wptr(self.wo.ple_hist_snap);
+        const ple_stride: i64 = PLE_HIST_LEN * HC_DIM;
+        const idx_p = cd + 4;
+        try ce.bind(self.kernels.copy_indexed);
+        try ce.setVal(&ple_hist_addr, 0);
+        try ce.setVal(&ple_snap_addr, 1);
+        try ce.setVal(&ple_stride, 2);
+        try ce.setVal(&idx_p, 3);
+        try ce.setVal(&ple_stride, 4);
+        try ce.launch(.{ 64, 1, 1 }, .{ 256, 1, 1 });
+
+        // 4. Commit all 30 GDN layers' recurrent state + conv history for `n_keep` rows.
+        const gdn_base = try cuda.bufferDeviceAddress(self.gdn_state_buf);
+        const ga: GdnCommitLayers = .{
+            .state = gdn_base,
+            .h = self.wptr(self.wo.gdn_h_L),
+            .qkv = self.wptr(self.wo.qkv_L),
+            .gate = self.wptr(self.wo.gdn_gate_L),
+            .beta = self.wptr(self.wo.gdn_beta_L),
+            .state_stride = GDN_STATE_FLOATS,
+            .h_stride = MAX_VERIFY_T * GDN_C,
+            .gb_stride = MAX_VERIFY_T * GDN_HV,
+            .C = GDN_C,
+            .h_k = GDN_HK,
+            .h_v = GDN_HV,
+            .n_layers = N_GDN_LAYERS,
+            .n_keep = cd,
+            .conv_only = 0,
+            .in_place = cd + (2 + MAX_VERIFY_T) * 4,
+        };
+        const conv_blocks: i32 = (GDN_C + 127) / 128;
+        try ce.bind(self.kernels.gdn_commit_layers);
+        try ce.setVal(&ga, 0);
+        try ce.setVal(&conv_blocks, 1);
+        try ce.setVal(&ctl, 2);
+        try ce.launch(.{ 128, 1, 1 }, .{ 32, 4, 1 });
+    }
+
+    fn encodeHcRead(
+        self: *const CudaExecutor,
+        ce: StepEnc,
+        t: usize,
+        mode: HcMode,
+        inputs: HcInputs,
+        down_codes: u64,
+        down_scales: u64,
+        inject_w: u64,
+        up_codes: u64,
+        up_scales: u64,
+        mixed_out: u64,
+        inject_out: u64,
+    ) qs.Error!void {
+        const t_i32: i32 = @intCast(t);
+        const t_u32: u32 = @intCast(t);
+        const has_inj = (inject_w != 0);
+        const norm_p = self.wptr(self.wo.hc_norm);
+        const partials_p = self.wptr(self.wo.hc_partials);
+
+        if (t <= 2) {
+            const stage_r = (mode != .none) or (inputs.R_out != inputs.R);
+            const staged: u64 = if (stage_r) self.wptr(self.wo.hc_staged) else 0;
+            const down_pipe = if (t == 1) switch (mode) {
+                .none => self.kernels.hc_down1_none_inj,
+                .block => if (has_inj) self.kernels.hc_down1_block_inj else self.kernels.hc_down1_block_noinj,
+                .parts => self.kernels.hc_down1_parts_inj,
+            } else switch (mode) {
+                .none => self.kernels.hc_down2_none_inj,
+                .block => if (has_inj) self.kernels.hc_down2_block_inj else self.kernels.hc_down2_block_noinj,
+                .parts => self.kernels.hc_down2_parts_inj,
+            };
+            const down_smem: usize = 8 * HC_DIM + t * HC_DIM;
+
+            try ce.bind(down_pipe);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&down_codes, 1);
+            try ce.setVal(&down_scales, 2);
+            try ce.setVal(&inject_w, 3);
+            try ce.setVal(&staged, 4);
+            try ce.setVal(&norm_p, 5);
+            try ce.setVal(&partials_p, 6);
+            try ce.setVal(&inject_out, 7);
+            try ce.setShared(down_smem);
+            try ce.launch(.{ 32, 1, 1 }, .{ 1024, 1, 1 });
+
+            const null_p: u64 = 0;
+            const up_out: UpOutput = .{ .z = norm_p, .x = mixed_out, .columns = t_i32 };
+            try ce.bind(self.kernels.hc_up_latent);
+            try ce.setVal(&null_p, 0);
+            try ce.setVal(&null_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
+            try ce.setVal(&partials_p, 5);
+            try ce.setVal(&staged, 6);
+            try ce.setVal(&inputs.R_out, 7);
+            try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
+        } else {
+            // Encoded TMA route (T = 3..8): combine_stream_encode -> down_small -> finish_small_down -> grouped_up_kernel<false>
+            const codes_p = self.wptr(self.wo.hc_codes);
+            const controls_p = self.wptr(self.wo.hc_controls);
+            const enc_pipe = switch (mode) {
+                .none => self.kernels.hc_enc_none_inj,
+                .block => if (has_inj) self.kernels.hc_enc_block_inj else self.kernels.hc_enc_block_noinj,
+                .parts => unreachable,
+            };
+            try ce.bind(enc_pipe);
+            try ce.setVal(&inputs, 0);
+            try ce.setVal(&inject_w, 1);
+            try ce.setVal(&codes_p, 2);
+            try ce.setVal(&controls_p, 3);
+            try ce.setVal(&norm_p, 4);
+            try ce.launch(.{ t_u32 * @as(u32, HC), 1, 1 }, .{ 256, 1, 1 });
+
+            const hc_fp8_base = try cuda.bufferDeviceAddress(self.hc_fp8_buf);
+            const maps: Fp8TmaDescriptors = .{
+                .activation = try cuda.encodeTensorMap2DEx(
+                    self.dev,
+                    cuda.CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                    self.work_buf,
+                    self.wo.hc_codes,
+                    HC_DIM,
+                    t,
+                    HC_DIM,
+                    128,
+                    16,
+                    cuda.CU_TENSOR_MAP_SWIZZLE_128B,
+                    cuda.CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                ),
+                .weight = try cuda.encodeTensorMap2DEx(
+                    self.dev,
+                    cuda.CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                    self.hc_fp8_buf,
+                    @intCast(down_codes - hc_fp8_base),
+                    HC_DIM,
+                    HC_LR,
+                    HC_DIM,
+                    128,
+                    16,
+                    cuda.CU_TENSOR_MAP_SWIZZLE_128B,
+                    cuda.CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                ),
+            };
+            try ce.bind(self.kernels.hc_down_small);
+            try ce.setVal(&maps, 0);
+            try ce.setVal(&partials_p, 1);
+            try ce.setVal(&t_i32, 2);
+            try ce.setShared(16448);
+            try ce.launch(.{ 256, 1, 1 }, .{ 64, 1, 1 });
+
+            const ctrl_elems: usize = t * 16 * @as(usize, if (has_inj) 5 else 1);
+            const uscales_p = controls_p + ctrl_elems * 4;
+            try ce.bind(if (has_inj) self.kernels.hc_finish_inj else self.kernels.hc_finish_noinj);
+            try ce.setVal(&partials_p, 0);
+            try ce.setVal(&down_scales, 1);
+            try ce.setVal(&controls_p, 2);
+            try ce.setVal(&codes_p, 3);
+            try ce.setVal(&uscales_p, 4);
+            try ce.setVal(&inject_out, 5);
+            try ce.setVal(&t_i32, 6);
+            try ce.launch(.{ 1, t_u32, 1 }, .{ 256, 1, 1 });
+
+            const null_p: u64 = 0;
+            const up_out: UpOutput = .{ .z = norm_p, .x = mixed_out, .columns = t_i32 };
+            try ce.bind(self.kernels.hc_up_enc);
+            try ce.setVal(&codes_p, 0);
+            try ce.setVal(&uscales_p, 1);
+            try ce.setVal(&up_codes, 2);
+            try ce.setVal(&up_scales, 3);
+            try ce.setVal(&up_out, 4);
+            try ce.setVal(&null_p, 5);
+            try ce.setVal(&null_p, 6);
+            try ce.setVal(&null_p, 7);
+            try ce.launch(.{ 256, 1, 1 }, .{ 128, 1, 1 });
+        }
+    }
+
+    fn encodeQuantQ81(self: *const CudaExecutor, ce: StepEnc, x_p: u64, y_p: u64, n_total: i32) qs.Error!void {
+        try ce.bind(self.kernels.quantize_q8_1);
+        try ce.setVal(&x_p, 0);
+        try ce.setVal(&y_p, 1);
+        try ce.setVal(&n_total, 2);
+        try ce.launch(.{ @intCast(@divTrunc(n_total + 255, 256)), 1, 1 }, .{ 256, 1, 1 });
+    }
+
+    fn encodePle(self: *const CudaExecutor, ce: StepEnc, ple_hist_addr: u64, t: usize) qs.Error!void {
+        const ple_x = self.wptr(self.wo.ple_row);
+        const ple_val = self.wptr(self.wo.ple_val);
+        const ple_key = self.wptr(self.wo.ple_key);
+        const n_in: i32 = N_EMBD;
+        const t_i32: i32 = @intCast(t);
+        const t_u32: u32 = @intCast(t);
+
+        if (t == 1) {
+            try ce.bind(self.kernels.bf16_mmvf);
+            try ce.setVal(&ple_x, 0);
+            try ce.setVal(&self.ple_addrs.value_bf16, 1);
+            try ce.setVal(&ple_val, 2);
+            try ce.setVal(&n_in, 3);
+            try ce.launch(.{ N_EMBD, 1, 1 }, .{ 256, 1, 1 });
+
+            try ce.bind(self.kernels.bf16_mmvf);
+            try ce.setVal(&ple_x, 0);
+            try ce.setVal(&self.ple_addrs.key_bf16, 1);
+            try ce.setVal(&ple_key, 2);
+            try ce.setVal(&n_in, 3);
+            try ce.launch(.{ HC_DIM, 1, 1 }, .{ 256, 1, 1 });
+        } else {
+            const multi_pipe = if (t <= 4) self.kernels.bf16_mmvf_multi_4 else self.kernels.bf16_mmvf_multi_8;
+            const ldx: i64 = N_EMBD;
+            const ldy_v: i64 = N_EMBD;
+            const n_out_v: i32 = N_EMBD;
+            try ce.bind(multi_pipe);
+            try ce.setVal(&ple_x, 0);
+            try ce.setVal(&ldx, 1);
+            try ce.setVal(&self.ple_addrs.value_bf16, 2);
+            try ce.setVal(&ple_val, 3);
+            try ce.setVal(&ldy_v, 4);
+            try ce.setVal(&n_in, 5);
+            try ce.setVal(&t_i32, 6);
+            try ce.setVal(&n_out_v, 7);
+            try ce.launch(.{ N_EMBD / 2, 1, 1 }, .{ 256, 1, 1 });
+
+            const ldy_k: i64 = HC_DIM;
+            const n_out_k: i32 = HC_DIM;
+            try ce.bind(multi_pipe);
+            try ce.setVal(&ple_x, 0);
+            try ce.setVal(&ldx, 1);
+            try ce.setVal(&self.ple_addrs.key_bf16, 2);
+            try ce.setVal(&ple_key, 3);
+            try ce.setVal(&ldy_k, 4);
+            try ce.setVal(&n_in, 5);
+            try ce.setVal(&t_i32, 6);
+            try ce.setVal(&n_out_k, 7);
+            try ce.launch(.{ HC_DIM / 2, 1, 1 }, .{ 256, 1, 1 });
+        }
+
+        const gated_p = self.wptr(self.wo.ple_scratch);
+        const norm_p = gated_p + t * HC_DIM * @sizeOf(f32);
+        const pwr: PleWinRows = .{
+            .R = self.wptr(self.wo.R),
+            .bo = self.wptr(self.wo.bo),
+            .inject = self.wptr(self.wo.inj2),
+            .key = ple_key,
+            .value = ple_val,
+            .norm_key = self.ple_addrs.norm_key,
+            .norm_query = self.ple_addrs.norm_query,
+            .norm_conv = self.ple_addrs.norm_conv,
+            .gated = gated_p,
+            .normalized = norm_p,
+        };
+        try ce.bind(self.kernels.ple_win_rows);
+        try ce.setVal(&pwr, 0);
+        try ce.launch(.{ HC, t_u32, 1 }, .{ 1024, 1, 1 });
+
+        const r_p = self.wptr(self.wo.R);
+        const snap_p = self.wptr(self.wo.ple_hist_snap);
+        try ce.bind(self.kernels.ple_win_conv);
+        try ce.setVal(&r_p, 0);
+        try ce.setVal(&gated_p, 1);
+        try ce.setVal(&norm_p, 2);
+        try ce.setVal(&self.ple_addrs.conv1d_f16, 3);
+        try ce.setVal(&ple_hist_addr, 4);
+        try ce.setVal(&snap_p, 5);
+        try ce.setVal(&t_i32, 6);
+        try ce.launch(.{ HC_DIM / 128, 1, 1 }, .{ 128, 1, 1 });
+    }
+
+    fn encodeQsa(
+        self: *const CudaExecutor,
+        ce: StepEnc,
+        la: *const LayerAddrs,
+        page_table_addr: u64,
+        rope: RopeArgs,
+        t: usize,
+        g: *const qs.ReplayGraph,
+        lanes: *std.ArrayListUnmanaged(cuda.GraphLaneSpan),
+    ) !void {
+        const qi = la.qsa_idx;
+        const st = &self.qsa_states[qi];
+        const t_i32: i32 = @intCast(t);
+        const t_u32: u32 = @intCast(t);
+        const ti: usize = t - 1;
+        const idx_raw_p = self.wptr(self.wo.idx_raw_L + qi * MAX_VERIFY_T * QSA_ID * 4);
+        const tail_snap_p = self.wptr(self.wo.idx_tail_snap_L + qi * (QSA_IDX_BLOCK - 1) * QSA_ID * 4);
+
+        // 3-way parallel QSA preamble after `quantize_q8_1(mixed -> xq)`:
+        //   Lane 1: idx_pair -> qsa_idx_post -> block_scores -> block_topk
+        //   Lane 2: V -> K -> qsa_kv_post
+        //   Lane 0: Q -> qsa_q_post
+        // All three join onto Lane 0 immediately before `verify_attn`.
+        const qsa_fork_cmd: u32 = @intCast(g.cmdCount());
+        const idx_start_cmd: u32 = qsa_fork_cmd;
+
+        // 1. Indexer K (128) + Indexer Q (512) pair GEMV (`bf16_f32_mmvf_pair_kernel<256, 1|4|8, 4>`)
+        {
+            const x_p = self.wptr(self.wo.mixed);
+            const ldx: i64 = N_EMBD;
+            const ldy0: i64 = QSA_ID;
+            const n0: i32 = QSA_ID;
+            const y1 = self.wptr(self.wo.qidx);
+            const ldy1: i64 = QSA_IQ * QSA_ID;
+            const n1: i32 = QSA_IQ * QSA_ID;
+            const n_in: i32 = N_EMBD;
+            const pair_pipe = if (t == 1) self.kernels.bf16_mmvf_pair_1_4 else if (t <= 4) self.kernels.bf16_mmvf_pair_4_4 else self.kernels.bf16_mmvf_pair_8_4;
+            try ce.bind(pair_pipe);
+            try ce.setVal(&x_p, 0);
+            try ce.setVal(&ldx, 1);
+            try ce.setVal(&la.idx_k_proj, 2);
+            try ce.setVal(&idx_raw_p, 3);
+            try ce.setVal(&ldy0, 4);
+            try ce.setVal(&n0, 5);
+            try ce.setVal(&la.idx_q_proj, 6);
+            try ce.setVal(&y1, 7);
+            try ce.setVal(&ldy1, 8);
+            try ce.setVal(&n1, 9);
+            try ce.setVal(&n_in, 10);
+            try ce.setVal(&t_i32, 11);
+            try ce.launch(.{ 160, 1, 1 }, .{ 256, 1, 1 });
+        }
+
+        const kv_base: QsaDecKvPost = .{
+            .kcur = self.wptr(self.wo.kcur),
+            .vcur = self.wptr(self.wo.vcur),
+            .pos_k = self.wptr(self.wo.pos_k),
+            .pos_stride = 0,
+            .k_norm = la.attn_k_norm,
+            .steps = self.wptr(self.wo.step),
+            .k_q = st.k_q,
+            .v_q = st.v_q,
+            .k_scale = st.k_scale,
+            .v_scale = st.v_scale,
+            .page_table = page_table_addr,
+            .idx_raw = idx_raw_p,
+            .idx_k_norm = la.idx_k_norm,
+            .tail = st.idx_tail,
+            .dead = st.idx_dead,
+            .pooled = st.idx_pooled,
+            .block_pos = st.idx_block_pos,
+            .tail_snap = tail_snap_p,
+            .max_cells = @intCast(self.max_cells),
+            .pooled_stride = QSA_ID,
+            .eps = RMS_EPS,
+            .part = 0,
+        };
+        const q_base: QsaDecQPost = .{
+            .q_full = self.wptr(self.wo.qfull),
+            .qcur = self.wptr(self.wo.qcur),
+            .pos_q = self.wptr(self.wo.pos_q),
+            .q_norm = la.attn_q_norm,
+            .q_idx = self.wptr(self.wo.qidx),
+            .pos_i = self.wptr(self.wo.pos_i),
+            .idx_q_norm = la.idx_q_norm,
+            .eps = RMS_EPS,
+            .rot = 0,
+            .part = 0,
+        };
+
+        // 2. Indexer post (norm + RoPE + tail snapshot + pool append)
+        {
+            var kp = kv_base;
+            kp.part = 2;
+            var qp = q_base;
+            qp.part = 2;
+            const n_kv: i32 = QSA_NKV;
+            const n_head: i32 = QSA_NH;
+            const idx_heads: i32 = QSA_IQ;
+            const q_blocks: i32 = t_i32 * @as(i32, QSA_IQ);
+            try ce.bind(self.kernels.qsa_idx_post);
+            try ce.setVal(&kp, 0);
+            try ce.setVal(&qp, 1);
+            try ce.setVal(&t_i32, 2);
+            try ce.setVal(&n_kv, 3);
+            try ce.setVal(&n_head, 4);
+            try ce.setVal(&idx_heads, 5);
+            try ce.setVal(&q_blocks, 6);
+            try ce.setVal(&rope, 7);
+            try ce.launch(.{ @intCast(q_blocks + 1), 1, 1 }, .{ 256, 1, 1 });
+        }
+
+        // 3. Block scores + Top-K cluster (8-CTA cluster per token)
+        {
+            const ps: i64 = QSA_ID;
+            const qidx_p = self.wptr(self.wo.qidx);
+            const step_p = self.wptr(self.wo.step);
+            const mb: i64 = @intCast(self.max_blocks);
+            const scores_p = self.wptr(self.wo.qsa_scores);
+            const skip_id: i32 = 1;
+            const score_pipe = if (t == 1) self.kernels.qsa_block_scores_1 else if (t == 2) self.kernels.qsa_block_scores_2 else if (t <= 4) self.kernels.qsa_block_scores_4 else self.kernels.qsa_block_scores_4x4;
+            const score_grid: [3]u32 = if (t <= 4) .{ 340, 1, 1 } else .{ 170, 2, 1 };
+            try ce.bind(score_pipe);
+            try ce.setVal(&st.idx_pooled, 0);
+            try ce.setVal(&ps, 1);
+            try ce.setVal(&st.idx_dead, 2);
+            try ce.setVal(&qidx_p, 3);
+            try ce.setVal(&step_p, 4);
+            try ce.setVal(&t_i32, 5);
+            try ce.setVal(&mb, 6);
+            try ce.setVal(&scores_p, 7);
+            try ce.setVal(&skip_id, 8);
+            try ce.launch(score_grid, .{ 256, 1, 1 });
+
+            const cap: i64 = QSA_CAP;
+            const sel_p = self.wptr(self.wo.qsa_sel);
+            try ce.bind(self.kernels.qsa_block_topk_cluster);
+            try ce.setVal(&scores_p, 0);
+            try ce.setVal(&step_p, 1);
+            try ce.setVal(&mb, 2);
+            try ce.setVal(&cap, 3);
+            try ce.setVal(&sel_p, 4);
+            try ce.launch(.{ 8, t_u32, 1 }, .{ 1024, 1, 1 });
+        }
+        const idx_end_cmd: u32 = @intCast(g.cmdCount());
+        const kv_start_cmd: u32 = idx_end_cmd;
+
+        // 4. V, K projections + KV post on Lane 2; Q projection + Q post on Lane 0
+        const xq_p = self.wptr(self.wo.xq);
+        try self.encodeDenseSk(ce, self.kernels.dense_sk_4[ti], la.attn_v, self.wptr(self.wo.vcur), QSA_NKV * QSA_HD, xq_p);
+        try self.encodeDenseSk(ce, self.kernels.dense_sk_4[ti], la.attn_k, self.wptr(self.wo.kcur), QSA_NKV * QSA_HD, xq_p);
+        {
+            var kp = kv_base;
+            kp.part = 1;
+            const n_kv: i32 = QSA_NKV;
+            const pg: i32 = QSA_PAGE_SIZE;
+            try ce.bind(self.kernels.qsa_kv_post);
+            try ce.setVal(&kp, 0);
+            try ce.setVal(&t_i32, 1);
+            try ce.setVal(&n_kv, 2);
+            try ce.setVal(&pg, 3);
+            try ce.setVal(&rope, 4);
+            try ce.launch(.{ t_u32 * @as(u32, QSA_NKV), 1, 1 }, .{ 256, 1, 1 });
+        }
+        const kv_end_cmd: u32 = @intCast(g.cmdCount());
+
+        try self.encodeDenseSk(ce, self.kernels.dense_sk_4[ti], la.attn_q, self.wptr(self.wo.qfull), QSA_NH * 2 * QSA_HD, xq_p);
+        {
+            var qp = q_base;
+            qp.part = 1;
+            const n_head: i32 = QSA_NH;
+            const idx_heads: i32 = QSA_IQ;
+            try ce.bind(self.kernels.qsa_q_post);
+            try ce.setVal(&qp, 0);
+            try ce.setVal(&t_i32, 1);
+            try ce.setVal(&n_head, 2);
+            try ce.setVal(&idx_heads, 3);
+            try ce.setVal(&rope, 4);
+            try ce.launch(.{ t_u32 * @as(u32, QSA_NH), 1, 1 }, .{ 256, 1, 1 });
+        }
+        const qsa_join_cmd: u32 = @intCast(g.cmdCount());
+        try lanes.append(self.gpa, .{
+            .fork_before_cmd = qsa_fork_cmd,
+            .start_cmd = idx_start_cmd,
+            .end_cmd = idx_end_cmd,
+            .join_before_cmd = qsa_join_cmd,
+            .lane = 1,
+        });
+        try lanes.append(self.gpa, .{
+            .fork_before_cmd = qsa_fork_cmd,
+            .start_cmd = kv_start_cmd,
+            .end_cmd = kv_end_cmd,
+            .join_before_cmd = qsa_join_cmd,
+            .lane = 2,
+        });
+
+        // 5. Sparse Attention (`verify_attn` + `verify_attn_merge`, which also writes gated Q8_1 into `xq`)
+        {
+            const aa: AttnArgs = .{
+                .q = self.wptr(self.wo.qcur),
+                .p = .{
+                    .k_q = st.k_q,
+                    .v_q = st.v_q,
+                    .k_scale = st.k_scale,
+                    .v_scale = st.v_scale,
+                    .page_table = page_table_addr,
+                },
+                .ids = self.wptr(self.wo.qsa_sel),
+                .steps = self.wptr(self.wo.step),
+                .scratch = self.wptr(self.wo.qsa_attn_scratch),
+                .attn = self.wptr(self.wo.qsa_attn_out),
+                .q_full = self.wptr(self.wo.qfull),
+                .attn_gated = self.wptr(self.wo.qsa_attn_gated),
+                .xq = xq_p,
+                .n_rows = t_i32,
+            };
+            if (t == 1) {
+                try ce.bind(self.kernels.qsa_verify_attn_1);
+                try ce.setVal(&aa, 0);
+                try ce.setShared(84992);
+                try ce.launch(.{ QSA_ATTN_CHUNKS, QSA_NKV, 1 }, .{ 256, 1, 1 });
+            } else {
+                try ce.bind(self.kernels.qsa_verify_attn_wide);
+                try ce.setVal(&aa, 0);
+                try ce.setShared(34304);
+                try ce.launch(.{ QSA_ATTN_CHUNKS, QSA_NKV, t_u32 }, .{ 128, 1, 1 });
+            }
+
+            try ce.bind(self.kernels.qsa_verify_attn_merge);
+            try ce.setVal(&aa, 0);
+            try ce.setShared(136);
+            try ce.launch(.{ QSA_NH, t_u32, 1 }, .{ 256, 1, 1 });
+        }
+
+        // 6. Output projection (`dense_sk_kernel<T, 8>`, 4096 -> 2048 -> `bo`)
+        try self.encodeDenseSk(ce, self.kernels.dense_sk_8[ti], la.attn_output, self.wptr(self.wo.bo), N_EMBD, xq_p);
+    }
+
+    fn encodeDenseSk(
+        self: *const CudaExecutor,
+        ce: StepEnc,
+        pipe: qs.Pipeline,
+        w0: u64,
+        y0: u64,
+        n0: i32,
+        x_p: u64,
+    ) qs.Error!void {
+        _ = self;
+        const zero_u64: u64 = 0;
+        const zero_i32: i32 = 0;
+        try ce.bind(pipe);
+        try ce.setVal(&w0, 0);
+        try ce.setVal(&y0, 1);
+        try ce.setVal(&n0, 2);
+        try ce.setVal(&zero_u64, 3);
+        try ce.setVal(&zero_u64, 4);
+        try ce.setVal(&zero_i32, 5);
+        try ce.setVal(&x_p, 6);
+        try ce.launch(.{ @intCast(@divTrunc(n0 + 7, 8)), 1, 1 }, .{ 256, 1, 1 });
+    }
+};
+
+test "cuda_executor: PLE n-gram hash and IQ4_NL dequant match Basalt" {
+    // Smoke test PLE hash determinism & IQ4_NL split-halves layout.
+    const ple: basalt_pack.PleConsts = .{
+        .mult = .{ 23703573157769, 20109073645365, 8052911324071 },
+        .vocab = .{ 10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339 },
+        .offset = .{ 0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747 },
+        .eos = 248044,
+        .present = true,
+    };
+    const r0 = computePleRows(814, .{ -1, -1 }, ple);
+    try std.testing.expect(r0[0] < 10000019);
+    try std.testing.expect(r0[15] >= 150002747);
+
+    var blk: [PLE_ROW_BYTES]u8 = @splat(0);
+    // f16 1.0 = 0x3c00, qs[0] = 0x80 -> low nibble 0 (-127), high nibble 8 (+1)
+    blk[0] = 0x00;
+    blk[1] = 0x3c;
+    blk[2] = 0x80;
+    var out: [PLE_HEAD_DIM]f32 = undefined;
+    dequantIq4NlRow(&blk, &out);
+    try std.testing.expectEqual(@as(f32, -127.0), out[0]);
+    try std.testing.expectEqual(@as(f32, 1.0), out[16]);
+}

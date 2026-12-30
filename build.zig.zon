@@ -21,15 +21,15 @@
         "README.md",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: main 0c16a248 (batch 77).
+        // One quicksilver for this package and turbonax: main 853bd919 (batch 78).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/853bd91948bd437088ba882ce93002214ca51928.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM4KISQMZB24xbIALBBAAt6MnRkM1KoYwR0w8dIJP",
         },
-        // turbonax main 9caa171f (batch 40).
+        // turbonax batch 43 (3a463f9a, merging onto main).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/9caa171f8b8d1a5784d37a97d72cca020bea0099.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxENscwLggGvwB45LSeOvHSDVSWntp_HspF8nc47j",
+            .url = "https://github.com/davidtai/turbonax/archive/3a463f9a0487b33039c53251d75f7ec6adec1ef4.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxFz2dgIif2_Oelko6_ZJtgeg2IkNziSlCYh_lnTy",
         },
     },
 }

@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `routes/cuda` — Native NVIDIA CUDA SM120 (Blackwell) `.basalt` NVFP4 execution route
+//! for `quicksilver-ai/qwen4`.
+//!
+//! Single-owner serving policy for:
+//! - Supported Qwen4 35B-A3B geometry validation (`isSupportedGeometry`),
+//! - Upfront discrete-GPU memory planning (`computeCudaMemoryPlan` -> `memory_plan.MemoryPlan`),
+//! - Per-layer SM120 fusion-graph binding (`layerPlan` -> `groups/qwen4_cuda/src/graphs.zig`),
+//! - Kernel-group catalog & math-mode verification (`groups/qwen4_cuda/src/units.zig`).
+
+const std = @import("std");
+const config = @import("../../config.zig");
+const memory_plan = @import("../../memory_plan.zig");
+const types = @import("../types.zig");
+const qwen4_cuda = @import("qwen4_cuda");
+
+pub const MAX_PREFILL_CHUNK: u32 = 2560;
+pub const MAX_DECODE_BATCH: u32 = 8;
+pub const MAX_CONCURRENT_SLOTS: u32 = 1;
+pub const EMB_HOT_ROWS: u32 = 8192;
+pub const QSA_POOL_STRIDE: u32 = 4;
+pub const MAX_QSA_SPARSE_BUDGET: u32 = 2048;
+
+pub const SUPPORTED_NUM_LAYERS: u32 = 40;
+pub const SUPPORTED_HIDDEN_SIZE: u32 = 2048;
+pub const SUPPORTED_VOCAB_SIZE: u32 = 248320;
+pub const SUPPORTED_Q_HEADS: u32 = 16;
+pub const SUPPORTED_KV_HEADS: u32 = 2;
+pub const SUPPORTED_HEAD_DIM: u32 = 256;
+pub const SUPPORTED_HC_COUNT: u32 = 4;
+pub const SUPPORTED_HC_LOWRANK: u32 = 256;
+pub const SUPPORTED_MOE_EXPERTS: u32 = 256;
+pub const SUPPORTED_MOE_TOPK: u32 = 8;
+pub const SUPPORTED_MOE_INTER: u32 = 512;
+pub const SUPPORTED_SHARED_INTER: u32 = 512;
+pub const SUPPORTED_ROTARY_DIMS: u32 = 64;
+pub const SUPPORTED_QSA_HEADS: u32 = 4;
+pub const SUPPORTED_QSA_HEAD_DIM: u32 = 128;
+pub const SUPPORTED_QSA_BUDGET: u32 = 2048;
+pub const SUPPORTED_QSA_COMPRESS_RATIO: u32 = 4;
+pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
+pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
+
+pub const CUDA_KERNEL_GROUPS = [_][]const u8{
+    "quickgroup-cuda-matmul",
+    "quickgroup-cuda-moe",
+    "quickgroup-cuda-attn",
+    "quickgroup-cuda-recurrent",
+    "quickgroup-cuda-drafter",
+    "quickgroup-cuda-sampling",
+};
+
+pub const QWEN4_CUDA_GRAPHS = [_][]const u8{
+    "cuda_hc_fp8_decode_read",
+    "cuda_hc_fp8_prefill_read",
+    "cuda_gdn_mid_chain_decode",
+    "cuda_gdn_chunked_prefill",
+    "cuda_qsa_3way_overlap_decode",
+    "cuda_qsa_chunked_prefill",
+    "cuda_moe_nvfp4_shared_overlap_decode",
+    "cuda_moe_nvfp4_zero_drain_prefill",
+    "cuda_ple_fused_postop",
+    "cuda_lm_head_i8p_screen_cluster_greedy",
+    "cuda_mtp_q8_0_batched_prefill",
+    "cuda_mtp_q2_0_decode_draft",
+    "cuda_async_window_commit",
+};
+
+fn alignUp(v: u64, a: u64) u64 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+/// Fail-closed geometry check matching every constant baked into `cuda_executor.zig`,
+/// `cuda_prefill.zig`, and `cuda_mtp.zig`.
+pub fn isSupportedGeometry(cfg: config.Config) bool {
+    const qsa_ok = (cfg.qsa.n_heads == 0 and cfg.qsa.budget == 0) or
+        (cfg.qsa.n_heads == SUPPORTED_QSA_HEADS and
+            cfg.qsa.head_dim == SUPPORTED_QSA_HEAD_DIM and
+            cfg.qsa.budget == SUPPORTED_QSA_BUDGET and
+            cfg.qsa.compress_ratio == SUPPORTED_QSA_COMPRESS_RATIO);
+    return cfg.num_hidden_layers == SUPPORTED_NUM_LAYERS and
+        cfg.vocab_size == SUPPORTED_VOCAB_SIZE and
+        cfg.hidden_size == SUPPORTED_HIDDEN_SIZE and
+        cfg.num_attention_heads == SUPPORTED_Q_HEADS and
+        cfg.num_key_value_heads == SUPPORTED_KV_HEADS and
+        cfg.head_dim == SUPPORTED_HEAD_DIM and
+        cfg.rotaryDims() == SUPPORTED_ROTARY_DIMS and
+        cfg.hc_count == SUPPORTED_HC_COUNT and
+        cfg.hc_lowrank == SUPPORTED_HC_LOWRANK and
+        cfg.isMoe() and
+        cfg.num_experts == SUPPORTED_MOE_EXPERTS and
+        cfg.num_experts_per_tok == SUPPORTED_MOE_TOPK and
+        cfg.moe_intermediate_size == SUPPORTED_MOE_INTER and
+        cfg.shared_expert_intermediate_size == SUPPORTED_SHARED_INTER and
+        qsa_ok and
+        std.math.isFinite(cfg.rms_norm_eps) and
+        @abs(cfg.rms_norm_eps - SUPPORTED_RMS_EPS) <= 1.0e-9 and
+        std.math.isFinite(cfg.rope_theta) and
+        cfg.rope_theta > 0.0 and
+        (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
+}
+
+pub const CudaMemoryBreakdown = struct {
+    weights_vram_bytes: u64,
+    slot_state_vram_bytes: u64,
+    decode_scratch_vram_bytes: u64,
+    prefill_scratch_vram_bytes: u64,
+    mtp_vram_bytes: u64,
+    host_pinned_emb_bytes: u64,
+    host_ple_mmap_bytes: u64,
+    total_vram_bytes: u64,
+    total_host_bytes: u64,
+};
+
+/// Single-owner upfront discrete-GPU byte plan for `CudaExecutor` + `PrefillState` + `MtpDrafter`.
+/// Matches the verified RTX 5090 layout (~20.64 GiB VRAM + ~11.70 GiB host RAM at 32K context):
+/// - VRAM weights: 16.88 GiB NVFP4 experts + 1.32 GiB `dense_i8` + 486 MiB `head_i8`
+///   + 337 MiB `hc_fp8` + 124 MiB `dense` + 17 MiB hot Q8_0 embeddings (8,192 rows).
+/// - VRAM state: 10 QSA layers INT8 KV + indexer pool + 30 GDN recurrent states + 9-slot PLE conv.
+/// - VRAM scratch: decode verify workspace + overlaid 373 MiB `PrefillState.buf`.
+/// - VRAM drafter: MTP dense + Q2_0 experts + draft_kv (zero extra prefill scratch).
+/// - Host memory: 515 MiB pinned full Q8_0 `token_embd` + 10.73 GiB `MAP_POPULATE` IQ4_NL PLE.
+pub fn computeCudaMemoryBreakdown(cfg: config.Config, context_window: u32, include_mtp: bool) CudaMemoryBreakdown {
+    const ctx: u64 = @max(context_window, 1);
+    const n_full: u64 = 10;
+    const n_gdn: u64 = 30;
+    const expert_blob: u64 = 1_769_488;
+    const experts_bytes: u64 = @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts) * expert_blob;
+    const dense_bytes: u64 = 130_175_488 + 1_420_887_040 + 509_552_640 + 353_740_800;
+    const emb_hot_bytes: u64 = @as(u64, EMB_HOT_ROWS) * ((@as(u64, cfg.hidden_size) / 32) * 34);
+    const weights_vram = alignUp(experts_bytes + dense_bytes + emb_hot_bytes, 4096);
+
+    // Per-layer INT8 KV (K+V = 2 * 2 * 256 bytes/tok + FP16/BF16 scales) + indexer K + blocks.
+    const kv_per_layer = alignUp(ctx * (2 * 2 * 256 + 2 * 2 * 4) + ctx * 128 * 2 + ((ctx + 3) / 4) * 128 * 2, 4096);
+    const gdn_per_layer: u64 = 2_195_456 * (1 + MAX_DECODE_BATCH);
+    const ple_state: u64 = alignUp(9 * 4 * @as(u64, cfg.hidden_size) * 4, 4096);
+    const slot_state_vram = alignUp(n_full * kv_per_layer + n_gdn * gdn_per_layer + ple_state, 4096);
+
+    const decode_scratch_vram: u64 = 96 << 20;
+    // Overlaid `PrefillState.buf` (373 MiB after `o.R` half-overlap and `moe_Dm` overlay).
+    const prefill_scratch_vram: u64 = 373 << 20;
+    const mtp_vram: u64 = if (include_mtp) alignUp(43_940_864 + 226_492_416 + (32 << 20), 4096) else 0;
+
+    const full_emb_host: u64 = alignUp(@as(u64, cfg.vocab_size) * ((@as(u64, cfg.hidden_size) / 32) * 34), 4096);
+    const ple_host: u64 = if (cfg.has_ple) 11_520_258_048 else 0;
+
+    return .{
+        .weights_vram_bytes = weights_vram,
+        .slot_state_vram_bytes = slot_state_vram,
+        .decode_scratch_vram_bytes = decode_scratch_vram,
+        .prefill_scratch_vram_bytes = prefill_scratch_vram,
+        .mtp_vram_bytes = mtp_vram,
+        .host_pinned_emb_bytes = full_emb_host,
+        .host_ple_mmap_bytes = ple_host,
+        .total_vram_bytes = weights_vram + slot_state_vram + decode_scratch_vram + prefill_scratch_vram + mtp_vram,
+        .total_host_bytes = full_emb_host + ple_host,
+    };
+}
+
+pub fn buildMemoryPlan(cfg: config.Config, context_window: u32, include_mtp: bool) memory_plan.Error!memory_plan.MemoryPlan {
+    const bd = computeCudaMemoryBreakdown(cfg, context_window, include_mtp);
+    // Discrete GPU (`shared_memory = false`): VRAM parts count toward GPU budget; pinned emb/PLE are host.
+    var plan = try memory_plan.MemoryPlan.init(4096, false);
+    try plan.add(.weights, bd.weights_vram_bytes);
+    try plan.add(.slot_state, bd.slot_state_vram_bytes);
+    try plan.add(.scratch, bd.decode_scratch_vram_bytes + bd.prefill_scratch_vram_bytes);
+    try plan.add(.drafter, bd.mtp_vram_bytes);
+    try plan.add(.staging, bd.host_pinned_emb_bytes + bd.host_ple_mmap_bytes);
+    return plan;
+}
+
+pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
+    if (cfg.pack_format != .cuda_basalt) {
+        return error.RoutePackMismatch;
+    }
+    if (!isSupportedGeometry(cfg)) {
+        return error.InvalidLayerGeometry;
+    }
+    const counts = try types.checkLayerCounts(cfg);
+    return .{
+        .active_route = .cuda_basalt,
+        .pack_format = .cuda_basalt,
+        .num_layers = cfg.num_hidden_layers,
+        .full_attn_layers = counts.full_attn_layers,
+        .gdn_layers = counts.gdn_layers,
+        .uses_int8_activations = true,
+        .uses_fwht256 = false,
+        .uses_sigtab_bf16_gates = false,
+        .uses_q4_row_invariant = false,
+        .turbonax_groups = &CUDA_KERNEL_GROUPS,
+        .qwen4_model_graphs = &QWEN4_CUDA_GRAPHS,
+    };
+}
+
+pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.LayerGraphBinding {
+    const kind = types.layerKindFor(cfg, layer_idx);
+    const has_ple = cfg.isPleLayer(layer_idx);
+    const is_full = cfg.isFullAttnLayer(layer_idx);
+
+    const g_hc = qwen4_cuda.graphs.findGraph(if (is_prefill) .hc_fp8_prefill_read else .hc_fp8_decode_read);
+    const g_attn = qwen4_cuda.graphs.findGraph(if (is_full)
+        (if (is_prefill) .qsa_chunked_prefill else .qsa_3way_overlap_decode)
+    else
+        (if (is_prefill) .gdn_chunked_prefill else .gdn_mid_chain_decode));
+    const g_moe = qwen4_cuda.graphs.findGraph(if (is_prefill) .moe_nvfp4_zero_drain_prefill else .moe_nvfp4_shared_overlap_decode);
+    const g_epi = qwen4_cuda.graphs.findGraph(if (has_ple) .ple_fused_postop else .lm_head_i8p_screen_cluster_greedy);
+
+    return .{
+        .layer_idx = layer_idx,
+        .kind = kind,
+        .has_ple = has_ple,
+        .qkv_graph = g_hc.name,
+        .attn_or_gdn_graph = g_attn.name,
+        .o_proj_graph = if (is_prefill) "i8_gemm" else "dense_sk",
+        .mlp_or_moe_graph = g_moe.name,
+        .epilogue_graph = g_epi.name,
+    };
+}
+
+test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, binds SM120 graphs, and computes discrete MemoryPlan" {
+    const cfg = config.Config{
+        .model_type = "qwen4_moe",
+        .pack_format = .cuda_basalt,
+        .vocab_size = SUPPORTED_VOCAB_SIZE,
+        .hidden_size = SUPPORTED_HIDDEN_SIZE,
+        .num_hidden_layers = SUPPORTED_NUM_LAYERS,
+        .num_attention_heads = SUPPORTED_Q_HEADS,
+        .num_key_value_heads = SUPPORTED_KV_HEADS,
+        .head_dim = SUPPORTED_HEAD_DIM,
+        .full_attention_interval = 4,
+        .has_ple = true,
+        .num_experts = SUPPORTED_MOE_EXPERTS,
+        .num_experts_per_tok = SUPPORTED_MOE_TOPK,
+        .moe_intermediate_size = SUPPORTED_MOE_INTER,
+        .shared_expert_intermediate_size = SUPPORTED_SHARED_INTER,
+    };
+    const sum = try validateAndSummarize(cfg);
+    try std.testing.expectEqual(types.LayerKind.gdn_moe, layerPlan(cfg, 1, false).kind);
+    try std.testing.expect(layerPlan(cfg, 1, false).has_ple);
+    try std.testing.expectEqualStrings("cuda_gdn_mid_chain_decode", layerPlan(cfg, 1, false).attn_or_gdn_graph);
+    try std.testing.expectEqualStrings("cuda_qsa_3way_overlap_decode", layerPlan(cfg, 3, false).attn_or_gdn_graph);
+    try std.testing.expectEqualStrings("cuda_moe_nvfp4_zero_drain_prefill", layerPlan(cfg, 3, true).mlp_or_moe_graph);
+    try std.testing.expectEqual(@as(u32, 40), sum.num_layers);
+    try std.testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
+    try std.testing.expectEqual(@as(u32, 30), sum.gdn_layers);
+    try std.testing.expectEqual(@as(usize, 6), sum.turbonax_groups.len);
+
+    // Discrete MemoryPlan stays under 24 GiB VRAM for 32K context with MTP enabled.
+    const plan = try buildMemoryPlan(cfg, 32768, true);
+    try std.testing.expect(plan.loadBytes() > (19 << 30));
+    try std.testing.expect(plan.loadBytes() < (24 << 30));
+
+    // Fail-closed refusals
+    var wrong_pack = cfg;
+    wrong_pack.pack_format = .oq4e;
+    try std.testing.expectError(error.RoutePackMismatch, validateAndSummarize(wrong_pack));
+
+    var wrong_layers = cfg;
+    wrong_layers.num_hidden_layers = 32;
+    try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(wrong_layers));
+}

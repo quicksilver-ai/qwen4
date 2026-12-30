@@ -45,6 +45,15 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/spec_verify_greedy.qkh.hpp",
 };
 
+const qwen4_cuda_kernel_units = [_][]const u8{
+    "groups/qwen4_cuda/kernels/cuda_stream_broadcast.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_row_scale.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_moe_combine.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_hc_post.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_vocab_mask.qkh.hpp",
+    "groups/qwen4_cuda/kernels/cuda_copy.qkh.hpp",
+};
+
 /// Every test binary is made here. The runner fails a run with no tests and a test that is skipped, because a gate
 /// that measured nothing must not report a pass.
 fn addStrictTest(
@@ -214,6 +223,56 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const qwen4_cuda_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/qwen4_cuda/src/kgdag_graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
+
+    const cuda_fusion_gen_exe = b.addExecutable(.{
+        .name = "qwen4-cuda-fusion-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qwen4_cuda_fusion_gen.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+                .{ .name = "qwen4_cuda_kgdag_graphs", .module = qwen4_cuda_host_graphs },
+            },
+        }),
+    });
+
+    const cuda_gen_cmd = b.addRunArtifact(cuda_fusion_gen_exe);
+    cuda_gen_cmd.setName("qwen4-cuda-fusion-gen");
+    const cuda_gen_out_dir = cuda_gen_cmd.addOutputDirectoryArg("qwen4_cuda_fusion_generated");
+    cuda_gen_cmd.addFileArg(qs_dep.namedLazyPath("qs_kernel_h"));
+    for (qwen4_cuda_kernel_units) |rel| cuda_gen_cmd.addFileArg(b.path(rel));
+
+    const install_cuda_kgdag_step = b.step("cuda-kgdag-gen", "Emit quickgroup_fusion CUDA KGDAG .cu shaders into zig-out/cuda_kgdag/");
+    install_cuda_kgdag_step.dependOn(&b.addInstallDirectory(.{
+        .source_dir = cuda_gen_out_dir,
+        .install_dir = .prefix,
+        .install_subdir = "cuda_kgdag",
+    }).step);
+
+    const cuda_fusion_gen_mod = b.createModule(.{
+        .root_source_file = cuda_gen_out_dir.path(b, "qwen4_cuda_fusion_generated.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const qwen4_cuda_mod = b.addModule("qwen4_cuda", .{
+        .root_source_file = b.path("groups/qwen4_cuda/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "qwen4_cuda_fusion_generated", .module = cuda_fusion_gen_mod },
+        },
+    });
+
     // ── Single-source build-time AOT `.metallib` covering ALL served qwen4 + turbonax kernels ──
     // Reuse the exact target modules on macOS hosts with matching CPU arch (including explicit
     // deployment targets like `-Dtarget=aarch64-macos.26.2` or `-Dtarget=aarch64-macos.15.0`!)
@@ -249,6 +308,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
                 .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4_cuda", .module = qwen4_cuda_mod },
             },
         });
         const aot_metallib_exe = b.addExecutable(.{
@@ -354,6 +414,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
             .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            .{ .name = "qwen4_cuda", .module = qwen4_cuda_mod },
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
         },
     });
@@ -453,6 +514,7 @@ pub fn build(b: *std.Build) void {
     };
     const kernel_units_opts = b.addOptions();
     kernel_units_opts.addOption([]const []const u8, "kernel_units", &qwen4_model_kernel_units);
+    kernel_units_opts.addOption([]const []const u8, "cuda_kernel_units", &qwen4_cuda_kernel_units);
     const kernel_units_mod = kernel_units_opts.createModule();
     for (host_test_files) |ht| {
         const t = addStrictTest(b, runner, .{
