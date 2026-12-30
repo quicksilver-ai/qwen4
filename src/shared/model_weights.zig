@@ -1262,7 +1262,8 @@ test "model_weights (#349): config.json and the kernels mean the same by a HINT 
         try testing.expectEqualStrings(ours.table, kernels.table_name);
         try testing.expectEqualStrings(ours.expert_layout, kernels.layout_name);
         // The reader refuses a pack with another layout. By their shapes alone, [N, K/16] and [K/16, N] can be the same.
-        try testing.expectEqualStrings(ours.trunk_layout.?, kernels.trunk_layout_name.?);
+        // Null on both sides: a width for experts only.
+        try testing.expectEqualDeep(ours.trunk_layout, kernels.trunk_layout_name);
     }
     try testing.expect(compared >= 3);
     try testing.expect(servesHintV2Experts(.hint4v2_s16d16));
