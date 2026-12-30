@@ -13409,7 +13409,7 @@ test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scr
     }
 
     // Hyper connections without the fused kernels, and engrams wider than the model.
-    for ([_]u32{ 12, 13 }) |rows| {
+    for ([_]u32{ 12, 13, 65 }) |rows| {
         var caps = FastWeightCaps.all_fast;
         caps.joined_hc = false;
         caps.packed_trunk = true;
