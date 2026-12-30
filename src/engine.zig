@@ -15,6 +15,7 @@ const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const pack_config = @import("shared/pack_config.zig");
+const served_model = @import("shared/served_model.zig");
 const suppress = @import("shared/suppress.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
@@ -144,7 +145,11 @@ pub const Engine = struct {
 
         const summary = routes.validateAndSummarizeRoute(active_route, cfg) catch |err| {
             var why: [160]u8 = undefined;
-            if (active_route == .rdna_gguf) diag.setRefusalFmt("{s}", .{routes.rdna.unsupportedValue(cfg, &why)});
+            if (active_route == .rdna_gguf) {
+                diag.setRefusalFmt("{s}", .{routes.rdna.unsupportedValue(cfg, &why)});
+            } else if (err == error.InvalidLayerGeometry) {
+                if (served_model.firstUnserved(&cfg)) |unserved| diag.setRefusalFmt("config.json: {f}", .{unserved});
+            }
             return err;
         };
 

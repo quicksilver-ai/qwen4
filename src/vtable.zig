@@ -280,6 +280,8 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.UnsupportedRouteWeightDtype => withDetail(.unsupported, "qwen4 checkpoint weight dtype does not match route/config.json quant section", detail),
+        error.InvalidConfigValue => withDetail(.unsupported, "config.json: a value has the wrong type", detail),
+        error.MissingRequiredField => withDetail(.unsupported, "config.json: a required value is missing", detail),
         error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be " ++ config_mod.EXPERT_FORMATS, detail),
         error.InvalidTrunkFormat => withDetail(.unsupported, "config.json: hint4l_quant.trunk_format must be " ++ config_mod.TRUNK_FORMATS, detail),
         error.InvalidHintV2Record => withDetail(.unsupported, "config.json: hint_v2 is missing or contradicts hint4l_quant", detail),
@@ -2946,6 +2948,28 @@ test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, and load_bytes refuse
     try testing.expect(vt.open.?(&open_args, &info, &verdict) == null);
     try testing.expectEqual(Verdict.Code.unsupported, verdict.code);
     try testing.expectEqualStrings(why, verdict.whySlice());
+
+    // The route's own check, which comes before the table, names the value too. So does the reader of `config.json`.
+    const metal_cases = [_]struct { size: []const u8, why: []const u8 }{
+        .{ .size = "2000", .why = "config.json: hidden_size is 2000, this engine serves 2048" },
+        .{ .size = "\"2048\"", .why = "config.json: hidden_size must be a whole number from 0 to 4294967295, but it is text" },
+    };
+    for (metal_cases) |c| {
+        const json = try std.mem.concat(testing.allocator, u8, &.{
+            "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"vocab_size\":1024,\"num_hidden_layers\":4,\"num_attention_heads\":16," ++
+                "\"num_key_value_heads\":2,\"head_dim\":256,\"hidden_size\":",
+            c.size,
+            "},\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}",
+        });
+        defer testing.allocator.free(json);
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json });
+        var args = open_args;
+        args.config_json = Str.of(json);
+        args.options_json = .{};
+        try testing.expect(vt.open.?(&args, &info, &verdict) == null);
+        try testing.expectEqual(Verdict.Code.unsupported, verdict.code);
+        try testing.expectEqualStrings(c.why, verdict.whySlice());
+    }
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = rdna_cfg_json });
 
     // 3. Adding a truncated .gguf shard causes cLoadBytes to inspect GGUF weights and refuse fail-closed (#69 P0-3/P0-6).
