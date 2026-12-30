@@ -2416,10 +2416,17 @@ pub const LegacyMoeScratch = struct {
 
 const SCRATCH_PLAN_CAP: usize = 240;
 
-/// Whether a step of `rows` rows unpacks the matrices of a packed trunk to INT8, one at a time, for the prompt kernels
-/// of HINT8. Shorter steps read the packed matrices.
-pub fn trunkIsUnpacked(rows: u32) bool {
-    return rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+pub const TrunkPart = enum { gdn, attn, ple, hyper_connection, shared_expert };
+
+/// Whether a step of `rows` rows unpacks this part of a packed trunk to INT8, one matrix at a time, for the prompt
+/// kernels of HINT8. Shorter steps read the packed matrices. Dispatch, prewarm and scratch must all ask here.
+pub fn trunkIsUnpacked(part: TrunkPart, rows: u32) bool {
+    return rows > switch (part) {
+        .gdn, .attn, .ple => turbonax_nax_int8.dispatch.MAX_COMPILED_BM,
+        .hyper_connection => turbonax_hc.hc_unified.MAX_M_ROWS,
+        // The unified MoE kernels compute the shared expert together with the experts.
+        .shared_expert => turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M,
+    };
 }
 
 /// Rows of the largest matrix that a phase unpacks, all of `hidden_size` columns.
@@ -3339,15 +3346,17 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
 
     // The first slots of their phases: experts are unpacked at the same time as `o_proj`, the hyper connections and the
     // shared expert, and their slab lies behind the start of every other phase.
-    const trunk_unpack = spec.fast_caps.packed_trunk and trunkIsUnpacked(spec.tokens_in_step);
+    const packed_rows = if (spec.fast_caps.packed_trunk) spec.tokens_in_step else 0;
+    const unpacks_hc = trunkIsUnpacked(.hyper_connection, packed_rows);
+    const unpacks_shared = trunkIsUnpacked(.shared_expert, packed_rows);
     const trunk_i8: TrunkUnpackSlots(usize) = .{
-        .gdn = plan.addInPhase("trunk_i8_gdn", &.{ TrunkUnpackRows.GDN, h }, .int8, trunk_unpack, PHASE_GDN) catch unreachable,
-        .attn = plan.addInPhase("trunk_i8_attn", &.{ TrunkUnpackRows.ATTN, h }, .int8, trunk_unpack, PHASE_ATTN) catch unreachable,
-        .ple = plan.addInPhase("trunk_i8_ple", &.{ TrunkUnpackRows.PLE, h }, .int8, trunk_unpack and spec.has_ple, PHASE_PLE) catch unreachable,
-        .hc_down = plan.addInPhase("trunk_i8_hc_down", &.{ lr, kh }, .int8, trunk_unpack, PHASE_HC) catch unreachable,
-        .hc_up = plan.addInPhase("trunk_i8_hc_up", &.{ kh, lr }, .int8, trunk_unpack, PHASE_HC) catch unreachable,
-        .shared_gu = plan.addInPhase("trunk_i8_shared_gu", &.{ @intCast(spec.sh_inter * 2), h }, .int8, trunk_unpack, PHASE_MOE) catch unreachable,
-        .shared_dn = plan.addInPhase("trunk_i8_shared_dn", &.{ h, @intCast(spec.sh_inter) }, .int8, trunk_unpack, PHASE_MOE) catch unreachable,
+        .gdn = plan.addInPhase("trunk_i8_gdn", &.{ TrunkUnpackRows.GDN, h }, .int8, trunkIsUnpacked(.gdn, packed_rows), PHASE_GDN) catch unreachable,
+        .attn = plan.addInPhase("trunk_i8_attn", &.{ TrunkUnpackRows.ATTN, h }, .int8, trunkIsUnpacked(.attn, packed_rows), PHASE_ATTN) catch unreachable,
+        .ple = plan.addInPhase("trunk_i8_ple", &.{ TrunkUnpackRows.PLE, h }, .int8, spec.has_ple and trunkIsUnpacked(.ple, packed_rows), PHASE_PLE) catch unreachable,
+        .hc_down = plan.addInPhase("trunk_i8_hc_down", &.{ lr, kh }, .int8, unpacks_hc, PHASE_HC) catch unreachable,
+        .hc_up = plan.addInPhase("trunk_i8_hc_up", &.{ kh, lr }, .int8, unpacks_hc, PHASE_HC) catch unreachable,
+        .shared_gu = plan.addInPhase("trunk_i8_shared_gu", &.{ @intCast(spec.sh_inter * 2), h }, .int8, unpacks_shared, PHASE_MOE) catch unreachable,
+        .shared_dn = plan.addInPhase("trunk_i8_shared_dn", &.{ h, @intCast(spec.sh_inter) }, .int8, unpacks_shared, PHASE_MOE) catch unreachable,
     };
 
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
@@ -13245,10 +13254,17 @@ test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scr
                 phases[s.phase] += alignUp4096(@max(s.elemBytes(), 16));
             };
             bytes.* = phases[PHASE_PERSISTENT] + std.mem.max(u64, phases[1..]);
+
+            // The packed kernels end at 12 rows, those of the hyper connections and the shared expert at 16.
+            inline for (@typeInfo(@TypeOf(sp.trunk_i8)).@"struct".field_names) |name| {
+                const last_packed: u32 = if (@hasField(struct { gdn: u0, attn: u0, ple: u0 }, name)) 12 else 16;
+                errdefer std.debug.print("trunk_i8.{s}, {d} rows\n", .{ name, rows });
+                try testing.expectEqual(packed_trunk and rows > last_packed, sp.plan.slots[@field(sp.trunk_i8, name)].enabled);
+            }
         }
         const added = total[1] - total[0];
         std.debug.print("[#349 trunk scratch] {d} rows: {d:.1} MiB, with a packed trunk {d:.1} MiB more\n", .{ rows, @as(f64, @floatFromInt(total[0])) / MiB, @as(f64, @floatFromInt(added)) / MiB });
-        if (!trunkIsUnpacked(rows)) try testing.expectEqual(@as(u64, 0), added);
+        if (rows <= 12) try testing.expectEqual(@as(u64, 0), added);
         try testing.expect(added <= 25 * MiB);
     }
 }
