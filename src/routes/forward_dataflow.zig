@@ -1728,6 +1728,8 @@ pub const FastWeightCaps = struct {
     /// Loaded weights carry Q8-G64 zero-copy joined M=1 inputs (`Oq4eJoinedM1Policy.supports{Gdn,Attn}`).
     oq4e_joined_gdn_m1: bool = false,
     oq4e_joined_attn_m1: bool = false,
+    /// The trunk is stored in a width of HINT v2 (`cfg.hint8.trunk_format`), not in HINT8.
+    packed_trunk: bool = false,
 
     pub const all_fast: FastWeightCaps = .{
         .joined_hc = true,
@@ -1760,6 +1762,7 @@ pub const FastWeightCaps = struct {
             .affine_q8_hc = weights.layers.len > 0 and weights.sigtab_bf16 != null and
                 isAffineQ8HcBlock(weights.final_mixer, false),
             .ple_scale = weights.ple_scale != null,
+            .packed_trunk = weights.lm_head == .hint_v2,
             .mtp_legacy_hc = if (weights.mtp) |mw_mtp|
                 (mw_mtp.hc_attn.down != .hint8 or mw_mtp.hc_attn.up != .hint8 or
                     mw_mtp.hc_mlp.down != .hint8 or mw_mtp.hc_mlp.up != .hint8 or
@@ -2279,6 +2282,28 @@ pub const LegacyMoeScratch = struct {
 
 const SCRATCH_PLAN_CAP: usize = 240;
 
+/// Whether a step of `rows` rows unpacks the matrices of a packed trunk to INT8, one at a time, for the prompt kernels
+/// of HINT8. Shorter steps read the packed matrices.
+pub fn trunkIsUnpacked(rows: u32) bool {
+    return rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+}
+
+/// Rows of the largest matrix that a phase unpacks, all of `hidden_size` columns.
+const TrunkUnpackRows = struct {
+    /// qkv and z. `out_proj` is smaller.
+    const GDN: i32 = 8192 + 4096;
+    /// q, k, v and the keys and queries of the index. `o_proj` is smaller.
+    const ATTN: i32 = 8192 + 512 + 512 + 640;
+    /// key and value.
+    const PLE: i32 = 8192 + 2048;
+};
+
+/// Where the phases of a layer unpack the matrices of a packed trunk. Each phase has its own slot, so that nothing is
+/// written over experts that are unpacked at the same time.
+pub fn TrunkUnpackSlots(comptime Slot: type) type {
+    return struct { gdn: Slot, attn: Slot, ple: Slot, hc_down: Slot, hc_up: Slot, shared_gu: Slot, shared_dn: Slot };
+}
+
 const PHASE_PERSISTENT: u8 = 0;
 const PHASE_HC: u8 = 1;
 const PHASE_GDN: u8 = 2;
@@ -2466,6 +2491,7 @@ pub const StepScratchTensors = struct {
     coop_sg_off: ?qs.Tensor,
     moe_h4l_gu_i8: ?qs.Tensor,
     moe_h4l_dn_i8: ?qs.Tensor,
+    trunk_i8: TrunkUnpackSlots(?qs.Tensor),
     det5_ovf_idx: ?qs.Tensor,
     det5_ovf_val: ?qs.Tensor,
     det5_ovf_cnt: ?qs.Tensor,
@@ -2671,6 +2697,7 @@ pub const StepScratchPlan = struct {
     coop_sg_off: usize,
     moe_h4l_gu_i8: usize,
     moe_h4l_dn_i8: usize,
+    trunk_i8: TrunkUnpackSlots(usize),
     det5_ovf_idx: usize,
     det5_ovf_val: usize,
     det5_ovf_cnt: usize,
@@ -2932,6 +2959,15 @@ pub const StepScratchPlan = struct {
             .coop_sg_off = slots[self.coop_sg_off],
             .moe_h4l_gu_i8 = slots[self.moe_h4l_gu_i8],
             .moe_h4l_dn_i8 = slots[self.moe_h4l_dn_i8],
+            .trunk_i8 = .{
+                .gdn = slots[self.trunk_i8.gdn],
+                .attn = slots[self.trunk_i8.attn],
+                .ple = slots[self.trunk_i8.ple],
+                .hc_down = slots[self.trunk_i8.hc_down],
+                .hc_up = slots[self.trunk_i8.hc_up],
+                .shared_gu = slots[self.trunk_i8.shared_gu],
+                .shared_dn = slots[self.trunk_i8.shared_dn],
+            },
             .det5_ovf_idx = slots[self.det5_ovf_idx],
             .det5_ovf_val = slots[self.det5_ovf_val],
             .det5_ovf_cnt = slots[self.det5_ovf_cnt],
@@ -3166,6 +3202,19 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const verify_qsa_ancb = plan.addInPhase("verify_qsa_ancb", &.{m}, .uint32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_gids = plan.addInPhase("verify_qsa_gids", &.{8 * m * @as(i32, @intCast(qsa_blk_sz))}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_vflags = plan.addInPhase("verify_qsa_vflags", &.{8 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
+
+    // The first slots of their phases: experts are unpacked at the same time as `o_proj`, the hyper connections and the
+    // shared expert, and their slab lies behind the start of every other phase.
+    const trunk_unpack = spec.fast_caps.packed_trunk and trunkIsUnpacked(spec.tokens_in_step);
+    const trunk_i8: TrunkUnpackSlots(usize) = .{
+        .gdn = plan.addInPhase("trunk_i8_gdn", &.{ TrunkUnpackRows.GDN, h }, .int8, trunk_unpack, PHASE_GDN) catch unreachable,
+        .attn = plan.addInPhase("trunk_i8_attn", &.{ TrunkUnpackRows.ATTN, h }, .int8, trunk_unpack, PHASE_ATTN) catch unreachable,
+        .ple = plan.addInPhase("trunk_i8_ple", &.{ TrunkUnpackRows.PLE, h }, .int8, trunk_unpack and spec.has_ple, PHASE_PLE) catch unreachable,
+        .hc_down = plan.addInPhase("trunk_i8_hc_down", &.{ lr, kh }, .int8, trunk_unpack, PHASE_HC) catch unreachable,
+        .hc_up = plan.addInPhase("trunk_i8_hc_up", &.{ kh, lr }, .int8, trunk_unpack, PHASE_HC) catch unreachable,
+        .shared_gu = plan.addInPhase("trunk_i8_shared_gu", &.{ @intCast(spec.sh_inter * 2), h }, .int8, trunk_unpack, PHASE_MOE) catch unreachable,
+        .shared_dn = plan.addInPhase("trunk_i8_shared_dn", &.{ h, @intCast(spec.sh_inter) }, .int8, trunk_unpack, PHASE_MOE) catch unreachable,
+    };
 
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
     const lin_kh = addLinearScratchInPhase(&plan, m, kh, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
@@ -3611,6 +3660,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .coop_sg_off = coop_sg_off,
         .moe_h4l_gu_i8 = moe_h4l_gu_i8,
         .moe_h4l_dn_i8 = moe_h4l_dn_i8,
+        .trunk_i8 = trunk_i8,
         .det5_ovf_idx = det5_ovf_idx,
         .det5_ovf_val = det5_ovf_val,
         .det5_ovf_cnt = det5_ovf_cnt,
@@ -12771,8 +12821,9 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
     var caps = FastWeightCaps.all_fast;
     caps.transient_hint4l_unpack = true;
 
-    const test_ms = [_]u32{ 512, 1024, 4096, 17725, 18432 };
-    for (test_ms) |m_val| {
+    const test_ms = [_]u32{ 17, 511, 512, 1024, 4096, 8192, 17725, 18432 };
+    for ([_]bool{ false, true }) |packed_trunk| for (test_ms) |m_val| {
+        caps.packed_trunk = packed_trunk;
         const sp = buildScratchBufferPlan(.{
             .cfg = cfg,
             .active_route = .hint8,
@@ -12795,6 +12846,15 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
         // Both unpack slabs stay in PHASE_MOE (+0 extra scratch bytes).
         try testing.expectEqual(@as(u8, PHASE_MOE), sp.plan.slots[sp.moe_h4l_gu_i8].phase);
         try testing.expectEqual(@as(u8, PHASE_MOE), sp.plan.slots[sp.moe_h4l_dn_i8].phase);
+
+        // Shorter steps read the packed experts, so nothing can lie over unpacked ones.
+        const experts_unpacked = m_val >= 512;
+        try testing.expectEqual(experts_unpacked, sp.plan.slots[sp.moe_h4l_gu_i8].enabled);
+        try testing.expectEqual(experts_unpacked, sp.plan.slots[sp.moe_h4l_dn_i8].enabled);
+        inline for (@typeInfo(@TypeOf(sp.trunk_i8)).@"struct".field_names) |name| {
+            try testing.expectEqual(packed_trunk, sp.plan.slots[@field(sp.trunk_i8, name)].enabled);
+        }
+        if (!experts_unpacked) continue;
 
         // Simulate `allocAll` offsets at 4096-byte alignment to prove exact byte-range disjointness.
         const simOffsets = struct {
@@ -12838,6 +12898,74 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
         try testing.expect(gu_off >= gdn_s_end);
         try testing.expect(gu_off >= att_q_end);
         try testing.expect(gu_off >= att_s_end);
+
+        // An unpacked trunk matrix must not touch experts that are unpacked at the same time: gate_up beside
+        // `o_proj`, the hyper connections and the shared expert, down_proj beside `shared_down`.
+        const dn_off = layout.offsets[sp.moe_h4l_dn_i8];
+        inline for (@typeInfo(@TypeOf(sp.trunk_i8)).@"struct".field_names) |name| {
+            const slot = sp.plan.slots[@field(sp.trunk_i8, name)];
+            errdefer std.debug.print("trunk_i8.{s}, {d} rows\n", .{ name, m_val });
+            const end = layout.offsets[@field(sp.trunk_i8, name)] + slot.elemBytes();
+            if (packed_trunk) try testing.expect(end <= gu_off);
+            if (packed_trunk and slot.phase == PHASE_MOE) try testing.expect(end <= dn_off);
+        }
+    };
+}
+
+test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scratch" {
+    const testing = std.testing;
+    const cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .has_ple = true,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+    };
+    const MiB = 1024 * 1024;
+    for ([_]u32{ 1, 12, 13, 16, 17, 511, 512, 5120, 18432 }) |rows| {
+        var total: [2]u64 = undefined;
+        for ([_]bool{ false, true }, &total) |packed_trunk, *bytes| {
+            var caps = FastWeightCaps.all_fast;
+            caps.transient_hint4l_unpack = true;
+            caps.hint4v2_experts = true;
+            caps.packed_trunk = packed_trunk;
+            const sp = buildScratchBufferPlan(.{
+                .cfg = cfg,
+                .active_route = .hint8,
+                .regime = if (rows == 1) .decode_batch else if (rows <= 16) .tree_verify else .prefill,
+                .tokens_in_step = rows,
+                .qsa_nb = 8192,
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = 512,
+                .ple_emb_dim = 2048,
+                .ple_k_size = 6,
+                .has_ple = true,
+                .ple_n_heads = 16,
+                .ple_ngram_size = 5,
+                .emit_logits = true,
+                .fast_caps = caps,
+            });
+            var phases: [quickweights.MAX_PHASES]u64 = @splat(0);
+            for (sp.plan.slots[0..sp.plan.len]) |s| if (s.enabled) {
+                phases[s.phase] += alignUp4096(@max(s.elemBytes(), 16));
+            };
+            bytes.* = phases[PHASE_PERSISTENT] + std.mem.max(u64, phases[1..]);
+        }
+        const added = total[1] - total[0];
+        std.debug.print("[#349 trunk scratch] {d} rows: {d:.1} MiB, with a packed trunk {d:.1} MiB more\n", .{ rows, @as(f64, @floatFromInt(total[0])) / MiB, @as(f64, @floatFromInt(added)) / MiB });
+        if (!trunkIsUnpacked(rows)) try testing.expectEqual(@as(u64, 0), added);
+        try testing.expect(added <= 25 * MiB);
     }
 }
 
