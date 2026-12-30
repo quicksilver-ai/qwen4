@@ -8247,7 +8247,7 @@ fn prepareLayerUnpackOverlap(
     const transient_h4l: ?Hint4ExpertViews = blk_th4: {
         const h4 = Hint4ExpertViews.from(moe.experts) orelse break :blk_th4 null;
         // Single-owner Coop/unpack floor (matches `buildScratchBufferPlan` and `encodeBlockMoe`):
-        // HINT4v2 queries `turbonax_nax_int8.selectHint4PromptPath` directly across `512..63488`.
+        // HINT4v2 queries `turbonax_nax_int8.selectHintPromptPath` directly across `512..63488`.
         const eff_min_m: u32 = effectiveHint4CoopMinM(h4.is_v2, unpack_min_m);
         const base_ok = m_u32 >= eff_min_m and
             h4.gu_s_enb != null and h4.dn_s_enb != null and
