@@ -376,7 +376,10 @@ pub fn loadPackConfig(
     };
     if (try readOptionalPackFile(allocator, &pack, "generation_config.json", 256 * 1024)) |gen_bytes| {
         defer allocator.free(gen_bytes);
-        try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes);
+        config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes, &pr) catch |err| {
+            if (pr.len > 0) diag.setRefusalFmt("{s}", .{pr.slice()});
+            return err;
+        };
     }
     const ple_ng = try buildSafetensorsPleNgram(cfg);
     return .{
