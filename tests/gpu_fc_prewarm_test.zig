@@ -780,7 +780,13 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         moe_spec_pt.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(upack);
         moe_spec_pt.shared_format = tfmt;
         const pt_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, upack, moe_spec_pt);
-        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)), pt_moe_warmed);
+        // The row counts whose stage 2 rotates the activations itself.
+        var pt_mid_fused: u32 = 0;
+        for (1..moe_spec_pt.max_m + 1) |m| {
+            if (turbonax_nax_int8.useFusedMidS2(upack, tfmt, @intCast(m), moe_spec_pt.inter, moe_spec_pt.ns)) pt_mid_fused += 1;
+        }
+        try testing.expect(pt_mid_fused >= 1);
+        try testing.expectEqual(1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack) + pt_mid_fused, pt_moe_warmed);
         try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, efmt);
         try turbonax_nax_int8.prewarmHintTrunkUnpack(ctx.dev, &pcache, tfmt);
         _ = try turbonax_nax_int8.prewarmHintGemvFc(ctx.dev, &pcache, tfmt, 1, 12288, 2048, .bfloat16);
@@ -804,7 +810,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_pt, pcache.count());
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_pt: usize = v2_base + 1 +
+        const expected_pt: usize = v2_base + 1 + pt_mid_fused +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(efmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
