@@ -60,6 +60,7 @@ pub const DataflowError = qs.Error ||
     turbonax_qsa.prep.DispatchError ||
     turbonax_qsa.oq4e_attn_decode.DispatchError ||
     turbonax_gdn.DispatchError ||
+    RotRouterGateRouteError ||
     turbonax_gdn.GdnInRouteError ||
     turbonax_gdn.GdnInInlineRotDispatchError ||
     turbonax_hc.common.DispatchError ||
@@ -5110,6 +5111,35 @@ pub fn encodeMoeM1Cursor(
     return encodeMoeM1Impl(dev, pcache, enc, scratch, weights, moe, cfg, active_route, mixed, br_out, lin_sc_h, moe_id_toks_host);
 }
 
+/// The router matrix that `rows` rows read: `router_ek` as the checkpoint stores it, or the transposed `router`.
+/// `prefill_router=int8` loads the transposed matrix alone. turbonax decides.
+pub fn rotRouterGateRoute(moe: *const model_weights.MoeTensorBlock, rows: u32) RotRouterGateRouteError!turbonax_nax_int8.moe_route_gate.RotRouterGateRoute {
+    return turbonax_nax_int8.moe_route_gate.selectRotRouterGate(.{
+        .stored = moe.router_ek != null,
+        .transposed = moe.router == .bf16,
+    }, rows);
+}
+
+pub const RotRouterGateRouteError = error{ InvalidShape, UnservedRouterLayout };
+
+/// `spec.w_r` is the transposed router; both routes write the same bits.
+fn encodeRotRouterGate(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    moe: *const model_weights.MoeTensorBlock,
+    spec: turbonax_nax_int8.moe_route_gate.RotRouterGateSpec,
+) DataflowError!void {
+    switch (try rotRouterGateRoute(moe,@intCast(spec.x_in.shape[0]))) {
+        .stored => {
+            var stored = spec;
+            stored.w_r = moe.router_ek.?;
+            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, stored);
+        },
+        .transposed => _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, spec),
+    }
+}
+
 /// Shared-expert gate as an operand of the fused HINT8 router kernels, which read bf16 only.
 fn fusedGateOperand(moe: *const model_weights.MoeTensorBlock, h: i32) DataflowError!qs.Tensor {
     return switch (moe.shared_expert_gate) {
@@ -5409,7 +5439,7 @@ pub fn encodeHint8SmallMMoe(
     const has_sgu_h8 = moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8;
     const use_sh_gemv = has_sgu_h8 and sc.sh_gu != null;
 
-    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+    try encodeRotRouterGate(dev, pcache, enc, moe, .{
         .x_in = mixed,
         .w_r = wr_t,
         .w_sg = wsg_t,
@@ -5552,7 +5582,7 @@ fn encodeMoeM1Impl(
                     num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
                     wr_t.ndim == 2 and wr_t.shape[0] == h and wr_t.shape[1] == @as(i32, @intCast(num_e));
                 if (use_fused_rot_router) {
-                    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+                    try encodeRotRouterGate(dev, pcache, enc, moe, .{
                         .x_in = mixed,
                         .w_r = wr_t,
                         .w_sg = wsg_t.?,
@@ -5626,7 +5656,7 @@ fn encodeMoeM1Impl(
         var moe_cache: linear_dispatch.ActCache = .{};
         if (use_fused_rot_router) {
             const x_rot = lin_sc_h.rot_bf16.?;
-            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+            try encodeRotRouterGate(dev, pcache, enc, moe, .{
                 .x_in = mixed,
                 .w_r = wr_t,
                 .w_sg = wsg_t.?,
@@ -5718,7 +5748,7 @@ fn encodeMoeM1Impl(
 
         if (use_fused_rot_router) {
             // Wave 1: fused FWHT256 rotation + router logits + shared-gate logit (1 launch).
-            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+            try encodeRotRouterGate(dev, pcache, enc, moe, .{
                 .x_in = mixed,
                 .w_r = wr_t,
                 .w_sg = wsg_t.?,
@@ -10840,7 +10870,7 @@ fn encodeBlockMoe(
         const x_for_moe: qs.Tensor = switch (u_pack) {
             .hint8, .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
-                _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+                try encodeRotRouterGate(dev, pcache, enc, moe, .{
                     .x_in = mixed,
                     .w_r = wr_t,
                     .w_sg = wsg_t.?,
@@ -11029,7 +11059,7 @@ fn encodeBlockMoe(
             // Composable `turbonax_nax_int8` decode router path (#41 `encodeMoeRotRouterGate` + #44 L29 `encodeMoeRouterSoftmax`).
             // Also populates `moe_cache.x_rot_bf16` so `shared_gate`/`shared_up` reuse the H256-rotated activation!
             const x_rot_m = lin_sc_h.rot_bf16.?;
-            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
+            try encodeRotRouterGate(dev, pcache, enc, moe, .{
                 .x_in = mixed,
                 .w_r = wr_t,
                 .w_sg = wsg_t.?,
@@ -13057,6 +13087,18 @@ test "forward_dataflow (#349): one row of an INT8 GDN matrix rotates inside the 
         for (outputs[i + 1 ..]) |other| try testing.expect(id != other);
     }
     try testing.expectEqual(PHASE_PERSISTENT, sp.plan.slots[sp.mixed].phase);
+}
+
+test "forward_dataflow (#349): one row reads the router as stored, more rows and prefill_router=int8 read the transposed one" {
+    const testing = std.testing;
+    var moe: model_weights.MoeTensorBlock = undefined;
+    moe.router_ek = try qs.Tensor.initContiguous(null, 0, null, &.{ 256, 2048 }, .bfloat16);
+    moe.router = .{ .bf16 = try qs.Tensor.initContiguous(null, 0, null, &.{ 2048, 256 }, .bfloat16) };
+    try testing.expectEqual(.stored, try rotRouterGateRoute(&moe, 1));
+    for (2..17) |rows| try testing.expectEqual(.transposed, try rotRouterGateRoute(&moe, @intCast(rows)));
+    try testing.expectError(error.InvalidShape, rotRouterGateRoute(&moe, 17));
+    moe.router_ek = null;
+    for (1..17) |rows| try testing.expectEqual(.transposed, try rotRouterGateRoute(&moe, @intCast(rows)));
 }
 
 test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scratch" {

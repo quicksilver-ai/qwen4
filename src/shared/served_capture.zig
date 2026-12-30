@@ -2866,7 +2866,7 @@ test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120
     try std.testing.expect(saw_s2_direct_bm64);
 }
 
-test "served_capture (#349): both forms of the GDN input are in the kernel archive" {
+test "served_capture (#349): the one-row kernels and those of more rows are in the kernel archive" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
@@ -2875,6 +2875,8 @@ test "served_capture (#349): both forms of the GDN input are in the kernel archi
         "qs_fus__nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
         "qs_fus__gdn_ab_only_parity_2048_32_bf16",
         "qs_fus__gdn_rot_and_ab_parity_2048_32_bf16",
+        "qs_fus__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+        "qs_fus__nax_int8_moe_rot_router_gate_k2048_e256_bf16",
     }) |name| {
         for (captured.items) |it| {
             if (std.mem.eql(u8, it.fn_name, name)) break;
