@@ -81,7 +81,6 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "kernel_debug_hook", kernel_debug_hook);
     const qwen4_build_opts_mod = build_opts.createModule();
     const only = b.option([]const u8, "filter", "Run only tests whose names contain this text; a named step that runs tests fails when none has it");
-    const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
 
     const qs_dep = b.dependency("quicksilver", .{
         .target = target,
@@ -429,7 +428,6 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
-        .filters = filters,
     });
     addHostTest(b, test_step, unit_tests, target_os);
 
@@ -440,7 +438,6 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
-        .filters = filters,
     });
     addHostTest(b, test_step, model_group_test, target_os);
 
@@ -471,7 +468,6 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 },
             }),
-            .filters = filters,
         });
         // `engine_options_doc_test.zig` compares the option list of the README with the engine.
         t.root_module.addAnonymousImport("README.md", .{ .root_source_file = b.path("README.md") });
@@ -486,7 +482,6 @@ pub fn build(b: *std.Build) void {
             .target = host_target,
             .optimize = optimize,
         }),
-        .filters = filters,
     });
     test_step.dependOn(&b.addRunArtifact(air_check_unit_tests).step);
 
@@ -529,7 +524,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "metal_verify_record", .module = metal_verify_record_host_mod },
             },
         }),
-        .filters = filters,
     });
     test_step.dependOn(&b.addRunArtifact(aot_metallib_unit_tests).step);
 
@@ -542,7 +536,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{.{ .name = "gate_audit", .module = turbonax_dep.module("gate_audit") }},
         }),
-        .filters = filters,
     }));
     run_gate_audit.setCwd(b.path("."));
     run_gate_audit.has_side_effects = true;
@@ -735,7 +728,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
-        .filters = filters,
     });
     const run_gpu = addGpuTestRun(gpu_parity_test);
     run_gpu.setCwd(b.path("."));
@@ -754,7 +746,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_oq4e_decode = addGpuTestRun(oq4e_decode_test);
     run_oq4e_decode.setCwd(b.path("."));
@@ -776,7 +767,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
             },
         }),
-        .filters = filters,
     });
     oq4e_gdn_attn_lm_test.root_module.addAnonymousImport("oq4e_decode_gdn.bin", .{
         .root_source_file = turbonax_dep.path("tests/data/oq4e_decode_gdn.bin"),
@@ -802,7 +792,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
             },
         }),
-        .filters = filters,
     });
     const run_row_invariance = addGpuTestRun(row_invariance_test);
     run_row_invariance.setCwd(b.path("."));
@@ -823,7 +812,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
             },
         }),
-        .filters = filters,
     });
     const run_step_row_invariance = addGpuTestRun(step_row_invariance_test);
     run_step_row_invariance.setCwd(b.path("."));
@@ -849,7 +837,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_issue1_chunk = addGpuTestRun(issue1_chunk_test);
     run_issue1_chunk.setCwd(b.path("."));
@@ -872,7 +859,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
             },
         }),
-        .filters = filters,
     });
     const run_issue37_oq4e_mtp_8k = addGpuTestRun(issue37_oq4e_mtp_8k_test);
     run_issue37_oq4e_mtp_8k.setCwd(b.path("."));
@@ -894,7 +880,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_issue80_prompt_reuse = addGpuTestRun(issue80_prompt_reuse_test);
     run_issue80_prompt_reuse.setCwd(b.path("."));
@@ -916,7 +901,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_issue51_coverage = addGpuTestRun(issue51_coverage_test);
     run_issue51_coverage.setCwd(b.path("."));
@@ -940,7 +924,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_qsa_split_pool_parity = addGpuTestRun(qsa_split_pool_parity_test);
     run_qsa_split_pool_parity.setCwd(b.path("."));
@@ -961,7 +944,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_prefill_router = addGpuTestRun(prefill_router_test);
     run_prefill_router.setCwd(b.path("."));
@@ -980,7 +962,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
-        .filters = filters,
     });
     const run_gpu_numerics_apd_router_ple = addGpuTestRun(gpu_numerics_apd_router_ple_test);
     run_gpu_numerics_apd_router_ple.setCwd(b.path("."));
@@ -1001,7 +982,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
-        .filters = filters,
     });
     const executor_arena_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-executor-arena-test",
@@ -1014,7 +994,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const fc_prewarm_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-fc-prewarm-test",
@@ -1035,7 +1014,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
             },
         }),
-        .filters = filters,
     });
     const run_fc_prewarm = addGpuTestRun(fc_prewarm_test);
     run_fc_prewarm.setCwd(b.path("."));
@@ -1067,7 +1045,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_issue31_fused_router = addGpuTestRun(issue31_fused_router_test);
     run_issue31_fused_router.setCwd(b.path("."));
@@ -1090,7 +1067,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
             },
         }),
-        .filters = filters,
     });
     const run_issue70 = addGpuTestRun(issue70_test);
     run_issue70.setCwd(b.path("."));
@@ -1112,7 +1088,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
-        .filters = filters,
     });
     const run_gpu_issue70_polish = addGpuTestRun(gpu_issue70_polish_test);
     run_gpu_issue70_polish.setCwd(b.path("."));
@@ -1134,7 +1109,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
-        .filters = filters,
     });
     const run_lm_head_row_invariance = addGpuTestRun(lm_head_row_invariance_test);
     run_lm_head_row_invariance.setCwd(b.path("."));
@@ -1155,7 +1129,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
-        .filters = filters,
     });
     const run_dense_sdpa_tree_parity = addGpuTestRun(dense_sdpa_tree_parity_test);
     run_dense_sdpa_tree_parity.setCwd(b.path("."));
@@ -1178,7 +1151,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_issue144_oq4e_mtp_speed = addGpuTestRun(issue144_oq4e_mtp_speed_test);
     run_issue144_oq4e_mtp_speed.setCwd(b.path("."));
@@ -1199,7 +1171,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_plain_1ahead_parity = addGpuTestRun(plain_1ahead_parity_test);
     run_plain_1ahead_parity.setCwd(b.path("."));
@@ -1222,7 +1193,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_mtp_lazy_parity = addGpuTestRun(mtp_lazy_parity_test);
     run_mtp_lazy_parity.setCwd(b.path("."));
@@ -1246,7 +1216,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
             },
         }),
-        .filters = filters,
     });
     const run_df2_1sync_parity = addGpuTestRun(df2_1sync_parity_test);
     run_df2_1sync_parity.setCwd(b.path("."));
@@ -1269,7 +1238,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
-        .filters = filters,
     });
     const run_issue146_model_kernels = addGpuTestRun(issue146_model_kernels_test);
     run_issue146_model_kernels.setCwd(b.path("."));
@@ -1291,7 +1259,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
-        .filters = filters,
     });
     const run_reach_validation = addGpuTestRun(reach_validation_test);
     run_reach_validation.setCwd(b.path("."));
@@ -1315,7 +1282,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_rdna_producer_domain = addGpuTestRun(rdna_producer_domain_test);
     run_rdna_producer_domain.setCwd(b.path("."));
@@ -1352,7 +1318,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_rdna_row_invariance = addGpuTestRun(rdna_row_invariance_test);
     run_rdna_row_invariance.setCwd(b.path("."));
@@ -1370,7 +1335,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_dflash2_engine = addGpuTestRun(dflash2_engine_test);
     run_dflash2_engine.setCwd(b.path("."));
@@ -1388,7 +1352,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
-        .filters = filters,
     });
     const run_df2_1sync_cached_ple = addGpuTestRun(df2_1sync_cached_ple_test);
     run_df2_1sync_cached_ple.setCwd(b.path("."));
@@ -1407,7 +1370,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{.{ .name = "qwen4", .module = qwen4_mod }},
         }),
-        .filters = filters,
     });
     const run_real_pack_rounds = addGpuTestRun(real_pack_rounds_test);
     b.step("gpu-real-pack-rounds", "Compare served draft rounds with plain decode on the pack in QWEN4_REAL_PACK").dependOn(&run_real_pack_rounds.step);
