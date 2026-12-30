@@ -273,9 +273,13 @@ test "cuda_contracts (negative mutants): refuses write-to-weights, misalignment,
     in_place_ok[1].in_place_with = 0;
     try validateFusionDispatch(.qsa_3way_overlap_decode, "qsa_dec_fused", base_dims, &in_place_ok);
 
-    // 6. Decode regime M > 8 refused
+    // 6. Decode regime M = MAX_DECODE_BATCH (16) passes; M > MAX_DECODE_BATCH (17) refused.
+    var max_m = base_dims;
+    max_m.m = cuda_plan.MAX_DECODE_BATCH;
+    try validateFusionDispatch(.qsa_3way_overlap_decode, "qsa_dec_fused", max_m, &good_slots);
+
     var bad_m = base_dims;
-    bad_m.m = 9;
+    bad_m.m = cuda_plan.MAX_DECODE_BATCH + 1;
     try std.testing.expectError(error.RegimeDimensionOutOfBounds, validateFusionDispatch(.qsa_3way_overlap_decode, "qsa_dec_fused", bad_m, &good_slots));
 
     // 7. Unauthorized cubin unit for this graph refused
@@ -294,8 +298,9 @@ test "cuda_contracts (negative mutants): refuses write-to-weights, misalignment,
 
 test "cuda_contracts: PrefillState o.R widening overlay refuses PLE scratch collision at +0" {
     const r_bytes: u64 = @as(u64, cuda_plan.MAX_PREFILL_CHUNK) * @as(u64, cuda_plan.SUPPORTED_HC_COUNT) * @as(u64, cuda_plan.SUPPORTED_HIDDEN_SIZE) * 2;
+    const buf_cap: u64 = 2 * r_bytes + (64 << 20);
     // Valid: o.R at 0..r_bytes, region at r_bytes, PLE scratch starts at 2*r_bytes
-    try validatePrefillRegionOverlay(0, r_bytes, r_bytes, 2 * r_bytes, 240 << 20);
+    try validatePrefillRegionOverlay(0, r_bytes, r_bytes, 2 * r_bytes, buf_cap);
     // Mutant (reproduces Step 6 first_diff=4 bug): PLE scratch at region + 0 must fail closed!
-    try std.testing.expectError(error.AliasingViolation, validatePrefillRegionOverlay(0, r_bytes, r_bytes, r_bytes, 240 << 20));
+    try std.testing.expectError(error.AliasingViolation, validatePrefillRegionOverlay(0, r_bytes, r_bytes, r_bytes, buf_cap));
 }

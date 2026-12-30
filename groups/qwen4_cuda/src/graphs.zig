@@ -131,7 +131,7 @@ pub const FUSION_GRAPHS = [_]FusionGraphSpec{
         .uses_pdl = true,
         .uses_tma = false,
         .zero_cpu_drains = true,
-        .unit_stems = &.{ "mid_chain_a3b", "dense_sk", "native_gr_postops" },
+        .unit_stems = &.{ "mid_chain_a3b", "gdn_window", "dense_sk", "native_gr_postops" },
         .overlap_rules = &.{},
     },
     .{

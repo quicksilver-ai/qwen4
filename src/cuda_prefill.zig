@@ -10,6 +10,7 @@ const qs = @import("quicksilver");
 const qwen4_cuda = @import("qwen4_cuda");
 const cuda = qs.backend.cuda;
 const ce_mod = @import("cuda_executor.zig");
+const cuda_plan = @import("routes/cuda/plan.zig");
 const basalt_cubin = @import("shared/basalt_cubin.zig");
 
 const N_LAYERS = ce_mod.N_LAYERS;
@@ -45,7 +46,8 @@ const QSA_STEP_COUNT = ce_mod.QSA_STEP_COUNT;
 const NATIVE_TYPE_Q8_0 = ce_mod.NATIVE_TYPE_Q8_0;
 const Q8_0_ROW_BYTES_2048 = ce_mod.Q8_0_ROW_BYTES_2048;
 
-pub const CHUNK_MAX: usize = 2560;
+pub const CHUNK_MAX: usize = cuda_plan.MAX_PREFILL_CHUNK;
+pub const PrefillOffsets = cuda_plan.PrefillOffsets;
 const FP4_MAX_EXPERTS: usize = 16;
 const FP4_TILE_TOKENS: usize = 64;
 const FP4_K_TILE: usize = 128;
@@ -648,178 +650,8 @@ pub const PrefillKernels = struct {
 // Prefill Workspace Layout (shared GDN / QSA / MoE / PLE scratch region)
 // ============================================================================
 
-const PrefillOffsets = struct {
-    // Persistent chunk buffers
-    tok_dev: usize,
-    steps_dev: usize,
-    R: usize, // Rb[T, 8192] bf16 occupies first half; widened R[T, 8192] f32 fills whole buffer
-    lo: usize,
-    inj: usize,
-    grs: usize,
-    bo: usize,
-    mixed_bf: usize,
-    mixed_h: usize,
-    i8_plane: usize,
-    zeros_dev: usize, // CHUNK_MAX zeroed i32s for sync-free GPU zeroing inside CB
-
-    // Shared scratch region start (also overlays `emb` at chunk entry!)
-    region: usize,
-    region_bytes: usize,
-
-    // GDN offsets (inside region)
-    gdn_qkv: usize,
-    gdn_z: usize,
-    gdn_y: usize,
-    gdn_ab: usize,
-    gdn_gate: usize,
-    gdn_beta: usize,
-    gdn_work: usize,
-
-    // QSA offsets (inside region)
-    qsa_Qfb: usize,
-    qsa_qb: usize,
-    qsa_Kb: usize,
-    qsa_Vb: usize,
-    qsa_q_idx: usize,
-    qsa_idx_raw: usize,
-    qsa_attn_h: usize,
-    qsa_sel_ids: usize,
-    qsa_sel_scores: usize,
-    qsa_sel_scores_bytes: usize,
-    qsa_attn: usize,
-    qsa_attn_bytes: usize,
-    qsa_rq_count: usize,
-    qsa_rq_pamax: usize,
-
-    // MoE offsets (inside region)
-    moe_logits: usize,
-    moe_ids: usize,
-    moe_w: usize,
-    moe_slot: usize,
-    moe_src: usize,
-    moe_grp: usize, // fused::Tables scratch (cnt, off, fill, ts, tiles)
-    moe_tile_off: usize,
-    moe_blk_off: usize,
-    moe_sg: usize,
-    moe_sgate: usize,
-    moe_sup: usize,
-    moe_shared: usize,
-    moe_Dm: usize,
-    moe_a4x: usize,
-    moe_gsx: usize,
-    moe_H_f32: usize,
-    moe_a4h: usize,
-    moe_gsh: usize,
-
-    total: usize,
-
-    fn alignUp(v: usize, a: usize) usize {
-        return (v + a - 1) & ~(a - 1);
-    }
-
-    fn take(c: *usize, bytes: usize) usize {
-        const off = alignUp(c.*, 256);
-        c.* = off + bytes;
-        return off;
-    }
-
-    fn compute(t_max: usize, max_blocks: usize) PrefillOffsets {
-        var o: PrefillOffsets = undefined;
-        var cur: usize = 0;
-
-        o.tok_dev = take(&cur, t_max * @sizeOf(i32));
-        o.steps_dev = take(&cur, t_max * QSA_STEP_COUNT * @sizeOf(i32));
-        o.lo = take(&cur, t_max * HC_LR * @sizeOf(f32));
-        o.inj = take(&cur, t_max * HC * @sizeOf(f32));
-        o.grs = take(&cur, t_max * HC * @sizeOf(f32));
-        o.bo = take(&cur, t_max * N_EMBD * @sizeOf(u16));
-        o.zeros_dev = take(&cur, t_max * @sizeOf(i32));
-        // `R` holds BF16 [t_max, 8192] (64 MiB) during all 40 layers; at layer 39 end `encodeRWiden`
-        // widens it in-place to FP32 (128 MiB), overflowing into the now-idle first 64 MiB of `o.region`.
-        o.R = take(&cur, t_max * HC_DIM * @sizeOf(u16));
-
-        o.region = alignUp(cur, 256);
-
-        // GDN overlay
-        var g_cur = o.region;
-        o.gdn_qkv = take(&g_cur, t_max * GDN_C * @sizeOf(u16));
-        o.gdn_z = take(&g_cur, t_max * GDN_ZV * @sizeOf(u16));
-        o.gdn_y = take(&g_cur, t_max * GDN_ZV * @sizeOf(u16));
-        o.gdn_ab = take(&g_cur, t_max * 2 * GDN_HV * @sizeOf(f32));
-        o.gdn_gate = take(&g_cur, t_max * GDN_HV * @sizeOf(f32));
-        o.gdn_beta = take(&g_cur, t_max * GDN_HV * @sizeOf(f32));
-        const gdn_chunks = (t_max + 15) / 16;
-        o.gdn_work = take(&g_cur, gdn_chunks * (GDN_HK * 8192 + GDN_HV * 2304));
-
-        // QSA overlay
-        var q_cur = o.region;
-        o.qsa_Qfb = take(&q_cur, t_max * QSA_NH * 2 * QSA_HD * @sizeOf(u16));
-        o.qsa_qb = take(&q_cur, t_max * QSA_NH * QSA_HD * @sizeOf(u16));
-        o.qsa_Kb = take(&q_cur, t_max * QSA_NKV * QSA_HD * @sizeOf(u16));
-        o.qsa_Vb = take(&q_cur, t_max * QSA_NKV * QSA_HD * @sizeOf(u16));
-        o.qsa_q_idx = take(&q_cur, t_max * QSA_IQ * QSA_ID * @sizeOf(f32));
-        o.qsa_idx_raw = take(&q_cur, t_max * QSA_ID * @sizeOf(f32));
-        o.qsa_attn_h = take(&q_cur, t_max * QSA_NH * QSA_HD * @sizeOf(u16));
-        o.qsa_sel_ids = take(&q_cur, t_max * QSA_CAP * @sizeOf(i32));
-        const sel_scores_min: usize = 256 * @max(max_blocks, 4096) * @sizeOf(f32);
-        o.qsa_sel_scores_bytes = @max(sel_scores_min, 24 << 20);
-        o.qsa_sel_scores = take(&q_cur, o.qsa_sel_scores_bytes);
-        const groups = (t_max + 7) / 8;
-        const union_bytes = alignUp(groups * UNION_TILE_BYTES, 256);
-        const parts_max = (@max(max_blocks, 4096) + PART_BLOCKS - 1) / PART_BLOCKS;
-        const part_scratch = if (parts_max > 1) 256 * parts_max * PART_KMAX * @sizeOf(u64) else 0;
-        o.qsa_attn_bytes = @max(union_bytes, @max(part_scratch, 16 << 20));
-        o.qsa_attn = take(&q_cur, o.qsa_attn_bytes);
-        o.qsa_rq_count = take(&q_cur, t_max * @sizeOf(i32));
-        o.qsa_rq_pamax = take(&q_cur, t_max * QSA_NKV * @sizeOf(f32));
-
-        // MoE overlay (100% GPU-grouped fp4_fused batch layout, zero host syncs).
-        // `moe_logits`, `moe_sgate+moe_sup`, and `moe_H_f32` are all dead before `fp4_flat_dn` writes `moe_Dm`.
-        var m_cur = o.region;
-        const max_tk = t_max * K_USED;
-        o.moe_ids = take(&m_cur, max_tk * @sizeOf(i32));
-        o.moe_w = take(&m_cur, max_tk * @sizeOf(f32));
-        o.moe_slot = take(&m_cur, max_tk * @sizeOf(i32));
-        o.moe_src = take(&m_cur, max_tk * @sizeOf(i32));
-        const grp_tiles_off = alignUp((4 * N_EXPERT + 2) * @sizeOf(i32), 16);
-        const grp_bytes = grp_tiles_off + ((max_tk + 31) / 32 + N_EXPERT) * 8 + 64;
-        o.moe_grp = take(&m_cur, grp_bytes);
-        o.moe_tile_off = take(&m_cur, (N_EXPERT + 1) * @sizeOf(i32));
-        o.moe_blk_off = take(&m_cur, (N_EXPERT + 1) * @sizeOf(i32));
-        o.moe_sg = take(&m_cur, t_max * @sizeOf(f32));
-        o.moe_shared = take(&m_cur, t_max * N_EMBD * @sizeOf(u16));
-        o.moe_a4x = take(&m_cur, t_max * (N_EMBD / 2 + N_EMBD / 16));
-        o.moe_gsx = take(&m_cur, t_max * @sizeOf(f32));
-        const max_h_tiles = (max_tk + FP4_TILE_TOKENS - 1) / FP4_TILE_TOKENS + N_EXPERT;
-        const a4h_bytes = max_h_tiles * ((FF_EXP + FP4_K_TILE - 1) / FP4_K_TILE) * FP4_A_STAGE;
-        o.moe_a4h = take(&m_cur, a4h_bytes);
-        o.moe_gsh = take(&m_cur, max_h_tiles * FP4_TILE_TOKENS * @sizeOf(f32));
-
-        const dm_start = alignUp(m_cur, 256);
-        o.moe_Dm = take(&m_cur, max_tk * N_EMBD * @sizeOf(f32));
-        // Overlay short-lived MoE intermediates at the start of `moe_Dm` (strictly dead before `fp4_flat_dn`).
-        var ov_cur = dm_start;
-        o.moe_logits = take(&ov_cur, t_max * N_EXPERT * @sizeOf(f32));
-        var sh_cur = dm_start;
-        o.moe_sgate = take(&sh_cur, t_max * FF_SHARED * @sizeOf(u16));
-        o.moe_sup = take(&sh_cur, t_max * FF_SHARED * @sizeOf(u16));
-        var hf_cur = dm_start;
-        o.moe_H_f32 = take(&hf_cur, max_tk * FF_EXP * @sizeOf(f32));
-        const moe_pre_dn_end = @max(ov_cur, @max(sh_cur, hf_cur));
-
-        // `i8_plane`, `mixed_bf`, and `mixed_h` live above GDN, QSA, and all pre-down MoE intermediates,
-        // overlapping only the upper tail of `moe_Dm` (which is written strictly after they are dead).
-        var tail_cur = @max(@max(g_cur, q_cur), moe_pre_dn_end);
-        o.i8_plane = take(&tail_cur, alignUp(t_max * HC_DIM, 16) + t_max * @sizeOf(f32));
-        o.mixed_bf = take(&tail_cur, t_max * N_EMBD * @sizeOf(u16));
-        o.mixed_h = take(&tail_cur, t_max * N_EMBD * @sizeOf(u16));
-
-        const end_max = @max(tail_cur, m_cur);
-        o.region_bytes = end_max - o.region;
-        o.total = alignUp(end_max, 4096);
-        return o;
-    }
-};
+// `PrefillOffsets` is single-owned by `src/routes/cuda/plan.zig` so `load_bytes`, auto-chunk
+// selection, and `PrefillState.init` share identical byte math.
 
 // ============================================================================
 // Prefill State
@@ -831,6 +663,7 @@ pub const PrefillState = struct {
     buf: qs.Buffer,
     base: u64,
     o: PrefillOffsets,
+    chunk_max: usize,
     sms: i32,
 
     // Host staging buffers (pinned for direct zero-copy GPU read in PLE!)
@@ -841,35 +674,36 @@ pub const PrefillState = struct {
     ple_emb_dev: u64,
     ple_emb_host: []f32,
 
-    pub fn init(exec: *ce_mod.CudaExecutor, cubin_dir: []const u8) !PrefillState {
+    pub fn init(exec: *ce_mod.CudaExecutor, cubin_dir: []const u8, chunk_max_req: usize) !PrefillState {
         const gpa = exec.gpa;
         var kernels = try PrefillKernels.init(exec.dev, gpa, cubin_dir);
         errdefer kernels.deinit();
 
-        const o = PrefillOffsets.compute(CHUNK_MAX, exec.max_blocks);
+        const chunk_max: usize = @min(@max(chunk_max_req, 1), CHUNK_MAX);
+        const o = PrefillOffsets.compute(chunk_max, exec.max_blocks);
         var buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, o.total, .device_local, exec.hc);
         errdefer buf.deinit();
 
         // Pre-zero the small `zeros_dev` slice once so GPU kernels can zero `qsa_rq_count` and
         // `tb.cnt` inside the same CB with zero host syncs.
         {
-            const z = try gpa.alloc(u8, CHUNK_MAX * @sizeOf(i32));
+            const z = try gpa.alloc(u8, chunk_max * @sizeOf(i32));
             defer gpa.free(z);
             @memset(z, 0);
             try buf.copyFromHost(exec.stream, o.zeros_dev, z);
         }
 
-        const tok_host = try gpa.alloc(i32, CHUNK_MAX);
+        const tok_host = try gpa.alloc(i32, chunk_max);
         errdefer gpa.free(tok_host);
-        const steps_host = try gpa.alloc(i32, CHUNK_MAX * QSA_STEP_COUNT);
+        const steps_host = try gpa.alloc(i32, chunk_max * QSA_STEP_COUNT);
         errdefer gpa.free(steps_host);
-        const ple_rows_host = try gpa.alloc([ce_mod.PLE_N_HEADS]u32, CHUNK_MAX);
+        const ple_rows_host = try gpa.alloc([ce_mod.PLE_N_HEADS]u32, chunk_max);
         errdefer gpa.free(ple_rows_host);
-        var ple_emb_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, CHUNK_MAX * N_EMBD * @sizeOf(f32), .host_pinned, exec.hc);
+        var ple_emb_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, chunk_max * N_EMBD * @sizeOf(f32), .host_pinned, exec.hc);
         errdefer ple_emb_buf.deinit();
-        const ple_emb_host = ple_emb_buf.sliceAs(f32, CHUNK_MAX * N_EMBD).?;
+        const ple_emb_host = ple_emb_buf.sliceAs(f32, chunk_max * N_EMBD).?;
 
-        const sms: i32 = if (exec.dev.info.gpu_core_count > 0) @intCast(exec.dev.info.gpu_core_count) else 170;
+        const sms: i32 = @intCast(exec.sm_count);
 
         return .{
             .gpa = gpa,
@@ -877,6 +711,7 @@ pub const PrefillState = struct {
             .buf = buf,
             .base = try cuda.bufferDeviceAddress(buf),
             .o = o,
+            .chunk_max = chunk_max,
             .sms = sms,
             .tok_host = tok_host,
             .steps_host = steps_host,
@@ -903,6 +738,7 @@ pub const PrefillState = struct {
         tok_dev: usize,
         region: usize,
         region_bytes: usize,
+        chunk_max: usize,
         sms: i32,
     };
 
@@ -914,6 +750,7 @@ pub const PrefillState = struct {
             .tok_dev = self.o.tok_dev,
             .region = self.o.region,
             .region_bytes = self.o.region_bytes,
+            .chunk_max = self.chunk_max,
             .sms = self.sms,
         };
     }
@@ -1324,11 +1161,11 @@ pub const PrefillState = struct {
         }
     }
 
-    fn encodePleBatch(self: *const PrefillState, exec: *ce_mod.CudaExecutor, ce: PrefillEnc, T: usize) !void {
+    fn encodePleBatch(self: *const PrefillState, exec: *ce_mod.CudaExecutor, ce: PrefillEnc, T: usize, slot: usize) !void {
         try self.encodeRWiden(ce, T * HC_DIM);
 
         const pa = &exec.ple_addrs;
-        const ple_hist = try cuda.bufferDeviceAddress(exec.ple_hist_buf);
+        const ple_hist = exec.slot_states[slot].ple_hist_base;
         const sb_max: usize = 1024;
         const gate_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(N_EMBD)));
         const ylo_zero: u64 = 0;
@@ -1336,8 +1173,8 @@ pub const PrefillState = struct {
         var s0: usize = 0;
         while (s0 < T) {
             const nb = @min(sb_max, T - s0);
-            // Leave the first 64 MiB of `o.region` untouched: widened FP32 `o.R` overflows there.
-            var cur = self.o.region + CHUNK_MAX * HC_DIM * @sizeOf(u16);
+            // Leave the first `chunk_max * HC_DIM * 2` bytes of `o.region` untouched: widened FP32 `o.R` overflows there.
+            var cur = self.o.region + self.chunk_max * HC_DIM * @sizeOf(u16);
             const key_addr = self.ptr(PrefillOffsets.take(&cur, nb * HC_DIM * @sizeOf(f32)));
             const qn_addr = self.ptr(PrefillOffsets.take(&cur, nb * HC_DIM * @sizeOf(f32)));
             const val_addr = self.ptr(PrefillOffsets.take(&cur, nb * N_EMBD * @sizeOf(f32)));
@@ -1413,8 +1250,9 @@ pub const PrefillState = struct {
         ce: PrefillEnc,
         la: *const ce_mod.LayerAddrs,
         T: usize,
+        slot: usize,
     ) !void {
-        const gdn_base = try cuda.bufferDeviceAddress(exec.gdn_state_buf);
+        const gdn_base = exec.slot_states[slot].gdn_base;
         const state_addr = gdn_base + @as(u64, la.gdn_idx) * GDN_STATE_BYTES;
         const hist_addr = state_addr + GDN_S * GDN_ZV * @sizeOf(f32);
         const qkv_addr = self.ptr(self.o.gdn_qkv);
@@ -1564,8 +1402,9 @@ pub const PrefillState = struct {
         la: *const ce_mod.LayerAddrs,
         T: usize,
         pos0: usize,
+        slot: usize,
     ) !void {
-        const st = &exec.qsa_states[la.qsa_idx];
+        const st = &exec.slot_states[slot].qsa_states[la.qsa_idx];
         const page_table = try cuda.bufferDeviceAddress(exec.qsa_page_table_buf);
         const Qfb = self.ptr(self.o.qsa_Qfb);
         const qb = self.ptr(self.o.qsa_qb);
@@ -1876,10 +1715,14 @@ pub const PrefillState = struct {
     // ------------------------------------------------------------------------
 
     pub fn prefillTokens(self: *PrefillState, exec: *ce_mod.CudaExecutor, tokens: []const i32, pos0_start: usize) !void {
+        try self.prefillTokensSlot(exec, 0, tokens, pos0_start);
+    }
+
+    pub fn prefillTokensSlot(self: *PrefillState, exec: *ce_mod.CudaExecutor, slot: usize, tokens: []const i32, pos0_start: usize) !void {
         var offset: usize = 0;
         while (offset < tokens.len) {
-            const chunk_len = @min(CHUNK_MAX, tokens.len - offset);
-            try self.prefillChunk(exec, tokens[offset .. offset + chunk_len], pos0_start + offset, false);
+            const chunk_len = @min(self.chunk_max, tokens.len - offset);
+            try self.prefillChunkSlot(exec, slot, tokens[offset .. offset + chunk_len], pos0_start + offset, false);
             offset += chunk_len;
         }
     }
@@ -1889,12 +1732,18 @@ pub const PrefillState = struct {
     }
 
     pub fn prefillChunk(self: *PrefillState, exec: *ce_mod.CudaExecutor, tokens: []const i32, pos0: usize, widen_r: bool) !void {
+        try self.prefillChunkSlot(exec, 0, tokens, pos0, widen_r);
+    }
+
+    pub fn prefillChunkSlot(self: *PrefillState, exec: *ce_mod.CudaExecutor, slot: usize, tokens: []const i32, pos0: usize, widen_r: bool) !void {
         const T = tokens.len;
         if (T == 0) return;
-        if (T > CHUNK_MAX or pos0 + T > exec.max_cells) return error.InvalidShape;
+        if (slot >= exec.slot_states.len) return error.InvalidShape;
+        if (T > self.chunk_max or pos0 + T > exec.max_cells) return error.InvalidShape;
         const ticket = try validatePrefillContract(self.buf.raw, self.buf.len);
 
         // 1. Prepare host QSA step records, token IDs, and PLE n-gram row indices.
+        const st_slot = &exec.slot_states[slot];
         for (0..T) |t| {
             const tok = tokens[t];
             self.tok_host[t] = tok;
@@ -1906,8 +1755,8 @@ pub const PrefillState = struct {
             self.steps_host[t * 4 + 1] = n_kv;
             self.steps_host[t * 4 + 2] = n_bid;
             self.steps_host[t * 4 + 3] = width;
-            self.ple_rows_host[t] = ce_mod.computePleRows(tok, exec.prev_tokens, exec.pack.ple);
-            exec.prev_tokens = .{ exec.prev_tokens[1], tok };
+            self.ple_rows_host[t] = ce_mod.computePleRows(tok, st_slot.prev_tokens, exec.pack.ple);
+            st_slot.prev_tokens = .{ st_slot.prev_tokens[1], tok };
         }
 
         // Parallelize PLE IQ4_NL table gather across CPU threads into page-locked `ple_emb_host`.
@@ -2011,7 +1860,7 @@ pub const PrefillState = struct {
 
             // Layer 1 PLE block
             if (l == 1) {
-                try self.encodePleBatch(exec, ce, T);
+                try self.encodePleBatch(exec, ce, T, slot);
                 normed = false;
             }
 
@@ -2032,7 +1881,7 @@ pub const PrefillState = struct {
             );
 
             if (!la.is_qsa) {
-                try self.encodeGdnHalf(exec, ce, la, T);
+                try self.encodeGdnHalf(exec, ce, la, T, slot);
             } else {
                 // Zero qsa_rq_count on GPU inside the same CommandBuffer (zero host sync!).
                 const rq_cnt_addr = self.ptr(self.o.qsa_rq_count);
@@ -2046,7 +1895,7 @@ pub const PrefillState = struct {
                     rq_cnt_addr,
                     @intCast(T),
                 );
-                try self.encodeQsaHalfNoZero(exec, ce, la, T, pos0);
+                try self.encodeQsaHalfNoZero(exec, ce, la, T, pos0, slot);
             }
 
             // Fused HC write (attn) + HC read (ffn)
