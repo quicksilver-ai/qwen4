@@ -3769,8 +3769,23 @@ const LaunchLog = struct {
         return error.LayerNotFound;
     }
 
+    /// Forgets the launches, and keeps the kernels that the pipeline cache already holds.
+    fn nextStep() void {
+        steps = .empty;
+        waited = true;
+    }
+
     fn expectLayer(pack: []const u8, index: usize, want: []const []const u8) !void {
+        return expectSteps(pack, index, try layer(index), want);
+    }
+
+    /// Compares only the last `want.len` steps of the layer.
+    fn expectLayerEnd(pack: []const u8, index: usize, want: []const []const u8) !void {
         const got = try layer(index);
+        return expectSteps(pack, index, got[got.len -| want.len..], want);
+    }
+
+    fn expectSteps(pack: []const u8, index: usize, got: []const []const u8, want: []const []const u8) !void {
         const same = got.len == want.len and for (got, want) |g, w| {
             if (!std.mem.eql(u8, g, w)) break false;
         } else true;
@@ -3817,7 +3832,7 @@ fn packTrunkHint6(arena: *qs.Arena, w: *model_weights.LoadedQwen4Weights) !void 
     }
 }
 
-test "served_capture: the launches and waits of one plain decode step, per layer" {
+test "served_capture: the launches and waits of one decode step, per layer" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     _ = std.c.pthread_mutex_lock(&g_state_mu);
@@ -3829,7 +3844,15 @@ test "served_capture: the launches and waits of one plain decode step, per layer
     // Sparse attention, and the one new token does not fill a block of the index.
     const POS: u32 = 17800;
     const CTX_WIN: u32 = 32768;
-    const packs = [_]struct { name: []const u8, route: route.ActiveRoute, packed_trunk: bool, gdn: []const []const u8, attn: []const []const u8 }{
+    const VerifyMoe = struct { rows: usize, want: []const []const u8 };
+    const packs = [_]struct {
+        name: []const u8,
+        route: route.ActiveRoute,
+        packed_trunk: bool,
+        gdn: []const []const u8,
+        attn: []const []const u8,
+        verify_moe: []const VerifyMoe = &.{},
+    }{
         .{
             .name = "HINT8-E4-P4",
             .route = .hint8,
@@ -3863,6 +3886,19 @@ test "served_capture: the launches and waits of one plain decode step, per layer
                 "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
                 "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
                 "nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
+            },
+            .verify_moe = &.{
+                .{ .rows = 4, .want = &.{
+                    "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+                    "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+                    "nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
+                } },
+                .{ .rows = 5, .want = &.{
+                    "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+                    "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+                    "nax_int8_moe_unified_mid_fwht256_bf16",
+                    "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
+                } },
             },
         },
         .{
@@ -4038,6 +4074,49 @@ test "served_capture: the launches and waits of one plain decode step, per layer
         LaunchLog.expectLayer(pack.name, 3, pack.attn) catch {
             wrong = true;
         };
+
+        // A step that checks drafted tokens: the MoE block, at the last row count with the rotation inside stage 2 and at
+        // the first one without.
+        for (pack.verify_moe) |verify| {
+            var pk: [3]qs.Tensor = undefined;
+            var pv: [3]qs.Tensor = undefined;
+            var pg: [3]qs.Tensor = undefined;
+            var conv_in: [3]qs.Tensor = undefined;
+            for (&pk, &pv, &pg, &conv_in) |*k, *val, *g, *c| {
+                k.* = try s_arena.allocTensor(&.{ 8, 16, 128 }, .float32);
+                val.* = try s_arena.allocTensor(&.{ 8, 32, 128 }, .float32);
+                g.* = try s_arena.allocTensor(&.{ 8, 32, 2 }, .float32);
+                c.* = try s_arena.allocTensor(&.{ 11, 8192 }, .bfloat16);
+            }
+            var cand_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+            var cand_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+            var cand_kraw = [_]qs.Tensor{try s_arena.allocTensor(&.{ 8, 128 }, .bfloat16)};
+            slot.verify_capture = .{
+                .gdn_pk = &pk,
+                .gdn_pv = &pv,
+                .gdn_pg = &pg,
+                .gdn_conv_in = &conv_in,
+                .attn_cand_k = &cand_k,
+                .attn_cand_v = &cand_v,
+                .attn_cand_kraw = &cand_kraw,
+                .ple_conv_cat = try s_arena.allocTensor(&.{ 1, ple_rows + 8, 8192 }, .bfloat16),
+                .verify_h_stream = try s_arena.allocTensor(&.{ 66, 8192 }, .bfloat16),
+                .has_verify_h_stream = true,
+            };
+            slot.logits_f32 = try s_arena.allocTensor(&.{ @intCast(verify.rows), @intCast(cfg.vocab_size) }, .float32);
+            slot.kv_pos = POS;
+            slot.ple_conv_valid = true;
+            slot.ple_prev_valid = true;
+            tail_len[0] = POS % 4;
+            blocks[0] = POS / 4;
+            const tokens = [_]u32{ 7, 8, 9, 10, 11 };
+            LaunchLog.nextStep();
+            _ = try forward_dataflow.executeForwardStep(fc_dispatch.FcContext.runtimeOnly(&mc.ctx), &sc_arena, &weights, cfg, pack.route, .tree_verify, tokens[0..verify.rows], &slot, true, null, &nh, &tel);
+            for ([_]usize{ 2, 3 }) |index| LaunchLog.expectLayerEnd(pack.name, index, verify.want) catch {
+                std.debug.print("in a step of {d} rows\n", .{verify.rows});
+                wrong = true;
+            };
+        }
     }
     try std.testing.expect(!wrong);
 }
