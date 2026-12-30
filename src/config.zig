@@ -323,6 +323,8 @@ pub const Config = struct {
     ple_conv_kernel: u32 = 4,
     ple_table_dir_buf: [128]u8 = @splat(0),
     ple_table_dir_len: usize = 0,
+    ple_table_repo_buf: [192]u8 = @splat(0),
+    ple_table_repo_len: usize = 0,
     ple_table_sha256_buf: [64]u8 = @splat(0),
     has_ple_table_sha256: bool = false,
     ple_ngram_quant: PleNgramQuantFormat = .unspecified,
@@ -382,6 +384,10 @@ pub const Config = struct {
 
     pub fn pleTableDir(self: *const Config) ?[]const u8 {
         return if (self.ple_table_dir_len > 0) self.ple_table_dir_buf[0..self.ple_table_dir_len] else null;
+    }
+
+    pub fn pleTableRepo(self: *const Config) ?[]const u8 {
+        return if (self.ple_table_repo_len > 0) self.ple_table_repo_buf[0..self.ple_table_repo_len] else null;
     }
 
     pub fn pleTableSha256(self: *const Config) ?[]const u8 {
@@ -454,7 +460,7 @@ pub const ParseError = error{
     InvalidHintV2Record,
     /// `ple_ngram_quant` (`format`, `lut`, or `row_bytes`) is unsupported or contradictory.
     InvalidPleNgramQuant,
-    /// `ple_ngram_table.dir` is not one plain folder name.
+    /// `ple_ngram_table.dir` is not one plain folder name, or `ple_ngram_table.repo` is not a safe `owner/repo` id.
     InvalidPleTableDir,
     /// `ple_ngram_table.sha256` is not a 64-character hex SHA-256 digest.
     InvalidPleTableSha256,
@@ -992,11 +998,32 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
             if (pt.object.get("dir")) |dv| switch (dv) {
                 .null => {},
                 .string => |dir| if (dir.len > 0) {
-                    if (dir.len > cfg.ple_table_dir_buf.len or !pack_fs.isSafeName(dir)) return error.InvalidPleTableDir;
+                    if (dir.len > cfg.ple_table_dir_buf.len or !pack_fs.isSafeName(dir)) {
+                        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.dir must be one plain folder name", .{});
+                        return error.InvalidPleTableDir;
+                    }
                     @memcpy(cfg.ple_table_dir_buf[0..dir.len], dir);
                     cfg.ple_table_dir_len = dir.len;
                 },
-                else => return error.InvalidPleTableDir,
+                else => {
+                    ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.dir must be a string", .{});
+                    return error.InvalidPleTableDir;
+                },
+            };
+            if (pt.object.get("repo")) |rv| switch (rv) {
+                .null => {},
+                .string => |repo| if (repo.len > 0) {
+                    if (repo.len > cfg.ple_table_repo_buf.len or !pack_fs.isSafeRepoId(repo)) {
+                        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.repo must be a safe owner/repo id", .{});
+                        return error.InvalidPleTableDir;
+                    }
+                    @memcpy(cfg.ple_table_repo_buf[0..repo.len], repo);
+                    cfg.ple_table_repo_len = repo.len;
+                },
+                else => {
+                    ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.repo must be a string", .{});
+                    return error.InvalidPleTableDir;
+                },
             };
             if (pt.object.get("sha256")) |sv| switch (sv) {
                 .null => {},

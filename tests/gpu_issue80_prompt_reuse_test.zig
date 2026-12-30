@@ -32,7 +32,7 @@ const Answer = struct {
     done: bool = false,
     reason: abi.Reason = .failed,
     cached: u32 = 0,
-    tokens: [32]u32 = @splat(0),
+    tokens: [96]u32 = @splat(0),
     len: usize = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
@@ -573,10 +573,47 @@ const DrafterState = struct {
     drafts: [4]u32 = @splat(0),
     n_drafts: u32 = 0,
     failed: ?anyerror = null,
+    /// Filled by `read` with the copy that the prompt made.
+    copy: ?*DrafterState = null,
 
     const Part = struct { name: []const u8, drafter: bool, dtype: qs.DType, bytes: []const u8 };
 
+    /// The copy for the next turn, and the cache rows of the slot that belong to it. Without the DFlash2 rings,
+    /// which follow after the first token.
+    fn readCopy(self: *DrafterState, model: *anyopaque) !void {
+        const ex = qwen4.vtable.executorForTest(model);
+        const sl = &ex.slot_states[0];
+        const turn = &ex.turn.?.state;
+        try testing.expect(turn.handle != 0);
+        self.kv_pos = turn.kv_pos;
+        for (turn.gdn, turn.gdn_conv) |state, conv| {
+            try self.whole("copy gdn", false, state);
+            try self.whole("copy gdn conv", false, conv);
+        }
+        if (turn.ple_conv) |t| try self.whole("copy ple", false, t);
+        try self.add("copy ple tokens", false, .float32, std.mem.asBytes(&turn.ple_prev_toks));
+        try self.add("copy ple flags", false, .float32, &.{ @intFromBool(turn.ple_conv_valid), @intFromBool(turn.ple_prev_valid) });
+        for ([_][]const u32{ turn.qsa_tail_lens, turn.qsa_nb, turn.qsa_q_len }) |lengths| {
+            try self.add("copy qsa lengths", false, .float32, std.mem.sliceAsBytes(lengths));
+        }
+        for (sl.kv_k_caches, sl.kv_v_caches, sl.qsa_k_pools, turn.qsa_tails, turn.qsa_nb, turn.qsa_tail_lens) |k, v, pool, tail, nb, tail_len| {
+            try self.kv("kv k before the copy", false, k, turn.kv_pos);
+            try self.kv("kv v before the copy", false, v, turn.kv_pos);
+            try self.rows("qsa pool before the copy", false, pool, 0, nb);
+            try self.rows("copy qsa tail", false, tail, 0, tail_len);
+        }
+        const cursor = turn.mtp orelse return;
+        const ms = &sl.mtp.?;
+        self.cursor = cursor;
+        try self.whole("copy mtp last stream", true, turn.mtp_last_stream.?);
+        try self.rows("copy mtp tail", true, turn.mtp_tail.?, 0, cursor.qsa_tail_len);
+        try self.kv("mtp k before the copy", true, ms.k_cache, cursor.head_seq_offset);
+        try self.kv("mtp v before the copy", true, ms.v_cache, cursor.head_seq_offset);
+        try self.rows("mtp qsa pool before the copy", true, ms.qsa_k_pool, 0, cursor.qsa_nb_cached);
+    }
+
     fn read(self: *DrafterState, model: *anyopaque) !void {
+        if (self.copy) |copy| try copy.readCopy(model);
         const sl = &qwen4.vtable.executorForTest(model).slot_states[0];
         self.kv_pos = sl.kv_pos;
         try self.rows("logits", false, sl.logits_f32, 0, 1);
@@ -704,8 +741,8 @@ const Reads = struct {
         return std.fmt.allocPrint(a, "{s}\"prefill_chunk\":{d},\"prompt_reuse\":{}}}", .{ own[0..end], chunk, reuse });
     }
 
-    /// Reads `prompt` from its start, with a step that ends at `cut`, and makes no copy. The engine is idle.
-    fn readCut(handle: *anyopaque, prompt: []const u32, cut: u32, no_drafts: bool, state: *DrafterState) !void {
+    /// Reads `prompt` from its start, with a step that ends at each of `cuts`, and makes no copy. The engine is idle.
+    fn readCut(handle: *anyopaque, prompt: []const u32, cuts: []const u32, no_drafts: bool, state: *DrafterState) !void {
         const vt = qwen4.vtable.loadVtableV3();
         var slot: u64 = 0;
         var cached: u32 = 0;
@@ -714,8 +751,12 @@ const Reads = struct {
         defer vt.free_slot.?(handle, slot, 0, 0);
         qwen4.vtable.setSlotMtpObserveEnabled(handle, @intCast(slot), !no_drafts and qwen4.vtable.executorForTest(handle).dflash2 == null);
         var row: ?[]const f32 = null;
-        if (cut > 0) try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), prompt[0..cut], false, &row).isOk());
-        try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), prompt[cut..], true, &row).isOk());
+        var from: u32 = 0;
+        for (cuts) |cut| {
+            if (cut > from) try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), prompt[from..cut], false, &row).isOk());
+            from = cut;
+        }
+        try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), prompt[from..], true, &row).isOk());
         try state.read(handle);
     }
 
@@ -805,7 +846,7 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
 
                 const handle = abi.modelForTest(model.handle).?;
                 const chunk = qwen4.vtable.executorForTest(handle).prefill_chunk;
-                try Reads.readCut(handle, all, warm.cached, no_drafts, &states[3]);
+                try Reads.readCut(handle, all, &.{warm.cached}, no_drafts, &states[3]);
                 const cut = try states[3].differences(&states[1]);
                 const d = try states[0].differences(&states[1]);
                 const control = try states[2].differences(&states[1]);
@@ -846,6 +887,8 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
     for ([_]Run{
         .{ .pack = .oq4e, .chunk = 512, .cases = small },
         .{ .pack = .oq4e, .chunk = 18432, .cases = Reads.LARGE[2..] },
+        // A step that ends inside an attention block of 4: the copy is at its end, with the block open.
+        .{ .pack = .oq4e, .chunk = 1001, .cases = &.{ .{ .history = 1100, .opener = 3 }, .{ .history = 1200, .opener = 3 } } },
         .{ .pack = .hint4l_dflash2, .chunk = 512, .cases = small },
         .{ .pack = .hint4l_dflash2, .chunk = 18432, .cases = &Reads.LARGE },
         .{ .pack = .hint8, .chunk = 512, .cases = small },
@@ -1354,28 +1397,44 @@ fn checkRings(pack: Pack) !void {
     const long = try Conversation.init(a, H, exec.TURN_TAP_ROWS);
     try testing.expect(ds.ring_cap <= at);
 
-    // The rings of the slot in the first drafting round, with and without a copy to make.
-    for ([_][]const u32{ short.turn1, long.turn2 }, [_]u32{ ds.sliding_window, 0 }) |prompt, whole_window| {
+    // The rings of the slot in the first drafting round, with and without a copy to make. Up to `TURN_TAP_ROWS`
+    // tokens after the copy it has a whole window. With more it has what is left of the window of the prompt.
+    for ([_]u32{ 93, exec.TURN_TAP_ROWS, exec.TURN_TAP_ROWS + 1, 346 }) |tail| {
+        errdefer std.debug.print("{d} tokens after the copy\n", .{tail});
+        const prompt = long.turn2[0 .. at + tail];
+        const whole = tail <= exec.TURN_TAP_ROWS;
         const plain = try Rings.afterFirstRound(&on, a, prompt, no_copy, 0, false);
         const live = try Rings.afterFirstRound(&on, a, prompt, cold, 0, true);
         const end: u32 = @intCast(prompt.len);
         try testing.expectEqual([_]u32{ end, ds.sliding_window }, [_]u32{ plain.first + plain.n, plain.n });
         try plain.expectSame(&live, plain.n);
 
-        // The copy ends at its place. A long opener leaves it a shorter window.
         const state = &qwen4.vtable.executorForTest(on.handle).turn.?.state;
         const c = state.df2.?;
         const copy = try Rings.init(a, state.df2_k, state.df2_v, c.head, c.ctx_len, c.base_pos);
         try testing.expectEqual(at, copy.first + copy.n);
-        if (whole_window > 0) try testing.expectEqual(whole_window, copy.n);
+        try testing.expectEqual(if (whole) ds.sliding_window else ds.sliding_window - tail, copy.n);
         try copy.expectSame(&plain, at - plain.first);
 
         const warm = try Rings.afterFirstRound(&on, a, short.turn2, .{ .history_len = H }, at, false);
         const again = try Rings.afterFirstRound(&on, a, short.turn2, no_copy, 0, false);
         try testing.expectEqual(@as(u32, @intCast(short.turn2.len)), warm.first + warm.n);
         try again.expectSame(&warm, warm.n);
-        if (whole_window > 0) try testing.expectEqual(again.n, warm.n);
+        if (whole) try testing.expectEqual(again.n, warm.n);
     }
+
+    // A whole window of tokens after the copy leaves nothing for its rings. The next turn still skips the history,
+    // and its drafter knows only the tokens after the copy.
+    const early = try Conversation.init(a, 600, ds.sliding_window);
+    const early_at = keptAt(600);
+    const early_prompt = early.turn2[0 .. early_at + ds.sliding_window];
+    _ = try Rings.afterFirstRound(&on, a, early_prompt, .{ .cold = true, .history_len = 600 }, 0, true);
+    try testing.expect(qwen4.vtable.executorForTest(on.handle).turn.?.state.df2 == null);
+    const next = try Conversation.init(a, 600, 3);
+    const warm = try Rings.afterFirstRound(&on, a, next.turn2, .{ .history_len = 600 }, early_at, false);
+    try testing.expectEqual([_]u32{ early_at, 603 - early_at }, [_]u32{ warm.first, warm.n });
+    const again = try Rings.afterFirstRound(&on, a, next.turn2, no_copy, 0, false);
+    try again.expectSame(&warm, warm.n);
 }
 
 test "#80: the DFlash2 rounds with one wait, with PLE rows from disk, make a copy and go on from one" {
@@ -1456,7 +1515,7 @@ test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn
             const H = 601;
             const talk = try Conversation.init(a, H, 1);
             const hint: qwen4.vtable.CacheHint = .{ .history_len = H };
-            const cold =try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
+            const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
             const trim = model.engine.trim.?;
 
             // Cancelled after its copy, and after it took a kept one; before its first token, and in its answer.
@@ -1555,6 +1614,8 @@ test "#80: a turn that ends with plain steps pending on the GPU is kept, and the
 test "#80: turns with and without drafting can follow each other" {
     Clock.start(@src());
     defer Clock.stop();
+    fixLadder();
+    defer _ = unsetenv(LADDER);
     try withPacks(&FULL, struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             for ([_]u32{601}) |history| {
@@ -1570,8 +1631,241 @@ test "#80: turns with and without drafting can follow each other" {
                     }
                 }
             }
+
+            // Turn 2 starts at 512, drafts, and makes its own copy inside a step. Turn 3 starts there, with and
+            // without drafts. Whether turn 1 drafted changes no step, so the main model has the same bits.
+            const H = 2500;
+            const all = try Reads.text(a, H + 100);
+            const turn2 = try a.dupe(u32, all[0 .. H + 3]);
+            for (turn2[H..]) |*t| t.* ^= 1;
+            const turn1 = try std.mem.concat(a, u32, &.{ all[0..600], &.{ 7, 8, 9 } });
+            var third: [2][2]Answer = undefined;
+            var states: [2][2]DrafterState = @splat(@splat(.{ .a = a }));
+            for ([_]bool{ false, true }, 0..) |first_plain, i| {
+                _ = try model.run(turn1, .{ .cold = true, .history_len = 600 }, .{ .no_drafts = first_plain });
+                const second = try model.run(turn2, .{ .history_len = H }, .{});
+                try testing.expectEqual(@as(u32, 512), second.cached);
+                try testing.expect(second.drafted > 0);
+                for ([_]bool{ false, true }, 0..) |third_plain, k| {
+                    errdefer std.debug.print("three turns: plain {}, drafts, plain {}\n", .{ first_plain, third_plain });
+                    third[i][k] = try model.run(all, .{ .history_len = H }, .{ .no_drafts = third_plain, .state = &states[i][k] });
+                    if (states[i][k].failed) |err| return err;
+                    try testing.expectEqual(@as(u32, keptAt(H)), third[i][k].cached);
+                    try testing.expectEqual(!third_plain, third[i][k].drafted > 0);
+                }
+            }
+            // A fault that both chats share shows only against a run without a copy.
+            const cold = try model.run(all, .{ .cold = true, .keep = false }, .{});
+            try testing.expectEqual(@as(u32, 0), cold.cached);
+            for (0..2) |k| {
+                errdefer std.debug.print("three turns, plain third {}\n", .{k == 1});
+                try testing.expectEqualSlices(u32, &cold.tokens, &third[0][k].tokens);
+                for (states[0][k].parts.items, states[1][k].parts.items) |x, y| {
+                    if (x.drafter) continue;
+                    const at = std.mem.indexOfDiff(u8, x.bytes, y.bytes) orelse continue;
+                    std.debug.print("three turns, plain third {}: {s} differs at byte {d} of {d}: {d} and {d}\n", .{ k == 1, x.name, at, x.bytes.len, x.bytes[at], y.bytes[at] });
+                    return error.TestUnexpectedResult;
+                }
+                try testing.expectEqualSlices(u32, &third[0][k].tokens, &third[1][k].tokens);
+            }
+            // After a plain turn 1 the MTP drafter knows the tokens from the start of turn 2 on.
+            try testing.expectEqual(if (model.pack == .oq4e) @as(u32, 512) else 0, states[0][0].cursor.head_seq_offset - states[1][0].cursor.head_seq_offset);
         }
     }.run);
+}
+
+test "#80: a resumed turn can fill the context to its last token" {
+    Clock.start(@src());
+    defer Clock.stop();
+    fixLadder();
+    defer _ = unsetenv(LADDER);
+    try withPacks(&FULL, struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const all = try Reads.text(a, CONTEXT);
+            // The first history has its copy at the start of a step, so a cold run has the same steps and bits. The
+            // second one has it inside the last step of the context.
+            for ([_]u32{ 3700, 4000 }, [_]u32{ 3584, 3904 }) |history, kept| {
+                for ([_]u32{ MAX_TOKENS, 1 }) |max_tokens| {
+                    errdefer std.debug.print("history {d}, {d} tokens to the end of the context\n", .{ history, max_tokens });
+                    const prompt = all[0 .. CONTEXT - max_tokens];
+                    // Turn 1 fills the context as well.
+                    const turn1 = try a.dupe(u32, prompt);
+                    for (turn1[history..]) |*t| t.* ^= 1;
+                    var states: [2]DrafterState = @splat(.{ .a = a });
+                    const first = try model.run(turn1, .{ .cold = true, .history_len = history }, .{ .max_tokens = max_tokens });
+                    const warm = try model.run(prompt, .{ .history_len = history }, .{ .max_tokens = max_tokens, .state = &states[0] });
+                    const cold = try model.run(prompt, .{ .cold = true, .keep = false }, .{ .max_tokens = max_tokens, .state = &states[1] });
+                    for (&states) |*s| if (s.failed) |err| return err;
+                    for ([_]Answer{ first, warm, cold }) |answer| {
+                        try testing.expectEqual(abi.Reason.length, answer.reason);
+                        try testing.expectEqual(@as(usize, max_tokens), answer.len);
+                    }
+                    try testing.expectEqual(kept, warm.cached);
+                    try testing.expectEqual(states[1].cursor, states[0].cursor);
+                    try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
+                    if (kept % 512 == 0) {
+                        const d = try states[0].differences(&states[1]);
+                        try testing.expectEqual(@as(usize, 0), d.model + d.drafter);
+                    }
+                }
+            }
+        }
+    }.run);
+}
+
+/// Leaves only eight tokens that can come out, so that drafts of these random packs hit. It makes the other rows of
+/// the output head 10,000 times smaller in the file of the pack. `undo` writes the first bytes back.
+const FewTokens = struct {
+    const LIVE = 8;
+    const Change = struct { at: u64, bytes: []const u8 };
+    file: std.Io.File,
+    changes: [2]Change = undefined,
+    n: usize = 0,
+
+    fn make(a: std.mem.Allocator, pack: Pack) !FewTokens {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const path = try std.fs.path.join(a, &.{ (try pack.files()).dir, "model.safetensors" });
+        var self: FewTokens = .{ .file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write }) };
+        errdefer self.undo();
+        var len_le: [8]u8 = undefined;
+        try testing.expectEqual(@as(usize, 8), try self.file.readPositionalAll(io, &len_le, 0));
+        const header = try a.alloc(u8, @intCast(std.mem.readInt(u64, &len_le, .little)));
+        try testing.expectEqual(header.len, try self.file.readPositionalAll(io, header, 8));
+        const tensors = (try std.json.parseFromSliceLeaky(std.json.Value, a, header, .{})).object;
+        for (tensors.keys(), tensors.values()) |name, t| {
+            if (!std.mem.endsWith(u8, name, "lm_head.scales") and !std.mem.endsWith(u8, name, "lm_head.biases")) continue;
+            const offsets = t.object.get("data_offsets").?.array.items;
+            const at = 8 + header.len + @as(u64, @intCast(offsets[0].integer));
+            const first = try a.alloc(u8, @intCast(offsets[1].integer - offsets[0].integer));
+            try testing.expectEqual(first.len, try self.file.readPositionalAll(io, first, at));
+            const bytes = try a.dupe(u8, first);
+            // oQ4e has a BF16 row for each token, the HINT packs an F32 column.
+            if (std.mem.eql(u8, t.object.get("dtype").?.string, "BF16")) {
+                const values: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
+                const groups = values.len / VOCAB;
+                for (values, 0..) |*v, i| {
+                    if (!isLive(i / groups)) v.* = qs.f32ToBf16(qs.bf16ToF32(v.*) * 1e-4);
+                }
+            } else {
+                const values: []align(1) f32 = std.mem.bytesAsSlice(f32, bytes);
+                for (values, 0..) |*v, i| {
+                    if (!isLive(i % VOCAB)) v.* *= 1e-4;
+                }
+            }
+            self.changes[self.n] = .{ .at = at, .bytes = first };
+            self.n += 1;
+            try self.file.writePositionalAll(io, bytes, at);
+        }
+        try testing.expect(self.n > 0);
+        return self;
+    }
+
+    fn isLive(token: usize) bool {
+        return token % (VOCAB / LIVE) == 7;
+    }
+
+    fn undo(self: *FewTokens) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        for (self.changes[0..self.n]) |c| self.file.writePositionalAll(io, c.bytes, c.at) catch @panic("the pack is not restored");
+        self.file.close(io);
+    }
+};
+
+test "#80: turns resume after rounds that accepted drafts" {
+    Clock.start(@src());
+    defer Clock.stop();
+    fixLadder();
+    defer _ = unsetenv(LADDER);
+    // Large draft trees: the selector otherwise stops early, because no draft of a random model looks good.
+    const min_w = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
+    _ = setenv(min_w, "8", 1);
+    defer _ = unsetenv(min_w);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (FULL) |pack| {
+        var few = try FewTokens.make(arena.allocator(), pack);
+        defer few.undo();
+        for ([_]u32{ 512, 18432 }) |chunk| try withPackContext(pack, try Reads.options(arena.allocator(), pack, chunk, true), 2 * CONTEXT, struct {
+            fn run(a: std.mem.Allocator, model: *Model) !void {
+                const chunk_now = qwen4.vtable.executorForTest(abi.modelForTest(model.handle).?).prefill_chunk;
+                const cold_hint: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+                const long: Model.RunOptions = .{ .max_tokens = 96 };
+                // Three turns, each with a long answer. With chunks of 512 turn 2 starts at the start of a step and turn 3
+                // inside one, with the large chunk both start inside the only step of the turn before.
+                const history: [2]u32 = if (chunk_now == 512) .{ 1100, 1700 } else .{ 2500, 5000 };
+                const kept: [2]u32 = if (chunk_now == 512) .{ 1024, 1600 } else .{ 2432, 4928 };
+                const all = try Reads.text(a, history[1] + 100);
+                const turn1 = try a.dupe(u32, all[0 .. history[0] + 3]);
+                for (turn1[history[0]..]) |*t| t.* ^= 1;
+                const turn2 = try a.dupe(u32, all[0 .. history[1] + 3]);
+                for (turn2[history[1]..]) |*t| t.* ^= 1;
+                var states: [2]DrafterState = @splat(.{ .a = a });
+                const first = try model.run(turn1, .{ .cold = true, .history_len = history[0] }, long);
+                var copies: [2]DrafterState = @splat(.{ .a = a });
+                states[0].copy = &copies[0];
+                const second = try model.run(turn2, .{ .history_len = history[1] }, .{ .max_tokens = 96, .state = &states[0] });
+                if (states[0].failed) |err| return err;
+                // The answer, with its accepted and rejected drafts, changes nothing that belongs to the copy.
+                try copies[1].readCopy(abi.modelForTest(model.handle).?);
+                try testing.expectEqual(kept[1], copies[0].kv_pos);
+                try testing.expectEqual(copies[0].cursor, copies[1].cursor);
+                try testing.expectEqual(copies[0].parts.items.len, copies[1].parts.items.len);
+                var copied_bytes: usize = 0;
+                for (copies[0].parts.items, copies[1].parts.items) |x, y| {
+                    errdefer std.debug.print("[#80 accepted] {s} changed after the prompt\n", .{x.name});
+                    try testing.expect(std.mem.eql(u8, x.bytes, y.bytes));
+                    copied_bytes += x.bytes.len;
+                }
+                std.debug.print("[#80 accepted] {s} chunk {d}: the copy at {d}, {d} parts, {d} bytes, is the same after the answer\n", .{ @tagName(model.pack), chunk_now, kept[1], copies[0].parts.items.len, copied_bytes });
+                var after: [4]DrafterState = @splat(.{ .a = a });
+                const third = try model.run(all, .{ .history_len = history[1] }, .{ .max_tokens = 96, .state = &after[0] });
+                const cold2 = try model.run(turn2, cold_hint, .{ .max_tokens = 96, .state = &states[1] });
+                const plain2 = try model.run(turn2, cold_hint, .{ .max_tokens = 96, .no_drafts = true });
+                for (&states) |*s| if (s.failed) |err| return err;
+                std.debug.print("[#80 accepted] {s}: turn 1 {d} of {d}, turn 2 {d} of {d} (cold {d} of {d}), turn 3 {d} of {d}\n", .{
+                    @tagName(model.pack), first.accepted, first.drafted, second.accepted, second.drafted, cold2.accepted, cold2.drafted, third.accepted, third.drafted,
+                });
+                // Turn 3 is read in other steps than a cold run, and a random model can then pick another token. So it is
+                // compared with the same chat without drafts before it: accepted drafts must leave no trace.
+                _ = try model.run(turn1, .{ .cold = true, .history_len = history[0] }, .{ .max_tokens = 96, .no_drafts = true });
+                const quiet2 = try model.run(turn2, .{ .history_len = history[1] }, .{ .max_tokens = 96, .no_drafts = true });
+                const quiet3 = try model.run(all, .{ .history_len = history[1] }, .{ .max_tokens = 96, .state = &after[1] });
+                try testing.expectEqual(kept, [_]u32{ quiet2.cached, quiet3.cached });
+                // And with a run without a copy that has steps that end where turns 2 and 3 start.
+                try Reads.readCut(abi.modelForTest(model.handle).?, all, &kept, false, &after[2]);
+                try Reads.readCut(abi.modelForTest(model.handle).?, all, &.{}, false, &after[3]);
+                for (&after) |*s| if (s.failed) |err| return err;
+                for (after[0].parts.items, after[1].parts.items) |x, y| {
+                    if (x.drafter or std.mem.eql(u8, x.bytes, y.bytes)) continue;
+                    std.debug.print("[#80 accepted] {s} differs after accepted drafts\n", .{x.name});
+                    return error.TestUnexpectedResult;
+                }
+                const to_cut = try after[0].differences(&after[2]);
+                const to_cold = try after[0].differences(&after[3]);
+                const cut_to_cold = try after[2].differences(&after[3]);
+                std.debug.print("[#80 accepted] {s} chunk {d}, turn 3: {d} model parts differ from a cut run, {s} {d:.6}, against a cold run {s} {d:.6}, cut against cold {s} {d:.6}\n", .{
+                    @tagName(model.pack), chunk_now, to_cut.model, to_cut.model_worst, to_cut.model_error, to_cold.model_worst, to_cold.model_error, cut_to_cold.model_worst, cut_to_cold.model_error,
+                });
+                // The low bits of a row depend on the length of the step that read it, also without a copy. For
+                // the lengths of the large chunk (copies at 2432 and 4928) turn 3 was measured to have every bit of the run
+                // without a copy, also in the logits. Other lengths can differ: this is no rule for them.
+                if (chunk_now > 512) try testing.expectEqual(@as(usize, 0), to_cut.model);
+                try testing.expect(to_cold.model_error <= 2 * cut_to_cold.model_error);
+                try testing.expectEqualSlices(u32, &quiet3.tokens, &third.tokens);
+                for ([_]Answer{ first, second, third }) |answer| try testing.expect(answer.accepted > 0);
+                try testing.expectEqual(kept, [_]u32{ second.cached, third.cached });
+                try testing.expectEqualSlices(u32, &quiet2.tokens, &second.tokens);
+                try testing.expectEqualSlices(u32, &plain2.tokens, &cold2.tokens);
+                // Turn 2 starts at the start of a step only with chunks of 512, and has the bits of a cold run there.
+                if (chunk_now == 512) {
+                    const d = try states[0].differences(&states[1]);
+                    try testing.expectEqual(@as(usize, 0), d.model + d.drafter);
+                    try testing.expectEqual([_]u64{ cold2.drafted, cold2.accepted }, [_]u64{ second.drafted, second.accepted });
+                    try testing.expectEqualSlices(u32, &plain2.tokens, &second.tokens);
+                }
+            }
+        }.run);
+    }
 }
 
 test "#80: nothing is reused when the prompt or the hint does not allow it" {

@@ -526,8 +526,8 @@ pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat) ResolveError!Ac
 pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     return switch (pack) {
         .hint8 => switch (requested) {
-            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, hint4l, or hint8-e4-p4, or route=auto)",
-            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8, hint4l, or hint8-e4-p4)",
+            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
@@ -661,8 +661,8 @@ test "route: mismatchReason names the route, the pack and what to use for every 
     const testing = std.testing;
     const Case = struct { requested: RequestedRoute, pack: PackFormat, reason: []const u8 };
     const cases = [_]Case{
-        .{ .requested = .oq4e, .pack = .hint8, .reason = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, hint4l, or hint8-e4-p4, or route=auto)" },
-        .{ .requested = .rdna_gguf, .pack = .hint8, .reason = "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8, hint4l, or hint8-e4-p4)" },
+        .{ .requested = .oq4e, .pack = .hint8, .reason = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)" },
+        .{ .requested = .rdna_gguf, .pack = .hint8, .reason = "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)" },
         .{ .requested = .hint8, .pack = .oq4e, .reason = "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)" },
         .{ .requested = .rdna_gguf, .pack = .oq4e, .reason = "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)" },
         .{ .requested = .hint8, .pack = .rdna_gguf, .reason = "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8, HINT4L, or HINT4v2 pack)" },
