@@ -3681,6 +3681,13 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
     try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[1]);
 
+    const dw_opt = schema.find("drafter_window") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.integer, dw_opt.kind);
+    try std.testing.expectEqualStrings("0", dw_opt.default_json);
+    try std.testing.expectEqual(@as(?i64, 0), dw_opt.min_int);
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(u32)), dw_opt.max_int);
+    try std.testing.expectEqual(@as(usize, 0), dw_opt.applies_to.len);
+
     const dump_opt = schema.find("prompt_logits_dump") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
     try std.testing.expectEqualStrings("\"\"", dump_opt.default_json);
@@ -3709,7 +3716,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(@as(usize, 3), dp_opt.choices.len);
 
     // 3. Host-side validateOptionsJson agrees with direct open() refusal on unknown key, wrong type, invalid choice.
-    try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"prompt_logits_dump\":\"/tmp/kld.bin\",\"copy_trace\":true}", &diag);
+    try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"drafter_window\":512,\"prompt_logits_dump\":\"/tmp/kld.bin\",\"copy_trace\":true}", &diag);
     try std.testing.expectError(error.InvalidOptions, os.validateOptionsJson(alloc, &schema, "{\"bad_flag\":1}", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "bad_flag") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_chunk") != null);
@@ -3735,6 +3742,8 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
         .{ .json = "{\"ple_mode\":\"mmap\"}", .expect_key = "ple_mode", .expect_allowed = "resident" },
         .{ .json = "{\"ple_cache_mb\":-1}", .expect_key = "ple_cache_mb", .expect_allowed = "at least 0" },
         .{ .json = "{\"draft_model\":123}", .expect_key = "draft_model", .expect_allowed = "path string" },
+        .{ .json = "{\"drafter_window\":-1}", .expect_key = "drafter_window", .expect_allowed = "at least 0" },
+        .{ .json = "{\"drafter_window\":\"512\"}", .expect_key = "drafter_window", .expect_allowed = "at least 0" },
         .{ .json = "{\"prompt_logits_dump\":\"\"}", .expect_key = "prompt_logits_dump", .expect_allowed = "non-empty" },
         .{ .json = "{\"copy_trace\":\"true\"}", .expect_key = "copy_trace", .expect_allowed = "true or false" },
         .{ .json = "{\"prefill_chunk\":[[1]]}", .expect_key = "prefill_chunk", .expect_allowed = "at least 0" },

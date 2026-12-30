@@ -260,6 +260,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidPleCacheMbValue => withDetail(.unsupported, "invalid options_json value for 'ple_cache_mb'", detail),
         error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
+        error.InvalidDrafterWindowValue => withDetail(.unsupported, "invalid options_json value for 'drafter_window'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
@@ -479,7 +480,9 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, opts.prefill_chunk, conc, opts.draft_model, o.memory_budget) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model) catch |err| {
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model, opts.drafter_window) catch |err| {
+                const detail = rdna_exec.lastRefusal();
+                if (detail.len > 0) refusal.setFmt("{s}", .{detail});
                 return verdictFromRdnaError(err, &refusal);
             };
             return Verdict.ok;
@@ -504,7 +507,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
         // and the prefill chunk here, as in `open`; it does not refuse the plan.
         const auto_limit: ple_storage.MemoryLimit = .of(o.memory_budget, device_limit);
-        var plan = metal_exec.MetalExecutor.planOpenWithOptions(
+        var plan = metal_exec.MetalExecutor.planOpenWithDrafterWindow(
             alloc,
             model_dir,
             cfg,
@@ -522,6 +525,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             dev_profile,
             true, // openDefaultDevice refuses a GPU without neural accelerators
             opts.draft_model,
+            opts.drafter_window,
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -826,7 +830,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 return error.ModelHasNoWeights;
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
-            const gpu = metal_exec.MetalExecutor.initWithOptions(
+            const gpu = metal_exec.MetalExecutor.initWithDrafterWindow(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
@@ -842,6 +846,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 ple_mut,
                 e.suppress_mask,
                 e.draft_model,
+                e.drafter_window,
                 self.refusal,
             ) catch |err| switch (err) {
                 error.HostTestWithoutGpu => return null,
@@ -912,7 +917,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             return err;
         };
         handle.engine.prefill_chunk = rdna_chunk;
-        handle.rdna_gpu = rdna_exec.RdnaExecutor.init(
+        handle.rdna_gpu = rdna_exec.RdnaExecutor.initWithDrafterWindow(
             alloc,
             o.model_dir.slice(),
             handle.engine.cfg,
@@ -923,6 +928,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             @intCast(handle.engine.slots.len),
             o.memory_budget,
             handle.engine.draft_model,
+            handle.engine.drafter_window,
             handle.engine.suppress_mask,
         ) catch |err| switch (err) {
             error.RdnaHsaUnavailable => null,
@@ -936,8 +942,9 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
                 std.log.err("{s}", .{msg});
-                const rdna_refusal: model_weights.Refusal = .{};
-                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded)
+                var rdna_refusal: model_weights.Refusal = .{};
+                if (detail.len > 0) rdna_refusal.setFmt("{s}", .{detail});
+                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded and err != error.InvalidDrafterWindowValue)
                     Verdict.named(.failed, detail)
                 else
                     verdictFromRdnaError(err, &rdna_refusal);

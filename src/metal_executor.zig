@@ -1123,6 +1123,7 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     UnsupportedMacos,
     HostTestWithoutGpu,
     InvalidSlot,
+    InvalidDrafterWindowValue,
     InvalidTokenSpan,
     InvalidTokenCount,
     BatchTooLarge,
@@ -2594,8 +2595,55 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
+        return planOpenWithDrafterWindow(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            device_memory_limit_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            null,
+            refusal_out,
+        );
+    }
+
+    /// `planOpenWithOptions` with an optional `drafter_window` cap (`null` or `0` = drafter config's
+    /// `sliding_window`, non-zero = `@min(drafter_window, config.sliding_window)`). Shared single owner
+    /// for both `load_bytes` and `open`.
+    pub fn planOpenWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
-        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, refusal_out };
+        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, drafter_window, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
         const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
@@ -2647,6 +2695,7 @@ pub const MetalExecutor = struct {
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
         draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         // First of all: the code below multiplies and divides by these values.
@@ -2886,6 +2935,16 @@ pub const MetalExecutor = struct {
                         return refuseDraftModel(refusal_out, df2_dir, err);
                     df2_plan_opt = planned.plan;
                     df2_index_opt = planned.index;
+                    const min_win = @max(df2_plan_opt.?.config.block_size, 1);
+                    df2_plan_opt.?.config.sliding_window = route.resolveDrafterWindowChecked(
+                        drafter_window,
+                        df2_plan_opt.?.config.sliding_window,
+                        min_win,
+                    ) catch {
+                        var mbuf: [192]u8 = undefined;
+                        model_weights.Refusal.setOpt(refusal_out, "{s}", .{route.formatDrafterWindowTooSmall(&mbuf, drafter_window.?, min_win)});
+                        return error.InvalidDrafterWindowValue;
+                    };
                 }
             } else |err| switch (err) {
                 error.NotFound => {
@@ -3152,11 +3211,51 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
+        return initWithDrafterWindow(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram_mut,
+            suppress_mask_host,
+            draft_model_path,
+            null,
+            refusal_out,
+        );
+    }
+
+    pub fn initWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
+        suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!MetalExecutor {
         var ctx = try gpu_device.openMetalContext(allocator, refusal_out);
         errdefer ctx.deinit();
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
-        var open_plan = try planOpenWithOptions(
+        var open_plan = try planOpenWithDrafterWindow(
             allocator,
             model_dir,
             cfg,
@@ -3174,6 +3273,7 @@ pub const MetalExecutor = struct {
             .fromDevice(&ctx.dev),
             ctx.dev.info.supportsNax(),
             draft_model_path,
+            drafter_window,
             refusal_out,
         );
         defer open_plan.deinit();

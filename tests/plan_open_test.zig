@@ -5227,3 +5227,229 @@ test "planOpen (#383): explicit prefill_chunk wins over auto default, and load_b
         try testing.expectEqual(tc.want_chunk_req, eng.prefill_chunk_requested);
     }
 }
+
+test "planOpen (drafter_window): smaller window shrinks load_bytes and ring, larger caps at 2048, default/0 preserves 2048" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var root_tmp = testing.tmpDir(.{});
+    defer root_tmp.cleanup();
+    const root_dir = try root_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    try root_tmp.dir.createDirPath(io, "model-hint8");
+    var m_h8_dir = try root_tmp.dir.openDir(io, "model-hint8", .{});
+    defer m_h8_dir.close(io);
+    const h8_cfg_json = try writeVerifyReadyHint4lHeaderDir(a, m_h8_dir, io);
+    const h8_model_dir = try std.fs.path.join(a, &.{ root_dir, "model-hint8" });
+    const h8_cfg = try qwen4.config.parseConfigJson(a, h8_cfg_json);
+
+    try root_tmp.dir.createDirPath(io, "sib-df2");
+    var sib_df2_dir = try root_tmp.dir.openDir(io, "sib-df2", .{});
+    defer sib_df2_dir.close(io);
+    try writeDFlash2HeaderDir(a, sib_df2_dir, io, 2048, 2, null);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    // 1. Default (null) preserves today's Mac DFlash2 window (2048) and matches vtable.load_bytes.
+    var plan_def = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        null,
+        null,
+    );
+    defer plan_def.deinit();
+    try testing.expectEqual(@as(u32, 2048), plan_def.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 2048), plan_def.state_spec.df2_ring_cap);
+    try testing.expectEqual(@as(u32, 2048), plan_def.state_spec.df2_sliding_window);
+
+    const base_open: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(h8_model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(h8_cfg_json),
+        .context = 8192,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\"}"),
+        .host = &host,
+    };
+    var lb_def: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&base_open, &lb_def).isOk());
+    try testing.expectEqual(plan_def.memory.loadBytes(), lb_def);
+
+    // 2. Explicit drafter_window=0 produces the exact same 2048 ring and load_bytes as omitted.
+    var o_zero = base_open;
+    o_zero.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":0}");
+    var lb_zero: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_zero, &lb_zero).isOk());
+    try testing.expectEqual(lb_def, lb_zero);
+
+    // 3. Smaller cap (drafter_window=512) shrinks both the ring and load_bytes, and load_bytes == planOpen.
+    var plan_512 = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        512,
+        null,
+    );
+    defer plan_512.deinit();
+    try testing.expectEqual(@as(u32, 512), plan_512.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 512), plan_512.state_spec.df2_ring_cap);
+    try testing.expectEqual(@as(u32, 512), plan_512.state_spec.df2_sliding_window);
+    try testing.expect(plan_512.memory.bytes(.slot_state) < plan_def.memory.bytes(.slot_state));
+    try testing.expect(plan_512.memory.loadBytes() < plan_def.memory.loadBytes());
+
+    var o_512 = base_open;
+    o_512.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":512}");
+    var lb_512: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_512, &lb_512).isOk());
+    try testing.expectEqual(plan_512.memory.loadBytes(), lb_512);
+    try testing.expect(lb_512 < lb_def);
+
+    // 4. Larger value (drafter_window=4096) caps at the drafter config's sliding_window (2048).
+    var plan_4096 = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        4096,
+        null,
+    );
+    defer plan_4096.deinit();
+    try testing.expectEqual(@as(u32, 2048), plan_4096.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 2048), plan_4096.state_spec.df2_ring_cap);
+    try testing.expectEqual(plan_def.memory.loadBytes(), plan_4096.memory.loadBytes());
+
+    var o_4096 = base_open;
+    o_4096.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":4096}");
+    var lb_4096: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_4096, &lb_4096).isOk());
+    try testing.expectEqual(lb_def, lb_4096);
+
+    // 5. Lower bound (N1): values 1..(block_size - 1) are refused naming drafter_window, value, and minimum (8).
+    for ([_]struct { val: u32, json: []const u8, val_str: []const u8 }{
+        .{ .val = 1, .json = "{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":1}", .val_str = "1" },
+        .{ .val = 7, .json = "{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":7}", .val_str = "7" },
+    }) |bad| {
+        var ref_bad: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.InvalidDrafterWindowValue,
+            exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+                testing.allocator,
+                h8_model_dir,
+                h8_cfg,
+                .hint8,
+                .auto,
+                null,
+                8192,
+                512,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                "../sib-df2",
+                bad.val,
+                &ref_bad,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), "drafter_window") != null);
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), bad.val_str) != null);
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), "8") != null);
+
+        var o_bad = base_open;
+        o_bad.options_json = vt_mod.Str.of(bad.json);
+        var lb_bad: u64 = 0;
+        const v_bad = vt.load_bytes.?(&o_bad, &lb_bad);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v_bad.code);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), "drafter_window") != null);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), bad.val_str) != null);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), "8") != null);
+    }
+
+    // 6. Exact lower limit (drafter_window == block_size == 8) is accepted and shrinks further.
+    var plan_8 = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        8,
+        null,
+    );
+    defer plan_8.deinit();
+    try testing.expectEqual(@as(u32, 8), plan_8.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 8), plan_8.state_spec.df2_ring_cap);
+    try testing.expect(plan_8.memory.loadBytes() < plan_512.memory.loadBytes());
+
+    var o_8 = base_open;
+    o_8.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":8}");
+    var lb_8: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_8, &lb_8).isOk());
+    try testing.expectEqual(plan_8.memory.loadBytes(), lb_8);
+}
