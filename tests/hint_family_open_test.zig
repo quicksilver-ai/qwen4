@@ -57,9 +57,12 @@ const Format = enum {
     }
 };
 
-/// What the engine serves today. A new width changes this line together with its kernels.
+/// What the engine serves today. The widths of the experts come from the kernels in turbonax. A packed trunk changes
+/// this line together with its kernels.
 fn served(trunk: Format, expert: Format) bool {
-    return trunk == .hint8 and (expert == .hint8 or expert == .hint4l or expert == .hint4);
+    if (trunk != .hint8) return false;
+    const bits = expert.bits() orelse return true;
+    return qwen4.model_weights.servesHintV2Experts(qwen4.config.Hint8ExpertFormat.hintV2OfBits(bits).?);
 }
 
 fn quantSection(a: std.mem.Allocator, trunk: []const u8, expert: []const u8) ![]const u8 {
@@ -517,6 +520,51 @@ test "HINT family: HINT8-E5-P4 and HINT8-E6-P4 open, or are refused by the name 
 
 test "HINT family: HINT6-E4-P4, HINT5-E3-P4 and HINT4-E2-P4 open, or are refused by the name of a format" {
     try checkPublished(&.{ .{ .hint6, .hint4 }, .{ .hint5, .hint3 }, .{ .hint4, .hint2 } });
+}
+
+test "HINT family: the width of the experts changes the memory of the weights, and nothing else" {
+    // Prompt steps at the borders of the expert kernels. The unpacked experts are INT8 for every width.
+    const ROWS = [_]u32{ 1, 16, 17, 511, 512, 63488 };
+    var first: ?struct { stored: u64, planned: [ROWS.len]u64, others: [ROWS.len]u64 } = null;
+    for (Format.EXPERTS_OF_A_PACK) |expert| {
+        if (expert.bits() == null or !served(.hint8, expert)) continue;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const pack: Pack = try .init(a, .hint8, expert, try quantSection(a, Format.hint8.name(), expert.name()));
+        try pack.write(a, io, tmp.dir);
+        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
+        var stored: u64 = 0;
+        for (pack.entries) |e| stored += hint_layout.byteLen(e);
+        var planned: [ROWS.len]u64 = undefined;
+        var others: [ROWS.len]u64 = undefined;
+        for (ROWS, &planned, &others) |rows, *w, *o| {
+            errdefer std.debug.print("{s}, {d} rows\n", .{ expert.name(), rows });
+            var refusal: qwen4.model_weights.Refusal = .{};
+            errdefer std.debug.print("refused: {s}\n", .{refusal.slice()});
+            var plan = try qwen4.metal_executor.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 65536, rows, 1, 0, null, null, true, null, &refusal);
+            defer plan.deinit();
+            w.* = plan.memory.bytes(.weights);
+            o.* = plan.memory.loadBytes() - w.*;
+        }
+        std.debug.print("[HINT family] {s}: {d} bytes of weights, {any} beside them\n", .{ expert.name(), planned[0], others });
+        const f = first orelse {
+            first = .{ .stored = stored, .planned = planned, .others = others };
+            continue;
+        };
+        try testing.expectEqual(f.others, others);
+        // Up to the padding of the tensors and the page.
+        for (planned, f.planned) |now, before| {
+            const by_plan = @as(i64, @intCast(now)) - @as(i64, @intCast(before));
+            const by_files = @as(i64, @intCast(stored)) - @as(i64, @intCast(f.stored));
+            try testing.expect(@abs(by_plan - by_files) <= 64 * 1024);
+        }
+    }
+    try testing.expect(first != null);
 }
 
 test "HINT family: config.json and the weights must name the same format" {

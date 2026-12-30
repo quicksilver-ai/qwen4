@@ -1229,9 +1229,40 @@ fn sameDims(t: qs.Tensor, want: []const u32) bool {
     return true;
 }
 
-/// The widths of HINT v2 whose expert kernels this build serves, from the first token to the longest prompt.
+/// What turbonax says about the experts of `format`. Null: it has no kernels for them.
+pub fn hintKernelFacts(format: config.Hint8ExpertFormat) ?@TypeOf(turbonax_nax_int8.HintPromptFormat.facts(.hint4l)) {
+    for (std.enums.values(turbonax_nax_int8.HintPromptFormat)) |f| {
+        const facts = f.facts();
+        if (std.mem.eql(u8, facts.format_name, format.jsonName())) return facts;
+    }
+    return null;
+}
+
+/// The widths of HINT v2 whose expert kernels turbonax serves, from the first token to the longest prompt.
 pub fn servesHintV2Experts(format: config.Hint8ExpertFormat) bool {
-    return format == .hint4v2_s16d16;
+    const facts = hintKernelFacts(format) orelse return false;
+    return facts.served_expert_decode and facts.served_expert_prompt;
+}
+
+test "model_weights (#349): config.json and the kernels mean the same by a HINT v2 format" {
+    const testing = std.testing;
+    var compared: usize = 0;
+    for (std.enums.values(config.Hint8ExpertFormat)) |format| {
+        const ours = format.hintV2() orelse continue;
+        const kernels = hintKernelFacts(format) orelse {
+            try testing.expect(!servesHintV2Experts(format));
+            continue;
+        };
+        compared += 1;
+        errdefer std.debug.print("{s} differs from turbonax\n", .{format.jsonName()});
+        try testing.expectEqual(ours.bits, kernels.bits);
+        try testing.expectEqual(ours.selector_bytes, kernels.m_bytes_per_256);
+        try testing.expectEqual(@as(u32, 32) * ours.bits, kernels.block_bytes);
+        try testing.expectEqualStrings(ours.table, kernels.table_name);
+        try testing.expectEqualStrings(ours.expert_layout, kernels.layout_name);
+    }
+    try testing.expect(compared >= 3);
+    try testing.expect(servesHintV2Experts(.hint4v2_s16d16));
 }
 
 /// The HINT v2 format whose codes give `row_bytes` for a row of `k` weights.
