@@ -23,6 +23,10 @@ pub const PackKind = enum {
     hint4l,
     /// Hadamard-rotated INT8 trunk + HINT4v2 s16d16 (4.625 bpw, u8 mscales) routed experts.
     hint4v2_s16d16,
+    /// Hadamard-rotated INT8 trunk + HINT5v2 s16d16 (5.625 bpw, b256-plane) routed experts.
+    hint5v2_s16d16,
+    /// Hadamard-rotated INT8 trunk + HINT6v2 s16d16 (6.625 bpw, b256-plane) routed experts.
+    hint6v2_s16d16,
     /// MLX affine BF16/Q8-G64/Q4-G64/Q6-G64 non-INT8 pack.
     oq4e,
     /// AMD RDNA GGUF pack (`routes/rdna`).
@@ -33,6 +37,8 @@ pub const PackKind = enum {
             .hint8 => "hint8",
             .hint4l => "hint4l",
             .hint4v2_s16d16 => "hint4v2_s16d16",
+            .hint5v2_s16d16 => "hint5v2_s16d16",
+            .hint6v2_s16d16 => "hint6v2_s16d16",
             .oq4e => "oq4e",
             .rdna_gguf => "rdna_gguf",
         };
@@ -40,7 +46,7 @@ pub const PackKind = enum {
 
     pub fn isHintFamily(self: PackKind) bool {
         return switch (self) {
-            .hint8, .hint4l, .hint4v2_s16d16 => true,
+            .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => true,
             .oq4e, .rdna_gguf => false,
         };
     }
@@ -92,6 +98,10 @@ pub const MoeKind = enum {
     hint4l_g16,
     /// HINT4v2 s16d16 routed experts (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`, u8 mscales).
     hint4v2_s16d16,
+    /// HINT5v2 s16d16 routed experts (`halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs`, b256-plane).
+    hint5v2_s16d16,
+    /// HINT6v2 s16d16 routed experts (`halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs`, b256-plane).
+    hint6v2_s16d16,
     /// HINT8-B256 routed experts (Form 2 `moe_unified` 1..4, `hint8_small_m` 5..16, `coop_b256`).
     hint8_i8,
     /// oQ4e MLX affine Q4-G64 routed experts (Form 1 `moe_unified` 1..16, `moe_prefill_dispatch` compact > 16).
@@ -157,14 +167,18 @@ pub const DecoderProfile = struct {
         return switch (active_route) {
             .hint8 => blk: {
                 const pk: PackKind = switch (cfg.hint8.expert_format) {
-                    // The loader refuses every other width of HINT v2 until its kernels are served.
-                    .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => .hint4v2_s16d16,
+                    // Unserved HINT2/HINT3 widths are refused at open by the loader until their kernels land.
+                    .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16 => .hint4v2_s16d16,
+                    .hint5v2_s16d16 => .hint5v2_s16d16,
+                    .hint6v2_s16d16 => .hint6v2_s16d16,
                     .hint4l_g16 => .hint4l,
                     .hint8 => .hint8,
                     .unspecified => if (cfg.hint8.is_hint4l_experts) .hint4l else .hint8,
                 };
                 const mk: MoeKind = switch (pk) {
                     .hint4v2_s16d16 => .hint4v2_s16d16,
+                    .hint5v2_s16d16 => .hint5v2_s16d16,
+                    .hint6v2_s16d16 => .hint6v2_s16d16,
                     .hint4l => .hint4l_g16,
                     else => .hint8_i8,
                 };
@@ -225,9 +239,19 @@ pub const DecoderProfile = struct {
                     prof.pack = .hint4l;
                     prof.moe_kind = .hint4l_g16;
                 },
-                .hint_v2 => {
-                    prof.pack = .hint4v2_s16d16;
-                    prof.moe_kind = .hint4v2_s16d16;
+                .hint_v2 => |e| switch (e.format) {
+                    .hint5v2_s16d16 => {
+                        prof.pack = .hint5v2_s16d16;
+                        prof.moe_kind = .hint5v2_s16d16;
+                    },
+                    .hint6v2_s16d16 => {
+                        prof.pack = .hint6v2_s16d16;
+                        prof.moe_kind = .hint6v2_s16d16;
+                    },
+                    else => {
+                        prof.pack = .hint4v2_s16d16;
+                        prof.moe_kind = .hint4v2_s16d16;
+                    },
                 },
                 .hint8 => {
                     prof.pack = .hint8;
@@ -271,6 +295,8 @@ pub const DecoderProfile = struct {
             .hint8 => .hint8,
             .hint4l => .hint4l,
             .hint4v2_s16d16 => .hint4v2_s16d16,
+            .hint5v2_s16d16 => .hint5v2_s16d16,
+            .hint6v2_s16d16 => .hint6v2_s16d16,
             .oq4e => .oq4e,
             .rdna_gguf => null,
         };

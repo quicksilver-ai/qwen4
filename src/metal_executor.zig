@@ -115,8 +115,7 @@ pub fn warmModelFixedFcPipelines(
         unified_moe_shapes: std.ArrayListUnmanaged(UnifiedMoeKey) = .empty,
         gdn_bf16_shapes: std.ArrayListUnmanaged(GdnBf16Key) = .empty,
         has_any_hint8: bool = false,
-        has_hint4l_prompt: bool = false,
-        has_hint4v2_s16d16_prompt: bool = false,
+        hint_prompt_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
         has_gdn_d1d_joined: bool = false,
         has_gdn_norm_gate_rot: bool = false,
         has_hc_l2_u2v: bool = false,
@@ -314,12 +313,13 @@ pub fn warmModelFixedFcPipelines(
                 },
                 .hint4l => {
                     self.has_any_hint8 = true;
-                    self.has_hint4l_prompt = true;
+                    self.hint_prompt_seen.set(.hint4l, true);
                 },
                 .hint_v2 => |e| {
                     self.has_any_hint8 = true;
-                    // The loader refuses a width that has no kernels.
-                    if (e.format == .hint4v2_s16d16) self.has_hint4v2_s16d16_prompt = true;
+                    if (forward_dataflow.hintPromptFormatFor(e.format)) |pf| {
+                        self.hint_prompt_seen.set(pf, true);
+                    }
                 },
                 .bf16 => {},
             }
@@ -693,8 +693,11 @@ pub fn warmModelFixedFcPipelines(
     for (st.unified_moe_shapes.items) |um| {
         try pushTask(alloc, &tasks, .{ .moe_unified_pack = um });
     }
-    if (st.has_hint4l_prompt) try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = .hint4l });
-    if (st.has_hint4v2_s16d16_prompt) try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = .hint4v2_s16d16 });
+    for (std.enums.values(turbonax_nax_int8.HintPromptFormat)) |fmt| {
+        if (st.hint_prompt_seen.get(fmt)) {
+            try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = fmt });
+        }
+    }
 
     // Epic #208 Unified GDN (`GdnNormGateUnifiedCore` + `GdnStepSplit4Core` BF16).
     const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);

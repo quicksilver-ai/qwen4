@@ -4055,6 +4055,28 @@ pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config
 ///     (`H != 2048` / `E != 256` / `TOPK != 8`), returns `null` to preserve synthetic fallback tests.
 ///   - `.q4_g64` (`oQ4e`, `M = 1..16`): returns `.oq4e` when all unified preconditions hold,
 ///     or `null` on non-served synthetic shapes.
+/// Maps a `config.Hint8ExpertFormat` to the single-owner `turbonax_nax_int8.HintPromptFormat`
+/// when that width has kernels in the pinned `turbonax` package, or `null` for unserved widths.
+pub fn hintPromptFormatFor(ef: config.Hint8ExpertFormat) ?turbonax_nax_int8.HintPromptFormat {
+    return switch (ef) {
+        .hint4l_g16 => .hint4l,
+        .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
+        .hint6v2_s16d16 => .hint6v2_s16d16,
+        .hint2v2_s4d8, .hint3v2_s16d16, .hint8, .unspecified => null,
+    };
+}
+
+/// Maps a `turbonax_nax_int8.HintPromptFormat` to its matching `MoeUnifiedPack`.
+pub fn moeUnifiedPackFor(fmt: turbonax_nax_int8.HintPromptFormat) turbonax_nax_int8.MoeUnifiedPack {
+    return switch (fmt) {
+        .hint4l => .hint4l,
+        .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
+        .hint6v2_s16d16 => .hint6v2_s16d16,
+    };
+}
+
 /// Single-owner view over all packed HINT routed expert formats that have kernels (`.hint4l`,
 /// `.hint_v2`) shared by `M = 1..16` unified decode/verify, `M = 17..511` hybrid, and
 /// `M >= 512` inline Coop B256.
@@ -4086,18 +4108,22 @@ const Hint4ExpertViews = struct {
                 .prompt_fmt = .hint4l,
                 .is_v2 = false,
             },
-            .hint_v2 => |e| if (e.format != .hint4v2_s16d16) null else .{
-                .gu_w = e.gu_w,
-                .gu_m = e.gu_m,
-                .gu_s_enb = e.gu_s_enb,
-                .gu_w_i8 = null,
-                .dn_w = e.dn_w,
-                .dn_m = e.dn_m,
-                .dn_s_enb = e.dn_s_enb,
-                .dn_w_i8 = null,
-                .unified_pack = .hint4v2_s16d16,
-                .prompt_fmt = .hint4v2_s16d16,
-                .is_v2 = true,
+            .hint_v2 => |e| blk: {
+                const pf = hintPromptFormatFor(e.format) orelse break :blk null;
+                if (pf == .hint4l) break :blk null;
+                break :blk .{
+                    .gu_w = e.gu_w,
+                    .gu_m = e.gu_m,
+                    .gu_s_enb = e.gu_s_enb,
+                    .gu_w_i8 = null,
+                    .dn_w = e.dn_w,
+                    .dn_m = e.dn_m,
+                    .dn_s_enb = e.dn_s_enb,
+                    .dn_w_i8 = null,
+                    .unified_pack = moeUnifiedPackFor(pf),
+                    .prompt_fmt = pf,
+                    .is_v2 = true,
+                };
             },
             else => null,
         };
@@ -14867,9 +14893,29 @@ test "forward_dataflow: hint4UnpackCoschedBlocks pins every (window, format) bor
     for (windows) |win| {
         try testing.expectEqual(@as(u32, 40), hint4UnpackCoschedBlocks(win, .hint4l));
     }
-    try testing.expectEqual(@as(u32, 40), hint4UnpackCoschedBlocks(.win1_oproj_gu_half0, .hint4v2_s16d16));
-    try testing.expectEqual(@as(u32, 80), hint4UnpackCoschedBlocks(.win2_router_shared_gu_half1, .hint4v2_s16d16));
-    try testing.expectEqual(@as(u32, 20), hint4UnpackCoschedBlocks(.win3_s1_dn_full, .hint4v2_s16d16));
+    for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        try testing.expectEqual(@as(u32, 40), hint4UnpackCoschedBlocks(.win1_oproj_gu_half0, fmt));
+        try testing.expectEqual(@as(u32, 80), hint4UnpackCoschedBlocks(.win2_router_shared_gu_half1, fmt));
+        try testing.expectEqual(@as(u32, 20), hint4UnpackCoschedBlocks(.win3_s1_dn_full, fmt));
+    }
+}
+
+test "forward_dataflow (#349): HINT5v2/HINT6v2 single-owner route mapping and unserved HINT2/3 refusal" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, .hint4v2_s16d16), hintPromptFormatFor(.hint4v2_s16d16));
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, .hint5v2_s16d16), hintPromptFormatFor(.hint5v2_s16d16));
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, .hint6v2_s16d16), hintPromptFormatFor(.hint6v2_s16d16));
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, null), hintPromptFormatFor(.hint3v2_s16d16));
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, null), hintPromptFormatFor(.hint2v2_s4d8));
+
+    for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint5v2_s16d16, .hint6v2_s16d16 }) |pk| {
+        try testing.expectEqual(@as(u32, 16), MoeServingPolicy.maxUnifiedM(pk));
+        for (1..17) |m| {
+            const rows: u32 = @intCast(m);
+            try testing.expect(MoeServingPolicy.useUnifiedMoe(pk, rows));
+            try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(pk, rows));
+        }
+    }
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
