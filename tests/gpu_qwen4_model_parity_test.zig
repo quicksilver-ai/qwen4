@@ -11524,8 +11524,9 @@ fn checkSuppressWiring(tokenizer: []const u8, dir: []const u8) !void {
     defer tc_buf.deinit();
     try tc_buf.writer.writeAll("{\"eos_token\":\"<|stop|>\"");
     if (tiktoken) {
-        for (0..DEFINED_VOCAB) |rank| try tok_buf.writer.print("YQ== {d}\n", .{rank});
-        try tc_buf.writer.print(",\"added_tokens_decoder\":{{\"{d}\":{{\"content\":\"<|stop|>\",\"special\":true}},\"{d}\":{{\"content\":\"<|turn|>\",\"special\":true}}", .{ eos_id, tpl_id });
+        // Two bytes for each token, so that no token is there twice.
+        for (0..DEFINED_VOCAB) |rank| try tok_buf.writer.print("{b64} {d}\n", .{ &[_]u8{ @intCast(rank >> 8), @truncate(rank) }, rank });
+        try tc_buf.writer.print(",\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":{{\"{d}\":{{\"content\":\"<|stop|>\",\"special\":true}},\"{d}\":{{\"content\":\"<|turn|>\",\"special\":true}}", .{ eos_id, tpl_id });
     } else {
         try tok_buf.writer.print("{{\"model\":{{\"vocab\":{{\"base_0\":0,\"last_def\":{d}}}}},\"added_tokens\":[{{\"id\":{d},\"content\":\"<|stop|>\",\"special\":true}},{{\"id\":{d},\"content\":\"<|turn|>\",\"special\":true}}", .{ last, eos_id, tpl_id });
     }

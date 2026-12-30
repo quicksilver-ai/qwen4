@@ -12,20 +12,19 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const pack_fs = @import("pack_fs.zig");
+const tiktoken = @import("quickformats").tiktoken;
 
 pub const FlaggedSpecial = struct {
     id: u32,
     content: []const u8,
 };
 
-pub const SuppressMaskError = Allocator.Error || error{
+pub const SuppressMaskError = tiktoken.Error || error{
     TokenizerFileNotFound,
     TokenizerReadFailed,
     InvalidTokenizerJson,
     TokenizerConfigReadFailed,
     InvalidTokenizerConfigJson,
-    InvalidTiktokenModel,
-    TiktokenSpecialsMissing,
     ChatTemplateReadFailed,
     InvalidConfigJson,
 };
@@ -285,22 +284,11 @@ const Vocabulary = struct {
     }
 };
 
-/// The highest rank in a `tiktoken.model`: one line for each token, "<base64> <rank>". qsrv accepts only
-/// ranks that count up from 0, so the last line must have the number of lines minus one.
-fn tiktokenHighestRank(bytes: []const u8) error{InvalidTiktokenModel}!u32 {
-    const text = std.mem.trimEnd(u8, bytes, "\r\n");
-    const start = if (std.mem.lastIndexOfScalar(u8, text, '\n')) |i| i + 1 else 0;
-    const space = std.mem.lastIndexOfScalar(u8, text[start..], ' ') orelse return error.InvalidTiktokenModel;
-    const rank = std.fmt.parseInt(u32, text[start + space + 1 ..], 10) catch return error.InvalidTiktokenModel;
-    if (rank != std.mem.count(u8, text, "\n")) return error.InvalidTiktokenModel;
-    return rank;
-}
-
 /// Derives the model's load-time `[vocab_size]bool` suppression mask (zero hardcoded token IDs).
 ///
 /// The special tokens and the end of the vocabulary come from the files that qsrv reads:
 /// - `tokenizer.json`, if the folder has one;
-/// - else `tiktoken.model` with `added_tokens_decoder` of `tokenizer_config.json`;
+/// - else `tiktoken.model` with `added_tokens_decoder` of `tokenizer_config.json`, through the reader that qsrv uses;
 /// - with neither, the special tokens still come from `added_tokens_decoder`, if there is one. The end of the
 ///   vocabulary is then unknown: only `unpadded_vocab_size` of `config_json` can mask padding rows.
 ///
@@ -343,7 +331,7 @@ pub fn buildSuppressMaskFromModelDir(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TokenizerReadFailed,
     } else null;
-    const ranks_opt: ?[]u8 = if (tok_raw_opt != null) null else if (pack) |p| p.readOptional(arena, "tiktoken.model", 32 * 1024 * 1024) catch |err| switch (err) {
+    const ranks_opt: ?[]u8 = if (tok_raw_opt != null) null else if (pack) |p| p.readOptional(arena, "tiktoken.model", tiktoken.MAX_BYTES) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TokenizerReadFailed,
     } else null;
@@ -364,8 +352,13 @@ pub fn buildSuppressMaskFromModelDir(
         tokenizer_config = tc_parsed.value.object;
     }
 
-    if (tok_raw_opt) |tok_raw| {
-        const tok_parsed = std.json.parseFromSlice(std.json.Value, arena, tok_raw, .{}) catch |err| switch (err) {
+    var tiktoken_diag: tiktoken.Diag = .{};
+    const tok_text_opt: ?[]const u8 = if (ranks_opt) |ranks|
+        try tiktoken.tokenizerJsonAlloc(arena, ranks, tokenizer_config, &tiktoken_diag)
+    else
+        tok_raw_opt;
+    if (tok_text_opt) |tok_text| {
+        const tok_parsed = std.json.parseFromSlice(std.json.Value, arena, tok_text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidTokenizerJson,
         };
@@ -387,7 +380,7 @@ pub fn buildSuppressMaskFromModelDir(
             }
         }
         if (tok_root.get("added_tokens")) |atv| {
-            if (atv == .array) {
+            if (atv == .array and ranks_opt == null) {
                 for (atv.array.items) |item| {
                     if (item != .object) continue;
                     const id_v = item.object.get("id") orelse continue;
@@ -398,12 +391,12 @@ pub fn buildSuppressMaskFromModelDir(
                 }
             }
         }
-    } else {
-        if (tokenizer_config.get("added_tokens_decoder")) |decoder| {
-            try vocab.addDecoder(decoder);
-        } else if (ranks_opt != null) return error.TiktokenSpecialsMissing;
+    }
+    if (tok_raw_opt == null) {
+        // Stricter than the loop above: a token without its text stops the open.
+        if (tokenizer_config.get("added_tokens_decoder")) |decoder| try vocab.addDecoder(decoder);
         // The added tokens alone do not say where the vocabulary ends.
-        if (ranks_opt) |ranks| vocab.sawId(try tiktokenHighestRank(ranks)) else vocab.highest_id = null;
+        if (ranks_opt == null) vocab.highest_id = null;
     }
 
     var exempt_eos: std.ArrayListUnmanaged(u32) = .empty;
@@ -669,7 +662,7 @@ const TEST_TOKENIZER_JSON =
     \\{"id":10,"content":"<|fim_pad|>","special":false},{"id":11,"content":"<tts_pad>","special":true}]}
 ;
 const TEST_DECODER =
-    \\"added_tokens_decoder":{
+    \\"pretokenize_regex":"\\s+","added_tokens_decoder":{
     \\"4":{"content":"<|im_end|>","special":true},"5":{"content":"<|im_start|>","special":true},
     \\"6":{"content":"<|box_start|>","special":true},"7":{"content":"<|image_pad|>","special":true},
     \\"8":{"content":"<think>","special":true},"9":{"content":"<tool_call>","special":true},
@@ -768,23 +761,35 @@ test "suppress (#334): the tokens of every template that qsrv can take stay allo
     }
 }
 
-test "suppress (#334): a tiktoken.model whose vocabulary has no known end stops the open" {
+test "suppress (#334): a tiktoken.model that qsrv refuses stops the open" {
+    const testing = std.testing;
     const good = TestFile{ .name = "tokenizer_config.json", .data = "{" ++ TEST_DECODER ++ "}" };
-    for ([_][]const u8{ "", "\n", "YQ==", "YQ== 0\nYg== 2\n", "YQ== 1\nYg== 2\n", "YQ== 0\nYg== x\n", "YQ== 0\n\nYg== 1\n" }) |ranks| {
+    for ([_][]const u8{ "YQ==", "YQ== 0\nYg== 2\n", "YQ== 1\nYg== 2\n", "YQ== 0\nYg== x\n", "!!!! 0\n" }) |ranks| {
         errdefer std.debug.print("ranks: '{s}'\n", .{ranks});
-        try std.testing.expectError(error.InvalidTiktokenModel, testMask(&.{ .{ .name = "tiktoken.model", .data = ranks }, good }));
+        try testing.expectError(error.MalformedRanks, testMask(&.{ .{ .name = "tiktoken.model", .data = ranks }, good }));
     }
     const ranks = TestFile{ .name = "tiktoken.model", .data = TEST_RANKS };
-    try std.testing.expectError(error.TiktokenSpecialsMissing, testMask(&.{ranks}));
-    try std.testing.expectError(error.TiktokenSpecialsMissing, testMask(&.{ ranks, .{ .name = "tokenizer_config.json", .data = "{}" } }));
-    for ([_][]const u8{ "[]", "{\"x\":{\"content\":\"a\"}}", "{\"5\":\"a\"}", "{\"5\":{}}", "{\"5\":{\"content\":1}}" }) |decoder| {
-        errdefer std.debug.print("decoder: {s}\n", .{decoder});
-        const text = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"added_tokens_decoder\":", decoder, "}" });
-        defer std.testing.allocator.free(text);
-        try std.testing.expectError(error.InvalidTokenizerConfigJson, testMask(&.{ ranks, .{ .name = "tokenizer_config.json", .data = text } }));
+    try testing.expectError(error.MissingPretokenizeRegex, testMask(&.{ranks}));
+    for ([_]struct { config: []const u8, want: anyerror }{
+        .{ .config = "{}", .want = error.MissingPretokenizeRegex },
+        .{ .config = "{\"pretokenize_regex\":\"x\"}", .want = error.MissingAddedTokens },
+        .{ .config = "{\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":[]}", .want = error.MissingAddedTokens },
+        .{ .config = "{\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":{\"x\":{\"content\":\"a\"}}}", .want = error.InvalidAddedToken },
+        .{ .config = "{\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":{\"5\":\"a\"}}", .want = error.InvalidAddedToken },
+        .{ .config = "{\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":{\"5\":{}}}", .want = error.InvalidTokenizerConfigJson },
+        .{ .config = "{\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":{\"5\":{\"content\":1}}}", .want = error.InvalidTokenizerConfigJson },
+    }) |c| {
+        errdefer std.debug.print("config: {s}\n", .{c.config});
+        try testing.expectError(c.want, testMask(&.{ ranks, .{ .name = "tokenizer_config.json", .data = c.config } }));
     }
-    // Line ends of Windows and a missing last line end are not errors.
-    var built = (try testMask(&.{ .{ .name = "tiktoken.model", .data = "YQ== 0\r\nYg== 1\r\nYw== 2\r\nZA== 3" }, good })).?;
-    defer built.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 12), built.defined_vocab);
+}
+
+test "suppress (#334): empty lines and line ends of Windows in tiktoken.model do not move the end of the vocabulary" {
+    const good = TestFile{ .name = "tokenizer_config.json", .data = "{" ++ TEST_DECODER ++ "}" };
+    for ([_][]const u8{ "YQ== 0\r\nYg== 1\r\nYw== 2\r\nZA== 3", "YQ== 0\n\nYg== 1\nYw== 2\nZA== 3\n\n" }) |ranks| {
+        errdefer std.debug.print("ranks: '{s}'\n", .{ranks});
+        var built = (try testMask(&.{ .{ .name = "tiktoken.model", .data = ranks }, good })).?;
+        defer built.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 12), built.defined_vocab);
+    }
 }
