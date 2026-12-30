@@ -40,7 +40,7 @@ qpk init
 qpk add github:quicksilver-ai/qwen4@0.1.0
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver. The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` for your user. The last three commands make a project folder and add the engine to it. Write the version without a `v`: `@0.1.0` downloads the signed, ready-built release. `@v0.1.0` downloads the source, and `qpk install` then builds it with Zig.
+The first two commands install `qpk`, the package manager of Quicksilver. The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs the server command `qsrv` for your user. The last three commands make a project folder and add the engine to it. `@0.1.0` downloads the signed, ready-built release. To build from source instead, run `qpk lock --from-source` and then `qpk install` (requires Zig 0.17.1).
 
 `qsrv` finds the engine only in the project folder, so start it in `qwen4-serve`.
 
