@@ -41,7 +41,7 @@ const Allocator = std.mem.Allocator;
 
 pub const SourceKind = enum {
     gguf,
-    cuda_basalt,
+    cuda,
     safetensors_disk_config,
     host_config_json,
 };
@@ -435,7 +435,7 @@ fn loadFromBasaltPack(
 
     var cfg = config.Config{
         .model_type = "qwen4_moe",
-        .pack_format = .cuda_basalt,
+        .pack_format = .cuda,
         .vocab_size = cuda_plan.SUPPORTED_VOCAB_SIZE,
         .hidden_size = cuda_plan.SUPPORTED_HIDDEN_SIZE,
         .num_hidden_layers = @intCast(bp.experts.len),
@@ -462,7 +462,7 @@ fn loadFromBasaltPack(
     return .{
         .cfg = cfg,
         .ple_ngram = null,
-        .source = .cuda_basalt,
+        .source = .cuda,
         .raw_config_json = "",
         .owns_raw_config_json = false,
     };

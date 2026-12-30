@@ -13,6 +13,7 @@ const engine_abi = qe_abi.engine_abi;
 const ModelSlot = qe_abi.ModelSlot;
 const lifecycle = @import("qslifecycle");
 const route_mod = @import("route.zig");
+const routes_mod = @import("routes/root.zig");
 const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
@@ -215,6 +216,9 @@ pub const Qwen4EngineRuntime = struct {
     cond: std.Io.Condition = .init,
     queue: std.ArrayListUnmanaged(*QueuedReq) = .empty,
     running_req: ?*QueuedReq = null,
+    active_reqs: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]?*QueuedReq = @splat(null),
+    effective_max_concurrent: u32 = 1,
+    max_waiting_requests: usize = MAX_WAITING_REQUESTS,
     closing: bool = false,
     running_cnt: u32 = 0,
     decode_tps: f64 = 0.0,
@@ -328,6 +332,7 @@ pub const Qwen4EngineRuntime = struct {
         var minfo: vtable_mod.QsModelInfo = .{};
         const mh = vtable_mod.openForServe(o, &minfo, out_verdict) orelse return null;
         const effective_conc: u32 = @max(minfo.max_concurrent, 1);
+        const max_waiting: usize = @max(@as(usize, MAX_WAITING_REQUESTS), @as(usize, effective_conc) * 2);
 
         var parsed_opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch {
             vtable_mod.vtable.close.?(mh);
@@ -383,7 +388,7 @@ pub const Qwen4EngineRuntime = struct {
         const caps: Caps = .{
             .logprobs = true,
             .tool_gate = true,
-            .batches = false,
+            .batches = effective_conc > 1,
             .drafts = internal_max_draft > 0,
             .prefix_cache = minfo.hasPrefixCache(),
             .owns_tokenizer = minfo.ownsTokenizer(),
@@ -399,10 +404,12 @@ pub const Qwen4EngineRuntime = struct {
             .internal_max_copy_draft_tokens = internal_max_copy_draft,
             .host = o.host.*,
             .caps = caps,
+            .effective_max_concurrent = effective_conc,
+            .max_waiting_requests = max_waiting,
             .prompt_logits_dump_path = dump_path_opt,
             .copy_trace = copy_trace_enabled,
         };
-        rt.queue.ensureTotalCapacity(alloc, MAX_WAITING_REQUESTS) catch {
+        rt.queue.ensureTotalCapacity(alloc, max_waiting) catch {
             if (rt.prompt_logits_dump_path) |dp| alloc.free(dp);
             vtable_mod.vtable.close.?(mh);
             alloc.destroy(rt);
@@ -419,16 +426,18 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         var startup_bytes = minfo.startup;
-        if (effective_conc == 1 and requested_conc > 1) {
+        if (requested_conc > effective_conc) {
             var warn_buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
             const warn_msg = std.fmt.bufPrint(
                 &warn_buf,
-                "qwen4: requested max_concurrent={d}; this engine runs 1 request at a time and queues up to {d}",
-                .{ requested_conc, MAX_WAITING_REQUESTS },
+                "qwen4: requested max_concurrent={d}; this engine runs {d} request(s) at a time and queues up to {d}",
+                .{ requested_conc, effective_conc, max_waiting },
             ) catch "qwen4: this engine runs 1 request at a time and queues up to 16";
             const log_msg = LogMsg.from(1, warn_msg);
             o.host.log(o.host.ctx, &log_msg);
-            startup_bytes = formatSingleStreamStartup(std.mem.sliceTo(&minfo.startup, 0), requested_conc);
+            if (effective_conc == 1) {
+                startup_bytes = formatSingleStreamStartup(std.mem.sliceTo(&minfo.startup, 0), requested_conc);
+            }
         }
 
         out_info.* = .{
@@ -452,6 +461,11 @@ pub const Qwen4EngineRuntime = struct {
         if (self.running_req) |req| {
             if (req.id == id) return true;
         }
+        for (self.active_reqs) |opt| {
+            if (opt) |req| {
+                if (req.id == id) return true;
+            }
+        }
         for (self.queue.items) |req| {
             if (req.id == id) return true;
         }
@@ -464,6 +478,9 @@ pub const Qwen4EngineRuntime = struct {
         defer self.mu.unlock(io);
         self.closing = true;
         if (self.running_req) |req| req.cancelled.store(true, .release);
+        for (self.active_reqs) |opt| {
+            if (opt) |req| req.cancelled.store(true, .release);
+        }
         for (self.queue.items) |req| req.cancelled.store(true, .release);
         self.cond.broadcast(io);
     }
@@ -587,7 +604,7 @@ pub const Qwen4EngineRuntime = struct {
                 reject_v = Verdict.refuse(.busy, "engine is closing");
             } else if (self.hasActiveIdLocked(id)) {
                 reject_v = Verdict.refuse(.unsupported, "duplicate active request id");
-            } else if (self.queue.items.len >= MAX_WAITING_REQUESTS) {
+            } else if (self.queue.items.len >= self.max_waiting_requests) {
                 reject_v = Verdict.refuse(.busy, "the engine's queue is full");
             } else {
                 self.queue.append(self.allocator, req) catch {
@@ -608,6 +625,11 @@ pub const Qwen4EngineRuntime = struct {
         self.mu.lockUncancelable(io);
         if (self.running_req) |req| {
             if (req.id == id) req.cancelled.store(true, .release);
+        }
+        for (self.active_reqs) |opt| {
+            if (opt) |req| {
+                if (req.id == id) req.cancelled.store(true, .release);
+            }
         }
         for (self.queue.items, 0..) |req, idx| {
             if (req.id == id) {
@@ -1024,6 +1046,30 @@ pub const Qwen4EngineRuntime = struct {
             sampling.top_k < vocab_size and
             sampling.min_p < 1.0 and
             noSamplingPenalties(sampling);
+    }
+
+    /// True when a CUDA request can be sampled directly on GPU (`sampler_greedy_cluster`,
+    /// `sampler_sort` for `top_k <= 32`, or `sampler_one_block` for `top_k <= 64`) with zero
+    /// `[248320]` D2H logits copy.
+    fn canUseCudaGpuSampler(sampling: Sampling, logprobs: u32) bool {
+        if (logprobs != 0 or !noSamplingPenalties(sampling)) return false;
+        if (isGreedySampling(sampling)) return true;
+        return sampling.temperature > 0.0 and
+            sampling.top_k >= 1 and
+            sampling.top_k <= MAX_GPU_TOPK and
+            sampling.min_p < 1.0;
+    }
+
+    fn makeCudaSamplerSpec(sampling: Sampling, seed: u64) vtable_mod.CudaSamplerSpec {
+        const greedy = isGreedySampling(sampling);
+        return .{
+            .temperature = if (greedy) 0.0 else sampling.temperature,
+            .top_p = sampling.top_p,
+            .top_k = sampling.top_k,
+            .min_p = sampling.min_p,
+            .seed = seed,
+            .greedy = greedy,
+        };
     }
 
     /// Single-owner plain-decode GPU Top-K / argmax selector (`k_req in 1..64`):
@@ -1556,6 +1602,7 @@ pub const Qwen4EngineRuntime = struct {
         cur_root: u32,
         rem: u32,
         forced_tok: ?u32,
+        req_seed: u64,
         rng: *std.Random.DefaultPrng,
         stats: *Stats,
         kv_pos: *u32,
@@ -1575,11 +1622,15 @@ pub const Qwen4EngineRuntime = struct {
         var d_logits: ?[]const f32 = null;
         var best_val: [1]f32 = undefined;
         var best_id: [1]i32 = undefined;
+        var cuda_tok: u32 = 0;
+        const on_cuda_gpu = vtable_mod.usesCudaExecutor(self.model_handle) and canUseCudaGpuSampler(req.sampling, req.logprobs);
         // As in plain decode: for a greedy token the GPU picks it, and no logits come to the host.
-        const on_gpu = vtable_mod.supportsGpuTopK(self.model_handle) and
+        const on_gpu = !on_cuda_gpu and vtable_mod.supportsGpuTopK(self.model_handle) and
             gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size) == 1;
         const t_plain0 = nowNs();
-        const dv = if (on_gpu)
+        const dv = if (on_cuda_gpu)
+            vtable_mod.decodeStepCudaSampled(self.model_handle, slot, cur_root, makeCudaSamplerSpec(req.sampling, req_seed), &cuda_tok)
+        else if (on_gpu)
             vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, 1, &best_val, &best_id)
         else
             vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
@@ -1596,7 +1647,7 @@ pub const Qwen4EngineRuntime = struct {
             }
             return .{ .stopped = .cancelled };
         }
-        const t1: u32 = forced_tok orelse if (on_gpu) @intCast(best_id[0]) else self.sampleNextToken(d_logits, req.sampling, rng);
+        const t1: u32 = forced_tok orelse if (on_cuda_gpu) cuda_tok else if (on_gpu) @intCast(best_id[0]) else self.sampleNextToken(d_logits, req.sampling, rng);
         if (round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
@@ -1681,12 +1732,14 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
+        const is_cuda_exec = vtable_mod.usesCudaExecutor(self.model_handle);
+        const cuda_fast_sample = is_cuda_exec and canUseCudaGpuSampler(req.sampling, req.logprobs);
         const use_spec = !req.no_drafts and
             !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
             noSamplingPenalties(req.sampling) and
-            (req.sampling.temperature <= 0.0 or has_df2_tree) and
+            (req.sampling.temperature <= 0.0 or has_df2_tree or cuda_fast_sample) and
             req.logprobs == 0;
         const spec_drafter_kind = if (use_spec) (vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp) else .mtp;
         // Always take the ladder measured at engine open (for both cold and prefix-cached requests);
@@ -1706,9 +1759,12 @@ pub const Qwen4EngineRuntime = struct {
         const ple_before = vtable_mod.pleCacheStats(self.model_handle);
         var logged_ple_summary = false;
         const t0 = nowNs();
+        const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t0);
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
         var pos: usize = cached;
         var last_logits: ?[]const f32 = null;
+        var cuda_prefill_tok: u32 = 0;
+        var has_cuda_prefill_tok = false;
         var last_logits_buf: ?[]f32 = null;
         defer if (last_logits_buf) |b| self.allocator.free(b);
 
@@ -1827,7 +1883,23 @@ pub const Qwen4EngineRuntime = struct {
                     .rem_after_chunk = rem_after_chunk,
                     .next_emit_logits = !is_last and (next_end == req.prompt.len),
                 };
-                const pf_v = vtable_mod.prefillSliceAt(
+                const pf_v = if (cuda_fast_sample) blk_pf: {
+                    const sp_opt: ?vtable_mod.CudaSamplerSpec = if (is_last and !isGreedySampling(req.sampling))
+                        makeCudaSamplerSpec(req.sampling, req_seed)
+                    else
+                        null;
+                    const v = vtable_mod.prefillSliceAtCudaFast(
+                        self.model_handle,
+                        slot,
+                        req.prompt[pos..end],
+                        null,
+                        is_last,
+                        sp_opt,
+                        &cuda_prefill_tok,
+                    );
+                    if (v.isOk() and is_last) has_cuda_prefill_tok = true;
+                    break :blk_pf v;
+                } else vtable_mod.prefillSliceAt(
                     self.model_handle,
                     slot,
                     req.prompt[pos..end],
@@ -1876,11 +1948,10 @@ pub const Qwen4EngineRuntime = struct {
             return;
         }
 
-        const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         var rng = std.Random.DefaultPrng.init(req_seed);
         var tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
         var cur_logits = last_logits;
-        var next_tok = tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &rng));
+        var next_tok = tg_state.apply(if (has_cuda_prefill_tok) cuda_prefill_tok else self.sampleNextToken(cur_logits, req.sampling, &rng));
         var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
         var emitted: u32 = 0;
         const ctx_win: u32 = self.model_info.context_window;
@@ -2067,7 +2138,7 @@ pub const Qwen4EngineRuntime = struct {
                             const had_pre_plan = next_rs_plan_opt != null;
                             next_rs_plan_opt = null;
                             const forced_t = tg_state.apply(0);
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, forced_t, &rng, &stats, &kv_pos, &emitted, had_pre_plan)) {
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, forced_t, req_seed, &rng, &stats, &kv_pos, &emitted, had_pre_plan)) {
                                 .continued => |t1| {
                                     cur_root = t1;
                                     continue;
@@ -2090,7 +2161,11 @@ pub const Qwen4EngineRuntime = struct {
                             next_rs_plan_opt = null;
                             stats.rounds += 1;
                             var d_logits: ?[]const f32 = null;
-                            const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
+                            var last_cuda_tok: u32 = 0;
+                            const dv = if (cuda_fast_sample)
+                                vtable_mod.decodeStepCudaSampled(self.model_handle, slot, cur_root, makeCudaSamplerSpec(req.sampling, req_seed), &last_cuda_tok)
+                            else
+                                vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
                             if (!dv.isOk()) {
                                 emitFinished(req.sink, req.id, .failed, &stats, dv);
                                 return;
@@ -2100,7 +2175,7 @@ pub const Qwen4EngineRuntime = struct {
                                 finish_reason = .cancelled;
                                 break;
                             }
-                            const last_t = tg_state.apply(self.sampleNextToken(d_logits, req.sampling, &rng));
+                            const last_t = tg_state.apply(if (cuda_fast_sample) last_cuda_tok else self.sampleNextToken(d_logits, req.sampling, &rng));
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
                                 break;
@@ -2130,7 +2205,7 @@ pub const Qwen4EngineRuntime = struct {
                                 .plain => {
                                     next_mtp_draft_opt = null;
                                     next_mtp_verified_opt = null;
-                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
+                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, false)) {
                                         .continued => |t1| {
                                             _ = tg_state.apply(t1);
                                             cur_root = t1;
@@ -2167,7 +2242,7 @@ pub const Qwen4EngineRuntime = struct {
                                         }
                                     }
                                     if (!copy_ok) {
-                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                             .continued => |t1| {
                                                 _ = tg_state.apply(t1);
                                                 cur_root = t1;
@@ -2280,7 +2355,7 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2432,7 +2507,7 @@ pub const Qwen4EngineRuntime = struct {
                             next_mtp_verified_opt = null;
                             n_draft = @min(pre_draft.len, d_lim);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2481,20 +2556,32 @@ pub const Qwen4EngineRuntime = struct {
                                 finish_reason = .cancelled;
                                 break;
                             }
-                        } else if (use_chained_greedy) {
-                            // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
+                        } else if (is_cuda_exec or use_chained_greedy) {
+                            // D3: 1-CB chained GPU-argmax (or CUDA lossless GPU stochastic) draft -> verify -> finite check.
                             next_mtp_draft_opt = null;
                             next_mtp_verified_opt = null;
                             const t_ch0 = nowNs();
-                            const ch_v = vtable_mod.runGreedySpeculativeRound(
-                                self.model_handle,
-                                slot,
-                                cur_root,
-                                d_lim,
-                                &draft_buf,
-                                &target_argmax,
-                                &n_draft,
-                            );
+                            const ch_v = if (is_cuda_exec)
+                                vtable_mod.runCudaSpeculativeRound(
+                                    self.model_handle,
+                                    slot,
+                                    cur_root,
+                                    d_lim,
+                                    if (isGreedySampling(req.sampling)) null else makeCudaSamplerSpec(req.sampling, req_seed),
+                                    &draft_buf,
+                                    &target_argmax,
+                                    &n_draft,
+                                )
+                            else
+                                vtable_mod.runGreedySpeculativeRound(
+                                    self.model_handle,
+                                    slot,
+                                    cur_root,
+                                    d_lim,
+                                    &draft_buf,
+                                    &target_argmax,
+                                    &n_draft,
+                                );
                             const ch_dt = nowNs() -| t_ch0;
                             tot_chain_ns += ch_dt;
                             tot_verify_ns += ch_dt;
@@ -2507,7 +2594,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2540,7 +2627,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -3211,6 +3298,24 @@ pub const Qwen4EngineRuntime = struct {
                         pipe_inflight = 0;
                     }
                     next_tok = applied_tok;
+                } else if (cuda_fast_sample) {
+                    var cuda_tok: u32 = 0;
+                    const t_dg0 = nowNs();
+                    const dv = vtable_mod.decodeStepCudaSampled(
+                        self.model_handle,
+                        slot,
+                        next_tok,
+                        makeCudaSamplerSpec(req.sampling, req_seed),
+                        &cuda_tok,
+                    );
+                    plain_dec_gpu_ns += nowNs() -| t_dg0;
+                    if (!dv.isOk()) {
+                        emitFinished(req.sink, req.id, .failed, &stats, dv);
+                        return;
+                    }
+                    kv_pos += 1;
+                    next_tok = tg_state.apply(cuda_tok);
+                    plain_steps += 1;
                 } else {
                     const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
                         gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
@@ -3322,8 +3427,726 @@ pub const Qwen4EngineRuntime = struct {
         EngineHandles.workerEnded(self);
     }
 
+    const ActiveCudaReq = struct {
+        req: *QueuedReq,
+        seq: u64,
+        slot: u32,
+        kv_pos: u32,
+        emitted: u32,
+        pending_tok: u32,
+        seed: u64,
+        decode_t0_ns: u64,
+        stats: Stats,
+        tool_gate: ToolGateState,
+        rng: std.Random.DefaultPrng,
+        finish_reason: Reason = .length,
+        verdict: Verdict = Verdict.ok,
+        done: bool = false,
+    };
+
+    fn registerActiveReqLocked(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
+        for (&self.active_reqs) |*opt| {
+            if (opt.* == null) {
+                opt.* = req;
+                self.running_cnt += 1;
+                return;
+            }
+        }
+    }
+
+    fn unregisterActiveReqLocked(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
+        for (&self.active_reqs) |*opt| {
+            if (opt.* == req) {
+                opt.* = null;
+                self.running_cnt -|= 1;
+                return;
+            }
+        }
+    }
+
+    fn ensureLogitsBatchBuf(allocator: std.mem.Allocator, buf: *[]f32, need_floats: usize) bool {
+        if (buf.*.len >= need_floats) return true;
+        const grown = allocator.realloc(buf.*, need_floats) catch return false;
+        buf.* = grown;
+        return true;
+    }
+
+    fn runCudaBatchedWorker(self: *Qwen4EngineRuntime) void {
+        const max_conc: usize = @min(@as(usize, self.effective_max_concurrent), routes_mod.cuda.MAX_CONCURRENT_SLOTS);
+        const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
+        const ctx_win: u32 = self.model_info.context_window;
+        const vocab_u: usize = @as(usize, self.model_info.vocab_size);
+
+        var active: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]ActiveCudaReq = undefined;
+        var active_len: usize = 0;
+
+        // Lazily allocated full-logits staging only if a batched request asks for temperature > 0 or logprobs.
+        var logits_batch_buf: []f32 = &.{};
+        defer if (logits_batch_buf.len > 0) self.allocator.free(logits_batch_buf);
+
+        while (true) {
+            // 1. Admit waiting requests whenever free slots exist (wait only when idle).
+            var admitted: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]*QueuedReq = undefined;
+            var n_admit: usize = 0;
+            {
+                self.mu.lockUncancelable(io);
+                while (active_len == 0 and self.queue.items.len == 0 and !self.closing) {
+                    self.cond.waitUncancelable(io, &self.mu);
+                }
+                if (active_len == 0 and self.queue.items.len == 0 and self.closing) {
+                    self.mu.unlock(io);
+                    return;
+                }
+                while (active_len + n_admit < max_conc and self.queue.items.len > 0) {
+                    const req = self.queue.orderedRemove(0);
+                    req.running = true;
+                    self.registerActiveReqLocked(req);
+                    admitted[n_admit] = req;
+                    n_admit += 1;
+                }
+                self.mu.unlock(io);
+            }
+
+            // 2. Prefill each newly admitted request into its own isolated CUDA slot.
+            for (admitted[0..n_admit]) |req| {
+                var stats: Stats = .{};
+                if (req.cancelled.load(.acquire)) {
+                    emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+
+                var seq: u64 = 0;
+                var cached: u32 = 0;
+                var eff_cache = req.cache;
+                const alloc_v = vtable_mod.vtable.alloc_slot.?(
+                    self.model_handle,
+                    req.id,
+                    Span(u32).of(req.prompt),
+                    &eff_cache,
+                    &seq,
+                    &cached,
+                );
+                if (!alloc_v.isOk()) {
+                    emitFinished(req.sink, req.id, .failed, &stats, alloc_v);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+                const slot: u32 = @intCast(seq);
+
+                const t_pf0 = nowNs();
+                const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf0);
+                const use_cuda_fast_pf = canUseCudaGpuSampler(req.sampling, req.logprobs);
+                var pos: usize = 0;
+                var last_logits: ?[]const f32 = null;
+                var pf_cuda_tok: u32 = 0;
+                var pf_failed: ?Verdict = null;
+                var pf_cancelled = false;
+                while (pos < req.prompt.len) {
+                    if (req.cancelled.load(.acquire)) {
+                        pf_cancelled = true;
+                        break;
+                    }
+                    const end = @min(pos + chunk_sz, req.prompt.len);
+                    const is_last = (end == req.prompt.len);
+                    var row_opt: ?[]const f32 = null;
+                    const pf_v = if (use_cuda_fast_pf)
+                        vtable_mod.prefillSliceAtCudaFast(
+                            self.model_handle,
+                            slot,
+                            req.prompt[pos..end],
+                            @intCast(pos),
+                            is_last,
+                            if (is_last and !isGreedySampling(req.sampling)) makeCudaSamplerSpec(req.sampling, req_seed) else null,
+                            &pf_cuda_tok,
+                        )
+                    else
+                        vtable_mod.prefillSliceAt(
+                            self.model_handle,
+                            slot,
+                            req.prompt[pos..end],
+                            @intCast(pos),
+                            is_last,
+                            null,
+                            &row_opt,
+                        );
+                    if (!pf_v.isOk()) {
+                        pf_failed = pf_v;
+                        break;
+                    }
+                    if (is_last) last_logits = row_opt;
+                    pos = end;
+                }
+                const t_pf1 = nowNs();
+                stats.prefill_ns = t_pf1 -| t_pf0;
+                if (stats.prefill_ns > 0) {
+                    const ptps = @as(f64, @floatFromInt(req.prompt.len)) * 1e9 / @as(f64, @floatFromInt(stats.prefill_ns));
+                    self.mu.lockUncancelable(io);
+                    self.prefill_tps = ptps;
+                    self.mu.unlock(io);
+                }
+
+                if (pf_cancelled or pf_failed != null) {
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, if (pf_cancelled) .cancelled else .failed, &stats, pf_failed orelse Verdict.ok);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+
+                var rng = std.Random.DefaultPrng.init(req_seed);
+                var tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
+                const tok0 = tg_state.apply(if (use_cuda_fast_pf) pf_cuda_tok else self.sampleNextToken(last_logits, req.sampling, &rng));
+
+                if (req.max_tokens == 0 or self.shouldStopBeforeEmit(req, tok0)) {
+                    const reason: Reason = if (req.max_tokens == 0) .length else .stop;
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, reason, &stats, Verdict.ok);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+
+                var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
+                var lp_arr: [1]Logprob = undefined;
+                var lps_slice: []const Logprob = &.{};
+                if (req.logprobs > 0) {
+                    if (last_logits) |raw| {
+                        const k_top = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
+                        lp_arr[0] = computeLogprob(raw, tok0, top_buf[0..k_top]);
+                        lps_slice = lp_arr[0..1];
+                    }
+                }
+                const emit_act = emitTokens(req.sink, req.id, &.{tok0}, lps_slice);
+                const kv_pos0: u32 = @intCast(req.prompt.len);
+                if (emit_act == .stop or 1 >= req.max_tokens or kv_pos0 >= ctx_win) {
+                    const reason: Reason = if (emit_act == .stop) .cancelled else .length;
+                    vtable_mod.vtable.free_slot.?(self.model_handle, seq, 0, eff_cache.key);
+                    emitFinished(req.sink, req.id, reason, &stats, Verdict.ok);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(req);
+                    self.mu.unlock(io);
+                    self.freeReq(req);
+                    continue;
+                }
+
+                active[active_len] = .{
+                    .req = req,
+                    .seq = seq,
+                    .slot = slot,
+                    .kv_pos = kv_pos0,
+                    .emitted = 1,
+                    .pending_tok = tok0,
+                    .seed = req_seed,
+                    .decode_t0_ns = nowNs(),
+                    .stats = stats,
+                    .tool_gate = tg_state,
+                    .rng = rng,
+                };
+                active_len += 1;
+            }
+
+            if (active_len == 0) continue;
+
+            // 3. Step active requests (labeled so OOM or step errors always fall through to Step 4 retire).
+            step_active: {
+            //    - Solo B=1 on slot 0 with synced MTP -> full CUDA Graph + MTP speculative round
+            //      (automatically re-enabled when concurrent load drains back to B=1).
+            //    - Multi-slot B=1..16 (including lone survivors on slot != 0 and mixed cap-0 / no_drafts /
+            //      tool-forcing peers) -> batched MTP verify round when any eligible slot wants drafts
+            //      (with cap-0 slots riding along via `catchupSlot` so MTP stays synced).
+            //    - Note: if a concurrent peer requires full host logits (`logprobs > 0` or unsupported GPU
+            //      sampling), the batch runs through `cDecodeStep` which clears `mtp_synced` on the active
+            //      slots in that step (outputs stay exact; newly admitted requests after it finishes draft
+            //      normally). Otherwise single-token segmented batch graphs run when no slot wants drafts.
+            const solo_spec_ok = blk_spec: {
+                if (active_len != 1) break :blk_spec false;
+                const a = &active[0];
+                if (a.slot != 0) break :blk_spec false;
+                if (!vtable_mod.canRunCudaSpeculativeSlot(self.model_handle, a.slot)) break :blk_spec false;
+                if (a.req.no_drafts or !canUseCudaGpuSampler(a.req.sampling, a.req.logprobs)) break :blk_spec false;
+                if (a.tool_gate.isForcing()) break :blk_spec false;
+                const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
+                break :blk_spec d_lim > 0;
+            };
+
+            if (solo_spec_ok) {
+                const a = &active[0];
+                if (a.req.cancelled.load(.acquire)) {
+                    a.finish_reason = .cancelled;
+                    a.done = true;
+                } else {
+                    const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
+                    var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+                    var verify_buf: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                    var n_draft: u32 = 0;
+                    const solo_sp_opt: ?vtable_mod.CudaSamplerSpec = if (isGreedySampling(a.req.sampling))
+                        null
+                    else
+                        makeCudaSamplerSpec(a.req.sampling, a.seed);
+                    const rv = vtable_mod.runCudaSpeculativeRound(
+                        self.model_handle,
+                        a.slot,
+                        a.pending_tok,
+                        d_lim,
+                        solo_sp_opt,
+                        draft_buf[0..d_lim],
+                        verify_buf[0 .. d_lim + 1],
+                        &n_draft,
+                    );
+                    if (!rv.isOk()) {
+                        a.finish_reason = .failed;
+                        a.verdict = rv;
+                        a.done = true;
+                    } else if (n_draft == 0) {
+                        // Fallback single token step
+                        var out_one: [1]u32 = undefined;
+                        const dv = if (solo_sp_opt) |sp|
+                            vtable_mod.decodeStepBatchSampledCuda(self.model_handle, &.{a.slot}, &.{a.pending_tok}, &.{sp}, &out_one)
+                        else
+                            vtable_mod.decodeStepBatchTop1Cuda(self.model_handle, &.{a.slot}, &.{a.pending_tok}, &out_one);
+                        if (!dv.isOk()) {
+                            a.finish_reason = .failed;
+                            a.verdict = dv;
+                            a.done = true;
+                        } else {
+                            a.kv_pos += 1;
+                            a.stats.rounds += 1;
+                            const tok = a.tool_gate.apply(out_one[0]);
+                            if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                a.finish_reason = .stop;
+                                a.done = true;
+                            } else {
+                                const act = emitTokens(a.req.sink, a.req.id, &.{tok}, &.{});
+                                a.emitted += 1;
+                                a.pending_tok = tok;
+                                if (act == .stop) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                    a.finish_reason = .length;
+                                    a.done = true;
+                                }
+                            }
+                        }
+                    } else {
+                        a.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, "mtp");
+                        a.stats.rounds += 1;
+                        a.stats.drafted += n_draft;
+                        var accepted: u32 = 0;
+                        var emit_buf: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                        var emit_len: usize = 0;
+                        var hit_eos = false;
+                        var hit_think_end = false;
+                        while (accepted < n_draft) : (accepted += 1) {
+                            const vtok = verify_buf[accepted];
+                            if (self.shouldStopBeforeEmit(a.req, vtok)) {
+                                hit_eos = true;
+                                break;
+                            }
+                            emit_buf[emit_len] = vtok;
+                            emit_len += 1;
+                            if (a.tool_gate.waitingForThinkEnd() and vtok == a.tool_gate.think_end) {
+                                a.tool_gate.triggered = true;
+                                hit_think_end = true;
+                                break;
+                            }
+                            if (vtok != draft_buf[accepted]) break;
+                            if (a.emitted + @as(u32, @intCast(emit_len)) >= a.req.max_tokens) break;
+                        }
+                        if (!hit_eos and !hit_think_end and accepted == n_draft and a.emitted + @as(u32, @intCast(emit_len)) < a.req.max_tokens) {
+                            const bonus = verify_buf[n_draft];
+                            if (self.shouldStopBeforeEmit(a.req, bonus)) {
+                                hit_eos = true;
+                            } else {
+                                emit_buf[emit_len] = bonus;
+                                emit_len += 1;
+                                if (a.tool_gate.waitingForThinkEnd() and bonus == a.tool_gate.think_end) {
+                                    a.tool_gate.triggered = true;
+                                }
+                            }
+                        }
+                        const commit_acc: u32 = if (emit_len > 0) @intCast(emit_len - 1) else 0;
+                        a.stats.accepted += @min(commit_acc, n_draft);
+                        var ver_toks: [spec_decode.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+                        ver_toks[0] = a.pending_tok;
+                        for (0..commit_acc) |di| ver_toks[1 + di] = draft_buf[di];
+                        const cv = vtable_mod.commitSpeculative(self.model_handle, a.slot, commit_acc, ver_toks[0 .. commit_acc + 1]);
+                        if (!cv.isOk()) {
+                            a.finish_reason = .failed;
+                            a.verdict = cv;
+                            a.done = true;
+                        } else {
+                            a.kv_pos += commit_acc + 1;
+                            if (emit_len > 0) {
+                                const act = emitTokens(a.req.sink, a.req.id, emit_buf[0..emit_len], &.{});
+                                a.emitted += @intCast(emit_len);
+                                a.pending_tok = emit_buf[emit_len - 1];
+                                if (act == .stop) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                }
+                            }
+                            if (!a.done) {
+                                if (hit_eos) {
+                                    a.finish_reason = .stop;
+                                    a.done = true;
+                                } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                    a.finish_reason = .length;
+                                    a.done = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Multi-slot batched step (`S = 1..16`, including lone survivors on `slot != 0` and
+                // mixed cap-0 / no_drafts / tool-forcing peers).
+                // First retire any already-cancelled slots so they never downgrade active peers.
+                var step_indices: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]usize = undefined;
+                var step_len: usize = 0;
+                for (active[0..active_len], 0..) |*a, idx| {
+                    if (a.req.cancelled.load(.acquire)) {
+                        a.finish_reason = .cancelled;
+                        a.done = true;
+                        continue;
+                    }
+                    step_indices[step_len] = idx;
+                    step_len += 1;
+                }
+                if (step_len == 0) break :step_active;
+
+                var need_full_logits = false;
+                var any_gpu_sampled = false;
+                var any_want_draft = false;
+                var any_tool_forcing_synced = false;
+                var slot_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                var seq_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u64 = undefined;
+                var in_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                var dlim_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = @splat(0);
+                var sp_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]vtable_mod.CudaSamplerSpec = undefined;
+                for (step_indices[0..step_len], 0..) |idx, i| {
+                    const a = &active[idx];
+                    slot_buf[i] = a.slot;
+                    seq_buf[i] = a.seq;
+                    in_tok_buf[i] = a.pending_tok;
+                    if (!canUseCudaGpuSampler(a.req.sampling, a.req.logprobs)) {
+                        need_full_logits = true;
+                    } else {
+                        sp_buf[i] = makeCudaSamplerSpec(a.req.sampling, a.seed);
+                        if (!sp_buf[i].greedy) any_gpu_sampled = true;
+                    }
+                    const d_lim = nextSpecDraftLimit(a.emitted, a.req.max_tokens, a.kv_pos, ctx_win, self.internal_max_draft_tokens);
+                    const slot_synced = vtable_mod.canRunCudaSpeculativeSlot(self.model_handle, a.slot);
+                    if (!a.req.no_drafts and !a.tool_gate.isForcing() and d_lim > 0 and slot_synced) {
+                        dlim_buf[i] = d_lim;
+                        any_want_draft = true;
+                    } else {
+                        dlim_buf[i] = 0;
+                        if (!a.req.no_drafts and a.tool_gate.isForcing() and slot_synced) {
+                            any_tool_forcing_synced = true;
+                        }
+                    }
+                }
+                const batch_mtp_ok = !need_full_logits and
+                    vtable_mod.canRunCudaBatchedSpeculative(self.model_handle) and
+                    (any_want_draft or any_tool_forcing_synced);
+
+                if (batch_mtp_ok) {
+                    var n_draft_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = @splat(0);
+                    var draft_toks_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS][spec_decode.MAX_DRAFT_TOKENS]u32 = undefined;
+                    var verify_toks_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS][spec_decode.MAX_VERIFY_TOKENS]u32 = undefined;
+                    const rv = vtable_mod.runCudaBatchedSpeculativeRound(
+                        self.model_handle,
+                        slot_buf[0..step_len],
+                        in_tok_buf[0..step_len],
+                        dlim_buf[0..step_len],
+                        if (any_gpu_sampled) sp_buf[0..step_len] else null,
+                        n_draft_buf[0..step_len],
+                        draft_toks_buf[0..step_len],
+                        verify_toks_buf[0..step_len],
+                    );
+                    if (!rv.isOk()) {
+                        for (step_indices[0..step_len]) |idx| {
+                            active[idx].finish_reason = .failed;
+                            active[idx].verdict = rv;
+                            active[idx].done = true;
+                        }
+                    } else {
+                        var acc_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = @splat(0);
+                        var forced_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]i32 = @splat(-1);
+                        var emit_lens: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]usize = @splat(0);
+                        var emit_bufs: [routes_mod.cuda.MAX_CONCURRENT_SLOTS][spec_decode.MAX_VERIFY_TOKENS]u32 = undefined;
+                        var hit_eos_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]bool = @splat(false);
+
+                        for (step_indices[0..step_len], 0..) |idx, i| {
+                            const a = &active[idx];
+                            const n_draft = n_draft_buf[i];
+                            a.stats.rounds += 1;
+                            if (n_draft == 0) {
+                                // Cap-0 slot (last token, `no_drafts`, or `tool_gate.isForcing()`):
+                                // keep MTP ring synced without falsely recording `spec_mode = "mtp"`.
+                                const raw_tok = verify_toks_buf[i][0];
+                                const tok = a.tool_gate.apply(raw_tok);
+                                if (tok != raw_tok) forced_tok_buf[i] = @intCast(tok);
+                                if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                    hit_eos_buf[i] = true;
+                                    emit_lens[i] = 0;
+                                } else {
+                                    emit_bufs[i][0] = tok;
+                                    emit_lens[i] = 1;
+                                    if (a.tool_gate.waitingForThinkEnd() and tok == a.tool_gate.think_end) {
+                                        a.tool_gate.triggered = true;
+                                    }
+                                }
+                                acc_buf[i] = 0;
+                                continue;
+                            }
+                            a.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, "mtp");
+                            a.stats.drafted += n_draft;
+
+                            var emit_len: usize = 0;
+                            var accepted: u32 = 0;
+                            var hit_eos = false;
+                            var hit_think_end = false;
+                            while (accepted < n_draft) : (accepted += 1) {
+                                const vtok = verify_toks_buf[i][accepted];
+                                if (self.shouldStopBeforeEmit(a.req, vtok)) {
+                                    hit_eos = true;
+                                    break;
+                                }
+                                emit_bufs[i][emit_len] = vtok;
+                                emit_len += 1;
+                                if (a.tool_gate.waitingForThinkEnd() and vtok == a.tool_gate.think_end) {
+                                    a.tool_gate.triggered = true;
+                                    hit_think_end = true;
+                                    break;
+                                }
+                                if (vtok != draft_toks_buf[i][accepted]) break;
+                                if (a.emitted + @as(u32, @intCast(emit_len)) >= a.req.max_tokens) break;
+                            }
+                            if (!hit_eos and !hit_think_end and accepted == n_draft and a.emitted + @as(u32, @intCast(emit_len)) < a.req.max_tokens) {
+                                const bonus = verify_toks_buf[i][n_draft];
+                                if (self.shouldStopBeforeEmit(a.req, bonus)) {
+                                    hit_eos = true;
+                                } else {
+                                    emit_bufs[i][emit_len] = bonus;
+                                    emit_len += 1;
+                                    if (a.tool_gate.waitingForThinkEnd() and bonus == a.tool_gate.think_end) {
+                                        a.tool_gate.triggered = true;
+                                    }
+                                }
+                            }
+                            const commit_acc: u32 = if (emit_len > 0) @intCast(emit_len - 1) else 0;
+                            acc_buf[i] = @min(commit_acc, n_draft);
+                            emit_lens[i] = emit_len;
+                            hit_eos_buf[i] = hit_eos;
+                            a.stats.accepted += acc_buf[i];
+                        }
+
+                        const cv = vtable_mod.commitCudaBatchedSpeculative(
+                            self.model_handle,
+                            slot_buf[0..step_len],
+                            acc_buf[0..step_len],
+                            forced_tok_buf[0..step_len],
+                        );
+                        if (!cv.isOk()) {
+                            for (step_indices[0..step_len]) |idx| {
+                                active[idx].finish_reason = .failed;
+                                active[idx].verdict = cv;
+                                active[idx].done = true;
+                            }
+                        } else {
+                            for (step_indices[0..step_len], 0..) |idx, i| {
+                                const a = &active[idx];
+                                a.kv_pos += acc_buf[i] + 1;
+                                if (a.req.cancelled.load(.acquire)) {
+                                    a.finish_reason = .cancelled;
+                                    a.done = true;
+                                    continue;
+                                }
+                                if (emit_lens[i] > 0) {
+                                    const act = emitTokens(a.req.sink, a.req.id, emit_bufs[i][0..emit_lens[i]], &.{});
+                                    a.emitted += @intCast(emit_lens[i]);
+                                    a.pending_tok = emit_bufs[i][emit_lens[i] - 1];
+                                    if (act == .stop) {
+                                        a.finish_reason = .cancelled;
+                                        a.done = true;
+                                    }
+                                }
+                                if (!a.done) {
+                                    if (hit_eos_buf[i]) {
+                                        a.finish_reason = .stop;
+                                        a.done = true;
+                                    } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                        a.finish_reason = .length;
+                                        a.done = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (!need_full_logits) {
+                    var next_tok_buf: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+                    const dv = if (any_gpu_sampled)
+                        vtable_mod.decodeStepBatchSampledCuda(
+                            self.model_handle,
+                            slot_buf[0..step_len],
+                            in_tok_buf[0..step_len],
+                            sp_buf[0..step_len],
+                            next_tok_buf[0..step_len],
+                        )
+                    else
+                        vtable_mod.decodeStepBatchTop1Cuda(
+                            self.model_handle,
+                            slot_buf[0..step_len],
+                            in_tok_buf[0..step_len],
+                            next_tok_buf[0..step_len],
+                        );
+                    if (!dv.isOk()) {
+                        for (step_indices[0..step_len]) |idx| {
+                            active[idx].finish_reason = .failed;
+                            active[idx].verdict = dv;
+                            active[idx].done = true;
+                        }
+                    } else {
+                        for (step_indices[0..step_len], 0..) |idx, i| {
+                            const a = &active[idx];
+                            a.kv_pos += 1;
+                            a.stats.rounds += 1;
+                            if (a.req.cancelled.load(.acquire)) {
+                                a.finish_reason = .cancelled;
+                                a.done = true;
+                                continue;
+                            }
+                            const tok = a.tool_gate.apply(next_tok_buf[i]);
+                            if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                a.finish_reason = .stop;
+                                a.done = true;
+                                continue;
+                            }
+                            const act = emitTokens(a.req.sink, a.req.id, &.{tok}, &.{});
+                            a.emitted += 1;
+                            a.pending_tok = tok;
+                            if (act == .stop) {
+                                a.finish_reason = .cancelled;
+                                a.done = true;
+                            } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                a.finish_reason = .length;
+                                a.done = true;
+                            }
+                        }
+                    }
+                } else {
+                    const need_floats = step_len * vocab_u;
+                    if (!ensureLogitsBatchBuf(self.allocator, &logits_batch_buf, need_floats)) {
+                        for (step_indices[0..step_len]) |idx| {
+                            active[idx].finish_reason = .failed;
+                            active[idx].verdict = Verdict.refuse(.failed, "out of memory");
+                            active[idx].done = true;
+                        }
+                        break :step_active;
+                    }
+                    var out_len: usize = 0;
+                    const dv = vtable_mod.vtable.decode_step.?(
+                        self.model_handle,
+                        Span(u64).of(seq_buf[0..step_len]),
+                        Span(u32).of(in_tok_buf[0..step_len]),
+                        logits_batch_buf.ptr,
+                        logits_batch_buf.len,
+                        &out_len,
+                    );
+                    if (!dv.isOk()) {
+                        for (step_indices[0..step_len]) |idx| {
+                            active[idx].finish_reason = .failed;
+                            active[idx].verdict = dv;
+                            active[idx].done = true;
+                        }
+                    } else {
+                        for (step_indices[0..step_len], 0..) |idx, i| {
+                            const a = &active[idx];
+                            a.kv_pos += 1;
+                            a.stats.rounds += 1;
+                            if (a.req.cancelled.load(.acquire)) {
+                                a.finish_reason = .cancelled;
+                                a.done = true;
+                                continue;
+                            }
+                            const row = logits_batch_buf[i * vocab_u .. (i + 1) * vocab_u];
+                            const tok = a.tool_gate.apply(self.sampleNextToken(row, a.req.sampling, &a.rng));
+                            if (self.shouldStopBeforeEmit(a.req, tok)) {
+                                a.finish_reason = .stop;
+                                a.done = true;
+                                continue;
+                            }
+                            var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
+                            var lp_arr: [1]Logprob = undefined;
+                            var lps_slice: []const Logprob = &.{};
+                            if (a.req.logprobs > 0) {
+                                const k_top = @min(@as(usize, a.req.logprobs), MAX_TOP_LOGPROBS);
+                                lp_arr[0] = computeLogprob(row, tok, top_buf[0..k_top]);
+                                lps_slice = lp_arr[0..1];
+                            }
+                            const act = emitTokens(a.req.sink, a.req.id, &.{tok}, lps_slice);
+                            a.emitted += 1;
+                            a.pending_tok = tok;
+                            if (act == .stop) {
+                                a.finish_reason = .cancelled;
+                                a.done = true;
+                            } else if (a.emitted >= a.req.max_tokens or a.kv_pos >= ctx_win) {
+                                a.finish_reason = .length;
+                                a.done = true;
+                            }
+                        }
+                    }
+                }
+            }
+            } // step_active
+
+            // 4. Retire completed/cancelled slots cleanly without disturbing active peers.
+            var write_idx: usize = 0;
+            for (0..active_len) |i| {
+                const a = &active[i];
+                if (a.done or a.req.cancelled.load(.acquire)) {
+                    if (!a.done) a.finish_reason = .cancelled;
+                    a.stats.decode_ns = nowNs() -| a.decode_t0_ns;
+                    if (a.emitted > 1 and a.stats.decode_ns > 0) {
+                        const dtps = @as(f64, @floatFromInt(a.emitted - 1)) * 1e9 / @as(f64, @floatFromInt(a.stats.decode_ns));
+                        self.mu.lockUncancelable(io);
+                        self.decode_tps = dtps;
+                        self.mu.unlock(io);
+                    }
+                    vtable_mod.vtable.free_slot.?(self.model_handle, a.seq, 0, a.req.cache.key);
+                    emitFinished(a.req.sink, a.req.id, a.finish_reason, &a.stats, a.verdict);
+                    self.mu.lockUncancelable(io);
+                    self.unregisterActiveReqLocked(a.req);
+                    self.mu.unlock(io);
+                    self.freeReq(a.req);
+                } else {
+                    if (write_idx != i) active[write_idx] = a.*;
+                    write_idx += 1;
+                }
+            }
+            active_len = write_idx;
+        }
+    }
+
     fn workerMain(self: *Qwen4EngineRuntime) void {
         self.worker_tid.store(@intCast(std.Thread.getCurrentId()), .release);
+        if (self.effective_max_concurrent > 1 and vtable_mod.supportsCudaBatchedServe(self.model_handle)) {
+            self.runCudaBatchedWorker();
+            return;
+        }
         while (true) {
             self.mu.lockUncancelable(io);
             while (self.queue.items.len == 0 and !self.closing) {
@@ -3650,7 +4473,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(os.OptionKind.choice, route_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", route_opt.default_json);
     try std.testing.expectEqual(@as(usize, 5), route_opt.choices.len);
-    try std.testing.expectEqualStrings("cuda_basalt", route_opt.choices[4]);
+    try std.testing.expectEqualStrings("cuda", route_opt.choices[4]);
 
     const chunk_opt = schema.find("prefill_chunk") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, chunk_opt.kind);
@@ -5571,10 +6394,10 @@ test "engine_entry: openInSlot uses single resolveRoute owner and clamps hint8 w
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
 
-    // HINT8 config containing extraneous "cuda_basalt" text alongside a stray .basalt file in
-    // model_dir: single-owner PackFormat + resolveRoute must stay on .hint8 with max_concurrent=1.
+    // HINT8 config containing extraneous "cuda" text: single-owner PackFormat + resolveRoute
+    // must stay on .hint8 with max_concurrent=1 (never tricked by substring matching).
     const cfg_json =
-        \\{"model_type":"qwen4_moe","note":"cuda_basalt",
+        \\{"model_type":"qwen4_moe","note":"cuda",
         \\"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
         \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
@@ -5583,7 +6406,6 @@ test "engine_entry: openInSlot uses single resolveRoute owner and clamps hint8 w
         \\"hint4l_quant":{"expert_format":"hint8","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-    try tmp.dir.writeFile(io, .{ .sub_path = "stray.basalt", .data = "not-a-cuda-route" });
 
     const DummyHost = struct {
         fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
@@ -5642,4 +6464,81 @@ test "engine_entry: openInSlot uses single resolveRoute owner and clamps hint8 w
     const cuda_lbv = cLoadBytes(&open_req, &est_bytes);
     try testing.expectEqual(Verdict.Code.unsupported, cuda_lbv.code);
     try testing.expect(std.mem.indexOf(u8, cuda_lbv.whySlice(), "backend cuda") != null);
+
+    // Adding a corrupt `.basalt` file into the directory fails closed via `pack_config`
+    // rather than silently switching routes or opening a broken CUDA pack.
+    gpu_device.host_test_machine = null;
+    try tmp.dir.writeFile(io, .{ .sub_path = "stray.basalt", .data = "not-a-cuda-route" });
+    var corrupt_verdict: Verdict = .{};
+    try testing.expect(Qwen4EngineRuntime.openInSlot(&open_req, &info, &corrupt_verdict) == null);
+    try testing.expect(std.mem.indexOf(u8, corrupt_verdict.whySlice(), "basalt") != null);
+}
+
+test "engine_entry (#352 B2): host-test cuda open without live CUDA GPU clamps max_concurrent=1 and caps.batches=false" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","basalt_nvfp4":true,
+        \\"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn progress(_: *anyopaque, _: Progress, _: i64) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .progress = DummyHost.progress,
+        .wake = DummyHost.wake,
+    };
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 64,
+        .max_concurrent = 8,
+        .memory_budget = 0,
+        .settings_json = Str.of(""),
+        .options_json = Str.of("{\"route\":\"auto\"}"),
+        .host = &host,
+    };
+
+    var info: Info = undefined;
+    var verdict: Verdict = .{};
+    const rt = Qwen4EngineRuntime.openInSlot(&open_req, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer cClose(@ptrCast(rt));
+
+    try testing.expect(verdict.isOk());
+    // Host-test CPU fallback has no live CUDA GPU bound (`cuda_gpu == null`), so openForServe
+    // must clamp advertised concurrency to 1 and `caps.batches = false`.
+    try testing.expectEqual(@as(u32, 1), info.max_concurrent);
+    try testing.expect(!info.caps.batches);
+}
+
+test "engine_entry (#352 B1): ensureLogitsBatchBuf OOM fails cleanly without mutating buffer so Step 4 retires active requests" {
+    const testing = std.testing;
+    var buf: []f32 = &.{};
+    try testing.expect(!Qwen4EngineRuntime.ensureLogitsBatchBuf(testing.failing_allocator, &buf, 248320));
+    try testing.expectEqual(@as(usize, 0), buf.len);
+
+    // Succeeds with real allocator and preserves slice on subsequent smaller/equal calls.
+    try testing.expect(Qwen4EngineRuntime.ensureLogitsBatchBuf(testing.allocator, &buf, 64));
+    defer testing.allocator.free(buf);
+    try testing.expectEqual(@as(usize, 64), buf.len);
+    const prev_ptr = buf.ptr;
+    try testing.expect(Qwen4EngineRuntime.ensureLogitsBatchBuf(testing.failing_allocator, &buf, 32));
+    try testing.expectEqual(prev_ptr, buf.ptr);
 }

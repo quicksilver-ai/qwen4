@@ -14,8 +14,10 @@ const cuda = qs.backend.cuda;
 const basalt_pack = @import("shared/basalt_pack.zig");
 const ce_mod = @import("cuda_executor.zig");
 const prefill_mod = @import("cuda_prefill.zig");
+const cuda_plan = @import("routes/cuda/plan.zig");
 
 const MAX_VERIFY_T = ce_mod.MAX_VERIFY_T;
+const MAX_CONCURRENT_SLOTS = ce_mod.MAX_CONCURRENT_SLOTS;
 const N_EMBD = ce_mod.N_EMBD;
 const HC = ce_mod.HC;
 const HC_DIM = ce_mod.HC_DIM;
@@ -222,6 +224,8 @@ const CUDA_MTP_KERNELS = [_][:0]const u8{
     "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04717finish_small_downINS1_7SegmentILi16ELi32EEELb1ELi64EEEvPKfPK13__nv_bfloat16S6_PhPfSB_i",
     "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04722grouped_up_wide_kernelINS1_7SegmentILi16ELi16EEELi2EEEvPKhPKfS6_PK13__nv_bfloat16NS1_8UpOutputE",
     "_ZN6basalt7kernels46_GLOBAL__N__bf573f44_13_hc_fp8_mix_cu_ed9ed04722grouped_up_wide_kernelINS1_7SegmentILi16ELi16EEELi4EEEvPKhPKfS6_PK13__nv_bfloat16NS1_8UpOutputE",
+    // 63: Sliding-window ring attention index builder (verify_kernels.cubin)
+    "_ZN6basalt7kernels50_GLOBAL__N__8c1080e5_17_verify_kernels_cu_ed7ccfad17window_ids_kernelEPiiS2_x",
 };
 
 fn validateMtpDims(
@@ -333,6 +337,7 @@ const MtpKernels = struct {
     hc_finish_inj_w: qs.Pipeline,
     hc_up_wide_2: qs.Pipeline,
     hc_up_wide_4: qs.Pipeline,
+    window_ids: qs.Pipeline,
 
     fn init(dev: qs.Device, gpa: Allocator, dir: []const u8) !MtpKernels {
         const plain: cuda.LaunchAttrs = .{};
@@ -429,6 +434,7 @@ const MtpKernels = struct {
             .hc_finish_inj_w = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[60], pdl),
             .hc_up_wide_2 = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[61], pdl),
             .hc_up_wide_4 = try load(&cache, &loaded, dev, gpa, "hc_fp8_mix.cubin", K[62], pdl),
+            .window_ids = try load(&cache, &loaded, dev, gpa, "verify_kernels.cubin", K[63], plain),
         };
     }
 
@@ -499,17 +505,38 @@ pub const MtpDrafter = struct {
     experts_buf: qs.Buffer,
     experts_base: u64,
 
-    // Single-layer INT8 KV cache + dense identity index table
+    // Single-layer INT8 KV ring cache + modulo page table + dense identity index table
+    window: usize, // 0 = full unwindowed context; > 0 = ring KV window in tokens
+    ring_cells: usize,
+    ring_pages: usize,
+    kv_code_bytes: usize,
+    kv_scale_bytes: usize,
+    kv_total: usize,
     kv_buf: qs.Buffer,
     kv_k_q: u64,
     kv_v_q: u64,
     kv_k_scale: u64,
     kv_v_scale: u64,
+    mtp_page_table_buf: qs.Buffer,
+    mtp_page_table_addr: u64,
     ident_buf: qs.Buffer,
     ident_base: u64,
     cap: usize,
     n_draft_chunks: usize,
     attn_scratch_stride: usize,
+
+    // Per-slot backing KV rings & pending residual rows for batched MTP (`max_slots > 1`; null when solo)
+    kv_stores_buf: ?qs.Buffer = null,
+    kv_stores_base: u64 = 0,
+    slot_pend_r_buf: ?qs.Buffer = null,
+    slot_pend_r_base: u64 = 0,
+    cur_slot: ?usize = null,
+    slot_pos: [MAX_CONCURRENT_SLOTS]usize = @splat(0),
+    slot_pend_toks: [MAX_CONCURRENT_SLOTS][MAX_VERIFY_T]i32 = @splat(@splat(0)),
+    slot_pend_t: [MAX_CONCURRENT_SLOTS]usize = @splat(0),
+    slot_pend_pos0: [MAX_CONCURRENT_SLOTS]usize = @splat(0),
+    slot_pend_acc: [MAX_CONCURRENT_SLOTS]usize = @splat(0),
+    slot_adapt: [MAX_CONCURRENT_SLOTS]DraftCumAdapt = @splat(.{}),
 
     // Draft vocabulary subset (base + 512 context slots + tier-2 added rows)
     dvocab_buf: ?qs.Buffer = null,
@@ -684,6 +711,10 @@ pub const MtpDrafter = struct {
     };
 
     pub fn init(exec: *ce_mod.CudaExecutor) !MtpDrafter {
+        return initWithWindow(exec, cuda_plan.DEFAULT_DRAFTER_WINDOW);
+    }
+
+    pub fn initWithWindow(exec: *ce_mod.CudaExecutor, drafter_window_req: u32) !MtpDrafter {
         const mtp = exec.pack.mtp orelse return error.UnsupportedPack;
         const gpa = exec.gpa;
 
@@ -768,18 +799,61 @@ pub const MtpDrafter = struct {
             .shexp_gate_inp = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "mlp.shared_expert_gate.weight"),
         };
 
-        // Allocate single-layer INT8 KV cache
-        const n_pages = (exec.max_cells + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE;
-        const kv_code_bytes = ((n_pages * QSA_NKV * QSA_PAGE_SIZE * QSA_HD) + 255) & ~@as(usize, 255);
-        const kv_scale_bytes = ((n_pages * QSA_NKV * QSA_PAGE_SIZE * (QSA_HD / 64) * 2) + 255) & ~@as(usize, 255);
+        // Allocate single-layer INT8 KV ring cache sized to `drafter_window` (default 32768)
+        const eff_win: u32 = if (drafter_window_req > 0 and drafter_window_req < exec.max_cells)
+            drafter_window_req
+        else
+            0;
+        const window: usize = eff_win;
+        const ring_cells: usize = cuda_plan.mtpRingCells(@intCast(exec.max_cells), if (eff_win > 0) eff_win else @intCast(exec.max_cells));
+        const ring_pages: usize = (ring_cells + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE;
+        const kv_code_bytes = ((ring_pages * QSA_NKV * QSA_PAGE_SIZE * QSA_HD) + 255) & ~@as(usize, 255);
+        const kv_scale_bytes = ((ring_pages * QSA_NKV * QSA_PAGE_SIZE * (QSA_HD / 64) * 2) + 255) & ~@as(usize, 255);
         const kv_total = 2 * kv_code_bytes + 2 * kv_scale_bytes;
         var kv_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, kv_total, .device_local, exec.hc);
         errdefer kv_buf.deinit();
-        try ce_mod.zeroDeviceBuf(exec.stream, kv_buf, staging);
         const kv_base = try cuda.bufferDeviceAddress(kv_buf);
+        if (!ce_mod.zeroDeviceRange(kv_base, kv_buf.len)) {
+            try ce_mod.zeroDeviceBuf(exec.stream, kv_buf, staging);
+        }
+
+        // Modulo ring page table: logical page `p` maps to physical ring page `p % ring_pages`.
+        const logical_pages = (exec.max_cells + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE;
+        var mtp_page_table_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, logical_pages * @sizeOf(i32), .device_local, exec.hc);
+        errdefer mtp_page_table_buf.deinit();
+        {
+            const pt_host = try gpa.alloc(i32, logical_pages);
+            defer gpa.free(pt_host);
+            for (0..logical_pages) |p| pt_host[p] = @intCast(p % ring_pages);
+            try mtp_page_table_buf.copyFromHost(exec.stream, 0, std.mem.sliceAsBytes(pt_host));
+        }
+        const mtp_page_table_addr = try cuda.bufferDeviceAddress(mtp_page_table_buf);
+
+        // Per-slot backing KV rings & pending residual rows for batched MTP (`max_slots > 1`).
+        var kv_stores_buf: ?qs.Buffer = null;
+        errdefer if (kv_stores_buf) |*b| b.deinit();
+        var kv_stores_base: u64 = 0;
+        var slot_pend_r_buf: ?qs.Buffer = null;
+        errdefer if (slot_pend_r_buf) |*b| b.deinit();
+        var slot_pend_r_base: u64 = 0;
+        if (exec.max_slots > 1) {
+            var ks = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * kv_total, .device_local, exec.hc);
+            errdefer ks.deinit();
+            kv_stores_base = try cuda.bufferDeviceAddress(ks);
+            if (!ce_mod.zeroDeviceRange(kv_stores_base, ks.len)) {
+                try ce_mod.zeroDeviceBuf(exec.stream, ks, staging);
+            }
+            kv_stores_buf = ks;
+
+            var pr = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * MAX_VERIFY_T * HC_DIM * @sizeOf(f32), .device_local, exec.hc);
+            errdefer pr.deinit();
+            slot_pend_r_base = try cuda.bufferDeviceAddress(pr);
+            slot_pend_r_buf = pr;
+        }
 
         // Dense attention cap (always >= 8192 so q4_moe::draft_attn_chunk runs)
-        const cap = @max(@as(usize, 8192), (exec.max_cells + 63) & ~@as(usize, 63));
+        const cap_basis: usize = if (window > 0) window else exec.max_cells;
+        const cap = @max(@as(usize, 8192), (cap_basis + 63) & ~@as(usize, 63));
         const n_draft_chunks = maxDraftChunks(cap);
         const attn_scratch_stride = ((cap + 63) / 64) * QSA_NH * (QSA_HD + 2);
 
@@ -795,7 +869,10 @@ pub const MtpDrafter = struct {
         const wo = WorkOffsets.compute(attn_scratch_stride);
         var work_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, wo.total, .device_local, exec.hc);
         errdefer work_buf.deinit();
-        try ce_mod.zeroDeviceBuf(exec.stream, work_buf, staging);
+        const work_base_init = try cuda.bufferDeviceAddress(work_buf);
+        if (!ce_mod.zeroDeviceRange(work_base_init, work_buf.len)) {
+            try ce_mod.zeroDeviceBuf(exec.stream, work_buf, staging);
+        }
 
         var host_io = try qs.Buffer.allocDomainWithHoldContext(exec.dev, HIO_TOTAL, .host_pinned, exec.hc);
         errdefer host_io.deinit();
@@ -879,16 +956,28 @@ pub const MtpDrafter = struct {
             .dense_buf = dense_buf,
             .experts_buf = experts_buf,
             .experts_base = experts_base,
+            .window = window,
+            .ring_cells = ring_cells,
+            .ring_pages = ring_pages,
+            .kv_code_bytes = kv_code_bytes,
+            .kv_scale_bytes = kv_scale_bytes,
+            .kv_total = kv_total,
             .kv_buf = kv_buf,
             .kv_k_q = kv_base,
             .kv_v_q = kv_base + kv_code_bytes,
             .kv_k_scale = kv_base + 2 * kv_code_bytes,
             .kv_v_scale = kv_base + 2 * kv_code_bytes + kv_scale_bytes,
+            .mtp_page_table_buf = mtp_page_table_buf,
+            .mtp_page_table_addr = mtp_page_table_addr,
             .ident_buf = ident_buf,
             .ident_base = ident_base,
             .cap = cap,
             .n_draft_chunks = n_draft_chunks,
             .attn_scratch_stride = attn_scratch_stride,
+            .kv_stores_buf = kv_stores_buf,
+            .kv_stores_base = kv_stores_base,
+            .slot_pend_r_buf = slot_pend_r_buf,
+            .slot_pend_r_base = slot_pend_r_base,
             .dvocab_buf = dvocab_buf,
             .dvocab_base = dvocab_base,
             .n_dvocab = n_dvocab,
@@ -936,6 +1025,9 @@ pub const MtpDrafter = struct {
         self.xpend.deinit(gpa);
         self.host_io.deinit();
         self.work_buf.deinit();
+        if (self.slot_pend_r_buf) |*b| b.deinit();
+        if (self.kv_stores_buf) |*b| b.deinit();
+        self.mtp_page_table_buf.deinit();
         self.ident_buf.deinit();
         self.kv_buf.deinit();
         self.experts_buf.deinit();
@@ -996,11 +1088,159 @@ pub const MtpDrafter = struct {
         self.xpend.clearRetainingCapacity();
     }
 
+    /// Swaps `slot`'s backing KV ring into working `kv_buf` (0 copies when solo or already active;
+    /// copies only active ring pages via vectorized `copy_f4` when switching between concurrent slots).
+    pub fn useSlot(self: *MtpDrafter, slot: usize) !void {
+        if (slot >= self.exec.max_slots) return error.InvalidShape;
+        if (self.kv_stores_buf == null) {
+            self.cur_slot = slot;
+            return;
+        }
+        if (self.cur_slot == slot) return;
+        const ks = self.kv_stores_buf.?;
+        const copyPages = struct {
+            fn run(d: *MtpDrafter, dst_base: u64, src_base: u64, active_cells: usize, buf_handle: qs.Buffer) !void {
+                if (active_cells == 0) return;
+                const active_pages = @min(d.ring_pages, (active_cells + 64 + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE);
+                const code_bytes = ((active_pages * QSA_NKV * QSA_PAGE_SIZE * QSA_HD) + 15) & ~@as(usize, 15);
+                const scale_bytes = ((active_pages * QSA_NKV * QSA_PAGE_SIZE * (QSA_HD / 64) * 2) + 15) & ~@as(usize, 15);
+                var cmd = try qs.CommandBuffer.beginWithHoldContext(d.exec.stream, false, d.exec.hc);
+                defer cmd.release();
+                var enc = try cmd.beginCompute();
+                try qwen4_cuda.dispatch.encodeCopyF4(&enc, buf_handle.raw, buf_handle.len, d.exec.kernels.kgdag.copy_f4, src_base, dst_base, @intCast(code_bytes / 16));
+                try qwen4_cuda.dispatch.encodeCopyF4(&enc, buf_handle.raw, buf_handle.len, d.exec.kernels.kgdag.copy_f4, src_base + d.kv_code_bytes, dst_base + d.kv_code_bytes, @intCast(code_bytes / 16));
+                try qwen4_cuda.dispatch.encodeCopyF4(&enc, buf_handle.raw, buf_handle.len, d.exec.kernels.kgdag.copy_f4, src_base + 2 * d.kv_code_bytes, dst_base + 2 * d.kv_code_bytes, @intCast(scale_bytes / 16));
+                try qwen4_cuda.dispatch.encodeCopyF4(&enc, buf_handle.raw, buf_handle.len, d.exec.kernels.kgdag.copy_f4, src_base + 2 * d.kv_code_bytes + d.kv_scale_bytes, dst_base + 2 * d.kv_code_bytes + d.kv_scale_bytes, @intCast(scale_bytes / 16));
+                enc.end();
+                try cmd.commitAsync();
+            }
+        }.run;
+
+        if (self.cur_slot) |prev| {
+            const prev_store = self.kv_stores_base + @as(u64, prev) * self.kv_total;
+            try copyPages(self, prev_store, self.kv_k_q, self.slot_pos[prev], ks);
+        }
+        const next_store = self.kv_stores_base + @as(u64, slot) * self.kv_total;
+        try copyPages(self, self.kv_k_q, next_store, self.slot_pos[slot], ks);
+        self.cur_slot = slot;
+    }
+
+    pub fn resetSlot(self: *MtpDrafter, slot: usize) void {
+        if (slot >= MAX_CONCURRENT_SLOTS) return;
+        self.slot_pos[slot] = 0;
+        self.slot_pend_t[slot] = 0;
+        self.slot_pend_pos0[slot] = 0;
+        self.slot_pend_acc[slot] = 0;
+        self.slot_adapt[slot].reset();
+        if (self.cur_slot == slot) self.cur_slot = null;
+    }
+
+    /// Saves `n_keep` accepted residual rows (`r_src_addr[0..n_keep]`) for `slot` after a batched
+    /// verify round so the next round's `draftSlot` catches up and drafts for `slot`.
+    pub fn saveSlotPendingR(
+        self: *MtpDrafter,
+        slot: usize,
+        r_src_addr: u64,
+        tokens: []const i32,
+        pos0: usize,
+        accepted: usize,
+    ) !void {
+        if (slot >= self.exec.max_slots or tokens.len == 0 or tokens.len > MAX_VERIFY_T) return error.InvalidShape;
+        const pr_buf = self.slot_pend_r_buf orelse return;
+        const dst_addr = self.slot_pend_r_base + @as(u64, slot * MAX_VERIFY_T * HC_DIM * @sizeOf(f32));
+        const copy_f4: u32 = @intCast((tokens.len * HC_DIM) / 4);
+        var cmd = try qs.CommandBuffer.beginWithHoldContext(self.exec.stream, false, self.exec.hc);
+        defer cmd.release();
+        var enc = try cmd.beginCompute();
+        try qwen4_cuda.dispatch.encodeCopyF4(&enc, pr_buf.raw, pr_buf.len, self.exec.kernels.kgdag.copy_f4, r_src_addr, dst_addr, copy_f4);
+        enc.end();
+        try cmd.commitAsync();
+        for (tokens, 0..) |tok, i| self.slot_pend_toks[slot][i] = tok;
+        self.slot_pend_t[slot] = tokens.len;
+        self.slot_pend_pos0[slot] = pos0;
+        self.slot_pend_acc[slot] = accepted;
+    }
+
+    /// Prefills MTP KV ring for `slot` (supports `slot = 0..15` with lazy ring swap).
+    pub fn prefillSlot(self: *MtpDrafter, slot: usize, r_rows_dev: u64, next_tokens: []const i32, cell0: usize) !void {
+        try self.useSlot(slot);
+        try self.prefill(r_rows_dev, next_tokens, cell0);
+        self.slot_pos[slot] = @max(self.slot_pos[slot], cell0 + next_tokens.len);
+    }
+
+    /// Drafts `1..max_steps` tokens for `slot` using its saved `slot_pend_r` residuals and KV ring.
+    pub fn draftSlot(
+        self: *MtpDrafter,
+        slot: usize,
+        max_steps: usize,
+        out_drafts: []i32,
+        out_probs: []f32,
+    ) !usize {
+        if (slot >= self.exec.max_slots) return error.InvalidShape;
+        const t = self.slot_pend_t[slot];
+        if (t == 0 or t > MAX_VERIFY_T) return 0;
+        try self.useSlot(slot);
+        if (self.slot_pend_r_buf) |pr_buf| {
+            // Stage this slot's saved residuals into `exec.lastWindowResidualAddr()` so the exact
+            // same captured `round_graphs` + `step_graphs` replay with zero extra graphs!
+            const src_addr = self.slot_pend_r_base + @as(u64, slot * MAX_VERIFY_T * HC_DIM * @sizeOf(f32));
+            const dst_addr = self.exec.lastWindowResidualAddr();
+            const copy_f4: u32 = @intCast((t * HC_DIM) / 4);
+            var cmd = try qs.CommandBuffer.beginWithHoldContext(self.exec.stream, false, self.exec.hc);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try qwen4_cuda.dispatch.encodeCopyF4(&enc, pr_buf.raw, pr_buf.len, self.exec.kernels.kgdag.copy_f4, src_addr, dst_addr, copy_f4);
+            enc.end();
+            try cmd.commitAsync();
+        }
+        const lim: usize = @min(max_steps, @min(out_drafts.len, out_probs.len));
+        const n = try self.draft(
+            t,
+            self.slot_pend_toks[slot][0..t],
+            self.slot_pend_pos0[slot],
+            self.slot_pend_acc[slot],
+            out_drafts[0..lim],
+            out_probs[0..lim],
+            &self.slot_adapt[slot],
+        );
+        self.slot_pos[slot] = self.slot_pend_pos0[slot] + self.slot_pend_acc[slot] + 1;
+        return n;
+    }
+
+    /// Catches up `slot`'s saved `slot_pend_r` residuals into its MTP KV ring without drafting
+    /// (used when a slot rides a batched verify round with `d_lim == 0` so its KV ring stays synced).
+    pub fn catchupSlot(self: *MtpDrafter, slot: usize) !void {
+        if (slot >= self.exec.max_slots) return error.InvalidShape;
+        const t = self.slot_pend_t[slot];
+        if (t == 0 or t > MAX_VERIFY_T) return;
+        const pr_buf = self.slot_pend_r_buf orelse return;
+        _ = pr_buf;
+        const n_keep = @min(self.slot_pend_acc[slot] + 1, t);
+        const r_addr = self.slot_pend_r_base + @as(u64, slot * MAX_VERIFY_T * HC_DIM * @sizeOf(f32));
+        try self.prefillSlot(slot, r_addr, self.slot_pend_toks[slot][0..n_keep], self.slot_pend_pos0[slot]);
+        self.slot_pend_t[slot] = 0;
+    }
+
+    pub fn observeSlot(self: *MtpDrafter, slot: usize, probs: []const f32, n: usize, accepted: usize) void {
+        if (slot >= MAX_CONCURRENT_SLOTS) return;
+        self.slot_adapt[slot].observe(probs, n, accepted);
+    }
+
     /// Resets the drafter's KV cache and tier state so a new request starts cleanly.
+    /// Uses device-side `cuMemsetD8_v2` (<1 ms even at 1M context, zero PCIe traffic).
     pub fn reset(self: *MtpDrafter) !void {
-        const staging = try self.exec.gpa.alloc(u8, 4 << 20);
-        defer self.exec.gpa.free(staging);
-        try ce_mod.zeroDeviceBuf(self.exec.stream, self.kv_buf, staging);
+        try self.exec.syncMainStream();
+        if (!ce_mod.zeroDeviceRange(self.kv_k_q, self.kv_buf.len)) {
+            const staging = try self.exec.gpa.alloc(u8, 4 << 20);
+            defer self.exec.gpa.free(staging);
+            try ce_mod.zeroDeviceBuf(self.exec.stream, self.kv_buf, staging);
+        }
+        self.cur_slot = null;
+        for (0..MAX_CONCURRENT_SLOTS) |si| {
+            self.slot_pos[si] = 0;
+            self.slot_pend_t[si] = 0;
+            self.slot_adapt[si].reset();
+        }
         self.tier2_recent = 0;
         self.tier = if (self.has_tier2) 0 else 1;
     }
@@ -1374,12 +1614,12 @@ pub const MtpDrafter = struct {
     fn prefillBatched(self: *MtpDrafter, r_rows_dev: u64, next_tokens: []const i32, cell0: usize) !bool {
         const ps = &(self.exec.prefill_state orelse return false);
         const n = next_tokens.len;
-        if (n < 64 or n > prefill_mod.CHUNK_MAX) return false;
         const sv = ps.scratchView();
+        if (n < 64 or n > sv.chunk_max) return false;
         const nsm: usize = @intCast(sv.sms);
 
         // Carve scratch inside PrefillState's o.region past the upper half of widened FP32 `o.R` (zero extra VRAM!)
-        const r_overflow: usize = prefill_mod.CHUNK_MAX * HC_DIM * @sizeOf(u16);
+        const r_overflow: usize = sv.chunk_max * HC_DIM * @sizeOf(u16);
         if (sv.region_bytes <= r_overflow) return false;
         const hc_max_t: usize = 512;
         const align256 = struct {
@@ -1441,7 +1681,7 @@ pub const MtpDrafter = struct {
 
         const emb_base = try cuda.bufferDeviceAddress(self.exec.emb_buf);
         const emb_hot = try cuda.bufferDeviceAddress(self.exec.emb_hot_buf);
-        const page_table_addr = try cuda.bufferDeviceAddress(self.exec.qsa_page_table_buf);
+        const page_table_addr = self.mtp_page_table_addr;
 
         const ticket = try validateMtpContract(sv.buf.raw, sv.total);
         var cmd = try qs.CommandBuffer.beginWithHoldContext(self.exec.stream, false, self.exec.hc);
@@ -1613,7 +1853,7 @@ pub const MtpDrafter = struct {
     pub fn prefill(self: *MtpDrafter, r_rows_dev: u64, next_tokens: []const i32, cell0: usize) !void {
         const n = next_tokens.len;
         if (n == 0) return;
-        if (cell0 + n > self.exec.max_cells or cell0 + n > self.cap) return error.InvalidShape;
+        if (cell0 + n > self.exec.max_cells or (self.window == 0 and cell0 + n > self.cap) or (self.window > 0 and n > self.ring_cells)) return error.InvalidShape;
         if (try self.prefillBatched(r_rows_dev, next_tokens, cell0)) return;
         const gpa = self.exec.gpa;
         const per_row: usize = 1 + QSA_STEP_COUNT + QSA_NH;
@@ -1716,7 +1956,7 @@ pub const MtpDrafter = struct {
         const max_steps: usize = @min(MAX_VERIFY_T - 1, @min(out_drafts.len, out_probs.len));
         if (max_steps == 0) return 0;
         if (pos + t > self.exec.max_cells or pos + accepted + max_steps > self.exec.max_cells or
-            pos + accepted + max_steps > self.cap) return error.InvalidShape;
+            (self.window == 0 and pos + accepted + max_steps > self.cap)) return error.InvalidShape;
 
         if (self.n_xcap > 0) {
             for (0..accepted + 1) |i| try self.ctxNote(tokens[i]);
@@ -1987,7 +2227,7 @@ pub const MtpDrafter = struct {
         const t_i32: i32 = @intCast(t);
         const t_u32: u32 = @intCast(t);
         const rope: RopeArgs = .{};
-        const page_table_addr = try cuda.bufferDeviceAddress(self.exec.qsa_page_table_buf);
+        const page_table_addr = self.mtp_page_table_addr;
 
         const step_p = self.wptr(self.wo.step + step_row0 * 4 * 4);
         const pos_p = self.wptr(self.wo.pos + step_row0 * QSA_NH * 4);
@@ -2168,7 +2408,17 @@ pub const MtpDrafter = struct {
             });
         }
 
-        // 7. Dense Draft Attention (`draft_attn_chunk` + `draft_merge`, also gates + quantizes Q8_1 -> `xq`)
+        // 7. Dense Draft Attention (`window_ids_kernel` when windowed + `draft_attn_chunk` + `draft_merge`)
+        if (self.window > 0) {
+            const win_i32: i32 = @intCast(self.window);
+            const cap_i64: i64 = @intCast(self.cap);
+            try ce.bind(self.kernels.window_ids);
+            try ce.setVal(&step_p, 0);
+            try ce.setVal(&win_i32, 1);
+            try ce.setVal(&self.ident_base, 2);
+            try ce.setVal(&cap_i64, 3);
+            try ce.launch(.{ 8, 1, 1 }, .{ 256, 1, 1 });
+        }
         {
             const aa: AttnArgs = .{
                 .q = self.wptr(self.wo.qcur),

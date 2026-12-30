@@ -67,7 +67,7 @@ pub const CubinUnitSpec = struct {
 
 pub const DEFAULT_ARCH: []const u8 = "sm_120a";
 
-/// Complete 35-unit catalog matching `scripts/build-cuda-cubins.sh` (13 fast_math + 22 strict_ieee).
+/// Complete 36-unit catalog matching `scripts/build-cuda-cubins.sh` (13 fast_math + 23 strict_ieee).
 pub const CUBIN_UNITS = [_]CubinUnitSpec{
     // ── cuda_matmul (dense projections, HC FP8, bit-plane INT8, W8A8, BF16, MMQ) ──
     .{
@@ -143,7 +143,7 @@ pub const CUBIN_UNITS = [_]CubinUnitSpec{
     .{
         .stem = "fp8_gemm",
         .group = .cuda_matmul,
-        .upstream_rel_path = "src/prefill/fp8_gemm.cu",
+        .upstream_rel_path = "src/kernels/cuda/fp8_gemm.cu",
         .math_mode = .strict_ieee,
         .launch_policy = .plain,
         .provenance = .basalt_mit,
@@ -337,6 +337,16 @@ pub const CUBIN_UNITS = [_]CubinUnitSpec{
         .role_summary = "Chunked prefill GDN WY recurrence and state carry",
     },
     .{
+        .stem = "gdn_window",
+        .group = .cuda_recurrent,
+        .upstream_rel_path = "src/kernels/cuda/gdn_window.cu",
+        .math_mode = .strict_ieee,
+        .launch_policy = .pdl,
+        .provenance = .basalt_mit,
+        .min_arch = DEFAULT_ARCH,
+        .role_summary = "Multi-slot segmented GDN gates, conv1d, split recurrence, and gated norm (B=1..16)",
+    },
+    .{
         .stem = "native_gr_postops",
         .group = .cuda_recurrent,
         .upstream_rel_path = "src/models/qwen4exp/kernels/native_gr_postops.cu",
@@ -433,7 +443,7 @@ pub const CUBIN_UNITS = [_]CubinUnitSpec{
 };
 
 pub const FAST_MATH_UNIT_COUNT: usize = 13;
-pub const STRICT_IEEE_UNIT_COUNT: usize = 22;
+pub const STRICT_IEEE_UNIT_COUNT: usize = 23;
 
 pub fn findUnit(stem: []const u8) ?CubinUnitSpec {
     for (CUBIN_UNITS) |u| {

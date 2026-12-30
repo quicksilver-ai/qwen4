@@ -68,6 +68,7 @@ FAST_MATH_UNITS=(
 
 STRICT_UNITS=(
     "src/kernels/cuda/gdn_prompt.cu"
+    "src/kernels/cuda/gdn_window.cu"
     "src/kernels/cuda/iq_kernels.cu"
     "src/kernels/cuda/moe_tile.cu"
     "src/kernels/cuda/quantize_act.cu"
@@ -86,7 +87,7 @@ STRICT_UNITS=(
     "src/models/qwen4exp/kernels/verify_kernels.cu"
     "src/models/qwen4exp/prefill/gemm.cu"
     "src/models/qwen4exp/prefill/kernels.cu"
-    "src/prefill/fp8_gemm.cu"
+    "src/kernels/cuda/fp8_gemm.cu"
     "src/prefill/i8_gemm.cu"
     "src/prefill/moe_fp4.cu"
 )

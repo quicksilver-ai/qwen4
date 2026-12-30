@@ -41,6 +41,7 @@ const qs = @import("quicksilver");
 pub const has_cuda_runtime = @hasDecl(qs.backend.cuda, "GraphLaneSpan");
 pub const basalt_pack = @import("shared/basalt_pack.zig");
 pub const basalt_cubin = @import("shared/basalt_cubin.zig");
+pub const cuda_executor = if (has_cuda_runtime) @import("cuda_executor.zig") else struct {};
 pub const qwen4_cuda = @import("qwen4_cuda");
 pub const cuda_contracts = @import("cuda_contracts.zig");
 pub const metal_executor = @import("metal_executor.zig");
@@ -92,6 +93,7 @@ test {
     _ = gguf_weights;
     _ = basalt_pack;
     _ = basalt_cubin;
+    _ = cuda_executor;
     _ = qwen4_cuda;
     _ = cuda_contracts;
     _ = metal_executor;

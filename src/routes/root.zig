@@ -23,7 +23,7 @@ pub fn validateAndSummarizeRoute(
         .hint8 => hint8.validateAndSummarize(cfg),
         .oq4e => oq4e.validateAndSummarize(cfg),
         .rdna_gguf => rdna.validateAndSummarize(cfg),
-        .cuda_basalt => cuda.validateAndSummarize(cfg),
+        .cuda => cuda.validateAndSummarize(cfg),
     };
 }
 
@@ -37,7 +37,7 @@ pub fn layerPlanForRoute(
         .hint8 => hint8.layerPlan(cfg, layer_idx, is_prefill),
         .oq4e => oq4e.layerPlan(cfg, layer_idx, is_prefill),
         .rdna_gguf => rdna.layerPlan(cfg, layer_idx, is_prefill),
-        .cuda_basalt => cuda.layerPlan(cfg, layer_idx, is_prefill),
+        .cuda => cuda.layerPlan(cfg, layer_idx, is_prefill),
     };
 }
 

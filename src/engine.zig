@@ -147,7 +147,7 @@ pub const Engine = struct {
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
         const resolved_chunk = if (active_route == .rdna_gguf)
             @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
-        else if (active_route == .cuda_basalt)
+        else if (active_route == .cuda)
             @min(raw_chunk, routes.cuda.MAX_PREFILL_CHUNK)
         else
             raw_chunk;

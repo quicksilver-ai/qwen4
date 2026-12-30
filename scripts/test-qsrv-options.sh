@@ -101,7 +101,7 @@ refuse() {
 refuse '{"prefil_chunk":1}' 'unknown engine option "prefil_chunk"; the engine accepts: route, prefill_chunk'
 refuse '{"prefill_chunk":-1}' 'engine option "prefill_chunk" must be an integer, at least 0, at most 4294967295, got -1'
 refuse '{"prefill_chunk":"512"}' 'engine option "prefill_chunk" must be an integer, at least 0, at most 4294967295, got "512"'
-refuse '{"route":"fast"}' 'engine option "route" must be one of: auto, hint8, oq4e, rdna_gguf, got "fast"'
+refuse '{"route":"fast"}' 'engine option "route" must be one of: auto, hint8, oq4e, rdna_gguf, cuda, got "fast"'
 
 # The same command with a valid option gets past the check and stops at the empty model folder.
 if run_qsrv --engine qwen4 --model "$TMP/empty-model" --host 127.0.0.1 --port 0 --engine-options '{"prefill_chunk":1}'; then
