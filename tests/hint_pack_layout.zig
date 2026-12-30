@@ -51,10 +51,12 @@ pub const Pack = struct {
     entries: []const Entry,
 };
 
-pub const ExpertKind = enum { hint8, hint4l };
+pub const ExpertKind = enum { hint8, hint4l, hint4v2_s16d16 };
 
 pub const HINT8_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
 pub const HINT4L_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"trunk_layout\":\"I8-H256-B256F\",\"expert_layout\":\"L4G16-H256-B256F\",\"block_size\":256,\"hadamard\":256}";
+pub const HINT4V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint4_v2\":{\"table\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\"}";
+pub const HINT4V2_PLE_SECTION = "\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\",\"row_bytes\":76}";
 
 /// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
 pub const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false };
@@ -70,8 +72,10 @@ pub const Model = struct {
     /// `delta`: the file holds `w`, the model uses `1 + w`. `folded`: the file holds the sum.
     norms: enum { delta, folded } = .delta,
     layer1: GdnRows = .{},
-    /// The rows of a BF16 PLE table on layer 1.
+    /// The rows of a PLE table on layer 1.
     ple_rows: ?u64 = null,
+    /// Storage format of the layer-1 PLE table when `ple_rows != null`.
+    ple_format: enum { bf16, hint4v2_s16d16 } = .bf16,
     /// The width of its convolution; 4 in every published pack and in a config that does not name it.
     ple_conv: u64 = 4,
 };
@@ -176,13 +180,33 @@ pub fn model(a: Allocator, o: Model) !Pack {
                 try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U64", &.{ o.experts, 2048, 2 });
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
+            .hint4v2_s16d16 => {
+                try l.add("{s}.mlp.experts.gate_up_proj", .{lb}, "U8", &.{ o.experts, 1024, 1024 });
+                try l.add("{s}.mlp.experts.gate_up_proj.mscales", .{lb}, "U8", &.{ o.experts, 1024, 128 });
+                try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 1024, 8 });
+                try l.add("{s}.mlp.experts.down_proj", .{lb}, "U8", &.{ o.experts, 2048, 256 });
+                try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U8", &.{ o.experts, 2048, 32 });
+                try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
+            },
         }
         try l.hint8In(lb, "mlp.shared_expert.gate_proj", 512, 2048);
         try l.hint8In(lb, "mlp.shared_expert.up_proj", 512, 2048);
         try l.hint8In(lb, "mlp.shared_expert.down_proj", 2048, 512);
         try l.add("{s}.mlp.shared_expert_gate.weight", .{lb}, "BF16", &.{ 1, 2048 });
         if (li == 1) if (o.ple_rows) |rows| {
-            try l.add("{s}.ple.ple_embedding.weight", .{lb}, "BF16", &.{ rows, 128 });
+            switch (o.ple_format) {
+                .bf16 => try l.add("{s}.ple.ple_embedding.weight", .{lb}, "BF16", &.{ rows, 128 }),
+                .hint4v2_s16d16 => {
+                    const r0 = rows / 2;
+                    const r1 = rows - r0;
+                    if (r0 > 0) {
+                        try l.add("{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{lb}, "U8", &.{ r0, 76 });
+                        try l.add("{s}.ple.ple_embedding.ngram_embedding.shard_1.weight", .{lb}, "U8", &.{ r1, 76 });
+                    } else {
+                        try l.add("{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{lb}, "U8", &.{ rows, 76 });
+                    }
+                },
+            }
             try l.hint8In(lb, "ple.key_proj", 8192, 2048);
             try l.hint8In(lb, "ple.value_proj", 2048, 2048);
             try l.add("{s}.ple.norm_key.weight", .{lb}, "BF16", &.{8192});

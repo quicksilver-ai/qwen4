@@ -278,7 +278,11 @@ pub fn loadPackConfig(
 ) LoadError!LoadedPackConfig {
     // Path 1: Empty `model_dir` -> synthetic host `Open.config_json` only.
     if (model_dir.len == 0) {
-        const cfg = try config.parseConfigJson(allocator, host_config_json);
+        var pr: config.ParseRefusal = .{};
+        const cfg = config.parseConfigJsonWithRefusal(allocator, host_config_json, &pr) catch |err| {
+            if (pr.len > 0) diag.setRefusalFmt("{s}", .{pr.slice()});
+            return err;
+        };
         const ple_ng = try buildSafetensorsPleNgram(cfg);
         return .{
             .cfg = cfg,
@@ -294,7 +298,11 @@ pub fn loadPackConfig(
             // Synthetic host-JSON probe/plan calls (e.g. `cProbe("/tmp/m", cfg_json)`) pass a
             // non-existent `model_dir` alongside `Open.config_json`; there can be no GGUF shards.
             if (std.mem.trim(u8, host_config_json, " \t\r\n").len > 0) {
-                const cfg = try config.parseConfigJson(allocator, host_config_json);
+                var pr: config.ParseRefusal = .{};
+                const cfg = config.parseConfigJsonWithRefusal(allocator, host_config_json, &pr) catch |perr| {
+                    if (pr.len > 0) diag.setRefusalFmt("{s}", .{pr.slice()});
+                    return perr;
+                };
                 const ple_ng = try buildSafetensorsPleNgram(cfg);
                 return .{
                     .cfg = cfg,
@@ -361,7 +369,11 @@ pub fn loadPackConfig(
     };
     errdefer allocator.free(cfg_bytes);
 
-    var cfg = try config.parseConfigJson(allocator, cfg_bytes);
+    var pr: config.ParseRefusal = .{};
+    var cfg = config.parseConfigJsonWithRefusal(allocator, cfg_bytes, &pr) catch |err| {
+        if (pr.len > 0) diag.setRefusalFmt("{s}", .{pr.slice()});
+        return err;
+    };
     if (try readOptionalPackFile(allocator, &pack, "generation_config.json", 256 * 1024)) |gen_bytes| {
         defer allocator.free(gen_bytes);
         try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes);

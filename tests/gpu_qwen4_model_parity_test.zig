@@ -349,12 +349,14 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             }
         }
 
-        // Test all 4 formats: BF16 (256 B/row), HINT4L (72 B/row), HINT4XL (76 B/row), Q4-G32 (80 B/row)
+        // Test all 5 formats: BF16 (256 B/row), HINT4L (72 B/row), HINT4XL (76 B/row), Q4-G32 (80 B/row),
+        // and HINT4v2 s16d16 (76 B/row)
         const formats = [_]struct { fmt: qwen4_model.dispatch.PleRowFormat, row_bytes: usize }{
             .{ .fmt = .bf16, .row_bytes = DIM * 2 },
             .{ .fmt = .hint4l_g16, .row_bytes = 72 },
             .{ .fmt = .hint4xl_g16_m8, .row_bytes = 76 },
             .{ .fmt = .q4_g32, .row_bytes = 80 },
+            .{ .fmt = .hint4v2_s16d16, .row_bytes = 76 },
         };
 
         // Wrap largest table size as uint64 [pages, 512] (4096 B/page)
@@ -378,7 +380,7 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
                         std.mem.writeInt(u32, row[64..68], r.int(u32), .little);
                         const sc: f32 = 0.01 + r.float(f32) * 0.05;
                         std.mem.writeInt(u32, row[68..72], @bitCast(sc), .little);
-                    } else if (fspec.fmt == .hint4xl_g16_m8) {
+                    } else if (fspec.fmt == .hint4xl_g16_m8 or fspec.fmt == .hint4v2_s16d16) {
                         for (row[64..72]) |*m| m.* = r.int(u8);
                         const sc: f32 = 0.01 + r.float(f32) * 0.05;
                         std.mem.writeInt(u32, row[72..76], @bitCast(sc), .little);
@@ -437,8 +439,8 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             std.debug.print("[qwen4_model 0-ULP] ple_gather_{s} (host vs dev): bit_mismatches={d}\n", .{ @tagName(fspec.fmt), h_vs_d });
             try std.testing.expectEqual(@as(usize, 0), h_vs_d);
 
-            // 2) For BF16 and Q4-G32, also verify exact 0-ULP bit-for-bit match against CPU `NgramHash.rowIds` + decoder!
-            if (fspec.fmt == .bf16 or fspec.fmt == .q4_g32) {
+            // 2) For BF16, Q4-G32, and HINT4v2 (s16d16), also verify exact 0-ULP bit-for-bit match against CPU `NgramHash.rowIds` + decoder!
+            if (fspec.fmt == .bf16 or fspec.fmt == .q4_g32 or fspec.fmt == .hint4v2_s16d16) {
                 const out_s = out_host_t.hostSlice(u16).?;
                 var cpu_bad: usize = 0;
                 var lane_ids_u32: [W]u32 = undefined;
@@ -457,6 +459,9 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
                             if (fspec.fmt == .bf16) {
                                 const row_u16 = std.mem.bytesAsSlice(u16, row_raw);
                                 cpu_bad += countDiffU16(row_u16, got);
+                            } else if (fspec.fmt == .hint4v2_s16d16) {
+                                try qwen4.ple_storage.decodePleRowBf16(.hint4v2_s16d16, row_raw, &.{}, &.{}, 0, &exp_row);
+                                cpu_bad += countDiffU16(&exp_row, got);
                             } else {
                                 for (0..DIM) |di| {
                                     const g = di >> 5;
@@ -621,6 +626,111 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             try std.testing.expectEqual(@as(usize, 0), sh_bad);
         }
     }
+}
+
+test "qwen4_model: GPU ple_gather HINT4v2 s16d16 exhaustive (sel, code) SHA-256 matches HalfBitsShiftLut.table()" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const DIM: u32 = 128;
+    const NGRAM_SZ: u32 = 2;
+    const EOS: u32 = 99999;
+    const n_sel: usize = 256;
+    const row_bytes: usize = 76;
+    const want_sha_hex = "0e7a84528fea7ce9a4a66a2f9001367d61b5b54fcf74aed8bb216321232f629e";
+
+    const table_t = try arena.allocTensor(&.{ 16, 512 }, .uint64);
+    const params_t = try arena.allocTensor(&.{81}, .int64);
+
+    // Pack all (256 x 16) pairs into `n_rows = 32` rows of 128 elements (8 groups of 16 codes per row),
+    // with `sc = 1.0f` so every GPU BF16 output is the exact integer level in [-127, 127].
+    const n_rows: usize = n_sel / 8;
+    const raw_bytes = std.mem.sliceAsBytes(table_t.hostSlice(u64).?);
+    @memset(raw_bytes[0 .. n_rows * row_bytes], 0);
+    for (0..n_rows) |ri| {
+        const row = raw_bytes[ri * row_bytes .. (ri + 1) * row_bytes];
+        for (0..8) |g| {
+            // Codes 0..15 in group `g` (8 packed bytes per group).
+            for (0..8) |pb| {
+                const c0: u8 = @intCast(pb * 2);
+                const c1: u8 = @intCast(pb * 2 + 1);
+                row[g * 8 + pb] = c0 | (c1 << 4);
+            }
+            const sel: u32 = @intCast(ri * 8 + g);
+            row[64 + g] = @intCast(sel);
+        }
+        const one_bits: u32 = @bitCast(@as(f32, 1.0));
+        std.mem.writeInt(u32, row[72..76], one_bits, .little);
+    }
+
+    // Identity hash: 1 head, multiplier[0]=1, vocab[0]=n_rows, offset[0]=0 -> token `ri` maps to row `ri`.
+    const toks_t = try arena.allocTensor(&.{ @as(i32, @intCast(n_rows)), NGRAM_SZ }, .uint32);
+    const out_t = try arena.allocTensor(&.{ @as(i32, @intCast(n_rows)), 1, DIM }, .bfloat16);
+    const toks_s = toks_t.hostSlice(u32).?;
+    for (0..n_rows) |ri| {
+        toks_s[ri * NGRAM_SZ + 0] = @intCast(ri);
+        toks_s[ri * NGRAM_SZ + 1] = 0;
+    }
+    const ps = params_t.hostSlice(i64).?;
+    @memset(ps, 0);
+    ps[0] = @intCast(n_rows);
+    ps[1] = 1; // n_heads
+    ps[2] = 1; // heads_per_ngram
+    ps[3] = NGRAM_SZ;
+    ps[4] = EOS;
+    ps[5] = DIM;
+    ps[6] = @intCast(row_bytes);
+    ps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.hint4v2_s16d16);
+    ps[8] = 1; // multipliers[0]
+    ps[9] = 0; // multipliers[1]
+    ps[16] = @intCast(n_rows); // vocab[0]
+    ps[48] = 0; // offset[0]
+    ps[80] = @intCast(n_rows);
+
+    @memset(out_t.hostSlice(u16).?, 0xDEAD);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+        .table = table_t,
+        .toks = toks_t,
+        .params_i64 = params_t,
+        .out = out_t,
+    }, .{ .total_tokens = @intCast(n_rows), .n_heads = 1, .dim = DIM, .ngram_sz = NGRAM_SZ, .format = .hint4v2_s16d16 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const got_bf16 = out_t.hostSlice(u16).?;
+    var gpu_table: [256 * 16]u8 = undefined;
+    var cpu_table: [256 * 16]u8 = undefined;
+    const n_entries = n_sel * 16;
+    var diffs: usize = 0;
+    for (0..n_sel) |sel| {
+        for (0..16) |code| {
+            const idx = sel * 16 + code;
+            const gpu_f = bf16ToF32(got_bf16[idx]);
+            try std.testing.expect(std.math.isFinite(gpu_f) and gpu_f == @trunc(gpu_f) and gpu_f >= -128.0 and gpu_f <= 127.0);
+            const gpu_i8: i8 = @intFromFloat(gpu_f);
+            const cpu_i8: i8 = qwen4.ple_storage.decodeHint4v2S16D16Level(@intCast(sel), @intCast(code));
+            const exp_bf16 = qs.f32ToBf16(@as(f32, @floatFromInt(cpu_i8)));
+            if (gpu_i8 != cpu_i8 or got_bf16[idx] != exp_bf16) diffs += 1;
+            gpu_table[idx] = @bitCast(gpu_i8);
+            cpu_table[idx] = @bitCast(cpu_i8);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), diffs);
+
+    var gpu_digest: [32]u8 = undefined;
+    var cpu_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(gpu_table[0..n_entries], &gpu_digest, .{});
+    std.crypto.hash.sha2.Sha256.hash(cpu_table[0..n_entries], &cpu_digest, .{});
+    const gpu_hex = std.fmt.bytesToHex(gpu_digest, .lower);
+    const cpu_hex = std.fmt.bytesToHex(cpu_digest, .lower);
+    try std.testing.expectEqualStrings(want_sha_hex, &gpu_hex);
+    try std.testing.expectEqualStrings(want_sha_hex, &cpu_hex);
 }
 
 test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e (cmd_bufs==1, drains==0, CallTelemetry)" {
@@ -13031,7 +13141,7 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
     std.debug.print("[qwen4 HINT8 small-M MoE] PASS: M=1 == encodeMoeM1 (0 ULP), M=2..8,12,13,16 == M=1 (0 ULP across all rows)\n", .{});
 }
 
-test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGatherHost (.resident) across all 4 formats" {
+test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGatherHost (.resident) across all 5 formats" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -13076,12 +13186,14 @@ test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGather
     const formats = [_]struct {
         mw_fmt: qwen4.metal_weights.WrappedPleFormat,
         gpu_fmt: qwen4_model.dispatch.PleRowFormat,
+        decl: qwen4.config.PleNgramQuantFormat,
         row_bytes: usize,
     }{
-        .{ .mw_fmt = .bf16, .gpu_fmt = .bf16, .row_bytes = DIM * 2 },
-        .{ .mw_fmt = .hint4l_g16, .gpu_fmt = .hint4l_g16, .row_bytes = 72 },
-        .{ .mw_fmt = .hint4xl_g16_m8, .gpu_fmt = .hint4xl_g16_m8, .row_bytes = 76 },
-        .{ .mw_fmt = .q4_g32, .gpu_fmt = .q4_g32, .row_bytes = 80 },
+        .{ .mw_fmt = .bf16, .gpu_fmt = .bf16, .decl = .unspecified, .row_bytes = DIM * 2 },
+        .{ .mw_fmt = .hint4l_g16, .gpu_fmt = .hint4l_g16, .decl = .hint4l_g16, .row_bytes = 72 },
+        .{ .mw_fmt = .hint4xl_g16_m8, .gpu_fmt = .hint4xl_g16_m8, .decl = .hint4xl_g16_m8, .row_bytes = 76 },
+        .{ .mw_fmt = .q4_g32, .gpu_fmt = .q4_g32, .decl = .unspecified, .row_bytes = 80 },
+        .{ .mw_fmt = .hint4v2_s16d16, .gpu_fmt = .hint4v2_s16d16, .decl = .hint4v2_s16d16, .row_bytes = 76 },
     };
 
     for (formats) |fspec| {
@@ -13107,7 +13219,7 @@ test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGather
                         const sc: f32 = 0.01 + r.float(f32) * 0.05;
                         std.mem.writeInt(u32, row[68..72], @bitCast(sc), .little);
                     },
-                    .hint4xl_g16_m8 => {
+                    .hint4xl_g16_m8, .hint4v2_s16d16 => {
                         for (row[64..72]) |*m| m.* = r.int(u8);
                         const sc: f32 = 0.01 + r.float(f32) * 0.05;
                         std.mem.writeInt(u32, row[72..76], @bitCast(sc), .little);
@@ -13200,7 +13312,8 @@ test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGather
         // 1. Resident GPU load + encodePleGatherHost
         var tbl_arena = try ctx.createArena(4 * 1024 * 1024);
         defer tbl_arena.deinit();
-        const loaded = (try qwen4.metal_weights.loadWrappedPleTableAny(&tbl_arena, &idx, "model.layers.1")).?;
+        const loaded = (try qwen4.metal_weights.loadWrappedPleTableAnyWithFormat(&tbl_arena, &idx, "model.layers.1", fspec.decl, null)).?;
+        try std.testing.expectEqual(fspec.mw_fmt, loaded.format);
 
         const ps = params_t.hostSlice(i64).?;
         @memset(ps, 0);
@@ -13231,7 +13344,7 @@ test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGather
         _ = try cb.commitAndWait();
 
         // 2. Cached OS-page-cache PleDiskTable (sync linear + sync windows + async lookahead)
-        const pd = try qwen4.ple_storage.PleDiskTable.create(alloc, &idx, "model.layers.1", 4);
+        const pd = try qwen4.ple_storage.PleDiskTable.createForFormat(alloc, &idx, "model.layers.1", 4, fspec.decl);
         defer pd.destroy();
 
         try pd.gatherLinear(&nh, prev_ctx, &tokens, DIM, out_disk_lin);
