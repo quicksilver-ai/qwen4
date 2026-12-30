@@ -1159,7 +1159,9 @@ fn allocDraftStepScratch(
     const sparse_attn: ?DraftStepScratch.SparseAttn = if (sc_cfg.use_sparse) .{
         .scores_f32 = try scratch.allocTensor(&.{ 1, 1, @intCast(@max(sc_cfg.nb_tot, 1)) }, .float32),
         .ids_1 = try scratch.allocTensor(&.{ 1, 1, @intCast(block_topk) }, .int32),
-        .split_local_m = if (turbonax_qsa.shouldUseSplitSelect(.float32, 1, sc_cfg.nb_tot, block_topk))
+        // Above `SELECT_SPLIT_MAX_NB` the selection does not split. The buffer stays there, so that the plan for the
+        // largest block count also covers every smaller one.
+        .split_local_m = if (turbonax_qsa.shouldUseSplitSelect(.float32, 1, @min(sc_cfg.nb_tot, turbonax_qsa.SELECT_SPLIT_MAX_NB), block_topk))
             try scratch.allocTensor(&.{ 1, 1, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32)
         else
             null,
@@ -3368,4 +3370,61 @@ test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper 
     });
     try testing.expect(lazy_32k > 0 and lazy_32k <= oq_2048);
     try testing.expect(lazy_32k <= 24 * 1024 * 1024);
+}
+
+test "drafter_mtp: the draft plans cover the split selection at every context (#395)" {
+    const testing = std.testing;
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40 });
+    const moe = forward_dataflow.maxMoeM1ScratchBytes(cfg, 512);
+    const max_nb: u32 = turbonax_qsa.SELECT_SPLIT_MAX_NB;
+
+    for ([_]u32{ 65536, 131072, 4 * max_nb }) |ctx| {
+        for ([_]route.ActiveRoute{ .hint8, .oq4e }) |rt| {
+            const is_oq4e = rt == .oq4e;
+            const spec: MtpScratchSpec = .{ .cfg = cfg, .active_route = rt, .max_prefill_chunk = 1, .context_window = ctx, .sh_inter = 512 };
+            const chained = requiredChainedScratchBytes(spec);
+            // The largest step that the plans size: the full LM head, with the splits of the plan.
+            var step: DraftStepScratchCfg = .{
+                .cfg = cfg,
+                .is_oq4e = is_oq4e,
+                .fc_hid_flat = false,
+                .can_oq4e_fused_attn = is_oq4e,
+                .can_joined_prep = false,
+                .use_sparse = true,
+                .nb_tot = ctx / 4,
+                .sparse_n_splits = maxMtpSparseNSplits(cfg, rt, ctx),
+                .o_proj_hint8 = false,
+                .use_sigtab_gate = false,
+                .use_q2_lm_head = false,
+                .q2_need_lse = !is_oq4e,
+                .q2_k_dim = cfg.hidden_size,
+                .q2_vocab = cfg.vocab_size,
+                .lm_direct_f32 = false,
+            };
+            for ([_]bool{ false, true }) |fc_flat| for ([_]bool{ false, true }) |joined| for ([_]bool{ false, true }) |o_proj_h8| {
+                if (is_oq4e and (joined or o_proj_h8)) continue;
+                step.fc_hid_flat = fc_flat;
+                step.can_joined_prep = joined;
+                step.o_proj_hint8 = o_proj_h8;
+                var cur = ScratchCursor.initPlan();
+                const ds = try allocDraftStepScratch(&cur, step, null, null, null);
+                try testing.expect(ds.sparse_attn.?.split_local_m != null);
+                try testing.expect(hostStageBytes(cfg) + cur.high_water + moe <= chained);
+                if (!is_oq4e) continue;
+                step.use_sigtab_gate = true;
+                defer step.use_sigtab_gate = false;
+                var lazy_cur = ScratchCursor.initPlan();
+                _ = try allocDraftStepScratch(&lazy_cur, step, null, null, null);
+                try testing.expect(lazy_cur.high_water + moe <= requiredLazyDraftScratchBytes(spec));
+            };
+
+            // The block counts of the two plans are above the limit of the split selection at the full context.
+            for ([_]u32{ 2, 4 }) |extra| {
+                step.nb_tot = ctx / 4 + extra;
+                var cur = ScratchCursor.initPlan();
+                const ds = try allocDraftStepScratch(&cur, step, null, null, null);
+                try testing.expect(ds.sparse_attn.?.split_local_m != null);
+            }
+        }
+    }
 }
