@@ -13,3 +13,5 @@ target:
 serve:
   context: 32768
   max_concurrent: 1
+  engine_options:
+    prefill_chunk: 0

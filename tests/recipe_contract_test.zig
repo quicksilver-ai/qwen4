@@ -26,7 +26,7 @@ const RECIPE_SPECS = [_]struct {
     expected_draft_model: ?[]const u8,
 }{
     .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
-    .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
+    .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = 0, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10@hint4l", .path = "recipes/metal/apple10@hint4l.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
@@ -125,7 +125,7 @@ fn validateRecipeBytes(
         var json_buf: [128]u8 = undefined;
         const json_str = std.fmt.bufPrint(&json_buf, "{{\"prefill_chunk\":{d}}}", .{chunk_sz}) catch unreachable;
         const parsed = try qwen4.route.parseOptionsJson(testing.allocator, json_str);
-        try testing.expectEqual(chunk_sz, parsed.prefill_chunk.?);
+        try testing.expectEqual(if (chunk_sz == 0) @as(?u32, null) else @as(?u32, chunk_sz), parsed.prefill_chunk);
     } else {
         if (std.mem.indexOf(u8, bytes, "prefill_chunk:") != null) return error.UnexpectedPrefillChunk;
     }

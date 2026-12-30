@@ -38,6 +38,14 @@ test "recipes: all 8 schema-2 Metal and RDNA recipes exist, declare schema: 2, o
         try testing.expect(std.mem.indexOf(u8, bytes, "min_memory_gb") == null);
         try testing.expect(std.mem.indexOf(u8, bytes, "max_memory_gb") == null);
     }
+
+    const apple10 = try cwd.readFileAlloc(io, "recipes/metal/apple10.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(apple10);
+    try testing.expect(std.mem.indexOf(u8, apple10, "prefill_chunk: 0") != null);
+
+    const ultra512 = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(ultra512);
+    try testing.expect(std.mem.indexOf(u8, ultra512, "prefill_chunk: 18432") != null);
 }
 
 test "routes x packs: end-to-end auto selection and fail-closed cross-route pin refusal" {
