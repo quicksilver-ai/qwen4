@@ -280,7 +280,9 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.UnsupportedRouteWeightDtype => withDetail(.unsupported, "qwen4 checkpoint weight dtype does not match route/config.json quant section", detail),
-        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be \"hint4l-g16\" or \"hint8\"", detail),
+        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be \"hint4l-g16\", \"hint4v2-g16-m8\", or \"hint8\"", detail),
+        error.InvalidHint4v2Table => withDetail(.unsupported, "config.json: unsupported or mismatched hint4_v2.table", detail),
+        error.InvalidPleNgramQuant => withDetail(.unsupported, "config.json: unsupported or mismatched ple_ngram_quant", detail),
         error.ExpertFormatMismatch => withDetail(.unsupported, "config.json: expert_format contradicts loaded expert tensors", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
@@ -298,6 +300,8 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
         error.ConfigReadFailed => withDetail(.failed, "config.json or generation_config.json exists but cannot be read", detail),
         error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name", detail),
+        error.InvalidPleTableSha256 => withDetail(.unsupported, "config.json: ple_ngram_table.sha256 must be a 64-char hex SHA-256 digest", detail),
+        error.PleTableDigestMismatch => withDetail(.unsupported, "PLE table manifest ple_ngram_table.json is missing or its SHA-256 disagrees with config.json", detail),
         error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
         error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
         error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
@@ -851,12 +855,15 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         @as(f64, @floatFromInt(g.pleCacheBytes())) / (1024.0 * 1024.0)
     else
         0;
+    const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
     const prefix = std.fmt.bufPrint(
         startup_buf[0..max_startup_len],
-        "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
+        "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
+            if (has_hint_experts) " experts=" else "",
+            if (has_hint_experts) handle.engine.cfg.hint8.expert_format.jsonName() else "",
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
             handle.engine.prefill_chunk,
@@ -2528,20 +2535,26 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
     var tmp: [1024]u8 = undefined;
     const ple_st = if (h.gpu) |*g| g.pleCacheStats() else ple_storage.PleCacheStats{};
     const s = switch (what) {
-        .props => std.fmt.bufPrint(
-            &tmp,
-            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"ple_mode\":\"{s}\",\"ple_cache_bytes\":{d},\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
-            .{
-                qwen4_version,
-                @tagName(h.engine.active_route),
-                @tagName(h.engine.cfg.pack_format),
-                h.pleModeName(),
-                ple_st.allocated_bytes,
-                h.engine.cfg.num_hidden_layers,
-                h.engine.context_window,
-                h.gpu != null or h.rdna_gpu != null,
-            },
-        ) catch "",
+        .props => blk_p: {
+            const has_hint_experts = h.engine.cfg.pack_format == .hint8 and h.engine.cfg.hint8.expert_format != .unspecified;
+            break :blk_p std.fmt.bufPrint(
+                &tmp,
+                "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\"{s}{s}{s},\"ple_mode\":\"{s}\",\"ple_cache_bytes\":{d},\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
+                .{
+                    qwen4_version,
+                    @tagName(h.engine.active_route),
+                    @tagName(h.engine.cfg.pack_format),
+                    if (has_hint_experts) ",\"experts\":\"" else "",
+                    if (has_hint_experts) h.engine.cfg.hint8.expert_format.jsonName() else "",
+                    if (has_hint_experts) "\"" else "",
+                    h.pleModeName(),
+                    ple_st.allocated_bytes,
+                    h.engine.cfg.num_hidden_layers,
+                    h.engine.context_window,
+                    h.gpu != null or h.rdna_gpu != null,
+                },
+            ) catch "";
+        },
         .metrics => blk_m: {
             const snap = h.metrics_snap.read();
             break :blk_m std.fmt.bufPrint(
