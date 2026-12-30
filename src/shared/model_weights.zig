@@ -1223,6 +1223,45 @@ fn maybeTransposeMoeScalesEbnToEnb(allocator: Allocator, is_plan: bool, t: *qs.T
 /// Normalizes a cloned MoE scale pair so `s_ebn` is always `[E, nb, N]` and `s_enb` is always
 /// `[E, N, nb]`, regardless of which of the two accepted layouts the checkpoint stored.
 /// Refuses ambiguous square layouts (`n_dim == nb` with `n_dim > 1`) instead of guessing.
+fn sameDims(t: qs.Tensor, want: []const u32) bool {
+    if (t.ndim != want.len) return false;
+    for (t.shape[0..t.ndim], want) |have, w| if (have != w) return false;
+    return true;
+}
+
+/// The widths of HINT v2 whose expert kernels this build serves, from the first token to the longest prompt.
+pub fn servesHintV2Experts(format: config.Hint8ExpertFormat) bool {
+    return format == .hint4v2_s16d16;
+}
+
+/// The HINT v2 format whose codes give `row_bytes` for a row of `k` weights.
+fn hintV2FormatOfRow(row_bytes: i32, k: u32) ?config.Hint8ExpertFormat {
+    if (row_bytes <= 0 or k == 0 or k % 256 != 0) return null;
+    const bytes: u64 = @intCast(row_bytes);
+    if (bytes * 8 % k != 0) return null;
+    return config.Hint8ExpertFormat.hintV2OfBits(bytes * 8 / k);
+}
+
+/// The format of one bank of experts `dims = [E, N, K]`, from its shapes. A bank that fits no format is refused by the
+/// name of its first wrong tensor. The scales may have blocks and rows exchanged.
+fn hintV2BankFormat(refusal: ?*Refusal, base: []const u8, bank: []const u8, w: qs.Tensor, m: qs.Tensor, s: qs.Tensor, dims: [3]u32) LoadModelError!config.Hint8ExpertFormat {
+    const e, const n, const k = dims;
+    const format = (if (sameDims(w, &.{ e, n, @intCast(@max(w.shape[2], 0)) })) hintV2FormatOfRow(w.shape[2], k) else null) orelse {
+        Refusal.setOpt(refusal, "{s}.mlp.experts.{s}: U8 weights of shape {any} fit no HINT v2 format of {d} experts [{d}, {d}]", .{ base, bank, w.shape[0..w.ndim], e, n, k });
+        return error.InvalidDimensions;
+    };
+    const selectors = k / 256 * format.hintV2().?.selector_bytes;
+    if (!sameDims(m, &.{ e, n, selectors })) {
+        Refusal.setOpt(refusal, "{s}.mlp.experts.{s}.mscales: shape {any}, expected [{d}, {d}, {d}] for {s}", .{ base, bank, m.shape[0..m.ndim], e, n, selectors, format.jsonName() });
+        return error.InvalidDimensions;
+    }
+    if (!sameDims(s, &.{ e, n, k / 256 }) and !sameDims(s, &.{ e, k / 256, n })) {
+        Refusal.setOpt(refusal, "{s}.mlp.experts.{s}.scales: shape {any}, expected [{d}, {d}, {d}]", .{ base, bank, s.shape[0..s.ndim], e, n, k / 256 });
+        return error.ScaleShapeMismatch;
+    }
+    return format;
+}
+
 pub fn normalizeMoeScalePair(
     allocator: Allocator,
     is_plan: bool,
@@ -1376,6 +1415,33 @@ pub fn loadLinearTensorWithQuant(
     };
     count_out.* += 1;
     bytes_out.* += w.nbytes();
+
+    if (w.dtype == .uint8 and active_route == .hint8) {
+        // A matrix of a packed trunk. One block of weights has scales of `[N]` or `[1, N]`.
+        const m = try sink.loadTensor(idx, std.fmt.bufPrint(&bb, "{s}.mscales", .{base}) catch return error.MissingRequiredWeight);
+        var s = try sink.loadTensorAsF32(idx, std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight);
+        count_out.* += 2;
+        bytes_out.* += m.nbytes() + s.nbytes();
+        if (s.ndim == 1) {
+            s.ndim = 2;
+            s.shape[1] = s.shape[0];
+            s.shape[0] = 1;
+            s.strides[0] = s.shape[1];
+            s.strides[1] = 1;
+        }
+        const n: u32 = @intCast(@max(w.shape[0], 0));
+        const k: u32 = if (s.ndim == 2 and s.shape[0] > 0) @intCast(s.shape[0] * 256) else 0;
+        const format = (if (w.ndim == 2 and s.ndim == 2 and s.shape[1] == w.shape[0]) hintV2FormatOfRow(w.shape[1], k) else null) orelse {
+            sink.setRefusalFmt("{s}: U8 weights of shape {any} and scales of shape {any} fit no HINT v2 format", .{ w_name, w.shape[0..w.ndim], s.shape[0..s.ndim] });
+            return error.InvalidDimensions;
+        };
+        const selectors = k / 256 * format.hintV2().?.selector_bytes;
+        if (m.dtype != .uint8 or !sameDims(m, &.{ n, selectors })) {
+            sink.setRefusalFmt("{s}.mscales: {s} of shape {any}, expected uint8 [{d}, {d}] for {s}", .{ base, @tagName(m.dtype), m.shape[0..m.ndim], n, selectors, format.jsonName() });
+            return error.InvalidDimensions;
+        }
+        return .{ .hint_v2 = .{ .format = format, .w_q = w, .w_m = m, .w_s = s } };
+    }
 
     if (w.dtype == .int8) {
         if (active_route != .hint8) {
@@ -2667,7 +2733,16 @@ fn loadRoutedExperts(
         count_out.* += 4;
         bytes_out.* += gu_m.nbytes() + gu_s.nbytes() + dn_m.nbytes() + dn_s.nbytes();
         if (gu.ndim != 3 or gu_m.ndim != 3 or gu_s.ndim != 3 or dn.ndim != 3 or dn_m.ndim != 3 or dn_s.ndim != 3) return error.InvalidDimensions;
-        try wval.validateHint4lMoe(
+        const v2_format: ?config.Hint8ExpertFormat = if (gu_m.dtype == .uint8 and dn_m.dtype == .uint8) blk: {
+            const gu_f = try hintV2BankFormat(sink.refusal, base, "gate_up_proj", gu, gu_m, gu_s, .{ cfg.num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size });
+            const dn_f = try hintV2BankFormat(sink.refusal, base, "down_proj", dn, dn_m, dn_s, .{ cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size });
+            if (gu_f != dn_f) {
+                Refusal.setOpt(sink.refusal, "{s}.mlp.experts: gate_up_proj is stored as {s} and down_proj as {s}; no kernel takes two widths", .{ base, gu_f.jsonName(), dn_f.jsonName() });
+                return error.InvalidDimensions;
+            }
+            break :blk gu_f;
+        } else null;
+        if (v2_format == null) try wval.validateHint4lMoe(
             cfg.num_experts,
             cfg.moe_intermediate_size * 2,
             cfg.hidden_size,
@@ -2676,7 +2751,7 @@ fn loadRoutedExperts(
             .{ @intCast(gu_s.shape[0]), @intCast(gu_s.shape[1]), @intCast(gu_s.shape[2]) },
             try qsDTypeToValTag(gu_s.dtype),
         );
-        try wval.validateHint4lMoe(
+        if (v2_format == null) try wval.validateHint4lMoe(
             cfg.num_experts,
             cfg.hidden_size,
             cfg.moe_intermediate_size,
@@ -2707,14 +2782,9 @@ fn loadRoutedExperts(
                 .dn_s_enb = dn_s_enb,
             } };
         }
-        if (gu_m.dtype == .uint8 and dn_m.dtype == .uint8) {
-            if (gu_m.shape[0] != cfg.num_experts or gu_m.shape[1] != cfg.moe_intermediate_size * 2 or gu_m.shape[2] != cfg.hidden_size / 16 or
-                dn_m.shape[0] != cfg.num_experts or dn_m.shape[1] != cfg.hidden_size or dn_m.shape[2] != cfg.moe_intermediate_size / 16)
-            {
-                return error.InvalidDimensions;
-            }
+        if (v2_format) |format| {
             return .{ .hint_v2 = .{
-                .format = .hint4v2_s16d16,
+                .format = format,
                 .gu_w = gu,
                 .gu_m = gu_m,
                 .gu_s = gu_s,
@@ -3348,6 +3418,9 @@ const ServeCheck = struct {
     splitk_floats: i32,
     refusal: ?*Refusal = null,
     sizes: Dim.Sizes,
+    /// The format of the INT8 or packed matrices of this block. The MTP block is always HINT8.
+    stored_as: config.Hint8ExpertFormat = .hint8,
+    in_mtp: bool = false,
     /// Shapes already accepted: a pack repeats about 15 of them over 40 layers.
     seen: [64][5]u32 = undefined,
     seen_len: usize = 0,
@@ -3396,24 +3469,28 @@ const ServeCheck = struct {
     }
 
     fn checkExperts(self: *const ServeCheck, base: []const u8, ex: RoutedExpertsTensor, cfg: config.Config) LoadModelError!void {
-        // `per`: columns in one stored element.
-        const gu: qs.Tensor, const dn: qs.Tensor, const per: u32 = switch (ex) {
-            .hint4l => |x| .{ x.gu_w, x.dn_w, 2 },
-            .hint_v2 => |x| .{ x.gu_w, x.dn_w, 2 },
-            .hint8 => |x| .{ x.gu_w, x.dn_w, 1 },
-            .q4_g64 => |x| .{ x.gu_w, x.dn_w, 8 },
-            .bf16 => |x| .{ x.gu_w, x.dn_w, 1 },
+        // `per`: columns in `elements` stored elements.
+        const gu: qs.Tensor, const dn: qs.Tensor, const elements: u32, const per: u32 = switch (ex) {
+            .hint4l => |x| .{ x.gu_w, x.dn_w, 1, 2 },
+            .hint_v2 => |x| .{ x.gu_w, x.dn_w, x.format.hintV2().?.bits, 8 },
+            .hint8 => |x| .{ x.gu_w, x.dn_w, 1, 1 },
+            .q4_g64 => |x| .{ x.gu_w, x.dn_w, 1, 8 },
+            .bf16 => |x| .{ x.gu_w, x.dn_w, 1, 1 },
         };
         const inter = cfg.moe_intermediate_size;
         const want = [2][3]u32{
-            .{ cfg.num_experts, 2 * inter, cfg.hidden_size / per },
-            .{ cfg.num_experts, cfg.hidden_size, inter / per },
+            .{ cfg.num_experts, 2 * inter, cfg.hidden_size * elements / per },
+            .{ cfg.num_experts, cfg.hidden_size, inter * elements / per },
         };
         for ([_]qs.Tensor{ gu, dn }, want, [_][]const u8{ "gate_up_proj", "down_proj" }) |t, w, name| {
             const have = t.shape[0..t.ndim];
             if (have.len == 3 and have[0] == w[0] and have[1] == w[1] and have[2] == w[2]) continue;
             Refusal.setOpt(self.refusal, "{s}.mlp.experts.{s}: shape {any}, expected {any}", .{ base, name, have, w });
             return error.InvalidDimensions;
+        }
+        if (ex == .hint_v2 and !servesHintV2Experts(ex.hint_v2.format)) {
+            Refusal.setOpt(self.refusal, "{s}.mlp.experts: this version has no kernels for experts stored as {s}", .{ base, ex.hint_v2.format.jsonName() });
+            return error.UnsupportedLinearLayout;
         }
         if (self.active_route == .hint8 and (ex == .hint4l or ex == .hint_v2 or ex == .hint8)) {
             // Single-owner row limit derived from turbonax's Coop B256 domains (`STAGE1_DOMAIN` &
@@ -3454,7 +3531,15 @@ const ServeCheck = struct {
 
     fn checkLinear(self: *ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
         try self.checkMatrixShape(base, site, lt);
-        if (lt == .hint_v2) return refuse(self.refusal, base, site.suffix, lt, "no trunk kernel for {s}", .{lt.hint_v2.format.jsonName()});
+        const stored: ?config.Hint8ExpertFormat = switch (lt) {
+            .hint8 => .hint8,
+            .hint_v2 => |h| h.format,
+            else => null,
+        };
+        if (stored) |f| if (self.active_route == .hint8 and f != self.stored_as) {
+            return refuse(self.refusal, base, site.suffix, lt, "it is stored as {s}, but {s} is {s}", .{ f.jsonName(), if (self.in_mtp) "the MTP block" else "trunk_format in config.json", self.stored_as.jsonName() });
+        };
+        if (lt == .hint_v2) return refuse(self.refusal, base, site.suffix, lt, "this version has no trunk kernels for {s}", .{lt.hint_v2.format.jsonName()});
         switch (site.use) {
             .router => {
                 if (lt != .bf16) return refuse(self.refusal, base, site.suffix, lt, "the router kernels read bf16 only", .{});
@@ -3575,6 +3660,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         .splitk_floats = linear_dispatch.TRUNK_SPLITK_FLOATS,
         .refusal = refusal_out,
         .sizes = Dim.sizes(cfg),
+        .stored_as = cfg.hint8.trunk_format,
     };
     try trunk.checkBlock(LoadedQwen4Weights, w, "");
     try trunk.checkBlock(HcTensorBlock, &w.final_mixer, try joinName(&nb, w.prefix, ".hyper_connection_mixer"));
@@ -3631,6 +3717,8 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         const hc_mlp_name = try joinName(&hc_mlp_nb, base, ".mlp_hyper_connection");
 
         // 1. MTP observe steps (pass `MTP_SPLITK_FLOATS` split-K scratch).
+        trunk.stored_as = .hint8;
+        trunk.in_mtp = true;
         var mtp = trunk;
         mtp.rows = @min(limits.max_rows, limits.max_observe_rows);
         mtp.splitk_floats = linear_dispatch.MTP_SPLITK_FLOATS;
