@@ -1983,9 +1983,12 @@ pub const PrefillState = struct {
         const tail_off = blob_bytes - 16;
 
         var cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
-        defer cmd.release();
+        var cmd_open = true;
+        errdefer if (cmd_open) cmd.release();
         var enc = try cmd.beginCompute();
-        const ce = PrefillEnc.init(&enc, ticket);
+        var enc_open = true;
+        errdefer if (enc_open) enc.end();
+        var ce = PrefillEnc.init(&enc, ticket);
 
         // Embed + broadcast to 4 HC streams (BF16 Rb); overlays `o.region` (free before layer 0)
         {
@@ -2017,6 +2020,9 @@ pub const PrefillState = struct {
 
         var normed = false;
         const T_i64: i64 = @intCast(T);
+        var prev_streamed = false;
+        if (exec.vram_streamer) |*vs| vs.enablePrefillStickyPrefix();
+        defer if (exec.vram_streamer) |*vs| vs.enableDecodeGlobalLru();
 
         for (0..N_LAYERS) |l| {
             const la = &exec.layers[l];
@@ -2217,6 +2223,27 @@ pub const PrefillState = struct {
             }
 
             // 4. Single-launch FLAT NVFP4 across all 256 experts (exact FP32 H -> exact 0-ULP parity!)
+            // Contiguous 1:1 resident layers run directly in the unbroken CB with zero flushes
+            // and zero DMA; only non-contiguous / spilled layers stream via `dma_stream`.
+            var prefill_blobs_addr: u64 = 0;
+            const stream_this_layer: bool = if (exec.vram_streamer) |*vs| !vs.isContiguous1to1Layer(l) else false;
+            if (stream_this_layer) {
+                const vs = &exec.vram_streamer.?;
+                enc.end();
+                enc_open = false;
+                try cmd.commitAsync();
+                cmd.release();
+                cmd_open = false;
+
+                prefill_blobs_addr = try vs.preparePrefillLayer(l, exec.stream, prev_streamed);
+
+                cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
+                cmd_open = true;
+                enc = try cmd.beginCompute();
+                enc_open = true;
+                ce = PrefillEnc.init(&enc, ticket);
+            }
+
             const a4x_addr = self.ptr(self.o.moe_a4x);
             const a4xs_addr = a4x_addr + T * (N_EMBD / 2);
             const gsx_addr = self.ptr(self.o.moe_gsx);
@@ -2224,7 +2251,7 @@ pub const PrefillState = struct {
             const dm_addr = self.ptr(self.o.moe_Dm);
             const a4h_addr = self.ptr(self.o.moe_a4h);
             const gsh_addr = self.ptr(self.o.moe_gsh);
-            const layer_exp_base = exp_base + @as(u64, l * N_EXPERT) * blob_bytes;
+            const layer_exp_base = if (prefill_blobs_addr != 0) 0 else exp_base + @as(u64, l * N_EXPERT) * blob_bytes;
             const max_blk: u32 = @intCast((tk + 2 * FP4_TILE_TOKENS - 1) / (2 * FP4_TILE_TOKENS) + N_EXPERT);
 
             const gu: Fp4GemmArgs = .{
@@ -2241,6 +2268,7 @@ pub const PrefillState = struct {
                 .tail_off = tail_off,
                 .base = layer_exp_base,
                 .stride = blob_bytes,
+                .blobs = prefill_blobs_addr,
                 .blk_off = blk_off_addr,
                 .n = e_i32,
             };
@@ -2279,6 +2307,7 @@ pub const PrefillState = struct {
                 .ld_dst = N_EMBD,
                 .base = layer_exp_base,
                 .stride = blob_bytes,
+                .blobs = prefill_blobs_addr,
                 .blk_off = blk_off_addr,
                 .n = e_i32,
             };
@@ -2322,9 +2351,46 @@ pub const PrefillState = struct {
                 try self.encodeHcRead(ce, true, next_la.hc_attn_norm, next_la.hc_attn_inject, T);
                 normed = true;
             }
+
+            if (stream_this_layer) {
+                const vs = &exec.vram_streamer.?;
+                enc.end();
+                enc_open = false;
+                if (l == N_LAYERS - 1) {
+                    _ = try cmd.commitAndWait();
+                    cmd.release();
+                    cmd_open = false;
+                    vs.pool.unpinAll();
+                } else {
+                    try cmd.commitAsync();
+                    cmd.release();
+                    cmd_open = false;
+                    try vs.recordPrefillMoeDone(exec.stream);
+
+                    cmd = try qs.CommandBuffer.beginWithHoldContext(exec.stream, false, exec.hc);
+                    cmd_open = true;
+                    enc = try cmd.beginCompute();
+                    enc_open = true;
+                    ce = PrefillEnc.init(&enc, ticket);
+                }
+                prev_streamed = true;
+            }
         }
 
-        enc.end();
-        _ = try cmd.commitAndWait();
+        if (enc_open) {
+            enc.end();
+            enc_open = false;
+        }
+        if (cmd_open) {
+            _ = try cmd.commitAndWait();
+            cmd.release();
+            cmd_open = false;
+        }
+        if (exec.vram_streamer) |*vs| {
+            if (prev_streamed) {
+                const d_res_addr = try cuda.bufferDeviceAddress(exec.d_res_buf);
+                try vs.syncFullResidencyToDevice(exec.stream, d_res_addr);
+            }
+        }
     }
 };

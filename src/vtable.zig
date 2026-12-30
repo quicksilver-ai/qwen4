@@ -262,9 +262,21 @@ const CudaGpu = if (has_cuda_runtime) struct {
         const conc: u32 = @max(max_concurrent, 1);
         if (conc > routes_mod.cuda.MAX_CONCURRENT_SLOTS) return error.InvalidConcurrency;
         const memory = try routes_mod.cuda.buildMemoryPlan(cfg, ctx_win, conc, cfg.num_nextn_predict_layers > 0);
-        if (!memory.fits(memory_budget)) return error.MemoryBudgetExceeded;
+        const bd = routes_mod.cuda.computeCudaMemoryBreakdown(cfg, ctx_win, conc, cfg.num_nextn_predict_layers > 0);
+        // Admit budgets that fit either full resident VRAM or quickstream elastic expert streaming
+        // (keeping INT8 KV intact and failing closed below the 1-layer expert floor).
+        if (memory_budget > 0 and !memory.fits(memory_budget) and memory_budget < bd.min_streamable_vram_bytes) {
+            return error.MemoryBudgetExceeded;
+        }
 
-        var exec = try cuda_exec.CudaExecutor.initWithSlots(alloc, basalt_path, cubin_dir, ctx_win, conc);
+        var exec = try cuda_exec.CudaExecutor.initWithSlotsAndBudget(
+            alloc,
+            basalt_path,
+            cubin_dir,
+            ctx_win,
+            conc,
+            if (memory_budget > 0) @intCast(memory_budget) else null,
+        );
         errdefer exec.deinit();
         try exec.warmPrefill();
         try exec.warmVerifyWindows();
@@ -279,6 +291,15 @@ const CudaGpu = if (has_cuda_runtime) struct {
             mtp = m;
         }
 
+        const resident_experts: ?u64 = if (exec.vram_streamer) |*s| @intCast(s.plan.resident_slabs) else null;
+        const actual_memory = try routes_mod.cuda.buildMemoryPlanWithResidentExperts(
+            cfg,
+            ctx_win,
+            conc,
+            exec.pack.mtp != null,
+            resident_experts,
+        );
+
         const logits_scratch = try alloc.alloc(f32, cfg.vocab_size);
         @memset(logits_scratch, -1.0e9);
 
@@ -286,7 +307,7 @@ const CudaGpu = if (has_cuda_runtime) struct {
             .alloc = alloc,
             .exec = exec,
             .mtp = mtp,
-            .memory = memory,
+            .memory = actual_memory,
             .max_slots = conc,
             .logits_scratch = logits_scratch,
         };
@@ -590,7 +611,12 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             const plan = routes_mod.cuda.buildMemoryPlan(cfg, ctx_win, conc, cfg.num_nextn_predict_layers > 0) catch |err| {
                 return verdictFromOpenError(err, &refusal);
             };
-            bytes.* = plan.loadBytes();
+            const bd = routes_mod.cuda.computeCudaMemoryBreakdown(cfg, ctx_win, conc, cfg.num_nextn_predict_layers > 0);
+            const full_bytes = plan.loadBytes();
+            bytes.* = if (o.memory_budget > 0 and full_bytes > o.memory_budget and o.memory_budget >= bd.min_streamable_vram_bytes)
+                o.memory_budget
+            else
+                full_bytes;
             return Verdict.ok;
         }
         return sizeUnknown();

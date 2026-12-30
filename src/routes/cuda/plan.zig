@@ -102,6 +102,8 @@ pub fn isSupportedGeometry(cfg: config.Config) bool {
 
 pub const CudaMemoryBreakdown = struct {
     weights_vram_bytes: u64,
+    fixed_weights_vram_bytes: u64,
+    min_expert_stream_vram_bytes: u64,
     per_slot_vram_bytes: u64,
     slot_state_vram_bytes: u64,
     decode_scratch_vram_bytes: u64,
@@ -110,6 +112,7 @@ pub const CudaMemoryBreakdown = struct {
     host_pinned_emb_bytes: u64,
     host_ple_mmap_bytes: u64,
     total_vram_bytes: u64,
+    min_streamable_vram_bytes: u64,
     total_host_bytes: u64,
 };
 
@@ -176,9 +179,14 @@ pub fn computeCudaMemoryBreakdown(
 
     const full_emb_host: u64 = alignUp(@as(u64, cfg.vocab_size) * ((@as(u64, cfg.hidden_size) / 32) * 34), 4096);
     const ple_host: u64 = if (cfg.has_ple) 11_520_258_048 else 0;
+    const fixed_weights_vram = alignUp(dense_bytes + emb_hot_bytes, 4096);
+    const min_expert_stream_vram = alignUp(@as(u64, cfg.num_experts) * expert_blob, 4096);
+    const fixed_non_expert_vram = fixed_weights_vram + slot_state_vram + decode_scratch_vram + prefill_scratch_vram + mtp_vram;
 
     return .{
         .weights_vram_bytes = weights_vram,
+        .fixed_weights_vram_bytes = fixed_weights_vram,
+        .min_expert_stream_vram_bytes = min_expert_stream_vram,
         .per_slot_vram_bytes = per_slot_vram,
         .slot_state_vram_bytes = slot_state_vram,
         .decode_scratch_vram_bytes = decode_scratch_vram,
@@ -187,8 +195,36 @@ pub fn computeCudaMemoryBreakdown(
         .host_pinned_emb_bytes = full_emb_host,
         .host_ple_mmap_bytes = ple_host,
         .total_vram_bytes = weights_vram + slot_state_vram + decode_scratch_vram + prefill_scratch_vram + mtp_vram,
+        .min_streamable_vram_bytes = fixed_non_expert_vram + min_expert_stream_vram,
         .total_host_bytes = full_emb_host + ple_host,
     };
+}
+
+pub fn buildMemoryPlanWithResidentExperts(
+    cfg: config.Config,
+    context_window: u32,
+    max_concurrent: u32,
+    include_mtp: bool,
+    resident_experts_opt: ?u64,
+) memory_plan.Error!memory_plan.MemoryPlan {
+    if (max_concurrent == 0 or max_concurrent > MAX_CONCURRENT_SLOTS) {
+        return error.SizeOverflow;
+    }
+    const bd = computeCudaMemoryBreakdown(cfg, context_window, max_concurrent, include_mtp);
+    const total_experts: u64 = @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts);
+    const expert_blob: u64 = 1_769_488;
+    const weights_vram: u64 = if (resident_experts_opt) |res| blk: {
+        const clamped = @min(res, total_experts);
+        break :blk alignUp(bd.fixed_weights_vram_bytes + clamped * expert_blob, 4096);
+    } else bd.weights_vram_bytes;
+    // Discrete GPU (`shared_memory = false`): VRAM parts count toward GPU budget; pinned emb/PLE are host.
+    var plan = try memory_plan.MemoryPlan.init(4096, false);
+    try plan.add(.weights, weights_vram);
+    try plan.add(.slot_state, bd.slot_state_vram_bytes);
+    try plan.add(.scratch, bd.decode_scratch_vram_bytes + bd.prefill_scratch_vram_bytes);
+    try plan.add(.drafter, bd.mtp_vram_bytes);
+    try plan.add(.staging, bd.host_pinned_emb_bytes + bd.host_ple_mmap_bytes);
+    return plan;
 }
 
 pub fn buildMemoryPlan(
@@ -197,18 +233,7 @@ pub fn buildMemoryPlan(
     max_concurrent: u32,
     include_mtp: bool,
 ) memory_plan.Error!memory_plan.MemoryPlan {
-    if (max_concurrent == 0 or max_concurrent > MAX_CONCURRENT_SLOTS) {
-        return error.SizeOverflow;
-    }
-    const bd = computeCudaMemoryBreakdown(cfg, context_window, max_concurrent, include_mtp);
-    // Discrete GPU (`shared_memory = false`): VRAM parts count toward GPU budget; pinned emb/PLE are host.
-    var plan = try memory_plan.MemoryPlan.init(4096, false);
-    try plan.add(.weights, bd.weights_vram_bytes);
-    try plan.add(.slot_state, bd.slot_state_vram_bytes);
-    try plan.add(.scratch, bd.decode_scratch_vram_bytes + bd.prefill_scratch_vram_bytes);
-    try plan.add(.drafter, bd.mtp_vram_bytes);
-    try plan.add(.staging, bd.host_pinned_emb_bytes + bd.host_ple_mmap_bytes);
-    return plan;
+    return buildMemoryPlanWithResidentExperts(cfg, context_window, max_concurrent, include_mtp, null);
 }
 
 pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
@@ -300,6 +325,13 @@ test "routes/cuda: validates Qwen4-35B-A3B NVFP4 geometry, binds SM120 graphs, a
     const plan_b16_128k = try buildMemoryPlan(cfg, 131072, 16, true);
     try std.testing.expect(plan_b16_128k.loadBytes() > (42 << 30));
     try std.testing.expect(plan_b16_128k.loadBytes() < (46 << 30));
+
+    // Streaming 1M INT8-KV plan with 6,390 resident experts fits inside a 32 GiB GPU budget (~27.4 GiB ceiling).
+    const plan_1m_full = try buildMemoryPlan(cfg, 1_048_576, 1, true);
+    const plan_1m_stream = try buildMemoryPlanWithResidentExperts(cfg, 1_048_576, 1, true, 6390);
+    try std.testing.expect(plan_1m_full.loadBytes() > (32 << 30));
+    try std.testing.expect(plan_1m_stream.loadBytes() < 29_458_694_144);
+    try std.testing.expect(plan_1m_stream.loadBytes() > (25 << 30));
 
     // Concurrency bounds fail closed.
     try std.testing.expectError(error.SizeOverflow, buildMemoryPlan(cfg, 32768, 0, true));

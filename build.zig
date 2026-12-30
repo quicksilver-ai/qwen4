@@ -93,6 +93,7 @@ pub fn build(b: *std.Build) void {
     // `quickdraft`, `qslifecycle` [including KillableRef.release UAF fix 3eff3b084], and
     // `plugin_boundary` module instances for single-copy module identity).
     const quickdraft_mod = qs_dep.module("quickdraft");
+    const quickstream_mod = qs_dep.module("quickstream");
     const qslifecycle_mod = quickdraft_mod.import_table.get("qslifecycle").?;
     const fsopen_mod = qs_mod.import_table.get("fsopen").?;
     const quickformats_mod = qs_mod.import_table.get("quickformats").?;
@@ -381,6 +382,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
+            .{ .name = "quickstream", .module = quickstream_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
