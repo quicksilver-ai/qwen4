@@ -63,8 +63,7 @@ fn putHeader(idx: *ckpt.CheckpointIndex, a: std.mem.Allocator, name: []const u8,
     });
 }
 
-fn buildSmallIndex(a: std.mem.Allocator) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.config.Config, qm: qwen4.config.QuantMap } {
-    const pack = try layout.build(a, SMALL_SIZE);
+fn indexOf(a: std.mem.Allocator, tensors: anytype) !ckpt.CheckpointIndex {
     var idx: ckpt.CheckpointIndex = .{
         .allocator = a,
         .shard_names = &.{},
@@ -75,9 +74,13 @@ fn buildSmallIndex(a: std.mem.Allocator) !struct { idx: ckpt.CheckpointIndex, cf
         .has_mtp_tensors = true,
         .has_dflash2_tensors = false,
     };
-    for (pack.tensors) |t| {
-        try putHeader(&idx, a, t.name, t.dtype, t.shape);
-    }
+    for (tensors) |t| try putHeader(&idx, a, t.name, t.dtype, t.shape);
+    return idx;
+}
+
+fn buildSmallIndex(a: std.mem.Allocator) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.config.Config, qm: qwen4.config.QuantMap } {
+    const pack = try layout.build(a, SMALL_SIZE);
+    const idx = try indexOf(a, pack.tensors);
     const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
     const qm = try qwen4.config.parseQuantConfig(a, pack.config_json);
     return .{ .idx = idx, .cfg = cfg, .qm = qm };
@@ -245,6 +248,79 @@ test "planOpen #170: a tensor whose shape or type config.json does not allow is 
         const site = if (std.mem.eql(u8, base, "language_model.lm_head")) "lm_head" else base;
         try testing.expect(std.mem.startsWith(u8, r.slice(), site));
     }
+}
+
+test "planOpen: each tensor in turn missing or with another type or shape: a refusal names its matrix or expert group" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Pack = struct { name: []const u8, idx: ckpt.CheckpointIndex, cfg: ?qwen4.config.Config = null, qm: ?*const qwen4.config.QuantMap = null };
+    const oq4e = try buildSmallIndex(a);
+    const drafter = try buildDFlash2Index(a, 1, null);
+    var packs: std.ArrayList(Pack) = .empty;
+    try packs.append(a, .{ .name = "oq4e", .idx = oq4e.idx, .cfg = oq4e.cfg, .qm = &oq4e.qm });
+    try packs.append(a, .{ .name = "drafter", .idx = drafter.idx });
+    for ([_]hint_layout.Model{
+        .{ .experts = 8, .kind = .hint8, .quant_section = HINT8_EXPERTS_SECTION, .ple_rows = 64 },
+        .{ .experts = 256, .kind = .hint4l, .quant_section = HINT4L_EXPERTS_SECTION },
+        .{ .experts = 256, .kind = .hint4v2_s16d16, .trunk_kind = .hint6v2_s16d16, .quant_section = hint_layout.HINT6_E4_P4_SECTION },
+    }) |m| {
+        const pack = try hint_layout.model(a, m);
+        try packs.append(a, .{ .name = @tagName(m.kind), .idx = try indexOf(a, pack.entries), .cfg = try qwen4.config.parseConfigJson(a, pack.config_json) });
+    }
+
+    const Fault = enum { missing, unknown_dtype, other_dtype, scalar, one_dim, zero_dim, twice_last };
+    var bad: u32 = 0;
+    for (packs.items) |*p| {
+        var refused: u32 = 0;
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = p.idx.tensors.keyIterator();
+        while (it.next()) |k| {
+            // Layer 1 has every tensor of layers 0 and 2, and the PLE table.
+            const again = std.mem.indexOf(u8, k.*, "model.layers.0.") != null or std.mem.indexOf(u8, k.*, "model.layers.2.") != null;
+            if (!again) try names.append(a, k.*);
+        }
+        for (names.items) |name| {
+            const good = p.idx.get(name).?.entry;
+            for (std.enums.values(Fault)) |fault| {
+                var shape: [8]u64 = good.shape;
+                var n: usize = good.ndim;
+                var dtype = good.dtype;
+                switch (fault) {
+                    .missing => _ = p.idx.tensors.remove(name),
+                    .unknown_dtype => dtype = "I16",
+                    .other_dtype => dtype = "I32",
+                    .scalar => n = 0,
+                    .one_dim => n = 1,
+                    .zero_dim => shape[n - 1] = 0,
+                    .twice_last => shape[n - 1] *= 2,
+                }
+                if (fault != .missing) try putHeader(&p.idx, a, name, dtype, shape[0..n]);
+                defer putHeader(&p.idx, a, name, good.dtype, good.shape[0..good.ndim]) catch unreachable;
+                var r: mw.Refusal = .{};
+                const result = if (p.cfg) |cfg|
+                    mw.planServableWeights(testing.allocator, &p.idx, cfg, if (p.qm != null) .oq4e else .hint8, p.qm, M5_ULTRA, &r)
+                else if (qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &p.idx, drafter.cfg, .hint8, true, &r)) |meta| meta.arena_bytes else |err| err;
+                if (result) |_| continue else |_| refused += 1;
+                const experts = ".mlp.experts";
+                const want = if (std.mem.indexOf(u8, name, experts)) |at|
+                    name[0 .. at + experts.len]
+                else if (fault == .missing and std.mem.endsWith(u8, name, ".switch_mlp.gate_proj.weight"))
+                    // Without it the loader looks for the other layout of the experts.
+                    "mlp.experts.gate_up_proj"
+                else if (fault == .missing and std.mem.endsWith(u8, name, "lm_head.weight"))
+                    // The pack may have it under three names. The text has the last one.
+                    "lm_head.weight"
+                else
+                    name[0 .. std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len];
+                if (std.mem.indexOf(u8, r.slice(), want) != null) continue;
+                bad += 1;
+                std.debug.print("UNNAMED {s} {s} {s}: {any} '{s}'\n", .{ p.name, @tagName(fault), name, result, r.slice() });
+            }
+        }
+        try testing.expect(refused > 100);
+    }
+    try testing.expectEqual(@as(u32, 0), bad);
 }
 
 test "planOpen #170: a PLE table with parts 0, 1 and 3 is refused and names part 2" {
