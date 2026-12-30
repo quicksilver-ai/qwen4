@@ -7619,6 +7619,25 @@ pub fn resolveColdPlePrev2d(
 /// Encodes a prepared Qwen4 forward step directly into an already-open `qs.Encoder`
 /// without calling `scratch.reset()`, `commitAndWait()`, or host `verifyFiniteLogits`.
 /// Shared by standalone `executeForwardStep` AND 1-CB chained `runGreedySpeculativeRound`!
+/// Diagnosis only: where the GPU time of a one-row step goes. A profiled step commits and waits behind each part, so
+/// parts no longer overlap and the step is longer than a served one.
+pub const DecodePhases = struct {
+    pub const Part = enum { embed, ple, hyper_connection, gdn, attention, moe, lm_head };
+    pub const Sum = struct { gpu_ms: f64 = 0, dispatches: u64 = 0, commits: u64 = 0 };
+
+    parts: std.EnumArray(Part, Sum) = .initFill(.{}),
+
+    fn cut(self: *DecodePhases, step: *gpu_step.StepScope, ctx: *qs.Context, part: Part) DataflowError!void {
+        const sum = self.parts.getPtr(part);
+        sum.dispatches += step.enc.dispatch_count;
+        sum.commits += 1;
+        sum.gpu_ms += (try step.commitAndReopen(ctx)).elapsedMs();
+    }
+};
+
+/// Set by the test that measures, between steps. Null: the step is the served one.
+pub var decode_phases: ?*DecodePhases = null;
+
 pub fn encodeForwardStepIntoEncoder(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -7876,16 +7895,20 @@ pub fn encodeForwardStepIntoEncoder(
 
     // Canonical per-layer trunk loop driven by `DecoderProfile` block encoders (`#208`):
     // PLE -> Pre-Attn HC Read -> GDN | Full-Attn/QSA -> Post-Attn HC Read -> MoE -> Deferred HC Write.
+    const phases: ?*DecodePhases = if (regime == .decode_batch and m_u32 == 1 and step_opt != null and ctx_opt != null) decode_phases else null;
+    if (phases) |p| try p.cut(step_opt.?, ctx_opt.?, .embed);
     for (weights.layers, 0..) |lw, li| {
         const is_full = cfg.isFullAttnLayer(@intCast(li));
 
         // 0. Exact Layer-`ple_layer_idx` PLE injection right BEFORE pre-attention HC read.
         if (lw.ple) |pw| {
             try encodeBlockPle(&bctx, &st, pw);
+            if (phases) |p| try p.cut(step_opt.?, ctx_opt.?, .ple);
         }
 
         // 1. Pre-attention HC read (fuses previous layer's deferred post-MLP HC write when active).
         try encodeBlockHcRead(&bctx, &st, lw.hc_attn, li);
+        if (phases) |p| try p.cut(step_opt.?, ctx_opt.?, .hyper_connection);
 
         // Determine per-layer HINT4L unpack overlap state before Attention/GDN so split-2 `gu0`
         // unpack overlaps `o_proj` (+0 GiB, bit-identical) fail-closed.
@@ -7897,12 +7920,15 @@ pub fn encodeForwardStepIntoEncoder(
         } else {
             try encodeBlockFullAttn(&bctx, &st, &lw.attn.full, &unpack, li);
         }
+        if (phases) |p| try p.cut(step_opt.?, ctx_opt.?, if (is_full) .attention else .gdn);
 
         // 3 & 4. Fused post-attention HC write + pre-MLP HC read (`turbonax_hc` deferred write).
         try encodeBlockPostAttnHcRead(&bctx, &st, lw.hc_mlp, li);
+        if (phases) |p| try p.cut(step_opt.?, ctx_opt.?, .hyper_connection);
 
         // 5. MoE Router + Experts + Shared Expert.
         try encodeBlockMoe(&bctx, &lw.moe, &unpack, li);
+        if (phases) |p| try p.cut(step_opt.?, ctx_opt.?, .moe);
 
         // 6. Defer post-MLP HC write (`h_nxt = h_cur + br_out * inj_cur`) into the next layer's
         // pre-attention HC read (or `final_mixer` after the last layer).
@@ -7916,7 +7942,7 @@ pub fn encodeForwardStepIntoEncoder(
         //   stalling in `waitForCapacity` (0-ULP bit-exact, 0 drains, 0 extra RAM).
         // - Prefill (M>=64, >=8L): 2-CB encoding overlap (flush after L3 so GPU starts Layer 0
         //   while CPU encodes Layers 4..39 concurrently; 0-ULP bit-exact, 0 drains, 0 extra RAM).
-        if (!prof_lm_split) {
+        if (!prof_lm_split and phases == null) {
             if (step_opt) |stp| {
                 if (ctx_opt) |ctx_p| {
                     if (!stp.disable_async_flush and shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, weights.layers.len, li, stp.verify_flush_stride)) {
@@ -7932,6 +7958,7 @@ pub fn encodeForwardStepIntoEncoder(
         try encodeFinalLmHead(&bctx, &st, ctx_opt, step_opt, prof_lm_split, lm_mode)
     else
         .{};
+    if (phases) |p| try p.cut(step_opt.?, ctx_opt.?, .lm_head);
 
     // Populate live MTP head KV/QSA history on committed trunk steps (prefill & plain decode).
     // Uses `ScratchCursor.fromArenaAt(scratch, sc.persistent_end)` so overlaid phase scratch
@@ -12290,6 +12317,10 @@ fn encodeFinalLmHead(
             const post_h = if (st.deferred_write) h_final_nxt else h_final;
             try qs_ops.ops.copyStrided(dev, pcache.raw, enc, try viewAs(post_h, &.{ m, kh }, .bfloat16), try viewAs(vc.verify_h_stream, &.{ m, kh }, .bfloat16));
         }
+    }
+    // The last mixer belongs to the hyper connections.
+    if (bctx.regime == .decode_batch and bctx.m_u32 == 1 and step_opt != null and ctx_opt != null) {
+        if (decode_phases) |p| try p.cut(step_opt.?, ctx_opt.?, .hyper_connection);
     }
     const do_lm_split = prof_lm_split and is_readonly_verify and ctx_opt != null and step_opt != null;
     var lm_enc: *qs.Encoder = enc;

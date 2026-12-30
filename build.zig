@@ -1409,7 +1409,13 @@ pub fn build(b: *std.Build) void {
     });
     const run_real_pack_rounds = addGpuTestRun(real_pack_rounds_test);
     b.step("gpu-real-pack-rounds", "Compare served draft rounds with plain decode on the pack in QWEN4_REAL_PACK").dependOn(&run_real_pack_rounds.step);
-    b.step("gpu-real-pack-rounds-compile", "Build gpu-real-pack-rounds without running it").dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
+    const decode_phases_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-decode-phases-test",
+        .root_module = real_pack_rounds_test.root_module,
+        .filters = &.{"decode phases"},
+    });
+    b.step("gpu-decode-phases-compile", "Build the test that splits a plain token into its parts").dependOn(&b.addInstallArtifact(decode_phases_test, .{}).step);
+    b.step("gpu-real-pack-rounds-compile","Build gpu-real-pack-rounds without running it").dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);

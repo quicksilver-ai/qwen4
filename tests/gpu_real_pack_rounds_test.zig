@@ -528,3 +528,79 @@ test "real pack: every checked row has the bits of plain decode" {
     try std.testing.expectEqual(@as(usize, 0), wrong);
     try std.testing.expectEqual(s.drafter, accepted > 0); // a real drafter hits; without hits the commits of drafts are not tested
 }
+
+const flow = qwen4.routes.forward_dataflow;
+const clock = qwen4.routes.gpu_step;
+
+/// Tokens at the start of a run that are not counted.
+const UNCOUNTED = 8;
+
+fn median(a: std.mem.Allocator, all: []const f64) !f64 {
+    const x = try a.dupe(f64, all[UNCOUNTED..]);
+    std.mem.sort(f64, x, {}, std.sort.asc(f64));
+    return x[x.len / 2];
+}
+
+// Where the GPU time of a plain token goes. The answer is decoded as served, split into parts, and both once more. A
+// split run waits behind each part, so its parts do not overlap: compare a part between two packs, not the parts with
+// the served token.
+test "decode phases: the parts of a plain token, and the same bits as served" {
+    var s = try Setup.read();
+    defer s.deinit();
+    var info: vt.QsModelInfo = .{};
+    var v: vt.Verdict = .{};
+    const h = vt.vtable.open.?(&s.open(), &info, &v) orelse {
+        std.debug.print("[decode phases] open failed: {s}\n", .{v.whySlice()});
+        return error.OpenFailed;
+    };
+    defer vt.vtable.close.?(h);
+    var m: Model = .{ .h = h, .chunk = @max(info.prefill_chunk_size, 1) };
+    const a = s.arena.allocator();
+    const n = s.n_tokens;
+    const counted: f64 = @floatFromInt(n - UNCOUNTED);
+    var wrong: usize = 0;
+    defer flow.decode_phases = null;
+    for (s.prompts, 0..) |prompt, pi| {
+        const toks = try a.alloc(u32, n + 1);
+        const rows = try a.alloc(u64, n);
+        const gpu = try a.alloc(f64, n);
+        const wall = try a.alloc(f64, n);
+        for (0..4) |run| {
+            const split = run % 2 == 1;
+            var phases: flow.DecodePhases = .{};
+            const first = try m.begin(prompt, false);
+            defer m.finish();
+            if (run == 0) toks[0] = first else try std.testing.expectEqual(toks[0], first);
+            for (gpu, wall, 0..) |*g, *w, i| {
+                if (i == UNCOUNTED) phases = .{};
+                flow.decode_phases = if (split) &phases else null;
+                const start = clock.monotonicNowNs();
+                const row = try m.step(toks[i]);
+                w.* = clock.elapsedMs(start, clock.monotonicNowNs());
+                flow.decode_phases = null;
+                g.* = vt.lastStepGpuMs(h);
+                if (run == 0) {
+                    rows[i] = hashRow(row);
+                    toks[i + 1] = Best.of(row).tok;
+                } else wrong += @intFromBool(hashRow(row) != rows[i]);
+            }
+            if (!split) {
+                std.debug.print("[decode phases] prompt {d} of {d} tokens, run {d}, served: median of {d} tokens: GPU {d:.3} ms, wall {d:.3} ms\n", .{
+                    pi, prompt.len, run, n - UNCOUNTED, try median(a, gpu), try median(a, wall),
+                });
+                continue;
+            }
+            var sum: f64 = 0;
+            for (std.enums.values(flow.DecodePhases.Part)) |part| {
+                const got = phases.parts.get(part);
+                sum += got.gpu_ms / counted;
+                std.debug.print("[decode phases] prompt {d}, run {d}, {s}: GPU {d:.3} ms, {d:.1} dispatches, {d:.1} commits for each token\n", .{
+                    pi, run, @tagName(part), got.gpu_ms / counted, @as(f64, @floatFromInt(got.dispatches)) / counted, @as(f64, @floatFromInt(got.commits)) / counted,
+                });
+            }
+            std.debug.print("[decode phases] prompt {d}, run {d}, split: the parts together {d:.3} ms, wall {d:.3} ms\n", .{ pi, run, sum, try median(a, wall) });
+        }
+        std.debug.print("[decode phases] prompt {d}: {d} rows compared, {d} with other bits so far\n", .{ pi, 3 * n, wrong });
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
