@@ -386,20 +386,8 @@ pub fn loadPackConfig(
     };
     defer pack_fs.freeNames(allocator, basalt_names);
 
-    // Path 2b: Non-empty `model_dir` containing `*.basalt` (and no `*.gguf` or `*.safetensors`) ->
-    // Basalt NVFP4 pack metadata, EXCEPT when a disk `config.json` explicitly declares a non-CUDA
-    // config (e.g. config-only Metal/RDNA test folders with a stray `.basalt` file).
-    var route_to_basalt = (st_names.len == 0 and basalt_names.len > 0);
-    if (route_to_basalt) {
-        if (try readOptionalPackFile(allocator, &pack, "config.json", 2 * 1024 * 1024)) |peek_cfg_bytes| {
-            defer allocator.free(peek_cfg_bytes);
-            var pr_peek: config.ParseRefusal = .{};
-            if (config.parseConfigJsonWithRefusal(allocator, peek_cfg_bytes, &pr_peek)) |peek_cfg| {
-                if (peek_cfg.pack_format != .cuda) route_to_basalt = false;
-            } else |_| {}
-        }
-    }
-    if (route_to_basalt) {
+    // Path 2b: Non-empty `model_dir` containing `*.basalt` (and no `*.gguf` or `*.safetensors`) -> Basalt NVFP4 pack metadata.
+    if (st_names.len == 0 and basalt_names.len > 0) {
         return loadFromBasaltPack(allocator, &pack, model_dir, basalt_names[0], diag);
     }
 
@@ -2483,28 +2471,26 @@ test "pack_config: safetensors Metal folder with extra .basalt file stays Metal"
     try std.testing.expect(std.mem.indexOf(u8, d.ignoredLine(), "*.basalt") != null);
 }
 
-test "pack_config: config-only Metal folder with stray .basalt file stays config-only" {
+test "pack_config: .basalt folder with stock config.json (no basalt_nvfp4/cuda) stays Basalt pack" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     defer a.free(dir_path);
 
-    const cfg_json =
+    // Stock HF config.json without `cuda` / `basalt_nvfp4` beside a `.basalt` pack (and no safetensors shards).
+    const stock_cfg =
         \\{"model_type":"qwen4_moe","vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":32768,
-        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
-        \\"quantization":{"bits":4,"group_size":64,"mode":"affine"}}
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}
     ;
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = cfg_json });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "stray.basalt", .data = "not-even-valid-basalt" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = stock_cfg });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.basalt", .data = "not-a-valid-basalt-file" });
 
     var d: PackConfigDiag = .{ .emit_logs = false };
-    var loaded = try loadPackConfig(a, dir_path, "", &d);
-    defer loaded.deinit(a);
-    try std.testing.expectEqual(SourceKind.safetensors_disk_config, loaded.source);
-    try std.testing.expect(loaded.basalt_sections == null);
-    try std.testing.expect(std.mem.indexOf(u8, d.ignoredLine(), "*.basalt") != null);
+    // Must route to Basalt loader (`error.InvalidPack` referencing `model.basalt`), never Safetensors!
+    try std.testing.expectError(error.InvalidPack, loadPackConfig(a, dir_path, "", &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "model.basalt") != null);
 }
 
 test "pack_config: malformed .basalt pack returns distinct InvalidPack (not BadMagic)" {
