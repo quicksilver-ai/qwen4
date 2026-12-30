@@ -707,6 +707,26 @@ pub fn encodeGdnInInlineRot(
     };
 }
 
+pub fn encodeGemvInlineRotM1(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.GemvSpec,
+) !turbonax_nax_int8.DispatchResult {
+    if (!cache.is_prewarmed) return turbonax_nax_int8.encodeGemvInlineRotM1(dev, cache.raw, enc, spec);
+    return turbonax_nax_int8.encodeGemvInlineRotM1Fc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const n: u32 = @intCast(spec.w_q.shape[0]);
+            const k: u32 = @intCast(spec.w_q.shape[1]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gemv_inline_rot n={d} k={d}", .{ n, k });
+            _ = try turbonax_nax_int8.prewarmGemvInlineRotM1Fc(dev, cache.raw, n, k);
+            return turbonax_nax_int8.encodeGemvInlineRotM1Fc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 /// The GDN step of plain decode with its norm, gate and output rotation, in one launch or in two. turbonax decides.
 pub fn encodeGdnDecodeStep(
     dev: qs.Device,

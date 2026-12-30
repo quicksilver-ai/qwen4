@@ -124,6 +124,7 @@ pub fn warmModelFixedFcPipelines(
         hc_hintv2_seen: std.EnumArray(turbonax_hc.HcQuant, bool) = .initFill(false),
         has_gdn_d1d_joined: bool = false,
         has_gdn_in_inline_rot: bool = false,
+        has_qkvi_hint8_inline_rot: bool = false,
         has_gdn_norm_gate_rot: bool = false,
         has_hc_l2_u2v: bool = false,
         has_hc_hint8: bool = false,
@@ -386,6 +387,7 @@ pub fn warmModelFixedFcPipelines(
             if (f.joined_qkvi) |qkvi| {
                 try self.addLinear(qkvi);
                 if (o_is_hint) self.has_full_attn_hint_joined = true;
+                if (forward_dataflow.qkviHint8InlineRotM1(&f, 1)) self.has_qkvi_hint8_inline_rot = true;
             } else if (o_is_hint) {
                 self.has_full_attn_hint_standalone = true;
             }
@@ -565,6 +567,7 @@ pub fn warmModelFixedFcPipelines(
         gdn_norm_gate_u_rot: turbonax_gdn.NormGateUnifiedRotFcKey,
         gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
         gdn_in_inline_rot: void,
+        qkvi_hint8_inline_rot: void,
         gdn_decode_1disp: turbonax_gdn.Decode1DispTl1FcKey,
         gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
         gdn_step_split4_ver_lin: u32,
@@ -898,6 +901,9 @@ pub fn warmModelFixedFcPipelines(
                 .gate_mode = .pre_sigmoid_bf16,
             } });
         }
+        if (st.has_qkvi_hint8_inline_rot) {
+            try pushTask(alloc, &tasks, .{ .qkvi_hint8_inline_rot = {} });
+        }
         if (st.has_full_attn_hint_joined or st.has_full_attn_hint_standalone) {
             if (st.has_full_attn_hint_joined) {
                 try pushTask(alloc, &tasks, .{ .qsa_prep_direct_kv = {} });
@@ -1001,6 +1007,7 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
                 .gdn_in_inline_rot => try turbonax_gdn.prewarmGdnInInlineRotM1Fc(d, pc, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
+                .qkvi_hint8_inline_rot => _ = try turbonax_nax_int8.prewarmGemvInlineRotM1Fc(d, pc, forward_dataflow.QKVI_INLINE_ROT_N, forward_dataflow.QKVI_INLINE_ROT_K),
                 .gdn_decode_1disp => |dk| _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(d, pc, dk),
                 .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
                 .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),

@@ -3931,8 +3931,7 @@ test "served_capture: the launches and waits of one decode step, per layer" {
             .attn = &.{
                 "hc_unified_l1_hint8_write_inj",
                 "hc_unified_l2_hint8_inj",
-                "quant_hint8_rot_bf16",
-                "nax_int8_gemv_i8_b256f_m1_bf16",
+                "nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
                 "qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
                 "qsa_score_decode_bf16",
                 "qsa_select_packed_f32_t512_k512_d11",

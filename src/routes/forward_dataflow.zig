@@ -271,6 +271,21 @@ pub fn gdnInRoute(g: *const model_weights.GdnTensorBlock, rows: u32) turbonax_gd
     return turbonax_gdn.selectGdnInRoute(format, rows);
 }
 
+/// Single-owner serving dimensions and policy for HINT8 Full-Attention `joined_qkvi` inline FWHT at `M = 1`.
+/// Both runtime dispatch and load-time prewarm consult this policy so `rt_jit == 0` and
+/// `prewarm_late_fc == 0`. Returns `true` iff `rows == 1` and `joined_qkvi` is a served
+/// `QKVI_INLINE_ROT_N x QKVI_INLINE_ROT_K` INT8 (`hint8`) projection.
+pub const QKVI_INLINE_ROT_N: u32 = 9856;
+pub const QKVI_INLINE_ROT_K: u32 = turbonax_gdn.graphs.SUPPORTED_ROT_K;
+
+pub fn qkviHint8InlineRotM1(f: *const model_weights.FullAttnTensorBlock, rows: u32) bool {
+    if (rows != 1) return false;
+    const qkvi = f.joined_qkvi orelse return false;
+    if (qkvi != .hint8) return false;
+    return qkvi.hint8.w_q.shape[0] == @as(i32, @intCast(QKVI_INLINE_ROT_N)) and
+        qkvi.hint8.w_q.shape[1] == @as(i32, @intCast(QKVI_INLINE_ROT_K));
+}
+
 pub fn layerSupportsVerifyFullAttn(
     active_route: route.ActiveRoute,
     cfg: config.Config,
@@ -9974,7 +9989,17 @@ fn encodeBlockFullAttn(
                 // 1 dispatch for Q/K norm+RoPE + direct persistent KV write + raw idx_k + idx_q norm+RoPE
                 // (eliminates `kvAppendPairBf16` + barrier)!
                 const qkvi_buf = sc.attn_qkvi.?;
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                if (attn_cache.x_rot_bf16 == null and qkviHint8InlineRotM1(&f, m_u32)) {
+                    const h8 = f.joined_qkvi.?.hint8;
+                    _ = try fc_dispatch.encodeGemvInlineRotM1(dev, pcache, enc, .{
+                        .x_in = mixed,
+                        .w_q = h8.w_q,
+                        .w_s = h8.w_s,
+                        .y_out = qkvi_buf,
+                    });
+                } else {
+                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                }
                 enc.memoryBarrierBuffers();
 
                 _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
@@ -13017,6 +13042,19 @@ test "forward_dataflow (#349): one row of an INT8 GDN matrix rotates inside the 
     try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
     g.in_proj_qkvz = null;
     try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
+
+    var f_attn: model_weights.FullAttnTensorBlock = undefined;
+    f_attn.joined_qkvi = .{ .hint8 = .{ .w_q = lin.t(&.{ 9856, 2048 }, .int8), .w_s = lin.t(&.{ 8, 9856 }, .float32) } };
+    try testing.expect(qkviHint8InlineRotM1(&f_attn, 1));
+    for (2..18) |rows| {
+        try testing.expect(!qkviHint8InlineRotM1(&f_attn, @intCast(rows)));
+    }
+    f_attn.joined_qkvi = .{ .hint8 = .{ .w_q = lin.t(&.{ 2048, 2048 }, .int8), .w_s = lin.t(&.{ 8, 2048 }, .float32) } };
+    try testing.expect(!qkviHint8InlineRotM1(&f_attn, 1));
+    f_attn.joined_qkvi = .{ .bf16 = lin.t(&.{ 9856, 2048 }, .bfloat16) };
+    try testing.expect(!qkviHint8InlineRotM1(&f_attn, 1));
+    f_attn.joined_qkvi = null;
+    try testing.expect(!qkviHint8InlineRotM1(&f_attn, 1));
 
     const sp = buildScratchBufferPlan(.{
         .cfg = .{
