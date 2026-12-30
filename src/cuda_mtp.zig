@@ -686,7 +686,7 @@ pub const MtpDrafter = struct {
         var kv_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, kv_total, .device_local, exec.hc);
         errdefer kv_buf.deinit();
         const kv_base = try cuda.bufferDeviceAddress(kv_buf);
-        if (!ce_mod.zeroDeviceRange(kv_base, kv_buf.len)) {
+        if (!ce_mod.zeroDeviceRange(exec.dev, kv_base, kv_buf.len)) {
             try ce_mod.zeroDeviceBuf(exec.stream, kv_buf, staging);
         }
 
@@ -713,7 +713,7 @@ pub const MtpDrafter = struct {
             var ks = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * kv_total, .device_local, exec.hc);
             errdefer ks.deinit();
             kv_stores_base = try cuda.bufferDeviceAddress(ks);
-            if (!ce_mod.zeroDeviceRange(kv_stores_base, ks.len)) {
+            if (!ce_mod.zeroDeviceRange(exec.dev, kv_stores_base, ks.len)) {
                 try ce_mod.zeroDeviceBuf(exec.stream, ks, staging);
             }
             kv_stores_buf = ks;
@@ -743,7 +743,7 @@ pub const MtpDrafter = struct {
         var work_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, wo.total, .device_local, exec.hc);
         errdefer work_buf.deinit();
         const work_base_init = try cuda.bufferDeviceAddress(work_buf);
-        if (!ce_mod.zeroDeviceRange(work_base_init, work_buf.len)) {
+        if (!ce_mod.zeroDeviceRange(exec.dev, work_base_init, work_buf.len)) {
             try ce_mod.zeroDeviceBuf(exec.stream, work_buf, staging);
         }
 
@@ -1136,7 +1136,7 @@ pub const MtpDrafter = struct {
     /// Uses device-side `cuMemsetD8_v2` (<1 ms even at 1M context, zero PCIe traffic).
     pub fn reset(self: *MtpDrafter) !void {
         try self.exec.syncMainStream();
-        if (!ce_mod.zeroDeviceRange(self.kv_k_q, self.kv_buf.len)) {
+        if (!ce_mod.zeroDeviceRange(self.exec.dev, self.kv_k_q, self.kv_buf.len)) {
             const staging = try self.exec.gpa.alloc(u8, 4 << 20);
             defer self.exec.gpa.free(staging);
             try ce_mod.zeroDeviceBuf(self.exec.stream, self.kv_buf, staging);

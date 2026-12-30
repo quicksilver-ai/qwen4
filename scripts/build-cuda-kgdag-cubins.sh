@@ -9,6 +9,16 @@ OUT_DIR="${2:?usage: build-cuda-kgdag-cubins.sh <qwen4_cuda_kgdag_bundle.cu> <ou
 ARCH_ARG="${3:-${CUDA_ARCH:-auto}}"
 NVCC="${NVCC:-nvcc}"
 BASALT_COMMIT="14a54d72"
+EXPECTED_NVCC_VERSION="V13.2.78"
+
+NVCC_VER_OUT="$("$NVCC" --version 2>&1 || true)"
+case "$NVCC_VER_OUT" in
+    *"$EXPECTED_NVCC_VERSION"*) ;;
+    *)
+        echo "error: nvcc version mismatch: expected '$EXPECTED_NVCC_VERSION' (CUDA 13.2 matching committed reference digests), got: $NVCC_VER_OUT" >&2
+        exit 1
+        ;;
+esac
 
 if [ "$ARCH_ARG" = "auto" ]; then
     if command -v nvidia-smi >/dev/null 2>&1; then
@@ -26,10 +36,15 @@ else
 fi
 
 mkdir -p "$OUT_DIR"
-OUT_CUBIN="$OUT_DIR/qwen4_cuda_kgdag.cubin"
+OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd -P)"
+SRC_DIR="$(cd "$(dirname "$SRC_CU")" && pwd -P)"
+SRC_BASE="$(basename "$SRC_CU")"
+OUT_CUBIN="$OUT_DIR_ABS/qwen4_cuda_kgdag.cubin"
 
 echo "[qwen4-cuda-kgdag] compiling $SRC_CU -> $OUT_CUBIN ($ARCH)"
-"$NVCC" -std=c++17 -arch="$ARCH" --cubin -O3 -lineinfo -DQS_FP_CONTRACT_ON=1 -diag-suppress 177 "$SRC_CU" -o "$OUT_CUBIN"
+# Compile from the source directory using the relative filename (and without -lineinfo) so the
+# resulting cubin SHA-256 is 100% directory-independent and matches `basalt_cubin.REF_DIGESTS_*`.
+(cd "$SRC_DIR" && "$NVCC" -std=c++17 -arch="$ARCH" --cubin -O3 -DQS_FP_CONTRACT_ON=1 -diag-suppress 177 "$SRC_BASE" -o "$OUT_CUBIN")
 echo "[qwen4-cuda-kgdag] built $OUT_CUBIN ($(wc -c < "$OUT_CUBIN") bytes)"
 
 # Update pinned SHA-256 manifest in $OUT_DIR: require an existing manifest produced by

@@ -33,6 +33,16 @@ ARCH_ARG="${3:-auto}"
 NVCC="${NVCC:-$(command -v nvcc)}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 BASALT_COMMIT="14a54d72"
+EXPECTED_NVCC_VERSION="V13.2.78"
+
+NVCC_VER_OUT="$("$NVCC" --version 2>&1 || true)"
+case "$NVCC_VER_OUT" in
+    *"$EXPECTED_NVCC_VERSION"*) ;;
+    *)
+        echo "error: nvcc version mismatch: expected '$EXPECTED_NVCC_VERSION' (CUDA 13.2 matching committed reference digests), got: $NVCC_VER_OUT" >&2
+        exit 1
+        ;;
+esac
 
 if [ ! -f "$BASALT_SRC/cmake/core_libs.cmake" ]; then
     echo "error: '$BASALT_SRC' does not look like a Basalt source tree" >&2

@@ -132,8 +132,8 @@ pub const RefDigest = struct {
     sha256_hex: *const [64]u8,
 };
 
-/// Committed reference SHA-256 digests for all 36 Basalt v0.11.0 (`14a54d72`, CUDA 13.2)
-/// `sm_120a` cubins produced by `scripts/build-cuda-cubins.sh`.
+/// Committed reference SHA-256 digests for all 37 cubins (36 Basalt v0.11.0 `14a54d72` +
+/// `qwen4_cuda_kgdag.cubin`, CUDA 13.2 `V13.2.78`) targeting `sm_120a`.
 pub const REF_DIGESTS_SM120A = [_]RefDigest{
     .{ .name = "dense_sk.cubin", .sha256_hex = "1f0224866cdcad35a7de26416c843ce96ef7eea6db5b237cf6a83009cfb03e54" },
     .{ .name = "dense_w8a8.cubin", .sha256_hex = "d430bdc0079d8c166b800bbc1c7ff7ef37431f45051a734dbef20328f860915e" },
@@ -167,14 +167,15 @@ pub const REF_DIGESTS_SM120A = [_]RefDigest{
     .{ .name = "qsa_topk_part.cubin", .sha256_hex = "552446d1b94ef56c7adcd9d74295db7589cefa9cb36960685400cb6b099b105b" },
     .{ .name = "quantize.cubin", .sha256_hex = "9cc5008dbeb6fb1db181e5090124e0c4956d0c3fd71d97470ad214f9605f6d3f" },
     .{ .name = "quantize_act.cubin", .sha256_hex = "6e8973604bd55df1371ea2f927a318173a2b39516e3a4d9dd9f825af1cd0595a" },
+    .{ .name = "qwen4_cuda_kgdag.cubin", .sha256_hex = "7e6e7829fc28af009f00bf950485bdf9c1ccee7ca99c1de8d4b94aececa01cc6" },
     .{ .name = "s2_expert_grouped.cubin", .sha256_hex = "db2adde9ab0ce167be6e054b0625549ba6fcd573a24528e4c474e3a765c3544b" },
     .{ .name = "sampler.cubin", .sha256_hex = "5c30260afc96e404ab29fe3a6e0519622597e8863613080ccf99b2c0bb5103a4" },
     .{ .name = "shared_expert.cubin", .sha256_hex = "f70021a615d9e6e9697272f74a03454e094f979670b22ba3fc8345c1bd12f995" },
     .{ .name = "verify_kernels.cubin", .sha256_hex = "19bd7c6f72d30cac069eb8366a39189e2ab0e5c3515d1deb6242e25cc1a58264" },
 };
 
-/// Committed reference SHA-256 digests for all 36 Basalt v0.11.0 (`14a54d72`, CUDA 13.2)
-/// `sm_121a` cubins (GB10 DGX Spark) produced by `scripts/build-cuda-cubins.sh`.
+/// Committed reference SHA-256 digests for all 37 cubins (36 Basalt v0.11.0 `14a54d72` +
+/// `qwen4_cuda_kgdag.cubin`, CUDA 13.2 `V13.2.78`) targeting `sm_121a` (GB10 DGX Spark).
 pub const REF_DIGESTS_SM121A = [_]RefDigest{
     .{ .name = "dense_sk.cubin", .sha256_hex = "b699500dde33a34699adc3dd32c2d61ed66c0d559ccc3b6200666f5f7a190749" },
     .{ .name = "dense_w8a8.cubin", .sha256_hex = "5e7395a20e8bf6bf9ed1fa68ccf4b4bece9c3347d7a2774af9d59e6d588ebcbf" },
@@ -208,6 +209,7 @@ pub const REF_DIGESTS_SM121A = [_]RefDigest{
     .{ .name = "qsa_topk_part.cubin", .sha256_hex = "5280228c0c5d0c161ed076abdce544b566fcb11eface9afe863ce53f5a76d066" },
     .{ .name = "quantize.cubin", .sha256_hex = "82723fef98147b12c7f8ba6a23613c99eb495255fd90dc572af6eb8ba46256b3" },
     .{ .name = "quantize_act.cubin", .sha256_hex = "9fb5ae0dc4813fd282797be7946b33f76276bb1855a72a9afa5cb9db9ddf0440" },
+    .{ .name = "qwen4_cuda_kgdag.cubin", .sha256_hex = "4bae73429ffe26e471e584ec4208a04e40db6bd2a00f02b2a32569424ba63330" },
     .{ .name = "s2_expert_grouped.cubin", .sha256_hex = "709884f41c5a83ea57ad6ae9c8312a0fe5674bf81acd3418ad619ea42077f6cf" },
     .{ .name = "sampler.cubin", .sha256_hex = "6a9c5a7de2df09fb987c1c75d9251a7ad1975d98fdb5fb3572976b04eff9286d" },
     .{ .name = "shared_expert.cubin", .sha256_hex = "e8fe7ebab46d05b1828371f65488e8cba44d707e3eadc1ca0f59a97d417b1bee" },

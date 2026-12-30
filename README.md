@@ -449,3 +449,4 @@ If you do not set `QWEN4_RDNA_HSACO_PATH`, the test reads `qwen4_rdna_<chip>.hsa
 ## CUDA Runtime Environment (`route = "cuda"`)
 
 - `QWEN4_CUDA_CUBIN_DIR` (optional path): directory containing the AOT `.cubin` files and pinned `cubin.manifest` (built with `scripts/build-cuda-cubins.sh` + `scripts/build-cuda-kgdag-cubins.sh` for `sm_120a` or `sm_121a`, or `<dir>/sm_120a` and `<dir>/sm_121a` via `all`). When unset, the engine checks `<model_dir>/cubin` and the `cubin` directories packaged alongside `libqwen4.so`. Every cubin is verified against `cubin.manifest` (Basalt commit `14a54d72`, active GPU SM architecture, and per-file SHA-256) fail-closed before loading.
+- `QWEN4_CUDA_STANDARD_CELL_IDS_DIR` (test-only, required by `zig build gpu-cuda-standard-cell-parity`): directory holding the tokenized standard-cell prompt files (`p01.ids`, `p14.ids`, `p21.ids`). The test fails closed with an error if unset; the engine itself does not read this variable.

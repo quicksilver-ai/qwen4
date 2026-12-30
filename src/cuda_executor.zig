@@ -1628,27 +1628,20 @@ const CuMemsetFns = struct {
     const CuMemsetD8Fn = *const fn (u64, u8, usize) callconv(.c) c_int;
     const CuStreamSyncFn = *const fn (?*anyopaque) callconv(.c) c_int;
     const CuDevAttrFn = *const fn (*c_int, c_int, c_int) callconv(.c) c_int;
-    const CuCtxGetDeviceFn = *const fn (*c_int) callconv(.c) c_int;
+    const CuDevByPciFn = *const fn (*c_int, [*:0]const u8) callconv(.c) c_int;
     const CuPrimaryCtxRetainFn = *const fn (*?*anyopaque, c_int) callconv(.c) c_int;
+    const CuPrimaryCtxReleaseFn = *const fn (c_int) callconv(.c) c_int;
     const CuCtxPushFn = *const fn (?*anyopaque) callconv(.c) c_int;
     const CuCtxPopFn = *const fn (*?*anyopaque) callconv(.c) c_int;
     var loaded: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=ok, 2=unavailable
     var memset_d8: ?CuMemsetD8Fn = null;
     var stream_sync: ?CuStreamSyncFn = null;
     var dev_attr: ?CuDevAttrFn = null;
-    var ctx_get_dev: ?CuCtxGetDeviceFn = null;
+    var dev_by_pci: ?CuDevByPciFn = null;
     var primary_retain: ?CuPrimaryCtxRetainFn = null;
+    var primary_release: ?CuPrimaryCtxReleaseFn = null;
     var ctx_push: ?CuCtxPushFn = null;
     var ctx_pop: ?CuCtxPopFn = null;
-    var primary_ctx: ?*anyopaque = null;
-
-    fn activeDeviceOrdinal() c_int {
-        if (ctx_get_dev) |f| {
-            var ord: c_int = 0;
-            if (f(&ord) == 0 and ord >= 0) return ord;
-        }
-        return 0;
-    }
 
     fn ensureLoaded() bool {
         const st = loaded.load(.acquire);
@@ -1659,30 +1652,52 @@ const CuMemsetFns = struct {
         };
         const m_fn = lib.lookup(CuMemsetD8Fn, "cuMemsetD8_v2");
         const s_fn = lib.lookup(CuStreamSyncFn, "cuStreamSynchronize");
-        dev_attr = lib.lookup(CuDevAttrFn, "cuDeviceGetAttribute");
-        ctx_get_dev = lib.lookup(CuCtxGetDeviceFn, "cuCtxGetDevice");
-        primary_retain = lib.lookup(CuPrimaryCtxRetainFn, "cuDevicePrimaryCtxRetain");
-        ctx_push = lib.lookup(CuCtxPushFn, "cuCtxPushCurrent_v2");
-        ctx_pop = lib.lookup(CuCtxPopFn, "cuCtxPopCurrent_v2");
-        if (m_fn != null and s_fn != null and primary_retain != null and ctx_push != null and ctx_pop != null) {
+        const a_fn = lib.lookup(CuDevAttrFn, "cuDeviceGetAttribute");
+        const p_fn = lib.lookup(CuDevByPciFn, "cuDeviceGetByPCIBusId");
+        const r_fn = lib.lookup(CuPrimaryCtxRetainFn, "cuDevicePrimaryCtxRetain");
+        const rel_fn = lib.lookup(CuPrimaryCtxReleaseFn, "cuDevicePrimaryCtxRelease_v2");
+        const push_fn = lib.lookup(CuCtxPushFn, "cuCtxPushCurrent_v2");
+        const pop_fn = lib.lookup(CuCtxPopFn, "cuCtxPopCurrent_v2");
+        if (m_fn != null and s_fn != null and a_fn != null and p_fn != null and r_fn != null and rel_fn != null and push_fn != null and pop_fn != null) {
             memset_d8 = m_fn;
             stream_sync = s_fn;
-            var ctx: ?*anyopaque = null;
-            if (primary_retain.?(&ctx, activeDeviceOrdinal()) == 0 and ctx != null) {
-                primary_ctx = ctx;
-                loaded.store(1, .release);
-                return true;
-            }
+            dev_attr = a_fn;
+            dev_by_pci = p_fn;
+            primary_retain = r_fn;
+            primary_release = rel_fn;
+            ctx_push = push_fn;
+            ctx_pop = pop_fn;
+            loaded.store(1, .release);
+            return true;
         }
         lib.close();
         loaded.store(2, .release);
         return false;
     }
 
-    fn zeroRange(addr: u64, bytes: usize) bool {
+    /// Resolves the exact `CUdevice` handle for `dev` via its `pci_bus_id` (populated by
+    /// `quicksilver` via `cuDeviceGetPCIBusId`). Never depends on thread-current CUDA context
+    /// and never silently falls back to device 0.
+    fn resolveDeviceOrdinal(dev: qs.Device) !c_int {
+        if (!ensureLoaded()) return error.DeviceInfoFailed;
+        const pci = dev.info.pci_bus_id_buf[0..dev.info.pci_bus_id_len];
+        if (pci.len == 0 or pci.len >= 64) return error.DeviceInfoFailed;
+        var pci_z: [64:0]u8 = @splat(0);
+        @memcpy(pci_z[0..pci.len], pci);
+        pci_z[pci.len] = 0;
+        var ord: c_int = -1;
+        if (dev_by_pci.?(&ord, @ptrCast(&pci_z)) != 0 or ord < 0) {
+            return error.DeviceInfoFailed;
+        }
+        return ord;
+    }
+
+    fn zeroRange(dev: qs.Device, addr: u64, bytes: usize) bool {
         if (bytes == 0) return true;
-        if (!ensureLoaded()) return false;
-        const ctx = primary_ctx orelse return false;
+        const ord = resolveDeviceOrdinal(dev) catch return false;
+        var ctx: ?*anyopaque = null;
+        if (primary_retain.?(&ctx, ord) != 0 or ctx == null) return false;
+        defer _ = primary_release.?(ord);
         if (ctx_push.?(ctx) != 0) return false;
         defer {
             var prev: ?*anyopaque = null;
@@ -1694,13 +1709,10 @@ const CuMemsetFns = struct {
 
     fn querySmCount(dev: qs.Device) !u32 {
         if (dev.info.gpu_core_count > 0) return dev.info.gpu_core_count;
-        _ = ensureLoaded();
-        if (dev_attr) |f| {
-            var sms: c_int = 0;
-            const ord = activeDeviceOrdinal();
-            // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16
-            if (f(&sms, 16, ord) == 0 and sms > 0) return @intCast(sms);
-        }
+        const ord = resolveDeviceOrdinal(dev) catch return error.UnknownSmCount;
+        var sms: c_int = 0;
+        // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16
+        if (dev_attr.?(&sms, 16, ord) == 0 and sms > 0) return @intCast(sms);
         return error.UnknownSmCount;
     }
 
@@ -1714,24 +1726,21 @@ const CuMemsetFns = struct {
                 if (major > 0 and minor <= 9) return .{ .major = major, .minor = minor };
             }
         }
-        _ = ensureLoaded();
-        if (dev_attr) |f| {
-            var major: c_int = 0;
-            var minor: c_int = 0;
-            const ord = activeDeviceOrdinal();
-            // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76
-            if (f(&major, 75, ord) == 0 and f(&minor, 76, ord) == 0 and major > 0 and minor >= 0) {
-                return .{ .major = @intCast(major), .minor = @intCast(minor) };
-            }
+        const ord = resolveDeviceOrdinal(dev) catch return error.CubinArchMismatch;
+        var major: c_int = 0;
+        var minor: c_int = 0;
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76
+        if (dev_attr.?(&major, 75, ord) == 0 and dev_attr.?(&minor, 76, ord) == 0 and major > 0 and minor >= 0) {
+            return .{ .major = @intCast(major), .minor = @intCast(minor) };
         }
         return error.CubinArchMismatch;
     }
 };
 
-/// Fast device-side zeroing (`cuMemsetD8_v2`, <1 ms even at 1M context). Returns `false` if
-/// unavailable so callers can fall back to `zeroDeviceBuf`.
-pub fn zeroDeviceRange(addr: u64, bytes: usize) bool {
-    return CuMemsetFns.zeroRange(addr, bytes);
+/// Fast device-side zeroing (`cuMemsetD8_v2`, <1 ms even at 1M context) on `dev`. Returns `false`
+/// if unavailable so callers can fall back to `zeroDeviceBuf`.
+pub fn zeroDeviceRange(dev: qs.Device, addr: u64, bytes: usize) bool {
+    return CuMemsetFns.zeroRange(dev, addr, bytes);
 }
 
 // ============================================================================
@@ -2034,14 +2043,14 @@ pub const CudaExecutor = struct {
             var gdn_buf = try qs.Buffer.allocDomainWithHoldContext(dev, N_GDN_LAYERS * GDN_STATE_BYTES, .device_local, hc);
             errdefer gdn_buf.deinit();
             const gdn_base = try cuda.bufferDeviceAddress(gdn_buf);
-            if (!CuMemsetFns.zeroRange(gdn_base, gdn_buf.len)) {
+            if (!CuMemsetFns.zeroRange(dev, gdn_base, gdn_buf.len)) {
                 try zeroDeviceBuf(stream, gdn_buf, staging);
             }
 
             var qsa_buf = try qs.Buffer.allocDomainWithHoldContext(dev, N_QSA_LAYERS * qsa_layer_stride, .device_local, hc);
             errdefer qsa_buf.deinit();
             const qsa_base = try cuda.bufferDeviceAddress(qsa_buf);
-            if (!CuMemsetFns.zeroRange(qsa_base, qsa_buf.len)) {
+            if (!CuMemsetFns.zeroRange(dev, qsa_base, qsa_buf.len)) {
                 try zeroDeviceBuf(stream, qsa_buf, staging);
             }
             var qsa_states: [N_QSA_LAYERS]QsaLayerState = undefined;
@@ -2067,7 +2076,7 @@ pub const CudaExecutor = struct {
             var ple_buf = try qs.Buffer.allocDomainWithHoldContext(dev, PLE_HIST_LEN * HC_DIM * @sizeOf(f32), .device_local, hc);
             errdefer ple_buf.deinit();
             const ple_base = try cuda.bufferDeviceAddress(ple_buf);
-            if (!CuMemsetFns.zeroRange(ple_base, ple_buf.len)) {
+            if (!CuMemsetFns.zeroRange(dev, ple_base, ple_buf.len)) {
                 try zeroDeviceBuf(stream, ple_buf, staging);
             }
 
@@ -2104,7 +2113,7 @@ pub const CudaExecutor = struct {
         var work_buf = try qs.Buffer.allocDomainWithHoldContext(dev, wo.total, .device_local, hc);
         errdefer work_buf.deinit();
         const work_base = try cuda.bufferDeviceAddress(work_buf);
-        if (!CuMemsetFns.zeroRange(work_base, work_buf.len)) {
+        if (!CuMemsetFns.zeroRange(dev, work_base, work_buf.len)) {
             try zeroDeviceBuf(stream, work_buf, staging);
         }
 
@@ -2459,12 +2468,29 @@ pub const CudaExecutor = struct {
                 c.release();
                 self.commit_cmd = null;
             }
-            _ = try c.wait();
+            _ = c.wait() catch |err| {
+                self.unusable = true;
+                return err;
+            };
         }
     }
 
     pub fn commitAndWaitChecked(self: *CudaExecutor, cmd: *qs.CommandBuffer) qs.Error!void {
         _ = cmd.commitAndWait() catch |err| {
+            self.unusable = true;
+            return err;
+        };
+    }
+
+    fn copyFromHostChecked(self: *CudaExecutor, buf: qs.Buffer, off: usize, src: []const u8) !void {
+        buf.copyFromHost(self.stream, off, src) catch |err| {
+            self.unusable = true;
+            return err;
+        };
+    }
+
+    fn copyToHostChecked(self: *CudaExecutor, buf: qs.Buffer, dst: []u8, off: usize) !void {
+        buf.copyToHost(self.stream, dst, off) catch |err| {
             self.unusable = true;
             return err;
         };
@@ -2483,7 +2509,7 @@ pub const CudaExecutor = struct {
         if (row >= self.max_work_rows or tok < 0 or tok >= N_VOCAB) return error.InvalidShape;
         var val: f32 = 0.0;
         const off = self.wo.head_logits + (row * N_VOCAB + @as(usize, @intCast(tok))) * @sizeOf(f32);
-        try self.work_buf.copyToHost(self.stream, std.mem.asBytes(&val), off);
+        try self.copyToHostChecked(self.work_buf, std.mem.asBytes(&val), off);
         return val;
     }
 
@@ -2498,9 +2524,9 @@ pub const CudaExecutor = struct {
         const ss = &self.slot_states[slot];
         const qsa_base = try cuda.bufferDeviceAddress(ss.qsa_state_buf);
         const fast_ok =
-            CuMemsetFns.zeroRange(ss.gdn_base, ss.gdn_state_buf.len) and
-            CuMemsetFns.zeroRange(qsa_base, ss.qsa_state_buf.len) and
-            CuMemsetFns.zeroRange(ss.ple_hist_base, ss.ple_hist_buf.len);
+            CuMemsetFns.zeroRange(self.dev, ss.gdn_base, ss.gdn_state_buf.len) and
+            CuMemsetFns.zeroRange(self.dev, qsa_base, ss.qsa_state_buf.len) and
+            CuMemsetFns.zeroRange(self.dev, ss.ple_hist_base, ss.ple_hist_buf.len);
         if (!fast_ok) {
             const staging = try self.gpa.alloc(u8, 16 << 20);
             defer self.gpa.free(staging);
@@ -2662,7 +2688,7 @@ pub const CudaExecutor = struct {
         defer self.gpa.free(logits_host);
 
         const zero_screen_k: i32 = 0;
-        try self.work_buf.copyFromHost(self.stream, self.wo.screen_k, std.mem.asBytes(&zero_screen_k));
+        try self.copyFromHostChecked(self.work_buf, self.wo.screen_k, std.mem.asBytes(&zero_screen_k));
 
         const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
         const k_list_cap: u32 = 1024;
@@ -2767,7 +2793,7 @@ pub const CudaExecutor = struct {
                 try self.commitAndWaitChecked(&cmd);
 
                 const bytes = t * N_VOCAB * @sizeOf(f32);
-                try self.work_buf.copyToHost(self.stream, std.mem.sliceAsBytes(logits_host[0 .. t * N_VOCAB])[0..bytes], self.wo.head_logits);
+                try self.copyToHostChecked(self.work_buf, std.mem.sliceAsBytes(logits_host[0 .. t * N_VOCAB])[0..bytes], self.wo.head_logits);
                 try row_sink.on_rows(row_sink.ctx, offset + r, t, logits_host[0 .. t * N_VOCAB]);
                 r += t;
             }
@@ -3073,7 +3099,7 @@ pub const CudaExecutor = struct {
 
         if (has_gpu_sampled) {
             if (max_k <= 32) {
-                try self.work_buf.copyFromHost(self.stream, self.wo.sampler_row_params, std.mem.sliceAsBytes(row_params[0..rb]));
+                try self.copyFromHostChecked(self.work_buf, self.wo.sampler_row_params, std.mem.sliceAsBytes(row_params[0..rb]));
             }
             const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
             var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
@@ -3169,9 +3195,9 @@ pub const CudaExecutor = struct {
         }
 
         // Upload updated `seg_rows`, `segf`, and per-slot `commit_data` pos array.
-        try self.work_buf.copyFromHost(self.stream, self.wo.seg_rows, hio_u8[self.wo.seg_rows .. self.wo.seg_rows + rb * @sizeOf(SegRow)]);
-        try self.work_buf.copyFromHost(self.stream, self.wo.segf, hio_u8[self.wo.segf .. self.wo.segf + S * @sizeOf(SegRow)]);
-        try self.work_buf.copyFromHost(self.stream, self.wo.commit_data, hio_u8[self.hio_commit .. self.hio_commit + self.max_slots * cb_stride * 4]);
+        try self.copyFromHostChecked(self.work_buf, self.wo.seg_rows, hio_u8[self.wo.seg_rows .. self.wo.seg_rows + rb * @sizeOf(SegRow)]);
+        try self.copyFromHostChecked(self.work_buf, self.wo.segf, hio_u8[self.wo.segf .. self.wo.segf + S * @sizeOf(SegRow)]);
+        try self.copyFromHostChecked(self.work_buf, self.wo.commit_data, hio_u8[self.hio_commit .. self.hio_commit + self.max_slots * cb_stride * 4]);
 
         const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
         const d_qsa_slots_base = try cuda.bufferDeviceAddress(self.d_qsa_slots_buf);
@@ -3471,7 +3497,7 @@ pub const CudaExecutor = struct {
 
         if (has_gpu_sampled) {
             if (max_k <= 32) {
-                try self.work_buf.copyFromHost(self.stream, self.wo.sampler_row_params, std.mem.sliceAsBytes(row_params[0..b]));
+                try self.copyFromHostChecked(self.work_buf, self.wo.sampler_row_params, std.mem.sliceAsBytes(row_params[0..b]));
             }
             const validated = try validateStepContract(self.work_buf.raw, self.work_buf.len);
             var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
@@ -3525,7 +3551,7 @@ pub const CudaExecutor = struct {
 
         if (out_logits_opt) |lg| {
             const bytes = b * N_VOCAB * @sizeOf(f32);
-            try self.work_buf.copyToHost(self.stream, std.mem.sliceAsBytes(lg[0 .. b * N_VOCAB])[0..bytes], self.wo.head_logits);
+            try self.copyToHostChecked(self.work_buf, std.mem.sliceAsBytes(lg[0 .. b * N_VOCAB])[0..bytes], self.wo.head_logits);
         }
 
         for (0..b) |row| {
@@ -3672,7 +3698,7 @@ pub const CudaExecutor = struct {
 
         if (out_logits_opt) |lg| {
             const bytes = t * N_VOCAB * @sizeOf(f32);
-            try self.work_buf.copyToHost(self.stream, std.mem.sliceAsBytes(lg[0 .. t * N_VOCAB])[0..bytes], self.wo.head_logits);
+            try self.copyToHostChecked(self.work_buf, std.mem.sliceAsBytes(lg[0 .. t * N_VOCAB])[0..bytes], self.wo.head_logits);
         }
         self.last_verify_t = t;
     }

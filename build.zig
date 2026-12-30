@@ -1401,6 +1401,22 @@ pub fn build(b: *std.Build) void {
     run_cuda_batch_parity.setCwd(b.path("."));
     b.step("gpu-cuda-batch-parity", "Run NVIDIA CUDA B=1..16 batched MTP & slot-isolation GPU parity test (#352 B4)").dependOn(&run_cuda_batch_parity.step);
 
+    const cuda_standard_cell_parity_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-cuda-standard-cell-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_cuda_standard_cell_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_cuda_standard_cell_parity = addGpuTestRun(cuda_standard_cell_parity_test);
+    run_cuda_standard_cell_parity.setCwd(b.path("."));
+    b.step("gpu-cuda-standard-cell-parity", "Run NVIDIA CUDA 16K/1024 standard-cell (p01/p14/p21) Basalt v0.11.0 parity test").dependOn(&run_cuda_standard_cell_parity.step);
+
     // HINT8 and HINT4L packs with a DFlash2 drafter, opened and served by the engine.
     const dflash2_engine_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-dflash2-engine-test",
@@ -1465,9 +1481,11 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-rdna-producer-domain-compile", "Build gpu-rdna-producer-domain without running it").dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     b.step("gpu-rdna-row-invariance-compile", "Build gpu-rdna-row-invariance without running it").dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
     b.step("gpu-cuda-batch-parity-compile", "Build gpu-cuda-batch-parity without running it").dependOn(&b.addInstallArtifact(cuda_batch_parity_test, .{}).step);
+    b.step("gpu-cuda-standard-cell-parity-compile", "Build gpu-cuda-standard-cell-parity without running it").dependOn(&b.addInstallArtifact(cuda_standard_cell_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(cuda_batch_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(cuda_standard_cell_parity_test, .{}).step);
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     b.step("gpu-issue31-compile", "Build gpu-issue31-parity without running it").dependOn(&b.addInstallArtifact(issue31_fused_router_test, .{}).step);
