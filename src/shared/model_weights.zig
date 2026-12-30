@@ -221,9 +221,8 @@ pub const RoutedExpertsTensor = union(enum) {
 };
 
 pub const MoeTensorBlock = struct {
+    /// `[E, K]`, as the checkpoint stores it.
     router: LinearTensor,
-    /// Optional row-major `[E, K]` BF16 router weight kept for load-time INT8 pre-quantization.
-    router_ek: ?qs.Tensor = null,
     /// Optional load-time H=256 block-256 INT8 router weights (`[256, 2048]` i8, `[8, 256]` f32)
     /// and H=256-rotated shared-expert gate (`[2048]` f32) for `#45` `encodeMoeRouterTopkGatePrefillI8`.
     router_q: ?qs.Tensor = null,
@@ -1018,115 +1017,6 @@ pub const WeightSink = struct {
         }
     }
 };
-
-const LoadedHint8Router = struct {
-    router: LinearTensor,
-    router_ek: ?qs.Tensor = null,
-};
-
-/// Loads a `hint8` router `[E, K]` BF16/F16 checkpoint tensor directly into transposed `[K, E]`
-/// BF16 inside `weights_arena` (`qwen4#72`). When `keep_ek` is `false` (`prefill_router=int8`),
-/// transposes through a temporary host buffer so zero orphaned `[E, K]` bytes remain in the
-/// bump-only GPU arena. When `keep_ek` is `true` (`prefill_router=bf16`, `#92`) and the router is
-/// `[256, 2048]`, keeps the `[E, K]` tensor for BF16 prefill routing with a single shard read.
-fn loadHint8RouterDirect(
-    allocator: Allocator,
-    sink: *WeightSink,
-    idx: *const ckpt.CheckpointIndex,
-    base: []const u8,
-    cfg: config.Config,
-    active_route: route.ActiveRoute,
-    keep_ek: bool,
-    quant_map: ?*const config.QuantMap,
-    default_affine: config.AffineQuant,
-    count_out: *u32,
-    bytes_out: *u64,
-) LoadModelError!LoadedHint8Router {
-    var wb: [320]u8 = undefined;
-    if (resolveLinearWeightKey(idx, base, &wb)) |w_name| {
-        if (idx.get(w_name)) |rec| {
-            const is_bf16 = std.mem.eql(u8, rec.entry.dtype, "BF16");
-            const is_f16 = std.mem.eql(u8, rec.entry.dtype, "F16");
-            if ((is_bf16 or is_f16) and rec.entry.ndim == 2 and
-                rec.entry.shape[0] == @as(u64, cfg.num_experts) and
-                rec.entry.shape[1] == @as(u64, cfg.hidden_size) and
-                cfg.num_experts != cfg.hidden_size)
-            {
-                const e_cnt: usize = @intCast(cfg.num_experts);
-                const k_dim: usize = @intCast(cfg.hidden_size);
-                const want_bytes: u64 = @as(u64, e_cnt) * @as(u64, k_dim) * 2;
-                if (rec.entry.byteLen() != want_bytes) return error.ByteLengthMismatch;
-                const retain_ek = keep_ek and e_cnt == 256 and k_dim == 2048;
-                var ek_opt: ?qs.Tensor = null;
-                if (retain_ek) {
-                    const ek = try sink.allocTensor(&.{ @intCast(e_cnt), @intCast(k_dim) }, .bfloat16);
-                    bytes_out.* += ek.nbytes();
-                    ek_opt = ek;
-                }
-                const dst = try sink.allocTensor(&.{ @intCast(k_dim), @intCast(e_cnt) }, .bfloat16);
-                count_out.* += 1;
-                bytes_out.* += dst.nbytes();
-                if (!sink.isPlan()) {
-                    const dst_s = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
-                    if (ek_opt) |ek| {
-                        const ek_s = ek.hostSlice(u16) orelse return error.HostSliceUnavailable;
-                        try sink.readShardExactAt(idx, rec.shard_index, rec.file_offset, std.mem.sliceAsBytes(ek_s));
-                        if (is_f16) coerceF16SliceToBf16InPlace(ek_s);
-                        for (0..e_cnt) |e| {
-                            for (0..k_dim) |k| {
-                                dst_s[k * e_cnt + e] = ek_s[e * k_dim + k];
-                            }
-                        }
-                    } else {
-                        const tmp = try allocator.alloc(u16, e_cnt * k_dim);
-                        defer allocator.free(tmp);
-                        try sink.readShardExactAt(idx, rec.shard_index, rec.file_offset, std.mem.sliceAsBytes(tmp));
-                        if (is_f16) coerceF16SliceToBf16InPlace(tmp);
-                        for (0..e_cnt) |e| {
-                            for (0..k_dim) |k| {
-                                dst_s[k * e_cnt + e] = tmp[e * k_dim + k];
-                            }
-                        }
-                    }
-                }
-                return .{ .router = .{ .bf16 = dst }, .router_ek = ek_opt };
-            }
-        }
-    }
-    const router_raw = try loadLinearTensorWithQuant(sink, idx, base, active_route, quant_map, default_affine, count_out, bytes_out);
-    const router_ke = try maybeTransposeRouterEkToKe(sink, router_raw, cfg);
-    const fallback_ek: ?qs.Tensor = if (keep_ek and router_raw == .bf16 and
-        router_raw.bf16.ndim == 2 and router_raw.bf16.shape[0] == 256 and router_raw.bf16.shape[1] == 2048)
-        router_raw.bf16
-    else
-        null;
-    return .{ .router = router_ke, .router_ek = fallback_ek };
-}
-
-fn maybeTransposeRouterEkToKe(sink: *WeightSink, lin: LinearTensor, cfg: config.Config) LoadModelError!LinearTensor {
-    switch (lin) {
-        .bf16 => |w| {
-            if (w.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
-            if (w.ndim == 2 and w.shape[0] == @as(i32, @intCast(cfg.num_experts)) and w.shape[1] == @as(i32, @intCast(cfg.hidden_size)) and cfg.num_experts != cfg.hidden_size) {
-                const e_cnt: usize = @intCast(cfg.num_experts);
-                const k_dim: usize = @intCast(cfg.hidden_size);
-                const dst = try sink.allocTensor(&.{ @intCast(k_dim), @intCast(e_cnt) }, .bfloat16);
-                if (!sink.isPlan()) {
-                    const src_s = w.hostSlice(u16).?;
-                    const dst_s = dst.hostSlice(u16).?;
-                    for (0..e_cnt) |e| {
-                        for (0..k_dim) |k| {
-                            dst_s[k * e_cnt + e] = src_s[e * k_dim + k];
-                        }
-                    }
-                }
-                return .{ .bf16 = dst };
-            }
-            return lin;
-        },
-        else => return lin,
-    }
-}
 
 pub fn coerceF16ToBf16InPlace(t: *qs.Tensor) void {
     if (t.dtype != .float16) return;
@@ -3038,7 +2928,6 @@ fn loadMoeBlock(
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     base: []const u8,
-    cfg: config.Config,
     resolved_cfg: config.Config,
     active_route: route.ActiveRoute,
     prefill_router: route.PrefillRouter,
@@ -3049,13 +2938,7 @@ fn loadMoeBlock(
 ) LoadModelError!MoeTensorBlock {
     var hb: [320]u8 = undefined;
     const router_base = std.fmt.bufPrint(&hb, "{s}.mlp.gate", .{base}) catch return error.MissingRequiredWeight;
-    // The HINT8 router kernels read [K, E]; oQ4e runs stock MLX's matmul on the stored [E, K].
-    const loaded_router: LoadedHint8Router = if (active_route == .oq4e)
-        .{ .router = try loadLinearTensorWithQuant(sink, idx, router_base, active_route, quant_map, resolved_cfg.affine, count, bytes) }
-    else
-        try loadHint8RouterDirect(allocator, sink, idx, router_base, cfg, active_route, prefill_router == .bf16, quant_map, resolved_cfg.affine, count, bytes);
-    const router = loaded_router.router;
-    const router_ek_opt: ?qs.Tensor = loaded_router.router_ek;
+    const router = try loadLinearTensorWithQuant(sink, idx, router_base, active_route, quant_map, resolved_cfg.affine, count, bytes);
     const experts = try loadRoutedExperts(allocator, sink, idx, base, resolved_cfg, quant_map, pending_q4, count, bytes);
     var shg_b: [320]u8 = undefined;
     var shu_b: [320]u8 = undefined;
@@ -3088,9 +2971,8 @@ fn loadMoeBlock(
     var router_s_opt: ?qs.Tensor = null;
     var sg_rot_f32_opt: ?qs.Tensor = null;
     if (active_route == .hint8 and router == .bf16 and shared_expert_gate == .bf16) {
-        const rke = router.bf16;
         const seg = shared_expert_gate.bf16;
-        if (rke.ndim == 2 and rke.shape[0] == 2048 and rke.shape[1] == 256 and seg.elemCount() == 2048 and prefill_router == .int8) {
+        if (sameDims(router.bf16, &.{ 256, 2048 }) and seg.elemCount() == 2048 and prefill_router == .int8) {
             const rq = try sink.allocTensor(&.{ 256, 2048 }, .int8);
             const rs = try sink.allocTensor(&.{ 8, 256 }, .float32);
             const sgr = try sink.allocTensor(&.{2048}, .float32);
@@ -3102,7 +2984,6 @@ fn loadMoeBlock(
     }
     return .{
         .router = router,
-        .router_ek = router_ek_opt,
         .router_q = router_q_opt,
         .router_s = router_s_opt,
         .sg_rot_f32 = sg_rot_f32_opt,
@@ -3233,7 +3114,7 @@ fn loadMtpBlock(
     else
         null;
     const hc_mlp = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
-    const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, .bf16, quant_map, pending_q4, count, bytes);
+    const moe = try loadMoeBlock(allocator, sink, idx, layer_base, resolved_cfg, active_route, .bf16, quant_map, pending_q4, count, bytes);
     const mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.hyper_connection_mixer", .{pfx}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, count, bytes);
 
     return .{
@@ -3598,12 +3479,10 @@ const ServeCheck = struct {
     }
 
     fn checkMatrixShape(self: *const ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
-        // The HINT8 loader stores the router transposed.
-        const transposed = site.use == .router and self.active_route == .hint8 and lt == .bf16;
         const have_rows = linearRows(lt);
         const have_cols: u32 = if (lt == .bf16 and lt.bf16.ndim == 1) @intCast(lt.bf16.shape[0]) else linearInCols(lt);
-        const rows = if (site.rows == .any) have_rows else self.sizes.get(if (transposed) site.cols else site.rows);
-        const cols = if (site.cols == .any) have_cols else self.sizes.get(if (transposed) site.rows else site.cols);
+        const rows = if (site.rows == .any) have_rows else self.sizes.get(site.rows);
+        const cols = if (site.cols == .any) have_cols else self.sizes.get(site.cols);
         if (rows != have_rows or cols != have_cols) {
             return refuseShape(self.refusal, base, site.suffix, &.{ @intCast(have_rows), @intCast(have_cols) }, rows, cols);
         }
@@ -4365,7 +4244,7 @@ fn loadModelWeightsWithSink(
             };
         };
 
-        const moe_block = try loadMoeBlock(allocator, sink, idx, base, cfg, resolved_cfg, active_route, opts.prefill_router, quant_map, null, &count, &bytes);
+        const moe_block = try loadMoeBlock(allocator, sink, idx, base, resolved_cfg, active_route, opts.prefill_router, quant_map, null, &count, &bytes);
 
         // config.json decides, so a missing tensor is refused here and not found out by a step.
         const ple_layer: ?PleLayerTensors = if (resolved_cfg.isPleLayer(@intCast(li)))

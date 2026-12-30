@@ -71,6 +71,10 @@ fn expectQ8FullAttnWarmed(dev: qs.Device, warmed: *qs.PipelineCache, k: u32, n_o
     try std.testing.expectEqual(expected.count(), n_warmed);
 }
 
+/// The matrix with the rotation inside and the gate inputs beside it, for one row of an INT8 GDN matrix. A packed trunk
+/// has neither.
+const GDN_IN_INLINE_ROT_PIPELINES = 2;
+
 test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with rt_jit == 0" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
@@ -277,9 +281,8 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         for ([_]u32{ 1, 4 }) |rps| {
             _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits, .floor_s_bits = floor_s_bits, .rows_per_sg = rps });
         }
-        for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
-            _ = try turbonax_gdn.prewarmStepSplit4DecFc(ctx.dev, &pcache, .{ .state_dtype = .bfloat16, .tl = tl, .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0 });
-        }
+        _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(ctx.dev, &pcache, .{ .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
+        _ = try turbonax_gdn.prewarmStepSplit4DecFc(ctx.dev, &pcache, .{ .state_dtype = .bfloat16, .tl = 8, .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0 });
         for (turbonax_gdn.gdn_unified.VER_LIN_BF16_TLS) |tl| {
             _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl));
         }
@@ -315,7 +318,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
         // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
         const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 246 else 244;
-        const expected_h8: usize = h8_base +
+        const expected_h8: usize = h8_base + GDN_IN_INLINE_ROT_PIPELINES +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h8, n_h8);
@@ -464,7 +467,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // Derive expected HINT4L prewarm count from serving policy helpers + turbonax's prompt pack
         // (2 fewer legacy hint8_moe tasks than HINT8 base; prompt pack = 4 hybrid + 4 inline Coop).
         const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_h4l: usize = h4l_base +
+        const expected_h4l: usize = h4l_base + GDN_IN_INLINE_ROT_PIPELINES +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
             hintPromptPackCount(.hint4l) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -595,7 +598,9 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         var moe_spec_v2 = moe_spec;
         moe_spec_v2.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(upack);
         const v2_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, upack, moe_spec_v2);
-        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)), v2_moe_warmed);
+        // One row of HINT4v2 experts beside an INT8 shared expert has a stage 2 that rotates the activations itself.
+        const mid_fused: u32 = if (ef == .hint4v2_s16d16) 1 else 0;
+        try testing.expectEqual(1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack) + mid_fused, v2_moe_warmed);
         try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, pfmt);
         _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_nax_int8.hint4v2UnpackBundle(pfmt));
         var m_hc: u32 = 1;
@@ -610,7 +615,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_v2, pcache.count());
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_v2: usize = v2_base +
+        const expected_v2: usize = v2_base + GDN_IN_INLINE_ROT_PIPELINES + mid_fused +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(pfmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -1543,7 +1548,8 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, d1_spec_fc);
+            // One row takes one launch here; the baseline above takes two.
+            _ = try fc_dispatch.encodeGdnDecodeStep(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, d1_spec_fc);
             _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, hc0_spec_fc);
             _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, hc1_spec_fc);
             _ = try turbonax_qsa.encodeDecodePartsFc(ctx.dev, &fc_cache, &enc, qsa_spec_fc);
@@ -2406,22 +2412,20 @@ const Hint8ServedBuilder = struct {
 
     fn moeHint8(self: Hint8ServedBuilder, ctx: *qs.Context) !model_weights.MoeTensorBlock {
         const a = self.a;
-        const router = try self.bf16(&.{ 2048, 256 }, 0, 0.15);
-        const router_ek = try self.transposed(router);
+        const router = try self.bf16(&.{ 256, 2048 }, 0, 0.15);
         const sg = try self.bf16(&.{ 1, 2048 }, 0, 0.04);
         const router_q = try a.allocTensor(&.{ 256, 2048 }, .int8);
         const router_s = try a.allocTensor(&.{ 8, 256 }, .float32);
         const sg_rot = try a.allocTensor(&.{2048}, .float32);
         var s = try gpu_step.StepScope.begin(ctx, null);
         errdefer s.abort();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router_ek, .q = router_q, .s = router_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router, .q = router_q, .s = router_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = sg, .x_rot = try viewTensorAt(sg_rot, 0, &.{ 1, 2048 }, .float32) });
         _ = try s.commitAndWait();
 
         const gu = try self.h8(1024, 2048, 0.0006);
         return .{
             .router = .{ .bf16 = router },
-            .router_ek = router_ek,
             .router_q = router_q,
             .router_s = router_s,
             .sg_rot_f32 = sg_rot,
@@ -2441,15 +2445,14 @@ const Hint8ServedBuilder = struct {
 
     fn moeHint4l(self: Hint8ServedBuilder, ctx: *qs.Context) !model_weights.MoeTensorBlock {
         const a = self.a;
-        const router = try self.bf16(&.{ 2048, 256 }, 0, 0.15);
-        const router_ek = try self.transposed(router);
+        const router = try self.bf16(&.{ 256, 2048 }, 0, 0.15);
         const sg = try self.bf16(&.{ 1, 2048 }, 0, 0.04);
         const router_q = try a.allocTensor(&.{ 256, 2048 }, .int8);
         const router_s = try a.allocTensor(&.{ 8, 256 }, .float32);
         const sg_rot = try a.allocTensor(&.{2048}, .float32);
         var s = try gpu_step.StepScope.begin(ctx, null);
         errdefer s.abort();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router_ek, .q = router_q, .s = router_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router, .q = router_q, .s = router_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = sg, .x_rot = try viewTensorAt(sg_rot, 0, &.{ 1, 2048 }, .float32) });
         _ = try s.commitAndWait();
 
@@ -2465,7 +2468,6 @@ const Hint8ServedBuilder = struct {
         const gu = try self.h8(1024, 2048, 0.0006);
         return .{
             .router = .{ .bf16 = router },
-            .router_ek = router_ek,
             .router_q = router_q,
             .router_s = router_s,
             .sg_rot_f32 = sg_rot,

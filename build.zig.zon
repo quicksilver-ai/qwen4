@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
         },
-        // turbonax batch 34 (48cdbf72) with its quicksilver pin moved to 0c16a248.
+        // turbonax main cdd1a340 (batch 37).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/23f11f286f0cabdcb17a7e2c2b3196053eb03321.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxD-gaQJOG27km6sP-qCaESwuaUojFxLrdqt0dTlJ",
+            .url = "https://github.com/davidtai/turbonax/archive/cdd1a34006dc9bdbc3395f1faf5670ce0801ea5f.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxIQPcgIPPSy8oUM9JRAT-EMMahWNNOf2kfNgj3r0",
         },
     },
 }
