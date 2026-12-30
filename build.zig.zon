@@ -21,15 +21,15 @@
         "README.md",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: main d9f26bfb (batch 68).
+        // One quicksilver for this package and turbonax: main 0c16a248 (batch 77).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/d9f26bfb66bb05551ea757ce66ca86aedfd28c14.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM_SmMgNOpPxbQY9lXAGTHhZSL020TT0aZ7bA4gMk",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
         },
-        // turbonax #312 (3b85a087: HINT5v2 & HINT6v2 expert kernels + single-owner HintFormatFacts).
+        // turbonax batch 34 (48cdbf72) with its quicksilver pin moved to 0c16a248.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/3b85a0876e77dc08b9d650a4502854e926116572.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxBnn8AG57doe-SJSGqIHr857Q5PCuKXjmhIp50FP",
+            .url = "https://github.com/davidtai/turbonax/archive/23f11f286f0cabdcb17a7e2c2b3196053eb03321.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxD-gaQJOG27km6sP-qCaESwuaUojFxLrdqt0dTlJ",
         },
     },
 }
