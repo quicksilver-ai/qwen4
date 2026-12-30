@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
         },
-        // turbonax batch 34 (48cdbf72) with its quicksilver pin moved to 0c16a248.
+        // DO NOT MERGE before turbonax batch 36 (3285e0a5: #331 and #334 on batch 35) is turbonax main.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/23f11f286f0cabdcb17a7e2c2b3196053eb03321.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxD-gaQJOG27km6sP-qCaESwuaUojFxLrdqt0dTlJ",
+            .url = "https://github.com/davidtai/turbonax/archive/3285e0a5dc927e54cb42b8182c5c013b6866a18b.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxGPQbALFG4UUnBwtFv_xdgKM56b0XnlpR5-7miKI",
         },
     },
 }

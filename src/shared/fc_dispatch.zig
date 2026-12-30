@@ -649,6 +649,26 @@ pub fn encodeGdnNormGateUnifiedQuant(
     return res;
 }
 
+pub fn encodeGdnInInlineRot(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.GdnInInlineRotM1Spec,
+) !turbonax_gdn.GdnInInlineRotM1Result {
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeGdnInInlineRotM1(dev, cache.raw, enc, spec);
+    return turbonax_gdn.encodeGdnInInlineRotM1Fc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const n: u32 = @intCast(spec.w_q.shape[0]);
+            const k: u32 = @intCast(spec.w_q.shape[1]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_in_inline_rot n={d} k={d}", .{ n, k });
+            try turbonax_gdn.prewarmGdnInInlineRotM1Fc(dev, cache.raw, n, k);
+            return turbonax_gdn.encodeGdnInInlineRotM1Fc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 pub fn encodeGdnStepSplit4Decode2Disp(
     dev: qs.Device,
     cache: FcCache,
