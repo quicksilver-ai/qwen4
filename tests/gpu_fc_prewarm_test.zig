@@ -252,9 +252,8 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         for ([_]u32{ 1, 4 }) |rps| {
             _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits, .floor_s_bits = floor_s_bits, .rows_per_sg = rps });
         }
-        for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
-            _ = try turbonax_gdn.prewarmStepSplit4DecFc(ctx.dev, &pcache, .{ .state_dtype = .bfloat16, .tl = tl, .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0 });
-        }
+        _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(ctx.dev, &pcache, .{ .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
+        _ = try turbonax_gdn.prewarmStepSplit4DecFc(ctx.dev, &pcache, .{ .state_dtype = .bfloat16, .tl = 8, .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0 });
         for (turbonax_gdn.gdn_unified.VER_LIN_BF16_TLS) |tl| {
             _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl));
         }
@@ -1550,7 +1549,8 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, d1_spec_fc);
+            // One row takes one launch here; the baseline above takes two.
+            _ = try fc_dispatch.encodeGdnDecodeStep(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, d1_spec_fc);
             _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, hc0_spec_fc);
             _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, hc1_spec_fc);
             _ = try turbonax_qsa.encodeDecodePartsFc(ctx.dev, &fc_cache, &enc, qsa_spec_fc);

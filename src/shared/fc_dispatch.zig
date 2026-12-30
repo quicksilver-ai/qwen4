@@ -689,6 +689,60 @@ pub fn encodeGdnInInlineRot(
     };
 }
 
+/// The GDN step of plain decode with its norm, gate and output rotation, in one launch or in two. turbonax decides.
+pub fn encodeGdnDecodeStep(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.StepSplit4Decode2DispSpec,
+) !turbonax_gdn.DispatchResult {
+    const step = spec.step;
+    const rows: u32 = @intCast(step.qkv.shape[step.qkv.ndim - 2]);
+    if ((try turbonax_gdn.selectDecodeRoute(rows, spec.epilogue)).route == .step_split4_2disp) {
+        return encodeGdnStepSplit4Decode2Disp(dev, cache, enc, spec);
+    }
+    const one: turbonax_gdn.Decode1DispTl1Spec = .{
+        .qkv = step.qkv,
+        .a_in = step.a_in,
+        .b_in = step.b_in,
+        .conv_state = step.conv_state,
+        .state_in = step.state_in,
+        .conv_w = step.conv_w,
+        .a_log = step.a_log,
+        .dt_bias = step.dt_bias,
+        .q_scale = step.q_scale,
+        .k_scale = step.k_scale,
+        .z_buf = spec.z_buf,
+        .norm_w = spec.norm_w,
+        .x_rot = spec.out,
+        .conv_out = step.conv_out,
+        .state_out = step.state_out,
+        .a_off = step.a_off,
+        .b_off = step.b_off,
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    };
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeDecode1DispTl1(dev, cache.raw, enc, one);
+    return turbonax_gdn.encodeDecode1DispTl1Fc(dev, cache.raw, enc, one) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const key: turbonax_gdn.Decode1DispTl1FcKey = .{
+                .qs_stride = @intCast(step.qkv.shape[step.qkv.ndim - 1]),
+                .ab_stride = @intCast(step.a_in.shape[step.a_in.ndim - 1]),
+                .a_off = step.a_off,
+                .b_off = step.b_off,
+                .z_off = spec.z_off,
+                .z_stride = @intCast(spec.z_buf.shape[spec.z_buf.ndim - 1]),
+                .eps_bits = @bitCast(spec.eps),
+            };
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_decode_1disp_tl1 {any}", .{key});
+            _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(dev, cache.raw, key);
+            return turbonax_gdn.encodeDecode1DispTl1Fc(dev, cache.raw, enc, one);
+        },
+        else => return err,
+    };
+}
+
 pub fn encodeGdnStepSplit4Decode2Disp(
     dev: qs.Device,
     cache: FcCache,

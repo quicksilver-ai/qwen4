@@ -5142,7 +5142,7 @@ fn encodeRotRouterGate(
     moe: *const model_weights.MoeTensorBlock,
     spec: turbonax_nax_int8.moe_route_gate.RotRouterGateSpec,
 ) DataflowError!void {
-    switch (try rotRouterGateRoute(moe,@intCast(spec.x_in.shape[0]))) {
+    switch (try rotRouterGateRoute(moe, @intCast(spec.x_in.shape[0]))) {
         .stored => {
             var stored = spec;
             stored.w_r = moe.router_ek.?;
@@ -9001,8 +9001,8 @@ fn encodeBlockGdn(
                 }
                 enc.memoryBarrierBuffers();
             } else if (!is_readonly_verify and use_gdn_1disp) {
-                // Fast GDN decode path (`GdnStepSplit4Core` TL=1/8 + joined QKVZ + ping-pong BF16 state):
-                // 1) in_proj_qkvz and the gate inputs -> 2) encodeGdnStepSplit4Decode2Disp -> 3) out_proj encodeGemv.
+                // Fast GDN decode path (1 or 8 rows + joined QKVZ + ping-pong BF16 state):
+                // 1) in_proj_qkvz and the gate inputs -> 2) encodeGdnDecodeStep -> 3) out_proj encodeGemv.
                 // Both forms of 1) add the gate inputs in the order of verify, so a check step has
                 // these bits (#84). `encodeRotAndAb` adds them in another order.
                 const a_out = try viewAs(gdn_a.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16);
@@ -9039,7 +9039,7 @@ fn encodeBlockGdn(
                 const y_rot = lin_sc_gdn.rot_bf16.?;
                 const conv_out_dst = gdn_conv_alt_opt orelse try viewAs(gdn_conv_next.?, &.{ 3, 8192 }, .bfloat16);
                 const state_out_dst = gdn_st_alt_opt orelse (if (gdn_st_in.dtype == .bfloat16) gdn_state_next_bf16.? else gdn_state_next.?);
-                _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(dev, pcache, enc, .{
+                _ = try fc_dispatch.encodeGdnDecodeStep(dev, pcache, enc, .{
                     .step = .{
                         .qkv = gdn_qkvz.?,
                         .a_in = gdn_a.?,

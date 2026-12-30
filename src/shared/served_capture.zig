@@ -3553,7 +3553,7 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
         "qs_fus__gdn_norm_gate_unified_fwht256_rot_bf16",
         "qs_fus__gdn_norm_gate_unified_fwht256_quant_rps1_bf16",
         "qs_fus__gdn_norm_gate_unified_fwht256_quant_rps4_bf16",
-        "qs_fus__gdn_step_split4_dec_bf16_tl1",
+        "qs_fus__gdn_decode_1disp_tl1_fwht256_rot_bf16",
         "qs_fus__gdn_step_split4_dec_bf16_tl8",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl2",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl3",

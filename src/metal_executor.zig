@@ -568,6 +568,7 @@ pub fn warmModelFixedFcPipelines(
         gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
         gdn_in_inline_rot: void,
         qkvi_inline_rot: void,
+        gdn_decode_1disp: turbonax_gdn.Decode1DispTl1FcKey,
         gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
         gdn_step_split4_ver_lin: u32,
         gdn_step_split4_ver_tree: u32,
@@ -835,14 +836,25 @@ pub fn warmModelFixedFcPipelines(
     if (st.has_gdn_d1d_joined and !cfg.gdn_state_f32) {
         if (st.has_gdn_in_inline_rot) try pushTask(alloc, &tasks, .{ .gdn_in_inline_rot = {} });
         for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
-            try pushTask(alloc, &tasks, .{ .gdn_step_split4_dec = .{
-                .state_dtype = .bfloat16,
-                .tl = tl,
-                .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
-                .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
-                .a_off = 0,
-                .b_off = 0,
-            } });
+            switch ((try turbonax_gdn.selectDecodeRoute(tl, .fwht256_rot)).route) {
+                .decode_1disp_tl1_fwht256_rot => try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = .{
+                    .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
+                    .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
+                    .a_off = 0,
+                    .b_off = 0,
+                    .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+                    .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
+                    .eps_bits = eps_bits,
+                } }),
+                .step_split4_2disp => try pushTask(alloc, &tasks, .{ .gdn_step_split4_dec = .{
+                    .state_dtype = .bfloat16,
+                    .tl = tl,
+                    .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
+                    .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
+                    .a_off = 0,
+                    .b_off = 0,
+                } }),
+            }
         }
         for (turbonax_gdn.gdn_unified.VER_LIN_BF16_TLS) |tl| {
             try pushTask(alloc, &tasks, .{ .gdn_step_split4_ver_lin = tl });
@@ -994,6 +1006,7 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
                 .qkvi_inline_rot => _ = try turbonax_nax_int8.dispatch.prewarmGemvInlineRotM1Fc(d, pc, forward_dataflow.QKVI_ROWS, forward_dataflow.QKVI_COLS),
                 .gdn_in_inline_rot => try turbonax_gdn.prewarmGdnInInlineRotM1Fc(d, pc, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
+                .gdn_decode_1disp => |dk| _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(d, pc, dk),
                 .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
                 .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),
                 .gdn_step_split4_ver_tree => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerTreeBundle(tl)),
