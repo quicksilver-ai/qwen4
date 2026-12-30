@@ -89,6 +89,11 @@ pub const ActCache = struct {
     /// Pre-quantized `[M, K]` int8 activation + `[K/256, M]` f32 scales (reused by `M >= 13` HINT8 NAX).
     x_q: ?qs.Tensor = null,
     x_s: ?qs.Tensor = null,
+    /// Set after an unpacked `.hint_v2` dense matmul reads `scratch.trunk_i8` so a subsequent
+    /// `.hint_v2` call on the same `ActCache` (back-to-back split linears sharing `trunk_i8`)
+    /// emits a WAR barrier before overwriting `scratch.trunk_i8`, while single-linear callers
+    /// emit no trailing barrier.
+    trunk_i8_in_use: bool = false,
 };
 
 pub const LinearScratch = struct {
@@ -490,6 +495,12 @@ pub fn encodeLinear(
                 if (raw_i8.nbytes() < need_bytes) return error.InvalidShape;
                 var w_i8 = try qs.Tensor.initContiguous(raw_i8.mtlBuf(), raw_i8.byteOffset(), raw_i8.hostPtr(), &.{ n_out, k_in }, .int8);
                 w_i8.owner = raw_i8.owner;
+                // Drain a prior unpacked `.hint_v2` consumer sharing this `ActCache` (split linears)
+                // before overwriting `scratch.trunk_i8`; single-linear callers avoid a trailing drain.
+                if (act_cache.trunk_i8_in_use) {
+                    enc.memoryBarrierBuffers();
+                    act_cache.trunk_i8_in_use = false;
+                }
                 // Overlap disjoint activation `quant_b256` with `encodeHintTrunkUnpack` before one barrier.
                 _ = try encodeQuantB256IfNeeded(dev, cache, enc, x, act_cache, scratch, m_u32, k_u32);
                 _ = try turbonax_nax_int8.encodeHintTrunkUnpack(dev, cache.raw, enc, .{
@@ -502,8 +513,7 @@ pub fn encodeLinear(
                 });
                 enc.memoryBarrierBuffers();
                 try encodeHint8DenseMatmul(dev, cache, enc, x, w_i8, hv2.w_s, y_out, act_cache, scratch, m_u32, n_u32, k_u32);
-                // Protect `scratch.trunk_i8` against WAR hazards when callers issue back-to-back split linears.
-                enc.memoryBarrierBuffers();
+                act_cache.trunk_i8_in_use = true;
             }
         },
         .hint8 => |h8| {

@@ -11463,6 +11463,13 @@ fn encodeBlockMoe(
                 };
                 _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_bf16_spec);
             }
+            // Hoist packed-trunk `shared_gate_up` unpack into `PHASE_MOE`'s dedicated `shared_gu`
+            // slot before `encodeStockRouting` so it rides behind `encodeStockRouting`'s internal
+            // barrier and does not drain `win2_router_shared_gu_half1`. No-op on HINT8 trunks.
+            const sgu_i8_opt: ?ResolvedHintTrunkI8 = if (use_dense_stage1_shared)
+                try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_gate_up.?, sc.trunk_i8.shared_gu)
+            else
+                null;
             var router_scratch = lin_sc_h;
             router_scratch.affine_splitk_scratch = sc.router_splitk_scratch;
             var bf16_moe = moe.*;
@@ -11482,9 +11489,7 @@ fn encodeBlockMoe(
                     unpack.gu_half1_unpacked = true;
                 }
             }
-            if (use_dense_stage1_shared) {
-                const sgu_i8 = try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_gate_up.?, sc.trunk_i8.shared_gu);
-                if (sgu_i8.unpacked) enc.memoryBarrierBuffers();
+            if (sgu_i8_opt) |sgu_i8| {
                 _ = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, pcache.raw, enc, .{
                     .xq = moe_cache.x_q.?,
                     .w_gu = sgu_i8.w_q,
@@ -11500,6 +11505,7 @@ fn encodeBlockMoe(
             }
             enc.memoryBarrierBuffers();
         } else {
+            var sgu_i8_opt: ?ResolvedHintTrunkI8 = null;
             if (use_dense_stage1_shared) {
                 const xq_m = lin_sc_h.quant_i8.?;
                 const xs_m = lin_sc_h.quant_s.?;
@@ -11512,6 +11518,7 @@ fn encodeBlockMoe(
                 _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_ds_spec);
                 moe_cache.x_q = xq_m;
                 moe_cache.x_s = xs_m;
+                sgu_i8_opt = try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_gate_up.?, sc.trunk_i8.shared_gu);
                 enc.memoryBarrierBuffers();
             }
             var router_scratch = lin_sc_h;
@@ -11525,9 +11532,7 @@ fn encodeBlockMoe(
                 };
                 _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_el_spec);
             }
-            if (use_dense_stage1_shared) {
-                const sgu_i8 = try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_gate_up.?, sc.trunk_i8.shared_gu);
-                if (sgu_i8.unpacked) enc.memoryBarrierBuffers();
+            if (sgu_i8_opt) |sgu_i8| {
                 _ = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, pcache.raw, enc, .{
                     .xq = moe_cache.x_q.?,
                     .w_gu = sgu_i8.w_q,
@@ -11556,6 +11561,14 @@ fn encodeBlockMoe(
             }
             enc.memoryBarrierBuffers();
         }
+
+        // Pre-unpack packed-trunk `shared_down` during the route wave into `PHASE_MOE`'s dedicated
+        // `trunk_i8.shared_dn` slot so Wave M3 (`dn_unpack` + `shared_down` GEMM + Stage 1) stays
+        // barrier-free on packed trunks, identical to HINT8. Always false on HINT8 trunks.
+        const preunpack_shared_dn = switch (moe.shared_down) {
+            .hint_v2 => linear_dispatch.trunkLinearNeedsUnpack(m_u32),
+            else => false,
+        };
 
         if (use_hint4l_smallm_w4a16) {
             // Wave 11 Hybrid Hot/Cold HINT4L / HINT4v2 MoE dispatch for `17 <= M <= 511` (`T_HOT=4`,
@@ -11586,21 +11599,29 @@ fn encodeBlockMoe(
                 .hot_tiles = hyb_ht,
                 .hot_meta = hyb_hm,
             });
+            const sdn_i8_opt: ?ResolvedHintTrunkI8 = if (preunpack_shared_dn)
+                try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_down, sc.trunk_i8.shared_dn)
+            else
+                null;
             if (!sh_prequant) {
                 try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, sh_g.?, sh_u.?, sh_act.?, .silu_mul);
             }
             enc.memoryBarrierBuffers();
             // Overlap `shared_down` concurrently with `ColdS1 + HotS1` (disjoint inputs/outputs;
             // `sh_down` is not read until `encodeSumTopkSharedInv`).
+            const sh_down_w: model_weights.LinearTensor = if (sdn_i8_opt) |s|
+                .{ .hint8 = .{ .w_q = s.w_q, .w_s = s.w_s } }
+            else
+                moe.shared_down;
             if (sh_prequant) {
                 var sh_cache: linear_dispatch.ActCache = .{
                     .x_q = lin_sc_sh.quant_i8.?,
                     .x_s = lin_sc_sh.quant_s.?,
                 };
-                try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, sh_down_w, sh_down, &sh_cache, lin_sc_sh);
             } else {
                 var sh_cache: linear_dispatch.ActCache = .{};
-                try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, sh_down_w, sh_down, &sh_cache, lin_sc_sh);
             }
             // Cold S1 (rows [EXP_OFF[num_hot]..P)) and Hot S1 (rows [0..EXP_OFF[num_hot]))
             // write disjoint sorted rows of `moe_y1_t` concurrently.
@@ -11728,6 +11749,7 @@ fn encodeBlockMoe(
                 _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_coop_spec);
             }
 
+            var sdn_i8_opt: ?ResolvedHintTrunkI8 = null;
             if (ta_u32 <= turbonax_nax_int8.prefill_route_sort.B256_SINGLE_TG_MAX_PAIRS) {
                 _ = try turbonax_nax_int8.encodeMoeRouteTilesB256(dev, pcache.raw, enc, .{
                     .inds = r_inds,
@@ -11736,6 +11758,9 @@ fn encodeBlockMoe(
                     .rmap = rmap,
                     .order = order,
                 });
+                if (preunpack_shared_dn) {
+                    sdn_i8_opt = try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_down, sc.trunk_i8.shared_dn);
+                }
                 if (!sh_prequant) try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, sh_g.?, sh_u.?, sh_act.?, .silu_mul);
                 enc.memoryBarrierBuffers();
             } else {
@@ -11756,6 +11781,11 @@ fn encodeBlockMoe(
                     .tcount = tcount,
                     .tg_base = tg_base,
                 });
+                // Unpack `shared_down` (1 MiB) concurrently with 1-TG `RouteScanB256` into
+                // `PHASE_MOE`'s dedicated `shared_dn` slot before the scan barrier.
+                if (preunpack_shared_dn) {
+                    sdn_i8_opt = try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_down, sc.trunk_i8.shared_dn);
+                }
                 enc.memoryBarrierBuffers();
                 _ = try turbonax_nax_int8.encodeMoeRouteScatterB256(dev, pcache.raw, enc, .{
                     .inds = r_inds,
@@ -11781,14 +11811,19 @@ fn encodeBlockMoe(
             }
 
             // Shared-down GEMM and Coop Stage-1 read disjoint buffers; when `sh_prequant` (`L129`),
-            // `(act_q, act_s)` are already ready so `shared_down` GEMM overlaps cleanly with Coop Stage-1
-            // with zero extra quant dispatch or barrier.
+            // `(act_q, act_s)` are already ready and `shared_down` was unpacked in the route wave,
+            // so `shared_down` GEMM overlaps cleanly with `dn_unpack` and Coop Stage-1 with zero
+            // barriers on both HINT8 and packed-trunk packs.
+            const sh_down_w: model_weights.LinearTensor = if (sdn_i8_opt) |s|
+                .{ .hint8 = .{ .w_q = s.w_q, .w_s = s.w_s } }
+            else
+                moe.shared_down;
             if (sh_prequant) {
                 var sh_cache: linear_dispatch.ActCache = .{ .x_q = lin_sc_sh.quant_i8.?, .x_s = lin_sc_sh.quant_s.? };
-                try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, sh_down_w, sh_down, &sh_cache, lin_sc_sh);
             } else {
                 var sh_cache: linear_dispatch.ActCache = .{};
-                try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, sh_down_w, sh_down, &sh_cache, lin_sc_sh);
             }
 
             if (use_inline_h4l_s1) {
