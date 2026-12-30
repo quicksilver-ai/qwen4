@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/d9f26bfb66bb05551ea757ce66ca86aedfd28c14.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM_SmMgNOpPxbQY9lXAGTHhZSL020TT0aZ7bA4gMk",
         },
-        // DO NOT MERGE: turbonax test/hint-all-packs-served (9a73c805: ALL SIX HINT packs — HINT2/3/4/5/6 experts + #320/#322 + (H4,H6)/(H3,H5)/(H2,H4)).
+        // DO NOT MERGE: turbonax test/hint-all-packs-served (ec9fcfe4: ALL SIX HINT packs + HINT2 hybrid contract fix — HINT2/3/4/5/6 experts + #320/#322 + (H4,H6)/(H3,H5)/(H2,H4)).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/9a73c8052c7604a058b8ec3c6ec81c821f890891.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxP40NgJe3Fx4U3Liow8VmJ2roAApDzatFY3z5Kut",
+            .url = "https://github.com/davidtai/turbonax/archive/ec9fcfe4043ed95ca4deb8b4c1a92648ccb9bc05.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxAE8NgLwQUMN9wgawF1KV3DilPSMEKOLqx9CQ4Qj",
         },
     },
 }
