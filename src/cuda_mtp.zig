@@ -571,6 +571,7 @@ pub const MtpDrafter = struct {
     round_graphs: [2][MAX_VERIFY_T]?qs.ReplayGraph = .{ @splat(null), @splat(null) },
     step_graphs: [2][MAX_VERIFY_T]?qs.ReplayGraph = .{ @splat(null), @splat(null) },
     prefill_graphs: [MAX_VERIFY_T]?qs.ReplayGraph = @splat(null),
+    step_done_ev: cuda.GpuEvent,
 
     const HIO_TOK: usize = 0; // MAX_VERIFY_T * 4 = 32
     const HIO_STEP: usize = 64; // 2 * MAX_VERIFY_T * 4 * 4 = 256
@@ -827,6 +828,9 @@ pub const MtpDrafter = struct {
         var pf_dev_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, pf_dev_cap * @sizeOf(i32), .device_local, exec.hc);
         errdefer pf_dev_buf.deinit();
 
+        var step_done_ev = try cuda.GpuEvent.init(exec.dev);
+        errdefer step_done_ev.deinit();
+
         return .{
             .exec = exec,
             .kernels = kernels,
@@ -876,6 +880,7 @@ pub const MtpDrafter = struct {
             .host_io_base = host_io_base,
             .pf_dev_buf = pf_dev_buf,
             .pf_dev_cap = pf_dev_cap,
+            .step_done_ev = step_done_ev,
         };
     }
 
@@ -912,6 +917,7 @@ pub const MtpDrafter = struct {
             if (g.*) |*rg| rg.deinit();
             g.* = null;
         }
+        self.step_done_ev.deinit();
         if (self.pf_dev_buf) |*b| b.deinit();
         if (self.dvocab_buf) |*b| b.deinit();
         if (self.in_sub.len > 0) gpa.free(self.in_sub);
@@ -945,6 +951,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn warm(self: *MtpDrafter) !void {
+        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         const n_tiers: usize = if (self.has_tier2) 2 else 1;
         for (0..n_tiers) |tier| {
             for (1..MAX_VERIFY_T + 1) |t| {
@@ -986,6 +993,7 @@ pub const MtpDrafter = struct {
     /// Swaps `slot`'s backing KV ring into working `kv_buf` (0 copies when solo or already active;
     /// copies only active ring pages via vectorized `copy_f4` when switching between concurrent slots).
     pub fn useSlot(self: *MtpDrafter, slot: usize) !void {
+        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         if (self.kv_stores_buf == null) {
             self.cur_slot = slot;
@@ -1040,6 +1048,7 @@ pub const MtpDrafter = struct {
         pos0: usize,
         accepted: usize,
     ) !void {
+        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         if (slot >= self.exec.max_slots or tokens.len == 0 or tokens.len > MAX_VERIFY_T) return error.InvalidShape;
         const pr_buf = self.slot_pend_r_buf orelse return;
         const dst_addr = self.slot_pend_r_base + @as(u64, slot * MAX_VERIFY_T * HC_DIM * @sizeOf(f32));
@@ -1071,6 +1080,7 @@ pub const MtpDrafter = struct {
         out_drafts: []i32,
         out_probs: []f32,
     ) !usize {
+        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         const t = self.slot_pend_t[slot];
         if (t == 0 or t > MAX_VERIFY_T) return 0;
@@ -1105,6 +1115,7 @@ pub const MtpDrafter = struct {
     /// Catches up `slot`'s saved `slot_pend_r` residuals into its MTP KV ring without drafting
     /// (used when a slot rides a batched verify round with `d_lim == 0` so its KV ring stays synced).
     pub fn catchupSlot(self: *MtpDrafter, slot: usize) !void {
+        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         const t = self.slot_pend_t[slot];
         if (t == 0 or t > MAX_VERIFY_T) return;
@@ -1141,6 +1152,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn beginRequest(self: *MtpDrafter, prompt: []const i32) !void {
+        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         self.tier2_recent = 0;
         self.tier = if (self.has_tier2) 0 else 1;
         if (self.n_xcap == 0) return;
@@ -1741,11 +1753,12 @@ pub const MtpDrafter = struct {
         }
 
         enc.end();
-        _ = try cmd.commitAndWait();
+        try self.exec.commitAndWaitChecked(&cmd);
         return true;
     }
 
     pub fn prefill(self: *MtpDrafter, r_rows_dev: u64, next_tokens: []const i32, cell0: usize) !void {
+        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         const n = next_tokens.len;
         if (n == 0) return;
         if (cell0 + n > self.exec.max_cells or (self.window == 0 and cell0 + n > self.cap) or (self.window > 0 and n > self.ring_cells)) return error.InvalidShape;
@@ -1810,28 +1823,14 @@ pub const MtpDrafter = struct {
             try self.prefill_graphs[t - 1].?.replay(&enc, &.{});
         }
         enc.end();
-        _ = try cmd.commitAndWait();
+        try self.exec.commitAndWaitChecked(&cmd);
     }
 
-    fn spinWaitNonNeg(slot: *const i32) !i32 {
-        var spins: u32 = 0;
-        var t0_ns: i128 = 0;
-        while (true) {
-            const v = @atomicLoad(i32, slot, .acquire);
-            if (v >= 0) return v;
-            std.atomic.spinLoopHint();
-            spins +%= 1;
-            if ((spins & 4095) == 0) {
-                var ts: std.c.timespec = undefined;
-                _ = std.c.clock_gettime(.MONOTONIC, &ts);
-                const now_ns = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
-                if (t0_ns == 0) {
-                    t0_ns = now_ns;
-                } else if (now_ns - t0_ns > 20 * 1_000_000_000) {
-                    return error.CommandBufferExecutionFailed;
-                }
-            }
-        }
+    fn spinWaitResult(self: *MtpDrafter, slot: *const i32) qs.Error!i32 {
+        return ce_mod.spinWaitNonNegWithEvent(slot, &self.step_done_ev) catch |err| {
+            self.exec.unusable = true;
+            return err;
+        };
     }
 
     // ------------------------------------------------------------------------
@@ -1847,6 +1846,7 @@ pub const MtpDrafter = struct {
         out_probs: []f32,
         cum: *const DraftCumAdapt,
     ) !usize {
+        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
         if (t < 1 or t > MAX_VERIFY_T or accepted >= t) return error.InvalidShape;
         const max_steps: usize = @min(MAX_VERIFY_T - 1, @min(out_drafts.len, out_probs.len));
         if (max_steps == 0) return 0;
@@ -1908,7 +1908,7 @@ pub const MtpDrafter = struct {
         h_row[0] = @intCast(accepted);
         @atomicStore(i32, &h_row[1], 0, .seq_cst);
 
-        // Launch round graph asynchronously and spin on pinned h_out[0] (matching Basalt draft.cpp).
+        // Launch round graph asynchronously and spin on pinned h_out[0] with event-backed fault detection.
         {
             var cmd = try qs.CommandBuffer.beginWithHoldContext(self.exec.stream, false, self.exec.hc);
             defer cmd.release();
@@ -1916,8 +1916,9 @@ pub const MtpDrafter = struct {
             try self.round_graphs[tier][t - 1].?.replay(&enc, &.{});
             enc.end();
             try cmd.commitAsync();
+            try self.step_done_ev.record(self.exec.stream);
         }
-        out_drafts[0] = try spinWaitNonNeg(&h_out[0]);
+        out_drafts[0] = try self.spinWaitResult(&h_out[0]);
         out_probs[0] = @atomicLoad(f32, &h_prob[0], .acquire);
         var n_drafts: usize = 1;
 
@@ -1930,8 +1931,9 @@ pub const MtpDrafter = struct {
             try self.step_graphs[tier][j].?.replay(&enc, &.{});
             enc.end();
             try cmd.commitAsync();
+            try self.step_done_ev.record(self.exec.stream);
 
-            out_drafts[j] = try spinWaitNonNeg(&h_out[j]);
+            out_drafts[j] = try self.spinWaitResult(&h_out[j]);
             out_probs[j] = @atomicLoad(f32, &h_prob[j], .acquire);
             n_drafts += 1;
         }

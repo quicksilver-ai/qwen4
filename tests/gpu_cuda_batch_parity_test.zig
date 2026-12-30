@@ -28,7 +28,60 @@ const entry = qwen4.engine_entry;
 const Span = vt.Span(u32);
 const io = std.Io.Threaded.global_single_threaded.io();
 
-const MAX_OUT_TOKS: usize = 64;
+const MAX_OUT_TOKS: usize = 1024;
+
+const BasaltStandardCellRef = struct {
+    name: []const u8,
+    prompt_tokens: usize,
+    ids_sha256_hex: *const [64]u8,
+    first16: [16]u32,
+};
+
+/// Committed Basalt v0.11.0 (`--prefill 2048 --kv int8 --spec 6 --greedy --ple-io ram`)
+/// reference token hashes for the 3 canonical 16K/1024 standard-cell prompts (3,072 tokens total).
+const BASALT_STANDARD_CELL_REFS = [_]BasaltStandardCellRef{
+    .{
+        .name = "p01",
+        .prompt_tokens = 17711,
+        .ids_sha256_hex = "8d30512e4908ad4f22e8b1e1dc13089f692ff097f3f2174ac4f46089694dbd25",
+        .first16 = .{ 248068, 1596, 1144, 310, 3165, 1330, 3425, 25, 1510, 20728, 18927, 6971, 63, 321, 1510, 1877 },
+    },
+    .{
+        .name = "p14",
+        .prompt_tokens = 17773,
+        .ids_sha256_hex = "bcc828607b65777ee01c32903a73cf612dd96f69486f3409efc65b268f00c18d",
+        .first16 = .{ 248068, 1596, 1144, 310, 3165, 1330, 3425, 25, 1510, 16759, 2267, 6971, 63, 321, 1510, 1877 },
+    },
+    .{
+        .name = "p21",
+        .prompt_tokens = 17756,
+        .ids_sha256_hex = "639ab65b756354efa5d8a3dd5cffc56552b8c4e4cc5b195f732ad295ba76a4f6",
+        .first16 = .{ 248068, 1596, 1144, 310, 3165, 7087, 6971, 321, 1228, 15248, 6971, 13, 271, 9764, 728, 15060 },
+    },
+};
+
+fn parseCommaTokenIds(alloc: std.mem.Allocator, text: []const u8) ![]u32 {
+    var list: std.ArrayListUnmanaged(u32) = .empty;
+    errdefer list.deinit(alloc);
+    var it = std.mem.tokenizeAny(u8, text, ", \t\r\n");
+    while (it.next()) |tok| {
+        try list.append(alloc, try std.fmt.parseInt(u32, tok, 10));
+    }
+    return list.toOwnedSlice(alloc);
+}
+
+fn sha256CommaTokenIds(toks: []const u32) [64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [32]u8 = undefined;
+    for (toks, 0..) |t, i| {
+        if (i > 0) h.update(",");
+        const s = std.fmt.bufPrint(&buf, "{d}", .{t}) catch unreachable;
+        h.update(s);
+    }
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
 
 const Answer = struct {
     mu: std.Io.Mutex = .init,
@@ -532,5 +585,85 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
         // Verify dump file is non-empty and holds `(ref_prompt.len - 1)` MSLGT001 rows.
         const dump_sz = try qwen4.pack_fs.promptLogitsDumpSize(alloc, dump_path);
         try std.testing.expect(dump_sz > (ref_prompt.len - 1) * 248320 * 4);
+    }
+
+    // 11. Direct `vtable.decodeStepTopK(..., k=1)` returns the real finite winning logit (never fake 0.0).
+    {
+        const ref_prompt = [_]u32{
+            248045, 846, 198, 3710, 369, 279, 6511, 314,
+            9338,   30,  248046, 198, 248045, 74455, 198,
+        };
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        var dummy_ctx: u8 = 0;
+        const host: vt.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+        const oa: vt.Open = .{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"cuda\"}"),
+            .host = &host,
+        };
+        var info: vt.QsModelInfo = .{};
+        var verdict: vt.Verdict = .{};
+        const mh = vt.vtable.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
+        defer vt.vtable.close.?(mh);
+        try std.testing.expect(verdict.isOk());
+
+        var seq: u64 = 0;
+        var cached: u32 = 0;
+        const ch: vt.CacheHint = .{};
+        try std.testing.expect(vt.vtable.alloc_slot.?(mh, 1, .{}, &ch, &seq, &cached).isOk());
+        defer vt.vtable.free_slot.?(mh, seq, 0, 0);
+
+        var last_logits: ?[]const f32 = null;
+        try std.testing.expect(vt.prefillSliceAt(mh, @intCast(seq), &ref_prompt, null, true, .{}, &last_logits).isOk());
+        var out_vals = [_]f32{0.0};
+        var out_ids = [_]i32{-1};
+        try std.testing.expect(vt.decodeStepTopK(mh, @intCast(seq), 248068, 1, &out_vals, &out_ids).isOk());
+        try std.testing.expectEqual(@as(i32, 760), out_ids[0]);
+        try std.testing.expect(std.math.isFinite(out_vals[0]) and out_vals[0] > 1.0);
+    }
+
+    // 12. Canonical 16K/1024 standard-cell Basalt v0.11.0 reference parity (`p01`, `p14`, `p21` = 3,072 tokens).
+    //     Runs automatically when `QWEN4_CUDA_STANDARD_CELL_IDS_DIR` points to `p01.ids`, `p14.ids`, `p21.ids`.
+    if (std.c.getenv("QWEN4_CUDA_STANDARD_CELL_IDS_DIR")) |dir_z| {
+        const ids_dir = std.mem.span(dir_z);
+        if (ids_dir.len > 0) {
+            var sc_srv = try CudaServer.open(
+                model_dir,
+                "{\"route\":\"cuda\",\"prefill_chunk\":2048}",
+                32768,
+                1,
+            );
+            defer sc_srv.close();
+
+            for (BASALT_STANDARD_CELL_REFS) |ref| {
+                var fname_buf: [64]u8 = undefined;
+                const fname = try std.fmt.bufPrint(&fname_buf, "{s}.ids", .{ref.name});
+                const fpath = try std.fs.path.join(alloc, &.{ ids_dir, fname });
+                defer alloc.free(fpath);
+                const raw = try std.Io.Dir.cwd().readFileAlloc(io, fpath, alloc, .limited(8 * 1024 * 1024));
+                defer alloc.free(raw);
+                const prompt_ids = try parseCommaTokenIds(alloc, raw);
+                defer alloc.free(prompt_ids);
+                try std.testing.expectEqual(ref.prompt_tokens, prompt_ids.len);
+
+                var ans: Answer = .{};
+                try sc_srv.submitReq(&ans, prompt_ids, 1024, false, 0.0, 0, 1234);
+                ans.wait();
+                try std.testing.expect(ans.verdict_ok);
+                try std.testing.expectEqual(@as(usize, 1024), ans.len);
+                try std.testing.expectEqualSlices(u32, &ref.first16, ans.slice()[0..16]);
+                const got_sha = sha256CommaTokenIds(ans.slice());
+                try std.testing.expectEqualStrings(ref.ids_sha256_hex, &got_sha);
+            }
+        }
     }
 }

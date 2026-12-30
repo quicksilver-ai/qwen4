@@ -39,6 +39,25 @@ if [ ! -f "$BASALT_SRC/cmake/core_libs.cmake" ]; then
     exit 1
 fi
 
+# Verify Basalt source provenance fail-closed: exact pinned commit and clean working tree.
+if ! command -v git >/dev/null 2>&1; then
+    echo "error: git is required to verify Basalt commit $BASALT_COMMIT" >&2
+    exit 1
+fi
+ACTUAL_COMMIT="$(git -C "$BASALT_SRC" rev-parse --verify HEAD 2>/dev/null || true)"
+case "$ACTUAL_COMMIT" in
+    "$BASALT_COMMIT"*) ;;
+    *)
+        echo "error: '$BASALT_SRC' is at commit '${ACTUAL_COMMIT:-<not-a-git-repo>}', expected prefix '$BASALT_COMMIT'" >&2
+        exit 1
+        ;;
+esac
+DIRTY_FILES="$(git -C "$BASALT_SRC" status --porcelain 2>/dev/null || true)"
+if [ -n "$DIRTY_FILES" ]; then
+    echo "error: '$BASALT_SRC' has uncommitted changes; cubins must be built from a clean $BASALT_COMMIT tree" >&2
+    exit 1
+fi
+
 if [ "$ARCH_ARG" = "all" ]; then
     "$0" "$BASALT_SRC" "$OUT_DIR/sm_120a" sm_120a
     "$0" "$BASALT_SRC" "$OUT_DIR/sm_121a" sm_121a
@@ -69,19 +88,22 @@ case "$ARCH" in
 esac
 
 mkdir -p "$OUT_DIR"
+OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd -P)"
 
+# Use strictly relative include and source paths from `$BASALT_SRC` so `nvcc` anonymous-namespace
+# hashes and embedded paths are 100% directory-independent and bit-for-bit reproducible.
 COMMON_FLAGS=(
     -std=c++20
     -O3
     --cubin
     -arch="$ARCH"
     --extended-lambda
-    -I"$BASALT_SRC/include"
-    -I"$BASALT_SRC/src"
-    -I"$BASALT_SRC/src/models/qwen4exp/kernels"
-    -I"$BASALT_SRC/src/models/qwen4exp/prefill"
-    -I"$BASALT_SRC/src/kernels/cuda"
-    -I"$BASALT_SRC/src/prefill"
+    -Iinclude
+    -Isrc
+    -Isrc/models/qwen4exp/kernels
+    -Isrc/models/qwen4exp/prefill
+    -Isrc/kernels/cuda
+    -Isrc/prefill
 )
 
 # Exact per-file `--use_fast_math` contract from Basalt v0.11.0 `cmake/core_libs.cmake`
@@ -132,18 +154,17 @@ STRICT_UNITS=(
 compile_one() {
     local rel="$1"
     local fm="$2"
-    local src="$BASALT_SRC/$rel"
     local stem
     stem="$(basename "$rel" .cu)"
-    local out="$OUT_DIR/${stem}.cubin"
-    if [ ! -f "$src" ]; then
-        echo "error: missing CUDA source: $src" >&2
+    local out="$OUT_DIR_ABS/${stem}.cubin"
+    if [ ! -f "$BASALT_SRC/$rel" ]; then
+        echo "error: missing CUDA source: $BASALT_SRC/$rel" >&2
         return 1
     fi
     if [ "$fm" = "1" ]; then
-        "$NVCC" "${COMMON_FLAGS[@]}" --use_fast_math -o "$out" "$src"
+        (cd "$BASALT_SRC" && "$NVCC" "${COMMON_FLAGS[@]}" --use_fast_math -o "$out" "$rel")
     else
-        "$NVCC" "${COMMON_FLAGS[@]}" -o "$out" "$src"
+        (cd "$BASALT_SRC" && "$NVCC" "${COMMON_FLAGS[@]}" -o "$out" "$rel")
     fi
 }
 

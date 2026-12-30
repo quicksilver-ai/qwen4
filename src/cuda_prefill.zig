@@ -2162,6 +2162,6 @@ pub const PrefillState = struct {
         }
 
         enc.end();
-        _ = try cmd.commitAndWait();
+        try exec.commitAndWaitChecked(&cmd);
     }
 };

@@ -32,21 +32,33 @@ echo "[qwen4-cuda-kgdag] compiling $SRC_CU -> $OUT_CUBIN ($ARCH)"
 "$NVCC" -std=c++17 -arch="$ARCH" --cubin -O3 -lineinfo -DQS_FP_CONTRACT_ON=1 -diag-suppress 177 "$SRC_CU" -o "$OUT_CUBIN"
 echo "[qwen4-cuda-kgdag] built $OUT_CUBIN ($(wc -c < "$OUT_CUBIN") bytes)"
 
-# Refresh pinned SHA-256 manifest in $OUT_DIR so qwen4_cuda_kgdag.cubin is always pinned.
+# Update pinned SHA-256 manifest in $OUT_DIR: require an existing manifest produced by
+# scripts/build-cuda-cubins.sh (from a verified clean Basalt 14a54d72 tree) so this script
+# never fabricates a basalt_commit claim, then refresh qwen4_cuda_kgdag.cubin's digest.
 MANIFEST="$OUT_DIR/cubin.manifest"
+if [ ! -f "$MANIFEST" ]; then
+    echo "error: '$MANIFEST' missing; run scripts/build-cuda-cubins.sh first to generate a verified Basalt manifest" >&2
+    exit 1
+fi
+MANIFEST_COMMIT="$(awk '$1 == "basalt_commit" { print $2; exit }' "$MANIFEST")"
+MANIFEST_ARCH="$(awk '$1 == "arch" { print $2; exit }' "$MANIFEST")"
+if [ "$MANIFEST_COMMIT" != "$BASALT_COMMIT" ]; then
+    echo "error: '$MANIFEST' basalt_commit is '${MANIFEST_COMMIT:-<missing>}', expected '$BASALT_COMMIT'" >&2
+    exit 1
+fi
+if [ "$MANIFEST_ARCH" != "$ARCH" ]; then
+    echo "error: '$MANIFEST' arch is '${MANIFEST_ARCH:-<missing>}', expected '$ARCH'" >&2
+    exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    KGDAG_LINE="$(cd "$OUT_DIR" && sha256sum qwen4_cuda_kgdag.cubin)"
+else
+    KGDAG_LINE="$(cd "$OUT_DIR" && shasum -a 256 qwen4_cuda_kgdag.cubin)"
+fi
+TMP_MANIFEST="${MANIFEST}.tmp.$$"
 {
-    echo "# qwen4-cuda-cubin-manifest v1"
-    echo "basalt_commit $BASALT_COMMIT"
-    echo "arch $ARCH"
-    (
-        cd "$OUT_DIR"
-        LC_ALL=C ls -1 *.cubin | while IFS= read -r f; do
-            if command -v sha256sum >/dev/null 2>&1; then
-                sha256sum "$f"
-            else
-                shasum -a 256 "$f"
-            fi
-        done
-    )
-} > "$MANIFEST"
+    awk '$2 != "qwen4_cuda_kgdag.cubin"' "$MANIFEST"
+    echo "$KGDAG_LINE"
+} > "$TMP_MANIFEST"
+mv "$TMP_MANIFEST" "$MANIFEST"
 echo "[qwen4-cuda-kgdag] updated $MANIFEST ($ARCH)"

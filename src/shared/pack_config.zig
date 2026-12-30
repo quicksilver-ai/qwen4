@@ -386,8 +386,20 @@ pub fn loadPackConfig(
     };
     defer pack_fs.freeNames(allocator, basalt_names);
 
-    // Path 2b: Non-empty `model_dir` containing `*.basalt` (and no `*.gguf` or `*.safetensors`) -> Basalt NVFP4 pack metadata.
-    if (st_names.len == 0 and basalt_names.len > 0) {
+    // Path 2b: Non-empty `model_dir` containing `*.basalt` (and no `*.gguf` or `*.safetensors`) ->
+    // Basalt NVFP4 pack metadata, EXCEPT when a disk `config.json` explicitly declares a non-CUDA
+    // config (e.g. config-only Metal/RDNA test folders with a stray `.basalt` file).
+    var route_to_basalt = (st_names.len == 0 and basalt_names.len > 0);
+    if (route_to_basalt) {
+        if (try readOptionalPackFile(allocator, &pack, "config.json", 2 * 1024 * 1024)) |peek_cfg_bytes| {
+            defer allocator.free(peek_cfg_bytes);
+            var pr_peek: config.ParseRefusal = .{};
+            if (config.parseConfigJsonWithRefusal(allocator, peek_cfg_bytes, &pr_peek)) |peek_cfg| {
+                if (peek_cfg.pack_format != .cuda) route_to_basalt = false;
+            } else |_| {}
+        }
+    }
+    if (route_to_basalt) {
         return loadFromBasaltPack(allocator, &pack, model_dir, basalt_names[0], diag);
     }
 
@@ -2462,6 +2474,30 @@ test "pack_config: safetensors Metal folder with extra .basalt file stays Metal"
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = cfg_json });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = "stub" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sidecar.basalt", .data = "not-even-valid-basalt" });
+
+    var d: PackConfigDiag = .{ .emit_logs = false };
+    var loaded = try loadPackConfig(a, dir_path, "", &d);
+    defer loaded.deinit(a);
+    try std.testing.expectEqual(SourceKind.safetensors_disk_config, loaded.source);
+    try std.testing.expect(loaded.basalt_sections == null);
+    try std.testing.expect(std.mem.indexOf(u8, d.ignoredLine(), "*.basalt") != null);
+}
+
+test "pack_config: config-only Metal folder with stray .basalt file stays config-only" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir_path);
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":32768,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"quantization":{"bits":4,"group_size":64,"mode":"affine"}}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = cfg_json });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "stray.basalt", .data = "not-even-valid-basalt" });
 
     var d: PackConfigDiag = .{ .emit_logs = false };
     var loaded = try loadPackConfig(a, dir_path, "", &d);

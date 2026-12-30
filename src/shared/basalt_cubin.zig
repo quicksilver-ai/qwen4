@@ -127,6 +127,99 @@ pub fn findFunctionContaining(cubin: []const u8, parts: []const []const u8) Erro
     return findUniqueFunc(cubin, Ctx{ .parts = parts }, Ctx.match);
 }
 
+pub const RefDigest = struct {
+    name: []const u8,
+    sha256_hex: *const [64]u8,
+};
+
+/// Committed reference SHA-256 digests for all 36 Basalt v0.11.0 (`14a54d72`, CUDA 13.2)
+/// `sm_120a` cubins produced by `scripts/build-cuda-cubins.sh`.
+pub const REF_DIGESTS_SM120A = [_]RefDigest{
+    .{ .name = "dense_sk.cubin", .sha256_hex = "1f0224866cdcad35a7de26416c843ce96ef7eea6db5b237cf6a83009cfb03e54" },
+    .{ .name = "dense_w8a8.cubin", .sha256_hex = "d430bdc0079d8c166b800bbc1c7ff7ef37431f45051a734dbef20328f860915e" },
+    .{ .name = "fp8_gemm.cubin", .sha256_hex = "676509b5c0576801dbfd25d7a49b9bee73408313103cf90e63ca449501faa23d" },
+    .{ .name = "gdn_prompt.cubin", .sha256_hex = "ff91fdf2d3dfa67a24812329afbb3f225e24b583353e8268c25f9eae6a6bda6a" },
+    .{ .name = "gdn_window.cubin", .sha256_hex = "b62b69a3e28bb5b2f0a33690358c92ac351ee99cf50e2a4f4018bae8945c571f" },
+    .{ .name = "gemm.cubin", .sha256_hex = "11fde02818492dd26e2ab93436584c8e7a431d05f01a6e26966ab813a59828d1" },
+    .{ .name = "hc_fp8_mix.cubin", .sha256_hex = "33d55594c294216f971b8d36648b643d929d342acfb5a84ce3f437ea2a23e149" },
+    .{ .name = "i8_gemm.cubin", .sha256_hex = "f0c5b9ab0fdf7b846fa264c1f8b3e90e988b2028005b8a6c6ecd891fe2142c47" },
+    .{ .name = "i8p_head.cubin", .sha256_hex = "0f86b0093d8621f38a6cfff8e6be391d27e33a96e1d47d178bfc347a2f2254e7" },
+    .{ .name = "iq_kernels.cubin", .sha256_hex = "77ecffc9b26811b3d481ca2d087ae1ad21feabb6b26e4ccc3a05bf57d502fecb" },
+    .{ .name = "kernels.cubin", .sha256_hex = "60e8bb1f69c12cff7fd8712a954e4aaa42811088755d51c01f1100ad9f60c61a" },
+    .{ .name = "mid_chain_a3b.cubin", .sha256_hex = "d446c74c5f679411c34d261b9796a1d116cd9a3fcbb6fbf6944fcaad1cf7fb49" },
+    .{ .name = "mmq_q8_0.cubin", .sha256_hex = "14893c97a172a4cfcc5f4f277d78e25b99f06d97a4401e2520edcf93d66a6d10" },
+    .{ .name = "moe_fp4.cubin", .sha256_hex = "0b431055e6fb3c326405e536b18d3d2b867476900d22c6a2789ffa01b232171f" },
+    .{ .name = "moe_fused.cubin", .sha256_hex = "e56499d2a18a37d7725b2b0397aa1d2294e80dc550126411e16c6cef7ed168f3" },
+    .{ .name = "moe_tile.cubin", .sha256_hex = "adede74203bddeffc391d980c65a8959a4f6de8a5f40d88c75d3e54caba87102" },
+    .{ .name = "native_bf16.cubin", .sha256_hex = "638d6f13f989712c5bd365df3daacafd26f81ac1ca7dafb4d3e26b98403aff55" },
+    .{ .name = "native_gr_postops.cubin", .sha256_hex = "2445745858837b60e837b167a54dc07988ee4bcb0453e04a62e39107ca2c2cac" },
+    .{ .name = "native_mmvq.cubin", .sha256_hex = "6a44b47bf13225007e06632a2152379a6cdbde3ba6e6290fa45b23b1e049de15" },
+    .{ .name = "native_moe.cubin", .sha256_hex = "b50e4a07ed07e2c14e3d9a37a586e9c5ef0611f4f2bdbf2d8f013691a99164f2" },
+    .{ .name = "native_ple_postops.cubin", .sha256_hex = "e5739c11eb66a832ee351f22c1e68d8d3547c12367cde0ef9f1704932d0ea3f6" },
+    .{ .name = "native_qsa.cubin", .sha256_hex = "aeb7ebb8b51573534852a2fe344c56d61dead8c3080cf246a4e89dcf2316570b" },
+    .{ .name = "native_qsa_indexer.cubin", .sha256_hex = "a40b58e230cc9cf5b7f6c2eea0edb37fd71e6116b6d1aea9f7df1dce8dbbd693" },
+    .{ .name = "native_router.cubin", .sha256_hex = "fa78bac894a47a51e1467982a0f944c2e6c20729ca133aa6641eaed3a87c19ef" },
+    .{ .name = "q5k_head.cubin", .sha256_hex = "8120c41b8593e5da367355c28b7b285b43151d6e1348aa0ea95f4a7bb74c85a0" },
+    .{ .name = "qsa_dec_attn.cubin", .sha256_hex = "2808e3a3172a7cc6309390a0e6446fb02688efbe8ab90601b6a53e2a885b0af3" },
+    .{ .name = "qsa_dec_fused.cubin", .sha256_hex = "8c6835c99dae906ef2f1346951ce40544cdfe943be3031d87d5f77efaecb93c8" },
+    .{ .name = "qsa_prompt_union.cubin", .sha256_hex = "6b74f67faa547d7efaae380513e317dfecdd4845bacae1c7cea7bdd1b21bbd8a" },
+    .{ .name = "qsa_select.cubin", .sha256_hex = "62cd4e4575d4a4f95ef2126b15fca38ce9048a4c13fc10ab35f67dd43f316ebd" },
+    .{ .name = "qsa_topk_part.cubin", .sha256_hex = "552446d1b94ef56c7adcd9d74295db7589cefa9cb36960685400cb6b099b105b" },
+    .{ .name = "quantize.cubin", .sha256_hex = "9cc5008dbeb6fb1db181e5090124e0c4956d0c3fd71d97470ad214f9605f6d3f" },
+    .{ .name = "quantize_act.cubin", .sha256_hex = "6e8973604bd55df1371ea2f927a318173a2b39516e3a4d9dd9f825af1cd0595a" },
+    .{ .name = "s2_expert_grouped.cubin", .sha256_hex = "db2adde9ab0ce167be6e054b0625549ba6fcd573a24528e4c474e3a765c3544b" },
+    .{ .name = "sampler.cubin", .sha256_hex = "5c30260afc96e404ab29fe3a6e0519622597e8863613080ccf99b2c0bb5103a4" },
+    .{ .name = "shared_expert.cubin", .sha256_hex = "f70021a615d9e6e9697272f74a03454e094f979670b22ba3fc8345c1bd12f995" },
+    .{ .name = "verify_kernels.cubin", .sha256_hex = "19bd7c6f72d30cac069eb8366a39189e2ab0e5c3515d1deb6242e25cc1a58264" },
+};
+
+/// Committed reference SHA-256 digests for all 36 Basalt v0.11.0 (`14a54d72`, CUDA 13.2)
+/// `sm_121a` cubins (GB10 DGX Spark) produced by `scripts/build-cuda-cubins.sh`.
+pub const REF_DIGESTS_SM121A = [_]RefDigest{
+    .{ .name = "dense_sk.cubin", .sha256_hex = "b699500dde33a34699adc3dd32c2d61ed66c0d559ccc3b6200666f5f7a190749" },
+    .{ .name = "dense_w8a8.cubin", .sha256_hex = "5e7395a20e8bf6bf9ed1fa68ccf4b4bece9c3347d7a2774af9d59e6d588ebcbf" },
+    .{ .name = "fp8_gemm.cubin", .sha256_hex = "9b6ec124f0d9de2c06a216025a99146584d7ae9936c80771340d19d65aaeb4fa" },
+    .{ .name = "gdn_prompt.cubin", .sha256_hex = "8354ccbdceabcb380e52d577d78f31114c4463d2f62ce756320b458964a205c0" },
+    .{ .name = "gdn_window.cubin", .sha256_hex = "c4c6b7f7660f5b583dd2b2de78949a2486b3f22fbdbd52549ac4bb4657998d58" },
+    .{ .name = "gemm.cubin", .sha256_hex = "6c28274f309ef2b0318851b97dee2502d76020a121b0b8826e6953505fc5b5d5" },
+    .{ .name = "hc_fp8_mix.cubin", .sha256_hex = "82a50c5e78dc384e8b0a26e720891269b5d6fbf38011013141cddae7253f95c3" },
+    .{ .name = "i8_gemm.cubin", .sha256_hex = "f509777ecc415d50d6adf6b5e4a458a1e2e545a81f59c1f5b8d3ceb0c8d3964b" },
+    .{ .name = "i8p_head.cubin", .sha256_hex = "3659e63a74268bc0e96873a0cdb08500f6ba69c07602b6d39138097ee60b0a7d" },
+    .{ .name = "iq_kernels.cubin", .sha256_hex = "3d203c63d4e599d6c9f0ca7102bf02b86759e373eff943e99c355bab710c819e" },
+    .{ .name = "kernels.cubin", .sha256_hex = "695e9b465e33f165b51a493d78205e710cf9b2a94bd3119b58dc7131fb9e8852" },
+    .{ .name = "mid_chain_a3b.cubin", .sha256_hex = "4e6f186866f40d3938eb0e897827d0783fca373d7a1e0fb5c4f9099ac42cfec9" },
+    .{ .name = "mmq_q8_0.cubin", .sha256_hex = "448999fb4455ae7af34a6d8b76a36fb3be5355332f86af5fdb228fe560e0d650" },
+    .{ .name = "moe_fp4.cubin", .sha256_hex = "81741ce84ae02160705b2bcc1e8e79c34f2e10c815ee835ea86d9d659dc0ece7" },
+    .{ .name = "moe_fused.cubin", .sha256_hex = "6917394f230b953f7e23f7e9675883dae04b190374c0911c335c5d311348e24d" },
+    .{ .name = "moe_tile.cubin", .sha256_hex = "4f3ea4c6c05712750a5eb49adbadda3dc388da5070fad2ff661e737477bcaf89" },
+    .{ .name = "native_bf16.cubin", .sha256_hex = "a7232029526189beb9474b009356725d9e1b1974faf5e6971d6b6e1cb8409130" },
+    .{ .name = "native_gr_postops.cubin", .sha256_hex = "56eedd1434abc27b5634598d8a9117405ac1307e3b623dc9bb81a398b1bf9ed0" },
+    .{ .name = "native_mmvq.cubin", .sha256_hex = "b9845bc32b9051ccfce1cd72068a9b8c5518c18197c8b47be3e792ce3c52b10d" },
+    .{ .name = "native_moe.cubin", .sha256_hex = "083898e7cacf3edb99e6c678d9b06f0b00400f528a04e36245b38e7f3dae01b7" },
+    .{ .name = "native_ple_postops.cubin", .sha256_hex = "e0d55f8b9018634772c9fbd809b23344b34a04d9ac0a038bb5896ddbacca0062" },
+    .{ .name = "native_qsa.cubin", .sha256_hex = "397c5ac4ea1659e652e70a4ce3d30d5f8ec4e0842f7ddecfc565429d00992556" },
+    .{ .name = "native_qsa_indexer.cubin", .sha256_hex = "3661f5ebd1cf7a38153f56bef5c8f69ea10badf39779ffeda88f84bbd8e6020e" },
+    .{ .name = "native_router.cubin", .sha256_hex = "10dbac084aafee5e1c0cc741f9d9253461ebcda4ce340325bb5fe377e9fce767" },
+    .{ .name = "q5k_head.cubin", .sha256_hex = "a43fbb0a1ea57c5495a89ef0e685b8078b50dfe9ff329d7c0f5b878b04bf6468" },
+    .{ .name = "qsa_dec_attn.cubin", .sha256_hex = "2ea2ca1c7c20b08ae31aaba67751e8ed86e679512047957ce36565167a15e20d" },
+    .{ .name = "qsa_dec_fused.cubin", .sha256_hex = "2b6bca18ea497d0f383ef557c13d22b6dd0da727d921ac67a9811a568bef5dc8" },
+    .{ .name = "qsa_prompt_union.cubin", .sha256_hex = "cc1fbd80a3876a767ad63ee02e4360a441630d1f979c7bf915272cbbe2d0cb7e" },
+    .{ .name = "qsa_select.cubin", .sha256_hex = "d679351ba24147b2b4f31c2134d2770abc8eee7537cf126d0a452b00eb507d35" },
+    .{ .name = "qsa_topk_part.cubin", .sha256_hex = "5280228c0c5d0c161ed076abdce544b566fcb11eface9afe863ce53f5a76d066" },
+    .{ .name = "quantize.cubin", .sha256_hex = "82723fef98147b12c7f8ba6a23613c99eb495255fd90dc572af6eb8ba46256b3" },
+    .{ .name = "quantize_act.cubin", .sha256_hex = "9fb5ae0dc4813fd282797be7946b33f76276bb1855a72a9afa5cb9db9ddf0440" },
+    .{ .name = "s2_expert_grouped.cubin", .sha256_hex = "709884f41c5a83ea57ad6ae9c8312a0fe5674bf81acd3418ad619ea42077f6cf" },
+    .{ .name = "sampler.cubin", .sha256_hex = "6a9c5a7de2df09fb987c1c75d9251a7ad1975d98fdb5fb3572976b04eff9286d" },
+    .{ .name = "shared_expert.cubin", .sha256_hex = "e8fe7ebab46d05b1828371f65488e8cba44d707e3eadc1ca0f59a97d417b1bee" },
+    .{ .name = "verify_kernels.cubin", .sha256_hex = "59ddfc6da3f438c12f8163e17b62e906339d258ca67c8022a0d3efe8a86dbd62" },
+};
+
+pub fn referenceDigestsForArch(arch: []const u8) ?[]const RefDigest {
+    if (std.mem.eql(u8, arch, "sm_120a") or std.mem.eql(u8, arch, "sm_120")) return &REF_DIGESTS_SM120A;
+    if (std.mem.eql(u8, arch, "sm_121a") or std.mem.eql(u8, arch, "sm_121")) return &REF_DIGESTS_SM121A;
+    return null;
+}
+
 /// Pinned SHA-256 + Basalt version + SM architecture manifest (`cubin.manifest`).
 pub const Manifest = struct {
     gpa: std.mem.Allocator,
@@ -214,6 +307,19 @@ pub const Manifest = struct {
         }
     }
 
+    /// Verifies that every pinned Basalt `14a54d72` cubin in the manifest matches the committed
+    /// per-architecture reference SHA-256 table, refusing cubins compiled from a different Basalt
+    /// checkout even if `basalt_commit 14a54d72` was forged in `cubin.manifest`.
+    pub fn verifyAgainstCommittedReference(self: *const Manifest) Error!void {
+        const refs = referenceDigestsForArch(self.arch) orelse return error.CubinArchMismatch;
+        for (refs) |ref| {
+            const actual = self.digests.get(ref.name) orelse return error.UnpinnedCubin;
+            var expected: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&expected, ref.sha256_hex) catch return error.InvalidCubinManifest;
+            if (!std.mem.eql(u8, &actual, &expected)) return error.CubinChecksumMismatch;
+        }
+    }
+
     /// Verifies that `file_name` is pinned in the manifest and `bytes` matches its SHA-256 digest.
     pub fn verifyFile(self: *const Manifest, file_name: []const u8, bytes: []const u8) Error!void {
         const expected = self.digests.get(file_name) orelse return error.UnpinnedCubin;
@@ -271,4 +377,40 @@ test "basalt_cubin: manifest pins commit, SM arch, and per-file SHA-256 fail-clo
     );
     defer gpa.free(bad_commit);
     try std.testing.expectError(error.InvalidCubinManifest, Manifest.parse(gpa, bad_commit));
+}
+
+test "basalt_cubin: verifyAgainstCommittedReference accepts pinned sm_120a/sm_121a and refuses forged Basalt builds" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "sm_120a", "sm_121a" }) |arch| {
+        const refs = referenceDigestsForArch(arch).?;
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(gpa);
+        try buf.appendSlice(gpa, MANIFEST_HEADER ++ "\nbasalt_commit " ++ EXPECTED_BASALT_COMMIT ++ "\narch ");
+        try buf.appendSlice(gpa, arch);
+        try buf.appendSlice(gpa, "\n");
+        for (refs) |r| {
+            try buf.appendSlice(gpa, r.sha256_hex);
+            try buf.appendSlice(gpa, "  ");
+            try buf.appendSlice(gpa, r.name);
+            try buf.appendSlice(gpa, "\n");
+        }
+        var m = try Manifest.parse(gpa, buf.items);
+        defer m.deinit();
+        try m.verifyAgainstCommittedReference();
+
+        // Forge one cubin digest (simulating another Basalt checkout with a forged commit header).
+        var forged = try gpa.dupe(u8, buf.items);
+        defer gpa.free(forged);
+        const pos = std.mem.indexOf(u8, forged, refs[0].sha256_hex).?;
+        forged[pos] = if (forged[pos] == '0') '1' else '0';
+        var m_forged = try Manifest.parse(gpa, forged);
+        defer m_forged.deinit();
+        try std.testing.expectError(error.CubinChecksumMismatch, m_forged.verifyAgainstCommittedReference());
+
+        // Omit the last cubin -> UnpinnedCubin.
+        const last_nl = std.mem.lastIndexOfScalar(u8, buf.items[0 .. buf.items.len - 1], '\n').?;
+        var m_missing = try Manifest.parse(gpa, buf.items[0 .. last_nl + 1]);
+        defer m_missing.deinit();
+        try std.testing.expectError(error.UnpinnedCubin, m_missing.verifyAgainstCommittedReference());
+    }
 }

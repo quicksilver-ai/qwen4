@@ -2921,6 +2921,11 @@ pub fn decodeStepTopK(
                 return Verdict.named(.failed, @errorName(err));
             };
             const next_tok = out_arr[0];
+            const top_val = c.exec.readHeadLogit(0, next_tok) catch |err| {
+                std.log.err("qwen4 cuda decodeStepTopK logit readback failed (slot={d}): {s}", .{ slot, @errorName(err) });
+                h.publishSnapshots();
+                return Verdict.named(.failed, @errorName(err));
+            };
             sm.pos += 1;
             if (slot == 0) {
                 c.last_commit_t = 1;
@@ -2929,7 +2934,7 @@ pub fn decodeStepTopK(
                 c.last_commit_tokens[0] = next_tok;
             }
             out_ids[0] = next_tok;
-            out_vals[0] = 0.0;
+            out_vals[0] = top_val;
             _ = h.engine.commitStep(slot, 1) catch |err| {
                 h.publishSnapshots();
                 return verdictFromSlotError(err);

@@ -622,6 +622,13 @@ pub const SamplerParams = extern struct {
     n_drawn: i32 = 0,
 };
 
+comptime {
+    std.debug.assert(cuda_plan.SEG_ROW_BYTES == @sizeOf(SegRow));
+    std.debug.assert(cuda_plan.QSA_SEG_BYTES == @sizeOf(QsaSeg));
+    std.debug.assert(cuda_plan.QSA_SEG_SLOT_BYTES == @sizeOf(QsaSegSlot));
+    std.debug.assert(cuda_plan.SAMPLER_PARAMS_BYTES == @sizeOf(SamplerParams));
+}
+
 pub inline fn sampledK(top_k: i32) i32 {
     return if (top_k > 0 and top_k < @as(i32, @intCast(N_VOCAB))) top_k else @as(i32, @intCast(N_VOCAB));
 }
@@ -1101,12 +1108,16 @@ pub const Kernels = struct {
         pub fn init(dev: qs.Device, gpa: Allocator, dir: []const u8) !CubinCache {
             const manifest_path = try std.fs.path.join(gpa, &.{ dir, basalt_cubin.MANIFEST_FILENAME });
             defer gpa.free(manifest_path);
-            const manifest_bytes = readEntireFileAlloc(gpa, manifest_path) catch return error.InvalidCubinManifest;
+            const manifest_bytes = readEntireFileAlloc(gpa, manifest_path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidCubinManifest,
+            };
             defer gpa.free(manifest_bytes);
             var manifest = try basalt_cubin.Manifest.parse(gpa, manifest_bytes);
             errdefer manifest.deinit();
             const cc = try CuMemsetFns.queryComputeCap(dev);
             try manifest.verifyArchForDevice(cc.major, cc.minor);
+            try manifest.verifyAgainstCommittedReference();
             return .{ .gpa = gpa, .dir = dir, .manifest = manifest };
         }
 
@@ -1617,6 +1628,7 @@ const CuMemsetFns = struct {
     const CuMemsetD8Fn = *const fn (u64, u8, usize) callconv(.c) c_int;
     const CuStreamSyncFn = *const fn (?*anyopaque) callconv(.c) c_int;
     const CuDevAttrFn = *const fn (*c_int, c_int, c_int) callconv(.c) c_int;
+    const CuCtxGetDeviceFn = *const fn (*c_int) callconv(.c) c_int;
     const CuPrimaryCtxRetainFn = *const fn (*?*anyopaque, c_int) callconv(.c) c_int;
     const CuCtxPushFn = *const fn (?*anyopaque) callconv(.c) c_int;
     const CuCtxPopFn = *const fn (*?*anyopaque) callconv(.c) c_int;
@@ -1624,10 +1636,19 @@ const CuMemsetFns = struct {
     var memset_d8: ?CuMemsetD8Fn = null;
     var stream_sync: ?CuStreamSyncFn = null;
     var dev_attr: ?CuDevAttrFn = null;
+    var ctx_get_dev: ?CuCtxGetDeviceFn = null;
     var primary_retain: ?CuPrimaryCtxRetainFn = null;
     var ctx_push: ?CuCtxPushFn = null;
     var ctx_pop: ?CuCtxPopFn = null;
     var primary_ctx: ?*anyopaque = null;
+
+    fn activeDeviceOrdinal() c_int {
+        if (ctx_get_dev) |f| {
+            var ord: c_int = 0;
+            if (f(&ord) == 0 and ord >= 0) return ord;
+        }
+        return 0;
+    }
 
     fn ensureLoaded() bool {
         const st = loaded.load(.acquire);
@@ -1639,6 +1660,7 @@ const CuMemsetFns = struct {
         const m_fn = lib.lookup(CuMemsetD8Fn, "cuMemsetD8_v2");
         const s_fn = lib.lookup(CuStreamSyncFn, "cuStreamSynchronize");
         dev_attr = lib.lookup(CuDevAttrFn, "cuDeviceGetAttribute");
+        ctx_get_dev = lib.lookup(CuCtxGetDeviceFn, "cuCtxGetDevice");
         primary_retain = lib.lookup(CuPrimaryCtxRetainFn, "cuDevicePrimaryCtxRetain");
         ctx_push = lib.lookup(CuCtxPushFn, "cuCtxPushCurrent_v2");
         ctx_pop = lib.lookup(CuCtxPopFn, "cuCtxPopCurrent_v2");
@@ -1646,7 +1668,7 @@ const CuMemsetFns = struct {
             memset_d8 = m_fn;
             stream_sync = s_fn;
             var ctx: ?*anyopaque = null;
-            if (primary_retain.?(&ctx, 0) == 0 and ctx != null) {
+            if (primary_retain.?(&ctx, activeDeviceOrdinal()) == 0 and ctx != null) {
                 primary_ctx = ctx;
                 loaded.store(1, .release);
                 return true;
@@ -1675,8 +1697,9 @@ const CuMemsetFns = struct {
         _ = ensureLoaded();
         if (dev_attr) |f| {
             var sms: c_int = 0;
+            const ord = activeDeviceOrdinal();
             // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16
-            if (f(&sms, 16, 0) == 0 and sms > 0) return @intCast(sms);
+            if (f(&sms, 16, ord) == 0 and sms > 0) return @intCast(sms);
         }
         return error.UnknownSmCount;
     }
@@ -1695,8 +1718,9 @@ const CuMemsetFns = struct {
         if (dev_attr) |f| {
             var major: c_int = 0;
             var minor: c_int = 0;
+            const ord = activeDeviceOrdinal();
             // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76
-            if (f(&major, 75, 0) == 0 and f(&minor, 76, 0) == 0 and major > 0 and minor >= 0) {
+            if (f(&major, 75, ord) == 0 and f(&minor, 76, ord) == 0 and major > 0 and minor >= 0) {
                 return .{ .major = @intCast(major), .minor = @intCast(minor) };
             }
         }
@@ -2439,16 +2463,35 @@ pub const CudaExecutor = struct {
         }
     }
 
+    pub fn commitAndWaitChecked(self: *CudaExecutor, cmd: *qs.CommandBuffer) qs.Error!void {
+        _ = cmd.commitAndWait() catch |err| {
+            self.unusable = true;
+            return err;
+        };
+    }
+
     pub fn syncMainStream(self: *CudaExecutor) !void {
+        if (self.unusable) return error.CommandBufferExecutionFailed;
         var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
         defer cmd.release();
-        _ = try cmd.commitAndWait();
+        try self.commitAndWaitChecked(&cmd);
+    }
+
+    /// Reads the exact FP32 logit computed by the most recent LM head dispatch for `(row, tok)`.
+    pub fn readHeadLogit(self: *CudaExecutor, row: usize, tok: i32) !f32 {
+        if (self.unusable) return error.CommandBufferExecutionFailed;
+        if (row >= self.max_work_rows or tok < 0 or tok >= N_VOCAB) return error.InvalidShape;
+        var val: f32 = 0.0;
+        const off = self.wo.head_logits + (row * N_VOCAB + @as(usize, @intCast(tok))) * @sizeOf(f32);
+        try self.work_buf.copyToHost(self.stream, std.mem.asBytes(&val), off);
+        return val;
     }
 
     /// Resets ONLY `slot`'s per-request model state (GDN recurrent/conv, QSA KV/indexer, PLE
     /// history, and token history) using device-side `cuMemsetD8_v2` (<0.5 ms on Blackwell,
     /// zero PCIe staging traffic), leaving all other concurrent slots untouched.
     pub fn resetSlot(self: *CudaExecutor, slot: usize) !void {
+        if (self.unusable) return error.CommandBufferExecutionFailed;
         if (slot >= self.slot_states.len) return error.InvalidShape;
         if (slot == 0) try self.drainCommit();
         try self.syncMainStream();
@@ -2721,7 +2764,7 @@ pub const CudaExecutor = struct {
                 try ce.launch(.{ rows_grid, 1, 1 }, .{ 256, 1, 1 });
 
                 enc.end();
-                _ = try cmd.commitAndWait();
+                try self.commitAndWaitChecked(&cmd);
 
                 const bytes = t * N_VOCAB * @sizeOf(f32);
                 try self.work_buf.copyToHost(self.stream, std.mem.sliceAsBytes(logits_host[0 .. t * N_VOCAB])[0..bytes], self.wo.head_logits);
@@ -3054,7 +3097,7 @@ pub const CudaExecutor = struct {
                 }
             }
             enc.end();
-            _ = try cmd.commitAndWait();
+            try self.commitAndWaitChecked(&cmd);
             for (0..total_r) |row| {
                 out_tokens[row] = @atomicLoad(i32, &hio_i32[self.hio_out_tok / 4 + row], .acquire);
                 if (out_tokens[row] < 0) return error.InvalidShape;
@@ -3452,7 +3495,7 @@ pub const CudaExecutor = struct {
                 }
             }
             enc.end();
-            _ = try cmd.commitAndWait();
+            try self.commitAndWaitChecked(&cmd);
             for (0..b) |row| {
                 out_tokens[row] = @atomicLoad(i32, &hio_i32[self.hio_out_tok / 4 + row], .acquire);
                 if (out_tokens[row] < 0) return error.InvalidShape;
@@ -3464,7 +3507,7 @@ pub const CudaExecutor = struct {
             try self.batch_graphs[b - 1].?.replay(&enc, &.{});
             enc.end();
             if (out_logits_opt != null) {
-                _ = try cmd.commitAndWait();
+                try self.commitAndWaitChecked(&cmd);
                 for (0..b) |row| {
                     out_tokens[row] = @atomicLoad(i32, &hio_i32[self.hio_out_tok / 4 + row], .acquire);
                 }
@@ -3611,7 +3654,7 @@ pub const CudaExecutor = struct {
             try self.verify_graphs[t - 1].?.replay(&enc, &.{});
             enc.end();
             if (out_logits_opt != null) {
-                _ = try cmd.commitAndWait();
+                try self.commitAndWaitChecked(&cmd);
                 for (0..t) |row| {
                     out_tokens[row] = @atomicLoad(i32, &hio_i32[self.hio_out_tok / 4 + row], .acquire);
                 }
