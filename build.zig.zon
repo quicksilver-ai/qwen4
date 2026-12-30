@@ -24,10 +24,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/d9f26bfb66bb05551ea757ce66ca86aedfd28c14.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM_SmMgNOpPxbQY9lXAGTHhZSL020TT0aZ7bA4gMk",
         },
-        // turbonax #312 (3b85a087: HINT5v2 & HINT6v2 expert kernels + single-owner HintFormatFacts).
+        // DO NOT MERGE: turbonax test/hint56-served (f633c961: served_expert_prompt=true for HINT5/6 with placeholder borders).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/3b85a0876e77dc08b9d650a4502854e926116572.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxBnn8AG57doe-SJSGqIHr857Q5PCuKXjmhIp50FP",
+            .url = "https://github.com/davidtai/turbonax/archive/f633c9610fdd015dbab29abaf695c773b4ff618f.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxJJ48gFbI2wsLgENZDZWzsGSivgAD8zOQHyccxNf",
         },
     },
 }
