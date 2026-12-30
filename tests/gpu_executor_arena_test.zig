@@ -5,6 +5,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const host_memory = @import("host_memory.zig");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
 const config = qwen4.config;
 const kv_cache = qwen4.kv_cache;
@@ -17,29 +18,17 @@ test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HIN
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    const cfg: config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = 248320,
-        .hidden_size = 2048,
         .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = 32768,
         .full_attention_interval = 4,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 1,
-        .ple_conv_kernel = 6,
-        .ple = .{ .ngram_size = 5, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        .ple_conv_kernel = 4,
+        .ple = .{ .ngram_size = 3, .heads_per_ngram = 8, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
         .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
     const counts = kv_cache.countLayers(cfg);
     const state_spec: metal_executor.SlotStateSpec = .{
         .max_concurrent = 1,
@@ -58,14 +47,14 @@ test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HIN
         .qsa_hd = 128,
         .qsa_blk_sz = 4,
         .has_ple_layer = true,
-        .ple_state_len = 25,
+        .ple_state_len = 9,
         .ple_c_tot = 8192,
         .vocab_size = cfg.vocab_size,
     };
     const planned_st = try metal_executor.planStateArenaBytes(alloc, state_spec);
     var arm_b_caps = forward_dataflow.FastWeightCaps.all_fast;
     arm_b_caps.transient_hint4l_unpack = true;
-    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, arm_b_caps);
+    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 4, true, 16, arm_b_caps);
 
     var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
     defer ctx.deinit();
@@ -97,10 +86,10 @@ test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HIN
             .gdn_dk = 128,
             .sh_inter = 512,
             .ple_emb_dim = 2048,
-            .ple_k_size = 6,
+            .ple_k_size = 4,
             .has_ple = true,
             .ple_n_heads = 16,
-            .ple_ngram_size = 6,
+            .ple_ngram_size = 3,
             .emit_logits = true,
             .fast_caps = arm_b_caps,
         });
@@ -304,49 +293,6 @@ test "metal_executor: arena residency audit proves empty pre-wire, full wire, an
     try testing.expectEqualStrings("all_wired", after.statusTag());
 }
 
-const CountingAllocator = struct {
-    parent: std.mem.Allocator,
-    /// Loader threads allocate too.
-    live: std.atomic.Value(usize) = .init(0),
-
-    fn allocator(self: *CountingAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn count(self: *CountingAllocator, old_len: usize, new_len: usize) void {
-        if (new_len > old_len) {
-            _ = self.live.fetchAdd(new_len - old_len, .monotonic);
-        } else _ = self.live.fetchSub(old_len - new_len, .monotonic);
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        const p = self.parent.rawAlloc(len, alignment, ra) orelse return null;
-        self.count(0, len);
-        return p;
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        if (!self.parent.rawResize(memory, alignment, new_len, ra)) return false;
-        self.count(memory.len, new_len);
-        return true;
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        const p = self.parent.rawRemap(memory, alignment, new_len, ra) orelse return null;
-        self.count(memory.len, new_len);
-        return p;
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        self.parent.rawFree(memory, alignment, ra);
-        self.count(memory.len, 0);
-    }
-};
-
 /// A small copy of the real oQ4e pack with the real vocabulary, so that a buffer of one logits row counts with its real size.
 /// All weights are zero (a hole in the file), except the tables of the PLE hash, which open checks.
 fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
@@ -423,7 +369,7 @@ test "metal_executor: the host memory that stays after open is in the memory pla
         "{\"prefill_chunk\":2048,\"ple_mode\":\"resident\"}",
         "{\"prefill_chunk\":2048,\"ple_mode\":\"cached\",\"ple_cache_mb\":4}",
     }) |options| {
-        var counting: CountingAllocator = .{ .parent = testing.allocator };
+        var counting: host_memory.CountingAllocator = .{ .parent = testing.allocator };
         {
             const alloc = counting.allocator();
             var eng = try qwen4.engine.Engine.openFromDir(alloc, .{ .model_dir = model_dir, .options_json = options, .context_window = 8192 });
@@ -439,6 +385,7 @@ test "metal_executor: the host memory that stays after open is in the memory pla
                 eng.context_window,
                 eng.prefill_chunk,
                 eng.prefill_router,
+                eng.prompt_reuse,
                 1,
                 0,
                 &eng.ple_ngram.?,
@@ -448,14 +395,8 @@ test "metal_executor: the host memory that stays after open is in the memory pla
             );
             defer exec.deinit();
 
-            var planned: u64 = 0;
-            for ([_]qwen4.memory_plan.Part{ .ple_cache, .ple_read_ahead, .staging }) |part| planned += exec.memory.bytes(part);
-            const live: u64 = counting.live.load(.monotonic);
-            std.debug.print("[qwen4 #176] host memory after open, ple_mode={s}: allocated={d} planned={d}\n", .{ @tagName(exec.ple_mode), live, planned });
+            const planned = try host_memory.expectPlanned(&counting, &exec.memory, exec.ple_mode.name());
             try testing.expectEqual(exec.ple_mode == .cached, planned > 0);
-            try testing.expect(live >= planned);
-            // The plan names every buffer of 1 MiB or more. The small ones stay below that together.
-            try testing.expect(live - planned < 1024 * 1024);
         }
         try testing.expectEqual(@as(usize, 0), counting.live.load(.monotonic));
     }

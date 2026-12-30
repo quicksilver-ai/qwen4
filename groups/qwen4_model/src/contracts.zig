@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner fail-closed `op_contract` declarations for all 40 `qwen4_model` KGDAG graphs
-//! (covering all 31 production dispatches in `dispatch.zig`, zero hand-made tickets; #90).
+//! Single-owner fail-closed `op_contract` declarations for all `qwen4_model` KGDAG graphs
+//! (covering all production dispatches in `dispatch.zig`, zero hand-made tickets; #90).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -106,13 +106,14 @@ const DT_U64 = DTypeSet.only(.uint64);
 const DT_I64 = DTypeSet.only(.int64);
 const DT_MASK = DTypeSet.fromSlice(&.{ .uint8, .bool_ });
 
-// ── 1. PLE Gather (Host & Device, 4 formats each = 8 graphs) ─────────────────
+// ── 1. PLE Gather (Host & Device, 6 formats each = 12 graphs) ────────────────
 
 pub const PleRoute = enum(u8) {
     bf16,
     hint4l_g16,
     hint4xl_g16_m8,
     q4_g32,
+    hint4v2_s16d16,
 };
 
 pub const PleGatherHostArg = enum(u8) { table, toks, params_i64, out };
@@ -161,6 +162,7 @@ pub const PLE_GATHER_HOST_CONTRACT: op_contract.OpContract(PleGatherHostArg, Ple
         .hint4l_g16 = &.{fusion_gen.qwen4_ple_gather_host_hint4l_metal_fn},
         .hint4xl_g16_m8 = &.{fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn},
         .q4_g32 = &.{fusion_gen.qwen4_ple_gather_host_q4_g32_metal_fn},
+        .hint4v2_s16d16 = &.{fusion_gen.qwen4_ple_gather_host_hint4v2_s16d16_metal_fn},
     }),
     .index = indexI64(PleRoute),
     .dims = validatePleGatherHostDims,
@@ -208,6 +210,7 @@ pub const PLE_GATHER_DEVICE_CONTRACT: op_contract.OpContract(PleGatherDeviceArg,
         .hint4l_g16 = &.{fusion_gen.qwen4_ple_gather_dev_hint4l_metal_fn},
         .hint4xl_g16_m8 = &.{fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_fn},
         .q4_g32 = &.{fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_fn},
+        .hint4v2_s16d16 = &.{fusion_gen.qwen4_ple_gather_dev_hint4v2_s16d16_metal_fn},
     }),
     .index = indexI64(PleRoute),
     .dims = validatePleGatherDeviceDims,
@@ -1175,6 +1178,57 @@ pub const TOPK_FINITE_F32_STAGE2_CONTRACT: op_contract.OpContract(TopKStage2Arg,
     }),
     .index = indexI64(TopKRoute),
     .dims = validateTopKStage2Dims,
+};
+
+// ── 12c. Stage-1 Argmax & Top-K Finite BF16 (`uint4` 16-byte aligned, 3 graphs) ──
+
+fn validateArgmaxBf16Stage1Dims(
+    facts: *const op_contract.Facts(ArgmaxStage1Arg),
+    _: void,
+) op_contract.Error!op_contract.Need(ArgmaxStage1Arg, ArgmaxStage1Dims) {
+    const lf = facts.get(.logits) orelse return error.InvalidShape;
+    // Vectorized `uint4` (`8 x bfloat` = 16 B) loads in `argmax_finite_bf16.qkh.hpp` require 16 B base alignment.
+    if (!isByteOffsetAligned(lf, 16)) return error.InvalidShape;
+    return validateArgmaxStage1Dims(facts, {});
+}
+
+pub const ARGMAX_FINITE_BF16_STAGE1_CONTRACT: op_contract.OpContract(ArgmaxStage1Arg, MetalRoute, void, ArgmaxStage1Dims) = .{
+    .args = .init(.{
+        .logits = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .mask = optRoArg(MetalRoute, Rank.range(1, 2), DT_MASK, .at_least),
+        .part_val = woArg(MetalRoute, Rank.range(1, 2), DT_F32, .at_least),
+        .part_idx = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .nonfinite_flag = rwArg(MetalRoute, Rank.range(1, 2), DT_U32, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_argmax_finite_bf16_stage1_metal_fn} }),
+    .index = indexI64(MetalRoute),
+    .dims = validateArgmaxBf16Stage1Dims,
+};
+
+fn validateTopKBf16Stage1Dims(
+    facts: *const op_contract.Facts(TopKStage1Arg),
+    s: TopKStage1Scalars,
+) op_contract.Error!op_contract.Need(TopKStage1Arg, TopKStage1Dims) {
+    const lf = facts.get(.logits) orelse return error.InvalidShape;
+    // Vectorized `uint4` (`8 x bfloat` = 16 B) loads in `topk_finite_bf16.qkh.hpp` require 16 B base alignment.
+    if (!isByteOffsetAligned(lf, 16)) return error.InvalidShape;
+    return validateTopKStage1Dims(facts, s);
+}
+
+pub const TOPK_FINITE_BF16_STAGE1_CONTRACT: op_contract.OpContract(TopKStage1Arg, TopKRoute, TopKStage1Scalars, TopKStage1Dims) = .{
+    .args = .init(.{
+        .logits = roArg(TopKRoute, Rank.exact(2), DT_BF16, .exact),
+        .mask = optRoArg(TopKRoute, Rank.range(1, 2), DT_MASK, .at_least),
+        .part_val = woArg(TopKRoute, Rank.range(1, 2), DT_F32, .at_least),
+        .part_idx = woArg(TopKRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .nonfinite_flag = rwArg(TopKRoute, Rank.range(1, 2), DT_U32, .at_least),
+    }),
+    .kernels = .init(.{
+        .k1 = &.{fusion_gen.qwen4_topk_finite_bf16_stage1_k1_metal_fn},
+        .general = &.{fusion_gen.qwen4_topk_finite_bf16_stage1_metal_fn},
+    }),
+    .index = indexI64(TopKRoute),
+    .dims = validateTopKBf16Stage1Dims,
 };
 
 // ── 13. Small-M HINT8 MoE Decode S1 & S2 (2 graphs) ──────────────────────────
@@ -2347,6 +2401,8 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, ARGMAX_FINITE_F32_STAGE2_CONTRACT);
         addContract(&ids, &n, TOPK_FINITE_F32_STAGE1_CONTRACT);
         addContract(&ids, &n, TOPK_FINITE_F32_STAGE2_CONTRACT);
+        addContract(&ids, &n, ARGMAX_FINITE_BF16_STAGE1_CONTRACT);
+        addContract(&ids, &n, TOPK_FINITE_BF16_STAGE1_CONTRACT);
         addContract(&ids, &n, HINT8_MOE_DECODE_S1_CONTRACT);
         addContract(&ids, &n, HINT8_MOE_DECODE_S2_CONTRACT);
         addContract(&ids, &n, PLE_TREE_CONV_ADD_CONTRACT);
@@ -2367,7 +2423,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 54), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 59), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
@@ -3168,5 +3224,61 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         var bad_want = sv_sc;
         bad_want.df2_attn_want = 0;
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&SPEC_VERIFY_GREEDY_CONTRACT, .metal, &sv_facts, bad_want));
+    }
+
+    // 27. ARGMAX_FINITE_BF16_STAGE1_CONTRACT & TOPK_FINITE_BF16_STAGE1_CONTRACT:
+    //     valid mint + wrong dtype + k_req bounds + fail-closed 16-byte byte_offset alignment refusal
+    {
+        const am_ok: op_contract.Facts(ArgmaxStage1Arg) = .init(.{
+            .logits = fakeFacts(&.{ 2, 248320 }, .bfloat16, 1),
+            .mask = null,
+            .part_val = fakeFacts(&.{ 2, 64 }, .float32, 2),
+            .part_idx = fakeFacts(&.{ 2, 64 }, .int32, 3),
+            .nonfinite_flag = fakeFacts(&.{1}, .uint32, 4),
+        });
+        const v_am = try op_contract.validate(&ARGMAX_FINITE_BF16_STAGE1_CONTRACT, .metal, &am_ok, {});
+        try op_contract.checkBind(v_am.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_argmax_finite_bf16_stage1_metal_fn));
+
+        // Wrong dtype (.float32) refused
+        var am_bad_dt = am_ok;
+        am_bad_dt.set(.logits, fakeFacts(&.{ 2, 248320 }, .float32, 1));
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&ARGMAX_FINITE_BF16_STAGE1_CONTRACT, .metal, &am_bad_dt, {}));
+
+        // Unaligned byte_offset (2 B and 8 B < 16 B uint4 alignment) refused fail-closed
+        inline for ([_]usize{ 2, 8 }) |off| {
+            var am_unaligned = am_ok;
+            var lf = am_unaligned.get(.logits).?;
+            lf.byte_offset = off;
+            am_unaligned.set(.logits, lf);
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&ARGMAX_FINITE_BF16_STAGE1_CONTRACT, .metal, &am_unaligned, {}));
+        }
+
+        const tk_ok: op_contract.Facts(TopKStage1Arg) = .init(.{
+            .logits = fakeFacts(&.{ 2, 1029 }, .bfloat16, 1),
+            .mask = fakeFacts(&.{1029}, .uint8, 5),
+            .part_val = fakeFacts(&.{ 2, 64 * 32 }, .float32, 2),
+            .part_idx = fakeFacts(&.{ 2, 64 * 32 }, .int32, 3),
+            .nonfinite_flag = fakeFacts(&.{1}, .uint32, 4),
+        });
+        const v_tk1 = try op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .k1, &tk_ok, .{ .k_req = 1 });
+        try op_contract.checkBind(v_tk1.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_topk_finite_bf16_stage1_k1_metal_fn));
+        const v_tkg = try op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .general, &tk_ok, .{ .k_req = 32 });
+        try op_contract.checkBind(v_tkg.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_topk_finite_bf16_stage1_metal_fn));
+
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .k1, &tk_ok, .{ .k_req = 0 }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .general, &tk_ok, .{ .k_req = 65 }));
+
+        var tk_bad_dt = tk_ok;
+        tk_bad_dt.set(.logits, fakeFacts(&.{ 2, 1029 }, .float32, 1));
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .general, &tk_bad_dt, .{ .k_req = 32 }));
+
+        inline for ([_]usize{ 2, 8 }) |off| {
+            var tk_unaligned = tk_ok;
+            var lf = tk_unaligned.get(.logits).?;
+            lf.byte_offset = off;
+            tk_unaligned.set(.logits, lf);
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .k1, &tk_unaligned, .{ .k_req = 1 }));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .general, &tk_unaligned, .{ .k_req = 32 }));
+        }
     }
 }

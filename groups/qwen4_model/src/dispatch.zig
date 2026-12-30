@@ -42,6 +42,7 @@ pub const PleRowFormat = enum(u8) {
     hint4l_g16 = 1,
     hint4xl_g16_m8 = 2,
     q4_g32 = 3,
+    hint4v2_s16d16 = 4,
 };
 
 pub const TargetTapMode = enum(u8) {
@@ -123,7 +124,7 @@ fn pleRowReadBytes(format: PleRowFormat, dim: u32) DispatchError!u64 {
     return switch (format) {
         .bf16 => try op_contract.checkedMulU64(dim, 2),
         .hint4l_g16 => if (dim <= 128) 72 else error.InvalidShape,
-        .hint4xl_g16_m8 => if (dim <= 128) 76 else error.InvalidShape,
+        .hint4xl_g16_m8, .hint4v2_s16d16 => if (dim <= 128) 76 else error.InvalidShape,
         .q4_g32 => if (dim <= 128) 80 else error.InvalidShape,
     };
 }
@@ -274,6 +275,7 @@ pub fn encodePleGatherHost(
         .hint4l_g16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4l_metal_math_mode }, .hint4l_g16, dev, cache, enc, bufs, opts),
         .hint4xl_g16_m8 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_math_mode }, .hint4xl_g16_m8, dev, cache, enc, bufs, opts),
         .q4_g32 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_math_mode }, .q4_g32, dev, cache, enc, bufs, opts),
+        .hint4v2_s16d16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4v2_s16d16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4v2_s16d16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4v2_s16d16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4v2_s16d16_metal_math_mode }, .hint4v2_s16d16, dev, cache, enc, bufs, opts),
     };
 }
 
@@ -289,6 +291,7 @@ pub fn encodePleGatherDevice(
         .hint4l_g16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_math_mode }, .hint4l_g16, dev, cache, enc, bufs, opts),
         .hint4xl_g16_m8 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_math_mode }, .hint4xl_g16_m8, dev, cache, enc, bufs, opts),
         .q4_g32 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_math_mode }, .q4_g32, dev, cache, enc, bufs, opts),
+        .hint4v2_s16d16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4v2_s16d16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4v2_s16d16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4v2_s16d16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4v2_s16d16_metal_math_mode }, .hint4v2_s16d16, dev, cache, enc, bufs, opts),
     };
 }
 
@@ -1813,6 +1816,276 @@ pub fn encodeTopKFiniteF32(
     );
 }
 
+// ── 12c. Two-Stage Deterministic BF16 Argmax & Top-K (K <= 64) + Non-Finite Detector ──
+
+pub const ArgmaxFiniteBf16Stage1Spec = struct {
+    /// Input logits `[M, V]` bfloat16 (16-byte aligned `byte_offset`).
+    logits: qs.Tensor,
+    /// Scratch partial max values `[>= M, 64]` float32.
+    part_val: qs.Tensor,
+    /// Scratch partial max indices `[>= M, 64]` int32.
+    part_idx: qs.Tensor,
+    /// Monotone non-finite flag `[>= 1]` uint32 (set to `1u` on any NaN / +/-Inf; never cleared).
+    nonfinite_flag: qs.Tensor,
+    /// Optional `[>= V]` uint8/bool_ suppression mask (`!= 0` = suppressed, skipped from argmax & finite check).
+    suppress_mask: ?qs.Tensor = null,
+};
+
+pub fn encodeArgmaxFiniteBf16Stage1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: ArgmaxFiniteBf16Stage1Spec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.ArgmaxStage1Arg) = .init(.{
+        .logits = spec.logits.facts(),
+        .mask = if (spec.suppress_mask) |sm| sm.facts() else null,
+        .part_val = spec.part_val.facts(),
+        .part_idx = spec.part_idx.facts(),
+        .nonfinite_flag = spec.nonfinite_flag.facts(),
+    });
+    const val = try op_contract.validate(&contracts.ARGMAX_FINITE_BF16_STAGE1_CONTRACT, .metal, &facts, {});
+    const root1 = graphs.graph_qwen4_argmax_finite_bf16_stage1.single;
+    const pso1 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_argmax_finite_bf16_stage1_metal_fn,
+        .msl_source = fusion_gen.qwen4_argmax_finite_bf16_stage1_metal_msl,
+        .math_mode = fusion_gen.qwen4_argmax_finite_bf16_stage1_metal_math_mode,
+    });
+    if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p1: graphs.ArgmaxFiniteBf16Stage1Params = .{
+        .m_rows = val.dims.m_rows,
+        .vocab = val.dims.vocab,
+        .has_mask = if (spec.suppress_mask != null) 1 else 0,
+    };
+    const grid1 = [3]u32{ 64, val.dims.m_rows, 1 };
+    const tg1 = [3]u32{ 256, 1, 1 };
+    const ticket1 = val.ticket();
+    try enc.bindPipeline(ticket1, pso1);
+    try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
+    try enc.setTensorReadOnly(spec.suppress_mask orelse spec.logits, comptime bufSlot(root1, "mask"));
+    try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
+    try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
+    try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
+    try enc.setValue(graphs.ArgmaxFiniteBf16Stage1Params, &p1, comptime paramsSlot(root1));
+    try dispatchWithHook(enc, ticket1, root1.map.id, grid1, tg1);
+    return .{ .grid = grid1, .tg = tg1, .max_tg_threads = pso1.max_tg_threads };
+}
+
+pub const ArgmaxFiniteBf16Spec = struct {
+    /// Input logits `[M, V]` bfloat16 (16-byte aligned `byte_offset`).
+    logits: qs.Tensor,
+    /// Scratch partial max values `[>= M, 64]` float32.
+    part_val: qs.Tensor,
+    /// Scratch partial max indices `[>= M, 64]` int32.
+    part_idx: qs.Tensor,
+    /// Output token IDs `[>= dst_offset + M]` int32.
+    out_ids: qs.Tensor,
+    /// Monotone non-finite flag `[>= 1]` uint32 (set to `1u` on any NaN / +/-Inf; never cleared).
+    nonfinite_flag: qs.Tensor,
+    /// Element offset into `out_ids` where `row 0..M-1` are written.
+    dst_offset: u32 = 0,
+    /// Optional `[>= V]` uint8/bool_ suppression mask (`!= 0` = suppressed).
+    suppress_mask: ?qs.Tensor = null,
+};
+
+pub fn encodeArgmaxFiniteBf16(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: ArgmaxFiniteBf16Spec,
+) DispatchError!DispatchResult {
+    if (spec.logits.ndim != 2 or spec.logits.shape[0] <= 0) return error.InvalidShape;
+    const m_rows: u32 = @intCast(spec.logits.shape[0]);
+    const facts2: op_contract.Facts(contracts.ArgmaxStage2Arg) = .init(.{
+        .part_val = spec.part_val.facts(),
+        .part_idx = spec.part_idx.facts(),
+        .out_ids = spec.out_ids.facts(),
+    });
+    const val2 = try op_contract.validate(&contracts.ARGMAX_FINITE_F32_STAGE2_CONTRACT, .metal, &facts2, .{
+        .m_rows = m_rows,
+        .dst_offset = spec.dst_offset,
+    });
+
+    const r1 = try encodeArgmaxFiniteBf16Stage1(dev, cache, enc, .{
+        .logits = spec.logits,
+        .part_val = spec.part_val,
+        .part_idx = spec.part_idx,
+        .nonfinite_flag = spec.nonfinite_flag,
+        .suppress_mask = spec.suppress_mask,
+    });
+
+    enc.memoryBarrierBuffers();
+
+    // Reuse existing F32 Stage-2 kernel unchanged (`part_val: f32`, `part_idx: i32`).
+    const root2 = graphs.graph_qwen4_argmax_finite_f32_stage2.single;
+    const pso2 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_argmax_finite_f32_stage2_metal_fn,
+        .msl_source = fusion_gen.qwen4_argmax_finite_f32_stage2_metal_msl,
+        .math_mode = fusion_gen.qwen4_argmax_finite_f32_stage2_metal_math_mode,
+    });
+    if (pso2.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    const p2: graphs.ArgmaxFiniteF32Stage2Params = .{
+        .m_rows = m_rows,
+        .dst_offset = spec.dst_offset,
+    };
+    const grid2 = [3]u32{ m_rows, 1, 1 };
+    const tg2 = [3]u32{ 64, 1, 1 };
+    const ticket2 = val2.ticket();
+    try enc.bindPipeline(ticket2, pso2);
+    try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
+    try enc.setTensorReadOnly(spec.part_idx, comptime bufSlot(root2, "part_idx"));
+    try enc.setTensor(spec.out_ids, comptime bufSlot(root2, "out_ids"));
+    try enc.setValue(graphs.ArgmaxFiniteF32Stage2Params, &p2, comptime paramsSlot(root2));
+    try dispatchWithHook(enc, ticket2, root2.map.id, grid2, tg2);
+
+    return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(r1.max_tg_threads, pso2.max_tg_threads) };
+}
+
+pub const TopKFiniteBf16Spec = struct {
+    /// Input logits `[M, V]` bfloat16 (`M >= 1`, `V >= 1`, 16-byte aligned `byte_offset`).
+    logits: qs.Tensor,
+    /// Scratch partial top-K values `[>= M, 64 * k_req]` (or 1D `>= M * 64 * k_req`) float32.
+    part_val: qs.Tensor,
+    /// Scratch partial top-K indices `[>= M, 64 * k_req]` (or 1D `>= M * 64 * k_req`) int32.
+    part_idx: qs.Tensor,
+    /// Output sorted top-K values `[>= M, k_req]` (or 1D `>= M * k_req`) float32.
+    out_val: qs.Tensor,
+    /// Output sorted top-K indices `[>= M, k_req]` (or 1D `>= M * k_req`) int32.
+    out_idx: qs.Tensor,
+    /// Monotone non-finite flag `[>= 1]` uint32 (set to `1u` on any NaN / +/-Inf; never cleared).
+    nonfinite_flag: qs.Tensor,
+    /// Requested top-K count (`1..64`).
+    k_req: u32,
+    /// Optional `[>= V]` uint8/bool_ suppression mask (`!= 0` = suppressed).
+    suppress_mask: ?qs.Tensor = null,
+};
+
+fn encodeTopKFiniteBf16Route(
+    comptime tk_route: contracts.TopKRoute,
+    comptime g1: fusion.tree.Graph,
+    comptime b1: qs.KernelBundle,
+    comptime g2: fusion.tree.Graph,
+    comptime b2: qs.KernelBundle,
+    comptime s2_tg_threads: u32,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: TopKFiniteBf16Spec,
+) DispatchError!DispatchResult {
+    const facts1: op_contract.Facts(contracts.TopKStage1Arg) = .init(.{
+        .logits = spec.logits.facts(),
+        .mask = if (spec.suppress_mask) |sm| sm.facts() else null,
+        .part_val = spec.part_val.facts(),
+        .part_idx = spec.part_idx.facts(),
+        .nonfinite_flag = spec.nonfinite_flag.facts(),
+    });
+    const val1 = try op_contract.validate(&contracts.TOPK_FINITE_BF16_STAGE1_CONTRACT, tk_route, &facts1, .{ .k_req = spec.k_req });
+    const facts2: op_contract.Facts(contracts.TopKStage2Arg) = .init(.{
+        .part_val = spec.part_val.facts(),
+        .part_idx = spec.part_idx.facts(),
+        .out_val = spec.out_val.facts(),
+        .out_idx = spec.out_idx.facts(),
+    });
+    const val2 = try op_contract.validate(&contracts.TOPK_FINITE_F32_STAGE2_CONTRACT, tk_route, &facts2, .{
+        .m_rows = val1.dims.m_rows,
+        .k_req = spec.k_req,
+    });
+
+    const root1 = g1.single;
+    const pso1 = try cache.getOrCompileBundle(dev, b1);
+    if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p1: graphs.TopKFiniteBf16Stage1Params = .{
+        .m_rows = val1.dims.m_rows,
+        .vocab = val1.dims.vocab,
+        .k_req = spec.k_req,
+        .has_mask = if (spec.suppress_mask != null) 1 else 0,
+    };
+    const grid1 = [3]u32{ 64, val1.dims.m_rows, 1 };
+    const tg1 = [3]u32{ 256, 1, 1 };
+    const ticket1 = val1.ticket();
+    try enc.bindPipeline(ticket1, pso1);
+    try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
+    try enc.setTensorReadOnly(spec.suppress_mask orelse spec.logits, comptime bufSlot(root1, "mask"));
+    try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
+    try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
+    try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
+    try enc.setValue(graphs.TopKFiniteBf16Stage1Params, &p1, comptime paramsSlot(root1));
+    try dispatchWithHook(enc, ticket1, root1.map.id, grid1, tg1);
+
+    enc.memoryBarrierBuffers();
+
+    // Reuse existing F32 Stage-2 kernel unchanged (`part_val: f32`, `part_idx: i32`).
+    const root2 = g2.single;
+    const pso2 = try cache.getOrCompileBundle(dev, b2);
+    if (pso2.max_tg_threads < s2_tg_threads) return error.OccupancyFloorViolated;
+    const p2: graphs.TopKFiniteF32Stage2Params = .{
+        .m_rows = val1.dims.m_rows,
+        .k_req = spec.k_req,
+    };
+    const grid2 = [3]u32{ val1.dims.m_rows, 1, 1 };
+    const tg2 = [3]u32{ s2_tg_threads, 1, 1 };
+    const ticket2 = val2.ticket();
+    try enc.bindPipeline(ticket2, pso2);
+    try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
+    try enc.setTensorReadOnly(spec.part_idx, comptime bufSlot(root2, "part_idx"));
+    try enc.setTensor(spec.out_val, comptime bufSlot(root2, "out_val"));
+    try enc.setTensor(spec.out_idx, comptime bufSlot(root2, "out_idx"));
+    try enc.setValue(graphs.TopKFiniteF32Stage2Params, &p2, comptime paramsSlot(root2));
+    try dispatchWithHook(enc, ticket2, root2.map.id, grid2, tg2);
+
+    return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(pso1.max_tg_threads, pso2.max_tg_threads) };
+}
+
+pub fn encodeTopKFiniteBf16(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: TopKFiniteBf16Spec,
+) DispatchError!DispatchResult {
+    if (spec.k_req == 1) {
+        return encodeTopKFiniteBf16Route(
+            .k1,
+            graphs.graph_qwen4_topk_finite_bf16_stage1_k1,
+            .{
+                .fn_name_z = fusion_gen.qwen4_topk_finite_bf16_stage1_k1_metal_fn,
+                .msl_source = fusion_gen.qwen4_topk_finite_bf16_stage1_k1_metal_msl,
+                .math_mode = fusion_gen.qwen4_topk_finite_bf16_stage1_k1_metal_math_mode,
+            },
+            graphs.graph_qwen4_topk_finite_f32_stage2_k1,
+            .{
+                .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage2_k1_metal_fn,
+                .msl_source = fusion_gen.qwen4_topk_finite_f32_stage2_k1_metal_msl,
+                .math_mode = fusion_gen.qwen4_topk_finite_f32_stage2_k1_metal_math_mode,
+            },
+            64,
+            dev,
+            cache,
+            enc,
+            spec,
+        );
+    }
+    return encodeTopKFiniteBf16Route(
+        .general,
+        graphs.graph_qwen4_topk_finite_bf16_stage1,
+        .{
+            .fn_name_z = fusion_gen.qwen4_topk_finite_bf16_stage1_metal_fn,
+            .msl_source = fusion_gen.qwen4_topk_finite_bf16_stage1_metal_msl,
+            .math_mode = fusion_gen.qwen4_topk_finite_bf16_stage1_metal_math_mode,
+        },
+        graphs.graph_qwen4_topk_finite_f32_stage2,
+        .{
+            .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage2_metal_fn,
+            .msl_source = fusion_gen.qwen4_topk_finite_f32_stage2_metal_msl,
+            .math_mode = fusion_gen.qwen4_topk_finite_f32_stage2_metal_math_mode,
+        },
+        512,
+        dev,
+        cache,
+        enc,
+        spec,
+    );
+}
+
 // ── 13. Small-M (M >= 1) HINT8 MoE Decode (Stage 1 & Stage 2 Weighted Sum + Shared) ──
 
 /// Served Qwen4-35B-A3B HINT8 small-M MoE decode geometry constants.
@@ -3116,6 +3389,7 @@ test "qwen4_model dispatch: verifyPleParamsMatch & verifyIndexBounds refuse mism
         .{ .fmt = .hint4l_g16, .min_bytes = 72 },
         .{ .fmt = .hint4xl_g16_m8, .min_bytes = 76 },
         .{ .fmt = .q4_g32, .min_bytes = 80 },
+        .{ .fmt = .hint4v2_s16d16, .min_bytes = 76 },
     };
     for (fmt_cases) |fc| {
         ps_buf[6] = fc.min_bytes;
@@ -3129,7 +3403,7 @@ test "qwen4_model dispatch: verifyPleParamsMatch & verifyIndexBounds refuse mism
     ps_buf[5] = 129;
     ps_buf[6] = 258;
     try std.testing.expectEqual(@as(u64, (128 * 258 + 7) / 8), try verifyPleParamsMatch(t, 15, 8, 3, 129, .bf16, null));
-    for ([_]PleRowFormat{ .hint4l_g16, .hint4xl_g16_m8, .q4_g32 }) |qfmt| {
+    for ([_]PleRowFormat{ .hint4l_g16, .hint4xl_g16_m8, .q4_g32, .hint4v2_s16d16 }) |qfmt| {
         try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 129, qfmt, null));
     }
     ps_buf[5] = 128;

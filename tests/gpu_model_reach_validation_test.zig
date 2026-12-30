@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tight-buffer Metal Shader Validation reach test for all 36 `qwen4_model` contracts (46 graphs).
+//! Tight-buffer Metal Shader Validation reach test for all `qwen4_model` contracts.
 //! Each argument gets its own dedicated `MTLBuffer` sized to the exact byte extent accepted by
 //! `OpContract.validate` at an edge shape, run through the served `.metallib` and real `dispatch.zig`.
 //!
 //! LIMITATION: `MTL_SHADER_VALIDATION=1` instruments plain `device`/`constant` pointer loads and
-//! stores only (0 of 36 `qwen4_model` contracts use MPP). Matrix (MPP `metal::tensor<..., tensor_inline>`)
+//! stores only (no `qwen4_model` contract uses MPP). Matrix (MPP `metal::tensor<..., tensor_inline>`)
 //! reads and writes are NOT seen or reported by Metal Shader Validation; do NOT rely on this for `turbonax`.
 
 const std = @import("std");
@@ -96,7 +96,7 @@ fn fillPleParams(t: qs.Tensor, rb: i64, w_len: ?i64) void {
     if (w_len) |w| ps[80] = w;
 }
 
-test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts (46 graphs)" {
+test "qwen4_model: tight-buffer Metal Shader Validation covers all contracts" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
@@ -121,10 +121,11 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts 
         if (!(try commitAndDetectInvalid(&cb, &msg_buf)).invalid) return error.ShaderValidationNotActive;
     }
 
-    // 1-2. PLE Gather Host & Device (all 4 formats = 8 graphs; hits last row 19 at exact min row_bytes).
+    // 1-2. PLE Gather Host & Device (all 5 formats = 10 graphs; hits last row 19 at exact min row_bytes).
     for ([_]struct { f: d.PleRowFormat, rb: usize }{
         .{ .f = .bf16, .rb = 256 }, .{ .f = .hint4l_g16, .rb = 72 },
         .{ .f = .hint4xl_g16_m8, .rb = 76 }, .{ .f = .q4_g32, .rb = 80 },
+        .{ .f = .hint4v2_s16d16, .rb = 76 },
     }) |cf| {
         const tbl_u64: i32 = @intCast((20 * cf.rb + 7) / 8);
         var cb = try ctx.beginCommandBuffer(false);
@@ -319,6 +320,38 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts 
             .df2_q_len = 8,
             .df2_attn_want = 64,
         });
-        try finishClean("contracts_33_to_41", &cb, &enc);
+        // Contracts 42..43: BF16 uint4 Stage-1 Argmax & TopK (k=1, k=8) on tight odd-vocab (1029) buffers
+        // exercising both the 8-element uint4 main loop and scalar tail.
+        const bf16_logits_odd = try p.t(&.{ 2, 1029 }, .bfloat16);
+        const bf16_mask_odd = try p.t(&.{1029}, .uint8);
+        _ = try d.encodeArgmaxFiniteBf16(dev, pc, &enc, .{
+            .logits = bf16_logits_odd,
+            .part_val = try p.t(&.{ 2, 64 }, .float32),
+            .part_idx = try p.t(&.{ 2, 64 }, .int32),
+            .out_ids = try p.t(&.{2}, .int32),
+            .nonfinite_flag = try p.t(&.{1}, .uint32),
+            .suppress_mask = bf16_mask_odd,
+        });
+        _ = try d.encodeTopKFiniteBf16(dev, pc, &enc, .{
+            .logits = bf16_logits_odd,
+            .part_val = try p.t(&.{ 2, 64 }, .float32),
+            .part_idx = try p.t(&.{ 2, 64 }, .int32),
+            .out_val = try p.t(&.{ 2, 1 }, .float32),
+            .out_idx = try p.t(&.{ 2, 1 }, .int32),
+            .nonfinite_flag = try p.t(&.{1}, .uint32),
+            .k_req = 1,
+            .suppress_mask = bf16_mask_odd,
+        });
+        _ = try d.encodeTopKFiniteBf16(dev, pc, &enc, .{
+            .logits = bf16_logits_odd,
+            .part_val = try p.t(&.{ 2, 64 * 8 }, .float32),
+            .part_idx = try p.t(&.{ 2, 64 * 8 }, .int32),
+            .out_val = try p.t(&.{ 2, 8 }, .float32),
+            .out_idx = try p.t(&.{ 2, 8 }, .int32),
+            .nonfinite_flag = try p.t(&.{1}, .uint32),
+            .k_req = 8,
+            .suppress_mask = bf16_mask_odd,
+        });
+        try finishClean("contracts_33_to_43", &cb, &enc);
     }
 }

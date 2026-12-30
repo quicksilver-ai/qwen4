@@ -30,6 +30,8 @@ pub const MAX_FINISH_DETAILS_BYTES = engine_abi.MAX_FINISH_DETAILS_BYTES;
 pub const MAX_INFO_STARTUP_BYTES = engine_abi.MAX_INFO_STARTUP_BYTES;
 pub const MAX_WAITING_REQUESTS: u32 = 16;
 pub const MAX_TOOL_GATE_OPENER: usize = 256;
+/// The longest `eos` list of a request. Every other list that a request copies is shorter than the context.
+pub const MAX_REQUEST_EOS: usize = 1024;
 
 pub const Span = engine_abi.Span;
 pub const Str = engine_abi.Str;
@@ -217,9 +219,12 @@ pub const Qwen4EngineRuntime = struct {
     running_cnt: u32 = 0,
     decode_tps: f64 = 0.0,
     prefill_tps: f64 = 0.0,
-    worker: ?std.Thread = null,
+    worker: std.Thread = undefined,
     worker_tid: std.atomic.Value(u64) = .init(0),
     gate: lifecycle.KillableRef = .{},
+    /// Only `EngineHandles` changes these two.
+    worker_finishes_close: bool = false,
+    handle: ?lifecycle.Handle = null,
     sampler_scratch: SamplerScratch = .{},
     prompt_logits_dump_path: ?[]u8 = null,
     dump_poisoned: bool = false,
@@ -404,7 +409,7 @@ pub const Qwen4EngineRuntime = struct {
             out_verdict.* = Verdict.refuse(.failed, "out of memory");
             return null;
         };
-        rt.worker = std.Thread.spawn(.{}, workerMain, .{rt}) catch {
+        rt.worker = std.Thread.spawn(.{}, workerEntry, .{rt}) catch {
             if (rt.prompt_logits_dump_path) |dp| alloc.free(dp);
             rt.queue.deinit(alloc);
             vtable_mod.vtable.close.?(mh);
@@ -443,11 +448,6 @@ pub const Qwen4EngineRuntime = struct {
         return rt;
     }
 
-    fn cancelAllLocked(self: *Qwen4EngineRuntime) void {
-        if (self.running_req) |req| req.cancelled.store(true, .release);
-        for (self.queue.items) |req| req.cancelled.store(true, .release);
-    }
-
     fn hasActiveIdLocked(self: *const Qwen4EngineRuntime, id: u64) bool {
         if (self.running_req) |req| {
             if (req.id == id) return true;
@@ -458,46 +458,26 @@ pub const Qwen4EngineRuntime = struct {
         return false;
     }
 
-    fn drainQueuedLocked(self: *Qwen4EngineRuntime) std.ArrayListUnmanaged(*QueuedReq) {
-        const drained = self.queue;
-        self.queue = .empty;
-        return drained;
-    }
-
-    fn finishDrainedCancelled(self: *Qwen4EngineRuntime, drained: *std.ArrayListUnmanaged(*QueuedReq)) void {
-        const zero_stats: Stats = .{};
-        for (drained.items) |req| {
-            emitFinished(req.sink, req.id, .cancelled, &zero_stats, Verdict.ok);
-            self.freeReq(req);
-        }
-        drained.deinit(self.allocator);
-    }
-
-    fn beginShutdownAndDrain(self: *Qwen4EngineRuntime) void {
+    /// The worker sends the `finished` event of every request, also of those that still wait.
+    pub fn refuseNewWork(self: *Qwen4EngineRuntime) void {
         self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
         self.closing = true;
         if (self.running_req) |req| req.cancelled.store(true, .release);
-        var drained = self.drainQueuedLocked();
+        for (self.queue.items) |req| req.cancelled.store(true, .release);
         self.cond.broadcast(io);
-        self.mu.unlock(io);
-
-        self.finishDrainedCancelled(&drained);
     }
 
-    fn destroyAfterDrain(self: *Qwen4EngineRuntime) void {
+    pub fn onWorker(self: *const Qwen4EngineRuntime) bool {
+        return self.worker_tid.load(.acquire) == std.Thread.getCurrentId();
+    }
+
+    pub fn destroy(self: *Qwen4EngineRuntime) void {
         vtable_mod.vtable.close.?(self.model_handle);
         if (self.prompt_logits_dump_path) |dp| self.allocator.free(dp);
-        self.prompt_logits_dump_path = null;
         self.sampler_scratch.deinit(self.allocator);
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
-        g_model_slot.release();
-    }
-
-    fn close(self: *Qwen4EngineRuntime) void {
-        self.beginShutdownAndDrain();
-        if (self.worker) |t| t.join();
-        self.destroyAfterDrain();
     }
 
     fn submit(self: *Qwen4EngineRuntime, id: u64, r: *const Request, sink: Sink) Verdict {
@@ -506,6 +486,7 @@ pub const Qwen4EngineRuntime = struct {
 
         if (r.prompt.len > 0 and r.prompt.ptr == null) return Verdict.refuse(.unsupported, "prompt has non-zero len with null ptr");
         if (r.eos.len > 0 and r.eos.ptr == null) return Verdict.refuse(.unsupported, "eos has non-zero len with null ptr");
+        if (r.eos.len > MAX_REQUEST_EOS) return Verdict.refuse(.too_large, std.fmt.comptimePrint("eos has more than {d} tokens", .{MAX_REQUEST_EOS}));
         if (r.media.len > 0 and r.media.ptr == null) return Verdict.refuse(.unsupported, "media has non-zero len with null ptr");
         if (r.media.len > 0) return Verdict.refuse(.unsupported, "multimodal media is not declared");
         if (r.options_json.len > 0 and r.options_json.ptr == null) return Verdict.refuse(.unsupported, "options_json has non-zero len with null ptr");
@@ -622,7 +603,7 @@ pub const Qwen4EngineRuntime = struct {
         return Verdict.ok;
     }
 
-    fn cancel(self: *Qwen4EngineRuntime, id: u64) void {
+    pub fn cancel(self: *Qwen4EngineRuntime, id: u64) void {
         var removed: ?*QueuedReq = null;
         self.mu.lockUncancelable(io);
         if (self.running_req) |req| {
@@ -944,6 +925,7 @@ pub const Qwen4EngineRuntime = struct {
         const fast_cut: f64 = @max(min_scaled, -10.0);
 
         scratch.cands.clearRetainingCapacity();
+        scratch.cands.ensureTotalCapacityPrecise(allocator, raw_logits.len) catch return .{ .greedy = best_i };
         var full_total_w: f64 = 0.0;
         var high_w: f64 = 0.0;
 
@@ -957,11 +939,11 @@ pub const Qwen4EngineRuntime = struct {
             const w = @exp(scaled);
             full_total_w += w;
             if (scaled >= fast_cut or is_best) {
-                scratch.cands.append(allocator, .{
+                scratch.cands.appendAssumeCapacity(.{
                     .tok = ti,
                     .logit = v,
                     .weight = w,
-                }) catch return .{ .greedy = best_i };
+                });
                 high_w += w;
             }
         }
@@ -980,11 +962,11 @@ pub const Qwen4EngineRuntime = struct {
                 const scaled = @as(f64, (v - max_v) * inv_t);
                 const is_best = ti == best_i;
                 if (scaled < min_scaled and !is_best) continue;
-                scratch.cands.append(allocator, .{
+                scratch.cands.appendAssumeCapacity(.{
                     .tok = ti,
                     .logit = v,
                     .weight = @exp(scaled),
-                }) catch return .{ .greedy = best_i };
+                });
             }
         }
         if (scratch.cands.items.len <= 1) return .{ .greedy = best_i };
@@ -1668,12 +1650,12 @@ pub const Qwen4EngineRuntime = struct {
             emitFinished(req.sink, req.id, .failed, &stats, alloc_v);
             return;
         }
-        var slot_open = true;
         var keep_slot_cache = false;
-        defer if (slot_open) {
+        // Runs after every finish event below, so that the caller does not wait for the reset of the slot.
+        defer {
             const keep: u32 = if (keep_slot_cache and eff_cache.keep) 1 else 0;
             vtable_mod.vtable.free_slot.?(self.model_handle, seq, keep, eff_cache.key);
-        };
+        }
         if (req.prompt_logprobs and cached != 0) {
             emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "prompt_logprobs requires uncached prefill"));
             return;
@@ -1713,7 +1695,7 @@ pub const Qwen4EngineRuntime = struct {
             vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
         else
             null;
-        const df2_win: usize = vtable_mod.dflash2SlidingWindow(self.model_handle);
+        const df2_win: usize = vtable_mod.dflash2KeepRows(self.model_handle, slot);
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, use_spec);
         vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, use_spec and spec_drafter_kind == .mtp);
 
@@ -1729,7 +1711,6 @@ pub const Qwen4EngineRuntime = struct {
         var last_logits: ?[]const f32 = null;
         var last_logits_buf: ?[]f32 = null;
         defer if (last_logits_buf) |b| self.allocator.free(b);
-        if (pos >= req.prompt.len) pos = if (req.prompt.len > 0) req.prompt.len - 1 else 0;
 
         if (dump_active) {
             const vocab_u: usize = @intCast(self.model_info.vocab_size);
@@ -1832,7 +1813,7 @@ pub const Qwen4EngineRuntime = struct {
                     emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
                     return;
                 }
-                const end = @min(pos + chunk_sz, req.prompt.len);
+                const end = @min(pos + route_mod.rowsInChunk(@intCast(pos), @intCast(chunk_sz)), req.prompt.len);
                 const is_last = (end == req.prompt.len);
                 const rem_after_chunk = req.prompt.len - end;
                 if (use_spec and df2_win > 0) {
@@ -1885,16 +1866,12 @@ pub const Qwen4EngineRuntime = struct {
         if (req.sink.event(req.sink.ctx, req.id, &pf_ev) == .stop) {
             const rsn: Reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
             keep_slot_cache = (rsn == .stop);
-            slot_open = false;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and eff_cache.keep) 1 else 0, eff_cache.key);
             emitFinished(req.sink, req.id, rsn, &stats, Verdict.ok);
             return;
         }
 
         if (req.max_tokens == 0) {
             keep_slot_cache = true;
-            slot_open = false;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (eff_cache.keep) 1 else 0, eff_cache.key);
             emitFinished(req.sink, req.id, .length, &stats, Verdict.ok);
             return;
         }
@@ -3336,9 +3313,12 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         keep_slot_cache = (finish_reason == .stop or finish_reason == .length);
-        slot_open = false;
-        vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and eff_cache.keep) 1 else 0, eff_cache.key);
         emitFinished(req.sink, req.id, finish_reason, &stats, Verdict.ok);
+    }
+
+    fn workerEntry(self: *Qwen4EngineRuntime) void {
+        self.workerMain();
+        EngineHandles.workerEnded(self);
     }
 
     fn workerMain(self: *Qwen4EngineRuntime) void {
@@ -3394,56 +3374,7 @@ fn fmtSliceI16(buf: []u8, vals: []const i16) []const u8 {
     return buf[0..pos];
 }
 
-/// Single owner of live C-ABI engine handles (#42):
-/// maps opaque `*anyopaque` handles through `qslifecycle.SlotTable` (generation-checked)
-/// and gates every concurrent entry on `Qwen4EngineRuntime.gate` (`qslifecycle.KillableRef`).
-const EngineHandles = struct {
-    var table: lifecycle.SlotTable(*Qwen4EngineRuntime) = .{};
-
-    fn register(rt: *Qwen4EngineRuntime) error{OutOfMemory}!*anyopaque {
-        const h = try table.acquire(std.heap.smp_allocator, rt);
-        std.debug.assert(h.toU64() != 0);
-        return @ptrFromInt(h.toU64());
-    }
-
-    fn decode(e: *anyopaque) lifecycle.Handle {
-        return lifecycle.Handle.fromU64(@intFromPtr(e));
-    }
-
-    fn acquireCb(slot_rt: **Qwen4EngineRuntime, _: void) ?*Qwen4EngineRuntime {
-        const rt = slot_rt.*;
-        return if (rt.gate.tryAcquire()) rt else null;
-    }
-
-    fn acquireLive(e: *anyopaque) ?*Qwen4EngineRuntime {
-        return table.withLocked(decode(e), {}, acquireCb) orelse return null;
-    }
-
-    fn releaseLive(rt: *Qwen4EngineRuntime) void {
-        rt.gate.release(io);
-    }
-
-    fn beginCloseCb(slot_rt: **Qwen4EngineRuntime, _: void) ?*Qwen4EngineRuntime {
-        const rt = slot_rt.*;
-        const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-        const w_tid = rt.worker_tid.load(.acquire);
-        if (w_tid != 0 and cur_tid == w_tid) {
-            std.debug.assert(false);
-            return null;
-        }
-        return if (rt.gate.beginClose()) rt else null;
-    }
-
-    fn closeHandle(e: *anyopaque) void {
-        const h = decode(e);
-        const rt = (table.withLocked(h, {}, beginCloseCb) orelse return) orelse return;
-        rt.beginShutdownAndDrain();
-        if (rt.worker) |t| t.join();
-        rt.gate.waitDrained(io);
-        _ = table.retire(h);
-        rt.destroyAfterDrain();
-    }
-};
+const EngineHandles = qe_abi.EngineHandles(Qwen4EngineRuntime, &g_model_slot, io);
 
 fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
     return vtable_mod.vtable.probe.?(model_dir, config_json, out);
@@ -3536,7 +3467,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
 fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
     const rt = Qwen4EngineRuntime.open(o, info, out) orelse return null;
     return EngineHandles.register(rt) catch {
-        rt.close();
+        EngineHandles.closeUnregistered(rt);
         out.* = Verdict.refuse(.failed, "out of memory");
         return null;
     };
@@ -3544,6 +3475,13 @@ fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
+}
+
+/// The model of an open engine, for a test that reads its state in an event of a running request.
+pub fn modelForTest(e: *anyopaque) ?*anyopaque {
+    const rt = EngineHandles.acquireLive(e) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    return rt.model_handle;
 }
 
 /// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
@@ -3560,9 +3498,7 @@ fn cSubmit(e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) V
 }
 
 fn cCancel(e: *anyopaque, id: u64) callconv(.c) void {
-    const rt = EngineHandles.acquireLive(e) orelse return;
-    defer EngineHandles.releaseLive(rt);
-    rt.cancel(id);
+    EngineHandles.cancel(e, id);
 }
 
 fn cStatus(e: *anyopaque, out: *Status) callconv(.c) void {
@@ -3592,6 +3528,19 @@ fn cReportJson(e: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callcon
     return 0;
 }
 
+/// Frees the copy of the last conversation (#80). While a request runs it frees nothing and returns 0,
+/// because that request may use the copy. 0 can also mean that there was nothing to free. So after a 0, a host
+/// that needs the memory asks again when `status` shows no running request.
+fn cTrim(e: *anyopaque, _: u64) callconv(.c) u64 {
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    // The worker takes a request only under this lock.
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    if (rt.running_req != null) return 0;
+    return vtable_mod.trimLastTurn(rt.model_handle);
+}
+
 pub fn makeQwen4EngineTable() Engine {
     return .{
         .size = @sizeOf(Engine),
@@ -3606,7 +3555,7 @@ pub fn makeQwen4EngineTable() Engine {
         .status = cStatus,
         .memory = cMemory,
         .report_json = cReportJson,
-        .trim = null,
+        .trim = cTrim,
         .media_rows = null,
         .embed = null,
         .decide = null,
@@ -3967,6 +3916,10 @@ test "engine_entry: sampleNextToken enforces top_k, min_p, top_p, and NaN safety
     var flat_logits: [2048]f32 = undefined;
     for (&flat_logits) |*v| v.* = -0.2 + gen.random().float(f32) * 0.4;
 
+    // Every token of the flat row is a candidate, and the buffer still has at most one entry for each token (#176).
+    _ = Qwen4EngineRuntime.sampleNextTokenSliceWithScratch(std.testing.allocator, &scratch, &flat_logits, .{ .temperature = 1.0, .top_p = 0.99 }, &rng);
+    try std.testing.expectEqual(flat_logits.len, scratch.cands.capacity);
+
     const bruteForce = struct {
         fn sample(alloc: std.mem.Allocator, raw: []const f32, s: Sampling, r: *std.Random.DefaultPrng) !u32 {
             var max_v: f32 = -std.math.inf(f32);
@@ -4241,9 +4194,7 @@ test "engine_entry: [review-fix] cancel and close signal a running request poppe
 
     // Close cancellation path must cancel BOTH running and queued requests.
     running_req.cancelled.store(false, .release);
-    rt.mu.lockUncancelable(io);
-    rt.cancelAllLocked();
-    rt.mu.unlock(io);
+    rt.refuseNewWork();
     try testing.expect(running_req.cancelled.load(.acquire));
     try testing.expect(queued_req.cancelled.load(.acquire));
 }
@@ -4688,6 +4639,13 @@ test "engine_entry: a queued request holds every end token, its own and the mode
     try testing.expectEqual(@as(usize, 71), req.end_tokens.len);
     for (own ++ model_eos) |t| try testing.expect(rt.shouldStopBeforeEmit(req, t));
     try testing.expect(!rt.shouldStopBeforeEmit(req, 5));
+
+    const long: [MAX_REQUEST_EOS + 1]u32 = @splat(7);
+    const at_limit = rt.submit(2, &.{ .prompt = Span(u32).of(&prompt), .eos = Span(u32).of(long[0..MAX_REQUEST_EOS]), .max_tokens = 2 }, .{ .ctx = @ptrCast(&dummy), .event = Dummy.onEvent });
+    try testing.expect(at_limit.isOk());
+    const above = rt.submit(3, &.{ .prompt = Span(u32).of(&prompt), .eos = Span(u32).of(&long), .max_tokens = 2 }, .{ .ctx = @ptrCast(&dummy), .event = Dummy.onEvent });
+    try testing.expectEqual(Verdict.Code.too_large, above.code);
+    try testing.expectEqual(@as(usize, 2), rt.queue.items.len);
 }
 
 test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, and immediate queued cancel" {
@@ -4765,12 +4723,10 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     try testing.expect(v_after.isOk());
     try testing.expectEqual(@as(usize, 16), rt.queue.items.len);
 
-    // 3. Draining queued requests on close emits .finished(.cancelled) for every waiting item.
-    rt.mu.lockUncancelable(io);
-    rt.closing = true;
-    var drained = rt.drainQueuedLocked();
-    rt.mu.unlock(io);
-    rt.finishDrainedCancelled(&drained);
+    // 3. After a close has begun, the worker sends .finished(.cancelled) for every waiting item and ends.
+    rt.refuseNewWork();
+    try testing.expectEqual(@as(u32, 1), rec.finished);
+    rt.workerMain();
     try testing.expectEqual(@as(usize, 0), rt.queue.items.len);
     try testing.expectEqual(@as(u32, 17), rec.finished);
     try testing.expectEqual(Reason.cancelled, rec.last_reason);

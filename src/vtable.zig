@@ -28,6 +28,8 @@ const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const turn_state = @import("turn_state.zig");
+const TurnSnapshot = @import("quickcache").TurnSnapshot;
 
 pub const model_abi_version = model_vtable.model_abi_version;
 pub const qwen4_version = "0.1.0";
@@ -134,6 +136,66 @@ const Handle = struct {
     rdna_gpu: ?rdna_exec.RdnaExecutor = null,
     mem_snap: AtomicTriple = .{},
     metrics_snap: AtomicQuad = .{},
+    /// The last conversation, for its next turn (#80). Only used with `gpu`.
+    turn: TurnSnapshot,
+    /// The copy that a prompt step of a running request will make.
+    pending_capture: ?PendingCapture = null,
+
+    const PendingCapture = struct { slot: u32, handle: u64 };
+
+    fn reusesTurns(self: *const Handle) bool {
+        return self.gpu != null and self.engine.prompt_reuse;
+    }
+
+    /// Gives the kept slot to a prompt that continues its conversation. Returns the slot and the
+    /// number of tokens to skip.
+    fn resumeTurn(self: *Handle, req_id: u64, prompt: []const u32, hint: *const CacheHint) ?struct { u32, u32 } {
+        const g = if (self.gpu) |*g| g else return null;
+        if (hint.cold) {
+            self.turn.invalidate();
+            return null;
+        }
+        if (prompt.len <= self.turn.tokens.items.len + turn_state.MIN_NEW_ROWS) return null;
+        const hit = self.turn.take(prompt, hint.key) orelse return null;
+        const pos = hit.point.token_pos;
+        const restored = g.restoreTurn(hit.slot, hit.point.recurrent_handle) catch |err| blk: {
+            std.log.warn("qwen4: the last conversation cannot be reused: {s}", .{@errorName(err)});
+            break :blk 0;
+        };
+        if (restored == pos) {
+            if (self.engine.allocSlotAt(req_id, hit.slot, pos)) return .{ hit.slot, pos } else |_| {}
+        }
+        // The slot is still free here, and the miss path resets it.
+        self.turn.invalidate();
+        return null;
+    }
+
+    /// Plans the copy for the next turn. A request without it still runs.
+    fn planCapture(self: *Handle, slot: u32, cached: u32, prompt: []const u32, hint: *const CacheHint) void {
+        if (!self.reusesTurns() or !hint.keep) return;
+        const prompt_len = std.math.cast(u32, prompt.len) orelse return;
+        const g = if (self.gpu) |*g| g else return;
+        // Without a later place, the copy that this turn started from stays.
+        const at = g.turnCopyPoint(cached, prompt_len, TurnSnapshot.capturePoint(prompt_len, hint.history_len)) orelse return;
+        self.beginCapture(g, slot, at, prompt, hint.key) catch |err| {
+            std.log.warn("qwen4: no copy for the next turn: {s}", .{@errorName(err)});
+            self.turn.invalidate();
+        };
+    }
+
+    fn beginCapture(self: *Handle, g: *metal_exec.MetalExecutor, slot: u32, at: u32, prompt: []const u32, key: u64) !void {
+        const handle = try self.turn.beginCapture(slot, key, prompt[0..at]);
+        try g.planTurn(slot, at, @intCast(prompt.len), handle);
+        self.pending_capture = .{ .slot = slot, .handle = handle };
+    }
+
+    /// After a prompt step of `slot`: whether it made the copy.
+    fn noteCapture(self: *Handle, slot: u32) void {
+        const p = self.pending_capture orelse return;
+        if (p.slot != slot or !self.gpu.?.turnCopied(p.handle)) return;
+        self.pending_capture = null;
+        self.turn.finishCapture(p.handle) catch self.turn.evict(slot);
+    }
 
     /// The PLE mode in use, or the option if no executor holds the weights.
     fn pleModeName(self: *const Handle) []const u8 {
@@ -148,8 +210,9 @@ const Handle = struct {
     }
 
     fn publishSnapshots(self: *Handle) void {
-        // All memory is reserved at open, so it does not change with the number of requests. No executor keeps a turn yet.
-        const mem: memory_plan.Stats = if (self.memoryPlan()) |plan| plan.stats(true) else .{ .active = 0, .cache = 0, .peak = 0 };
+        // All memory is reserved at open. Only the kept turn can go, by `trim`, and come back with the next copy.
+        const turn_held = if (self.gpu) |*g| g.turn != null else false;
+        const mem: memory_plan.Stats = if (self.memoryPlan()) |plan| plan.stats(turn_held) else .{ .active = 0, .cache = 0, .peak = 0 };
         self.mem_snap.publish(mem.active, mem.cache, mem.peak);
         var active_slots: u64 = 0;
         for (self.engine.slots) |sl| {
@@ -199,6 +262,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
+        error.InvalidPromptReuseValue => withDetail(.unsupported, "invalid options_json value for 'prompt_reuse'", detail),
         error.InvalidPrefillPrecisionValue => withDetail(.unsupported, "invalid options_json value for 'prefill_precision'", detail),
         error.InvalidKvCacheValue => withDetail(.unsupported, "invalid options_json value for 'kv_cache'", detail),
         error.InvalidDecodePrecisionValue => withDetail(.unsupported, "invalid options_json value for 'decode_precision'", detail),
@@ -216,8 +280,13 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.UnsupportedRouteWeightDtype => withDetail(.unsupported, "qwen4 checkpoint weight dtype does not match route/config.json quant section", detail),
-        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be \"hint4l-g16\" or \"hint8\"", detail),
+        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be " ++ config_mod.EXPERT_FORMATS, detail),
+        error.InvalidTrunkFormat => withDetail(.unsupported, "config.json: hint4l_quant.trunk_format must be " ++ config_mod.TRUNK_FORMATS, detail),
+        error.InvalidHintV2Record => withDetail(.unsupported, "config.json: hint_v2 is missing or contradicts hint4l_quant", detail),
+        error.InvalidHint4v2Table => withDetail(.unsupported, "config.json: unsupported or mismatched hint4_v2.table", detail),
+        error.InvalidPleNgramQuant => withDetail(.unsupported, "config.json: unsupported or mismatched ple_ngram_quant", detail),
         error.ExpertFormatMismatch => withDetail(.unsupported, "config.json: expert_format contradicts loaded expert tensors", detail),
+        error.InvalidLayerGeometry => withDetail(.unsupported, "the model sizes are not supported on this qwen4 route", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
@@ -233,8 +302,11 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
         error.ConfigReadFailed => withDetail(.failed, "config.json or generation_config.json exists but cannot be read", detail),
-        error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name", detail),
+        error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name and ple_ngram_table.repo must be owner/repo", detail),
+        error.InvalidPleTableSha256 => withDetail(.unsupported, "config.json: ple_ngram_table.sha256 must be a 64-char hex SHA-256 digest", detail),
+        error.PleTableDigestMismatch => withDetail(.unsupported, "PLE table manifest ple_ngram_table.json is missing or its SHA-256 disagrees with config.json", detail),
         error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
+        error.WeightFileChanged => withDetail(.failed, "a weight file changed while the model was loading; the log names it", detail),
         error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
         error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
@@ -266,7 +338,6 @@ fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         }
     }.make;
     return switch (err) {
-        error.InvalidLayerGeometry => withDetail(.unsupported, "qwen4 rdna_gguf model geometry is unsupported", detail),
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions do not match config (Engram PLE tables unsupported on rdna_gguf)", detail),
         error.BatchTooLarge => withDetail(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8", detail),
@@ -304,6 +375,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     };
     defer opts.deinit(alloc);
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
+        refusal.setFmt("{s}", .{route_mod.mismatchReason(opts.route, cfg.pack_format)});
         return verdictFromOpenError(err, &refusal);
     };
     var prec_diag: [256]u8 = @splat(0);
@@ -324,6 +396,8 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
     if (active == .rdna_gguf) {
         _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            refusal.setFmt("{s}", .{routes_mod.rdna.unsupportedValue(cfg, &why)});
             return verdictFromRdnaError(err, &refusal);
         };
         _ = rdna_exec.validateConcurrency(conc) catch |err| {
@@ -369,6 +443,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             ctx_win,
             opts.prefill_chunk,
             opts.effectivePrefillRouter(),
+            opts.prompt_reuse,
             conc,
             0,
             auto_limit.bytes,
@@ -586,6 +661,7 @@ fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?me
         .allocator = alloc,
         .engine = eng,
         .gpu = gpu_opt,
+        .turn = .init(alloc),
     };
 }
 
@@ -676,6 +752,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 e.context_window,
                 e.prefill_chunk_requested,
                 e.prefill_router,
+                e.prompt_reuse,
                 @intCast(e.slots.len),
                 self.o.memory_budget,
                 ple_mut,
@@ -768,6 +845,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             },
         };
     }
+    // `staging` is host memory and not part of `load_bytes`.
+    if (handle.memoryPlan()) |plan| std.debug.print("qwen4[memory]: load_bytes={d} {f}\n", .{ plan.loadBytes(), plan.* });
 
     var router_buf: [96]u8 = undefined;
     const router_tag = route_mod.formatRouterStartup(
@@ -781,12 +860,15 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         @as(f64, @floatFromInt(g.pleCacheBytes())) / (1024.0 * 1024.0)
     else
         0;
+    const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
     const prefix = std.fmt.bufPrint(
         startup_buf[0..max_startup_len],
-        "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
+        "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
+            if (has_hint_experts) " experts=" else "",
+            if (has_hint_experts) handle.engine.cfg.hint8.expert_format.jsonName() else "",
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
             handle.engine.prefill_chunk,
@@ -937,7 +1019,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .prefill_chunk_size = handle.engine.prefill_chunk,
         .max_draft_tokens = exportedMaxDraftTokens(if (handle.gpu) |*g| g.maxDraftTokens() else 0),
         .embedding_dims = handle.engine.cfg.hidden_size,
-        .has_prefix_cache = 0,
+        .has_prefix_cache = if (handle.reusesTurns()) 1 else 0,
         .owns_tokenizer = 0,
         .owns_template = 0,
     };
@@ -953,6 +1035,7 @@ fn cClose(model: *anyopaque) callconv(.c) void {
     const alloc = h.allocator;
     if (h.rdna_gpu) |*r| r.deinit();
     if (h.gpu) |*g| g.deinit();
+    h.turn.deinit();
     h.engine.close();
     alloc.destroy(h);
 }
@@ -965,15 +1048,25 @@ fn slotFromSeq(seq: u64) ?u32 {
 fn cAllocSlot(
     model: *anyopaque,
     req_id: u64,
-    _: Span(u32),
-    _: *const CacheHint,
+    prompt_span: Span(u32),
+    hint: *const CacheHint,
     out_slot: *u64,
     out_cached: *u32,
 ) callconv(.c) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const slot = h.engine.allocSlot(req_id) catch {
+    const prompt = prompt_span.slice();
+    if (h.resumeTurn(req_id, prompt, hint)) |hit| {
+        const slot, const cached = hit;
+        h.planCapture(slot, cached, prompt, hint);
+        h.publishSnapshots();
+        out_slot.* = slot;
+        out_cached.* = cached;
+        return Verdict.ok;
+    }
+    const slot = h.engine.allocSlotAvoiding(req_id, h.turn.keptSlot()) catch {
         return Verdict.refuse(.busy, "no free qwen4 slots");
     };
+    h.turn.evict(slot);
     if (h.rdna_gpu) |*r| {
         r.resetSlot(slot) catch |err| {
             h.engine.freeSlot(slot) catch {};
@@ -982,18 +1075,33 @@ fn cAllocSlot(
         };
     }
     if (h.gpu) |*g| g.resetSlotState(slot);
+    h.planCapture(slot, 0, prompt, hint);
     h.publishSnapshots();
     out_slot.* = slot;
     out_cached.* = 0;
     return Verdict.ok;
 }
 
-fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
+fn cFreeSlot(model: *anyopaque, seq: u64, keep: u32, _: u64) callconv(.c) void {
     const slot = slotFromSeq(seq) orelse return;
     const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) return;
+    if (h.pending_capture) |p| {
+        if (p.slot == slot) h.pending_capture = null;
+    }
+    const may_keep = keep != 0 and h.engine.slots[slot].usable;
+    if (h.gpu) |*g| {
+        // Steps that are still pending write to the slot, so they end first. What they wrote lies after the
+        // copy, so the turn can still be kept.
+        g.discardPendingPlainGreedyForSlot(slot);
+        g.completeTurn(slot, may_keep);
+    }
+    // A kept slot is reset too, here and not before the first token of the next request. The engine calls this
+    // after the finish event. The reset leaves the KV caches and the pooled keys, and `restoreTurn` brings
+    // back the rest.
+    _ = h.turn.release(slot, may_keep);
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| {
-        g.discardPendingPlainGreedyForSlot(slot);
         if (slot < h.engine.slots.len and !h.engine.slots[slot].usable) {
             g.resetSlotStateForce(slot);
         } else {
@@ -1039,6 +1147,11 @@ fn cRewindSlot(model: *anyopaque, seq: u64, new_len: u32) callconv(.c) Verdict {
                 };
             }
             if (h.gpu) |*g| g.resetSlotStateForce(slot);
+            // The KV cache of the kept turn is overwritten from here.
+            h.turn.evict(slot);
+            if (h.pending_capture) |p| {
+                if (p.slot == slot) h.pending_capture = null;
+            }
             h.engine.finishFullReset(slot) catch |err| return verdictFromSlotError(err);
             h.publishSnapshots();
             return Verdict.ok;
@@ -1158,8 +1271,30 @@ pub fn prefillSliceAt(
     if (is_last_chunk) {
         out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     }
+    h.noteCapture(slot);
     h.publishSnapshots();
     return Verdict.ok;
+}
+
+/// Frees the copy of the last conversation. Returns its bytes. No request may run.
+pub fn trimLastTurn(model: *anyopaque) u64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*g| g else return 0;
+    const freed = g.trimTurnState() + h.turn.trim();
+    h.publishSnapshots();
+    return freed;
+}
+
+pub fn executorForTest(model: *anyopaque) *metal_exec.MetalExecutor {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return &h.gpu.?;
+}
+
+/// `QsModelVtable.trim`. The worker calls it, and a slot in use may need the copy, so then it frees nothing.
+fn cTrimModel(model: *anyopaque, _: u64) callconv(.c) u64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    for (h.engine.slots) |sl| if (sl.in_use) return 0;
+    return trimLastTurn(model);
 }
 
 pub const PrefillAllLogitsExecFn = *const fn (
@@ -1699,6 +1834,14 @@ pub fn setSlotDFlash2TapEnabled(model: *anyopaque, slot: u32, enabled: bool) voi
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| g.setSlotDFlash2TapEnabled(slot, enabled);
     if (h.rdna_gpu) |*r| r.setSlotDFlash2TapEnabled(slot, enabled);
+}
+
+/// How many rows of the end of the prompt of `slot` DFlash2 must see (`0` when DFlash2 is not loaded).
+pub fn dflash2KeepRows(model: *anyopaque, slot: u32) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.dflash2KeepRows(slot);
+    if (h.rdna_gpu) |*r| return r.dflash2SlidingWindow();
+    return 0;
 }
 
 /// Returns DFlash2's sliding window length (`0` when DFlash2 is not loaded).
@@ -2397,20 +2540,26 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
     var tmp: [1024]u8 = undefined;
     const ple_st = if (h.gpu) |*g| g.pleCacheStats() else ple_storage.PleCacheStats{};
     const s = switch (what) {
-        .props => std.fmt.bufPrint(
-            &tmp,
-            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"ple_mode\":\"{s}\",\"ple_cache_bytes\":{d},\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
-            .{
-                qwen4_version,
-                @tagName(h.engine.active_route),
-                @tagName(h.engine.cfg.pack_format),
-                h.pleModeName(),
-                ple_st.allocated_bytes,
-                h.engine.cfg.num_hidden_layers,
-                h.engine.context_window,
-                h.gpu != null or h.rdna_gpu != null,
-            },
-        ) catch "",
+        .props => blk_p: {
+            const has_hint_experts = h.engine.cfg.pack_format == .hint8 and h.engine.cfg.hint8.expert_format != .unspecified;
+            break :blk_p std.fmt.bufPrint(
+                &tmp,
+                "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\"{s}{s}{s},\"ple_mode\":\"{s}\",\"ple_cache_bytes\":{d},\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
+                .{
+                    qwen4_version,
+                    @tagName(h.engine.active_route),
+                    @tagName(h.engine.cfg.pack_format),
+                    if (has_hint_experts) ",\"experts\":\"" else "",
+                    if (has_hint_experts) h.engine.cfg.hint8.expert_format.jsonName() else "",
+                    if (has_hint_experts) "\"" else "",
+                    h.pleModeName(),
+                    ple_st.allocated_bytes,
+                    h.engine.cfg.num_hidden_layers,
+                    h.engine.context_window,
+                    h.gpu != null or h.rdna_gpu != null,
+                },
+            ) catch "";
+        },
         .metrics => blk_m: {
             const snap = h.metrics_snap.read();
             break :blk_m std.fmt.bufPrint(
@@ -2453,6 +2602,7 @@ pub const vtable: QsModelVtable = .{
     .draft_step = cDraftStep,
     .verify_step = cVerifyStep,
     .memory_stats = cMemoryStats,
+    .trim = cTrimModel,
     .report_json = cReportJson,
 };
 
@@ -2784,6 +2934,19 @@ test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, and load_bytes refuse
     const lv = vt.load_bytes.?(&open_args, &out_bytes);
     try testing.expectEqual(Verdict.Code.failed, lv.code);
     try testing.expect(std.mem.indexOf(u8, lv.whySlice(), "no weights") != null);
+
+    // An unserved value is refused by name, at open and by load_bytes (#312).
+    const four_kv_heads = try std.mem.replaceOwned(u8, testing.allocator, rdna_cfg_json, "\"num_key_value_heads\":2", "\"num_key_value_heads\":4");
+    defer testing.allocator.free(four_kv_heads);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = four_kv_heads });
+    const why = "num_key_value_heads is 4, this engine serves 2";
+    const lv_sizes = vt.load_bytes.?(&open_args, &out_bytes);
+    try testing.expectEqual(Verdict.Code.unsupported, lv_sizes.code);
+    try testing.expectEqualStrings(why, lv_sizes.whySlice());
+    try testing.expect(vt.open.?(&open_args, &info, &verdict) == null);
+    try testing.expectEqual(Verdict.Code.unsupported, verdict.code);
+    try testing.expectEqualStrings(why, verdict.whySlice());
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = rdna_cfg_json });
 
     // 3. Adding a truncated .gguf shard causes cLoadBytes to inspect GGUF weights and refuse fail-closed (#69 P0-3/P0-6).
     try tmp.dir.writeFile(io, .{ .sub_path = "broken.gguf", .data = "GGUF\x03\x00\x00\x00" });

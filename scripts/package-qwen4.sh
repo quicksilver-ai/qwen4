@@ -108,11 +108,11 @@ lib_basename="$(basename "$lib_rel")"
 expected_id="@rpath/${lib_basename}"
 
 # The files of the archive, besides the library: copies from this repository, and the notices of the
-# linked packages, which the build installs into share/qwen4. qsrv reads recipes/ of an installed
-# package, and starts without any recipe if the folder is missing.
+# linked packages, which the build installs into share/qwen4. qsrv reads recipes/ and
+# chat_template.jinja of an installed package by their names, and starts without them if they are missing.
 [[ -f recipes/metal/default.yaml ]] || { echo "package-qwen4: no recipes in recipes/metal" >&2; exit 1; }
 shopt -s nullglob
-repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt "$manifest_path" recipes/*/*.yaml recipes/*/*.yml)
+repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt "$manifest_path" chat_template.jinja recipes/*/*.yaml recipes/*/*.yml)
 shopt -u nullglob
 linked_files=(LICENSE-MIT THIRD-PARTY-TURBONAX-NOTICE.txt)
 archive_files="$(printf '%s\n' "${repo_files[@]}" "${linked_files[@]}" "$lib_rel" | LC_ALL=C sort)"

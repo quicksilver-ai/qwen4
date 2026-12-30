@@ -1111,7 +1111,6 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
                 try exec.scratch_arena.reset();
                 const cm_host: qwen4.drafter_mtp.MtpHostScratch = .{
                     .tok_ids = try exec.scratch_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
-                    .qsa_offs = try exec.scratch_arena.allocTensor(&.{4}, .int32),
                 };
                 var preview_ms = st0.*;
                 preview_ms.head_seq_offset = st0.head_seq_offset + k_commit;
@@ -1182,7 +1181,6 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
                 try exec.scratch_arena.reset();
                 const cm_host: qwen4.drafter_mtp.MtpHostScratch = .{
                     .tok_ids = try exec.scratch_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
-                    .qsa_offs = try exec.scratch_arena.allocTensor(&.{4}, .int32),
                 };
                 var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec.scratch_arena);
                 var cb = try exec.ctx.beginCommandBuffer(false);

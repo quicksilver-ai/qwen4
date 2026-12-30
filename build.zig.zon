@@ -7,6 +7,7 @@
         "build.zig",
         "build.zig.zon",
         "quickpack.yaml",
+        "chat_template.jinja",
         "docs",
         "groups",
         "recipes",
@@ -16,17 +17,19 @@
         "LICENSE",
         "NOTICE",
         "THIRD-PARTY-MLX.txt",
+        // The host tests embed it.
+        "README.md",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: main b2d487b9, batches 45 to 56.
+        // One quicksilver for this package and turbonax: main 0c16a248 (batch 77).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/b2d487b9ab6b856be4d64ecba57e14f450575339.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM77FHQMs0Zw7ZYxdona3R9mVlmy_G8UqDNriLKxi",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
         },
-        // turbonax branch feat/stock-rounding on batch 26 (quicksilver pin b2d487b9): the rounding of the stock model.
+        // turbonax branch feat/stock-rounding on batch 37 (cdd1a340): the rounding of the stock model.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/ff598ee5f55d4471702b2321b5d0b0f6ed4b717e.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxAs0qgG0RyBwYbdeFwjkXyFjT9r68ZNbGWMu5AKX",
+            .url = "https://github.com/davidtai/turbonax/archive/8d5d0a7467df3ab1bfe8275749b018074ecf0d77.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxOqYcgIN1kcbKO74C8fgV95D-F0Scnjx0sHhzdP9",
         },
     },
 }

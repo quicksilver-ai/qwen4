@@ -55,8 +55,8 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-qwen4.XXXXXX")"
 trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
-# The archive holds exactly the files that the script lists, and every file below recipes/ of the
-# source tree, unchanged. The second check does not use the list, so a gap in the list is found.
+# The archive holds exactly the files that the script lists, and every file below recipes/ and the
+# chat template of the source tree, unchanged. The second check does not use the list, so a gap in the list is found.
 check_layout() {
   local repo="$1" archive="$2" listed
   listed="$(bash "$repo/scripts/package-qwen4.sh" --list-files)"
@@ -71,6 +71,8 @@ with tarfile.open(archive, "r:gz") as tf:
     packed = {n: tf.extractfile(n).read() for n in names if n.startswith("recipes/")}
     assert "recipes/metal/default.yaml" in source
     assert packed == source, f"packed recipes {sorted(packed)}, source tree {sorted(source)}"
+    assert "chat_template.jinja" in names, "the archive has no chat_template.jinja"
+    assert tf.extractfile("chat_template.jinja").read() == (repo / "chat_template.jinja").read_bytes()
 PY
 }
 
@@ -138,6 +140,7 @@ cp "$ROOT/quickpack.yaml" "$SANDBOX/quickpack.yaml"
 cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
 cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
 cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
+cp "$ROOT/chat_template.jinja" "$SANDBOX/chat_template.jinja"
 cp -R "$ROOT/recipes" "$SANDBOX/recipes"
 # quickserve also loads recipes that end in .yml.
 cp "$ROOT/recipes/metal/default.yaml" "$SANDBOX/recipes/metal/other.yml"

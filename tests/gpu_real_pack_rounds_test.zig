@@ -6,6 +6,7 @@
 //! - `QWEN4_REAL_PROMPTS`: one or more files, separated by commas. Each holds one prompt as token ids, separated by
 //!   spaces, line ends or commas.
 //! - `QWEN4_REAL_TOKENS`: tokens per answer, 1024 by default.
+//! - `QWEN4_REAL_DRAFTER`: `none` if the pack must open without a drafter; both tests then repeat plain decode.
 //!
 //! The output holds positions and counts only, no text and no token ids.
 
@@ -24,6 +25,7 @@ const Setup = struct {
     prompts: [][]u32,
     n_tokens: u32,
     context: u32,
+    drafter: bool,
 
     fn env(name: [*:0]const u8) ?[]const u8 {
         const s = std.mem.trim(u8, std.mem.span(std.c.getenv(name) orelse return null), " \t\r\n");
@@ -45,6 +47,8 @@ const Setup = struct {
         const a = arena.allocator();
         const n_tokens = try std.fmt.parseInt(u32, env("QWEN4_REAL_TOKENS") orelse "1024", 10);
         if (n_tokens < 16) return error.TooFewTokens;
+        const drafter = env("QWEN4_REAL_DRAFTER");
+        if (drafter != null and !std.mem.eql(u8, drafter.?, "none")) return error.UnknownDrafter;
 
         var prompts: std.ArrayList([]u32) = .empty;
         var longest: usize = 0;
@@ -66,6 +70,7 @@ const Setup = struct {
             .prompts = prompts.items,
             .n_tokens = n_tokens,
             .context = @intCast(longest + n_tokens + 64),
+            .drafter = drafter == null,
         };
     }
 
@@ -176,7 +181,7 @@ test "real pack: greedy answers with drafts are the answers without" {
         return error.OpenFailed;
     };
     defer eng.close.?(eh);
-    try std.testing.expect(info.caps.drafts);
+    try std.testing.expectEqual(s.drafter, info.caps.drafts);
 
     const a = s.arena.allocator();
     var wrong: usize = 0;
@@ -202,7 +207,7 @@ test "real pack: greedy answers with drafts are the answers without" {
         }
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
-    try std.testing.expect(drafts > 0); // the engine may choose plain decode, but not for every prompt
+    try std.testing.expectEqual(s.drafter, drafts > 0); // the engine may choose plain decode, but not for every prompt
 }
 
 /// The best token of a row, the lowest id on a tie, and its lead over the second one.
@@ -445,6 +450,14 @@ fn chainRounds(m: *Model, prompt_len: usize, p: *const Plain, c: *Counts) !void 
     }
 }
 
+fn plainSteps(m: *Model, p: *const Plain, c: *Counts) !void {
+    for (0..p.rows.len) |at| {
+        const row = try m.step(p.toks[at]);
+        c.check(p, at, row, Best.of(row).tok);
+        c.plain_steps += 1;
+    }
+}
+
 const vt_max_rows = 8;
 
 /// The drafts that a round at `pos` may hold when `left` more rows are wanted.
@@ -462,7 +475,8 @@ test "real pack: every checked row has the bits of plain decode" {
         return error.OpenFailed;
     };
     defer vt.vtable.close.?(h);
-    const kind = vt.activeDrafterKind(h) orelse return error.PackHasNoDrafter;
+    const kind = vt.activeDrafterKind(h);
+    try std.testing.expectEqual(s.drafter, kind != null);
     var m: Model = .{ .h = h, .chunk = @max(info.prefill_chunk_size, 1) };
 
     const a = s.arena.allocator();
@@ -488,15 +502,17 @@ test "real pack: every checked row has the bits of plain decode" {
         var c: Counts = .{};
         const ahead = vt.mtpLazyStats(h);
         {
-            const first = try m.begin(prompt, true);
+            const first = try m.begin(prompt, s.drafter);
             defer m.finish();
             try std.testing.expectEqual(p.toks[0], first);
-            if (vt.usesDFlash2SelectorTree(h)) {
+            if (!s.drafter) {
+                try plainSteps(&m, &p, &c);
+            } else if (vt.usesDFlash2SelectorTree(h)) {
                 try treeRounds(&m, prompt.len, &p, &c);
             } else try chainRounds(&m, prompt.len, &p, &c);
         }
         std.debug.print("[real pack] rows: {s}, prompt {d} of {d} tokens: {d} rounds ({d} branched), {d} plain steps, {d} of {d} drafts accepted; {d} rows compared, {d} of them by the best token only: {d} with other bits, {d} with another best token\n", .{
-            @tagName(kind), pi, prompt.len, c.rounds, c.branched, c.plain_steps, c.accepted, c.drafted, c.rows, c.best_only, c.wrong_rows, c.wrong_best,
+            if (kind) |k| @tagName(k) else "no drafter", pi, prompt.len, c.rounds, c.branched, c.plain_steps, c.accepted, c.drafted, c.rows, c.best_only, c.wrong_rows, c.wrong_best,
         });
         if (vt.usesDFlash2SelectorTree(h)) {
             std.debug.print("[real pack] rows: prompt {d}: {d} single-wait and {d} full-row rounds; full rows checked the state after {d} runs of single-wait rounds\n", .{ pi, c.single_wait, c.rounds - c.single_wait, c.runs_proven });
@@ -510,5 +526,5 @@ test "real pack: every checked row has the bits of plain decode" {
         wrong += c.wrong_rows + c.wrong_best;
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
-    try std.testing.expect(accepted > 0); // a real drafter hits; without hits the commits of drafts are not tested
+    try std.testing.expectEqual(s.drafter, accepted > 0); // a real drafter hits; without hits the commits of drafts are not tested
 }

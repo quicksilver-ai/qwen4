@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `qwen4_model` — Qwen4-only composable Metal 4.0 KGDAG kernel group (12 graphs).
+//! `qwen4_model` — Qwen4-only composable Metal 4.0 KGDAG kernel group.
 //!
-//! Consumes single-owner HINT4 LUTs from `davidtai/turbonax` and compiles all 12 Qwen4-specific
+//! Consumes single-owner HINT4 LUTs from `davidtai/turbonax` and compiles all Qwen4-specific
 //! model kernels via `quickgroup_fusion` (zero MLX, zero vendored TurboNAX code).
 
 const std = @import("std");
@@ -13,8 +13,8 @@ pub const dispatch = @import("dispatch.zig");
 pub const kernel_hook = @import("kernel_hook.zig");
 pub const fusion_generated = @import("qwen4_fusion_generated");
 
-test "qwen4_model: all 54 composable graphs validate comptime and emit Metal 4.0 MSL" {
-    try std.testing.expectEqual(@as(usize, 54), graphs.GRAPHS.len);
+test "qwen4_model: all 59 composable graphs validate comptime and emit Metal 4.0 MSL" {
+    try std.testing.expectEqual(@as(usize, 59), graphs.GRAPHS.len);
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         const is_single_buf = std.mem.eql(u8, entry.graph.single.map.id, "qwen4_rope_inv_freq_f32") or
@@ -27,10 +27,12 @@ test "qwen4_model: all 54 composable graphs validate comptime and emit Metal 4.0
         fusion_generated.qwen4_ple_gather_host_hint4l_metal_msl,
         fusion_generated.qwen4_ple_gather_host_hint4xl_metal_msl,
         fusion_generated.qwen4_ple_gather_host_q4_g32_metal_msl,
+        fusion_generated.qwen4_ple_gather_host_hint4v2_s16d16_metal_msl,
         fusion_generated.qwen4_ple_gather_dev_bf16_metal_msl,
         fusion_generated.qwen4_ple_gather_dev_hint4l_metal_msl,
         fusion_generated.qwen4_ple_gather_dev_hint4xl_metal_msl,
         fusion_generated.qwen4_ple_gather_dev_q4_g32_metal_msl,
+        fusion_generated.qwen4_ple_gather_dev_hint4v2_s16d16_metal_msl,
         fusion_generated.qwen4_ple_gate_sig_bf16_metal_msl,
         fusion_generated.qwen4_ple_tree_conv_add_bf16_metal_msl,
         fusion_generated.qwen4_dflash2_dyn_conv_stage0_metal_msl,
@@ -61,6 +63,9 @@ test "qwen4_model: all 54 composable graphs validate comptime and emit Metal 4.0
         fusion_generated.qwen4_topk_finite_f32_stage1_k1_metal_msl,
         fusion_generated.qwen4_topk_finite_f32_stage2_metal_msl,
         fusion_generated.qwen4_topk_finite_f32_stage2_k1_metal_msl,
+        fusion_generated.qwen4_argmax_finite_bf16_stage1_metal_msl,
+        fusion_generated.qwen4_topk_finite_bf16_stage1_metal_msl,
+        fusion_generated.qwen4_topk_finite_bf16_stage1_k1_metal_msl,
         fusion_generated.qwen4_hint8_moe_decode_s1_metal_msl,
         fusion_generated.qwen4_hint8_moe_decode_s2_wsum_shared_metal_msl,
         fusion_generated.qwen4_row_gather_bf16_metal_msl,

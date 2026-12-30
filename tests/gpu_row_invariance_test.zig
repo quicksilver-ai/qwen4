@@ -445,18 +445,11 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
 
     const vocab: usize = 512;
     const ctx_win: u32 = 256;
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(vocab),
-        .hidden_size = 2048,
         .num_hidden_layers = 4, // L0=GDN, L1=GDN, L2=GDN+PLE, L3=Full-Attn+QSA
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = ctx_win,
         .full_attention_interval = 4,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 2,
         .ple_conv_kernel = 4,
@@ -468,23 +461,13 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
             .split_parts = 1,
             .seed = 10007,
         },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
-        .qsa = .{
-            .n_heads = 4,
-            .head_dim = 128,
-            .budget = 2048,
-            .compress_ratio = 4,
-        },
         .hint8 = .{
             .is_hint4l_experts = true,
             .block_size = 256,
             .hadamard = 256,
         },
-    };
+    });
 
     var w_arena = try ctx.createArena(768 * 1024 * 1024);
     defer w_arena.deinit();
@@ -890,7 +873,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         .tree_verify,
         tree.tokens[0..tree.len],
         &slot,
-        true,
+        .f32_host,
         &tel,
     );
     _ = try step.commitAndWait();

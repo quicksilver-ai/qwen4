@@ -23,127 +23,16 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 const turbonax_qsa = @import("turbonax_qsa");
-const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
+const oq4e_synth_pack = @import("oq4e_synth_pack.zig");
 const mtp_observe_rows = @import("mtp_observe_rows.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-const SynthTensor = struct {
-    name: []const u8,
-    dtype: []const u8,
-    shape: []const u64,
-    bytes: []const u8,
-};
-
 fn noopLog(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
 fn noopWake(_: *anyopaque) callconv(.c) void {}
 
-fn writeSyntheticSafetensors(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, tensors: []const SynthTensor) !void {
-    var hdr: std.ArrayList(u8) = .empty;
-    defer hdr.deinit(alloc);
-    try hdr.append(alloc, '{');
-    var offset: u64 = 0;
-    for (tensors, 0..) |t, i| {
-        if (i > 0) try hdr.append(alloc, ',');
-        const end = offset + t.bytes.len;
-        var sb: [128]u8 = undefined;
-        var s_len: usize = 0;
-        for (t.shape, 0..) |d, di| {
-            const part = try std.fmt.bufPrint(sb[s_len..], "{s}{d}", .{ if (di > 0) "," else "", d });
-            s_len += part.len;
-        }
-        const entry = try std.fmt.allocPrint(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{
-            t.name, t.dtype, sb[0..s_len], offset, end,
-        });
-        defer alloc.free(entry);
-        try hdr.appendSlice(alloc, entry);
-        offset = end;
-    }
-    try hdr.append(alloc, '}');
-
-    const total = 8 + hdr.items.len + @as(usize, @intCast(offset));
-    const buf = try alloc.alloc(u8, total);
-    defer alloc.free(buf);
-    std.mem.writeInt(u64, buf[0..8], hdr.items.len, .little);
-    @memcpy(buf[8 .. 8 + hdr.items.len], hdr.items);
-    var pos = 8 + hdr.items.len;
-    for (tensors) |t| {
-        @memcpy(buf[pos .. pos + t.bytes.len], t.bytes);
-        pos += t.bytes.len;
-    }
-    const f = try dir.createFile(io, sub_path, .{ .truncate = true });
-    defer f.close(io);
-    try f.writeStreamingAll(io, buf);
-}
-
-const VOCAB: usize = 1024;
-
-fn buildOq4eMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const PLE_BASE = 61;
-    const hash = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
-    const pack = try oq4e_pack_layout.build(a, .{
-        .layers = 4,
-        .vocab = VOCAB,
-        .experts = 16,
-        .ple_shards = 2,
-        .ple_shard_rows = @divExact(hash.total_rows, 2),
-        .ple_base = PLE_BASE,
-    });
-    var out: std.ArrayList(SynthTensor) = .empty;
-    for (pack.tensors, 0..) |t, ti| {
-        var elems: usize = 1;
-        for (t.shape) |d| elems *= @intCast(d);
-        const is_gate = std.mem.indexOf(u8, t.name, ".shared_expert_gate.") != null;
-        var rng = std.Random.DefaultPrng.init(0x378A0000 + ti);
-        const r = rng.random();
-        if (std.mem.eql(u8, t.dtype, "U32")) {
-            const bytes = try a.alloc(u8, elems * 4);
-            r.bytes(bytes);
-            try out.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = bytes });
-        } else if (std.mem.eql(u8, t.dtype, "I64")) {
-            const v = try a.alloc(i64, elems);
-            const from: []const i64 = if (std.mem.endsWith(u8, t.name, "vocab_sizes"))
-                &hash.vocab
-            else if (std.mem.endsWith(u8, t.name, "offsets"))
-                &hash.offsets
-            else
-                &hash.multipliers;
-            @memcpy(v, from[0..v.len]);
-            try out.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = std.mem.sliceAsBytes(v) });
-        } else {
-            const v = try a.alloc(u16, elems);
-            const af = t.affine;
-            for (v) |*e| e.* = qs.f32ToBf16(if (af) |q| blk: {
-                if (is_gate) break :blk if (q.field == .scales) 1.0 / 1024.0 else 0.0;
-                const k: f32 = @floatFromInt(t.shape[t.shape.len - 1] * q.group);
-                const top: f32 = @floatFromInt((@as(u32, 1) << @intCast(q.bits)) - 1);
-                const step = @sqrt(12.0 / k) / top;
-                break :blk if (q.field == .scales) step else -step * top / 2.0;
-            } else if (std.mem.endsWith(u8, t.name, "linear_attn.norm.weight"))
-                1.0
-            else if (std.mem.endsWith(u8, t.name, ".weight_scale"))
-                0.5
-            else if (std.mem.endsWith(u8, t.name, ".self_attn.q_norm.weight") or std.mem.endsWith(u8, t.name, ".self_attn.k_norm.weight"))
-                r.floatNorm(f32) * 0.1
-            else if (std.mem.indexOf(u8, t.name, "norm") != null)
-                0.0
-            else if (std.mem.endsWith(u8, t.name, ".mlp.gate.weight"))
-                r.floatNorm(f32) * 0.02
-            else
-                r.floatNorm(f32) * 0.2);
-            try out.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = std.mem.sliceAsBytes(v) });
-        }
-    }
-    const f = try dir.createFile(io, "config.json", .{ .truncate = true });
-    try f.writeStreamingAll(io, pack.config_json);
-    f.close(io);
-    try writeSyntheticSafetensors(a, io, dir, "model.safetensors", out.items);
-    return alloc.dupe(u8, pack.config_json);
-}
+const VOCAB = oq4e_synth_pack.VOCAB;
 
 const SavedEnv = struct {
     name: [*:0]const u8,
@@ -195,7 +84,7 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(model_dir);
@@ -216,7 +105,8 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        // Each prompt runs twice, and the second run must read all of it too.
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
         .host = &host,
     };
 
@@ -441,7 +331,7 @@ test "qwen4 #145 GPU: oQ4e MTP observe passes of the load plan leave the state o
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
@@ -489,7 +379,7 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
@@ -510,7 +400,8 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
         .max_concurrent = 2,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        // Each prompt runs twice, and the second run must read all of it too.
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
         .host = &host,
     };
 
@@ -813,7 +704,7 @@ test "qwen4 GPU: a refused tree step on oQ4e leaves the slot usable" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(model_dir);
@@ -875,7 +766,7 @@ test "qwen4 GPU: an oQ4e check step past 64K has the bits of plain decode" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(model_dir);
@@ -930,7 +821,7 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
@@ -945,7 +836,7 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
         .max_concurrent = 3,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
         .host = &host,
     };
     const vt = qwen4.vtable.loadVtableV3();
@@ -1104,12 +995,8 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
         @memcpy(plain_tail.hostSlice(u16).?[0 .. TAIL_LEN * 128], hist_tail.hostSlice(u16).?);
         const plain_scores = try arena.allocTensor(&.{ 1, 1, @intCast(NB_HIST + N_NEW) }, .float32);
         const plain_ids_all = try arena.allocTensor(&.{ @intCast(M), @intCast(TOPK_BLK) }, .int32);
-        const plain_offs = try arena.allocTensor(&.{@intCast(N_NEW)}, .int32);
-        plain_offs.hostSlice(i32).?[0] = @intCast(NB_HIST * RATIO);
-        plain_offs.hostSlice(i32).?[1] = @intCast((NB_HIST + 1) * RATIO);
 
-        var plain_cfg: qwen4.config.Config = .{};
-        plain_cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = RATIO };
+        const plain_cfg = qwen4.served_model.withServedSizes(.{ .qsa = .{ .compress_ratio = RATIO } });
         const sc_base = arena.offset;
 
         {
@@ -1147,20 +1034,11 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
             // 2. Sequential M=1 plain decode reference (`r = 0..7`).
             var nb_plain: u32 = NB_HIST;
             var tlen_plain: u32 = TAIL_LEN;
-            var off_idx: usize = 0;
             var sc = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&arena, sc_base);
             for (0..M) |ri| {
                 const kraw_adv = if (ri == 0) cand_kraw else try cand_kraw.advanceBytes(ri * 128 * 2);
                 var kraw_r = try qs.Tensor.initContiguous(kraw_adv.mtlBuf(), kraw_adv.byteOffset(), kraw_adv.hostPtr(), &.{ 1, 128 }, .bfloat16);
                 kraw_r.owner = kraw_adv.owner;
-                const will_blk = (tlen_plain + 1) >= RATIO;
-                const off_r: ?qs.Tensor = if (will_blk) blk_o: {
-                    const oa = if (off_idx == 0) plain_offs else try plain_offs.advanceBytes(off_idx * 4);
-                    var ov = try qs.Tensor.initContiguous(oa.mtlBuf(), oa.byteOffset(), oa.hostPtr(), &.{1}, .int32);
-                    ov.owner = oa.owner;
-                    off_idx += 1;
-                    break :blk_o ov;
-                } else null;
                 try qwen4.drafter_mtp.encodeQsaAppendRawKeys(
                     ctx.dev,
                     qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
@@ -1175,7 +1053,6 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                     1,
                     0,
                     plain_cfg,
-                    off_r,
                 );
                 enc.memoryBarrierBuffers();
 
@@ -1238,7 +1115,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+        const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
         defer alloc.free(cfg_json);
         const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
         defer alloc.free(dir_path);
@@ -1343,7 +1220,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
@@ -1375,6 +1252,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
     try std.testing.expectEqual(@as(i32, 128), switch (mtp_w.idx_k.?) {
         .bf16 => |t| t.shape[0],
         .hint8 => |h8| h8.w_q.shape[0],
+        .hint_v2 => |h| h.w_q.shape[0],
         .q4_g64 => |q4| q4.w_q.shape[0],
         .affine => |af| af.w_q.shape[0],
     });
@@ -1419,7 +1297,6 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                 defer sc_arena.deinit();
                 const host: qwen4.drafter_mtp.MtpHostScratch = .{
                     .tok_ids = try sc_arena.allocTensor(&.{@intCast(toks.len)}, .int32),
-                    .qsa_offs = try sc_arena.allocTensor(&.{8}, .int32),
                 };
                 var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&sc_arena);
                 var cb = try ex.ctx.beginCommandBuffer(false);
@@ -1440,6 +1317,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                     h_stream,
                     toks,
                     0,
+                    null,
                 );
                 // Must NOT have mutated `st` prior to `commitAndWait` + `applyCursorState` (#67 item 3).
                 try std.testing.expectEqual(before, st.cursorState());
@@ -1561,7 +1439,6 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                 try cm_arena.reset();
                 const cm_host: qwen4.drafter_mtp.MtpHostScratch = .{
                     .tok_ids = try cm_arena.allocTensor(&.{2}, .int32),
-                    .qsa_offs = try cm_arena.allocTensor(&.{2}, .int32),
                 };
                 var cm_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&cm_arena);
                 var cb = try exec.ctx.beginCommandBuffer(false);
@@ -1645,6 +1522,8 @@ const EdgeRequest = struct {
         try std.testing.expect(eng.submit.?(eh, id, &.{
             .prompt = qwen4.vtable.Span(u32).of(prompt),
             .max_tokens = EDGE_TEXT,
+            // Every request must read the whole prompt, and not reuse the one before.
+            .cache = .{ .cold = true },
             .no_drafts = !drafts,
             .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
         }, .{ .ctx = @ptrCast(self), .event = onEvent }).isOk());
@@ -1734,7 +1613,7 @@ fn withOq4eEdgePack(body: *const fn (model_dir: []const u8, cfg_json: []const u8
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(model_dir);
@@ -1968,7 +1847,7 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(model_dir);
@@ -2327,7 +2206,7 @@ test "end tokens: a request stops at any token of a long list, on every path" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(model_dir);

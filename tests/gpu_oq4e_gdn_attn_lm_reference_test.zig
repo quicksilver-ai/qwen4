@@ -40,7 +40,7 @@ fn sha256Of(comptime T: type, slice: []const T) [32]u8 {
     return out;
 }
 
-test "oq4e gdn/attn/lm reference: GDN decode block F32 gate plain == drafts 0-ULP, 1 to 16 rows" {
+test "oq4e gdn/attn/lm reference: GDN decode block F32 gate matches the recorded bits, plain == drafts, 1 to 16 rows" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -129,11 +129,12 @@ test "oq4e gdn/attn/lm reference: GDN decode block F32 gate plain == drafts 0-UL
             if (t + 1 == m_u32) {
                 seq_conv_shas[idx] = sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
                 seq_state_shas[idx] = sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
-                // Conv state does not depend on gate g; still bit-exact vs stock fixture.
                 try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(idx), &seq_conv_shas[idx]);
+                try std.testing.expectEqualSlices(u8, fx.gdn.stateSha256(idx), &seq_state_shas[idx]);
             }
         }
     }
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(seq_out, fx.gdn.output));
 
     // 2. Multi-row verify (M=1,2,3,4,8,15,16) MUST match sequential M=1 plain decode 0-ULP
     //    on output, trailing conv state, AND recurrent F32 state (`plain == drafts`).
@@ -1260,5 +1261,120 @@ test "oq4e joined M=1 r1_rps4: 0-ULP parity vs old served kernels (canceling inp
         try std.testing.expectEqualSlices(u8, gate_j.hostSlice(u8).?, gate_s.hostSlice(u8).?);
         try std.testing.expectEqualSlices(u8, kv_k_j.hostSlice(u8).?, kv_k_s.hostSlice(u8).?);
         try std.testing.expectEqualSlices(u8, kv_v_j.hostSlice(u8).?, kv_v_s.hostSlice(u8).?);
+    }
+}
+
+test "oq4e LM head Item 3: Q6-G64 .bf16 + Argmax/TopKFiniteBf16 matches Q6-G64 .f32 + Argmax/TopKFiniteF32 0-ULP across M=1..8" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const lm_head = try affine(&arena, fx.lm_head.proj);
+    const x_full = try arena.allocTensor(&.{ fx.ROWS, fx.H }, .bfloat16);
+    fx.lm_head.input(x_full.hostSlice(u16).?[0 .. fx.ROWS * fx.H]);
+    const logits_f32 = try arena.allocTensor(&.{ 8, fx.LM_VOCAB }, .float32);
+    const logits_bf16 = try arena.allocTensor(&.{ 8, fx.LM_VOCAB }, .bfloat16);
+
+    const am_pv = try arena.allocTensor(&.{ 8, 64 }, .float32);
+    const am_pi = try arena.allocTensor(&.{ 8, 64 }, .int32);
+    const am_out_f32 = try arena.allocTensor(&.{8}, .int32);
+    const am_out_bf16 = try arena.allocTensor(&.{8}, .int32);
+    const tk_pv = try arena.allocTensor(&.{ 8, 64 * 32 }, .float32);
+    const tk_pi = try arena.allocTensor(&.{ 8, 64 * 32 }, .int32);
+    const tk_ov_f32 = try arena.allocTensor(&.{ 8, 32 }, .float32);
+    const tk_oi_f32 = try arena.allocTensor(&.{ 8, 32 }, .int32);
+    const tk_ov_bf16 = try arena.allocTensor(&.{ 8, 32 }, .float32);
+    const tk_oi_bf16 = try arena.allocTensor(&.{ 8, 32 }, .int32);
+    const nf_f32 = try arena.allocTensor(&.{1}, .uint32);
+    const nf_bf16 = try arena.allocTensor(&.{1}, .uint32);
+
+    var m_u32: u32 = 1;
+    while (m_u32 <= 8) : (m_u32 += 1) {
+        const m: i32 = @intCast(m_u32);
+        const m_us: usize = m_u32;
+        nf_f32.hostSlice(u32).?[0] = 0;
+        nf_bf16.hostSlice(u32).?[0] = 0;
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try flow.encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &enc, firstRows(x_full, m), lm_head, firstRows(logits_f32, m));
+            try flow.encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &enc, firstRows(x_full, m), lm_head, firstRows(logits_bf16, m));
+            enc.memoryBarrierBuffers();
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = firstRows(logits_f32, m),
+                .part_val = firstRows(am_pv, m),
+                .part_idx = firstRows(am_pi, m),
+                .out_ids = am_out_f32,
+                .nonfinite_flag = nf_f32,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = firstRows(logits_bf16, m),
+                .part_val = firstRows(am_pv, m),
+                .part_idx = firstRows(am_pi, m),
+                .out_ids = am_out_bf16,
+                .nonfinite_flag = nf_bf16,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(u32, 0), nf_f32.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(@as(u32, 0), nf_bf16.hostSlice(u32).?[0]);
+
+        const n_out: usize = m_us * fx.LM_VOCAB;
+        const got_f32 = logits_f32.hostSlice(f32).?[0..n_out];
+        const got_bf16 = logits_bf16.hostSlice(u16).?[0..n_out];
+        for (got_f32, got_bf16, fx.lm_head.logits[0..n_out]) |fv, bv, want_b| {
+            try std.testing.expectEqual(want_b, bv);
+            try std.testing.expectEqual(@as(u32, @bitCast(fv)), @as(u32, bv) << 16);
+        }
+        try std.testing.expectEqualSlices(i32, am_out_f32.hostSlice(i32).?[0..m_us], am_out_bf16.hostSlice(i32).?[0..m_us]);
+
+        for ([_]u32{ 1, 8, 32 }) |k_req| {
+            nf_f32.hostSlice(u32).?[0] = 0;
+            nf_bf16.hostSlice(u32).?[0] = 0;
+            const pv_k = try qs.Tensor.initContiguous(tk_pv.mtlBuf(), tk_pv.byteOffset(), tk_pv.hostPtr(), &.{ m, @intCast(64 * k_req) }, .float32);
+            const pi_k = try qs.Tensor.initContiguous(tk_pi.mtlBuf(), tk_pi.byteOffset(), tk_pi.hostPtr(), &.{ m, @intCast(64 * k_req) }, .int32);
+            const ov_f = try qs.Tensor.initContiguous(tk_ov_f32.mtlBuf(), tk_ov_f32.byteOffset(), tk_ov_f32.hostPtr(), &.{ m, @intCast(k_req) }, .float32);
+            const oi_f = try qs.Tensor.initContiguous(tk_oi_f32.mtlBuf(), tk_oi_f32.byteOffset(), tk_oi_f32.hostPtr(), &.{ m, @intCast(k_req) }, .int32);
+            const ov_b = try qs.Tensor.initContiguous(tk_ov_bf16.mtlBuf(), tk_ov_bf16.byteOffset(), tk_ov_bf16.hostPtr(), &.{ m, @intCast(k_req) }, .float32);
+            const oi_b = try qs.Tensor.initContiguous(tk_oi_bf16.mtlBuf(), tk_oi_bf16.byteOffset(), tk_oi_bf16.hostPtr(), &.{ m, @intCast(k_req) }, .int32);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = firstRows(logits_f32, m),
+                .part_val = pv_k,
+                .part_idx = pi_k,
+                .out_val = ov_f,
+                .out_idx = oi_f,
+                .nonfinite_flag = nf_f32,
+                .k_req = k_req,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = firstRows(logits_bf16, m),
+                .part_val = pv_k,
+                .part_idx = pi_k,
+                .out_val = ov_b,
+                .out_idx = oi_b,
+                .nonfinite_flag = nf_bf16,
+                .k_req = k_req,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqual(@as(u32, 0), nf_f32.hostSlice(u32).?[0]);
+            try std.testing.expectEqual(@as(u32, 0), nf_bf16.hostSlice(u32).?[0]);
+            const tk_n = m_us * @as(usize, k_req);
+            try std.testing.expectEqualSlices(i32, oi_f.hostSlice(i32).?[0..tk_n], oi_b.hostSlice(i32).?[0..tk_n]);
+            for (ov_f.hostSlice(f32).?[0..tk_n], ov_b.hostSlice(f32).?[0..tk_n]) |fv, bv| {
+                try std.testing.expectEqual(@as(u32, @bitCast(fv)), @as(u32, @bitCast(bv)));
+            }
+        }
     }
 }

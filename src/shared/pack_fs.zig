@@ -19,12 +19,62 @@ pub const Error = fsopen.Error;
 /// True if `name` is one file or folder name: no separator, no `..`, no NUL.
 pub const isSafeName = fsopen.isSafePathComponent;
 
+/// True if `repo` is a safe `<owner>/<name>` repository identifier (no traversal, whitespace,
+/// control characters, or extra path segments).
+pub fn isSafeRepoId(repo: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return false;
+    const owner = repo[0..slash];
+    const name = repo[slash + 1 ..];
+    if (!isSafeRepoSegment(owner) or !isSafeRepoSegment(name)) return false;
+    return true;
+}
+
+fn isSafeRepoSegment(seg: []const u8) bool {
+    if (!isSafeName(seg)) return false;
+    for (seg) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.')) return false;
+    }
+    return true;
+}
+
 fn report(dir_path: []const u8, name: []const u8, err: Error) Error {
     if (err != error.NotFound and err != error.OutOfMemory) {
         std.log.warn("qwen4: cannot read '{s}{s}{s}': {s}", .{ dir_path, if (name.len > 0) "/" else "", name, @errorName(err) });
     }
     return err;
 }
+
+/// Which file a name led to, and its state. A file that is replaced or rewritten gets another one.
+pub const FileId = struct {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+
+    /// One system call, not `fsopen.fstatFd`, which has no times.
+    fn of(fd: fsopen.Fd) Error!FileId {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var stx: linux.Statx = undefined;
+            if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true, .SIZE = true, .MTIME = true }, &stx)) != .SUCCESS) return error.Io;
+            return .{
+                .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor,
+                .ino = stx.ino,
+                .size = stx.size,
+                .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec,
+            };
+        }
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.Io;
+        const t = st.mtime();
+        return .{
+            .dev = @as(u32, @bitCast(st.dev)),
+            .ino = st.ino,
+            .size = @intCast(st.size),
+            .mtime_ns = @as(i128, t.sec) * std.time.ns_per_s + t.nsec,
+        };
+    }
+};
 
 /// An open file of a pack. Borrows its names from the pack and the caller, for messages.
 pub const Shard = struct {
@@ -38,6 +88,10 @@ pub const Shard = struct {
 
     pub fn size(self: *const Shard) u64 {
         return self.file.size;
+    }
+
+    pub fn id(self: *const Shard) Error!FileId {
+        return FileId.of(self.file.fd) catch |err| return report(self.dir_path, self.name, err);
     }
 
     /// Turns readahead off (macOS), for a file that is read in small pieces at random offsets.
@@ -140,6 +194,27 @@ pub const ModelPack = struct {
 pub fn freeNames(allocator: Allocator, names: []const []u8) void {
     for (names) |n| allocator.free(n);
     allocator.free(names);
+}
+
+pub const PleTablePaths = struct {
+    inside: []u8,
+    beside: []u8,
+
+    pub fn deinit(self: PleTablePaths, allocator: Allocator) void {
+        allocator.free(self.inside);
+        allocator.free(self.beside);
+    }
+};
+
+/// Returns the two paths `openPleTable` checks for `name`: inside `model_dir` and beside it.
+pub fn pleTableLookupPaths(allocator: Allocator, model_dir: []const u8, name: []const u8) Error!PleTablePaths {
+    if (!isSafeName(name)) return report(model_dir, name, error.PathEscape);
+    const inside = try std.fs.path.join(allocator, &.{ model_dir, name });
+    errdefer allocator.free(inside);
+    const parent_path = try parentPath(allocator, model_dir);
+    defer allocator.free(parent_path);
+    const beside = try std.fs.path.join(allocator, &.{ parent_path, name });
+    return .{ .inside = inside, .beside = beside };
 }
 
 /// Opens the PLE table folder that `config.json` names (`ple_ngram_table.dir`): first inside

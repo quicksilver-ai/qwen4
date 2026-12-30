@@ -200,11 +200,12 @@ test "oq4e decode reference: routed and shared experts have stock's bits, 1 to 1
     const output = try arena.allocTensor(&.{ fx.ROWS, H }, .bfloat16);
     const splitk = try arena.allocTensor(&.{qwen4.linear_dispatch.MTP_SPLITK_FLOATS}, .float32);
 
-    var cfg: qwen4.config.Config = .{};
-    cfg.hidden_size = fx.H;
-    cfg.num_experts = fx.EXPERTS;
-    cfg.num_experts_per_tok = fx.TOPK;
-    cfg.moe_intermediate_size = fx.I;
+    const cfg = qwen4.served_model.withServedSizes(.{
+        .hidden_size = fx.H,
+        .num_experts = fx.EXPERTS,
+        .num_experts_per_tok = fx.TOPK,
+        .moe_intermediate_size = fx.I,
+    });
 
     var wrong: usize = 0;
     for (ROW_COUNTS) |m| {

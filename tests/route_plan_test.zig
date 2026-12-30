@@ -8,44 +8,28 @@ const qwen4 = @import("qwen4");
 const testing = std.testing;
 
 fn makeHint8Config() qwen4.config.Config {
-    return .{
+    return qwen4.served_model.withServedSizes(.{
         .model_type = "qwen4_moe",
         .pack_format = .hint8,
         .vocab_size = 248320,
-        .hidden_size = 2048,
         .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .full_attention_interval = 4,
         .has_ple = true,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
 }
 
 fn makeOq4eConfig() qwen4.config.Config {
-    return .{
+    return qwen4.served_model.withServedSizes(.{
         .model_type = "qwen4_moe",
         .pack_format = .oq4e,
         .vocab_size = 248320,
-        .hidden_size = 2048,
         .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .full_attention_interval = 4,
         .has_ple = true,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .num_nextn_predict_layers = 1,
         .affine = .{ .enabled = true, .bits = 4, .group_size = 64 },
-    };
+    });
 }
 
 test "routes/hint8: validates HINT8/HINT4L pack, binds 100% KGDAG graphs, and refuses oQ4e/bad block sizes" {
