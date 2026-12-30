@@ -7644,6 +7644,26 @@ pub fn resolveColdPlePrev2d(
 /// Encodes a prepared Qwen4 forward step directly into an already-open `qs.Encoder`
 /// without calling `scratch.reset()`, `commitAndWait()`, or host `verifyFiniteLogits`.
 /// Shared by standalone `executeForwardStep` AND 1-CB chained `runGreedySpeculativeRound`!
+/// Diagnosis only: how many GPU commands each part of a one-row step has. It changes nothing in the step.
+pub const DispatchCounts = struct {
+    pub const Part = enum { embed, ple, hyper_connection, gdn, attention, moe, lm_head };
+
+    commands: std.EnumArray(Part, u64) = .initFill(0),
+    calls: std.EnumArray(Part, u64) = .initFill(0),
+    before: u32 = 0,
+
+    fn add(self: *DispatchCounts, enc: *const qs.Encoder, part: Part) void {
+        // A new encoder starts at zero.
+        const base = if (enc.dispatch_count >= self.before) self.before else 0;
+        self.commands.getPtr(part).* += enc.dispatch_count - base;
+        self.calls.getPtr(part).* += 1;
+        self.before = enc.dispatch_count;
+    }
+};
+
+/// Set by the test that counts, while no step runs.
+pub var dispatch_counts: ?*DispatchCounts = null;
+
 pub fn encodeForwardStepIntoEncoder(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -7901,16 +7921,23 @@ pub fn encodeForwardStepIntoEncoder(
 
     // Canonical per-layer trunk loop driven by `DecoderProfile` block encoders (`#208`):
     // PLE -> Pre-Attn HC Read -> GDN | Full-Attn/QSA -> Post-Attn HC Read -> MoE -> Deferred HC Write.
+    const counts: ?*DispatchCounts = if (regime == .decode_batch and m_u32 == 1) dispatch_counts else null;
+    if (counts) |c| {
+        c.before = 0;
+        c.add(enc, .embed);
+    }
     for (weights.layers, 0..) |lw, li| {
         const is_full = cfg.isFullAttnLayer(@intCast(li));
 
         // 0. Exact Layer-`ple_layer_idx` PLE injection right BEFORE pre-attention HC read.
         if (lw.ple) |pw| {
             try encodeBlockPle(&bctx, &st, pw);
+            if (counts) |c| c.add(enc, .ple);
         }
 
         // 1. Pre-attention HC read (fuses previous layer's deferred post-MLP HC write when active).
         try encodeBlockHcRead(&bctx, &st, lw.hc_attn, li);
+        if (counts) |c| c.add(enc, .hyper_connection);
 
         // Determine per-layer HINT4L unpack overlap state before Attention/GDN so split-2 `gu0`
         // unpack overlaps `o_proj` (+0 GiB, bit-identical) fail-closed.
@@ -7922,12 +7949,15 @@ pub fn encodeForwardStepIntoEncoder(
         } else {
             try encodeBlockFullAttn(&bctx, &st, &lw.attn.full, &unpack, li);
         }
+        if (counts) |c| c.add(enc, if (is_full) .attention else .gdn);
 
         // 3 & 4. Fused post-attention HC write + pre-MLP HC read (`turbonax_hc` deferred write).
         try encodeBlockPostAttnHcRead(&bctx, &st, lw.hc_mlp, li);
+        if (counts) |c| c.add(enc, .hyper_connection);
 
         // 5. MoE Router + Experts + Shared Expert.
         try encodeBlockMoe(&bctx, &lw.moe, &unpack, li);
+        if (counts) |c| c.add(enc, .moe);
 
         // 6. Defer post-MLP HC write (`h_nxt = h_cur + br_out * inj_cur`) into the next layer's
         // pre-attention HC read (or `final_mixer` after the last layer).
@@ -7957,6 +7987,7 @@ pub fn encodeForwardStepIntoEncoder(
         try encodeFinalLmHead(&bctx, &st, ctx_opt, step_opt, prof_lm_split, lm_mode)
     else
         .{};
+    if (counts) |c| c.add(enc, .lm_head);
 
     // Populate live MTP head KV/QSA history on committed trunk steps (prefill & plain decode).
     // Uses `ScratchCursor.fromArenaAt(scratch, sc.persistent_end)` so overlaid phase scratch

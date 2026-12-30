@@ -366,9 +366,15 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
     var prompt: [8400]u32 = undefined;
     for (&prompt) |*t| t.* = prng.random().uintLessThan(u32, VOCAB);
 
+    if (only_count) {
+        var s = try Server.open(name, model_dir, try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir}), 4096);
+        defer s.close();
+        return printCounts(&s, &prompt);
+    }
+
     var wrong: usize = 0;
     {
-        var s = try Server.open(name, model_dir, try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir}), 4096);
+        var s = try Server.open(name, model_dir,try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir}), 4096);
         defer s.close();
         try shortPrompts(&s, probe.dev, &prompt);
         var drafted: u64 = 0;
@@ -502,6 +508,57 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
         }
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+var only_count = false;
+
+/// The GPU commands of a plain token with sparse attention, for each call of a part. The real models have 30 GDN and 10
+/// attention layers, 40 MoE, 81 hyper connections and one PLE. No times.
+fn printCounts(s: *Server, prompt: []const u32) !void {
+    const flow = qwen4.routes.forward_dataflow;
+    var counts: flow.DispatchCounts = .{};
+    flow.dispatch_counts = &counts;
+    defer flow.dispatch_counts = null;
+    const got = try s.ask(prompt[0..2100], 41, &.{}, false);
+    try std.testing.expectEqual(entry.Reason.length, got.reason);
+    const tokens = counts.calls.get(.lm_head);
+    try std.testing.expect(tokens >= 40);
+    var all: f64 = 0;
+    for (std.enums.values(flow.DispatchCounts.Part)) |part| {
+        const calls = counts.calls.get(part);
+        const one = @as(f64, @floatFromInt(counts.commands.get(part))) / @as(f64, @floatFromInt(@max(calls, 1)));
+        const real: f64 = switch (part) {
+            .embed, .ple, .lm_head => 1,
+            .hyper_connection => 80, // the last mixer counts with lm_head
+            .gdn => 30,
+            .attention => 10,
+            .moe => 40,
+        };
+        all += one * real;
+        std.debug.print("[commands] {s}, {s}: {d:.2} for each call ({d} calls in {d} tokens), {d:.1} in a token of the real model\n", .{ s.name, @tagName(part), one, calls, tokens, one * real });
+    }
+    std.debug.print("[commands] {s}: {d:.1} in a token of the real model\n", .{ s.name, all });
+}
+
+test "count the GPU commands of a plain token: HINT8-E4-P4, HINT4-E2-P4 and oQ4e" {
+    only_count = true;
+    defer only_count = false;
+    try runPack(.hint4v2_s16d16);
+    try runPackWithTrunk(.hint4v2_s16d16, .hint2v2_s4d8);
+
+    const oq4e = @import("oq4e_synth_pack.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    alloc.free(try oq4e.write(alloc, io, tmp.dir));
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+    var prng = std.Random.DefaultPrng.init(0xDF2_0003);
+    var prompt: [2100]u32 = undefined;
+    for (&prompt) |*t| t.* = prng.random().uintLessThan(u32, oq4e.VOCAB);
+    var s = try Server.open("oQ4e", dir, "{\"route\":\"oq4e\",\"prefill_chunk\":512}", 4096);
+    defer s.close();
+    try printCounts(&s, &prompt);
 }
 
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT8" {

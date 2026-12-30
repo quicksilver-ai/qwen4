@@ -53,7 +53,7 @@ pub fn write(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 
     const pack = try oq4e_pack_layout.build(a, .{
         .layers = 4,
         .vocab = VOCAB,
-        .experts = 16,
+        .experts = 256, // diagnosis: the served number, so that the served MoE kernels run
         .ple_shards = 2,
         .ple_shard_rows = @divExact(hash.total_rows, 2),
         .ple_base = PLE_BASE,
