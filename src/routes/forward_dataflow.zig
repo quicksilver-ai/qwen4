@@ -1859,15 +1859,6 @@ test "forward_dataflow: every HINT prompt piece without its own GDN path splits 
     }
 }
 
-fn hasTurbonaxQsa(cfg: config.Config) bool {
-    return cfg.num_attention_heads == served_model.HEADS and
-        cfg.num_key_value_heads == served_model.KV_HEADS and
-        cfg.head_dim == turbonax_qsa.graphs.HEAD_DIM and
-        cfg.qsa.n_heads == turbonax_qsa.graphs.IDX_HEADS and
-        cfg.qsa.head_dim == turbonax_qsa.graphs.IDX_DIM and
-        cfg.qsa.compress_ratio == turbonax_qsa.graphs.RATIO_SERVED;
-}
-
 fn selectQsaPackedPolicy(m: u32, nb: u32) turbonax_qsa.SelectPackedPolicy {
     if (nb <= 4096 and m <= 256) return .f16_t128_k512_d8;
     if (nb <= 8192) return .f16_t512_k512_d8;
@@ -3001,12 +2992,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_k_sel: i32 = @intCast(@min(@max(spec.cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(qsa_nb))));
     const qsa_splits: u32 = @max(turbonax_qsa.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
     const has_tnx_gdn = hasTurbonaxGdnPrefill(spec.tokens_in_step, spec.gdn_hk, spec.gdn_hv, spec.gdn_dk);
-    const has_tnx_qsa = hasTurbonaxQsa(spec.cfg);
-    const has_tnx_qsa_pre = QsaServingPolicy.usesTnxQsaPrefillScratch(spec.cfg, spec.regime, spec.tokens_in_step);
-    const use_tnx_qsa_scores_f16 = m > 1 and has_tnx_qsa and spec.fast_caps.nax_qsa and
-        qsa_nb >= @as(i32, @intCast(turbonax_qsa.graphs.PREFILL_TOPK_CAP)) and
-        spec.cfg.qsa.budget == turbonax_qsa.graphs.PREFILL_TOPK_CAP * turbonax_qsa.graphs.RATIO_SERVED and
-        @min(qsa_hd, spec.cfg.rotaryDims()) == 64;
+    const has_tnx_qsa_pre = QsaServingPolicy.usesTnxQsaPrefillScratch(spec.regime, spec.tokens_in_step);
+    const use_tnx_qsa_scores_f16 = m > 1 and spec.fast_caps.nax_qsa and
+        qsa_nb >= @as(i32, @intCast(turbonax_qsa.graphs.PREFILL_TOPK_CAP));
     const gdn_nc: i32 = @intCast((spec.tokens_in_step + 63) / 64);
     const gdn_sqk: i32 = gdn_nc * 64;
     const l_pad_cap: i32 = qsa_nb * 4;
@@ -3060,15 +3048,14 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const fast_gdn = has_tnx_gdn and spec.fast_caps.joined_gdn;
     const need_legacy_gdn = !fast_gdn;
     const need_gdn_bf16_gate = need_legacy_gdn or spec.active_route != .hint8;
-    const has_joined_qkvi = spec.active_route == .hint8 and hidden_ok and has_tnx_qsa;
+    const has_joined_qkvi = spec.active_route == .hint8;
     const has_attn_rope_angles = has_joined_qkvi and spec.tokens_in_step <= turbonax_qsa.qsa_unified.ATTN_PREP_JOINED_MAX_S;
     const fast_qkvi = has_joined_qkvi and spec.tokens_in_step > 12 and spec.fast_caps.joined_qkvi;
     const fast_l267_qkv_prep = fast_qkvi and
         use_tnx_qsa_scores_f16 and
         spec.fast_caps.hint8_o_proj and
         spec.tokens_in_step >= @max(turbonax_qsa.attn_prefill_qkv_prep.MIN_SEQ_LEN, spec.cfg.qsa.budget + qsa_blk_sz) and
-        spec.tokens_in_step <= @min(turbonax_qsa.attn_prefill_qkv_prep.MAX_SEQ_LEN, turbonax_qsa.attn_prefill_epilogue.MAX_M) and
-        spec.cfg.rotaryDims() == turbonax_qsa.attn_prefill_qkv_prep.ROPE_DIMS;
+        spec.tokens_in_step <= @min(turbonax_qsa.attn_prefill_qkv_prep.MAX_SEQ_LEN, turbonax_qsa.attn_prefill_epilogue.MAX_M);
     const need_legacy_attn_qkv = !fast_l267_qkv_prep;
     const fast_shared_s1 = spec.active_route == .hint8 and
         spec.fast_caps.joined_shared_gu and
@@ -3096,7 +3083,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const lin_h = addLinearScratchInPhase(&plan, m, h, lin_h_rot_rows, need_lin_rot or spec.emit_logits, true, PHASE_PERSISTENT);
     const hc_ones_lr = plan.addInPhase("ones_lr", &.{ m, lr }, .bfloat16, need_legacy_hc or has_affine_hc_pre, PHASE_PERSISTENT) catch unreachable;
     const hc_two_s = plan.addInPhase("two_s", &.{1}, .bfloat16, need_legacy_hc, PHASE_PERSISTENT) catch unreachable;
-    const qsa_pos_i32 = plan.addInPhase("qsa_pos_i32", &.{1}, .int32, has_tnx_qsa, PHASE_PERSISTENT) catch unreachable;
+    const qsa_pos_i32 = plan.addInPhase("qsa_pos_i32", &.{1}, .int32, true, PHASE_PERSISTENT) catch unreachable;
     const attn_rope_angles = plan.addInPhase("attn_rope_angles", &.{ m, 64 }, .float32, has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
     const attn_rope_probe = plan.addInPhase("attn_rope_probe", &.{ 1, 1, m, 64 }, .float32, has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
     const moe_id_toks = plan.addInPhase("moe_id_toks", &.{ta}, .uint32, need_legacy_moe, PHASE_PERSISTENT) catch unreachable;
@@ -3199,10 +3186,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const attn_v_raw = plan.addInPhase("attn_v_raw", &.{ m, hkv, hd }, .bfloat16, need_legacy_attn_qkv, PHASE_ATTN) catch unreachable;
     const attn_sdpa_dedicated = plan.addInPhase("attn_sdpa", &.{ 1, hq, m, hd }, .bfloat16, fast_l267_qkv_prep, PHASE_ATTN) catch unreachable;
     const has_unified_dense_sdpa = (spec.active_route == .oq4e or spec.active_route == .hint8) and
-        spec.tokens_in_step <= turbonax_qsa.MAX_SLICED_PROMPT_M and
-        spec.cfg.num_attention_heads == turbonax_qsa.qsa_unified.HQ and
-        spec.cfg.num_key_value_heads == turbonax_qsa.qsa_unified.HKV and
-        spec.cfg.head_dim == turbonax_qsa.qsa_unified.HEAD_DIM;
+        spec.tokens_in_step <= turbonax_qsa.MAX_SLICED_PROMPT_M;
     const dense_sdpa_m: i32 = if (has_unified_dense_sdpa)
         @min(m, @as(i32, @intCast(turbonax_qsa.qsa_unified.MAX_VERIFY_ROWS)))
     else
@@ -3230,8 +3214,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_score_tile_m: i32 = @intCast(computeQsaScoreTileRows(@intCast(m), @intCast(qsa_nb), qsa_scores_dt));
     const qsa_scores = plan.addInPhase("qsa_scores", &.{ qsa_score_tile_m, qsa_nb }, qsa_scores_dt, true, PHASE_ATTN) catch unreachable;
     const qsa_ids = plan.addInPhase("qsa_ids", &.{ m, qsa_k_sel }, .int32, true, PHASE_ATTN) catch unreachable;
-    const need_qsa_select_split = has_tnx_qsa and
-        spec.tokens_in_step <= turbonax_qsa.SELECT_SPLIT_MAX_ROWS and
+    const need_qsa_select_split = spec.tokens_in_step <= turbonax_qsa.SELECT_SPLIT_MAX_ROWS and
         (@as(u32, @intCast(qsa_nb)) + 8) >= turbonax_qsa.SELECT_SPLIT_MIN_NB;
     const qsa_select_split_local = plan.addInPhase(
         "qsa_select_split_local",
@@ -3242,10 +3225,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     ) catch unreachable;
     const qsa_pacc = plan.addInPhase("qsa_pacc", &.{ hq, @intCast(qsa_splits), hd }, .float32, true, PHASE_ATTN) catch unreachable;
     const qsa_pml = plan.addInPhase("qsa_pml", &.{ hq, @intCast(qsa_splits), 2 }, .float32, true, PHASE_ATTN) catch unreachable;
-    const qsa_q_q = plan.addInPhase("qsa_q_q", &.{ 1, 4, m, 128 }, .int8, has_tnx_qsa, PHASE_ATTN) catch unreachable;
-    const qsa_q_s = plan.addInPhase("qsa_q_s", &.{4 * m}, .float32, has_tnx_qsa, PHASE_ATTN) catch unreachable;
-    const qsa_k_pool_q = plan.addInPhase("qsa_k_pool_q", &.{ 1, qsa_nb, 128 }, .int8, has_tnx_qsa and !spec.has_persistent_qsa_pool_q, PHASE_ATTN) catch unreachable;
-    const qsa_k_pool_s = plan.addInPhase("qsa_k_pool_s", &.{qsa_nb}, .float32, has_tnx_qsa and !spec.has_persistent_qsa_pool_q, PHASE_ATTN) catch unreachable;
+    const qsa_q_q = plan.addInPhase("qsa_q_q", &.{ 1, 4, m, 128 }, .int8, true, PHASE_ATTN) catch unreachable;
+    const qsa_q_s = plan.addInPhase("qsa_q_s", &.{4 * m}, .float32, true, PHASE_ATTN) catch unreachable;
+    const qsa_k_pool_q = plan.addInPhase("qsa_k_pool_q", &.{ 1, qsa_nb, 128 }, .int8, !spec.has_persistent_qsa_pool_q, PHASE_ATTN) catch unreachable;
+    const qsa_k_pool_s = plan.addInPhase("qsa_k_pool_s", &.{qsa_nb}, .float32, !spec.has_persistent_qsa_pool_q, PHASE_ATTN) catch unreachable;
     const qsa_kv_part = plan.addInPhase("qsa_kv_part", &.{ 2, 2, 64, 256 }, .float32, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
     const qsa_k_mu = plan.addInPhase("qsa_k_mu", &.{ 1, 2, 256 }, .float32, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
     const qsa_vm = plan.addInPhase("qsa_vm", &.{ 1, 2, 256 }, .float32, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
@@ -4378,10 +4361,10 @@ pub const MoeServingPolicy = step_kernels.MoeServingPolicy;
 ///      - oQ4e (all rows) and HINT `rows >= 2`: `fc_dispatch.encodeQsaDecodeMergeGate`.
 ///   4. PoolK (`usePoolKWithTail` / `selectPoolKDispatch`):
 ///      - `n_new == 0`: `.tail_copy_only` (direct `qs_ops.ops.copyStrided` into `raw_tail`).
-///      - `n_new > 0 && n_new == n_new_clamped && can_unified_geom`: `.unified_with_tail`
+///      - `n_new > 0 && n_new == n_new_clamped && tail_fits_block`: `.unified_with_tail`
 ///        (single-launch `fc_dispatch.encodeQsaPoolKPrepWithTail`).
-///      - `n_new > 0 && (n_new != n_new_clamped || !can_unified_geom)`: `.legacy_pool_full_fallback`
-///        (explicit fallback when `k_pool` hits capacity or on non-served synthetic geometry).
+///      - `n_new > 0 && (n_new != n_new_clamped || !tail_fits_block)`: `.legacy_pool_full_fallback`
+///        (explicit fallback when `k_pool` hits capacity).
 pub const QsaServingPolicy = struct {
     pub const HINT_DENSE_KV_CUTOFF: u32 = 800;
 
@@ -4437,9 +4420,9 @@ pub const QsaServingPolicy = struct {
         return n_new > 0;
     }
 
-    pub fn selectPoolKDispatch(n_new: u32, n_new_clamped: u32, can_unified_geom: bool) PoolKDispatch {
+    pub fn selectPoolKDispatch(n_new: u32, n_new_clamped: u32, tail_fits_block: bool) PoolKDispatch {
         if (!usePoolKWithTail(n_new)) return .tail_copy_only;
-        if (n_new == n_new_clamped and can_unified_geom) return .unified_with_tail;
+        if (n_new == n_new_clamped and tail_fits_block) return .unified_with_tail;
         return .legacy_pool_full_fallback;
     }
 
@@ -4447,37 +4430,13 @@ pub const QsaServingPolicy = struct {
         return if (is_hint) &HINT_GATE_EPI_PREWARM else &OQ4E_GATE_EPI_PREWARM;
     }
 
-    /// Model-fixed eligibility for the TurboNAX sparse QSA fast path (`use_tnx_qsa_fast` in
-    /// `encodeBlockFullAttn`, including Rank 11 `QsaPrefillNaxI8PairedCore`).
-    /// Single owner shared by runtime dispatch and load-time FC prewarm:
-    ///   - `has_full_attn` (model executes `encodeBlockFullAttn`)
-    ///   - `hasTurbonaxQsa(cfg)` (`hq=16, hkv=2, hd=256, idx_heads=4, idx_dim=128, ratio=4`)
-    ///   - `cfg.qsa.budget / @max(cfg.qsa.compress_ratio, 1) >= PREFILL_TOPK_CAP` (necessary and
-    ///     sufficient for `min(max(budget/blk, 1), nb_after) == 512` to be reachable at `nb_after >= 512`,
-    ///     including models with `budget/blk > 512` at `nb_after == 512`)
-    ///   - `@min(cfg.qsa.head_dim, cfg.rotaryDims()) == 64`
-    ///   - `supports_nax`
-    pub fn canServeTnxQsaFast(cfg: config.Config, has_full_attn: bool, supports_nax: bool) bool {
-        const blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-        const qsa_rope_dim: u32 = @min(cfg.qsa.head_dim, cfg.rotaryDims());
-        return has_full_attn and
-            hasTurbonaxQsa(cfg) and
-            (cfg.qsa.budget / blk_sz) >= turbonax_qsa.graphs.PREFILL_TOPK_CAP and
-            qsa_rope_dim == 64 and
-            supports_nax;
-    }
-
     /// Single-owner scratch gate for `QsaPrefillNaxI8PairedCore` + `encodeAttnPrefillQkvPrepQuant`
     /// (`qsa_kv_part`, `qsa_k_mu`, `qsa_vm`, `qsa_kv_kq`, `qsa_kv_vq`, `qsa_kv_ks`, `qsa_attn_qq`,
     /// `qsa_attn_qs`). Read-only `.tree_verify` takes its own batched/tree decode path and never
     /// runs prefill INT8 KV quantization, eliminating `~16.4 MiB` @ 16K (`~129.3 MiB` @ 128K) of
     /// dead scratch from `PHASE_ATTN` so `verify_qsa_pacc` stays hot in SLC.
-    pub fn usesTnxQsaPrefillScratch(
-        cfg: config.Config,
-        regime: forward_plan.ExecRegime,
-        tokens_in_step: u32,
-    ) bool {
-        return hasTurbonaxQsa(cfg) and regime != .tree_verify and tokens_in_step > 1;
+    pub fn usesTnxQsaPrefillScratch(regime: forward_plan.ExecRegime, tokens_in_step: u32) bool {
+        return regime != .tree_verify and tokens_in_step > 1;
     }
 };
 
@@ -7151,7 +7110,6 @@ pub fn encodeForwardStepIntoEncoder(
     const qsa_q_dim: i32 = @intCast(qsa_nh * qsa_hd);
     const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
     const qsa_rope_dim: u32 = @min(qsa_hd, cfg.rotaryDims());
-    const has_tnx_qsa = hasTurbonaxQsa(cfg);
     const qsa_l_pad_cap: i32 = qsa_nb * 4;
 
     const ple_dilation_hoisted: u32 = @max(cfg.ple.ngram_size, 1);
@@ -7308,7 +7266,6 @@ pub fn encodeForwardStepIntoEncoder(
         .hd = hd,
         .has_tnx_gdn = has_tnx_gdn,
         .has_tnx_gdn_dec_1disp = has_tnx_gdn_dec_1disp,
-        .has_tnx_qsa = has_tnx_qsa,
         .q_tot = q_tot,
         .kv_tot = kv_tot,
         .qsa_nh = qsa_nh,
@@ -7516,7 +7473,6 @@ const BlockEncodeCtx = struct {
     hd: u32,
     has_tnx_gdn: bool,
     has_tnx_gdn_dec_1disp: bool,
-    has_tnx_qsa: bool,
     q_tot: i32,
     kv_tot: i32,
     qsa_nh: u32,
@@ -9092,7 +9048,6 @@ fn encodeBlockFullAttn(
     const qsa_blk_sz = bctx.qsa_blk_sz;
     const qsa_rope_dim = bctx.qsa_rope_dim;
     const qsa_l_pad_cap = bctx.qsa_l_pad_cap;
-    const has_tnx_qsa = bctx.has_tnx_qsa;
     const total_kv = bctx.total_kv;
     const sdpa_scale = bctx.sdpa_scale;
     const rotary_dim = bctx.rotary_dim;
@@ -9163,23 +9118,19 @@ fn encodeBlockFullAttn(
             const total_kv_u32: u32 = @intCast(total_kv);
             const l_pad: u32 = ((total_kv_u32 + 3) / 4) * 4;
             const use_tnx_qsa_fast = use_sparse_qsa and
-                QsaServingPolicy.canServeTnxQsaFast(cfg, true, dev.info.supportsNax()) and
+                dev.info.supportsNax() and
                 block_topk == turbonax_qsa.graphs.PREFILL_TOPK_CAP and
                 nb_after >= turbonax_qsa.graphs.PREFILL_TOPK_CAP and
                 (m_u32 == 1 or l_pad <= @as(u32, @intCast(qsa_l_pad_cap)));
             const use_joined_qkvi = f.joined_qkvi != null and sc.attn_qkvi != null;
             const use_decode_joined_prep = use_joined_qkvi and
                 m_u32 <= turbonax_qsa.qsa_unified.ATTN_PREP_JOINED_MAX_S and
-                sc.attn_rope_angles != null and
-                rotary_dim == 64 and qsa_rope_dim == 64;
+                sc.attn_rope_angles != null;
             const use_prefill_qkv_prep = use_joined_qkvi and use_tnx_qsa_fast and
                 m_u32 >= turbonax_qsa.attn_prefill_qkv_prep.MIN_SEQ_LEN and
                 m_u32 <= turbonax_qsa.attn_prefill_qkv_prep.MAX_SEQ_LEN and
-                rotary_dim == turbonax_qsa.attn_prefill_qkv_prep.ROPE_DIMS and
                 qsa_attn_qq != null and qsa_attn_qs != null;
             const use_prefill_gate_quant_epi = active_route == .hint8 and f.o_proj == .hint8 and
-                hq == turbonax_qsa.attn_prefill_qkv_prep.HQ_SERVED and
-                hd == turbonax_qsa.attn_prefill_qkv_prep.HEAD_DIM and
                 QsaServingPolicy.useMainAttnGateMulQuantPrefill(m_u32) and
                 m_u32 <= turbonax_qsa.attn_prefill_epilogue.MAX_M and
                 dev.info.supportsNax() and
@@ -9187,10 +9138,8 @@ fn encodeBlockFullAttn(
                 lin_sc_attn.quant_i8 != null and lin_sc_attn.quant_s != null;
             const use_prefill_qkv_prep_bf16 = use_joined_qkvi and !use_sparse_qsa and
                 use_prefill_gate_quant_epi and
-                hkv == turbonax_qsa.attn_prefill_qkv_prep.HK_SERVED and
                 m_u32 >= turbonax_qsa.attn_prefill_qkv_prep.MIN_SEQ_LEN and
                 m_u32 <= turbonax_qsa.attn_prefill_qkv_prep.MAX_SEQ_LEN and
-                rotary_dim == turbonax_qsa.attn_prefill_qkv_prep.ROPE_DIMS and
                 attn_q_rot != null;
 
             var did_prep_idx_q = false;
@@ -9229,7 +9178,6 @@ fn encodeBlockFullAttn(
                 if (use_sparse_qsa_v) {
                     const block_topk_v: u32 = @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after_v);
                     if (check_kernels.?.sparse != .decode_parts_batched or
-                        !has_tnx_qsa or
                         nb_cached == 0 or
                         n_new_v > 8 or
                         qsa_pos_i32 == null or
@@ -9853,8 +9801,8 @@ fn encodeBlockFullAttn(
             // Routed via `QsaServingPolicy.selectPoolKDispatch`:
             //   - `.tail_copy_only` (`n_new == 0`): already written directly into `raw_tail` when
             //     `direct_tail_write == true` (skipping redundant `copyStrided`), else fallback copy.
-            //   - `.unified_with_tail` (`n_new > 0 && n_new == n_new_clamped && served geom`): single-launch `QsaPoolKPrepWithTailCore`.
-            //   - `.legacy_pool_full_fallback` (`n_new != n_new_clamped` pool capacity clamp or non-served synthetic geometry).
+            //   - `.unified_with_tail` (`n_new > 0 && n_new == n_new_clamped`): single-launch `QsaPoolKPrepWithTailCore`.
+            //   - `.legacy_pool_full_fallback` (`n_new != n_new_clamped` pool capacity clamp).
             switch (pool_k_dispatch) {
                 .unified_with_tail => {
                     _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
@@ -10188,7 +10136,7 @@ fn encodeBlockFullAttn(
                         }
                     }
                 } else {
-                    if (active_route != .oq4e or QsaServingPolicy.canServeTnxQsaFast(cfg, true, dev.info.supportsNax())) {
+                    if (active_route != .oq4e or dev.info.supportsNax()) {
                         try guardSlowFallback(.qsa_sparse_fallback, cfg, li, m_u32, active_route, "qsa_non_tnx_sparse_fallback");
                     }
                     if (!did_prep_idx_q) {
@@ -14229,79 +14177,6 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
     try testing.expectEqual(QsaServingPolicy.PoolKDispatch.unified_with_tail, QsaServingPolicy.selectPoolKDispatch(2, 2, true));
     try testing.expectEqual(QsaServingPolicy.PoolKDispatch.legacy_pool_full_fallback, QsaServingPolicy.selectPoolKDispatch(2, 1, true));
     try testing.expectEqual(QsaServingPolicy.PoolKDispatch.legacy_pool_full_fallback, QsaServingPolicy.selectPoolKDispatch(2, 2, false));
-
-    // Rule 5: Single-owner model-fixed eligibility for `use_tnx_qsa_fast` & Rank 11 FC prewarm.
-    const qsa_base_cfg: config.Config = .{
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .partial_rotary_factor = 0.25, // rotaryDims = 64
-        .qsa = .{
-            .n_heads = 4,
-            .head_dim = 128,
-            .compress_ratio = 4,
-            .budget = 2048, // budget / 4 = 512 == PREFILL_TOPK_CAP
-        },
-    };
-    try testing.expect(QsaServingPolicy.canServeTnxQsaFast(qsa_base_cfg, true, true));
-    // Budget > 512 blocks can still hit `min(budget/blk, nb_after) == 512` when `nb_after == 512`.
-    {
-        var cfg = qsa_base_cfg;
-        cfg.qsa.budget = 4096;
-        try testing.expect(QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    // Budget < 512 blocks can never reach `block_topk == 512`.
-    {
-        var cfg = qsa_base_cfg;
-        cfg.qsa.budget = 2044; // 511 blocks
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    // Missing full attention or non-NAX device.
-    try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(qsa_base_cfg, false, true));
-    try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(qsa_base_cfg, true, false));
-    // Non-64 QSA rotary dimension.
-    {
-        var cfg = qsa_base_cfg;
-        cfg.partial_rotary_factor = 0.5; // rotaryDims = 128
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    {
-        var cfg = qsa_base_cfg;
-        cfg.partial_rotary_factor = 0.125; // rotaryDims = 32
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    // Each `hasTurbonaxQsa` structural field boundary.
-    {
-        var cfg = qsa_base_cfg;
-        cfg.num_attention_heads = 32;
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    {
-        var cfg = qsa_base_cfg;
-        cfg.num_key_value_heads = 4;
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    {
-        var cfg = qsa_base_cfg;
-        cfg.head_dim = 128;
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    {
-        var cfg = qsa_base_cfg;
-        cfg.qsa.n_heads = 8;
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    {
-        var cfg = qsa_base_cfg;
-        cfg.qsa.head_dim = 64;
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
-    {
-        var cfg = qsa_base_cfg;
-        cfg.qsa.compress_ratio = 8;
-        cfg.qsa.budget = 4096;
-        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
-    }
 }
 
 test "forward_dataflow: StepScratchPlan eliminates dead QSA prefill KV & M=1 split-K scratch across oQ4e/HINT8/HINT4L" {

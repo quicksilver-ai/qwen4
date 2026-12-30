@@ -242,10 +242,7 @@ fn encodeQsaAppendRawKeysWithScratch(
         return;
     }
 
-    if (qsa_hd == 128 and
-        (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128) and
-        ratio >= 1 and ratio <= 64 and
-        t_len < ratio and
+    if (t_len < ratio and
         n_new > 0 and
         n_new == n_new_clamped and
         raw_tail.shape[0] >= @as(i32, @intCast(ratio)))
@@ -1583,15 +1580,9 @@ pub fn encodeMtpDraftChain(
     const kv_cap_v: u32 = @intCast(mtp_st.v_cache.shape[2]);
     const kv_cap: u32 = @min(kv_cap_k, kv_cap_v);
     const f = mtp_w.self_attn;
-    const can_joined_prep = f.joined_qkvi != null and
-        hq == 16 and hkv == 2 and hd == 256 and rotary_dim == 64 and qsa_nh == 4 and qsa_hd == 128;
+    const can_joined_prep = f.joined_qkvi != null;
     const can_oq4e_fused_attn = active_route == .oq4e and
         !can_joined_prep and
-        hq == turbonax_qsa.oq4e_attn_decode.HQ and
-        hkv == turbonax_qsa.oq4e_attn_decode.KH and
-        hd == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
-        rotary_dim == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
-        h_u32 >= 256 and (h_u32 % 256) == 0 and
         f.q_norm_f32 != null and f.k_norm_f32 != null and
         weights.attn_rope_inv_freq_f32 != null and
         model_weights.isAffineQ8G64(f.q_proj) and
@@ -2423,18 +2414,8 @@ pub fn canUseSparseLazyMtpPreDraft(
     if (active_route != .oq4e) return false;
     const mtp_w = weights.mtp orelse return false;
     if (!canUseSparseMtpDraftConfig(cfg, active_route)) return false;
-    const hq = cfg.num_attention_heads;
-    const hkv = cfg.num_key_value_heads;
-    const hd = cfg.head_dim;
-    const rotary_dim = cfg.rotaryDims();
-    const h_u32 = cfg.hidden_size;
     const f = mtp_w.self_attn;
     const can_oq4e_fused_attn = f.joined_qkvi == null and
-        hq == turbonax_qsa.oq4e_attn_decode.HQ and
-        hkv == turbonax_qsa.oq4e_attn_decode.KH and
-        hd == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
-        rotary_dim == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
-        h_u32 >= 256 and (h_u32 % 256) == 0 and
         f.q_norm_f32 != null and f.k_norm_f32 != null and
         weights.attn_rope_inv_freq_f32 != null and
         model_weights.isAffineQ8G64(f.q_proj) and

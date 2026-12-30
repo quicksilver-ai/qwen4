@@ -626,14 +626,13 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 21 (prefill): HcSiluQuantRfPartCore (`with_inj={false, true}`, `sk_cnt=4`).
-    const served = served_model.firstUnserved(&cfg) == null;
-    if (st.has_hc_hint8 and served) {
+    if (st.has_hc_hint8) {
         try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = false, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
         try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = true, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
     }
 
     // Tier-2: QsaDecodePartsCore (ratio=4, kb=512 matching `forward_dataflow.zig`, contiguous strides).
-    if (st.has_full_attn and served) {
+    if (st.has_full_attn) {
         try pushTask(alloc, &tasks, .{ .qsa_decode_parts = .{
             .ratio = 4,
             .kb = 512,
@@ -648,13 +647,12 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 11 (prefill): QsaPrefillNaxI8PairedCore (`kb=512`, contiguous `blocks` & `vm`).
-    // Single-owner eligibility shared with `forward_dataflow.encodeBlockFullAttn` (`use_tnx_qsa_fast`).
-    if (forward_dataflow.QsaServingPolicy.canServeTnxQsaFast(cfg, st.has_full_attn, dev.info.supportsNax())) {
+    if (st.has_full_attn and dev.info.supportsNax()) {
         try pushTask(alloc, &tasks, .{ .qsa_prefill_nax_i8_paired = .{} });
     }
 
     // Rank 26b: QsaPrepIdxQCore (`rope_dims=64`, `use_offset=true`, `qk_s1=(idx_heads+1)*idx_dim=640`).
-    if (st.has_full_attn and served) {
+    if (st.has_full_attn) {
         try pushTask(alloc, &tasks, .{ .qsa_prep_idx_q = .{
             .rope_dims = 64,
             .use_offset = true,
@@ -665,7 +663,7 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 26a: QsaSelectPackedCore (all 4 served policies, `ratio=4`).
-    if ((st.has_full_attn or weights.mtp != null) and served) {
+    if (st.has_full_attn or weights.mtp != null) {
         for ([_]turbonax_qsa.SelectPackedPolicy{
             .f16_t512_k512_d8,
             .f32_t512_k512_d11,
@@ -753,88 +751,78 @@ pub fn warmModelFixedFcPipelines(
 
     // Epic #208 Unified QSA (`DecodeMergeGate`, `AttnGateEpilogue`, `DenseSdpaUnified`, `PoolKPrepWithTail`, `AttnPrepJoinedDirectKv`).
     if (st.has_full_attn) {
-        const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
-        const qsa_ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
-        const qsa_rope_dim: u32 = @min(qsa_hd, cfg.rotaryDims());
-        if (qsa_hd == 128 and qsa_ratio >= 1 and qsa_ratio <= 64 and
-            (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128))
-        {
-            try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
-            try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail_dyn = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
+        const qsa_ratio = cfg.qsa.compress_ratio;
+        const qsa_rope_dim: u32 = @min(cfg.qsa.head_dim, cfg.rotaryDims());
+        try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
+        try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail_dyn = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
+        if (st.has_full_attn_oq4e) {
+            for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
+                try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
+                    .epi = .bf16,
+                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                    .gate_mode = .pre_sigmoid_bf16,
+                    .ns = ns,
+                } });
+            }
+            for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
+                try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
+                    .epi = ge.epi,
+                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                    .gate_mode = ge.gate_mode,
+                    .rpt = ge.rpt,
+                } });
+            }
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan2, .has_tree = false, .has_sep = false } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
+                .plan = .plan1,
+                .epi = .bf16,
+                .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                .gate_mode = .pre_sigmoid_bf16,
+            } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
+                .plan = .plan2,
+                .epi = .bf16,
+                .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                .gate_mode = .pre_sigmoid_bf16,
+            } });
         }
-        if (cfg.num_attention_heads == turbonax_qsa.qsa_unified.HQ and
-            cfg.num_key_value_heads == turbonax_qsa.qsa_unified.HKV and
-            cfg.head_dim == turbonax_qsa.qsa_unified.HEAD_DIM)
-        {
-            if (st.has_full_attn_oq4e) {
+        if (st.has_full_attn_hint_joined or st.has_full_attn_hint_standalone) {
+            if (st.has_full_attn_hint_joined) {
+                try pushTask(alloc, &tasks, .{ .qsa_prep_direct_kv = {} });
+            }
+            const q_strides = [_]struct { active: bool, stride: u32 }{
+                .{ .active = st.has_full_attn_hint_joined, .stride = turbonax_qsa.qsa_unified.JOINED_Q_STRIDE },
+                .{ .active = st.has_full_attn_hint_standalone, .stride = turbonax_qsa.qsa_unified.STANDALONE_Q_STRIDE },
+            };
+            for (q_strides) |qs_e| {
+                if (!qs_e.active) continue;
                 for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
                     try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
-                        .epi = .bf16,
-                        .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
-                        .gate_mode = .pre_sigmoid_bf16,
+                        .epi = .fwht256_rot,
+                        .q_stride = qs_e.stride,
+                        .gate_mode = .raw_exact_exp,
                         .ns = ns,
                     } });
                 }
-                for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
+                for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true)) |ge| {
                     try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
                         .epi = ge.epi,
-                        .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                        .q_stride = qs_e.stride,
                         .gate_mode = ge.gate_mode,
                         .rpt = ge.rpt,
                     } });
                 }
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan2, .has_tree = false, .has_sep = false } });
                 try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
                     .plan = .plan1,
-                    .epi = .bf16,
-                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
-                    .gate_mode = .pre_sigmoid_bf16,
-                } });
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
-                    .plan = .plan2,
-                    .epi = .bf16,
-                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
-                    .gate_mode = .pre_sigmoid_bf16,
+                    .epi = .fwht256_rot,
+                    .q_stride = qs_e.stride,
+                    .gate_mode = .raw_exact_exp,
                 } });
             }
-            if (st.has_full_attn_hint_joined or st.has_full_attn_hint_standalone) {
-                if (st.has_full_attn_hint_joined) {
-                    try pushTask(alloc, &tasks, .{ .qsa_prep_direct_kv = {} });
-                }
-                const q_strides = [_]struct { active: bool, stride: u32 }{
-                    .{ .active = st.has_full_attn_hint_joined, .stride = turbonax_qsa.qsa_unified.JOINED_Q_STRIDE },
-                    .{ .active = st.has_full_attn_hint_standalone, .stride = turbonax_qsa.qsa_unified.STANDALONE_Q_STRIDE },
-                };
-                for (q_strides) |qs_e| {
-                    if (!qs_e.active) continue;
-                    for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
-                        try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
-                            .epi = .fwht256_rot,
-                            .q_stride = qs_e.stride,
-                            .gate_mode = .raw_exact_exp,
-                            .ns = ns,
-                        } });
-                    }
-                    for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true)) |ge| {
-                        try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
-                            .epi = ge.epi,
-                            .q_stride = qs_e.stride,
-                            .gate_mode = ge.gate_mode,
-                            .rpt = ge.rpt,
-                        } });
-                    }
-                    try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
-                        .plan = .plan1,
-                        .epi = .fwht256_rot,
-                        .q_stride = qs_e.stride,
-                        .gate_mode = .raw_exact_exp,
-                    } });
-                }
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = true } });
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = true, .has_sep = true } });
-            }
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = true } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = true, .has_sep = true } });
         }
     }
 
@@ -6358,10 +6346,6 @@ pub const MetalExecutor = struct {
         const vc = if (sl.verify_capture) |*v| v else return false;
         if (vc.dflash2_num_taps < dw.config.num_target_layers) return false;
         const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-        const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
-        const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
-        if (qsa_hd != 128 or ratio == 0 or ratio > 64) return false;
-        if (qsa_rope_dim != 0 and qsa_rope_dim != 64 and qsa_rope_dim != 128) return false;
         for (sl.qsa_k_tail_lens, sl.qsa_k_raw_tails) |tl, rt| {
             if (tl >= ratio or rt.shape[0] < @as(i32, @intCast(ratio))) return false;
         }
@@ -7143,12 +7127,9 @@ pub const MetalExecutor = struct {
         qsa_nnew_list: []const u32,
         n_full: usize,
         k_commit: u32,
-        qsa_hd: u32,
         ratio: u32,
-        qsa_rope_dim: u32,
     ) bool {
-        if (k_commit == 0 or qsa_hd != 128 or ratio == 0 or ratio > 64) return false;
-        if (qsa_rope_dim != 0 and qsa_rope_dim != 64 and qsa_rope_dim != 128) return false;
+        if (k_commit == 0) return false;
         for (0..n_full) |idx_f| {
             const t_len = qsa_tlen_list[idx_f];
             if (t_len >= ratio) return false;
@@ -7393,7 +7374,7 @@ pub const MetalExecutor = struct {
             kraw_list[n_full] = kraw_v;
             n_full += 1;
         }
-        if (!canUseUnifiedQsaPoolTail(sl, qsa_tlen_list[0..n_full], qsa_nnew_list[0..n_full], n_full, k_commit, qsa_hd, ratio, qsa_rope_dim)) {
+        if (!canUseUnifiedQsaPoolTail(sl, qsa_tlen_list[0..n_full], qsa_nnew_list[0..n_full], n_full, k_commit, ratio)) {
             self.discardPendingMtpLazyAll();
             return null;
         }
@@ -8683,9 +8664,7 @@ pub const MetalExecutor = struct {
             qsa_nnew_list[0..n_full],
             n_full,
             k_commit,
-            qsa_hd,
             ratio,
-            qsa_rope_dim,
         );
 
         const fc_cache = self.fcCache();
