@@ -11575,8 +11575,7 @@ fn encodeFinalLmHead(
         const lm_chunk_m: u32 = @min(lm_rows_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM);
         const oq4e_q6_direct = profile.lm_head_kind == .oq4e_q6_g64 and
             lm_rows >= 1 and lm_rows <= 16 and
-            model_weights.isAffineQ6G64(weights.lm_head) and
-            h_u32 >= 256 and @mod(h_u32, 256) == 0;
+            model_weights.isAffineQ6G64(weights.lm_head);
         // Single-owner `isServedLmHeadPair(..., .bfloat16)` governs direct BF16 HINT8/HINT4L LM head
         // (`M in {1, 4, 5, 6, 7, 8}`; `M in {2, 3}` and chunked `M in {9..12}` stay on FP32 so remainder
         // chunks never hit an unserved `M=2, 3` BF16 pair).
@@ -11671,8 +11670,7 @@ pub fn executePrefillAllLogits(
     const ctx = fc_ctx.ctx;
     const t_step_start_ns = gpu_step.monotonicNowNs();
     const m_u32: u32 = @intCast(tokens.len);
-    const h_u32: u32 = cfg.hidden_size;
-    const h: i32 = @intCast(h_u32);
+    const h: i32 = @intCast(cfg.hidden_size);
     const hc_u32: u32 = @max(cfg.hc_count, 1);
     const hc: i32 = @intCast(hc_u32);
     const kh: i32 = hc * h;
@@ -11769,9 +11767,7 @@ pub fn executePrefillAllLogits(
         .quant_i8 = if (sc.lin_sc_h.quant_i8) |t| try viewAs(t, &.{ 1, h }, .int8) else null,
         .quant_s = if (sc.lin_sc_h.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(h, 256), 1), 1 }, .float32) else null,
     };
-    const oq4e_q6_direct_f32 = active_route == .oq4e and
-        model_weights.isAffineQ6G64(weights.lm_head) and
-        h_u32 >= 256 and @mod(h_u32, 256) == 0;
+    const oq4e_q6_direct_f32 = active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head);
 
     var row_idx: u32 = 0;
     while (row_idx < m_u32) : (row_idx += 1) {

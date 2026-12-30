@@ -1644,8 +1644,7 @@ pub fn encodeMtpDraftChain(
         const use_oq4e_q2_lm = (active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null);
         const use_q2_lm = use_hint8_q2_lm or use_oq4e_q2_lm;
         const oq4e_q6_direct_f32 = active_route == .oq4e and
-            model_weights.isAffineQ6G64(weights.lm_head) and
-            h_u32 >= 256 and @mod(h_u32, 256) == 0;
+            model_weights.isAffineQ6G64(weights.lm_head);
         const lm_direct_f32 = oq4e_q6_direct_f32 or (weights.lm_head == .hint8 and
             turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32));
 
@@ -1892,7 +1891,6 @@ pub fn encodeMtpDraftChain(
                 const qsa_q_norm = uj.qsa_q_norm;
 
                 const use_oq4e_g4 = active_route == .oq4e and
-                    h_u32 >= 256 and (h_u32 % 256) == 0 and
                     model_weights.isAffineQ8G64(f.q_proj) and
                     model_weights.isAffineQ8G64(f.k_proj) and
                     model_weights.isAffineQ8G64(f.v_proj) and
@@ -2568,7 +2566,6 @@ pub fn encodeMtpLazyPreDraftSparse(
     }
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
-    const h_u32: u32 = cfg.hidden_size;
     const kh: i32 = hc * h;
     const hd: u32 = cfg.head_dim;
     const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
@@ -2648,8 +2645,7 @@ pub fn encodeMtpLazyPreDraftSparse(
 
     const pos_dev = try viewAs(try lazy_bank.ctrl.advanceBytes(64 * 4), &.{1}, .int32);
     const use_oq4e_q2_lm = (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null);
-    const oq4e_q6_direct_f32 = model_weights.isAffineQ6G64(weights.lm_head) and
-        h_u32 >= 256 and @mod(h_u32, 256) == 0;
+    const oq4e_q6_direct_f32 = model_weights.isAffineQ6G64(weights.lm_head);
 
     // 4. Draft `d_next` steps strictly read-only on `mtp_st[0..p0)` + `lazy_bank.{nk,nv,kraw}[0..nk_len)`.
     const step_mark = scratch.save();
