@@ -543,7 +543,7 @@ pub fn collectPleDiskLayoutForConfig(
     layer_base: []const u8,
     cfg: config.Config,
 ) (LoadTensorError || error{OutOfMemory})!?PleDiskLayout {
-    return collectPleDiskLayoutWithPolicy(allocator, idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2());
+    return collectPleDiskLayoutWithPolicy(allocator, idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHintV2());
 }
 
 fn collectPleDiskLayoutWithPolicy(
@@ -814,7 +814,7 @@ pub fn loadWrappedPleTableAnyForConfig(
     cfg: config.Config,
     refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
-    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, null, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, null, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHintV2(), refusal_out);
 }
 
 pub fn loadWrappedPleTableAnyCachedWithFormat(
@@ -836,7 +836,7 @@ pub fn loadWrappedPleTableAnyCachedForConfig(
     cfg: config.Config,
     refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
-    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, shards_opt, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, shards_opt, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHintV2(), refusal_out);
 }
 
 fn loadWrappedPleTableAnyCachedWithPolicy(
@@ -925,7 +925,7 @@ pub fn planWrappedPleTableAnyForConfig(
     cfg: config.Config,
     refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
-    return planWrappedPleTableAnyWithPolicy(idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+    return planWrappedPleTableAnyWithPolicy(idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHintV2(), refusal_out);
 }
 
 fn planWrappedPleTableAnyWithPolicy(

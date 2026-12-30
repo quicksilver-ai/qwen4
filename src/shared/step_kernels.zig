@@ -10,7 +10,7 @@ const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const spec_decode = @import("spec_decode.zig");
 
-pub const Pack = enum { hint8, hint4l, hint4v2_s16d16, oq4e };
+pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///
@@ -143,7 +143,23 @@ pub fn experts(pack: Pack, rows: u32) ?Experts {
             .hint4l_unified
         else
             null,
+        .hint2v2_s4d8 => if (MoeServingPolicy.useUnifiedMoe(.hint2v2_g8m5, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint3v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint3v2_s16d16, rows))
+            .hint4l_unified
+        else
+            null,
         .hint4v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint4v2_s16d16, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint5v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint5v2_s16d16, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint6v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint6v2_s16d16, rows))
             .hint4l_unified
         else
             null,

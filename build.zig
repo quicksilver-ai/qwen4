@@ -450,6 +450,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-host-test", .path = "tests/host_tests.zig" },
         .{ .name = "qwen4-engine-lifecycle-test", .path = "tests/engine_lifecycle_test.zig" },
         .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig" },
+        .{ .name = "qwen4-hint-family-open-test", .path = "tests/hint_family_open_test.zig" },
         .{ .name = "qwen4-issue14-rewind-contract-test", .path = "tests/issue14_rewind_contract_test.zig" },
     };
     const kernel_units_opts = b.addOptions();

@@ -768,7 +768,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &q2_enc,
                     xv,
-                    .{ .w_q = q2_wq, .w_s = q2_ws },
+                    model_weights.LinearTensor{ .hint8 = .{ .w_q = q2_wq, .w_s = q2_ws } },
                     lm_q2,
                     idv,
                     q2_nf,
@@ -2345,6 +2345,21 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 if (fmt.facts().served_expert_prompt) {
                     try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &ctx.pipelines, fmt);
                 }
+                if (fmt.facts().served_trunk_decode) {
+                    try turbonax_nax_int8.prewarmHintTrunkUnpack(ctx.dev, &ctx.pipelines, fmt);
+                }
+            }
+            // Capture served packed-trunk Unified MoE `(experts, shared)` pairs (`(H4, H6)`, `(H3, H5)`, `(H2, H4)`).
+            for ([_]struct { pack: turbonax_nax_int8.MoeUnifiedPack, ef: turbonax_nax_int8.HintPromptFormat, sh: turbonax_nax_int8.HintPromptFormat }{
+                .{ .pack = .hint4v2_s16d16, .ef = .hint4v2_s16d16, .sh = .hint6v2_s16d16 },
+                .{ .pack = .hint3v2_s16d16, .ef = .hint3v2_s16d16, .sh = .hint5v2_s16d16 },
+                .{ .pack = .hint2v2_g8m5, .ef = .hint2v2_g8m5, .sh = .hint4v2_s16d16 },
+            }) |pair| {
+                if (pair.ef.facts().served_expert_decode and pair.sh.facts().served_trunk_decode) {
+                    var sh_spec = moe_cap_spec;
+                    sh_spec.shared_format = pair.sh;
+                    _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, pair.pack, sh_spec);
+                }
             }
         }
         if (filter_route == null or filter_route.? == .oq4e) {
@@ -2352,10 +2367,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
     }
 
-    // 4c. Capture all 24 served `turbonax_nax_int8` GEMV bundles (including direct BF16 LM-head
-    //     `fast1_m{1,4,5,6}_bf16`) so load-time `prewarmGemvFc` hits 100% AOT (`rt_jit == 0`).
+    // 4c. Capture all served `turbonax_nax_int8` GEMV bundles (HINT8 + HINT4/5/6v2 packed trunk),
+    //     packed-trunk Q2 LM-head bundles, and packed-trunk Unified HC bundles (`M=1..8`) so
+    //     load-time prewarm hits 100% AOT (`rt_jit == 0`).
     if (filter_route == null or filter_route.? == .hint8) {
         for (turbonax_nax_int8.dispatch.allServedBundles()) |bundle| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        }
+        for (turbonax_nax_int8.allServedHintGemvBundles()) |bundle| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        }
+        for (turbonax_nax_int8.allServedHintV2Q2Bundles()) |bundle| {
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
         }
         for ([_]turbonax_hc.HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |hq| {
@@ -3819,7 +3841,8 @@ test "served_capture: HINT4 unpack co-schedule grid_blocks per window across M=5
             const E: i32 = @intCast(cfg.num_experts);
             const H: i32 = @intCast(cfg.hidden_size);
             const IMOE: i32 = @intCast(cfg.moe_intermediate_size);
-            const v2_exp: model_weights.RoutedExpertsTensor = .{ .hint4v2_s16d16 = .{
+            const v2_exp: model_weights.RoutedExpertsTensor = .{ .hint_v2 = .{
+                .format = .hint4v2_s16d16,
                 .gu_w = try w_arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 2) }, .uint8),
                 .gu_m = try w_arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 16) }, .uint8),
                 .gu_s = try w_arena.allocTensor(&.{ E, @divExact(H, 256), 2 * IMOE }, .float32),

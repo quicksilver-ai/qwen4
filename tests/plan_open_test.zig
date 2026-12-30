@@ -3002,6 +3002,7 @@ test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales
                 .q4_g64 => |q| q.w_q.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
                 .affine => |af| af.w_q.nbytes() + af.scales.nbytes() + af.biases.nbytes(),
                 .hint8 => |h8| h8.w_q.nbytes() + h8.w_s.nbytes(),
+                .hint_v2 => |h| h.w_q.nbytes() + h.w_m.nbytes() + h.w_s.nbytes(),
             };
             dup_bytes_saved += sg_bytes;
             switch (lw.attn) {
@@ -3012,6 +3013,7 @@ test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales
                         .q4_g64 => |q| q.w_q.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
                         .affine => |af| af.w_q.nbytes() + af.scales.nbytes() + af.biases.nbytes(),
                         .hint8 => |h8| h8.w_q.nbytes() + h8.w_s.nbytes(),
+                        .hint_v2 => |h| h.w_q.nbytes() + h.w_m.nbytes() + h.w_s.nbytes(),
                     };
                     dup_bytes_saved += qkvz_b;
                 },
@@ -4439,8 +4441,8 @@ test "planOpen (#312): tensors of another shape or format are refused by name" {
         .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.gate_up_proj.mscales", .dtype = "U64", .shape = &.{ 256, 8, 1024 }, .why = "expected { 256, 1024, 8 }" },
         .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U64", .shape = &.{ 256, 2, 2048 }, .why = "expected { 256, 2048, 2 }" },
         .{ .kind = .hint4l, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U32", .shape = &.{ 256, 2048, 2 }, .why = "unsupported dtype pair (uint64, uint32)" },
-        .{ .kind = .hint4v2_s16d16, .tensor = "layers.0.mlp.experts.gate_up_proj.mscales", .dtype = "U8", .shape = &.{ 256, 1024, 8 }, .why = "expected { 256, 1024, 128 }" },
-        .{ .kind = .hint4v2_s16d16, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U8", .shape = &.{ 256, 2048, 2 }, .why = "expected { 256, 2048, 32 }" },
+        .{ .kind = .hint4v2_s16d16, .tensor = "layers.0.mlp.experts.gate_up_proj.mscales", .dtype = "U8", .shape = &.{ 256, 1024, 8 }, .why = "expected [256, 1024, 128]" },
+        .{ .kind = .hint4v2_s16d16, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U8", .shape = &.{ 256, 2048, 2 }, .why = "expected [256, 2048, 32]" },
         .{ .kind = .hint4v2_s16d16, .tensor = "layers.0.mlp.experts.down_proj.mscales", .dtype = "U64", .shape = &.{ 256, 2048, 2 }, .why = "unsupported dtype pair (uint8, uint64)" },
     }) |c| {
         errdefer std.debug.print("{s} {s} {any}\n", .{ c.tensor, c.dtype, c.shape });
@@ -4453,6 +4455,7 @@ test "planOpen (#312): tensors of another shape or format are refused by name" {
                 .hint8 => HINT8_EXPERTS_SECTION,
                 .hint4l => HINT4L_EXPERTS_SECTION,
                 .hint4v2_s16d16 => hint_layout.HINT4V2_S16D16_SECTION,
+                else => unreachable,
             },
         });
         const entries = try a.dupe(HdrEntry, pack.entries);

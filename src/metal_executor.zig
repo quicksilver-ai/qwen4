@@ -44,6 +44,7 @@ const spec_decode = @import("shared/spec_decode.zig");
 const step_kernels = @import("shared/step_kernels.zig");
 const round_costs = @import("shared/round_costs.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
+const linear_dispatch = @import("shared/linear_dispatch.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const fc_dispatch = @import("shared/fc_dispatch.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
@@ -101,10 +102,12 @@ pub fn warmModelFixedFcPipelines(
     const Q4MoeKey = struct { e: u32, h: u32, i: u32, topk: u32 };
     const UnifiedMoeKey = struct { pack: turbonax_nax_int8.MoeUnifiedPack, spec: turbonax_nax_int8.MoeUnifiedPrewarmSpec };
     const GdnBf16Key = struct { hv: u32, dk: u32 };
+    const HintV2ShapeKey = struct { fmt: turbonax_nax_int8.HintPromptFormat, n: u32, k: u32 };
 
     const ScanState = struct {
         alloc: Allocator,
         h8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        hv2_shapes: std.ArrayListUnmanaged(HintV2ShapeKey) = .empty,
         q8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         q8_m1_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         g4_shapes: std.ArrayListUnmanaged(Group4Key) = .empty,
@@ -116,8 +119,9 @@ pub fn warmModelFixedFcPipelines(
         unified_moe_shapes: std.ArrayListUnmanaged(UnifiedMoeKey) = .empty,
         gdn_bf16_shapes: std.ArrayListUnmanaged(GdnBf16Key) = .empty,
         has_any_hint8: bool = false,
-        has_hint4l_prompt: bool = false,
-        has_hint4v2_s16d16_prompt: bool = false,
+        hint_prompt_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
+        hint_trunk_unpack_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
+        hc_hintv2_seen: std.EnumArray(turbonax_hc.HcQuant, bool) = .initFill(false),
         has_gdn_d1d_joined: bool = false,
         has_gdn_norm_gate_rot: bool = false,
         has_hc_l2_u2v: bool = false,
@@ -153,6 +157,28 @@ pub fn warmModelFixedFcPipelines(
             self.h8_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
         }
 
+        fn addHintV2(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
+            if (lin != .hint_v2) return;
+            const hv2 = lin.hint_v2;
+            const pfmt = linear_dispatch.hintTrunkFormat(hv2.format) orelse return;
+            self.has_any_hint8 = true;
+            self.hint_trunk_unpack_seen.set(pfmt, true);
+            const n_i = hv2.w_q.shape[0];
+            const k_i = hv2.w_s.shape[0] * 256;
+            if (n_i <= 0 or k_i <= 0) return;
+            const n: u32 = @intCast(n_i);
+            const k: u32 = @intCast(k_i);
+            if (!turbonax_quant.hint8_rot.Domain.acceptsK(k)) {
+                try self.addU32(&self.h8_rot_ks, k);
+            }
+            try self.addU32(&self.quant_b256_ks, k);
+            if (n > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N or
+                k > turbonax_nax_int8.dispatch.MAX_GEMV_K or
+                (k % turbonax_nax_int8.dispatch.ALIGN_GEMV_K) != 0) return;
+            for (self.hv2_shapes.items) |s| if (s.fmt == pfmt and s.n == n and s.k == k) return;
+            self.hv2_shapes.append(self.alloc, .{ .fmt = pfmt, .n = n, .k = k }) catch return error.OutOfMemory;
+        }
+
         fn addQ4(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
             if (lin != .q4_g64) return;
             const q4 = lin.q4_g64;
@@ -168,6 +194,7 @@ pub fn warmModelFixedFcPipelines(
 
         fn addLinear(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
             try self.addH8(lin);
+            try self.addHintV2(lin);
             try self.addQ4(lin);
         }
 
@@ -238,11 +265,15 @@ pub fn warmModelFixedFcPipelines(
             if (topk == 0) return;
             const sh_inter: i32 = switch (moe.shared_gate) {
                 .bf16 => |w| w.shape[0],
-                .hint8 => |h8| h8.w_q.shape[0],
+                inline .hint8, .hint_v2 => |h| h.w_q.shape[0],
                 .q4_g64 => |q4| q4.w_q.shape[0],
                 .affine => |af| af.w_q.shape[0],
             };
             if (forward_dataflow.moeUnifiedPack(moe, model_cfg, 1, sh_inter)) |u_pack| {
+                const sh_fmt: ?turbonax_nax_int8.HintPromptFormat = if (moe.shared_down == .hint_v2)
+                    linear_dispatch.hintTrunkFormat(moe.shared_down.hint_v2.format)
+                else
+                    null;
                 const u_key: UnifiedMoeKey = .{
                     .pack = u_pack,
                     .spec = .{
@@ -252,11 +283,13 @@ pub fn warmModelFixedFcPipelines(
                         .ns = @intCast(sh_inter),
                         .e_dim = model_cfg.num_experts,
                         .max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(u_pack),
+                        .shared_format = sh_fmt,
                     },
                 };
                 var u_dup = false;
                 for (self.unified_moe_shapes.items) |x| {
                     if (x.pack == u_key.pack and
+                        x.spec.shared_format == u_key.spec.shared_format and
                         x.spec.k_dim == u_key.spec.k_dim and
                         x.spec.h_dim == u_key.spec.h_dim and
                         x.spec.inter == u_key.spec.inter and
@@ -315,11 +348,13 @@ pub fn warmModelFixedFcPipelines(
                 },
                 .hint4l => {
                     self.has_any_hint8 = true;
-                    self.has_hint4l_prompt = true;
+                    self.hint_prompt_seen.set(.hint4l, true);
                 },
-                .hint4v2_s16d16 => {
+                .hint_v2 => |e| {
                     self.has_any_hint8 = true;
-                    self.has_hint4v2_s16d16_prompt = true;
+                    if (forward_dataflow.hintPromptFormatFor(e.format)) |pf| {
+                        self.hint_prompt_seen.set(pf, true);
+                    }
                 },
                 .bf16 => {},
             }
@@ -331,6 +366,11 @@ pub fn warmModelFixedFcPipelines(
                 if (hc.up_jhs_q != null and hc.up_jhs_s != null) {
                     self.has_hc_l2_u2v = true;
                 }
+            } else if (hc.down == .hint_v2 and hc.up == .hint_v2 and hc.down.hint_v2.format == hc.up.hint_v2.format) {
+                self.has_hc_hint8 = true;
+                if (forward_dataflow.hcQuantForHintLinear(hc.down)) |hq| {
+                    self.hc_hintv2_seen.set(hq, true);
+                }
             }
             if (forward_dataflow.isAffineQ8HcBlock(hc, false)) {
                 self.has_hc_unified_q8g64 = true;
@@ -341,10 +381,11 @@ pub fn warmModelFixedFcPipelines(
 
         fn scanFullAttn(self: *@This(), f: model_weights.FullAttnTensorBlock) ExecutorError!void {
             self.has_full_attn = true;
+            const o_is_hint = f.o_proj == .hint8 or f.o_proj == .hint_v2;
             if (f.joined_qkvi) |qkvi| {
                 try self.addLinear(qkvi);
-                if (f.o_proj == .hint8) self.has_full_attn_hint_joined = true;
-            } else if (f.o_proj == .hint8) {
+                if (o_is_hint) self.has_full_attn_hint_joined = true;
+            } else if (o_is_hint) {
                 self.has_full_attn_hint_standalone = true;
             }
             if (model_weights.isAffineQ8G64(f.q_proj) and model_weights.isAffineQ8G64(f.o_proj)) {
@@ -376,9 +417,12 @@ pub fn warmModelFixedFcPipelines(
                 if (g.in_proj_qkvz) |qkvz| {
                     try st.addLinear(qkvz);
                     if (g.a_log_bf16) |alb| {
+                        const qkvz_n: i32 = switch (qkvz) {
+                            inline .hint8, .hint_v2 => |h| h.w_q.shape[0],
+                            else => 0,
+                        };
                         if (g.in_proj_ab_t != null and
-                            qkvz == .hint8 and
-                            qkvz.hint8.w_q.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE)) and
+                            qkvz_n == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE)) and
                             alb.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_HV)) and
                             g.conv1d_w.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_CONV_DIM)) and
                             g.norm_w.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_DV)))
@@ -400,7 +444,7 @@ pub fn warmModelFixedFcPipelines(
 
                 const gdn_hv: u32 = if (g.a_log.shape[0] > 0) @intCast(g.a_log.shape[0]) else 0;
                 const gdn_dk: u32 = if (g.norm_w.shape[0] > 0) @intCast(g.norm_w.shape[0]) else 0;
-                if (g.out_proj == .hint8) {
+                if (g.out_proj == .hint8 or g.out_proj == .hint_v2) {
                     if (gdn_hv == turbonax_gdn.gdn_unified.SUPPORTED_HV and gdn_dk == turbonax_gdn.gdn_unified.SUPPORTED_DV) {
                         st.has_gdn_norm_gate_rot = true;
                     }
@@ -481,6 +525,8 @@ pub fn warmModelFixedFcPipelines(
         // Also records `(n, k)` in `h8_shapes` when `n <= MAX_SERVED_NSG4_N` (small-vocab models);
         // full-vocab served LM heads (`n = 248320 > MAX_SERVED_NSG4_N`) are warmed below via `isServedLmHeadPair`.
         try st.addH8(weights.lm_head);
+    } else if (weights.lm_head == .hint_v2) {
+        try st.addHintV2(weights.lm_head);
     }
     if (st.has_any_hint8) {
         if (!turbonax_quant.hint8_rot.Domain.acceptsK(cfg.moe_intermediate_size)) {
@@ -492,6 +538,8 @@ pub fn warmModelFixedFcPipelines(
 
     const FcTask = union(enum) {
         gemv: struct { bm: u32, n: u32, k: u32, y_dtype: qs.op_contract.DType },
+        hint_gemv: struct { fmt: turbonax_nax_int8.HintPromptFormat, bm: u32, n: u32, k: u32, y_dtype: qs.op_contract.DType },
+        hint_trunk_unpack: turbonax_nax_int8.HintPromptFormat,
         hint8_moe_s1: struct { e: u32, n: u32, k: u32, topk: u32 },
         hint8_moe_s2: struct { e: u32, h: u32, i: u32, topk: u32 },
         q4_moe_s1: Q4MoeKey,
@@ -500,6 +548,7 @@ pub fn warmModelFixedFcPipelines(
         q8_group4_m1: Group4Key,
         q4_row_inv: ShapeNk,
         q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
+        q2_rerank_hintv2_lse: struct { fmt: turbonax_nax_int8.HintPromptFormat, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
         hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
         quant_b256_generic: u32,
         hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
@@ -542,6 +591,17 @@ pub fn warmModelFixedFcPipelines(
             try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
         }
     }
+    for (st.hv2_shapes.items) |s| {
+        var bm: u32 = 1;
+        while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
+            try pushTask(alloc, &tasks, .{ .hint_gemv = .{ .fmt = s.fmt, .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
+        }
+    }
+    for (std.enums.values(turbonax_nax_int8.HintPromptFormat)) |pfmt| {
+        if (st.hint_trunk_unpack_seen.get(pfmt)) {
+            try pushTask(alloc, &tasks, .{ .hint_trunk_unpack = pfmt });
+        }
+    }
     if (weights.lm_head == .hint8) {
         const n_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[0]);
         const k_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[1]);
@@ -555,6 +615,20 @@ pub fn warmModelFixedFcPipelines(
             }
             if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .float32)) {
                 try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .float32 } });
+            }
+        }
+    } else if (weights.lm_head == .hint_v2) {
+        if (linear_dispatch.hintTrunkFormat(weights.lm_head.hint_v2.format)) |pfmt| {
+            const n_lm: u32 = @intCast(weights.lm_head.hint_v2.w_q.shape[0]);
+            const k_lm: u32 = @intCast(weights.lm_head.hint_v2.w_s.shape[0] * 256);
+            var bm: u32 = 1;
+            while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM) : (bm += 1) {
+                if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .bfloat16)) {
+                    try pushTask(alloc, &tasks, .{ .hint_gemv = .{ .fmt = pfmt, .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
+                }
+                if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .float32)) {
+                    try pushTask(alloc, &tasks, .{ .hint_gemv = .{ .fmt = pfmt, .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .float32 } });
+                }
             }
         }
     }
@@ -595,19 +669,37 @@ pub fn warmModelFixedFcPipelines(
     if (weights.lm_head_q2) |q2| {
         const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab);
         const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab);
+        const q2_hv2_fmt: ?turbonax_nax_int8.HintPromptFormat = if (weights.lm_head == .hint_v2)
+            linear_dispatch.hintTrunkFormat(weights.lm_head.hint_v2.format)
+        else
+            null;
+        const pushQ2Rerank = struct {
+            fn add(
+                a: Allocator,
+                list: *std.ArrayListUnmanaged(FcTask),
+                hv2_fmt: ?turbonax_nax_int8.HintPromptFormat,
+                key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
+            ) ExecutorError!void {
+                if (hv2_fmt) |pfmt| {
+                    try pushTask(a, list, .{ .q2_rerank_hintv2_lse = .{ .fmt = pfmt, .key = key } });
+                } else {
+                    try pushTask(a, list, .{ .q2_rerank_lse = key });
+                }
+            }
+        }.add;
         if (forward_dataflow.q2RerankK32Enabled()) {
-            try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 } });
+            try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
             if (nt_nax != nt_gemv) {
-                try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 } });
+                try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
             }
         }
         if (dflash2_opt) |dw| {
             if (dw.selector != null) {
                 const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
                 if (k_sel != 1 or !forward_dataflow.q2RerankK32Enabled()) {
-                    try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel } });
+                    try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                     if (nt_nax != nt_gemv) {
-                        try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel } });
+                        try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                     }
                 }
             }
@@ -682,8 +774,11 @@ pub fn warmModelFixedFcPipelines(
     for (st.unified_moe_shapes.items) |um| {
         try pushTask(alloc, &tasks, .{ .moe_unified_pack = um });
     }
-    if (st.has_hint4l_prompt) try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = .hint4l });
-    if (st.has_hint4v2_s16d16_prompt) try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = .hint4v2_s16d16 });
+    for (std.enums.values(turbonax_nax_int8.HintPromptFormat)) |fmt| {
+        if (st.hint_prompt_seen.get(fmt)) {
+            try pushTask(alloc, &tasks, .{ .hint4_prompt_pack = fmt });
+        }
+    }
 
     // Epic #208 Unified GDN (`GdnNormGateUnifiedCore` + `GdnStepSplit4Core` BF16).
     const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);
@@ -838,6 +933,18 @@ pub fn warmModelFixedFcPipelines(
             }
         }
     }
+    for ([_]turbonax_hc.HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |hq| {
+        if (!st.hc_hintv2_seen.get(hq)) continue;
+        var m_hc: u32 = 1;
+        while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |with_inj| {
+                for ([_]bool{ false, true }) |with_write| {
+                    try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = hq, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
+                }
+                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = hq, .with_inj = with_inj, .m = m_hc } });
+            }
+        }
+    }
     if (st.has_hc_unified_q8g64) {
         var m_hc: u32 = 1;
         while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
@@ -854,6 +961,8 @@ pub fn warmModelFixedFcPipelines(
         fn exec(d: qs.Device, pc: *qs.PipelineCache, t: FcTask) ExecutorError!void {
             switch (t) {
                 .gemv => |g| _ = try turbonax_nax_int8.prewarmGemvFc(d, pc, g.bm, g.n, g.k, g.y_dtype),
+                .hint_gemv => |g| _ = try turbonax_nax_int8.prewarmHintGemvFc(d, pc, g.fmt, g.bm, g.n, g.k, g.y_dtype),
+                .hint_trunk_unpack => |fmt| try turbonax_nax_int8.prewarmHintTrunkUnpack(d, pc, fmt),
                 .hint8_moe_s1 => |s1| _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS1Fc(d, pc, s1.e, s1.n, s1.k, s1.topk),
                 .hint8_moe_s2 => |s2| _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS2Fc(d, pc, s2.e, s2.h, s2.i, s2.topk),
                 .q4_moe_s1 => |m| _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS1Fc(d, pc, m.e, m.i, m.h, m.topk),
@@ -862,6 +971,7 @@ pub fn warmModelFixedFcPipelines(
                 .q8_group4_m1 => |g4| _ = try turbonax_nax_bf16.prewarmGroup4Q8G64M1Fc(d, pc, g4.k, g4.n0, g4.n1, g4.n2, g4.n3),
                 .q4_row_inv => |q4| _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(d, pc, .bf16, q4.n, q4.k),
                 .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
+                .q2_rerank_hintv2_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(d, pc, rk.fmt, .float16, rk.key),
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
                 .quant_b256_generic => |k| _ = try turbonax_quant.prewarmQuantB256GenericFc(d, pc, k),
                 .hc_silu_quant_rf_part => |hs| _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(d, pc, hs.with_inj, hs.sk_cnt),
@@ -1693,7 +1803,7 @@ fn fillTensorZeroU32(
 fn linearOutDim(lin: model_weights.LinearTensor) u32 {
     return switch (lin) {
         .bf16 => |w| @intCast(w.shape[0]),
-        .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+        inline .hint8, .hint_v2 => |h| @intCast(h.w_q.shape[0]),
         .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
         .affine => |af| @intCast(af.w_q.shape[0]),
     };
@@ -1791,6 +1901,28 @@ pub fn executeLmHeadQ2Quant(
             .{ .n_rows = q2.vocab, .k_dim = q2.k_dim },
             h8.w_q,
             h8.w_s,
+            q2.wq_q2,
+            q2.ws_q2,
+            q2.wb_q2,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    } else if (weights.lm_head == .hint_v2) {
+        const hv2 = weights.lm_head.hint_v2;
+        const pfmt = linear_dispatch.hintTrunkFormat(hv2.format) orelse return error.UnsupportedLinearLayout;
+        const bundle = try turbonax_nax_int8.q2_lm_head.hintV2ToQ2BundleFor(pfmt);
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginCompute();
+        errdefer enc.end();
+        try turbonax_nax_int8.q2_lm_head.encodeHintV2ToQ2WithPso(
+            &enc,
+            pso,
+            .{ .format = pfmt, .n_rows = q2.vocab, .k_dim = q2.k_dim },
+            hv2.w_q,
+            hv2.w_m,
+            hv2.w_s,
             q2.wq_q2,
             q2.ws_q2,
             q2.wb_q2,
@@ -2614,7 +2746,10 @@ pub const MetalExecutor = struct {
         for (weights.layers, 0..) |lw, li| {
             sh_inter = linearOutDim(lw.moe.shared_gate);
             if (forward_dataflow.unifiedMoePackFault(&lw.moe, resolved_cfg, @intCast(sh_inter))) |why| {
-                model_weights.Refusal.setOpt(refusal_out, "layer {d}: {s}", .{ li, why });
+                const shared = lw.moe.shared_down;
+                if (shared == .hint_v2) {
+                    model_weights.Refusal.setOpt(refusal_out, "layer {d}: {s} (experts {s}, shared expert {s})", .{ li, why, resolved_cfg.hint8.expert_format.jsonName(), shared.hint_v2.format.jsonName() });
+                } else model_weights.Refusal.setOpt(refusal_out, "layer {d}: {s}", .{ li, why });
                 return error.UnsupportedLinearLayout;
             }
             if (lw.ple) |pw| {
@@ -2623,6 +2758,7 @@ pub const MetalExecutor = struct {
                 ple_emb_dim = switch (pw.key_proj) {
                     .bf16 => |w| @intCast(w.shape[1]),
                     .hint8 => |h8| @intCast(h8.w_q.shape[1]),
+                    .hint_v2 => |h| @intCast(h.w_s.shape[0] * 256),
                     .q4_g64 => |q4| @intCast(q4.w_q.shape[1] * 8),
                     .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
                 };
@@ -3410,10 +3546,12 @@ pub const MetalExecutor = struct {
         }
         const residency_audit = inspectArenaResidency(&exec.ctx, arenas.slice());
 
-        const trunk_moe_tag: []const u8 = if (weights.layers.len > 0) @tagName(weights.layers[0].moe.experts) else "none";
+        const trunk_moe_tag: []const u8 = if (weights.layers.len > 0) weights.layers[0].moe.experts.name() else "none";
         const mtp_moe_tag: []const u8 = if (weights.mtp) |mw_b| switch (mw_b.moe.experts) {
             .hint4l => "hint4l_fast_dec",
-            .hint4v2_s16d16 => "hint4v2_s16d16_fast_dec",
+            .hint_v2 => |e| switch (e.format) {
+                inline else => |f| @tagName(f) ++ "_fast_dec",
+            },
             .q4_g64 => "q4_g64_fast_dec",
             .hint8 => "hint8_fast_dec",
             .bf16 => "bf16_generic_SLOW",
@@ -5262,7 +5400,7 @@ pub const MetalExecutor = struct {
             self.activeDrafterKind() == .dflash2 and
             self.dflash2 != null and
             drafter_dflash2.useSelectorTree(&self.dflash2.?) and
-            self.weights.lm_head == .hint8 and
+            (self.weights.lm_head == .hint8 or self.weights.lm_head == .hint_v2) and
             self.weights.lm_head_q2 != null;
     }
 

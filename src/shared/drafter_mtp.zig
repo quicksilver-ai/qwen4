@@ -738,7 +738,7 @@ pub fn encodeMtpObservePairs(
     const use_idx_k_direct = if (mtp_w.idx_k) |ik| blk_ik: {
         const rows: u32 = switch (ik) {
             .bf16 => |w| @intCast(w.shape[0]),
-            .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+            inline .hint8, .hint_v2 => |hint| @intCast(hint.w_q.shape[0]),
             .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
             .affine => |af| @intCast(af.w_q.shape[0]),
         };
@@ -1640,12 +1640,12 @@ pub fn encodeMtpDraftChain(
             ((turbonax_qsa.selectDenseSdpaUnifiedPlan(total_kv, total_kv, .bf16) orelse return error.InvalidShape) == .plan1)
         else
             true;
-        const use_hint8_q2_lm = (weights.lm_head == .hint8 and weights.lm_head_q2 != null);
+        const use_hint8_q2_lm = ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null);
         const use_oq4e_q2_lm = (active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null);
         const use_q2_lm = use_hint8_q2_lm or use_oq4e_q2_lm;
         const oq4e_q6_direct_f32 = active_route == .oq4e and
             model_weights.isAffineQ6G64(weights.lm_head);
-        const lm_direct_f32 = oq4e_q6_direct_f32 or (weights.lm_head == .hint8 and
+        const lm_direct_f32 = oq4e_q6_direct_f32 or ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and
             turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32));
 
         const ds = try allocDraftStepScratch(scratch, .{
@@ -1951,6 +1951,7 @@ pub fn encodeMtpDraftChain(
             }
             const attn_sdpa = ds.attn_sdpa.?;
             const lin_sc_attn = ds.lin_sc_attn;
+            var did_fused_merge_gate = false;
             if (use_sparse) {
                 const sp = ds.sparse_attn.?;
                 if (n_extra_blk == 0) {
@@ -2010,20 +2011,29 @@ pub fn encodeMtpDraftChain(
                     .plan = tree_plan,
                 });
                 enc.memoryBarrierBuffers();
-                // MTP draft is strictly 1-row; `QsaServingPolicy.useLegacyHintMerge1Row(true, 1) == true`
-                // keeps `encodeDecodeMerge` -> `encodeQsaAttnGateEpilogue(.fwht256_rot)` on HINT.
-                std.debug.assert(forward_dataflow.QsaServingPolicy.useLegacyHintMerge1Row(true, 1));
-                const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
-                    tree_plan.kb * tree_plan.ratio + 1,
-                    tree_plan.kb,
-                    tree_plan.ratio,
-                );
-                _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
-                    .pacc = try viewAs(sp.pacc, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
-                    .pml = try viewAs(sp.pml, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
-                    .out = attn_sdpa,
-                    .plan = merge_plan,
-                });
+                if (can_joined_prep and f.o_proj == .hint8) {
+                    _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
+                        .pacc = sp.pacc,
+                        .pml = sp.pml,
+                        .gate_in = qkvi_buf_opt.?,
+                        .x_rot = lin_sc_attn.rot_bf16.?,
+                        .epilogue = .fwht256_rot,
+                        .gate_mode = .raw_exact_exp,
+                    });
+                    did_fused_merge_gate = true;
+                } else {
+                    const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
+                        tree_plan.kb * tree_plan.ratio + 1,
+                        tree_plan.kb,
+                        tree_plan.ratio,
+                    );
+                    _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
+                        .pacc = try viewAs(sp.pacc, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
+                        .pml = try viewAs(sp.pml, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
+                        .out = attn_sdpa,
+                        .plan = merge_plan,
+                    });
+                }
             } else {
                 var k_act = mtp_st.k_cache;
                 k_act.shape[2] = @intCast(total_kv);
@@ -2036,14 +2046,16 @@ pub fn encodeMtpDraftChain(
             // Output gate * attn_out -> o_proj
             if (can_joined_prep and f.o_proj == .hint8) {
                 const x_rot = lin_sc_attn.rot_bf16.?;
-                _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
-                    .attn_out = attn_sdpa,
-                    .gate_in = qkvi_buf_opt.?,
-                    .x_rot = x_rot,
-                    .epilogue = .fwht256_rot,
-                    .gate_mode = .raw_exact_exp,
-                });
-                enc.memoryBarrierBuffers();
+                if (!did_fused_merge_gate) {
+                    _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
+                        .attn_out = attn_sdpa,
+                        .gate_in = qkvi_buf_opt.?,
+                        .x_rot = x_rot,
+                        .epilogue = .fwht256_rot,
+                        .gate_mode = .raw_exact_exp,
+                    });
+                    enc.memoryBarrierBuffers();
+                }
                 var o_cache: linear_dispatch.ActCache = .{ .x_rot_bf16 = x_rot };
                 try linear_dispatch.encodeLinear(dev, pcache, enc, x_rot, f.o_proj, br_out, &o_cache, lin_sc_attn);
             } else {
@@ -2146,7 +2158,7 @@ pub fn encodeMtpDraftChain(
                 pcache,
                 enc,
                 mixed,
-                weights.lm_head.hint8,
+                weights.lm_head,
                 q2,
                 dst_id,
                 host.nonfinite_flag,
@@ -2185,7 +2197,7 @@ pub fn encodeMtpDraftChain(
             );
             enc.memoryBarrierBuffers();
         } else {
-            if (weights.lm_head == .hint8 or (active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head))) {
+            if (weights.lm_head == .hint8 or weights.lm_head == .hint_v2 or (active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head))) {
                 try forward_dataflow.guardSlowFallback(.lm_head_spec_no_q2, cfg, null, 1, active_route, "draft_full_lm_head");
             }
             var lm_cache: linear_dispatch.ActCache = .{};
@@ -2483,7 +2495,7 @@ pub fn encodeMtpObserveToLazyBufs(
     const use_idx_k_direct = if (mtp_w.idx_k) |ik| blk_ik: {
         const rows: u32 = switch (ik) {
             .bf16 => |w| @intCast(w.shape[0]),
-            .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+            inline .hint8, .hint_v2 => |hint| @intCast(hint.w_q.shape[0]),
             .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
             .affine => |af| @intCast(af.w_q.shape[0]),
         };

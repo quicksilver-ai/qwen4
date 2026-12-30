@@ -145,30 +145,70 @@ pub const TrunkFormat = enum {
     rdna_gguf,
 };
 
+/// How a HINT pack stores its routed experts, or its trunk. `docs/formats/hint-v2.md` in turbonax has the formats.
 pub const Hint8ExpertFormat = enum {
     unspecified,
     hint8,
     hint4l_g16,
+    hint2v2_s4d8,
+    hint3v2_s16d16,
     hint4v2_s16d16,
+    hint5v2_s16d16,
+    hint6v2_s16d16,
 
     pub fn jsonName(self: Hint8ExpertFormat) []const u8 {
         return switch (self) {
             .unspecified => "unspecified",
             .hint8 => "hint8",
             .hint4l_g16 => "hint4l-g16",
+            .hint2v2_s4d8 => "hint2v2-g8-m5",
+            .hint3v2_s16d16 => "hint3v2-g16-m8",
             .hint4v2_s16d16 => "hint4v2-g16-m8",
+            .hint5v2_s16d16 => "hint5v2-g16-m8",
+            .hint6v2_s16d16 => "hint6v2-g16-m8",
         };
     }
 
-    pub fn isHint4(self: Hint8ExpertFormat) bool {
+    /// Codes of fewer than 8 bits.
+    pub fn isPacked(self: Hint8ExpertFormat) bool {
+        return self == .hint4l_g16 or self.isHintV2();
+    }
+
+    pub fn isHintV2(self: Hint8ExpertFormat) bool {
         return switch (self) {
-            .hint4l_g16, .hint4v2_s16d16 => true,
-            .unspecified, .hint8 => false,
+            .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => true,
+            .unspecified, .hint8, .hint4l_g16 => false,
         };
     }
 
-    pub fn isHint4v2(self: Hint8ExpertFormat) bool {
-        return self == .hint4v2_s16d16;
+    /// The facts of a HINT v2 format in config.json and in the weights.
+    pub const HintV2 = struct {
+        bits: u32,
+        /// For 256 weights of one row.
+        selector_bytes: u32,
+        table: []const u8,
+        expert_layout: []const u8,
+        /// Null: this width is not made for a trunk.
+        trunk_layout: ?[]const u8,
+    };
+
+    pub fn hintV2(self: Hint8ExpertFormat) ?HintV2 {
+        return switch (self) {
+            .unspecified, .hint8, .hint4l_g16 => null,
+            .hint2v2_s4d8 => .{ .bits = 2, .selector_bytes = 20, .table = "halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs", .expert_layout = "L2G8M5-H256-B256F-V2", .trunk_layout = null },
+            .hint3v2_s16d16 => .{ .bits = 3, .selector_bytes = 16, .table = "halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs", .expert_layout = "L3G16M8-H256-B256F-V2", .trunk_layout = null },
+            .hint4v2_s16d16 => .{ .bits = 4, .selector_bytes = 16, .table = HINT4V2_S16D16_TABLE, .expert_layout = "L4G16M8-H256-B256F-V2", .trunk_layout = "L4G16M8-H256-B256F-RM-V2" },
+            .hint5v2_s16d16 => .{ .bits = 5, .selector_bytes = 16, .table = "halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs", .expert_layout = "L5G16M8-H256-B256F-V2", .trunk_layout = "L5G16M8-H256-B256F-RM-V2" },
+            .hint6v2_s16d16 => .{ .bits = 6, .selector_bytes = 16, .table = "halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs", .expert_layout = "L6G16M8-H256-B256F-V2", .trunk_layout = "L6G16M8-H256-B256F-RM-V2" },
+        };
+    }
+
+    /// The HINT v2 format with codes of `bits` bits.
+    pub fn hintV2OfBits(bits: u64) ?Hint8ExpertFormat {
+        for (std.enums.values(Hint8ExpertFormat)) |f| {
+            if (f.hintV2()) |facts| if (facts.bits == bits) return f;
+        }
+        return null;
     }
 };
 
@@ -230,6 +270,7 @@ pub fn gdnStateF32ForTrunk(trunk: TrunkFormat) bool {
 pub const Hint8Quant = struct {
     enabled: bool = false,
     expert_format: Hint8ExpertFormat = .unspecified,
+    trunk_format: Hint8ExpertFormat = .hint8,
     is_hint4l_experts: bool = false,
     block_size: u32 = 256,
     hadamard: u32 = 256,
@@ -415,6 +456,10 @@ pub const ParseError = error{
     InvalidExpertFormat,
     /// `hint4_v2.table` is missing, non-string, unknown, or contradicts `hint4l_quant.expert_format`.
     InvalidHint4v2Table,
+    /// `hint4l_quant.trunk_format` is unsupported.
+    InvalidTrunkFormat,
+    /// `hint_v2` is missing for a format that needs it, or does not say what `hint4l_quant` says.
+    InvalidHintV2Record,
     /// `ple_ngram_quant` (`format`, `lut`, or `row_bytes`) is unsupported or contradictory.
     InvalidPleNgramQuant,
     /// `ple_ngram_table.dir` is not one plain folder name, or `ple_ngram_table.repo` is not a safe `owner/repo` id.
@@ -473,26 +518,109 @@ fn parseExpertFormatValue(
         ParseRefusal.setOpt(refusal_out, "config.json: {s}.expert_format must be a string", .{section_key});
         return error.InvalidExpertFormat;
     }
-    if (std.mem.eql(u8, v.string, "hint4l-g16")) return .hint4l_g16;
-    if (std.mem.eql(u8, v.string, "hint4v2-g16-m8")) return .hint4v2_s16d16;
-    if (std.mem.eql(u8, v.string, "hint8")) return .hint8;
+    for (std.enums.values(Hint8ExpertFormat)) |f| {
+        if (f != .unspecified and std.mem.eql(u8, v.string, f.jsonName())) return f;
+    }
     ParseRefusal.setOpt(
         refusal_out,
-        "config.json: unsupported {s}.expert_format=\"{s}\" (expected \"hint4l-g16\", \"hint4v2-g16-m8\", or \"hint8\")",
+        "config.json: unsupported {s}.expert_format=\"{s}\" (expected " ++ EXPERT_FORMATS ++ ")",
         .{ section_key, v.string },
     );
     return error.InvalidExpertFormat;
+}
+
+pub const EXPERT_FORMATS = "\"hint8\", \"hint4l-g16\", \"hint2v2-g8-m5\", or \"hint3v2-g16-m8\" to \"hint6v2-g16-m8\"";
+pub const TRUNK_FORMATS = "\"hint8\", or \"hint4v2-g16-m8\" to \"hint6v2-g16-m8\"";
+
+/// Packs from before the packed trunks need not have the field.
+fn parseTrunkFormat(hint4l_quant: std.json.ObjectMap, refusal_out: ?*ParseRefusal) ParseError!Hint8ExpertFormat {
+    const v = hint4l_quant.get("trunk_format") orelse return .hint8;
+    if (v != .string) {
+        ParseRefusal.setOpt(refusal_out, "config.json: hint4l_quant.trunk_format must be a string", .{});
+        return error.InvalidTrunkFormat;
+    }
+    if (std.mem.eql(u8, v.string, "hint8")) return .hint8;
+    for (std.enums.values(Hint8ExpertFormat)) |f| {
+        const facts = f.hintV2() orelse continue;
+        if (facts.trunk_layout != null and std.mem.eql(u8, v.string, f.jsonName())) return f;
+    }
+    ParseRefusal.setOpt(refusal_out, "config.json: unsupported hint4l_quant.trunk_format=\"{s}\" (expected " ++ TRUNK_FORMATS ++ ")", .{v.string});
+    return error.InvalidTrunkFormat;
+}
+
+const HintV2Scope = enum { experts, trunk };
+
+/// `hint_v2.<scope>` says in which format of HINT v2 the weights of `scope` are stored, and with which table. A format
+/// needs its record, and a record needs its format. For HINT4 experts `hint4_v2` is enough: older packs have only that.
+fn parseHintV2Record(
+    hint_v2: ?std.json.Value,
+    scope: HintV2Scope,
+    stored: Hint8ExpertFormat,
+    has_hint4_v2: bool,
+    refusal_out: ?*ParseRefusal,
+) ParseError!void {
+    const name = @tagName(scope);
+    const record: ?std.json.Value = if (hint_v2) |h| blk: {
+        if (h != .object) {
+            ParseRefusal.setOpt(refusal_out, "config.json: hint_v2 must be a JSON object", .{});
+            return error.InvalidHintV2Record;
+        }
+        break :blk h.object.get(name);
+    } else null;
+    const facts = stored.hintV2();
+    const r = record orelse {
+        if (facts == null or (scope == .experts and stored == .hint4v2_s16d16 and has_hint4_v2)) return;
+        ParseRefusal.setOpt(refusal_out, "config.json: {s} stored as \"{s}\" need hint_v2.{s}", .{ name, stored.jsonName(), name });
+        return error.InvalidHintV2Record;
+    };
+    if (r != .object) {
+        ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s} must be a JSON object", .{name});
+        return error.InvalidHintV2Record;
+    }
+    const want = facts orelse {
+        ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s} is set, but the {s} are stored as \"{s}\"", .{ name, name, stored.jsonName() });
+        return error.InvalidHintV2Record;
+    };
+    const layout = if (scope == .trunk) want.trunk_layout.? else want.expert_layout;
+    for ([_][]const u8{ "format", "layout", "table" }, [_][]const u8{ stored.jsonName(), layout, want.table }) |field, text| {
+        const have = r.object.get(field) orelse {
+            ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s}.{s} is missing (expected \"{s}\")", .{ name, field, text });
+            return error.InvalidHintV2Record;
+        };
+        if (have == .string and std.mem.eql(u8, have.string, text)) continue;
+        ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s}.{s}=\"{s}\" does not fit \"{s}\" (expected \"{s}\")", .{
+            name, field, if (have == .string) have.string else "not a string", stored.jsonName(), text,
+        });
+        return error.InvalidHintV2Record;
+    }
+    if (r.object.get("bits")) |b| if (b != .integer or b.integer != want.bits) {
+        ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s}.bits does not fit \"{s}\" (expected {d})", .{ name, stored.jsonName(), want.bits });
+        return error.InvalidHintV2Record;
+    };
+}
+
+/// A scope that this loader does not know must not be ignored: its weights are stored in another way.
+fn refuseOtherHintV2Scopes(hint_v2: ?std.json.Value, refusal_out: ?*ParseRefusal) ParseError!void {
+    const h = hint_v2 orelse return;
+    if (h != .object) return;
+    for (h.object.keys()) |key| {
+        if (std.meta.stringToEnum(HintV2Scope, key) != null) continue;
+        ParseRefusal.setOpt(refusal_out, "config.json: unsupported hint_v2.{s} (expected experts or trunk)", .{key});
+        return error.InvalidHintV2Record;
+    }
 }
 
 fn parseHint4v2Table(
     h4v2_val: ?std.json.Value,
     ef: Hint8ExpertFormat,
     section_key: ?[]const u8,
+    /// `hint_v2.experts` is there and says the same.
+    has_record: bool,
     refusal_out: ?*ParseRefusal,
 ) ParseError!void {
-    const expects_v2 = ef.isHint4v2();
+    const expects_v2 = ef == .hint4v2_s16d16;
     const hv = h4v2_val orelse {
-        if (expects_v2) {
+        if (expects_v2 and !has_record) {
             ParseRefusal.setOpt(
                 refusal_out,
                 "config.json: {s}.expert_format=\"{s}\" requires hint4_v2.table",
@@ -976,6 +1104,7 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
     const h4_val = root.get("hint4l_quant") orelse text_obj.get("hint4l_quant");
     const h8_val = root.get("hint8_quant") orelse text_obj.get("hint8_quant");
     const h4v2_val = root.get("hint4_v2") orelse text_obj.get("hint4_v2");
+    const hint_v2_val = root.get("hint_v2") orelse text_obj.get("hint_v2");
     cfg.ple_ngram_quant = try parsePleNgramQuant(root.get("ple_ngram_quant") orelse text_obj.get("ple_ngram_quant"), refusal_out);
     const has_gguf = root.get("gguf_quant") != null or text_obj.get("gguf_quant") != null or
         root.get("rdna_gguf") != null or text_obj.get("rdna_gguf") != null;
@@ -1026,8 +1155,14 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
                 if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
             }
         }
-        try parseHint4v2Table(h4v2_val, parsed_ef, ef_section, refusal_out);
-        if (parsed_ef.isHint4v2() and cfg.ple_ngram_quant != .unspecified) {
+        const trunk_format: Hint8ExpertFormat = if (h4_val) |hv| try parseTrunkFormat(hv.object, refusal_out) else .hint8;
+        const has_expert_record = if (hint_v2_val) |hv| hv == .object and hv.object.get("experts") != null else false;
+        try parseHint4v2Table(h4v2_val, parsed_ef, ef_section, has_expert_record, refusal_out);
+        try parseHintV2Record(hint_v2_val, .experts, parsed_ef, h4v2_val != null, refusal_out);
+        try parseHintV2Record(hint_v2_val, .trunk, trunk_format, false, refusal_out);
+        try refuseOtherHintV2Scopes(hint_v2_val, refusal_out);
+        cfg.hint8.trunk_format = trunk_format;
+        if (parsed_ef.isHintV2() and cfg.ple_ngram_quant != .unspecified) {
             if (cfg.ple_ngram_quant != .hint4v2_s16d16) {
                 ParseRefusal.setOpt(
                     refusal_out,
@@ -1038,9 +1173,9 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
             }
         }
         cfg.hint8.expert_format = parsed_ef;
-        cfg.hint8.is_hint4l_experts = parsed_ef.isHint4();
+        cfg.hint8.is_hint4l_experts = parsed_ef.isPacked();
     } else if (h4v2_val != null) {
-        try parseHint4v2Table(h4v2_val, .unspecified, null, refusal_out);
+        try parseHint4v2Table(h4v2_val, .unspecified, null, false, refusal_out);
     } else if (has_gguf) {
         cfg.pack_format = .rdna_gguf;
         cfg.gdn_state_f32 = gdnStateF32ForTrunk(.rdna_gguf);
@@ -1460,6 +1595,56 @@ test "config: HINT4v2 s16d16 hint4_v2.table and ple_ngram_quant parsing + fail-c
             ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}}";
         try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), HINT4V2_S16D16_TABLE) != null);
+    }
+}
+
+test "config (#349): trunk and experts of HINT v2 need the records that say the same" {
+    const testing = std.testing;
+    const base = "{\"model_type\":\"qwen4_moe\",\"vocab_size\":512,\"hidden_size\":2048,\"num_hidden_layers\":4," ++
+        "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"hint4l_quant\":";
+    const E5 = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint5v2-g16-m8\"}";
+    const E4 = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}";
+    const H6E4 = "{\"trunk_format\":\"hint6v2-g16-m8\",\"expert_format\":\"hint4v2-g16-m8\"}";
+    const T4 = "\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}";
+    const R4 = "\"experts\":{\"bits\":4,\"format\":\"hint4v2-g16-m8\",\"layout\":\"L4G16M8-H256-B256F-V2\",\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}";
+    const T5 = "\"table\":\"halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs\"";
+    const R5 = "\"experts\":{\"bits\":5,\"format\":\"hint5v2-g16-m8\",\"layout\":\"L5G16M8-H256-B256F-V2\"," ++ T5 ++ "}";
+    const T6 = "\"table\":\"halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs\"";
+    const TR6 = "\"trunk\":{\"bits\":6,\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-RM-V2\"," ++ T6 ++ "}";
+
+    for ([_]struct { json: []const u8, trunk: Hint8ExpertFormat, expert: Hint8ExpertFormat }{
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{" ++ R5 ++ "}}", .trunk = .hint8, .expert = .hint5v2_s16d16 },
+        .{ .json = base ++ E4 ++ "," ++ T4 ++ "}", .trunk = .hint8, .expert = .hint4v2_s16d16 },
+        .{ .json = base ++ E4 ++ ",\"hint_v2\":{" ++ R4 ++ "}}", .trunk = .hint8, .expert = .hint4v2_s16d16 },
+        .{ .json = base ++ E4 ++ "," ++ T4 ++ ",\"hint_v2\":{" ++ R4 ++ "}}", .trunk = .hint8, .expert = .hint4v2_s16d16 },
+        .{ .json = base ++ H6E4 ++ "," ++ T4 ++ ",\"hint_v2\":{" ++ TR6 ++ "}}", .trunk = .hint6v2_s16d16, .expert = .hint4v2_s16d16 },
+    }) |c| {
+        const cfg = try parseConfigJson(testing.allocator, c.json);
+        try testing.expectEqual(c.trunk, cfg.hint8.trunk_format);
+        try testing.expectEqual(c.expert, cfg.hint8.expert_format);
+    }
+
+    for ([_]struct { json: []const u8, err: ParseError, names: []const u8 }{
+        // No record, and one that says something else.
+        .{ .json = base ++ E5 ++ "}", .err = error.InvalidHintV2Record, .names = "hint5v2-g16-m8" },
+        .{ .json = base ++ H6E4 ++ "," ++ T4 ++ "}", .err = error.InvalidHintV2Record, .names = "hint6v2-g16-m8" },
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{" ++ R4 ++ "}}", .err = error.InvalidHintV2Record, .names = "hint_v2.experts.format" },
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{\"experts\":{\"format\":\"hint5v2-g16-m8\",\"layout\":\"L5G16M8-H256-B256F-V2\"," ++ T6 ++ "}}}", .err = error.InvalidHintV2Record, .names = "hint_v2.experts.table" },
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{\"experts\":{\"format\":\"hint5v2-g16-m8\"," ++ T5 ++ "}}}", .err = error.InvalidHintV2Record, .names = "hint_v2.experts.layout" },
+        // The selectors of an older trunk are stored by block.
+        .{ .json = base ++ H6E4 ++ "," ++ T4 ++ ",\"hint_v2\":{\"trunk\":{\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-V2\"," ++ T6 ++ "}}}", .err = error.InvalidHintV2Record, .names = "hint_v2.trunk.layout" },
+        // A record without its format.
+        .{ .json = base ++ E4 ++ "," ++ T4 ++ ",\"hint_v2\":{" ++ TR6 ++ "}}", .err = error.InvalidHintV2Record, .names = "hint_v2.trunk" },
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{" ++ R5 ++ ",\"down_proj\":{}}}", .err = error.InvalidHintV2Record, .names = "hint_v2.down_proj" },
+        .{ .json = base ++ E5 ++ "," ++ T4 ++ ",\"hint_v2\":{" ++ R5 ++ "}}", .err = error.InvalidHint4v2Table, .names = "hint5v2-g16-m8" },
+        // No trunk is made of these.
+        .{ .json = base ++ "{\"trunk_format\":\"hint3v2-g16-m8\",\"expert_format\":\"hint8\"}}", .err = error.InvalidTrunkFormat, .names = "hint3v2-g16-m8" },
+        .{ .json = base ++ "{\"trunk_format\":\"hint4l-g16\",\"expert_format\":\"hint8\"}}", .err = error.InvalidTrunkFormat, .names = "hint4l-g16" },
+    }) |c| {
+        var r: ParseRefusal = .{};
+        errdefer std.debug.print("{s}\nsaid: {s}\n", .{ c.json, r.slice() });
+        try testing.expectError(c.err, parseConfigJsonWithRefusal(testing.allocator, c.json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), c.names) != null);
     }
 }
 

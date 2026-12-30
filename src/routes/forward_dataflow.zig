@@ -128,6 +128,112 @@ fn layerGdnGeometryMatches(g: *const model_weights.GdnTensorBlock) bool {
         linearOutDim(g.in_proj_qkv) == served_model.GDN_QKV_DIM;
 }
 
+/// Maps a `.hint8` or packed `.hint_v2` linear weight to its unified HC quant enum (`HcQuant`).
+pub fn hcQuantForHintLinear(lin: model_weights.LinearTensor) ?turbonax_hc.HcQuant {
+    return switch (lin) {
+        .hint8 => .hint8,
+        .hint_v2 => |hv2| switch (hv2.format) {
+            .hint4v2_s16d16 => .hint4v2,
+            .hint5v2_s16d16 => .hint5v2,
+            .hint6v2_s16d16 => .hint6v2,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// Whether `lin` is a served HINT trunk projection (`.hint8` or a packed `.hint_v2` width with
+/// `served_trunk_decode == true`).
+pub fn isHintTrunkLinear(lin: model_weights.LinearTensor) bool {
+    return switch (lin) {
+        .hint8 => true,
+        .hint_v2 => |hv2| linear_dispatch.hintTrunkFormat(hv2.format) != null,
+        else => false,
+    };
+}
+
+/// Whether `(pack, shared_format)` is a served Unified MoE `(experts, shared)` pair compiled into
+/// `turbonax_nax_int8.MOE_UNIFIED_PREWARM_LIST` (single owner; no second pair table in qwen4).
+pub fn isServedMoeSharedPair(
+    pack: turbonax_nax_int8.MoeUnifiedPack,
+    shared_fmt: turbonax_nax_int8.HintPromptFormat,
+) bool {
+    for (turbonax_nax_int8.MOE_UNIFIED_PREWARM_LIST) |entry| {
+        if (entry.pack == pack and entry.shared_format == shared_fmt) return true;
+    }
+    return false;
+}
+
+fn encodeHintOutProjGemv(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    x_rot: qs.Tensor,
+    weight: model_weights.LinearTensor,
+    y_out: qs.Tensor,
+) DataflowError!void {
+    switch (weight) {
+        .hint8 => |h8| {
+            _ = try fc_dispatch.encodeGemv(dev, pcache, enc, .{
+                .x_in = x_rot,
+                .w_q = h8.w_q,
+                .w_s = h8.w_s,
+                .y_out = y_out,
+            });
+        },
+        .hint_v2 => |hv2| {
+            const pfmt = linear_dispatch.hintTrunkFormat(hv2.format) orelse return error.UnsupportedLinearLayout;
+            _ = try fc_dispatch.encodeHintGemv(dev, pcache, enc, .{
+                .format = pfmt,
+                .x_in = x_rot,
+                .w_q = hv2.w_q,
+                .w_ms = hv2.w_m,
+                .w_s = hv2.w_s,
+                .y_out = y_out,
+            });
+        },
+        else => return error.UnsupportedLinearLayout,
+    }
+}
+
+const ResolvedHintTrunkI8 = struct {
+    w_q: qs.Tensor,
+    w_s: qs.Tensor,
+    unpacked: bool,
+};
+
+/// Returns `(w_q, w_s)` in INT8 B256F form for a HINT8 or packed HINTv2 trunk linear tensor.
+/// When `weight == .hint_v2`, encodes `encodeHintTrunkUnpack` into `trunk_i8_opt` and sets
+/// `unpacked = true` (caller must issue `enc.memoryBarrierBuffers()` before consuming `w_q`).
+fn resolveHintTrunkI8(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    weight: model_weights.LinearTensor,
+    trunk_i8_opt: ?qs.Tensor,
+) DataflowError!ResolvedHintTrunkI8 {
+    return switch (weight) {
+        .hint8 => |h8| .{ .w_q = h8.w_q, .w_s = h8.w_s, .unpacked = false },
+        .hint_v2 => |hv2| blk: {
+            const pfmt = linear_dispatch.hintTrunkFormat(hv2.format) orelse return error.UnsupportedLinearLayout;
+            const n_out: i32 = hv2.w_q.shape[0];
+            const k_in: i32 = hv2.w_s.shape[0] * 256;
+            const raw_i8 = trunk_i8_opt orelse return error.MissingActScratch;
+            const w_i8 = try viewAs(raw_i8, &.{ n_out, k_in }, .int8);
+            _ = try turbonax_nax_int8.encodeHintTrunkUnpack(dev, cache, enc, .{
+                .format = pfmt,
+                .total_rows = @intCast(n_out),
+                .k_dim = @intCast(k_in),
+                .w_pack = hv2.w_q,
+                .m_scales = hv2.w_m,
+                .q_out = w_i8,
+            });
+            break :blk .{ .w_q = w_i8, .w_s = hv2.w_s, .unpacked = true };
+        },
+        else => error.UnsupportedLinearLayout,
+    };
+}
+
 pub fn layerSupportsVerifyGdn(
     active_route: route.ActiveRoute,
     cfg: config.Config,
@@ -142,9 +248,9 @@ pub fn layerSupportsVerifyGdn(
         g.in_proj_qkvz != null and
         g.in_proj_ab_t != null and
         g.a_log_bf16 != null and
-        g.hint8OutProjServed() and
-        g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
-        @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
+        isHintTrunkLinear(g.out_proj) and
+        linearOutDim(g.out_proj) <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
+        @mod(linearInDim(g.out_proj), 256) == 0;
 }
 
 pub fn layerSupportsVerifyFullAttn(
@@ -155,7 +261,7 @@ pub fn layerSupportsVerifyFullAttn(
     return active_route == .hint8 and
         served_model.firstUnserved(&cfg) == null and
         f.joined_qkvi != null and
-        f.o_proj == .hint8;
+        isHintTrunkLinear(f.o_proj);
 }
 
 /// Rows that the fused oQ4e decode steps of the recurrent and full attention layers take.
@@ -315,8 +421,8 @@ pub fn verifyReady(
                         "missing in_proj_ab_t"
                     else if (g.a_log_bf16 == null)
                         "missing a_log_bf16"
-                    else if (g.out_proj != .hint8)
-                        "out_proj is not hint8"
+                    else if (!isHintTrunkLinear(g.out_proj))
+                        "out_proj is not a served HINT trunk projection"
                     else
                         "out_proj shape unsupported by unified GDN verify";
                     return .{ .unsupported = .{ .kind = .layer_gdn_not_verify_ready, .layer = li_u32, .detail = detail } };
@@ -327,7 +433,7 @@ pub fn verifyReady(
                     const detail: []const u8 = if (f.joined_qkvi == null)
                         "missing joined_qkvi"
                     else
-                        "o_proj is not hint8";
+                        "o_proj is not a served HINT trunk projection";
                     return .{ .unsupported = .{ .kind = .layer_full_attn_not_verify_ready, .layer = li_u32, .detail = detail } };
                 }
             },
@@ -680,7 +786,7 @@ fn flattenScales3dTo2d(t: qs.Tensor) qs.Error!qs.Tensor {
 fn linearOutDim(lin: model_weights.LinearTensor) i32 {
     return switch (lin) {
         .bf16 => |w| w.shape[0],
-        .hint8 => |h8| h8.w_q.shape[0],
+        inline .hint8, .hint_v2 => |h| h.w_q.shape[0],
         .q4_g64 => |q4| q4.w_q.shape[0],
         .affine => |af| af.w_q.shape[0],
     };
@@ -690,6 +796,7 @@ fn linearInDim(lin: model_weights.LinearTensor) i32 {
     return switch (lin) {
         .bf16 => |w| w.shape[1],
         .hint8 => |h8| h8.w_q.shape[1],
+        .hint_v2 => |h| h.w_s.shape[0] * 256,
         .q4_g64 => |q4| q4.w_q.shape[1] * 8,
         .affine => |af| af.scales.shape[1] * @as(i32, af.group_size),
     };
@@ -720,6 +827,8 @@ pub const HcScratch = struct {
     inj_part_pf_f32: ?qs.Tensor = null, // [4, M, 4] f32 (prefill)
     act_q_i8: ?qs.Tensor = null, // [M, 256] i8 (prefill)
     act_s_f32: ?qs.Tensor = null, // [M] f32 (prefill)
+    trunk_hc_down: ?qs.Tensor = null, // [256, 8192] i8 (packed-trunk prefill unpack)
+    trunk_hc_up: ?qs.Tensor = null, // [8192, 256] i8 (packed-trunk prefill unpack)
 };
 
 /// Shared weight-block predicate for the affine Q8-G64 fused Hyper-Connection paths
@@ -816,14 +925,18 @@ pub fn encodeHcRead(
     var n_cache: linear_dispatch.ActCache = .{};
 
     // 2. down = silu(n_flat @ W_down^T)
-    try linear_dispatch.encodeLinear(dev, cache, enc, n_flat, hc.down, down, &n_cache, sc.lin_scratch_kh);
+    var lin_kh = sc.lin_scratch_kh;
+    lin_kh.trunk_i8 = sc.trunk_hc_down;
+    try linear_dispatch.encodeLinear(dev, cache, enc, n_flat, hc.down, down, &n_cache, lin_kh);
     enc.memoryBarrierBuffers();
     try qs_ops.ops.elemwiseBf16(dev, cache.raw, enc, down, ones_lr, act, .silu_mul);
     enc.memoryBarrierBuffers();
 
     // 3. up = act @ W_up^T -> mix = sigmoid(up) -> mixed = mean(mix * n4, axis=1)
     var act_cache: linear_dispatch.ActCache = .{};
-    try linear_dispatch.encodeLinear(dev, cache, enc, act, hc.up, up, &act_cache, sc.lin_scratch_lr);
+    var lin_lr = sc.lin_scratch_lr;
+    lin_lr.trunk_i8 = sc.trunk_hc_up;
+    try linear_dispatch.encodeLinear(dev, cache, enc, act, hc.up, up, &act_cache, lin_lr);
     enc.memoryBarrierBuffers();
 
     const up_3d = try viewAs(up, &.{ m, hc_cnt, h_dim }, .bfloat16);
@@ -1544,12 +1657,31 @@ pub fn encodeHcReadFused(
         return;
     }
 
-    const weights_ok = hc.down == .hint8 and hc.up == .hint8 and
+    const hc_quant_opt = hcQuantForHintLinear(hc.down);
+    const hc_pair_ok = hc_quant_opt != null and hcQuantForHintLinear(hc.up) == hc_quant_opt;
+    const weights_ok = hc_pair_ok and
         (inj_out == null or hc.inject_t != null);
+    const dec_up_ready = if (hc_quant_opt) |hq|
+        (hq != .hint8 or (hc.up_jhs_q != null and hc.up_jhs_s != null))
+    else
+        false;
 
     if (weights_ok and m_u32 >= 1 and m_u32 <= HC_DEC_MAX_M and
-        hc.up_jhs_q != null and hc.up_jhs_s != null and sc.n4 != null and sc.down_part_f32 != null and sc.inj_part_f32 != null)
+        dec_up_ready and sc.n4 != null and sc.down_part_f32 != null and sc.inj_part_f32 != null)
     {
+        const hq = hc_quant_opt.?;
+        const down_w = switch (hc.down) {
+            inline .hint8, .hint_v2 => |h| h.w_q,
+            else => unreachable,
+        };
+        const down_ms: ?qs.Tensor = if (hc.down == .hint_v2) hc.down.hint_v2.w_m else null;
+        const down_s = switch (hc.down) {
+            inline .hint8, .hint_v2 => |h| h.w_s,
+            else => unreachable,
+        };
+        const up_w = if (hq == .hint8) hc.up_jhs_q.? else hc.up.hint_v2.w_q;
+        const up_ms: ?qs.Tensor = if (hq == .hint8) null else hc.up.hint_v2.w_m;
+        const up_s = if (hq == .hint8) hc.up_jhs_s.? else hc.up.hint_v2.w_s;
         var row_off: u32 = 0;
         while (row_off < m_u32) {
             const bm_u32: u32 = @min(turbonax_hc.graphs.SUPPORTED_L2_MAX_BM, m_u32 - row_off);
@@ -1584,13 +1716,13 @@ pub fn encodeHcReadFused(
             const n4_v = try viewAs(sc.n4.?, &.{ bm_i, 4, 2048 }, .bfloat16);
             const dp_v = try viewAs(sc.down_part_f32.?, &.{ bm_i, 4, 256 }, .float32);
             const ip_v = try viewAs(sc.inj_part_f32.?, &.{ bm_i, 4, 4 }, .float32);
-            // Both HINT8 and HINT4L checkpoints store all 81 HC blocks as INT8 on disk -> `.hint8`.
             _ = try fc_dispatch.encodeHcL1Unified(dev, cache, enc, .{
-                .quant = .hint8,
+                .quant = hq,
                 .h_in = h_sl,
                 .norm_w = hc.hc_norm,
-                .down_w = hc.down.hint8.w_q,
-                .down_s = hc.down.hint8.w_s,
+                .down_w = down_w,
+                .down_ms = down_ms,
+                .down_s = down_s,
                 .inj_w = if (inj_sl != null) hc.inject_t.?.raw else null,
                 .prev_out = prev_out_sl,
                 .prev_inj = prev_inj_sl,
@@ -1602,10 +1734,11 @@ pub fn encodeHcReadFused(
             });
             enc.memoryBarrierBuffers();
             _ = try fc_dispatch.encodeHcL2Unified(dev, cache, enc, .{
-                .quant = .hint8,
+                .quant = hq,
                 .down_part = dp_v,
-                .up_w = hc.up_jhs_q.?,
-                .up_s = hc.up_jhs_s.?,
+                .up_w = up_w,
+                .up_ms = up_ms,
+                .up_s = up_s,
                 .n4 = n4_v,
                 .inj_part = if (inj_sl != null) ip_v else null,
                 .mixed = mixed_sl,
@@ -1621,11 +1754,14 @@ pub fn encodeHcReadFused(
         sc.inv_rms_f32 != null and sc.down_part_f16 != null and sc.act_q_i8 != null and sc.act_s_f32 != null and
         (deferred == null or inj_out != null))
     {
+        const down_i8 = try resolveHintTrunkI8(dev, cache.raw, enc, hc.down, sc.trunk_hc_down);
+        const up_i8 = try resolveHintTrunkI8(dev, cache.raw, enc, hc.up, sc.trunk_hc_up);
+        if (down_i8.unpacked or up_i8.unpacked) enc.memoryBarrierBuffers();
         _ = try turbonax_hc.encodeHcPrefillDown(dev, cache.raw, enc, .{
             .h_in = h_stream,
             .norm_w = hc.hc_norm,
-            .down_q = hc.down.hint8.w_q,
-            .down_s = hc.down.hint8.w_s,
+            .down_q = down_i8.w_q,
+            .down_s = down_i8.w_s,
             .inj_w = if (inj_out != null) hc.inject_t.?.raw else null,
             .prev_out = if (deferred) |d| d.prev_out else null,
             .prev_inj = if (deferred) |d| d.prev_inj else null,
@@ -1646,8 +1782,8 @@ pub fn encodeHcReadFused(
         _ = try turbonax_hc.encodeHcUpMixPrefillFromH(dev, cache.raw, enc, .{
             .act_q = sc.act_q_i8.?,
             .act_s = sc.act_s_f32.?,
-            .up_q = hc.up.hint8.w_q,
-            .up_s = hc.up.hint8.w_s,
+            .up_q = up_i8.w_q,
+            .up_s = up_i8.w_s,
             .h_cur = if (deferred) |d| d.h_next else h_stream,
             .norm_w = hc.hc_norm,
             .inv_rms = sc.inv_rms_f32.?,
@@ -1659,7 +1795,7 @@ pub fn encodeHcReadFused(
     }
 
     // Generic fallback for weights or scratch that no fused path takes.
-    if (hc.down == .hint8) {
+    if (isHintTrunkLinear(hc.down)) {
         try fallback_guard.guardSlowFallbackRaw(.hc_legacy_fallback, true, null, @intCast(h_stream.shape[0]), "hint8", "legacy_hc_read_write");
     }
     // Fail closed before encoding any fallback op if the scratch plan disabled legacy HC slots.
@@ -1698,6 +1834,8 @@ pub const FastWeightCaps = struct {
     /// Loaded weights carry Q8-G64 zero-copy joined M=1 inputs (`Oq4eJoinedM1Policy.supports{Gdn,Attn}`).
     oq4e_joined_gdn_m1: bool = false,
     oq4e_joined_attn_m1: bool = false,
+    /// The trunk is stored in a width of HINT v2 (`cfg.hint8.trunk_format`), not in HINT8.
+    packed_trunk: bool = false,
 
     pub const all_fast: FastWeightCaps = .{
         .joined_hc = true,
@@ -1712,12 +1850,18 @@ pub const FastWeightCaps = struct {
     };
 
     pub fn fromWeights(weights: *const model_weights.LoadedQwen4Weights, supports_nax: bool) FastWeightCaps {
+        const isHintHcBlock = struct {
+            fn ok(hc: model_weights.HcTensorBlock, need_inj: bool) bool {
+                if (need_inj and hc.inject_t == null) return false;
+                if (hc.down == .hint8 and hc.up == .hint8) {
+                    return hc.up_jhs_q != null and hc.up_jhs_s != null;
+                }
+                const hq = hcQuantForHintLinear(hc.down) orelse return false;
+                return hq != .hint8 and hcQuantForHintLinear(hc.up) == hq;
+            }
+        }.ok;
         var caps: FastWeightCaps = .{
-            .joined_hc = weights.layers.len > 0 and
-                weights.final_mixer.down == .hint8 and
-                weights.final_mixer.up == .hint8 and
-                weights.final_mixer.up_jhs_q != null and
-                weights.final_mixer.up_jhs_s != null,
+            .joined_hc = weights.layers.len > 0 and isHintHcBlock(weights.final_mixer, false),
             .joined_gdn = weights.gdn_q_scale_bf16 != null and weights.gdn_k_scale_bf16 != null,
             .joined_qkvi = true,
             .hint8_o_proj = true,
@@ -1730,6 +1874,8 @@ pub const FastWeightCaps = struct {
             .affine_q8_hc = weights.layers.len > 0 and weights.sigtab_bf16 != null and
                 isAffineQ8HcBlock(weights.final_mixer, false),
             .ple_scale = weights.ple_scale != null,
+            .packed_trunk = weights.lm_head == .hint_v2 or
+                weights.final_mixer.down == .hint_v2 or weights.final_mixer.up == .hint_v2,
             .mtp_legacy_hc = if (weights.mtp) |mw_mtp|
                 (mw_mtp.hc_attn.down != .hint8 or mw_mtp.hc_attn.up != .hint8 or
                     mw_mtp.hc_mlp.down != .hint8 or mw_mtp.hc_mlp.up != .hint8 or
@@ -1738,29 +1884,43 @@ pub const FastWeightCaps = struct {
                 false,
         };
         for (weights.layers) |lw| {
-            const hc_ok = lw.hc_attn.down == .hint8 and lw.hc_attn.up == .hint8 and
-                lw.hc_attn.inject_t != null and lw.hc_attn.up_jhs_q != null and lw.hc_attn.up_jhs_s != null and
-                lw.hc_mlp.down == .hint8 and lw.hc_mlp.up == .hint8 and
-                lw.hc_mlp.inject_t != null and lw.hc_mlp.up_jhs_q != null and lw.hc_mlp.up_jhs_s != null;
+            const hc_ok = isHintHcBlock(lw.hc_attn, true) and isHintHcBlock(lw.hc_mlp, true);
             if (!hc_ok) caps.joined_hc = false;
 
             const affine_hc_ok = isAffineQ8HcBlock(lw.hc_attn, true) and
                 isAffineQ8HcBlock(lw.hc_mlp, true);
             if (!affine_hc_ok) caps.affine_q8_hc = false;
 
+            if (lw.hc_attn.down == .hint_v2 or lw.hc_attn.up == .hint_v2 or
+                lw.hc_mlp.down == .hint_v2 or lw.hc_mlp.up == .hint_v2 or
+                lw.moe.shared_down == .hint_v2 or lw.moe.shared_gate == .hint_v2 or lw.moe.shared_up == .hint_v2 or
+                (if (lw.moe.shared_gate_up) |sgu| sgu == .hint_v2 else false) or
+                (if (lw.ple) |pw|
+                    (if (pw.joined_kv) |jk| jk == .hint_v2 else false) or pw.key_proj == .hint_v2 or pw.value_proj == .hint_v2
+                else
+                    false))
+            {
+                caps.packed_trunk = true;
+            }
             switch (lw.attn) {
                 .linear => |g| {
+                    if (g.out_proj == .hint_v2 or (if (g.in_proj_qkvz) |w| w == .hint_v2 else false) or g.in_proj_qkv == .hint_v2 or g.in_proj_z == .hint_v2) {
+                        caps.packed_trunk = true;
+                    }
                     if (g.in_proj_qkvz == null or g.in_proj_ab == null) caps.joined_gdn = false;
                     if (Oq4eJoinedM1Policy.supportsGdn(g)) caps.oq4e_joined_gdn_m1 = true;
                 },
                 .full => |f| {
+                    if (f.o_proj == .hint_v2 or (if (f.joined_qkvi) |w| w == .hint_v2 else false) or f.q_proj == .hint_v2 or f.k_proj == .hint_v2 or f.v_proj == .hint_v2 or f.idx_qk == .hint_v2) {
+                        caps.packed_trunk = true;
+                    }
                     if (f.joined_qkvi == null) caps.joined_qkvi = false;
-                    if (f.o_proj != .hint8) caps.hint8_o_proj = false;
+                    if (!isHintTrunkLinear(f.o_proj)) caps.hint8_o_proj = false;
                     if (Oq4eJoinedM1Policy.supportsAttn(f)) caps.oq4e_joined_attn_m1 = true;
                 },
             }
 
-            if (lw.moe.shared_gate_up == null or lw.moe.shared_gate_up.? != .hint8 or lw.moe.shared_down != .hint8) {
+            if (lw.moe.shared_gate_up == null or !isHintTrunkLinear(lw.moe.shared_gate_up.?) or !isHintTrunkLinear(lw.moe.shared_down)) {
                 caps.joined_shared_gu = false;
             }
 
@@ -1773,7 +1933,7 @@ pub const FastWeightCaps = struct {
                     }
                     break :blk_h4 has_scales;
                 },
-                .hint4v2_s16d16 => |e| blk_v2_16: {
+                .hint_v2 => |e| blk_v2_16: {
                     const has_scales = e.gu_s_enb != null and e.dn_s_enb != null;
                     if (has_scales) caps.transient_hint4l_unpack = true;
                     caps.hint4v2_experts = true;
@@ -2212,6 +2372,38 @@ pub const LegacyMoeScratch = struct {
 
 const SCRATCH_PLAN_CAP: usize = 240;
 
+pub const TrunkPart = enum { gdn, attn, ple, hyper_connection, shared_expert };
+
+/// Whether a step of `rows` rows unpacks this part of a packed trunk to INT8, one matrix at a time, for the prompt
+/// kernels of HINT8. Shorter steps read the packed matrices. Dispatch, prewarm and scratch must all ask here.
+pub fn trunkIsUnpacked(part: TrunkPart, rows: u32) bool {
+    return switch (part) {
+        .gdn, .attn, .ple => linear_dispatch.trunkLinearNeedsUnpack(rows),
+        // `encodeHcReadFused` runs the decode kernels in slices of 8 rows up to here.
+        .hyper_connection => rows > HC_DEC_MAX_M,
+        // The unified MoE kernels compute the shared expert together with the experts.
+        .shared_expert => rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M,
+    };
+}
+
+/// Rows of the largest matrix that a phase unpacks. The columns are `hidden_size`, for the PLE the width of an engram.
+const TrunkUnpackRows = struct {
+    /// qkv and z. `out_proj` is smaller.
+    const GDN: i32 = 8192 + 4096;
+    /// q, k, v and the keys and queries of the index. `o_proj` is smaller.
+    const ATTN: i32 = 8192 + 512 + 512 + 640;
+    /// key and value.
+    const PLE: i32 = 8192 + 2048;
+};
+
+/// Where the phases of a layer unpack the matrices of a packed trunk. Each phase has its own slot, so that nothing is
+/// written over experts that are unpacked at the same time.
+/// All phases start at the same address, so the slots of two phases lie over each other. A slot may be written from
+/// the barrier behind the phase before, and read until the phase ends.
+pub fn TrunkUnpackSlots(comptime Slot: type) type {
+    return struct { gdn: Slot, attn: Slot, ple: Slot, hc_down: Slot, hc_up: Slot, shared_gu: Slot, shared_dn: Slot };
+}
+
 const PHASE_PERSISTENT: u8 = 0;
 const PHASE_HC: u8 = 1;
 const PHASE_GDN: u8 = 2;
@@ -2394,6 +2586,7 @@ pub const StepScratchTensors = struct {
     coop_sg_off: ?qs.Tensor,
     moe_h4l_gu_i8: ?qs.Tensor,
     moe_h4l_dn_i8: ?qs.Tensor,
+    trunk_i8: TrunkUnpackSlots(?qs.Tensor),
     det5_ovf_idx: ?qs.Tensor,
     det5_ovf_val: ?qs.Tensor,
     det5_ovf_cnt: ?qs.Tensor,
@@ -2593,6 +2786,7 @@ pub const StepScratchPlan = struct {
     coop_sg_off: usize,
     moe_h4l_gu_i8: usize,
     moe_h4l_dn_i8: usize,
+    trunk_i8: TrunkUnpackSlots(usize),
     det5_ovf_idx: usize,
     det5_ovf_val: usize,
     det5_ovf_cnt: usize,
@@ -2848,6 +3042,15 @@ pub const StepScratchPlan = struct {
             .coop_sg_off = slots[self.coop_sg_off],
             .moe_h4l_gu_i8 = slots[self.moe_h4l_gu_i8],
             .moe_h4l_dn_i8 = slots[self.moe_h4l_dn_i8],
+            .trunk_i8 = .{
+                .gdn = slots[self.trunk_i8.gdn],
+                .attn = slots[self.trunk_i8.attn],
+                .ple = slots[self.trunk_i8.ple],
+                .hc_down = slots[self.trunk_i8.hc_down],
+                .hc_up = slots[self.trunk_i8.hc_up],
+                .shared_gu = slots[self.trunk_i8.shared_gu],
+                .shared_dn = slots[self.trunk_i8.shared_dn],
+            },
             .det5_ovf_idx = slots[self.det5_ovf_idx],
             .det5_ovf_val = slots[self.det5_ovf_val],
             .det5_ovf_cnt = slots[self.det5_ovf_cnt],
@@ -3064,6 +3267,22 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const verify_qsa_ancb = plan.addInPhase("verify_qsa_ancb", &.{m}, .uint32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_gids = plan.addInPhase("verify_qsa_gids", &.{8 * m * @as(i32, @intCast(qsa_blk_sz))}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_vflags = plan.addInPhase("verify_qsa_vflags", &.{8 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
+
+    // The first slots of their phases: experts are unpacked at the same time as `o_proj`, the hyper connections and the
+    // shared expert, and their slab lies behind the start of every other phase.
+    const packed_rows = if (spec.fast_caps.packed_trunk) spec.tokens_in_step else 0;
+    // Without the fused kernels the hyper connections go through `encodeLinear`.
+    const unpacks_hc = trunkIsUnpacked(.hyper_connection, packed_rows) or (need_legacy_hc and linear_dispatch.trunkLinearNeedsUnpack(packed_rows));
+    const unpacks_shared = trunkIsUnpacked(.shared_expert, packed_rows);
+    const trunk_i8: TrunkUnpackSlots(usize) = .{
+        .gdn = plan.addInPhase("trunk_i8_gdn", &.{ TrunkUnpackRows.GDN, h }, .int8, trunkIsUnpacked(.gdn, packed_rows), PHASE_GDN) catch unreachable,
+        .attn = plan.addInPhase("trunk_i8_attn", &.{ TrunkUnpackRows.ATTN, h }, .int8, trunkIsUnpacked(.attn, packed_rows), PHASE_ATTN) catch unreachable,
+        .ple = plan.addInPhase("trunk_i8_ple", &.{ TrunkUnpackRows.PLE, ple_emb_d }, .int8, spec.has_ple and trunkIsUnpacked(.ple, packed_rows), PHASE_PLE) catch unreachable,
+        .hc_down = plan.addInPhase("trunk_i8_hc_down", &.{ lr, kh }, .int8, unpacks_hc, PHASE_HC) catch unreachable,
+        .hc_up = plan.addInPhase("trunk_i8_hc_up", &.{ kh, lr }, .int8, unpacks_hc, PHASE_HC) catch unreachable,
+        .shared_gu = plan.addInPhase("trunk_i8_shared_gu", &.{ @intCast(spec.sh_inter * 2), h }, .int8, unpacks_shared, PHASE_MOE) catch unreachable,
+        .shared_dn = plan.addInPhase("trunk_i8_shared_dn", &.{ h, @intCast(spec.sh_inter) }, .int8, unpacks_shared, PHASE_MOE) catch unreachable,
+    };
 
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
     const lin_kh = addLinearScratchInPhase(&plan, m, kh, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
@@ -3481,6 +3700,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .coop_sg_off = coop_sg_off,
         .moe_h4l_gu_i8 = moe_h4l_gu_i8,
         .moe_h4l_dn_i8 = moe_h4l_dn_i8,
+        .trunk_i8 = trunk_i8,
         .det5_ovf_idx = det5_ovf_idx,
         .det5_ovf_val = det5_ovf_val,
         .det5_ovf_cnt = det5_ovf_cnt,
@@ -3891,14 +4111,24 @@ pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config
             if (!hasRouterExpertCount(cfg)) return "HINT4L experts need num_experts 256";
             if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4L experts are missing";
         },
-        .hint4v2_s16d16 => |e| {
+        .hint_v2 => |e| {
+            if (Hint4ExpertViews.from(moe.experts) == null) return "no kernels for this width of HINT v2 experts";
             if (!hasRouterExpertCount(cfg)) return "HINT4v2 s16d16 experts need num_experts 256";
             if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4v2 s16d16 experts are missing";
         },
     }
     if (moe.router != .bf16) return "mlp.gate must be BF16";
     if (moe.shared_expert_gate != .bf16 or moe.shared_expert_gate.bf16.dtype != .bfloat16) return "mlp.shared_expert_gate must be BF16";
-    if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return "the projections of mlp.shared_expert must be INT8";
+    const sgu = moe.shared_gate_up orelse return "the joined projection of mlp.shared_expert is missing";
+    if (sgu == .hint8 and moe.shared_down == .hint8) {
+        // INT8 shared expert: valid for every HINT expert format.
+    } else if (sgu == .hint_v2 and moe.shared_down == .hint_v2 and sgu.hint_v2.format == moe.shared_down.hint_v2.format) {
+        const sh_fmt = linear_dispatch.hintTrunkFormat(sgu.hint_v2.format) orelse return "no kernels for this width of mlp.shared_expert";
+        const h4 = Hint4ExpertViews.from(moe.experts) orelse return "packed mlp.shared_expert requires packed HINTv2 experts";
+        if (!isServedMoeSharedPair(h4.unified_pack, sh_fmt)) return "this (experts, shared) pair of HINT v2 widths is not served";
+    } else {
+        return "the projections of mlp.shared_expert must be INT8 or a served HINT v2 width";
+    }
     if (sh_inter <= 0 or @mod(sh_inter, 256) != 0 or sh_inter > 16384)
         return "the inner size of mlp.shared_expert must be a multiple of 256, at most 16384";
     return null;
@@ -3916,8 +4146,34 @@ pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config
 ///     routes to `main`'s served `encodeHint8SmallMMoe`; with fewer experts, returns `null`.
 ///   - `.q4_g64` (`oQ4e`, `M = 1..16`): returns `.oq4e` when all unified preconditions hold,
 ///     or `null`.
-/// Single-owner view over all 4-bit HINT4 routed expert formats (`.hint4l`,
-/// `.hint4v2_s16d16`) shared by `M = 1..16` unified decode/verify, `M = 17..511` hybrid, and
+/// Maps a `config.Hint8ExpertFormat` to the single-owner `turbonax_nax_int8.HintPromptFormat`
+/// when that width has kernels in the pinned `turbonax` package, or `null` for unserved widths.
+pub fn hintPromptFormatFor(ef: config.Hint8ExpertFormat) ?turbonax_nax_int8.HintPromptFormat {
+    return switch (ef) {
+        .hint4l_g16 => .hint4l,
+        .hint2v2_s4d8 => .hint2v2_g8m5,
+        .hint3v2_s16d16 => .hint3v2_s16d16,
+        .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
+        .hint6v2_s16d16 => .hint6v2_s16d16,
+        .hint8, .unspecified => null,
+    };
+}
+
+/// Maps a `turbonax_nax_int8.HintPromptFormat` to its matching `MoeUnifiedPack`.
+pub fn moeUnifiedPackFor(fmt: turbonax_nax_int8.HintPromptFormat) turbonax_nax_int8.MoeUnifiedPack {
+    return switch (fmt) {
+        .hint4l => .hint4l,
+        .hint2v2_g8m5 => .hint2v2_g8m5,
+        .hint3v2_s16d16 => .hint3v2_s16d16,
+        .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
+        .hint6v2_s16d16 => .hint6v2_s16d16,
+    };
+}
+
+/// Single-owner view over all packed HINT routed expert formats that have kernels (`.hint4l`,
+/// `.hint_v2`) shared by `M = 1..16` unified decode/verify, `M = 17..511` hybrid, and
 /// `M >= 512` inline Coop B256.
 const Hint4ExpertViews = struct {
     gu_w: qs.Tensor,
@@ -3947,18 +4203,22 @@ const Hint4ExpertViews = struct {
                 .prompt_fmt = .hint4l,
                 .is_v2 = false,
             },
-            .hint4v2_s16d16 => |e| .{
-                .gu_w = e.gu_w,
-                .gu_m = e.gu_m,
-                .gu_s_enb = e.gu_s_enb,
-                .gu_w_i8 = null,
-                .dn_w = e.dn_w,
-                .dn_m = e.dn_m,
-                .dn_s_enb = e.dn_s_enb,
-                .dn_w_i8 = null,
-                .unified_pack = .hint4v2_s16d16,
-                .prompt_fmt = .hint4v2_s16d16,
-                .is_v2 = true,
+            .hint_v2 => |e| blk: {
+                const pf = hintPromptFormatFor(e.format) orelse break :blk null;
+                if (pf == .hint4l) break :blk null;
+                break :blk .{
+                    .gu_w = e.gu_w,
+                    .gu_m = e.gu_m,
+                    .gu_s_enb = e.gu_s_enb,
+                    .gu_w_i8 = null,
+                    .dn_w = e.dn_w,
+                    .dn_m = e.dn_m,
+                    .dn_s_enb = e.dn_s_enb,
+                    .dn_w_i8 = null,
+                    .unified_pack = moeUnifiedPackFor(pf),
+                    .prompt_fmt = pf,
+                    .is_v2 = true,
+                };
             },
             else => null,
         };
@@ -3974,11 +4234,13 @@ pub fn resolveValidatedUnifiedMoePack(
 ) DataflowError!?turbonax_nax_int8.MoeUnifiedPack {
     switch (moe.experts) {
         .bf16 => return null,
-        .hint4l, .hint4v2_s16d16, .hint8 => {
+        .hint4l, .hint_v2, .hint8 => {
             const pack: turbonax_nax_int8.MoeUnifiedPack = if (Hint4ExpertViews.from(moe.experts)) |h4|
                 h4.unified_pack
+            else if (moe.experts == .hint8)
+                .hint8
             else
-                .hint8;
+                return error.UnifiedMoePreconditionFailed;
             if (!MoeServingPolicy.useUnifiedMoe(pack, m_u32)) return null;
             // HINT8 with fewer than 256 experts has its own kernels.
             if (pack == .hint8 and !hasRouterExpertCount(cfg)) return null;
@@ -4027,11 +4289,18 @@ pub fn moeUnifiedPack(
             if (moe.shared_expert_gate != .bf16) return null;
             break :blk_h8 .hint8;
         },
-        .hint4l, .hint4v2_s16d16 => blk_h4: {
-            const h4 = Hint4ExpertViews.from(moe.experts).?;
+        .hint4l, .hint_v2 => blk_h4: {
+            const h4 = Hint4ExpertViews.from(moe.experts) orelse return null;
             if ((ns % 256) != 0 or ns > 16384) return null;
             if (h4.gu_s_enb == null or h4.dn_s_enb == null) return null;
-            if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return null;
+            const sgu = moe.shared_gate_up orelse return null;
+            const sh_ok = if (sgu == .hint8 and moe.shared_down == .hint8)
+                true
+            else if (sgu == .hint_v2 and moe.shared_down == .hint_v2 and sgu.hint_v2.format == moe.shared_down.hint_v2.format) blk_sh: {
+                const sh_fmt = linear_dispatch.hintTrunkFormat(sgu.hint_v2.format) orelse break :blk_sh false;
+                break :blk_sh isServedMoeSharedPair(h4.unified_pack, sh_fmt);
+            } else false;
+            if (!sh_ok) return null;
             if (moe.shared_expert_gate != .bf16) return null;
             break :blk_h4 h4.unified_pack;
         },
@@ -4129,11 +4398,32 @@ fn encodeMoeUnifiedM1Core(
         },
         .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
             const e4 = Hint4ExpertViews.from(moe.experts).?;
-            const sgu = moe.shared_gate_up.?.hint8;
-            const sdn = moe.shared_down.hint8;
+            const sh_fmt: ?turbonax_nax_int8.HintPromptFormat = if (moe.shared_down == .hint_v2)
+                linear_dispatch.hintTrunkFormat(moe.shared_down.hint_v2.format)
+            else
+                null;
+            const sgu_w = switch (moe.shared_gate_up.?) {
+                inline .hint8, .hint_v2 => |h| h.w_q,
+                else => unreachable,
+            };
+            const sgu_m: ?qs.Tensor = if (moe.shared_gate_up.? == .hint_v2) moe.shared_gate_up.?.hint_v2.w_m else null;
+            const sgu_s = switch (moe.shared_gate_up.?) {
+                inline .hint8, .hint_v2 => |h| h.w_s,
+                else => unreachable,
+            };
+            const sdn_w = switch (moe.shared_down) {
+                inline .hint8, .hint_v2 => |h| h.w_q,
+                else => unreachable,
+            };
+            const sdn_m: ?qs.Tensor = if (moe.shared_down == .hint_v2) moe.shared_down.hint_v2.w_m else null;
+            const sdn_s = switch (moe.shared_down) {
+                inline .hint8, .hint_v2 => |h| h.w_s,
+                else => unreachable,
+            };
             if (r_logits) |rl| {
                 _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, .{
                     .pack = pack,
+                    .shared_format = sh_fmt,
                     .k_dim = k_dim,
                     .inter = inter,
                     .ns = sh_inter,
@@ -4145,14 +4435,16 @@ fn encodeMoeUnifiedM1Core(
                     .w_q = e4.gu_w,
                     .w_ms = e4.gu_m,
                     .w_s = e4.gu_s_enb.?,
-                    .w_sgu = sgu.w_q,
-                    .ws_sgu = sgu.w_s,
+                    .w_sgu = sgu_w,
+                    .ms_sgu = sgu_m,
+                    .ws_sgu = sgu_s,
                     .sw_scratch_f32 = sw_scratch_f32.?,
                     .act_out = act_out,
                 });
             } else {
                 _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
                     .pack = pack,
+                    .shared_format = sh_fmt,
                     .k_dim = k_dim,
                     .inter = inter,
                     .ns = sh_inter,
@@ -4162,8 +4454,9 @@ fn encodeMoeUnifiedM1Core(
                     .w_q = e4.gu_w,
                     .w_ms = e4.gu_m,
                     .w_s = e4.gu_s_enb.?,
-                    .w_sgu = sgu.w_q,
-                    .ws_sgu = sgu.w_s,
+                    .w_sgu = sgu_w,
+                    .ms_sgu = sgu_m,
+                    .ws_sgu = sgu_s,
                     .sw_scratch_f32 = sw_scratch_f32.?,
                     .act_out = act_out,
                 });
@@ -4171,6 +4464,7 @@ fn encodeMoeUnifiedM1Core(
             enc.memoryBarrierBuffers();
             _ = try fc_dispatch.encodeMoeUnifiedDecodeS2(dev, pcache, enc, .{
                 .pack = pack,
+                .shared_format = sh_fmt,
                 .h_dim = k_dim,
                 .inter = inter,
                 .ns = sh_inter,
@@ -4182,8 +4476,9 @@ fn encodeMoeUnifiedM1Core(
                 .w_q = e4.dn_w,
                 .w_ms = e4.dn_m,
                 .w_s = e4.dn_s_enb.?,
-                .w_sdn = sdn.w_q,
-                .ws_sdn = sdn.w_s,
+                .w_sdn = sdn_w,
+                .ms_sdn = sdn_m,
+                .ws_sdn = sdn_s,
                 .out = out,
             });
         },
@@ -4287,10 +4582,9 @@ pub const MoeServingPolicy = step_kernels.MoeServingPolicy;
 ///      - ALL HINT prompt chunks (`M >= 13`): `turbonax_qsa.encodeAttnGateMulQuantPrefill` permanently.
 ///        NO HINT prompt chunk of any size ever dispatches `qsa_attn_gate_epi_quant_i8` (zero launches,
 ///        excluded from prewarm and served capture).
-///   3. Sparse Merge (`useLegacyHintMerge1Row`):
-///      - HINT `rows == 1`: `turbonax_qsa.encodeDecodeMerge` -> `memoryBarrierBuffers()` ->
-///        `fc_dispatch.encodeQsaAttnGateEpilogue(.fwht256_rot)`.
-///      - oQ4e (all rows) and HINT `rows >= 2`: `fc_dispatch.encodeQsaDecodeMergeGate`.
+///   3. Sparse Merge:
+///      - oQ4e and HINT (all rows, including `rows == 1` after `turbonax-hintopt-qsa-merge1-r3`
+///        proved `-23.10%` at `NS=64` and `-22.59%` at `NS=65`): `fc_dispatch.encodeQsaDecodeMergeGate`.
 ///   4. PoolK (`usePoolKWithTail` / `selectPoolKDispatch`):
 ///      - `n_new == 0`: `.tail_copy_only` (direct `qs_ops.ops.copyStrided` into `raw_tail`).
 ///      - `n_new > 0 && n_new == n_new_clamped && tail_fits_block`: `.unified_with_tail`
@@ -4342,10 +4636,6 @@ pub const QsaServingPolicy = struct {
 
     pub fn useMainAttnGateMulQuantPrefill(rows: u32) bool {
         return hintGateEpilogue(rows) == .main_attn_gate_mul_quant_prefill;
-    }
-
-    pub fn useLegacyHintMerge1Row(is_hint: bool, rows: u32) bool {
-        return is_hint and rows == 1;
     }
 
     pub fn usePoolKWithTail(n_new: u32) bool {
@@ -4426,10 +4716,31 @@ fn encodeMoeUnifiedVerifyCore(
         },
         .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
             const e4 = Hint4ExpertViews.from(moe.experts).?;
-            const sgu = moe.shared_gate_up.?.hint8;
-            const sdn = moe.shared_down.hint8;
+            const sh_fmt: ?turbonax_nax_int8.HintPromptFormat = if (moe.shared_down == .hint_v2)
+                linear_dispatch.hintTrunkFormat(moe.shared_down.hint_v2.format)
+            else
+                null;
+            const sgu_w = switch (moe.shared_gate_up.?) {
+                inline .hint8, .hint_v2 => |h| h.w_q,
+                else => unreachable,
+            };
+            const sgu_m: ?qs.Tensor = if (moe.shared_gate_up.? == .hint_v2) moe.shared_gate_up.?.hint_v2.w_m else null;
+            const sgu_s = switch (moe.shared_gate_up.?) {
+                inline .hint8, .hint_v2 => |h| h.w_s,
+                else => unreachable,
+            };
+            const sdn_w = switch (moe.shared_down) {
+                inline .hint8, .hint_v2 => |h| h.w_q,
+                else => unreachable,
+            };
+            const sdn_m: ?qs.Tensor = if (moe.shared_down == .hint_v2) moe.shared_down.hint_v2.w_m else null;
+            const sdn_s = switch (moe.shared_down) {
+                inline .hint8, .hint_v2 => |h| h.w_s,
+                else => unreachable,
+            };
             _ = try fc_dispatch.encodeMoeUnifiedVerify(dev, pcache, enc, .{
                 .pack = pack,
+                .shared_format = sh_fmt,
                 .m_rows = m_u32,
                 .k_dim = k_dim,
                 .h_dim = k_dim,
@@ -4444,13 +4755,15 @@ fn encodeMoeUnifiedVerifyCore(
                 .w_gu_q = e4.gu_w,
                 .w_gu_ms = e4.gu_m,
                 .w_gu_s = e4.gu_s_enb.?,
-                .w_sgu = sgu.w_q,
-                .ws_sgu = sgu.w_s,
+                .w_sgu = sgu_w,
+                .ms_sgu = sgu_m,
+                .ws_sgu = sgu_s,
                 .w_dn_q = e4.dn_w,
                 .w_dn_ms = e4.dn_m,
                 .w_dn_s = e4.dn_s_enb.?,
-                .w_sdn = sdn.w_q,
-                .ws_sdn = sdn.w_s,
+                .w_sdn = sdn_w,
+                .ms_sdn = sdn_m,
+                .ws_sdn = sdn_s,
                 .sw_scratch_f32 = sw_scratch_f32.?,
                 .act_scratch = act_scratch,
                 .out = out,
@@ -4783,7 +5096,7 @@ pub fn encodeMoeM1Cursor(
 fn fusedGateOperand(moe: *const model_weights.MoeTensorBlock, h: i32) DataflowError!qs.Tensor {
     return switch (moe.shared_expert_gate) {
         .bf16 => |t| viewAs(t, &.{h}, .bfloat16),
-        .affine, .q4_g64, .hint8 => error.UnsupportedLinearLayout,
+        .affine, .q4_g64, .hint8, .hint_v2 => error.UnsupportedLinearLayout,
     };
 }
 
@@ -5625,14 +5938,14 @@ pub fn encodeQ2LmHeadGreedyArgmax(
     pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     x_bf16: qs.Tensor,
-    lm_head_h8: @FieldType(model_weights.LinearTensor, "hint8"),
+    lm_head_in: anytype,
     q2: model_weights.LmHeadQ2,
     dst_top_ids: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
     sc: Q2LmHeadScratch,
 ) DataflowError!void {
     const want_k32 = q2RerankK32Enabled() and sc.out_max != null and sc.out_sum != null and sc.top_lps != null;
-    return encodeQ2LmHeadGreedyArgmaxWithK(dev, pcache, enc, x_bf16, lm_head_h8, q2, dst_top_ids, nonfinite_flag, sc, want_k32);
+    return encodeQ2LmHeadGreedyArgmaxWithK(dev, pcache, enc, x_bf16, lm_head_in, q2, dst_top_ids, nonfinite_flag, sc, want_k32);
 }
 
 pub fn encodeQ2LmHeadGreedyArgmaxWithK(
@@ -5640,13 +5953,17 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
     pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     x_bf16: qs.Tensor,
-    lm_head_h8: @FieldType(model_weights.LinearTensor, "hint8"),
+    lm_head_in: anytype,
     q2: model_weights.LmHeadQ2,
     dst_top_ids: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
     sc: Q2LmHeadScratch,
     use_k32: bool,
 ) DataflowError!void {
+    const lm_lin: model_weights.LinearTensor = if (@TypeOf(lm_head_in) == model_weights.LinearTensor)
+        lm_head_in
+    else
+        .{ .hint8 = lm_head_in };
     const q2m = turbonax_nax_int8.q2_lm_head;
     if (x_bf16.ndim != 2 or x_bf16.dtype != .bfloat16) return error.InvalidShape;
     const m_i32: i32 = x_bf16.shape[0];
@@ -5699,48 +6016,102 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
     }
     enc.memoryBarrierBuffers();
 
-    // Pass 2: Top-32 (`lse`, default matching plugin) or Top-16 (`nolse_k16`) HINT8 rerank -> `dst_top_ids [m]`
-    const rerank_spec: q2m.Q2RerankBlkSpec = .{
-        .m_rows = m_u32,
-        .k_dim = k_u32,
-        .n_tot = vocab,
-        .vocab = vocab,
-        .num_tgs = num_tgs,
-        .topk = 1,
-        .need_lse = need_lse,
-    };
-    if (need_lse) {
-        try fc_dispatch.encodeQ2RerankBlkLse(
-            dev,
-            pcache,
-            enc,
-            rerank_spec,
-            x_rot_f16,
-            lm_head_h8.w_q,
-            lm_head_h8.w_s,
-            out_v,
-            out_i,
-            out_max_opt.?,
-            out_sum_opt.?,
-            dst_top_ids,
-            top_lps_opt.?,
-        );
-    } else {
-        const rerank_pso = try pcache.raw.getOrCompileBundle(dev, q2m.q2_rerank_blk_nolse_k16_bundle);
-        try q2m.encodeQ2RerankBlkWithPso(
-            enc,
-            rerank_pso,
-            rerank_spec,
-            x_rot_f16,
-            lm_head_h8.w_q,
-            lm_head_h8.w_s,
-            out_v,
-            out_i,
-            out_max_opt,
-            out_sum_opt,
-            dst_top_ids,
-            top_lps_opt,
-        );
+    // Pass 2: Top-32 (`lse`, default matching plugin) or Top-16 (`nolse_k16`) HINT8/HINTv2 rerank -> `dst_top_ids [m]`
+    switch (lm_lin) {
+        .hint8 => |lm_head_h8| {
+            const rerank_spec: q2m.Q2RerankBlkSpec = .{
+                .m_rows = m_u32,
+                .k_dim = k_u32,
+                .n_tot = vocab,
+                .vocab = vocab,
+                .num_tgs = num_tgs,
+                .topk = 1,
+                .need_lse = need_lse,
+            };
+            if (need_lse) {
+                try fc_dispatch.encodeQ2RerankBlkLse(
+                    dev,
+                    pcache,
+                    enc,
+                    rerank_spec,
+                    x_rot_f16,
+                    lm_head_h8.w_q,
+                    lm_head_h8.w_s,
+                    out_v,
+                    out_i,
+                    out_max_opt.?,
+                    out_sum_opt.?,
+                    dst_top_ids,
+                    top_lps_opt.?,
+                );
+            } else {
+                const rerank_pso = try pcache.raw.getOrCompileBundle(dev, q2m.q2_rerank_blk_nolse_k16_bundle);
+                try q2m.encodeQ2RerankBlkWithPso(
+                    enc,
+                    rerank_pso,
+                    rerank_spec,
+                    x_rot_f16,
+                    lm_head_h8.w_q,
+                    lm_head_h8.w_s,
+                    out_v,
+                    out_i,
+                    out_max_opt,
+                    out_sum_opt,
+                    dst_top_ids,
+                    top_lps_opt,
+                );
+            }
+        },
+        .hint_v2 => |hv2| {
+            const pfmt = linear_dispatch.hintTrunkFormat(hv2.format) orelse return error.UnsupportedLinearLayout;
+            const rerank_spec: q2m.Q2RerankBlkHintV2Spec = .{
+                .format = pfmt,
+                .m_rows = m_u32,
+                .k_dim = k_u32,
+                .n_tot = vocab,
+                .vocab = vocab,
+                .num_tgs = num_tgs,
+                .topk = 1,
+                .need_lse = need_lse,
+            };
+            if (need_lse) {
+                try fc_dispatch.encodeQ2RerankBlkHintV2Lse(
+                    dev,
+                    pcache,
+                    enc,
+                    rerank_spec,
+                    x_rot_f16,
+                    hv2.w_q,
+                    hv2.w_m,
+                    hv2.w_s,
+                    out_v,
+                    out_i,
+                    out_max_opt.?,
+                    out_sum_opt.?,
+                    dst_top_ids,
+                    top_lps_opt.?,
+                );
+            } else {
+                const bundle = try q2m.q2RerankBlkHintV2BundleFor(pfmt, false, x_rot_f16.dtype);
+                const rerank_pso = try pcache.raw.getOrCompileBundle(dev, bundle);
+                try q2m.encodeQ2RerankBlkHintV2WithPso(
+                    enc,
+                    rerank_pso,
+                    rerank_spec,
+                    x_rot_f16,
+                    hv2.w_q,
+                    hv2.w_m,
+                    hv2.w_s,
+                    out_v,
+                    out_i,
+                    out_max_opt,
+                    out_sum_opt,
+                    dst_top_ids,
+                    top_lps_opt,
+                );
+            }
+        },
+        else => return error.UnsupportedLinearLayout,
     }
 
     // Concurrently in the same wave (zero critical-path latency): scan `out_v` for NaN/Inf.
@@ -5955,7 +6326,7 @@ pub fn encodeQ2LmHeadTopK(
     pcache: fc_dispatch.FcCache,
     enc: *qs.Encoder,
     x_bf16: qs.Tensor,
-    lm_head_h8: @FieldType(model_weights.LinearTensor, "hint8"),
+    lm_head_in: anytype,
     q2: model_weights.LmHeadQ2,
     top_k: u32,
     dst_top_ids: qs.Tensor,
@@ -5963,6 +6334,10 @@ pub fn encodeQ2LmHeadTopK(
     nonfinite_flag: ?qs.Tensor,
     sc: Q2LmHeadScratch,
 ) DataflowError!void {
+    const lm_lin: model_weights.LinearTensor = if (@TypeOf(lm_head_in) == model_weights.LinearTensor)
+        lm_head_in
+    else
+        .{ .hint8 = lm_head_in };
     const q2m = turbonax_nax_int8.q2_lm_head;
     if (x_bf16.ndim != 2 or x_bf16.dtype != .bfloat16) return error.InvalidShape;
     const m_i32: i32 = x_bf16.shape[0];
@@ -6012,30 +6387,64 @@ pub fn encodeQ2LmHeadTopK(
     }
     enc.memoryBarrierBuffers();
 
-    const rerank_tk_spec: q2m.Q2RerankBlkSpec = .{
-        .m_rows = m_u32,
-        .k_dim = k_u32,
-        .n_tot = vocab,
-        .vocab = vocab,
-        .num_tgs = num_tgs,
-        .topk = top_k,
-        .need_lse = true,
-    };
-    try fc_dispatch.encodeQ2RerankBlkLse(
-        dev,
-        pcache,
-        enc,
-        rerank_tk_spec,
-        x_rot_f16,
-        lm_head_h8.w_q,
-        lm_head_h8.w_s,
-        out_v,
-        out_i,
-        out_max,
-        out_sum,
-        dst_top_ids,
-        dst_top_lps,
-    );
+    switch (lm_lin) {
+        .hint8 => |lm_head_h8| {
+            const rerank_tk_spec: q2m.Q2RerankBlkSpec = .{
+                .m_rows = m_u32,
+                .k_dim = k_u32,
+                .n_tot = vocab,
+                .vocab = vocab,
+                .num_tgs = num_tgs,
+                .topk = top_k,
+                .need_lse = true,
+            };
+            try fc_dispatch.encodeQ2RerankBlkLse(
+                dev,
+                pcache,
+                enc,
+                rerank_tk_spec,
+                x_rot_f16,
+                lm_head_h8.w_q,
+                lm_head_h8.w_s,
+                out_v,
+                out_i,
+                out_max,
+                out_sum,
+                dst_top_ids,
+                dst_top_lps,
+            );
+        },
+        .hint_v2 => |hv2| {
+            const pfmt = linear_dispatch.hintTrunkFormat(hv2.format) orelse return error.UnsupportedLinearLayout;
+            const rerank_tk_spec: q2m.Q2RerankBlkHintV2Spec = .{
+                .format = pfmt,
+                .m_rows = m_u32,
+                .k_dim = k_u32,
+                .n_tot = vocab,
+                .vocab = vocab,
+                .num_tgs = num_tgs,
+                .topk = top_k,
+                .need_lse = true,
+            };
+            try fc_dispatch.encodeQ2RerankBlkHintV2Lse(
+                dev,
+                pcache,
+                enc,
+                rerank_tk_spec,
+                x_rot_f16,
+                hv2.w_q,
+                hv2.w_m,
+                hv2.w_s,
+                out_v,
+                out_i,
+                out_max,
+                out_sum,
+                dst_top_ids,
+                dst_top_lps,
+            );
+        },
+        else => return error.UnsupportedLinearLayout,
+    }
 
     if (nonfinite_flag) |nf| {
         const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
@@ -7523,7 +7932,8 @@ fn encodeBlockPle(
                     ple_emb = scaled;
                 }
 
-                const lin_sc_ple = lin_sc_ple_hoisted;
+                var lin_sc_ple = lin_sc_ple_hoisted;
+                lin_sc_ple.trunk_i8 = sc.trunk_i8.ple;
                 var ple_emb_cache: linear_dispatch.ActCache = .{};
                 const ple_dilation: u32 = ple_dilation_hoisted;
                 const ple_conv_next = ple_conv_next_hoisted.?;
@@ -7886,7 +8296,10 @@ fn encodeBlockHcRead(
         .prev_inj = st.inj_cur,
         .h_next = st.h_nxt,
     } else null;
-    try encodeHcReadFused(dev, pcache, enc, st.h_cur, hc_attn, cfg.rms_norm_eps, mixed, st.inj_nxt, pre_attn_def, hc_sc);
+    var hc_sc_eff = hc_sc;
+    hc_sc_eff.trunk_hc_down = sc.trunk_i8.hc_down;
+    hc_sc_eff.trunk_hc_up = sc.trunk_i8.hc_up;
+    try encodeHcReadFused(dev, pcache, enc, st.h_cur, hc_attn, cfg.rms_norm_eps, mixed, st.inj_nxt, pre_attn_def, hc_sc_eff);
     if (st.deferred_write) {
         std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
         st.deferred_write = false;
@@ -8213,8 +8626,10 @@ fn encodeBlockGdn(
     const sc = bctx.sc;
     const mixed = sc.mixed;
     const br_out = sc.br_out;
-    const lin_sc_h = sc.lin_sc_h;
-    const lin_sc_gdn = sc.lin_sc_gdn;
+    var lin_sc_h = sc.lin_sc_h;
+    lin_sc_h.trunk_i8 = sc.trunk_i8.gdn;
+    var lin_sc_gdn = sc.lin_sc_gdn;
+    lin_sc_gdn.trunk_i8 = sc.trunk_i8.gdn;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
     const gdn_hv = bctx.gdn_hv;
@@ -8269,9 +8684,9 @@ fn encodeBlockGdn(
         g.in_proj_ab_t != null and g.in_proj_qkvz != null and
         g.a_log_bf16 != null and
         weights.gdn_q_scale_bf16 != null and weights.gdn_k_scale_bf16 != null and
-        g.out_proj == .hint8 and
-        g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
-        @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
+        isHintTrunkLinear(g.out_proj) and
+        linearOutDim(g.out_proj) <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
+        @mod(linearInDim(g.out_proj), 256) == 0;
 
     const use_gdn_verify_1disp = is_readonly_verify and
         layerSupportsVerifyGdn(active_route, cfg, weights, &g) and
@@ -8414,13 +8829,7 @@ fn encodeBlockGdn(
                 }
                 telemetry.record(.gdn_step);
                 enc.memoryBarrierBuffers();
-                const out_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
-                    .x_in = y_rot,
-                    .w_q = g.out_proj.hint8.w_q,
-                    .w_s = g.out_proj.hint8.w_s,
-                    .y_out = br_out,
-                };
-                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, out_spec);
+                try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out);
                 enc.memoryBarrierBuffers();
             } else if (!is_readonly_verify and has_tnx_gdn and g.in_proj_qkvz != null and g.in_proj_ab != null and
                 weights.gdn_q_scale_bf16 != null and weights.gdn_k_scale_bf16 != null)
@@ -8468,7 +8877,7 @@ fn encodeBlockGdn(
                     try qs_ops.ops.copyStrided(dev, pcache.raw, enc, state_out_dst, gdn_st_in);
                 }
 
-                if (g.out_proj == .hint8) {
+                if (isHintTrunkLinear(g.out_proj)) {
                     const yq = lin_sc_gdn.quant_i8.?;
                     const ys = lin_sc_gdn.quant_s.?;
                     _ = try fc_dispatch.encodeGdnNormGateUnifiedQuant(dev, pcache, enc, .{
@@ -8480,6 +8889,7 @@ fn encodeBlockGdn(
                         .z_off = 8192,
                         .eps = cfg.rms_norm_eps,
                     });
+                    const out_i8 = try resolveHintTrunkI8(dev, pcache.raw, enc, g.out_proj, sc.trunk_i8.gdn);
                     enc.memoryBarrierBuffers();
                     if (!unpack.gu_half0_unpacked) {
                         if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales) and
@@ -8492,8 +8902,8 @@ fn encodeBlockGdn(
                             unpack.gu_half0_unpacked = true;
                         };
                     }
-                    const out_n: u32 = @intCast(g.out_proj.hint8.w_q.shape[0]);
-                    const out_k: u32 = @intCast(g.out_proj.hint8.w_q.shape[1]);
+                    const out_n: u32 = @intCast(out_i8.w_q.shape[0]);
+                    const out_k: u32 = @intCast(out_i8.w_q.shape[1]);
                     if (dev.info.supportsNax() and
                         m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
                         m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
@@ -8501,15 +8911,15 @@ fn encodeBlockGdn(
                     {
                         _ = try turbonax_dense_int8.encodeDenseFold(dev, pcache.raw, enc, .{
                             .x = yq,
-                            .w = g.out_proj.hint8.w_q,
+                            .w = out_i8.w_q,
                             .xs = ys,
-                            .ws = g.out_proj.hint8.w_s,
+                            .ws = out_i8.w_s,
                             .y = br_out,
                             .schedule = .auto,
                         });
                     } else {
                         _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache.raw, enc, .dense_bm64, .{ .x_q = yq, .x_scales = ys }, .{
-                            .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
+                            .i8_b256f = .{ .w_q = out_i8.w_q, .w_s = out_i8.w_s },
                         }, .none, br_out);
                     }
                 } else {
@@ -8587,13 +8997,7 @@ fn encodeBlockGdn(
                     enc.memoryBarrierBuffers();
                 }
 
-                const d1d_out_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
-                    .x_in = y_rot,
-                    .w_q = g.out_proj.hint8.w_q,
-                    .w_s = g.out_proj.hint8.w_s,
-                    .y_out = br_out,
-                };
-                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, d1d_out_spec);
+                try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out);
                 enc.memoryBarrierBuffers();
             } else if (use_gdn_piece) {
                 // The rows get the bits of decode. Two launches end in the live buffers, one ends in the other pair.
@@ -8628,12 +9032,7 @@ fn encodeBlockGdn(
                     markGdnWroteAlt(&st.gdn_wrote_alt, gdn_idx);
                 }
                 telemetry.record(.gdn_step);
-                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, .{
-                    .x_in = lin_sc_gdn.rot_bf16.?,
-                    .w_q = g.out_proj.hint8.w_q,
-                    .w_s = g.out_proj.hint8.w_s,
-                    .y_out = br_out,
-                });
+                try encodeHintOutProjGemv(dev, pcache, enc, lin_sc_gdn.rot_bf16.?, g.out_proj, br_out);
                 enc.memoryBarrierBuffers();
             } else {
                 const fits_oq4e_gdn_dec = profile.gdn_kind == .oq4e_f32_state and
@@ -8644,7 +9043,7 @@ fn encodeBlockGdn(
                     m_u32 < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
                     gdn_qkvz != null and gdn_ab != null and
                     g.in_proj_qkvz != null and g.in_proj_ab_t != null and
-                    g.out_proj == .hint8;
+                    isHintTrunkLinear(g.out_proj);
 
                 if (use_gdn_small_pre) {
                     const gdn_q_t = gdn_q.?;
@@ -8717,9 +9116,10 @@ fn encodeBlockGdn(
                         .z_off = 8192,
                         .eps = cfg.rms_norm_eps,
                     });
+                    const out_i8 = try resolveHintTrunkI8(dev, pcache.raw, enc, g.out_proj, sc.trunk_i8.gdn);
                     enc.memoryBarrierBuffers();
-                    const out_n: u32 = @intCast(g.out_proj.hint8.w_q.shape[0]);
-                    const out_k: u32 = @intCast(g.out_proj.hint8.w_q.shape[1]);
+                    const out_n: u32 = @intCast(out_i8.w_q.shape[0]);
+                    const out_k: u32 = @intCast(out_i8.w_q.shape[1]);
                     if (dev.info.supportsNax() and
                         m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
                         m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
@@ -8727,9 +9127,9 @@ fn encodeBlockGdn(
                     {
                         _ = try turbonax_dense_int8.encodeDenseNarrow(dev, pcache.raw, enc, .{
                             .xq = yq,
-                            .wq = g.out_proj.hint8.w_q,
+                            .wq = out_i8.w_q,
                             .xs = ys,
-                            .ws = g.out_proj.hint8.w_s,
+                            .ws = out_i8.w_s,
                             .y = br_out,
                             .xs_blk_major = true,
                         });
@@ -8740,16 +9140,16 @@ fn encodeBlockGdn(
                     {
                         _ = try turbonax_dense_int8.encodeDenseFold(dev, pcache.raw, enc, .{
                             .x = yq,
-                            .w = g.out_proj.hint8.w_q,
+                            .w = out_i8.w_q,
                             .xs = ys,
-                            .ws = g.out_proj.hint8.w_s,
+                            .ws = out_i8.w_s,
                             .y = br_out,
                             .schedule = .auto,
                         });
                     } else {
-                        const core = linear_dispatch.denseCoreFor(m_u32, @intCast(g.out_proj.hint8.w_q.shape[0]));
+                        const core = linear_dispatch.denseCoreFor(m_u32, out_n);
                         _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache.raw, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
-                            .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
+                            .i8_b256f = .{ .w_q = out_i8.w_q, .w_s = out_i8.w_s },
                         }, .none, br_out);
                     }
                     enc.memoryBarrierBuffers();
@@ -8789,7 +9189,7 @@ fn encodeBlockGdn(
                 const gdn_g_t = gdn_g.?;
                 const gdn_beta_t = gdn_beta.?;
                 const gdn_gated_t = gdn_gated.?;
-                if (m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and g.in_proj_ab_t != null and g.in_proj_qkv == .hint8) {
+                if (m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and g.in_proj_ab_t != null and isHintTrunkLinear(g.in_proj_qkv)) {
                     const x_rot = lin_sc_h.rot_bf16.?;
                     _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache.raw, enc, .{
                         .x = mixed,
@@ -8865,9 +9265,9 @@ fn encodeBlockGdn(
 
                 // GDN Norm + Gate + out_proj (fused INT8 epilogue on 35B HINT8, general BF16 norm_gate + encodeLinear otherwise)
                 const gdn_y_3d = try viewAs(gdn_y, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-                if (g.out_proj == .hint8 and m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
-                    g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
-                    @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0)
+                if (isHintTrunkLinear(g.out_proj) and m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+                    linearOutDim(g.out_proj) <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
+                    @mod(linearInDim(g.out_proj), 256) == 0)
                 {
                     const y_rot = lin_sc_gdn.rot_bf16.?;
                     _ = try fc_dispatch.encodeGdnNormGateUnifiedRot(dev, pcache, enc, .{
@@ -8879,13 +9279,7 @@ fn encodeBlockGdn(
                         .eps = cfg.rms_norm_eps,
                     });
                     enc.memoryBarrierBuffers();
-                    const gdn_out_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
-                        .x_in = y_rot,
-                        .w_q = g.out_proj.hint8.w_q,
-                        .w_s = g.out_proj.hint8.w_s,
-                        .y_out = br_out,
-                    };
-                    _ = try fc_dispatch.encodeGemv(dev, pcache, enc, gdn_out_spec);
+                    try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out);
                 } else {
                     const gdn_z_3d = try viewAs(gdn_z_t, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
                     const gdn_gated_3d = try viewAs(gdn_gated_t, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
@@ -8933,8 +9327,10 @@ fn encodeBlockFullAttn(
     const sc = bctx.sc;
     const mixed = sc.mixed;
     const br_out = sc.br_out;
-    const lin_sc_h = sc.lin_sc_h;
-    const lin_sc_attn = sc.lin_sc_attn;
+    var lin_sc_h = sc.lin_sc_h;
+    lin_sc_h.trunk_i8 = sc.trunk_i8.attn;
+    var lin_sc_attn = sc.lin_sc_attn;
+    lin_sc_attn.trunk_i8 = sc.trunk_i8.attn;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
     const hq = bctx.hq;
@@ -9032,11 +9428,11 @@ fn encodeBlockFullAttn(
                 m_u32 >= turbonax_qsa.attn_prefill_qkv_prep.MIN_SEQ_LEN and
                 m_u32 <= turbonax_qsa.attn_prefill_qkv_prep.MAX_SEQ_LEN and
                 qsa_attn_qq != null and qsa_attn_qs != null;
-            const use_prefill_gate_quant_epi = active_route == .hint8 and f.o_proj == .hint8 and
+            const use_prefill_gate_quant_epi = active_route == .hint8 and isHintTrunkLinear(f.o_proj) and
                 QsaServingPolicy.useMainAttnGateMulQuantPrefill(m_u32) and
                 m_u32 <= turbonax_qsa.attn_prefill_epilogue.MAX_M and
                 dev.info.supportsNax() and
-                turbonax_dense_int8.dense_fold.isSupportedShape(@intCast(f.o_proj.hint8.w_q.shape[0]), @intCast(f.o_proj.hint8.w_q.shape[1])) and
+                turbonax_dense_int8.dense_fold.isSupportedShape(@intCast(linearOutDim(f.o_proj)), @intCast(linearInDim(f.o_proj))) and
                 lin_sc_attn.quant_i8 != null and lin_sc_attn.quant_s != null;
             const use_prefill_qkv_prep_bf16 = use_joined_qkvi and !use_sparse_qsa and
                 use_prefill_gate_quant_epi and
@@ -9391,36 +9787,14 @@ fn encodeBlockFullAttn(
                     });
                     enc.memoryBarrierBuffers();
                     const x_rot = lin_sc_attn.rot_bf16.?;
-                    if (QsaServingPolicy.useLegacyHintMerge1Row(true, m_u32)) {
-                        const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
-                            tree_plan.kb * tree_plan.ratio + 1,
-                            tree_plan.kb,
-                            tree_plan.ratio,
-                        );
-                        _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
-                            .pacc = try viewAs(pacc_v, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
-                            .pml = try viewAs(pml_v, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
-                            .out = attn_sdpa,
-                            .plan = merge_plan,
-                        });
-                        enc.memoryBarrierBuffers();
-                        _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
-                            .attn_out = attn_sdpa,
-                            .gate_in = qkvi_buf,
-                            .x_rot = x_rot,
-                            .epilogue = .fwht256_rot,
-                            .gate_mode = .raw_exact_exp,
-                        });
-                    } else {
-                        _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
-                            .pacc = pacc_v,
-                            .pml = pml_v,
-                            .gate_in = qkvi_buf,
-                            .x_rot = x_rot,
-                            .epilogue = .fwht256_rot,
-                            .gate_mode = .raw_exact_exp,
-                        });
-                    }
+                    _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
+                        .pacc = pacc_v,
+                        .pml = pml_v,
+                        .gate_in = qkvi_buf,
+                        .x_rot = x_rot,
+                        .epilogue = .fwht256_rot,
+                        .gate_mode = .raw_exact_exp,
+                    });
                 } else {
                     if (check_kernels.?.dense != .sdpa_tree) return error.VerifyUnsupported;
                     const x_rot = lin_sc_attn.rot_bf16.?;
@@ -9775,7 +10149,7 @@ fn encodeBlockFullAttn(
             const kv_k_act = sliceKvActive(kv_k_dst, total_kv);
             const kv_v_act = sliceKvActive(kv_v_dst, total_kv);
             const has_gate_src = (use_joined_qkvi and sc.attn_qkvi != null) or (!use_joined_qkvi and attn_q_full != null);
-            const hint_rot_epi_ok = profile.qsa_kind == .hint8_joined_qkvi and f.o_proj == .hint8 and hq == 16 and hd == 256 and has_gate_src and
+            const hint_rot_epi_ok = profile.qsa_kind == .hint8_joined_qkvi and isHintTrunkLinear(f.o_proj) and hq == 16 and hd == 256 and has_gate_src and
                 m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                 lin_sc_attn.rot_bf16 != null;
             var did_fused_sdpa_gate = false;
@@ -10015,7 +10389,7 @@ fn encodeBlockFullAttn(
                                 .gate_mode = .pre_sigmoid_bf16,
                             });
                             did_fused_merge_gate = true;
-                        } else if (hint_rot_epi_ok and !QsaServingPolicy.useLegacyHintMerge1Row(true, m_u32)) {
+                        } else if (hint_rot_epi_ok) {
                             const q_proj_gate_src: qs.Tensor = if (use_joined_qkvi) sc.attn_qkvi.? else attn_q_full.?;
                             _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
                                 .pacc = pacc_act,
@@ -10027,8 +10401,7 @@ fn encodeBlockFullAttn(
                             });
                             did_fused_merge_gate = true;
                         } else {
-                            // Non-verify `m_u32 == 1` HINT sparse merge (`QsaServingPolicy.useLegacyHintMerge1Row(true, m_u32)`):
-                            // retains `encodeDecodeMerge` -> `encodeQsaAttnGateEpilogue(.fwht256_rot)`.
+                            // Fallback when `encodeQsaDecodeMergeGate` is ineligible (`!did_oq4e_prep_qk and !hint_rot_epi_ok`).
                             _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache.raw, enc, .{
                                 .pacc = pacc_act,
                                 .pml = pml_act,
@@ -10163,13 +10536,7 @@ fn encodeBlockFullAttn(
                 telemetry.record(.affine_small_m);
             } else if (did_fused_sdpa_gate) {
                 const x_rot_o = lin_sc_attn.rot_bf16.?;
-                const attn_o_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
-                    .x_in = x_rot_o,
-                    .w_q = f.o_proj.hint8.w_q,
-                    .w_s = f.o_proj.hint8.w_s,
-                    .y_out = br_out,
-                };
-                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, attn_o_spec);
+                try encodeHintOutProjGemv(dev, pcache, enc, x_rot_o, f.o_proj, br_out);
             } else if (did_oq4e_prep_qk) {
                 // Sparse QSA on oQ4e decode: `attn_q_gate` already holds `sigmoid(gate)` from
                 // `encodeOq4ePrepQk`; either `encodeQsaDecodeMergeGate` already produced `attn_gated`,
@@ -10209,13 +10576,7 @@ fn encodeBlockFullAttn(
                     });
                     enc.memoryBarrierBuffers();
                 }
-                const attn_o_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
-                    .x_in = x_rot_o,
-                    .w_q = f.o_proj.hint8.w_q,
-                    .w_s = f.o_proj.hint8.w_s,
-                    .y_out = br_out,
-                };
-                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, attn_o_spec);
+                try encodeHintOutProjGemv(dev, pcache, enc, x_rot_o, f.o_proj, br_out);
             } else if (has_gate_src and use_prefill_gate_quant_epi) {
                 const q_proj_gate_src: qs.Tensor = if (use_joined_qkvi) sc.attn_qkvi.? else attn_q_full.?;
                 const xq_o = lin_sc_attn.quant_i8.?;
@@ -10228,6 +10589,7 @@ fn encodeBlockFullAttn(
                     .xq = xq_o,
                     .xs = xs_o,
                 });
+                const o_i8 = try resolveHintTrunkI8(dev, pcache.raw, enc, f.o_proj, sc.trunk_i8.attn);
                 enc.memoryBarrierBuffers();
                 if (!unpack.gu_half0_unpacked) {
                     if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales) and
@@ -10242,15 +10604,15 @@ fn encodeBlockFullAttn(
                 }
                 _ = try turbonax_dense_int8.encodeDenseFold(dev, pcache.raw, enc, .{
                     .x = xq_o,
-                    .w = f.o_proj.hint8.w_q,
+                    .w = o_i8.w_q,
                     .xs = xs_o,
-                    .ws = f.o_proj.hint8.w_s,
+                    .ws = o_i8.w_s,
                     .y = br_out,
                     .schedule = .auto,
                 });
             } else {
                 // Generic fallback (`routes/oq4e` or non-16x256 synthetic geometry).
-                if (fits_oq4e_attn_dec or f.o_proj == .hint8) {
+                if (fits_oq4e_attn_dec or isHintTrunkLinear(f.o_proj)) {
                     try guardSlowFallback(.attn_unfused_gate_oproj, cfg, li, m_u32, active_route, "unfused_gate_mul_oproj");
                 }
                 const attn_mhd_t = attn_mhd.?;
@@ -10313,11 +10675,14 @@ fn encodeBlockPostAttnHcRead(
     const h = bctx.h;
     const is_readonly_verify = bctx.is_readonly_verify;
 
+    var hc_sc_eff = hc_sc;
+    hc_sc_eff.trunk_hc_down = sc.trunk_i8.hc_down;
+    hc_sc_eff.trunk_hc_up = sc.trunk_i8.hc_up;
     try encodeHcReadFused(dev, pcache, enc, st.h_cur, hc_mlp, cfg.rms_norm_eps, mixed, st.inj_nxt, .{
         .prev_out = br_out,
         .prev_inj = st.inj_cur,
         .h_next = st.h_nxt,
-    }, hc_sc);
+    }, hc_sc_eff);
     telemetry.record(.hc_mix);
     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
     std.mem.swap(qs.Tensor, &st.inj_cur, &st.inj_nxt);
@@ -10362,8 +10727,10 @@ fn encodeBlockMoe(
     const sc = bctx.sc;
     const mixed = sc.mixed;
     const br_out = sc.br_out;
-    const lin_sc_h = sc.lin_sc_h;
-    const lin_sc_sh = sc.lin_sc_sh;
+    var lin_sc_h = sc.lin_sc_h;
+    lin_sc_h.trunk_i8 = sc.trunk_i8.shared_gu;
+    var lin_sc_sh = sc.lin_sc_sh;
+    lin_sc_sh.trunk_i8 = sc.trunk_i8.shared_dn;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
     const h_u32 = bctx.h_u32;
@@ -10608,15 +10975,15 @@ fn encodeBlockMoe(
             h4_views_opt != null and
             h4_views_opt.?.gu_s_enb != null and
             h4_views_opt.?.dn_s_enb != null and
-            moe.shared_down == .hint8;
+            isHintTrunkLinear(moe.shared_down);
         const use_dense_stage1_shared =
             profile.usesHint8Nax() and
             dev.info.supportsNax() and
             m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
             m_u32 <= turbonax_nax_int8.moe_dense_stage1.MAX_M and
             sh_inter == @as(i32, @intCast(turbonax_nax_int8.moe_dense_stage1.INTER_DIM)) and
-            moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and
-            moe.shared_down == .hint8 and
+            moe.shared_gate_up != null and isHintTrunkLinear(moe.shared_gate_up.?) and
+            isHintTrunkLinear(moe.shared_down) and
             lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null and
             lin_sc_sh.quant_i8 != null and lin_sc_sh.quant_s != null;
         var sh_prequant = false;
@@ -10671,6 +11038,10 @@ fn encodeBlockMoe(
                 };
                 _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_i8_spec);
             }
+            const sgu_i8_opt: ?ResolvedHintTrunkI8 = if (use_dense_stage1_shared)
+                try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_gate_up.?, sc.trunk_i8.shared_gu)
+            else
+                null;
             enc.memoryBarrierBuffers();
             if (gu_unpack_opt) |gu| {
                 if (!unpack.gu_half0_unpacked and !unpack.gu_half1_unpacked) {
@@ -10696,13 +11067,12 @@ fn encodeBlockMoe(
                 .sg_logit = r_sg,
             });
             telemetry.record(.moe_router);
-            if (use_dense_stage1_shared) {
-                const sgu = moe.shared_gate_up.?.hint8;
+            if (sgu_i8_opt) |sgu_i8| {
                 _ = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, pcache.raw, enc, .{
                     .xq = xq_m,
-                    .w_gu = sgu.w_q,
+                    .w_gu = sgu_i8.w_q,
                     .xs = xs_m,
-                    .ws_gu = sgu.w_s,
+                    .ws_gu = sgu_i8.w_s,
                     .act_q = lin_sc_sh.quant_i8.?,
                     .act_s = lin_sc_sh.quant_s.?,
                 });
@@ -10736,6 +11106,13 @@ fn encodeBlockMoe(
                 };
                 _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_bf16_spec);
             }
+            // Hoist packed-trunk `shared_gate_up` unpack into `PHASE_MOE`'s dedicated `shared_gu`
+            // slot before `encodeStockRouting` so it rides behind `encodeStockRouting`'s internal
+            // barrier and does not drain `win2_router_shared_gu_half1`. No-op on HINT8 trunks.
+            const sgu_i8_opt: ?ResolvedHintTrunkI8 = if (use_dense_stage1_shared)
+                try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_gate_up.?, sc.trunk_i8.shared_gu)
+            else
+                null;
             var router_scratch = lin_sc_h;
             router_scratch.affine_splitk_scratch = sc.router_splitk_scratch;
             var bf16_moe = moe.*;
@@ -10755,13 +11132,12 @@ fn encodeBlockMoe(
                     unpack.gu_half1_unpacked = true;
                 }
             }
-            if (use_dense_stage1_shared) {
-                const sgu = moe.shared_gate_up.?.hint8;
+            if (sgu_i8_opt) |sgu_i8| {
                 _ = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, pcache.raw, enc, .{
                     .xq = moe_cache.x_q.?,
-                    .w_gu = sgu.w_q,
+                    .w_gu = sgu_i8.w_q,
                     .xs = moe_cache.x_s.?,
-                    .ws_gu = sgu.w_s,
+                    .ws_gu = sgu_i8.w_s,
                     .act_q = lin_sc_sh.quant_i8.?,
                     .act_s = lin_sc_sh.quant_s.?,
                 });
@@ -10772,6 +11148,7 @@ fn encodeBlockMoe(
             }
             enc.memoryBarrierBuffers();
         } else {
+            var sgu_i8_opt: ?ResolvedHintTrunkI8 = null;
             if (use_dense_stage1_shared) {
                 const xq_m = lin_sc_h.quant_i8.?;
                 const xs_m = lin_sc_h.quant_s.?;
@@ -10784,6 +11161,7 @@ fn encodeBlockMoe(
                 _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_ds_spec);
                 moe_cache.x_q = xq_m;
                 moe_cache.x_s = xs_m;
+                sgu_i8_opt = try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_gate_up.?, sc.trunk_i8.shared_gu);
                 enc.memoryBarrierBuffers();
             }
             var router_scratch = lin_sc_h;
@@ -10797,13 +11175,12 @@ fn encodeBlockMoe(
                 };
                 _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_el_spec);
             }
-            if (use_dense_stage1_shared) {
-                const sgu = moe.shared_gate_up.?.hint8;
+            if (sgu_i8_opt) |sgu_i8| {
                 _ = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, pcache.raw, enc, .{
                     .xq = moe_cache.x_q.?,
-                    .w_gu = sgu.w_q,
+                    .w_gu = sgu_i8.w_q,
                     .xs = moe_cache.x_s.?,
-                    .ws_gu = sgu.w_s,
+                    .ws_gu = sgu_i8.w_s,
                     .act_q = lin_sc_sh.quant_i8.?,
                     .act_s = lin_sc_sh.quant_s.?,
                 });
@@ -10827,6 +11204,14 @@ fn encodeBlockMoe(
             }
             enc.memoryBarrierBuffers();
         }
+
+        // Pre-unpack packed-trunk `shared_down` during the route wave into `PHASE_MOE`'s dedicated
+        // `trunk_i8.shared_dn` slot so Wave M3 (`dn_unpack` + `shared_down` GEMM + Stage 1) stays
+        // barrier-free on packed trunks, identical to HINT8. Always false on HINT8 trunks.
+        const preunpack_shared_dn = switch (moe.shared_down) {
+            .hint_v2 => linear_dispatch.trunkLinearNeedsUnpack(m_u32),
+            else => false,
+        };
 
         if (use_hint4l_smallm_w4a16) {
             // Wave 11 Hybrid Hot/Cold HINT4L / HINT4v2 MoE dispatch for `17 <= M <= 511` (`T_HOT=4`,
@@ -10857,21 +11242,29 @@ fn encodeBlockMoe(
                 .hot_tiles = hyb_ht,
                 .hot_meta = hyb_hm,
             });
+            const sdn_i8_opt: ?ResolvedHintTrunkI8 = if (preunpack_shared_dn)
+                try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_down, sc.trunk_i8.shared_dn)
+            else
+                null;
             if (!sh_prequant) {
                 try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, sh_g.?, sh_u.?, sh_act.?, .silu_mul);
             }
             enc.memoryBarrierBuffers();
             // Overlap `shared_down` concurrently with `ColdS1 + HotS1` (disjoint inputs/outputs;
             // `sh_down` is not read until `encodeSumTopkSharedInv`).
+            const sh_down_w: model_weights.LinearTensor = if (sdn_i8_opt) |s|
+                .{ .hint8 = .{ .w_q = s.w_q, .w_s = s.w_s } }
+            else
+                moe.shared_down;
             if (sh_prequant) {
                 var sh_cache: linear_dispatch.ActCache = .{
                     .x_q = lin_sc_sh.quant_i8.?,
                     .x_s = lin_sc_sh.quant_s.?,
                 };
-                try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, sh_down_w, sh_down, &sh_cache, lin_sc_sh);
             } else {
                 var sh_cache: linear_dispatch.ActCache = .{};
-                try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, sh_down_w, sh_down, &sh_cache, lin_sc_sh);
             }
             // Cold S1 (rows [EXP_OFF[num_hot]..P)) and Hot S1 (rows [0..EXP_OFF[num_hot]))
             // write disjoint sorted rows of `moe_y1_t` concurrently.
@@ -10957,7 +11350,7 @@ fn encodeBlockMoe(
                     }
                     break :blk_cw null;
                 },
-                .hint4l, .hint4v2_s16d16 => {
+                .hint4l, .hint_v2 => {
                     const e = Hint4ExpertViews.from(moe.experts).?;
                     if (!e.is_v2 and e.gu_w_i8 != null and e.gu_s_enb != null and e.dn_w_i8 != null and e.dn_s_enb != null) {
                         break :blk_cw .{ .w_gu = e.gu_w_i8.?, .ws_gu = e.gu_s_enb.?, .w_dn = e.dn_w_i8.?, .ws_dn = e.dn_s_enb.? };
@@ -10999,6 +11392,7 @@ fn encodeBlockMoe(
                 _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_coop_spec);
             }
 
+            var sdn_i8_opt: ?ResolvedHintTrunkI8 = null;
             if (ta_u32 <= turbonax_nax_int8.prefill_route_sort.B256_SINGLE_TG_MAX_PAIRS) {
                 _ = try turbonax_nax_int8.encodeMoeRouteTilesB256(dev, pcache.raw, enc, .{
                     .inds = r_inds,
@@ -11007,6 +11401,9 @@ fn encodeBlockMoe(
                     .rmap = rmap,
                     .order = order,
                 });
+                if (preunpack_shared_dn) {
+                    sdn_i8_opt = try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_down, sc.trunk_i8.shared_dn);
+                }
                 if (!sh_prequant) try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, sh_g.?, sh_u.?, sh_act.?, .silu_mul);
                 enc.memoryBarrierBuffers();
             } else {
@@ -11027,6 +11424,11 @@ fn encodeBlockMoe(
                     .tcount = tcount,
                     .tg_base = tg_base,
                 });
+                // Unpack `shared_down` (1 MiB) concurrently with 1-TG `RouteScanB256` into
+                // `PHASE_MOE`'s dedicated `shared_dn` slot before the scan barrier.
+                if (preunpack_shared_dn) {
+                    sdn_i8_opt = try resolveHintTrunkI8(dev, pcache.raw, enc, moe.shared_down, sc.trunk_i8.shared_dn);
+                }
                 enc.memoryBarrierBuffers();
                 _ = try turbonax_nax_int8.encodeMoeRouteScatterB256(dev, pcache.raw, enc, .{
                     .inds = r_inds,
@@ -11052,14 +11454,19 @@ fn encodeBlockMoe(
             }
 
             // Shared-down GEMM and Coop Stage-1 read disjoint buffers; when `sh_prequant` (`L129`),
-            // `(act_q, act_s)` are already ready so `shared_down` GEMM overlaps cleanly with Coop Stage-1
-            // with zero extra quant dispatch or barrier.
+            // `(act_q, act_s)` are already ready and `shared_down` was unpacked in the route wave,
+            // so `shared_down` GEMM overlaps cleanly with `dn_unpack` and Coop Stage-1 with zero
+            // barriers on both HINT8 and packed-trunk packs.
+            const sh_down_w: model_weights.LinearTensor = if (sdn_i8_opt) |s|
+                .{ .hint8 = .{ .w_q = s.w_q, .w_s = s.w_s } }
+            else
+                moe.shared_down;
             if (sh_prequant) {
                 var sh_cache: linear_dispatch.ActCache = .{ .x_q = lin_sc_sh.quant_i8.?, .x_s = lin_sc_sh.quant_s.? };
-                try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, sh_down_w, sh_down, &sh_cache, lin_sc_sh);
             } else {
                 var sh_cache: linear_dispatch.ActCache = .{};
-                try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, sh_down_w, sh_down, &sh_cache, lin_sc_sh);
             }
 
             if (use_inline_h4l_s1) {
@@ -11318,11 +11725,11 @@ fn encodeBlockMoe(
         if (active_route != .oq4e or canUseOq4eMoeDecodeFolded(moe, m_u32, sh_inter) or
             (hasOq4eCompactMoe(active_route, m_u32, cfg) and dev.info.supportsNax() and moe.experts == .q4_g64))
         {
-            try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, @tagName(moe.experts));
+            try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, moe.experts.name());
         }
         const max_m_tiles: u32 = @max((m_u32 + 31) / 32, 1);
         switch (moe.experts) {
-            .hint4v2_s16d16 => return error.UnsupportedLinearLayout,
+            .hint_v2 => return error.UnsupportedLinearLayout,
             .hint8, .hint4l => {
                 // Quantize mixed -> (xq, xs) if not already populated by router / shared_gate
                 const xq = lin_sc_h.quant_i8.?;
@@ -11453,6 +11860,89 @@ fn encodeBlockMoe(
         enc.memoryBarrierBuffers();
 }
 
+/// Dispatches the served final LM-head projection (`lm_rows` rows of `[vocab]` from `mix_final`).
+/// Single owner for the `.hint8`/`.hint_v2` BF16 vs direct-F32 selection (`linear_dispatch.hintV2UsesMainGemv`
+/// governs `.hint_v2` above `MAX_COMPILED_BM` so `M = 13..64` `decode_batch` stays on chunked F32 GEMV
+/// without a 485 MiB trunk unpack scratch). Returns `true` when the direct-F32 path ran.
+pub fn encodeServedLmHead(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    lm_head_kind: decoder_profile.LmHeadKind,
+    lm_head: model_weights.LinearTensor,
+    mix_final: qs.Tensor,
+    logits_bf16_t: qs.Tensor,
+    slot_logits_f32: qs.Tensor,
+    lin_final: linear_dispatch.LinearScratch,
+    lm_rows: i32,
+    vocab: i32,
+    h_u32: u32,
+    lm_mode: LmHeadOutputMode,
+) DataflowError!bool {
+    var lm_cache: linear_dispatch.ActCache = .{};
+    const n_lm: u32 = @intCast(vocab);
+    const lm_rows_u32: u32 = @intCast(lm_rows);
+    const lm_chunk_m: u32 = @min(lm_rows_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM);
+    const oq4e_q6_direct = lm_head_kind == .oq4e_q6_g64 and
+        lm_rows >= 1 and lm_rows <= 16 and
+        model_weights.isAffineQ6G64(lm_head);
+    // Single-owner `isServedLmHeadPair(..., .bfloat16)` governs direct BF16 HINT8/HINT4L LM head
+    // (`M in {1, 4, 5, 6, 7, 8}`; `M in {2, 3}` and chunked `M in {9..12}` stay on FP32 so remainder
+    // chunks never hit an unserved `M=2, 3` BF16 pair).
+    const hint8_bf16_served = isHintTrunkLinear(lm_head) and
+        lm_rows >= 1 and
+        lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)) and
+        turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
+    const hint8_f32_served = !hint8_bf16_served and
+        lm_rows > 1 and
+        isHintTrunkLinear(lm_head) and
+        ((lm_head != .hint_v2 and
+            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
+            turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32)) or
+            (lm_head == .hint_v2 and lin_final.rot_bf16 != null and
+                linear_dispatch.hintV2UsesMainGemv(lm_rows_u32, n_lm, h_u32, .float32)));
+
+    switch (lm_mode) {
+        .bf16_only => {
+            if (oq4e_q6_direct) {
+                try encodeOq4eLmHeadDecode(dev, pcache.raw, enc, mix_final, lm_head, logits_bf16_t);
+                return false;
+            } else if (hint8_bf16_served) {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, lm_head, logits_bf16_t, &lm_cache, lin_final);
+                return false;
+            } else if (hint8_f32_served) {
+                const dst_logits = try viewAs(slot_logits_f32, &.{ lm_rows, vocab }, .float32);
+                try encodeHint8LmHeadDirectF32ToBf16(dev, pcache, enc, mix_final, lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
+                return true;
+            } else {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, lm_head, logits_bf16_t, &lm_cache, lin_final);
+                return false;
+            }
+        },
+        .f32_host => {
+            const dst_logits = try viewAs(slot_logits_f32, &.{ lm_rows, vocab }, .float32);
+            if (oq4e_q6_direct) {
+                try encodeOq4eLmHeadDecode(dev, pcache.raw, enc, mix_final, lm_head, dst_logits);
+                return true;
+            } else if (hint8_bf16_served) {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, lm_head, logits_bf16_t, &lm_cache, lin_final);
+                enc.memoryBarrierBuffers();
+                try qs_ops.ops.cast(dev, pcache.raw, enc, logits_bf16_t, dst_logits);
+                return false;
+            } else if (hint8_f32_served) {
+                try encodeHint8LmHeadDirectF32Rounded(dev, pcache, enc, mix_final, lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
+                return true;
+            } else {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, lm_head, logits_bf16_t, &lm_cache, lin_final);
+                enc.memoryBarrierBuffers();
+                try qs_ops.ops.cast(dev, pcache.raw, enc, logits_bf16_t, dst_logits);
+                return false;
+            }
+        },
+        .none => return error.InvalidShape,
+    }
+}
+
 /// Canonical Block 7: Final Hyper-Connection Mixer + LM Head driven by `bctx.profile.lm_head_kind`.
 /// For prefill (`m > 1`), slices only the final token row `m - 1` (`[1, hc, h]`) so we never waste
 /// `M - 1` rows of `[vocab]` compute or scratch; decode/verify emits all `m` rows (`0..m-1`).
@@ -11550,7 +12040,10 @@ fn encodeFinalLmHead(
         .prev_inj = inj_final,
         .h_next = h_final_nxt,
     } else null;
-    try encodeHcReadFused(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, final_def, hc_final);
+    var hc_final_eff = hc_final;
+    hc_final_eff.trunk_hc_down = sc.trunk_i8.hc_down;
+    hc_final_eff.trunk_hc_up = sc.trunk_i8.hc_up;
+    try encodeHcReadFused(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, final_def, hc_final_eff);
     // Capture post-Layer-39 pre-mixer trunk stream `[m, hc*h]` for read-only verify (`commitSpeculativeRound`)!
     if (is_readonly_verify) {
         const vc = &slot_state.verify_capture.?;
@@ -11568,67 +12061,23 @@ fn encodeFinalLmHead(
         res.prof_split_active = true;
     }
     {
-        var lm_cache: linear_dispatch.ActCache = .{};
         const logits_bf16_t = logits_bf16 orelse return error.InvalidShape;
-        const n_lm: u32 = @intCast(vocab);
-        const lm_rows_u32: u32 = @intCast(lm_rows);
-        const lm_chunk_m: u32 = @min(lm_rows_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM);
-        const oq4e_q6_direct = profile.lm_head_kind == .oq4e_q6_g64 and
-            lm_rows >= 1 and lm_rows <= 16 and
-            model_weights.isAffineQ6G64(weights.lm_head);
-        // Single-owner `isServedLmHeadPair(..., .bfloat16)` governs direct BF16 HINT8/HINT4L LM head
-        // (`M in {1, 4, 5, 6, 7, 8}`; `M in {2, 3}` and chunked `M in {9..12}` stay on FP32 so remainder
-        // chunks never hit an unserved `M=2, 3` BF16 pair).
-        const hint8_bf16_served = weights.lm_head == .hint8 and
-            lm_rows >= 1 and
-            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)) and
-            turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
-        const hint8_f32_served = !hint8_bf16_served and
-            lm_rows > 1 and
-            weights.lm_head == .hint8 and
-            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
-            turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32);
-
-        switch (lm_mode) {
-            .bf16_only => {
-                if (oq4e_q6_direct) {
-                    try encodeOq4eLmHeadDecode(dev, pcache.raw, lm_enc, mix_final, weights.lm_head, logits_bf16_t);
-                    res.prof_lm_direct_f32 = false;
-                } else if (hint8_bf16_served) {
-                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
-                    res.prof_lm_direct_f32 = false;
-                } else if (hint8_f32_served) {
-                    const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-                    try encodeHint8LmHeadDirectF32ToBf16(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
-                    res.prof_lm_direct_f32 = true;
-                } else {
-                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
-                    res.prof_lm_direct_f32 = false;
-                }
-                res.logits_bf16 = logits_bf16_t;
-            },
-            .f32_host => {
-                const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-                if (oq4e_q6_direct) {
-                    try encodeOq4eLmHeadDecode(dev, pcache.raw, lm_enc, mix_final, weights.lm_head, dst_logits);
-                    res.prof_lm_direct_f32 = true;
-                } else if (hint8_bf16_served) {
-                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
-                    lm_enc.memoryBarrierBuffers();
-                    try qs_ops.ops.cast(dev, pcache.raw, lm_enc, logits_bf16_t, dst_logits);
-                    res.prof_lm_direct_f32 = false;
-                } else if (hint8_f32_served) {
-                    try encodeHint8LmHeadDirectF32Rounded(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16_t, &lm_cache, lin_final);
-                    res.prof_lm_direct_f32 = true;
-                } else {
-                    try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16_t, &lm_cache, lin_final);
-                    lm_enc.memoryBarrierBuffers();
-                    try qs_ops.ops.cast(dev, pcache.raw, lm_enc, logits_bf16_t, dst_logits);
-                    res.prof_lm_direct_f32 = false;
-                }
-            },
-            .none => return error.InvalidShape,
-        }
+        res.prof_lm_direct_f32 = try encodeServedLmHead(
+            dev,
+            pcache,
+            lm_enc,
+            profile.lm_head_kind,
+            weights.lm_head,
+            mix_final,
+            logits_bf16_t,
+            slot_state.logits_f32,
+            lin_final,
+            lm_rows,
+            vocab,
+            h_u32,
+            lm_mode,
+        );
+        if (lm_mode == .bf16_only) res.logits_bf16 = logits_bf16_t;
     }
     if (do_lm_split) {
         const tm_lm = try step_opt.?.commitAndReopen(ctx_opt.?);
@@ -12383,8 +12832,9 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
     var caps = FastWeightCaps.all_fast;
     caps.transient_hint4l_unpack = true;
 
-    const test_ms = [_]u32{ 512, 1024, 4096, 17725, 18432 };
-    for (test_ms) |m_val| {
+    const test_ms = [_]u32{ 17, 511, 512, 1024, 4096, 8192, 17725, 18432 };
+    for ([_]bool{ false, true }) |packed_trunk| for (test_ms) |m_val| {
+        caps.packed_trunk = packed_trunk;
         const sp = buildScratchBufferPlan(.{
             .cfg = cfg,
             .active_route = .hint8,
@@ -12407,6 +12857,15 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
         // Both unpack slabs stay in PHASE_MOE (+0 extra scratch bytes).
         try testing.expectEqual(@as(u8, PHASE_MOE), sp.plan.slots[sp.moe_h4l_gu_i8].phase);
         try testing.expectEqual(@as(u8, PHASE_MOE), sp.plan.slots[sp.moe_h4l_dn_i8].phase);
+
+        // Shorter steps read the packed experts, so nothing can lie over unpacked ones.
+        const experts_unpacked = m_val >= 512;
+        try testing.expectEqual(experts_unpacked, sp.plan.slots[sp.moe_h4l_gu_i8].enabled);
+        try testing.expectEqual(experts_unpacked, sp.plan.slots[sp.moe_h4l_dn_i8].enabled);
+        if (!experts_unpacked) continue;
+        inline for (@typeInfo(@TypeOf(sp.trunk_i8)).@"struct".field_names) |name| {
+            try testing.expectEqual(packed_trunk, sp.plan.slots[@field(sp.trunk_i8, name)].enabled);
+        }
 
         // Simulate `allocAll` offsets at 4096-byte alignment to prove exact byte-range disjointness.
         const simOffsets = struct {
@@ -12450,6 +12909,182 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
         try testing.expect(gu_off >= gdn_s_end);
         try testing.expect(gu_off >= att_q_end);
         try testing.expect(gu_off >= att_s_end);
+
+        // An unpacked trunk matrix must not touch experts that are unpacked at the same time: gate_up beside
+        // `o_proj`, the hyper connections and the shared expert, down_proj beside `shared_down`.
+        const dn_off = layout.offsets[sp.moe_h4l_dn_i8];
+        inline for (@typeInfo(@TypeOf(sp.trunk_i8)).@"struct".field_names) |name| {
+            const slot = sp.plan.slots[@field(sp.trunk_i8, name)];
+            errdefer std.debug.print("trunk_i8.{s}, {d} rows\n", .{ name, m_val });
+            const end = layout.offsets[@field(sp.trunk_i8, name)] + slot.elemBytes();
+            if (packed_trunk) try testing.expect(end <= gu_off);
+            if (packed_trunk and slot.phase == PHASE_MOE) try testing.expect(end <= dn_off);
+        }
+    };
+}
+
+test "forward_dataflow (#349): the shared expert may be unpacked beside any step of the MoE" {
+    @setEvalBranchQuota(100_000);
+    const testing = std.testing;
+    const cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .has_ple = true,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+    };
+    var caps = FastWeightCaps.all_fast;
+    caps.transient_hint4l_unpack = true;
+    caps.hint4v2_experts = true;
+    caps.packed_trunk = true;
+    for ([_]u32{ 17, 511, 512, 5120, 8192, 18432 }) |rows| for ([_]route.PrefillRouter{ .bf16, .int8 }) |router| {
+        const sp = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = rows,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 6,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = caps,
+            .prefill_router = router,
+        });
+        // Slots of one phase, and those outside the phases, never share bytes. So the two slots are safe from the router
+        // to the end of the layer while everything that the MoE uses is in its phase or outside the phases.
+        for ([_]usize{ sp.trunk_i8.shared_gu, sp.trunk_i8.shared_dn }) |i| {
+            try testing.expect(sp.plan.slots[i].enabled);
+            try testing.expectEqual(PHASE_MOE, sp.plan.slots[i].phase);
+        }
+        try testing.expect(sp.trunk_i8.shared_gu != sp.trunk_i8.shared_dn);
+        var used: usize = 0;
+        const info = @typeInfo(StepScratchPlan).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            const of_moe = comptime for ([_][]const u8{ "mixed", "br_out", "lin_h", "lin_sh", "r_", "router_", "coop_", "hyb_", "moe_", "det5_", "sh_" }) |start| {
+                if (std.mem.startsWith(u8, name, start)) break true;
+            } else false;
+            if (!of_moe) continue;
+            errdefer std.debug.print("{s}, {d} rows\n", .{ name, rows });
+            const ids = if (T == usize) [_]usize{@field(sp, name)} else ids: {
+                const parts = @typeInfo(T).@"struct".field_names;
+                var all: [parts.len]usize = undefined;
+                inline for (parts, &all) |part, *id| id.* = @field(@field(sp, name), part);
+                break :ids all;
+            };
+            for (ids) |id| {
+                const slot = sp.plan.slots[id];
+                if (!slot.enabled) continue;
+                used += 1;
+                try testing.expect(slot.phase == PHASE_MOE or slot.phase == PHASE_PERSISTENT);
+            }
+        }
+        try testing.expect(used >= 15);
+    };
+}
+
+test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scratch" {
+    const testing = std.testing;
+    const cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .has_ple = true,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+    };
+    const MiB = 1024 * 1024;
+    for ([_]u32{ 1, 12, 13, 16, 17, 64, 65, 511, 512, 5120, 18432 }) |rows| {
+        var total: [2]u64 = undefined;
+        for ([_]bool{ false, true }, &total) |packed_trunk, *bytes| {
+            var caps = FastWeightCaps.all_fast;
+            caps.transient_hint4l_unpack = true;
+            caps.hint4v2_experts = true;
+            caps.packed_trunk = packed_trunk;
+            const sp = buildScratchBufferPlan(.{
+                .cfg = cfg,
+                .active_route = .hint8,
+                .regime = if (rows == 1) .decode_batch else if (rows <= 16) .tree_verify else .prefill,
+                .tokens_in_step = rows,
+                .qsa_nb = 8192,
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = 512,
+                .ple_emb_dim = 2048,
+                .ple_k_size = 6,
+                .has_ple = true,
+                .ple_n_heads = 16,
+                .ple_ngram_size = 5,
+                .emit_logits = true,
+                .fast_caps = caps,
+            });
+            var phases: [quickweights.MAX_PHASES]u64 = @splat(0);
+            for (sp.plan.slots[0..sp.plan.len]) |s| if (s.enabled) {
+                phases[s.phase] += alignUp4096(@max(s.elemBytes(), 16));
+            };
+            bytes.* = phases[PHASE_PERSISTENT] + std.mem.max(u64, phases[1..]);
+
+            const last_packed: TrunkUnpackSlots(u32) = .{ .gdn = 12, .attn = 12, .ple = 12, .shared_gu = 16, .shared_dn = 16, .hc_down = 64, .hc_up = 64 };
+            inline for (@typeInfo(@TypeOf(sp.trunk_i8)).@"struct".field_names) |name| {
+                errdefer std.debug.print("trunk_i8.{s}, {d} rows\n", .{ name, rows });
+                try testing.expectEqual(packed_trunk and rows > @field(last_packed, name), sp.plan.slots[@field(sp.trunk_i8, name)].enabled);
+            }
+        }
+        const added = total[1] - total[0];
+        std.debug.print("[#349 trunk scratch] {d} rows: {d:.1} MiB, with a packed trunk {d:.1} MiB more\n", .{ rows, @as(f64, @floatFromInt(total[0])) / MiB, @as(f64, @floatFromInt(added)) / MiB });
+        if (rows <= 12) try testing.expectEqual(@as(u64, 0), added);
+        try testing.expect(added <= 25 * MiB);
+    }
+
+    // Hyper connections without the fused kernels (12, 13, 65 rows), and engrams wider than the model.
+    for ([_]u32{ 12, 13, 65 }) |rows| {
+        var caps = FastWeightCaps.all_fast;
+        caps.joined_hc = false;
+        caps.packed_trunk = true;
+        const sp = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = rows,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 4096,
+            .ple_k_size = 6,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = caps,
+        });
+        for ([_]usize{ sp.trunk_i8.hc_down, sp.trunk_i8.hc_up }) |i| try testing.expectEqual(rows > 12, sp.plan.slots[i].enabled);
+        try testing.expectEqual(@as(usize, if (rows > 12) 10240 * 4096 else 0), sp.plan.slots[sp.trunk_i8.ple].elemBytes());
     }
 }
 
@@ -13693,7 +14328,8 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
 
     const base_h4v2_s16d16_moe: model_weights.MoeTensorBlock = .{
         .router = .{ .bf16 = dummy.t(&.{ 2048, 256 }, .bfloat16) },
-        .experts = .{ .hint4v2_s16d16 = .{
+        .experts = .{ .hint_v2 = .{
+            .format = .hint4v2_s16d16,
             .gu_w = dummy.t(&.{ 256, 1024, 1024 }, .uint8),
             .gu_m = dummy.t(&.{ 256, 1024, 128 }, .uint8),
             .gu_s = dummy.t(&.{ 256, 8, 1024 }, .float32),
@@ -14013,10 +14649,6 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
         try testing.expectEqual(expected_hint_800[idx], QsaServingPolicy.useLegacyHintDenseSdpa(true, rows, 800));
         try testing.expect(!QsaServingPolicy.useLegacyHintDenseSdpa(false, rows, 799));
         try testing.expect(!QsaServingPolicy.useLegacyHintDenseSdpa(false, rows, 800));
-
-        // Rule 3: Sparse Merge (`is_hint and rows == 1` -> legacy DecodeMerge + AttnGateEpilogue; else MergeGate).
-        try testing.expectEqual(rows == 1, QsaServingPolicy.useLegacyHintMerge1Row(true, rows));
-        try testing.expect(!QsaServingPolicy.useLegacyHintMerge1Row(false, rows));
     }
 
     // Rule 2: HINT Prompt Epilogue — pin that NO HINT chunk of ANY size (`1..65536`) routes to
@@ -14426,9 +15058,29 @@ test "forward_dataflow: hint4UnpackCoschedBlocks pins every (window, format) bor
     for (windows) |win| {
         try testing.expectEqual(@as(u32, 40), hint4UnpackCoschedBlocks(win, .hint4l));
     }
-    try testing.expectEqual(@as(u32, 40), hint4UnpackCoschedBlocks(.win1_oproj_gu_half0, .hint4v2_s16d16));
-    try testing.expectEqual(@as(u32, 80), hint4UnpackCoschedBlocks(.win2_router_shared_gu_half1, .hint4v2_s16d16));
-    try testing.expectEqual(@as(u32, 20), hint4UnpackCoschedBlocks(.win3_s1_dn_full, .hint4v2_s16d16));
+    for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        try testing.expectEqual(@as(u32, 40), hint4UnpackCoschedBlocks(.win1_oproj_gu_half0, fmt));
+        try testing.expectEqual(@as(u32, 80), hint4UnpackCoschedBlocks(.win2_router_shared_gu_half1, fmt));
+        try testing.expectEqual(@as(u32, 20), hint4UnpackCoschedBlocks(.win3_s1_dn_full, fmt));
+    }
+}
+
+test "forward_dataflow (#349): HINT2/3/4/5/6v2 single-owner route mapping" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, .hint2v2_g8m5), hintPromptFormatFor(.hint2v2_s4d8));
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, .hint3v2_s16d16), hintPromptFormatFor(.hint3v2_s16d16));
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, .hint4v2_s16d16), hintPromptFormatFor(.hint4v2_s16d16));
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, .hint5v2_s16d16), hintPromptFormatFor(.hint5v2_s16d16));
+    try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, .hint6v2_s16d16), hintPromptFormatFor(.hint6v2_s16d16));
+
+    for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint2v2_g8m5, .hint3v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |pk| {
+        try testing.expectEqual(@as(u32, 16), MoeServingPolicy.maxUnifiedM(pk));
+        for (1..17) |m| {
+            const rows: u32 = @intCast(m);
+            try testing.expect(MoeServingPolicy.useUnifiedMoe(pk, rows));
+            try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(pk, rows));
+        }
+    }
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
