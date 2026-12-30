@@ -56,10 +56,13 @@ const MIN_FREE_HOST_RAM_FOR_HOST_REGISTER: usize = 8 << 30;
 /// Bounded spin-poll iterations before falling back to blocking `cuEventSynchronize` (~1–2 ms).
 const SPIN_POLL_ITERS: usize = 200_000;
 
-/// Query Linux `/proc/meminfo` `MemAvailable` in bytes via `pack_fs` (returns 0 on failure or non-Linux).
+/// Query Linux `/proc/meminfo` `MemAvailable` in bytes via `pack_fs` (logs warning and returns 0 on error).
 fn hostAvailableRamBytes(gpa: Allocator) usize {
     if (comptime @import("builtin").os.tag != .linux) return 0;
-    const text = pack_fs.readOperatorFile(gpa, "/proc/meminfo", 256 * 1024) catch return 0;
+    const text = pack_fs.readOperatorFile(gpa, "/proc/meminfo", 256 * 1024) catch |err| {
+        std.log.warn("quickstream(cuda): failed to read /proc/meminfo ({s}); falling back to staged H2D", .{@errorName(err)});
+        return 0;
+    };
     defer gpa.free(text);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
@@ -71,6 +74,7 @@ fn hostAvailableRamBytes(gpa: Allocator) usize {
             return std.math.mul(usize, kb, 1024) catch 0;
         }
     }
+    std.log.warn("quickstream(cuda): /proc/meminfo missing MemAvailable; falling back to staged H2D", .{});
     return 0;
 }
 
@@ -278,6 +282,9 @@ pub const CudaVramStreamer = struct {
     /// Latched true if a residency-table sync or rollback (`abortPromote` / `endPrefillSession`)
     /// fails so subsequent steps fail closed with `error.StreamCorrupted` (#362 B4).
     unusable: bool = false,
+    /// Test-only fault-injection hook: fail the next `endPrefillSession` residency sync so tests can
+    /// verify the decode path fails closed when `d_res` may be stale (#362 blocking #1).
+    fail_next_residency_sync: bool = false,
 
     // Optional fallback 4x16 MiB contiguous super-chunk ring (allocated ONLY if tail isn't registered).
     prefill_stage_buf: ?qs.Buffer = null,
@@ -736,6 +743,10 @@ pub const CudaVramStreamer = struct {
         self.prefill_sticky_groups = 0;
         self.pool.unpinAll();
         try self.pool.setStickyPrefix(0);
+        if (self.fail_next_residency_sync) {
+            self.fail_next_residency_sync = false;
+            return error.CommandBufferExecutionFailed;
+        }
         if (self.prefill_buf_dirty) {
             const d_res_addr = try cuda.bufferDeviceAddress(d_res_buf);
             try self.syncFullResidencyToDevice(compute_stream, d_res_addr);

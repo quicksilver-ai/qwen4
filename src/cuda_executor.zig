@@ -21,6 +21,7 @@ const memory_plan_mod = memory_plan;
 const cuda_vram_stream = @import("cuda_vram_stream.zig");
 const config_mod = @import("config.zig");
 const model_weights = @import("shared/model_weights.zig");
+const gpu_device = @import("shared/gpu_device.zig");
 
 // ============================================================================
 // Qwen4 35B-A3B Geometry Constants
@@ -632,6 +633,10 @@ comptime {
     std.debug.assert(cuda_plan.QSA_SEG_BYTES == @sizeOf(QsaSeg));
     std.debug.assert(cuda_plan.QSA_SEG_SLOT_BYTES == @sizeOf(QsaSegSlot));
     std.debug.assert(cuda_plan.SAMPLER_PARAMS_BYTES == @sizeOf(SamplerParams));
+    std.debug.assert(cuda_plan.QSA_PAGE_SIZE == QSA_PAGE_SIZE);
+    std.debug.assert(cuda_plan.QSA_IDX_BLOCK == QSA_IDX_BLOCK);
+    std.debug.assert(cuda_plan.GDN_STATE_BYTES == GDN_STATE_BYTES);
+    std.debug.assert(cuda_plan.PLE_HIST_LEN == PLE_HIST_LEN);
 }
 
 pub inline fn sampledK(top_k: i32) i32 {
@@ -1982,55 +1987,17 @@ pub const CudaExecutor = struct {
             align256(idx_pooled_bytes) +
             align256(idx_bpos_bytes);
 
-        const max_work_rows_plan: usize = cuda_plan.maxWorkRowsForSlots(@intCast(max_slots));
-        const wo_plan = WorkOffsets.compute(max_blocks, max_work_rows_plan);
-        const eff_chunk_plan: usize = @min(@max(@as(usize, prefill_chunk), 1), cuda_prefill.CHUNK_MAX);
-        const po_plan = cuda_plan.PrefillOffsets.compute(eff_chunk_plan, max_blocks);
-        const has_mtp = cfg.num_nextn_predict_layers > 0 and pack.mtp != null;
-        const mtp_gpu_sizes = cuda_mtp.MtpDrafter.plannedGpuSizes(
-            if (has_mtp) pack.mtp else null,
-            max_cells,
-            max_slots,
-            eff_chunk_plan,
+        const exact_sections = try pack.sectionBytes();
+        const exact_buf = cuda_plan.buildExactGpuSpec(
+            cfg,
+            exact_sections,
+            cfg.num_nextn_predict_layers > 0,
+            ctx_win,
+            max_slots_u32,
+            prefill_chunk,
             drafter_window,
         );
-
-        const weights_spec = [_]u64{
-            sec_dense.bytes,
-            sec_i8.bytes,
-            sec_hc.bytes,
-            sec_head.bytes,
-            emb_hot_bytes,
-            total_slots * @sizeOf(i32),
-            total_slots * @sizeOf(u64),
-        };
-        var slot_spec_buf: [3 + 3 * MAX_CONCURRENT_SLOTS]u64 = @splat(0);
-        var slot_spec_len: usize = 0;
-        slot_spec_buf[slot_spec_len] = n_pages * @sizeOf(i32);
-        slot_spec_len += 1;
-        slot_spec_buf[slot_spec_len] = N_QSA_LAYERS * max_slots * @sizeOf(QsaSegSlot);
-        slot_spec_len += 1;
-        slot_spec_buf[slot_spec_len] = max_slots * @sizeOf(u64);
-        slot_spec_len += 1;
-        for (0..max_slots) |_| {
-            slot_spec_buf[slot_spec_len] = N_GDN_LAYERS * GDN_STATE_BYTES;
-            slot_spec_len += 1;
-            slot_spec_buf[slot_spec_len] = N_QSA_LAYERS * qsa_layer_stride;
-            slot_spec_len += 1;
-            slot_spec_buf[slot_spec_len] = PLE_HIST_LEN * HC_DIM * @sizeOf(f32);
-            slot_spec_len += 1;
-        }
-        const scratch_spec = [_]u64{ wo_plan.total, po_plan.total };
-        const stream_meta_spec = [_]u64{ N_EXPERT * @sizeOf(u64), N_EXPERT * @sizeOf(u64) };
-        const exact_spec: cuda_plan.ExactGpuSpec = .{
-            .weights_bufs = &weights_spec,
-            .slot_state_bufs = slot_spec_buf[0..slot_spec_len],
-            .scratch_bufs = &scratch_spec,
-            .drafter_bufs = mtp_gpu_sizes.slice(),
-            .streaming_meta_bufs = &stream_meta_spec,
-            .host_emb_bytes = emb_bytes,
-            .host_ple_bytes = t_ple.data.bytes,
-        };
+        const has_mtp = exact_buf.has_mtp;
 
         var dev = try qs.Device.initBackend(.cuda);
         errdefer dev.deinit();
@@ -2038,9 +2005,10 @@ pub const CudaExecutor = struct {
         // Single-owner `quickplan` planning: query `cuda.memGetInfo(dev)` ONCE BEFORE allocating
         // any fixed GPU parts so fixed bytes are never subtracted twice from live free VRAM (#362).
         const mi = try cuda.memGetInfo(dev);
+        const raw_ceiling = gpu_device.memoryLimitBytes(dev);
         const ledger = try dev.ledger();
-        const raw_ceiling = ledger.effectiveAllocLimitBytes();
         const device_ceiling: ?u64 = if (raw_ceiling > 0) raw_ceiling else null;
+        var min_p: memory_plan.MemoryPlan = undefined;
         const planned = cuda_plan.planCudaMemoryWithSpec(
             cfg,
             ctx_win,
@@ -2052,18 +2020,16 @@ pub const CudaExecutor = struct {
             user_budget,
             device_ceiling,
             mi.free_bytes,
-            exact_spec,
+            exact_buf.spec(),
+            &min_p,
         ) catch |err| {
             if (err == error.BelowMinSlabs) {
-                var min_p = cuda_plan.computeCudaMinPlan(cfg, ctx_win, max_slots_u32, has_mtp, prefill_chunk, drafter_window, dev.info.has_unified_memory) catch null;
-                if (min_p) |*mp| {
-                    var msg_buf: [256]u8 = undefined;
-                    model_weights.Refusal.setOpt(
-                        refusal_out,
-                        "{s}",
-                        .{cuda_plan.formatCudaBudgetRefusal(&msg_buf, mp, user_budget, device_ceiling, mi.free_bytes)},
-                    );
-                }
+                var msg_buf: [256]u8 = undefined;
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "{s}",
+                    .{cuda_plan.formatCudaBudgetRefusal(&msg_buf, &min_p, user_budget, device_ceiling, mi.free_bytes)},
+                );
                 return error.MemoryBudgetExceeded;
             }
             return err;
@@ -2760,8 +2726,25 @@ pub const CudaExecutor = struct {
         }
     }
 
+    pub fn isUnusable(self: *const CudaExecutor) bool {
+        if (self.unusable) return true;
+        if (self.vram_streamer) |*vs| return vs.unusable;
+        return false;
+    }
+
+    pub fn checkUsable(self: *const CudaExecutor) qs.Error!void {
+        if (self.isUnusable()) return error.CommandBufferExecutionFailed;
+    }
+
     pub fn commitAndWaitChecked(self: *CudaExecutor, cmd: *qs.CommandBuffer) qs.Error!void {
         _ = cmd.commitAndWait() catch |err| {
+            self.unusable = true;
+            return err;
+        };
+    }
+
+    pub fn commitAsyncChecked(self: *CudaExecutor, cmd: *qs.CommandBuffer) qs.Error!void {
+        cmd.commitAsync() catch |err| {
             self.unusable = true;
             return err;
         };
@@ -2782,7 +2765,7 @@ pub const CudaExecutor = struct {
     }
 
     pub fn syncMainStream(self: *CudaExecutor) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         var cmd = try qs.CommandBuffer.beginWithHoldContext(self.stream, false, self.hc);
         defer cmd.release();
         try self.commitAndWaitChecked(&cmd);
@@ -2790,7 +2773,7 @@ pub const CudaExecutor = struct {
 
     /// Reads the exact FP32 logit computed by the most recent LM head dispatch for `(row, tok)`.
     pub fn readHeadLogit(self: *CudaExecutor, row: usize, tok: i32) !f32 {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         if (row >= self.max_work_rows or tok < 0 or tok >= N_VOCAB) return error.InvalidShape;
         var val: f32 = 0.0;
         const off = self.wo.head_logits + (row * N_VOCAB + @as(usize, @intCast(tok))) * @sizeOf(f32);
@@ -2802,7 +2785,7 @@ pub const CudaExecutor = struct {
     /// history, and token history) using device-side `cuMemsetD8_v2` (<0.5 ms on Blackwell,
     /// zero PCIe staging traffic), leaving all other concurrent slots untouched.
     pub fn resetSlot(self: *CudaExecutor, slot: usize) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         if (slot >= self.slot_states.len) return error.InvalidShape;
         if (slot == 0) try self.drainCommit();
         try self.syncMainStream();
@@ -3102,6 +3085,7 @@ pub const CudaExecutor = struct {
         sg: *const StreamingStepGraphs,
         n_tok: usize,
     ) !void {
+        try self.checkUsable();
         const vs = &self.vram_streamer.?;
         const d_res_addr = try cuda.bufferDeviceAddress(self.d_res_buf);
         const plan_err_ptr = &self.plan_err_buf.sliceAs(u32, 1).?[0];
@@ -3136,7 +3120,7 @@ pub const CudaExecutor = struct {
                 );
                 enc.end();
                 enc_open = false;
-                try cmd.commitAsync();
+                try self.commitAsyncChecked(&cmd);
                 cmd.release();
                 cmd_open = false;
                 try vs.syncComputeStreamFast(self.stream);
@@ -3167,7 +3151,7 @@ pub const CudaExecutor = struct {
         try sg.head.replay(&enc, &.{});
         enc.end();
         enc_open = false;
-        try cmd.commitAsync();
+        try self.commitAsyncChecked(&cmd);
         cmd.release();
         cmd_open = false;
     }
@@ -3205,7 +3189,7 @@ pub const CudaExecutor = struct {
 
     /// Runs batched prompt prefill for `tokens` starting at position `pos0` into `slot`.
     pub fn prefillTokensSlot(self: *CudaExecutor, slot: usize, tokens: []const i32, pos0: usize) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         if (tokens.len == 0) return;
         if (slot >= self.slot_states.len) return error.InvalidShape;
         if (slot == 0) try self.drainCommit();
@@ -3219,6 +3203,7 @@ pub const CudaExecutor = struct {
         };
         if (self.vram_streamer) |*vs| {
             vs.endPrefillSession(self.stream, self.d_res_buf) catch |end_err| {
+                self.unusable = true;
                 return pf_err orelse end_err;
             };
         }
@@ -3235,7 +3220,7 @@ pub const CudaExecutor = struct {
         pos0: usize,
         row_sink: anytype,
     ) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         if (tokens.len == 0) return;
         if (slot >= self.slot_states.len) return error.InvalidShape;
         if (slot == 0) try self.drainCommit();
@@ -3370,7 +3355,7 @@ pub const CudaExecutor = struct {
     /// Runs batched prompt prefill for `prompt[0 .. prompt.len - 1]` into `slot` and feeds the
     /// in-window tail of each chunk's final residual rows + next tokens into `mtp` (if provided).
     pub fn prefillPromptWithMtpSlot(self: *CudaExecutor, slot: usize, prompt: []const i32, pos0: usize, mtp: anytype) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         if (prompt.len <= 1) return;
         if (slot >= self.slot_states.len) return error.InvalidShape;
         if (slot == 0) try self.drainCommit();
@@ -3412,6 +3397,7 @@ pub const CudaExecutor = struct {
         };
         if (self.vram_streamer) |*vs| {
             vs.endPrefillSession(self.stream, self.d_res_buf) catch |end_err| {
+                self.unusable = true;
                 return pf_err orelse end_err;
             };
         }
@@ -3509,7 +3495,7 @@ pub const CudaExecutor = struct {
         out_tokens: []i32,
         row_samplers_opt: ?[]const SamplerParams,
     ) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         const S = slots.len;
         if (S == 0 or S > self.max_slots or lens.len != S or pos0s.len != S) return error.InvalidShape;
         var total_r: usize = 0;
@@ -3766,7 +3752,7 @@ pub const CudaExecutor = struct {
         pos0s: []const i32,
         n_keeps: []const u32,
     ) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         const S = slots.len;
         if (S == 0 or S > self.max_slots or lens.len != S or pos0s.len != S or n_keeps.len != S) return error.InvalidShape;
         const rb = self.last_verify_batch_rb;
@@ -3993,7 +3979,7 @@ pub const CudaExecutor = struct {
         row_samplers_opt: ?[]const SamplerParams,
         out_logits_opt: ?[]f32,
     ) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         const b = slots.len;
         if (b < 1 or b > MAX_BATCH_B or tokens.len != b or positions.len != b or out_tokens.len < b) {
             return error.InvalidShape;
@@ -4236,7 +4222,7 @@ pub const CudaExecutor = struct {
         sampler_opt: ?SamplerParams,
         out_logits_opt: ?[]f32,
     ) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         const t = tokens.len;
         if (t < 1 or t > MAX_VERIFY_T or out_tokens.len < t) return error.InvalidShape;
         if (pos0 < 0 or @as(usize, @intCast(pos0)) + t > self.max_cells) return error.InvalidShape;
@@ -4387,7 +4373,7 @@ pub const CudaExecutor = struct {
     /// window into GDN recurrent/conv state, QSA indexer state, PLE history, and `prev_tokens`.
     /// Submitted asynchronously on `self.commit_stream` so it overlaps in parallel with MTP drafting.
     pub fn commitWindow(self: *CudaExecutor, tokens: []const i32, pos0: i32, n_keep: usize) !void {
-        if (self.unusable) return error.CommandBufferExecutionFailed;
+        try self.checkUsable();
         if (n_keep < 1 or n_keep > self.last_verify_t or tokens.len < n_keep) return error.InvalidShape;
         for (0..n_keep) |i| {
             self.slot_states[0].prev_tokens = .{ self.slot_states[0].prev_tokens[1], tokens[i] };

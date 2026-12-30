@@ -868,28 +868,32 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         };
         if (basalt_path) |bp| {
             defer alloc.free(bp);
-            const planned = routes_mod.cuda.planCudaMemory(
+            const sections = loaded.basalt_sections orelse routes_mod.cuda.PUBLISHED_QWEN4_SECTIONS;
+            const exact_buf = routes_mod.cuda.buildExactGpuSpec(
+                cfg,
+                sections,
+                cfg.num_nextn_predict_layers > 0,
+                ctx_win,
+                conc,
+                params.chunk,
+                params.drafter_window,
+            );
+            var min_p: memory_plan.MemoryPlan = undefined;
+            const planned = routes_mod.cuda.planCudaMemoryWithSpec(
                 cfg,
                 ctx_win,
                 conc,
-                cfg.num_nextn_predict_layers > 0,
+                exact_buf.has_mtp,
                 params.chunk,
                 params.drafter_window,
                 params.facts.shared_memory,
                 memory_plan.quickplan.budgetFromOpen(o.memory_budget),
                 params.facts.ceiling,
                 null,
+                exact_buf.spec(),
+                &min_p,
             ) catch |err| switch (err) {
                 error.BelowMinSlabs => {
-                    const min_p = routes_mod.cuda.computeCudaMinPlan(
-                        cfg,
-                        ctx_win,
-                        conc,
-                        cfg.num_nextn_predict_layers > 0,
-                        params.chunk,
-                        params.drafter_window,
-                        params.facts.shared_memory,
-                    ) catch |mp_err| return verdictFromOpenError(mp_err, &refusal);
                     bytes.* = min_p.loadBytes();
                     return Verdict.ok;
                 },
@@ -2102,6 +2106,50 @@ pub fn trimLastTurn(model: *anyopaque) u64 {
     const freed = g.trimTurnState() + h.turn.trim();
     h.publishSnapshots();
     return freed;
+}
+
+pub const CudaStreamingTestStats = struct {
+    active: bool = false,
+    spilled_slabs: u64 = 0,
+    prefill_misses: u64 = 0,
+    decode_misses: u64 = 0,
+    h2d_ops: u64 = 0,
+    exec_unusable: bool = false,
+    stream_unusable: bool = false,
+};
+
+pub fn cudaStreamingStatsForTest(model: *anyopaque) CudaStreamingTestStats {
+    if (comptime !has_cuda_runtime) return .{};
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const c = if (h.cuda_gpu) |*cg| cg else return .{};
+    var out: CudaStreamingTestStats = .{
+        .exec_unusable = c.exec.isUnusable(),
+    };
+    if (c.exec.vram_streamer) |*vs| {
+        out.active = true;
+        out.spilled_slabs = vs.fit.spilled_slabs;
+        out.prefill_misses = vs.prefill_layer_misses;
+        out.decode_misses = vs.decode_layer_misses;
+        out.h2d_ops = vs.dma_queue.telemetry.h2d_ops;
+        out.stream_unusable = vs.unusable;
+    }
+    return out;
+}
+
+pub fn cudaExecutorForTest(model: *anyopaque) *cuda_exec.CudaExecutor {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.cuda_gpu.?.exec;
+}
+
+pub fn cudaFailNextResidencySyncForTest(model: *anyopaque) bool {
+    if (comptime !has_cuda_runtime) return false;
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const c = if (h.cuda_gpu) |*cg| cg else return false;
+    if (c.exec.vram_streamer) |*vs| {
+        vs.fail_next_residency_sync = true;
+        return true;
+    }
+    return false;
 }
 
 /// Test-only helper: returns true iff CUDA MTP drafter is bound and its `exec` pointer equals

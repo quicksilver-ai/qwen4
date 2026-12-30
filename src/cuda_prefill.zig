@@ -2087,7 +2087,7 @@ pub const PrefillState = struct {
                 const wait_prev_buf = (l >= first_spilled + 2);
                 enc.end();
                 enc_open = false;
-                try cmd.commitAsync();
+                try exec.commitAsyncChecked(&cmd);
                 cmd.release();
                 cmd_open = false;
 
@@ -2105,7 +2105,7 @@ pub const PrefillState = struct {
                 const vs = &exec.vram_streamer.?;
                 enc.end();
                 enc_open = false;
-                try cmd.commitAsync();
+                try exec.commitAsyncChecked(&cmd);
                 cmd.release();
                 cmd_open = false;
 
@@ -2243,11 +2243,11 @@ pub const PrefillState = struct {
                 enc.end();
                 enc_open = false;
                 if (l == N_LAYERS - 1) {
-                    _ = try cmd.commitAndWait();
+                    try exec.commitAndWaitChecked(&cmd);
                     cmd.release();
                     cmd_open = false;
                 } else {
-                    try cmd.commitAsync();
+                    try exec.commitAsyncChecked(&cmd);
                     cmd.release();
                     cmd_open = false;
                     try vs.recordDoubleBufferedMoeDone(exec.stream, cur_db_buf);
@@ -2271,12 +2271,12 @@ pub const PrefillState = struct {
                 enc.end();
                 enc_open = false;
                 if (l == N_LAYERS - 1) {
-                    _ = try cmd.commitAndWait();
+                    try exec.commitAndWaitChecked(&cmd);
                     cmd.release();
                     cmd_open = false;
                     vs.pool.unpinAll();
                 } else {
-                    try cmd.commitAsync();
+                    try exec.commitAsyncChecked(&cmd);
                     cmd.release();
                     cmd_open = false;
                     try vs.recordPrefillMoeDone(exec.stream);

@@ -1014,7 +1014,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn warm(self: *MtpDrafter) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         const n_tiers: usize = if (self.has_tier2) 2 else 1;
         for (0..n_tiers) |tier| {
             for (1..MAX_VERIFY_T + 1) |t| {
@@ -1056,7 +1056,7 @@ pub const MtpDrafter = struct {
     /// Swaps `slot`'s backing KV ring into working `kv_buf` (0 copies when solo or already active;
     /// copies only active ring pages via vectorized `copy_f4` when switching between concurrent slots).
     pub fn useSlot(self: *MtpDrafter, slot: usize) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         if (self.kv_stores_buf == null) {
             self.cur_slot = slot;
@@ -1111,7 +1111,7 @@ pub const MtpDrafter = struct {
         pos0: usize,
         accepted: usize,
     ) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (slot >= self.exec.max_slots or tokens.len == 0 or tokens.len > MAX_VERIFY_T) return error.InvalidShape;
         const pr_buf = self.slot_pend_r_buf orelse return;
         const dst_addr = self.slot_pend_r_base + @as(u64, slot * MAX_VERIFY_T * HC_DIM * @sizeOf(f32));
@@ -1143,7 +1143,7 @@ pub const MtpDrafter = struct {
         out_drafts: []i32,
         out_probs: []f32,
     ) !usize {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         const t = self.slot_pend_t[slot];
         if (t == 0 or t > MAX_VERIFY_T) return 0;
@@ -1178,7 +1178,7 @@ pub const MtpDrafter = struct {
     /// Catches up `slot`'s saved `slot_pend_r` residuals into its MTP KV ring without drafting
     /// (used when a slot rides a batched verify round with `d_lim == 0` so its KV ring stays synced).
     pub fn catchupSlot(self: *MtpDrafter, slot: usize) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (slot >= self.exec.max_slots) return error.InvalidShape;
         const t = self.slot_pend_t[slot];
         if (t == 0 or t > MAX_VERIFY_T) return;
@@ -1215,7 +1215,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn beginRequest(self: *MtpDrafter, prompt: []const i32) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         self.tier2_recent = 0;
         self.tier = if (self.has_tier2) 0 else 1;
         if (self.n_xcap == 0) return;
@@ -1821,7 +1821,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn prefill(self: *MtpDrafter, r_rows_dev: u64, next_tokens: []const i32, cell0: usize) !void {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         const n = next_tokens.len;
         if (n == 0) return;
         if (cell0 + n > self.exec.max_cells or (self.window == 0 and cell0 + n > self.cap) or (self.window > 0 and n > self.ring_cells)) return error.InvalidShape;
@@ -1909,7 +1909,7 @@ pub const MtpDrafter = struct {
         out_probs: []f32,
         cum: *const DraftCumAdapt,
     ) !usize {
-        if (self.exec.unusable) return error.CommandBufferExecutionFailed;
+        try self.exec.checkUsable();
         if (t < 1 or t > MAX_VERIFY_T or accepted >= t) return error.InvalidShape;
         const max_steps: usize = @min(MAX_VERIFY_T - 1, @min(out_drafts.len, out_probs.len));
         if (max_steps == 0) return 0;

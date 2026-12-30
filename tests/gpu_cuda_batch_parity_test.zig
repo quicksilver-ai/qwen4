@@ -666,7 +666,7 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
     }
 
     {
-        var stream_srv = try CudaServer.openWithBudget(model_dir, "{\"route\":\"cuda\"}", 16384, 2, 16 * (@as(u64, 1) << 30));
+        var stream_srv = try CudaServer.openWithBudget(model_dir, "{\"route\":\"cuda\",\"prefill_chunk\":4096}", 16384, 2, 16 * (@as(u64, 1) << 30));
         defer stream_srv.close();
 
         // 8a. T <= 256 solo + B = 2 batched MTP under 16 GiB forced spill.
@@ -698,5 +698,90 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
         try std.testing.expect(st_5000.verdict_ok);
         try std.testing.expect(st_5000.drafted > 0 and st_5000.accepted > 0);
         try std.testing.expectEqualSlices(u32, ref_5000.slice(), st_5000.slice());
+    }
+
+    // 13. Direct streaming telemetry + fail-closed latch proof (#362 blocking #1 & B6):
+    //     Verify 16 GiB forced spill activates streaming (`spilled_slabs > 0`, `h2d_ops > 0`,
+    //     `decode_misses > 0`), and when `endPrefillSession` residency sync fails, `exec.isUnusable()`
+    //     latches and subsequent decode calls fail closed instead of silently reading stale `d_res`.
+    {
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        var dummy_ctx: u8 = 0;
+        const host: vt.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+        const oa: vt.Open = .{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 16384,
+            .max_concurrent = 2,
+            .memory_budget = 16 * (@as(u64, 1) << 30),
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"cuda\",\"prefill_chunk\":4096}"),
+            .host = &host,
+        };
+        var info: vt.QsModelInfo = .{};
+        var verdict: vt.Verdict = .{};
+        const mh = vt.vtable.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
+        defer vt.vtable.close.?(mh);
+        try std.testing.expect(verdict.isOk());
+
+        const st0 = vt.cudaStreamingStatsForTest(mh);
+        try std.testing.expect(st0.active);
+        try std.testing.expect(st0.spilled_slabs > 0);
+        try std.testing.expect(!st0.exec_unusable and !st0.stream_unusable);
+
+        var seq0: u64 = 0;
+        var seq1: u64 = 0;
+        var cached: u32 = 0;
+        const ch: vt.CacheHint = .{};
+        try std.testing.expect(vt.vtable.alloc_slot.?(mh, 1, .{}, &ch, &seq0, &cached).isOk());
+        defer vt.vtable.free_slot.?(mh, seq0, 0, 0);
+        try std.testing.expect(vt.vtable.alloc_slot.?(mh, 2, .{}, &ch, &seq1, &cached).isOk());
+        defer vt.vtable.free_slot.?(mh, seq1, 0, 0);
+
+        // Prefill healthy slot `seq1` and run 4 decode steps; prove streaming transfers executed.
+        var last_logits: ?[]const f32 = null;
+        try std.testing.expect(vt.prefillSliceAt(mh, @intCast(seq1), p_512, null, true, .{}, &last_logits).isOk());
+        var tok: u32 = ref_512.slice()[0];
+        for (0..4) |_| {
+            var out_vals = [_]f32{0.0};
+            var out_ids = [_]i32{-1};
+            try std.testing.expect(vt.decodeStepTopK(mh, @intCast(seq1), tok, 1, &out_vals, &out_ids).isOk());
+            tok = @intCast(out_ids[0]);
+        }
+        const st1 = vt.cudaStreamingStatsForTest(mh);
+        try std.testing.expect(st1.h2d_ops > 0);
+        try std.testing.expect(st1.decode_misses > 0);
+
+        // Arm fault injection on `endPrefillSession` residency sync and run prefill on `seq0`.
+        // Directly exercise `CudaExecutor` so every decode/verify/readback entry point on healthy
+        // peer slot `seq1` MUST fail closed with `error.CommandBufferExecutionFailed` (not stale `d_res`).
+        try std.testing.expect(vt.cudaFailNextResidencySyncForTest(mh));
+        const exec = vt.cudaExecutorForTest(mh);
+        const p_512_i32 = try alloc.alloc(i32, p_512.len);
+        defer alloc.free(p_512_i32);
+        for (p_512, 0..) |t, i| p_512_i32[i] = @intCast(t);
+        try std.testing.expectError(error.CommandBufferExecutionFailed, exec.prefillTokensSlot(0, p_512_i32, 0));
+
+        const st2 = vt.cudaStreamingStatsForTest(mh);
+        try std.testing.expect(st2.stream_unusable);
+        try std.testing.expect(st2.exec_unusable);
+
+        var out_toks = [_]i32{-1};
+        try std.testing.expectError(
+            error.CommandBufferExecutionFailed,
+            exec.decodeBatchSlots(&.{@intCast(seq1)}, &.{@intCast(tok)}, &.{516}, &out_toks, null),
+        );
+        try std.testing.expectError(
+            error.CommandBufferExecutionFailed,
+            exec.verifyWindow(&.{@intCast(tok)}, 516, &out_toks),
+        );
+        try std.testing.expectError(
+            error.CommandBufferExecutionFailed,
+            exec.readHeadLogit(0, @intCast(tok)),
+        );
     }
 }
