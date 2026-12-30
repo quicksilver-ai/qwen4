@@ -2452,7 +2452,7 @@ pub fn trunkIsUnpacked(part: TrunkPart, rows: u32) bool {
     };
 }
 
-/// Rows of the largest matrix that a phase unpacks, all of `hidden_size` columns.
+/// Rows of the largest matrix that a phase unpacks. The columns are `hidden_size`, for the PLE the width of an engram.
 const TrunkUnpackRows = struct {
     /// qkv and z. `out_proj` is smaller.
     const GDN: i32 = 8192 + 4096;
@@ -3372,12 +3372,13 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // The first slots of their phases: experts are unpacked at the same time as `o_proj`, the hyper connections and the
     // shared expert, and their slab lies behind the start of every other phase.
     const packed_rows = if (spec.fast_caps.packed_trunk) spec.tokens_in_step else 0;
-    const unpacks_hc = trunkIsUnpacked(.hyper_connection, packed_rows);
+    // Without the fused kernels the hyper connections go through `encodeLinear`.
+    const unpacks_hc = trunkIsUnpacked(.hyper_connection, packed_rows) or (need_legacy_hc and linear_dispatch.trunkLinearNeedsUnpack(packed_rows));
     const unpacks_shared = trunkIsUnpacked(.shared_expert, packed_rows);
     const trunk_i8: TrunkUnpackSlots(usize) = .{
         .gdn = plan.addInPhase("trunk_i8_gdn", &.{ TrunkUnpackRows.GDN, h }, .int8, trunkIsUnpacked(.gdn, packed_rows), PHASE_GDN) catch unreachable,
         .attn = plan.addInPhase("trunk_i8_attn", &.{ TrunkUnpackRows.ATTN, h }, .int8, trunkIsUnpacked(.attn, packed_rows), PHASE_ATTN) catch unreachable,
-        .ple = plan.addInPhase("trunk_i8_ple", &.{ TrunkUnpackRows.PLE, h }, .int8, spec.has_ple and trunkIsUnpacked(.ple, packed_rows), PHASE_PLE) catch unreachable,
+        .ple = plan.addInPhase("trunk_i8_ple", &.{ TrunkUnpackRows.PLE, ple_emb_d }, .int8, spec.has_ple and trunkIsUnpacked(.ple, packed_rows), PHASE_PLE) catch unreachable,
         .hc_down = plan.addInPhase("trunk_i8_hc_down", &.{ lr, kh }, .int8, unpacks_hc, PHASE_HC) catch unreachable,
         .hc_up = plan.addInPhase("trunk_i8_hc_up", &.{ kh, lr }, .int8, unpacks_hc, PHASE_HC) catch unreachable,
         .shared_gu = plan.addInPhase("trunk_i8_shared_gu", &.{ @intCast(spec.sh_inter * 2), h }, .int8, unpacks_shared, PHASE_MOE) catch unreachable,
@@ -13405,6 +13406,33 @@ test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scr
         std.debug.print("[#349 trunk scratch] {d} rows: {d:.1} MiB, with a packed trunk {d:.1} MiB more\n", .{ rows, @as(f64, @floatFromInt(total[0])) / MiB, @as(f64, @floatFromInt(added)) / MiB });
         if (rows <= 12) try testing.expectEqual(@as(u64, 0), added);
         try testing.expect(added <= 25 * MiB);
+    }
+
+    // Hyper connections without the fused kernels, and engrams wider than the model.
+    for ([_]u32{ 12, 13 }) |rows| {
+        var caps = FastWeightCaps.all_fast;
+        caps.joined_hc = false;
+        caps.packed_trunk = true;
+        const sp = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = rows,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 4096,
+            .ple_k_size = 6,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = caps,
+        });
+        for ([_]usize{ sp.trunk_i8.hc_down, sp.trunk_i8.hc_up }) |i| try testing.expectEqual(rows > 12, sp.plan.slots[i].enabled);
+        try testing.expectEqual(@as(usize, if (rows > 12) 10240 * 4096 else 0), sp.plan.slots[sp.trunk_i8.ple].elemBytes());
     }
 }
 
