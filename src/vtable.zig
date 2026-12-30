@@ -303,6 +303,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidPleTableSha256 => withDetail(.unsupported, "config.json: ple_ngram_table.sha256 must be a 64-char hex SHA-256 digest", detail),
         error.PleTableDigestMismatch => withDetail(.unsupported, "PLE table manifest ple_ngram_table.json is missing or its SHA-256 disagrees with config.json", detail),
         error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
+        error.WeightFileChanged => withDetail(.failed, "a weight file changed while the model was loading; the log names it", detail),
         error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
         error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),

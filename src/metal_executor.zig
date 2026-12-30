@@ -2169,6 +2169,8 @@ pub const MetalExecutor = struct {
         df2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
         df2_layer_shift: i32 = 1,
         df2_plan: ?drafter_dflash2.DFlash2OpenPlan = null,
+        /// The index that `df2_plan` was made from. Set together with it.
+        df2_index: ?ckpt.CheckpointIndex = null,
         verify_ready: bool,
         state_spec: SlotStateSpec,
         /// The largest step, without the room that the arena has above it.
@@ -2177,6 +2179,7 @@ pub const MetalExecutor = struct {
 
         pub fn deinit(self: *OpenPlan) void {
             if (self.ext_ple_index) |*ix| ix.deinit();
+            if (self.df2_index) |*ix| ix.deinit();
             self.idx.deinit();
             if (self.df2_path) |p| self.allocator.free(p);
             if (self.df2_missing_path) |p| self.allocator.free(p);
@@ -2753,6 +2756,8 @@ pub const MetalExecutor = struct {
         const vr = forward_dataflow.verifyReady(active_route, resolved_cfg, weights, qsa_pool_blocks);
         const is_verify_ready = (vr == .ready);
         var df2_plan_opt: ?drafter_dflash2.DFlash2OpenPlan = null;
+        var df2_index_opt: ?ckpt.CheckpointIndex = null;
+        errdefer if (df2_index_opt) |*ix| ix.deinit();
         if (df2_path_owned) |df2_dir| {
             if (pack_fs.ModelPack.open(allocator, df2_dir)) |opened| {
                 var df2_pack = opened;
@@ -2774,8 +2779,10 @@ pub const MetalExecutor = struct {
                     allocator.free(df2_dir);
                     df2_path_owned = null;
                 } else {
-                    df2_plan_opt = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, resolved_cfg.vocab_size, df2_layer_shift, refusal_out) catch |err|
+                    const planned = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, resolved_cfg.vocab_size, df2_layer_shift, refusal_out) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
+                    df2_plan_opt = planned.plan;
+                    df2_index_opt = planned.index;
                 }
             } else |err| switch (err) {
                 error.NotFound => {
@@ -2952,6 +2959,7 @@ pub const MetalExecutor = struct {
             .df2_tap_mode = df2_tap_mode,
             .df2_layer_shift = df2_layer_shift,
             .df2_plan = df2_plan_opt,
+            .df2_index = df2_index_opt,
             .verify_ready = is_verify_ready,
             .state_spec = state_spec,
             .scratch_need_bytes = 0,
@@ -3297,8 +3305,8 @@ pub const MetalExecutor = struct {
         try executeLmHeadQ2Quant(&ctx, &weights);
         const t_after_lm_q2 = gpu_step.monotonicNowNs();
 
-        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_path) |df2_dir|
-            try drafter_dflash2.loadFromDirWithPlan(allocator, &ctx, &scratch_arena, df2_dir, active_route, open_plan.df2_q4, open_plan.df2_plan.?)
+        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_index) |*df2_idx|
+            try drafter_dflash2.loadWithPlan(allocator, &ctx, &scratch_arena, df2_idx, active_route, open_plan.df2_q4, open_plan.df2_plan.?)
         else
             null;
         errdefer if (dflash2_opt) |*dw| dw.deinit();

@@ -95,7 +95,7 @@ pub const ShardFileCache = struct {
             self.shards[shard_index] = try self.idx.openShard(shard_index);
             self.open_calls += 1;
         }
-        self.shards[shard_index].?.readAt(file_offset, dst) catch return error.ShardReadFailed;
+        return self.idx.readOpenShard(shard_index, &self.shards[shard_index].?, file_offset, dst);
     }
 };
 

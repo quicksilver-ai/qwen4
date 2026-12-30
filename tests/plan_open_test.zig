@@ -17,6 +17,7 @@ const M5_ULTRA: mw.ServeLimits = .{ .profile = .{ .arch_size = 'd', .gpu_cores =
 const c_env = struct {
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
     extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    extern "c" fn usleep(usec: c_uint) c_int;
 };
 
 const SMALL_SIZE: layout.Size = .{
@@ -576,7 +577,8 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
     for ([_]struct { trunk_vocab: u32, ok: bool }{ .{ .trunk_vocab = 512, .ok = true }, .{ .trunk_vocab = 513, .ok = false } }) |c| {
         r = .{};
-        const result = qwen4.drafter_dflash2.planFromDir(testing.allocator, dir, .hint8, true, 40, c.trunk_vocab, 0, &r);
+        var result = qwen4.drafter_dflash2.planFromDir(testing.allocator, dir, .hint8, true, 40, c.trunk_vocab, 0, &r);
+        defer if (result) |*planned| planned.index.deinit() else |_| {};
         if (c.ok) {
             _ = try result;
         } else if (result) |_| {
@@ -1337,6 +1339,35 @@ test "planOpen P08 & P10: bad PLE hash override and tight memory budget refuse B
             exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 1024, null, null, true, null, null),
         );
     }
+}
+
+test "planOpen (#344): the plan keeps the index of the model and of the drafter, and both refuse a changed file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, df2_dir, null);
+    defer plan.deinit();
+    const indexes = [_]*const ckpt.CheckpointIndex{ &plan.idx, &plan.df2_index.? };
+    var byte: [1]u8 = undefined;
+    for (indexes) |idx| try idx.readShard(0, 0, &byte);
+
+    // The same files again, at a later time.
+    _ = c_env.usleep(20_000);
+    _ = try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io);
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    for (indexes) |idx| try testing.expectError(error.WeightFileChanged, idx.readShard(0, 0, &byte));
 }
 
 test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlash2 refuses before target weight read" {

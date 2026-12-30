@@ -13,6 +13,8 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 extern "c" fn geteuid() std.c.uid_t;
+extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+extern "c" fn usleep(usec: c_uint) c_int;
 
 const EMPTY_HEADER = "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
 
@@ -197,6 +199,47 @@ test "pack_fs: a shard may be a link, as in a Hugging Face snapshot" {
     try idx.readShard(rec.shard_index, rec.file_offset, &value);
     try testing.expectError(error.ShardReadFailed, idx.readShard(rec.shard_index, rec.file_offset + 1, &value));
     try testing.expectError(error.ShardOpenFailed, idx.readShard(1, 0, &value));
+}
+
+test "#344: a shard that was replaced or rewritten after it was indexed is refused" {
+    for ([_]enum { replaced, rewritten }{ .replaced, .rewritten }) |change| {
+        errdefer std.debug.print("{t}\n", .{change});
+        var f = try Fixture.init();
+        defer f.deinit();
+        try writeShard(f.tmp.dir, "model/model.safetensors");
+        var idx = try loader.indexCheckpointDir(a, f.model_dir);
+        defer idx.deinit();
+        const rec = idx.get("x").?;
+        var value: [4]u8 = undefined;
+        try idx.readShard(rec.shard_index, rec.file_offset, &value);
+        var open_before = try qwen4.metal_weights.ShardFileCache.init(a, &idx);
+        defer open_before.deinit();
+        try open_before.readExactAt(rec.shard_index, rec.file_offset, &value);
+
+        // The new file has the same header and size. The time tells them apart, so let the clock move.
+        _ = usleep(20_000);
+        switch (change) {
+            .replaced => {
+                try writeShard(f.tmp.dir, "model/download");
+                const old = try std.fs.path.joinZ(a, &.{ f.model_dir, "download" });
+                defer a.free(old);
+                const new = try std.fs.path.joinZ(a, &.{ f.model_dir, "model.safetensors" });
+                defer a.free(new);
+                try testing.expectEqual(@as(c_int, 0), rename(old.ptr, new.ptr));
+                // A file that is already open is still the indexed one.
+                try open_before.readExactAt(rec.shard_index, rec.file_offset, &value);
+            },
+            .rewritten => {
+                try writeShard(f.tmp.dir, "model/model.safetensors");
+                try testing.expectError(error.WeightFileChanged, open_before.readExactAt(rec.shard_index, rec.file_offset, &value));
+            },
+        }
+        try testing.expectError(error.WeightFileChanged, idx.readShard(rec.shard_index, rec.file_offset, &value));
+        var open_after = try qwen4.metal_weights.ShardFileCache.init(a, &idx);
+        defer open_after.deinit();
+        try testing.expectError(error.WeightFileChanged, open_after.readExactAt(rec.shard_index, rec.file_offset, &value));
+        try testing.expectError(error.WeightFileChanged, qwen4.ple_storage.PleFileStore.open(a, &idx, &.{rec.shard_index}));
+    }
 }
 
 test "#44: a shard that is shorter than its header says is refused at index time" {
