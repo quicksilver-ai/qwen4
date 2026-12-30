@@ -576,21 +576,13 @@ pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.Lay
 }
 
 test "routes/rdna/plan (#108): sparse budget <= 2048 accepted, > 2048 refused before open" {
-    var cfg: config.Config = .{
+    var cfg = served_model.withServedSizes(.{
         .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
         .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .vocab_size = 248_320,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .full_attention_interval = 4,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = MAX_QSA_SPARSE_BUDGET, .compress_ratio = 4 },
-    };
+        .qsa = .{ .budget = MAX_QSA_SPARSE_BUDGET },
+    });
     try std.testing.expect(isSupportedGeometry(cfg));
     _ = try validateAndSummarize(cfg);
 

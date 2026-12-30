@@ -189,6 +189,27 @@ pub fn firstUnserved(cfg: *const config.Config) ?Unserved {
     return if (cfg.rope_type_served) null else .rope_type;
 }
 
+/// For tests: `cfg` with the served value in every size that it leaves at 0. The other defaults of `Config` are served.
+/// Stops if a value is one that open refuses: a step may refuse it too, or launch a kernel that was built for another size.
+/// A test that needs such a config on purpose writes it by hand and says why.
+pub fn withServedSizes(cfg: config.Config) config.Config {
+    var full = cfg;
+    inline for (.{
+        .{ "hidden_size", HIDDEN },
+        .{ "num_attention_heads", HEADS },
+        .{ "num_key_value_heads", KV_HEADS },
+        .{ "num_experts", MAX_EXPERTS },
+        .{ "num_experts_per_tok", EXPERTS_PER_TOKEN },
+        .{ "moe_intermediate_size", EXPERT_INNER },
+        .{ "shared_expert_intermediate_size", EXPERT_INNER },
+    }) |size| {
+        const value = &@field(full, size[0]);
+        if (value.* == 0) value.* = size[1];
+    }
+    if (firstUnserved(&full)) |unserved| std.debug.panic("a test config that open refuses: {f}", .{unserved});
+    return full;
+}
+
 test "the message names the key, the value and what is served" {
     var cfg = testConfig();
     try std.testing.expect(firstUnserved(&cfg) == null);
@@ -223,15 +244,5 @@ test "values of a PLE count only if the model has one" {
 }
 
 fn testConfig() config.Config {
-    return .{
-        .vocab_size = 512,
-        .hidden_size = 2048,
-        .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-    };
+    return withServedSizes(.{ .vocab_size = 512, .num_hidden_layers = 4 });
 }

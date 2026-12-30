@@ -18,29 +18,17 @@ test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HIN
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    const cfg: config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = 248320,
-        .hidden_size = 2048,
         .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = 32768,
         .full_attention_interval = 4,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 1,
         .ple_conv_kernel = 4,
         .ple = .{ .ngram_size = 3, .heads_per_ngram = 8, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
     const counts = kv_cache.countLayers(cfg);
     const state_spec: metal_executor.SlotStateSpec = .{
         .max_concurrent = 1,

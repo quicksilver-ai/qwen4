@@ -1246,20 +1246,12 @@ test "gguf_weights: parses GGUF v3 header with IQ4_XS, Q4_K, Q5_K, Q6_K, Q4_0, B
 
 test "gguf_weights: E11 role-format gate accepts real Qwen4 layout and refuses unsupported per-tensor formats" {
     const a = std.testing.allocator;
-    const cfg: config.Config = .{
+    const cfg = @import("served_model.zig").withServedSizes(.{
         .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
         .num_hidden_layers = 4, // 3 GDN + 1 QSA (layer 3)
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .vocab_size = 1024,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .full_attention_interval = 4,
-    };
+    });
 
     var idx: GgufIndex = .{
         .allocator = a,

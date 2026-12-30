@@ -367,13 +367,7 @@ test "planOpen: a pack without the MTP drafter that its config.json names gets o
 }
 
 fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u8) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.drafter_dflash2.DFlash2Config } {
-    var cfg: qwen4.drafter_dflash2.DFlash2Config = .{
-        .num_hidden_layers = num_layers,
-        .vocab_size = 512,
-        .conv_kernel_size = 0,
-        .selector_rank = 256,
-    };
-    _ = &cfg;
+    const cfg = qwen4.drafter_dflash2.withServedSizes(.{ .num_hidden_layers = num_layers, .vocab_size = 512, .conv_kernel_size = 0 });
     var idx: ckpt.CheckpointIndex = .{
         .allocator = a,
         .shard_names = &.{},
@@ -1569,18 +1563,7 @@ test "planOpen (#21): INT8 router copy allocated at load ONLY when prefill_route
 }
 
 test "planOpen P31: tree_verify scratch plan hoists verify QSA buffers into BufferPlan" {
-    var cfg: qwen4.config.Config = .{};
-    cfg.hidden_size = 2048;
-    cfg.num_attention_heads = 16;
-    cfg.num_key_value_heads = 2;
-    cfg.head_dim = 256;
-    cfg.hc_count = 4;
-    cfg.hc_lowrank = 256;
-    cfg.num_experts = 256;
-    cfg.num_experts_per_tok = 8;
-    cfg.moe_intermediate_size = 512;
-    cfg.shared_expert_intermediate_size = 512;
-    cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    const cfg = qwen4.served_model.withServedSizes(.{});
 
     const sp = qwen4.routes.forward_dataflow.buildScratchBufferPlan(.{
         .cfg = cfg,
@@ -1811,8 +1794,7 @@ test "planOpen: no prompt step and no check needs more scratch than the arena ha
 
 test "ScratchPeak: a pass that goes on where it stopped answers each chunk like a pass of its own" {
     const fd = qwen4.routes.forward_dataflow;
-    var cfg: qwen4.config.Config = .{ .vocab_size = 248320, .hidden_size = 2048, .num_attention_heads = 16, .num_key_value_heads = 2, .head_dim = 256 };
-    cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = 248320 });
     const spec: fd.StepScratchSpec = .{ .cfg = cfg, .active_route = .hint8, .regime = .prefill, .tokens_in_step = 1, .qsa_nb = 8192, .gdn_hv = 32, .gdn_hk = 16, .gdn_dk = 128, .sh_inter = 512, .ple_emb_dim = 1024, .ple_k_size = 2, .has_ple = true, .ple_n_heads = 16, .ple_ngram_size = 2, .emit_logits = true, .fast_caps = .all_fast };
     const extras: fd.ScratchExtras = .{ .alone = 1, .after_verify = 60 << 20, .after_prefill = 60 << 20 };
     var one = fd.ScratchPeak.init(spec, 64, extras);
@@ -1826,16 +1808,7 @@ test "ScratchPeak: a pass that goes on where it stopped answers each chunk like 
 
 test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with the weight formats and rows" {
     const df2 = qwen4.drafter_dflash2;
-    const df2_cfg: df2.DFlash2Config = .{
-        .hidden_size = 2048,
-        .intermediate_size = 6144,
-        .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
-        .sliding_window = 512,
-        .num_target_layers = 5,
-    };
+    const df2_cfg = df2.withServedSizes(.{ .num_hidden_layers = 4, .sliding_window = 512, .num_target_layers = 5 });
     const plain: df2.ScratchForms = .{ .fc_hint8 = false, .kv_hint8 = false, .qkv_hint8 = false, .down_hint8 = false, .selector_hint8 = false };
     const app_h8 = df2.maxAppendScratchBytes(df2_cfg, .all_hint8, 256);
     const app_plain = df2.maxAppendScratchBytes(df2_cfg, plain, 256);
@@ -4063,8 +4036,8 @@ test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observ
         .affine_embed = true,
     };
     const cases = [_]Case{
-        .{ .label = "hint8_synth_8e_c512_nople", .route = .hint8, .experts = 8, .topk = 2, .vocab = 512, .chunk = 512, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
-        .{ .label = "hint8_synth_8e_c2048_nople", .route = .hint8, .experts = 8, .topk = 2, .vocab = 512, .chunk = 2048, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
+        .{ .label = "hint8_synth_8e_c512_nople", .route = .hint8, .experts = 8, .topk = 8,.vocab = 512, .chunk = 512, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
+        .{ .label = "hint8_synth_8e_c2048_nople", .route = .hint8, .experts = 8, .topk = 8,.vocab = 512, .chunk = 2048, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
         .{ .label = "hint8_real_256e_c1_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 1, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
         .{ .label = "hint8_real_256e_c63_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 63, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
         .{ .label = "hint8_real_256e_c256_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 256, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
@@ -4077,23 +4050,14 @@ test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observ
     };
 
     for (cases) |tc| {
-        const cfg: qwen4.config.Config = .{
+        const cfg = qwen4.served_model.withServedSizes(.{
             .vocab_size = tc.vocab,
-            .hidden_size = 2048,
             .num_hidden_layers = 40,
-            .num_attention_heads = 16,
-            .num_key_value_heads = 2,
-            .head_dim = 256,
-            .hc_count = 4,
-            .hc_lowrank = 256,
             .has_ple = tc.has_ple,
             .num_experts = tc.experts,
             .num_experts_per_tok = tc.topk,
-            .moe_intermediate_size = 512,
-            .shared_expert_intermediate_size = 512,
-            .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
             .gdn_state_f32 = (tc.route == .oq4e),
-        };
+        });
         const mtp_bytes = mtp.requiredChainedScratchBytes(.{
             .cfg = cfg,
             .active_route = tc.route,
@@ -4147,23 +4111,7 @@ test "planOpen (#262): oQ4e lazy MTP memory budget across 4K, 16K, 128K, 1M (pla
     const mtp = qwen4.drafter_mtp;
     const page: u64 = @import("quicksilver").types.APPLE_PAGE_SIZE;
 
-    const cfg: qwen4.config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .has_ple = true,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-        .gdn_state_f32 = true,
-    };
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true, .gdn_state_f32 = true });
     const oq4e_fast: fd.FastWeightCaps = .{
         .affine_q8_hc = true,
         .oq4e_compact_moe = true,
@@ -4565,24 +4513,8 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
     const fd = qwen4.routes.forward_dataflow;
     const df2 = qwen4.drafter_dflash2;
 
-    const cfg: qwen4.config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .has_ple = true,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-        .gdn_state_f32 = false,
-    };
-    const dcfg: df2.DFlash2Config = .{};
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true, .gdn_state_f32 = false });
+    const dcfg = df2.withServedSizes(.{});
     const stage_bytes = exec_mod.MetalExecutor.planDf21SyncStageBytes(4, df2.MAX_BLOCK_SIZE, 16);
     const commit_bytes = exec_mod.MetalExecutor.planDFlash2CommitBytes(cfg, .hint8, 30, 10, dcfg);
     try testing.expectEqual(@as(u64, 15_376), stage_bytes);

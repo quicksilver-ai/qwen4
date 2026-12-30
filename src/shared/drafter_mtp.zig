@@ -3006,6 +3006,7 @@ test "drafter_mtp: encodeObserveTrunk and encodeMtpCommit never mutate MtpSlotSt
     };
     var sc_cur = ScratchCursor.fromArena(&empty_arena);
     const host: MtpHostScratch = .{ .tok_ids = tok_t };
+    // Not a served config: every call here fails before it reads a weight.
     const cfg: config.Config = .{
         .vocab_size = 1024,
         .hidden_size = 256,
@@ -3082,6 +3083,7 @@ test "drafter_mtp: stageMtpDraftChainHost builds single-row sparse ancestor mask
         .offset = 0,
         .high_water = 0,
     };
+    // Not a served config: a small one, for host tables in a small arena. No kernel runs.
     const cfg: config.Config = .{
         .vocab_size = 1024,
         .hidden_size = 256,
@@ -3135,6 +3137,7 @@ test "drafter_mtp #144: encodeMtpDraftChain fails closed if dense zero-copy suff
     const kv_tight = try qs.Tensor.initContiguous(dummy_buf, 0, null, &.{ 1, 2, 16, 256 }, .bfloat16);
     const dummy_t = try qs.Tensor.initContiguous(dummy_buf, 0, null, &.{1}, .bfloat16);
     const logits_row0 = try qs.Tensor.initContiguous(dummy_buf, 0, null, &.{ 1, 1024 }, .float32);
+    // Not a served config: a small one, for host tables in a small arena. No kernel runs.
     const cfg: config.Config = .{
         .vocab_size = 1024,
         .hidden_size = 256,
@@ -3180,21 +3183,7 @@ test "drafter_mtp #144: encodeMtpDraftChain fails closed if dense zero-copy suff
 
 test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper bound across HINT8 and oQ4e (#139)" {
     const testing = std.testing;
-    const cfg: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40 });
 
     for ([_]route.ActiveRoute{ .hint8, .oq4e }) |rt| {
         for ([_]u32{ 512, 2048, 18432 }) |chunk| for (OBSERVE_ROWS) |observe_rows| {

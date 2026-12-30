@@ -2603,18 +2603,11 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
 
     const vocab: usize = 512;
     const ctx_win: u32 = 256;
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(vocab),
-        .hidden_size = 2048,
         .num_hidden_layers = n_layers,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = ctx_win,
         .full_attention_interval = full_interval,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = has_ple,
         .ple_layer_idx = ple_idx,
         .ple_conv_kernel = 4,
@@ -2626,14 +2619,9 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
             .split_parts = 1,
             .seed = 10007,
         },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .hint8 = .{ .is_hint4l_experts = is_hint4l, .block_size = 256, .hadamard = 256 },
-    };
+    });
 
     var w_arena = try ctx.createArena(1280 * 1024 * 1024);
     defer w_arena.deinit();

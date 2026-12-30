@@ -458,6 +458,7 @@ pub const BlockPlan = struct {
 test "decoder_profile: resolveFromConfig maps HINT8, HINT4L, oQ4e, and RDNA GGUF cleanly" {
     const testing = std.testing;
 
+    // Not served configs, here and in the tests below: the profile reads only the formats.
     var hint8_cfg: config.Config = .{};
     hint8_cfg.gdn_state_f32 = false;
     hint8_cfg.hint8.is_hint4l_experts = false;

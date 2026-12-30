@@ -12699,22 +12699,7 @@ test "forward_dataflow: verifyFiniteLogits rejects NaN/Inf and BufferPlan uses u
     try testing.expectError(error.NonFiniteLogits, verifyFiniteLogits(&.{ 1.0, std.math.inf(f32) }));
     try testing.expectError(error.NonFiniteLogits, verifyFiniteLogits(&.{ -std.math.inf(f32), 0.0 }));
 
-    const cfg: config.Config = .{
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .vocab_size = 248320,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .has_ple = true,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     const sp = buildScratchBufferPlan(.{
         .cfg = cfg,
         .active_route = .hint8,
@@ -12786,6 +12771,7 @@ test "forward_dataflow: fallback debug mode (strict fails closed, warn logs once
     const testing = std.testing;
     defer setFallbackDebugModeForTest(null);
 
+    // Not served configs: the guard reads only the hidden size.
     var real_cfg: config.Config = .{};
     real_cfg.hidden_size = 2048;
     var tiny_cfg: config.Config = .{};
@@ -12812,23 +12798,7 @@ test "forward_dataflow: fallback debug mode (strict fails closed, warn logs once
 
 test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-aliasing" {
     const testing = std.testing;
-    const cfg: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .full_attention_interval = 4,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .has_ple = true,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     var caps = FastWeightCaps.all_fast;
     caps.transient_hint4l_unpack = true;
 
@@ -12926,22 +12896,7 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
 test "forward_dataflow (#349): the shared expert may be unpacked beside any step of the MoE" {
     @setEvalBranchQuota(100_000);
     const testing = std.testing;
-    const cfg: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .has_ple = true,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     var caps = FastWeightCaps.all_fast;
     caps.transient_hint4l_unpack = true;
     caps.hint4v2_experts = true;
@@ -13000,22 +12955,7 @@ test "forward_dataflow (#349): the shared expert may be unpacked beside any step
 
 test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scratch" {
     const testing = std.testing;
-    const cfg: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .has_ple = true,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     const MiB = 1024 * 1024;
     for ([_]u32{ 1, 12, 13, 16, 17, 64, 65, 511, 512, 5120, 18432 }) |rows| {
         var total: [2]u64 = undefined;
@@ -13099,21 +13039,7 @@ test "forward_dataflow: verifyTransientGuUnpacked fails closed when either half 
 
 test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..5120, S2 512..7168)" {
     const testing = std.testing;
-    const cfg: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .full_attention_interval = 4,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40 });
     try testing.expectEqual(@as(u32, 5120), HINT4L_INLINE_S1_MAX_M);
     try testing.expectEqual(@as(u32, 7168), HINT4L_INLINE_S2_MAX_M);
     try testing.expect(!shouldUseInlineHint4lStage1(511, cfg, HINT4L_INLINE_S1_MAX_M));
@@ -13255,15 +13181,7 @@ test "forward_dataflow: the fused oQ4e layers take Q8-G64 weights only (#146)" {
             return .{ .bf16 = w };
         }
     };
-    const cfg: config.Config = .{
-        .hidden_size = 2048,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-    };
+    const cfg = served_model.withServedSizes(.{});
     const z: qs.Tensor = .{};
 
     const gdn: model_weights.GdnTensorBlock = .{
@@ -13337,22 +13255,13 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         }
     };
 
-    const base_cfg: config.Config = .{
+    const base_cfg = served_model.withServedSizes(.{
         .vocab_size = 248320,
-        .hidden_size = 2048,
         .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .full_attention_interval = 4,
         .gdn_state_f32 = false,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
 
     const makeValidLayers = struct {
         fn dummyHc() model_weights.HcTensorBlock {
@@ -13666,23 +13575,7 @@ test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 48 MiB SLC 
     try testing.expectEqual(@as(u32, 64), computeQsaScoreRuntimeTileRows(18432, 262144, buf_elems_1m));
 
     // Full 35B scratch arena sizing at 1M context stays bounded well below the old 2 GiB+ score spike.
-    const cfg_35b: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .full_attention_interval = 4,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
-        .has_ple = true,
-    };
+    const cfg_35b = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     const scratch_1m = computeExecutorScratchBytesWithCaps(
         cfg_35b,
         .hint8,
@@ -13704,23 +13597,7 @@ test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 48 MiB SLC 
 
 test "forward_dataflow (#21): prefill_router=bf16 default sizes r_logits_mlx and split-K scratch; int8 override disables both" {
     const testing = std.testing;
-    const cfg_35b: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .full_attention_interval = 4,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
-        .has_ple = true,
-    };
+    const cfg_35b = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     for ([_]u32{ 32, 65, 512, 1024 }) |m| {
         const spec_default: StepScratchSpec = .{
             .cfg = cfg_35b,
@@ -13762,21 +13639,7 @@ test "forward_dataflow (#21): prefill_router=bf16 default sizes r_logits_mlx and
 
 test "forward_dataflow: oq4e_compact_moe scratch plan enables compact slots, drops legacy MoE, and cuts PHASE_MOE bytes" {
     const testing = std.testing;
-    const cfg: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .full_attention_interval = 4,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40 });
     try testing.expect(!hasOq4eCompactMoe(.oq4e, 1, cfg));
     try testing.expect(!hasOq4eCompactMoe(.oq4e, 16, cfg));
     try testing.expect(hasOq4eCompactMoe(.oq4e, 17, cfg));
@@ -13901,22 +13764,7 @@ test "forward_dataflow: cold-PLE verify reuses hoisted PHASE_PERSISTENT ple_zero
     try testing.expectError(error.InvalidShape, resolveColdPlePrev2d(hoisted_zero, warm_prev, false, 10, 8192));
 
     // Confirm StepScratchPlan always plans `ple_zero_state` in PHASE_PERSISTENT for tree_verify with PLE.
-    const cfg: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .full_attention_interval = 4,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .has_ple = true,
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     const sp = buildScratchBufferPlan(.{
         .cfg = cfg,
         .active_route = .hint8,
@@ -14024,21 +13872,7 @@ test "forward_dataflow: plan-vs-encoder mismatch fails closed with VerifyUnsuppo
 
     // 3. MoE compact/legacy mismatch: when `StepScratchPlan` enables compact oQ4e MoE slots
     //    (disabling `moe_y2_acc`, `moe_offs`, etc.), falling into legacy MoE refuses cleanly.
-    const cfg: config.Config = .{
-        .vocab_size = 248320,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .full_attention_interval = 4,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40 });
     const bindDummyMoe = struct {
         fn f(sp: *const StepScratchPlan, t: qs.Tensor) StepScratchTensors {
             var sc: StepScratchTensors = undefined;
@@ -14269,11 +14103,7 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
         }
     };
 
-    var base_cfg: config.Config = .{};
-    base_cfg.hidden_size = 2048;
-    base_cfg.num_experts = 256;
-    base_cfg.num_experts_per_tok = 8;
-    base_cfg.moe_intermediate_size = 512;
+    const base_cfg = served_model.withServedSizes(.{});
 
     const base_h4l_moe: model_weights.MoeTensorBlock = .{
         .router = .{ .bf16 = dummy.t(&.{ 2048, 256 }, .bfloat16) },
@@ -14499,12 +14329,7 @@ test "forward_dataflow: encodeBlockMoe call-site fails closed before GPU dispatc
         }
     };
 
-    var cfg: config.Config = .{};
-    cfg.hidden_size = 2048;
-    cfg.num_experts = 256;
-    cfg.num_experts_per_tok = 8;
-    cfg.moe_intermediate_size = 512;
-    cfg.shared_expert_intermediate_size = 512;
+    const cfg = served_model.withServedSizes(.{});
 
     const h4l_moe: model_weights.MoeTensorBlock = .{
         .router = .{ .bf16 = dummy.t(dummy_buf, &.{ 2048, 256 }, .bfloat16) },
@@ -14684,26 +14509,7 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
 
 test "forward_dataflow: StepScratchPlan eliminates dead QSA prefill KV & M=1 split-K scratch across oQ4e/HINT8/HINT4L" {
     const testing = std.testing;
-    const cfg: config.Config = .{
-        .hidden_size = 2048,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .partial_rotary_factor = 0.25,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .vocab_size = 248320,
-        .qsa = .{
-            .n_heads = 4,
-            .head_dim = 128,
-            .compress_ratio = 4,
-            .budget = 2048,
-        },
-        .ple = .{ .ngram_size = 3 },
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .ple = .{ .ngram_size = 3 } });
     const pack_cases = [_]struct {
         name: []const u8,
         active_route: route.ActiveRoute,
@@ -14896,21 +14702,7 @@ test "forward_dataflow: StepScratchPlan eliminates dead QSA prefill KV & M=1 spl
 
 test "forward_dataflow: Wave-0 PLE gather hoist phase & SlotDataflowState PLE conv ping-pong" {
     const testing = std.testing;
-    const cfg: config.Config = .{
-        .hidden_size = 2048,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .partial_rotary_factor = 0.25,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .vocab_size = 248320,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
-        .ple = .{ .ngram_size = 3 },
-    };
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .ple = .{ .ngram_size = 3 } });
 
     // Decode & verify (M <= 16) keep `ple_out` in PHASE_PERSISTENT so Wave-0 PLE gather
     // cannot be clobbered by Layers 0..1; prefill (M > 16) keeps `ple_out` in PHASE_PLE.

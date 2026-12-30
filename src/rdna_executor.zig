@@ -31,6 +31,7 @@ const rdna_attn = @import("quickgroup_rdna_attn");
 const op_contract = qs.op_contract;
 
 const config = @import("config.zig");
+const served_model = @import("shared/served_model.zig");
 const route = @import("route.zig");
 const fallback_guard = @import("shared/fallback_guard.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
@@ -5805,21 +5806,13 @@ fn buildSyntheticDispatchFixture(
         };
     }
 } {
-    const cfg: config.Config = .{
+    const cfg = served_model.withServedSizes(.{
         .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
         .num_hidden_layers = 2,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .vocab_size = 248_320,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .full_attention_interval = 2, // l=0 GDN, l=1 Full-Attn QSA + PLE
         .has_ple = true,
-    };
+    });
     const mp = computeRdnaMemoryPlanForArch(arch, cfg, 4096, 512, n_slots);
 
     var idx: gguf.GgufIndex = .{
@@ -5926,20 +5919,7 @@ fn buildSyntheticDispatchFixture(
 }
 
 test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X1-X3 contracts" {
-    const cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .vocab_size = 248_320,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .full_attention_interval = 4,
-    };
+    const cfg = served_model.withServedSizes(.{ .pack_format = .rdna_gguf, .num_hidden_layers = 40, .vocab_size = 248_320 });
 
     try std.testing.expectEqual(@as(usize, 78), REQUIRED_HSACO_KERNELS.len);
     try std.testing.expectEqual(@as(usize, 32), WAVE1_GFX1151_HSACO_KERNELS.len);
@@ -7002,19 +6982,8 @@ test "rdna_executor (#111 B3/B4/B5/P1-7): GPU zero/restore, env ignored, sizing 
     try std.testing.expectEqualStrings("/srv/df2", opt_path);
 
     // 2. B4 red-first: planLoadBytes invokes rdna_plan.validateAndSummarize (refuses invalid geometry before IO).
-    const bad_cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
-        .hidden_size = 4096, // invalid for fixed 2048 RDNA kernels
-        .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .vocab_size = 1024,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-    };
+    var bad_cfg = served_model.withServedSizes(.{ .pack_format = .rdna_gguf, .num_hidden_layers = 4, .vocab_size = 1024 });
+    bad_cfg.hidden_size = 4096; // invalid for fixed 2048 RDNA kernels
     try std.testing.expectError(
         error.InvalidLayerGeometry,
         RdnaExecutor.planLoadBytes(a, "/nonexistent-must-fail-on-validate", bad_cfg, null, 1024, 512, 1, null),
@@ -7138,20 +7107,7 @@ test "rdna_executor (#69): embStageBufElems >= MAX_DECODE_BATCH and stateArenaBy
     try std.testing.expectEqual(@as(usize, 8 * 2048), embStageBufElems(4, 2048));
     try std.testing.expectEqual(@as(usize, 512 * 2048), embStageBufElems(512, 2048));
 
-    const cfg: config.Config = .{
-        .pack_format = .rdna_gguf,
-        .hidden_size = 2048,
-        .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .vocab_size = 1024,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .full_attention_interval = 4,
-    };
+    const cfg = served_model.withServedSizes(.{ .pack_format = .rdna_gguf, .num_hidden_layers = 4, .vocab_size = 1024 });
     const mp = computeRdnaMemoryPlan(cfg, 4096, 512, 2);
     try std.testing.expectEqual(mp.per_slot_total_bytes * 2 + STATE_ZERO_ROW_BYTES, mp.stateArenaBytes(2));
     try std.testing.expectEqual(mp.per_slot_total_bytes * 2, mp.stateZeroRowOffset(2));

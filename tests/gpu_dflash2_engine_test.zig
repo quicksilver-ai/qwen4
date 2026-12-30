@@ -544,12 +544,7 @@ test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-
 
     // Pin scratch plan for decode_batch M=13 and M=64 with packed trunk:
     // rot_bf16 covers all M rows and legacy final_mixer unpacks_hc is enabled without a 485 MiB lm_head unpack slot.
-    var cfg = qwen4.config.Config{};
-    cfg.vocab_size = @intCast(N);
-    cfg.hidden_size = @intCast(K);
-    cfg.hc_count = 4;
-    cfg.hc_lowrank = 256;
-    cfg.num_hidden_layers = 40;
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = @intCast(N), .hidden_size = @intCast(K), .num_hidden_layers = 40 });
     for ([_]u32{ 13, 64 }) |rows| {
         var caps = fd.FastWeightCaps.all_fast;
         caps.packed_trunk = true;

@@ -996,8 +996,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
         const plain_scores = try arena.allocTensor(&.{ 1, 1, @intCast(NB_HIST + N_NEW) }, .float32);
         const plain_ids_all = try arena.allocTensor(&.{ @intCast(M), @intCast(TOPK_BLK) }, .int32);
 
-        var plain_cfg: qwen4.config.Config = .{};
-        plain_cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = RATIO };
+        const plain_cfg = qwen4.served_model.withServedSizes(.{ .qsa = .{ .compress_ratio = RATIO } });
         const sc_base = arena.offset;
 
         {

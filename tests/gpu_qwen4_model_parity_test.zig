@@ -751,6 +751,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
     const N_HEADS: u32 = (NGRAM_SZ - 1) * HPN; // 4
     const PLE_DIM: u32 = 128;
 
+    // Not the served sizes: a small model with an oracle on the host.
     const cfg: qwen4.config.Config = .{
         .model_type = "qwen4_moe",
         .pack_format = .hint8,
@@ -3131,26 +3132,15 @@ test "qwen4 Step 3 live GPU: dryRunVerifyScratch lockstep with full Qwen4-35B-A3
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .model_type = "qwen4_moe",
         .pack_format = .hint8,
         .vocab_size = 248320,
-        .hidden_size = 2048,
         .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .full_attention_interval = 4,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .has_ple = true,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
         .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
     const ctx_win: u32 = 4096;
     const chunk: u32 = 512;
     const bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytes(cfg, .hint8, ctx_win, chunk, 16, 32, 16, 128, 512, 2048, 4, true, 16);
@@ -5007,18 +4997,11 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
 
 test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/#2/#1/#4 reproducer)" {
     const alloc = std.testing.allocator;
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = 512,
-        .hidden_size = 2048,
         .num_hidden_layers = 4, // L0=GDN, L1=GDN, L2=GDN+PLE, L3=Full-Attn+QSA
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = 4096,
         .full_attention_interval = 4,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 2,
         .ple_conv_kernel = 4,
@@ -5030,22 +5013,12 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
             .split_parts = 1,
             .seed = 10007,
         },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-        .qsa = .{
-            .n_heads = 4,
-            .head_dim = 128,
-            .budget = 2048,
-            .compress_ratio = 4,
-        },
         .hint8 = .{
             .is_hint4l_experts = true,
             .block_size = 256,
             .hadamard = 256,
         },
-    };
+    });
     const ctx_win: u32 = 4096;
     const chunk: u32 = 4096;
 
@@ -7136,11 +7109,11 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
     const inter: i32 = 6144;
     const ring_cap: u32 = 384; // allows both `splits == 1` (`ctx_len=16`) and `splits >= 2` (`ctx_len=320`)!
 
-    const trunk_cfg: qwen4.config.Config = .{
+    const trunk_cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(vocab),
         .hidden_size = @intCast(h),
         .num_hidden_layers = 4,
-    };
+    });
 
     const embed_tok = try w_arena.allocTensor(&.{ vocab, h }, .bfloat16);
     fillBf16(embed_tok.hostSlice(u16).?, 0xDF01, 0.25);
@@ -7229,21 +7202,16 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
         }
     }.build;
 
-    const df2_cfg: qwen4.drafter_dflash2.DFlash2Config = .{
+    const df2_cfg = qwen4.drafter_dflash2.withServedSizes(.{
         .hidden_size = @intCast(h),
         .vocab_size = @intCast(vocab),
         .num_hidden_layers = 1,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
         .intermediate_size = @intCast(inter),
         .sliding_window = ring_cap,
         .block_size = 8,
         .mask_token_id = 777,
         .num_target_layers = 5,
-        .conv_kernel_size = 2,
-        .conv_group_size = 16,
-    };
+    });
 
     const ln_w = try w_arena.allocTensor(&.{h}, .bfloat16);
     fillBf16(ln_w.hostSlice(u16).?, 0xDF10, 1.0);
@@ -7876,18 +7844,11 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
     _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
 
     const vocab: usize = 512;
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(vocab),
-        .hidden_size = 2048,
         .num_hidden_layers = 2, // L0 = GDN + PLE, L1 = Full-Attn
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = 256,
         .full_attention_interval = 2,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 0,
         .ple_conv_kernel = 4,
@@ -7899,23 +7860,13 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
             .split_parts = 1,
             .seed = 10007,
         },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
-        .qsa = .{
-            .n_heads = 4,
-            .head_dim = 128,
-            .budget = 2048,
-            .compress_ratio = 4,
-        },
         .hint8 = .{
             .is_hint4l_experts = true,
             .block_size = 256,
             .hadamard = 256,
         },
-    };
+    });
     const ctx_win: u32 = 256;
 
     const Helpers = struct {
@@ -8640,11 +8591,11 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
     const r_pos: u32 = q_len - 1; // 7
     const ring_cap: u32 = 384;
 
-    const trunk_cfg: qwen4.config.Config = .{
+    const trunk_cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(vocab),
         .hidden_size = @intCast(h),
         .num_hidden_layers = 4,
-    };
+    });
 
     const embed_tok = try w_arena.allocTensor(&.{ vocab, h }, .bfloat16);
     fillBf16(embed_tok.hostSlice(u16).?, 0x5E01, 0.25);
@@ -8733,23 +8684,18 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
         }
     }.build;
 
-    const df2_cfg: qwen4.drafter_dflash2.DFlash2Config = .{
+    const df2_cfg = qwen4.drafter_dflash2.withServedSizes(.{
         .hidden_size = @intCast(h),
         .vocab_size = @intCast(vocab),
         .num_hidden_layers = 1,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
         .intermediate_size = @intCast(inter),
         .sliding_window = ring_cap,
         .block_size = q_len,
         .mask_token_id = 777,
         .num_target_layers = 5,
-        .conv_kernel_size = 2,
-        .conv_group_size = 16,
         .selector_rank = @intCast(rank),
         .selector_top_k = k_sel,
-    };
+    });
 
     const ln_w = try w_arena.allocTensor(&.{h}, .bfloat16);
     fillBf16(ln_w.hostSlice(u16).?, 0x5E10, 1.0);
@@ -9052,21 +8998,16 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs_ops.ops.q4G64Gemm(.mlx) vs q4_row_inv (dfl
         .final_mixer = undefined,
         .layers = &.{},
     };
-    const df2_cfg: qwen4.drafter_dflash2.DFlash2Config = .{
+    const df2_cfg = qwen4.drafter_dflash2.withServedSizes(.{
         .hidden_size = @intCast(H),
         .vocab_size = @intCast(VOCAB),
         .num_hidden_layers = NUM_LAYERS,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
         .intermediate_size = @intCast(INTER),
         .sliding_window = RING_CAP,
         .block_size = 8,
         .mask_token_id = 17,
         .num_target_layers = 5,
-        .conv_kernel_size = 2,
-        .conv_group_size = 16,
-    };
+    });
     const df2_w: qwen4.drafter_dflash2.DFlash2Weights = .{
         .allocator = alloc,
         .config = df2_cfg,
@@ -12866,17 +12807,7 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
-    const cfg: qwen4.config.Config = .{
-        .hidden_size = 2048,
-        .moe_intermediate_size = 512,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .num_hidden_layers = 40,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .vocab_size = 248320,
-    };
+    const cfg = qwen4.served_model.withServedSizes(.{ .num_hidden_layers = 40, .vocab_size = 248320 });
 
     // 1. Shared predicate boundary + Note 4c (`sh_gu` gated on `joined_shared_gu`).
     try std.testing.expect(!qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.hint8, 0, cfg));

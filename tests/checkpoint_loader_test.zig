@@ -64,7 +64,7 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
     try testing.expect(!idx.has_dflash2_tensors);
     try testing.expect(idx.get("model.visual.patch_embed.weight") == null);
 
-    // Validate HINT8-B256F projection
+    // Validate HINT8-B256F projection. Not a served config, here and below: the check reads only `affine`.
     var hint8_cfg: qwen4.config.Config = undefined;
     hint8_cfg.affine = .{ .enabled = false, .bits = 0, .group_size = 0 };
     try loader.validateLinearProjection(&idx, .hint8, hint8_cfg, "model.layers.0.self_attn.o_proj", 2048, 4096);

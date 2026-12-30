@@ -31,21 +31,6 @@ fn runtimeCompileCount(dev: qs.Device) u64 {
     return if (@hasDecl(qs.Device, "runtimeCompileCount")) dev.runtimeCompileCount() else 0;
 }
 
-/// The prewarm trusts the sizes that the open has checked, so a test must give it a model that the open accepts.
-fn servedConfig() config.Config {
-    const cfg: config.Config = .{
-        .hidden_size = 2048,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
-    };
-    std.debug.assert(qwen4.served_model.firstUnserved(&cfg) == null);
-    return cfg;
-}
-
 /// What an oQ4e pack with a full attention layer needs besides the kernels for its matrices.
 fn warmOq4eFullAttn(dev: qs.Device, cache: *qs.PipelineCache) !void {
     const unified = turbonax_qsa.qsa_unified;
@@ -168,7 +153,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         }
     }.make;
 
-    const cfg = servedConfig();
+    const cfg = qwen4.served_model.withServedSizes(.{});
     const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);
     const floor_s_bits: u32 = @bitCast(@as(f32, 1e-20));
     const moe_spec: turbonax_nax_int8.MoeUnifiedPrewarmSpec = .{
@@ -1058,7 +1043,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             .down = sdn_lin,
             .up = sdn_lin,
         };
-        const cfg = servedConfig();
+        const cfg = qwen4.served_model.withServedSizes(.{});
 
         var layers = [_]model_weights.LayerTensors{.{
             .hc_attn = h8Hc,
@@ -1216,7 +1201,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             .down = bf_lin,
             .up = bf_lin,
         };
-        const cfg = servedConfig();
+        const cfg = qwen4.served_model.withServedSizes(.{});
 
         var layers = [_]model_weights.LayerTensors{.{
             .hc_attn = oqHc,
@@ -1399,7 +1384,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             .up_jhs_q = hc_uq,
             .up_jhs_s = hc_us,
         };
-        const cfg = servedConfig();
+        const cfg = qwen4.served_model.withServedSizes(.{});
 
         var layers = [_]model_weights.LayerTensors{
             .{
@@ -1631,7 +1616,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
 
         const bf_lin: model_weights.LinearTensor = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
         const oqHc: model_weights.HcTensorBlock = .{ .hc_norm = dummyTensor(&.{2048}, .bfloat16), .down = bf_lin, .up = bf_lin };
-        const cfg = servedConfig();
+        const cfg = qwen4.served_model.withServedSizes(.{});
         var layers = [_]model_weights.LayerTensors{.{
             .hc_attn = oqHc,
             .hc_mlp = oqHc,
@@ -2577,27 +2562,15 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
         var prng = std.Random.DefaultPrng.init(if (is_hint4l) 0x82_5e7f_0002 else 0x82_5e7f_0001);
         const m: Hint8ServedBuilder = .{ .a = &w_arena, .r = prng.random() };
 
-        const cfg: config.Config = .{
+        const cfg = qwen4.served_model.withServedSizes(.{
             .vocab_size = SERVED_TEST_VOCAB,
-            .hidden_size = 2048,
             .num_hidden_layers = 4,
-            .num_attention_heads = 16,
-            .num_key_value_heads = 2,
-            .head_dim = 256,
             .max_position_embeddings = SERVED_TEST_CTX,
             .full_attention_interval = 4,
-            .rms_norm_eps = 1e-6,
-            .hc_count = 4,
-            .hc_lowrank = 256,
             .has_ple = false,
-            .num_experts = 256,
-            .num_experts_per_tok = 8,
-            .moe_intermediate_size = 512,
-            .shared_expert_intermediate_size = 512,
             .gdn_state_f32 = false,
-            .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
             .hint8 = .{ .is_hint4l_experts = is_hint4l, .block_size = 256, .hadamard = 256 },
-        };
+        });
 
         const embed = try m.bf16(&.{ SERVED_TEST_VOCAB, 2048 }, 0, 0.25);
         const lm_head = try m.h8(SERVED_TEST_VOCAB, 2048, 0.008);
@@ -2648,21 +2621,14 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
         };
 
         const df2 = qwen4.drafter_dflash2;
-        var df2_cfg: df2.DFlash2Config = .{
-            .hidden_size = 2048,
+        var df2_cfg = df2.withServedSizes(.{
             .vocab_size = SERVED_TEST_VOCAB,
             .num_hidden_layers = 1,
-            .num_attention_heads = 16,
-            .num_key_value_heads = 2,
-            .head_dim = 128,
-            .intermediate_size = 6144,
             .sliding_window = SERVED_TEST_DF2_WIN,
             .block_size = 8,
             .mask_token_id = 0,
             .num_target_layers = 2,
-            .conv_kernel_size = 2,
-            .conv_group_size = 16,
-        };
+        });
         df2_cfg.target_layer_ids = @splat(0);
         df2_cfg.target_layer_ids[0] = 0;
         df2_cfg.target_layer_ids[1] = 2;
@@ -3223,17 +3189,7 @@ test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializatio
     var rng = std.Random.DefaultPrng.init(0x208C_0001);
     const rand = rng.random();
 
-    const cfg: config.Config = .{
-        .vocab_size = 512,
-        .hidden_size = 2048,
-        .num_hidden_layers = 4,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
-        .hc_count = 4,
-        .hc_lowrank = 256,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-    };
+    const cfg = qwen4.served_model.withServedSizes(.{ .vocab_size = 512, .num_hidden_layers = 4 });
 
     const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
     for (norm_w.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(1.0 + rand.floatNorm(f32) * 0.05);
@@ -3402,7 +3358,7 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
     const bf_lin: model_weights.LinearTensor = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
     const oq_hc: model_weights.HcTensorBlock = .{ .hc_norm = dummyTensor(&.{2048}, .bfloat16), .down = bf_lin, .up = bf_lin };
 
-    const cfg = servedConfig();
+    const cfg = qwen4.served_model.withServedSizes(.{});
     var layers = [_]model_weights.LayerTensors{.{
         .hc_attn = oq_hc,
         .hc_mlp = oq_hc,

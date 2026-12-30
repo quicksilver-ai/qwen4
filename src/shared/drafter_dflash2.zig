@@ -726,6 +726,13 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
     }
 }
 
+/// For tests: `cfg` itself, whose defaults are the served sizes. Stops if open would refuse it.
+pub fn withServedSizes(cfg: DFlash2Config) DFlash2Config {
+    var refusal: model_weights.Refusal = .{};
+    validateGeometry(cfg, &refusal) catch std.debug.panic("a drafter config that open refuses: {s}", .{refusal.slice()});
+    return cfg;
+}
+
 /// The candidates per draft position that the draft and verify buffers have room for.
 const MAX_SELECTOR_TOP_K: u32 = 16;
 
@@ -2466,7 +2473,7 @@ test "drafter_dflash2: [review-fix] failed Q4 job frees arena exactly once (B1)"
 
 test "drafter_dflash2: planFromDir accepts trunk_layers and layer_shift instead of hardcoding 0 (#68 item 7d)" {
     const testing = std.testing;
-    const cfg: DFlash2Config = .{};
+    const cfg = withServedSizes(.{});
     try testing.expectError(error.InvalidDFlash2TargetLayers, cfg.validateTrunkLayers(0, 0));
     try cfg.validateTrunkLayers(40, 0);
 

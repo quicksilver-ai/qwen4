@@ -288,7 +288,7 @@ fn runMoeM1GenericOracleCheck() !void {
 
     // Synthetic dimensions (`E=128, topk=2, h=256, i_moe=256, sh_inter=256`) test branch wiring
     // and numerical parity of `encodeMoeM1`'s general path for `.bf16` experts (not
-    // served 35B production shapes).
+    // served 35B production shapes). So the config does not come from `withServedSizes`.
     const h: i32 = 256;
     const e_cnt: i32 = 128;
     const topk: i32 = 2;

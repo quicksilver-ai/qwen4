@@ -294,6 +294,7 @@ test "#45: an unreadable file is refused, not treated as missing" {
     if (geteuid() == 0) return error.SkipZigTest; // root reads everything
     var f = try Fixture.init();
     defer f.deinit();
+    // Not a served config: only the norm convention is read.
     const norm_cfg: qwen4.config.Config = .{ .norm_convention = .unknown };
 
     // Missing files are still "missing".
