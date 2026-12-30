@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Copyright 2026 Quicksilver AI
+# SPDX-License-Identifier: Apache-2.0
+#
+# End-to-end test of the engine options with a real qsrv and the release archive
+# (quicksilver#1656). scripts/test-package-qwen4.sh --native runs it before a release.
+# It needs no model and opens no GPU device.
+#   Q1: `qsrv recipe help --engine qwen4` lists every option that the library declares, with the
+#       value and the recipe that sets it.
+#   Q2: qsrv refuses a wrong option name, value or type before it reads the model folder.
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+  echo "usage: scripts/test-qsrv-options.sh <qsrv> <qwen4 archive.tar.gz>" >&2
+  exit 2
+fi
+if [ "$(uname -s)" != "Darwin" ]; then
+  echo "test-qsrv-options.sh requires macOS: it tests the Metal package" >&2
+  exit 2
+fi
+
+QSRV="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-qsrv-options.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+# A project with the package installed, as `qpk install` leaves it.
+PKG="$TMP/project/.quickpack/models/qwen4"
+LIB="$PKG/zig-out/lib/libqwen4.dylib"
+mkdir -p "$PKG" "$TMP/empty-model"
+tar -xzf "$2" -C "$PKG"
+
+cat > "$TMP/device.yaml" <<'EOF'
+device_id: apple-m5-ultra
+name: Apple M5 Ultra
+vendor: apple
+os: macos
+arch: arm64
+gpu_family: apple10
+vram_gb: 512
+unified_memory: true
+features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
+endpoints: [metal, cpu]
+EOF
+
+run_qsrv() {
+  (
+    cd "$TMP/project"
+    env -u QPK_DEVICE -u QSRV_RECIPE -u QSRV_MEMORY_BUDGET_MB \
+      QUICKDEVICE_FILE="$TMP/device.yaml" QUICKSILVER_ENDPOINT=metal \
+      "$QSRV" "$@"
+  ) > "$TMP/qsrv.log" 2>&1
+}
+
+fail() {
+  echo "FAIL $1" >&2
+  cat "$TMP/qsrv.log" >&2
+  exit 1
+}
+
+RECIPE="metal/apple10-m5-ultra-512"
+run_qsrv recipe help --engine qwen4 --recipe "$RECIPE" || fail "Q1 recipe help exited with an error"
+python3 - "$LIB" "$TMP/qsrv.log" "$RECIPE" <<'PY' || fail "Q1 recipe help output"
+import ctypes, json, re, sys
+
+lib_path, log_path, recipe = sys.argv[1:4]
+schema_fn = ctypes.CDLL(lib_path).qs_engine_options_schema_v1
+schema_fn.restype = ctypes.c_size_t
+schema_fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+size = schema_fn(None, 0)
+buf = ctypes.create_string_buffer(size)
+assert schema_fn(buf, size) == size
+options = json.loads(buf.raw)["options"]
+assert options, "the library declares no options"
+
+lines = open(log_path, encoding="utf-8").read().splitlines()
+source = {}
+for opt in options:
+    row = [l for l in lines if re.match(rf"\s+{re.escape(opt['name'])}\s+{opt['type']}\s", l)]
+    assert len(row) == 1, f"option {opt['name']}: expected one row, got {row}"
+    source[opt["name"]] = row[0]
+    assert any(opt["help"] in l for l in lines), f"option {opt['name']}: help text is missing"
+
+chunk = source.pop("prefill_chunk")
+assert re.search(rf"\s18432\s+from {re.escape(recipe)}$", chunk), f"wrong value or source: {chunk}"
+for row in source.values():
+    assert re.search(r"\sdefault$", row), f"expected the default: {row}"
+PY
+echo "PASS Q1 recipe help lists every declared option with its value and source"
+
+refuse() {
+  local options="$1" expected="$2"
+  if run_qsrv --engine qwen4 --model "$TMP/empty-model" --host 127.0.0.1 --port 0 --engine-options "$options"; then
+    fail "Q2 qsrv accepted $options"
+  fi
+  grep -Fq -- "$expected" "$TMP/qsrv.log" || fail "Q2 $options: expected '$expected'"
+  if grep -Fq "tokenizer" "$TMP/qsrv.log"; then
+    fail "Q2 $options: qsrv read the model folder first"
+  fi
+}
+refuse '{"prefil_chunk":1}' 'unknown engine option "prefil_chunk"; the engine accepts: route, prefill_chunk'
+refuse '{"prefill_chunk":-1}' 'engine option "prefill_chunk" must be an integer, at least 0, at most 4294967295, got -1'
+refuse '{"prefill_chunk":"512"}' 'engine option "prefill_chunk" must be an integer, at least 0, at most 4294967295, got "512"'
+refuse '{"route":"fast"}' 'engine option "route" must be one of: auto, hint8, oq4e, rdna_gguf, got "fast"'
+
+# The same command with a valid option gets past the check and stops at the empty model folder.
+if run_qsrv --engine qwen4 --model "$TMP/empty-model" --host 127.0.0.1 --port 0 --engine-options '{"prefill_chunk":1}'; then
+  fail "Q2 qsrv started without a model"
+fi
+grep -Fq "tokenizer" "$TMP/qsrv.log" || fail "Q2 a valid option did not reach the model folder"
+echo "PASS Q2 a wrong option is refused before the model folder is read"

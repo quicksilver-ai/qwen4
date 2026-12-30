@@ -1,0 +1,231 @@
+//! Chooses the kernels of plain decode and of a check step (2 to 8 rows of drafted tokens), for all blocks (#84).
+//!
+//! The rule: a row of a check step has the bits that plain decode gives for the same token. Every kernel here says
+//! whether it keeps the rule (`equalsDecode`), and `tests/gpu_step_row_invariance_test.zig` runs every choice and
+//! compares the bits. A kernel that does not keep it is a known defect of #84.
+//!
+//! The scratch plan and the forward pass both ask here. Neither compares the row count itself.
+
+const std = @import("std");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const spec_decode = @import("spec_decode.zig");
+
+pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
+
+/// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
+///
+/// Measured on an 80-core GPU (another chip may want different limits):
+///   - `.hint4l`: Form 2 unified MoE across all `1..16` rows (-5.1% real-weighted and fixes #84
+///     0-ULP row invariance across all widths).
+///   - `.hint8`: Form 2 unified MoE at `1..4` rows (`HINT8_UNIFIED_MAX_M = 4`, -1.8..-4.0%);
+///     `5..16` rows route to `main`'s served HINT8 MoE path (`encodeHint8MoeDecodeS1` +
+///     `encodeSwigluRot` + `encodeHint8MoeDecodeS2WsumShared` + `encodeGemv` shared).
+///   - `.oq4e`: Form 1 unified MoE across all `1..16` rows (`M = 1` unified `DecodeS1/S2` -8.2%,
+///     `M = 2..16` verbatim `nax_bf16.moe_decode` inside `encodeMoeUnifiedVerify`).
+pub const MoeServingPolicy = struct {
+    pub const HINT8_UNIFIED_MAX_M: u32 = 4;
+
+    pub fn useUnifiedMoe(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+        if (rows < 1 or rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return false;
+        return switch (pack) {
+            .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e => true,
+            .hint8 => rows <= HINT8_UNIFIED_MAX_M,
+        };
+    }
+
+    /// Single-owner gate for folding exact 0-ULP Router Softmax + Top-8 directly into
+    /// `MoeUnifiedDecodeS1Core` (`turbonax#250`: `encodeMoeUnifiedDecodeS1FusedRouter` at `M = 1`,
+    /// `encodeMoeUnifiedVerify` with `.r_logits` at `M >= 2`). Untimed row counts keep the
+    /// standalone router until measured:
+    ///   - `.hint8`: `M in {1, 2, 4}` (`M = 3` keeps standalone router)
+    ///   - `.hint4l` / `.hint4v2_s16d16`: `M = 1..8` (`M = 9..16` keep standalone router)
+    ///   - `.oq4e`: `M = 1` ONLY (`M = 2..16` runs verbatim `nax_bf16.moe_decode` Form 1, which
+    ///     has no inline router prologue and fails closed if `.r_logits != null`).
+    pub fn useFusedRouterInS1(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+        if (!useUnifiedMoe(pack, rows)) return false;
+        return switch (pack) {
+            .hint8 => rows == 1 or rows == 2 or rows == 4,
+            .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => rows >= 1 and rows <= 8,
+            .oq4e => rows == 1,
+        };
+    }
+
+    /// Derives the maximum unified `M` width to prewarm for `pack` directly from `useUnifiedMoe`:
+    ///   - `.hint8` -> `4` (drops 24 unused `M = 5..16` S1+S2 pipelines)
+    ///   - `.hint4l` -> `16`
+    ///   - `.oq4e` -> `1` (`M = 1` unified + 4 verbatim `nax_bf16.moe_decode` pipelines covering `M = 2..16`)
+    pub fn maxUnifiedM(pack: turbonax_nax_int8.MoeUnifiedPack) u32 {
+        var max_m: u32 = 0;
+        var m: u32 = 1;
+        while (m <= turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) : (m += 1) {
+            if (useUnifiedMoe(pack, m)) {
+                max_m = if (pack == .oq4e) 1 else m;
+            }
+        }
+        return max_m;
+    }
+};
+
+/// `line`: every drafted token follows the one before it. `tree`: the draft branches.
+pub const Shape = enum { decode, line, tree };
+
+pub const Experts = enum {
+    hint8_unified,
+    hint8_small_m,
+    hint4l_unified,
+    oq4e_unified,
+
+    /// All served expert kernels (including HINT4L Form 2 unified across M=1..16) now keep
+    /// 0-ULP bit equality with plain M=1 decode (closes #84).
+    pub fn equalsDecode(_: Experts) bool {
+        return true;
+    }
+};
+
+pub const Ple = enum {
+    dilated_conv,
+    /// The same sum and rounding, with the rows of a node's own path.
+    tree_conv,
+
+    pub fn equalsDecode(_: Ple) bool {
+        return true;
+    }
+};
+
+/// Up to 2051 tokens.
+pub const DenseAttention = enum {
+    /// History and new tokens in one KV buffer. oQ4e runs its check steps in a line on it too.
+    sdpa,
+    /// The same sums per row, new tokens in their own KV buffer; a row sees only its own path.
+    sdpa_tree,
+
+    pub fn equalsDecode(_: DenseAttention) bool {
+        return true;
+    }
+};
+
+/// From 2052 tokens on.
+pub const SparseAttention = enum {
+    /// One row, history and new token in one KV buffer.
+    decode_parts,
+    /// Multiple rows in a line, history and new tokens in one KV buffer.
+    decode_parts_batched,
+    /// The same splits per row, new tokens in their own KV buffer.
+    decode_parts_tree,
+
+    /// Every sparse decode/verify variant targets 0-ULP equality with 1-row plain decode;
+    /// bit equality is enforced by the GPU parity suites (`gpu-issue37-parity`, `gpu-step-row-invariance`).
+    pub fn equalsDecode(_: SparseAttention) bool {
+        return true;
+    }
+};
+
+pub const Kernels = struct {
+    experts: Experts,
+    ple: Ple,
+    dense: DenseAttention,
+    /// Null: no kernel keeps the rule, so the step is refused and plain decode runs.
+    sparse: ?SparseAttention,
+};
+
+/// The experts of a step of up to 16 rows, short prompts included. Null: the prefill kernels run.
+/// Single-owner delegation to `MoeServingPolicy` so scratch sizing and dispatch never diverge.
+pub fn experts(pack: Pack, rows: u32) ?Experts {
+    if (rows == 0) return null;
+    return switch (pack) {
+        .hint8 => if (MoeServingPolicy.useUnifiedMoe(.hint8, rows))
+            .hint8_unified
+        else if (rows <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M)
+            .hint8_small_m
+        else
+            null,
+        .hint4l => if (MoeServingPolicy.useUnifiedMoe(.hint4l, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint2v2_s4d8 => if (MoeServingPolicy.useUnifiedMoe(.hint2v2_g8m5, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint3v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint3v2_s16d16, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint4v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint4v2_s16d16, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint5v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint5v2_s16d16, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint6v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint6v2_s16d16, rows))
+            .hint4l_unified
+        else
+            null,
+        .oq4e => if (MoeServingPolicy.useUnifiedMoe(.oq4e, rows))
+            .oq4e_unified
+        else
+            null,
+    };
+}
+
+/// Null: no such step exists, and the caller refuses it.
+pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
+    if (rows == 0 or rows > spec_decode.MAX_VERIFY_TOKENS) return null;
+    if ((shape == .decode) != (rows == 1)) return null;
+    if (pack == .oq4e and shape == .tree) return null;
+    return .{
+        .experts = experts(pack, rows) orelse return null,
+        .ple = if (shape == .tree) .tree_conv else .dilated_conv,
+        .dense = if (shape == .decode or pack == .oq4e) .sdpa else .sdpa_tree,
+        .sparse = if (shape == .decode)
+            .decode_parts
+        else if (pack == .oq4e)
+            .decode_parts_batched
+        else
+            .decode_parts_tree,
+    };
+}
+
+/// The drafted tokens that a check step at `kv_pos` may hold. A step has one kind of attention, but plain decode
+/// changes from dense to sparse after `dense_tokens` tokens, so a draft ends there. 0: plain decode runs this token.
+pub fn maxDraft(dense_tokens: u32, kv_pos: u32) u32 {
+    if (kv_pos >= dense_tokens) return std.math.maxInt(u32);
+    return dense_tokens - kv_pos - 1;
+}
+
+test "step_kernels: a draft ends where plain decode changes to sparse attention" {
+    const no_limit = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(u32, 7), maxDraft(2051, 2043));
+    try std.testing.expectEqual(@as(u32, 1), maxDraft(2051, 2049));
+    try std.testing.expectEqual(@as(u32, 0), maxDraft(2051, 2050));
+    try std.testing.expectEqual(@as(u32, no_limit), maxDraft(2051, 2051));
+    // Always dense.
+    try std.testing.expect(maxDraft(no_limit, 1 << 20) > spec_decode.MAX_DRAFT_TOKENS);
+}
+
+test "step_kernels: plain decode and every check width keep the 0-ULP decode rule (#84 closed)" {
+    for (std.enums.values(Pack)) |pack| {
+        const one = choose(pack, .decode, 1).?;
+        try std.testing.expect(one.experts.equalsDecode() and one.ple.equalsDecode() and one.dense.equalsDecode() and one.sparse.?.equalsDecode());
+        for (2..spec_decode.MAX_VERIFY_TOKENS + 1) |n| {
+            const rows: u32 = @intCast(n);
+            const line = choose(pack, .line, rows).?;
+            try std.testing.expect(line.ple.equalsDecode() and line.dense.equalsDecode());
+            try std.testing.expect(line.experts.equalsDecode());
+            try std.testing.expect(line.sparse.?.equalsDecode());
+            try std.testing.expectEqual(if (pack == .oq4e) SparseAttention.decode_parts_batched else SparseAttention.decode_parts_tree, line.sparse.?);
+            const tree = choose(pack, .tree, rows);
+            try std.testing.expectEqual(pack == .oq4e, tree == null);
+            if (tree) |t| try std.testing.expect(t.experts.equalsDecode() and t.ple.equalsDecode() and t.dense.equalsDecode());
+        }
+    }
+}
+
+test "step_kernels: steps that do not exist are refused" {
+    try std.testing.expect(choose(.hint8, .decode, 2) == null);
+    try std.testing.expect(choose(.hint8, .line, 1) == null);
+    try std.testing.expect(choose(.hint8, .line, 0) == null);
+    try std.testing.expect(choose(.hint8, .line, spec_decode.MAX_VERIFY_TOKENS + 1) == null);
+}

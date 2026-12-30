@@ -251,19 +251,31 @@ pub fn materializeHostF32(
 
 // ── Single-Owner `BufferPlan` (replaces 3x duplicated scratch sizing/alloc) ──
 
+/// Maximum number of logical scratch phases supported by `BufferPlan`:
+///   - `phase == 0`: persistent across the entire step (never overlaid)
+///   - `phase == 1..MAX_PHASES-1`: mutually exclusive transient workspaces that
+///     all start at the same post-persistent arena mark (`exactBytes = persistent + max(phase_1..N)`).
+pub const MAX_PHASES: usize = 8;
+
 pub const BufferSpec = struct {
     name: []const u8,
     shape: [MAX_DIMS]i32 = @splat(0),
     ndim: u8 = 0,
     dtype: qs.DType = .bfloat16,
     enabled: bool = true,
+    phase: u8 = 0,
 
     pub fn init(name: []const u8, dims: []const i32, dtype: qs.DType, enabled: bool) BufferSpec {
+        return initInPhase(name, dims, dtype, enabled, 0);
+    }
+
+    pub fn initInPhase(name: []const u8, dims: []const i32, dtype: qs.DType, enabled: bool, phase: u8) BufferSpec {
         var s: BufferSpec = .{
             .name = name,
             .ndim = @intCast(dims.len),
             .dtype = dtype,
             .enabled = enabled,
+            .phase = phase,
         };
         for (dims, 0..) |d, i| s.shape[i] = d;
         return s;
@@ -281,37 +293,55 @@ pub const BufferSpec = struct {
     }
 };
 
-fn alignUp(v: u64, alignment: u64) u64 {
-    return (v + alignment - 1) & ~(alignment - 1);
-}
-
 /// Single-owner GPU buffer slab planner built from `BufferSpec` entries.
 /// One descriptor list drives byte budgeting (`exactBytes`), startup dry-run checks
 /// (`dryRunVerify`), and per-step allocation (`allocAll`) so sizing can never drift.
+/// Supports phase-overlaid transient workspaces (`phase >= 1`) that share backing memory
+/// after the persistent (`phase == 0`) slab via `qs.Arena.mark()` / `restore()`.
 pub fn BufferPlan(comptime max_slots: usize) type {
     return struct {
         slots: [max_slots]BufferSpec = undefined,
         len: usize = 0,
 
         pub fn add(self: *@This(), name: []const u8, dims: []const i32, dtype: qs.DType, enabled: bool) Error!usize {
-            if (self.len >= max_slots) return error.BufferPlanOverflow;
+            return self.addInPhase(name, dims, dtype, enabled, 0);
+        }
+
+        pub fn addInPhase(self: *@This(), name: []const u8, dims: []const i32, dtype: qs.DType, enabled: bool, phase: u8) Error!usize {
+            if (self.len >= max_slots or phase >= MAX_PHASES) return error.BufferPlanOverflow;
             const idx = self.len;
-            self.slots[idx] = BufferSpec.init(name, dims, dtype, enabled);
+            self.slots[idx] = BufferSpec.initInPhase(name, dims, dtype, enabled, phase);
             self.len += 1;
             return idx;
         }
 
-        /// Conservative total bytes with `slot_align` per enabled slot (use 4096 to match page-aligned worst case).
-        pub fn exactBytes(self: *const @This(), slot_align: u64) u64 {
-            var total: u64 = 0;
+        /// The end of the enabled slots of `phase`, if they are placed from `base`. The offsets are those of `qs.Arena`.
+        fn phaseEnd(self: *const @This(), base: qs.quickplan.Layout, phase: usize) qs.quickplan.Layout {
+            var layout = base;
             for (self.slots[0..self.len]) |s| {
-                if (!s.enabled) continue;
-                total += alignUp(s.elemBytes(), slot_align);
+                if (!s.enabled or s.phase != phase) continue;
+                // A plan that does not fit in 64 bits is larger than every arena and every budget.
+                _ = layout.place(s.elemBytes()) orelse return .{ .end = std.math.maxInt(u64) };
             }
-            return total;
+            return layout;
+        }
+
+        /// The end of the persistent slots (phase 0).
+        pub fn persistentBytes(self: *const @This()) u64 {
+            return self.phaseEnd(.{}, 0).end;
+        }
+
+        /// The bytes that `allocAll` takes: the persistent slots, and the largest phase after them.
+        pub fn exactBytes(self: *const @This()) u64 {
+            const base = self.phaseEnd(.{}, 0);
+            var end = base.end;
+            for (1..MAX_PHASES) |phase| end = @max(end, self.phaseEnd(base, phase).end);
+            return end;
         }
 
         /// Allocates every enabled slot in `arena` into `out_slots[0..self.len]`.
+        /// Phase-0 slots are allocated first; each transient phase `p >= 1` rewinds to the
+        /// post-phase-0 mark so mutually exclusive phases share memory with zero intra-phase aliasing.
         pub fn allocAll(self: *const @This(), arena: *qs.Arena, out_slots: []?qs.Tensor) Error!u64 {
             if (out_slots.len < self.len) return error.BufferPlanOverflow;
             for (self.slots[0..self.len], 0..) |s, i| {
@@ -319,24 +349,53 @@ pub fn BufferPlan(comptime max_slots: usize) type {
                     out_slots[i] = null;
                     continue;
                 }
-                out_slots[i] = try arena.allocTensor(s.dimsSlice(), s.dtype);
+                if (s.phase == 0) {
+                    out_slots[i] = try arena.allocTensor(s.dimsSlice(), s.dtype);
+                } else {
+                    out_slots[i] = null;
+                }
             }
-            return arena.offset;
+            const phase_base = arena.mark();
+            var peak_end: usize = arena.offset;
+            for (1..MAX_PHASES) |p_usize| {
+                const p: u8 = @intCast(p_usize);
+                try arena.restore(phase_base);
+                for (self.slots[0..self.len], 0..) |s, i| {
+                    if (!s.enabled or s.phase != p) continue;
+                    out_slots[i] = try arena.allocTensor(s.dimsSlice(), s.dtype);
+                }
+                if (arena.offset > peak_end) peak_end = arena.offset;
+            }
+            arena.offset = peak_end;
+            if (peak_end > arena.high_water) arena.high_water = peak_end;
+            return peak_end;
         }
 
-        /// Resets `arena`, dry-run allocates all enabled slots, verifies `used <= exactBytes(4096)`,
-        /// and resets `arena` cleanly.
+        /// Resets `arena`, dry-run allocates all enabled slots across persistent + all transient
+        /// phases, verifies `peak == exactBytes()`, and resets `arena` cleanly.
         pub fn dryRunVerify(self: *const @This(), arena: *qs.Arena) Error!u64 {
             try arena.reset();
-            const budget = self.exactBytes(4096);
+            const budget = self.exactBytes();
             if (budget > arena.capacity()) return error.ArenaOutOfMemory;
             for (self.slots[0..self.len]) |s| {
-                if (!s.enabled) continue;
+                if (!s.enabled or s.phase != 0) continue;
                 _ = try arena.allocTensor(s.dimsSlice(), s.dtype);
             }
-            const used = arena.offset;
+            const phase_base = arena.mark();
+            var peak_end: usize = arena.offset;
+            for (1..MAX_PHASES) |p_usize| {
+                const p: u8 = @intCast(p_usize);
+                try arena.restore(phase_base);
+                for (self.slots[0..self.len]) |s| {
+                    if (!s.enabled or s.phase != p) continue;
+                    _ = try arena.allocTensor(s.dimsSlice(), s.dtype);
+                }
+                if (arena.offset > peak_end) peak_end = arena.offset;
+            }
+            // The arena was empty, so the plan and the arena must end at the same byte.
+            if (peak_end != budget) return error.ArenaOutOfMemory;
             try arena.reset();
-            return used;
+            return peak_end;
         }
     };
 }
@@ -390,16 +449,30 @@ test "quickweights: WeightSpec materializes 2D transpose, 3D MoE scale transpose
     try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.5, 0.125, 1.0 }, &dn_dst);
 }
 
-test "quickweights: BufferPlan computes exactBytes deterministically with optional slots" {
+test "quickweights: BufferPlan computes exactBytes deterministically with optional and phase-overlaid slots" {
     var plan: BufferPlan(16) = .{};
     const i_ha = try plan.add("h_a", &.{ 64, 4, 2048 }, .bfloat16, true);
-    const i_wy = try plan.add("gdn_wy_w", &.{ 1, 32, 1, 64, 128 }, .bfloat16, true);
-    const i_off = try plan.add("disabled_slot", &.{ 1, 16, 64, 256 }, .int8, false);
+    const i_wy = try plan.addInPhase("gdn_wy_w", &.{ 1, 32, 1, 64, 128 }, .bfloat16, true, 1);
+    const i_attn = try plan.addInPhase("attn_big", &.{ 1, 64, 1, 64, 128 }, .bfloat16, true, 2);
+    const i_moe = try plan.addInPhase("moe_mid", &.{ 1, 16, 1, 64, 128 }, .bfloat16, true, 3);
+    const i_off = try plan.addInPhase("disabled_slot", &.{ 1, 16, 64, 256 }, .int8, false, 1);
     try std.testing.expectEqual(@as(usize, 0), i_ha);
     try std.testing.expectEqual(@as(usize, 1), i_wy);
-    try std.testing.expectEqual(@as(usize, 2), i_off);
+    try std.testing.expectEqual(@as(usize, 2), i_attn);
+    try std.testing.expectEqual(@as(usize, 3), i_moe);
+    try std.testing.expectEqual(@as(usize, 4), i_off);
 
-    const expected: u64 = alignUp(64 * 4 * 2048 * 2, 4096) + alignUp(32 * 64 * 128 * 2, 4096);
-    try std.testing.expectEqual(expected, plan.exactBytes(4096));
+    const p0: u64 = 64 * 4 * 2048 * 2;
+    const p2: u64 = 64 * 64 * 128 * 2; // the largest phase
+    try std.testing.expectEqual(p0, plan.persistentBytes());
+    try std.testing.expectEqual(p0 + p2, plan.exactBytes());
     try std.testing.expectEqual(@as(u64, 0), plan.slots[i_off].elemBytes());
+
+    // A slot of 3 bytes takes the smallest slot, and the next one starts at the arena's alignment.
+    _ = try plan.addInPhase("odd", &.{3}, .int8, true, 2);
+    _ = try plan.addInPhase("last", &.{5}, .int8, true, 2);
+    var layout: qs.quickplan.Layout = .{ .end = p0 + p2 };
+    _ = layout.place(3).?;
+    _ = layout.place(5).?;
+    try std.testing.expectEqual(layout.end, plan.exactBytes());
 }

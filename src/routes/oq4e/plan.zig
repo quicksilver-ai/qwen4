@@ -2,7 +2,8 @@
 //! `routes/oq4e` — Standard BF16 non-INT8 MLX affine (`q4_g64`/`q8_g64`/BF16) execution route
 //! for `quicksilver-ai/qwen4`, based on `mlx-serve` `qwen4_exp` (e.g. `Qwen4-35B-A3B-oQ4e-mtp`).
 //!
-//! Zero MLX, zero INT8 quantization, zero FWHT-256: binds 100% composable KGDAG graphs from
+//! Zero MLX, zero FWHT-256. INT8 only in sparse attention: prompt steps once the context passes 2,051
+//! tokens, and the block scores of plain decode past 262,144. Binds 100% composable KGDAG graphs from
 //! `davidtai/turbonax` (`nax_bf16` dense/narrow/MoE + `Q4G64RowInvariantGemvCore` + exact
 //! `sigtab[65536]` BF16 gates/SwiGLU, `attn` BF16 NAX/Lane/QSA, `qwen4` shared/bf16) and
 //! `groups/qwen4_model` (`PleGatherCore`, `Dflash2DynConvCore`).
@@ -29,41 +30,36 @@ pub const QWEN4_MODEL_GRAPHS = [_][]const u8{
 /// Validates that `cfg` is a legal BF16 affine (`oQ4e`/`oQ8e`/BF16) Qwen4 pack and produces
 /// its route summary. Refuses HINT8/HINT4L packs (`error.RoutePackMismatch`), unsupported
 /// bit-widths (only 2, 4, 8 for affine), and unsupported group sizes (only 64).
-pub fn validateAndSummarize(
-    cfg: config.Config,
-    context_window: u32,
-    memory_budget_bytes: u64,
-) types.ValidationError!types.RouteManifestSummary {
+pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
     if (cfg.pack_format != .oq4e or cfg.hint8.enabled) {
         return error.RoutePackMismatch;
     }
     if (cfg.affine.enabled) {
-        if (cfg.affine.bits != 4 and cfg.affine.bits != 8 and cfg.affine.bits != 2) {
+        if (cfg.affine.bits != 4 and cfg.affine.bits != 6 and cfg.affine.bits != 8 and cfg.affine.bits != 2) {
             return error.UnsupportedQuantBits;
         }
-        if (cfg.affine.group_size != 64) {
+        if (cfg.affine.group_size != 32 and cfg.affine.group_size != 64 and cfg.affine.group_size != 128) {
             return error.UnsupportedGroupSize;
         }
-        if (cfg.hidden_size == 0 or (cfg.hidden_size % 64) != 0) {
+        if (cfg.hidden_size == 0 or (cfg.hidden_size % cfg.affine.group_size) != 0) {
             return error.InvalidLayerGeometry;
         }
     } else {
         if (cfg.hidden_size == 0) return error.InvalidLayerGeometry;
     }
-    const slot_budget = try types.checkMemoryBudget(cfg, context_window, memory_budget_bytes);
+    const counts = try types.checkLayerCounts(cfg);
     return .{
         .active_route = .oq4e,
         .pack_format = cfg.pack_format,
         .num_layers = cfg.num_hidden_layers,
-        .full_attn_layers = slot_budget.full_attn_layers,
-        .gdn_layers = slot_budget.gdn_layers,
+        .full_attn_layers = counts.full_attn_layers,
+        .gdn_layers = counts.gdn_layers,
         .uses_int8_activations = false,
         .uses_fwht256 = false,
         .uses_sigtab_bf16_gates = true,
         .uses_q4_row_invariant = cfg.affine.enabled and cfg.affine.bits == 4,
         .turbonax_groups = &TURBONAX_GROUPS,
         .qwen4_model_graphs = &QWEN4_MODEL_GRAPHS,
-        .slot_budget = slot_budget,
     };
 }
 

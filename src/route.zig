@@ -14,16 +14,134 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const ple_storage = @import("shared/ple_storage.zig");
+pub const options_schema = @import("quickengine_abi").options_schema;
+
+fn enumChoiceNames(comptime E: type) []const []const u8 {
+    const field_names = @typeInfo(E).@"enum".field_names;
+    comptime var names: [field_names.len][]const u8 = undefined;
+    inline for (field_names, 0..) |name, i| {
+        names[i] = name;
+    }
+    const final = names;
+    return &final;
+}
+
+/// Single source of truth for every open-time engine option accepted by `qwen4`
+/// (`serve.engine_options` / `--engine-options`, #58 / quicksilver#1656).
+/// Exported via `qs_engine_options_schema_v1` and enforced by `parseOptionsJsonWithDiag`.
+pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
+    .{
+        .name = "route",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(RequestedRoute.auto)}),
+        .choices = enumChoiceNames(RequestedRoute),
+        .help = "Execution route (auto detects from the model pack).",
+    },
+    .{
+        .name = "prefill_chunk",
+        .kind = .integer,
+        .default_json = "0",
+        .min_int = 0,
+        .max_int = std.math.maxInt(u32),
+        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). 0 (default) takes the largest of {d} to {d} supported by the active backend that leaves 1 GiB of the memory budget free (or the device's limit without a budget; {d} if no limit is known); AMD: {d}.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], PREFILL_CHUNK_WITHOUT_LIMIT, DEFAULT_PREFILL_CHUNK }),
+    },
+    .{
+        .name = "prefill_router",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DEFAULT_PREFILL_ROUTER)}),
+        .choices = enumChoiceNames(PrefillRouter),
+        .applies_to = &.{"hint8"},
+        .help = "Expert selection scores while reading the prompt. int8 is faster with several requests; bf16 is closer to the unquantized model.",
+    },
+    .{
+        .name = "ple_mode",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleModeOption.auto)}),
+        .choices = enumChoiceNames(ple_storage.PleModeOption),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is resident if the model with the table fits the memory budget (or the device's limit without a budget), otherwise cached.",
+    },
+    .{
+        .name = "ple_cache_mb",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{ple_storage.DEFAULT_PLE_CACHE_MB}),
+        .min_int = 0,
+        .max_int = std.math.maxInt(u32),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Most memory in MiB for per-layer embedding rows kept with ple_mode cached (0 keeps none).",
+    },
+    .{
+        .name = "draft_model",
+        .kind = .path,
+        .default_json = "\"\"",
+        .applies_to = &.{ "hint8", "rdna_gguf" },
+        .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
+    },
+    .{
+        .name = "drafter_window",
+        .kind = .integer,
+        .default_json = "0",
+        .min_int = 0,
+        .max_int = std.math.maxInt(u32),
+        .help = "Cap on the drafter's KV/attention window in tokens (0 uses the drafter's configured window; larger values cap at that window).",
+    },
+    .{
+        .name = "prompt_reuse",
+        .kind = .boolean,
+        .default_json = "true",
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Keep the last conversation, so that its next turn reads only the new text. The first answer is the same as with false; a later one can differ slightly, by rounding.",
+    },
+    .{
+        .name = "prefill_precision",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(PrefillPrecision.auto)}),
+        .choices = enumChoiceNames(PrefillPrecision),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Asserts the pack's wired prefill compute precision (checked fail-closed alias of auto; never switches a pack to unsupported kernels).",
+    },
+    .{
+        .name = "kv_cache",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(KvCachePrecision.auto)}),
+        .choices = &.{ "auto", "bf16" },
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Asserts the pack's wired full-attention KV cache storage format (checked fail-closed alias of auto; only bf16 is wired, never switches to unsupported kernels).",
+    },
+    .{
+        .name = "decode_precision",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DecodePrecision.auto)}),
+        .choices = enumChoiceNames(DecodePrecision),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Asserts the pack's wired decode/attention precision path (checked fail-closed alias of auto; never switches a pack to unsupported kernels).",
+    },
+    .{
+        .name = "prompt_logits_dump",
+        .kind = .path,
+        .default_json = "\"\"",
+        .help = "Diagnostic output path for MSLGT001 prompt-logits dump (empty disables).",
+    },
+    .{
+        .name = "copy_trace",
+        .kind = .boolean,
+        .default_json = "false",
+        .help = "Diagnostic: print one numeric trace line per prompt-copy round (false disables).",
+    },
+};
 
 pub const RequestedRoute = enum {
     auto,
     hint8,
     oq4e,
+    rdna_gguf,
 
     pub fn parse(s: []const u8) ?RequestedRoute {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "hint8")) return .hint8;
         if (std.mem.eql(u8, s, "oq4e")) return .oq4e;
+        if (std.mem.eql(u8, s, "rdna_gguf")) return .rdna_gguf;
         return null;
     }
 
@@ -32,35 +150,229 @@ pub const RequestedRoute = enum {
             .auto => "auto",
             .hint8 => "hint8",
             .oq4e => "oq4e",
+            .rdna_gguf => "rdna_gguf",
         };
     }
+};
+
+/// Normalized hardware backend kind owned by `gpu_device.probeBackendKind()`.
+/// The device that is opened decides this value, never a compile flag or OS tag.
+pub const BackendKind = enum {
+    metal,
+    cuda,
+    rdna,
+    cpu,
+
+    pub fn name(self: BackendKind) []const u8 {
+        return switch (self) {
+            .metal => "metal",
+            .cuda => "cuda",
+            .rdna => "rdna",
+            .cpu => "cpu",
+        };
+    }
+};
+
+/// Single-owner per-route serving settings derived from `ActiveRoute` (not from pack variants).
+pub const RouteSettings = struct {
+    /// Maximum concurrent requests served by this route through `engine_entry`.
+    max_concurrent: u32,
+    /// Full-attention KV cache storage format used by this route.
+    kv_cache: KvCachePrecision,
+    /// GDN recurrent state precision (`true` = F32, `false` = BF16).
+    gdn_state_f32: bool,
 };
 
 pub const ActiveRoute = enum {
     hint8,
     oq4e,
+    rdna_gguf,
 
     pub fn name(self: ActiveRoute) []const u8 {
         return switch (self) {
             .hint8 => "hint8",
             .oq4e => "oq4e",
+            .rdna_gguf => "rdna_gguf",
         };
+    }
+
+    /// Single owner of per-route serving settings (concurrency ceiling, KV format, GDN state dtype).
+    pub fn settings(self: ActiveRoute) RouteSettings {
+        return switch (self) {
+            .hint8 => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = false },
+            .oq4e => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+            .rdna_gguf => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+        };
+    }
+
+    pub fn maxConcurrent(self: ActiveRoute) u32 {
+        return self.settings().max_concurrent;
     }
 };
 
 pub const PackFormat = enum {
     hint8,
     oq4e,
+    rdna_gguf,
     unknown,
 };
 
+/// The smallest prefill chunk size and safe floor when no auto-chunk planner overrides `0`.
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
+
+/// The sizes that auto-chunking (`prefill_chunk = 0`, default) tries, smallest first. A large chunk
+/// reads a long prompt faster, but needs more scratch memory (`selectAutoPrefillChunk`,
+/// `MetalExecutor.OpenPlan.growChunk`).
+pub const PREFILL_CHUNKS = [_]u32{ DEFAULT_PREFILL_CHUNK, 2048, 4096, 8192, 18432 };
+
+/// A chunk above the smallest one must leave this much of the memory limit free, because a running
+/// server takes more memory than its load plan says.
+pub const PREFILL_CHUNK_RESERVE_BYTES: u64 = 1 << 30;
+
+/// The largest chunk that a load plan picks if no memory limit is known.
+pub const PREFILL_CHUNK_WITHOUT_LIMIT: u32 = 2048;
+
+pub const PrefillRouter = enum {
+    bf16,
+    int8,
+
+    pub fn parse(s: []const u8) ?PrefillRouter {
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "int8")) return .int8;
+        return null;
+    }
+
+    pub fn name(self: PrefillRouter) []const u8 {
+        return switch (self) {
+            .bf16 => "bf16",
+            .int8 => "int8",
+        };
+    }
+};
+
+pub const DEFAULT_PREFILL_ROUTER: PrefillRouter = .bf16;
+
+/// Orthogonal prefill compute/activation precision switch (`serve.engine_options.prefill_precision`).
+pub const PrefillPrecision = enum {
+    auto,
+    bf16,
+    int8,
+
+    pub fn parse(s: []const u8) ?PrefillPrecision {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "int8")) return .int8;
+        return null;
+    }
+
+    pub fn name(self: PrefillPrecision) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .bf16 => "bf16",
+            .int8 => "int8",
+        };
+    }
+};
+
+/// Orthogonal full-attention KV cache storage format switch (`serve.engine_options.kv_cache`).
+pub const KvCachePrecision = enum {
+    auto,
+    bf16,
+    q8_5,
+
+    pub fn parse(s: []const u8) ?KvCachePrecision {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "q8_5")) return .q8_5;
+        return null;
+    }
+
+    pub fn name(self: KvCachePrecision) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .bf16 => "bf16",
+            .q8_5 => "q8_5",
+        };
+    }
+};
+
+/// Orthogonal decode/attention precision path switch (`serve.engine_options.decode_precision`).
+pub const DecodePrecision = enum {
+    auto,
+    bf16,
+    int8,
+
+    pub fn parse(s: []const u8) ?DecodePrecision {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "int8")) return .int8;
+        return null;
+    }
+
+    pub fn name(self: DecodePrecision) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .bf16 => "bf16",
+            .int8 => "int8",
+        };
+    }
+};
+
+/// Usable Apple Silicon SLC ceiling for DET5 atomic scatter (`coop_y2_acc = M * H * 4B`).
+/// Diagnostic helpers only — NEVER silently clamp a recipe's `prefill_chunk` (e.g. M5 Ultra
+/// `prefill_chunk: 18432` runs 16K prompts in a single chunk with 1x weight reads).
+pub const DET5_SLC_BUDGET_BYTES: u64 = 80 * 1024 * 1024;
+
+pub fn det5CoopY2AccBytes(tokens: u32, hidden_size: u32) u64 {
+    return @as(u64, tokens) * @as(u64, hidden_size) * @sizeOf(i32);
+}
+
+pub fn det5CoopY2AccOverflowsSlc(tokens: u32, hidden_size: u32) bool {
+    return det5CoopY2AccBytes(tokens, hidden_size) > DET5_SLC_BUDGET_BYTES;
+}
 
 pub const EngineOptions = struct {
     route: RequestedRoute = .auto,
     /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
-    /// When `null`, the engine uses `DEFAULT_PREFILL_CHUNK` (`512`).
+    /// `null` (default, or explicit `0`) enables auto-chunking across the active backend's load plan.
     prefill_chunk: ?u32 = null,
+    /// Where the PLE table lives; `planOpen` resolves `auto`.
+    ple_mode: ple_storage.PleModeOption = .auto,
+    /// Optional in-process PLE hot-row cache ceiling in MiB (`0` disables the cache; default `256` MiB in `cached` mode).
+    ple_cache_mb: ?u32 = null,
+    /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
+    /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
+    prefill_router: ?PrefillRouter = null,
+    /// Orthogonal precision switches (`auto` preserves each pack's canonical default; explicit
+    /// non-`auto` values are validated fail-closed by `DecoderProfile.validatePrecisionOptions`).
+    prefill_precision: PrefillPrecision = .auto,
+    kv_cache: KvCachePrecision = .auto,
+    decode_precision: DecodePrecision = .auto,
+    /// Optional DFlash2 draft model directory from `serve.engine_options.draft_model` / `--engine-options`.
+    /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
+    /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
+    draft_model: ?[]u8 = null,
+    /// Optional cap on the drafter's KV/attention window in tokens (`0` or `null` uses the
+    /// drafter's configured window; larger values cap at that window via `resolveDrafterWindow`).
+    drafter_window: ?u32 = null,
+    /// Keep the last conversation for its next turn (#80). False also gives its memory back.
+    prompt_reuse: bool = true,
+    /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
+    /// Owned by `allocator` when non-null; release with `deinit`.
+    prompt_logits_dump: ?[]u8 = null,
+    /// Diagnostic: print one numeric-only trace line per prompt-copy round (off by default).
+    copy_trace: bool = false,
+
+    pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
+        if (self.draft_model) |dm| allocator.free(dm);
+        self.draft_model = null;
+        if (self.prompt_logits_dump) |dp| allocator.free(dp);
+        self.prompt_logits_dump = null;
+    }
+
+    pub fn effectivePrefillRouter(self: EngineOptions) PrefillRouter {
+        return self.prefill_router orelse DEFAULT_PREFILL_ROUTER;
+    }
 };
 
 pub const ParseError = error{
@@ -68,35 +380,175 @@ pub const ParseError = error{
     UnknownOptionKey,
     InvalidRouteValue,
     InvalidPrefillChunkValue,
+    InvalidPleModeValue,
+    InvalidPleCacheMbValue,
+    InvalidDraftModelValue,
+    InvalidDrafterWindowValue,
+    InvalidPromptLogitsDumpValue,
+    InvalidCopyTraceValue,
+    InvalidPrefillRouterValue,
+    InvalidPromptReuseValue,
+    InvalidPrefillPrecisionValue,
+    InvalidKvCacheValue,
+    InvalidDecodePrecisionValue,
     OutOfMemory,
 };
+
+/// Formats the `router=...` field for the engine startup line so operators always see the
+/// actual router precision used, including when `prefill_router=int8` is passed on a route
+/// that always uses BF16 router scores.
+pub fn formatRouterStartup(active: ActiveRoute, requested: ?PrefillRouter, buf: []u8) []const u8 {
+    return switch (active) {
+        .hint8 => (requested orelse DEFAULT_PREFILL_ROUTER).name(),
+        .oq4e, .rdna_gguf => if (requested == .int8)
+            std.fmt.bufPrint(buf, "bf16 (prefill_router=int8 does not apply to {s})", .{active.name()}) catch "bf16"
+        else
+            "bf16",
+    };
+}
 
 pub const ResolveError = error{
     RoutePackMismatch,
     UnsupportedPackFormat,
+    UnsupportedBackend,
 };
 
 /// Resolves the effective prefill chunk size from an optional requested chunk and `context_window`.
-/// Unset uses `DEFAULT_PREFILL_CHUNK` (`512`). A chunk larger than `context_window` is clamped
-/// to `context_window` (never refused as an error).
+/// `null` (auto) starts at `DEFAULT_PREFILL_CHUNK` (`512`) so a backend load plan (`growChunk` /
+/// `selectAutoPrefillChunk`) can grow it up to the largest size that fits available memory. A chunk
+/// larger than `context_window` is clamped to `context_window` (never refused as an error).
 pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     const raw = requested orelse DEFAULT_PREFILL_CHUNK;
     const ctx = @max(context_window, 1);
     return @min(raw, ctx);
 }
 
-/// Parses `Open.options_json` strictly (fail-closed on malformed JSON, non-object JSON,
-/// unknown keys, invalid `"route"` values, or non-positive/non-integer `"prefill_chunk"`).
-/// When `bad_key_out` is provided, writes the offending key name into it on key/value errors.
-pub fn parseOptionsJsonDetailed(
+/// Platform-agnostic auto prefill chunk selector shared across all backends (`prefill_chunk = 0`).
+/// Starts at `initial_chunk` and climbs `candidates` (ascending) while each size is served by the
+/// pack (`<= largest_served_chunk`) and fits within `limit_bytes` with `PREFILL_CHUNK_RESERVE_BYTES`
+/// to spare (or up to `PREFILL_CHUNK_WITHOUT_LIMIT` when `limit_bytes == 0`).
+pub fn selectAutoPrefillChunk(
+    candidates: []const u32,
+    initial_chunk: u32,
+    context_window: u32,
+    largest_served_chunk: u32,
+    limit_bytes: u64,
+    ctx: anytype,
+    comptime loadBytesForChunk: anytype,
+) !u32 {
+    var chosen: u32 = initial_chunk;
+    for (candidates) |size| {
+        if (limit_bytes == 0 and size > PREFILL_CHUNK_WITHOUT_LIMIT) break;
+        const chunk = resolvePrefillChunk(size, context_window);
+        if (chunk <= chosen) continue;
+        if (chunk > largest_served_chunk) break;
+        const load_bytes = try loadBytesForChunk(ctx, chunk);
+        if (limit_bytes > 0 and load_bytes +| PREFILL_CHUNK_RESERVE_BYTES > limit_bytes) break;
+        chosen = chunk;
+    }
+    return chosen;
+}
+
+/// Resolves the effective drafter KV/attention window from an optional user cap
+/// (`serve.engine_options.drafter_window`), refusing any positive value strictly below
+/// `min_window` (the drafter's block length) fail-closed.
+/// `null` (omitted or `0`) keeps `config_window` unchanged; any value `>= min_window` caps at
+/// `@min(requested, config_window)`.
+pub fn resolveDrafterWindowChecked(
+    requested: ?u32,
+    config_window: u32,
+    min_window: u32,
+) error{InvalidDrafterWindowValue}!u32 {
+    const req = requested orelse return config_window;
+    if (req == 0) return config_window;
+    if (req < min_window) return error.InvalidDrafterWindowValue;
+    return @min(req, config_window);
+}
+
+/// Formats the refusal message when `drafter_window` is non-zero and smaller than the drafter's
+/// block length (`min_window`), naming the option, the supplied value, and the smallest allowed value.
+pub fn formatDrafterWindowTooSmall(buf: []u8, requested: u32, min_window: u32) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "qwen4: drafter_window={d} is smaller than the drafter's block length (minimum allowed: {d}, or 0 for the drafter's default)",
+        .{ requested, min_window },
+    ) catch "qwen4: drafter_window is smaller than the drafter's block length";
+}
+
+/// Unchecked convenience cap for callers without a block-length floor (`min_window = 1`).
+pub fn resolveDrafterWindow(requested: ?u32, config_window: u32) u32 {
+    return resolveDrafterWindowChecked(requested, config_window, 1) catch unreachable;
+}
+
+/// Prompt rows from `pos` to the end of its chunk. Chunks end at multiples of `chunk`, also for a prompt that
+/// is not read from its start, so that it has the steps of one that is.
+pub fn rowsInChunk(pos: u32, chunk: u32) u32 {
+    return chunk - pos % chunk;
+}
+
+/// Resolves an optional `draft_model` option string against `model_dir`.
+/// Empty/whitespace-only strings return `null` (no DFlash2). Absolute paths are normalized as-is;
+/// relative paths resolve against `model_dir` (never the recipe directory or CWD).
+pub fn resolveDraftModelPath(
+    allocator: Allocator,
+    model_dir: []const u8,
+    raw_draft_model: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    const raw = raw_draft_model orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.fs.path.isAbsolute(trimmed)) {
+        return try std.fs.path.resolve(allocator, &.{trimmed});
+    }
+    return try std.fs.path.resolve(allocator, &.{ model_dir, trimmed });
+}
+
+fn setDiagForKey(diag: *options_schema.OptionsDiagnostic, name: []const u8, comptime fmt: []const u8, args: anytype) void {
+    diag.set(fmt, args);
+    diag.key_len = @min(name.len, diag.key_buf.len);
+    @memcpy(diag.key_buf[0..diag.key_len], name[0..diag.key_len]);
+}
+
+/// Parses `Open.options_json` strictly through `options_schema.validateOptionsJsonSpecs`
+/// against `ENGINE_OPTIONS` (single source of truth for schema export and runtime validation).
+/// Fails closed on malformed JSON, non-object JSON, unknown keys, wrong types, invalid choices,
+/// or out-of-range integers. When `diag_out` is provided, populates it with the key name and
+/// allowed values/bounds on refusal.
+pub fn parseOptionsJsonWithDiag(
     allocator: Allocator,
     raw: []const u8,
-    bad_key_out: ?*[64]u8,
-    bad_key_len_out: ?*usize,
+    diag_out: ?*options_schema.OptionsDiagnostic,
 ) ParseError!EngineOptions {
-    if (bad_key_len_out) |lp| lp.* = 0;
+    if (diag_out) |d| {
+        d.len = 0;
+        d.key_len = 0;
+    }
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .{};
+
+    var local_diag: options_schema.OptionsDiagnostic = .{};
+    const diag = diag_out orelse &local_diag;
+    options_schema.validateOptionsJsonSpecs(allocator, &ENGINE_OPTIONS, trimmed, diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidOptions => {
+            const bad_key = diag.key();
+            if (bad_key.len == 0) return error.InvalidOptionsJson;
+            if (std.mem.eql(u8, bad_key, "route")) return error.InvalidRouteValue;
+            if (std.mem.eql(u8, bad_key, "prefill_chunk")) return error.InvalidPrefillChunkValue;
+            if (std.mem.eql(u8, bad_key, "prefill_router")) return error.InvalidPrefillRouterValue;
+            if (std.mem.eql(u8, bad_key, "prefill_precision")) return error.InvalidPrefillPrecisionValue;
+            if (std.mem.eql(u8, bad_key, "kv_cache")) return error.InvalidKvCacheValue;
+            if (std.mem.eql(u8, bad_key, "decode_precision")) return error.InvalidDecodePrecisionValue;
+            if (std.mem.eql(u8, bad_key, "ple_mode")) return error.InvalidPleModeValue;
+            if (std.mem.eql(u8, bad_key, "ple_cache_mb")) return error.InvalidPleCacheMbValue;
+            if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
+            if (std.mem.eql(u8, bad_key, "drafter_window")) return error.InvalidDrafterWindowValue;
+            if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
+            if (std.mem.eql(u8, bad_key, "prompt_reuse")) return error.InvalidPromptReuseValue;
+            if (std.mem.eql(u8, bad_key, "copy_trace")) return error.InvalidCopyTraceValue;
+            return error.UnknownOptionKey;
+        },
+    };
 
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -104,82 +556,164 @@ pub fn parseOptionsJsonDetailed(
     };
     defer parsed.deinit();
 
-    if (parsed.value != .object) return error.InvalidOptionsJson;
     const obj = parsed.value.object;
-
     var opts: EngineOptions = .{};
+    errdefer opts.deinit(allocator);
     var it = obj.iterator();
     while (it.next()) |entry| {
         const k = entry.key_ptr.*;
         const v = entry.value_ptr.*;
         if (std.mem.eql(u8, k, "route")) {
-            if (v != .string) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidRouteValue;
-            }
-            opts.route = RequestedRoute.parse(v.string) orelse {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidRouteValue;
-            };
+            opts.route = RequestedRoute.parse(v.string) orelse return error.InvalidRouteValue;
         } else if (std.mem.eql(u8, k, "prefill_chunk")) {
-            if (v != .integer or v.integer <= 0) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidPrefillChunkValue;
+            const chunk = std.math.cast(u32, v.integer) orelse return error.InvalidPrefillChunkValue;
+            opts.prefill_chunk = if (chunk == 0) null else chunk;
+        } else if (std.mem.eql(u8, k, "ple_mode")) {
+            opts.ple_mode = ple_storage.PleModeOption.parse(v.string) orelse return error.InvalidPleModeValue;
+        } else if (std.mem.eql(u8, k, "ple_cache_mb")) {
+            opts.ple_cache_mb = std.math.cast(u32, v.integer) orelse return error.InvalidPleCacheMbValue;
+        } else if (std.mem.eql(u8, k, "prefill_router")) {
+            opts.prefill_router = PrefillRouter.parse(v.string) orelse return error.InvalidPrefillRouterValue;
+        } else if (std.mem.eql(u8, k, "prefill_precision")) {
+            opts.prefill_precision = PrefillPrecision.parse(v.string) orelse return error.InvalidPrefillPrecisionValue;
+        } else if (std.mem.eql(u8, k, "kv_cache")) {
+            opts.kv_cache = KvCachePrecision.parse(v.string) orelse return error.InvalidKvCacheValue;
+        } else if (std.mem.eql(u8, k, "decode_precision")) {
+            opts.decode_precision = DecodePrecision.parse(v.string) orelse return error.InvalidDecodePrecisionValue;
+        } else if (std.mem.eql(u8, k, "draft_model")) {
+            if (opts.draft_model) |old| {
+                allocator.free(old);
+                opts.draft_model = null;
             }
-            opts.prefill_chunk = std.math.cast(u32, v.integer) orelse {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidPrefillChunkValue;
-            };
+            const dm_trim = std.mem.trim(u8, v.string, " \t\r\n");
+            if (dm_trim.len > 0) {
+                opts.draft_model = try allocator.dupe(u8, dm_trim);
+            }
+        } else if (std.mem.eql(u8, k, "drafter_window")) {
+            const win = std.math.cast(u32, v.integer) orelse return error.InvalidDrafterWindowValue;
+            opts.drafter_window = if (win == 0) null else win;
+        } else if (std.mem.eql(u8, k, "prompt_reuse")) {
+            opts.prompt_reuse = v.bool;
+        } else if (std.mem.eql(u8, k, "prompt_logits_dump")) {
+            if (v.string.len == 0) {
+                setDiagForKey(diag, k, "engine option \"prompt_logits_dump\" must be a non-empty path string", .{});
+                return error.InvalidPromptLogitsDumpValue;
+            }
+            if (opts.prompt_logits_dump) |old| {
+                allocator.free(old);
+                opts.prompt_logits_dump = null;
+            }
+            opts.prompt_logits_dump = try allocator.dupe(u8, v.string);
+        } else if (std.mem.eql(u8, k, "copy_trace")) {
+            opts.copy_trace = v.bool;
         } else {
-            recordBadKey(k, bad_key_out, bad_key_len_out);
             return error.UnknownOptionKey;
         }
     }
     return opts;
 }
 
-fn recordBadKey(k: []const u8, buf_opt: ?*[64]u8, len_opt: ?*usize) void {
-    if (buf_opt) |buf| {
-        const n = @min(k.len, buf.len);
-        @memcpy(buf[0..n], k[0..n]);
-        if (len_opt) |lp| lp.* = n;
-    }
-}
-
 /// Parses `Open.options_json` strictly (fail-closed on malformed JSON, non-object JSON,
-/// unknown keys, invalid `"route"` values, or invalid `"prefill_chunk"` values).
+/// unknown keys, invalid values, or out-of-range integers).
 pub fn parseOptionsJson(allocator: Allocator, raw: []const u8) ParseError!EngineOptions {
-    return parseOptionsJsonDetailed(allocator, raw, null, null);
+    return parseOptionsJsonWithDiag(allocator, raw, null);
 }
 
-/// Resolves the active execution route given the requested route and detected pack format.
-/// Never silently falls back when an explicit route pin disagrees with the pack.
-pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat) ResolveError!ActiveRoute {
+pub const RouteRow = struct {
+    pack: PackFormat,
+    backend: BackendKind,
+    requested: RequestedRoute,
+    active: ActiveRoute,
+};
+
+/// Single-owner dispatch matrix mapping `(PackFormat, BackendKind, RequestedRoute)` to `ActiveRoute`.
+/// Each backend lane adds its own rows here together with its executor rather than adding a second
+/// decider in `vtable.zig` or `engine_entry.zig`.
+/// `.cpu` rows serve host tests without a GPU (`gpu_device.isHostTestWithoutGpu()`).
+pub const ROUTE_MATRIX = [_]RouteRow{
+    .{ .pack = .hint8, .backend = .metal, .requested = .auto, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .metal, .requested = .hint8, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .cpu, .requested = .auto, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .cpu, .requested = .hint8, .active = .hint8 },
+    .{ .pack = .oq4e, .backend = .metal, .requested = .auto, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .metal, .requested = .oq4e, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .cpu, .requested = .auto, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .cpu, .requested = .oq4e, .active = .oq4e },
+    .{ .pack = .rdna_gguf, .backend = .rdna, .requested = .auto, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .rdna, .requested = .rdna_gguf, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .cpu, .requested = .auto, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .cpu, .requested = .rdna_gguf, .active = .rdna_gguf },
+};
+
+fn isRequestedCompatibleWithPack(requested: RequestedRoute, pack: PackFormat) bool {
     return switch (pack) {
-        .hint8 => switch (requested) {
-            .auto, .hint8 => .hint8,
-            .oq4e => error.RoutePackMismatch,
-        },
-        .oq4e => switch (requested) {
-            .auto, .oq4e => .oq4e,
-            .hint8 => error.RoutePackMismatch,
-        },
-        .unknown => error.UnsupportedPackFormat,
+        .hint8 => requested == .auto or requested == .hint8,
+        .oq4e => requested == .auto or requested == .oq4e,
+        .rdna_gguf => requested == .auto or requested == .rdna_gguf,
+        .unknown => false,
     };
 }
 
-/// Formats a human-readable diagnostic explaining why `resolveRoute` failed.
+/// Resolves the active execution route given the requested route, detected pack format, and
+/// active hardware backend (`gpu_device.probeBackendKind()`).
+/// Never silently falls back when an explicit route pin or backend disagrees with the pack.
+pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat, backend: BackendKind) ResolveError!ActiveRoute {
+    if (pack == .unknown) return error.UnsupportedPackFormat;
+    if (!isRequestedCompatibleWithPack(requested, pack)) return error.RoutePackMismatch;
+    for (ROUTE_MATRIX) |row| {
+        if (row.pack == pack and row.backend == backend and row.requested == requested) {
+            return row.active;
+        }
+    }
+    return error.UnsupportedBackend;
+}
+
+/// The refusal text for a pair that `resolveRoute` refuses: the route, the pack format and what to use instead.
 pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     return switch (pack) {
         .hint8 => switch (requested) {
-            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L pack (use route=hint8 or route=auto)",
+            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
-            .hint8 => "qwen4: route=hint8 refused non-HINT8 affine/BF16 pack (use route=oq4e or route=auto)",
+            .hint8 => "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)",
             else => "qwen4: unexpected route resolution error",
         },
-        .unknown => "qwen4: pack has neither HINT8/HINT4L nor supported affine/BF16 Qwen4 markers",
+        .rdna_gguf => switch (requested) {
+            .hint8 => "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8, HINT4L, or HINT4v2 pack)",
+            .oq4e => "qwen4: route=oq4e refused GGUF pack (on an AMD GPU use route=auto; a Mac needs an oQ4e pack)",
+            else => "qwen4: unexpected route resolution error",
+        },
+        .unknown => "qwen4: pack has neither HINT8/HINT4L/HINT4v2 nor supported affine/BF16 Qwen4 markers",
+    };
+}
+
+/// Full refusal text for any `(requested, pack, backend)` triple refused by `resolveRoute`,
+/// preserving `mismatchReason` verbatim for pack/route mismatches and naming the backend for
+/// `error.UnsupportedBackend`.
+pub fn refusalReason(requested: RequestedRoute, pack: PackFormat, backend: BackendKind) []const u8 {
+    if (pack == .unknown or !isRequestedCompatibleWithPack(requested, pack)) {
+        return mismatchReason(requested, pack);
+    }
+    return switch (pack) {
+        .hint8 => switch (backend) {
+            .cuda => "qwen4: HINT8/HINT4v2 pack is not supported on backend cuda",
+            .rdna => "qwen4: HINT8/HINT4v2 pack is not supported on backend rdna (AMD GPUs need a GGUF pack)",
+            .metal, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .oq4e => switch (backend) {
+            .cuda => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend cuda)",
+            .rdna => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend rdna)",
+            .metal, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .rdna_gguf => switch (backend) {
+            .metal => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend metal)",
+            .cuda => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend cuda)",
+            .rdna, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .unknown => mismatchReason(requested, pack),
     };
 }
 
@@ -189,13 +723,21 @@ test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e, an
     try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "")).prefill_chunk);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "   \n\t ")).route);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "{}")).route);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "{}")).prefill_chunk);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "{\"route\":\"auto\"}")).route);
     try testing.expectEqual(RequestedRoute.hint8, (try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\"}")).route);
     try testing.expectEqual(RequestedRoute.oq4e, (try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\"}")).route);
 
-    const both = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432}");
+    const both = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432,\"ple_mode\":\"cached\",\"ple_cache_mb\":64}");
     try testing.expectEqual(RequestedRoute.hint8, both.route);
     try testing.expectEqual(@as(?u32, 18432), both.prefill_chunk);
+    try testing.expectEqual(ple_storage.PleModeOption.cached, both.ple_mode);
+    try testing.expectEqual(@as(?u32, 64), both.ple_cache_mb);
+    try testing.expectEqual(@as(?u32, 0), (try parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":0}")).ple_cache_mb);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "{}")).ple_cache_mb);
+    try testing.expectEqual(ple_storage.PleModeOption.resident, (try parseOptionsJson(testing.allocator, "{\"ple_mode\":\"resident\"}")).ple_mode);
+    try testing.expectEqual(ple_storage.PleModeOption.auto, (try parseOptionsJson(testing.allocator, "{\"ple_mode\":\"auto\"}")).ple_mode);
+    try testing.expectEqual(ple_storage.PleModeOption.auto, (try parseOptionsJson(testing.allocator, "{}")).ple_mode);
     try testing.expectEqual(@as(u32, DEFAULT_PREFILL_CHUNK), resolvePrefillChunk(null, 32768));
     try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
     try testing.expectEqual(@as(u32, 4096), resolvePrefillChunk(18432, 4096));
@@ -203,33 +745,324 @@ test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e, an
 
 test "route: parseOptionsJson fails closed on unknown keys, bad types, bad values, malformed JSON" {
     const testing = std.testing;
-    var bad_key: [64]u8 = undefined;
-    var bad_len: usize = 0;
-    try testing.expectError(error.UnknownOptionKey, parseOptionsJsonDetailed(testing.allocator, "{\"unknown\":true}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("unknown", bad_key[0..bad_len]);
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.UnknownOptionKey, parseOptionsJsonWithDiag(testing.allocator, "{\"unknown\":true}", &diag));
+    try testing.expectEqualStrings("unknown", diag.key());
     try testing.expectError(error.UnknownOptionKey, parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"extra\":1}"));
     try testing.expectError(error.InvalidRouteValue, parseOptionsJson(testing.allocator, "{\"route\":\"bf16\"}"));
     try testing.expectError(error.InvalidRouteValue, parseOptionsJson(testing.allocator, "{\"route\":123}"));
-    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonDetailed(testing.allocator, "{\"prefill_chunk\":0}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("prefill_chunk", bad_key[0..bad_len]);
-    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":-16}"));
+    try testing.expectError(error.InvalidPleModeValue, parseOptionsJsonWithDiag(testing.allocator, "{\"ple_mode\":\"mmap\"}", &diag));
+    try testing.expectEqualStrings("ple_mode", diag.key());
+    try testing.expectError(error.InvalidPleModeValue, parseOptionsJson(testing.allocator, "{\"ple_mode\":true}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJsonWithDiag(testing.allocator, "{\"ple_cache_mb\":-1}", &diag));
+    try testing.expectEqualStrings("ple_cache_mb", diag.key());
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":\"256\"}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":12.5}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":true}"));
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "{\"prefill_chunk\":0}")).prefill_chunk);
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":-16}", &diag));
+    try testing.expectEqualStrings("prefill_chunk", diag.key());
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":\"8192\"}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":8192.5}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":true}"));
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonWithDiag(testing.allocator, "{\"draft_model\":123}", &diag));
+    try testing.expectEqualStrings("draft_model", diag.key());
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonWithDiag(testing.allocator, "{\"draft_model\":true}", &diag));
+    try testing.expectEqualStrings("draft_model", diag.key());
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonWithDiag(testing.allocator, "{\"draft_model\":null}", &diag));
+    try testing.expectEqualStrings("draft_model", diag.key());
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJson(testing.allocator, "{\"draft_model\":[]}"));
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prompt_logits_dump\":\"\"}", &diag));
+    try testing.expectEqualStrings("prompt_logits_dump", diag.key());
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_dump\":123}"));
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_dump\":null}"));
+    var dump_opt = try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}");
+    defer dump_opt.deinit(testing.allocator);
+    try testing.expectEqualStrings("/tmp/kld.bin", dump_opt.prompt_logits_dump.?);
+    try testing.expect(!dump_opt.copy_trace);
+
+    var ct_opt = try parseOptionsJson(testing.allocator, "{\"copy_trace\":true}");
+    defer ct_opt.deinit(testing.allocator);
+    try testing.expect(ct_opt.copy_trace);
+    try testing.expectError(error.InvalidCopyTraceValue, parseOptionsJson(testing.allocator, "{\"copy_trace\":\"true\"}"));
+    try testing.expectError(error.InvalidCopyTraceValue, parseOptionsJson(testing.allocator, "{\"copy_trace\":1}"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "[]"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "{broken"));
 }
 
-test "route: resolveRoute enforces auto selection and fail-closed cross-route mismatch refusal" {
+test "route: draft_model parses string and empty string and resolves relative to model_dir" {
     const testing = std.testing;
-    try testing.expectEqual(ActiveRoute.hint8, try resolveRoute(.auto, .hint8));
-    try testing.expectEqual(ActiveRoute.hint8, try resolveRoute(.hint8, .hint8));
-    try testing.expectEqual(ActiveRoute.oq4e, try resolveRoute(.auto, .oq4e));
-    try testing.expectEqual(ActiveRoute.oq4e, try resolveRoute(.oq4e, .oq4e));
 
-    try testing.expectError(error.RoutePackMismatch, resolveRoute(.hint8, .oq4e));
-    try testing.expectError(error.RoutePackMismatch, resolveRoute(.oq4e, .hint8));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.auto, .unknown));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.hint8, .unknown));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.oq4e, .unknown));
+    var empty_opt = try parseOptionsJson(testing.allocator, "{\"draft_model\":\"\"}");
+    defer empty_opt.deinit(testing.allocator);
+    try testing.expectEqual(@as(?[]u8, null), empty_opt.draft_model);
+
+    var ws_opt = try parseOptionsJson(testing.allocator, "{\"draft_model\":\"   \"}");
+    defer ws_opt.deinit(testing.allocator);
+    try testing.expectEqual(@as(?[]u8, null), ws_opt.draft_model);
+
+    var rel_opt = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432,\"draft_model\":\"../Qwen4-35B-A3B-Dflash2\"}");
+    defer rel_opt.deinit(testing.allocator);
+    try testing.expectEqualStrings("../Qwen4-35B-A3B-Dflash2", rel_opt.draft_model.?);
+
+    const resolved_rel = (try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", rel_opt.draft_model)).?;
+    defer testing.allocator.free(resolved_rel);
+    try testing.expectEqualStrings("/srv/models/Qwen4-35B-A3B-Dflash2", resolved_rel);
+
+    const resolved_abs = (try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", "/opt/drafters/df2")).?;
+    defer testing.allocator.free(resolved_abs);
+    try testing.expectEqualStrings("/opt/drafters/df2", resolved_abs);
+
+    try testing.expectEqual(@as(?[]u8, null), try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", ""));
+    try testing.expectEqual(@as(?[]u8, null), try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", null));
+}
+
+test "route: resolveRoute enforces auto selection, backend matrix, per-route settings, and fail-closed refusals" {
+    const testing = std.testing;
+    // Exhaustive table check over every (pack, backend, requested) triple.
+    for (std.enums.values(PackFormat)) |pack| {
+        for (std.enums.values(BackendKind)) |backend| {
+            for (std.enums.values(RequestedRoute)) |requested| {
+                var expected: ?ActiveRoute = null;
+                for (ROUTE_MATRIX) |row| {
+                    if (row.pack == pack and row.backend == backend and row.requested == requested) {
+                        expected = row.active;
+                        break;
+                    }
+                }
+                if (expected) |want| {
+                    try testing.expectEqual(want, try resolveRoute(requested, pack, backend));
+                } else if (pack == .unknown) {
+                    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(requested, pack, backend));
+                    try testing.expect(refusalReason(requested, pack, backend).len > 0);
+                } else if (!isRequestedCompatibleWithPack(requested, pack)) {
+                    try testing.expectError(error.RoutePackMismatch, resolveRoute(requested, pack, backend));
+                    try testing.expectEqualStrings(mismatchReason(requested, pack), refusalReason(requested, pack, backend));
+                } else {
+                    try testing.expectError(error.UnsupportedBackend, resolveRoute(requested, pack, backend));
+                    const why = refusalReason(requested, pack, backend);
+                    try testing.expect(std.mem.indexOf(u8, why, backend.name()) != null);
+                }
+            }
+        }
+    }
+
+    // Per-route settings owned by ActiveRoute.
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.hint8.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.hint8.settings().kv_cache);
+    try testing.expect(!ActiveRoute.hint8.settings().gdn_state_f32);
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.oq4e.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.oq4e.settings().kv_cache);
+    try testing.expect(ActiveRoute.oq4e.settings().gdn_state_f32);
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.rdna_gguf.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.rdna_gguf.settings().kv_cache);
+    try testing.expect(ActiveRoute.rdna_gguf.settings().gdn_state_f32);
+}
+
+test "route: mismatchReason names the route, the pack and what to use for every refused pair" {
+    const testing = std.testing;
+    const Case = struct { requested: RequestedRoute, pack: PackFormat, reason: []const u8 };
+    const cases = [_]Case{
+        .{ .requested = .oq4e, .pack = .hint8, .reason = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)" },
+        .{ .requested = .rdna_gguf, .pack = .hint8, .reason = "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)" },
+        .{ .requested = .hint8, .pack = .oq4e, .reason = "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)" },
+        .{ .requested = .rdna_gguf, .pack = .oq4e, .reason = "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)" },
+        .{ .requested = .hint8, .pack = .rdna_gguf, .reason = "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8, HINT4L, or HINT4v2 pack)" },
+        .{ .requested = .oq4e, .pack = .rdna_gguf, .reason = "qwen4: route=oq4e refused GGUF pack (on an AMD GPU use route=auto; a Mac needs an oQ4e pack)" },
+    };
+    for (cases) |c| {
+        for (std.enums.values(BackendKind)) |backend| {
+            try testing.expectError(error.RoutePackMismatch, resolveRoute(c.requested, c.pack, backend));
+            try testing.expectEqualStrings(c.reason, refusalReason(c.requested, c.pack, backend));
+        }
+        try testing.expectEqualStrings(c.reason, mismatchReason(c.requested, c.pack));
+    }
+    for (std.enums.values(RequestedRoute)) |requested| {
+        try testing.expectEqualStrings(
+            "qwen4: pack has neither HINT8/HINT4L/HINT4v2 nor supported affine/BF16 Qwen4 markers",
+            mismatchReason(requested, .unknown),
+        );
+    }
+}
+
+test "route: ENGINE_OPTIONS passes checkOptionSpecs and parseOptionsJsonWithDiag reports allowed values" {
+    const testing = std.testing;
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try options_schema.checkOptionSpecs(testing.allocator, &ENGINE_OPTIONS, &diag);
+
+    try testing.expectError(error.UnknownOptionKey, parseOptionsJsonWithDiag(testing.allocator, "{\"typo_opt\":1}", &diag));
+    try testing.expectEqualStrings("typo_opt", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "typo_opt") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "route") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_chunk") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_router") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "draft_model") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "prompt_logits_dump") != null);
+
+    try testing.expectError(error.InvalidRouteValue, parseOptionsJsonWithDiag(testing.allocator, "{\"route\":\"bf16\"}", &diag));
+    try testing.expectEqualStrings("route", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "hint8") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "oq4e") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "rdna_gguf") != null);
+
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":-1}", &diag));
+    try testing.expectEqualStrings("prefill_chunk", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "at least 0") != null);
+
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_router\":\"fp16\"}", &diag));
+    try testing.expectEqualStrings("prefill_router", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "bf16") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "int8") != null);
+
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prompt_logits_dump\":\"\"}", &diag));
+    try testing.expectEqualStrings("prompt_logits_dump", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "non-empty") != null);
+
+    try testing.expect((try parseOptionsJson(testing.allocator, "{}")).prompt_reuse);
+    try testing.expect(!(try parseOptionsJson(testing.allocator, "{\"prompt_reuse\":false}")).prompt_reuse);
+    try testing.expectError(error.InvalidPromptReuseValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prompt_reuse\":\"no\"}", &diag));
+    try testing.expectEqualStrings("prompt_reuse", diag.key());
+
+    // Route-scoped option (`draft_model` applies_to=["hint8"]) with a valid path value is accepted
+    // regardless of `route` pin (`oq4e`).
+    var valid_oq4e = try parseOptionsJsonWithDiag(testing.allocator, "{\"route\":\"oq4e\",\"draft_model\":\"../drafter\"}", &diag);
+    defer valid_oq4e.deinit(testing.allocator);
+    try testing.expectEqual(RequestedRoute.oq4e, valid_oq4e.route);
+    try testing.expectEqualStrings("../drafter", valid_oq4e.draft_model.?);
+}
+
+test "route: prefill_router parsing, validation, and startup formatting" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(@as(?PrefillRouter, null), def.prefill_router);
+    try testing.expectEqual(PrefillRouter.bf16, def.effectivePrefillRouter());
+
+    const opt_i8 = try parseOptionsJson(testing.allocator, "{\"prefill_router\":\"int8\"}");
+    try testing.expectEqual(@as(?PrefillRouter, .int8), opt_i8.prefill_router);
+    try testing.expectEqual(PrefillRouter.int8, opt_i8.effectivePrefillRouter());
+
+    const opt_bf = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":512,\"prefill_router\":\"bf16\"}");
+    try testing.expectEqual(RequestedRoute.hint8, opt_bf.route);
+    try testing.expectEqual(@as(?u32, 512), opt_bf.prefill_chunk);
+    try testing.expectEqual(@as(?PrefillRouter, .bf16), opt_bf.prefill_router);
+    try testing.expectEqual(PrefillRouter.bf16, opt_bf.effectivePrefillRouter());
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_router\":\"fp16\"}", &diag));
+    try testing.expectEqualStrings("prefill_router", diag.key());
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_router\":8}", &diag));
+    try testing.expectEqualStrings("prefill_router", diag.key());
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJson(testing.allocator, "{\"prefill_router\":true}"));
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJson(testing.allocator, "{\"prefill_router\":null}"));
+
+    var buf: [96]u8 = undefined;
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.hint8, null, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.hint8, .bf16, &buf));
+    try testing.expectEqualStrings("int8", formatRouterStartup(.hint8, .int8, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.oq4e, null, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.oq4e, .bf16, &buf));
+    try testing.expectEqualStrings("bf16 (prefill_router=int8 does not apply to oq4e)", formatRouterStartup(.oq4e, .int8, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna_gguf, null, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna_gguf, .bf16, &buf));
+    try testing.expectEqualStrings("bf16 (prefill_router=int8 does not apply to rdna_gguf)", formatRouterStartup(.rdna_gguf, .int8, &buf));
+}
+
+test "route: self-registered precision options parse, default to auto, and fail closed on invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(PrefillPrecision.auto, def.prefill_precision);
+    try testing.expectEqual(KvCachePrecision.auto, def.kv_cache);
+    try testing.expectEqual(DecodePrecision.auto, def.decode_precision);
+
+    const explicit = try parseOptionsJson(
+        testing.allocator,
+        "{\"prefill_precision\":\"int8\",\"kv_cache\":\"bf16\",\"decode_precision\":\"bf16\"}",
+    );
+    try testing.expectEqual(PrefillPrecision.int8, explicit.prefill_precision);
+    try testing.expectEqual(KvCachePrecision.bf16, explicit.kv_cache);
+    try testing.expectEqual(DecodePrecision.bf16, explicit.decode_precision);
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidPrefillPrecisionValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_precision\":\"fp8\"}", &diag));
+    try testing.expectEqualStrings("prefill_precision", diag.key());
+    try testing.expectError(error.InvalidKvCacheValue, parseOptionsJsonWithDiag(testing.allocator, "{\"kv_cache\":\"q8_5\"}", &diag));
+    try testing.expectEqualStrings("kv_cache", diag.key());
+    try testing.expectError(error.InvalidKvCacheValue, parseOptionsJsonWithDiag(testing.allocator, "{\"kv_cache\":\"q4\"}", &diag));
+    try testing.expectEqualStrings("kv_cache", diag.key());
+    try testing.expectError(error.InvalidDecodePrecisionValue, parseOptionsJsonWithDiag(testing.allocator, "{\"decode_precision\":8}", &diag));
+    try testing.expectEqualStrings("decode_precision", diag.key());
+}
+
+test "route: DET5 coop_y2_acc SLC diagnostic reports footprint without altering resolvePrefillChunk" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(u64, 67_108_864), det5CoopY2AccBytes(8192, 2048));
+    try testing.expect(!det5CoopY2AccOverflowsSlc(8192, 2048));
+    try testing.expectEqual(@as(u64, 150_994_944), det5CoopY2AccBytes(18432, 2048));
+    try testing.expect(det5CoopY2AccOverflowsSlc(18432, 2048));
+    try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
+}
+
+test "route: selectAutoPrefillChunk climbs candidates within memory reserve and clamps to context and largest_served_chunk" {
+    const testing = std.testing;
+    const FakeModel = struct {
+        base_bytes: u64,
+        bytes_per_tok: u64,
+        fn loadBytes(self: @This(), chunk: u32) !u64 {
+            return self.base_bytes + @as(u64, chunk) * self.bytes_per_tok;
+        }
+    };
+    const model = FakeModel{ .base_bytes = 22 << 30, .bytes_per_tok = 128 << 10 }; // ~128 KiB/tok
+    const ladder = [_]u32{ 512, 2048, 4096, 8192, 16384 };
+
+    // Generous 96 GiB limit -> reaches full 16384.
+    try testing.expectEqual(@as(u32, 16384), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 96 << 30, model, FakeModel.loadBytes));
+    // Tight 24 GiB limit (22 GiB base + 1 GiB reserve leaves 1 GiB -> 8192 needs 1 GiB, fits; 16384 needs 2 GiB, stops at 8192).
+    try testing.expectEqual(@as(u32, 8192), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 24 << 30, model, FakeModel.loadBytes));
+    // Very tight 23 GiB limit -> stops at floor 512.
+    try testing.expectEqual(@as(u32, 512), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 23 << 30, model, FakeModel.loadBytes));
+    // Unknown limit (0) -> stops at PREFILL_CHUNK_WITHOUT_LIMIT (2048).
+    try testing.expectEqual(@as(u32, PREFILL_CHUNK_WITHOUT_LIMIT), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 0, model, FakeModel.loadBytes));
+    // Small context (4096) clamps candidate; largest_served_chunk (3000) stops before unserved 4096 (keeping 2048).
+    try testing.expectEqual(@as(u32, 4096), try selectAutoPrefillChunk(&ladder, 512, 4096, 16384, 96 << 30, model, FakeModel.loadBytes));
+    try testing.expectEqual(@as(u32, 2048), try selectAutoPrefillChunk(&ladder, 512, 131072, 3000, 96 << 30, model, FakeModel.loadBytes));
+}
+
+test "route: drafter_window parses, defaults to 0 (null), caps at config_window, and refuses invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(@as(?u32, null), def.drafter_window);
+
+    const zero = try parseOptionsJson(testing.allocator, "{\"drafter_window\":0}");
+    try testing.expectEqual(@as(?u32, null), zero.drafter_window);
+
+    const capped = try parseOptionsJson(testing.allocator, "{\"drafter_window\":512}");
+    try testing.expectEqual(@as(?u32, 512), capped.drafter_window);
+
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(null, 2048));
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(0, 2048));
+    try testing.expectEqual(@as(u32, 512), resolveDrafterWindow(512, 2048));
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(4096, 2048));
+
+    // Checked lower-bound enforcement (block_size = 8): 0/null -> 2048, 1..7 -> refused, 8 -> 8.
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(null, 2048, 8));
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(0, 2048, 8));
+    try testing.expectError(error.InvalidDrafterWindowValue, resolveDrafterWindowChecked(1, 2048, 8));
+    try testing.expectError(error.InvalidDrafterWindowValue, resolveDrafterWindowChecked(7, 2048, 8));
+    try testing.expectEqual(@as(u32, 8), try resolveDrafterWindowChecked(8, 2048, 8));
+    try testing.expectEqual(@as(u32, 512), try resolveDrafterWindowChecked(512, 2048, 8));
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(4096, 2048, 8));
+
+    var msg_buf: [192]u8 = undefined;
+    const msg = formatDrafterWindowTooSmall(&msg_buf, 7, 8);
+    try testing.expect(std.mem.indexOf(u8, msg, "drafter_window") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "7") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "8") != null);
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":-1}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":\"512\"}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":4294967296}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
 }

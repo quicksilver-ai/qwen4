@@ -4,31 +4,44 @@
 //!
 //! Designed to plug directly into `quickengine`'s `QsModelVtable` C ABI with zero MLX,
 //! zero hidden GPU allocations, and strict fail-closed validation on `options_json`,
-//! `config.json`, pack format, and `memory_budget_bytes`.
+//! `config.json` and pack format. The executors check the memory budget (`memory_plan.zig`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const route = @import("route.zig");
-const kv_cache = @import("kv_cache.zig");
+const memory_plan = @import("memory_plan.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const ple_storage = @import("shared/ple_storage.zig");
+const pack_config = @import("shared/pack_config.zig");
+const served_model = @import("shared/served_model.zig");
 const suppress = @import("shared/suppress.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
 pub const OpenParams = struct {
     model_dir: []const u8,
+    host_config_json: []const u8 = "",
     options_json: []const u8 = "",
-    context_window: u32 = 16384,
+    /// The requested length, or 0. `Engine.context_window` is the one in use.
+    context_window: u32 = 0,
     max_concurrent: u32 = 1,
-    memory_budget_bytes: u64 = 0,
-    eos_token_id: ?u32 = null,
+    /// Active hardware backend from `gpu_device.probeBackendKind()` (`.cpu` for host-only unit tests).
+    backend: route.BackendKind = .cpu,
+    /// When true (the served `engine_entry` path), clamps `slots.len` to `active_route.maxConcurrent()`.
+    clamp_to_route_max_concurrent: bool = false,
 };
 
 pub const SlotState = struct {
     in_use: bool = false,
+    usable: bool = false,
     req_id: u64 = 0,
     seq_len: u32 = 0,
+};
+
+pub const RewindAction = enum {
+    noop,
+    full_reset,
 };
 
 pub const ProbeResult = struct {
@@ -37,11 +50,9 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || error{
-    ConfigFileNotFound,
-    ConfigReadFailed,
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || error{
+    ContextTooLong,
     InvalidConcurrency,
-    InvalidContextWindow,
     InvalidQwen4NgramSize,
     InvalidQwen4NgramHeads,
     InvalidQwen4NgramVocab,
@@ -51,132 +62,250 @@ pub const SlotError = error{
     NoFreeSlots,
     InvalidSlot,
     InvalidRewindLength,
+    SlotUnusable,
+    PositionMismatch,
+    ContextOverflow,
 };
 
 pub const Engine = struct {
     allocator: Allocator,
     cfg: config.Config,
     active_route: route.ActiveRoute,
+    /// The option after the route check. `MetalExecutor.ple_mode` has the mode that `auto` chose.
+    ple_mode: ple_storage.PleModeOption = .auto,
+    ple_cache_mb: ?u32 = null,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
+    /// The chunk that the options ask for. If it is null, the Metal load plan picks the chunk.
+    prefill_chunk_requested: ?u32,
+    /// The chunk in use. `open` replaces it with the chunk of the Metal load plan.
     prefill_chunk: u32,
+    /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
+    /// resolving it here too would join a relative `model_dir` twice.
+    draft_model: ?[]u8 = null,
+    /// Optional cap on the drafter's KV/attention window (`null` = drafter's configured window).
+    drafter_window: ?u32 = null,
+    prefill_router_requested: ?route.PrefillRouter = null,
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
+    prompt_reuse: bool = true,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
+    suppress_mask: ?[]bool = null,
     telemetry: call_telemetry.CallTelemetry = .{},
 
-    /// Lightweight discovery probe matching `QsModelVtable.probe`.
-    pub fn probeConfigJson(allocator: Allocator, config_json: []const u8) ProbeResult {
-        const cfg = config.parseConfigJson(allocator, config_json) catch {
+    /// Lightweight discovery probe matching `QsModelVtable.probe`, delegating to single-owner
+    /// `pack_config.loadPackConfig` (#111).
+    pub fn probePack(allocator: Allocator, model_dir: []const u8, host_config_json: []const u8, diag: *pack_config.PackConfigDiag) ProbeResult {
+        var loaded = pack_config.loadPackConfig(allocator, model_dir, host_config_json, diag) catch {
             return .{ .supported = false, .pack_format = .unknown, .model_type = "" };
         };
+        defer loaded.deinit(allocator);
         return .{
-            .supported = cfg.pack_format != .unknown,
-            .pack_format = cfg.pack_format,
-            .model_type = cfg.model_type,
+            .supported = loaded.cfg.pack_format != .unknown,
+            .pack_format = loaded.cfg.pack_format,
+            .model_type = loaded.cfg.model_type,
         };
     }
 
-    /// Opens a Qwen4 engine from `params.model_dir/config.json`, resolving the execution route
-    /// (`auto`, `hint8`, or `oq4e`) fail-closed and validating total concurrent slot memory budget.
+    /// Lightweight discovery probe over raw `config.json` bytes (no `model_dir`).
+    pub fn probeConfigJson(allocator: Allocator, config_json: []const u8) ProbeResult {
+        var diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
+        return probePack(allocator, "", config_json, &diag);
+    }
+
+    /// Opens a Qwen4 engine from `params.model_dir`, calling single-owner `pack_config.loadPackConfig`
+    /// once per open and resolving the execution route (`auto`, `hint8`, `oq4e`, or `rdna_gguf`)
+    /// fail-closed.
     pub fn openFromDir(allocator: Allocator, params: OpenParams) OpenError!Engine {
+        var diag: pack_config.PackConfigDiag = .{};
+        return openFromDirWithDiag(allocator, params, &diag);
+    }
+
+    pub fn openFromDirWithDiag(allocator: Allocator, params: OpenParams, diag: *pack_config.PackConfigDiag) OpenError!Engine {
         if (params.max_concurrent == 0) return error.InvalidConcurrency;
-        if (params.context_window == 0) return error.InvalidContextWindow;
 
-        const opts = try route.parseOptionsJson(allocator, params.options_json);
+        var opts = try route.parseOptionsJson(allocator, params.options_json);
+        defer opts.deinit(allocator);
 
-        const cfg_path = try std.fs.path.join(allocator, &.{ params.model_dir, "config.json" });
-        defer allocator.free(cfg_path);
+        var loaded = try pack_config.loadPackConfig(allocator, params.model_dir, params.host_config_json, diag);
+        defer loaded.deinit(allocator);
+        var cfg = loaded.cfg;
 
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const cwd = std.Io.Dir.cwd();
-        const cfg_bytes = cwd.readFileAlloc(io, cfg_path, allocator, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => return error.ConfigFileNotFound,
-            else => return error.ConfigReadFailed,
+        const active_route = route.resolveRoute(opts.route, cfg.pack_format, params.backend) catch |err| {
+            diag.setRefusalFmt("{s}", .{route.refusalReason(opts.route, cfg.pack_format, params.backend)});
+            return err;
         };
-        defer allocator.free(cfg_bytes);
-
-        var cfg = try config.parseConfigJson(allocator, cfg_bytes);
-
-        // Merge optional `generation_config.json` `eos_token_id` into the stop set ONLY
-        // (preserving `cfg.ngram_eos` from `config.json` for PLE n-gram hashing).
-        // Missing `generation_config.json` is allowed; unreadable or malformed files fail closed.
-        const gen_cfg_path = try std.fs.path.join(allocator, &.{ params.model_dir, "generation_config.json" });
-        defer allocator.free(gen_cfg_path);
-        const gen_bytes_opt: ?[]u8 = cwd.readFileAlloc(io, gen_cfg_path, allocator, .limited(256 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return error.ConfigReadFailed,
+        cfg.gdn_state_f32 = active_route.settings().gdn_state_f32;
+        var prec_diag: [256]u8 = @splat(0);
+        _ = routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active_route, cfg, opts, &prec_diag) catch |err| {
+            const msg = std.mem.sliceTo(&prec_diag, 0);
+            if (msg.len > 0) diag.setRefusalFmt("{s}", .{msg});
+            return err;
         };
-        if (gen_bytes_opt) |gen_bytes| {
-            defer allocator.free(gen_bytes);
-            try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes);
-        }
-
-        const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
-        const resolved_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
-
-        // Enforce memory budget across ALL concurrent slots, not just 1 slot!
-        const per_slot_budget: u64 = if (params.memory_budget_bytes == 0)
-            0
+        const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
+        const resolved_context = try memory_plan.contextLength(cfg, params.context_window);
+        const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
+        const resolved_chunk = if (active_route == .rdna_gguf)
+            @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
         else
-            params.memory_budget_bytes / @as(u64, params.max_concurrent);
-        const summary = try routes.validateAndSummarizeRoute(active_route, cfg, params.context_window, per_slot_budget);
+            raw_chunk;
 
-        var ple_ng: ?ple_hash.NgramHash = null;
-        if (cfg.has_ple) {
-            ple_ng = try ple_hash.NgramHash.init(
-                cfg.vocab_size,
-                cfg.ple.ngram_size,
-                cfg.ple.heads_per_ngram,
-                cfg.ple.ngram_vocab_size_base,
-                cfg.ple.divisible_by,
-                cfg.ple.seed,
-                0,
-                params.eos_token_id orelse cfg.ngram_eos,
-            );
-        }
+        const summary = routes.validateAndSummarizeRoute(active_route, cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            if (active_route == .rdna_gguf) {
+                diag.setRefusalFmt("{s}", .{routes.rdna.unsupportedValue(cfg, &why)});
+            } else if (err == error.InvalidLayerGeometry) {
+                if (served_model.firstUnserved(&cfg)) |unserved| diag.setRefusalFmt("config.json: {f}", .{unserved});
+            }
+            return err;
+        };
 
-        const slots = try allocator.alloc(SlotState, params.max_concurrent);
+        var suppress_built = try suppress.buildSuppressMaskFromModelDir(
+            allocator,
+            params.model_dir,
+            loaded.raw_config_json,
+            cfg.eos_token_ids[0..cfg.num_eos_tokens],
+            cfg.vocab_size,
+            false,
+        );
+        errdefer if (suppress_built) |*sb| sb.deinit(allocator);
+
+        const effective_conc: u32 = if (params.clamp_to_route_max_concurrent)
+            @min(params.max_concurrent, active_route.maxConcurrent())
+        else
+            params.max_concurrent;
+        const slots = try allocator.alloc(SlotState, effective_conc);
         @memset(slots, .{});
+
+        const draft_model = opts.draft_model;
+        opts.draft_model = null;
 
         return .{
             .allocator = allocator,
             .cfg = cfg,
             .active_route = active_route,
+            .ple_mode = ple_mode,
+            .ple_cache_mb = opts.ple_cache_mb,
             .summary = summary,
-            .context_window = params.context_window,
+            .context_window = resolved_context,
+            .prefill_chunk_requested = opts.prefill_chunk,
             .prefill_chunk = resolved_chunk,
+            .draft_model = draft_model,
+            .drafter_window = opts.drafter_window,
+            .prefill_router_requested = opts.prefill_router,
+            .prefill_router = opts.effectivePrefillRouter(),
+            .prompt_reuse = opts.prompt_reuse,
             .slots = slots,
-            .ple_ngram = ple_ng,
+            .ple_ngram = loaded.ple_ngram,
+            .suppress_mask = if (suppress_built) |sb| sb.mask else null,
         };
     }
 
     pub fn close(self: *Engine) void {
+        if (self.suppress_mask) |sm| {
+            self.allocator.free(sm);
+            self.suppress_mask = null;
+        }
+        if (self.draft_model) |p| {
+            self.allocator.free(p);
+            self.draft_model = null;
+        }
         self.allocator.free(self.slots);
         self.slots = &.{};
     }
 
     pub fn allocSlot(self: *Engine, req_id: u64) SlotError!u32 {
-        for (self.slots, 0..) |*sl, idx| {
-            if (!sl.in_use) {
-                sl.* = .{ .in_use = true, .req_id = req_id, .seq_len = 0 };
-                return @intCast(idx);
-            }
+        return self.allocSlotAvoiding(req_id, null);
+    }
+
+    /// Takes the slot `avoid` only if no other one is free.
+    pub fn allocSlotAvoiding(self: *Engine, req_id: u64, avoid: ?u32) SlotError!u32 {
+        var found: ?u32 = null;
+        for (self.slots, 0..) |sl, idx| {
+            if (sl.in_use) continue;
+            found = @intCast(idx);
+            if (avoid != found) break;
         }
-        return error.NoFreeSlots;
+        const slot = found orelse return error.NoFreeSlots;
+        try self.allocSlotAt(req_id, slot, 0);
+        return slot;
+    }
+
+    /// Takes a free slot that already holds the state after `seq_len` tokens.
+    pub fn allocSlotAt(self: *Engine, req_id: u64, slot: u32, seq_len: u32) SlotError!void {
+        if (slot >= self.slots.len or self.slots[slot].in_use) return error.InvalidSlot;
+        if (seq_len > self.context_window) return error.ContextOverflow;
+        self.slots[slot] = .{ .in_use = true, .usable = true, .req_id = req_id, .seq_len = seq_len };
+    }
+
+    /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
+    /// room for `delta_tokens` WITHOUT mutating `usable` or `seq_len`.
+    /// Called by pre-GPU refusal guards and by `beginStep` so clean refusals never poison a slot.
+    pub fn checkStep(self: *const Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        const sl = self.slots[slot];
+        if (!sl.usable) return error.SlotUnusable;
+        if (expected_pos) |exp| {
+            if (exp != sl.seq_len) return error.PositionMismatch;
+        }
+        if (@as(u64, sl.seq_len) + @as(u64, delta_tokens) > @as(u64, self.context_window)) {
+            return error.ContextOverflow;
+        }
+    }
+
+    /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
+    /// room for `delta_tokens`, then marks `usable = false` until `commitStep` or a full reset.
+    /// Validation errors return BEFORE mutating `usable` or `seq_len`.
+    pub fn beginStep(self: *Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
+        try self.checkStep(slot, expected_pos, delta_tokens);
+        self.slots[slot].usable = false;
+    }
+
+    /// Completes a step started by `beginStep`, advancing `seq_len` by `delta_tokens` and
+    /// restoring `usable = true`.
+    pub fn commitStep(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        const sl = &self.slots[slot];
+        if (sl.usable) return error.SlotUnusable;
+        const next_u64 = @as(u64, sl.seq_len) + @as(u64, delta_tokens);
+        if (next_u64 > @as(u64, self.context_window)) return error.ContextOverflow;
+        sl.seq_len = @intCast(next_u64);
+        sl.usable = true;
+        return sl.seq_len;
+    }
+
+    /// Validates a rewind request against the single-owner slot contract (qwen4#14):
+    /// - `new_len == 0`: full reset (always accepted on an allocated slot, even when `!usable`).
+    /// - `!usable` with `new_len != 0`: refused (`error.SlotUnusable`).
+    /// - `new_len == seq_len`: no-op (`.noop`).
+    /// - Anything else (`0 < new_len < seq_len` or `new_len > seq_len`): refused
+    ///   (`error.InvalidRewindLength`) with zero state mutation.
+    pub fn planRewind(self: *const Engine, slot: u32, new_len: u32) SlotError!RewindAction {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        const sl = self.slots[slot];
+        if (new_len == 0) return .full_reset;
+        if (!sl.usable) return error.SlotUnusable;
+        if (new_len == sl.seq_len) return .noop;
+        return error.InvalidRewindLength;
+    }
+
+    /// Completes a full reset to position 0, restoring `usable = true`.
+    pub fn finishFullReset(self: *Engine, slot: u32) SlotError!void {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        self.slots[slot].seq_len = 0;
+        self.slots[slot].usable = true;
     }
 
     pub fn advanceSlot(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        const next = self.slots[slot].seq_len + delta_tokens;
-        if (next > self.context_window) return error.InvalidRewindLength;
-        self.slots[slot].seq_len = next;
-        return next;
+        try self.beginStep(slot, null, delta_tokens);
+        return self.commitStep(slot, delta_tokens);
     }
 
     pub fn rewindSlot(self: *Engine, slot: u32, new_len: u32) SlotError!void {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        if (new_len > self.slots[slot].seq_len) return error.InvalidRewindLength;
-        self.slots[slot].seq_len = new_len;
+        switch (try self.planRewind(slot, new_len)) {
+            .noop => {},
+            .full_reset => try self.finishFullReset(slot),
+        }
     }
 
     pub fn freeSlot(self: *Engine, slot: u32) SlotError!void {
@@ -189,7 +318,7 @@ pub const Engine = struct {
     }
 
     pub fn isTokenSuppressed(self: *const Engine, token_id: u32) bool {
-        return suppress.isSuppressedOutputToken(token_id, self.cfg.vocab_size);
+        return suppress.isSuppressedOutputToken(token_id, self.cfg.vocab_size, self.suppress_mask);
     }
 };
 
@@ -219,7 +348,6 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
         .options_json = "",
         .context_window = 32768,
         .max_concurrent = 1,
-        .memory_budget_bytes = 0,
     });
     defer eng.close();
 
@@ -229,4 +357,22 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     // PLE n-gram EOS MUST remain 248044 (from text_config), NEVER overwritten by generation_config.json!
     try testing.expectEqual(@as(u32, 248044), eng.cfg.ngram_eos);
     try testing.expectEqual(@as(u32, 248044), eng.ple_ngram.?.eos);
+    try testing.expect(!eng.isTokenSuppressed(10));
+    try testing.expect(eng.isTokenSuppressed(eng.cfg.vocab_size));
+
+    // #111 review (g): openFromDir clamps requested context_window to max_position_embeddings.
+    const cfg_short =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":8192,"eos_token_id":248044},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_short });
+    var eng_clamped = try Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "",
+        .context_window = 65536,
+        .max_concurrent = 1,
+    });
+    defer eng_clamped.close();
+    try testing.expectEqual(@as(u32, 8192), eng_clamped.context_window);
 }
