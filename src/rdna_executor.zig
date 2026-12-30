@@ -1597,11 +1597,43 @@ pub const RdnaExecutor = struct {
         max_concurrent: u32,
         draft_model_path: ?[]const u8,
     ) RdnaExecutorError!u64 {
+        return planLoadBytesWithDrafterWindow(
+            allocator,
+            model_dir,
+            cfg,
+            ple_ngram,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            draft_model_path,
+            null,
+        );
+    }
+
+    pub fn planLoadBytesWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_ngram: ?ple_hash.NgramHash,
+        context_window: u32,
+        prefill_chunk: u32,
+        max_concurrent: u32,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+    ) RdnaExecutorError!u64 {
+        clearRefusal();
         _ = try rdna_plan.validateAndSummarize(cfg);
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         defer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
+        if (df_path_opt != null) {
+            _ = route.resolveDrafterWindowChecked(drafter_window, rdna_dflash2.DF_WINDOW, rdna_dflash2.DF_BLOCK_SIZE) catch {
+                var mbuf: [192]u8 = undefined;
+                setRefusal("{s}", .{route.formatDrafterWindowTooSmall(&mbuf, drafter_window.?, rdna_dflash2.DF_BLOCK_SIZE)});
+                return error.InvalidDrafterWindowValue;
+            };
+        }
         var probed_arch: RdnaArch = .gfx1201;
         var page: u64 = std.heap.pageSize();
         if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
@@ -1681,6 +1713,13 @@ pub const RdnaExecutor = struct {
         errdefer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
+        if (df_path_opt != null) {
+            _ = route.resolveDrafterWindowChecked(drafter_window, rdna_dflash2.DF_WINDOW, rdna_dflash2.DF_BLOCK_SIZE) catch {
+                var mbuf: [192]u8 = undefined;
+                setRefusal("{s}", .{route.formatDrafterWindowTooSmall(&mbuf, drafter_window.?, rdna_dflash2.DF_BLOCK_SIZE)});
+                return error.InvalidDrafterWindowValue;
+            };
+        }
         const sizing = try computeLoadSizingForArch(try ctx.dev.pageSize(), arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
         const resolved_chunk = sizing.resolved_chunk;
         const conc = sizing.conc;

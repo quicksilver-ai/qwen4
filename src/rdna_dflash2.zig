@@ -68,6 +68,7 @@ pub const RdnaDFlash2Error = qs.Error || drafter_dflash2.DFlash2Error || gguf.Pa
     MissingDFlash2Tensor,
     InvalidDFlash2TensorShape,
     InvalidDFlash2TensorDType,
+    InvalidDrafterWindowValue,
     OutOfMemory,
 };
 
@@ -401,8 +402,9 @@ pub const RdnaDFlash2State = struct {
             return error.UnsupportedDFlash2Geometry;
         }
         // Physical RDNA HSACO ring stride is fixed at DF_WINDOW (2048); drafter_window caps
-        // the live attention window read by `k_df_causal_gqa` via `ring_begin..ring_end`.
-        cfg.sliding_window = route.resolveDrafterWindow(drafter_window, cfg.sliding_window);
+        // the live attention window read by `k_df_causal_gqa` via `ring_begin..ring_end`,
+        // refusing positive values strictly smaller than `cfg.block_size`.
+        cfg.sliding_window = try route.resolveDrafterWindowChecked(drafter_window, cfg.sliding_window, @max(cfg.block_size, 1));
         const layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
         try cfg.validateTrunkLayers(trunk_layers, layer_shift);
 

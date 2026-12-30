@@ -1123,6 +1123,7 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     UnsupportedMacos,
     HostTestWithoutGpu,
     InvalidSlot,
+    InvalidDrafterWindowValue,
     InvalidTokenSpan,
     InvalidTokenCount,
     BatchTooLarge,
@@ -2930,8 +2931,17 @@ pub const MetalExecutor = struct {
                     const planned = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, resolved_cfg.vocab_size, df2_layer_shift, refusal_out) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
                     df2_plan_opt = planned.plan;
-                    df2_plan_opt.?.config.sliding_window = route.resolveDrafterWindow(drafter_window, df2_plan_opt.?.config.sliding_window);
                     df2_index_opt = planned.index;
+                    const min_win = @max(df2_plan_opt.?.config.block_size, 1);
+                    df2_plan_opt.?.config.sliding_window = route.resolveDrafterWindowChecked(
+                        drafter_window,
+                        df2_plan_opt.?.config.sliding_window,
+                        min_win,
+                    ) catch {
+                        var mbuf: [192]u8 = undefined;
+                        model_weights.Refusal.setOpt(refusal_out, "{s}", .{route.formatDrafterWindowTooSmall(&mbuf, drafter_window.?, min_win)});
+                        return error.InvalidDrafterWindowValue;
+                    };
                 }
             } else |err| switch (err) {
                 error.NotFound => {

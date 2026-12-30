@@ -5206,4 +5206,81 @@ test "planOpen (drafter_window): smaller window shrinks load_bytes and ring, lar
     var lb_4096: u64 = 0;
     try testing.expect(vt.load_bytes.?(&o_4096, &lb_4096).isOk());
     try testing.expectEqual(lb_def, lb_4096);
+
+    // 5. Lower bound (N1): values 1..(block_size - 1) are refused naming drafter_window, value, and minimum (8).
+    for ([_]struct { val: u32, json: []const u8, val_str: []const u8 }{
+        .{ .val = 1, .json = "{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":1}", .val_str = "1" },
+        .{ .val = 7, .json = "{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":7}", .val_str = "7" },
+    }) |bad| {
+        var ref_bad: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.InvalidDrafterWindowValue,
+            exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+                testing.allocator,
+                h8_model_dir,
+                h8_cfg,
+                .hint8,
+                .auto,
+                null,
+                8192,
+                512,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                "../sib-df2",
+                bad.val,
+                &ref_bad,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), "drafter_window") != null);
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), bad.val_str) != null);
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), "8") != null);
+
+        var o_bad = base_open;
+        o_bad.options_json = vt_mod.Str.of(bad.json);
+        var lb_bad: u64 = 0;
+        const v_bad = vt.load_bytes.?(&o_bad, &lb_bad);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v_bad.code);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), "drafter_window") != null);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), bad.val_str) != null);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), "8") != null);
+    }
+
+    // 6. Exact lower limit (drafter_window == block_size == 8) is accepted and shrinks further.
+    var plan_8 = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        8,
+        null,
+    );
+    defer plan_8.deinit();
+    try testing.expectEqual(@as(u32, 8), plan_8.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 8), plan_8.state_spec.df2_ring_cap);
+    try testing.expect(plan_8.memory.loadBytes() < plan_512.memory.loadBytes());
+
+    var o_8 = base_open;
+    o_8.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":8}");
+    var lb_8: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_8, &lb_8).isOk());
+    try testing.expectEqual(plan_8.memory.loadBytes(), lb_8);
 }

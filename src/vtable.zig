@@ -480,7 +480,9 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, opts.prefill_chunk, conc, opts.draft_model, o.memory_budget) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model) catch |err| {
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model, opts.drafter_window) catch |err| {
+                const detail = rdna_exec.lastRefusal();
+                if (detail.len > 0) refusal.setFmt("{s}", .{detail});
                 return verdictFromRdnaError(err, &refusal);
             };
             return Verdict.ok;
@@ -940,8 +942,9 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
                 std.log.err("{s}", .{msg});
-                const rdna_refusal: model_weights.Refusal = .{};
-                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded)
+                var rdna_refusal: model_weights.Refusal = .{};
+                if (detail.len > 0) rdna_refusal.setFmt("{s}", .{detail});
+                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded and err != error.InvalidDrafterWindowValue)
                     Verdict.named(.failed, detail)
                 else
                     verdictFromRdnaError(err, &rdna_refusal);

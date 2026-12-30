@@ -450,12 +450,34 @@ pub fn selectAutoPrefillChunk(
 }
 
 /// Resolves the effective drafter KV/attention window from an optional user cap
-/// (`serve.engine_options.drafter_window`). `null` (omitted or `0`) keeps `config_window`
-/// unchanged; any non-zero value caps it at `@min(requested, config_window)`.
-pub fn resolveDrafterWindow(requested: ?u32, config_window: u32) u32 {
+/// (`serve.engine_options.drafter_window`), refusing any positive value strictly below
+/// `min_window` (the drafter's block length) fail-closed.
+/// `null` (omitted or `0`) keeps `config_window` unchanged; any value `>= min_window` caps at
+/// `@min(requested, config_window)`.
+pub fn resolveDrafterWindowChecked(
+    requested: ?u32,
+    config_window: u32,
+    min_window: u32,
+) error{InvalidDrafterWindowValue}!u32 {
     const req = requested orelse return config_window;
     if (req == 0) return config_window;
+    if (req < min_window) return error.InvalidDrafterWindowValue;
     return @min(req, config_window);
+}
+
+/// Formats the refusal message when `drafter_window` is non-zero and smaller than the drafter's
+/// block length (`min_window`), naming the option, the supplied value, and the smallest allowed value.
+pub fn formatDrafterWindowTooSmall(buf: []u8, requested: u32, min_window: u32) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "qwen4: drafter_window={d} is smaller than the drafter's block length (minimum allowed: {d}, or 0 for the drafter's default)",
+        .{ requested, min_window },
+    ) catch "qwen4: drafter_window is smaller than the drafter's block length";
+}
+
+/// Unchecked convenience cap for callers without a block-length floor (`min_window = 1`).
+pub fn resolveDrafterWindow(requested: ?u32, config_window: u32) u32 {
+    return resolveDrafterWindowChecked(requested, config_window, 1) catch unreachable;
 }
 
 /// Prompt rows from `pos` to the end of its chunk. Chunks end at multiples of `chunk`, also for a prompt that
@@ -1020,6 +1042,21 @@ test "route: drafter_window parses, defaults to 0 (null), caps at config_window,
     try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(0, 2048));
     try testing.expectEqual(@as(u32, 512), resolveDrafterWindow(512, 2048));
     try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(4096, 2048));
+
+    // Checked lower-bound enforcement (block_size = 8): 0/null -> 2048, 1..7 -> refused, 8 -> 8.
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(null, 2048, 8));
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(0, 2048, 8));
+    try testing.expectError(error.InvalidDrafterWindowValue, resolveDrafterWindowChecked(1, 2048, 8));
+    try testing.expectError(error.InvalidDrafterWindowValue, resolveDrafterWindowChecked(7, 2048, 8));
+    try testing.expectEqual(@as(u32, 8), try resolveDrafterWindowChecked(8, 2048, 8));
+    try testing.expectEqual(@as(u32, 512), try resolveDrafterWindowChecked(512, 2048, 8));
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(4096, 2048, 8));
+
+    var msg_buf: [192]u8 = undefined;
+    const msg = formatDrafterWindowTooSmall(&msg_buf, 7, 8);
+    try testing.expect(std.mem.indexOf(u8, msg, "drafter_window") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "7") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "8") != null);
 
     var diag: options_schema.OptionsDiagnostic = .{};
     try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":-1}", &diag));
