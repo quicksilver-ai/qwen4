@@ -430,31 +430,19 @@ const Parts = struct {
 };
 
 fn configFor(n_layers: usize, ple: bool) qwen4.config.Config {
-    return .{
+    return qwen4.served_model.withServedSizes(.{
         .vocab_size = VOCAB,
-        .hidden_size = 2048,
         .num_hidden_layers = @intCast(n_layers),
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = CTX_WIN,
         .full_attention_interval = 2, // layer 0 is GDN, layer 1 is full attention
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = ple,
         .ple_layer_idx = 0,
         .ple_conv_kernel = 4,
         .ple = .{ .ngram_size = 3, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .gdn_state_f32 = false,
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         // The config reader sets this flag for the served HINT8 pack too.
         .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
 }
 
 fn pleTable(a: *qs.Arena, r: std.Random, nh: *const qwen4.ple_hash.NgramHash) !qs.Tensor {
@@ -1136,23 +1124,15 @@ const RING = 64;
 
 /// A DFlash2 draft model of one layer with random weights and a candidate selector, so that drafts branch.
 fn draftModel(m: Model, layers: *[1]df2.DFlash2LayerWeights) !df2.DFlash2Weights {
-    var cfg: df2.DFlash2Config = .{
-        .hidden_size = 2048,
+    var cfg = df2.withServedSizes(.{
         .vocab_size = VOCAB,
         .num_hidden_layers = 1,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
-        .intermediate_size = 6144,
         .sliding_window = RING,
         .block_size = 8,
         .mask_token_id = 0,
         .num_target_layers = 2,
-        .conv_kernel_size = 2,
-        .conv_group_size = 16,
-        .selector_rank = 256,
         .selector_top_k = 16,
-    };
+    });
     cfg.target_layer_ids = @splat(0);
     cfg.target_layer_ids[1] = 1;
     const norm = try m.bf16(&.{2048}, 1.0, 0.1);

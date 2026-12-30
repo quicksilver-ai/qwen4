@@ -211,7 +211,7 @@ test "GPU unit parity: qwen4_spec_verify_greedy, qwen4_kv_path_gather_append_dyn
             }
 
             try testing.expectEqual(@as(u32, 0), ms[7]);
-            const ref_df2_cfg: qwen4.drafter_dflash2.DFlash2Config = .{ .block_size = 8, .sliding_window = sw };
+            const ref_df2_cfg = qwen4.drafter_dflash2.withServedSizes(.{ .block_size = 8, .sliding_window = sw });
             const qd_sess = try qwen4.spec_decode.QuickDraftSession.createDFlash2(alloc, tc.base_pos, 64, tokens[0], ref_df2_cfg.toQuickDraftConfig(8));
             defer qd_sess.destroy();
             const qdt = tree.toQuickDraftTree();
@@ -448,18 +448,11 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
 
     const vocab: usize = 1024;
     const ctx_win: u32 = 256;
-    const cfg: qwen4.config.Config = .{
+    const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(vocab),
-        .hidden_size = 2048,
         .num_hidden_layers = 2, // L0 = GDN + PLE, L1 = Full-Attn
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 256,
         .max_position_embeddings = ctx_win,
         .full_attention_interval = 2,
-        .rms_norm_eps = 1e-6,
-        .hc_count = 4,
-        .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 0,
         .ple_conv_kernel = 4,
@@ -471,14 +464,9 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
             .split_parts = 1,
             .seed = 10007,
         },
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .shared_expert_intermediate_size = 512,
         .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
-        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-    };
+    });
 
     var w_arena = try ctx.createArena(768 * 1024 * 1024);
     errdefer if (!exec_owned) w_arena.deinit();
@@ -782,27 +770,17 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
 
     // 1-layer BF16 DFlash2 selector drafter (`num_target_layers = 2`, `sliding_window = 64` so
     // `prompt = 57` exercises BOTH `max_splits > actual_2wait_splits` AND sliding-window ring wrap!).
-    const df2_cfg: qwen4.drafter_dflash2.DFlash2Config = .{
-        .hidden_size = 2048,
+    const df2_cfg = qwen4.drafter_dflash2.withServedSizes(.{
         .vocab_size = @intCast(vocab),
         .num_hidden_layers = 1,
-        .num_attention_heads = 16,
-        .num_key_value_heads = 2,
-        .head_dim = 128,
-        .intermediate_size = 6144,
-        .rms_norm_eps = 1e-6,
         .rope_theta = 10_000_000.0,
         .block_size = 8,
         .mask_token_id = @intCast(vocab - 1),
         .sliding_window = 64,
-        .is_causal = true,
-        .conv_kernel_size = 2,
-        .conv_group_size = 16,
-        .selector_rank = 256,
         .selector_top_k = 16,
         .num_target_layers = 2,
         .target_layer_ids = .{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    };
+    });
     const df2_layers = try alloc.alloc(qwen4.drafter_dflash2.DFlash2LayerWeights, 1);
     const df2_in_norm = try w_arena.allocTensor(&.{2048}, .bfloat16);
     const df2_post_norm = try w_arena.allocTensor(&.{2048}, .bfloat16);

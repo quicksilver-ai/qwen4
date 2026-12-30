@@ -16,7 +16,8 @@ This repository is the canonical reference implementation for standalone Quicksi
    - Every served KGDAG variant is static and compiles at build time into ONE `qwen4_served.metallib`; any unexpected runtime MSL JIT compile fails tests and logs the exact kernel name.
 
 3. **Two First-Class Execution Routes (`routes/hint8` & `routes/oq4e`)**
-   - **`routes/hint8`** (Fast 8-bit INT8 NAX + HINT4L-G16 MoE):
+   - **`routes/hint8`** (Fast 8-bit INT8 NAX + HINT4L-G16 or HINT4v2 MoE):
+     - Packs: HINT8, HINT4L (`expert_format` `hint4l-g16`) and HINT8-E4-P4 (`hint4v2-g16-m8`). `src/config.zig` refuses every other `expert_format`. HINT8-E4-P4 reads the shared PLE table that `config.json` names in `ple_ngram_table.dir` (`Qwen4-35B-A3B-NGRAM-HINT4`), inside and then beside the model folder (`src/shared/pack_fs.zig`), and checks `ple_ngram_table.sha256` against the table's `ple_ngram_table.json`. The other packs of the HINT family (HINT8-E5/E6-P4, HINT6-E4-P4, HINT5-E3-P4, HINT4-E2-P4) are served only on the test branch `test/349-all-packs-served` (#349).
      - Consumes `turbonax_nax_int8`, `turbonax_dense_int8`, `turbonax_qsa`, `turbonax_gdn`, `turbonax_hc`, `turbonax_quant`, `turbonax_dflash2`, and `groups/qwen4_model`.
      - Single B+ transient-unpack memory path (~35.9–36.3 GiB peak memory budget on 35B-A3B, zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy): decode (`M <= 3`) reads packed 4-bit HINT4L directly via fused inline-shared kernels; medium/large prefill overlaps transient unpack into reusable `BufferPlan` scratch.
    - **`routes/oq4e`** (Standard BF16 / oQ4e Affine):

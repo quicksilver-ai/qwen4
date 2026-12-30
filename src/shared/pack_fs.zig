@@ -44,6 +44,38 @@ fn report(dir_path: []const u8, name: []const u8, err: Error) Error {
     return err;
 }
 
+/// Which file a name led to, and its state. A file that is replaced or rewritten gets another one.
+pub const FileId = struct {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+
+    /// One system call, not `fsopen.fstatFd`, which has no times.
+    fn of(fd: fsopen.Fd) Error!FileId {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var stx: linux.Statx = undefined;
+            if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true, .SIZE = true, .MTIME = true }, &stx)) != .SUCCESS) return error.Io;
+            return .{
+                .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor,
+                .ino = stx.ino,
+                .size = stx.size,
+                .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec,
+            };
+        }
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.Io;
+        const t = st.mtime();
+        return .{
+            .dev = @as(u32, @bitCast(st.dev)),
+            .ino = st.ino,
+            .size = @intCast(st.size),
+            .mtime_ns = @as(i128, t.sec) * std.time.ns_per_s + t.nsec,
+        };
+    }
+};
+
 /// An open file of a pack. Borrows its names from the pack and the caller, for messages.
 pub const Shard = struct {
     file: fsopen.File,
@@ -56,6 +88,10 @@ pub const Shard = struct {
 
     pub fn size(self: *const Shard) u64 {
         return self.file.size;
+    }
+
+    pub fn id(self: *const Shard) Error!FileId {
+        return FileId.of(self.file.fd) catch |err| return report(self.dir_path, self.name, err);
     }
 
     /// Turns readahead off (macOS), for a file that is read in small pieces at random offsets.

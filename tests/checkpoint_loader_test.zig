@@ -64,7 +64,7 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
     try testing.expect(!idx.has_dflash2_tensors);
     try testing.expect(idx.get("model.visual.patch_embed.weight") == null);
 
-    // Validate HINT8-B256F projection
+    // Validate HINT8-B256F projection. Not a served config, here and below: the check reads only `affine`.
     var hint8_cfg: qwen4.config.Config = undefined;
     hint8_cfg.affine = .{ .enabled = false, .bits = 0, .group_size = 0 };
     try loader.validateLinearProjection(&idx, .hint8, hint8_cfg, "model.layers.0.self_attn.o_proj", 2048, 4096);
@@ -115,7 +115,7 @@ test "model_weights: maybeOverridePleHash allows absent keys and fails closed on
         qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.2", &nh, null),
     );
 
-    // 2. A shard that is cut after it was indexed must return PleHashReadFailed
+    // 2. A shard that is cut after it was indexed is a changed file; one that is gone cannot be read.
     var tmp_trunc = testing.tmpDir(.{});
     defer tmp_trunc.cleanup();
     const trunc_hdr =
@@ -128,6 +128,11 @@ test "model_weights: maybeOverridePleHash allows absent keys and fails closed on
     var idx_trunc = try loader.indexCheckpointDir(testing.allocator, trunc_dir);
     defer idx_trunc.deinit();
     try writeSyntheticShard(tmp_trunc.dir, io, "model.safetensors", trunc_hdr, 4);
+    try testing.expectError(
+        error.WeightFileChanged,
+        qwen4.model_weights.maybeOverridePleHash(&idx_trunc, "model.layers.2", &nh, null),
+    );
+    try tmp_trunc.dir.deleteFile(io, "model.safetensors");
     try testing.expectError(
         error.PleHashReadFailed,
         qwen4.model_weights.maybeOverridePleHash(&idx_trunc, "model.layers.2", &nh, null),

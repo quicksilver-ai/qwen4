@@ -72,27 +72,18 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
 
     for (pack_cases) |pc| {
         const is_h4l = pc.kind == .hint4l;
-        const cfg: qwen4.config.Config = .{
+        const cfg = qwen4.served_model.withServedSizes(.{
             .vocab_size = VOCAB_U32,
             .hidden_size = H_U32,
             .num_hidden_layers = 1,
-            .num_attention_heads = 16,
-            .num_key_value_heads = 2,
-            .head_dim = 256,
             .max_position_embeddings = 4096,
             .full_attention_interval = 4,
-            .rms_norm_eps = 1e-6,
-            .hc_count = 4,
-            .hc_lowrank = 256,
             .has_ple = false,
             .num_experts = E_U32,
             .num_experts_per_tok = TOPK,
-            .moe_intermediate_size = 512,
-            .shared_expert_intermediate_size = 512,
             .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
-            .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
             .hint8 = .{ .enabled = true, .is_hint4l_experts = is_h4l, .block_size = 256, .hadamard = 256 },
-        };
+        });
 
         // INT8 experts alone take 768 MiB (256 x (1024 x 2048 + 2048 x 512)); the rest is under 128 MiB.
         var w_arena = try ctx.createArena(1024 * 1024 * 1024);
