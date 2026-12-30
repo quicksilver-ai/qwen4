@@ -1002,7 +1002,7 @@ pub fn hint4UnpackCoschedBlocks(
 ) u32 {
     return switch (fmt) {
         .hint4l => HINT4L_PREFILL_UNPACK_COSCHED_TGS,
-        .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => switch (window) {
+        .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => switch (window) {
             .win1_oproj_gu_half0 => 40,
             .win2_router_shared_gu_half1 => 80,
             .win3_s1_dn_full => 20,
@@ -4269,7 +4269,7 @@ fn encodeMoeUnifiedM1Core(
                 .out = out,
             });
         },
-        .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+        .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
             const e4 = Hint4ExpertViews.from(moe.experts).?;
             const sgu = moe.shared_gate_up.?.hint8;
             const sdn = moe.shared_down.hint8;
@@ -4590,7 +4590,7 @@ fn encodeMoeUnifiedVerifyCore(
                 .out = out,
             });
         },
-        .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+        .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
             const e4 = Hint4ExpertViews.from(moe.experts).?;
             const sgu = moe.shared_gate_up.?.hint8;
             const sdn = moe.shared_down.hint8;
@@ -5417,7 +5417,7 @@ fn encodeMoeM1Impl(
                 }
                 break :blk_oq mixed;
             },
-            .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_h: {
+            .hint8, .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_h: {
                 const x_rot = lin_sc_h.rot_bf16.?;
                 const use_fused_rot_router = wsg_t != null and
                     h_u32 == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
@@ -10786,7 +10786,7 @@ fn encodeBlockMoe(
         const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, m_u32);
         var fused_r_logits: ?qs.Tensor = null;
         const x_for_moe: qs.Tensor = switch (u_pack) {
-            .hint8, .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_hr: {
+            .hint8, .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
                 _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
                     .x_in = mixed,
