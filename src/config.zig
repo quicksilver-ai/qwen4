@@ -299,6 +299,8 @@ pub const Config = struct {
     rms_norm_eps: f32 = 1e-6,
     rope_theta: f32 = 10_000_000.0,
     partial_rotary_factor: f32 = 0.25,
+    /// False if `config.json` names another RoPE type than `default`.
+    rope_type_served: bool = true,
 
     // Hybrid GDN / Full Attention geometry
     full_attention_interval: u32 = 4,
@@ -929,6 +931,17 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
         if (rp == .object) {
             if (getF32(rp.object, "rope_theta")) |v| cfg.rope_theta = v;
             if (getF32(rp.object, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
+        }
+    }
+    for ([_]std.json.ObjectMap{ root, text_obj }) |obj| {
+        for ([_][]const u8{ "rope_parameters", "rope_scaling" }) |section| {
+            const s = obj.get(section) orelse continue;
+            if (s != .object) continue;
+            for ([_][]const u8{ "rope_type", "type" }) |key| {
+                const v = s.object.get(key) orelse continue;
+                if (v == .null) continue;
+                if (v != .string or !std.mem.eql(u8, v.string, "default")) cfg.rope_type_served = false;
+            }
         }
     }
     if (getU32(text_obj, "full_attention_interval") orelse getU32(root, "full_attention_interval")) |v| cfg.full_attention_interval = v;

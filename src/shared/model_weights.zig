@@ -18,9 +18,9 @@ const mw = @import("metal_weights.zig");
 const wval = @import("../routes/weights.zig");
 const ple_hash = @import("ple_hash.zig");
 const quickweights = @import("quickweights.zig");
-const turbonax_hc = @import("turbonax_hc");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const linear_dispatch = @import("linear_dispatch.zig");
+const served_model = @import("served_model.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const suppress = @import("suppress.zig");
 
@@ -139,7 +139,7 @@ pub const FullAttnTensorBlock = struct {
 ///   - `COOP_B256_MAX_SERVED_ROWS` / `HINT4V2_MAX_SERVED_ROWS` (63488): maximum prompt step rows
 ///     accepted by Coop B256 (`b256MaxTiles(M * TOPK) <= max_max_tiles`), sourced directly from
 ///     `turbonax_nax_int8.graphs.COOP_B256_MAX_M` so open checks, `hasCoopB256Moe`, and
-///     `selectHint4PromptPath` share one single owner.
+///     `selectHintPromptPath` share one single owner.
 pub const HINT4V2_INLINE_MIN_M: u32 = @max(
     turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.min_m,
     @max(turbonax_nax_int8.STAGE2_HINT4L_BM32_DOMAIN.min_m, turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.min_m),
@@ -1523,6 +1523,11 @@ pub fn loadLinearTensorWithQuant(
         sink.setRefusalFmt("{s}: unsupported plain linear dtype {s} (expected BF16 or F16)", .{ w_name, @tagName(w.dtype) });
         return error.UnsupportedSafetensorsDType;
     }
+    // Here, before a join copies the rows of two matrices.
+    if (w_bf.ndim > 2) {
+        sink.setRefusalFmt("{s}: shape {any}, expected a matrix", .{ w_name, w_bf.shape[0..w_bf.ndim] });
+        return error.InvalidDimensions;
+    }
     return .{ .bf16 = w_bf };
 }
 
@@ -2306,7 +2311,7 @@ fn loadHcBlock(
 
     var up_jhs_q: ?qs.Tensor = null;
     var up_jhs_s: ?qs.Tensor = null;
-    if (cfg.hc_count == 4 and cfg.hidden_size == 2048 and up == .hint8) {
+    if (up == .hint8) {
         const uq = up.hint8.w_q;
         const us = up.hint8.w_s;
         if (uq.ndim == 2 and uq.shape[0] == 8192 and uq.shape[1] == 256 and us.elemCount() == 8192) {
@@ -2341,8 +2346,7 @@ fn loadHcBlock(
     } else null;
 
     var hc_norm_raw: ?qs.Tensor = null;
-    if (cfg.hc_count == 4 and cfg.hidden_size == 2048 and cfg.hc_lowrank == 256 and
-        cfg.norm_convention == .delta and isAffineQ8G64(down) and isAffineQ8G64(up) and
+    if (cfg.norm_convention == .delta and isAffineQ8G64(down) and isAffineQ8G64(up) and
         (inject == null or isAffineQ8G64(inject.?)))
     {
         var raw_cnt: u32 = 0;
@@ -2894,11 +2898,6 @@ fn loadRoutedExperts(
         try normalizeMoeScalePair(allocator, sink.isPlan(), &dn_s, &dn_s_enb, cfg.hidden_size, cfg.moe_intermediate_size / 256);
 
         if (gu_m.dtype == .uint64 and dn_m.dtype == .uint64) {
-            if (gu_m.shape[0] != cfg.num_experts or gu_m.shape[1] != cfg.moe_intermediate_size * 2 or gu_m.shape[2] != cfg.hidden_size / 256 or
-                dn_m.shape[0] != cfg.num_experts or dn_m.shape[1] != cfg.hidden_size or dn_m.shape[2] != cfg.moe_intermediate_size / 256)
-            {
-                return error.InvalidDimensions;
-            }
             return .{ .hint4l = .{
                 .gu_w = gu,
                 .gu_m = gu_m,
@@ -3395,14 +3394,14 @@ const Dim = enum {
     head,
     index_key,
     index_query_key,
-    /// Linear attention sizes. `config.json` does not give them to the engine; the projections do.
+    /// Linear attention sizes, from `served_model`: the engine does not read them from `config.json`.
     gdn_heads,
     gdn_key,
     gdn_gate,
     gdn_qkv,
+    gdn_conv_taps,
     /// Columns of `ple.key_proj`.
     ple_width,
-    /// Fixed served PLE causal depthwise conv1d width (`turbonax_hc.ple.K_SIZE == 4`).
     ple_conv_k,
 
     const Sizes = std.EnumArray(Dim, u32);
@@ -3426,7 +3425,12 @@ const Dim = enum {
         s.set(.head, cfg.head_dim);
         s.set(.index_key, index_key);
         s.set(.index_query_key, (@max(cfg.qsa.n_heads, 1) + 1) * index_key);
-        s.set(.ple_conv_k, turbonax_hc.ple.K_SIZE);
+        s.set(.gdn_heads, served_model.GDN_VALUE_HEADS);
+        s.set(.gdn_key, served_model.GDN_HEAD_DIM);
+        s.set(.gdn_gate, served_model.GDN_GATE_DIM);
+        s.set(.gdn_qkv, served_model.GDN_QKV_DIM);
+        s.set(.gdn_conv_taps, served_model.GDN_CONV_TAPS);
+        s.set(.ple_conv_k, served_model.PLE_CONV_WIDTH);
         return s;
     }
 };
@@ -3488,7 +3492,8 @@ fn linearSites(comptime Block: type) []const LinearSite {
     };
 }
 
-const PlainSite = struct { field: []const u8, suffix: []const u8, rows: Dim = .one, cols: Dim };
+/// `flat`: the kernels take the tensor with one axis only. The others take `[rows, cols]` too.
+const PlainSite = struct { field: []const u8, suffix: []const u8, rows: Dim = .one, cols: Dim, flat: bool = false };
 
 /// Checkpoint name and shape of every tensor that is not a matrix, with the same compile-time rule.
 /// Optional fields are copies that the loader makes from tensors listed here.
@@ -3498,7 +3503,7 @@ fn plainSites(comptime Block: type) []const PlainSite {
             .{ .field = "hc_norm", .suffix = ".hc_norm.weight", .rows = .hc, .cols = .hidden },
         },
         GdnTensorBlock => &.{
-            .{ .field = "conv1d_w", .suffix = ".linear_attn.conv1d.weight", .rows = .gdn_qkv, .cols = .any },
+            .{ .field = "conv1d_w", .suffix = ".linear_attn.conv1d.weight", .rows = .gdn_qkv, .cols = .gdn_conv_taps },
             .{ .field = "a_log", .suffix = ".linear_attn.A_log", .cols = .gdn_heads },
             .{ .field = "dt_bias", .suffix = ".linear_attn.dt_bias", .cols = .gdn_heads },
             .{ .field = "norm_w", .suffix = ".linear_attn.norm.weight", .cols = .gdn_key },
@@ -3517,7 +3522,7 @@ fn plainSites(comptime Block: type) []const PlainSite {
         },
         MtpTensorBlock => &.{
             .{ .field = "pre_norm_emb", .suffix = ".pre_fc_norm_embedding.weight", .cols = .hidden },
-            .{ .field = "pre_norm_hid", .suffix = ".pre_fc_norm_hidden.weight", .rows = .hc, .cols = .hidden },
+            .{ .field = "pre_norm_hid", .suffix = ".pre_fc_norm_hidden.weight", .rows = .hc, .cols = .hidden, .flat = true },
         },
         MoeTensorBlock, LoadedQwen4Weights, LayerTensors => &.{},
         else => @compileError("no plain sites for " ++ @typeName(Block)),
@@ -3544,6 +3549,8 @@ const ServeCheck = struct {
     rows: u32,
     hc: u32,
     splitk_floats: i32,
+    /// The trunk of a HINT pack has INT8 and BF16 matrices only. Its MTP drafter may have others.
+    affine_served: bool,
     refusal: ?*Refusal = null,
     sizes: Dim.Sizes,
     /// The format of the INT8 or packed matrices of this block. The MTP block is always HINT8.
@@ -3571,17 +3578,21 @@ const ServeCheck = struct {
         }
     }
 
-    /// A tensor of `[rows, cols]` may also be stored flat.
+    /// A tensor of `[rows, cols]` may also be stored flat, and a vector only so.
     fn checkPlain(self: *const ServeCheck, base: []const u8, site: PlainSite, t: qs.Tensor) LoadModelError!void {
         const rows = self.sizes.get(site.rows);
         const cols = self.sizes.get(site.cols);
         const have = t.shape[0..t.ndim];
+        const flat = site.flat or site.rows == .one;
         const ok = switch (have.len) {
-            1 => site.cols != .any and have[0] == @as(i64, rows) * cols,
-            2 => have[0] == rows and (site.cols == .any or have[1] == cols),
+            1 => have[0] == @as(i64, rows) * cols,
+            2 => !flat and have[0] == rows and have[1] == cols,
             else => false,
         };
-        if (!ok) return refuseShape(self.refusal, base, site.suffix, have, rows, cols);
+        if (ok) return;
+        if (!flat) return refuseShape(self.refusal, base, site.suffix, have, rows, cols);
+        Refusal.setOpt(self.refusal, "{s}{s}: shape {any}, expected [{d}]", .{ base, site.suffix, have, rows * cols });
+        return error.InvalidDimensions;
     }
 
     fn checkMatrixShape(self: *const ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
@@ -3596,25 +3607,63 @@ const ServeCheck = struct {
         }
     }
 
+    fn expectTensor(self: *const ServeCheck, base: []const u8, name: []const u8, t: qs.Tensor, dtype: qs.DType, want: []const u32) LoadModelError!void {
+        const have = t.shape[0..t.ndim];
+        if (t.dtype != dtype) {
+            Refusal.setOpt(self.refusal, "{s}.mlp.experts.{s}: dtype {s}, expected {s}", .{ base, name, @tagName(t.dtype), @tagName(dtype) });
+            return error.WeightDtypeMismatch;
+        }
+        if (have.len == want.len) {
+            for (have, want) |h, w| {
+                if (h != w) break;
+            } else return;
+        }
+        Refusal.setOpt(self.refusal, "{s}.mlp.experts.{s}: shape {any}, expected {any}", .{ base, name, have, want });
+        return error.InvalidDimensions;
+    }
+
+    fn checkExpertRoute(self: *const ServeCheck, base: []const u8, ex: RoutedExpertsTensor) LoadModelError!void {
+        const served = switch (ex) {
+            .hint8, .hint4l, .hint_v2 => self.active_route == .hint8,
+            .q4_g64, .bf16 => self.active_route == .oq4e,
+        };
+        if (served) return;
+        Refusal.setOpt(self.refusal, "{s}.mlp.experts: {s} experts are not served on route {s}", .{ base, @tagName(ex), @tagName(self.active_route) });
+        return error.UnsupportedLinearLayout;
+    }
+
     fn checkExperts(self: *const ServeCheck, base: []const u8, ex: RoutedExpertsTensor, cfg: config.Config) LoadModelError!void {
-        // `per`: columns in `elements` stored elements.
-        const gu: qs.Tensor, const dn: qs.Tensor, const elements: u32, const per: u32 = switch (ex) {
-            .hint4l => |x| .{ x.gu_w, x.dn_w, 1, 2 },
-            .hint_v2 => |x| .{ x.gu_w, x.dn_w, x.format.hintV2().?.bits, 8 },
-            .hint8 => |x| .{ x.gu_w, x.dn_w, 1, 1 },
-            .q4_g64 => |x| .{ x.gu_w, x.dn_w, 1, 8 },
-            .bf16 => |x| .{ x.gu_w, x.dn_w, 1, 1 },
-        };
+        const n = cfg.num_experts;
+        const h = cfg.hidden_size;
         const inter = cfg.moe_intermediate_size;
-        const want = [2][3]u32{
-            .{ cfg.num_experts, 2 * inter, cfg.hidden_size * elements / per },
-            .{ cfg.num_experts, cfg.hidden_size, inter * elements / per },
-        };
-        for ([_]qs.Tensor{ gu, dn }, want, [_][]const u8{ "gate_up_proj", "down_proj" }) |t, w, name| {
-            const have = t.shape[0..t.ndim];
-            if (have.len == 3 and have[0] == w[0] and have[1] == w[1] and have[2] == w[2]) continue;
-            Refusal.setOpt(self.refusal, "{s}.mlp.experts.{s}: shape {any}, expected {any}", .{ base, name, have, w });
-            return error.InvalidDimensions;
+        switch (ex) {
+            .q4_g64 => |x| {
+                try self.expectTensor(base, "gate_up_proj", x.gu_w, .uint32, &.{ n, 2 * inter, h / 8 });
+                try self.expectTensor(base, "down_proj", x.dn_w, .uint32, &.{ n, h, inter / 8 });
+            },
+            .bf16 => |x| {
+                try self.expectTensor(base, "gate_up_proj", x.gu_w, .bfloat16, &.{ n, 2 * inter, h });
+                try self.expectTensor(base, "down_proj", x.dn_w, .bfloat16, &.{ n, h, inter });
+            },
+            .hint8 => |x| {
+                try self.expectTensor(base, "gate_up_proj", x.gu_w, .int8, &.{ n, 2 * inter, h });
+                try self.expectTensor(base, "down_proj", x.dn_w, .int8, &.{ n, h, inter });
+                try self.expectTensor(base, "gate_up_proj.scales", x.gu_s, .float32, &.{ n, h / 256, 2 * inter });
+                try self.expectTensor(base, "down_proj.scales", x.dn_s, .float32, &.{ n, inter / 256, h });
+            },
+            .hint4l => |x| {
+                try self.expectTensor(base, "gate_up_proj", x.gu_w, .uint8, &.{ n, 2 * inter, h / 2 });
+                try self.expectTensor(base, "down_proj", x.dn_w, .uint8, &.{ n, h, inter / 2 });
+                try self.expectTensor(base, "gate_up_proj.mscales", x.gu_m, .uint64, &.{ n, 2 * inter, h / 256 });
+                try self.expectTensor(base, "down_proj.mscales", x.dn_m, .uint64, &.{ n, h, inter / 256 });
+            },
+            .hint_v2 => |x| {
+                const v2 = x.format.hintV2().?;
+                try self.expectTensor(base, "gate_up_proj", x.gu_w, .uint8, &.{ n, 2 * inter, h * v2.bits / 8 });
+                try self.expectTensor(base, "down_proj", x.dn_w, .uint8, &.{ n, h, inter * v2.bits / 8 });
+                try self.expectTensor(base, "gate_up_proj.mscales", x.gu_m, .uint8, &.{ n, 2 * inter, (h / 256) * v2.selector_bytes });
+                try self.expectTensor(base, "down_proj.mscales", x.dn_m, .uint8, &.{ n, h, (inter / 256) * v2.selector_bytes });
+            },
         }
         if (ex == .hint_v2 and !servesHintV2Experts(ex.hint_v2.format)) {
             Refusal.setOpt(self.refusal, "{s}.mlp.experts: this version has no kernels for experts stored as {s}", .{ base, ex.hint_v2.format.jsonName() });
@@ -3677,6 +3726,9 @@ const ServeCheck = struct {
             .shared_gate => if (lt == .hint8 or (lt != .bf16 and self.active_route != .oq4e))
                 return refuse(self.refusal, base, site.suffix, lt, "no gate kernel on route {s}", .{@tagName(self.active_route)}),
             .dense, .per_stream => {},
+        }
+        if (!self.affine_served and (lt == .affine or lt == .q4_g64)) {
+            return refuse(self.refusal, base, site.suffix, lt, "affine matrices are not served on route {s}", .{@tagName(self.active_route)});
         }
         const af = switch (lt) {
             .affine => |a| a,
@@ -3787,6 +3839,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         .rows = limits.max_rows,
         .hc = hc,
         .splitk_floats = linear_dispatch.TRUNK_SPLITK_FLOATS,
+        .affine_served = w.active_route == .oq4e,
         .refusal = refusal_out,
         .sizes = Dim.sizes(cfg),
         .stored_as = cfg.hint8.trunk_format,
@@ -3800,12 +3853,6 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         try trunk.checkBlock(HcTensorBlock, &l.hc_mlp, try joinName(&nb, base, ".mlp_hyper_connection"));
         switch (l.attn) {
             .linear => |*g| {
-                const heads = linearRows(g.in_proj_a);
-                const gate = linearRows(g.in_proj_z);
-                trunk.sizes.set(.gdn_heads, heads);
-                trunk.sizes.set(.gdn_gate, gate);
-                trunk.sizes.set(.gdn_key, gate / @max(heads, 1));
-                trunk.sizes.set(.gdn_qkv, linearRows(g.in_proj_qkv));
                 try trunk.checkBlock(GdnTensorBlock, g, base);
                 if (w.active_route == .hint8 and !g.hint8OutProjServed())
                     return refuse(refusal_out, base, ".linear_attn.out_proj", g.out_proj, "it must be stored as in_proj_qkv and in_proj_z are", .{});
@@ -3813,26 +3860,9 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
             .full => |*f| try trunk.checkBlock(FullAttnTensorBlock, f, base),
         }
         try trunk.checkBlock(MoeTensorBlock, &l.moe, base);
+        try trunk.checkExpertRoute(base, l.moe.experts);
         try trunk.checkExperts(base, l.moe.experts, cfg);
         if (l.ple) |*p| {
-            // Only width 4 and dilation 3 (`ngram_size == 3`) are served with 0-ULP parity across
-            // plain decode and branching-tree verify (`PleDilatedConvAddCore` / `PleTreeConvAddCore`).
-            if (cfg.ple_conv_kernel != turbonax_hc.ple.K_SIZE) {
-                Refusal.setOpt(
-                    refusal_out,
-                    "{s}.ple.conv1d.weight: config ple_conv_kernel_size={d} is unsupported, expected {d}",
-                    .{ base, cfg.ple_conv_kernel, turbonax_hc.ple.K_SIZE },
-                );
-                return error.InvalidDimensions;
-            }
-            if (cfg.ple.ngram_size != turbonax_hc.ple.DILATION) {
-                Refusal.setOpt(
-                    refusal_out,
-                    "{s}.ple.conv1d.weight: PLE dilation (ngram_size={d}) is unsupported, expected {d}",
-                    .{ base, cfg.ple.ngram_size, turbonax_hc.ple.DILATION },
-                );
-                return error.InvalidDimensions;
-            }
             trunk.sizes.set(.ple_width, linearInCols(p.key_proj));
             try trunk.checkBlock(PleLayerTensors, p, base);
         }
@@ -3851,6 +3881,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         var mtp = trunk;
         mtp.rows = @min(limits.max_rows, limits.max_observe_rows);
         mtp.splitk_floats = linear_dispatch.MTP_SPLITK_FLOATS;
+        mtp.affine_served = true;
         mtp.seen_len = 0;
         try mtp.checkBlock(MtpTensorBlock, t, t.prefix);
         try mtp.checkBlock(HcTensorBlock, &t.mixer, mixer_name);
@@ -3865,6 +3896,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         mtp_draft.rows = hc;
         mtp_draft.hc = 1;
         mtp_draft.splitk_floats = 0;
+        mtp_draft.affine_served = true;
         mtp_draft.seen_len = 0;
         try mtp_draft.checkBlock(MtpTensorBlock, t, t.prefix);
         try mtp_draft.checkBlock(HcTensorBlock, &t.mixer, mixer_name);
@@ -3914,7 +3946,10 @@ pub fn loadModelWeightsWithOptions(
     var shard_cache = try mw.ShardFileCache.init(allocator, idx);
     defer shard_cache.deinit();
     var sink = WeightSink.forLoadWithShards(arena, &shard_cache, opts.refusal);
-    return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
+    var loaded = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
+    errdefer loaded.deinit();
+    try shard_cache.finish();
+    return loaded;
 }
 
 /// Loads `embed_tokens`:
@@ -4450,7 +4485,7 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
         const key = std.fmt.bufPrint(&kb, "{s}{s}", .{ layer_base, f[0] }) catch return error.InvalidPleHashOverride;
         if (idx.get(key)) |rec| {
             idx.readShard(rec.shard_index, rec.file_offset, std.mem.sliceAsBytes(f[1])) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory, error.WeightFileChanged => |e| return e,
                 else => return error.PleHashReadFailed,
             };
         }

@@ -528,7 +528,6 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
     try runPackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16);
 }
 
-<<<<<<< HEAD
 test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-bit" {
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();

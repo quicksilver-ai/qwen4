@@ -389,11 +389,11 @@ fn allocAffineQ6G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_we
     return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = 6, .group_size = 64 } };
 }
 
-fn makeConfig(ple_k4: bool) config.Config {
+fn makeConfig() config.Config {
     return .{
         .vocab_size = 248320,
         .hidden_size = 2048,
-        .num_hidden_layers = 4, // L0=GDN, L1=GDN+PLE (k4) or GDN (k6), L2=GDN+PLE (k6), L3=Full-Attn+QSA
+        .num_hidden_layers = 4, // L0=GDN, L1=GDN+PLE, L2=GDN, L3=Full-Attn+QSA
         .num_attention_heads = 16,
         .num_key_value_heads = 2,
         .head_dim = 256,
@@ -403,10 +403,10 @@ fn makeConfig(ple_k4: bool) config.Config {
         .hc_count = 4,
         .hc_lowrank = 256,
         .has_ple = true,
-        .ple_layer_idx = if (ple_k4) 1 else 2,
-        .ple_conv_kernel = if (ple_k4) 4 else 6,
+        .ple_layer_idx = 1,
+        .ple_conv_kernel = 4,
         .ple = .{
-            .ngram_size = if (ple_k4) 3 else 5,
+            .ngram_size = 3,
             .heads_per_ngram = 4,
             .ngram_vocab_size_base = 1024,
             .divisible_by = 512,
@@ -438,7 +438,6 @@ const SyntheticVariant = struct {
     /// Q8-G64 `shared_expert_gate` and a PLE `weight_scale`, as in the real oQ4e pack.
     quant_gate: bool = false,
     ple_format: mw.WrappedPleFormat,
-    ple_k4: bool = true,
     ple_emb_dim: i32 = 1024,
     ple_on_l0: bool = false,
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
@@ -612,8 +611,8 @@ fn buildSyntheticWeights(
     const layers = try allocator.alloc(model_weights.LayerTensors, 4);
     errdefer allocator.free(layers);
     layers[0] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (v.ple_on_l0) ple_block else null };
-    layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (!v.ple_on_l0 and v.ple_k4) ple_block else null };
-    layers[2] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (!v.ple_on_l0 and !v.ple_k4) ple_block else null };
+    layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (!v.ple_on_l0) ple_block else null };
+    layers[2] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = null };
     layers[3] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .full = full_block }, .moe = moe_block, .ple = null };
 
     const ple_row_bytes: u64 = switch (v.ple_format) {
@@ -656,7 +655,7 @@ fn buildSyntheticWeights(
 }
 
 fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute) !void {
-    const base_cfg = makeConfig(true);
+    const base_cfg = makeConfig();
 
     // 1. Load-time router prep + HINT4L->INT8 unpack (`MetalExecutor.init`).
     if (filter_route == null or filter_route.? == .hint8) {
@@ -1058,7 +1057,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = .hint4xl_g16_m8,
-            .ple_k4 = true,
             .ple_emb_dim = 1024,
             // Include M=5184 (>5120 S1 inline cap) and M=7232 (>7168 S2 inline cap) alongside
             // 512..2048 (`ko32_f2`) and 4096 (`ko64_f1`) so BOTH inline 4-bit Stage-1/Stage-2 AND
@@ -1072,20 +1070,18 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = .hint4xl_g16_m8,
-            .ple_k4 = true,
             .ple_emb_dim = 2048,
             .ple_on_l0 = true,
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
-        // PLE K=6 fallback + `.hint4l_g16` gather variant + unjoined HINT4L prefill fallback
+        // `.hint4l_g16` gather variant + unjoined HINT4L prefill fallback
         // (`M = 1..16` HINT4L fails closed with `UnifiedMoePreconditionFailed` when ENB scales / joined `shared_gate_up` are absent):
         .{
             .active_route = .hint8,
             .expert_kind = .hint4l,
             .joined = false,
             .ple_format = .hint4l_g16,
-            .ple_k4 = false,
             .ple_emb_dim = 2048,
             .ms = &.{64},
             .kv_positions = &.{0},
@@ -1098,7 +1094,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .hint8,
             .joined = true,
             .ple_format = .hint4xl_g16_m8,
-            .ple_k4 = true,
             .ple_emb_dim = 1024,
             .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 32, 62, 64, 512 },
             .kv_positions = &sparse_pair_kv_positions,
@@ -1111,7 +1106,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = .hint4xl_g16_m8,
-            .ple_k4 = true,
             .ple_emb_dim = 1024,
             .prefill_router = .int8,
             .ms = &.{ 16, 32, 64, 512, 1024 },
@@ -1124,7 +1118,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .hint8,
             .joined = false,
             .ple_format = .bf16,
-            .ple_k4 = false,
             .ple_emb_dim = 2048,
             .ms = &.{ 5, 16, 64 },
             .kv_positions = &sparse_pair_kv_positions,
@@ -1135,7 +1128,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .q4_g64,
             .joined = true,
             .ple_format = .q4_g32,
-            .ple_k4 = false,
             .ple_emb_dim = 2048,
             .ms = &.{ 1, 16, 32, 64, 512 },
             .kv_positions = &sparse_pair_kv_positions,
@@ -1147,7 +1139,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .joined = true,
             .quant_gate = true,
             .ple_format = .q4_g32,
-            .ple_k4 = true,
             .ple_emb_dim = 2048,
             .ms = &.{ 1, 4, 16, 32, 64, 65, 512 },
             .kv_positions = &sparse_pair_kv_positions,
@@ -1157,7 +1148,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .bf16,
             .joined = true,
             .ple_format = .bf16,
-            .ple_k4 = false,
             .ple_emb_dim = 2048,
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
@@ -1171,7 +1161,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         if (filter_route) |fr| {
             if (v.active_route != fr) continue;
         }
-        var cfg = makeConfig(v.ple_k4);
+        var cfg = makeConfig();
         cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(trunkFormatForVariant(v));
         cfg.hint8.expert_format = switch (v.expert_kind) {
             .hint4l => .hint4l_g16,
@@ -1179,8 +1169,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .q4_g64, .bf16 => .unspecified,
         };
         cfg.hint8.is_hint4l_experts = (v.expert_kind == .hint4l);
-        if (v.ple_k4 and v.ple_emb_dim == 2048) {
-            // 2048-dim K=4/D=3 PLE uses 8 heads/n-gram (16 heads * 128 cols) so quantized 128-col rows stay in-bounds.
+        if (v.ple_emb_dim == 2048) {
+            // A 2048-dim PLE uses 8 heads/n-gram (16 heads * 128 cols) so quantized 128-col rows stay in-bounds.
             cfg.ple.heads_per_ngram = 8;
         }
         const ple_nh = try ple_hash.NgramHash.init(
@@ -1794,15 +1784,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             mtp_obs.reset();
             const mtp_cap_host_small: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{8}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             const mtp_cap_host_pf: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{66}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{20}, .int32),
             };
             const mtp_cap_host_cm: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{4}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             var mtp_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
             _ = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0, null) catch |err| {
@@ -1886,15 +1873,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             var q4_enc = try q4_cb.beginComputeConcurrent();
             const q4_host_sm: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{8}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             const q4_host_pf: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{66}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{20}, .int32),
             };
             const q4_host_cm: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{4}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             var q4_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
             var mtp_q4_obs = mtp_st;
@@ -2999,12 +2983,11 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         .expert_kind = .hint8,
         .joined = true,
         .ple_format = .hint4xl_g16_m8,
-        .ple_k4 = true,
         .ple_emb_dim = 1024,
         .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 },
         .kv_positions = &.{0},
     };
-    var cfg = makeConfig(v.ple_k4);
+    var cfg = makeConfig();
     // Match served HINT8+DFlash2 BF16 GDN state, so every `M=1..16` has a fast GDN path; below we also sweep `M=1..16` on
     // full-attention layers so every integer `1 <= M <= 16` is proven zero-fallback through MoE.
     cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
@@ -3334,12 +3317,11 @@ test "served_capture: served HINT full-attention prompt step launches exact QsaS
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = .hint4xl_g16_m8,
-            .ple_k4 = true,
             .ple_emb_dim = 1024,
             .ms = &.{tc.m},
             .kv_positions = &.{tc.kv_pos},
         };
-        var cfg = makeConfig(v.ple_k4);
+        var cfg = makeConfig();
         cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
         const ctx_win: u32 = 8192;
 
@@ -3828,12 +3810,11 @@ test "served_capture: HINT4 unpack co-schedule grid_blocks per window across M=5
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = if (tc.is_v2) .hint4v2_s16d16 else .hint4xl_g16_m8,
-            .ple_k4 = true,
             .ple_emb_dim = 1024,
             .ms = &.{tc.m},
             .kv_positions = &.{0},
         };
-        var cfg = makeConfig(v.ple_k4);
+        var cfg = makeConfig();
         cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
         cfg.hint8.expert_format = if (tc.is_v2) .hint4v2_s16d16 else .hint4l_g16;
         cfg.hint8.is_hint4l_experts = true;

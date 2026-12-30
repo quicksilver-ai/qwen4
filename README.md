@@ -46,7 +46,7 @@ The first two commands install `qpk`, the package manager of Quicksilver. The [q
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Three packs work: HINT4L, HINT8 and the [oQ4e pack](#the-oq4e-pack). Each one has its own `--variant`. HINT4L and HINT8 need the n-gram table, a separate download. The oQ4e pack holds its own table, but it needs newer commits of this package and of `qsrv` than version 0.1.0 has.
+A pack is a folder with the model weights, the tokenizer and the chat template. Four packs work: HINT4L, HINT8, [HINT8-E4-P4](#the-hint8-e4-p4-pack) and the [oQ4e pack](#the-oq4e-pack). HINT4L and HINT8 need the n-gram table below, a separate download. HINT8-E4-P4 needs its own n-gram table. The oQ4e pack holds its own table. HINT8-E4-P4 needs a newer commit of this package than version 0.1.0 has. The oQ4e pack needs newer commits of this package and of `qsrv`.
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
@@ -64,6 +64,27 @@ hf download OpensourceWTF/Qwen4-35B-A3B-HINT4L --revision 08f5960bdca5fd8f0ee2e4
 hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL --revision c0611f75563f85f6e96129dc9c73268026adf40a \
   --local-dir ~/models/Qwen4-35B-A3B-NGRAM-HINT4XL
 ```
+
+#### The HINT8-E4-P4 pack
+
+HINT8-E4-P4 has 8-bit trunk weights, 4-bit experts and a 4-bit n-gram table. **It does not work with `qwen4@0.1.0` from [Install](#install).** It needs this package at commit [`484c3662`](https://github.com/quicksilver-ai/qwen4/commit/484c3662d9be27e9304c38afb11aa906f129cd6f) or newer. With the steps of [Until the first release](#until-the-first-release) you have it.
+
+| Download | Hugging Face repository | Revision | Size |
+| --- | --- | --- | --- |
+| HINT8-E4-P4 pack | [OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4) | `afca1cd1b0638bc652f1fed06256f9a12c2b0061` | 23.8 GB |
+| n-gram table | [OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4](https://huggingface.co/OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4) | `3693e23751847fdcdd75baa83be232c9b1d72fce` | 12.2 GB |
+
+This table is not the HINT4XL table of HINT4L and HINT8. Put it beside the pack with exactly the folder name `Qwen4-35B-A3B-NGRAM-HINT4`. The engine compares the SHA-256 of its file `ple_ngram_table.json` with the value in the `config.json` of the pack, and does not open the pack if they differ. Start the server in `qwen4-serve` with the `hint8` variant:
+
+```sh
+hf download OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4 --revision afca1cd1b0638bc652f1fed06256f9a12c2b0061 \
+  --local-dir ~/models/Qwen4-35B-A3B-HINT8-E4-P4
+hf download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 --revision 3693e23751847fdcdd75baa83be232c9b1d72fce \
+  --local-dir ~/models/Qwen4-35B-A3B-NGRAM-HINT4
+qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4
+```
+
+The other packs of this family (HINT8-E5-P4, HINT8-E6-P4, HINT6-E4-P4, HINT5-E3-P4 and HINT4-E2-P4) are published, but the development branch `feat/dflash2-trunk` does not serve them. They open only on the test branch `test/349-all-packs-served`, which is not for use ([#349](https://github.com/quicksilver-ai/qwen4/issues/349)).
 
 #### The oQ4e pack
 
@@ -133,7 +154,7 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 - **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
 - **Build-Time AOT `.metallib` (`rt_jit == 0`, Metal):** Every served Metal KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna_gguf`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
-  - **`routes/hint8` (INT8 NAX + HINT4L-G16 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
+  - **`routes/hint8` (INT8 NAX + HINT4L-G16 or HINT4v2 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
   - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, F16 scales or biases are refused, except in a Q4-G64 embedding. INT8 only in sparse attention (prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144), zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
   - `src/route.zig` enforces fail-closed route-pack matching: pinning `--variant hint8` on an `oQ4e` pack (or `--variant oq4e` on a `HINT8`/`HINT4L` pack) refuses cleanly at `open()` before allocating GPU memory.
 

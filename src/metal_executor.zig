@@ -31,6 +31,7 @@ const pack_fs = @import("shared/pack_fs.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const mw = @import("shared/metal_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
+const served_model = @import("shared/served_model.zig");
 const forward_plan = @import("routes/forward_plan.zig");
 const forward_dataflow = @import("routes/forward_dataflow.zig");
 const gpu_step = @import("routes/gpu_step.zig");
@@ -717,17 +718,13 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 21 (prefill): HcSiluQuantRfPartCore (`with_inj={false, true}`, `sk_cnt=4`).
-    if (st.has_hc_hint8 and cfg.hc_count == 4 and cfg.hidden_size == 2048 and
-        @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS)
-    {
+    if (st.has_hc_hint8) {
         try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = false, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
         try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = true, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
     }
 
     // Tier-2: QsaDecodePartsCore (ratio=4, kb=512 matching `forward_dataflow.zig`, contiguous strides).
-    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
-        cfg.head_dim == 256 and @max(cfg.qsa.compress_ratio, 1) == 4)
-    {
+    if (st.has_full_attn) {
         try pushTask(alloc, &tasks, .{ .qsa_decode_parts = .{
             .ratio = 4,
             .kb = 512,
@@ -742,16 +739,12 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 11 (prefill): QsaPrefillNaxI8PairedCore (`kb=512`, contiguous `blocks` & `vm`).
-    // Single-owner eligibility shared with `forward_dataflow.encodeBlockFullAttn` (`use_tnx_qsa_fast`).
-    if (forward_dataflow.QsaServingPolicy.canServeTnxQsaFast(cfg, st.has_full_attn, dev.info.supportsNax())) {
+    if (st.has_full_attn and dev.info.supportsNax()) {
         try pushTask(alloc, &tasks, .{ .qsa_prefill_nax_i8_paired = .{} });
     }
 
     // Rank 26b: QsaPrepIdxQCore (`rope_dims=64`, `use_offset=true`, `qk_s1=(idx_heads+1)*idx_dim=640`).
-    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
-        cfg.head_dim == 256 and cfg.qsa.n_heads == turbonax_qsa.graphs.IDX_HEADS and
-        cfg.qsa.head_dim == turbonax_qsa.graphs.IDX_DIM)
-    {
+    if (st.has_full_attn) {
         try pushTask(alloc, &tasks, .{ .qsa_prep_idx_q = .{
             .rope_dims = 64,
             .use_offset = true,
@@ -762,10 +755,7 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 26a: QsaSelectPackedCore (all 4 served policies, `ratio=4`).
-    if ((st.has_full_attn or weights.mtp != null) and cfg.num_attention_heads == 16 and
-        cfg.num_key_value_heads == 2 and cfg.head_dim == 256 and
-        @max(cfg.qsa.compress_ratio, 1) == turbonax_qsa.graphs.RATIO_SERVED)
-    {
+    if (st.has_full_attn or weights.mtp != null) {
         for ([_]turbonax_qsa.SelectPackedPolicy{
             .f16_t512_k512_d8,
             .f32_t512_k512_d11,
@@ -856,129 +846,115 @@ pub fn warmModelFixedFcPipelines(
 
     // Epic #208 Unified QSA (`DecodeMergeGate`, `AttnGateEpilogue`, `DenseSdpaUnified`, `PoolKPrepWithTail`, `AttnPrepJoinedDirectKv`).
     if (st.has_full_attn) {
-        const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
-        const qsa_ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
-        const qsa_rope_dim: u32 = @min(qsa_hd, cfg.rotaryDims());
-        if (qsa_hd == 128 and qsa_ratio >= 1 and qsa_ratio <= 64 and
-            (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128))
-        {
-            try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
-            try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail_dyn = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
+        const qsa_ratio = cfg.qsa.compress_ratio;
+        const qsa_rope_dim: u32 = @min(cfg.qsa.head_dim, cfg.rotaryDims());
+        try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
+        try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail_dyn = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
+        if (st.has_full_attn_oq4e) {
+            for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
+                try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
+                    .epi = .bf16,
+                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                    .gate_mode = .pre_sigmoid_bf16,
+                    .ns = ns,
+                } });
+            }
+            for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
+                try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
+                    .epi = ge.epi,
+                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                    .gate_mode = ge.gate_mode,
+                    .rpt = ge.rpt,
+                } });
+            }
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan2, .has_tree = false, .has_sep = false } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
+                .plan = .plan1,
+                .epi = .bf16,
+                .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                .gate_mode = .pre_sigmoid_bf16,
+            } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
+                .plan = .plan2,
+                .epi = .bf16,
+                .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                .gate_mode = .pre_sigmoid_bf16,
+            } });
         }
-        if (cfg.num_attention_heads == turbonax_qsa.qsa_unified.HQ and
-            cfg.num_key_value_heads == turbonax_qsa.qsa_unified.HKV and
-            cfg.head_dim == turbonax_qsa.qsa_unified.HEAD_DIM)
-        {
-            if (st.has_full_attn_oq4e) {
+        if (st.has_full_attn_hint_joined or st.has_full_attn_hint_standalone) {
+            if (st.has_full_attn_hint_joined) {
+                try pushTask(alloc, &tasks, .{ .qsa_prep_direct_kv = {} });
+            }
+            const q_strides = [_]struct { active: bool, stride: u32 }{
+                .{ .active = st.has_full_attn_hint_joined, .stride = turbonax_qsa.qsa_unified.JOINED_Q_STRIDE },
+                .{ .active = st.has_full_attn_hint_standalone, .stride = turbonax_qsa.qsa_unified.STANDALONE_Q_STRIDE },
+            };
+            for (q_strides) |qs_e| {
+                if (!qs_e.active) continue;
                 for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
                     try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
-                        .epi = .bf16,
-                        .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
-                        .gate_mode = .pre_sigmoid_bf16,
+                        .epi = .fwht256_rot,
+                        .q_stride = qs_e.stride,
+                        .gate_mode = .raw_exact_exp,
                         .ns = ns,
                     } });
                 }
-                for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
+                for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true)) |ge| {
                     try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
                         .epi = ge.epi,
-                        .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                        .q_stride = qs_e.stride,
                         .gate_mode = ge.gate_mode,
                         .rpt = ge.rpt,
                     } });
                 }
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan2, .has_tree = false, .has_sep = false } });
                 try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
                     .plan = .plan1,
-                    .epi = .bf16,
-                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
-                    .gate_mode = .pre_sigmoid_bf16,
-                } });
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
-                    .plan = .plan2,
-                    .epi = .bf16,
-                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
-                    .gate_mode = .pre_sigmoid_bf16,
+                    .epi = .fwht256_rot,
+                    .q_stride = qs_e.stride,
+                    .gate_mode = .raw_exact_exp,
                 } });
             }
-            if (st.has_full_attn_hint_joined or st.has_full_attn_hint_standalone) {
-                if (st.has_full_attn_hint_joined) {
-                    try pushTask(alloc, &tasks, .{ .qsa_prep_direct_kv = {} });
-                }
-                const q_strides = [_]struct { active: bool, stride: u32 }{
-                    .{ .active = st.has_full_attn_hint_joined, .stride = turbonax_qsa.qsa_unified.JOINED_Q_STRIDE },
-                    .{ .active = st.has_full_attn_hint_standalone, .stride = turbonax_qsa.qsa_unified.STANDALONE_Q_STRIDE },
-                };
-                for (q_strides) |qs_e| {
-                    if (!qs_e.active) continue;
-                    for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
-                        try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
-                            .epi = .fwht256_rot,
-                            .q_stride = qs_e.stride,
-                            .gate_mode = .raw_exact_exp,
-                            .ns = ns,
-                        } });
-                    }
-                    for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true)) |ge| {
-                        try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
-                            .epi = ge.epi,
-                            .q_stride = qs_e.stride,
-                            .gate_mode = ge.gate_mode,
-                            .rpt = ge.rpt,
-                        } });
-                    }
-                    try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
-                        .plan = .plan1,
-                        .epi = .fwht256_rot,
-                        .q_stride = qs_e.stride,
-                        .gate_mode = .raw_exact_exp,
-                    } });
-                }
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = true } });
-                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = true, .has_sep = true } });
-            }
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = true } });
+            try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = true, .has_sep = true } });
         }
     }
 
     // Epic #208 Unified HC (`HcL1UnifiedCore` + `HcL2UnifiedCore`, M=1..8 covers M=1..16 chunked).
-    if (cfg.hc_count == turbonax_hc.hc_unified.SUPPORTED_HC and
-        cfg.hidden_size == turbonax_hc.hc_unified.SUPPORTED_HIDDEN)
-    {
-        if (st.has_hc_l2_u2v and eps_bits == turbonax_hc.graphs.SUPPORTED_EPS_BITS) {
+    if (st.has_hc_l2_u2v) {
+        var m_hc: u32 = 1;
+        while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |with_inj| {
+                for ([_]bool{ false, true }) |with_write| {
+                    try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = .hint8, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
+                }
+                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .hint8, .with_inj = with_inj, .m = m_hc } });
+            }
+        }
+    }
+    if (eps_bits == turbonax_hc.graphs.SUPPORTED_EPS_BITS) {
+        for ([_]turbonax_hc.HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |hq| {
+            if (!st.hc_hintv2_seen.get(hq)) continue;
             var m_hc: u32 = 1;
             while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
                 for ([_]bool{ false, true }) |with_inj| {
                     for ([_]bool{ false, true }) |with_write| {
-                        try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = .hint8, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
+                        try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = hq, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
                     }
-                    try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .hint8, .with_inj = with_inj, .m = m_hc } });
+                    try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = hq, .with_inj = with_inj, .m = m_hc } });
                 }
             }
         }
-        if (eps_bits == turbonax_hc.graphs.SUPPORTED_EPS_BITS) {
-            for ([_]turbonax_hc.HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |hq| {
-                if (!st.hc_hintv2_seen.get(hq)) continue;
-                var m_hc: u32 = 1;
-                while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
-                    for ([_]bool{ false, true }) |with_inj| {
-                        for ([_]bool{ false, true }) |with_write| {
-                            try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = hq, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
-                        }
-                        try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = hq, .with_inj = with_inj, .m = m_hc } });
-                    }
+    }
+    if (st.has_hc_unified_q8g64) {
+        var m_hc: u32 = 1;
+        while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |with_inj| {
+                for ([_]bool{ false, true }) |with_write| {
+                    try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = .q8g64, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
                 }
-            }
-        }
-        if (st.has_hc_unified_q8g64) {
-            var m_hc: u32 = 1;
-            while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
-                for ([_]bool{ false, true }) |with_inj| {
-                    for ([_]bool{ false, true }) |with_write| {
-                        try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = .q8g64, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
-                    }
-                    try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .q8g64, .with_inj = with_inj, .m = m_hc } });
-                }
+                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .q8g64, .with_inj = with_inj, .m = m_hc } });
             }
         }
     }
@@ -1903,6 +1879,7 @@ pub fn executePendingMtpQ4Jobs(
             row_off += this_rows;
         }
     }
+    try shard_cache.finish();
     weights.pending_mtp_q4_len = 0;
 }
 
@@ -2303,6 +2280,8 @@ pub const MetalExecutor = struct {
         df2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
         df2_layer_shift: i32 = 1,
         df2_plan: ?drafter_dflash2.DFlash2OpenPlan = null,
+        /// The index that `df2_plan` was made from. Set together with it.
+        df2_index: ?ckpt.CheckpointIndex = null,
         verify_ready: bool,
         state_spec: SlotStateSpec,
         /// The largest step, without the room that the arena has above it.
@@ -2311,6 +2290,7 @@ pub const MetalExecutor = struct {
 
         pub fn deinit(self: *OpenPlan) void {
             if (self.ext_ple_index) |*ix| ix.deinit();
+            if (self.df2_index) |*ix| ix.deinit();
             self.idx.deinit();
             if (self.df2_path) |p| self.allocator.free(p);
             if (self.df2_missing_path) |p| self.allocator.free(p);
@@ -2525,25 +2505,6 @@ pub const MetalExecutor = struct {
         };
     }
 
-    /// Head counts and sizes of a linear attention layer. Every layer shares one slot state, so all
-    /// layers must have the same.
-    const GdnDims = struct {
-        hv: u32,
-        hk: u32,
-        dk: u32,
-        qkv: u32,
-        conv_k: u32,
-
-        /// Null if the output sizes of the projections do not fit together.
-        fn fromProjections(a: u32, z: u32, qkv: u32, conv_k: u32) ?GdnDims {
-            if (a == 0 or z == 0 or z % a != 0 or qkv <= z or conv_k == 0) return null;
-            const dk = z / a;
-            const qk = qkv - z;
-            if (dk > qk / 2 or qk % (2 * dk) != 0) return null;
-            return .{ .hv = a, .hk = qk / (2 * dk), .dk = dk, .qkv = qkv, .conv_k = conv_k };
-        }
-    };
-
     /// Single-owner open planner (`planOpen`): reads every setting once (P21, P22), validates
     /// target/PLE/hash/DFlash2 headers and `verifyReady` before reading weight bytes (P01-P03,
     /// P06-P08, P12, P14, P30, P32), sums weights + PLE + state + scratch + drafter (P09, P27, P31),
@@ -2664,6 +2625,11 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
+        // First of all: the code below multiplies and divides by these values.
+        if (served_model.firstUnserved(&cfg)) |unserved| {
+            model_weights.Refusal.setOpt(refusal_out, "config.json: {f}", .{unserved});
+            return error.ModelValueNotServed;
+        }
         const first_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
@@ -2768,17 +2734,17 @@ pub const MetalExecutor = struct {
             try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads, refusal_out);
         }
 
-        // 5. Infer exact geometry from planned weight headers (no data read).
-        var gdn_hv: u32 = @max(resolved_cfg.num_attention_heads * 2, 4);
-        var gdn_hk: u32 = @max(gdn_hv / 2, 2);
-        var gdn_dk: u32 = @min(resolved_cfg.head_dim, 128);
-        var gdn_qkv_dim: u32 = (2 * gdn_hk + gdn_hv) * gdn_dk;
-        var gdn_conv_k: u32 = 4;
+        // 5. Infer exact geometry from planned weight headers (no data read). `planServableWeightsDetailed`
+        //    has checked the tensors of the linear attention layers against these sizes.
+        const gdn_hv = served_model.GDN_VALUE_HEADS;
+        const gdn_hk = served_model.GDN_KEY_HEADS;
+        const gdn_dk = served_model.GDN_HEAD_DIM;
+        const gdn_qkv_dim = served_model.GDN_QKV_DIM;
+        const gdn_conv_k = served_model.GDN_CONV_TAPS;
         var sh_inter: u32 = @max(resolved_cfg.shared_expert_intermediate_size, resolved_cfg.moe_intermediate_size);
         var ple_emb_dim: u32 = resolved_cfg.hidden_size;
         var ple_k_size: u32 = @max(resolved_cfg.ple_conv_kernel, 2);
         var has_ple_layer = resolved_cfg.has_ple;
-        var gdn_dims: ?GdnDims = null;
         for (weights.layers, 0..) |lw, li| {
             sh_inter = linearOutDim(lw.moe.shared_gate);
             if (forward_dataflow.unifiedMoePackFault(&lw.moe, resolved_cfg, @intCast(sh_inter))) |why| {
@@ -2799,32 +2765,6 @@ pub const MetalExecutor = struct {
                     .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
                 };
             }
-            switch (lw.attn) {
-                .linear => |g| {
-                    const dims = GdnDims.fromProjections(
-                        linearOutDim(g.in_proj_a),
-                        linearOutDim(g.in_proj_z),
-                        linearOutDim(g.in_proj_qkv),
-                        if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4,
-                    ) orelse {
-                        model_weights.Refusal.setOpt(refusal_out, "layer {d}: the sizes of the linear attention projections do not fit together", .{li});
-                        return error.InvalidGeometry;
-                    };
-                    if (gdn_dims) |first| if (!std.meta.eql(first, dims)) {
-                        model_weights.Refusal.setOpt(refusal_out, "layer {d}: the linear attention sizes differ from the layers before it", .{li});
-                        return error.InvalidGeometry;
-                    };
-                    gdn_dims = dims;
-                },
-                .full => {},
-            }
-        }
-        if (gdn_dims) |d| {
-            gdn_hv = d.hv;
-            gdn_hk = d.hk;
-            gdn_dk = d.dk;
-            gdn_qkv_dim = d.qkv;
-            gdn_conv_k = d.conv_k;
         }
 
         const counts = kv_cache.countLayers(resolved_cfg);
@@ -2875,8 +2815,8 @@ pub const MetalExecutor = struct {
         const ple_dilation: u32 = @max(resolved_cfg.ple.ngram_size, 1);
         const ple_state_len: u32 = @max((ple_k_size -| 1) * ple_dilation, 1);
         const ple_c_tot: u32 = @max(resolved_cfg.hc_count, 1) * resolved_cfg.hidden_size;
-        const use_gdn_pingpong = (active_route == .hint8 or active_route == .oq4e) and gdn_hv == 32 and gdn_dk == 128;
-        const conv_hist: i32 = @intCast(@max(gdn_conv_k -| 1, 1));
+        const use_gdn_pingpong = active_route == .hint8 or active_route == .oq4e;
+        const conv_hist: i32 = gdn_conv_k - 1;
 
         // 6. Plan & validate DFlash2 drafter (geometry + headers + exact arena size, P02/P12)
         //    and check `verifyReady` (V01-V06, B1/B2) BEFORE reading any target weights.
@@ -2891,6 +2831,8 @@ pub const MetalExecutor = struct {
         const vr = forward_dataflow.verifyReady(active_route, resolved_cfg, weights, qsa_pool_blocks);
         const is_verify_ready = (vr == .ready);
         var df2_plan_opt: ?drafter_dflash2.DFlash2OpenPlan = null;
+        var df2_index_opt: ?ckpt.CheckpointIndex = null;
+        errdefer if (df2_index_opt) |*ix| ix.deinit();
         if (df2_path_owned) |df2_dir| {
             if (pack_fs.ModelPack.open(allocator, df2_dir)) |opened| {
                 var df2_pack = opened;
@@ -2912,8 +2854,10 @@ pub const MetalExecutor = struct {
                     allocator.free(df2_dir);
                     df2_path_owned = null;
                 } else {
-                    df2_plan_opt = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, resolved_cfg.vocab_size, df2_layer_shift, refusal_out) catch |err|
+                    const planned = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, resolved_cfg.vocab_size, df2_layer_shift, refusal_out) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
+                    df2_plan_opt = planned.plan;
+                    df2_index_opt = planned.index;
                 }
             } else |err| switch (err) {
                 error.NotFound => {
@@ -3090,6 +3034,7 @@ pub const MetalExecutor = struct {
             .df2_tap_mode = df2_tap_mode,
             .df2_layer_shift = df2_layer_shift,
             .df2_plan = df2_plan_opt,
+            .df2_index = df2_index_opt,
             .verify_ready = is_verify_ready,
             .state_spec = state_spec,
             .scratch_need_bytes = 0,
@@ -3435,8 +3380,8 @@ pub const MetalExecutor = struct {
         try executeLmHeadQ2Quant(&ctx, &weights);
         const t_after_lm_q2 = gpu_step.monotonicNowNs();
 
-        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_path) |df2_dir|
-            try drafter_dflash2.loadFromDirWithPlan(allocator, &ctx, &scratch_arena, df2_dir, active_route, open_plan.df2_q4, open_plan.df2_plan.?)
+        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_index) |*df2_idx|
+            try drafter_dflash2.loadWithPlan(allocator, &ctx, &scratch_arena, df2_idx, active_route, open_plan.df2_q4, open_plan.df2_plan.?)
         else
             null;
         errdefer if (dflash2_opt) |*dw| dw.deinit();
@@ -5296,13 +5241,6 @@ pub const MetalExecutor = struct {
     /// Refuses a check step of `m_verify` rows before any GPU work.
     fn checkVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) ExecutorError!void {
         if (m_verify -| 1 > self.maxDraftAt(kv_pos)) return error.VerifyUnsupported;
-        const qsa_blk_sz: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-        const dense_lim = forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio);
-        if (self.active_route == .oq4e and kv_pos >= dense_lim) {
-            if (qsa_blk_sz != 4 or self.cfg.qsa.budget != forward_dataflow.VERIFY_SERVED_QSA_BUDGET) {
-                return error.VerifyUnsupported;
-            }
-        }
     }
 
     fn attentionAt(self: *const MetalExecutor, kv_pos: u32) round_costs.Attention {
@@ -6519,17 +6457,12 @@ pub const MetalExecutor = struct {
         const rows: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
         const hd: i32 = @intCast(@max(cfg.qsa.head_dim, 128));
         const ratio: i32 = @intCast(@max(cfg.qsa.compress_ratio, 1));
-        const blocks: i32 = @max(@divTrunc(ratio - 1 + rows, ratio), 1);
         if (active_route == .oq4e) for (0..gdn_layers) |_| {
             _ = cur.allocTensor(&.{ rows, 4096 }, .bfloat16) catch unreachable;
         };
         for (0..full_layers) |_| {
             _ = cur.allocTensor(&.{ rows, hd }, .bfloat16) catch unreachable; // gathered keys
             _ = cur.allocTensor(&.{ ratio - 1 + rows, hd }, .bfloat16) catch unreachable; // with the tail in front
-            // The pooling without the joined kernel.
-            _ = cur.allocTensor(&.{ blocks, ratio, hd }, .float32) catch unreachable;
-            _ = cur.allocTensor(&.{ blocks, hd }, .float32) catch unreachable;
-            for (0..3) |_| _ = cur.allocTensor(&.{ blocks, hd }, .bfloat16) catch unreachable;
         }
         for (0..df2_cfg.num_target_layers) |_| {
             _ = cur.allocTensor(&.{ rows, @intCast(df2_cfg.hidden_size) }, .bfloat16) catch unreachable;
@@ -6558,10 +6491,6 @@ pub const MetalExecutor = struct {
         const vc = if (sl.verify_capture) |*v| v else return false;
         if (vc.dflash2_num_taps < dw.config.num_target_layers) return false;
         const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-        const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
-        const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
-        if (qsa_hd != 128 or ratio == 0 or ratio > 64) return false;
-        if (qsa_rope_dim != 0 and qsa_rope_dim != 64 and qsa_rope_dim != 128) return false;
         for (sl.qsa_k_tail_lens, sl.qsa_k_raw_tails) |tl, rt| {
             if (tl >= ratio or rt.shape[0] < @as(i32, @intCast(ratio))) return false;
         }
@@ -7329,8 +7258,6 @@ pub const MetalExecutor = struct {
         var cur = drafter_mtp.ScratchCursor.initPlan();
         const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
-        const max_offs: i32 = @intCast(@max((spec_decode.MAX_VERIFY_TOKENS + ratio) / ratio + 1, 2));
-        _ = cur.allocTensor(&.{max_offs}, .int32) catch unreachable;
         const max_k: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
         for (0..gdn_layers) |_| {
             _ = cur.allocTensor(&.{ max_k, 4096 }, .bfloat16) catch unreachable;
@@ -7345,12 +7272,9 @@ pub const MetalExecutor = struct {
         qsa_nnew_list: []const u32,
         n_full: usize,
         k_commit: u32,
-        qsa_hd: u32,
         ratio: u32,
-        qsa_rope_dim: u32,
     ) bool {
-        if (k_commit == 0 or qsa_hd != 128 or ratio == 0 or ratio > 64) return false;
-        if (qsa_rope_dim != 0 and qsa_rope_dim != 64 and qsa_rope_dim != 128) return false;
+        if (k_commit == 0) return false;
         for (0..n_full) |idx_f| {
             const t_len = qsa_tlen_list[idx_f];
             if (t_len >= ratio) return false;
@@ -7595,7 +7519,7 @@ pub const MetalExecutor = struct {
             kraw_list[n_full] = kraw_v;
             n_full += 1;
         }
-        if (!canUseUnifiedQsaPoolTail(sl, qsa_tlen_list[0..n_full], qsa_nnew_list[0..n_full], n_full, k_commit, qsa_hd, ratio, qsa_rope_dim)) {
+        if (!canUseUnifiedQsaPoolTail(sl, qsa_tlen_list[0..n_full], qsa_nnew_list[0..n_full], n_full, k_commit, ratio)) {
             self.discardPendingMtpLazyAll();
             return null;
         }
@@ -7676,15 +7600,12 @@ pub const MetalExecutor = struct {
         const ple_conv_will_commit = (sl.activePleConvState() != null and vc.ple_conv_cat != null);
 
         // Stage tiny host buffers in `verify_arena` BEFORE opening the CommandBuffer.
-        const max_offs: i32 = @intCast(@max((k_commit + ratio) / ratio + 1, 2));
-        const mtp_qsa_offs = try verify_arena.allocTensor(&.{max_offs}, .int32);
         var boot_mtp_host_opt: ?drafter_mtp.MtpHostScratch = null;
         var boot_dh_opt: ?drafter_mtp.MtpDraftChainHost = null;
         if (!is_keep) {
             const lr: i32 = @intCast(@max(self.cfg.hc_lowrank, 1));
             boot_mtp_host_opt = .{
                 .tok_ids = try verify_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
-                .qsa_offs = mtp_qsa_offs,
                 .ones_lr = try verify_arena.allocTensor(&.{ @intCast(k_commit), lr }, .bfloat16),
                 .two_s = try verify_arena.allocTensor(&.{1}, .bfloat16),
             };
@@ -7811,7 +7732,6 @@ pub const MetalExecutor = struct {
                 fc_cache,
                 enc,
                 &sc_cur,
-                mtp_qsa_offs,
                 &self.weights.mtp.?,
                 self.cfg,
                 ms_live,
@@ -8406,11 +8326,8 @@ pub const MetalExecutor = struct {
 
         const mtp_host: ?drafter_mtp.MtpHostScratch = if (sl.mtp != null and self.weights.mtp != null) blk_mh: {
             const lr: i32 = @intCast(@max(self.cfg.hc_lowrank, 1));
-            const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-            const max_offs: i32 = @intCast(@max((k_commit + ratio) / ratio + 1, 2));
             break :blk_mh .{
                 .tok_ids = try scratch.allocTensor(&.{@intCast(k_commit)}, .int32),
-                .qsa_offs = try scratch.allocTensor(&.{max_offs}, .int32),
                 .ones_lr = try scratch.allocTensor(&.{ @intCast(k_commit), lr }, .bfloat16),
                 .two_s = try scratch.allocTensor(&.{1}, .bfloat16),
             };
@@ -8892,9 +8809,7 @@ pub const MetalExecutor = struct {
             qsa_nnew_list[0..n_full],
             n_full,
             k_commit,
-            qsa_hd,
             ratio,
-            qsa_rope_dim,
         );
 
         const fc_cache = self.fcCache();
@@ -8935,80 +8850,21 @@ pub const MetalExecutor = struct {
         // Wave C (horizontal concurrent across all Full-Attn layers): fused 1-dispatch KGDAG
         // QSA block compression + RMSNorm + RoPE + pool write (60 dispatches/5 barriers -> 10 concurrent!).
         if (any_qsa_new) {
-            if (qsa_hd == 128 and (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128)) {
-                for (0..n_full) |idx_f| {
-                    const nn_u = qsa_nnew_list[idx_f];
-                    if (nn_u == 0) continue;
-                    _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
-                        .k_cat = qsa_cat_list[idx_f],
-                        .norm_w = full_layers[idx_f].idx_k_norm,
-                        .k_pool = sl.qsa_k_pools[idx_f],
-                        .n_blocks = nn_u,
-                        .ratio = ratio,
-                        .nb_cached = sl.qsa_nb_cached[idx_f],
-                        .rope_dims = qsa_rope_dim,
-                        .pos_base = 0,
-                        .eps = self.cfg.rms_norm_eps,
-                        .rope_theta = self.cfg.rope_theta,
-                    });
-                }
-            } else {
-                var in_f32_list: [128]qs.Tensor = undefined;
-                var mean_f32_list: [128]qs.Tensor = undefined;
-                var mean_bf16_list: [128]qs.Tensor = undefined;
-                var norm_bf16_list: [128]qs.Tensor = undefined;
-                var rot_bf16_list: [128]qs.Tensor = undefined;
-
-                for (0..n_full) |idx_f| {
-                    const nn_u = qsa_nnew_list[idx_f];
-                    if (nn_u == 0) continue;
-                    const nn: i32 = @intCast(nn_u);
-                    var full_k_3d = try qs.Tensor.initContiguous(qsa_cat_list[idx_f].mtlBuf(), qsa_cat_list[idx_f].byteOffset(), qsa_cat_list[idx_f].hostPtr(), &.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .bfloat16);
-                    full_k_3d.owner = qsa_cat_list[idx_f].owner;
-                    in_f32_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .float32);
-                    mean_f32_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .float32);
-                    mean_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    norm_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    rot_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    try qs_ops.ops.cast(dev, pcache, enc, full_k_3d, in_f32_list[idx_f]);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs_ops.ops.reduceAxis(dev, pcache, enc, in_f32_list[idx_f], mean_f32_list[idx_f], 1, .mean, .fast_lossless);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs_ops.ops.cast(dev, pcache, enc, mean_f32_list[idx_f], mean_bf16_list[idx_f]);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs_ops.ops.rmsNorm(dev, pcache, enc, mean_bf16_list[idx_f], full_layers[idx_f].idx_k_norm, norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    const nn_u = qsa_nnew_list[idx_f];
-                    if (nn_u == 0) continue;
-                    const nn: i32 = @intCast(nn_u);
-                    var n4 = try qs.Tensor.initContiguous(norm_bf16_list[idx_f].mtlBuf(), norm_bf16_list[idx_f].byteOffset(), norm_bf16_list[idx_f].hostPtr(), &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16);
-                    n4.owner = norm_bf16_list[idx_f].owner;
-                    var r4 = try qs.Tensor.initContiguous(rot_bf16_list[idx_f].mtlBuf(), rot_bf16_list[idx_f].byteOffset(), rot_bf16_list[idx_f].hostPtr(), &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16);
-                    r4.owner = rot_bf16_list[idx_f].owner;
-                    try qs_ops.ops.rope(dev, pcache, enc, n4, r4, qsa_rope_dim, false, self.cfg.rope_theta, @floatFromInt(ratio), @intCast(sl.qsa_nb_cached[idx_f]), .mlx);
-                }
-                enc.memoryBarrierBuffers();
-                for (0..n_full) |idx_f| {
-                    const nn_u = qsa_nnew_list[idx_f];
-                    if (nn_u == 0) continue;
-                    const nn: i32 = @intCast(nn_u);
-                    const pool_off_b: usize = @as(usize, sl.qsa_nb_cached[idx_f]) * @as(usize, qsa_hd) * 2;
-                    const dst_pool = try sl.qsa_k_pools[idx_f].advanceBytes(pool_off_b);
-                    var dst_v = try qs.Tensor.initContiguous(dst_pool.mtlBuf(), dst_pool.byteOffset(), dst_pool.hostPtr(), &.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    dst_v.owner = dst_pool.owner;
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, rot_bf16_list[idx_f], dst_v);
-                }
+            for (0..n_full) |idx_f| {
+                const nn_u = qsa_nnew_list[idx_f];
+                if (nn_u == 0) continue;
+                _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
+                    .k_cat = qsa_cat_list[idx_f],
+                    .norm_w = full_layers[idx_f].idx_k_norm,
+                    .k_pool = sl.qsa_k_pools[idx_f],
+                    .n_blocks = nn_u,
+                    .ratio = ratio,
+                    .nb_cached = sl.qsa_nb_cached[idx_f],
+                    .rope_dims = qsa_rope_dim,
+                    .pos_base = 0,
+                    .eps = self.cfg.rms_norm_eps,
+                    .rope_theta = self.cfg.rope_theta,
+                });
             }
         }
         // Wave D (concurrent with Wave C final copy): update unpooled QSA raw tails.
@@ -9884,8 +9740,8 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
         .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 1,
-        .ple_conv_kernel = 6,
-        .ple = .{ .ngram_size = 5, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
+        .ple_conv_kernel = 4,
+        .ple = .{ .ngram_size = 3, .heads_per_ngram = 8, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
         .num_experts = 256,
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
@@ -10005,7 +9861,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
             try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_key.weight", .{base}), "BF16", &.{ 4, 2048 });
             try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_query.weight", .{base}), "BF16", &.{ 4, 2048 });
             try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_conv.weight", .{base}), "BF16", &.{ 4, 2048 });
-            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.conv1d.weight", .{base}), "BF16", &.{ 8192, 1, 6 });
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.conv1d.weight", .{base}), "BF16", &.{ 8192, 1, 4 });
         }
     }
 
@@ -10038,7 +9894,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
         .qsa_hd = 128,
         .qsa_blk_sz = 4,
         .has_ple_layer = true,
-        .ple_state_len = 25,
+        .ple_state_len = 9,
         .ple_c_tot = 8192,
         .vocab_size = cfg.vocab_size,
     };
@@ -10047,10 +9903,10 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
 
     // 3. Scratch arena plan for real ctx=32768, chunk=18432 (prefill + verify + decode):
     //    Verify Arm B transient HINT4L unpack (512 MiB gu + 256 MiB dn inside PHASE_MOE) adds 0 bytes!
-    const planned_sc = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, forward_dataflow.FastWeightCaps.all_fast);
+    const planned_sc = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 4, true, 16, forward_dataflow.FastWeightCaps.all_fast);
     var arm_b_caps = forward_dataflow.FastWeightCaps.all_fast;
     arm_b_caps.transient_hint4l_unpack = true;
-    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, arm_b_caps);
+    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 4, true, 16, arm_b_caps);
     try testing.expect(planned_sc > 0);
     try testing.expect(planned_sc < 2200 * 1024 * 1024);
     try testing.expectEqual(planned_sc, planned_sc_b);

@@ -671,17 +671,22 @@ pub const DFlash2OpenPlan = struct {
     scratch_forms: ScratchForms,
 };
 
+fn hasServedSizes(cfg: *const DFlash2Config) bool {
+    const g = turbonax_dflash2.graphs;
+    return cfg.hidden_size == g.SUPPORTED_HIDDEN and cfg.num_attention_heads == g.SUPPORTED_HQ and
+        cfg.num_key_value_heads == g.SUPPORTED_HKV and cfg.head_dim == g.SUPPORTED_HEAD_DIM and
+        cfg.intermediate_size == g.SUPPORTED_INTER and cfg.is_causal;
+}
+
 /// Validates DFlash2 geometry against the served `turbonax_dflash2` kernels before any target
 /// weight bytes are read (P12).
 pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
-    if (cfg.hidden_size != 2048 or cfg.num_attention_heads != 16 or
-        cfg.num_key_value_heads != 2 or cfg.head_dim != 128 or
-        cfg.intermediate_size != 6144 or !cfg.is_causal)
-    {
+    if (!hasServedSizes(&cfg)) {
+        const g = turbonax_dflash2.graphs;
         model_weights.Refusal.setOpt(
             refusal_out,
-            "dflash2 unsupported geometry: hidden={d} hq={d} hkv={d} hd={d} inter={d} causal={} (expected 2048/16/2/128/6144/true)",
-            .{ cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, cfg.is_causal },
+            "dflash2 unsupported geometry: hidden={d} hq={d} hkv={d} hd={d} inter={d} causal={} (expected {d}/{d}/{d}/{d}/{d}/true)",
+            .{ cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, cfg.is_causal, g.SUPPORTED_HIDDEN, g.SUPPORTED_HQ, g.SUPPORTED_HKV, g.SUPPORTED_HEAD_DIM, g.SUPPORTED_INTER },
         );
         return error.UnsupportedDFlash2Geometry;
     }
@@ -825,8 +830,14 @@ fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack) DFlash2Error!
     };
 }
 
+/// A plan and the index it was made from. The load reads the weights through the same index.
+pub const PlannedDrafter = struct {
+    index: ckpt.CheckpointIndex,
+    plan: DFlash2OpenPlan,
+};
+
 /// Validates config, geometry, trunk layer ids, and every required DFlash2 SafeTensors header,
-/// returning the exact GPU arena size with zero weight reads (P02, P09, P12).
+/// returning the exact GPU arena size with zero weight reads (P02, P09, P12). The caller owns the index.
 pub fn planFromDir(
     allocator: Allocator,
     dir_path: []const u8,
@@ -836,7 +847,7 @@ pub fn planFromDir(
     trunk_vocab: u32,
     layer_shift: i32,
     refusal_out: ?*model_weights.Refusal,
-) DFlash2Error!DFlash2OpenPlan {
+) DFlash2Error!PlannedDrafter {
     var pack = try openDrafterPack(allocator, dir_path, refusal_out);
     const cfg = blk: {
         errdefer pack.deinit();
@@ -848,9 +859,9 @@ pub fn planFromDir(
     };
 
     var idx = try indexDrafterPack(allocator, pack);
-    defer idx.deinit();
-
-    return planWeightsMeta(allocator, &idx, cfg, active_route, quantize_to_q4, refusal_out);
+    errdefer idx.deinit();
+    const plan = try planWeightsMeta(allocator, &idx, cfg, active_route, quantize_to_q4, refusal_out);
+    return .{ .index = idx, .plan = plan };
 }
 
 pub fn planWeightsMeta(
@@ -1181,23 +1192,22 @@ fn executePendingQ4Jobs(
             row_off += this_rows;
         }
     }
+    try shard_cache.finish();
 }
 
-/// Loads a DFlash2 drafter directory using a pre-validated `DFlash2OpenPlan` from `planOpen`
+/// Loads a DFlash2 drafter from the index and the pre-validated `DFlash2OpenPlan` of `planFromDir`
 /// (single decider: does not re-parse `config.json` or re-plan the arena, and allocates `q4_jobs`
 /// before creating the GPU arena so `arena` can never leak on OOM).
-pub fn loadFromDirWithPlan(
+pub fn loadWithPlan(
     allocator: Allocator,
     ctx: *qs.Context,
     scratch: *qs.Arena,
-    dir_path: []const u8,
+    idx: *const ckpt.CheckpointIndex,
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
     plan: DFlash2OpenPlan,
 ) DFlash2Error!DFlash2Weights {
     const cfg = plan.config;
-    var idx = try indexDrafterPack(allocator, try openDrafterPack(allocator, dir_path, null));
-    defer idx.deinit();
 
     // Allocate host job slice BEFORE creating the GPU arena so an allocator OOM cannot leak `arena` (B2).
     const q4_jobs = try allocator.alloc(model_weights.PendingMtpQ4Job, q4JobCapacity(cfg));
@@ -1219,7 +1229,10 @@ pub fn loadFromDirWithPlan(
             var shard_cache = try mw.ShardFileCache.init(self.allocator, self.idx);
             defer shard_cache.deinit();
             var sink = model_weights.WeightSink.forLoadWithShards(a, &shard_cache, null);
-            return loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);
+            var loaded = try loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);
+            errdefer loaded.deinit();
+            try shard_cache.finish();
+            return loaded;
         }
     };
     const PostCtx = struct {
@@ -1241,7 +1254,7 @@ pub fn loadFromDirWithPlan(
         arena,
         LoadCtx{
             .allocator = allocator,
-            .idx = &idx,
+            .idx = idx,
             .cfg = cfg,
             .active_route = active_route,
             .pq = pq,
@@ -1249,27 +1262,11 @@ pub fn loadFromDirWithPlan(
         PostCtx{
             .ctx = ctx,
             .scratch = scratch,
-            .idx = &idx,
+            .idx = idx,
             .jobs = q4_jobs,
             .len = &q4_len,
         },
     );
-}
-
-/// Loads a DFlash2 drafter directory (`config.json` + `model.safetensors`) into its own GPU `qs.Arena`.
-pub fn loadFromDir(
-    allocator: Allocator,
-    ctx: *qs.Context,
-    scratch: *qs.Arena,
-    dir_path: []const u8,
-    active_route: route.ActiveRoute,
-    quantize_to_q4: bool,
-    trunk_layers: u32,
-    trunk_vocab: u32,
-    layer_shift: i32,
-) DFlash2Error!DFlash2Weights {
-    const plan = try planFromDir(allocator, dir_path, active_route, quantize_to_q4, trunk_layers, trunk_vocab, layer_shift, null);
-    return loadFromDirWithPlan(allocator, ctx, scratch, dir_path, active_route, quantize_to_q4, plan);
 }
 
 fn finalizeArenaLoad(
@@ -1433,9 +1430,7 @@ pub fn encodeAppendContext(
     n_rows: u32,
 ) DFlash2Error!DFlash2SlotState.RingWritePlan {
     const cfg = &w.config;
-    if (cfg.hidden_size != 2048 or cfg.num_key_value_heads != 2 or cfg.head_dim != 128) {
-        return error.UnsupportedDFlash2Geometry;
-    }
+    if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
     if (taps.len != cfg.num_target_layers) return error.InvalidShape;
     const plan = try slot.planAppend(n_rows);
     const keep_in: u32 = plan.first_len + plan.wrap_len;
@@ -1678,12 +1673,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
     force_q4_row_inv: bool,
 ) DFlash2Error!qs.Tensor {
     const cfg = &w.config;
-    if (cfg.hidden_size != 2048 or cfg.num_attention_heads != 16 or
-        cfg.num_key_value_heads != 2 or cfg.head_dim != 128 or
-        cfg.intermediate_size != 6144 or !cfg.is_causal)
-    {
-        return error.UnsupportedDFlash2Geometry;
-    }
+    if (!hasServedSizes(cfg)) return error.UnsupportedDFlash2Geometry;
     if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
 
     const h: i32 = @intCast(cfg.hidden_size);
@@ -2474,17 +2464,15 @@ test "drafter_dflash2: [review-fix] failed Q4 job frees arena exactly once (B1)"
     try testing.expectEqual(@as(usize, 1), st3.deinit_calls);
 }
 
-test "drafter_dflash2: loadFromDir accepts trunk_layers and layer_shift instead of hardcoding 0 (#68 item 7d)" {
+test "drafter_dflash2: planFromDir accepts trunk_layers and layer_shift instead of hardcoding 0 (#68 item 7d)" {
     const testing = std.testing;
     const cfg: DFlash2Config = .{};
     try testing.expectError(error.InvalidDFlash2TargetLayers, cfg.validateTrunkLayers(0, 0));
     try cfg.validateTrunkLayers(40, 0);
 
-    var dummy_ctx: qs.Context = undefined;
-    var dummy_scratch: qs.Arena = undefined;
     try testing.expectError(
         error.DFlash2DirNotFound,
-        loadFromDir(testing.allocator, &dummy_ctx, &dummy_scratch, "/nonexistent-dflash2-dir", .hint8, false, 40, 248320, 0),
+        planFromDir(testing.allocator, "/nonexistent-dflash2-dir", .hint8, false, 40, 248320, 0, null),
     );
 }
 

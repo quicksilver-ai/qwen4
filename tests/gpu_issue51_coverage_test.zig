@@ -275,7 +275,7 @@ test "qwen4 #51 GPU: encodeQ2LmHeadGreedyArgmaxWithK checks x_rot_f16 bit-for-bi
     }
 }
 
-fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
+fn runMoeM1GenericOracleCheck() !void {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -287,7 +287,7 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
     defer sc_arena.deinit();
 
     // Synthetic dimensions (`E=128, topk=2, h=256, i_moe=256, sh_inter=256`) test branch wiring
-    // and numerical parity of `encodeMoeM1`'s generic `.hint8` and `.bf16` fallback paths (not
+    // and numerical parity of `encodeMoeM1`'s general path for `.bf16` experts (not
     // served 35B production shapes).
     const h: i32 = 256;
     const e_cnt: i32 = 128;
@@ -347,49 +347,12 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
     fillBf16(sh_u_t.hostSlice(u16).?, 0x5110_0004, 0.15);
     fillBf16(sh_d_t.hostSlice(u16).?, 0x5110_0005, 0.15);
 
-    // Build BF16 expert weights (and quantize them into HINT8 when testing the generic .hint8 branch).
     const gu_bf = try w_arena.allocTensor(&.{ e_cnt, i_moe * 2, h }, .bfloat16);
     const dn_bf = try w_arena.allocTensor(&.{ e_cnt, h, i_moe }, .bfloat16);
     fillBf16(gu_bf.hostSlice(u16).?, 0x5110_0006, 0.15);
     fillBf16(dn_bf.hostSlice(u16).?, 0x5110_0007, 0.15);
 
-    var experts: qwen4.model_weights.RoutedExpertsTensor = .{ .bf16 = .{ .gu_w = gu_bf, .dn_w = dn_bf } };
-    if (is_hint8_experts) {
-        const gu_q = try w_arena.allocTensor(&.{ e_cnt, i_moe * 2, h }, .int8);
-        const gu_s = try w_arena.allocTensor(&.{ e_cnt, 1, i_moe * 2 }, .float32);
-        const dn_q = try w_arena.allocTensor(&.{ e_cnt, h, i_moe }, .int8);
-        const dn_s = try w_arena.allocTensor(&.{ e_cnt, 1, h }, .float32);
-        var cbq = try ctx.beginCommandBuffer(false);
-        defer cbq.release();
-        var encq = try cbq.beginComputeConcurrent();
-        for (0..@as(usize, @intCast(e_cnt))) |e| {
-            var gu_src = try qs.Tensor.initContiguous(gu_bf.mtlBuf(), gu_bf.byteOffset() + e * @as(usize, @intCast(i_moe * 2 * h)) * 2, null, &.{ i_moe * 2, h }, .bfloat16);
-            gu_src.owner = gu_bf.owner;
-            var gu_dst_q = try qs.Tensor.initContiguous(gu_q.mtlBuf(), gu_q.byteOffset() + e * @as(usize, @intCast(i_moe * 2 * h)), null, &.{ i_moe * 2, h }, .int8);
-            gu_dst_q.owner = gu_q.owner;
-            var gu_dst_s = try qs.Tensor.initContiguous(gu_s.mtlBuf(), gu_s.byteOffset() + e * @as(usize, @intCast(i_moe * 2)) * 4, null, &.{ 1, i_moe * 2 }, .float32);
-            gu_dst_s.owner = gu_s.owner;
-            _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &encq, .{ .x = gu_src, .q = gu_dst_q, .s = gu_dst_s, .variant = .auto });
-
-            var dn_src = try qs.Tensor.initContiguous(dn_bf.mtlBuf(), dn_bf.byteOffset() + e * @as(usize, @intCast(h * i_moe)) * 2, null, &.{ h, i_moe }, .bfloat16);
-            dn_src.owner = dn_bf.owner;
-            var dn_dst_q = try qs.Tensor.initContiguous(dn_q.mtlBuf(), dn_q.byteOffset() + e * @as(usize, @intCast(h * i_moe)), null, &.{ h, i_moe }, .int8);
-            dn_dst_q.owner = dn_q.owner;
-            var dn_dst_s = try qs.Tensor.initContiguous(dn_s.mtlBuf(), dn_s.byteOffset() + e * @as(usize, @intCast(h)) * 4, null, &.{ 1, h }, .float32);
-            dn_dst_s.owner = dn_s.owner;
-            _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &encq, .{ .x = dn_src, .q = dn_dst_q, .s = dn_dst_s, .variant = .auto });
-        }
-        encq.end();
-        _ = try cbq.commitAndWait();
-        experts = .{ .hint8 = .{
-            .gu_w = gu_q,
-            .gu_s = gu_s,
-            .gu_s_enb = null,
-            .dn_w = dn_q,
-            .dn_s = dn_s,
-            .dn_s_enb = null,
-        } };
-    }
+    const experts: qwen4.model_weights.RoutedExpertsTensor = .{ .bf16 = .{ .gu_w = gu_bf, .dn_w = dn_bf } };
 
     const moe_block: qwen4.model_weights.MoeTensorBlock = .{
         .router = .{ .bf16 = r_ke },
@@ -413,9 +376,6 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
     const br_out = try w_arena.allocTensor(&.{ 1, h }, .bfloat16);
     @memset(br_out.hostSlice(u16).?, 0xDEAD);
 
-    // Crucial: `rot_bf16 = null` forces `use_hint8_dec == false`, driving `encodeMoeM1Impl`'s
-    // generic `.hint8` branch (`encodeQuantB256` -> `generic_dispatch.encodeMoe` -> finalize);
-    // and `.bf16` experts drive the `.bf16/.q4_g64` branch!
     const lin_sc_h: qwen4.linear_dispatch.LinearScratch = .{
         .rot_bf16 = null,
         .quant_i8 = try sc_arena.allocTensor(&.{ 1, h }, .int8),
@@ -438,7 +398,7 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
         br_out,
         lin_sc_h,
     ) catch |err| {
-        std.debug.print("[issue51 encodeMoeM1 hint8={}] ERROR: {s}\n", .{ is_hint8_experts, @errorName(err) });
+        std.debug.print("[issue51 encodeMoeM1] ERROR: {s}\n", .{@errorName(err)});
         return err;
     };
     enc.end();
@@ -543,20 +503,12 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
 
     // Derived tolerance from actual GPU rounding points (normalized to `max_ref`):
     //   - `u_bf16 = 2^-8` (0.00390625): BF16 round-to-nearest-even unit roundoff.
-    //   - `u_i8   = 0.5 / 127` (0.00393701): symmetric B256 INT8 max quantization half-step.
     //   - `.bf16` branch rounds `r_scores`, `r_sg`, `sh_g/u`, `sh_act`, `sh_down`, `sg_sig_bf16`,
     //     `sh_gated`, `moe_y1`, `moe_mid`, `y2_bf16`, and `br_out` to BF16 (`det_i32` Q31.22 adds
     //     only `2^-22`, negligible): 3x `u_bf16` relative propagation + final BF16 half-ULP ->
     //     `~1.2%` of `max_ref`.
-    //   - `.hint8` branch adds 4 B256 symmetric INT8 quantizations (`mixed`, `gu_w`, `moe_mid`,
-    //     `dn_w`) on top of the BF16 intermediates: `(3 * u_bf16 + 4 * u_i8) * max_ref` + final
-    //     BF16 half-ULP -> `~2.7%` of `max_ref`.
     const u_bf16: f64 = 1.0 / 256.0;
-    const u_i8: f64 = 0.5 / 127.0;
-    const tol: f64 = if (is_hint8_experts)
-        (3.0 * u_bf16 + 4.0 * u_i8) * max_ref + 0.5 * bf16UlpF64(max_ref)
-    else
-        3.0 * u_bf16 * max_ref + 0.5 * bf16UlpF64(max_ref);
+    const tol: f64 = 3.0 * u_bf16 * max_ref + 0.5 * bf16UlpF64(max_ref);
     try std.testing.expect(max_abs < tol);
 
     // Mutant-rejection proofs: verify `tol` strictly rejects all 3 wiring/gating defects.
@@ -565,9 +517,8 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
     try std.testing.expect(mut_drop_shared > tol);
 
     std.debug.print(
-        "[issue51 encodeMoeM1 {s}] PASS max_abs={d:.6} max_ref={d:.6} tol={d:.6} | mutants: no_sigmoid={d:.6} swap_rw={d:.6} drop_shared={d:.6}\n",
+        "[issue51 encodeMoeM1 generic_bf16] PASS max_abs={d:.6} max_ref={d:.6} tol={d:.6} | mutants: no_sigmoid={d:.6} swap_rw={d:.6} drop_shared={d:.6}\n",
         .{
-            if (is_hint8_experts) "generic_hint8" else "generic_bf16",
             max_abs,
             max_ref,
             tol,
@@ -578,10 +529,6 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
     );
 }
 
-test "qwen4 #51 GPU: encodeMoeM1 generic .hint8 branch matches F64 CPU oracle" {
-    try runMoeM1GenericOracleCheck(true);
-}
-
 test "qwen4 #51 GPU: encodeMoeM1 generic .bf16 branch matches F64 CPU oracle" {
-    try runMoeM1GenericOracleCheck(false);
+    try runMoeM1GenericOracleCheck();
 }

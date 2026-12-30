@@ -123,6 +123,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
     cfg.num_experts = 256;
     cfg.num_experts_per_tok = 8;
     cfg.moe_intermediate_size = 512;
+    cfg.shared_expert_intermediate_size = 512;
     cfg.rms_norm_eps = 1e-6;
     const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);
     const floor_s_bits: u32 = @bitCast(@as(f32, 1e-20));
@@ -774,12 +775,16 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             hintPromptPackCount(efmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_pt, n_pt);
+        const rt2 = runtimeCompileCount(ctx.dev);
+        const miss2 = catalog.precompiled_catalog.missCount();
         if (served_aot.enabled) {
             try testing.expectEqual(rt0, rt1);
+            try testing.expectEqual(rt0, rt2);
             try testing.expectEqual(miss0, miss1);
+            try testing.expectEqual(miss0, miss2);
         }
-        std.debug.print("[qwen4-208-warm] {s}: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
-            ptc.label, n_pt, moe_spec_pt.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
+        std.debug.print("[qwen4-208-warm] {s}: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} verify_m2_8_rt_jit={d} catalog_miss_count={d}\n", .{
+            ptc.label, n_pt, moe_spec_pt.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, rt2 -| rt0, miss2 -| miss0,
         });
     }
 
@@ -1381,6 +1386,10 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         cfg.num_key_value_heads = 2;
         cfg.head_dim = 256;
         cfg.qsa.compress_ratio = 4;
+        cfg.num_experts = 256;
+        cfg.num_experts_per_tok = 8;
+        cfg.moe_intermediate_size = 512;
+        cfg.shared_expert_intermediate_size = 512;
         cfg.rms_norm_eps = 1e-6;
         cfg.gdn_state_f32 = false;
 
@@ -3260,7 +3269,6 @@ test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializatio
             1,
             1,
             cfg,
-            null,
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -3295,7 +3303,6 @@ test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializatio
             1,
             1,
             cfg,
-            null,
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -3328,7 +3335,6 @@ test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializatio
             1,
             1,
             cfg,
-            null,
         );
         enc.end();
         _ = try cb.commitAndWait();

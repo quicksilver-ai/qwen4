@@ -2493,6 +2493,24 @@ test "qwen4 forward_dataflow live GPU: failed prefill and bad idx_qk shape fail 
     ));
     fx.weights.layers[1].attn.full.idx_qk = saved_idx_qk;
 
+    // A value that no kernel serves: one step size would use it, and another would use 1e-6.
+    var other_eps = fx.cfg;
+    other_eps.rms_norm_eps = 1e-5;
+    try std.testing.expectError(error.ModelValueNotServed, qwen4.routes.forward_dataflow.executeForwardStep(
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
+        &fx.scratch_arena,
+        &fx.weights,
+        other_eps,
+        .hint8,
+        .prefill,
+        &bad_toks,
+        &fx.slot,
+        true,
+        null,
+        null,
+        &tel,
+    ));
+
     // 2. Inject a mid-encoding error AFTER beginCommandBuffer/beginCompute and scratch bindings:
     // replace layer 1 o_proj with a wrong input dimension so encodeLinear returns InvalidShape mid-CB.
     const saved_o_proj = fx.weights.layers[1].attn.full.o_proj;
@@ -5003,10 +5021,10 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         .hc_lowrank = 256,
         .has_ple = true,
         .ple_layer_idx = 2,
-        .ple_conv_kernel = 6,
+        .ple_conv_kernel = 4,
         .ple = .{
-            .ngram_size = 5,
-            .heads_per_ngram = 4,
+            .ngram_size = 3,
+            .heads_per_ngram = 8,
             .ngram_vocab_size_base = 1024,
             .divisible_by = 512,
             .split_parts = 1,
@@ -5301,7 +5319,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
     const ple_nk = try w_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
     const ple_nq = try w_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
     const ple_nc = try w_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
-    const ple_cw = try w_arena.allocTensor(&.{ 8192, 6 }, .bfloat16);
+    const ple_cw = try w_arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
     Helpers.fillBf16Const(ple_nk, 1.0);
     Helpers.fillBf16Const(ple_nq, 1.0);
     Helpers.fillBf16Const(ple_nc, 1.0);
@@ -5386,7 +5404,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         128,
         512,
         2048,
-        6,
+        4,
         true,
         ple_nh.n_heads,
         fast_caps,
@@ -5435,7 +5453,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
     ck[0] = try state_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16);
     cv[0] = try state_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16);
     ckr[0] = try state_arena.allocTensor(&.{ 8, 128 }, .bfloat16);
-    const ple_cs = try state_arena.allocTensor(&.{ 1, 25, 8192 }, .bfloat16);
+    const ple_cs = try state_arena.allocTensor(&.{ 1, 9, 8192 }, .bfloat16);
     @memset(ple_cs.hostSlice(u16).?, 0);
     const ple_cat = try state_arena.allocTensor(&.{ 1, 33, 8192 }, .bfloat16);
     const logits_t = try state_arena.allocTensor(&.{ qwen4.metal_executor.MAX_STEP_TOKENS, 512 }, .float32);
@@ -15090,13 +15108,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         fillBf16(h_all.hostSlice(u16).?, 0x139A55, 0.25);
         const tok_all = try obs_arena.allocTensor(&.{S}, .int32);
         for (tok_all.hostSlice(i32).?, 0..) |*dst, ti| dst.* = @intCast((ti * 17 + 5) % 512);
-        const offs_ref = try obs_arena.allocTensor(&.{128}, .int32);
-        const offs_chk = try obs_arena.allocTensor(&.{128}, .int32);
-        for (0..128) |bi| {
-            const p: i32 = @intCast(1 + bi * 4);
-            offs_ref.hostSlice(i32).?[bi] = p;
-            offs_chk.hostSlice(i32).?[bi] = p;
-        }
         const ones_all = try obs_arena.allocTensor(&.{ S, lr }, .bfloat16);
         @memset(ones_all.hostSlice(u16).?, qs.f32ToBf16(1.0));
         const two_s = try obs_arena.allocTensor(&.{1}, .bfloat16);
@@ -15132,7 +15143,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 h_all,
                 tok_all,
                 1,
-                offs_ref,
                 ones_all,
                 two_s,
                 null,
@@ -15145,8 +15155,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             const h_hi = try viewT(h_all, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
             const t_lo = try viewT(tok_all, 0, &.{256}, .int32);
             const t_hi = try viewT(tok_all, half * 4, &.{256}, .int32);
-            const o_lo = try viewT(offs_chk, 0, &.{64}, .int32);
-            const o_hi = try viewT(offs_chk, 64 * 4, &.{64}, .int32);
             const ones_256 = try viewT(ones_all, 0, &.{ 256, lr }, .bfloat16);
             try qwen4.drafter_mtp.encodeMtpObservePairs(
                 exec.ctx.dev,
@@ -15161,7 +15169,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 h_lo,
                 t_lo,
                 1,
-                o_lo,
                 ones_256,
                 two_s,
                 null,
@@ -15181,7 +15188,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 h_hi,
                 t_hi,
                 257,
-                o_hi,
                 ones_256,
                 two_s,
                 null,
