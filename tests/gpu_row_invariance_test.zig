@@ -149,7 +149,7 @@ test "row invariance: GDN input matrix and step, one row of plain decode against
         });
         s.enc.memoryBarrierBuffers();
         const y_tmp = try arena.allocTensor(&.{ 1, 1, 32, 128 }, .bfloat16);
-        _ = try turbonax_gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &s.enc, .{
+        _ = try qwen4.fc_dispatch.encodeGdnDecodeStep(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &s.enc, .{
             .step = .{
                 .qkv = row,
                 .a_in = a,
