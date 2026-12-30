@@ -416,7 +416,7 @@ Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` expert
   - `M = 1` decode: unified 2-launch `MoeUnifiedDecodeS1Core -> barrier -> MoeUnifiedDecodeS2WsumCore` (re-folding `shared_expert_gate` Q8-G64 directly into S1).
   - `M = 2..16` verify: verbatim 2-launch `turbonax_nax_bf16.moe_decode` (`MlxAffineMoeDecodeGateUpCore -> barrier -> MlxAffineMoeDecodeDownCombineCore`, 0-byte AIR diff vs `main`, supporting both Q8-G64 and dense BF16 shared gates, zero duplicated graphs).
 - **Router Prologue:**
-  - **HINT8 / HINT4L:** `MoeRotRouterGateCore` (`Grid = (1 + E/8, M, 1) = (33, M, 1)`, `TG = 256`) fuses `tg_x == 0` FWHT-256 rotation + `shared_expert_gate` dot with `tg_x >= 1` BF16 Router GEMV (`X @ W_R`).
+  - **HINT8 / HINT4L:** `MoeRotRouterGateCore` (`Grid = (1 + E/8, M, 1) = (33, M, 1)`, `TG = 256`) fuses `tg_x == 0` FWHT-256 rotation + `shared_expert_gate` dot with `tg_x >= 1` BF16 Router GEMV (`X @ W_R`). One row reads the router as the checkpoint stores it (`[256, 2048]`, 265 groups of 32 threads) and writes the same bits; `rotRouterGateRoute` decides.
   - **oQ4e:** `RowExactBf16GemvCore` (`kSplitK = 1` for `N = 256` router) produces exact `M=1`-identical router logits; `shared_expert_gate` (`[1, 2048]` Q8-G64) is folded directly into Stage 1.
 - **Stage 1 (`MoeUnifiedDecodeS1Core`) — `0 B` SMEM, `0` Barriers Across All 3 Packs:**
   - **HINT4L (Form 2 `M = 1..16`):** `Grid = (M, 256, 9)` (`2,304 * M` TGs), `TG = (32, 2, 1) = 64`, `2` cols/TG, double-buffered software prefetch; writes `swiglu_f32_hint` to SLC-resident `sw_out` f32 (`18 KiB * M`).
