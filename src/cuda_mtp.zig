@@ -15,6 +15,7 @@ const basalt_pack = @import("shared/basalt_pack.zig");
 const ce_mod = @import("cuda_executor.zig");
 const prefill_mod = @import("cuda_prefill.zig");
 const cuda_plan = @import("routes/cuda/plan.zig");
+const memory_plan = @import("memory_plan.zig");
 
 const MAX_VERIFY_T = ce_mod.MAX_VERIFY_T;
 const MAX_CONCURRENT_SLOTS = ce_mod.MAX_CONCURRENT_SLOTS;
@@ -49,7 +50,7 @@ const AttnArgs = ce_mod.AttnArgs;
 const MtpEnc = ce_mod.CudaEnc(MtpRoute);
 
 const Q2_BLOB_BYTES: usize = 884736; // 2048x512 Q2_0 blob: (2*512*512 + 2048*128) + (2*512*32 + 2048*8)*2
-const DRAFT_CTX_ROWS: usize = 512;
+const DRAFT_CTX_ROWS: usize = cuda_plan.MTP_DRAFT_CTX_ROWS;
 const DRAFT_CTX_PROMPT_ROWS: usize = 384;
 const DRAFT_ATTN_SMEM: usize = 79424; // sizeof(q4_moe::DSmem)
 
@@ -345,7 +346,7 @@ const MtpKernels = struct {
         const cluster8_pdl: cuda.LaunchAttrs = .{ .cluster_dim = .{ 8, 1, 1 }, .programmatic_dependent_launch = true };
         const K = CUDA_MTP_KERNELS;
 
-        var cache = ce_mod.Kernels.CubinCache.init(gpa, dir);
+        var cache = try ce_mod.Kernels.CubinCache.init(dev, gpa, dir);
         defer cache.deinit();
 
         var loaded: std.ArrayListUnmanaged(qs.Pipeline) = .empty;
@@ -579,136 +580,7 @@ pub const MtpDrafter = struct {
     const HIO_PROB: usize = 2560; // MAX_VERIFY_T * 4 = 32
     const HIO_TOTAL: usize = 4096;
 
-    const WorkOffsets = struct {
-        tok: usize,
-        step: usize,
-        pos: usize,
-        row: usize,
-        Rin: usize,
-        R: usize,
-        emb: usize,
-        en: usize,
-        e2: usize,
-        hn: usize,
-        h2: usize,
-        mixed: usize,
-        inj: usize,
-        inj2: usize,
-        xq: usize,
-        xq2: usize,
-        hc_codes: usize,
-        hc_controls: usize,
-        hc_staged: usize,
-        hc_norm: usize,
-        hc_partials: usize,
-        qfull: usize,
-        qcur: usize,
-        kcur: usize,
-        vcur: usize,
-        attn: usize,
-        attn32: usize,
-        attn_scratch: usize,
-        bo: usize,
-        logits: usize,
-        w: usize,
-        ids: usize,
-        shared: usize,
-        parts: usize,
-        y: usize,
-        sample: usize,
-        hit_slot: usize,
-        hit_dst: usize,
-        hit_count: usize,
-        grp_ptr: usize,
-        grp_start: usize,
-        grp_counts: usize,
-        hit_xq: usize,
-        hit_xs: usize,
-        hit_gu: usize,
-        hit_h_q8: usize,
-        hit_h_scales: usize,
-        sh_gate: usize,
-        sh_up: usize,
-        sh_g: usize,
-        w8_x: usize,
-        w8_s: usize,
-        head_logits: usize,
-        out_ids: usize,
-        probs: usize,
-        dummy_inj: usize,
-        total: usize,
-
-        fn compute(attn_scratch_stride: usize) WorkOffsets {
-            var cur: usize = 0;
-            const take = struct {
-                fn f(c: *usize, bytes: usize) usize {
-                    const a = (c.* + 255) & ~@as(usize, 255);
-                    c.* = a + bytes;
-                    return a;
-                }
-            }.f;
-            const R2 = 2 * MAX_VERIFY_T;
-            var o: WorkOffsets = undefined;
-            o.tok = take(&cur, MAX_VERIFY_T * 4);
-            o.step = take(&cur, R2 * QSA_STEP_COUNT * 4);
-            o.pos = take(&cur, R2 * QSA_NH * 4);
-            o.row = take(&cur, 64);
-            o.Rin = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
-            o.R = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
-            o.emb = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
-            o.en = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
-            o.e2 = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
-            o.hn = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
-            o.h2 = take(&cur, MAX_VERIFY_T * HC_DIM * 4);
-            o.mixed = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
-            o.inj = take(&cur, MAX_VERIFY_T * HC * 4);
-            o.inj2 = take(&cur, MAX_VERIFY_T * HC * 4);
-            o.xq = take(&cur, MAX_VERIFY_T * (QSA_NH * QSA_HD / 32) * Q8_1_BLOCK_BYTES);
-            o.xq2 = take(&cur, MAX_VERIFY_T * (QSA_NH * QSA_HD / 32) * Q8_1_BLOCK_BYTES);
-            o.hc_codes = take(&cur, MAX_VERIFY_T * HC_DIM);
-            o.hc_controls = take(&cur, MAX_VERIFY_T * (16 * 5 + 1) * 4);
-            o.hc_staged = take(&cur, 4 * HC_DIM * 4);
-            o.hc_norm = take(&cur, MAX_VERIFY_T * HC_DIM * 2);
-            o.hc_partials = take(&cur, HC_LR * 16 * MAX_VERIFY_T * 4);
-            o.qfull = take(&cur, MAX_VERIFY_T * QSA_NH * 2 * QSA_HD * 4);
-            o.qcur = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
-            o.kcur = take(&cur, MAX_VERIFY_T * QSA_NKV * QSA_HD * 4);
-            o.vcur = take(&cur, MAX_VERIFY_T * QSA_NKV * QSA_HD * 4);
-            o.attn = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
-            o.attn32 = take(&cur, MAX_VERIFY_T * QSA_NH * QSA_HD * 4);
-            o.attn_scratch = take(&cur, attn_scratch_stride * 4);
-            o.bo = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
-            o.logits = take(&cur, MAX_VERIFY_T * N_EXPERT * 4);
-            o.w = take(&cur, MAX_VERIFY_T * K_USED * 4);
-            o.ids = take(&cur, MAX_VERIFY_T * K_USED * 4);
-            o.shared = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
-            o.parts = take(&cur, MAX_VERIFY_T * K_USED * N_EMBD * 4);
-            o.y = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
-            o.sample = take(&cur, MAX_VERIFY_T * N_EMBD * 4);
-            o.hit_slot = take(&cur, MAX_VERIFY_T * K_USED * 4);
-            o.hit_dst = take(&cur, MAX_VERIFY_T * K_USED * 4);
-            o.hit_count = take(&cur, 16);
-            o.grp_ptr = take(&cur, MAX_VERIFY_T * K_USED * 8);
-            o.grp_start = take(&cur, (MAX_VERIFY_T * K_USED + 1) * 4);
-            o.grp_counts = take(&cur, 16);
-            o.hit_xq = take(&cur, MAX_VERIFY_T * (N_EMBD / 32) * 34);
-            o.hit_xs = take(&cur, MAX_VERIFY_T * (N_EMBD / 32) * 4);
-            o.hit_gu = take(&cur, K_USED * 2 * FF_EXP * 4);
-            o.hit_h_q8 = take(&cur, K_USED * (FF_EXP / 32) * 34);
-            o.hit_h_scales = take(&cur, K_USED * (FF_EXP / 32) * 4);
-            o.sh_gate = take(&cur, FF_SHARED * 4);
-            o.sh_up = take(&cur, FF_SHARED * 4);
-            o.sh_g = take(&cur, 16);
-            o.w8_x = take(&cur, MAX_VERIFY_T * N_EMBD);
-            o.w8_s = take(&cur, MAX_VERIFY_T * 4);
-            o.head_logits = take(&cur, N_VOCAB * 4);
-            o.out_ids = take(&cur, (MAX_VERIFY_T + 4) * 4);
-            o.probs = take(&cur, (MAX_VERIFY_T + 4) * 4);
-            o.dummy_inj = take(&cur, HC * 4);
-            o.total = (cur + 255) & ~@as(usize, 255);
-            return o;
-        }
-    };
+    const WorkOffsets = cuda_plan.MtpWorkOffsets;
 
     pub fn init(exec: *ce_mod.CudaExecutor) !MtpDrafter {
         return initWithWindow(exec, cuda_plan.DEFAULT_DRAFTER_WINDOW);
@@ -949,6 +821,12 @@ pub const MtpDrafter = struct {
         const work_base = try cuda.bufferDeviceAddress(work_buf);
         const host_io_base = try cuda.bufferDeviceAddress(host_io);
 
+        // Pre-allocate `pf_dev_buf` up front for `exec.prefill_chunk_max` so zero lazy
+        // `.device_local` allocations happen after post-load `plan.verify(&reserved)`.
+        const pf_dev_cap: usize = @max(exec.prefill_chunk_max, 1) * cuda_plan.MTP_PF_INTS_PER_ROW;
+        var pf_dev_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, pf_dev_cap * @sizeOf(i32), .device_local, exec.hc);
+        errdefer pf_dev_buf.deinit();
+
         return .{
             .exec = exec,
             .kernels = kernels,
@@ -996,7 +874,24 @@ pub const MtpDrafter = struct {
             .wo = wo,
             .host_io = host_io,
             .host_io_base = host_io_base,
+            .pf_dev_buf = pf_dev_buf,
+            .pf_dev_cap = pf_dev_cap,
         };
+    }
+
+    /// Records every real `.device_local` GPU buffer owned by `MtpDrafter` for non-circular
+    /// `MemoryPlan.verify(&reserved)` after open.
+    pub fn recordReserved(self: *const MtpDrafter, reserved: *memory_plan.Reserved) memory_plan.Error!void {
+        try reserved.add(.drafter, self.dense_buf.len);
+        try reserved.add(.drafter, self.experts_buf.len);
+        try reserved.add(.drafter, self.kv_buf.len);
+        try reserved.add(.drafter, self.mtp_page_table_buf.len);
+        if (self.kv_stores_buf) |b| try reserved.add(.drafter, b.len);
+        if (self.slot_pend_r_buf) |b| try reserved.add(.drafter, b.len);
+        try reserved.add(.drafter, self.ident_buf.len);
+        try reserved.add(.drafter, self.work_buf.len);
+        if (self.dvocab_buf) |b| try reserved.add(.drafter, b.len);
+        if (self.pf_dev_buf) |b| try reserved.add(.drafter, b.len);
     }
 
     pub fn deinit(self: *MtpDrafter) void {

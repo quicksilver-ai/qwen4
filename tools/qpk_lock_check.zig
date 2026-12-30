@@ -26,8 +26,8 @@ pub fn main(init: std.process.Init) !void {
         const triple = try qpl.tripleFor(t.backend, t.os, t.arch);
         var check = qpl.checkLock(gpa, init.io, project_dir, triple) catch |err| {
             std.debug.print(
-                "[qwen4-qpk-lock] FAIL: '{s}/quickpack.lock' failed checkLock({s}/{s}/{s}) with {s}: {s}\n",
-                .{ project_dir, triple.backend, triple.os, triple.arch, @errorName(err), qpl.errorHint(err) },
+                "[qwen4-qpk-lock] FAIL: '{s}/quickpack.lock' failed checkLock({s}/{s}/{s}) with {s}: {f}\n",
+                .{ project_dir, triple.backend, triple.os, triple.arch, @errorName(err), qpl.errorHintFor(err, .project) },
             );
             std.process.exit(2);
         };

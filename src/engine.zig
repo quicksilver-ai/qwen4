@@ -90,6 +90,7 @@ pub const Engine = struct {
     prompt_reuse: bool = true,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
+    basalt_sections: ?@import("shared/basalt_pack.zig").SectionBytes = null,
     suppress_mask: ?[]bool = null,
     telemetry: call_telemetry.CallTelemetry = .{},
 
@@ -199,6 +200,7 @@ pub const Engine = struct {
             .prompt_reuse = opts.prompt_reuse,
             .slots = slots,
             .ple_ngram = loaded.ple_ngram,
+            .basalt_sections = loaded.basalt_sections,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
         };
     }

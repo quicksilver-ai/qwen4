@@ -101,6 +101,30 @@ pub const MtpPack = struct {
     draft_vocab: ?Range = null,
 };
 
+/// Exact byte sizes of the loaded `.basalt` sections used by single-owner CUDA memory planning.
+pub const SectionBytes = struct {
+    dense: u64,
+    dense_i8: u64,
+    hc_fp8: u64,
+    head_i8: u64,
+    experts: u64,
+    emb: u64,
+    ple: u64,
+    mtp_dense: u64 = 0,
+    mtp_experts: u64 = 0,
+    mtp_draft_vocab: u64 = 0,
+};
+
+pub const QWEN4_NUM_LAYERS: usize = 40;
+pub const QWEN4_NUM_EXPERTS: u32 = 256;
+pub const QWEN4_EXPERT_BLOB_BYTES: u64 = 1_769_488;
+pub const QWEN4_MTP_Q2_BLOB_BYTES: u64 = 884_736;
+pub const QWEN4_VOCAB_SIZE: u64 = 248_320;
+pub const QWEN4_HIDDEN_SIZE: u64 = 2048;
+pub const QWEN4_HC_DIM: u64 = 8192;
+pub const QWEN4_HC_LR: u64 = 256;
+pub const QWEN4_PLE_HEAD_DIM: u64 = 128;
+
 pub const Pack = struct {
     arena: std.heap.ArenaAllocator,
     sections: std.StringHashMapUnmanaged(Range) = .empty,
@@ -277,18 +301,253 @@ pub const Pack = struct {
             try self.add(&self.tensors, e.key_ptr.*, form, t.shape[0], t.shape[1], gguf, t.offset, t.bytes, null, why);
         }
         if (meta.gguf_kv) |kv| {
-            if (kv.@"qwen4exp.ple.layer_multipliers") |m| {
-                if (kv.@"qwen4exp.ple.head_vocab_sizes") |v| {
-                    if (kv.@"qwen4exp.ple.head_offsets") |o| {
-                        if (m.len == 3 and v.len == 16 and o.len == 16) {
-                            @memcpy(&self.ple.mult, m[0..3]);
-                            @memcpy(&self.ple.vocab, v[0..16]);
-                            @memcpy(&self.ple.offset, o[0..16]);
-                            if (kv.@"qwen4exp.ple.eos_token_id") |eos| self.ple.eos = @intCast(eos);
-                            self.ple.present = true;
-                        }
+            const has_any = kv.@"qwen4exp.ple.layer_multipliers" != null or
+                kv.@"qwen4exp.ple.head_vocab_sizes" != null or
+                kv.@"qwen4exp.ple.head_offsets" != null or
+                kv.@"qwen4exp.ple.eos_token_id" != null;
+            if (has_any) {
+                const m = kv.@"qwen4exp.ple.layer_multipliers" orelse return why.invalid("PLE metadata missing layer_multipliers", .{});
+                const v = kv.@"qwen4exp.ple.head_vocab_sizes" orelse return why.invalid("PLE metadata missing head_vocab_sizes", .{});
+                const o = kv.@"qwen4exp.ple.head_offsets" orelse return why.invalid("PLE metadata missing head_offsets", .{});
+                if (m.len != 3 or v.len != 16 or o.len != 16) {
+                    return why.invalid("PLE metadata array lengths ({d}/{d}/{d}) must be 3/16/16", .{ m.len, v.len, o.len });
+                }
+                for (0..16) |h| {
+                    if (v[h] == 0) return why.invalid("PLE head {d} has vocab 0", .{h});
+                    const end_row = std.math.add(u64, o[h], v[h]) catch
+                        return why.invalid("PLE head {d} offset+vocab overflows u64", .{h});
+                    if (end_row > std.math.maxInt(u32)) {
+                        return why.invalid("PLE head {d} offset+vocab ({d}) exceeds u32 max", .{ h, end_row });
                     }
                 }
+                if (kv.@"qwen4exp.ple.eos_token_id") |eos| {
+                    if (eos < 0 or eos > std.math.maxInt(i32)) {
+                        return why.invalid("PLE eos_token_id {d} out of i32 range", .{eos});
+                    }
+                    self.ple.eos = @intCast(eos);
+                }
+                @memcpy(&self.ple.mult, m[0..3]);
+                @memcpy(&self.ple.vocab, v[0..16]);
+                @memcpy(&self.ple.offset, o[0..16]);
+                self.ple.present = true;
+            }
+        }
+    }
+
+    /// Returns exact byte sizes of the pack's weight sections for memory planning.
+    pub fn sectionBytes(self: *const Pack) Error!SectionBytes {
+        const s_dense = self.sections.get("dense") orelse return error.InvalidPack;
+        const s_i8 = self.sections.get("dense_i8") orelse return error.InvalidPack;
+        const s_hc = self.sections.get("hc_fp8") orelse return error.InvalidPack;
+        const s_head = self.sections.get("head_i8") orelse return error.InvalidPack;
+        const s_exp = self.sections.get("experts") orelse return error.InvalidPack;
+        const t_emb = self.tensors.get("token_embd.weight") orelse return error.InvalidPack;
+        const ple_bytes: u64 = if (self.tensors.get("per_layer_token_embd.weight")) |tp| tp.data.bytes else 0;
+        return .{
+            .dense = s_dense.bytes,
+            .dense_i8 = s_i8.bytes,
+            .hc_fp8 = s_hc.bytes,
+            .head_i8 = s_head.bytes,
+            .experts = s_exp.bytes,
+            .emb = t_emb.data.bytes,
+            .ple = ple_bytes,
+            .mtp_dense = if (self.mtp) |m| m.dense.bytes else 0,
+            .mtp_experts = if (self.mtp) |m| @min(m.experts.bytes, @as(u64, QWEN4_NUM_EXPERTS) * QWEN4_MTP_Q2_BLOB_BYTES) else 0,
+            .mtp_draft_vocab = if (self.mtp) |m| (if (m.draft_vocab) |dv| dv.bytes else 0) else 0,
+        };
+    }
+
+    fn checkRangeInSection(sec: Range, r: Range) bool {
+        return r.offset >= sec.offset and fits(sec.bytes, r.offset - sec.offset, r.bytes);
+    }
+
+    fn requireTensor(
+        table: *const Table,
+        sec: Range,
+        name: []const u8,
+        form: Form,
+        cols: u64,
+        rows: u64,
+        need_scales: bool,
+        why: *Why,
+    ) Error!Tensor {
+        const t = table.get(name) orelse return why.invalid("missing required tensor '{s}'", .{name});
+        if (t.form != form) {
+            return why.invalid("tensor '{s}' has form {s}, expected {s}", .{ name, @tagName(t.form), @tagName(form) });
+        }
+        if (t.cols != cols or t.rows != rows) {
+            return why.invalid("tensor '{s}' has shape {d}x{d}, expected {d}x{d}", .{ name, t.rows, t.cols, rows, cols });
+        }
+        if (!checkRangeInSection(sec, t.data)) {
+            return why.invalid("tensor '{s}' data is outside its expected section", .{name});
+        }
+        if (need_scales) {
+            const sc = t.scales orelse return why.invalid("tensor '{s}' is missing scales", .{name});
+            if (!checkRangeInSection(sec, sc)) {
+                return why.invalid("tensor '{s}' scales are outside its expected section", .{name});
+            }
+        }
+        return t;
+    }
+
+    /// Single-owner load-time validator for Qwen4-35B-A3B NVFP4 `.basalt` packs.
+    /// Checks every tensor's form, shape, and section bounds, contiguous uniform expert layout,
+    /// PLE table bounds (`vocab > 0`, `offset + vocab <= table_rows`, `0 <= eos < vocab`), and
+    /// optional MTP tensors fail-closed.
+    pub fn validateQwen4Pack(self: *const Pack, why: *Why) Error!void {
+        const s_dense = try self.section("dense", why);
+        const s_i8 = try self.section("dense_i8", why);
+        const s_hc = try self.section("hc_fp8", why);
+        const s_head = try self.section("head_i8", why);
+        const s_exp = try self.section("experts", why);
+        const s_gguf = try self.section("gguf", why);
+
+        // 1. Expert layout: exactly 40 layers x 256 NVFP4 experts, uniform 1,769,488 B, contiguous with zero padding.
+        if (self.experts.len != QWEN4_NUM_LAYERS) {
+            return why.invalid("expert layout has {d} layers, expected {d}", .{ self.experts.len, QWEN4_NUM_LAYERS });
+        }
+        if (self.experts_per_layer != QWEN4_NUM_EXPERTS) {
+            return why.invalid("expert layout has {d} experts/layer, expected {d}", .{ self.experts_per_layer, QWEN4_NUM_EXPERTS });
+        }
+        const layer_stride: u64 = @as(u64, QWEN4_NUM_EXPERTS) * QWEN4_EXPERT_BLOB_BYTES;
+        const expected_total_exp: u64 = @as(u64, QWEN4_NUM_LAYERS) * layer_stride;
+        if (s_exp.bytes < expected_total_exp) {
+            return why.invalid("experts section has {d} bytes, expected at least {d}", .{ s_exp.bytes, expected_total_exp });
+        }
+        for (self.experts, 0..) |el, l| {
+            if (el.blob_bytes != QWEN4_EXPERT_BLOB_BYTES) {
+                return why.invalid("expert layer {d} has blob_bytes={d}, expected {d}", .{ l, el.blob_bytes, QWEN4_EXPERT_BLOB_BYTES });
+            }
+            const expected_off = s_exp.offset + @as(u64, l) * layer_stride;
+            if (el.offset != expected_off) {
+                return why.invalid("expert layer {d} offset {d} is not contiguous (expected {d})", .{ l, el.offset, expected_off });
+            }
+        }
+
+        // 2. Embeddings & PLE n-gram table + PLE head bounds.
+        _ = try requireTensor(&self.tensors, s_gguf, "token_embd.weight", .q8_0, QWEN4_HIDDEN_SIZE, QWEN4_VOCAB_SIZE, false, why);
+        if (!self.ple.present) return why.invalid("missing required PLE n-gram metadata", .{});
+        if (self.ple.eos < 0 or @as(u64, @intCast(self.ple.eos)) >= QWEN4_VOCAB_SIZE) {
+            return why.invalid("PLE eos_token_id {d} out of vocab range [0, {d})", .{ self.ple.eos, QWEN4_VOCAB_SIZE });
+        }
+        const t_ple = self.tensors.get("per_layer_token_embd.weight") orelse
+            return why.invalid("missing required tensor 'per_layer_token_embd.weight'", .{});
+        if (t_ple.form != .iq4_nl or t_ple.cols != QWEN4_PLE_HEAD_DIM or t_ple.rows == 0) {
+            return why.invalid("tensor 'per_layer_token_embd.weight' has invalid form/shape {s} {d}x{d}", .{ @tagName(t_ple.form), t_ple.rows, t_ple.cols });
+        }
+        if (!checkRangeInSection(s_gguf, t_ple.data)) {
+            return why.invalid("tensor 'per_layer_token_embd.weight' is outside 'gguf' section", .{});
+        }
+        for (0..16) |h| {
+            const v = self.ple.vocab[h];
+            const o = self.ple.offset[h];
+            if (v == 0) return why.invalid("PLE head {d} has vocab 0", .{h});
+            const end_row = std.math.add(u64, o, v) catch return why.invalid("PLE head {d} offset+vocab overflows u64", .{h});
+            if (end_row > std.math.maxInt(u32)) return why.invalid("PLE head {d} offset+vocab exceeds u32 max", .{h});
+            if (end_row > t_ple.rows) {
+                return why.invalid("PLE head {d} range [{d}, {d}) exceeds table rows {d}", .{ h, o, end_row, t_ple.rows });
+            }
+        }
+
+        // 3. Output head + output HC + layer 1 PLE weights.
+        _ = try requireTensor(&self.int8, s_head, "output.weight", .int8_rows, QWEN4_HIDDEN_SIZE, QWEN4_VOCAB_SIZE, true, why);
+        _ = try requireTensor(&self.tensors, s_dense, "output_hc_norm.weight", .f32, QWEN4_HC_DIM, 1, false, why);
+        _ = try requireTensor(&self.tensors, s_hc, "output_hc_down.weight", .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why);
+        _ = try requireTensor(&self.tensors, s_hc, "output_hc_up.weight", .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why);
+
+        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_key.weight", .bf16, QWEN4_HIDDEN_SIZE, QWEN4_HC_DIM, false, why);
+        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_value.weight", .bf16, QWEN4_HIDDEN_SIZE, QWEN4_HIDDEN_SIZE, false, why);
+        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_key.weight", .f32, QWEN4_HC_DIM, 1, false, why);
+        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_query.weight", .f32, QWEN4_HC_DIM, 1, false, why);
+        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_conv.weight", .f32, QWEN4_HC_DIM, 1, false, why);
+        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_conv1d.weight", .f16, 4, QWEN4_HC_DIM, false, why);
+
+        // 4. All 40 transformer layers (30 GDN + 10 QSA).
+        var nbuf: [128]u8 = undefined;
+        const nm = struct {
+            fn f(b: *[128]u8, l: usize, suffix: []const u8) []const u8 {
+                return std.fmt.bufPrint(b, "blk.{d}.{s}", .{ l, suffix }) catch unreachable;
+            }
+        }.f;
+        for (0..QWEN4_NUM_LAYERS) |l| {
+            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_attn_norm.weight"), .f32, QWEN4_HC_DIM, 1, false, why);
+            _ = try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_attn_down.weight"), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why);
+            _ = try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_attn_up.weight"), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why);
+            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_attn_inject.weight"), .bf16, QWEN4_HC_DIM, 4, false, why);
+
+            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_ffn_norm.weight"), .f32, QWEN4_HC_DIM, 1, false, why);
+            _ = try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_ffn_down.weight"), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why);
+            _ = try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_ffn_up.weight"), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why);
+            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_ffn_inject.weight"), .bf16, QWEN4_HC_DIM, 4, false, why);
+
+            if (l % 4 == 3) {
+                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_q.weight"), .int8_rows, 2048, 8192, true, why);
+                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_k.weight"), .int8_rows, 2048, 512, true, why);
+                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_v.weight"), .int8_rows, 2048, 512, true, why);
+                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_output.weight"), .int8_rows, 4096, 2048, true, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "attn_q_norm.weight"), .f32, 256, 1, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "attn_k_norm.weight"), .f32, 256, 1, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.q_proj.weight"), .bf16, 2048, 512, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.k_proj.weight"), .bf16, 2048, 128, false, why);
+                const iq_name = nm(&nbuf, l, "indexer.q_proj.weight");
+                if (self.int8.contains(iq_name)) {
+                    _ = try requireTensor(&self.int8, s_i8, iq_name, .int8_rows, 2048, 512, true, why);
+                }
+                const ik_name = nm(&nbuf, l, "indexer.k_proj.weight");
+                if (self.int8.contains(ik_name)) {
+                    _ = try requireTensor(&self.int8, s_i8, ik_name, .int8_rows, 2048, 128, true, why);
+                }
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.q_norm.weight"), .f32, 128, 1, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.k_norm.weight"), .f32, 128, 1, false, why);
+            } else {
+                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_qkv.weight"), .int8_rows, 2048, 8192, true, why);
+                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_gate.weight"), .int8_rows, 2048, 4096, true, why);
+                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ssm_out.weight"), .int8_rows, 4096, 2048, true, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_conv1d.weight"), .f32, 4, 8192, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_alpha.weight"), .bf16, 2048, 32, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_beta.weight"), .bf16, 2048, 32, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_dt.bias"), .f32, 32, 1, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_a"), .f32, 32, 1, false, why);
+                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_norm.weight"), .f32, 128, 1, false, why);
+            }
+
+            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ffn_gate_inp.weight"), .bf16, 2048, 256, false, why);
+            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ffn_gate_inp_shexp.weight"), .bf16, 2048, 1, false, why);
+            _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_gate_shexp.weight"), .int8_rows, 2048, 512, true, why);
+            _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_up_shexp.weight"), .int8_rows, 2048, 512, true, why);
+            _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_down_shexp.weight"), .int8_rows, 512, 2048, true, why);
+        }
+
+        // 5. Optional MTP drafter section.
+        if (self.mtp) |mtp| {
+            const min_mtp_exp: u64 = @as(u64, QWEN4_NUM_EXPERTS) * QWEN4_MTP_Q2_BLOB_BYTES;
+            if (mtp.experts.bytes < min_mtp_exp) {
+                return why.invalid("mtp/experts has {d} bytes, expected at least {d}", .{ mtp.experts.bytes, min_mtp_exp });
+            }
+            const mtp_reqs = [_]struct { []const u8, Form, u64, u64 }{
+                .{ "fc_embedding.weight", .q8_0, 2048, 2048 },
+                .{ "fc_hidden.weight", .q8_0, 2048, 2048 },
+                .{ "pre_fc_norm_embedding.weight", .f32, 2048, 1 },
+                .{ "pre_fc_norm_hidden.weight", .f32, 8192, 1 },
+                .{ "attn_hyper_connection.hc_norm.weight", .f32, 8192, 1 },
+                .{ "attn_hyper_connection.block_inject_weight.weight", .bf16, 8192, 4 },
+                .{ "mlp_hyper_connection.hc_norm.weight", .f32, 8192, 1 },
+                .{ "mlp_hyper_connection.block_inject_weight.weight", .bf16, 8192, 4 },
+                .{ "hyper_connection_mixer.hc_norm.weight", .f32, 8192, 1 },
+                .{ "self_attn.q_proj.weight", .q8_0, 2048, 8192 },
+                .{ "self_attn.k_proj.weight", .q8_0, 2048, 512 },
+                .{ "self_attn.v_proj.weight", .q8_0, 2048, 512 },
+                .{ "self_attn.o_proj.weight", .q8_0, 4096, 2048 },
+                .{ "self_attn.q_norm.weight", .f32, 256, 1 },
+                .{ "self_attn.k_norm.weight", .f32, 256, 1 },
+                .{ "mlp.gate.weight", .bf16, 2048, 256 },
+                .{ "mlp.shared_expert.gate_proj.weight", .q8_0, 2048, 512 },
+                .{ "mlp.shared_expert.up_proj.weight", .q8_0, 2048, 512 },
+                .{ "mlp.shared_expert.down_proj.weight", .q8_0, 512, 2048 },
+                .{ "mlp.shared_expert_gate.weight", .bf16, 2048, 1 },
+            };
+            for (mtp_reqs) |req| {
+                _ = try requireTensor(&mtp.tensors, mtp.dense, req[0], req[1], req[2], req[3], false, why);
             }
         }
     }
@@ -532,5 +791,227 @@ fn expectTensor(table: *const Table, layer: usize, name: []const u8) !void {
     if (!table.contains(full)) {
         std.debug.print("missing {s}\n", .{full});
         return error.TestUnexpectedResult;
+    }
+}
+
+fn buildSyntheticValidQwen4Pack(gpa: Allocator) !Pack {
+    var pack: Pack = .{ .arena = .init(gpa) };
+    errdefer pack.arena.deinit();
+    const a = pack.arena.allocator();
+
+    const s_dense: Range = .{ .offset = 1 * SECTION_ALIGN, .bytes = 256 << 20 };
+    const s_i8: Range = .{ .offset = 200 * SECTION_ALIGN, .bytes = 2048 << 20 };
+    const s_hc: Range = .{ .offset = 1400 * SECTION_ALIGN, .bytes = 512 << 20 };
+    const s_head: Range = .{ .offset = 1800 * SECTION_ALIGN, .bytes = 600 << 20 };
+    const exp_total: u64 = @as(u64, QWEN4_NUM_LAYERS) * @as(u64, QWEN4_NUM_EXPERTS) * QWEN4_EXPERT_BLOB_BYTES;
+    const s_exp: Range = .{ .offset = 2200 * SECTION_ALIGN, .bytes = exp_total };
+    const s_gguf: Range = .{ .offset = 12000 * SECTION_ALIGN, .bytes = 16 << 30 };
+
+    try pack.sections.put(a, "dense", s_dense);
+    try pack.sections.put(a, "dense_i8", s_i8);
+    try pack.sections.put(a, "hc_fp8", s_hc);
+    try pack.sections.put(a, "head_i8", s_head);
+    try pack.sections.put(a, "experts", s_exp);
+    try pack.sections.put(a, "gguf", s_gguf);
+
+    const putT = struct {
+        fn f(alloc: Allocator, tbl: *Table, sec: Range, name: []const u8, form: Form, cols: u64, rows: u64, has_scales: bool) !void {
+            const bytes = form.bytesFor(cols * rows).?;
+            const sc: ?Range = if (has_scales) .{ .offset = sec.offset + bytes, .bytes = rows * @as(u64, if (form == .int8_rows) 4 else 2) } else null;
+            try tbl.put(alloc, try alloc.dupe(u8, name), .{
+                .form = form,
+                .cols = cols,
+                .rows = rows,
+                .data = .{ .offset = sec.offset, .bytes = bytes },
+                .scales = sc,
+            });
+        }
+    }.f;
+
+    try putT(a, &pack.tensors, s_gguf, "token_embd.weight", .q8_0, QWEN4_HIDDEN_SIZE, QWEN4_VOCAB_SIZE, false);
+    try putT(a, &pack.tensors, s_gguf, "per_layer_token_embd.weight", .iq4_nl, QWEN4_PLE_HEAD_DIM, 16 * 1024, false);
+    try putT(a, &pack.int8, s_head, "output.weight", .int8_rows, QWEN4_HIDDEN_SIZE, QWEN4_VOCAB_SIZE, true);
+    try putT(a, &pack.tensors, s_dense, "output_hc_norm.weight", .f32, QWEN4_HC_DIM, 1, false);
+    try putT(a, &pack.tensors, s_hc, "output_hc_down.weight", .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true);
+    try putT(a, &pack.tensors, s_hc, "output_hc_up.weight", .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true);
+
+    try putT(a, &pack.tensors, s_dense, "blk.1.ple_key.weight", .bf16, QWEN4_HIDDEN_SIZE, QWEN4_HC_DIM, false);
+    try putT(a, &pack.tensors, s_dense, "blk.1.ple_value.weight", .bf16, QWEN4_HIDDEN_SIZE, QWEN4_HIDDEN_SIZE, false);
+    try putT(a, &pack.tensors, s_dense, "blk.1.ple_norm_key.weight", .f32, QWEN4_HC_DIM, 1, false);
+    try putT(a, &pack.tensors, s_dense, "blk.1.ple_norm_query.weight", .f32, QWEN4_HC_DIM, 1, false);
+    try putT(a, &pack.tensors, s_dense, "blk.1.ple_norm_conv.weight", .f32, QWEN4_HC_DIM, 1, false);
+    try putT(a, &pack.tensors, s_dense, "blk.1.ple_conv1d.weight", .f16, 4, QWEN4_HC_DIM, false);
+
+    var nbuf: [128]u8 = undefined;
+    const nm = struct {
+        fn f(b: *[128]u8, l: usize, suffix: []const u8) []const u8 {
+            return std.fmt.bufPrint(b, "blk.{d}.{s}", .{ l, suffix }) catch unreachable;
+        }
+    }.f;
+    for (0..QWEN4_NUM_LAYERS) |l| {
+        try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "hc_attn_norm.weight"), .f32, QWEN4_HC_DIM, 1, false);
+        try putT(a, &pack.tensors, s_hc, nm(&nbuf, l, "hc_attn_down.weight"), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true);
+        try putT(a, &pack.tensors, s_hc, nm(&nbuf, l, "hc_attn_up.weight"), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true);
+        try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "hc_attn_inject.weight"), .bf16, QWEN4_HC_DIM, 4, false);
+        try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "hc_ffn_norm.weight"), .f32, QWEN4_HC_DIM, 1, false);
+        try putT(a, &pack.tensors, s_hc, nm(&nbuf, l, "hc_ffn_down.weight"), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true);
+        try putT(a, &pack.tensors, s_hc, nm(&nbuf, l, "hc_ffn_up.weight"), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true);
+        try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "hc_ffn_inject.weight"), .bf16, QWEN4_HC_DIM, 4, false);
+        if (l % 4 == 3) {
+            try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "attn_q.weight"), .int8_rows, 2048, 8192, true);
+            try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "attn_k.weight"), .int8_rows, 2048, 512, true);
+            try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "attn_v.weight"), .int8_rows, 2048, 512, true);
+            try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "attn_output.weight"), .int8_rows, 4096, 2048, true);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "attn_q_norm.weight"), .f32, 256, 1, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "attn_k_norm.weight"), .f32, 256, 1, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "indexer.q_proj.weight"), .bf16, 2048, 512, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "indexer.k_proj.weight"), .bf16, 2048, 128, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "indexer.q_norm.weight"), .f32, 128, 1, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "indexer.k_norm.weight"), .f32, 128, 1, false);
+        } else {
+            try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "attn_qkv.weight"), .int8_rows, 2048, 8192, true);
+            try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "attn_gate.weight"), .int8_rows, 2048, 4096, true);
+            try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "ssm_out.weight"), .int8_rows, 4096, 2048, true);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "ssm_conv1d.weight"), .f32, 4, 8192, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "ssm_alpha.weight"), .bf16, 2048, 32, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "ssm_beta.weight"), .bf16, 2048, 32, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "ssm_dt.bias"), .f32, 32, 1, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "ssm_a"), .f32, 32, 1, false);
+            try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "ssm_norm.weight"), .f32, 128, 1, false);
+        }
+        try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "ffn_gate_inp.weight"), .bf16, 2048, 256, false);
+        try putT(a, &pack.tensors, s_dense, nm(&nbuf, l, "ffn_gate_inp_shexp.weight"), .bf16, 2048, 1, false);
+        try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "ffn_gate_shexp.weight"), .int8_rows, 2048, 512, true);
+        try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "ffn_up_shexp.weight"), .int8_rows, 2048, 512, true);
+        try putT(a, &pack.int8, s_i8, nm(&nbuf, l, "ffn_down_shexp.weight"), .int8_rows, 512, 2048, true);
+    }
+
+    const experts = try a.alloc(ExpertLayer, QWEN4_NUM_LAYERS);
+    const layer_stride = @as(u64, QWEN4_NUM_EXPERTS) * QWEN4_EXPERT_BLOB_BYTES;
+    for (0..QWEN4_NUM_LAYERS) |l| {
+        experts[l] = .{ .offset = s_exp.offset + @as(u64, l) * layer_stride, .blob_bytes = QWEN4_EXPERT_BLOB_BYTES };
+    }
+    pack.experts = experts;
+    pack.experts_per_layer = QWEN4_NUM_EXPERTS;
+    pack.ple = .{
+        .mult = .{ 3, 5, 7 },
+        .vocab = @splat(1024),
+        .offset = .{ 0, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192, 9216, 10240, 11264, 12288, 13312, 14336, 15360 },
+        .eos = 248044,
+        .present = true,
+    };
+    return pack;
+}
+
+test "basalt_pack: validateQwen4Pack accepts valid pack and refuses malformed packs fail-closed" {
+    const gpa = std.testing.allocator;
+    {
+        var ok_pack = try buildSyntheticValidQwen4Pack(gpa);
+        defer ok_pack.deinit();
+        var why: Why = .{};
+        try ok_pack.validateQwen4Pack(&why);
+    }
+
+    const Mutation = enum {
+        ple_vocab_zero,
+        ple_offset_vocab_overflow_u32,
+        ple_offset_vocab_past_table,
+        ple_eos_negative,
+        ple_eos_past_vocab,
+        expert_inter_layer_padding,
+        expert_wrong_blob_bytes,
+        tensor_wrong_form,
+        tensor_wrong_rows,
+        tensor_wrong_cols,
+        tensor_missing_scales,
+        tensor_wrong_section,
+        tensor_missing,
+    };
+    const Case = struct { mut: Mutation, says: []const u8 };
+    const cases = [_]Case{
+        .{ .mut = .ple_vocab_zero, .says = "vocab 0" },
+        .{ .mut = .ple_offset_vocab_overflow_u32, .says = "u32 max" },
+        .{ .mut = .ple_offset_vocab_past_table, .says = "exceeds table rows" },
+        .{ .mut = .ple_eos_negative, .says = "eos_token_id" },
+        .{ .mut = .ple_eos_past_vocab, .says = "eos_token_id" },
+        .{ .mut = .expert_inter_layer_padding, .says = "not contiguous" },
+        .{ .mut = .expert_wrong_blob_bytes, .says = "blob_bytes" },
+        .{ .mut = .tensor_wrong_form, .says = "has form" },
+        .{ .mut = .tensor_wrong_rows, .says = "has shape" },
+        .{ .mut = .tensor_wrong_cols, .says = "has shape" },
+        .{ .mut = .tensor_missing_scales, .says = "missing scales" },
+        .{ .mut = .tensor_wrong_section, .says = "outside its expected section" },
+        .{ .mut = .tensor_missing, .says = "missing required tensor" },
+    };
+
+    for (cases) |tc| {
+        var p = try buildSyntheticValidQwen4Pack(gpa);
+        defer p.deinit();
+        switch (tc.mut) {
+            .ple_vocab_zero => p.ple.vocab[3] = 0,
+            .ple_offset_vocab_overflow_u32 => {
+                p.ple.offset[0] = std.math.maxInt(u32);
+                p.ple.vocab[0] = 16;
+            },
+            .ple_offset_vocab_past_table => {
+                p.ple.offset[15] = 16 * 1024;
+                p.ple.vocab[15] = 1024;
+            },
+            .ple_eos_negative => p.ple.eos = -1,
+            .ple_eos_past_vocab => p.ple.eos = @intCast(QWEN4_VOCAB_SIZE),
+            .expert_inter_layer_padding => {
+                const mut_exp = @constCast(p.experts);
+                mut_exp[1].offset += 4096;
+            },
+            .expert_wrong_blob_bytes => {
+                const mut_exp = @constCast(p.experts);
+                mut_exp[0].blob_bytes = 1_000_000;
+            },
+            .tensor_wrong_form => p.tensors.getPtr("blk.0.ffn_gate_inp.weight").?.form = .f32,
+            .tensor_wrong_rows => p.int8.getPtr("output.weight").?.rows = 1000,
+            .tensor_wrong_cols => p.int8.getPtr("blk.3.attn_q.weight").?.cols = 1024,
+            .tensor_missing_scales => p.int8.getPtr("blk.0.attn_qkv.weight").?.scales = null,
+            .tensor_wrong_section => p.tensors.getPtr("blk.0.hc_attn_norm.weight").?.data.offset = 0,
+            .tensor_missing => _ = p.tensors.remove("blk.1.ple_conv1d.weight"),
+        }
+        var why: Why = .{};
+        try std.testing.expectError(error.InvalidPack, p.validateQwen4Pack(&why));
+        if (std.mem.indexOf(u8, why.message(), tc.says) == null) {
+            std.debug.print("mutation {s}: got '{s}', wanted '{s}'\n", .{ @tagName(tc.mut), why.message(), tc.says });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Raw Pack.open checks: out-of-range i64 eos and vocab=0 in JSON metadata refused before any cast.
+    const bad_ple_metas = [_]struct { json: []const u8, says: []const u8 }{
+        .{
+            .json =
+            \\{"format":"x","dense_i8":{"tensors":{"blk.0.attn_q.weight":{"offset":0,"in":4,"out":2,"scales_offset":8}}},
+            \\"hc_fp8":{"tensors":{"blk.0.hc_attn_up.weight":{"rows":2,"cols":4,"codes":0,"scales":8}}},
+            \\"head_i8":{"in":4,"out":2,"scales_offset":8},
+            \\"tensors":{"token_embd.weight":{"type":"Q8_0","type_id":8,"shape":[32,2],"bytes":68,"offset":0}},
+            \\"gguf_kv":{"qwen4exp.ple.layer_multipliers":[3,5,7],"qwen4exp.ple.head_vocab_sizes":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"qwen4exp.ple.head_offsets":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"qwen4exp.ple.eos_token_id":9999999999}}
+            ,
+            .says = "eos_token_id",
+        },
+        .{
+            .json =
+            \\{"format":"x","dense_i8":{"tensors":{"blk.0.attn_q.weight":{"offset":0,"in":4,"out":2,"scales_offset":8}}},
+            \\"hc_fp8":{"tensors":{"blk.0.hc_attn_up.weight":{"rows":2,"cols":4,"codes":0,"scales":8}}},
+            \\"head_i8":{"in":4,"out":2,"scales_offset":8},
+            \\"tensors":{"token_embd.weight":{"type":"Q8_0","type_id":8,"shape":[32,2],"bytes":68,"offset":0}},
+            \\"gguf_kv":{"qwen4exp.ple.layer_multipliers":[3,5,7],"qwen4exp.ple.head_vocab_sizes":[0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"qwen4exp.ple.head_offsets":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}
+            ,
+            .says = "vocab 0",
+        },
+    };
+    for (bad_ple_metas) |tc| {
+        var sections = test_sections;
+        sections[8][1] = tc.json;
+        const bytes = try testPack(gpa, &sections);
+        defer gpa.free(bytes);
+        var why: Why = .{};
+        try std.testing.expectError(error.InvalidPack, Pack.open(gpa, TestSource{ .bytes = bytes }, &why));
+        try std.testing.expect(std.mem.indexOf(u8, why.message(), tc.says) != null);
     }
 }

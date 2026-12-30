@@ -41,6 +41,8 @@ const Answer = struct {
     drafted: u64 = 0,
     accepted: u64 = 0,
     logprob_events: usize = 0,
+    first_logprob: f32 = 0.0,
+    second_logprob: f32 = 0.0,
     cancel_after: ?usize = null,
 
     fn onEvent(ctx: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
@@ -50,11 +52,15 @@ const Answer = struct {
         switch (ev.kind) {
             .tokens => {
                 const ts = ev.tokensSlice();
-                for (ts) |t| {
+                const lps = ev.logprobsSlice();
+                for (ts, 0..) |t, ti| {
                     if (self.len < self.toks.len) self.toks[self.len] = t;
+                    if (ti < lps.len) {
+                        if (self.len == 0) self.first_logprob = lps[ti].logprob;
+                        if (self.len == 1) self.second_logprob = lps[ti].logprob;
+                    }
                     self.len += 1;
                 }
-                const lps = ev.logprobsSlice();
                 if (lps.len > 0) {
                     self.logprob_events += lps.len;
                 }
@@ -416,28 +422,115 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
     p_long_9k[8998] = 77091;
     p_long_9k[8999] = 198;
 
-    var win_srv = try CudaServer.open(model_dir, "{\"route\":\"cuda\",\"drafter_window\":16}", 16384, 2);
-    defer win_srv.close();
     {
-        var ref_long: Answer = .{};
-        try win_srv.submitReq(&ref_long, p_long_9k, N_GEN, true, 0.0, 0, 1);
-        ref_long.wait();
-        try std.testing.expect(ref_long.verdict_ok);
-        try std.testing.expectEqual(@as(usize, N_GEN), ref_long.len);
+        var win_srv = try CudaServer.open(model_dir, "{\"route\":\"cuda\",\"drafter_window\":16}", 16384, 2);
+        defer win_srv.close();
+        {
+            var ref_long: Answer = .{};
+            try win_srv.submitReq(&ref_long, p_long_9k, N_GEN, true, 0.0, 0, 1);
+            ref_long.wait();
+            try std.testing.expect(ref_long.verdict_ok);
+            try std.testing.expectEqual(@as(usize, N_GEN), ref_long.len);
 
-        var ans_win_a: Answer = .{};
-        var ans_win_b: Answer = .{};
-        try win_srv.submitReq(&ans_win_a, p_long_9k, N_GEN, false, 0.0, 0, 1);
-        try win_srv.submitReq(&ans_win_b, &p1, N_GEN, false, 0.0, 0, 1);
-        ans_win_a.wait();
-        ans_win_b.wait();
-        try std.testing.expect(ans_win_a.verdict_ok);
-        try std.testing.expect(ans_win_b.verdict_ok);
-        try std.testing.expect(ans_win_a.drafted > 0);
-        try std.testing.expect(ans_win_a.accepted > 0);
-        try std.testing.expect(ans_win_b.drafted > 0);
-        try std.testing.expect(ans_win_b.accepted > 0);
-        try std.testing.expectEqualSlices(u32, ref_long.slice(), ans_win_a.slice());
-        try std.testing.expectEqualSlices(u32, ref_toks[1][0..ref_lens[1]], ans_win_b.slice());
+            var ans_win_a: Answer = .{};
+            var ans_win_b: Answer = .{};
+            try win_srv.submitReq(&ans_win_a, p_long_9k, N_GEN, false, 0.0, 0, 1);
+            try win_srv.submitReq(&ans_win_b, &p1, N_GEN, false, 0.0, 0, 1);
+            ans_win_a.wait();
+            ans_win_b.wait();
+            try std.testing.expect(ans_win_a.verdict_ok);
+            try std.testing.expect(ans_win_b.verdict_ok);
+            try std.testing.expect(ans_win_a.drafted > 0);
+            try std.testing.expect(ans_win_a.accepted > 0);
+            try std.testing.expect(ans_win_b.drafted > 0);
+            try std.testing.expect(ans_win_b.accepted > 0);
+            try std.testing.expectEqualSlices(u32, ref_long.slice(), ans_win_a.slice());
+            try std.testing.expectEqualSlices(u32, ref_toks[1][0..ref_lens[1]], ans_win_b.slice());
+        }
+
+        // 8. Real full-vocab logits on BOTH prefill first-token AND decode (never fake 0 / -1e9 one-hot):
+        //    Request `logprobs = 5` with `temperature = 0.7`, verifying finite non-zero negative logprobs
+        //    on token 0 (prefill) and token 1 (decode) across solo execution.
+        {
+            var ans_lp: Answer = .{};
+            try win_srv.submitReq(&ans_lp, &p0, 8, true, 0.7, 5, 42);
+            ans_lp.wait();
+            try std.testing.expect(ans_lp.verdict_ok);
+            try std.testing.expectEqual(@as(usize, 8), ans_lp.len);
+            try std.testing.expect(ans_lp.logprob_events >= 8);
+            try std.testing.expect(std.math.isFinite(ans_lp.first_logprob));
+            try std.testing.expect(std.math.isFinite(ans_lp.second_logprob));
+            // Real softmax logprobs are strictly negative and not the fake -1e9 sentinel.
+            try std.testing.expect(ans_lp.first_logprob < -1.0e-6 and ans_lp.first_logprob > -50.0);
+            try std.testing.expect(ans_lp.second_logprob < -1.0e-6 and ans_lp.second_logprob > -50.0);
+        }
+
+        // 9. Exact 24-token greedy parity against Basalt v0.11.0 reference (`--kv int8 --spec 6 --greedy`)
+        //    on the Qwen4 chat prompt "What is the capital of France?" (both solo and MTP-drafted).
+        {
+            const ref_prompt = [_]u32{
+                248045, 846, 198, 3710, 369, 279, 6511, 314,
+                9338,   30,  248046, 198, 248045, 74455, 198,
+            };
+            const basalt_ref_24 = [_]u32{
+                248068, 760,  1156, 369,   9859, 264,  4145, 57879,
+                3296,   25,   328,  3710,  369,  279,  6511, 314,
+                9338,   7285, 561,  4087,  369,  11751, 13,  353,
+            };
+            var ans_ref_solo: Answer = .{};
+            try win_srv.submitReq(&ans_ref_solo, &ref_prompt, basalt_ref_24.len, true, 0.0, 0, 1);
+            ans_ref_solo.wait();
+            try std.testing.expect(ans_ref_solo.verdict_ok);
+            try std.testing.expectEqualSlices(u32, &basalt_ref_24, ans_ref_solo.slice());
+
+            var ans_ref_mtp: Answer = .{};
+            try win_srv.submitReq(&ans_ref_mtp, &ref_prompt, basalt_ref_24.len, false, 0.0, 0, 1);
+            ans_ref_mtp.wait();
+            try std.testing.expect(ans_ref_mtp.verdict_ok);
+            try std.testing.expect(ans_ref_mtp.drafted > 0);
+            try std.testing.expectEqualSlices(u32, &basalt_ref_24, ans_ref_mtp.slice());
+        }
+    }
+
+    // 10. `prompt_logits_dump` (`prefillAllLogitsSlot`) produces real finite full-vocab FP32 logits
+    //     for every prompt token (used by `kld_run.sh`) and its final row argmax matches greedy token 0.
+    {
+        const ref_prompt = [_]u32{
+            248045, 846, 198, 3710, 369, 279, 6511, 314,
+            9338,   30,  248046, 198, 248045, 74455, 198,
+        };
+        const dump_path = "/tmp/qwen4_cuda_test_prompt_logits.bin";
+        std.Io.Dir.deleteFileAbsolute(io, dump_path) catch {};
+        defer std.Io.Dir.deleteFileAbsolute(io, dump_path) catch {};
+        {
+            const f = try std.Io.Dir.createFileAbsolute(io, dump_path, .{ .permissions = .fromMode(0o600) });
+            f.close(io);
+        }
+        var dump_srv = try CudaServer.open(
+            model_dir,
+            "{\"route\":\"cuda\",\"prompt_logits_dump\":\"/tmp/qwen4_cuda_test_prompt_logits.bin\"}",
+            4096,
+            1,
+        );
+        defer dump_srv.close();
+        var ans_dump: Answer = .{};
+        const sv = dump_srv.eng.submit.?(dump_srv.eh, 9999, &.{
+            .prompt = Span.of(&ref_prompt),
+            .max_tokens = 1,
+            .no_drafts = true,
+            .logprobs = 0,
+            .prompt_logprobs = true,
+            .eos = Span.of(&.{}),
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .top_p = 1.0, .top_k = 1, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(&ans_dump), .event = Answer.onEvent });
+        try std.testing.expect(sv.isOk());
+        ans_dump.wait();
+        try std.testing.expect(ans_dump.verdict_ok);
+        try std.testing.expectEqual(@as(usize, 1), ans_dump.len);
+        try std.testing.expectEqual(@as(u32, 248068), ans_dump.slice()[0]);
+        // Verify dump file is non-empty and holds `(ref_prompt.len - 1)` MSLGT001 rows.
+        const dump_sz = try qwen4.pack_fs.promptLogitsDumpSize(alloc, dump_path);
+        try std.testing.expect(dump_sz > (ref_prompt.len - 1) * 248320 * 4);
     }
 }

@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const elf = std.elf;
+const elf64 = @import("shared/elf64.zig");
 const fusion = @import("quickgroup_fusion");
 const kg_llm = @import("quickgroup_llm");
 
@@ -180,28 +181,12 @@ pub const WAVE1_GFX1151_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
 
 pub const REQUIRED_HSACO_KERNEL_ABI_GFX1151 = REQUIRED_HSACO_KERNEL_ABI ++ WAVE1_GFX1151_HSACO_KERNEL_ABI;
 
-fn readU16Le(buf: []const u8, off: usize) VerifyError!u16 {
-    if (off + 2 > buf.len) return error.InvalidHsacoFormat;
-    return std.mem.readInt(u16, buf[off..][0..2], .little);
-}
-
 fn readU32Le(buf: []const u8, off: usize) VerifyError!u32 {
-    if (off + 4 > buf.len) return error.InvalidHsacoFormat;
-    return std.mem.readInt(u32, buf[off..][0..4], .little);
-}
-
-fn readStructLe(comptime T: type, buf: []const u8, off: usize) VerifyError!T {
-    const sz = @sizeOf(T);
-    if (off > buf.len or sz > buf.len - off) return error.InvalidHsacoFormat;
-    var out: T = undefined;
-    @memcpy(std.mem.asBytes(&out), buf[off .. off + sz]);
-    return out;
+    return elf64.readU32Le(buf, off) catch return error.InvalidHsacoFormat;
 }
 
 fn readCString(strtab: []const u8, off: usize) VerifyError![]const u8 {
-    if (off >= strtab.len) return error.InvalidHsacoFormat;
-    const nul = std.mem.indexOfScalarPos(u8, strtab, off, 0) orelse return error.InvalidHsacoFormat;
-    return strtab[off..nul];
+    return elf64.readCStringZ(strtab, off) catch return error.InvalidHsacoFormat;
 }
 
 fn alignUp4(v: usize) VerifyError!usize {
@@ -210,10 +195,7 @@ fn alignUp4(v: usize) VerifyError!usize {
 }
 
 fn checkedSlice(buf: []const u8, off: u64, len: u64) VerifyError![]const u8 {
-    if (off > buf.len or len > buf.len - off) return error.InvalidHsacoFormat;
-    const s: usize = @intCast(off);
-    const n: usize = @intCast(len);
-    return buf[s .. s + n];
+    return elf64.checkedSlice(buf, off, len) catch return error.InvalidHsacoFormat;
 }
 
 // ── Minimal strict MessagePack reader for `NT_AMDGPU_METADATA` ───────────────
@@ -459,44 +441,26 @@ pub fn extractVisibleKernargSizes(
     allocator: std.mem.Allocator,
     hsaco: []const u8,
 ) VerifyError!std.StringHashMapUnmanaged(u32) {
-    if (hsaco.len < @sizeOf(elf.Elf64_Ehdr)) return error.InvalidHsacoFormat;
-    const ehdr = try readStructLe(elf.Elf64_Ehdr, hsaco, 0);
-    if (!std.mem.eql(u8, ehdr.e_ident[0..4], elf.MAGIC)) return error.InvalidHsacoFormat;
-    if (ehdr.e_ident[elf.EI_CLASS] != elf.ELFCLASS64) return error.InvalidHsacoFormat;
-    if (ehdr.e_ident[elf.EI_DATA] != elf.ELFDATA2LSB) return error.InvalidHsacoFormat;
-    if (ehdr.e_shnum == 0 or ehdr.e_shentsize != @sizeOf(elf.Elf64_Shdr)) return error.InvalidHsacoFormat;
-
-    const sh_table_bytes = std.math.mul(u64, ehdr.e_shnum, @sizeOf(elf.Elf64_Shdr)) catch return error.InvalidHsacoFormat;
-    _ = try checkedSlice(hsaco, ehdr.e_shoff, sh_table_bytes);
-
-    var shdrs = try allocator.alloc(elf.Elf64_Shdr, ehdr.e_shnum);
-    defer allocator.free(shdrs);
-    for (0..ehdr.e_shnum) |i| {
-        const off: usize = @intCast(ehdr.e_shoff + @as(u64, i) * @sizeOf(elf.Elf64_Shdr));
-        shdrs[i] = try readStructLe(elf.Elf64_Shdr, hsaco, off);
-    }
+    const parsed = elf64.Elf64.parse(hsaco) catch return error.InvalidHsacoFormat;
+    const n_sec = parsed.sectionCount();
 
     var sizes: std.StringHashMapUnmanaged(u32) = .empty;
     errdefer sizes.deinit(allocator);
 
     // Pass 1: Read `.kd` descriptors from `.dynsym` (covers all Form B `.s` kernels).
-    for (shdrs) |sh| {
+    for (0..n_sec) |sec_i| {
+        const sh = parsed.sectionAt(sec_i) catch return error.InvalidHsacoFormat;
         if (sh.sh_type != elf.SHT_DYNSYM) continue;
-        if (sh.sh_entsize != @sizeOf(elf.Elf64_Sym)) return error.InvalidHsacoFormat;
-        if (sh.sh_link >= shdrs.len) return error.InvalidHsacoFormat;
-        const str_sh = shdrs[sh.sh_link];
-        const dynstr = try checkedSlice(hsaco, str_sh.sh_offset, str_sh.sh_size);
-        const sym_bytes = try checkedSlice(hsaco, sh.sh_offset, sh.sh_size);
-        const sym_count = sym_bytes.len / @sizeOf(elf.Elf64_Sym);
-        for (0..sym_count) |si| {
-            const sym = try readStructLe(elf.Elf64_Sym, sym_bytes, si * @sizeOf(elf.Elf64_Sym));
-            if (sym.st_shndx == elf.SHN_UNDEF or sym.st_shndx >= shdrs.len) continue;
+        const tab = parsed.symTabForSection(sh) catch return error.InvalidHsacoFormat;
+        for (0..tab.count) |si| {
+            const sym = tab.at(si) catch return error.InvalidHsacoFormat;
+            if (sym.st_shndx == elf.SHN_UNDEF or sym.st_shndx >= n_sec) continue;
             if (sym.st_size < KD_SIZE_BYTES) continue;
-            const sym_name = try readCString(dynstr, sym.st_name);
+            const sym_name = tab.nameZ(sym) catch return error.InvalidHsacoFormat;
             if (!std.mem.endsWith(u8, sym_name, ".kd")) continue;
             const kname = sym_name[0 .. sym_name.len - 3];
             if (kname.len == 0) continue;
-            const target_sh = shdrs[sym.st_shndx];
+            const target_sh = parsed.sectionAt(sym.st_shndx) catch return error.InvalidHsacoFormat;
             if (sym.st_value < target_sh.sh_addr) return error.InvalidHsacoFormat;
             const rel = sym.st_value - target_sh.sh_addr;
             const kd_off = std.math.add(u64, target_sh.sh_offset, rel) catch return error.InvalidHsacoFormat;
@@ -508,9 +472,10 @@ pub fn extractVisibleKernargSizes(
 
     // Pass 2: Read `NT_AMDGPU_METADATA` notes (overrides `.kd` for Form A kernels so clang's
     // implicit 256-byte `hidden_*` args are excluded and exact visible bytes are checked).
-    for (shdrs) |sh| {
+    for (0..n_sec) |sec_i| {
+        const sh = parsed.sectionAt(sec_i) catch return error.InvalidHsacoFormat;
         if (sh.sh_type != elf.SHT_NOTE) continue;
-        const note_sec = try checkedSlice(hsaco, sh.sh_offset, sh.sh_size);
+        const note_sec = parsed.sectionData(sh) catch return error.InvalidHsacoFormat;
         var cur: usize = 0;
         while (cur + 12 <= note_sec.len) {
             const namesz = try readU32Le(note_sec, cur);

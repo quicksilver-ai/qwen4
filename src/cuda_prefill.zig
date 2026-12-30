@@ -535,7 +535,7 @@ pub const PrefillKernels = struct {
     ple_hist_batch: qs.Pipeline,
 
     pub fn init(dev: qs.Device, gpa: Allocator, cubin_dir: []const u8) !PrefillKernels {
-        var cache = ce_mod.Kernels.CubinCache.init(gpa, cubin_dir);
+        var cache = try ce_mod.Kernels.CubinCache.init(dev, gpa, cubin_dir);
         defer cache.deinit();
 
         var loaded: std.ArrayListUnmanaged(qs.Pipeline) = .empty;

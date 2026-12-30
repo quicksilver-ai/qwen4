@@ -5,31 +5,68 @@
 # Compiles every CUDA translation unit required by `src/cuda_executor.zig`, `src/cuda_prefill.zig`,
 # and `src/cuda_mtp.zig` from a Basalt v0.11.0 (`14a54d72`, MIT — see `THIRD-PARTY-BASALT.txt`)
 # source tree with the exact per-file `--use_fast_math` flags specified in Basalt's
-# `cmake/core_libs.cmake` and `cmake/cpu_prefill_libs.cmake`.
+# `cmake/core_libs.cmake` and `cmake/cpu_prefill_libs.cmake`, and writes a pinned SHA-256
+# `cubin.manifest` checked fail-closed by `basalt_cubin.Manifest`.
 #
 # Usage:
-#   scripts/build-cuda-cubins.sh <basalt_src_dir> <output_cubin_dir> [sm_120a]
+#   scripts/build-cuda-cubins.sh <basalt_src_dir> <output_cubin_dir> [sm_120a|sm_121a|auto|all]
+#
+# Targets:
+#   sm_120a  NVIDIA RTX 5090 / RTX PRO 6000 Blackwell (compute_cap 12.0)
+#   sm_121a  NVIDIA DGX Spark GB10 Blackwell (compute_cap 12.1)
+#   auto     Auto-detect active GPU compute capability via nvidia-smi (default if omitted)
+#   all      Build both `<output_cubin_dir>/sm_120a` and `<output_cubin_dir>/sm_121a`
 #
 # Environment overrides:
 #   NVCC  Path to `nvcc` (defaults to `nvcc` on PATH)
-#   JOBS  Parallel compile jobs (defaults to nproc / 8)
+#   JOBS  Parallel compile jobs (defaults to nproc)
 set -euo pipefail
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-    echo "usage: $0 <basalt_src_dir> <output_cubin_dir> [arch=sm_120a]" >&2
+    echo "usage: $0 <basalt_src_dir> <output_cubin_dir> [arch=auto|sm_120a|sm_121a|all]" >&2
     exit 2
 fi
 
 BASALT_SRC="$1"
 OUT_DIR="$2"
-ARCH="${3:-sm_120a}"
+ARCH_ARG="${3:-auto}"
 NVCC="${NVCC:-$(command -v nvcc)}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
+BASALT_COMMIT="14a54d72"
 
 if [ ! -f "$BASALT_SRC/cmake/core_libs.cmake" ]; then
     echo "error: '$BASALT_SRC' does not look like a Basalt source tree" >&2
     exit 1
 fi
+
+if [ "$ARCH_ARG" = "all" ]; then
+    "$0" "$BASALT_SRC" "$OUT_DIR/sm_120a" sm_120a
+    "$0" "$BASALT_SRC" "$OUT_DIR/sm_121a" sm_121a
+    exit 0
+fi
+
+if [ "$ARCH_ARG" = "auto" ]; then
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d '[:space:]')"
+        case "$cc" in
+            12.0) ARCH="sm_120a" ;;
+            12.1) ARCH="sm_121a" ;;
+            *)    ARCH="sm_120a" ;;
+        esac
+    else
+        ARCH="sm_120a"
+    fi
+else
+    ARCH="$ARCH_ARG"
+fi
+
+case "$ARCH" in
+    sm_120|sm_120a|sm_121|sm_121a) ;;
+    *)
+        echo "error: unsupported CUDA arch '$ARCH' (expected sm_120a or sm_121a)" >&2
+        exit 2
+        ;;
+esac
 
 mkdir -p "$OUT_DIR"
 
@@ -133,4 +170,22 @@ for pid in "${pids[@]}"; do
     wait "$pid"
 done
 
-echo "Built $(( ${#FAST_MATH_UNITS[@]} + ${#STRICT_UNITS[@]} )) cubins in $OUT_DIR ($ARCH)"
+# Write pinned SHA-256 manifest (includes any already-built KGDAG cubin in $OUT_DIR).
+MANIFEST="$OUT_DIR/cubin.manifest"
+{
+    echo "# qwen4-cuda-cubin-manifest v1"
+    echo "basalt_commit $BASALT_COMMIT"
+    echo "arch $ARCH"
+    (
+        cd "$OUT_DIR"
+        LC_ALL=C ls -1 *.cubin | while IFS= read -r f; do
+            if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "$f"
+            else
+                shasum -a 256 "$f"
+            fi
+        done
+    )
+} > "$MANIFEST"
+
+echo "Built $(( ${#FAST_MATH_UNITS[@]} + ${#STRICT_UNITS[@]} )) cubins + $MANIFEST ($ARCH)"

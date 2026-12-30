@@ -210,23 +210,46 @@ const CudaGpu = if (has_cuda_runtime) struct {
         return try std.fs.path.join(alloc, &.{ model_dir, names[0] });
     }
 
-    fn probeCubinCandidate(alloc: std.mem.Allocator, candidate: []u8) ?[]u8 {
+    fn probeCubinDirWithManifest(alloc: std.mem.Allocator, candidate: []u8) ?[]u8 {
         var pack = pack_fs.ModelPack.open(alloc, candidate) catch {
             alloc.free(candidate);
             return null;
         };
-        pack.deinit();
+        defer pack.deinit();
+        var sh = pack.openShard("cubin.manifest") catch {
+            alloc.free(candidate);
+            return null;
+        };
+        sh.close();
         return candidate;
     }
 
-    fn resolveCubinDir(alloc: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
-        if (std.c.getenv("QS_CUDA_CUBIN_DIR")) |env_z| {
+    fn probeCubinBase(alloc: std.mem.Allocator, base: []const u8, arch_tag: ?[]const u8) !?[]u8 {
+        if (arch_tag) |tag| {
+            const sub_a = try std.fmt.allocPrint(alloc, "{s}a", .{tag});
+            defer alloc.free(sub_a);
+            const cand_a = try std.fs.path.join(alloc, &.{ base, sub_a });
+            if (probeCubinDirWithManifest(alloc, cand_a)) |found| return found;
+            const cand_p = try std.fs.path.join(alloc, &.{ base, tag });
+            if (probeCubinDirWithManifest(alloc, cand_p)) |found| return found;
+        }
+        const cand = try alloc.dupe(u8, base);
+        if (probeCubinDirWithManifest(alloc, cand)) |found| return found;
+        return null;
+    }
+
+    fn resolveCubinDir(alloc: std.mem.Allocator, model_dir: []const u8, arch_tag: ?[]const u8) !?[]u8 {
+        if (std.c.getenv("QWEN4_CUDA_CUBIN_DIR")) |env_z| {
             const env_s = std.mem.span(env_z);
-            if (env_s.len > 0) return try alloc.dupe(u8, env_s);
+            if (env_s.len > 0) {
+                if (try probeCubinBase(alloc, env_s, arch_tag)) |found| return found;
+                return try alloc.dupe(u8, env_s);
+            }
         }
         if (model_dir.len > 0) {
             const candidate = try std.fs.path.join(alloc, &.{ model_dir, "cubin" });
-            if (probeCubinCandidate(alloc, candidate)) |found| return found;
+            defer alloc.free(candidate);
+            if (try probeCubinBase(alloc, candidate, arch_tag)) |found| return found;
         }
         // Check cubin directories packaged alongside libqwen4.so (for qpk-installed packages).
         if (comptime @import("builtin").os.tag == .linux) {
@@ -251,8 +274,9 @@ const CudaGpu = if (has_cuda_runtime) struct {
                             &.{ lib_dir, "cubin" },
                         };
                         for (rels) |parts| {
-                            const cand = try std.fs.path.join(alloc, parts);
-                            if (probeCubinCandidate(alloc, cand)) |found| return found;
+                            const base = try std.fs.path.join(alloc, parts);
+                            defer alloc.free(base);
+                            if (try probeCubinBase(alloc, base, arch_tag)) |found| return found;
                         }
                     }
                 }
@@ -266,21 +290,25 @@ const CudaGpu = if (has_cuda_runtime) struct {
         basalt_path: []const u8,
         cubin_dir: []const u8,
         cfg: config_mod.Config,
+        sections_opt: ?@import("shared/basalt_pack.zig").SectionBytes,
         ctx_win: u32,
         prefill_chunk: u32,
         drafter_window: u32,
         max_concurrent: u32,
         memory_budget: u64,
+        shared_memory: bool,
     ) !CudaGpu {
         const conc: u32 = @max(max_concurrent, 1);
         if (conc > routes_mod.cuda.MAX_CONCURRENT_SLOTS) return error.InvalidConcurrency;
-        const memory = try routes_mod.cuda.buildMemoryPlanWithOptions(
+        const memory = try routes_mod.cuda.buildMemoryPlanExact(
             cfg,
+            sections_opt,
             ctx_win,
             conc,
             cfg.num_nextn_predict_layers > 0,
             prefill_chunk,
             drafter_window,
+            shared_memory,
         );
         if (!memory.fits(memory_budget)) return error.MemoryBudgetExceeded;
 
@@ -304,17 +332,28 @@ const CudaGpu = if (has_cuda_runtime) struct {
             try m.warm();
             mtp = m;
         }
-        const actual_memory = try routes_mod.cuda.buildMemoryPlanWithOptions(
+        const actual_sections = try exec.pack.sectionBytes();
+        const actual_memory = try routes_mod.cuda.buildMemoryPlanExact(
             cfg,
+            actual_sections,
             ctx_win,
             conc,
             has_mtp,
             prefill_chunk,
             drafter_window,
+            exec.dev.info.has_unified_memory,
         );
+        if (!actual_memory.fits(memory_budget)) return error.MemoryBudgetExceeded;
+        var reserved = actual_memory.count();
+        try exec.recordReserved(&reserved);
+        if (mtp) |*m| try m.recordReserved(&reserved);
+        if (actual_memory.verify(&reserved)) |mm| {
+            std.log.err("qwen4 cuda memory plan mismatch on {s}: planned={d} reserved={d}", .{ mm.part, mm.planned, mm.reserved });
+            return error.MemoryPlanMismatch;
+        }
 
         const logits_scratch = try alloc.alloc(f32, cfg.vocab_size);
-        @memset(logits_scratch, -1.0e9);
+        @memset(logits_scratch, 0);
 
         return .{
             .alloc = alloc,
@@ -557,6 +596,12 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
         error.ContextTooLong => withDetail(.unsupported, std.fmt.comptimePrint("the context is too long: qwen4 supports at most {d} tokens", .{memory_plan.MAX_CONTEXT}), detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
+        error.MemoryPlanMismatch => withDetail(.failed, "qwen4 allocated GPU memory does not match the upfront memory plan", detail),
+        error.InvalidPack => withDetail(.failed, "qwen4 .basalt pack failed load-time schema/bounds validation", detail),
+        error.InvalidCubinManifest => withDetail(.failed, "qwen4 cuda cubin.manifest missing or invalid", detail),
+        error.CubinArchMismatch => withDetail(.unsupported, "qwen4 cuda cubins do not match active GPU SM architecture", detail),
+        error.UnpinnedCubin => withDetail(.failed, "qwen4 cuda cubin is not pinned in cubin.manifest", detail),
+        error.CubinChecksumMismatch => withDetail(.failed, "qwen4 cuda cubin SHA-256 does not match cubin.manifest", detail),
         error.MetalNaxUnavailable, error.NoMetalDevice => withDetail(.unsupported, gpu_device.needs_gpu, detail),
         error.NoGpuDevice => withDetail(.unsupported, "qwen4: no supported GPU device available", detail),
         error.UnsupportedMacos => withDetail(.unsupported, gpu_device.needs_macos, detail),
@@ -707,23 +752,43 @@ fn resolveRdnaPrefillChunk(
     );
 }
 
-fn resolveCudaMemoryLimit(memory_budget: u64, refusal: *model_weights.Refusal) !u64 {
-    if (memory_budget > 0) return memory_budget;
-    if (gpu_device.isHostTestWithoutGpu()) return 0;
-    var dev = (try gpu_device.openCudaDevice(refusal)) orelse return 0;
+const CudaDevicePlanFacts = struct {
+    limit_bytes: u64 = 0,
+    shared_memory: bool = false,
+    arch_buf: [16]u8 = @splat(0),
+    arch_len: usize = 0,
+
+    fn archTag(self: *const CudaDevicePlanFacts) ?[]const u8 {
+        return if (self.arch_len > 0) self.arch_buf[0..self.arch_len] else null;
+    }
+};
+
+fn resolveCudaDeviceFacts(memory_budget: u64, refusal: *model_weights.Refusal) !CudaDevicePlanFacts {
+    var facts: CudaDevicePlanFacts = .{ .limit_bytes = memory_budget };
+    if (gpu_device.isHostTestWithoutGpu()) return facts;
+    var dev = (try gpu_device.openCudaDevice(refusal)) orelse return facts;
     defer dev.deinit();
-    return gpu_device.memoryLimitBytes(dev);
+    facts.shared_memory = dev.info.has_unified_memory;
+    if (facts.limit_bytes == 0) facts.limit_bytes = gpu_device.memoryLimitBytes(dev);
+    const arch = dev.info.arch_name_buf[0..dev.info.arch_name_len];
+    const trimmed = std.mem.trimEnd(u8, arch, "a");
+    if (std.mem.startsWith(u8, trimmed, "sm_") and trimmed.len <= facts.arch_buf.len) {
+        @memcpy(facts.arch_buf[0..trimmed.len], trimmed);
+        facts.arch_len = trimmed.len;
+    }
+    return facts;
 }
 
 fn resolveCudaPlanParams(
     cfg: config_mod.Config,
+    sections_opt: ?@import("shared/basalt_pack.zig").SectionBytes,
     ctx_win: u32,
     conc: u32,
     requested_chunk: ?u32,
     requested_drafter_window: ?u32,
     memory_budget: u64,
     refusal: *model_weights.Refusal,
-) !struct { chunk: u32, drafter_window: u32 } {
+) !struct { chunk: u32, drafter_window: u32, shared_memory: bool } {
     const eff_win = routes_mod.cuda.resolveDrafterWindow(requested_drafter_window, ctx_win) catch |err| {
         if (err == error.InvalidDrafterWindowValue) {
             var win_buf: [160]u8 = undefined;
@@ -732,17 +797,19 @@ fn resolveCudaPlanParams(
         }
         return err;
     };
-    const limit_bytes = try resolveCudaMemoryLimit(memory_budget, refusal);
-    const chunk = try routes_mod.cuda.chooseAutoPrefillChunk(
+    const facts = try resolveCudaDeviceFacts(memory_budget, refusal);
+    const chunk = try routes_mod.cuda.chooseAutoPrefillChunkExact(
         cfg,
+        sections_opt,
         ctx_win,
         requested_chunk,
         conc,
         cfg.num_nextn_predict_layers > 0,
         eff_win,
-        limit_bytes,
+        facts.limit_bytes,
+        facts.shared_memory,
     );
-    return .{ .chunk = chunk, .drafter_window = eff_win };
+    return .{ .chunk = chunk, .drafter_window = eff_win, .shared_memory = facts.shared_memory };
 }
 
 fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict {
@@ -792,7 +859,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         if (conc > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
             return Verdict.refuse(.unsupported, "qwen4 cuda max_concurrent exceeds 16");
         }
-        const params = resolveCudaPlanParams(cfg, ctx_win, conc, opts.prefill_chunk, opts.drafter_window, o.memory_budget, &refusal) catch |err| {
+        const params = resolveCudaPlanParams(cfg, loaded.basalt_sections, ctx_win, conc, opts.prefill_chunk, opts.drafter_window, o.memory_budget, &refusal) catch |err| {
             return verdictFromOpenError(err, &refusal);
         };
         const basalt_path = CudaGpu.findBasaltFile(alloc, model_dir) catch |err| {
@@ -800,13 +867,15 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         };
         if (basalt_path) |bp| {
             defer alloc.free(bp);
-            const plan = routes_mod.cuda.buildMemoryPlanWithOptions(
+            const plan = routes_mod.cuda.buildMemoryPlanExact(
                 cfg,
+                loaded.basalt_sections,
                 ctx_win,
                 conc,
                 cfg.num_nextn_predict_layers > 0,
                 params.chunk,
                 params.drafter_window,
+                params.shared_memory,
             ) catch |err| {
                 return verdictFromOpenError(err, &refusal);
             };
@@ -1060,7 +1129,7 @@ pub fn lastStepGpuMs(model: *anyopaque) f64 {
 /// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits` / `prefillAllLogits`).
 pub fn supportsPromptLogprobs(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return h.gpu != null or h.rdna_gpu != null;
+    return h.gpu != null or h.rdna_gpu != null or h.cuda_gpu != null;
 }
 
 /// Re-exported callback sink type for diagnostic all-rows prefill.
@@ -1332,18 +1401,20 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;
         };
-        const cuda_limit: u64 = resolveCudaMemoryLimit(o.memory_budget, &refusal) catch |err| {
+        const cuda_facts = resolveCudaDeviceFacts(o.memory_budget, &refusal) catch |err| {
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;
         };
-        const chosen_chunk = routes_mod.cuda.chooseAutoPrefillChunk(
+        const chosen_chunk = routes_mod.cuda.chooseAutoPrefillChunkExact(
             handle.engine.cfg,
+            handle.engine.basalt_sections,
             handle.engine.context_window,
             handle.engine.prefill_chunk_requested,
             @intCast(handle.engine.slots.len),
             handle.engine.cfg.num_nextn_predict_layers > 0,
             eff_win,
-            cuda_limit,
+            cuda_facts.limit_bytes,
+            cuda_facts.shared_memory,
         ) catch |err| {
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;
@@ -1371,12 +1442,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     out_verdict.* = Verdict.refuse(.unsupported, msg);
                     return error.UnsupportedBackend;
                 }
-                const cubin_opt = CudaGpu.resolveCubinDir(alloc, o.model_dir.slice()) catch |err| {
+                const cubin_opt = CudaGpu.resolveCubinDir(alloc, o.model_dir.slice(), cuda_facts.archTag()) catch |err| {
                     out_verdict.* = verdictFromOpenError(err, &refusal);
                     return err;
                 };
                 const cd = cubin_opt orelse {
-                    const msg = "qwen4 cuda cubin directory not found (set QS_CUDA_CUBIN_DIR or place cubin/ in model_dir)";
+                    const msg = "qwen4 cuda cubin directory not found (set QWEN4_CUDA_CUBIN_DIR or place cubin/ with cubin.manifest in model_dir)";
                     const log_msg = LogMsg.from(2, msg);
                     o.host.log(o.host.ctx, &log_msg);
                     out_verdict.* = Verdict.refuse(.failed, msg);
@@ -1388,11 +1459,13 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     bp,
                     cd,
                     handle.engine.cfg,
+                    handle.engine.basalt_sections,
                     handle.engine.context_window,
                     chosen_chunk,
                     eff_win,
                     @intCast(handle.engine.slots.len),
                     o.memory_budget,
+                    cuda_facts.shared_memory,
                 ) catch |err| {
                     var msg_buf: [320]u8 = undefined;
                     const msg = std.fmt.bufPrint(
@@ -2102,6 +2175,33 @@ pub fn prefillAllLogitsSlice(
     // Validate slot ownership, usability, and context bounds BEFORE backend/chunk checks
     // so clean pre-GPU refusals (`.unsupported`, `BatchTooLarge`, overflow) never poison!
     h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    if (comptime has_cuda_runtime) {
+        if (h.cuda_gpu) |*c| {
+            if (slot >= c.max_slots) return Verdict.refuse(.failed, "invalid qwen4 cuda slot");
+            h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+            const pos_offset = h.engine.slots[slot].seq_len;
+            if (executorSlotPos(h, slot)) |exec_pos| {
+                if (exec_pos != pos_offset) {
+                    h.publishSnapshots();
+                    return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+                }
+            }
+            c.slots[slot].dirty = true;
+            c.slots[slot].mtp_synced = false;
+            c.exec.prefillAllLogitsSlot(slot, tokens, pos_offset, row_sink) catch |err| {
+                std.log.err("qwen4 cuda prefill_all_logits failed: {s}", .{@errorName(err)});
+                h.publishSnapshots();
+                return Verdict.named(.failed, @errorName(err));
+            };
+            c.slots[slot].pos = pos_offset + delta;
+            _ = h.engine.commitStep(slot, delta) catch |err| {
+                h.publishSnapshots();
+                return verdictFromSlotError(err);
+            };
+            h.publishSnapshots();
+            return Verdict.ok;
+        }
+    }
     if (h.rdna_gpu) |*r| {
         h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
         const pos_offset = h.engine.slots[slot].seq_len;
