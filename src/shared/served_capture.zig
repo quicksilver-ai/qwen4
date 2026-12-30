@@ -2346,9 +2346,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         };
         if (filter_route == null or filter_route.? == .hint8) {
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint8, moe_cap_spec);
-            for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+            for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
                 const u_pack: turbonax_nax_int8.MoeUnifiedPack = switch (fmt) {
                     .hint4l => .hint4l,
+                    .hint2v2_g8m5 => .hint2v2_g8m5,
                     .hint3v2_s16d16 => .hint3v2_s16d16,
                     .hint4v2_s16d16 => .hint4v2_s16d16,
                     .hint5v2_s16d16 => .hint5v2_s16d16,
@@ -3633,7 +3634,7 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
             missing += 1;
         }
     }
-    for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+    for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
         if (!fmt.facts().served_expert_prompt) continue;
         for (turbonax_nax_int8.hintPromptBundles(fmt)) |b| {
             var found = false;
