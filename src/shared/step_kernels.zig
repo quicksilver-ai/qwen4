@@ -10,7 +10,7 @@ const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const spec_decode = @import("spec_decode.zig");
 
-pub const Pack = enum { hint8, hint4l, oq4e };
+pub const Pack = enum { hint8, hint4l, hint4v2_s16d16, oq4e };
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///
@@ -28,7 +28,7 @@ pub const MoeServingPolicy = struct {
     pub fn useUnifiedMoe(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         if (rows < 1 or rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return false;
         return switch (pack) {
-            .hint4l, .oq4e => true,
+            .hint4l, .hint4v2_s16d16, .oq4e => true,
             .hint8 => rows <= HINT8_UNIFIED_MAX_M,
         };
     }
@@ -38,14 +38,14 @@ pub const MoeServingPolicy = struct {
     /// `encodeMoeUnifiedVerify` with `.r_logits` at `M >= 2`). Untimed row counts keep the
     /// standalone router until measured:
     ///   - `.hint8`: `M in {1, 2, 4}` (`M = 3` keeps standalone router)
-    ///   - `.hint4l`: `M = 1..8` (`M = 9..16` keep standalone router)
+    ///   - `.hint4l` / `.hint4v2_s16d16`: `M = 1..8` (`M = 9..16` keep standalone router)
     ///   - `.oq4e`: `M = 1` ONLY (`M = 2..16` runs verbatim `nax_bf16.moe_decode` Form 1, which
     ///     has no inline router prologue and fails closed if `.r_logits != null`).
     pub fn useFusedRouterInS1(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         if (!useUnifiedMoe(pack, rows)) return false;
         return switch (pack) {
             .hint8 => rows == 1 or rows == 2 or rows == 4,
-            .hint4l => rows >= 1 and rows <= 8,
+            .hint4l, .hint4v2_s16d16 => rows >= 1 and rows <= 8,
             .oq4e => rows == 1,
         };
     }
@@ -140,6 +140,10 @@ pub fn experts(pack: Pack, rows: u32) ?Experts {
         else
             null,
         .hint4l => if (MoeServingPolicy.useUnifiedMoe(.hint4l, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint4v2_s16d16 => if (MoeServingPolicy.useUnifiedMoe(.hint4v2_s16d16, rows))
             .hint4l_unified
         else
             null,

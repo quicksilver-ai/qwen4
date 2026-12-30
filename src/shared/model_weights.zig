@@ -130,6 +130,32 @@ pub const FullAttnTensorBlock = struct {
     joined_qkvi_q8: ?LinearTensor = null,
 };
 
+/// Single-owner HINT4v2 prompt row bounds derived directly from `turbonax_nax_int8` kernel domains
+/// (zero copied constants):
+///   - `HINT4V2_INLINE_MIN_M` (512): hybrid -> inline Coop Stage-1/Stage-2 transition.
+///   - `COOP_B256_MAX_SERVED_ROWS` / `HINT4V2_MAX_SERVED_ROWS` (63488): maximum prompt step rows
+///     accepted by Coop B256 (`b256MaxTiles(M * TOPK) <= max_max_tiles`), sourced directly from
+///     `turbonax_nax_int8.graphs.COOP_B256_MAX_M` so open checks, `hasCoopB256Moe`, and
+///     `selectHint4PromptPath` share one single owner.
+pub const HINT4V2_INLINE_MIN_M: u32 = @max(
+    turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.min_m,
+    @max(turbonax_nax_int8.STAGE2_HINT4L_BM32_DOMAIN.min_m, turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.min_m),
+);
+pub const COOP_B256_MAX_SERVED_ROWS: u32 = turbonax_nax_int8.graphs.COOP_B256_MAX_M;
+pub const HINT4V2_MAX_SERVED_ROWS: u32 = COOP_B256_MAX_SERVED_ROWS;
+
+comptime {
+    const topk = turbonax_nax_int8.moe_coop_b256.TOPK;
+    const max_tiles = @min(
+        turbonax_nax_int8.moe_coop_b256.STAGE1_DOMAIN.max_max_tiles,
+        @min(turbonax_nax_int8.moe_coop_b256.STAGE2_BM32_DOMAIN.max_max_tiles, turbonax_nax_int8.moe_coop_b256.STAGE2_BM64_DOMAIN.max_max_tiles),
+    );
+    if (turbonax_nax_int8.prefill_route_sort.b256MaxTiles(COOP_B256_MAX_SERVED_ROWS * topk) > max_tiles)
+        @compileError("COOP_B256_MAX_SERVED_ROWS exceeds Coop B256 max_max_tiles");
+    if (turbonax_nax_int8.prefill_route_sort.b256MaxTiles((COOP_B256_MAX_SERVED_ROWS + 1) * topk) <= max_tiles)
+        @compileError("COOP_B256_MAX_SERVED_ROWS is below tight Coop B256 tile cap");
+}
+
 pub const RoutedExpertsTensor = union(enum) {
     hint4l: struct {
         gu_w: qs.Tensor,
@@ -146,6 +172,16 @@ pub const RoutedExpertsTensor = union(enum) {
         dn_s_enb: ?qs.Tensor = null,
         /// Optional load-time GPU-unpacked `[E, H, inter]` int8 weights for `#52` Coop B256 Stage 2.
         dn_w_i8: ?qs.Tensor = null,
+    },
+    hint4v2_s16d16: struct {
+        gu_w: qs.Tensor,
+        gu_m: qs.Tensor, // [E, 2*inter, K/16] u8
+        gu_s: qs.Tensor,
+        gu_s_enb: ?qs.Tensor = null,
+        dn_w: qs.Tensor,
+        dn_m: qs.Tensor, // [E, H, inter/16] u8
+        dn_s: qs.Tensor,
+        dn_s_enb: ?qs.Tensor = null,
     },
     hint8: struct {
         gu_w: qs.Tensor,
@@ -929,10 +965,37 @@ pub const WeightSink = struct {
     }
 
     pub fn loadWrappedPleTableAny(self: *WeightSink, idx: *const ckpt.CheckpointIndex, layer_base: []const u8) mw.LoadTensorError!?mw.WrappedPleResult {
+        return self.loadWrappedPleTableAnyWithFormat(idx, layer_base, .unspecified);
+    }
+
+    pub fn loadWrappedPleTableAnyWithFormat(
+        self: *WeightSink,
+        idx: *const ckpt.CheckpointIndex,
+        layer_base: []const u8,
+        declared: config.PleNgramQuantFormat,
+    ) mw.LoadTensorError!?mw.WrappedPleResult {
         switch (self.mode) {
-            .load => |l| return mw.loadWrappedPleTableAnyCachedWithRefusal(l.arena, idx, l.shards, layer_base, self.refusal),
+            .load => |l| return mw.loadWrappedPleTableAnyCachedWithFormat(l.arena, idx, l.shards, layer_base, declared, self.refusal),
             .plan => |*p| {
-                const res = try mw.planWrappedPleTableAnyWithRefusal(idx, layer_base, self.refusal) orelse return null;
+                const res = try mw.planWrappedPleTableAnyWithFormat(idx, layer_base, declared, self.refusal) orelse return null;
+                const start = std.mem.alignForward(u64, p.offset, qs.arena.ARENA_ALIGN);
+                p.offset = start + res.table.nbytes();
+                p.tensor_count += 1;
+                return res;
+            },
+        }
+    }
+
+    pub fn loadWrappedPleTableAnyForConfig(
+        self: *WeightSink,
+        idx: *const ckpt.CheckpointIndex,
+        layer_base: []const u8,
+        cfg: config.Config,
+    ) mw.LoadTensorError!?mw.WrappedPleResult {
+        switch (self.mode) {
+            .load => |l| return mw.loadWrappedPleTableAnyCachedForConfig(l.arena, idx, l.shards, layer_base, cfg, self.refusal),
+            .plan => |*p| {
+                const res = try mw.planWrappedPleTableAnyForConfig(idx, layer_base, cfg, self.refusal) orelse return null;
                 const start = std.mem.alignForward(u64, p.offset, qs.arena.ARENA_ALIGN);
                 p.offset = start + res.table.nbytes();
                 p.tensor_count += 1;
@@ -2580,6 +2643,7 @@ fn loadRoutedExperts(
     bytes_out.* += gu.nbytes() + dn.nbytes();
 
     if (gu.dtype == .uint8) {
+        if (dn.dtype != .uint8) return error.WeightDtypeMismatch;
         var nb: [320]u8 = undefined;
         const gu_m = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.mscales", .{base}) catch return error.MissingRequiredWeight);
         var gu_s = try sink.loadTensorAsF32(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
@@ -2587,7 +2651,7 @@ fn loadRoutedExperts(
         var dn_s = try sink.loadTensorAsF32(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
         count_out.* += 4;
         bytes_out.* += gu_m.nbytes() + gu_s.nbytes() + dn_m.nbytes() + dn_s.nbytes();
-        if (gu.ndim != 3 or gu_s.ndim != 3 or dn.ndim != 3 or dn_s.ndim != 3) return error.InvalidDimensions;
+        if (gu.ndim != 3 or gu_m.ndim != 3 or gu_s.ndim != 3 or dn.ndim != 3 or dn_m.ndim != 3 or dn_s.ndim != 3) return error.InvalidDimensions;
         try wval.validateHint4lMoe(
             cfg.num_experts,
             cfg.moe_intermediate_size * 2,
@@ -2610,16 +2674,43 @@ fn loadRoutedExperts(
         var dn_s_enb = try cloneTensorF32(sink, dn_s, bytes_out);
         try normalizeMoeScalePair(allocator, sink.isPlan(), &gu_s, &gu_s_enb, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
         try normalizeMoeScalePair(allocator, sink.isPlan(), &dn_s, &dn_s_enb, cfg.hidden_size, cfg.moe_intermediate_size / 256);
-        return .{ .hint4l = .{
-            .gu_w = gu,
-            .gu_m = gu_m,
-            .gu_s = gu_s,
-            .gu_s_enb = gu_s_enb,
-            .dn_w = dn,
-            .dn_m = dn_m,
-            .dn_s = dn_s,
-            .dn_s_enb = dn_s_enb,
-        } };
+
+        if (gu_m.dtype == .uint64 and dn_m.dtype == .uint64) {
+            if (gu_m.shape[0] != cfg.num_experts or gu_m.shape[1] != cfg.moe_intermediate_size * 2 or gu_m.shape[2] != cfg.hidden_size / 256 or
+                dn_m.shape[0] != cfg.num_experts or dn_m.shape[1] != cfg.hidden_size or dn_m.shape[2] != cfg.moe_intermediate_size / 256)
+            {
+                return error.InvalidDimensions;
+            }
+            return .{ .hint4l = .{
+                .gu_w = gu,
+                .gu_m = gu_m,
+                .gu_s = gu_s,
+                .gu_s_enb = gu_s_enb,
+                .dn_w = dn,
+                .dn_m = dn_m,
+                .dn_s = dn_s,
+                .dn_s_enb = dn_s_enb,
+            } };
+        }
+        if (gu_m.dtype == .uint8 and dn_m.dtype == .uint8) {
+            if (gu_m.shape[0] != cfg.num_experts or gu_m.shape[1] != cfg.moe_intermediate_size * 2 or gu_m.shape[2] != cfg.hidden_size / 16 or
+                dn_m.shape[0] != cfg.num_experts or dn_m.shape[1] != cfg.hidden_size or dn_m.shape[2] != cfg.moe_intermediate_size / 16)
+            {
+                return error.InvalidDimensions;
+            }
+            return .{ .hint4v2_s16d16 = .{
+                .gu_w = gu,
+                .gu_m = gu_m,
+                .gu_s = gu_s,
+                .gu_s_enb = gu_s_enb,
+                .dn_w = dn,
+                .dn_m = dn_m,
+                .dn_s = dn_s,
+                .dn_s_enb = dn_s_enb,
+            } };
+        }
+        Refusal.setOpt(sink.refusal, "{s}.mlp.experts.*.mscales: unsupported dtype pair ({s}, {s}); expected (uint64, uint64) or (uint8, uint8)", .{ base, @tagName(gu_m.dtype), @tagName(dn_m.dtype) });
+        return error.WeightDtypeMismatch;
     }
 
     if (gu.dtype == .int8) {
@@ -3289,6 +3380,7 @@ const ServeCheck = struct {
         // `per`: columns in one stored element.
         const gu: qs.Tensor, const dn: qs.Tensor, const per: u32 = switch (ex) {
             .hint4l => |x| .{ x.gu_w, x.dn_w, 2 },
+            .hint4v2_s16d16 => |x| .{ x.gu_w, x.dn_w, 2 },
             .hint8 => |x| .{ x.gu_w, x.dn_w, 1 },
             .q4_g64 => |x| .{ x.gu_w, x.dn_w, 8 },
             .bf16 => |x| .{ x.gu_w, x.dn_w, 1 },
@@ -3303,6 +3395,41 @@ const ServeCheck = struct {
             if (have.len == 3 and have[0] == w[0] and have[1] == w[1] and have[2] == w[2]) continue;
             Refusal.setOpt(self.refusal, "{s}.mlp.experts.{s}: shape {any}, expected {any}", .{ base, name, have, w });
             return error.InvalidDimensions;
+        }
+        if (self.active_route == .hint8 and (ex == .hint4l or ex == .hint4v2_s16d16 or ex == .hint8)) {
+            // Single-owner row limit derived from turbonax's Coop B256 domains (`STAGE1_DOMAIN` &
+            // `STAGE2_BM*_DOMAIN`): auto `prefill_chunk=0` serves up to 18432, and explicit
+            // `prefill_chunk > COOP_B256_MAX_SERVED_ROWS` (63488) is refused by name at open for
+            // every Coop B256 expert format on `routes/hint8` (`.hint4l`, `.hint4v2_s16d16`, `.hint8`).
+            if (self.rows > COOP_B256_MAX_SERVED_ROWS) {
+                Refusal.setOpt(
+                    self.refusal,
+                    "{s}.mlp.experts: {s} serves up to {d} rows per prompt step (requested {d}; set prefill_chunk <= {d})",
+                    .{ base, @tagName(ex), COOP_B256_MAX_SERVED_ROWS, self.rows, COOP_B256_MAX_SERVED_ROWS },
+                );
+                return error.UnsupportedLinearLayout;
+            }
+        }
+        if (ex == .hint4v2_s16d16) {
+            // Prompt kernels (`M > 16`: hybrid 17..511 + inline coop 512..5120) require the served
+            // Qwen4 MoE geometry (`K=2048, I=512, E<=256, TOPK=8`; tracked in #312).
+            if (self.rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) {
+                const s1 = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN;
+                const s2 = turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN;
+                if (cfg.hidden_size != s1.k_dim or
+                    cfg.moe_intermediate_size != s1.inter or
+                    cfg.num_experts_per_tok != s2.topk or
+                    cfg.num_experts < s1.min_e or
+                    cfg.num_experts > s1.max_e)
+                {
+                    Refusal.setOpt(
+                        self.refusal,
+                        "{s}.mlp.experts: {s} prompt kernels require hidden_size={d}, moe_intermediate_size={d}, num_experts_per_tok={d}, num_experts in {d}..{d} (found {d}/{d}/{d}/{d})",
+                        .{ base, @tagName(ex), s1.k_dim, s1.inter, s2.topk, s1.min_e, s1.max_e, cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts_per_tok, cfg.num_experts },
+                    );
+                    return error.UnsupportedLinearLayout;
+                }
+            }
         }
     }
 
@@ -3391,6 +3518,7 @@ pub fn validateExpertFormatAgainstWeights(w: *const LoadedQwen4Weights, cfg: con
     for (w.layers, 0..) |l, li| {
         const matches = switch (cfg.hint8.expert_format) {
             .hint4l_g16 => l.moe.experts == .hint4l,
+            .hint4v2_s16d16 => l.moe.experts == .hint4v2_s16d16,
             .hint8 => l.moe.experts == .hint8,
             .unspecified => true,
         };
@@ -4059,9 +4187,9 @@ fn loadModelWeightsWithSink(
         if (std.fmt.bufPrint(&pb, "{s}.layers.{d}", .{ prefix, cfg.ple_layer_idx orelse 1 })) |lbase| {
             // `.cached` mode (#53) checks the metadata of the table and allocates only its scale.
             const found = if (opts.load_ple_table_resident)
-                try sink.loadWrappedPleTableAny(idx, lbase)
+                try sink.loadWrappedPleTableAnyForConfig(idx, lbase, cfg)
             else
-                try mw.planWrappedPleTableAnyWithRefusal(idx, lbase, opts.refusal);
+                try mw.planWrappedPleTableAnyForConfig(idx, lbase, cfg, opts.refusal);
             if (found) |res| try loaded.takePleTable(sink, res, opts.load_ple_table_resident, &.{.{ .idx = idx, .layer_base = lbase }});
         } else |_| {}
     }

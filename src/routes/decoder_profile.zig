@@ -21,6 +21,8 @@ pub const PackKind = enum {
     hint8,
     /// Hadamard-rotated INT8 trunk + HINT4L-G16 4-bit routed experts.
     hint4l,
+    /// Hadamard-rotated INT8 trunk + HINT4v2 s16d16 (4.625 bpw, u8 mscales) routed experts.
+    hint4v2_s16d16,
     /// MLX affine BF16/Q8-G64/Q4-G64/Q6-G64 non-INT8 pack.
     oq4e,
     /// AMD RDNA GGUF pack (`routes/rdna`).
@@ -30,8 +32,16 @@ pub const PackKind = enum {
         return switch (self) {
             .hint8 => "hint8",
             .hint4l => "hint4l",
+            .hint4v2_s16d16 => "hint4v2_s16d16",
             .oq4e => "oq4e",
             .rdna_gguf => "rdna_gguf",
+        };
+    }
+
+    pub fn isHintFamily(self: PackKind) bool {
+        return switch (self) {
+            .hint8, .hint4l, .hint4v2_s16d16 => true,
+            .oq4e, .rdna_gguf => false,
         };
     }
 };
@@ -80,6 +90,8 @@ pub const QsaKind = enum {
 pub const MoeKind = enum {
     /// HINT4L-G16 routed experts (Form 2 `turbonax_nax_int8.moe_unified` 1..16, `hybrid` 17..511, `coop_b256`).
     hint4l_g16,
+    /// HINT4v2 s16d16 routed experts (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`, u8 mscales).
+    hint4v2_s16d16,
     /// HINT8-B256 routed experts (Form 2 `moe_unified` 1..4, `hint8_small_m` 5..16, `coop_b256`).
     hint8_i8,
     /// oQ4e MLX affine Q4-G64 routed experts (Form 1 `moe_unified` 1..16, `moe_prefill_dispatch` compact > 16).
@@ -144,15 +156,25 @@ pub const DecoderProfile = struct {
     pub fn resolveFromConfig(active_route: route.ActiveRoute, cfg: config.Config) DecoderProfile {
         return switch (active_route) {
             .hint8 => blk: {
-                const is_hint4l = cfg.hint8.is_hint4l_experts or cfg.hint8.expert_format == .hint4l_g16;
+                const pk: PackKind = switch (cfg.hint8.expert_format) {
+                    .hint4v2_s16d16 => .hint4v2_s16d16,
+                    .hint4l_g16 => .hint4l,
+                    .hint8 => .hint8,
+                    .unspecified => if (cfg.hint8.is_hint4l_experts) .hint4l else .hint8,
+                };
+                const mk: MoeKind = switch (pk) {
+                    .hint4v2_s16d16 => .hint4v2_s16d16,
+                    .hint4l => .hint4l_g16,
+                    else => .hint8_i8,
+                };
                 break :blk .{
                     .active_route = .hint8,
-                    .pack = if (is_hint4l) .hint4l else .hint8,
+                    .pack = pk,
                     .hc_kind = .hint8_nax,
                     .ple_kind = .hint8_joined,
                     .gdn_kind = .hint8_bf16_state,
                     .qsa_kind = .hint8_joined_qkvi,
-                    .moe_kind = if (is_hint4l) .hint4l_g16 else .hint8_i8,
+                    .moe_kind = mk,
                     .lm_head_kind = .hint8_i8,
                     .decode_act_epilogue = .fwht256_rot,
                     .prefill_act_epilogue = .fwht256_quant_i8,
@@ -202,6 +224,10 @@ pub const DecoderProfile = struct {
                     prof.pack = .hint4l;
                     prof.moe_kind = .hint4l_g16;
                 },
+                .hint4v2_s16d16 => {
+                    prof.pack = .hint4v2_s16d16;
+                    prof.moe_kind = .hint4v2_s16d16;
+                },
                 .hint8 => {
                     prof.pack = .hint8;
                     prof.moe_kind = .hint8_i8;
@@ -243,6 +269,7 @@ pub const DecoderProfile = struct {
         return switch (self.pack) {
             .hint8 => .hint8,
             .hint4l => .hint4l,
+            .hint4v2_s16d16 => .hint4v2_s16d16,
             .oq4e => .oq4e,
             .rdna_gguf => null,
         };
@@ -320,11 +347,11 @@ pub const DecoderProfile = struct {
 
         switch (opts.prefill_precision) {
             .auto => {},
-            .int8 => if (self.pack != .hint8 and self.pack != .hint4l) {
+            .int8 => if (!self.pack.isHintFamily()) {
                 const rec = if (self.pack == .rdna_gguf) "auto" else "auto or bf16";
                 return fail(
                     diag_buf,
-                    "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use prefill_precision={s})",
+                    "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l/hint4v2; use prefill_precision={s})",
                     .{ self.pack.name(), rec },
                 );
             },
@@ -332,7 +359,7 @@ pub const DecoderProfile = struct {
                 const detail = if (self.pack == .rdna_gguf)
                     "use prefill_precision=auto"
                 else
-                    "HINT8/HINT4L prefill uses FWHT-256 W8A8; use prefill_precision=auto or int8";
+                    "HINT8/HINT4L/HINT4v2 prefill uses FWHT-256 W8A8; use prefill_precision=auto or int8";
                 return fail(
                     diag_buf,
                     "qwen4: prefill_precision=bf16 is not wired for pack '{s}' ({s})",
@@ -343,11 +370,11 @@ pub const DecoderProfile = struct {
 
         switch (opts.decode_precision) {
             .auto => {},
-            .int8 => if (self.pack != .hint8 and self.pack != .hint4l) {
+            .int8 => if (!self.pack.isHintFamily()) {
                 const rec = if (self.pack == .rdna_gguf) "auto" else "auto or bf16";
                 return fail(
                     diag_buf,
-                    "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use decode_precision={s})",
+                    "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l/hint4v2; use decode_precision={s})",
                     .{ self.pack.name(), rec },
                 );
             },
@@ -355,7 +382,7 @@ pub const DecoderProfile = struct {
                 const detail = if (self.pack == .rdna_gguf)
                     "use decode_precision=auto"
                 else
-                    "HINT8/HINT4L decode uses FWHT-256 NAX; use decode_precision=auto or int8";
+                    "HINT8/HINT4L/HINT4v2 decode uses FWHT-256 NAX; use decode_precision=auto or int8";
                 return fail(
                     diag_buf,
                     "qwen4: decode_precision=bf16 is not wired for pack '{s}' ({s})",
