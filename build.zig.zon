@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
         },
-        // turbonax batch 41 (753c6bad).
+        // turbonax batch 41 (753c6bad) plus the packed GDN input at one row (7b838aa3).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/753c6badebf0abf7754f187a5468ccc6c5ad588a.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxDj_eALlcPawUHiTVOqRTUtOrbQj9GLApNGGbRu0",
+            .url = "https://github.com/davidtai/turbonax/archive/7b838aa38a9622383b28567c7bdddd3c031a6390.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxOFFeQK7KY5iufrF6kUUtRxc_5IQohmuKipt7Yh9",
         },
     },
 }

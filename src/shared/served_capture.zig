@@ -3848,8 +3848,10 @@ fn PackedTrunkSteps(comptime trunk: []const u8, comptime moe: []const u8) type {
         const gdn = [_][]const u8{
             l1,
             l2,
+            // The first launch rotates only; the matrix does not wait for the gate inputs.
             "gdn_rot_and_ab_parity_2048_32_bf16",
-            gemv,
+            "gdn_ab_only_parity_2048_32_bf16",
+            "+" ++ gemv,
             "gdn_decode_1disp_tl1_fwht256_rot_bf16",
             gemv,
             l1,

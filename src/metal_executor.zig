@@ -124,6 +124,7 @@ pub fn warmModelFixedFcPipelines(
         hc_hintv2_seen: std.EnumArray(turbonax_hc.HcQuant, bool) = .initFill(false),
         has_gdn_d1d_joined: bool = false,
         has_gdn_in_inline_rot: bool = false,
+        gdn_in_rot_first_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
         has_gdn_norm_gate_rot: bool = false,
         has_hc_l2_u2v: bool = false,
         has_hc_hint8: bool = false,
@@ -429,7 +430,11 @@ pub fn warmModelFixedFcPipelines(
                             g.norm_w.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_DV)))
                         {
                             st.has_gdn_d1d_joined = true;
-                            if (try forward_dataflow.gdnInRoute(&g, 1) == .inline_rot_m1) st.has_gdn_in_inline_rot = true;
+                            switch (try forward_dataflow.gdnInRoute(&g, 1)) {
+                                .inline_rot_m1 => st.has_gdn_in_inline_rot = true,
+                                .rot_first_m1 => if (forward_dataflow.hintPromptFormatFor(qkvz.hint_v2.format)) |fmt| st.gdn_in_rot_first_seen.set(fmt, true),
+                                .rot_and_ab_gemv => {},
+                            }
                         }
                     }
                 }
@@ -565,6 +570,7 @@ pub fn warmModelFixedFcPipelines(
         gdn_norm_gate_u_rot: turbonax_gdn.NormGateUnifiedRotFcKey,
         gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
         gdn_in_inline_rot: void,
+        gdn_in_rot_first: turbonax_nax_int8.HintPromptFormat,
         gdn_decode_1disp: turbonax_gdn.Decode1DispTl1FcKey,
         gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
         gdn_step_split4_ver_lin: u32,
@@ -831,6 +837,9 @@ pub fn warmModelFixedFcPipelines(
     }
     if (st.has_gdn_d1d_joined and !cfg.gdn_state_f32) {
         if (st.has_gdn_in_inline_rot) try pushTask(alloc, &tasks, .{ .gdn_in_inline_rot = {} });
+        for (std.enums.values(turbonax_nax_int8.HintPromptFormat)) |fmt| {
+            if (st.gdn_in_rot_first_seen.get(fmt)) try pushTask(alloc, &tasks, .{ .gdn_in_rot_first = fmt });
+        }
         for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
             switch ((try turbonax_gdn.selectDecodeRoute(tl, .fwht256_rot)).route) {
                 .decode_1disp_tl1_fwht256_rot => try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = .{
@@ -1001,6 +1010,7 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
                 .gdn_in_inline_rot => try turbonax_gdn.prewarmGdnInInlineRotM1Fc(d, pc, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
+                .gdn_in_rot_first => |fmt| try turbonax_gdn.prewarmGdnInRotFirstM1Fc(d, pc, fmt, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
                 .gdn_decode_1disp => |dk| _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(d, pc, dk),
                 .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
                 .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),
