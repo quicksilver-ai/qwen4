@@ -496,7 +496,9 @@ fn getU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
     return std.math.cast(u32, v.integer);
 }
 
-fn refuseValue(key: []const u8, v: std.json.Value, comptime wanted: []const u8, refusal_out: ?*ParseRefusal) ParseError {
+const File = enum { @"config.json", @"generation_config.json" };
+
+fn refuseValue(file: File, key: []const u8, v: std.json.Value, comptime wanted: []const u8, refusal_out: ?*ParseRefusal) ParseError {
     const got = switch (v) {
         .null => "null",
         .bool => "true or false",
@@ -505,7 +507,7 @@ fn refuseValue(key: []const u8, v: std.json.Value, comptime wanted: []const u8, 
         .array => "a list",
         .object => "an object",
     };
-    ParseRefusal.setOpt(refusal_out, "config.json: {s} must be " ++ wanted ++ ", but it is {s}", .{ key, got });
+    ParseRefusal.setOpt(refusal_out, "{t}: {s} must be " ++ wanted ++ ", but it is {s}", .{ file, key, got });
     return error.InvalidConfigValue;
 }
 
@@ -517,17 +519,17 @@ fn number(comptime T: type, obj: std.json.ObjectMap, key: []const u8, refusal_ou
     if (T == f32) return switch (v) {
         .float => |f| @floatCast(f),
         .integer => |i| @floatFromInt(i),
-        else => refuseValue(key, v, "a number", refusal_out),
+        else => refuseValue(.@"config.json", key, v, "a number", refusal_out),
     };
     if (v == .integer) if (std.math.cast(T, v.integer)) |n| return n;
-    return refuseValue(key, v, std.fmt.comptimePrint("a whole number from 0 to {d}", .{std.math.maxInt(T)}), refusal_out);
+    return refuseValue(.@"config.json", key, v, std.fmt.comptimePrint("a whole number from 0 to {d}", .{std.math.maxInt(T)}), refusal_out);
 }
 
 /// The list or the object at `key`, null if the key is absent or `null`.
 fn container(comptime tag: enum { array, object }, obj: std.json.ObjectMap, key: []const u8, refusal_out: ?*ParseRefusal) ParseError!?@FieldType(std.json.Value, @tagName(tag)) {
     const v = obj.get(key) orelse return null;
     if (v == .null) return null;
-    if (v != @field(std.meta.Tag(std.json.Value), @tagName(tag))) return refuseValue(key, v, if (tag == .array) "a list" else "an object", refusal_out);
+    if (v != @field(std.meta.Tag(std.json.Value), @tagName(tag))) return refuseValue(.@"config.json", key, v, if (tag == .array) "a list" else "an object", refusal_out);
     return @field(v, @tagName(tag));
 }
 
@@ -554,15 +556,15 @@ const Values = struct {
 };
 
 /// Adds `eos_token_id`, one number or a list. A negative number stands for no token.
-fn addEndTokens(cfg: *Config, v: std.json.Value, in_config: bool, refusal_out: ?*ParseRefusal) ParseError!void {
+fn addEndTokens(cfg: *Config, v: std.json.Value, file: File, refusal_out: ?*ParseRefusal) ParseError!void {
     const one = [_]std.json.Value{v};
     for (if (v == .array) v.array.items else &one) |item| {
         if (item == .null) continue;
-        if (item != .integer) return refuseValue("eos_token_id", item, "a whole number or a list of them", refusal_out);
+        if (item != .integer) return refuseValue(file, "eos_token_id", item, "a whole number or a list of them", refusal_out);
         if (item.integer < 0) continue;
         const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
         // The n-gram hash uses the first end token of `config.json`.
-        if (in_config and cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
+        if (file == .@"config.json" and cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
         try cfg.addEos(id);
     }
 }
@@ -1001,7 +1003,7 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
     }
     if (try values.get(u32, "bos_token_id")) |v| cfg.bos_token_id = v;
     for ([_]std.json.ObjectMap{ text_obj, root }) |obj| {
-        if (obj.get("eos_token_id")) |v| try addEndTokens(&cfg, v, true, refusal_out);
+        if (obj.get("eos_token_id")) |v| try addEndTokens(&cfg, v, .@"config.json", refusal_out);
     }
     if (try values.get(u32, "hc_count")) |v| cfg.hc_count = v;
     if (try values.get(u32, "hc_lowrank")) |v| cfg.hc_lowrank = v;
@@ -1085,7 +1087,7 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
                     return error.InvalidPleTableSha256;
                 },
             };
-        } else if (pt != .null) return refuseValue("ple_ngram_table", pt, "an object", refusal_out);
+        } else if (pt != .null) return refuseValue(.@"config.json", "ple_ngram_table", pt, "an object", refusal_out);
     }
 
     if (try values.get(u32, "indexer_n_heads")) |v| cfg.qsa.n_heads = v;
@@ -1223,7 +1225,7 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
 /// Merges optional `generation_config.json` `eos_token_id` (int or array of ints) into
 /// `cfg.eos_token_ids` (the generation stop set). NEVER modifies `cfg.ngram_eos`, which must
 /// stay pinned to `config.json`'s `text_config.eos_token_id` for PLE n-gram hashing.
-pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []const u8) ParseError!void {
+pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []const u8, refusal_out: ?*ParseRefusal) ParseError!void {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
@@ -1232,7 +1234,7 @@ pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []cons
 
     if (parsed.value != .object) return error.InvalidJson;
     const root = parsed.value.object;
-    if (root.get("eos_token_id")) |v| try addEndTokens(cfg, v, false, null);
+    if (root.get("eos_token_id")) |v| try addEndTokens(cfg, v, .@"generation_config.json", refusal_out);
 }
 
 test "config: a value of the wrong type is refused by name, not replaced by the default" {
@@ -1446,7 +1448,7 @@ test "config: mergeGenerationConfigJson adds <|im_end|> stop id without changing
     try testing.expect(!cfg.isEos(248046));
 
     const gen_json = "{\"eos_token_id\":[248046,248044]}";
-    try mergeGenerationConfigJson(testing.allocator, &cfg, gen_json);
+    try mergeGenerationConfigJson(testing.allocator, &cfg, gen_json, null);
 
     // Must stop on <|im_end|> (248046) AND 248044, while ngram_eos MUST stay 248044 for PLE hash!
     try testing.expect(cfg.isEos(248046));
@@ -1466,14 +1468,14 @@ test "config: a model has up to 32 end tokens, and one with more is refused" {
     for (101..100 + MAX_END_TOKENS) |id| try w.print(",{d}", .{id});
     const len = w.end;
     try w.writeAll(",100]}"); // the first one again takes no room
-    try mergeGenerationConfigJson(testing.allocator, &cfg, w.buffered());
+    try mergeGenerationConfigJson(testing.allocator, &cfg, w.buffered(), null);
     try testing.expectEqual(MAX_END_TOKENS, cfg.endTokens().len);
     for (cfg.endTokens(), 100..) |t, id| try testing.expectEqual(@as(u32, @intCast(id)), t);
 
     w.end = len;
     try w.writeAll(",99]}");
     var more: Config = .{};
-    try testing.expectError(error.TooManyEndTokens, mergeGenerationConfigJson(testing.allocator, &more, w.buffered()));
+    try testing.expectError(error.TooManyEndTokens, mergeGenerationConfigJson(testing.allocator, &more, w.buffered(), null));
 }
 
 test "config (#98): expert_format and GDN state precision come from stated fields, never section presence" {
