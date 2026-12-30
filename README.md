@@ -85,7 +85,32 @@ Drafts make the output faster. The engine checks each drafted token and keeps on
 
 ### Memory and speed
 
-M5 Ultra (512 GB, 16K prompt / 1,024 output tokens, greedy sampling `temperature` 0, mean of three prompts) measurements for the six P4 packs (plain and DFlash2) and `oQ4e` are being filled in from the final `0.1.0` runs before merge (including time per token and noting that texts differ between packs).
+Measured on an M5 Ultra with 512 GB, macOS 27.3, `qsrv`, prefill chunk 18,432 tokens (set by its recipe), 16K prompts (17.7K tokens), 1,024 output tokens, cold prefill, greedy sampling (`temperature` 0), average of three prompts, on commit `8abd4134` (`HINT4-E2-P4` plain on `9c7178fb`, same kernels), with the public packs in [Get a model pack](#get-a-model-pack) and the DFlash2 draft model at revision `162f0a55`.
+
+Plain decode (no drafter):
+
+| Pack | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Time per token (ms/tok) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| HINT8-E4-P4 | 19,837 | 174.0 | 0.90 | 6.78 | - | 36.87 | 5.75 |
+| HINT8-E5-P4 | 19,696 | 170.5 | 0.90 | 6.90 | - | 40.62 | 5.87 |
+| HINT8-E6-P4 | 19,585 | 167.3 | 0.91 | 7.02 | - | 44.37 | 5.98 |
+| HINT6-E4-P4 | 19,653 | 162.9 | 0.90 | 7.19 | - | 36.34 | 6.14 |
+| HINT5-E3-P4 | 19,708 | 175.5 | 0.90 | 6.73 | - | 32.33 | 5.70 |
+| HINT4-E2-P4 | 19,943 | 191.3 | 0.89 | 6.24 | - | 28.78 | 5.23 |
+| oQ4e (MTP off) | 14,446 | 187.9 | 1.23 | 6.67 | - | 35.82 | 5.32 |
+
+With DFlash2:
+
+| Pack | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Time per token (ms/tok) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| HINT8-E4-P4 | 19,760 | 275.4 | 0.90 | 4.61 | 56.3 | 37.34 | 3.63 |
+| HINT8-E5-P4 | 19,700 | 295.0 | 0.90 | 4.38 | 62.2 | 41.09 | 3.40 |
+| HINT8-E6-P4 | 19,586 | 270.0 | 0.91 | 4.70 | 59.4 | 44.84 | 3.71 |
+| HINT6-E4-P4 | 19,645 | 277.4 | 0.90 | 4.60 | 61.0 | 36.82 | 3.62 |
+| HINT5-E3-P4 | 19,690 | 266.5 | 0.90 | 4.75 | 55.7 | 32.80 | 3.76 |
+| HINT4-E2-P4 | 19,958 | 301.6 | 0.89 | 4.30 | 61.0 | 29.25 | 3.33 |
+
+Every pack writes its own text, and drafting speed depends on the text (`HINT4-E2-P4` ranged from 285 to 331 tok/s between prompts), so the drafting rows do not rank the packs. Within each pack, the text is the same with and without DFlash2 under greedy sampling.
 
 On other Macs, the engine picks the largest supported chunk (512 to 18,432) that leaves 1 GiB of the memory budget or device limit free, so prompt speed depends on available memory. These Macs are not measured yet.
 
