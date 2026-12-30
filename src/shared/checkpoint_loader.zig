@@ -15,7 +15,13 @@ const route = @import("../route.zig");
 const weights = @import("../routes/weights.zig");
 const pack_fs = @import("pack_fs.zig");
 
-pub const ReadShardError = error{ ShardOpenFailed, ShardReadFailed, OutOfMemory };
+pub const OpenShardError = error{
+    ShardOpenFailed,
+    /// The shard is not the file whose header was indexed, or was written since then.
+    WeightFileChanged,
+    OutOfMemory,
+};
+pub const ReadShardError = OpenShardError || error{ShardReadFailed};
 
 pub const IndexedTensor = struct {
     shard_index: u32,
@@ -29,6 +35,8 @@ pub const CheckpointIndex = struct {
     pack: ?pack_fs.ModelPack = null,
     /// Bare file names inside `pack`.
     shard_names: [][]u8,
+    /// What each shard was before its header was read (#344). Empty only without a `pack`.
+    shard_ids: []pack_fs.FileId = &.{},
     manifests: []st.HeaderManifest,
     tensors: std.StringHashMapUnmanaged(IndexedTensor),
     ple_shard_count: u32,
@@ -40,24 +48,40 @@ pub const CheckpointIndex = struct {
         self.tensors.deinit(self.allocator);
         for (self.manifests) |*m| m.deinit();
         self.allocator.free(self.manifests);
+        self.allocator.free(self.shard_ids);
         pack_fs.freeNames(self.allocator, self.shard_names);
         if (self.pack) |*p| p.deinit();
     }
 
-    pub fn openShard(self: *const CheckpointIndex, shard_index: u32) error{ ShardOpenFailed, OutOfMemory }!pack_fs.Shard {
+    /// Opens a shard. Refuses a file that is not the indexed one any more.
+    pub fn openShard(self: *const CheckpointIndex, shard_index: u32) OpenShardError!pack_fs.Shard {
         if (shard_index >= self.shard_names.len) return error.ShardOpenFailed;
         const pack = if (self.pack) |*p| p else return error.ShardOpenFailed;
-        return pack.openShard(self.shard_names[shard_index]) catch |err| switch (err) {
+        var shard = pack.openShard(self.shard_names[shard_index]) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ShardOpenFailed,
         };
+        errdefer shard.close();
+        try self.requireUnchanged(shard_index, &shard);
+        return shard;
+    }
+
+    /// Refuses an open shard that was written since its header was indexed. A reader of an open shard
+    /// calls this after its last read, before it uses the bytes.
+    pub fn requireUnchanged(self: *const CheckpointIndex, shard_index: u32, shard: *const pack_fs.Shard) OpenShardError!void {
+        const now = shard.id() catch return error.ShardOpenFailed;
+        if (std.meta.eql(now, self.shard_ids[shard_index])) return;
+        std.log.warn("qwen4: '{s}/{s}' changed while the model was loading", .{ shard.dir_path, shard.name });
+        return error.WeightFileChanged;
     }
 
     /// Fills `dst` from byte `offset` of a shard.
     pub fn readShard(self: *const CheckpointIndex, shard_index: u32, offset: u64, dst: []u8) ReadShardError!void {
         var shard = try self.openShard(shard_index);
         defer shard.close();
-        shard.readAt(offset, dst) catch return error.ShardReadFailed;
+        const read = shard.readAt(offset, dst);
+        try self.requireUnchanged(shard_index, &shard);
+        read catch return error.ShardReadFailed;
     }
 
     pub fn get(self: *const CheckpointIndex, name: []const u8) ?IndexedTensor {
@@ -106,12 +130,14 @@ pub fn probeSafetensorsWeights(allocator: Allocator, model_dir: []const u8) erro
     return false;
 }
 
-fn readSafetensorsHeader(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8) LoadIndexError!st.HeaderManifest {
+fn readSafetensorsHeader(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8, id_out: *pack_fs.FileId) LoadIndexError!st.HeaderManifest {
     var shard = pack.openShard(name) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.ShardReadFailed,
     };
     defer shard.close();
+    // Before the header, so that a write during the read also counts as a change.
+    id_out.* = shard.id() catch return error.ShardReadFailed;
     return parseShardHeader(allocator, &shard) catch |err| {
         if (err != error.OutOfMemory) std.log.warn("qwen4: '{s}/{s}' is not a valid SafeTensors file: {s}", .{ pack.path, name, @errorName(err) });
         return err;
@@ -209,6 +235,8 @@ pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack) Loa
     const shard_names = try collectShardNames(allocator, &pack);
     errdefer pack_fs.freeNames(allocator, shard_names);
 
+    const shard_ids = try allocator.alloc(pack_fs.FileId, shard_names.len);
+    errdefer allocator.free(shard_ids);
     const manifests = try allocator.alloc(st.HeaderManifest, shard_names.len);
     var loaded_cnt: usize = 0;
     errdefer {
@@ -225,7 +253,7 @@ pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack) Loa
     var has_dflash2 = false;
 
     for (shard_names, 0..) |name, si| {
-        manifests[si] = try readSafetensorsHeader(allocator, &pack, name);
+        manifests[si] = try readSafetensorsHeader(allocator, &pack, name, &shard_ids[si]);
         loaded_cnt = si + 1;
         for (manifests[si].entries) |ent| {
             if (st.parsePleShardName(ent.name) != null) {
@@ -251,6 +279,7 @@ pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack) Loa
         .allocator = allocator,
         .pack = pack,
         .shard_names = shard_names,
+        .shard_ids = shard_ids,
         .manifests = manifests,
         .tensors = tensors,
         .ple_shard_count = ple_shards,

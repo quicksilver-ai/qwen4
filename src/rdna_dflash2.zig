@@ -507,11 +507,11 @@ fn uploadLinearQ8_0(
     while (row < m) {
         const n_rows = @min(chunk_rows, m - row);
         const read_bytes = n_rows * row_bf16_bytes;
-        idx.readShard(
+        try idx.readShard(
             loc.shard_index,
             loc.file_offset + @as(u64, row) * @as(u64, row_bf16_bytes),
             bf16_stage[0..read_bytes],
-        ) catch return error.ShardReadFailed;
+        );
 
         for (0..n_rows) |r| {
             quantizeBf16RowToQ8_0(
@@ -548,14 +548,14 @@ fn uploadTensorF32(
     if (std.mem.eql(u8, loc.entry.dtype, "BF16")) {
         const need = total * 2;
         if (need > raw_stage.len) return error.OutOfMemory;
-        idx.readShard(loc.shard_index, loc.file_offset, raw_stage[0..need]) catch return error.ShardReadFailed;
+        try idx.readShard(loc.shard_index, loc.file_offset, raw_stage[0..need]);
         for (0..total) |i| {
             const raw = std.mem.readInt(u16, raw_stage[i * 2 ..][0..2], .little);
             f32_stage[i] = bf16ToF32(raw);
         }
     } else if (std.mem.eql(u8, loc.entry.dtype, "F32")) {
         const need = total * 4;
-        idx.readShard(loc.shard_index, loc.file_offset, std.mem.sliceAsBytes(f32_stage[0..total])[0..need]) catch return error.ShardReadFailed;
+        try idx.readShard(loc.shard_index, loc.file_offset, std.mem.sliceAsBytes(f32_stage[0..total])[0..need]);
     } else {
         return error.InvalidDFlash2TensorDType;
     }
