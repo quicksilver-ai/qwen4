@@ -949,14 +949,18 @@ pub fn encodeHcRead(
     var n_cache: linear_dispatch.ActCache = .{};
 
     // 2. down = silu(n_flat @ W_down^T)
-    try linear_dispatch.encodeLinear(dev, cache, enc, n_flat, hc.down, down, &n_cache, sc.lin_scratch_kh);
+    var lin_kh = sc.lin_scratch_kh;
+    lin_kh.trunk_i8 = sc.trunk_hc_down;
+    try linear_dispatch.encodeLinear(dev, cache, enc, n_flat, hc.down, down, &n_cache, lin_kh);
     enc.memoryBarrierBuffers();
     try qs_ops.ops.elemwiseBf16(dev, cache.raw, enc, down, ones_lr, act, .silu_mul);
     enc.memoryBarrierBuffers();
 
     // 3. up = act @ W_up^T -> mix = sigmoid(up) -> mixed = mean(mix * n4, axis=1)
     var act_cache: linear_dispatch.ActCache = .{};
-    try linear_dispatch.encodeLinear(dev, cache, enc, act, hc.up, up, &act_cache, sc.lin_scratch_lr);
+    var lin_lr = sc.lin_scratch_lr;
+    lin_lr.trunk_i8 = sc.trunk_hc_up;
+    try linear_dispatch.encodeLinear(dev, cache, enc, act, hc.up, up, &act_cache, lin_lr);
     enc.memoryBarrierBuffers();
 
     const up_3d = try viewAs(up, &.{ m, hc_cnt, h_dim }, .bfloat16);
@@ -1899,7 +1903,8 @@ pub const FastWeightCaps = struct {
             .affine_q8_hc = weights.layers.len > 0 and weights.sigtab_bf16 != null and
                 isAffineQ8HcBlock(weights.final_mixer, false),
             .ple_scale = weights.ple_scale != null,
-            .packed_trunk = weights.lm_head == .hint_v2,
+            .packed_trunk = weights.lm_head == .hint_v2 or
+                weights.final_mixer.down == .hint_v2 or weights.final_mixer.up == .hint_v2,
             .mtp_legacy_hc = if (weights.mtp) |mw_mtp|
                 (mw_mtp.hc_attn.down != .hint8 or mw_mtp.hc_attn.up != .hint8 or
                     mw_mtp.hc_mlp.down != .hint8 or mw_mtp.hc_mlp.up != .hint8 or
@@ -1915,12 +1920,29 @@ pub const FastWeightCaps = struct {
                 isAffineQ8HcBlock(lw.hc_mlp, true);
             if (!affine_hc_ok) caps.affine_q8_hc = false;
 
+            if (lw.hc_attn.down == .hint_v2 or lw.hc_attn.up == .hint_v2 or
+                lw.hc_mlp.down == .hint_v2 or lw.hc_mlp.up == .hint_v2 or
+                lw.moe.shared_down == .hint_v2 or lw.moe.shared_gate == .hint_v2 or lw.moe.shared_up == .hint_v2 or
+                (if (lw.moe.shared_gate_up) |sgu| sgu == .hint_v2 else false) or
+                (if (lw.ple) |pw|
+                    (if (pw.joined_kv) |jk| jk == .hint_v2 else false) or pw.key_proj == .hint_v2 or pw.value_proj == .hint_v2
+                else
+                    false))
+            {
+                caps.packed_trunk = true;
+            }
             switch (lw.attn) {
                 .linear => |g| {
+                    if (g.out_proj == .hint_v2 or (if (g.in_proj_qkvz) |w| w == .hint_v2 else false) or g.in_proj_qkv == .hint_v2 or g.in_proj_z == .hint_v2) {
+                        caps.packed_trunk = true;
+                    }
                     if (g.in_proj_qkvz == null or g.in_proj_ab == null) caps.joined_gdn = false;
                     if (Oq4eJoinedM1Policy.supportsGdn(g)) caps.oq4e_joined_gdn_m1 = true;
                 },
                 .full => |f| {
+                    if (f.o_proj == .hint_v2 or (if (f.joined_qkvi) |w| w == .hint_v2 else false) or f.q_proj == .hint_v2 or f.k_proj == .hint_v2 or f.v_proj == .hint_v2 or f.idx_qk == .hint_v2) {
+                        caps.packed_trunk = true;
+                    }
                     if (f.joined_qkvi == null) caps.joined_qkvi = false;
                     if (!isHintTrunkLinear(f.o_proj)) caps.hint8_o_proj = false;
                     if (Oq4eJoinedM1Policy.supportsAttn(f)) caps.oq4e_joined_attn_m1 = true;
@@ -12352,7 +12374,8 @@ fn encodeFinalLmHead(
         const hint8_f32_served = !hint8_bf16_served and
             lm_rows > 1 and
             isHintTrunkLinear(weights.lm_head) and
-            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
+            (lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) or
+                (weights.lm_head == .hint_v2 and lin_final.rot_bf16 != null)) and
             turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32);
 
         switch (lm_mode) {

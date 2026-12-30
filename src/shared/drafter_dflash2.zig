@@ -916,11 +916,11 @@ pub const ScratchForms = struct {
 
     pub fn of(w: *const DFlash2Weights) ScratchForms {
         return .{
-            .fc_hint8 = w.fc == .hint8,
-            .kv_hint8 = w.layers.len > 0 and w.layers[0].kv_proj == .hint8,
-            .qkv_hint8 = w.layers.len > 0 and w.layers[0].qkv_proj == .hint8,
-            .down_hint8 = w.layers.len > 0 and w.layers[0].mlp_down == .hint8,
-            .selector_hint8 = if (w.selector) |s| s.hidden_projection == .hint8 else false,
+            .fc_hint8 = forward_dataflow.isHintTrunkLinear(w.fc),
+            .kv_hint8 = w.layers.len > 0 and forward_dataflow.isHintTrunkLinear(w.layers[0].kv_proj),
+            .qkv_hint8 = w.layers.len > 0 and forward_dataflow.isHintTrunkLinear(w.layers[0].qkv_proj),
+            .down_hint8 = w.layers.len > 0 and forward_dataflow.isHintTrunkLinear(w.layers[0].mlp_down),
+            .selector_hint8 = if (w.selector) |s| forward_dataflow.isHintTrunkLinear(s.hidden_projection) else false,
         };
     }
 };
@@ -2026,10 +2026,19 @@ pub fn encodeDraftBlock(
         }
         const s = try allocFullHeadScratch(sc, n_draft_i32, h, trunk_cfg.vocab_size, is_hint_lm);
         var lm_cache: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, s.lm_bf16, &lm_cache, s.lin);
-        enc.memoryBarrierBuffers();
-        try qs_ops.ops.cast(dev, pcache.raw, enc, s.lm_bf16, s.lm_f32);
-        enc.memoryBarrierBuffers();
+        // Packed-trunk `.hint_v2` LM-head has no 485 MiB trunk unpack slot; for `n_draft in {2, 3}`
+        // (where BF16 248K LM-head is unserved) dispatch directly into served F32 `s.lm_f32`.
+        const use_direct_f32 = weights.lm_head == .hint_v2 and
+            !turbonax_nax_int8.dispatch.isServedLmHeadPair(@intCast(n_draft_i32), @intCast(trunk_cfg.vocab_size), @intCast(h), .bfloat16);
+        if (use_direct_f32) {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, s.lm_f32, &lm_cache, s.lin);
+            enc.memoryBarrierBuffers();
+        } else {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, s.lm_bf16, &lm_cache, s.lin);
+            enc.memoryBarrierBuffers();
+            try qs_ops.ops.cast(dev, pcache.raw, enc, s.lm_bf16, s.lm_f32);
+            enc.memoryBarrierBuffers();
+        }
         const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
         _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache.raw, enc, .{
             .logits = s.lm_f32,
