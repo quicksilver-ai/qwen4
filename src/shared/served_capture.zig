@@ -2346,10 +2346,20 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         };
         if (filter_route == null or filter_route.? == .hint8) {
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint8, moe_cap_spec);
-            _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint4l, moe_cap_spec);
-            _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint4v2_s16d16, moe_cap_spec);
-            try turbonax_nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4l);
-            try turbonax_nax_int8.prewarmHint4Prompt(ctx.dev, &ctx.pipelines, .hint4v2_s16d16);
+            for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+                const u_pack: turbonax_nax_int8.MoeUnifiedPack = switch (fmt) {
+                    .hint4l => .hint4l,
+                    .hint4v2_s16d16 => .hint4v2_s16d16,
+                    .hint5v2_s16d16 => .hint5v2_s16d16,
+                    .hint6v2_s16d16 => .hint6v2_s16d16,
+                };
+                if (fmt.facts().served_expert_decode) {
+                    _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, u_pack, moe_cap_spec);
+                }
+                if (fmt.facts().served_expert_prompt) {
+                    try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &ctx.pipelines, fmt);
+                }
+            }
         }
         if (filter_route == null or filter_route.? == .oq4e) {
             _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .oq4e, moe_cap_spec);
@@ -3622,8 +3632,9 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
             missing += 1;
         }
     }
-    for ([_]turbonax_nax_int8.Hint4PromptFormat{ .hint4l, .hint4v2_s16d16 }) |fmt| {
-        for (turbonax_nax_int8.hint4PromptBundles(fmt)) |b| {
+    for ([_]turbonax_nax_int8.HintPromptFormat{ .hint4l, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 }) |fmt| {
+        if (!fmt.facts().served_expert_prompt) continue;
+        for (turbonax_nax_int8.hintPromptBundles(fmt)) |b| {
             var found = false;
             for (captured.items) |it| {
                 if (std.mem.eql(u8, it.fn_name, b.fn_name_z)) {
@@ -3909,7 +3920,7 @@ test "served_capture: HINT4 unpack co-schedule grid_blocks per window across M=5
             &tel,
         );
 
-        const fmt: turbonax_nax_int8.Hint4PromptFormat = if (tc.is_v2) .hint4v2_s16d16 else .hint4l;
+        const fmt: turbonax_nax_int8.HintPromptFormat = if (tc.is_v2) .hint4v2_s16d16 else .hint4l;
         const win_seq = [_]forward_dataflow.Hint4UnpackWindow{
             .win1_oproj_gu_half0,
             .win2_router_shared_gu_half1,

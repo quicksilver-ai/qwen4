@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/d9f26bfb66bb05551ea757ce66ca86aedfd28c14.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM_SmMgNOpPxbQY9lXAGTHhZSL020TT0aZ7bA4gMk",
         },
-        // turbonax main 03d64195 (batch 31: HINT4v2 kernels #291, oQ4e BM=128 #296, quicksilver batch 68).
+        // turbonax #312 (3b85a087: HINT5v2 & HINT6v2 expert kernels + single-owner HintFormatFacts).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/03d64195ead1c2819cced60a1969cd03c22e9e69.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxJ-ltgHz37WtD3rpwKsYrpp5PWlSUMMXl2EG7hny",
+            .url = "https://github.com/davidtai/turbonax/archive/3b85a0876e77dc08b9d650a4502854e926116572.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxBnn8AG57doe-SJSGqIHr857Q5PCuKXjmhIp50FP",
         },
     },
 }
