@@ -3918,8 +3918,8 @@ test "served_capture: the launches and waits of one decode step, per layer" {
             .gdn = &.{
                 "hc_unified_l1_hint8_write_inj",
                 "hc_unified_l2_hint8_inj",
-                "nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
-                "+gdn_ab_only_parity_2048_32_bf16",
+                "gdn_ab_only_parity_2048_32_bf16",
+                "+nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
                 "gdn_decode_1disp_tl1_fwht256_rot_bf16",
                 "nax_int8_gemv_i8_b256f_m1_bf16",
                 "hc_unified_l1_hint8_write_inj",
