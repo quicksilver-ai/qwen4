@@ -265,18 +265,26 @@ fn runCachedPlePackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKi
         .trunk_kind = trunk_kind,
         .quant_section = if (trunk_kind == .hint6v2_s16d16)
             layout.HINT6_E4_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION
+        else if (trunk_kind == .hint5v2_s16d16)
+            layout.HINT5_E3_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION
+        else if (trunk_kind == .hint4v2_s16d16)
+            layout.HINT4_E2_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION
         else switch (kind) {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
+            .hint2v2_s4d8 => layout.HINT4_E2_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
+            .hint3v2_s16d16 => layout.HINT5_E3_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
             .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
             .hint5v2_s16d16 => layout.HINT5V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
             .hint6v2_s16d16 => layout.HINT6V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
         },
         .norms = .folded,
         .ple_rows = 1,
-        .ple_format = if (kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16) .hint4v2_s16d16 else .bf16,
+        .ple_format = if (kind == .hint2v2_s4d8 or kind == .hint3v2_s16d16 or kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16) .hint4v2_s16d16 else .bf16,
     };
     const v2_served = switch (kind) {
+        .hint2v2_s4d8 => qwen4.model_weights.servesHintV2Experts(.hint2v2_s4d8),
+        .hint3v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint3v2_s16d16),
         .hint4v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint4v2_s16d16),
         .hint5v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint5v2_s16d16),
         .hint6v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint6v2_s16d16),
@@ -447,4 +455,12 @@ test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT6v2
 
 test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT6-E4-P4 (cached HINT4v2 table)" {
     try runCachedPlePackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT5-E3-P4 (cached HINT4v2 table)" {
+    try runCachedPlePackWithTrunk(.hint5v2_s16d16, .hint3v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT4-E2-P4 (cached HINT4v2 table)" {
+    try runCachedPlePackWithTrunk(.hint4v2_s16d16, .hint2v2_s4d8, 1);
 }

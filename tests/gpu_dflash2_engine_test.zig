@@ -271,7 +271,7 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
     if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    const name = if (trunk_kind == .hint8) @tagName(kind) else "HINT6-E4-P4";
+    const name = if (trunk_kind == .hint8) @tagName(kind) else if (trunk_kind == .hint4v2_s16d16) "HINT4-E2-P4" else if (trunk_kind == .hint5v2_s16d16) "HINT5-E3-P4" else "HINT6-E4-P4";
     // Trees as large as allowed: the selector otherwise stops early, because no draft of a random model looks good.
     const min_w = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
     _ = setenv(min_w, "8", 1);
@@ -295,9 +295,15 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
         .trunk_kind = trunk_kind,
         .quant_section = if (trunk_kind == .hint6v2_s16d16)
             layout.HINT6_E4_P4_SECTION
+        else if (trunk_kind == .hint5v2_s16d16)
+            layout.HINT5_E3_P4_SECTION
+        else if (trunk_kind == .hint4v2_s16d16)
+            layout.HINT4_E2_P4_SECTION
         else switch (kind) {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
+            .hint2v2_s4d8 => layout.HINT4_E2_P4_SECTION,
+            .hint3v2_s16d16 => layout.HINT5_E3_P4_SECTION,
             .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION,
             .hint5v2_s16d16 => layout.HINT5V2_S16D16_SECTION,
             .hint6v2_s16d16 => layout.HINT6V2_S16D16_SECTION,
@@ -305,8 +311,10 @@ fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void
         .norms = .folded,
         .ple_rows = 1,
     };
-    const is_v2_kind = kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16;
+    const is_v2_kind = kind == .hint2v2_s4d8 or kind == .hint3v2_s16d16 or kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16;
     const v2_served = switch (kind) {
+        .hint2v2_s4d8 => qwen4.model_weights.servesHintV2Experts(.hint2v2_s4d8),
+        .hint3v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint3v2_s16d16),
         .hint4v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint4v2_s16d16),
         .hint5v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint5v2_s16d16),
         .hint6v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint6v2_s16d16),
@@ -520,6 +528,7 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
     try runPackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16);
 }
 
+<<<<<<< HEAD
 test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-bit" {
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -690,4 +699,12 @@ test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-
     }
     try std.testing.expect(nonzero > 1000);
     std.debug.print("[hintv2 lm_head] decode_batch M=13 and M=64 (N=248320, K=2048, trunk_i8=null) 0-ULP bit-identical to M=1 ({d} nonzero logits)\n", .{nonzero});
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT5-E3-P4" {
+    try runPackWithTrunk(.hint5v2_s16d16, .hint3v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT4-E2-P4" {
+    try runPackWithTrunk(.hint4v2_s16d16, .hint2v2_s4d8);
 }

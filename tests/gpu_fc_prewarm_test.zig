@@ -594,24 +594,41 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         });
     }
 
-    // 2c. Packed-trunk HINT6-E4-P4 synthetic Qwen4-35B-A3B layout (HINT6v2 trunk + HINT4v2 experts)
-    if (linear_dispatch.hintTrunkFormat(config.Hint8ExpertFormat.hint6v2_s16d16)) |tfmt| {
+    // 2c. Packed-trunk synthetic Qwen4-35B-A3B layouts (HINT6-E4-P4, HINT5-E3-P4, HINT4-E2-P4 when served)
+    for ([_]struct {
+        label: []const u8,
+        trunk_ef: config.Hint8ExpertFormat,
+        expert_ef: config.Hint8ExpertFormat,
+        hc_quant: turbonax_hc.HcQuant,
+    }{
+        .{ .label = "HINT6-E4-P4", .trunk_ef = .hint6v2_s16d16, .expert_ef = .hint4v2_s16d16, .hc_quant = .hint6v2 },
+        .{ .label = "HINT5-E3-P4", .trunk_ef = .hint5v2_s16d16, .expert_ef = .hint3v2_s16d16, .hc_quant = .hint5v2 },
+        .{ .label = "HINT4-E2-P4", .trunk_ef = .hint4v2_s16d16, .expert_ef = .hint2v2_s4d8, .hc_quant = .hint4v2 },
+    }) |ptc| {
+        const tfmt = linear_dispatch.hintTrunkFormat(ptc.trunk_ef) orelse continue;
+        const efmt = forward_dataflow.hintPromptFormatFor(ptc.expert_ef) orelse continue;
+        if (!efmt.facts().served_expert_decode or !efmt.facts().served_expert_prompt) continue;
+        const upack = forward_dataflow.moeUnifiedPackFor(efmt);
+        if (!forward_dataflow.isServedMoeSharedPair(upack, tfmt)) continue;
+        const tbits: i32 = @intCast(tfmt.facts().bits);
+        const ebits: i32 = @intCast(efmt.facts().bits);
+        const em_b: i32 = @intCast(efmt.facts().m_bytes_per_256);
         const hv2Lin = struct {
-            fn make(n: i32, k: i32) model_weights.LinearTensor {
+            fn make(fmt: config.Hint8ExpertFormat, bits: i32, n: i32, k: i32) model_weights.LinearTensor {
                 return .{ .hint_v2 = .{
-                    .format = .hint6v2_s16d16,
-                    .w_q = dummyTensor(&.{ n, @divExact(k * 6, 8) }, .uint8),
+                    .format = fmt,
+                    .w_q = dummyTensor(&.{ n, @divExact(k * bits, 8) }, .uint8),
                     .w_m = dummyTensor(&.{ n, @divExact(k, 16) }, .uint8),
                     .w_s = dummyTensor(&.{ @divExact(k, 256), n }, .float32),
                 } };
             }
         }.make;
         const hv2Hc = struct {
-            fn make() model_weights.HcTensorBlock {
+            fn make(fmt: config.Hint8ExpertFormat, bits: i32) model_weights.HcTensorBlock {
                 return .{
                     .hc_norm = dummyTensor(&.{2048}, .bfloat16),
-                    .down = hv2Lin(256, 8192),
-                    .up = hv2Lin(8192, 256),
+                    .down = hv2Lin(fmt, bits, 256, 8192),
+                    .up = hv2Lin(fmt, bits, 8192, 256),
                 };
             }
         }.make;
@@ -619,16 +636,16 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         defer pcache.deinit();
         var layers = [_]model_weights.LayerTensors{
             .{
-                .hc_attn = hv2Hc(),
-                .hc_mlp = hv2Hc(),
+                .hc_attn = hv2Hc(ptc.trunk_ef, tbits),
+                .hc_mlp = hv2Hc(ptc.trunk_ef, tbits),
                 .attn = .{ .linear = .{
-                    .in_proj_qkv = hv2Lin(8192, 2048),
-                    .in_proj_z = hv2Lin(4096, 2048),
+                    .in_proj_qkv = hv2Lin(ptc.trunk_ef, tbits, 8192, 2048),
+                    .in_proj_z = hv2Lin(ptc.trunk_ef, tbits, 4096, 2048),
                     .in_proj_a = bf16Lin(32, 2048),
                     .in_proj_b = bf16Lin(32, 2048),
-                    .in_proj_qkvz = hv2Lin(12288, 2048),
+                    .in_proj_qkvz = hv2Lin(ptc.trunk_ef, tbits, 12288, 2048),
                     .in_proj_ab_t = .{ .raw = dummyTensor(&.{ 2048, 64 }, .bfloat16) },
-                    .out_proj = hv2Lin(2048, 4096),
+                    .out_proj = hv2Lin(ptc.trunk_ef, tbits, 2048, 4096),
                     .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
                     .a_log = dummyTensor(&.{32}, .float32),
                     .a_log_bf16 = dummyTensor(&.{32}, .bfloat16),
@@ -638,26 +655,26 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 .moe = .{
                     .router = bf16Lin(256, 2048),
                     .experts = .{ .hint_v2 = .{
-                        .format = .hint4v2_s16d16,
-                        .gu_w = dummyTensor(&.{ 256, 1024, 1024 }, .uint8),
-                        .gu_m = dummyTensor(&.{ 256, 1024, 128 }, .uint8),
+                        .format = ptc.expert_ef,
+                        .gu_w = dummyTensor(&.{ 256, 1024, @divExact(2048 * ebits, 8) }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 8 * em_b }, .uint8),
                         .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
                         .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
-                        .dn_w = dummyTensor(&.{ 256, 2048, 256 }, .uint8),
-                        .dn_m = dummyTensor(&.{ 256, 2048, 32 }, .uint8),
+                        .dn_w = dummyTensor(&.{ 256, 2048, @divExact(512 * ebits, 8) }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 2 * em_b }, .uint8),
                         .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
                         .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
                     } },
-                    .shared_gate = hv2Lin(512, 2048),
-                    .shared_up = hv2Lin(512, 2048),
-                    .shared_gate_up = hv2Lin(1024, 2048),
-                    .shared_down = hv2Lin(2048, 512),
+                    .shared_gate = hv2Lin(ptc.trunk_ef, tbits, 512, 2048),
+                    .shared_up = hv2Lin(ptc.trunk_ef, tbits, 512, 2048),
+                    .shared_gate_up = hv2Lin(ptc.trunk_ef, tbits, 1024, 2048),
+                    .shared_down = hv2Lin(ptc.trunk_ef, tbits, 2048, 512),
                     .shared_expert_gate = bf16Lin(1, 2048),
                 },
                 .ple = .{
-                    .key_proj = hv2Lin(8192, 2048),
-                    .value_proj = hv2Lin(2048, 2048),
-                    .joined_kv = hv2Lin(10240, 2048),
+                    .key_proj = hv2Lin(ptc.trunk_ef, tbits, 8192, 2048),
+                    .value_proj = hv2Lin(ptc.trunk_ef, tbits, 2048, 2048),
+                    .joined_kv = hv2Lin(ptc.trunk_ef, tbits, 10240, 2048),
                     .norm_key = dummyTensor(&.{128}, .bfloat16),
                     .norm_query = dummyTensor(&.{128}, .bfloat16),
                     .norm_conv = dummyTensor(&.{128}, .bfloat16),
@@ -665,47 +682,47 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 },
             },
             .{
-                .hc_attn = hv2Hc(),
-                .hc_mlp = hv2Hc(),
+                .hc_attn = hv2Hc(ptc.trunk_ef, tbits),
+                .hc_mlp = hv2Hc(ptc.trunk_ef, tbits),
                 .attn = .{ .full = .{
-                    .q_proj = hv2Lin(8192, 2048),
-                    .k_proj = hv2Lin(512, 2048),
-                    .v_proj = hv2Lin(512, 2048),
-                    .o_proj = hv2Lin(2048, 4096),
+                    .q_proj = hv2Lin(ptc.trunk_ef, tbits, 8192, 2048),
+                    .k_proj = hv2Lin(ptc.trunk_ef, tbits, 512, 2048),
+                    .v_proj = hv2Lin(ptc.trunk_ef, tbits, 512, 2048),
+                    .o_proj = hv2Lin(ptc.trunk_ef, tbits, 2048, 4096),
                     .q_norm = dummyTensor(&.{256}, .bfloat16),
                     .k_norm = dummyTensor(&.{256}, .bfloat16),
-                    .idx_qk = hv2Lin(640, 2048),
+                    .idx_qk = hv2Lin(ptc.trunk_ef, tbits, 640, 2048),
                     .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
                     .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
-                    .joined_qkvi = hv2Lin(9856, 2048),
+                    .joined_qkvi = hv2Lin(ptc.trunk_ef, tbits, 9856, 2048),
                 } },
                 .moe = .{
                     .router = bf16Lin(256, 2048),
                     .experts = .{ .hint_v2 = .{
-                        .format = .hint4v2_s16d16,
-                        .gu_w = dummyTensor(&.{ 256, 1024, 1024 }, .uint8),
-                        .gu_m = dummyTensor(&.{ 256, 1024, 128 }, .uint8),
+                        .format = ptc.expert_ef,
+                        .gu_w = dummyTensor(&.{ 256, 1024, @divExact(2048 * ebits, 8) }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 8 * em_b }, .uint8),
                         .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
                         .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
-                        .dn_w = dummyTensor(&.{ 256, 2048, 256 }, .uint8),
-                        .dn_m = dummyTensor(&.{ 256, 2048, 32 }, .uint8),
+                        .dn_w = dummyTensor(&.{ 256, 2048, @divExact(512 * ebits, 8) }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 2 * em_b }, .uint8),
                         .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
                         .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
                     } },
-                    .shared_gate = hv2Lin(512, 2048),
-                    .shared_up = hv2Lin(512, 2048),
-                    .shared_gate_up = hv2Lin(1024, 2048),
-                    .shared_down = hv2Lin(2048, 512),
+                    .shared_gate = hv2Lin(ptc.trunk_ef, tbits, 512, 2048),
+                    .shared_up = hv2Lin(ptc.trunk_ef, tbits, 512, 2048),
+                    .shared_gate_up = hv2Lin(ptc.trunk_ef, tbits, 1024, 2048),
+                    .shared_down = hv2Lin(ptc.trunk_ef, tbits, 2048, 512),
                     .shared_expert_gate = bf16Lin(1, 2048),
                 },
                 .ple = null,
             },
         };
         var w: model_weights.LoadedQwen4Weights = undefined;
-        w.final_mixer = hv2Hc();
+        w.final_mixer = hv2Hc(ptc.trunk_ef, tbits);
         w.layers = &layers;
         w.mtp = null;
-        w.lm_head = hv2Lin(248320, 2048);
+        w.lm_head = hv2Lin(ptc.trunk_ef, tbits, 248320, 2048);
         w.lm_head_q2 = .{
             .wq_q2 = dummyTensor(&.{ 248320, 128 }, .uint32),
             .ws_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
@@ -718,18 +735,18 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         const rt0 = runtimeCompileCount(ctx.dev);
         const miss0 = catalog.precompiled_catalog.missCount();
         const t0 = gpu_step.monotonicNowNs();
-        const n_h6e4 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
+        const n_pt = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
         const miss1 = catalog.precompiled_catalog.missCount();
-        const count_after_h6e4 = pcache.count();
+        const count_after_pt = pcache.count();
 
-        var moe_spec_h6e4 = moe_spec;
-        moe_spec_h6e4.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16);
-        moe_spec_h6e4.shared_format = tfmt;
-        const h6e4_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4v2_s16d16, moe_spec_h6e4);
-        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16)), h6e4_moe_warmed);
-        try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, .hint4v2_s16d16);
+        var moe_spec_pt = moe_spec;
+        moe_spec_pt.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(upack);
+        moe_spec_pt.shared_format = tfmt;
+        const pt_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, upack, moe_spec_pt);
+        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)), pt_moe_warmed);
+        try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, efmt);
         try turbonax_nax_int8.prewarmHintTrunkUnpack(ctx.dev, &pcache, tfmt);
         _ = try turbonax_nax_int8.prewarmHintGemvFc(ctx.dev, &pcache, tfmt, 1, 12288, 2048, .bfloat16);
         _ = try turbonax_nax_int8.prewarmHintGemvFc(ctx.dev, &pcache, tfmt, 1, 248320, 2048, .bfloat16);
@@ -744,25 +761,25 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         while (m_hc <= 8) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
                 for ([_]bool{ false, true }) |ww| {
-                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .hint6v2, ww, wi, m_hc);
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, ptc.hc_quant, ww, wi, m_hc);
                 }
-                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint6v2, wi, m_hc);
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, ptc.hc_quant, wi, m_hc);
             }
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
-        try testing.expectEqual(count_after_h6e4, pcache.count());
+        try testing.expectEqual(count_after_pt, pcache.count());
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_h6e4: usize = v2_base + 1 +
-            @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16)) +
-            hintPromptPackCount(.hint4v2_s16d16) +
+        const expected_pt: usize = v2_base + 1 +
+            @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
+            hintPromptPackCount(efmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
-        try testing.expectEqual(expected_h6e4, n_h6e4);
+        try testing.expectEqual(expected_pt, n_pt);
         if (served_aot.enabled) {
             try testing.expectEqual(rt0, rt1);
             try testing.expectEqual(miss0, miss1);
         }
-        std.debug.print("[qwen4-208-warm] HINT6-E4-P4: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
-            n_h6e4, moe_spec_h6e4.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
+        std.debug.print("[qwen4-208-warm] {s}: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
+            ptc.label, n_pt, moe_spec_pt.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
         });
     }
 
