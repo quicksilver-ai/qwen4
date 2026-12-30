@@ -1313,7 +1313,7 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
     // Tests both:
     //   1) `encodeMoeRouterTopkGatePrefillI8` at M=64 and M=32 (all-256 tie + rank-8 4-way tie +
     //      softmax-underflow prob==0 tie matching stock MLX 0.33.0)
-    //   2) `encodeMoeRotRouterGate + encodeMoeRouterSoftmax` at M=12 (rank-8 4-way tie)
+    //   2) `encodeMoeRotRouterGateEk + encodeMoeRouterSoftmax` at M=12 (rank-8 4-way tie)
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
@@ -1431,10 +1431,10 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
         }
     }
 
-    // --- Part B: Decode BF16 Router (`encodeMoeRotRouterGate + encodeMoeRouterSoftmax`, M=12) ---
+    // --- Part B: Decode BF16 Router (`encodeMoeRotRouterGateEk + encodeMoeRouterSoftmax`, M=12) ---
     const x_dec = try arena.allocTensor(&.{ 12, 2048 }, .bfloat16);
     const x_rot = try arena.allocTensor(&.{ 12, 2048 }, .bfloat16);
-    const wr_dec = try arena.allocTensor(&.{ 2048, 256 }, .bfloat16);
+    const wr_by_hidden = try arena.allocTensor(&.{ 2048, 256 }, .bfloat16);
     const wsg_dec = try arena.allocTensor(&.{ 2048, 1 }, .bfloat16);
     const r_log = try arena.allocTensor(&.{ 12, 256 }, .bfloat16);
     const r_sg_dec = try arena.allocTensor(&.{12}, .bfloat16);
@@ -1443,17 +1443,18 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
     @memset(x_dec.hostSlice(u16).?, 0);
     for (0..12) |r| @memset(x_dec.hostSlice(u16).?[r * 2048 .. r * 2048 + 32], qs.f32ToBf16(1.0));
     @memset(wsg_dec.hostSlice(u16).?, qs.f32ToBf16(0.01));
-    @memset(wr_dec.hostSlice(u16).?, 0);
+    @memset(wr_by_hidden.hostSlice(u16).?, 0);
     for (0..32) |k| {
-        for ([_]usize{ 10, 20, 30, 40, 50, 60, 70 }) |e| wr_dec.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.5);
-        for ([_]usize{ 5, 100, 200, 250 }) |e| wr_dec.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.25);
+        for ([_]usize{ 10, 20, 30, 40, 50, 60, 70 }) |e| wr_by_hidden.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.5);
+        for ([_]usize{ 5, 100, 200, 250 }) |e| wr_by_hidden.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.25);
     }
+    const wr_dec = try storedRouter(&arena, 256, 2048, wr_by_hidden.hostSlice(u16).?);
     var cb_d = try ctx.beginCommandBuffer(false);
     defer cb_d.release();
     var enc_d = try cb_d.beginComputeConcurrent();
-    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc_d, .{
+    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(ctx.dev, &ctx.pipelines, &enc_d, .{
         .x_in = x_dec,
-        .w_r = wr_dec,
+        .w_r = wr_dec.bf16,
         .w_sg = wsg_dec,
         .x_rot = x_rot,
         .r_logits = r_log,

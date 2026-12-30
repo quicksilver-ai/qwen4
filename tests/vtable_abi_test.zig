@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Tests for C-ABI `QsModelVtable` contract (`vtable.zig`) and fail-closed
-//! weight/scale/bias/router/PLE layout validators (`routes/weights.zig`).
+//! weight/scale/bias/PLE layout validators (`routes/weights.zig`).
 
 const std = @import("std");
 const testing = std.testing;
@@ -161,21 +161,7 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
     ptr.free_slot.?(model, slot0, 0, 0);
 }
 
-test "routes/weights: native NT/col-major detection, full Q4/HINT8/HINT4L shape checks, F32 router, PLE wrap" {
-    // Native row-major & col-major views detected without copying
-    try testing.expectEqual(
-        weights.MatrixLayout.row_major,
-        try weights.classifyMatrixLayout(.{ .rows = 256, .cols = 2048, .stride_row = 2048, .stride_col = 1, .dtype = .bf16 }),
-    );
-    try testing.expectEqual(
-        weights.MatrixLayout.col_major_transposed,
-        try weights.classifyMatrixLayout(.{ .rows = 2048, .cols = 256, .stride_row = 1, .stride_col = 2048, .dtype = .bf16 }),
-    );
-    try testing.expectError(
-        error.NonContiguousLayout,
-        weights.classifyMatrixLayout(.{ .rows = 256, .cols = 2048, .stride_row = 4096, .stride_col = 2, .dtype = .bf16 }),
-    );
-
+test "routes/weights: full Q4/HINT8/HINT4L shape checks, PLE wrap" {
     // Q4-G64 full weight/scales/biases validation (cold-review item 10)
     try weights.validateAffineQ4G64(4096, 2048, .{ 4096, 256 }, .u32, .{ 4096, 32 }, .bf16, .{ 4096, 32 }, .bf16);
     try testing.expectError(
@@ -223,26 +209,6 @@ test "routes/weights: native NT/col-major detection, full Q4/HINT8/HINT4L shape 
     try weights.validateHint4lMoe(256, 1024, 2048, .{ 256, 1024, 1024 }, .u8, .{ 256, 8, 1024 }, .f32);
     // Real-checkpoint [E, N, K/256] HINT4L scale layout is also accepted and transposed on load.
     try weights.validateHint4lMoe(256, 1024, 2048, .{ 256, 1024, 1024 }, .u8, .{ 256, 1024, 8 }, .f32);
-
-    // Strict F32 router logits (cold-review item 7 + coordinator rule)
-    try testing.expectEqual(
-        weights.MatrixLayout.col_major_transposed,
-        try weights.validateRouterF32(
-            256,
-            2048,
-            .{ .rows = 2048, .cols = 256, .stride_row = 1, .stride_col = 2048, .dtype = .bf16 },
-            .f32,
-        ),
-    );
-    try testing.expectError(
-        error.RouterLogitsMustBeF32,
-        weights.validateRouterF32(
-            256,
-            2048,
-            .{ .rows = 256, .cols = 2048, .stride_row = 2048, .stride_col = 1, .dtype = .bf16 },
-            .bf16,
-        ),
-    );
 
     // Resident PLE uint64 [pages, 512] zero-copy wrap (single-owner qs.Tensor.shape[0]: i32 page limit, #127)
     try testing.expectEqual(weights.MAX_PLE_WRAP_PAGES, qwen4.metal_weights.MAX_PLE_WRAP_PAGES);
