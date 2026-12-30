@@ -256,6 +256,18 @@ pub fn layerSupportsVerifyGdn(
         @mod(linearInDim(g.out_proj), 256) == 0;
 }
 
+/// One row of an INT8 attention input matrix rotates inside the matrix. For dispatch and for load-time prewarm.
+pub fn qkviRotatesInside(qkvi: model_weights.LinearTensor, rows: u32) bool {
+    return switch (qkvi) {
+        .hint8 => |h| rows == 1 and h.w_q.shape[0] == QKVI_ROWS and h.w_q.shape[1] == QKVI_COLS,
+        else => false,
+    };
+}
+
+/// q and its gate, k, v, and the index part.
+pub const QKVI_ROWS = 9856;
+pub const QKVI_COLS = 2048;
+
 /// The kernels of the GDN input for `rows` rows, for dispatch and for load-time prewarm. turbonax decides.
 pub fn gdnInRoute(g: *const model_weights.GdnTensorBlock, rows: u32) turbonax_gdn.GdnInRouteError!turbonax_gdn.GdnInRoute {
     const qkvz = g.in_proj_qkvz orelse return error.UnsupportedGdnInFormat;
@@ -9997,7 +10009,17 @@ fn encodeBlockFullAttn(
                 // 1 dispatch for Q/K norm+RoPE + direct persistent KV write + raw idx_k + idx_q norm+RoPE
                 // (eliminates `kvAppendPairBf16` + barrier)!
                 const qkvi_buf = sc.attn_qkvi.?;
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                if (qkviRotatesInside(f.joined_qkvi.?, m_u32)) {
+                    const qkvi = f.joined_qkvi.?.hint8;
+                    _ = try fc_dispatch.encodeGemvInlineRot(dev, pcache, enc, .{
+                        .x_in = mixed,
+                        .w_q = qkvi.w_q,
+                        .w_s = qkvi.w_s,
+                        .y_out = qkvi_buf,
+                    });
+                } else {
+                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                }
                 enc.memoryBarrierBuffers();
 
                 _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
@@ -13135,6 +13157,24 @@ test "forward_dataflow (#349): one row of an INT8 GDN matrix rotates inside the 
         for (outputs[i + 1 ..]) |other| try testing.expect(id != other);
     }
     try testing.expectEqual(PHASE_PERSISTENT, sp.plan.slots[sp.mixed].phase);
+}
+
+test "forward_dataflow (#349): only one row of an INT8 attention input matrix rotates inside the matrix" {
+    const testing = std.testing;
+    const lin = struct {
+        fn t(dims: []const i32, dtype: qs.DType) qs.Tensor {
+            return qs.Tensor.initContiguous(null, 0, null, dims, dtype) catch unreachable;
+        }
+    };
+    const int8: model_weights.LinearTensor = .{ .hint8 = .{ .w_q = lin.t(&.{ 9856, 2048 }, .int8), .w_s = lin.t(&.{ 8, 9856 }, .float32) } };
+    for (1..17) |rows| try testing.expectEqual(rows == 1, qkviRotatesInside(int8, @intCast(rows)));
+    try testing.expect(!qkviRotatesInside(.{ .hint8 = .{ .w_q = lin.t(&.{ 8192, 2048 }, .int8), .w_s = lin.t(&.{ 8, 8192 }, .float32) } }, 1));
+    try testing.expect(!qkviRotatesInside(.{ .hint_v2 = .{
+        .format = .hint4v2_s16d16,
+        .w_q = lin.t(&.{ 9856, 1024 }, .uint8),
+        .w_m = lin.t(&.{ 9856, 128 }, .uint8),
+        .w_s = lin.t(&.{ 8, 9856 }, .float32),
+    } }, 1));
 }
 
 test "forward_dataflow (#349): one row reads the router as stored, more rows and prefill_router=int8 read the transposed one" {

@@ -251,6 +251,7 @@ test "row invariance: dense HINT8 projection" {
 
     // [N, K]: GDN in_proj_qkvz, attention joined_qkvi, and the two output projections (one shape).
     const shapes = [_][2]i32{ .{ 12288, 2048 }, .{ 9856, 2048 }, .{ 2048, 4096 } };
+    var rotated_inside: usize = 0;
     var failed = false;
     for (shapes) |sh| {
         const n: usize = @intCast(sh[0]);
@@ -276,6 +277,22 @@ test "row invariance: dense HINT8 projection" {
 
         const alone = try arena.allocTensor(&.{ MAX_M, sh[0] }, .bfloat16);
         for (0..MAX_M) |i| try run(&ctx, &arena, try rowsView(x, i, 1, k), w, try rowsView(alone, i, 1, n));
+        if (qwen4.routes.forward_dataflow.qkviRotatesInside(w, 1)) {
+            const inside = try arena.allocTensor(&.{ MAX_M, sh[0] }, .bfloat16);
+            var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+            errdefer s.abort();
+            for (0..MAX_M) |i| {
+                _ = try qwen4.fc_dispatch.encodeGemvInlineRot(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &s.enc, .{
+                    .x_in = try rowsView(x, i, 1, k),
+                    .w_q = w_q,
+                    .w_s = w_s,
+                    .y_out = try rowsView(inside, i, 1, n),
+                });
+            }
+            _ = try s.commitAndWait();
+            try std.testing.expectEqualSlices(u16, alone.hostSlice(u16).?, inside.hostSlice(u16).?);
+            rotated_inside += 1;
+        }
         var name_buf: [64]u8 = undefined;
         var d: Diff = .{ .family = try std.fmt.bufPrint(&name_buf, "HINT8 projection {d}x{d}", .{ n, k }) };
         for (2..MAX_M + 1) |m| {
@@ -289,6 +306,7 @@ test "row invariance: dense HINT8 projection" {
         };
     }
     try std.testing.expect(!failed);
+    try std.testing.expectEqual(1, rotated_inside);
 }
 
 test "row invariance: dense attention, one row with .mlx against a linear verify step with .fast_lossless" {
