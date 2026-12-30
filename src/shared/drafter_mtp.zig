@@ -242,10 +242,7 @@ fn encodeQsaAppendRawKeysWithScratch(
         return;
     }
 
-    if (qsa_hd == 128 and
-        (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128) and
-        ratio >= 1 and ratio <= 64 and
-        t_len < ratio and
+    if (t_len < ratio and
         n_new > 0 and
         n_new == n_new_clamped and
         raw_tail.shape[0] >= @as(i32, @intCast(ratio)))
@@ -532,10 +529,9 @@ fn allocHcScratch(
     const n_blks_lr = @max(@divTrunc(lr, 256), 1);
     const ones_lr: ?qs.Tensor = if (ones_lr_host) |ol| try viewAs(ol, &.{ m, lr }, .bfloat16) else null;
     const two_s: ?qs.Tensor = two_s_host;
-    const is_served_hc = (hc == 4 and h == 2048 and lr == 256);
     const m_u32: u32 = @intCast(m);
-    const use_dec_fused = is_served_hc and m_u32 <= forward_dataflow.HC_DEC_MAX_M;
-    const use_pf_fused = is_served_hc and m_u32 > forward_dataflow.HC_DEC_MAX_M;
+    const use_dec_fused = m_u32 <= forward_dataflow.HC_DEC_MAX_M;
+    const use_pf_fused = !use_dec_fused;
     const dec_m: i32 = @intCast(@min(m_u32, turbonax_hc.graphs.SUPPORTED_L2_MAX_BM));
     return .{
         .n4_unit = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
@@ -564,7 +560,7 @@ fn allocHcScratch(
         },
         .down_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 256 }, .float32) else null,
         .inj_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 4 }, .float32) else null,
-        .affine_parts_f32 = if (is_oq4e and is_served_hc and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M)
+        .affine_parts_f32 = if (is_oq4e and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M)
             try scratch.allocTensor(&.{ m, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32)
         else
             null,
@@ -1583,15 +1579,9 @@ pub fn encodeMtpDraftChain(
     const kv_cap_v: u32 = @intCast(mtp_st.v_cache.shape[2]);
     const kv_cap: u32 = @min(kv_cap_k, kv_cap_v);
     const f = mtp_w.self_attn;
-    const can_joined_prep = f.joined_qkvi != null and
-        hq == 16 and hkv == 2 and hd == 256 and rotary_dim == 64 and qsa_nh == 4 and qsa_hd == 128;
+    const can_joined_prep = f.joined_qkvi != null;
     const can_oq4e_fused_attn = active_route == .oq4e and
         !can_joined_prep and
-        hq == turbonax_qsa.oq4e_attn_decode.HQ and
-        hkv == turbonax_qsa.oq4e_attn_decode.KH and
-        hd == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
-        rotary_dim == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
-        h_u32 >= 256 and (h_u32 % 256) == 0 and
         f.q_norm_f32 != null and f.k_norm_f32 != null and
         weights.attn_rope_inv_freq_f32 != null and
         model_weights.isAffineQ8G64(f.q_proj) and
@@ -1654,8 +1644,7 @@ pub fn encodeMtpDraftChain(
         const use_oq4e_q2_lm = (active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null);
         const use_q2_lm = use_hint8_q2_lm or use_oq4e_q2_lm;
         const oq4e_q6_direct_f32 = active_route == .oq4e and
-            model_weights.isAffineQ6G64(weights.lm_head) and
-            h_u32 >= 256 and @mod(h_u32, 256) == 0;
+            model_weights.isAffineQ6G64(weights.lm_head);
         const lm_direct_f32 = oq4e_q6_direct_f32 or (weights.lm_head == .hint8 and
             turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32));
 
@@ -1902,7 +1891,6 @@ pub fn encodeMtpDraftChain(
                 const qsa_q_norm = uj.qsa_q_norm;
 
                 const use_oq4e_g4 = active_route == .oq4e and
-                    h_u32 >= 256 and (h_u32 % 256) == 0 and
                     model_weights.isAffineQ8G64(f.q_proj) and
                     model_weights.isAffineQ8G64(f.k_proj) and
                     model_weights.isAffineQ8G64(f.v_proj) and
@@ -2423,18 +2411,8 @@ pub fn canUseSparseLazyMtpPreDraft(
     if (active_route != .oq4e) return false;
     const mtp_w = weights.mtp orelse return false;
     if (!canUseSparseMtpDraftConfig(cfg, active_route)) return false;
-    const hq = cfg.num_attention_heads;
-    const hkv = cfg.num_key_value_heads;
-    const hd = cfg.head_dim;
-    const rotary_dim = cfg.rotaryDims();
-    const h_u32 = cfg.hidden_size;
     const f = mtp_w.self_attn;
     const can_oq4e_fused_attn = f.joined_qkvi == null and
-        hq == turbonax_qsa.oq4e_attn_decode.HQ and
-        hkv == turbonax_qsa.oq4e_attn_decode.KH and
-        hd == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
-        rotary_dim == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
-        h_u32 >= 256 and (h_u32 % 256) == 0 and
         f.q_norm_f32 != null and f.k_norm_f32 != null and
         weights.attn_rope_inv_freq_f32 != null and
         model_weights.isAffineQ8G64(f.q_proj) and
@@ -2588,7 +2566,6 @@ pub fn encodeMtpLazyPreDraftSparse(
     }
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
-    const h_u32: u32 = cfg.hidden_size;
     const kh: i32 = hc * h;
     const hd: u32 = cfg.head_dim;
     const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
@@ -2668,8 +2645,7 @@ pub fn encodeMtpLazyPreDraftSparse(
 
     const pos_dev = try viewAs(try lazy_bank.ctrl.advanceBytes(64 * 4), &.{1}, .int32);
     const use_oq4e_q2_lm = (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null);
-    const oq4e_q6_direct_f32 = model_weights.isAffineQ6G64(weights.lm_head) and
-        h_u32 >= 256 and @mod(h_u32, 256) == 0;
+    const oq4e_q6_direct_f32 = model_weights.isAffineQ6G64(weights.lm_head);
 
     // 4. Draft `d_next` steps strictly read-only on `mtp_st[0..p0)` + `lazy_bank.{nk,nv,kraw}[0..nk_len)`.
     const step_mark = scratch.save();

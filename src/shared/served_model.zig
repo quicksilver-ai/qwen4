@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const config = @import("../config.zig");
+const model_kernels = @import("qwen4_model").dispatch;
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
@@ -15,39 +16,70 @@ const turbonax_qsa = @import("turbonax_qsa");
 const qsa = turbonax_qsa.graphs;
 const qsa_step = turbonax_qsa.qsa_unified;
 const oq4e_attn = turbonax_qsa.oq4e_attn_decode;
+const attn_prompt = turbonax_qsa.attn_prefill_qkv_prep;
 const router = turbonax_nax_int8.moe_route_gate;
+const router_i8 = turbonax_nax_int8.prefill_router_i8;
+const coop = turbonax_nax_int8.moe_coop_b256;
+const hybrid = turbonax_nax_int8.hint4l_moe_hybrid;
+const shared_expert = turbonax_nax_int8.moe_dense_stage1;
+const hc = turbonax_hc.graphs;
+const hc_step = turbonax_hc.hc_unified;
+const ple = turbonax_hc.ple;
+const gdn = turbonax_gdn.graphs;
+const gdn_step = turbonax_gdn.gdn_unified;
+const gdn_prompt = turbonax_gdn.wy_prep;
 
-/// The value that all kernels in `values` were built for. Does not compile if they differ.
+/// The value that all kernels in `values` were built for. Does not compile if they differ. The steps do not check these
+/// sizes again, so every kernel that a step launches without a check of its own belongs in these lists.
 fn same(comptime values: []const u32) u32 {
     for (values) |v| if (v != values[0]) @compileError("the kernels were built for different model values");
     return values[0];
 }
 
-pub const HIDDEN = same(&.{ router.ROUTER_K_DIM, turbonax_hc.graphs.SUPPORTED_HIDDEN, turbonax_gdn.graphs.SUPPORTED_ROT_K });
-pub const HEADS = same(&.{ qsa_step.HQ, oq4e_attn.HQ });
-pub const KV_HEADS = same(&.{ qsa_step.HKV, oq4e_attn.KH });
-pub const HEAD_DIM = same(&.{ qsa_step.HEAD_DIM, oq4e_attn.HEAD_DIM, qsa.HEAD_DIM });
-pub const ROTARY_DIMS: u32 = oq4e_attn.ROTARY_DIM;
+pub const HIDDEN = same(&.{
+    router.ROUTER_K_DIM,
+    router_i8.K_DIM,
+    coop.K_DIM,
+    shared_expert.K_DIM,
+    hybrid.S1_K,
+    model_kernels.HINT8_DEC_K,
+    hc.SUPPORTED_HIDDEN,
+    hc_step.SUPPORTED_HIDDEN,
+    ple.SUPPORTED_HIDDEN,
+    gdn.SUPPORTED_ROT_K,
+});
+pub const HEADS = same(&.{ qsa_step.HQ, oq4e_attn.HQ, attn_prompt.HQ_SERVED });
+pub const KV_HEADS = same(&.{ qsa_step.HKV, oq4e_attn.KH, attn_prompt.HK_SERVED });
+pub const HEAD_DIM = same(&.{ qsa_step.HEAD_DIM, oq4e_attn.HEAD_DIM, qsa.HEAD_DIM, attn_prompt.HEAD_DIM, turbonax_qsa.attn_prefill_epilogue.HEAD_DIM });
+pub const ROTARY_DIMS = same(&.{ qsa_step.ROPE_DIM, oq4e_attn.ROTARY_DIM, attn_prompt.ROPE_DIMS });
 pub const INDEX_HEADS = same(&.{ qsa.IDX_HEADS, qsa_step.IDX_HEADS });
 pub const INDEX_HEAD_DIM = same(&.{ qsa.IDX_DIM, qsa_step.IDX_DIM, turbonax_qsa.bf16.QSA_IDX_DIM });
 pub const INDEX_RATIO: u32 = qsa.RATIO_SERVED;
 pub const INDEX_BUDGET: u32 = same(&.{ qsa.PREFILL_TOPK_CAP, turbonax_qsa.bf16.QSA_SELECT_K }) * INDEX_RATIO;
-pub const HC_COUNT: u32 = turbonax_hc.graphs.SUPPORTED_HC;
-pub const HC_LOWRANK: u32 = turbonax_hc.graphs.SUPPORTED_N_DOWN;
-pub const NORM_EPS: f32 = @bitCast(same(&.{ turbonax_gdn.graphs.SUPPORTED_EPS_BITS, turbonax_hc.graphs.SUPPORTED_EPS_BITS }));
-pub const PLE_CONV_WIDTH: u32 = turbonax_hc.ple.K_SIZE;
-pub const PLE_NGRAM_SIZE: u32 = turbonax_hc.ple.DILATION;
+pub const HC_COUNT = same(&.{ hc.SUPPORTED_HC, hc_step.SUPPORTED_HC, ple.SUPPORTED_HC });
+pub const HC_LOWRANK = same(&.{ hc.SUPPORTED_N_DOWN, hc_step.SUPPORTED_N_DOWN });
+pub const NORM_EPS: f32 = @bitCast(same(&.{ gdn.SUPPORTED_EPS_BITS, hc.SUPPORTED_EPS_BITS }));
+pub const PLE_CONV_WIDTH: u32 = ple.K_SIZE;
+pub const PLE_NGRAM_SIZE: u32 = ple.DILATION;
 pub const MAX_EXPERTS: u32 = router.ROUTER_E_DIM;
-pub const EXPERTS_PER_TOKEN = same(&.{ router.SUPPORTED_TOPK, turbonax_nax_bf16.moe_decode.SUPPORTED_TOPK });
-pub const EXPERT_INNER = same(&.{ turbonax_nax_int8.moe_coop_b256.INTER_DIM, turbonax_nax_int8.moe_dense_stage1.INTER_DIM });
+pub const EXPERTS_PER_TOKEN = same(&.{
+    router.SUPPORTED_TOPK,
+    router_i8.TOPK,
+    coop.TOPK,
+    hybrid.S1_TOPK,
+    turbonax_nax_int8.moe_unified.TOPK,
+    turbonax_nax_bf16.moe_decode.SUPPORTED_TOPK,
+    model_kernels.HINT8_DEC_TOPK,
+});
+pub const EXPERT_INNER = same(&.{ coop.INTER_DIM, shared_expert.INTER_DIM, hybrid.S2_K, model_kernels.HINT8_DEC_INTER });
 /// Only the first one is read.
 pub const MAX_MTP_LAYERS: u32 = 1;
 
 // Recurrent layers. `config.json` does not give these sizes to the engine; the tensors do.
-pub const GDN_KEY_HEADS: u32 = turbonax_gdn.graphs.SUPPORTED_HK;
-pub const GDN_VALUE_HEADS: u32 = turbonax_gdn.graphs.SUPPORTED_HV;
-pub const GDN_HEAD_DIM = same(&.{ turbonax_gdn.graphs.SUPPORTED_DK, turbonax_gdn.graphs.SUPPORTED_DV });
-pub const GDN_CONV_TAPS: u32 = turbonax_gdn.graphs.SUPPORTED_CONV_TAPS;
+pub const GDN_KEY_HEADS = same(&.{ gdn.SUPPORTED_HK, gdn_step.SUPPORTED_HK, gdn_prompt.SUPPORTED_HK });
+pub const GDN_VALUE_HEADS = same(&.{ gdn.SUPPORTED_HV, gdn_step.SUPPORTED_HV, gdn_prompt.SUPPORTED_HV });
+pub const GDN_HEAD_DIM = same(&.{ gdn.SUPPORTED_DK, gdn.SUPPORTED_DV, gdn_step.SUPPORTED_DK, gdn_prompt.SUPPORTED_DK });
+pub const GDN_CONV_TAPS: u32 = gdn.SUPPORTED_CONV_TAPS;
 pub const GDN_GATE_DIM: u32 = GDN_VALUE_HEADS * GDN_HEAD_DIM;
 pub const GDN_QKV_DIM: u32 = (2 * GDN_KEY_HEADS + GDN_VALUE_HEADS) * GDN_HEAD_DIM;
 
