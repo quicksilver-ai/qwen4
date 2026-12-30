@@ -37,7 +37,8 @@ const PACKAGE_TEMPLATE = @embedFile("chat_template.jinja");
 /// The text of every template that qsrv can take for this model folder, one after the other. The default one is
 /// `chat_template.jinja`, else `chat_template` of `tokenizer_config.json`, else `PACKAGE_TEMPLATE`. The named ones
 /// (such as `tool_use`, for requests with tools) are in `additional_chat_templates` and in the list form of
-/// `chat_template`. A template that the user names with `--chat-template` is not known here.
+/// `chat_template`. Not known here: a template that the user names with `--chat-template`, and the one in the metadata
+/// of a GGUF file.
 fn templateTexts(arena: Allocator, pack: ?*const pack_fs.ModelPack, model_dir: []const u8, tokenizer_config: std.json.ObjectMap) SuppressMaskError![]const u8 {
     var texts: std.ArrayListUnmanaged([]const u8) = .empty;
     var has_default = false;
