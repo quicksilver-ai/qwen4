@@ -1809,8 +1809,8 @@ pub const PrefillState = struct {
         }
 
         // Upload tiny tok_dev and steps_dev (PLE rows are read directly from page-locked `ple_emb_buf`!)
-        try self.buf.copyFromHost(exec.stream, self.o.tok_dev, std.mem.sliceAsBytes(self.tok_host[0..T]));
-        try self.buf.copyFromHost(exec.stream, self.o.steps_dev, std.mem.sliceAsBytes(self.steps_host[0 .. T * 4]));
+        try exec.copyFromHostChecked(self.buf, self.o.tok_dev, std.mem.sliceAsBytes(self.tok_host[0..T]));
+        try exec.copyFromHostChecked(self.buf, self.o.steps_dev, std.mem.sliceAsBytes(self.steps_host[0 .. T * 4]));
 
         const emb_table = try cuda.bufferDeviceAddress(exec.emb_buf);
         const emb_hot = try cuda.bufferDeviceAddress(exec.emb_hot_buf);
@@ -2118,7 +2118,7 @@ pub const PrefillState = struct {
                 // prefix-sum bounds so `preparePrefillLayer` skips every expert with 0 routed tokens!
                 const use_sparse = (T <= 256);
                 if (use_sparse) {
-                    try self.buf.copyToHost(exec.stream, vs.prefillCountsHostBytes(), @intCast(tb.off - self.base));
+                    try exec.copyToHostChecked(self.buf, vs.prefillCountsHostBytes(), @intCast(tb.off - self.base));
                 }
 
                 prefill_blobs_addr = try vs.preparePrefillLayer(l, exec.stream, l > 0 or prev_fallback_streamed, use_sparse);

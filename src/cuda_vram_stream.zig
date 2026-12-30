@@ -21,6 +21,7 @@
 //!   rollback on failed fills, and fenced rotating patch quadrants).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const qst = @import("quickstream");
@@ -282,9 +283,9 @@ pub const CudaVramStreamer = struct {
     /// Latched true if a residency-table sync or rollback (`abortPromote` / `endPrefillSession`)
     /// fails so subsequent steps fail closed with `error.StreamCorrupted` (#362 B4).
     unusable: bool = false,
-    /// Test-only fault-injection hook: fail the next `endPrefillSession` residency sync so tests can
-    /// verify the decode path fails closed when `d_res` may be stale (#362 blocking #1).
-    fail_next_residency_sync: bool = false,
+    /// Test-only fault-injection hook (compiled out of served builds): fail the next
+    /// `endPrefillSession` residency sync so tests verify the decode path fails closed (#362).
+    fail_next_residency_sync: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     // Optional fallback 4x16 MiB contiguous super-chunk ring (allocated ONLY if tail isn't registered).
     prefill_stage_buf: ?qs.Buffer = null,
@@ -743,9 +744,11 @@ pub const CudaVramStreamer = struct {
         self.prefill_sticky_groups = 0;
         self.pool.unpinAll();
         try self.pool.setStickyPrefix(0);
-        if (self.fail_next_residency_sync) {
-            self.fail_next_residency_sync = false;
-            return error.CommandBufferExecutionFailed;
+        if (comptime builtin.is_test) {
+            if (self.fail_next_residency_sync) {
+                self.fail_next_residency_sync = false;
+                return error.CommandBufferExecutionFailed;
+            }
         }
         if (self.prefill_buf_dirty) {
             const d_res_addr = try cuda.bufferDeviceAddress(d_res_buf);

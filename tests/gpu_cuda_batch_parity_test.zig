@@ -571,11 +571,14 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
             .options_json = vt.Str.of("{\"route\":\"cuda\"}"),
             .host = &host,
         };
+        var planned_load_bytes: u64 = 0;
+        try std.testing.expect(vt.vtable.load_bytes.?(&oa, &planned_load_bytes).isOk());
         var info: vt.QsModelInfo = .{};
         var verdict: vt.Verdict = .{};
         const mh = vt.vtable.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
         defer vt.vtable.close.?(mh);
         try std.testing.expect(verdict.isOk());
+        try std.testing.expectEqual(planned_load_bytes, vt.allocatedLoadBytesForTest(mh).?);
         // F1 regression check: scrub caller stack after `open()` and assert `MtpDrafter.exec`
         // points to `CudaGpu`'s permanent heap-allocated `CudaExecutor`, never a dead stack frame.
         scrubCallerStack();
@@ -722,11 +725,14 @@ test "gpu-cuda-batch-parity (#352 B4): B=2..16 MTP & plain parity, reset/cancel/
             .options_json = vt.Str.of("{\"route\":\"cuda\",\"prefill_chunk\":4096}"),
             .host = &host,
         };
+        var planned_load_bytes: u64 = 0;
+        try std.testing.expect(vt.vtable.load_bytes.?(&oa, &planned_load_bytes).isOk());
         var info: vt.QsModelInfo = .{};
         var verdict: vt.Verdict = .{};
         const mh = vt.vtable.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
         defer vt.vtable.close.?(mh);
         try std.testing.expect(verdict.isOk());
+        try std.testing.expectEqual(planned_load_bytes, vt.allocatedLoadBytesForTest(mh).?);
 
         const st0 = vt.cudaStreamingStatsForTest(mh);
         try std.testing.expect(st0.active);

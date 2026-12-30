@@ -1078,7 +1078,7 @@ pub const MtpDrafter = struct {
                 try qwen4_cuda.dispatch.encodeCopyF4(&enc, buf_handle.raw, buf_handle.len, d.exec.kernels.kgdag.copy_f4, src_base + 2 * d.kv_code_bytes, dst_base + 2 * d.kv_code_bytes, @intCast(scale_bytes / 16));
                 try qwen4_cuda.dispatch.encodeCopyF4(&enc, buf_handle.raw, buf_handle.len, d.exec.kernels.kgdag.copy_f4, src_base + 2 * d.kv_code_bytes + d.kv_scale_bytes, dst_base + 2 * d.kv_code_bytes + d.kv_scale_bytes, @intCast(scale_bytes / 16));
                 enc.end();
-                try cmd.commitAsync();
+                try d.exec.commitAsyncChecked(&cmd);
             }
         }.run;
 
@@ -1121,7 +1121,7 @@ pub const MtpDrafter = struct {
         var enc = try cmd.beginCompute();
         try qwen4_cuda.dispatch.encodeCopyF4(&enc, pr_buf.raw, pr_buf.len, self.exec.kernels.kgdag.copy_f4, r_src_addr, dst_addr, copy_f4);
         enc.end();
-        try cmd.commitAsync();
+        try self.exec.commitAsyncChecked(&cmd);
         for (tokens, 0..) |tok, i| self.slot_pend_toks[slot][i] = tok;
         self.slot_pend_t[slot] = tokens.len;
         self.slot_pend_pos0[slot] = pos0;
@@ -1159,7 +1159,7 @@ pub const MtpDrafter = struct {
             var enc = try cmd.beginCompute();
             try qwen4_cuda.dispatch.encodeCopyF4(&enc, pr_buf.raw, pr_buf.len, self.exec.kernels.kgdag.copy_f4, src_addr, dst_addr, copy_f4);
             enc.end();
-            try cmd.commitAsync();
+            try self.exec.commitAsyncChecked(&cmd);
         }
         const lim: usize = @min(max_steps, @min(out_drafts.len, out_probs.len));
         const n = try self.draft(
@@ -1978,7 +1978,7 @@ pub const MtpDrafter = struct {
             var enc = try cmd.beginCompute();
             try self.round_graphs[tier][t - 1].?.replay(&enc, &.{});
             enc.end();
-            try cmd.commitAsync();
+            try self.exec.commitAsyncChecked(&cmd);
             try self.step_done_ev.record(self.exec.stream);
         }
         out_drafts[0] = try self.spinWaitResult(&h_out[0]);
@@ -1993,7 +1993,7 @@ pub const MtpDrafter = struct {
             var enc = try cmd.beginCompute();
             try self.step_graphs[tier][j].?.replay(&enc, &.{});
             enc.end();
-            try cmd.commitAsync();
+            try self.exec.commitAsyncChecked(&cmd);
             try self.step_done_ev.record(self.exec.stream);
 
             out_drafts[j] = try self.spinWaitResult(&h_out[j]);

@@ -1782,6 +1782,7 @@ pub const CudaExecutor = struct {
     commit_cmd: ?qs.CommandBuffer = null,
     step_done_ev: cuda.GpuEvent,
     unusable: bool = false,
+    planned_has_mtp: bool = false,
     kernels: Kernels,
     pack: basalt_pack.Pack,
 
@@ -2533,6 +2534,7 @@ pub const CudaExecutor = struct {
             .commit_stream = commit_stream,
             .commit_hc = commit_hc,
             .step_done_ev = step_done_ev,
+            .planned_has_mtp = has_mtp,
             .kernels = kernels,
             .pack = pack,
             .dense_buf = dense_buf,
@@ -2750,14 +2752,14 @@ pub const CudaExecutor = struct {
         };
     }
 
-    fn copyFromHostChecked(self: *CudaExecutor, buf: qs.Buffer, off: usize, src: []const u8) !void {
+    pub fn copyFromHostChecked(self: *CudaExecutor, buf: qs.Buffer, off: usize, src: []const u8) !void {
         buf.copyFromHost(self.stream, off, src) catch |err| {
             self.unusable = true;
             return err;
         };
     }
 
-    fn copyToHostChecked(self: *CudaExecutor, buf: qs.Buffer, dst: []u8, off: usize) !void {
+    pub fn copyToHostChecked(self: *CudaExecutor, buf: qs.Buffer, dst: []u8, off: usize) !void {
         buf.copyToHost(self.stream, dst, off) catch |err| {
             self.unusable = true;
             return err;

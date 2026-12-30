@@ -7,6 +7,7 @@
 //! Supports both `routes/hint8` and `routes/oq4e` from one binary.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const qe_abi = @import("quickengine_abi");
 const engine_abi = qe_abi.engine_abi;
@@ -321,10 +322,10 @@ const CudaGpu = if (has_cuda_runtime) struct {
             try exec.warmBatchSizes(conc);
         }
 
-        // `load_bytes` conservatively includes MTP from `cfg.num_nextn_predict_layers > 0` before
-        // opening the `.basalt` header; `CudaGpu.init` and `CudaExecutor.initWithPlan` both bind
-        // MTP iff config and pack both have it.
-        const has_mtp = cfg.num_nextn_predict_layers > 0 and exec.pack.mtp != null;
+        // Single `has_mtp` owner: derived once by `buildExactGpuSpec` from config + `.basalt`
+        // section sizes and stored on `exec.planned_has_mtp` so `load_bytes`, `planCudaMemoryWithSpec`,
+        // and `CudaGpu.init` always agree.
+        const has_mtp = exec.planned_has_mtp;
         var mtp: ?cuda_mtp.MtpDrafter = null;
         errdefer if (mtp) |*m| m.deinit();
         if (has_mtp) {
@@ -762,6 +763,9 @@ const CudaDevicePlanFacts = struct {
     }
 };
 
+/// Opens a transient CUDA device context (skipped under `QWEN4_HOST_TEST`) so BOTH `load_bytes`
+/// and `open` observe the exact same `gpu_device.memoryLimitBytes(dev)` ceiling and
+/// `dev.info.has_unified_memory` flag before sizing.
 fn resolveCudaDevicePlanFacts(refusal: *model_weights.Refusal) !CudaDevicePlanFacts {
     var facts: CudaDevicePlanFacts = .{};
     if (gpu_device.isHostTestWithoutGpu()) return facts;
@@ -868,7 +872,9 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         };
         if (basalt_path) |bp| {
             defer alloc.free(bp);
-            const sections = loaded.basalt_sections orelse routes_mod.cuda.PUBLISHED_QWEN4_SECTIONS;
+            const sections = loaded.basalt_sections orelse {
+                return Verdict.refuse(.unsupported, "qwen4 cuda route requires valid basalt pack sections");
+            };
             const exact_buf = routes_mod.cuda.buildExactGpuSpec(
                 cfg,
                 sections,
@@ -1078,8 +1084,11 @@ pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
 /// matching `cLoadBytes` byte-for-byte.
 pub fn allocatedLoadBytesForTest(model: *anyopaque) ?u64 {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const g = h.gpu orelse return null;
-    return g.allocatedLoadBytes();
+    if (h.gpu) |g| return g.allocatedLoadBytes();
+    if (comptime has_cuda_runtime) {
+        if (h.cuda_gpu) |*cg| return cg.memory.loadBytes();
+    }
+    return null;
 }
 
 pub const MtpChainedScratchStats = metal_exec.MetalExecutor.MtpChainedScratchStats;
@@ -2142,7 +2151,7 @@ pub fn cudaExecutorForTest(model: *anyopaque) *cuda_exec.CudaExecutor {
 }
 
 pub fn cudaFailNextResidencySyncForTest(model: *anyopaque) bool {
-    if (comptime !has_cuda_runtime) return false;
+    if (comptime !builtin.is_test or !has_cuda_runtime) return false;
     const h: *Handle = @ptrCast(@alignCast(model));
     const c = if (h.cuda_gpu) |*cg| cg else return false;
     if (c.exec.vram_streamer) |*vs| {
