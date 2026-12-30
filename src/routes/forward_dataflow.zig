@@ -3236,8 +3236,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const ple_out_phase: u8 = if (spec.fast_caps.ple_host_rows or shouldHoistPleGatherToWave0(spec.tokens_in_step)) PHASE_PERSISTENT else PHASE_PLE;
     const ple_out = plan.addInPhase("ple_out", &.{ m, ple_nh, ple_hd }, .bfloat16, spec.has_ple, ple_out_phase) catch unreachable;
     const ple_conv_next = plan.addInPhase("ple_conv_next", &.{ 1, ple_st_len, kh }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
-    const has_ple_kv = spec.has_ple and spec.active_route == .hint8 and kh == 8192 and h == 2048;
-    const ple_kv = plan.addInPhase("ple_kv", &.{ m, 10240 }, .bfloat16, has_ple_kv, PHASE_PLE) catch unreachable;
+    const ple_kv = plan.addInPhase("ple_kv", &.{ m, 10240 }, .bfloat16, spec.has_ple and spec.active_route == .hint8, PHASE_PLE) catch unreachable;
     const ple_tmp_a = plan.addInPhase("ple_tmp_a", &.{ m, hc, h }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
     const ple_tmp_b = plan.addInPhase("ple_tmp_b", &.{ m, hc, h }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
     const ple_tmp_c = plan.addInPhase("ple_tmp_c", &.{ m, hc, h }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
@@ -7550,7 +7549,6 @@ fn encodeBlockPle(
     const m = bctx.m;
     const h_u32 = bctx.h_u32;
     const h = bctx.h;
-    const hc_u32 = bctx.hc_u32;
     const hc = bctx.hc;
     const kh = bctx.kh;
     const br_out = sc.br_out;
@@ -7607,12 +7605,9 @@ fn encodeBlockPle(
                 const active_pcs = slot_state.activePleConvState();
                 const next_pcs = slot_state.nextPleConvState();
                 const has_prev = active_pcs != null and slot_state.ple_conv_valid;
-                const ple_eps_ok = @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
-                const ple_geom_ok = pw.joined_kv != null and sc.ple_kv != null and ple_eps_ok and
-                    hc_u32 == turbonax_hc.ple.SUPPORTED_HC and h_u32 == turbonax_hc.ple.SUPPORTED_HIDDEN and
-                    ple_k_size_u32 == turbonax_hc.ple.K_SIZE and ple_dilation == turbonax_hc.ple.DILATION;
-                const can_ple_v2 = ple_geom_ok and !has_prev and m_u32 >= 64 and m_u32 <= turbonax_hc.ple.V2_MAX_S;
-                const can_ple_joined = ple_geom_ok and !can_ple_v2 and
+                const has_joined_kv = pw.joined_kv != null and sc.ple_kv != null;
+                const can_ple_v2 = has_joined_kv and !has_prev and m_u32 >= 64 and m_u32 <= turbonax_hc.ple.V2_MAX_S;
+                const can_ple_joined = has_joined_kv and !can_ple_v2 and
                     m_u32 >= turbonax_hc.ple.JOINED_MIN_M and m_u32 <= turbonax_hc.ple.JOINED_MAX_M;
                 const can_direct_write_pcs = !is_readonly_verify and !has_prev and
                     active_pcs != null and
@@ -7758,7 +7753,7 @@ fn encodeBlockPle(
                     enc.memoryBarrierBuffers();
                     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
                 } else {
-                    // Generic PLE fallback (`routes/oq4e`, non-(4, 2048, K=4, D=3) geometry, or M > 64 with has_prev).
+                    // Generic PLE fallback (no joined key/value matrix, or M > 64 with has_prev).
                     if (st.deferred_write) {
                         try encodeBlockHcWrite(bctx, st.h_cur, br_out, st.inj_cur, st.h_nxt, ple_tmp_a);
                         std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
@@ -7766,7 +7761,7 @@ fn encodeBlockPle(
                     }
                     const ple_key_raw_2d = try viewAs(ple_tmp_a, &.{ m, kh }, .bfloat16);
                     // 1) key_raw = emb @ key_proj^T [m, hc*h], val = emb @ value_proj^T [m, h]
-                    if (pw.joined_kv != null and sc.ple_kv != null and m_u32 > 12) {
+                    if (has_joined_kv and m_u32 > 12) {
                         const pkv = sc.ple_kv.?;
                         try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.joined_kv.?, pkv, &ple_emb_cache, lin_sc_ple);
                         enc.memoryBarrierBuffers();
