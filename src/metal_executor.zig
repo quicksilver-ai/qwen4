@@ -2478,8 +2478,8 @@ pub const MetalExecutor = struct {
     }
 
     /// Opens the PLE table folder from `MLX_SERVE_QWEN4_NGRAM_TABLE`, or else from `config.json`.
-    /// Returns null if none is configured, or the configured one is absent or holds no weights.
-    /// A folder that the operator named must exist.
+    /// Returns null if none is configured, the one from `config.json` is absent, or the one from the
+    /// environment holds no weights. A folder that the operator named must exist.
     fn openExternalPleIndex(
         allocator: Allocator,
         model_dir: []const u8,
@@ -2530,13 +2530,14 @@ pub const MetalExecutor = struct {
                 return error.PleTableDigestMismatch;
             }
         }
-        return ckpt.indexCheckpointPack(allocator, pack) catch |err| switch (err) {
-            error.NoSafetensorsFound => null,
-            error.OutOfMemory => error.OutOfMemory,
-            else => |e| {
-                model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be read: {s}", .{ shown, @errorName(e) });
-                return error.PleTableUnreadable;
-            },
+        var why: model_weights.Refusal = .{};
+        return ckpt.indexCheckpointPack(allocator, pack, &why) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const no_weights = err == error.NoSafetensorsFound;
+            // The caller has a text for a folder from the environment: it may be the wrong folder.
+            if (no_weights and env_dir != null) return null;
+            model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be used: {s}", .{ shown, if (why.len > 0) why.slice() else @errorName(err) });
+            return if (no_weights) error.MissingPleTable else error.PleTableUnreadable;
         };
     }
 
@@ -2729,7 +2730,7 @@ pub const MetalExecutor = struct {
         var df2_unsupported_reason_owned: ?[]u8 = null;
         errdefer if (df2_unsupported_reason_owned) |r| allocator.free(r);
 
-        var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
+        var idx = try ckpt.indexCheckpointDirWithRefusal(allocator, model_dir, refusal_out);
         errdefer idx.deinit();
 
         // 2. Resolve norm convention ONCE with a single 4 KiB read when `.unknown` (P21).

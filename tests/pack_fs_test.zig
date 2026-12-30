@@ -330,6 +330,42 @@ test "#45: an unreadable file is refused, not treated as missing" {
     try testing.expectError(error.WeightsUnreadable, qwen4.gguf_weights.probeGgufWeights(a, f.model_dir));
 }
 
+test "#403: the refusal of an incomplete folder names the folder, the missing file and the count" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const expectRefusal = struct {
+        fn run(dir: []const u8, want: anyerror, comptime text: []const u8) !void {
+            var r: qwen4.metal_weights.Refusal = .{};
+            try testing.expectError(want, loader.indexCheckpointDirWithRefusal(a, dir, &r));
+            const want_text = try std.fmt.allocPrint(a, text, .{dir});
+            defer a.free(want_text);
+            try testing.expectEqualStrings(want_text, r.slice());
+        }
+    }.run;
+
+    // The files are there, but the index is not.
+    try writeShard(f.tmp.dir, "model/1.safetensors");
+    try expectRefusal(f.model_dir, error.NoSafetensorsFound, loader.NO_WEIGHTS);
+
+    // A folder in the place of a file cannot be read by any user. It counts as there.
+    try f.tmp.dir.createDirPath(io, "model/3.safetensors");
+    try f.write("model/model.safetensors.index.json",
+        \\{"weight_map":{"x":"1.safetensors","y":"2.safetensors","z":"3.safetensors","w":"4.safetensors"}}
+    );
+    try expectRefusal(f.model_dir, error.WeightFileMissing, "'{s}' is incomplete: 2.safetensors is missing (2 of 4 weight files are there); run the download again");
+
+    try f.write("model/model.safetensors.index.json",
+        \\{"weight_map":{"z":"3.safetensors","y":"2.safetensors"}}
+    );
+    try expectRefusal(f.model_dir, error.ShardReadFailed, "'{s}/3.safetensors' cannot be read: NotRegular");
+
+    try f.write("model/2.safetensors", "short");
+    try f.write("model/model.safetensors.index.json",
+        \\{"weight_map":{"y":"2.safetensors"}}
+    );
+    try expectRefusal(f.model_dir, error.TruncatedHeader, "'{s}/2.safetensors' is not a valid SafeTensors file: TruncatedHeader");
+}
+
 test "#45: a folder in place of an optional file is refused, not treated as missing" {
     const readMask = struct {
         fn run(dir: []const u8) !void {
