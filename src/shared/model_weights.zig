@@ -41,6 +41,8 @@ pub const EmbedTokens = union(enum) {
 pub const LinearTensor = union(enum) {
     bf16: qs.Tensor,
     hint8: struct { w_q: qs.Tensor, w_s: qs.Tensor },
+    /// A matrix of a packed trunk: codes `[N, K * bits / 8]` u8, selectors `[N, K / 16]` u8, scales `[K / 256, N]` f32.
+    hint_v2: struct { format: config.Hint8ExpertFormat, w_q: qs.Tensor, w_m: qs.Tensor, w_s: qs.Tensor },
     q4_g64: struct { w_q: qs.Tensor, scales: qs.Tensor, biases: qs.Tensor },
     /// General MLX affine quantized linear (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`)
     /// dispatched via `turbonax_nax_bf16.affine_matmul`.
@@ -173,7 +175,9 @@ pub const RoutedExpertsTensor = union(enum) {
         /// Optional load-time GPU-unpacked `[E, H, inter]` int8 weights for `#52` Coop B256 Stage 2.
         dn_w_i8: ?qs.Tensor = null,
     },
-    hint4v2_s16d16: struct {
+    /// Every width of HINT v2. `format` says which.
+    hint_v2: struct {
+        format: config.Hint8ExpertFormat,
         gu_w: qs.Tensor,
         gu_m: qs.Tensor, // [E, 2*inter, K/16] u8
         gu_s: qs.Tensor,
@@ -205,6 +209,14 @@ pub const RoutedExpertsTensor = union(enum) {
         gu_w: qs.Tensor,
         dn_w: qs.Tensor,
     },
+
+    /// For logs and refusals: names the width of HINT v2 too.
+    pub fn name(self: RoutedExpertsTensor) [:0]const u8 {
+        return switch (self) {
+            .hint_v2 => |e| @tagName(e.format),
+            else => @tagName(self),
+        };
+    }
 };
 
 pub const MoeTensorBlock = struct {
@@ -589,6 +601,7 @@ fn linearInCols(lt: LinearTensor) u32 {
     return switch (lt) {
         .bf16 => |w| @intCast(w.shape[1]),
         .hint8 => |h8| @intCast(h8.w_q.shape[1]),
+        .hint_v2 => |h| @intCast(h.w_s.shape[0] * 256),
         .q4_g64 => |q4| @intCast(q4.w_q.shape[1] * 8),
         .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
     };
@@ -781,7 +794,7 @@ fn scaleTensorInplace(t: qs.Tensor, factor: f32) void {
 fn scaleLinearInplace(lin: LinearTensor, factor: f32) void {
     switch (lin) {
         .bf16 => |w| scaleTensorInplace(w, factor),
-        .hint8 => |h8| scaleTensorInplace(h8.w_s, factor),
+        inline .hint8, .hint_v2 => |h| scaleTensorInplace(h.w_s, factor),
         .q4_g64 => |q4| {
             scaleTensorInplace(q4.scales, factor);
             scaleTensorInplace(q4.biases, factor);
@@ -1416,6 +1429,8 @@ pub fn joinLinearPair(
 ) LoadModelError!?LinearTensor {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return null;
     switch (a) {
+        // Not joined yet.
+        .hint_v2 => return null,
         .hint8 => |ah| {
             const bh = b.hint8;
             if (ah.w_q.shape[1] != bh.w_q.shape[1] or ah.w_s.shape[0] != bh.w_s.shape[0]) return null;
@@ -2698,7 +2713,8 @@ fn loadRoutedExperts(
             {
                 return error.InvalidDimensions;
             }
-            return .{ .hint4v2_s16d16 = .{
+            return .{ .hint_v2 = .{
+                .format = .hint4v2_s16d16,
                 .gu_w = gu,
                 .gu_m = gu_m,
                 .gu_s = gu_s,
@@ -2944,6 +2960,8 @@ pub fn sliceLinearRows(
             .bits = af.bits,
             .group_size = af.group_size,
         } },
+        // Only the MTP block has a matrix that is cut, and it stays HINT8.
+        .hint_v2 => return error.UnsupportedLinearLayout,
         .hint8 => |h8| blk: {
             const w_q_sl = try slice2dRowView(h8.w_q, row0, n_rows);
             if (h8.w_s.ndim != 2 or h8.w_s.dtype != .float32 or h8.w_s.shape[0] <= 0 or h8.w_s.shape[1] != h8.w_q.shape[0]) {
@@ -3009,7 +3027,7 @@ fn loadMtpBlock(
     const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
     const idx_qk_rows: u32 = switch (self_attn.idx_qk) {
         .bf16 => |w| @intCast(w.shape[0]),
-        .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+        inline .hint8, .hint_v2 => |h| @intCast(h.w_q.shape[0]),
         .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
         .affine => |af| @intCast(af.w_q.shape[0]),
     };
@@ -3132,13 +3150,14 @@ pub fn planServableWeightsDetailed(
 fn refuse(refusal_out: ?*Refusal, base: []const u8, suffix: []const u8, lt: LinearTensor, comptime why: []const u8, args: anytype) LoadModelError {
     const w: qs.Tensor = switch (lt) {
         .bf16 => |t| t,
-        .hint8 => |h8| h8.w_q,
+        inline .hint8, .hint_v2 => |h| h.w_q,
         .q4_g64 => |q4| q4.w_q,
         .affine => |af| af.w_q,
     };
     const bits: u32, const group: u32 = switch (lt) {
         .bf16 => .{ 16, 0 },
         .hint8 => .{ 8, 256 },
+        .hint_v2 => .{ @intCast(@divExact(w.shape[1] * 8, @as(i32, @intCast(linearInCols(lt))))), 256 },
         .q4_g64 => .{ 4, 64 },
         .affine => |af| .{ af.bits, af.group_size },
     };
@@ -3310,7 +3329,7 @@ fn plainSites(comptime Block: type) []const PlainSite {
 fn linearRows(lt: LinearTensor) u32 {
     return switch (lt) {
         .bf16 => |w| if (w.ndim == 1) 1 else @intCast(w.shape[0]),
-        .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+        inline .hint8, .hint_v2 => |h| @intCast(h.w_q.shape[0]),
         .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
         .affine => |af| @intCast(af.w_q.shape[0]),
     };
@@ -3380,7 +3399,7 @@ const ServeCheck = struct {
         // `per`: columns in one stored element.
         const gu: qs.Tensor, const dn: qs.Tensor, const per: u32 = switch (ex) {
             .hint4l => |x| .{ x.gu_w, x.dn_w, 2 },
-            .hint4v2_s16d16 => |x| .{ x.gu_w, x.dn_w, 2 },
+            .hint_v2 => |x| .{ x.gu_w, x.dn_w, 2 },
             .hint8 => |x| .{ x.gu_w, x.dn_w, 1 },
             .q4_g64 => |x| .{ x.gu_w, x.dn_w, 8 },
             .bf16 => |x| .{ x.gu_w, x.dn_w, 1 },
@@ -3396,21 +3415,21 @@ const ServeCheck = struct {
             Refusal.setOpt(self.refusal, "{s}.mlp.experts.{s}: shape {any}, expected {any}", .{ base, name, have, w });
             return error.InvalidDimensions;
         }
-        if (self.active_route == .hint8 and (ex == .hint4l or ex == .hint4v2_s16d16 or ex == .hint8)) {
+        if (self.active_route == .hint8 and (ex == .hint4l or ex == .hint_v2 or ex == .hint8)) {
             // Single-owner row limit derived from turbonax's Coop B256 domains (`STAGE1_DOMAIN` &
             // `STAGE2_BM*_DOMAIN`): auto `prefill_chunk=0` serves up to 18432, and explicit
             // `prefill_chunk > COOP_B256_MAX_SERVED_ROWS` (63488) is refused by name at open for
-            // every Coop B256 expert format on `routes/hint8` (`.hint4l`, `.hint4v2_s16d16`, `.hint8`).
+            // every Coop B256 expert format on `routes/hint8` (`.hint4l`, `.hint_v2`, `.hint8`).
             if (self.rows > COOP_B256_MAX_SERVED_ROWS) {
                 Refusal.setOpt(
                     self.refusal,
                     "{s}.mlp.experts: {s} serves up to {d} rows per prompt step (requested {d}; set prefill_chunk <= {d})",
-                    .{ base, @tagName(ex), COOP_B256_MAX_SERVED_ROWS, self.rows, COOP_B256_MAX_SERVED_ROWS },
+                    .{ base, ex.name(), COOP_B256_MAX_SERVED_ROWS, self.rows, COOP_B256_MAX_SERVED_ROWS },
                 );
                 return error.UnsupportedLinearLayout;
             }
         }
-        if (ex == .hint4v2_s16d16) {
+        if (ex == .hint_v2) {
             // Prompt kernels (`M > 16`: hybrid 17..511 + inline coop 512..5120) require the served
             // Qwen4 MoE geometry (`K=2048, I=512, E<=256, TOPK=8`; tracked in #312).
             if (self.rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) {
@@ -3425,7 +3444,7 @@ const ServeCheck = struct {
                     Refusal.setOpt(
                         self.refusal,
                         "{s}.mlp.experts: {s} prompt kernels require hidden_size={d}, moe_intermediate_size={d}, num_experts_per_tok={d}, num_experts in {d}..{d} (found {d}/{d}/{d}/{d})",
-                        .{ base, @tagName(ex), s1.k_dim, s1.inter, s2.topk, s1.min_e, s1.max_e, cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts_per_tok, cfg.num_experts },
+                        .{ base, ex.name(), s1.k_dim, s1.inter, s2.topk, s1.min_e, s1.max_e, cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts_per_tok, cfg.num_experts },
                     );
                     return error.UnsupportedLinearLayout;
                 }
@@ -3435,6 +3454,7 @@ const ServeCheck = struct {
 
     fn checkLinear(self: *ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
         try self.checkMatrixShape(base, site, lt);
+        if (lt == .hint_v2) return refuse(self.refusal, base, site.suffix, lt, "no trunk kernel for {s}", .{lt.hint_v2.format.jsonName()});
         switch (site.use) {
             .router => {
                 if (lt != .bf16) return refuse(self.refusal, base, site.suffix, lt, "the router kernels read bf16 only", .{});
@@ -3447,7 +3467,7 @@ const ServeCheck = struct {
         const af = switch (lt) {
             .affine => |a| a,
             // bf16, q4_g64 and hint8 kernels take any row count.
-            .bf16, .q4_g64, .hint8 => return,
+            .bf16, .q4_g64, .hint8, .hint_v2 => return,
         };
         const rows = if (site.use == .per_stream) self.rows * self.hc else self.rows;
         const n: u32 = @intCast(af.w_q.shape[0]);
@@ -3472,7 +3492,7 @@ pub fn detectTrunkFormatFromWeights(w: *const LoadedQwen4Weights, refusal_out: ?
     const observe = struct {
         fn f(lt: LinearTensor, h8: *bool, af: *bool, bf: *bool) void {
             switch (lt) {
-                .hint8 => h8.* = true,
+                .hint8, .hint_v2 => h8.* = true,
                 .affine, .q4_g64 => af.* = true,
                 .bf16 => bf.* = true,
             }
@@ -3518,15 +3538,15 @@ pub fn validateExpertFormatAgainstWeights(w: *const LoadedQwen4Weights, cfg: con
     for (w.layers, 0..) |l, li| {
         const matches = switch (cfg.hint8.expert_format) {
             .hint4l_g16 => l.moe.experts == .hint4l,
-            .hint4v2_s16d16 => l.moe.experts == .hint4v2_s16d16,
             .hint8 => l.moe.experts == .hint8,
             .unspecified => true,
+            else => |want| l.moe.experts == .hint_v2 and l.moe.experts.hint_v2.format == want,
         };
         if (!matches) {
             Refusal.setOpt(
                 refusal_out,
                 "config.json expert_format=\"{s}\" contradicts loaded expert tensors at {s}.layers.{d}.mlp.experts (found {s})",
-                .{ cfg.hint8.expert_format.jsonName(), w.prefix, li, @tagName(l.moe.experts) },
+                .{ cfg.hint8.expert_format.jsonName(), w.prefix, li, l.moe.experts.name() },
             );
             return error.ExpertFormatMismatch;
         }

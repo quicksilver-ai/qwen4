@@ -145,30 +145,40 @@ pub const TrunkFormat = enum {
     rdna_gguf,
 };
 
+/// How a HINT pack stores its routed experts, or its trunk. `docs/formats/hint-v2.md` in turbonax has the formats.
 pub const Hint8ExpertFormat = enum {
     unspecified,
     hint8,
     hint4l_g16,
+    hint2v2_s4d8,
+    hint3v2_s16d16,
     hint4v2_s16d16,
+    hint5v2_s16d16,
+    hint6v2_s16d16,
 
     pub fn jsonName(self: Hint8ExpertFormat) []const u8 {
         return switch (self) {
             .unspecified => "unspecified",
             .hint8 => "hint8",
             .hint4l_g16 => "hint4l-g16",
+            .hint2v2_s4d8 => "hint2v2-g8-m5",
+            .hint3v2_s16d16 => "hint3v2-g16-m8",
             .hint4v2_s16d16 => "hint4v2-g16-m8",
+            .hint5v2_s16d16 => "hint5v2-g16-m8",
+            .hint6v2_s16d16 => "hint6v2-g16-m8",
         };
     }
 
-    pub fn isHint4(self: Hint8ExpertFormat) bool {
+    /// Codes of fewer than 8 bits.
+    pub fn isPacked(self: Hint8ExpertFormat) bool {
+        return self == .hint4l_g16 or self.isHintV2();
+    }
+
+    pub fn isHintV2(self: Hint8ExpertFormat) bool {
         return switch (self) {
-            .hint4l_g16, .hint4v2_s16d16 => true,
-            .unspecified, .hint8 => false,
+            .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => true,
+            .unspecified, .hint8, .hint4l_g16 => false,
         };
-    }
-
-    pub fn isHint4v2(self: Hint8ExpertFormat) bool {
-        return self == .hint4v2_s16d16;
     }
 };
 
@@ -230,6 +240,7 @@ pub fn gdnStateF32ForTrunk(trunk: TrunkFormat) bool {
 pub const Hint8Quant = struct {
     enabled: bool = false,
     expert_format: Hint8ExpertFormat = .unspecified,
+    trunk_format: Hint8ExpertFormat = .hint8,
     is_hint4l_experts: bool = false,
     block_size: u32 = 256,
     hadamard: u32 = 256,
@@ -482,7 +493,7 @@ fn parseHint4v2Table(
     section_key: ?[]const u8,
     refusal_out: ?*ParseRefusal,
 ) ParseError!void {
-    const expects_v2 = ef.isHint4v2();
+    const expects_v2 = ef == .hint4v2_s16d16;
     const hv = h4v2_val orelse {
         if (expects_v2) {
             ParseRefusal.setOpt(
@@ -987,7 +998,7 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
             }
         }
         try parseHint4v2Table(h4v2_val, parsed_ef, ef_section, refusal_out);
-        if (parsed_ef.isHint4v2() and cfg.ple_ngram_quant != .unspecified) {
+        if (parsed_ef.isHintV2() and cfg.ple_ngram_quant != .unspecified) {
             if (cfg.ple_ngram_quant != .hint4v2_s16d16) {
                 ParseRefusal.setOpt(
                     refusal_out,
@@ -998,7 +1009,7 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
             }
         }
         cfg.hint8.expert_format = parsed_ef;
-        cfg.hint8.is_hint4l_experts = parsed_ef.isHint4();
+        cfg.hint8.is_hint4l_experts = parsed_ef.isPacked();
     } else if (h4v2_val != null) {
         try parseHint4v2Table(h4v2_val, .unspecified, null, refusal_out);
     } else if (has_gguf) {

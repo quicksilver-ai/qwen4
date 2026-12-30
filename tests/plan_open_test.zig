@@ -2872,6 +2872,7 @@ test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales
                 .q4_g64 => |q| q.w_q.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
                 .affine => |af| af.w_q.nbytes() + af.scales.nbytes() + af.biases.nbytes(),
                 .hint8 => |h8| h8.w_q.nbytes() + h8.w_s.nbytes(),
+                .hint_v2 => |h| h.w_q.nbytes() + h.w_m.nbytes() + h.w_s.nbytes(),
             };
             dup_bytes_saved += sg_bytes;
             switch (lw.attn) {
@@ -2882,6 +2883,7 @@ test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales
                         .q4_g64 => |q| q.w_q.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
                         .affine => |af| af.w_q.nbytes() + af.scales.nbytes() + af.biases.nbytes(),
                         .hint8 => |h8| h8.w_q.nbytes() + h8.w_s.nbytes(),
+                        .hint_v2 => |h| h.w_q.nbytes() + h.w_m.nbytes() + h.w_s.nbytes(),
                     };
                     dup_bytes_saved += qkvz_b;
                 },

@@ -29,6 +29,8 @@ pub const DispatchError = qs.Error ||
     turbonax_quant.common.DispatchError ||
     error{
         MissingActScratch,
+        /// The matrix has a format without kernels.
+        UnsupportedLinearLayout,
     } || fallback_guard.GuardError;
 
 /// Split-K accumulator scratch `encodeLinear` gets on `routes/oq4e`, in f32 elements.
@@ -291,6 +293,8 @@ pub fn encodeLinear(
                 );
             }
         },
+        // The loader refuses a packed trunk until its kernels are served.
+        .hint_v2 => return error.UnsupportedLinearLayout,
         .hint8 => |h8| {
             const n_out: i32 = h8.w_q.shape[0];
             const k_in: i32 = h8.w_q.shape[1];

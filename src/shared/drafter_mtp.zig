@@ -870,7 +870,7 @@ pub fn encodeMtpObservePairs(
     const use_idx_k_direct = if (mtp_w.idx_k) |ik| blk_ik: {
         const rows: u32 = switch (ik) {
             .bf16 => |w| @intCast(w.shape[0]),
-            .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+            inline .hint8, .hint_v2 => |hint| @intCast(hint.w_q.shape[0]),
             .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
             .affine => |af| @intCast(af.w_q.shape[0]),
         };
@@ -2680,7 +2680,7 @@ pub fn encodeMtpObserveToLazyBufs(
     const use_idx_k_direct = if (mtp_w.idx_k) |ik| blk_ik: {
         const rows: u32 = switch (ik) {
             .bf16 => |w| @intCast(w.shape[0]),
-            .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+            inline .hint8, .hint_v2 => |hint| @intCast(hint.w_q.shape[0]),
             .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
             .affine => |af| @intCast(af.w_q.shape[0]),
         };

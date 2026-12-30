@@ -1266,6 +1266,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
     try std.testing.expectEqual(@as(i32, 128), switch (mtp_w.idx_k.?) {
         .bf16 => |t| t.shape[0],
         .hint8 => |h8| h8.w_q.shape[0],
+        .hint_v2 => |h| h.w_q.shape[0],
         .q4_g64 => |q4| q4.w_q.shape[0],
         .affine => |af| af.w_q.shape[0],
     });

@@ -237,7 +237,7 @@ pub fn warmModelFixedFcPipelines(
             if (topk == 0) return;
             const sh_inter: i32 = switch (moe.shared_gate) {
                 .bf16 => |w| w.shape[0],
-                .hint8 => |h8| h8.w_q.shape[0],
+                inline .hint8, .hint_v2 => |h| h.w_q.shape[0],
                 .q4_g64 => |q4| q4.w_q.shape[0],
                 .affine => |af| af.w_q.shape[0],
             };
@@ -316,9 +316,10 @@ pub fn warmModelFixedFcPipelines(
                     self.has_any_hint8 = true;
                     self.has_hint4l_prompt = true;
                 },
-                .hint4v2_s16d16 => {
+                .hint_v2 => |e| {
                     self.has_any_hint8 = true;
-                    self.has_hint4v2_s16d16_prompt = true;
+                    // The loader refuses a width that has no kernels.
+                    if (e.format == .hint4v2_s16d16) self.has_hint4v2_s16d16_prompt = true;
                 },
                 .bf16 => {},
             }
@@ -1717,7 +1718,7 @@ fn fillTensorZeroU32(
 fn linearOutDim(lin: model_weights.LinearTensor) u32 {
     return switch (lin) {
         .bf16 => |w| @intCast(w.shape[0]),
-        .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+        inline .hint8, .hint_v2 => |h| @intCast(h.w_q.shape[0]),
         .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
         .affine => |af| @intCast(af.w_q.shape[0]),
     };
@@ -2609,6 +2610,7 @@ pub const MetalExecutor = struct {
                 ple_emb_dim = switch (pw.key_proj) {
                     .bf16 => |w| @intCast(w.shape[1]),
                     .hint8 => |h8| @intCast(h8.w_q.shape[1]),
+                    .hint_v2 => |h| @intCast(h.w_s.shape[0] * 256),
                     .q4_g64 => |q4| @intCast(q4.w_q.shape[1] * 8),
                     .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
                 };
@@ -3417,10 +3419,12 @@ pub const MetalExecutor = struct {
         }
         const residency_audit = inspectArenaResidency(&exec.ctx, arenas.slice());
 
-        const trunk_moe_tag: []const u8 = if (weights.layers.len > 0) @tagName(weights.layers[0].moe.experts) else "none";
+        const trunk_moe_tag: []const u8 = if (weights.layers.len > 0) weights.layers[0].moe.experts.name() else "none";
         const mtp_moe_tag: []const u8 = if (weights.mtp) |mw_b| switch (mw_b.moe.experts) {
             .hint4l => "hint4l_fast_dec",
-            .hint4v2_s16d16 => "hint4v2_s16d16_fast_dec",
+            .hint_v2 => |e| switch (e.format) {
+                inline else => |f| @tagName(f) ++ "_fast_dec",
+            },
             .q4_g64 => "q4_g64_fast_dec",
             .hint8 => "hint8_fast_dec",
             .bf16 => "bf16_generic_SLOW",

@@ -698,7 +698,7 @@ fn flattenScales3dTo2d(t: qs.Tensor) qs.Error!qs.Tensor {
 fn linearOutDim(lin: model_weights.LinearTensor) i32 {
     return switch (lin) {
         .bf16 => |w| w.shape[0],
-        .hint8 => |h8| h8.w_q.shape[0],
+        inline .hint8, .hint_v2 => |h| h.w_q.shape[0],
         .q4_g64 => |q4| q4.w_q.shape[0],
         .affine => |af| af.w_q.shape[0],
     };
@@ -708,6 +708,7 @@ fn linearInDim(lin: model_weights.LinearTensor) i32 {
     return switch (lin) {
         .bf16 => |w| w.shape[1],
         .hint8 => |h8| h8.w_q.shape[1],
+        .hint_v2 => |h| h.w_s.shape[0] * 256,
         .q4_g64 => |q4| q4.w_q.shape[1] * 8,
         .affine => |af| af.scales.shape[1] * @as(i32, af.group_size),
     };
@@ -1802,7 +1803,7 @@ pub const FastWeightCaps = struct {
                     }
                     break :blk_h4 has_scales;
                 },
-                .hint4v2_s16d16 => |e| blk_v2_16: {
+                .hint_v2 => |e| blk_v2_16: {
                     const has_scales = e.gu_s_enb != null and e.dn_s_enb != null;
                     if (has_scales) caps.transient_hint4l_unpack = true;
                     caps.hint4v2_experts = true;
@@ -4022,7 +4023,8 @@ pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config
             if (!isServedUnifiedRouterDims(cfg)) return "HINT4L experts need hidden_size 2048, num_experts 256 and num_experts_per_tok 8";
             if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4L experts are missing";
         },
-        .hint4v2_s16d16 => |e| {
+        .hint_v2 => |e| {
+            if (Hint4ExpertViews.from(moe.experts) == null) return "no kernels for this width of HINT v2 experts";
             if (!isServedUnifiedRouterDims(cfg)) return "HINT4v2 s16d16 experts need hidden_size 2048, num_experts 256 and num_experts_per_tok 8";
             if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4v2 s16d16 experts are missing";
         },
@@ -4053,8 +4055,8 @@ pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config
 ///     (`H != 2048` / `E != 256` / `TOPK != 8`), returns `null` to preserve synthetic fallback tests.
 ///   - `.q4_g64` (`oQ4e`, `M = 1..16`): returns `.oq4e` when all unified preconditions hold,
 ///     or `null` on non-served synthetic shapes.
-/// Single-owner view over all 4-bit HINT4 routed expert formats (`.hint4l`,
-/// `.hint4v2_s16d16`) shared by `M = 1..16` unified decode/verify, `M = 17..511` hybrid, and
+/// Single-owner view over all packed HINT routed expert formats that have kernels (`.hint4l`,
+/// `.hint_v2`) shared by `M = 1..16` unified decode/verify, `M = 17..511` hybrid, and
 /// `M >= 512` inline Coop B256.
 const Hint4ExpertViews = struct {
     gu_w: qs.Tensor,
@@ -4084,7 +4086,7 @@ const Hint4ExpertViews = struct {
                 .prompt_fmt = .hint4l,
                 .is_v2 = false,
             },
-            .hint4v2_s16d16 => |e| .{
+            .hint_v2 => |e| if (e.format != .hint4v2_s16d16) null else .{
                 .gu_w = e.gu_w,
                 .gu_m = e.gu_m,
                 .gu_s_enb = e.gu_s_enb,
@@ -4111,11 +4113,13 @@ pub fn resolveValidatedUnifiedMoePack(
 ) DataflowError!?turbonax_nax_int8.MoeUnifiedPack {
     switch (moe.experts) {
         .bf16 => return null,
-        .hint4l, .hint4v2_s16d16, .hint8 => {
+        .hint4l, .hint_v2, .hint8 => {
             const pack: turbonax_nax_int8.MoeUnifiedPack = if (Hint4ExpertViews.from(moe.experts)) |h4|
                 h4.unified_pack
+            else if (moe.experts == .hint8)
+                .hint8
             else
-                .hint8;
+                return error.UnifiedMoePreconditionFailed;
             if (!MoeServingPolicy.useUnifiedMoe(pack, m_u32)) return null;
             // Preserve synthetic non-served HINT8 toy fixtures (e.g. H=256, E=16/128, TOPK=2/4)
             // while failing closed for EVERY served HINT8 M=1..4 shape and ALL HINT4L/HINT4v2 M=1..16 shapes.
@@ -4169,8 +4173,8 @@ pub fn moeUnifiedPack(
             if (moe.shared_expert_gate != .bf16) return null;
             break :blk_h8 .hint8;
         },
-        .hint4l, .hint4v2_s16d16 => blk_h4: {
-            const h4 = Hint4ExpertViews.from(moe.experts).?;
+        .hint4l, .hint_v2 => blk_h4: {
+            const h4 = Hint4ExpertViews.from(moe.experts) orelse return null;
             if ((k_dim % 1024) != 0 or (inter % 256) != 0 or inter > 16384 or (ns % 256) != 0 or ns > 16384) return null;
             if (h4.gu_s_enb == null or h4.dn_s_enb == null) return null;
             if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return null;
@@ -4969,7 +4973,7 @@ pub fn encodeMoeM1Cursor(
 fn fusedGateOperand(moe: *const model_weights.MoeTensorBlock, h: i32) DataflowError!qs.Tensor {
     return switch (moe.shared_expert_gate) {
         .bf16 => |t| viewAs(t, &.{h}, .bfloat16),
-        .affine, .q4_g64, .hint8 => error.UnsupportedLinearLayout,
+        .affine, .q4_g64, .hint8, .hint_v2 => error.UnsupportedLinearLayout,
     };
 }
 
@@ -5718,7 +5722,7 @@ fn encodeMoeM1Impl(
 
     // Generic M=1 MoE path (compact synthetic tests, BF16) — refuse in strict mode on real 35B!
     // oQ4e weights that the folded decode takes have returned above.
-    if (active_route != .oq4e) try guardSlowFallback(.moe_m1_generic, cfg, null, 1, active_route, @tagName(moe.experts));
+    if (active_route != .oq4e) try guardSlowFallback(.moe_m1_generic, cfg, null, 1, active_route, moe.experts.name());
     const is_int8_experts = (moe.experts == .hint8 or moe.experts == .hint4l);
     const ms = try allocMoeM1GenericScratch(scratch, cfg, sh_inter, stock_routing, moe_id_toks_host == null, is_int8_experts);
     const moe_id_toks = if (moe_id_toks_host) |mit|
@@ -5755,7 +5759,7 @@ fn encodeMoeM1Impl(
     const max_m_tiles: u32 = @max(num_e, 1);
 
     switch (moe.experts) {
-        .hint4v2_s16d16 => return error.UnsupportedLinearLayout,
+        .hint_v2 => return error.UnsupportedLinearLayout,
         .hint8, .hint4l => {
             const xq = lin_sc_h.quant_i8.?;
             const xs = lin_sc_h.quant_s.?;
@@ -11311,7 +11315,7 @@ fn encodeBlockMoe(
                     }
                     break :blk_cw null;
                 },
-                .hint4l, .hint4v2_s16d16 => {
+                .hint4l, .hint_v2 => {
                     const e = Hint4ExpertViews.from(moe.experts).?;
                     if (!e.is_v2 and e.gu_w_i8 != null and e.gu_s_enb != null and e.dn_w_i8 != null and e.dn_s_enb != null) {
                         break :blk_cw .{ .w_gu = e.gu_w_i8.?, .ws_gu = e.gu_s_enb.?, .w_dn = e.dn_w_i8.?, .ws_dn = e.dn_s_enb.? };
@@ -11672,11 +11676,11 @@ fn encodeBlockMoe(
         if (active_route != .oq4e or canUseOq4eMoeDecodeFolded(moe, cfg, m_u32, sh_inter) or
             (hasOq4eCompactMoe(active_route, m_u32, cfg) and dev.info.supportsNax() and moe.experts == .q4_g64))
         {
-            try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, @tagName(moe.experts));
+            try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, moe.experts.name());
         }
         const max_m_tiles: u32 = @max((m_u32 + 31) / 32, 1);
         switch (moe.experts) {
-            .hint4v2_s16d16 => return error.UnsupportedLinearLayout,
+            .hint_v2 => return error.UnsupportedLinearLayout,
             .hint8, .hint4l => {
                 // Quantize mixed -> (xq, xs) if not already populated by router / shared_gate
                 const xq = lin_sc_h.quant_i8.?;
@@ -14039,7 +14043,8 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
 
     const base_h4v2_s16d16_moe: model_weights.MoeTensorBlock = .{
         .router = .{ .bf16 = dummy.t(&.{ 2048, 256 }, .bfloat16) },
-        .experts = .{ .hint4v2_s16d16 = .{
+        .experts = .{ .hint_v2 = .{
+            .format = .hint4v2_s16d16,
             .gu_w = dummy.t(&.{ 256, 1024, 1024 }, .uint8),
             .gu_m = dummy.t(&.{ 256, 1024, 128 }, .uint8),
             .gu_s = dummy.t(&.{ 256, 8, 1024 }, .float32),

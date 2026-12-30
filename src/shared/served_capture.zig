@@ -3817,7 +3817,8 @@ test "served_capture: HINT4 unpack co-schedule grid_blocks per window across M=5
             const E: i32 = @intCast(cfg.num_experts);
             const H: i32 = @intCast(cfg.hidden_size);
             const IMOE: i32 = @intCast(cfg.moe_intermediate_size);
-            const v2_exp: model_weights.RoutedExpertsTensor = .{ .hint4v2_s16d16 = .{
+            const v2_exp: model_weights.RoutedExpertsTensor = .{ .hint_v2 = .{
+                .format = .hint4v2_s16d16,
                 .gu_w = try w_arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 2) }, .uint8),
                 .gu_m = try w_arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 16) }, .uint8),
                 .gu_s = try w_arena.allocTensor(&.{ E, @divExact(H, 256), 2 * IMOE }, .float32),

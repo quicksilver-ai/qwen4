@@ -157,7 +157,8 @@ pub const DecoderProfile = struct {
         return switch (active_route) {
             .hint8 => blk: {
                 const pk: PackKind = switch (cfg.hint8.expert_format) {
-                    .hint4v2_s16d16 => .hint4v2_s16d16,
+                    // The loader refuses every other width of HINT v2 until its kernels are served.
+                    .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => .hint4v2_s16d16,
                     .hint4l_g16 => .hint4l,
                     .hint8 => .hint8,
                     .unspecified => if (cfg.hint8.is_hint4l_experts) .hint4l else .hint8,
@@ -224,7 +225,7 @@ pub const DecoderProfile = struct {
                     prof.pack = .hint4l;
                     prof.moe_kind = .hint4l_g16;
                 },
-                .hint4v2_s16d16 => {
+                .hint_v2 => {
                     prof.pack = .hint4v2_s16d16;
                     prof.moe_kind = .hint4v2_s16d16;
                 },
