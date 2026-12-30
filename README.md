@@ -103,8 +103,6 @@ qsrv --variant oq4e --model ~/models/Qwen4-35B-A3B-oQ4e-mtp --served-model-name 
 
 Check the start messages for the line `chat template: chat_template.jinja of the engine package`.
 
-Known limit: with this pack, the engine does not block all special tokens that an answer should never contain ([#334](https://github.com/quicksilver-ai/qwen4/issues/334)).
-
 ### Start the server
 
 Run this in the folder `qwen4-serve`:

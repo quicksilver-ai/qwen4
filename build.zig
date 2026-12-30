@@ -46,10 +46,10 @@ const qwen4_model_kernel_units = [_][]const u8{
 };
 
 /// Every test binary is made here. The runner fails a run with no tests and a test that is skipped, because a gate
-/// that measured nothing must not report a pass. `runner` is null only when `-Dfilter` picks tests by hand.
+/// that measured nothing must not report a pass.
 fn addStrictTest(
     b: *std.Build,
-    runner: ?std.Build.Step.Compile.TestRunner,
+    runner: std.Build.Step.Compile.TestRunner,
     options: std.Build.TestOptions,
 ) *std.Build.Step.Compile {
     var opts = options;
@@ -80,7 +80,7 @@ pub fn build(b: *std.Build) void {
     const build_opts = b.addOptions();
     build_opts.addOption(bool, "kernel_debug_hook", kernel_debug_hook);
     const qwen4_build_opts_mod = build_opts.createModule();
-    const only = b.option([]const u8, "filter", "Run only tests whose names contain this text");
+    const only = b.option([]const u8, "filter", "Run only tests whose names contain this text; a named step that runs tests fails when none has it");
     const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
 
     const qs_dep = b.dependency("quicksilver", .{
@@ -144,10 +144,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .@"precompile-metal" = precompile_metal,
     });
-    const runner: ?std.Build.Step.Compile.TestRunner = if (only == null)
-        .{ .path = turbonax_dep.path("tools/strict_test_runner.zig"), .mode = .server }
-    else
-        null;
+    const runner: std.Build.Step.Compile.TestRunner = .{ .path = turbonax_dep.path("tools/strict_test_runner.zig"), .mode = .server };
     const turbonax_nax_int8_mod = turbonax_dep.module("turbonax_nax_int8");
     const turbonax_dense_int8_mod = turbonax_dep.module("turbonax_dense_int8");
     const turbonax_qsa_mod = turbonax_dep.module("turbonax_qsa");
@@ -361,6 +358,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
         },
     });
+
+    // For the list of blocked tokens (`src/shared/suppress.zig`): the template that qsrv takes from this
+    // package when a model folder has none.
+    qwen4_mod.addAnonymousImport("chat_template.jinja", .{ .root_source_file = b.path("chat_template.jinja") });
 
     const lib = b.addLibrary(.{
         .name = "qwen4",
@@ -1043,13 +1044,14 @@ pub fn build(b: *std.Build) void {
     const device_compile_step = b.step("gpu-device-compile", "Build gpu-device-parity without running it");
     device_compile_step.dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
     device_test_step.dependOn(&run_fc_prewarm.step);
+    gpu_step.dependOn(&run_fc_prewarm.step);
     for ([_]*std.Build.Step.Compile{ model_group_gpu_test, executor_arena_test }) |t| {
         const run_t = addGpuTestRun(t);
         run_t.setCwd(b.path("."));
         device_test_step.dependOn(&run_t.step);
+        gpu_step.dependOn(&run_t.step);
         device_compile_step.dependOn(&b.addInstallArtifact(t, .{}).step);
     }
-    gpu_step.dependOn(device_test_step);
 
     // Issue #31: 0-of-500 stock MLX parity on both decode routers (softmax + fused), including
     // all 29 BF16-rounded probability tie rows (`turbonax#135`).
@@ -1453,4 +1455,6 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
+
+    if (only) |filter| @import("turbonax").requireFilterMatch(b, filter);
 }
