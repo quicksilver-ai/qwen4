@@ -598,7 +598,9 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         var moe_spec_v2 = moe_spec;
         moe_spec_v2.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(upack);
         const v2_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, upack, moe_spec_v2);
-        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)), v2_moe_warmed);
+        // One row of HINT4v2 experts beside an INT8 shared expert has a stage 2 that rotates the activations itself.
+        const mid_fused: u32 = if (ef == .hint4v2_s16d16) 1 else 0;
+        try testing.expectEqual(1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack) + mid_fused, v2_moe_warmed);
         try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, pfmt);
         _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_nax_int8.hint4v2UnpackBundle(pfmt));
         var m_hc: u32 = 1;
@@ -613,7 +615,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_v2, pcache.count());
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_v2: usize = v2_base + GDN_IN_INLINE_ROT_PIPELINES +
+        const expected_v2: usize = v2_base + GDN_IN_INLINE_ROT_PIPELINES + mid_fused +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(pfmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;

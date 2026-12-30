@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
         },
-        // DO NOT MERGE before turbonax#336 (a1eb512e: main fa5fe185 plus the GDN step of one row in one launch) is in turbonax main.
+        // DO NOT MERGE before turbonax batch 37 (a7b7e1c2, #338) is turbonax main.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/a1eb512ebac672574f0c6171fe0c69aebe970ec6.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxPjvcALYKjVpot_IECSBGSPoTaf7BCgK1GXolYKd",
+            .url = "https://github.com/davidtai/turbonax/archive/a7b7e1c25ff7988cdabe5d5943cf7cd82cfb58b6.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxIQPcgIPPSy8oUM9JRAT-EMMahWNNOf2kfNgj3r0",
         },
     },
 }

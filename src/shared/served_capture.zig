@@ -3653,6 +3653,7 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
         "qs_fus__nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
         "qs_fus__nax_int8_hint4v2_s16d16_unpack_g16_i8",
     };
     var missing: usize = 0;

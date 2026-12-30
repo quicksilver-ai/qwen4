@@ -4440,7 +4440,7 @@ fn encodeMoeUnifiedM1Core(
                 else => unreachable,
             };
             if (r_logits) |rl| {
-                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, .{
+                var s1: turbonax_nax_int8.MoeUnifiedS1RouterSpec = .{
                     .pack = pack,
                     .shared_format = sh_fmt,
                     .k_dim = k_dim,
@@ -4459,7 +4459,32 @@ fn encodeMoeUnifiedM1Core(
                     .ws_sgu = sgu_s,
                     .sw_scratch_f32 = sw_scratch_f32.?,
                     .act_out = act_out,
-                });
+                };
+                if (turbonax_nax_int8.useFusedMidS2(pack, sh_fmt, 1, inter, sh_inter)) {
+                    s1.act_out = null;
+                    _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouterNoMid(dev, pcache, enc, s1);
+                    enc.memoryBarrierBuffers();
+                    _ = try fc_dispatch.encodeMoeUnifiedDecodeS2MidFused(dev, pcache, enc, .{
+                        .pack = pack,
+                        .shared_format = sh_fmt,
+                        .h_dim = k_dim,
+                        .inter = inter,
+                        .ns = sh_inter,
+                        .e_dim = e_dim,
+                        .sw_in = sw_scratch_f32.?,
+                        .inds = inds,
+                        .scores = scores,
+                        .gate = gate,
+                        .w_q = e4.dn_w,
+                        .w_ms = e4.dn_m,
+                        .w_s = e4.dn_s_enb.?,
+                        .w_sdn = sdn_w,
+                        .ws_sdn = sdn_s,
+                        .out = out,
+                    });
+                    return;
+                }
+                _ = try fc_dispatch.encodeMoeUnifiedDecodeS1FusedRouter(dev, pcache, enc, s1);
             } else {
                 _ = try fc_dispatch.encodeMoeUnifiedDecodeS1(dev, pcache, enc, .{
                     .pack = pack,

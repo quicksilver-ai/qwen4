@@ -586,6 +586,44 @@ pub fn encodeMoeUnifiedDecodeS1FusedRouter(
     return res;
 }
 
+/// Stage 1 for `encodeMoeUnifiedDecodeS2MidFused`, which rotates the activations itself.
+pub fn encodeMoeUnifiedDecodeS1FusedRouterNoMid(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.MoeUnifiedS1RouterSpec,
+) !turbonax_nax_int8.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1FusedRouterNoMid(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_unified_decode_s1_router");
+    return res;
+}
+
+pub fn encodeMoeUnifiedDecodeS2MidFused(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.MoeUnifiedS2MidFusedSpec,
+) !turbonax_nax_int8.DispatchResult {
+    return turbonax_nax_int8.encodeMoeUnifiedDecodeS2MidFused(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const before = cache.count();
+            _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(dev, cache.raw, spec.pack, .{
+                .k_dim = spec.h_dim,
+                .h_dim = spec.h_dim,
+                .inter = spec.inter,
+                .ns = spec.ns,
+                .e_dim = spec.e_dim,
+                .max_m = 1,
+                .shared_format = spec.shared_format,
+            });
+            checkLateCacheGrowth(cache, before, "moe_unified_decode_s2_mid");
+            return turbonax_nax_int8.encodeMoeUnifiedDecodeS2MidFused(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 pub fn encodeMoeUnifiedDecodeS2(
     dev: qs.Device,
     cache: FcCache,
