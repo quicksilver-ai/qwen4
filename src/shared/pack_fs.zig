@@ -270,6 +270,41 @@ pub fn readOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize
     };
 }
 
+/// An open read-only file named by the operator (for example a `.basalt` pack).
+pub const OperatorFile = struct {
+    file: fsopen.File,
+
+    pub fn fd(self: *const OperatorFile) c_int {
+        return self.file.fd;
+    }
+
+    pub fn size(self: *const OperatorFile) u64 {
+        return self.file.size;
+    }
+
+    pub fn readAt(self: *const OperatorFile, offset: u64, dst: []u8) Error!void {
+        return fsopen.preadExact(self.file.fd, offset, dst);
+    }
+
+    pub fn close(self: *OperatorFile) void {
+        self.file.close();
+    }
+};
+
+/// Opens a regular read-only file named by the operator (following links in the user-provided path).
+pub fn openOperatorFile(allocator: Allocator, path: []const u8) Error!OperatorFile {
+    const file = fsopen.openFile(allocator, fsopen.CWD, path, .{
+        .source = .typed,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| return report(path, "", err);
+    return .{ .file = file };
+}
+
+/// Reads exactly `dst.len` bytes at `offset` from an open descriptor obtained via `pack_fs`.
+pub fn readFdAt(fd: c_int, offset: u64, dst: []u8) Error!void {
+    return fsopen.preadExact(fd, offset, dst);
+}
+
 /// Forwards `MSLGT001` prompt-logits dump operations to `quickengine_abi.logits_dump`,
 /// the single owner of the `MSLGT001` format and its `fsopen` file I/O (#64, #78).
 pub fn validatePromptLogitsDumpPath(allocator: Allocator, path: []const u8) !void {

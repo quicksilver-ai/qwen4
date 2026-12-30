@@ -1,0 +1,10 @@
+package:
+  name: qwen4-cuda
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Qwen4 NVIDIA CUDA SM120 kernel group catalog, math-mode manifests, and multi-stream fusion graph descriptors for NVFP4/INT8/FP8 Qwen4-35B-A3B"
+
+endpoints:
+  - cuda
