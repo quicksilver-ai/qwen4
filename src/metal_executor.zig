@@ -1123,6 +1123,7 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     UnsupportedMacos,
     HostTestWithoutGpu,
     InvalidSlot,
+    InvalidDrafterWindowValue,
     InvalidTokenSpan,
     InvalidTokenCount,
     BatchTooLarge,
@@ -2266,7 +2267,8 @@ pub const MetalExecutor = struct {
         ext_ple_index: ?ckpt.CheckpointIndex = null,
         ext_ple_prefix: ?[]const u8 = null,
         ple_table_bytes: u64 = 0,
-        ple_total_rows: u64 = 0,
+        /// The caller's hash with the hash tensors of the checkpoint applied. Every row it can give is in the table.
+        ple_ngram: ?ple_hash.NgramHash = null,
         ple_raw_bytes: u64 = 0,
         ple_cache_mb: u32 = 0,
         ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
@@ -2379,30 +2381,37 @@ pub const MetalExecutor = struct {
         }
 
         /// Takes the largest size of `route.PREFILL_CHUNKS` that the pack can run and that fits `limit`
-        /// with `route.PREFILL_CHUNK_RESERVE_BYTES` to spare. If none does, the chunk stays as it is.
+        /// with `route.PREFILL_CHUNK_RESERVE_BYTES` to spare, delegating to the single platform-agnostic
+        /// `route.selectAutoPrefillChunk` owner. If none does, the chunk stays as it is.
         pub fn growChunk(self: *OpenPlan, limit: ple_storage.MemoryLimit) ExecutorError!void {
-            for (route.PREFILL_CHUNKS) |size| {
-                if (limit.bytes == 0 and size > route.PREFILL_CHUNK_WITHOUT_LIMIT) return;
-                const chunk = route.resolvePrefillChunk(size, self.context_window);
-                if (chunk <= self.resolved_chunk) continue;
-                if (chunk > self.largest_served_chunk) return;
-                const sizes = try self.sizesFor(chunk);
-                if (limit.bytes > 0 and sizes.memory.loadBytes() +| route.PREFILL_CHUNK_RESERVE_BYTES > limit.bytes) return;
-                self.setChunk(sizes);
+            const Probe = struct {
+                fn loadBytes(plan: *OpenPlan, chunk: u32) ExecutorError!u64 {
+                    return (try plan.sizesFor(chunk)).memory.loadBytes();
+                }
+            };
+            const chosen = try route.selectAutoPrefillChunk(
+                &route.PREFILL_CHUNKS,
+                self.resolved_chunk,
+                self.context_window,
+                self.largest_served_chunk,
+                limit.bytes,
+                self,
+                Probe.loadBytes,
+            );
+            if (chosen > self.resolved_chunk) {
+                self.setChunk(try self.sizesFor(chosen));
             }
         }
     };
 
     /// Makes sure that the refusal text names the draft model folder, and returns `err`.
     fn refuseDraftModel(refusal_out: ?*model_weights.Refusal, dir: []const u8, err: drafter_dflash2.DFlash2Error) drafter_dflash2.DFlash2Error {
-        const prev = if (refusal_out) |r| r.slice() else "";
+        const out = refusal_out orelse return err;
+        const prev = out.*;
         if (prev.len == 0) {
-            model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}' failed to load: {s}", .{ dir, @errorName(err) });
-        } else if (std.mem.indexOf(u8, prev, dir) == null) {
-            var prev_copy: [256]u8 = undefined;
-            const n = @min(prev.len, prev_copy.len);
-            @memcpy(prev_copy[0..n], prev[0..n]);
-            model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}': {s}", .{ dir, prev_copy[0..n] });
+            out.setFmt("qwen4 draft_model '{s}' failed to load: {s}", .{ dir, @errorName(err) });
+        } else if (std.mem.indexOf(u8, prev.slice(), dir) == null) {
+            out.setFmt("qwen4 draft_model '{s}': {s}", .{ dir, prev.slice() });
         }
         return err;
     }
@@ -2586,8 +2595,55 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
+        return planOpenWithDrafterWindow(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            device_memory_limit_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            null,
+            refusal_out,
+        );
+    }
+
+    /// `planOpenWithOptions` with an optional `drafter_window` cap (`null` or `0` = drafter config's
+    /// `sliding_window`, non-zero = `@min(drafter_window, config.sliding_window)`). Shared single owner
+    /// for both `load_bytes` and `open`.
+    pub fn planOpenWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
-        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, refusal_out };
+        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, drafter_window, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
         const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
@@ -2639,6 +2695,7 @@ pub const MetalExecutor = struct {
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
         draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         // First of all: the code below multiplies and divides by these values.
@@ -2743,11 +2800,15 @@ pub const MetalExecutor = struct {
         }
         const ple_n_heads: u32 = if (ple_ngram) |nh| nh.n_heads else @max(resolved_cfg.ple.heads_per_ngram * @max(resolved_cfg.ple.ngram_size -| 1, 1), 1);
         const ple_ngram_size: u32 = if (ple_ngram) |nh| nh.ngram_size else @max(resolved_cfg.ple.ngram_size, 2);
+        var resolved_ple_ngram: ?ple_hash.NgramHash = if (ple_ngram) |nh| nh.* else null;
         if (resolved_cfg.has_ple) {
             var lb: [256]u8 = undefined;
             const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
             const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
-            try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads, refusal_out);
+            if (resolved_ple_ngram) |*nh| {
+                try model_weights.maybeOverridePleHash(&idx, lbase, nh, refusal_out);
+                try model_weights.requirePleHashInTable(nh, ple_total_rows, refusal_out);
+            } else try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads, refusal_out);
         }
 
         // 5. Infer exact geometry from planned weight headers (no data read). `planServableWeightsDetailed`
@@ -2874,6 +2935,16 @@ pub const MetalExecutor = struct {
                         return refuseDraftModel(refusal_out, df2_dir, err);
                     df2_plan_opt = planned.plan;
                     df2_index_opt = planned.index;
+                    const min_win = @max(df2_plan_opt.?.config.block_size, 1);
+                    df2_plan_opt.?.config.sliding_window = route.resolveDrafterWindowChecked(
+                        drafter_window,
+                        df2_plan_opt.?.config.sliding_window,
+                        min_win,
+                    ) catch {
+                        var mbuf: [192]u8 = undefined;
+                        model_weights.Refusal.setOpt(refusal_out, "{s}", .{route.formatDrafterWindowTooSmall(&mbuf, drafter_window.?, min_win)});
+                        return error.InvalidDrafterWindowValue;
+                    };
                 }
             } else |err| switch (err) {
                 error.NotFound => {
@@ -3026,7 +3097,7 @@ pub const MetalExecutor = struct {
             .scratch_peak = .init(prefill_spec, MAX_STEP_TOKENS, scratch_extras),
             .mtp_keep_commit_bytes = mtp_keep_commit,
             .ple_table_bytes = ple_table_bytes,
-            .ple_total_rows = ple_total_rows,
+            .ple_ngram = resolved_ple_ngram,
             .ple_raw_bytes = ple_raw_bytes,
             .ple_cache_mb = effective_ple_cache_mb,
             .ple_cache_plan = ple_cache_plan,
@@ -3140,11 +3211,51 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
+        return initWithDrafterWindow(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            context_window,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram_mut,
+            suppress_mask_host,
+            draft_model_path,
+            null,
+            refusal_out,
+        );
+    }
+
+    pub fn initWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
+        suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!MetalExecutor {
         var ctx = try gpu_device.openMetalContext(allocator, refusal_out);
         errdefer ctx.deinit();
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
-        var open_plan = try planOpenWithOptions(
+        var open_plan = try planOpenWithDrafterWindow(
             allocator,
             model_dir,
             cfg,
@@ -3162,6 +3273,7 @@ pub const MetalExecutor = struct {
             .fromDevice(&ctx.dev),
             ctx.dev.info.supportsNax(),
             draft_model_path,
+            drafter_window,
             refusal_out,
         );
         defer open_plan.deinit();
@@ -3236,14 +3348,7 @@ pub const MetalExecutor = struct {
             ple_prefetch_buf = try allocator.alloc(u16, @intCast(memory.bytes(.ple_read_ahead) / @sizeOf(u16)));
         }
 
-        if (ple_ngram_mut) |nh| {
-            if (resolved_cfg.has_ple) {
-                try model_weights.maybeOverridePleHash(idx, own_base, nh, refusal_out);
-                if (weights.ple_has_table) {
-                    try model_weights.requirePleHashInTable(nh, open_plan.ple_total_rows, refusal_out);
-                }
-            }
-        }
+        if (ple_ngram_mut) |nh| nh.* = open_plan.ple_ngram.?;
         const t_after_ple = gpu_step.monotonicNowNs();
 
         const ple_emb_dim = open_plan.ple_emb_dim;

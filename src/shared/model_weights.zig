@@ -853,6 +853,11 @@ pub const WeightSink = struct {
         Refusal.setOpt(self.refusal, fmt, args);
     }
 
+    /// `Refusal.refuseStored` in plan mode only: the plan has checked the headers, so a load fails for other reasons.
+    pub fn refuseStored(self: *const WeightSink, idx: *const ckpt.CheckpointIndex, bases: []const []const u8, err: anytype) @TypeOf(err) {
+        return Refusal.refuseStored(if (self.isPlan()) self.refusal else null, idx, bases, err);
+    }
+
     pub fn readShardExactAt(self: *WeightSink, idx: *const ckpt.CheckpointIndex, shard_index: u32, file_offset: u64, dst: []u8) mw.LoadTensorError!void {
         switch (self.mode) {
             .load => |l| {
@@ -884,12 +889,12 @@ pub const WeightSink = struct {
                     self.setRefusalFmt("{s}: the tensor is missing", .{name});
                     return error.TensorNotFound;
                 };
-                const dtype = try mw.safetensorsDTypeToQs(rec.entry.dtype);
-                if (rec.entry.ndim == 0 or rec.entry.ndim > 8) return error.RankTooHigh;
+                const dtype = mw.safetensorsDTypeToQs(rec.entry.dtype) catch |err| return self.refuseStored(idx, &.{name}, err);
+                if (rec.entry.ndim == 0 or rec.entry.ndim > 8) return self.refuseStored(idx, &.{name}, error.RankTooHigh);
                 var dims: [8]i32 = undefined;
                 for (0..rec.entry.ndim) |i| {
                     const d = rec.entry.shape[i];
-                    if (d == 0 or d > std.math.maxInt(i32)) return error.DimOutOfRange;
+                    if (d == 0 or d > std.math.maxInt(i32)) return self.refuseStored(idx, &.{name}, error.DimOutOfRange);
                     dims[i] = @intCast(d);
                 }
                 const t = try qs.Tensor.initContiguous(null, 0, null, dims[0..rec.entry.ndim], dtype);
@@ -907,17 +912,17 @@ pub const WeightSink = struct {
     /// stack chunk buffer and widens in-place so zero raw `BF16`/`F16` bytes are orphaned in the
     /// bump-only GPU arena.
     pub fn loadTensorAsF32(self: *WeightSink, idx: *const ckpt.CheckpointIndex, name: []const u8) mw.LoadTensorError!qs.Tensor {
-        const rec = idx.get(name) orelse return error.TensorNotFound;
-        const src_dtype = try mw.safetensorsDTypeToQs(rec.entry.dtype);
+        const rec = idx.get(name) orelse return self.refuseStored(idx, &.{name}, error.TensorNotFound);
+        const src_dtype = mw.safetensorsDTypeToQs(rec.entry.dtype) catch |err| return self.refuseStored(idx, &.{name}, err);
         if (src_dtype != .float32 and src_dtype != .bfloat16 and src_dtype != .float16) {
-            return error.UnsupportedSafetensorsDType;
+            return self.refuseStored(idx, &.{name}, error.UnsupportedSafetensorsDType);
         }
-        if (rec.entry.ndim == 0 or rec.entry.ndim > 8) return error.RankTooHigh;
+        if (rec.entry.ndim == 0 or rec.entry.ndim > 8) return self.refuseStored(idx, &.{name}, error.RankTooHigh);
         var dims: [8]i32 = undefined;
         var elem_cnt: u64 = 1;
         for (0..rec.entry.ndim) |i| {
             const d = rec.entry.shape[i];
-            if (d == 0 or d > std.math.maxInt(i32)) return error.DimOutOfRange;
+            if (d == 0 or d > std.math.maxInt(i32)) return self.refuseStored(idx, &.{name}, error.DimOutOfRange);
             dims[i] = @intCast(d);
             elem_cnt *= d;
         }
@@ -1222,6 +1227,20 @@ pub fn loadLinearTensor(
 }
 
 pub fn loadLinearTensorWithQuant(
+    sink: *WeightSink,
+    idx: *const ckpt.CheckpointIndex,
+    base: []const u8,
+    active_route: route.ActiveRoute,
+    quant_map: ?*const config.QuantMap,
+    default_affine: config.AffineQuant,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!LinearTensor {
+    return loadOneLinear(sink, idx, base, active_route, quant_map, default_affine, count_out, bytes_out) catch |err|
+        return sink.refuseStored(idx, &.{base}, err);
+}
+
+fn loadOneLinear(
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     base: []const u8,
@@ -1691,9 +1710,9 @@ fn loadConv1d2dBf16(
         3 => blk_d: {
             if (raw.shape[1] == 1) break :blk_d .{ raw.shape[0], raw.shape[2] };
             if (raw.shape[2] == 1) break :blk_d .{ raw.shape[0], raw.shape[1] };
-            return error.InvalidDimensions;
+            return sink.refuseStored(idx, &.{name}, error.InvalidDimensions);
         },
-        else => return error.InvalidDimensions,
+        else => return sink.refuseStored(idx, &.{name}, error.InvalidDimensions),
     };
     if (raw.dtype == .float16) {
         coerceF16ToBf16InPlace(&raw);
@@ -1891,7 +1910,7 @@ pub fn tryLoadJoinedHint8Group(
 
         const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{bases[i]}) catch return error.MissingRequiredWeight;
         var s = sink.loadTensorAsF32(idx, s_name) catch |err| {
-            std.log.err("qwen4: failed loading hint8 scales {s}: {s}", .{ s_name, @errorName(err) });
+            if (!sink.isPlan()) std.log.err("qwen4: failed loading hint8 scales {s}: {s}", .{ s_name, @errorName(err) });
             return err;
         };
         count_out.* += 1;
@@ -1903,15 +1922,15 @@ pub fn tryLoadJoinedHint8Group(
             s.strides[0] = @intCast(ni);
             s.strides[1] = 1;
         }
-        if (s.ndim != 2) return error.InvalidDimensions;
-        try wval.validateHint8B256f(
+        if (s.ndim != 2) return sink.refuseStored(idx, &.{bases[i]}, error.InvalidDimensions);
+        wval.validateHint8B256f(
             @intCast(ni),
             @intCast(k_dim),
             .{ @intCast(ni), @intCast(k_dim) },
             .i8,
             .{ @intCast(s.shape[0]), @intCast(s.shape[1]) },
             try qsDTypeToValTag(s.dtype),
-        );
+        ) catch |err| return sink.refuseStored(idx, &.{bases[i]}, err);
         if (!sink.isPlan()) {
             const ws_dst = joined_ws.hostSlice(f32) orelse return error.HostSliceUnavailable;
             const ws_src = s.hostSlice(f32) orelse return error.HostSliceUnavailable;
@@ -2598,6 +2617,14 @@ fn loadSwitchMlpRoutedExperts(
     return .{ .bf16 = .{ .gu_w = gu_w, .dn_w = dn_w } };
 }
 
+/// `WeightSink.refuseStored` for the expert matrices `names` of the layer `base`.
+fn refuseExperts(sink: *const WeightSink, idx: *const ckpt.CheckpointIndex, base: []const u8, comptime names: anytype, err: LoadModelError) LoadModelError {
+    var bufs: [names.len][320]u8 = undefined;
+    var bases: [names.len][]const u8 = undefined;
+    inline for (names, &bufs, &bases) |name, *buf, *out| out.* = std.fmt.bufPrint(buf, "{s}.mlp." ++ name, .{base}) catch return err;
+    return sink.refuseStored(idx, &bases, err);
+}
+
 fn loadRoutedExperts(
     allocator: Allocator,
     sink: *WeightSink,
@@ -2620,7 +2647,9 @@ fn loadRoutedExperts(
         if (idx.get(k1) != null) break :blk k1;
         if (idx.get(gu_base) != null) break :blk gu_base;
         // Fallback: MLX unfused `switch_mlp.{gate_proj,up_proj,down_proj}` layout.
-        if (try loadSwitchMlpRoutedExperts(sink, idx, base, cfg, quant_map, count_out, bytes_out)) |sw| {
+        if (loadSwitchMlpRoutedExperts(sink, idx, base, cfg, quant_map, count_out, bytes_out) catch |err|
+            return refuseExperts(sink, idx, base, .{ "switch_mlp.gate_proj", "switch_mlp.up_proj", "switch_mlp.down_proj" }, err)) |sw|
+        {
             return sw;
         }
         break :blk gu_base;
@@ -2939,7 +2968,8 @@ fn loadMoeBlock(
     var hb: [320]u8 = undefined;
     const router_base = std.fmt.bufPrint(&hb, "{s}.mlp.gate", .{base}) catch return error.MissingRequiredWeight;
     const router = try loadLinearTensorWithQuant(sink, idx, router_base, active_route, quant_map, resolved_cfg.affine, count, bytes);
-    const experts = try loadRoutedExperts(allocator, sink, idx, base, resolved_cfg, quant_map, pending_q4, count, bytes);
+    const experts = loadRoutedExperts(allocator, sink, idx, base, resolved_cfg, quant_map, pending_q4, count, bytes) catch |err|
+        return refuseExperts(sink, idx, base, .{ "experts.gate_up_proj", "experts.down_proj" }, err);
     var shg_b: [320]u8 = undefined;
     var shu_b: [320]u8 = undefined;
     const shg_base = std.fmt.bufPrint(&shg_b, "{s}.mlp.shared_expert.gate_proj", .{base}) catch return error.MissingRequiredWeight;
@@ -3088,7 +3118,8 @@ fn loadMtpBlock(
     const pre_norm_emb = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.pre_fc_norm_embedding.weight", .{pfx}) catch return error.MissingRequiredWeight, delta, count, bytes);
     const pre_norm_hid = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.pre_fc_norm_hidden.weight", .{pfx}) catch return error.MissingRequiredWeight, delta, count, bytes);
     const fc_emb = try loadLinearTensorOptQ4WithQuant(sink, idx, std.fmt.bufPrint(&nb, "{s}.fc_embedding", .{pfx}) catch return error.MissingRequiredWeight, active_route, pending_q4, quant_map, resolved_cfg.affine, count, bytes);
-    const fc_hid = try loadLinearTensorOptQ4WithQuant(sink, idx, std.fmt.bufPrint(&nb, "{s}.fc_hidden", .{pfx}) catch return error.MissingRequiredWeight, active_route, pending_q4, quant_map, resolved_cfg.affine, count, bytes);
+    const fc_hid_base = std.fmt.bufPrint(&nb, "{s}.fc_hidden", .{pfx}) catch return error.MissingRequiredWeight;
+    const fc_hid = try loadLinearTensorOptQ4WithQuant(sink, idx, fc_hid_base, active_route, pending_q4, quant_map, resolved_cfg.affine, count, bytes);
 
     const fh_cols = linearInCols(fc_hid);
     const fc_hid_flat: bool = if (fh_cols == cfg.hidden_size)
@@ -3096,7 +3127,7 @@ fn loadMtpBlock(
     else if (fh_cols == cfg.hc_count * cfg.hidden_size)
         true
     else
-        return error.InvalidDimensions;
+        return sink.refuseStored(idx, &.{fc_hid_base}, error.InvalidDimensions);
 
     const layer_base = std.fmt.bufPrint(&lb, "{s}.layers.0", .{pfx}) catch return error.MissingRequiredWeight;
     const hc_attn = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
@@ -3110,7 +3141,10 @@ fn loadMtpBlock(
         .affine => |af| @intCast(af.w_q.shape[0]),
     };
     const idx_k: ?LinearTensor = if (idx_qk_rows == (qsa_nh + 1) * qsa_hd)
-        try sliceLinearRows(sink, self_attn.idx_qk, qsa_nh * qsa_hd, qsa_hd, bytes)
+        sliceLinearRows(sink, self_attn.idx_qk, qsa_nh * qsa_hd, qsa_hd, bytes) catch |err| {
+            const idx_qk_base = std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.index_qk_proj", .{layer_base}) catch return err;
+            return sink.refuseStored(idx, &.{idx_qk_base}, err);
+        }
     else
         null;
     const hc_mlp = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
@@ -4067,7 +4101,10 @@ fn loadModelWeightsWithSink(
             .delta;
     }
 
-    const embed_loaded = try loadEmbedTokens(allocator, sink, idx, prefix, cfg.vocab_size, cfg.hidden_size, quant_map, resolved_cfg.affine, &count, &bytes);
+    const embed_loaded = loadEmbedTokens(allocator, sink, idx, prefix, cfg.vocab_size, cfg.hidden_size, quant_map, resolved_cfg.affine, &count, &bytes) catch |err| {
+        const embed_base = std.fmt.bufPrint(&nb, "{s}.embed_tokens", .{prefix}) catch return err;
+        return sink.refuseStored(idx, &.{embed_base}, err);
+    };
 
     const lm_head = blk: {
         for ([_][]const u8{ "lm_head", "language_model.lm_head" }) |hbase| {

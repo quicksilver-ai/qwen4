@@ -29,6 +29,7 @@ const gguf = @import("shared/gguf_weights.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const rdna_contracts = @import("rdna_contracts.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
+const route = @import("route.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 
 pub const DF_LAYERS: u32 = 5;
@@ -67,6 +68,7 @@ pub const RdnaDFlash2Error = qs.Error || drafter_dflash2.DFlash2Error || gguf.Pa
     MissingDFlash2Tensor,
     InvalidDFlash2TensorShape,
     InvalidDFlash2TensorDType,
+    InvalidDrafterWindowValue,
     OutOfMemory,
 };
 
@@ -384,13 +386,14 @@ pub const RdnaDFlash2State = struct {
         dir_path: []const u8,
         trunk_layers: u32,
         gguf_index: *const gguf.GgufIndex,
+        drafter_window: ?u32,
     ) RdnaDFlash2Error!RdnaDFlash2State {
         var pack = pack_fs.ModelPack.open(allocator, dir_path) catch return error.DFlash2DirNotFound;
         defer pack.deinit();
 
         const cfg_bytes = (pack.readOptional(allocator, "config.json", 1 << 20) catch return error.DFlash2ConfigNotFound) orelse return error.DFlash2ConfigNotFound;
         defer allocator.free(cfg_bytes);
-        const cfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cfg_bytes);
+        var cfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cfg_bytes);
         try drafter_dflash2.validateGeometry(cfg, null);
         if (cfg.num_hidden_layers != DF_LAYERS or cfg.num_target_layers != DF_TAPS or
             cfg.sliding_window != DF_WINDOW or cfg.block_size != DF_BLOCK_SIZE or
@@ -398,6 +401,10 @@ pub const RdnaDFlash2State = struct {
         {
             return error.UnsupportedDFlash2Geometry;
         }
+        // Physical RDNA HSACO ring stride is fixed at DF_WINDOW (2048); drafter_window caps
+        // the live attention window read by `k_df_causal_gqa` via `ring_begin..ring_end`,
+        // refusing positive values strictly smaller than `cfg.block_size`.
+        cfg.sliding_window = try route.resolveDrafterWindowChecked(drafter_window, cfg.sliding_window, @max(cfg.block_size, 1));
         const layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
         try cfg.validateTrunkLayers(trunk_layers, layer_shift);
 

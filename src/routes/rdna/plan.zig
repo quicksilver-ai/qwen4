@@ -13,6 +13,8 @@ const served_model = @import("../../shared/served_model.zig");
 const types = @import("../types.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = 512;
+/// Supported RDNA prefill chunk ladder for `route.selectAutoPrefillChunk` (`prefill_chunk = 0`).
+pub const PREFILL_CHUNKS = [_]u32{ MAX_PREFILL_CHUNK };
 pub const MAX_DECODE_BATCH: u32 = 8;
 pub const QSA_POOL_STRIDE: u32 = 4;
 /// Maximum QSA sparse token budget supported by the compiled 33-chunk split-KV kernels

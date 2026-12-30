@@ -41,10 +41,10 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
     .{
         .name = "prefill_chunk",
         .kind = .integer,
-        .default_json = std.fmt.comptimePrint("{d}", .{DEFAULT_PREFILL_CHUNK}),
+        .default_json = "0",
         .min_int = 0,
         .max_int = std.math.maxInt(u32),
-        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). With 0 the engine takes the largest of {d} to {d} that fits the memory budget (or the device's limit without a budget); AMD always uses at most {d}.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], DEFAULT_PREFILL_CHUNK }),
+        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). 0 (default) takes the largest of {d} to {d} supported by the active backend that leaves 1 GiB of the memory budget free (or the device's limit without a budget; {d} if no limit is known); AMD: {d}.", .{ PREFILL_CHUNKS[0], PREFILL_CHUNKS[PREFILL_CHUNKS.len - 1], PREFILL_CHUNK_WITHOUT_LIMIT, DEFAULT_PREFILL_CHUNK }),
     },
     .{
         .name = "prefill_router",
@@ -77,6 +77,14 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = "\"\"",
         .applies_to = &.{ "hint8", "rdna_gguf" },
         .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
+    },
+    .{
+        .name = "drafter_window",
+        .kind = .integer,
+        .default_json = "0",
+        .min_int = 0,
+        .max_int = std.math.maxInt(u32),
+        .help = "Cap on the drafter's KV/attention window in tokens (0 uses the drafter's configured window; larger values cap at that window).",
     },
     .{
         .name = "prompt_reuse",
@@ -147,6 +155,34 @@ pub const RequestedRoute = enum {
     }
 };
 
+/// Normalized hardware backend kind owned by `gpu_device.probeBackendKind()`.
+/// The device that is opened decides this value, never a compile flag or OS tag.
+pub const BackendKind = enum {
+    metal,
+    cuda,
+    rdna,
+    cpu,
+
+    pub fn name(self: BackendKind) []const u8 {
+        return switch (self) {
+            .metal => "metal",
+            .cuda => "cuda",
+            .rdna => "rdna",
+            .cpu => "cpu",
+        };
+    }
+};
+
+/// Single-owner per-route serving settings derived from `ActiveRoute` (not from pack variants).
+pub const RouteSettings = struct {
+    /// Maximum concurrent requests served by this route through `engine_entry`.
+    max_concurrent: u32,
+    /// Full-attention KV cache storage format used by this route.
+    kv_cache: KvCachePrecision,
+    /// GDN recurrent state precision (`true` = F32, `false` = BF16).
+    gdn_state_f32: bool,
+};
+
 pub const ActiveRoute = enum {
     hint8,
     oq4e,
@@ -159,6 +195,19 @@ pub const ActiveRoute = enum {
             .rdna_gguf => "rdna_gguf",
         };
     }
+
+    /// Single owner of per-route serving settings (concurrency ceiling, KV format, GDN state dtype).
+    pub fn settings(self: ActiveRoute) RouteSettings {
+        return switch (self) {
+            .hint8 => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = false },
+            .oq4e => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+            .rdna_gguf => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+        };
+    }
+
+    pub fn maxConcurrent(self: ActiveRoute) u32 {
+        return self.settings().max_concurrent;
+    }
 };
 
 pub const PackFormat = enum {
@@ -168,11 +217,12 @@ pub const PackFormat = enum {
     unknown,
 };
 
-/// The prefill chunk without an option. It is also the smallest size that a load plan picks.
+/// The smallest prefill chunk size and safe floor when no auto-chunk planner overrides `0`.
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 
-/// The sizes that the Metal load plan tries with the option at 0, the smallest first. A large chunk
-/// reads a long prompt faster, but needs more scratch memory (`MetalExecutor.OpenPlan.growChunk`).
+/// The sizes that auto-chunking (`prefill_chunk = 0`, default) tries, smallest first. A large chunk
+/// reads a long prompt faster, but needs more scratch memory (`selectAutoPrefillChunk`,
+/// `MetalExecutor.OpenPlan.growChunk`).
 pub const PREFILL_CHUNKS = [_]u32{ DEFAULT_PREFILL_CHUNK, 2048, 4096, 8192, 18432 };
 
 /// A chunk above the smallest one must leave this much of the memory limit free, because a running
@@ -284,8 +334,8 @@ pub fn det5CoopY2AccOverflowsSlc(tokens: u32, hidden_size: u32) bool {
 pub const EngineOptions = struct {
     route: RequestedRoute = .auto,
     /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
-    /// When `null` (the option is 0), the Metal load plan picks one of `PREFILL_CHUNKS`.
-    prefill_chunk: ?u32 = DEFAULT_PREFILL_CHUNK,
+    /// `null` (default, or explicit `0`) enables auto-chunking across the active backend's load plan.
+    prefill_chunk: ?u32 = null,
     /// Where the PLE table lives; `planOpen` resolves `auto`.
     ple_mode: ple_storage.PleModeOption = .auto,
     /// Optional in-process PLE hot-row cache ceiling in MiB (`0` disables the cache; default `256` MiB in `cached` mode).
@@ -302,6 +352,9 @@ pub const EngineOptions = struct {
     /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
     /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
     draft_model: ?[]u8 = null,
+    /// Optional cap on the drafter's KV/attention window in tokens (`0` or `null` uses the
+    /// drafter's configured window; larger values cap at that window via `resolveDrafterWindow`).
+    drafter_window: ?u32 = null,
     /// Keep the last conversation for its next turn (#80). False also gives its memory back.
     prompt_reuse: bool = true,
     /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
@@ -330,6 +383,7 @@ pub const ParseError = error{
     InvalidPleModeValue,
     InvalidPleCacheMbValue,
     InvalidDraftModelValue,
+    InvalidDrafterWindowValue,
     InvalidPromptLogitsDumpValue,
     InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
@@ -356,15 +410,74 @@ pub fn formatRouterStartup(active: ActiveRoute, requested: ?PrefillRouter, buf: 
 pub const ResolveError = error{
     RoutePackMismatch,
     UnsupportedPackFormat,
+    UnsupportedBackend,
 };
 
 /// Resolves the effective prefill chunk size from an optional requested chunk and `context_window`.
-/// `null` uses `DEFAULT_PREFILL_CHUNK` (`512`); a Metal load plan may then pick a larger one. A chunk
+/// `null` (auto) starts at `DEFAULT_PREFILL_CHUNK` (`512`) so a backend load plan (`growChunk` /
+/// `selectAutoPrefillChunk`) can grow it up to the largest size that fits available memory. A chunk
 /// larger than `context_window` is clamped to `context_window` (never refused as an error).
 pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     const raw = requested orelse DEFAULT_PREFILL_CHUNK;
     const ctx = @max(context_window, 1);
     return @min(raw, ctx);
+}
+
+/// Platform-agnostic auto prefill chunk selector shared across all backends (`prefill_chunk = 0`).
+/// Starts at `initial_chunk` and climbs `candidates` (ascending) while each size is served by the
+/// pack (`<= largest_served_chunk`) and fits within `limit_bytes` with `PREFILL_CHUNK_RESERVE_BYTES`
+/// to spare (or up to `PREFILL_CHUNK_WITHOUT_LIMIT` when `limit_bytes == 0`).
+pub fn selectAutoPrefillChunk(
+    candidates: []const u32,
+    initial_chunk: u32,
+    context_window: u32,
+    largest_served_chunk: u32,
+    limit_bytes: u64,
+    ctx: anytype,
+    comptime loadBytesForChunk: anytype,
+) !u32 {
+    var chosen: u32 = initial_chunk;
+    for (candidates) |size| {
+        if (limit_bytes == 0 and size > PREFILL_CHUNK_WITHOUT_LIMIT) break;
+        const chunk = resolvePrefillChunk(size, context_window);
+        if (chunk <= chosen) continue;
+        if (chunk > largest_served_chunk) break;
+        const load_bytes = try loadBytesForChunk(ctx, chunk);
+        if (limit_bytes > 0 and load_bytes +| PREFILL_CHUNK_RESERVE_BYTES > limit_bytes) break;
+        chosen = chunk;
+    }
+    return chosen;
+}
+
+/// Resolves the effective drafter KV/attention window from an optional user cap
+/// (`serve.engine_options.drafter_window`), refusing any positive value strictly below
+/// `min_window` (the drafter's block length) fail-closed.
+/// `null` (omitted or `0`) keeps `config_window` unchanged; any value `>= min_window` caps at
+/// `@min(requested, config_window)`.
+pub fn resolveDrafterWindowChecked(
+    requested: ?u32,
+    config_window: u32,
+    min_window: u32,
+) error{InvalidDrafterWindowValue}!u32 {
+    const req = requested orelse return config_window;
+    if (req == 0) return config_window;
+    if (req < min_window) return error.InvalidDrafterWindowValue;
+    return @min(req, config_window);
+}
+
+/// Formats the refusal message when `drafter_window` is non-zero and smaller than the drafter's
+/// block length (`min_window`), naming the option, the supplied value, and the smallest allowed value.
+pub fn formatDrafterWindowTooSmall(buf: []u8, requested: u32, min_window: u32) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "qwen4: drafter_window={d} is smaller than the drafter's block length (minimum allowed: {d}, or 0 for the drafter's default)",
+        .{ requested, min_window },
+    ) catch "qwen4: drafter_window is smaller than the drafter's block length";
+}
+
+/// Unchecked convenience cap for callers without a block-length floor (`min_window = 1`).
+pub fn resolveDrafterWindow(requested: ?u32, config_window: u32) u32 {
+    return resolveDrafterWindowChecked(requested, config_window, 1) catch unreachable;
 }
 
 /// Prompt rows from `pos` to the end of its chunk. Chunks end at multiples of `chunk`, also for a prompt that
@@ -429,6 +542,7 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "ple_mode")) return error.InvalidPleModeValue;
             if (std.mem.eql(u8, bad_key, "ple_cache_mb")) return error.InvalidPleCacheMbValue;
             if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
+            if (std.mem.eql(u8, bad_key, "drafter_window")) return error.InvalidDrafterWindowValue;
             if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
             if (std.mem.eql(u8, bad_key, "prompt_reuse")) return error.InvalidPromptReuseValue;
             if (std.mem.eql(u8, bad_key, "copy_trace")) return error.InvalidCopyTraceValue;
@@ -475,6 +589,9 @@ pub fn parseOptionsJsonWithDiag(
             if (dm_trim.len > 0) {
                 opts.draft_model = try allocator.dupe(u8, dm_trim);
             }
+        } else if (std.mem.eql(u8, k, "drafter_window")) {
+            const win = std.math.cast(u32, v.integer) orelse return error.InvalidDrafterWindowValue;
+            opts.drafter_window = if (win == 0) null else win;
         } else if (std.mem.eql(u8, k, "prompt_reuse")) {
             opts.prompt_reuse = v.bool;
         } else if (std.mem.eql(u8, k, "prompt_logits_dump")) {
@@ -502,24 +619,53 @@ pub fn parseOptionsJson(allocator: Allocator, raw: []const u8) ParseError!Engine
     return parseOptionsJsonWithDiag(allocator, raw, null);
 }
 
-/// Resolves the active execution route given the requested route and detected pack format.
-/// Never silently falls back when an explicit route pin disagrees with the pack.
-pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat) ResolveError!ActiveRoute {
+pub const RouteRow = struct {
+    pack: PackFormat,
+    backend: BackendKind,
+    requested: RequestedRoute,
+    active: ActiveRoute,
+};
+
+/// Single-owner dispatch matrix mapping `(PackFormat, BackendKind, RequestedRoute)` to `ActiveRoute`.
+/// Each backend lane adds its own rows here together with its executor rather than adding a second
+/// decider in `vtable.zig` or `engine_entry.zig`.
+/// `.cpu` rows serve host tests without a GPU (`gpu_device.isHostTestWithoutGpu()`).
+pub const ROUTE_MATRIX = [_]RouteRow{
+    .{ .pack = .hint8, .backend = .metal, .requested = .auto, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .metal, .requested = .hint8, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .cpu, .requested = .auto, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .cpu, .requested = .hint8, .active = .hint8 },
+    .{ .pack = .oq4e, .backend = .metal, .requested = .auto, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .metal, .requested = .oq4e, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .cpu, .requested = .auto, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .cpu, .requested = .oq4e, .active = .oq4e },
+    .{ .pack = .rdna_gguf, .backend = .rdna, .requested = .auto, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .rdna, .requested = .rdna_gguf, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .cpu, .requested = .auto, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .cpu, .requested = .rdna_gguf, .active = .rdna_gguf },
+};
+
+fn isRequestedCompatibleWithPack(requested: RequestedRoute, pack: PackFormat) bool {
     return switch (pack) {
-        .hint8 => switch (requested) {
-            .auto, .hint8 => .hint8,
-            .oq4e, .rdna_gguf => error.RoutePackMismatch,
-        },
-        .oq4e => switch (requested) {
-            .auto, .oq4e => .oq4e,
-            .hint8, .rdna_gguf => error.RoutePackMismatch,
-        },
-        .rdna_gguf => switch (requested) {
-            .auto, .rdna_gguf => .rdna_gguf,
-            .hint8, .oq4e => error.RoutePackMismatch,
-        },
-        .unknown => error.UnsupportedPackFormat,
+        .hint8 => requested == .auto or requested == .hint8,
+        .oq4e => requested == .auto or requested == .oq4e,
+        .rdna_gguf => requested == .auto or requested == .rdna_gguf,
+        .unknown => false,
     };
+}
+
+/// Resolves the active execution route given the requested route, detected pack format, and
+/// active hardware backend (`gpu_device.probeBackendKind()`).
+/// Never silently falls back when an explicit route pin or backend disagrees with the pack.
+pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat, backend: BackendKind) ResolveError!ActiveRoute {
+    if (pack == .unknown) return error.UnsupportedPackFormat;
+    if (!isRequestedCompatibleWithPack(requested, pack)) return error.RoutePackMismatch;
+    for (ROUTE_MATRIX) |row| {
+        if (row.pack == pack and row.backend == backend and row.requested == requested) {
+            return row.active;
+        }
+    }
+    return error.UnsupportedBackend;
 }
 
 /// The refusal text for a pair that `resolveRoute` refuses: the route, the pack format and what to use instead.
@@ -544,12 +690,40 @@ pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     };
 }
 
+/// Full refusal text for any `(requested, pack, backend)` triple refused by `resolveRoute`,
+/// preserving `mismatchReason` verbatim for pack/route mismatches and naming the backend for
+/// `error.UnsupportedBackend`.
+pub fn refusalReason(requested: RequestedRoute, pack: PackFormat, backend: BackendKind) []const u8 {
+    if (pack == .unknown or !isRequestedCompatibleWithPack(requested, pack)) {
+        return mismatchReason(requested, pack);
+    }
+    return switch (pack) {
+        .hint8 => switch (backend) {
+            .cuda => "qwen4: HINT8/HINT4v2 pack is not supported on backend cuda",
+            .rdna => "qwen4: HINT8/HINT4v2 pack is not supported on backend rdna (AMD GPUs need a GGUF pack)",
+            .metal, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .oq4e => switch (backend) {
+            .cuda => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend cuda)",
+            .rdna => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend rdna)",
+            .metal, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .rdna_gguf => switch (backend) {
+            .metal => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend metal)",
+            .cuda => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend cuda)",
+            .rdna, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .unknown => mismatchReason(requested, pack),
+    };
+}
+
 test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e, and valid prefill_chunk" {
     const testing = std.testing;
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "")).route);
-    try testing.expectEqual(@as(?u32, DEFAULT_PREFILL_CHUNK), (try parseOptionsJson(testing.allocator, "")).prefill_chunk);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "")).prefill_chunk);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "   \n\t ")).route);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "{}")).route);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "{}")).prefill_chunk);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "{\"route\":\"auto\"}")).route);
     try testing.expectEqual(RequestedRoute.hint8, (try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\"}")).route);
     try testing.expectEqual(RequestedRoute.oq4e, (try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\"}")).route);
@@ -643,18 +817,46 @@ test "route: draft_model parses string and empty string and resolves relative to
     try testing.expectEqual(@as(?[]u8, null), try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", null));
 }
 
-test "route: resolveRoute enforces auto selection and fail-closed cross-route mismatch refusal" {
+test "route: resolveRoute enforces auto selection, backend matrix, per-route settings, and fail-closed refusals" {
     const testing = std.testing;
-    try testing.expectEqual(ActiveRoute.hint8, try resolveRoute(.auto, .hint8));
-    try testing.expectEqual(ActiveRoute.hint8, try resolveRoute(.hint8, .hint8));
-    try testing.expectEqual(ActiveRoute.oq4e, try resolveRoute(.auto, .oq4e));
-    try testing.expectEqual(ActiveRoute.oq4e, try resolveRoute(.oq4e, .oq4e));
+    // Exhaustive table check over every (pack, backend, requested) triple.
+    for (std.enums.values(PackFormat)) |pack| {
+        for (std.enums.values(BackendKind)) |backend| {
+            for (std.enums.values(RequestedRoute)) |requested| {
+                var expected: ?ActiveRoute = null;
+                for (ROUTE_MATRIX) |row| {
+                    if (row.pack == pack and row.backend == backend and row.requested == requested) {
+                        expected = row.active;
+                        break;
+                    }
+                }
+                if (expected) |want| {
+                    try testing.expectEqual(want, try resolveRoute(requested, pack, backend));
+                } else if (pack == .unknown) {
+                    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(requested, pack, backend));
+                    try testing.expect(refusalReason(requested, pack, backend).len > 0);
+                } else if (!isRequestedCompatibleWithPack(requested, pack)) {
+                    try testing.expectError(error.RoutePackMismatch, resolveRoute(requested, pack, backend));
+                    try testing.expectEqualStrings(mismatchReason(requested, pack), refusalReason(requested, pack, backend));
+                } else {
+                    try testing.expectError(error.UnsupportedBackend, resolveRoute(requested, pack, backend));
+                    const why = refusalReason(requested, pack, backend);
+                    try testing.expect(std.mem.indexOf(u8, why, backend.name()) != null);
+                }
+            }
+        }
+    }
 
-    try testing.expectError(error.RoutePackMismatch, resolveRoute(.hint8, .oq4e));
-    try testing.expectError(error.RoutePackMismatch, resolveRoute(.oq4e, .hint8));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.auto, .unknown));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.hint8, .unknown));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.oq4e, .unknown));
+    // Per-route settings owned by ActiveRoute.
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.hint8.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.hint8.settings().kv_cache);
+    try testing.expect(!ActiveRoute.hint8.settings().gdn_state_f32);
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.oq4e.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.oq4e.settings().kv_cache);
+    try testing.expect(ActiveRoute.oq4e.settings().gdn_state_f32);
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.rdna_gguf.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.rdna_gguf.settings().kv_cache);
+    try testing.expect(ActiveRoute.rdna_gguf.settings().gdn_state_f32);
 }
 
 test "route: mismatchReason names the route, the pack and what to use for every refused pair" {
@@ -669,7 +871,10 @@ test "route: mismatchReason names the route, the pack and what to use for every 
         .{ .requested = .oq4e, .pack = .rdna_gguf, .reason = "qwen4: route=oq4e refused GGUF pack (on an AMD GPU use route=auto; a Mac needs an oQ4e pack)" },
     };
     for (cases) |c| {
-        try testing.expectError(error.RoutePackMismatch, resolveRoute(c.requested, c.pack));
+        for (std.enums.values(BackendKind)) |backend| {
+            try testing.expectError(error.RoutePackMismatch, resolveRoute(c.requested, c.pack, backend));
+            try testing.expectEqualStrings(c.reason, refusalReason(c.requested, c.pack, backend));
+        }
         try testing.expectEqualStrings(c.reason, mismatchReason(c.requested, c.pack));
     }
     for (std.enums.values(RequestedRoute)) |requested| {
@@ -795,4 +1000,69 @@ test "route: DET5 coop_y2_acc SLC diagnostic reports footprint without altering 
     try testing.expectEqual(@as(u64, 150_994_944), det5CoopY2AccBytes(18432, 2048));
     try testing.expect(det5CoopY2AccOverflowsSlc(18432, 2048));
     try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
+}
+
+test "route: selectAutoPrefillChunk climbs candidates within memory reserve and clamps to context and largest_served_chunk" {
+    const testing = std.testing;
+    const FakeModel = struct {
+        base_bytes: u64,
+        bytes_per_tok: u64,
+        fn loadBytes(self: @This(), chunk: u32) !u64 {
+            return self.base_bytes + @as(u64, chunk) * self.bytes_per_tok;
+        }
+    };
+    const model = FakeModel{ .base_bytes = 22 << 30, .bytes_per_tok = 128 << 10 }; // ~128 KiB/tok
+    const ladder = [_]u32{ 512, 2048, 4096, 8192, 16384 };
+
+    // Generous 96 GiB limit -> reaches full 16384.
+    try testing.expectEqual(@as(u32, 16384), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 96 << 30, model, FakeModel.loadBytes));
+    // Tight 24 GiB limit (22 GiB base + 1 GiB reserve leaves 1 GiB -> 8192 needs 1 GiB, fits; 16384 needs 2 GiB, stops at 8192).
+    try testing.expectEqual(@as(u32, 8192), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 24 << 30, model, FakeModel.loadBytes));
+    // Very tight 23 GiB limit -> stops at floor 512.
+    try testing.expectEqual(@as(u32, 512), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 23 << 30, model, FakeModel.loadBytes));
+    // Unknown limit (0) -> stops at PREFILL_CHUNK_WITHOUT_LIMIT (2048).
+    try testing.expectEqual(@as(u32, PREFILL_CHUNK_WITHOUT_LIMIT), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 0, model, FakeModel.loadBytes));
+    // Small context (4096) clamps candidate; largest_served_chunk (3000) stops before unserved 4096 (keeping 2048).
+    try testing.expectEqual(@as(u32, 4096), try selectAutoPrefillChunk(&ladder, 512, 4096, 16384, 96 << 30, model, FakeModel.loadBytes));
+    try testing.expectEqual(@as(u32, 2048), try selectAutoPrefillChunk(&ladder, 512, 131072, 3000, 96 << 30, model, FakeModel.loadBytes));
+}
+
+test "route: drafter_window parses, defaults to 0 (null), caps at config_window, and refuses invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(@as(?u32, null), def.drafter_window);
+
+    const zero = try parseOptionsJson(testing.allocator, "{\"drafter_window\":0}");
+    try testing.expectEqual(@as(?u32, null), zero.drafter_window);
+
+    const capped = try parseOptionsJson(testing.allocator, "{\"drafter_window\":512}");
+    try testing.expectEqual(@as(?u32, 512), capped.drafter_window);
+
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(null, 2048));
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(0, 2048));
+    try testing.expectEqual(@as(u32, 512), resolveDrafterWindow(512, 2048));
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(4096, 2048));
+
+    // Checked lower-bound enforcement (block_size = 8): 0/null -> 2048, 1..7 -> refused, 8 -> 8.
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(null, 2048, 8));
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(0, 2048, 8));
+    try testing.expectError(error.InvalidDrafterWindowValue, resolveDrafterWindowChecked(1, 2048, 8));
+    try testing.expectError(error.InvalidDrafterWindowValue, resolveDrafterWindowChecked(7, 2048, 8));
+    try testing.expectEqual(@as(u32, 8), try resolveDrafterWindowChecked(8, 2048, 8));
+    try testing.expectEqual(@as(u32, 512), try resolveDrafterWindowChecked(512, 2048, 8));
+    try testing.expectEqual(@as(u32, 2048), try resolveDrafterWindowChecked(4096, 2048, 8));
+
+    var msg_buf: [192]u8 = undefined;
+    const msg = formatDrafterWindowTooSmall(&msg_buf, 7, 8);
+    try testing.expect(std.mem.indexOf(u8, msg, "drafter_window") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "7") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "8") != null);
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":-1}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":\"512\"}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":4294967296}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
 }

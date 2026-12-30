@@ -598,8 +598,8 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         var moe_spec_v2 = moe_spec;
         moe_spec_v2.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(upack);
         const v2_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, upack, moe_spec_v2);
-        // One row of HINT4v2 experts beside an INT8 shared expert has a stage 2 that rotates the activations itself.
-        const mid_fused: u32 = if (ef == .hint4v2_s16d16) 1 else 0;
+        // Few rows of HINT4v2 experts beside an INT8 shared expert have a stage 2 that rotates the activations itself.
+        const mid_fused: u32 = if (ef == .hint4v2_s16d16) @min(turbonax_nax_int8.FUSED_MID_S2_MAX_M, moe_spec_v2.max_m) else 0;
         try testing.expectEqual(1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack) + mid_fused, v2_moe_warmed);
         try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, pfmt);
         _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_nax_int8.hint4v2UnpackBundle(pfmt));
@@ -950,7 +950,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // + 1 qsa_prefill_nax_i8_paired + 1 qsa_prep_idx_q + 4 qsa_select_packed
         // + 2 gdn_norm_gate_u_bf16 + 8 other qsa_unified incl. turbonax#264 PoolKPrepWithTailDyn + 16 hc_l1_unified),
         // q8_single = 3 unique shapes ((2048,4096) out/o_proj + (8192,2048) ple.key_proj
-        // + (2048,2048) ple.value_proj) * Q8G64_KERNEL_ROWS.len (=18 for {1, 2, 4, 5, 6, 7} after turbonax#255),
+        // + (2048,2048) ple.value_proj) * Q8G64_KERNEL_ROWS.len (=21, the kernels of 1, 2, 4, 5, 6, 7 and 8 rows),
         // HC L2 .q8g64 = 6 (1 unspecialized kernel, and those of 3 and 6 rows from turbonax#272, x 2 inj),
         // MoE Form 1 = expected_oq_moe (=9, incl. #250 Router-in-S1 & both _m4 GateUp PSOs),
         // QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).

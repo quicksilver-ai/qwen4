@@ -25,7 +25,9 @@ const SMALL_SIZE: layout.Size = .{
     .vocab = 512,
     .experts = 8,
     .ple_shards = 1,
-    .ple_shard_rows = 64,
+    // The 16 heads take 2, 3, 5, .. 53 rows: 381, rounded up to 512.
+    .ple_shard_rows = 512,
+    .ple_base = 2,
 };
 
 /// The arenas of a plan, without the host memory of a cached PLE table.
@@ -61,8 +63,7 @@ fn putHeader(idx: *ckpt.CheckpointIndex, a: std.mem.Allocator, name: []const u8,
     });
 }
 
-fn buildSmallIndex(a: std.mem.Allocator) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.config.Config, qm: qwen4.config.QuantMap } {
-    const pack = try layout.build(a, SMALL_SIZE);
+fn indexOf(a: std.mem.Allocator, tensors: anytype) !ckpt.CheckpointIndex {
     var idx: ckpt.CheckpointIndex = .{
         .allocator = a,
         .shard_names = &.{},
@@ -73,9 +74,13 @@ fn buildSmallIndex(a: std.mem.Allocator) !struct { idx: ckpt.CheckpointIndex, cf
         .has_mtp_tensors = true,
         .has_dflash2_tensors = false,
     };
-    for (pack.tensors) |t| {
-        try putHeader(&idx, a, t.name, t.dtype, t.shape);
-    }
+    for (tensors) |t| try putHeader(&idx, a, t.name, t.dtype, t.shape);
+    return idx;
+}
+
+fn buildSmallIndex(a: std.mem.Allocator) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.config.Config, qm: qwen4.config.QuantMap } {
+    const pack = try layout.build(a, SMALL_SIZE);
+    const idx = try indexOf(a, pack.tensors);
     const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
     const qm = try qwen4.config.parseQuantConfig(a, pack.config_json);
     return .{ .idx = idx, .cfg = cfg, .qm = qm };
@@ -245,6 +250,79 @@ test "planOpen #170: a tensor whose shape or type config.json does not allow is 
     }
 }
 
+test "planOpen: each tensor in turn missing or with another type or shape: a refusal names its matrix or expert group" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Pack = struct { name: []const u8, idx: ckpt.CheckpointIndex, cfg: ?qwen4.config.Config = null, qm: ?*const qwen4.config.QuantMap = null };
+    const oq4e = try buildSmallIndex(a);
+    const drafter = try buildDFlash2Index(a, 1, null);
+    var packs: std.ArrayList(Pack) = .empty;
+    try packs.append(a, .{ .name = "oq4e", .idx = oq4e.idx, .cfg = oq4e.cfg, .qm = &oq4e.qm });
+    try packs.append(a, .{ .name = "drafter", .idx = drafter.idx });
+    for ([_]hint_layout.Model{
+        .{ .experts = 8, .kind = .hint8, .quant_section = HINT8_EXPERTS_SECTION, .ple_rows = 64 },
+        .{ .experts = 256, .kind = .hint4l, .quant_section = HINT4L_EXPERTS_SECTION },
+        .{ .experts = 256, .kind = .hint4v2_s16d16, .trunk_kind = .hint6v2_s16d16, .quant_section = hint_layout.HINT6_E4_P4_SECTION },
+    }) |m| {
+        const pack = try hint_layout.model(a, m);
+        try packs.append(a, .{ .name = @tagName(m.kind), .idx = try indexOf(a, pack.entries), .cfg = try qwen4.config.parseConfigJson(a, pack.config_json) });
+    }
+
+    const Fault = enum { missing, unknown_dtype, other_dtype, scalar, one_dim, zero_dim, twice_last };
+    var bad: u32 = 0;
+    for (packs.items) |*p| {
+        var refused: u32 = 0;
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = p.idx.tensors.keyIterator();
+        while (it.next()) |k| {
+            // Layer 1 has every tensor of layers 0 and 2, and the PLE table.
+            const again = std.mem.indexOf(u8, k.*, "model.layers.0.") != null or std.mem.indexOf(u8, k.*, "model.layers.2.") != null;
+            if (!again) try names.append(a, k.*);
+        }
+        for (names.items) |name| {
+            const good = p.idx.get(name).?.entry;
+            for (std.enums.values(Fault)) |fault| {
+                var shape: [8]u64 = good.shape;
+                var n: usize = good.ndim;
+                var dtype = good.dtype;
+                switch (fault) {
+                    .missing => _ = p.idx.tensors.remove(name),
+                    .unknown_dtype => dtype = "I16",
+                    .other_dtype => dtype = "I32",
+                    .scalar => n = 0,
+                    .one_dim => n = 1,
+                    .zero_dim => shape[n - 1] = 0,
+                    .twice_last => shape[n - 1] *= 2,
+                }
+                if (fault != .missing) try putHeader(&p.idx, a, name, dtype, shape[0..n]);
+                defer putHeader(&p.idx, a, name, good.dtype, good.shape[0..good.ndim]) catch unreachable;
+                var r: mw.Refusal = .{};
+                const result = if (p.cfg) |cfg|
+                    mw.planServableWeights(testing.allocator, &p.idx, cfg, if (p.qm != null) .oq4e else .hint8, p.qm, M5_ULTRA, &r)
+                else if (qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &p.idx, drafter.cfg, .hint8, true, &r)) |meta| meta.arena_bytes else |err| err;
+                if (result) |_| continue else |_| refused += 1;
+                const experts = ".mlp.experts";
+                const want = if (std.mem.indexOf(u8, name, experts)) |at|
+                    name[0 .. at + experts.len]
+                else if (fault == .missing and std.mem.endsWith(u8, name, ".switch_mlp.gate_proj.weight"))
+                    // Without it the loader looks for the other layout of the experts.
+                    "mlp.experts.gate_up_proj"
+                else if (fault == .missing and std.mem.endsWith(u8, name, "lm_head.weight"))
+                    // The pack may have it under three names. The text has the last one.
+                    "lm_head.weight"
+                else
+                    name[0 .. std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len];
+                if (std.mem.indexOf(u8, r.slice(), want) != null) continue;
+                bad += 1;
+                std.debug.print("UNNAMED {s} {s} {s}: {any} '{s}'\n", .{ p.name, @tagName(fault), name, result, r.slice() });
+            }
+        }
+        try testing.expect(refused > 100);
+    }
+    try testing.expectEqual(@as(u32, 0), bad);
+}
+
 test "planOpen #170: a PLE table with parts 0, 1 and 3 is refused and names part 2" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -272,6 +350,89 @@ test "planOpen #170: a PLE table with parts 0, 1 and 3 is refused and names part
         try testing.expectError(error.TensorNotFound, qwen4.metal_weights.planWrappedPleTableAnyWithRefusal(&built.idx, layer, &r));
         try testing.expect(std.mem.startsWith(u8, r.slice(), missing));
         try testing.expectError(error.TensorNotFound, qwen4.metal_weights.collectPleDiskLayout(testing.allocator, &built.idx, layer));
+    }
+}
+
+test "planOpen: a later PLE part with 0 rows is refused by name, before any weight is read" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    const layer = "language_model.model.layers.1";
+    const parts = layer ++ ".ple.ple_embedding.ngram_embedding.";
+    for ([_][]const u8{ "weight", "scales", "biases" }) |f| {
+        _ = built.idx.tensors.remove(try std.fmt.allocPrint(a, parts ++ "shards.0.{s}", .{f}));
+    }
+    try putHeader(&built.idx, a, parts ++ "shard_0.weight", "BF16", &.{ 64, 128 });
+    try putHeader(&built.idx, a, parts ++ "shard_1.weight", "BF16", &.{ 0, 128 });
+    var r: mw.Refusal = .{};
+    try testing.expectError(error.ByteLengthMismatch, qwen4.metal_weights.planWrappedPleTableAnyWithRefusal(&built.idx, layer, &r));
+    try testing.expectEqualStrings(parts ++ "shard_1.weight: this part of the PLE table has 0 rows", r.slice());
+}
+
+test "planOpen: the hash tensors of a pack are read and checked against the table before the weights" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeHint8WithPleHeaderDir(a, tmp.dir, io, "", .{ .count = 1, .rows_per_shard = 1600 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"a\":\"model.safetensors\",\"b\":\"hash.safetensors\"}}" });
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    // The hash of config.json needs 160 million rows. The tensors of the pack replace it.
+    const from_config = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, 3, 8, 10_000_000, 512, 1234, 0, cfg.ngram_eos);
+    const key = "model.language_model.layers.1.ple.ple_embedding.";
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&host_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    for ([_]struct { rows_per_head: i64, why: []const u8 }{
+        .{ .rows_per_head = 100, .why = "" },
+        .{ .rows_per_head = 101, .why = "PLE hash head 15 needs 1601 table rows, but the table has 1600" },
+        .{ .rows_per_head = 0, .why = "head 0 has size 0 and offset 0" },
+    }) |case| {
+        errdefer std.debug.print("rows_per_head={d}\n", .{case.rows_per_head});
+        var values: [2][16]i64 = undefined;
+        for (&values[0], 0..) |*offset, head| offset.* = @as(i64, @intCast(head)) * 100;
+        @memset(&values[1], case.rows_per_head);
+        const header = try hint_layout.header(a, &.{
+            .{ .name = key ++ "ngram_heads_offsets", .dtype = "I64", .shape = &.{16} },
+            .{ .name = key ++ "ngram_heads_vocab_sizes", .dtype = "I64", .shape = &.{16} },
+        });
+        const data = try std.mem.concat(a, u8, &.{ header, std.mem.asBytes(&values) });
+        try tmp.dir.writeFile(io, .{ .sub_path = "hash.safetensors", .data = data });
+        const request: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const sized = vt_mod.loadVtableV3().load_bytes.?(&request, &bytes);
+        try testing.expectEqual(case.why.len == 0, sized.isOk());
+        try testing.expect(std.mem.indexOf(u8, sized.whySlice(), case.why) != null);
+
+        var r: mw.Refusal = .{};
+        if (exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, &from_config, null, true, null, &r)) |opened| {
+            var plan = opened;
+            defer plan.deinit();
+            try testing.expectEqualStrings("", case.why);
+            try testing.expectEqualSlices(i64, &values[0], plan.ple_ngram.?.offsets[0..16]);
+            try testing.expectEqualSlices(i64, &values[1], plan.ple_ngram.?.vocab[0..16]);
+        } else |err| {
+            try testing.expectEqual(error.InvalidPleHashOverride, err);
+            errdefer std.debug.print("refusal: {s}\n", .{r.slice()});
+            try testing.expect(case.why.len > 0 and std.mem.indexOf(u8, r.slice(), case.why) != null);
+        }
     }
 }
 
@@ -712,6 +873,8 @@ fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: s
             try entries.append(a, .{ .name = t.name, .dtype = "I32", .shape = t.shape });
             continue;
         }
+        // Their values would be zeros. Without them the hash comes from config.json.
+        if (std.mem.eql(u8, t.dtype, "I64")) continue;
         try entries.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape });
     }
     // The norm convention is given, because the header-only shard has no norm weights to read.
@@ -2426,22 +2589,32 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
             .max_concurrent = 1,
             .memory_budget = 0,
             .settings_json = .{},
-            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\"}"),
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}"),
             .host = &host,
         };
         try testing.expect(vt.load_bytes.?(&o_def, &lb_default).isOk());
         try testing.expectEqual(plan_default.memory.loadBytes(), lb_default);
 
+        // Omitting prefill_chunk defaults to auto (0), matching planOpenWithOptions(..., null, ...).
+        var plan_auto = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, null, 8192, null, .bf16, true, 1, 0, 0, null, null, true, null, null);
+        defer plan_auto.deinit();
+        try testing.expectEqual(@as(u32, qwen4.route.PREFILL_CHUNK_WITHOUT_LIMIT), plan_auto.resolved_chunk);
+        var o_auto = o_def;
+        o_auto.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\"}");
+        var lb_auto: u64 = 0;
+        try testing.expect(vt.load_bytes.?(&o_auto, &lb_auto).isOk());
+        try testing.expectEqual(plan_auto.memory.loadBytes(), lb_auto);
+
         var lb_zero_cache: u64 = 0;
         var o_zero_cache = o_def;
-        o_zero_cache.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\",\"ple_cache_mb\":0}");
+        o_zero_cache.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\",\"ple_cache_mb\":0,\"prefill_chunk\":512}");
         try testing.expect(vt.load_bytes.?(&o_zero_cache, &lb_zero_cache).isOk());
         try testing.expectEqual(plan_zero_cache.memory.loadBytes(), lb_zero_cache);
         try testing.expectEqual(lb_zero_cache + plan_default.memory.bytes(.ple_cache), lb_default);
 
         var lb_res: u64 = 0;
         var o_res = o_def;
-        o_res.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\"}");
+        o_res.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":512}");
         try testing.expect(vt.load_bytes.?(&o_res, &lb_res).isOk());
         try testing.expectEqual(plan_res.memory.loadBytes(), lb_res);
 
@@ -2667,7 +2840,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
 
     // 1. Relative path resolves against `model_dir` (NOT CWD or recipe dir).
     {
-        var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, h8_model_dir, h8_cfg, .hint8, 8192, 512, 1, 0, null, null, true, "../sib-df2", null);
+        var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, h8_model_dir, h8_cfg, .hint8, .auto, null, 8192, null, .bf16, true, 1, 0, 0, null, null, true, "../sib-df2", null);
         defer plan.deinit();
         try testing.expect(plan.memory.bytes(.drafter) > 0);
         try testing.expectEqualStrings(expected_sib_df2, plan.df2_path.?);
@@ -2795,7 +2968,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
     //    without DFlash2 (no drafter bytes in the plan) and records `df2_unsupported_reason`,
     //    while a broken/empty/file draft_model on oQ4e STILL refuses naming `<path>`.
     {
-        var oq_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, oq_model_dir, oq_cfg, .oq4e, 8192, 512, 1, 0, null, null, true, "../sib-df2", null);
+        var oq_plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, oq_model_dir, oq_cfg, .oq4e, .auto, null, 8192, null, .bf16, true, 1, 0, 0, null, null, true, "../sib-df2", null);
         defer oq_plan.deinit();
         try testing.expectEqual(@as(u64, 0), oq_plan.memory.bytes(.drafter));
         try testing.expectEqual(@as(?[]u8, null), oq_plan.df2_path);
@@ -3754,14 +3927,20 @@ test "planOpen (#127): HINT8 real 128-shard 38.15 GiB BF16 PLE layout opens in p
         try testing.expectEqual(HINT8_TOTAL_BYTES, plan.memory.bytes(.ple_table));
         try testing.expect(plan.verify_ready);
 
-        // #112 PLE hash size check passes on HINT8's exact 38.15 GiB table and refuses 1 row short of max head end.
-        try mw.requirePleHashInTable(&nh, plan.ple_total_rows, &refusal);
-        const min_rows: u64 = @intCast(nh.offsets[nh.n_heads - 1] + nh.vocab[nh.n_heads - 1]);
+        // #112: a hash whose last head ends at the last row of the 38.15 GiB table passes, one row more is refused.
+        const last = nh.n_heads - 1;
+        var edge = nh;
+        edge.offsets[last] = @as(i64, @intCast(HINT8_TOTAL_ROWS)) - edge.vocab[last];
+        var edge_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, &edge, null, true, null, &refusal);
+        defer edge_plan.deinit();
+        try testing.expectEqualDeep(edge, edge_plan.ple_ngram.?);
+        edge.offsets[last] += 1;
         var short_refusal: mw.Refusal = .{};
         try testing.expectError(
             error.InvalidPleHashOverride,
-            mw.requirePleHashInTable(&nh, min_rows - 1, &short_refusal),
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, &edge, null, true, null, &short_refusal),
         );
+        try testing.expectEqualStrings("PLE hash head 15 needs 160003585 table rows, but the table has 160003584", short_refusal.slice());
 
         // Plan mode via vtable load_bytes returns exact total bytes.
         const open_req: vt_mod.Open = .{
@@ -4616,7 +4795,7 @@ test "vtable (#327-polish): ple_ngram_table.sha256, PLE verdict .unsupported, an
                 .experts = 256,
                 .kind = .hint4v2_s16d16,
                 .quant_section = extra_section,
-                .ple_rows = 64,
+                .ple_rows = hint_layout.PLE_ROWS,
             });
             var main_entries: std.ArrayList(hint_layout.Entry) = .empty;
             var tbl_entries: std.ArrayList(hint_layout.Entry) = .empty;
@@ -4624,7 +4803,7 @@ test "vtable (#327-polish): ple_ngram_table.sha256, PLE verdict .unsupported, an
                 if (std.mem.endsWith(u8, e.name, ".ple.ple_embedding.weight")) {
                     var te = e;
                     te.dtype = "U8";
-                    te.shape = try alloc.dupe(u64, &.{ 64, 76 });
+                    te.shape = try alloc.dupe(u64, &.{ hint_layout.PLE_ROWS, 76 });
                     try tbl_entries.append(alloc, te);
                 } else {
                     try main_entries.append(alloc, e);
@@ -4930,4 +5109,347 @@ test "planOpen (hunt-1231fb F1): non-BF16 block_inject_weight on route hint8 is 
         try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
         try testing.expect(std.mem.indexOf(u8, v.whySlice(), "block_inject_weight") != null);
     }
+}
+
+test "planOpen (#383): explicit prefill_chunk wins over auto default, and load_bytes/open resolve identical auto chunk" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const built = try hint_layout.model(a, .{
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .quant_section = hint_layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = built.config_json });
+    try writeHeaderOnlySafetensors(a, tmp.dir, io, "model.safetensors", built.entries);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, built.config_json);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    // 1. Omitted prefill_chunk (default auto=0) grows via selectAutoPrefillChunk and matches load_bytes.
+    const big_budget: u64 = 64 << 30;
+    var plan_auto = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        dir_path,
+        cfg,
+        .hint8,
+        .auto,
+        null,
+        16384,
+        null,
+        .bf16,
+        true,
+        1,
+        0,
+        big_budget,
+        null,
+        null,
+        true,
+        null,
+        null,
+    );
+    defer plan_auto.deinit();
+    try testing.expect(plan_auto.resolved_chunk > qwen4.route.DEFAULT_PREFILL_CHUNK);
+
+    const o_auto: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(dir_path),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(built.config_json),
+        .context = 16384,
+        .max_concurrent = 1,
+        .memory_budget = big_budget,
+        .settings_json = .{},
+        .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+    var lb_auto: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_auto, &lb_auto).isOk());
+    try testing.expectEqual(plan_auto.memory.loadBytes(), lb_auto);
+
+    // 2. Explicit non-zero prefill_chunk (1024) wins over auto in both planOpenWithOptions and load_bytes.
+    var plan_explicit = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        dir_path,
+        cfg,
+        .hint8,
+        .auto,
+        null,
+        16384,
+        1024,
+        .bf16,
+        true,
+        1,
+        0,
+        big_budget,
+        null,
+        null,
+        true,
+        null,
+        null,
+    );
+    defer plan_explicit.deinit();
+    try testing.expectEqual(@as(u32, 1024), plan_explicit.resolved_chunk);
+
+    var o_explicit = o_auto;
+    o_explicit.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":1024}");
+    var lb_explicit: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_explicit, &lb_explicit).isOk());
+    try testing.expectEqual(plan_explicit.memory.loadBytes(), lb_explicit);
+    try testing.expect(lb_explicit < lb_auto);
+
+    // 3. Engine.openFromDir keeps prefill_chunk_requested == null for omitted/0 and Some(1024) for explicit.
+    for ([_]struct { opts: []const u8, want_chunk_req: ?u32 }{
+        .{ .opts = "{\"route\":\"hint8\"}", .want_chunk_req = null },
+        .{ .opts = "{\"route\":\"hint8\",\"prefill_chunk\":0}", .want_chunk_req = null },
+        .{ .opts = "{\"route\":\"hint8\",\"prefill_chunk\":1024}", .want_chunk_req = 1024 },
+    }) |tc| {
+        var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+            .model_dir = dir_path,
+            .host_config_json = built.config_json,
+            .options_json = tc.opts,
+            .context_window = 16384,
+            .max_concurrent = 1,
+            .backend = .cpu,
+        });
+        defer eng.close();
+        try testing.expectEqual(tc.want_chunk_req, eng.prefill_chunk_requested);
+    }
+}
+
+test "planOpen (drafter_window): smaller window shrinks load_bytes and ring, larger caps at 2048, default/0 preserves 2048" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var root_tmp = testing.tmpDir(.{});
+    defer root_tmp.cleanup();
+    const root_dir = try root_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    try root_tmp.dir.createDirPath(io, "model-hint8");
+    var m_h8_dir = try root_tmp.dir.openDir(io, "model-hint8", .{});
+    defer m_h8_dir.close(io);
+    const h8_cfg_json = try writeVerifyReadyHint4lHeaderDir(a, m_h8_dir, io);
+    const h8_model_dir = try std.fs.path.join(a, &.{ root_dir, "model-hint8" });
+    const h8_cfg = try qwen4.config.parseConfigJson(a, h8_cfg_json);
+
+    try root_tmp.dir.createDirPath(io, "sib-df2");
+    var sib_df2_dir = try root_tmp.dir.openDir(io, "sib-df2", .{});
+    defer sib_df2_dir.close(io);
+    try writeDFlash2HeaderDir(a, sib_df2_dir, io, 2048, 2, null);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    // 1. Default (null) preserves today's Mac DFlash2 window (2048) and matches vtable.load_bytes.
+    var plan_def = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        null,
+        null,
+    );
+    defer plan_def.deinit();
+    try testing.expectEqual(@as(u32, 2048), plan_def.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 2048), plan_def.state_spec.df2_ring_cap);
+    try testing.expectEqual(@as(u32, 2048), plan_def.state_spec.df2_sliding_window);
+
+    const base_open: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(h8_model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(h8_cfg_json),
+        .context = 8192,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\"}"),
+        .host = &host,
+    };
+    var lb_def: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&base_open, &lb_def).isOk());
+    try testing.expectEqual(plan_def.memory.loadBytes(), lb_def);
+
+    // 2. Explicit drafter_window=0 produces the exact same 2048 ring and load_bytes as omitted.
+    var o_zero = base_open;
+    o_zero.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":0}");
+    var lb_zero: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_zero, &lb_zero).isOk());
+    try testing.expectEqual(lb_def, lb_zero);
+
+    // 3. Smaller cap (drafter_window=512) shrinks both the ring and load_bytes, and load_bytes == planOpen.
+    var plan_512 = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        512,
+        null,
+    );
+    defer plan_512.deinit();
+    try testing.expectEqual(@as(u32, 512), plan_512.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 512), plan_512.state_spec.df2_ring_cap);
+    try testing.expectEqual(@as(u32, 512), plan_512.state_spec.df2_sliding_window);
+    try testing.expect(plan_512.memory.bytes(.slot_state) < plan_def.memory.bytes(.slot_state));
+    try testing.expect(plan_512.memory.loadBytes() < plan_def.memory.loadBytes());
+
+    var o_512 = base_open;
+    o_512.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":512}");
+    var lb_512: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_512, &lb_512).isOk());
+    try testing.expectEqual(plan_512.memory.loadBytes(), lb_512);
+    try testing.expect(lb_512 < lb_def);
+
+    // 4. Larger value (drafter_window=4096) caps at the drafter config's sliding_window (2048).
+    var plan_4096 = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        4096,
+        null,
+    );
+    defer plan_4096.deinit();
+    try testing.expectEqual(@as(u32, 2048), plan_4096.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 2048), plan_4096.state_spec.df2_ring_cap);
+    try testing.expectEqual(plan_def.memory.loadBytes(), plan_4096.memory.loadBytes());
+
+    var o_4096 = base_open;
+    o_4096.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":4096}");
+    var lb_4096: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_4096, &lb_4096).isOk());
+    try testing.expectEqual(lb_def, lb_4096);
+
+    // 5. Lower bound (N1): values 1..(block_size - 1) are refused naming drafter_window, value, and minimum (8).
+    for ([_]struct { val: u32, json: []const u8, val_str: []const u8 }{
+        .{ .val = 1, .json = "{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":1}", .val_str = "1" },
+        .{ .val = 7, .json = "{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":7}", .val_str = "7" },
+    }) |bad| {
+        var ref_bad: qwen4.model_weights.Refusal = .{};
+        try testing.expectError(
+            error.InvalidDrafterWindowValue,
+            exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+                testing.allocator,
+                h8_model_dir,
+                h8_cfg,
+                .hint8,
+                .auto,
+                null,
+                8192,
+                512,
+                .bf16,
+                true,
+                1,
+                0,
+                0,
+                null,
+                null,
+                true,
+                "../sib-df2",
+                bad.val,
+                &ref_bad,
+            ),
+        );
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), "drafter_window") != null);
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), bad.val_str) != null);
+        try testing.expect(std.mem.indexOf(u8, ref_bad.slice(), "8") != null);
+
+        var o_bad = base_open;
+        o_bad.options_json = vt_mod.Str.of(bad.json);
+        var lb_bad: u64 = 0;
+        const v_bad = vt.load_bytes.?(&o_bad, &lb_bad);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v_bad.code);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), "drafter_window") != null);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), bad.val_str) != null);
+        try testing.expect(std.mem.indexOf(u8, v_bad.whySlice(), "8") != null);
+    }
+
+    // 6. Exact lower limit (drafter_window == block_size == 8) is accepted and shrinks further.
+    var plan_8 = try exec_mod.MetalExecutor.planOpenWithDrafterWindow(
+        testing.allocator,
+        h8_model_dir,
+        h8_cfg,
+        .hint8,
+        .auto,
+        null,
+        8192,
+        512,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        "../sib-df2",
+        8,
+        null,
+    );
+    defer plan_8.deinit();
+    try testing.expectEqual(@as(u32, 8), plan_8.df2_plan.?.config.sliding_window);
+    try testing.expectEqual(@as(u32, 8), plan_8.state_spec.df2_ring_cap);
+    try testing.expect(plan_8.memory.loadBytes() < plan_512.memory.loadBytes());
+
+    var o_8 = base_open;
+    o_8.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"../sib-df2\",\"drafter_window\":8}");
+    var lb_8: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_8, &lb_8).isOk());
+    try testing.expectEqual(plan_8.memory.loadBytes(), lb_8);
 }

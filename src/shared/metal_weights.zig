@@ -37,6 +37,34 @@ pub const Refusal = struct {
     pub fn setOpt(opt: ?*Refusal, comptime fmt: []const u8, args: anytype) void {
         if (opt) |r| r.setFmt(fmt, args);
     }
+
+    /// Returns `err` of a loader. If the loader gave no reason, the text lists what the pack stores for `bases`.
+    /// A base is the name of a matrix without `.weight`, or the full name of one tensor.
+    pub fn refuseStored(opt: ?*Refusal, idx: *const ckpt.CheckpointIndex, bases: []const []const u8, err: anytype) @TypeOf(err) {
+        if (opt) |r| if (r.len == 0) r.setFmt("{s}: {f}", .{ @errorName(err), StoredTensors{ .idx = idx, .bases = bases } });
+        return err;
+    }
+};
+
+/// Prints `a.q_proj (.weight U32 { 8, 4 }, .scales BF16 { 8, 1 }); a.k_proj (not in the pack)`.
+const StoredTensors = struct {
+    idx: *const ckpt.CheckpointIndex,
+    bases: []const []const u8,
+
+    pub fn format(self: StoredTensors, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.bases, 0..) |base, i| {
+            try w.print("{s}{s} (", .{ if (i > 0) "; " else "", base });
+            var found = false;
+            for ([_][]const u8{ "", ".weight", ".weight_q", ".mscales", ".scales", ".biases" }) |suffix| {
+                var buf: [384]u8 = undefined;
+                const name = std.fmt.bufPrint(&buf, "{s}{s}", .{ base, suffix }) catch continue;
+                const e = (self.idx.get(name) orelse continue).entry;
+                try w.print("{s}{s}{s}{s} {any}", .{ if (found) ", " else "", suffix, if (suffix.len > 0) " " else "", e.dtype, e.shape[0..e.ndim] });
+                found = true;
+            }
+            try w.writeAll(if (found) ")" else "not in the pack)");
+        }
+    }
 };
 
 pub const LoadTensorError = qs.Error || ckpt.ReadShardError || error{
@@ -446,6 +474,10 @@ fn countPleParts(
             Refusal.setOpt(refusal_out, "{s}: type or row width differs from part 0", .{name});
             return error.ByteLengthMismatch;
         }
+        if (rec.entry.shape[0] == 0) {
+            Refusal.setOpt(refusal_out, "{s}: this part of the PLE table has 0 rows", .{name});
+            return error.ByteLengthMismatch;
+        }
         total.bytes = std.math.add(u64, total.bytes, rec.entry.byteLen()) catch return refusePleSizeOverflow(name, refusal_out);
         total.rows += rec.entry.shape[0];
     }
@@ -472,19 +504,23 @@ fn validatePleQ4Shard(
     const wk = formatPleQ4Key(&wb, layer_base, kind, shard_idx, "weight") orelse return null;
     const w_rec = idx.get(wk) orelse return null;
     if (!std.mem.eql(u8, w_rec.entry.dtype, "U32")) return null;
+    const part: []const []const u8 = &.{wk[0 .. wk.len - ".weight".len]};
     const sk = formatPleQ4Key(&sb, layer_base, kind, shard_idx, "scales") orelse return error.TensorNotFound;
     const bk = formatPleQ4Key(&bb, layer_base, kind, shard_idx, "biases") orelse return error.TensorNotFound;
-    const s_rec = idx.get(sk) orelse return error.TensorNotFound;
-    const b_rec = idx.get(bk) orelse return error.TensorNotFound;
-    if (w_rec.entry.ndim != 2 or s_rec.entry.ndim != 2 or b_rec.entry.ndim != 2) return error.RankTooHigh;
-    if (w_rec.entry.shape[1] != 16) return error.ByteLengthMismatch; // dim=128 -> 16 u32/row (64 B)
+    const s_rec = idx.get(sk) orelse return Refusal.refuseStored(refusal_out, idx, part, error.TensorNotFound);
+    const b_rec = idx.get(bk) orelse return Refusal.refuseStored(refusal_out, idx, part, error.TensorNotFound);
+    if (w_rec.entry.ndim != 2 or s_rec.entry.ndim != 2 or b_rec.entry.ndim != 2) return Refusal.refuseStored(refusal_out, idx, part, error.RankTooHigh);
     const rows = w_rec.entry.shape[0];
-    if (rows == 0 or s_rec.entry.shape[0] != rows or b_rec.entry.shape[0] != rows) return error.ByteLengthMismatch;
     const g_cols = s_rec.entry.shape[1];
-    if ((g_cols != 4 and g_cols != 2) or b_rec.entry.shape[1] != g_cols) return error.ByteLengthMismatch;
+    if (w_rec.entry.shape[1] != 16 or // dim=128 -> 16 u32/row (64 B)
+        rows == 0 or s_rec.entry.shape[0] != rows or b_rec.entry.shape[0] != rows or
+        (g_cols != 4 and g_cols != 2) or b_rec.entry.shape[1] != g_cols)
+    {
+        return Refusal.refuseStored(refusal_out, idx, part, error.ByteLengthMismatch);
+    }
     for ([_]ckpt.IndexedTensor{ s_rec, b_rec }) |rec| {
         try refuseF16Scales(rec, refusal_out);
-        if (!std.mem.eql(u8, rec.entry.dtype, "BF16")) return error.UnsupportedSafetensorsDType;
+        if (!std.mem.eql(u8, rec.entry.dtype, "BF16")) return Refusal.refuseStored(refusal_out, idx, part, error.UnsupportedSafetensorsDType);
     }
     return .{ .w = w_rec, .s = s_rec, .b = b_rec, .rows = rows, .g_cols = g_cols };
 }
@@ -948,8 +984,9 @@ fn planWrappedPleTableAnyWithPolicy(
 
     const s0_key = std.fmt.bufPrint(&s0_buf, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
     if (idx.get(s0_key)) |rec0| {
-        if (rec0.entry.ndim != 2) return error.RankTooHigh;
-        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1], declared, allow_undeclared_u8, refusal_out);
+        if (rec0.entry.ndim != 2) return Refusal.refuseStored(refusal_out, idx, &.{s0_key}, error.RankTooHigh);
+        const det = detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1], declared, allow_undeclared_u8, refusal_out) catch |err|
+            return Refusal.refuseStored(refusal_out, idx, &.{s0_key}, err);
         const total = try countPleParts(idx, layer_base, rec0, refusal_out);
         const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total.bytes, refusal_out);
         const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
@@ -959,8 +996,9 @@ fn planWrappedPleTableAnyWithPolicy(
     for ([_][]const u8{ "weight", "weight_q" }) |sfx| {
         const k = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.{s}", .{ layer_base, sfx }) catch continue;
         if (idx.get(k)) |rec| {
-            if (rec.entry.ndim != 2) return error.RankTooHigh;
-            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1], declared, allow_undeclared_u8, refusal_out);
+            if (rec.entry.ndim != 2) return Refusal.refuseStored(refusal_out, idx, &.{k}, error.RankTooHigh);
+            const det = detectPleFormat(rec.entry.dtype, rec.entry.shape[1], declared, allow_undeclared_u8, refusal_out) catch |err|
+                return Refusal.refuseStored(refusal_out, idx, &.{k}, err);
             const raw_len = rec.entry.byteLen();
             const pages_i32 = try pleWrapPagesForBytesWithRefusal(k, raw_len, refusal_out);
             const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
