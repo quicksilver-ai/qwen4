@@ -734,11 +734,11 @@ test "HINT family: the engram format is read from config.json, and an unknown on
         const section = try std.fmt.allocPrint(a, "{s},\"ple_ngram_quant\":{{\"format\":\"{s}\",\"lut\":\"{s}\",\"row_bytes\":76}}", .{
             try quantSection(a, "hint8", Format.hint4.name()), c.format, c.lut,
         });
-        const base = try hint_layout.model(a, .{ .experts = EXPERTS, .kind = .hint4v2_s16d16, .quant_section = section, .norms = .folded, .ple_rows = 64 });
+        const base = try hint_layout.model(a, .{ .experts = EXPERTS, .kind = .hint4v2_s16d16, .quant_section = section, .norms = .folded, .ple_rows = hint_layout.PLE_ROWS });
         var pack: Pack = .{ .config_json = base.config_json, .entries = try a.dupe(Entry, base.entries) };
         const e = pack.entry(".ple.ple_embedding.weight");
         e.dtype = "U8";
-        e.shape = try a.dupe(u64, &.{ 64, 76 });
+        e.shape = try a.dupe(u64, &.{ hint_layout.PLE_ROWS, 76 });
         const got = try Answers.of(a, pack);
         if (if (c.ok) got.accepted() else got.refusedNaming(&.{ c.format, c.lut })) continue;
         wrong += 1;
