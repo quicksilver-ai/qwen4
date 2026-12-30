@@ -62,6 +62,13 @@ fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
     if (!std.mem.eql(u8, e.dtype, "BF16")) {
         r.bytes(bytes);
         if (has(e.name, "lm_head")) fillHead(bytes);
+        if (has(e.name, "ple_embedding") and std.mem.eql(u8, e.dtype, "U8") and e.shape.len == 2 and e.shape[1] == 76) {
+            const rows: usize = @intCast(e.shape[0]);
+            for (0..rows) |ri| {
+                const sc: f32 = 0.01 + r.float(f32) * 0.05;
+                std.mem.writeInt(u32, bytes[ri * 76 + 72 ..][0..4], @bitCast(sc), .little);
+            }
+        }
         return;
     }
     const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
@@ -220,9 +227,11 @@ fn runCachedPlePack(kind: layout.ExpertKind, cache_mb: u32) !void {
         .quant_section = switch (kind) {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
+            .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
         },
         .norms = .folded,
         .ple_rows = 1,
+        .ple_format = if (kind == .hint4v2_s16d16) .hint4v2_s16d16 else .bf16,
     };
     const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
     const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
@@ -335,4 +344,12 @@ test "DFlash2 1-sync with cached PLE (ple_cache_mb=0): bit-exact parity, HINT4L"
 
 test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT8" {
     try runCachedPlePack(.hint8, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT4v2 (cached HINT4v2 table)" {
+    try runCachedPlePack(.hint4v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=0): bit-exact parity, HINT4v2 (cached HINT4v2 table)" {
+    try runCachedPlePack(.hint4v2_s16d16, 0);
 }

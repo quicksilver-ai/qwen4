@@ -84,10 +84,14 @@ pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.Lay
         else
             "nax_int8_gemv_hint8_packed_m1_bf16",
         .mlp_or_moe_graph = if (is_moe)
-            (if (cfg.hint8.is_hint4l_experts)
-                (if (is_prefill) "nax_int8_moe_hint4l_g16_b256f_bf16" else "nax_int8_moe_hint4l_g16_decode_bf16")
-            else
-                "nax_int8_moe_hint8_b256f_bf16")
+            switch (cfg.hint8.expert_format) {
+                .hint4v2_s16d16 => if (is_prefill) "nax_int8_moe_hint4v2_s16d16_b256f_bf16" else "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
+                .hint4l_g16 => if (is_prefill) "nax_int8_moe_hint4l_g16_b256f_bf16" else "nax_int8_moe_hint4l_g16_decode_bf16",
+                .hint8, .unspecified => if (cfg.hint8.is_hint4l_experts)
+                    (if (is_prefill) "nax_int8_moe_hint4l_g16_b256f_bf16" else "nax_int8_moe_hint4l_g16_decode_bf16")
+                else
+                    "nax_int8_moe_hint8_b256f_bf16",
+            }
         else
             (if (is_prefill) "nax_int8_gemm_hint8_b256f_bf16" else "nax_int8_gemv_hint8_packed_m1_bf16"),
         .epilogue_graph = if (is_full)

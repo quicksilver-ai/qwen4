@@ -397,6 +397,7 @@ test "metal_executor: the host memory that stays after open is in the memory pla
                 eng.context_window,
                 eng.prefill_chunk,
                 eng.prefill_router,
+                eng.prompt_reuse,
                 1,
                 0,
                 &eng.ple_ngram.?,

@@ -13,11 +13,12 @@ const qs = @import("quicksilver");
 const ckpt = @import("checkpoint_loader.zig");
 const pack_fs = @import("pack_fs.zig");
 const wval = @import("../routes/weights.zig");
+const config = @import("../config.zig");
 
 /// Caller-owned stack buffer for load/plan refusal diagnostics (`#40`, `#127`).
 /// Each load or plan call owns its own `Refusal` on the stack — zero thread-local or shared state.
 pub const Refusal = struct {
-    buf: [320]u8 = undefined,
+    buf: [1024]u8 = @splat(0),
     len: usize = 0,
 
     pub fn slice(self: *const Refusal) []const u8 {
@@ -25,8 +26,12 @@ pub const Refusal = struct {
     }
 
     pub fn setFmt(self: *Refusal, comptime fmt: []const u8, args: anytype) void {
-        const text = std.fmt.bufPrint(&self.buf, fmt, args) catch &self.buf;
-        self.len = text.len;
+        if (std.fmt.bufPrint(&self.buf, fmt, args)) |text| {
+            self.len = text.len;
+        } else |_| {
+            @memcpy(self.buf[self.buf.len - 3 ..], "...");
+            self.len = self.buf.len;
+        }
     }
 
     pub fn setOpt(opt: ?*Refusal, comptime fmt: []const u8, args: anytype) void {
@@ -37,6 +42,7 @@ pub const Refusal = struct {
 pub const LoadTensorError = qs.Error || ckpt.ReadShardError || error{
     TensorNotFound,
     UnsupportedSafetensorsDType,
+    InvalidPleNgramQuant,
     RankTooHigh,
     DimOutOfRange,
     ByteLengthMismatch,
@@ -295,6 +301,7 @@ pub const WrappedPleFormat = enum(u8) {
     hint4l_g16 = 1,
     hint4xl_g16_m8 = 2,
     q4_g32 = 3,
+    hint4v2_s16d16 = 4,
 };
 
 pub const WrappedPleResult = struct {
@@ -306,15 +313,58 @@ pub const WrappedPleResult = struct {
     raw_bytes: u64 = 0,
 };
 
-fn detectPleFormat(dtype: []const u8, shape1: u64) LoadTensorError!struct { fmt: WrappedPleFormat, row_bytes: u64 } {
+fn detectPleFormat(
+    dtype: []const u8,
+    shape1: u64,
+    declared: config.PleNgramQuantFormat,
+    allow_undeclared_u8: bool,
+    refusal_out: ?*Refusal,
+) LoadTensorError!struct { fmt: WrappedPleFormat, row_bytes: u64 } {
     if (std.mem.eql(u8, dtype, "BF16")) {
+        if (declared != .unspecified) {
+            Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" contradicts BF16 PLE table", .{declared.jsonName()});
+            return error.InvalidPleNgramQuant;
+        }
         if (shape1 == 0) return error.ByteLengthMismatch;
         return .{ .fmt = .bf16, .row_bytes = shape1 * 2 };
     }
     if (std.mem.eql(u8, dtype, "U8")) {
-        if (shape1 == 72) return .{ .fmt = .hint4l_g16, .row_bytes = 72 };
-        if (shape1 == 76) return .{ .fmt = .hint4xl_g16_m8, .row_bytes = 76 };
-        return error.ByteLengthMismatch;
+        switch (declared) {
+            .unspecified => {
+                if (!allow_undeclared_u8) {
+                    Refusal.setOpt(
+                        refusal_out,
+                        "config.json: HINT4v2 pack requires explicit ple_ngram_quant for U8 PLE table ({d} B/row)",
+                        .{shape1},
+                    );
+                    return error.InvalidPleNgramQuant;
+                }
+                if (shape1 == 72) return .{ .fmt = .hint4l_g16, .row_bytes = 72 };
+                if (shape1 == 76) return .{ .fmt = .hint4xl_g16_m8, .row_bytes = 76 };
+                return error.ByteLengthMismatch;
+            },
+            .hint4l_g16 => {
+                if (shape1 != 72) {
+                    Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" expects 72 B/row, found {d}", .{ declared.jsonName(), shape1 });
+                    return error.InvalidPleNgramQuant;
+                }
+                return .{ .fmt = .hint4l_g16, .row_bytes = 72 };
+            },
+            .hint4xl_g16_m8 => {
+                if (shape1 != 76) {
+                    Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" expects 76 B/row, found {d}", .{ declared.jsonName(), shape1 });
+                    return error.InvalidPleNgramQuant;
+                }
+                return .{ .fmt = .hint4xl_g16_m8, .row_bytes = 76 };
+            },
+            .hint4v2_s16d16 => {
+                if (shape1 != 76) {
+                    Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" expects 76 B/row, found {d}", .{ declared.jsonName(), shape1 });
+                    return error.InvalidPleNgramQuant;
+                }
+                return .{ .fmt = .hint4v2_s16d16, .row_bytes = 76 };
+            },
+        }
     }
     return error.UnsupportedSafetensorsDType;
 }
@@ -462,6 +512,34 @@ pub fn collectPleDiskLayout(
     idx: *const ckpt.CheckpointIndex,
     layer_base: []const u8,
 ) (LoadTensorError || error{OutOfMemory})!?PleDiskLayout {
+    return collectPleDiskLayoutForFormat(allocator, idx, layer_base, .unspecified);
+}
+
+pub fn collectPleDiskLayoutForFormat(
+    allocator: std.mem.Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    declared: config.PleNgramQuantFormat,
+) (LoadTensorError || error{OutOfMemory})!?PleDiskLayout {
+    return collectPleDiskLayoutWithPolicy(allocator, idx, layer_base, declared, true);
+}
+
+pub fn collectPleDiskLayoutForConfig(
+    allocator: std.mem.Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    cfg: config.Config,
+) (LoadTensorError || error{OutOfMemory})!?PleDiskLayout {
+    return collectPleDiskLayoutWithPolicy(allocator, idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2());
+}
+
+fn collectPleDiskLayoutWithPolicy(
+    allocator: std.mem.Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    declared: config.PleNgramQuantFormat,
+    allow_undeclared_u8: bool,
+) (LoadTensorError || error{OutOfMemory})!?PleDiskLayout {
     // 0. MLX affine Q4-G32/G64 (`shards.{d}`, `shard_{d}`, or single)
     const kinds = [_]PleQ4Kind{ .shards_dot, .shard_under, .single };
     for (kinds) |kind| {
@@ -469,6 +547,7 @@ pub fn collectPleDiskLayout(
             try requireNoPlePart(idx, layer_base, kind, null);
             continue;
         };
+        if (declared != .unspecified) return error.InvalidPleNgramQuant;
         var list: std.ArrayList(PleShardLocation) = .empty;
         errdefer list.deinit(allocator);
         var cur_row: u64 = 0;
@@ -517,7 +596,7 @@ pub fn collectPleDiskLayout(
     const s0_key = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
     if (idx.get(s0_key)) |rec0| {
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
-        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
+        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1], declared, allow_undeclared_u8, null);
         var list: std.ArrayList(PleShardLocation) = .empty;
         errdefer list.deinit(allocator);
         var cur_row: u64 = 0;
@@ -554,7 +633,7 @@ pub fn collectPleDiskLayout(
         const k = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.{s}", .{ layer_base, sfx }) catch continue;
         if (idx.get(k)) |rec| {
             if (rec.entry.ndim != 2) return error.RankTooHigh;
-            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
+            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1], declared, allow_undeclared_u8, null);
             const rows = rec.entry.shape[0];
             if (rows == 0 or rec.entry.byteLen() != rows * det.row_bytes) return error.ByteLengthMismatch;
             const shards = try allocator.alloc(PleShardLocation, 1);
@@ -701,8 +780,68 @@ pub fn loadWrappedPleTableAnyCachedWithRefusal(
     layer_base: []const u8,
     refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
+    return loadWrappedPleTableAnyCachedWithFormat(arena, idx, shards_opt, layer_base, .unspecified, refusal_out);
+}
+
+pub fn loadWrappedPleTableAnyWithFormat(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    declared: config.PleNgramQuantFormat,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, null, layer_base, declared, true, refusal_out);
+}
+
+pub fn loadWrappedPleTableAnyForConfig(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    cfg: config.Config,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, null, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+}
+
+pub fn loadWrappedPleTableAnyCachedWithFormat(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    shards_opt: ?*ShardFileCache,
+    layer_base: []const u8,
+    declared: config.PleNgramQuantFormat,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, shards_opt, layer_base, declared, true, refusal_out);
+}
+
+pub fn loadWrappedPleTableAnyCachedForConfig(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    shards_opt: ?*ShardFileCache,
+    layer_base: []const u8,
+    cfg: config.Config,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    return loadWrappedPleTableAnyCachedWithPolicy(arena, idx, shards_opt, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+}
+
+fn loadWrappedPleTableAnyCachedWithPolicy(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    shards_opt: ?*ShardFileCache,
+    layer_base: []const u8,
+    declared: config.PleNgramQuantFormat,
+    allow_undeclared_u8: bool,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
     // 0. Check MLX affine Q4-G32/G64 sharded or single PLE (`shards.{d}.{weight,scales,biases}` etc.)
-    if (try loadOrPlanQuantizedPle(arena, idx, shards_opt, layer_base, refusal_out)) |q4_res| return q4_res;
+    if (try loadOrPlanQuantizedPle(arena, idx, shards_opt, layer_base, refusal_out)) |q4_res| {
+        if (declared != .unspecified) {
+            Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" contradicts Q4-G32 PLE table", .{declared.jsonName()});
+            return error.InvalidPleNgramQuant;
+        }
+        return q4_res;
+    }
 
     var kb: [384]u8 = undefined;
     var s0_buf: [384]u8 = undefined;
@@ -711,7 +850,7 @@ pub fn loadWrappedPleTableAnyCachedWithRefusal(
     const s0_key = std.fmt.bufPrint(&s0_buf, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
     if (idx.get(s0_key)) |rec0| {
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
-        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
+        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1], declared, allow_undeclared_u8, refusal_out);
         const total = try countPleParts(idx, layer_base, rec0, refusal_out);
         const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total.bytes, refusal_out);
         const t = try arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
@@ -733,7 +872,7 @@ pub fn loadWrappedPleTableAnyCachedWithRefusal(
         const k = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.{s}", .{ layer_base, sfx }) catch continue;
         if (idx.get(k)) |rec| {
             if (rec.entry.ndim != 2) return error.RankTooHigh;
-            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
+            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1], declared, allow_undeclared_u8, refusal_out);
             const t = try loadWrappedPleTableCachedWithRefusal(arena, idx, shards_opt, k, refusal_out);
             return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1, .total_rows = rec.entry.shape[0], .raw_bytes = rec.entry.byteLen() };
         }
@@ -746,7 +885,7 @@ pub fn planWrappedPleTableAny(
     idx: *const ckpt.CheckpointIndex,
     layer_base: []const u8,
 ) LoadTensorError!?WrappedPleResult {
-    return planWrappedPleTableAnyWithRefusal(idx, layer_base, null);
+    return planWrappedPleTableAnyWithPolicy(idx, layer_base, .unspecified, true, null);
 }
 
 pub fn planWrappedPleTableAnyWithRefusal(
@@ -754,7 +893,41 @@ pub fn planWrappedPleTableAnyWithRefusal(
     layer_base: []const u8,
     refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
-    if (try loadOrPlanQuantizedPle(null, idx, null, layer_base, refusal_out)) |q4_res| return q4_res;
+    return planWrappedPleTableAnyWithPolicy(idx, layer_base, .unspecified, true, refusal_out);
+}
+
+pub fn planWrappedPleTableAnyWithFormat(
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    declared: config.PleNgramQuantFormat,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    return planWrappedPleTableAnyWithPolicy(idx, layer_base, declared, true, refusal_out);
+}
+
+pub fn planWrappedPleTableAnyForConfig(
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    cfg: config.Config,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    return planWrappedPleTableAnyWithPolicy(idx, layer_base, cfg.ple_ngram_quant, !cfg.hint8.expert_format.isHint4v2(), refusal_out);
+}
+
+fn planWrappedPleTableAnyWithPolicy(
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    declared: config.PleNgramQuantFormat,
+    allow_undeclared_u8: bool,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    if (try loadOrPlanQuantizedPle(null, idx, null, layer_base, refusal_out)) |q4_res| {
+        if (declared != .unspecified) {
+            Refusal.setOpt(refusal_out, "config.json ple_ngram_quant=\"{s}\" contradicts Q4-G32 PLE table", .{declared.jsonName()});
+            return error.InvalidPleNgramQuant;
+        }
+        return q4_res;
+    }
 
     var kb: [384]u8 = undefined;
     var s0_buf: [384]u8 = undefined;
@@ -762,7 +935,7 @@ pub fn planWrappedPleTableAnyWithRefusal(
     const s0_key = std.fmt.bufPrint(&s0_buf, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
     if (idx.get(s0_key)) |rec0| {
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
-        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
+        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1], declared, allow_undeclared_u8, refusal_out);
         const total = try countPleParts(idx, layer_base, rec0, refusal_out);
         const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total.bytes, refusal_out);
         const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
@@ -773,7 +946,7 @@ pub fn planWrappedPleTableAnyWithRefusal(
         const k = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.{s}", .{ layer_base, sfx }) catch continue;
         if (idx.get(k)) |rec| {
             if (rec.entry.ndim != 2) return error.RankTooHigh;
-            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
+            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1], declared, allow_undeclared_u8, refusal_out);
             const raw_len = rec.entry.byteLen();
             const pages_i32 = try pleWrapPagesForBytesWithRefusal(k, raw_len, refusal_out);
             const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
@@ -856,4 +1029,14 @@ test "metal_weights: ShardFileCache opens each shard once across many positional
     // Out-of-bounds read fails closed with ShardReadFailed.
     try testing.expectError(error.ShardReadFailed, cache.readExactAt(0, file_bytes.len - 16, &buf));
     try testing.expectError(error.ShardOpenFailed, cache.readExactAt(1, 0, &buf));
+}
+
+test "metal_weights (#327-polish): Refusal.setFmt marks >1024-byte truncation with trailing ..." {
+    const testing = std.testing;
+    var long_path: [1024]u8 = undefined;
+    @memset(&long_path, 'a');
+    var r: Refusal = .{};
+    r.setFmt("PLE table folder '{s}' cannot be opened: NotFound", .{long_path});
+    try testing.expectEqual(@as(usize, r.buf.len), r.slice().len);
+    try testing.expect(std.mem.endsWith(u8, r.slice(), "..."));
 }

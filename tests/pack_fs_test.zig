@@ -127,6 +127,61 @@ test "pack_fs: a name that is not one plain name is refused everywhere" {
     try testing.expectError(error.UnsafeShardName, loader.indexCheckpointDir(a, f.model_dir));
 }
 
+test "pack_fs: ple_ngram_table.repo requires a safe owner/repo id" {
+    for ([_][]const u8{ "OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4", "org/NGRAM-TABLE", "a.b_c-1/d.e_f-2" }) |ok_repo| {
+        const cfg_json = try std.fmt.allocPrint(a,
+            \\{{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+            \\"ple_ngram_table":{{"dir":"NGRAM-TABLE","repo":{f}}}}}
+        , .{std.json.fmt(ok_repo, .{})});
+        defer a.free(cfg_json);
+        const parsed = try qwen4.config.parseConfigJson(a, cfg_json);
+        try testing.expectEqualStrings(ok_repo, parsed.pleTableRepo().?);
+    }
+
+    for ([_][]const u8{ "", "null" }) |empty_case| {
+        const val = if (std.mem.eql(u8, empty_case, "null")) "null" else "\"\"";
+        const cfg_json = try std.fmt.allocPrint(a,
+            \\{{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+            \\"ple_ngram_table":{{"dir":"NGRAM-TABLE","repo":{s}}}}}
+        , .{val});
+        defer a.free(cfg_json);
+        const parsed = try qwen4.config.parseConfigJson(a, cfg_json);
+        try testing.expect(parsed.pleTableRepo() == null);
+    }
+
+    for ([_][]const u8{
+        "no-slash",
+        "/leading",
+        "trailing/",
+        "a/b/c",
+        "../secret",
+        "org/../secret",
+        "org/.",
+        "./repo",
+        "org/bad repo",
+        "org/bad\nrepo",
+        "org\\repo",
+        "org/bad;rm",
+    }) |bad_repo| {
+        const cfg_json = try std.fmt.allocPrint(a,
+            \\{{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+            \\"ple_ngram_table":{{"dir":"NGRAM-TABLE","repo":{f}}}}}
+        , .{std.json.fmt(bad_repo, .{})});
+        defer a.free(cfg_json);
+        var pr: qwen4.config.ParseRefusal = .{};
+        try testing.expectError(error.InvalidPleTableDir, qwen4.config.parseConfigJsonWithRefusal(a, cfg_json, &pr));
+        try testing.expect(std.mem.indexOf(u8, pr.slice(), "ple_ngram_table.repo") != null);
+    }
+
+    const non_str =
+        \\{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+        \\"ple_ngram_table":{"dir":"NGRAM-TABLE","repo":123}}
+    ;
+    var pr_non_str: qwen4.config.ParseRefusal = .{};
+    try testing.expectError(error.InvalidPleTableDir, qwen4.config.parseConfigJsonWithRefusal(a, non_str, &pr_non_str));
+    try testing.expect(std.mem.indexOf(u8, pr_non_str.slice(), "ple_ngram_table.repo") != null);
+}
+
 test "pack_fs: a shard may be a link, as in a Hugging Face snapshot" {
     var f = try Fixture.init();
     defer f.deinit();
