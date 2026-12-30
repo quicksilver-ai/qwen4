@@ -15108,13 +15108,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         fillBf16(h_all.hostSlice(u16).?, 0x139A55, 0.25);
         const tok_all = try obs_arena.allocTensor(&.{S}, .int32);
         for (tok_all.hostSlice(i32).?, 0..) |*dst, ti| dst.* = @intCast((ti * 17 + 5) % 512);
-        const offs_ref = try obs_arena.allocTensor(&.{128}, .int32);
-        const offs_chk = try obs_arena.allocTensor(&.{128}, .int32);
-        for (0..128) |bi| {
-            const p: i32 = @intCast(1 + bi * 4);
-            offs_ref.hostSlice(i32).?[bi] = p;
-            offs_chk.hostSlice(i32).?[bi] = p;
-        }
         const ones_all = try obs_arena.allocTensor(&.{ S, lr }, .bfloat16);
         @memset(ones_all.hostSlice(u16).?, qs.f32ToBf16(1.0));
         const two_s = try obs_arena.allocTensor(&.{1}, .bfloat16);
@@ -15150,7 +15143,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 h_all,
                 tok_all,
                 1,
-                offs_ref,
                 ones_all,
                 two_s,
                 null,
@@ -15163,8 +15155,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             const h_hi = try viewT(h_all, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
             const t_lo = try viewT(tok_all, 0, &.{256}, .int32);
             const t_hi = try viewT(tok_all, half * 4, &.{256}, .int32);
-            const o_lo = try viewT(offs_chk, 0, &.{64}, .int32);
-            const o_hi = try viewT(offs_chk, 64 * 4, &.{64}, .int32);
             const ones_256 = try viewT(ones_all, 0, &.{ 256, lr }, .bfloat16);
             try qwen4.drafter_mtp.encodeMtpObservePairs(
                 exec.ctx.dev,
@@ -15179,7 +15169,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 h_lo,
                 t_lo,
                 1,
-                o_lo,
                 ones_256,
                 two_s,
                 null,
@@ -15199,7 +15188,6 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 h_hi,
                 t_hi,
                 257,
-                o_hi,
                 ones_256,
                 two_s,
                 null,

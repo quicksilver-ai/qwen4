@@ -1784,15 +1784,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             mtp_obs.reset();
             const mtp_cap_host_small: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{8}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             const mtp_cap_host_pf: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{66}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{20}, .int32),
             };
             const mtp_cap_host_cm: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{4}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             var mtp_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
             _ = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0, null) catch |err| {
@@ -1876,15 +1873,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             var q4_enc = try q4_cb.beginComputeConcurrent();
             const q4_host_sm: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{8}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             const q4_host_pf: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{66}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{20}, .int32),
             };
             const q4_host_cm: drafter_mtp.MtpHostScratch = .{
                 .tok_ids = try sc_arena.allocTensor(&.{4}, .int32),
-                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             var q4_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
             var mtp_q4_obs = mtp_st;

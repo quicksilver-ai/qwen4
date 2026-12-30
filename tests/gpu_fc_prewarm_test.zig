@@ -3072,7 +3072,6 @@ test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializatio
             1,
             1,
             cfg,
-            null,
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -3107,7 +3106,6 @@ test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializatio
             1,
             1,
             cfg,
-            null,
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -3140,7 +3138,6 @@ test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializatio
             1,
             1,
             cfg,
-            null,
         );
         enc.end();
         _ = try cb.commitAndWait();
