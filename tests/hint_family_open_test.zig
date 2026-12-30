@@ -57,12 +57,28 @@ const Format = enum {
     }
 };
 
-/// What the engine serves today. The widths of the experts come from the kernels in turbonax. A packed trunk changes
-/// this line together with its kernels.
+fn storedAs(format: Format) qwen4.config.Hint8ExpertFormat {
+    return qwen4.config.Hint8ExpertFormat.hintV2OfBits(format.bits().?).?;
+}
+
+fn servedExperts(expert: Format) bool {
+    return expert.bits() == null or qwen4.model_weights.servesHintV2Experts(storedAs(expert));
+}
+
+/// What the engine serves today, by the kernels in turbonax. The shared expert has the format of the trunk, and one
+/// kernel computes it with the routed experts, so a packed trunk is served in pairs.
 fn served(trunk: Format, expert: Format) bool {
-    if (trunk != .hint8) return false;
-    const bits = expert.bits() orelse return true;
-    return qwen4.model_weights.servesHintV2Experts(qwen4.config.Hint8ExpertFormat.hintV2OfBits(bits).?);
+    if (!servedExperts(expert)) return false;
+    if (trunk == .hint8) return true;
+    if (expert.bits() == null) return false;
+    const shared = qwen4.linear_dispatch.hintTrunkFormat(storedAs(trunk)) orelse return false;
+    const flow = qwen4.routes.forward_dataflow;
+    return flow.isServedMoeSharedPair(flow.moeUnifiedPackFor(flow.hintPromptFormatFor(storedAs(expert)).?), shared);
+}
+
+/// The formats that a refusal of this pack may name: the experts if they have no kernels, otherwise one of the pair.
+fn reasons(trunk: Format, expert: Format) [2][]const u8 {
+    return .{ expert.name(), if (servedExperts(expert)) trunk.name() else expert.name() };
 }
 
 fn quantSection(a: std.mem.Allocator, trunk: []const u8, expert: []const u8) ![]const u8 {
@@ -438,20 +454,7 @@ test "HINT family: every pair of trunk and expert format is served, or refused b
         defer arena.deinit();
         const a = arena.allocator();
         const got = try Answers.of(a, try .init(a, trunk, expert, try quantSection(a, trunk.name(), expert.name())));
-        const right = if (served(trunk, expert)) got.accepted() else blk: {
-            var names: [2][]const u8 = undefined;
-            var n: usize = 0;
-            if (!served(trunk, .hint8)) {
-                names[n] = trunk.name();
-                n += 1;
-            }
-            if (!served(.hint8, expert)) {
-                names[n] = expert.name();
-                n += 1;
-            }
-            break :blk got.refusedNaming(names[0..n]);
-        };
-        if (right) continue;
+        if (if (served(trunk, expert)) got.accepted() else got.refusedNaming(&reasons(trunk, expert))) continue;
         wrong += 1;
         got.show("trunk {s}, experts {s}", .{ trunk.name(), expert.name() });
     };
@@ -497,17 +500,7 @@ fn checkPublished(packs: []const [2]Format) !void {
     for (packs) |pack| {
         const trunk, const expert = pack;
         const got = try folder.ask(a, trunk, expert);
-        var names: [2][]const u8 = undefined;
-        var n: usize = 0;
-        if (!served(trunk, .hint8)) {
-            names[n] = trunk.name();
-            n += 1;
-        }
-        if (!served(.hint8, expert)) {
-            names[n] = expert.name();
-            n += 1;
-        }
-        if (if (served(trunk, expert)) got.accepted() else got.refusedNaming(names[0..n])) continue;
+        if (if (served(trunk, expert)) got.accepted() else got.refusedNaming(&reasons(trunk, expert))) continue;
         wrong += 1;
         got.show("the pack HINT{d}-E{d}-P4", .{ trunk.bits() orelse 8, expert.bits().? });
     }
@@ -519,6 +512,7 @@ test "HINT family: HINT8-E5-P4 and HINT8-E6-P4 open, or are refused by the name 
 }
 
 test "HINT family: HINT6-E4-P4, HINT5-E3-P4 and HINT4-E2-P4 open, or are refused by the name of a format" {
+    try testing.expect(served(.hint6, .hint4));
     try checkPublished(&.{ .{ .hint6, .hint4 }, .{ .hint5, .hint3 }, .{ .hint4, .hint2 } });
 }
 
@@ -576,49 +570,76 @@ test "HINT family: the groups of a packed trunk are joined, and one matrix that 
     }
 }
 
-test "HINT family: the width of the experts changes the memory of the weights, and nothing else" {
-    // Prompt steps at the borders of the expert kernels. The unpacked experts are INT8 for every width.
-    const ROWS = [_]u32{ 1, 16, 17, 511, 512, 63488 };
-    var first: ?struct { stored: u64, planned: [ROWS.len]u64, others: [ROWS.len]u64 } = null;
-    for (Format.EXPERTS_OF_A_PACK) |expert| {
-        if (expert.bits() == null or !served(.hint8, expert)) continue;
+/// The memory plan of a pack, for prompt steps at the borders of the kernels.
+const Memory = struct {
+    const ROWS = [_]u32{ 1, 12, 13, 16, 17, 64, 65, 511, 512, 63488 };
+
+    /// Bytes of the tensors in the files.
+    stored: i64,
+    weights: [ROWS.len]i64,
+    others: [ROWS.len]i64,
+
+    fn of(trunk: Format, expert: Format) !Memory {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const io = std.Io.Threaded.global_single_threaded.io();
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        const pack: Pack = try .init(a, .hint8, expert, try quantSection(a, Format.hint8.name(), expert.name()));
+        const pack: Pack = try .init(a, trunk, expert, try quantSection(a, trunk.name(), expert.name()));
         try pack.write(a, io, tmp.dir);
         const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
         const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
-        var stored: u64 = 0;
-        for (pack.entries) |e| stored += hint_layout.byteLen(e);
-        var planned: [ROWS.len]u64 = undefined;
-        var others: [ROWS.len]u64 = undefined;
-        for (ROWS, &planned, &others) |rows, *w, *o| {
-            errdefer std.debug.print("{s}, {d} rows\n", .{ expert.name(), rows });
+        var self: Memory = .{ .stored = 0, .weights = undefined, .others = undefined };
+        for (pack.entries) |e| self.stored += @intCast(hint_layout.byteLen(e));
+        for (ROWS, &self.weights, &self.others) |rows, *w, *o| {
+            errdefer std.debug.print("trunk {s}, experts {s}, {d} rows\n", .{ trunk.name(), expert.name(), rows });
             var refusal: qwen4.model_weights.Refusal = .{};
             errdefer std.debug.print("refused: {s}\n", .{refusal.slice()});
             var plan = try qwen4.metal_executor.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 65536, rows, 1, 0, null, null, true, null, &refusal);
             defer plan.deinit();
-            w.* = plan.memory.bytes(.weights);
-            o.* = plan.memory.loadBytes() - w.*;
+            w.* = @intCast(plan.memory.bytes(.weights));
+            o.* = @as(i64, @intCast(plan.memory.loadBytes())) - w.*;
         }
-        std.debug.print("[HINT family] {s}: {d} bytes of weights, {any} beside them\n", .{ expert.name(), planned[0], others });
+        std.debug.print("[HINT family] trunk {s}, experts {s}: {d} bytes in the files, {d} of weights, {any} beside them\n", .{ trunk.name(), expert.name(), self.stored, self.weights[0], self.others });
+        return self;
+    }
+};
+
+test "HINT family: the width of the experts changes the memory of the weights, and nothing else" {
+    var first: ?Memory = null;
+    for (Format.EXPERTS_OF_A_PACK) |expert| {
+        if (expert.bits() == null or !served(.hint8, expert)) continue;
+        const now: Memory = try .of(.hint8, expert);
         const f = first orelse {
-            first = .{ .stored = stored, .planned = planned, .others = others };
+            first = now;
             continue;
         };
-        try testing.expectEqual(f.others, others);
+        // The unpacked experts are INT8 for every width.
+        try testing.expectEqual(f.others, now.others);
         // Up to the padding of the tensors and the page.
-        for (planned, f.planned) |now, before| {
-            const by_plan = @as(i64, @intCast(now)) - @as(i64, @intCast(before));
-            const by_files = @as(i64, @intCast(stored)) - @as(i64, @intCast(f.stored));
-            try testing.expect(@abs(by_plan - by_files) <= 64 * 1024);
-        }
+        for (now.weights, f.weights) |w, before| try testing.expect(@abs((w - before) - (now.stored - f.stored)) <= 64 * 1024);
     }
     try testing.expect(first != null);
+}
+
+test "HINT family: a packed trunk saves in memory what it saves in the files, and needs a little more scratch" {
+    var compared: usize = 0;
+    for (Format.TRUNKS) |trunk| for (Format.EXPERTS_OF_A_PACK) |expert| {
+        if (trunk == .hint8 or !served(trunk, expert)) continue;
+        compared += 1;
+        const int8: Memory = try .of(.hint8, expert);
+        const now: Memory = try .of(trunk, expert);
+        try testing.expect(now.stored < int8.stored);
+        for (Memory.ROWS, now.weights, int8.weights, now.others, int8.others) |rows, w, w8, o, o8| {
+            errdefer std.debug.print("trunk {s}, {d} rows: weights {d}, the files {d}, the rest {d}\n", .{ trunk.name(), rows, w - w8, now.stored - int8.stored, o - o8 });
+            // It has no more copies than a HINT8 trunk.
+            try testing.expect(w - w8 <= now.stored - int8.stored + 64 * 1024);
+            // One unpacked matrix. Also with short prompt steps, because every plan has room for a step of 64 rows.
+            try testing.expect(o - o8 <= 25 * 1024 * 1024);
+        }
+    };
+    try testing.expect(compared >= 1);
 }
 
 test "HINT family: config.json and the weights must name the same format" {

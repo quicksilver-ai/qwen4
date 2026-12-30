@@ -2421,12 +2421,12 @@ pub const TrunkPart = enum { gdn, attn, ple, hyper_connection, shared_expert };
 /// Whether a step of `rows` rows unpacks this part of a packed trunk to INT8, one matrix at a time, for the prompt
 /// kernels of HINT8. Shorter steps read the packed matrices. Dispatch, prewarm and scratch must all ask here.
 pub fn trunkIsUnpacked(part: TrunkPart, rows: u32) bool {
-    return rows > switch (part) {
-        .gdn, .attn, .ple => turbonax_nax_int8.dispatch.MAX_COMPILED_BM,
+    return switch (part) {
+        .gdn, .attn, .ple => linear_dispatch.trunkLinearNeedsUnpack(rows),
         // `encodeHcReadFused` runs the decode kernels in slices of 8 rows up to here.
-        .hyper_connection => HC_DEC_MAX_M,
+        .hyper_connection => rows > HC_DEC_MAX_M,
         // The unified MoE kernels compute the shared expert together with the experts.
-        .shared_expert => turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M,
+        .shared_expert => rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M,
     };
 }
 

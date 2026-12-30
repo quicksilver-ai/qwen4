@@ -103,9 +103,10 @@ pub const GdnTensorBlock = struct {
     /// Note: Qwen4 `linear_attn.norm.weight` uses plain 1.0 convention (NOT delta +1).
     norm_w: qs.Tensor,
 
-    /// True if the HINT8 steps can run `out_proj`. Their joined path has no buffer for another format.
+    /// True if the HINT8 steps can run `out_proj`. Their joined path needs it in the format of the joined input.
     pub fn hint8OutProjServed(self: *const GdnTensorBlock) bool {
-        return self.in_proj_qkvz == null or self.out_proj == .hint8;
+        const joined = self.in_proj_qkvz orelse return true;
+        return std.meta.activeTag(self.out_proj) == std.meta.activeTag(joined);
     }
 };
 
@@ -1260,6 +1261,8 @@ test "model_weights (#349): config.json and the kernels mean the same by a HINT 
         try testing.expectEqual(@as(u32, 32) * ours.bits, kernels.block_bytes);
         try testing.expectEqualStrings(ours.table, kernels.table_name);
         try testing.expectEqualStrings(ours.expert_layout, kernels.layout_name);
+        // The reader refuses a pack with another layout. By their shapes alone, [N, K/16] and [K/16, N] can be the same.
+        try testing.expectEqualStrings(ours.trunk_layout.?, kernels.trunk_layout_name.?);
     }
     try testing.expect(compared >= 3);
     try testing.expect(servesHintV2Experts(.hint4v2_s16d16));
@@ -3663,7 +3666,8 @@ const ServeCheck = struct {
         if (stored) |f| if (self.active_route == .hint8 and f != self.stored_as) {
             return refuse(self.refusal, base, site.suffix, lt, "it is stored as {s}, but {s} is {s}", .{ f.jsonName(), if (self.in_mtp) "the MTP block" else "trunk_format in config.json", self.stored_as.jsonName() });
         };
-        if (lt == .hint_v2) return refuse(self.refusal, base, site.suffix, lt, "this version has no trunk kernels for {s}", .{lt.hint_v2.format.jsonName()});
+        if (lt == .hint_v2 and (self.active_route != .hint8 or linear_dispatch.hintTrunkFormat(lt.hint_v2.format) == null))
+            return refuse(self.refusal, base, site.suffix, lt, "this version has no trunk kernels for {s}", .{lt.hint_v2.format.jsonName()});
         switch (site.use) {
             .router => {
                 if (lt != .bf16) return refuse(self.refusal, base, site.suffix, lt, "the router kernels read bf16 only", .{});
@@ -3803,7 +3807,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
                 trunk.sizes.set(.gdn_qkv, linearRows(g.in_proj_qkv));
                 try trunk.checkBlock(GdnTensorBlock, g, base);
                 if (w.active_route == .hint8 and !g.hint8OutProjServed())
-                    return refuse(refusal_out, base, ".linear_attn.out_proj", g.out_proj, "a HINT8 pack needs it in HINT8", .{});
+                    return refuse(refusal_out, base, ".linear_attn.out_proj", g.out_proj, "it must be stored as in_proj_qkv and in_proj_z are", .{});
             },
             .full => |*f| try trunk.checkBlock(FullAttnTensorBlock, f, base),
         }
