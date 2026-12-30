@@ -36,6 +36,35 @@ fn fillHead(bytes: []u8) void {
     }
 }
 
+/// Packed-trunk HINTv2 equivalent of `fillHead`: each 256-block repeats plane 0 across all `bits`
+/// planes so every entry is two-level (`0` or `(1<<bits)-1`, exact under Q2), and live rows come in
+/// bitwise-inverted opposite-sign pairs `(t, t + VOCAB/2)` with identical `mscales`.
+fn fillHeadHintV2Weight(bytes: []u8, row_bytes: usize) void {
+    const blocks_per_row: usize = 2048 / 256;
+    const block_bytes: usize = row_bytes / blocks_per_row;
+    const planes: usize = block_bytes / 32;
+    for (0..VOCAB) |t| {
+        const row = bytes[t * row_bytes ..][0..row_bytes];
+        for (0..blocks_per_row) |b| {
+            const blk = row[b * block_bytes ..][0..block_bytes];
+            for (1..planes) |p| {
+                @memcpy(blk[p * 32 ..][0..32], blk[0..32]);
+            }
+        }
+    }
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        for (bytes[t * row_bytes ..][0..row_bytes], bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes]) |x, *y| y.* = ~x;
+    }
+}
+
+fn fillHeadHintV2Mscales(bytes: []u8, row_bytes: usize) void {
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        @memcpy(bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes], bytes[t * row_bytes ..][0..row_bytes]);
+    }
+}
+
 /// Fills one tensor. The sizes keep the outputs of every layer near 1.
 fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
     const has = struct {
@@ -57,7 +86,15 @@ fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
     }
     if (!std.mem.eql(u8, e.dtype, "BF16")) {
         r.bytes(bytes);
-        if (has(e.name, "lm_head")) fillHead(bytes);
+        if (has(e.name, "lm_head")) {
+            if (std.mem.eql(u8, e.dtype, "I8")) {
+                fillHead(bytes);
+            } else if (std.mem.endsWith(u8, e.name, ".weight") and e.shape.len == 2) {
+                fillHeadHintV2Weight(bytes, @intCast(e.shape[1]));
+            } else if (std.mem.endsWith(u8, e.name, ".mscales") and e.shape.len == 2) {
+                fillHeadHintV2Mscales(bytes, @intCast(e.shape[1]));
+            }
+        }
         return;
     }
     const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
@@ -225,12 +262,16 @@ fn shortPrompts(s: *Server, dev: qs.Device, prompt: []const u32) !void {
 }
 
 fn runPack(kind: layout.ExpertKind) !void {
+    return runPackWithTrunk(.hint8, kind);
+}
+
+fn runPackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKind) !void {
     var probe = try qs.Context.init(alloc);
     defer probe.deinit();
     if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    const name = @tagName(kind);
+    const name = if (trunk_kind == .hint8) @tagName(kind) else "HINT6-E4-P4";
     // Trees as large as allowed: the selector otherwise stops early, because no draft of a random model looks good.
     const min_w = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
     _ = setenv(min_w, "8", 1);
@@ -251,7 +292,10 @@ fn runPack(kind: layout.ExpertKind) !void {
         .attention_every = 3,
         .experts = 256,
         .kind = kind,
-        .quant_section = switch (kind) {
+        .trunk_kind = trunk_kind,
+        .quant_section = if (trunk_kind == .hint6v2_s16d16)
+            layout.HINT6_E4_P4_SECTION
+        else switch (kind) {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
             .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION,
@@ -295,6 +339,29 @@ fn runPack(kind: layout.ExpertKind) !void {
         try std.testing.expect(eh == null);
         try std.testing.expectEqual(entry.Verdict.Code.unsupported, v.code);
         return;
+    }
+    if (trunk_kind != .hint8) {
+        const eng = entry.loadEngineV2();
+        var info: entry.Info = .{};
+        var v: entry.Verdict = .{};
+        const opts_s = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir});
+        if (eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of(opts_s),
+            .host = &Server.host,
+        }, &info, &v)) |eh| {
+            eng.close.?(eh);
+        } else {
+            try std.testing.expectEqual(entry.Verdict.Code.unsupported, v.code);
+            try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "no trunk kernels") != null);
+            return;
+        }
     }
 
     var prng = std.Random.DefaultPrng.init(0xDF2_0003);
@@ -457,4 +524,8 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
 
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT6v2 s16d16" {
     try runPack(.hint6v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT6-E4-P4" {
+    try runPackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16);
 }

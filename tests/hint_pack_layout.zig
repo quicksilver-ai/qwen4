@@ -52,12 +52,28 @@ pub const Pack = struct {
 };
 
 pub const ExpertKind = enum { hint8, hint4l, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16 };
+pub const TrunkKind = enum {
+    hint8,
+    hint4v2_s16d16,
+    hint5v2_s16d16,
+    hint6v2_s16d16,
+
+    pub fn bits(self: TrunkKind) ?u64 {
+        return switch (self) {
+            .hint8 => null,
+            .hint4v2_s16d16 => 4,
+            .hint5v2_s16d16 => 5,
+            .hint6v2_s16d16 => 6,
+        };
+    }
+};
 
 pub const HINT8_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
 pub const HINT4L_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"trunk_layout\":\"I8-H256-B256F\",\"expert_layout\":\"L4G16-H256-B256F\",\"block_size\":256,\"hadamard\":256}";
 pub const HINT4V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint4_v2\":{\"table\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\"}";
 pub const HINT5V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint5v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint_v2\":{\"experts\":{\"bits\":5,\"format\":\"hint5v2-g16-m8\",\"layout\":\"L5G16M8-H256-B256F-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs\"}}";
 pub const HINT6V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint6v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint_v2\":{\"experts\":{\"bits\":6,\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs\"}}";
+pub const HINT6_E4_P4_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4v2-g16-m8\",\"trunk_format\":\"hint6v2-g16-m8\",\"trunk_layout\":\"L6G16M8-H256-B256F-RM-V2\",\"expert_layout\":\"L4G16M8-H256-B256F-V2\",\"block_size\":256,\"hadamard\":256},\"hint4_v2\":{\"table\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\"},\"hint_v2\":{\"trunk\":{\"bits\":6,\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-RM-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs\"}}";
 pub const HINT4V2_PLE_SECTION = "\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\",\"row_bytes\":76}";
 
 /// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
@@ -70,6 +86,7 @@ pub const Model = struct {
     attention_every: usize = 4,
     experts: u64,
     kind: ExpertKind,
+    trunk_kind: TrunkKind = .hint8,
     quant_section: []const u8,
     /// `delta`: the file holds `w`, the model uses `1 + w`. `folded`: the file holds the sum.
     norms: enum { delta, folded } = .delta,
@@ -99,15 +116,26 @@ pub const List = struct {
         try self.add("{s}.scales", .{base}, "F32", &.{ k / 256, n });
     }
 
-    fn hint8In(self: *List, layer: []const u8, name: []const u8, n: u64, k: u64) !void {
-        try self.hint8(try std.fmt.allocPrint(self.a, "{s}.{s}", .{ layer, name }), n, k);
+    pub fn trunkLinear(self: *List, trunk: TrunkKind, base: []const u8, n: u64, k: u64) !void {
+        const bits = trunk.bits() orelse return self.hint8(base, n, k);
+        try self.add("{s}.weight", .{base}, "U8", &.{ n, (k * bits) / 8 });
+        try self.add("{s}.mscales", .{base}, "U8", &.{ n, (k / 256) * 16 });
+        try self.add("{s}.scales", .{base}, "F32", &.{ k / 256, n });
+    }
+
+    fn trunkIn(self: *List, trunk: TrunkKind, layer: []const u8, name: []const u8, n: u64, k: u64) !void {
+        try self.trunkLinear(trunk, try std.fmt.allocPrint(self.a, "{s}.{s}", .{ layer, name }), n, k);
+    }
+
+    pub fn hyperConnectionWithTrunk(self: *List, trunk: TrunkKind, base: []const u8, with_inject: bool) !void {
+        try self.add("{s}.hc_norm.weight", .{base}, "BF16", &.{ 4, 2048 });
+        try self.trunkIn(trunk, base, "input_mix_weight_down", 256, 8192);
+        try self.trunkIn(trunk, base, "input_mix_weight_up", 8192, 256);
+        if (with_inject) try self.add("{s}.block_inject_weight.weight", .{base}, "BF16", &.{ 4, 8192 });
     }
 
     pub fn hyperConnection(self: *List, base: []const u8, with_inject: bool) !void {
-        try self.add("{s}.hc_norm.weight", .{base}, "BF16", &.{ 4, 2048 });
-        try self.hint8In(base, "input_mix_weight_down", 256, 8192);
-        try self.hint8In(base, "input_mix_weight_up", 8192, 256);
-        if (with_inject) try self.add("{s}.block_inject_weight.weight", .{base}, "BF16", &.{ 4, 8192 });
+        return self.hyperConnectionWithTrunk(.hint8, base, with_inject);
     }
 };
 
@@ -134,32 +162,32 @@ pub fn model(a: Allocator, o: Model) !Pack {
     var l: List = .{ .a = a };
     const pfx = "model.language_model";
     try l.add(pfx ++ ".embed_tokens.weight", .{}, "BF16", &.{ o.vocab, 2048 });
-    try l.hint8("lm_head", o.vocab, 2048);
-    try l.hyperConnection(pfx ++ ".hyper_connection_mixer", false);
+    try l.trunkLinear(o.trunk_kind, "lm_head", o.vocab, 2048);
+    try l.hyperConnectionWithTrunk(o.trunk_kind, pfx ++ ".hyper_connection_mixer", false);
     for (0..o.layers) |li| {
         const lb = try std.fmt.allocPrint(a, "{s}.layers.{d}", .{ pfx, li });
-        try l.hyperConnection(try std.fmt.allocPrint(a, "{s}.attn_hyper_connection", .{lb}), true);
-        try l.hyperConnection(try std.fmt.allocPrint(a, "{s}.mlp_hyper_connection", .{lb}), true);
+        try l.hyperConnectionWithTrunk(o.trunk_kind, try std.fmt.allocPrint(a, "{s}.attn_hyper_connection", .{lb}), true);
+        try l.hyperConnectionWithTrunk(o.trunk_kind, try std.fmt.allocPrint(a, "{s}.mlp_hyper_connection", .{lb}), true);
         if ((li + 1) % o.attention_every == 0) {
-            try l.hint8In(lb, "self_attn.q_proj", 8192, 2048);
-            try l.hint8In(lb, "self_attn.k_proj", 512, 2048);
-            try l.hint8In(lb, "self_attn.v_proj", 512, 2048);
-            try l.hint8In(lb, "self_attn.o_proj", 2048, 4096);
-            try l.hint8In(lb, "self_attn.indexer.index_qk_proj", 640, 2048);
+            try l.trunkIn(o.trunk_kind, lb, "self_attn.q_proj", 8192, 2048);
+            try l.trunkIn(o.trunk_kind, lb, "self_attn.k_proj", 512, 2048);
+            try l.trunkIn(o.trunk_kind, lb, "self_attn.v_proj", 512, 2048);
+            try l.trunkIn(o.trunk_kind, lb, "self_attn.o_proj", 2048, 4096);
+            try l.trunkIn(o.trunk_kind, lb, "self_attn.indexer.index_qk_proj", 640, 2048);
             try l.add("{s}.self_attn.q_norm.weight", .{lb}, "BF16", &.{256});
             try l.add("{s}.self_attn.k_norm.weight", .{lb}, "BF16", &.{256});
             try l.add("{s}.self_attn.indexer.q_layernorm.weight", .{lb}, "BF16", &.{128});
             try l.add("{s}.self_attn.indexer.k_layernorm.weight", .{lb}, "BF16", &.{128});
         } else {
             const g: GdnRows = if (li == 1) o.layer1 else .{};
-            try l.hint8In(lb, "linear_attn.in_proj_qkv", g.qkv, 2048);
-            try l.hint8In(lb, "linear_attn.in_proj_z", g.z, 2048);
+            try l.trunkIn(o.trunk_kind, lb, "linear_attn.in_proj_qkv", g.qkv, 2048);
+            try l.trunkIn(o.trunk_kind, lb, "linear_attn.in_proj_z", g.z, 2048);
             try l.add("{s}.linear_attn.in_proj_a.weight", .{lb}, "BF16", &.{ g.a, 2048 });
             try l.add("{s}.linear_attn.in_proj_b.weight", .{lb}, "BF16", &.{ g.a, 2048 });
             if (g.out_bf16) {
                 try l.add("{s}.linear_attn.out_proj.weight", .{lb}, "BF16", &.{ 2048, g.z });
             } else {
-                try l.hint8In(lb, "linear_attn.out_proj", 2048, g.z);
+                try l.trunkIn(o.trunk_kind, lb, "linear_attn.out_proj", 2048, g.z);
             }
             try l.add("{s}.linear_attn.conv1d.weight", .{lb}, "BF16", &.{ g.qkv, 4 });
             try l.add("{s}.linear_attn.A_log", .{lb}, "F32", &.{g.a});
@@ -197,9 +225,9 @@ pub fn model(a: Allocator, o: Model) !Pack {
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
         }
-        try l.hint8In(lb, "mlp.shared_expert.gate_proj", 512, 2048);
-        try l.hint8In(lb, "mlp.shared_expert.up_proj", 512, 2048);
-        try l.hint8In(lb, "mlp.shared_expert.down_proj", 2048, 512);
+        try l.trunkIn(o.trunk_kind, lb, "mlp.shared_expert.gate_proj", 512, 2048);
+        try l.trunkIn(o.trunk_kind, lb, "mlp.shared_expert.up_proj", 512, 2048);
+        try l.trunkIn(o.trunk_kind, lb, "mlp.shared_expert.down_proj", 2048, 512);
         try l.add("{s}.mlp.shared_expert_gate.weight", .{lb}, "BF16", &.{ 1, 2048 });
         if (li == 1) if (o.ple_rows) |rows| {
             switch (o.ple_format) {
@@ -215,8 +243,8 @@ pub fn model(a: Allocator, o: Model) !Pack {
                     }
                 },
             }
-            try l.hint8In(lb, "ple.key_proj", 8192, 2048);
-            try l.hint8In(lb, "ple.value_proj", 2048, 2048);
+            try l.trunkIn(o.trunk_kind, lb, "ple.key_proj", 8192, 2048);
+            try l.trunkIn(o.trunk_kind, lb, "ple.value_proj", 2048, 2048);
             try l.add("{s}.ple.norm_key.weight", .{lb}, "BF16", &.{8192});
             try l.add("{s}.ple.norm_query.weight", .{lb}, "BF16", &.{8192});
             try l.add("{s}.ple.norm_conv.weight", .{lb}, "BF16", &.{8192});

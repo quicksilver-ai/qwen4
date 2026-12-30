@@ -1988,7 +1988,7 @@ pub fn encodeDraftBlock(
     );
     const dst_ids = try viewAs(try draft_ids_gpu.advanceBytes(4), &.{n_draft_i32}, .int32);
 
-    if (weights.lm_head == .hint8 and weights.lm_head_q2 != null) {
+    if ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null) {
         const q2 = &weights.lm_head_q2.?;
         const q2_sc = try allocQ2Scratch(sc, n_draft_i32, h, q2.vocab, true, true);
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
@@ -1996,7 +1996,7 @@ pub fn encodeDraftBlock(
             pcache,
             enc,
             h_draft,
-            weights.lm_head.hint8,
+            weights.lm_head,
             q2.*,
             dst_ids,
             nonfinite_flag,
@@ -2020,10 +2020,11 @@ pub fn encodeDraftBlock(
             q2_sc,
         );
     } else {
-        if (weights.lm_head == .hint8) {
+        const is_hint_lm = weights.lm_head == .hint8 or weights.lm_head == .hint_v2;
+        if (is_hint_lm) {
             try forward_dataflow.guardSlowFallbackRaw(.dflash2_lm_head_no_q2, h >= 2048, null, @intCast(n_draft_i32), "hint8", "dflash2_full_248k_lm_head");
         }
-        const s = try allocFullHeadScratch(sc, n_draft_i32, h, trunk_cfg.vocab_size, weights.lm_head == .hint8);
+        const s = try allocFullHeadScratch(sc, n_draft_i32, h, trunk_cfg.vocab_size, is_hint_lm);
         var lm_cache: linear_dispatch.ActCache = .{};
         try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, s.lm_bf16, &lm_cache, s.lin);
         enc.memoryBarrierBuffers();
@@ -2102,7 +2103,7 @@ pub fn encodeDraftSelectorHeadWithConfig(
     selector_cfg: SelectorConfig,
 ) DFlash2Error!void {
     const sel = w.selector orelse return error.UnsupportedDFlash2Geometry;
-    if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
+    if ((weights.lm_head != .hint8 and weights.lm_head != .hint_v2) or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
     const cfg = &w.config;
     const k_sel = selectorTopK(cfg);
     const k_sel_i32: i32 = @intCast(k_sel);
@@ -2135,7 +2136,7 @@ pub fn encodeDraftSelectorHeadWithConfig(
         pcache,
         enc,
         h_draft,
-        weights.lm_head.hint8,
+        weights.lm_head,
         q2.*,
         k_sel,
         cands_2d,
@@ -2224,7 +2225,7 @@ pub fn encodeDraftSelectorWithConfig(
     selector_cfg: SelectorConfig,
 ) DFlash2Error!void {
     if (w.selector == null) return error.UnsupportedDFlash2Geometry;
-    if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
+    if ((weights.lm_head != .hint8 and weights.lm_head != .hint_v2) or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
     if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
 
     const cfg = &w.config;
