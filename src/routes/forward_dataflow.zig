@@ -255,10 +255,8 @@ pub fn layerSupportsVerifyGdn(
         @mod(linearInDim(g.out_proj), 256) == 0;
 }
 
-/// The kernels of the GDN input for `rows` rows, for dispatch and for load-time prewarm. turbonax decides.
-pub fn gdnInRoute(g: *const model_weights.GdnTensorBlock, rows: u32) turbonax_gdn.GdnInRouteError!turbonax_gdn.GdnInRoute {
-    const qkvz = g.in_proj_qkvz orelse return error.UnsupportedGdnInFormat;
-    const format: turbonax_gdn.GdnInTrunkFormat = switch (qkvz) {
+fn gdnInTrunkFormat(lin: model_weights.LinearTensor) turbonax_gdn.GdnInTrunkFormat {
+    return switch (lin) {
         .hint8 => .hint8,
         .hint_v2 => |h| switch (h.format) {
             .hint4v2_s16d16 => .hint4v2,
@@ -268,7 +266,32 @@ pub fn gdnInRoute(g: *const model_weights.GdnTensorBlock, rows: u32) turbonax_gd
         },
         else => .unsupported,
     };
-    return turbonax_gdn.selectGdnInRoute(format, rows);
+}
+
+/// The kernels of the GDN input for `rows` rows, for dispatch and for load-time prewarm. turbonax decides.
+pub fn gdnInRoute(g: *const model_weights.GdnTensorBlock, rows: u32) turbonax_gdn.GdnInRouteError!turbonax_gdn.GdnInRoute {
+    const qkvz = g.in_proj_qkvz orelse return error.UnsupportedGdnInFormat;
+    return turbonax_gdn.selectGdnInRoute(gdnInTrunkFormat(qkvz), rows);
+}
+
+/// Single-owner serving policy for packed-trunk Full-Attention `joined_qkvi` inline FWHT at `M = 1`.
+/// Delegates to `turbonax_gdn.selectAttnQkviRoute` so runtime dispatch and load-time prewarm share
+/// one policy with zero hardcoded dimensions (`rt_jit == 0`, `prewarm_late_fc == 0`). Propagates
+/// fail-closed policy errors (`InvalidShape`, `UnsupportedGdnInFormat`) rather than falling back.
+pub fn qkviInlineRotM1Format(
+    f: *const model_weights.FullAttnTensorBlock,
+    rows: u32,
+) turbonax_gdn.GdnInRouteError!?turbonax_nax_int8.HintPromptFormat {
+    const qkvi = f.joined_qkvi orelse return null;
+    if (qkvi != .hint_v2) return null;
+    const hv2 = qkvi.hint_v2;
+    const n_dim: u32 = @intCast(hv2.w_q.shape[0]);
+    const k_dim: u32 = @intCast(hv2.w_s.shape[0] * 256);
+    const sel = try turbonax_gdn.selectAttnQkviRoute(gdnInTrunkFormat(qkvi), n_dim, k_dim, rows);
+    return switch (sel) {
+        .inline_rot_m1 => linear_dispatch.hintTrunkFormat(hv2.format).?,
+        .rot_and_gemv => null,
+    };
 }
 
 pub fn layerSupportsVerifyFullAttn(
@@ -8973,17 +8996,33 @@ fn encodeBlockGdn(
                 const a_out = try viewAs(gdn_a.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16);
                 const b_out = try viewAs(gdn_b.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16);
                 switch (try gdnInRoute(&g, m_u32)) {
-                    .inline_rot_m1 => {
-                        const qkvz = g.in_proj_qkvz.?.hint8;
-                        _ = try fc_dispatch.encodeGdnInInlineRot(dev, pcache, enc, .{
-                            .x = mixed,
-                            .w_q = qkvz.w_q,
-                            .w_s = qkvz.w_s,
-                            .w_ab = g.in_proj_ab_t.?.raw,
-                            .qkvz_out = gdn_qkvz.?,
-                            .a_out = a_out,
-                            .b_out = b_out,
-                        });
+                    .inline_rot_m1 => switch (g.in_proj_qkvz.?) {
+                        .hint8 => |qkvz| {
+                            _ = try fc_dispatch.encodeGdnInInlineRot(dev, pcache, enc, .{
+                                .x = mixed,
+                                .w_q = qkvz.w_q,
+                                .w_s = qkvz.w_s,
+                                .w_ab = g.in_proj_ab_t.?.raw,
+                                .qkvz_out = gdn_qkvz.?,
+                                .a_out = a_out,
+                                .b_out = b_out,
+                            });
+                        },
+                        .hint_v2 => |qkvz| {
+                            const pfmt = linear_dispatch.hintTrunkFormat(qkvz.format) orelse return error.UnsupportedGdnInFormat;
+                            _ = try fc_dispatch.encodeGdnInHintInlineRot(dev, pcache, enc, .{
+                                .format = pfmt,
+                                .x = mixed,
+                                .w_q = qkvz.w_q,
+                                .w_ms = qkvz.w_m,
+                                .w_s = qkvz.w_s,
+                                .w_ab = g.in_proj_ab_t.?.raw,
+                                .qkvz_out = gdn_qkvz.?,
+                                .a_out = a_out,
+                                .b_out = b_out,
+                            });
+                        },
+                        else => return error.UnsupportedGdnInFormat,
                     },
                     .rot_and_ab_gemv => {
                         const x_rot = lin_sc_h.rot_bf16.?;
@@ -9974,7 +10013,23 @@ fn encodeBlockFullAttn(
                 // 1 dispatch for Q/K norm+RoPE + direct persistent KV write + raw idx_k + idx_q norm+RoPE
                 // (eliminates `kvAppendPairBf16` + barrier)!
                 const qkvi_buf = sc.attn_qkvi.?;
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                if (attn_cache.x_rot_bf16 == null) {
+                    if (try qkviInlineRotM1Format(&f, m_u32)) |pfmt| {
+                        const hv2 = f.joined_qkvi.?.hint_v2;
+                        _ = try fc_dispatch.encodeHintGemvInlineRotM1(dev, pcache, enc, .{
+                            .format = pfmt,
+                            .x_in = mixed,
+                            .w_q = hv2.w_q,
+                            .w_ms = hv2.w_m,
+                            .w_s = hv2.w_s,
+                            .y_out = qkvi_buf,
+                        });
+                    } else {
+                        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                    }
+                } else {
+                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                }
                 enc.memoryBarrierBuffers();
 
                 _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
@@ -13010,7 +13065,26 @@ test "forward_dataflow (#349): one row of an INT8 GDN matrix rotates inside the 
         if (format == .hint3v2_s16d16) {
             try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
         } else {
-            try testing.expectEqual(.rot_and_ab_gemv, try gdnInRoute(&g, 1));
+            try testing.expectEqual(.inline_rot_m1, try gdnInRoute(&g, 1));
+            for (2..18) |rows| {
+                try testing.expectEqual(.rot_and_ab_gemv, try gdnInRoute(&g, @intCast(rows)));
+            }
+        }
+    }
+    var f_attn: model_weights.FullAttnTensorBlock = undefined;
+    for ([_]config.Hint8ExpertFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |format| {
+        f_attn.joined_qkvi = .{ .hint_v2 = .{
+            .format = format,
+            .w_q = lin.t(&.{ 9856, 1024 }, .uint8),
+            .w_m = lin.t(&.{ 9856, 128 }, .uint8),
+            .w_s = lin.t(&.{ 8, 9856 }, .float32),
+        } };
+        if (format == .hint3v2_s16d16) {
+            try testing.expectError(error.UnsupportedGdnInFormat, qkviInlineRotM1Format(&f_attn, 1));
+        } else {
+            try testing.expect((try qkviInlineRotM1Format(&f_attn, 1)) != null);
+            try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, null), try qkviInlineRotM1Format(&f_attn, 2));
+            try testing.expectError(error.InvalidShape, qkviInlineRotM1Format(&f_attn, 0));
         }
     }
     g.in_proj_qkvz = .{ .bf16 = lin.t(&.{ 12288, 2048 }, .bfloat16) };

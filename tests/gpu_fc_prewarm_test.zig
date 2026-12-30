@@ -808,9 +808,16 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             }
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
+        // One row of packed-trunk GDN-in (`ab_only` + inline-FWHT `12288x2048`) and Full-Attn
+        // `joined_qkvi` (inline-FWHT `9856x2048`) are all prewarmed at load (`rt_jit == 0`).
+        try testing.expectEqual(.inline_rot_m1, try forward_dataflow.gdnInRoute(&layers[0].attn.linear, 1));
+        try testing.expectEqual(@as(?turbonax_nax_int8.HintPromptFormat, tfmt), forward_dataflow.qkviInlineRotM1Format(&layers[1].attn.full, 1));
+        try turbonax_gdn.prewarmGdnInHintInlineRotM1Fc(ctx.dev, &pcache, tfmt, 12288, 2048);
+        _ = try turbonax_nax_int8.prewarmHintGemvInlineRotM1Fc(ctx.dev, &pcache, tfmt, 9856, 2048);
+        const inlrot_kernels: usize = 3; // ab_only + inlrot(12288x2048) + inlrot(9856x2048)
         try testing.expectEqual(count_after_pt, pcache.count());
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_pt: usize = v2_base + 1 + pt_mid_fused +
+        const expected_pt: usize = v2_base + 1 + pt_mid_fused + inlrot_kernels +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(efmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;

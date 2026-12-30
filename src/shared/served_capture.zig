@@ -3780,6 +3780,12 @@ const LaunchLog = struct {
         return expectSteps(pack, index, try layer(index), want);
     }
 
+    /// Compares only the first `want.len` steps of the layer.
+    fn expectLayerStart(pack: []const u8, index: usize, want: []const []const u8) !void {
+        const got = try layer(index);
+        return expectSteps(pack, index, got[0..@min(got.len, want.len)], want);
+    }
+
     /// Compares only the last `want.len` steps of the layer.
     fn expectLayerEnd(pack: []const u8, index: usize, want: []const []const u8) !void {
         const got = try layer(index);
@@ -3843,14 +3849,16 @@ fn PackedTrunkSteps(comptime trunk: []const u8, comptime moe: []const u8) type {
         const l1 = "hc_unified_l1_" ++ trunk ++ "_write_inj";
         const l2 = "hc_unified_l2_" ++ trunk ++ "_inj";
         const gemv = "nax_int8_gemv_" ++ trunk ++ "_b256f_m1_bf16";
+        const gemv_m2 = "nax_int8_gemv_" ++ trunk ++ "_b256f_m2_bf16";
+        const inlrot = "nax_int8_gemv_inlrot_" ++ trunk ++ "_b256f_fast1_m1_bf16";
         const router = "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16";
         const s1 = "nax_int8_moe_unified_decode_s1_router_" ++ moe ++ "_bf16";
 
         const gdn = [_][]const u8{
             l1,
             l2,
-            "gdn_rot_and_ab_parity_2048_32_bf16",
-            gemv,
+            "gdn_ab_only_parity_2048_32_bf16",
+            "+" ++ inlrot,
             "gdn_decode_1disp_tl1_fwht256_rot_bf16",
             gemv,
             l1,
@@ -3862,8 +3870,7 @@ fn PackedTrunkSteps(comptime trunk: []const u8, comptime moe: []const u8) type {
         const attn = [_][]const u8{
             l1,
             l2,
-            "quant_hint8_rot_bf16",
-            gemv,
+            inlrot,
             "qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
             "qsa_score_decode_bf16",
             "qsa_select_packed_f32_t512_k512_d11",
@@ -3876,7 +3883,13 @@ fn PackedTrunkSteps(comptime trunk: []const u8, comptime moe: []const u8) type {
             s1,
             "nax_int8_moe_unified_decode_s2_mid_" ++ moe ++ "_bf16",
         };
-        /// From 2 rows on, the rotation has its own launch.
+        /// From 2 rows on, the rotation has its own launch (GDN tree_verify fuses a/b into step_split4).
+        const in_2_rows_head = [_][]const u8{
+            l1,
+            l2,
+            "quant_hint8_rot_bf16",
+            gemv_m2,
+        };
         const moe_2_rows = [_][]const u8{
             router,
             s1,
@@ -3898,7 +3911,12 @@ test "served_capture: the launches and waits of one decode step, per layer" {
     // Sparse attention, and the one new token does not fill a block of the index.
     const POS: u32 = 17800;
     const CTX_WIN: u32 = 32768;
-    const VerifyMoe = struct { rows: usize, want: []const []const u8 };
+    const VerifyMoe = struct {
+        rows: usize,
+        want: []const []const u8,
+        gdn_head: ?[]const []const u8 = null,
+        attn_head: ?[]const []const u8 = null,
+    };
     const Hint6E4 = PackedTrunkSteps("hint6v2", "hint4v2_s16d16_sh_hint6v2");
     const Hint5E3 = PackedTrunkSteps("hint5v2", "hint3v2_s16d16_sh_hint5v2");
     const Hint4E2 = PackedTrunkSteps("hint4v2", "hint2v2_g8m5_sh_hint4v2");
@@ -3919,8 +3937,8 @@ test "served_capture: the launches and waits of one decode step, per layer" {
             .gdn = &.{
                 "hc_unified_l1_hint8_write_inj",
                 "hc_unified_l2_hint8_inj",
-                "nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
-                "+gdn_ab_only_parity_2048_32_bf16",
+                "gdn_ab_only_parity_2048_32_bf16",
+                "+nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
                 "gdn_decode_1disp_tl1_fwht256_rot_bf16",
                 "nax_int8_gemv_i8_b256f_m1_bf16",
                 "hc_unified_l1_hint8_write_inj",
@@ -3966,7 +3984,7 @@ test "served_capture: the launches and waits of one decode step, per layer" {
             .trunk = .hint6v2_s16d16,
             .gdn = &Hint6E4.gdn,
             .attn = &Hint6E4.attn,
-            .verify_moe = &.{.{ .rows = 2, .want = &Hint6E4.moe_2_rows }},
+            .verify_moe = &.{.{ .rows = 2, .want = &Hint6E4.moe_2_rows, .gdn_head = &Hint6E4.in_2_rows_head, .attn_head = &Hint6E4.in_2_rows_head }},
         },
         .{
             .name = "HINT5-E3-P4",
@@ -3975,7 +3993,7 @@ test "served_capture: the launches and waits of one decode step, per layer" {
             .experts = .hint3v2_s16d16,
             .gdn = &Hint5E3.gdn,
             .attn = &Hint5E3.attn,
-            .verify_moe = &.{.{ .rows = 2, .want = &Hint5E3.moe_2_rows }},
+            .verify_moe = &.{.{ .rows = 2, .want = &Hint5E3.moe_2_rows, .gdn_head = &Hint5E3.in_2_rows_head, .attn_head = &Hint5E3.in_2_rows_head }},
         },
         .{
             .name = "HINT4-E2-P4",
@@ -3984,7 +4002,7 @@ test "served_capture: the launches and waits of one decode step, per layer" {
             .experts = .hint2v2_s4d8,
             .gdn = &Hint4E2.gdn,
             .attn = &Hint4E2.attn,
-            .verify_moe = &.{.{ .rows = 2, .want = &Hint4E2.moe_2_rows }},
+            .verify_moe = &.{.{ .rows = 2, .want = &Hint4E2.moe_2_rows, .gdn_head = &Hint4E2.in_2_rows_head, .attn_head = &Hint4E2.in_2_rows_head }},
         },
         .{
             .name = "oQ4e",
@@ -4163,6 +4181,18 @@ test "served_capture: the launches and waits of one decode step, per layer" {
             const tokens = [_]u32{ 7, 8, 9, 10, 11 };
             LaunchLog.nextStep();
             _ = try forward_dataflow.executeForwardStep(fc_dispatch.FcContext.runtimeOnly(&mc.ctx), &sc_arena, &weights, cfg, pack.route, .tree_verify, tokens[0..verify.rows], &slot, true, null, &nh, &tel);
+            if (verify.gdn_head) |want_head| {
+                LaunchLog.expectLayerStart(pack.name, 2, want_head) catch {
+                    std.debug.print("in a step of {d} rows\n", .{verify.rows});
+                    wrong = true;
+                };
+            }
+            if (verify.attn_head) |want_head| {
+                LaunchLog.expectLayerStart(pack.name, 3, want_head) catch {
+                    std.debug.print("in a step of {d} rows\n", .{verify.rows});
+                    wrong = true;
+                };
+            }
             for ([_]usize{ 2, 3 }) |index| LaunchLog.expectLayerEnd(pack.name, index, verify.want) catch {
                 std.debug.print("in a step of {d} rows\n", .{verify.rows});
                 wrong = true;

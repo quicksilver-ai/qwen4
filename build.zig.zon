@@ -26,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/853bd91948bd437088ba882ce93002214ca51928.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM4KISQMZB24xbIALBBAAt6MnRkM1KoYwR0w8dIJP",
         },
-        // turbonax batch 43 (3a463f9a, merging onto main).
+        // turbonax PR #363 (d4c9e7c9, on top of batch 44 3aac363a).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/3a463f9a0487b33039c53251d75f7ec6adec1ef4.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxFz2dgIif2_Oelko6_ZJtgeg2IkNziSlCYh_lnTy",
+            .url = "https://github.com/davidtai/turbonax/archive/d4c9e7c9eef24288d3acf810d3118acc6e83b268.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxF_zdwLzu-HvGFy4Y11NkWN1ES7T-jlP_jfldfZ2",
         },
     },
 }
