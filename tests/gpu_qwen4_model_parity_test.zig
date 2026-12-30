@@ -20,6 +20,7 @@ const qwen4 = @import("qwen4");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
 const synth_pack = @import("synth_pack.zig");
 const mtp_observe_rows = @import("mtp_observe_rows.zig");
+const storedRouter = @import("support/stored_router.zig").storedRouter;
 const qwen4_model = @import("qwen4_model");
 
 const V1_DFLASH2_REF_MSL =
@@ -1757,9 +1758,11 @@ fn makeTinyHcBlock(arena: *qs.Arena, hc: i32, h: i32, lr: i32, with_inject: bool
 }
 
 fn makeTinyMoeBlock(arena: *qs.Arena, h: i32, e_cnt: i32, i_moe: i32, sh_inter: i32, seed: u64) !qwen4.model_weights.MoeTensorBlock {
-    const router = try arena.allocTensor(&.{ h, e_cnt }, .bfloat16);
-    fillBf16(router.hostSlice(u16).?, seed + 1, 0.05);
-    const sg = try arena.allocTensor(&.{ 1, h }, .bfloat16);
+    const router_values = try std.testing.allocator.alloc(u16, @intCast(h * e_cnt));
+    defer std.testing.allocator.free(router_values);
+    fillBf16(router_values, seed + 1, 0.05);
+    const router = try storedRouter(arena, @intCast(e_cnt), @intCast(h), router_values);
+    const sg =try arena.allocTensor(&.{ 1, h }, .bfloat16);
     fillBf16(sg.hostSlice(u16).?, seed + 2, 0.05);
 
     const gu_w = try arena.allocTensor(&.{ e_cnt, 2 * i_moe, h }, .int8);
@@ -1779,7 +1782,7 @@ fn makeTinyMoeBlock(arena: *qs.Arena, h: i32, e_cnt: i32, i_moe: i32, sh_inter: 
     for (dn_s.hostSlice(f32).?) |*v| v.* = 0.002;
 
     return .{
-        .router = .{ .bf16 = router },
+        .router = router,
         .experts = .{ .hint8 = .{ .gu_w = gu_w, .gu_s = gu_s, .dn_w = dn_w, .dn_s = dn_s } },
         .shared_gate = try makeTinyHint8Linear(arena, sh_inter, h, seed + 10),
         .shared_up = try makeTinyHint8Linear(arena, sh_inter, h, seed + 11),
@@ -12867,7 +12870,7 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
     const sg_s = try w_arena.allocTensor(&.{ H / 256, INTER }, .float32);
     const su_w = try w_arena.allocTensor(&.{ INTER, H }, .int8);
     const su_s = try w_arena.allocTensor(&.{ H / 256, INTER }, .float32);
-    const wr = try w_arena.allocTensor(&.{ H, E }, .bfloat16);
+    const router_values = try w_arena.allocTensor(&.{ H, E }, .bfloat16);
     const wsg = try w_arena.allocTensor(&.{H}, .bfloat16);
 
     // Fast deterministic word-wise fill for large INT8 weight buffers (keeps test runtime <2s).
@@ -12913,11 +12916,13 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
     fillF32Scales(sdn_s, 0x3802_0004, 0.004);
     fillF32Scales(sg_s, 0x3802_0005, 0.004);
     fillF32Scales(su_s, 0x3802_0006, 0.004);
-    fillBf16Tensor(wr, 0x3803_0001, 0.15);
+    fillBf16Tensor(router_values, 0x3803_0001, 0.15);
     fillBf16Tensor(wsg, 0x3803_0002, 0.15);
+    const router = try storedRouter(&w_arena, E, H, router_values.hostSlice(u16).?);
+    const wr = router.bf16;
 
     const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-        .router = .{ .bf16 = wr },
+        .router = router,
         .experts = .{ .hint8 = .{
             .gu_w = gu_w,
             .gu_s = gu_s,

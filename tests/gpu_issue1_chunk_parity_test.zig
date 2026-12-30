@@ -33,6 +33,7 @@ const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const storedRouter = @import("support/stored_router.zig").storedRouter;
 
 fn fillBf16(dst: []u16, seed: u64, scale: f32) void {
     // Fast LUT-backed fill (64 precomputed values) so multi-million-element tensors init in <1ms in Debug.
@@ -2706,16 +2707,8 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
     };
 
     // Router + experts
-    // Filled column by column: the pinned SHA-256 values belong to these weights.
-    const router = try allocBf(&w_arena, 256, 2048, 0xC410, 0);
-    {
-        const columns = try allocBf(&w_arena, 2048, 256, 0xC410, if (separated_router) 0.005 else 0.04);
-        const src = columns.bf16.hostSlice(u16).?;
-        const dst = router.bf16.hostSlice(u16).?;
-        for (0..256) |e| for (0..2048) |k| {
-            dst[e * 2048 + k] = src[k * 256 + e];
-        };
-    }
+    const router_values = try allocBf(&w_arena, 2048, 256, 0xC410, if (separated_router) 0.005 else 0.04);
+    const router = try storedRouter(&w_arena, 256, 2048, router_values.bf16.hostSlice(u16).?);
     if (separated_router) {
         // Give experts 0..7 a clear positive projection along channels 0..31 so 1-ULP noise never flips top-8.
         for (0..8) |e| @memset(router.bf16.hostSlice(u16).?[e * 2048 ..][0..32], qs.f32ToBf16(0.5));
