@@ -79,6 +79,14 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
     },
     .{
+        .name = "drafter_window",
+        .kind = .integer,
+        .default_json = "0",
+        .min_int = 0,
+        .max_int = std.math.maxInt(u32),
+        .help = "Cap on the drafter's KV/attention window in tokens (0 uses the drafter's configured window; larger values cap at that window).",
+    },
+    .{
         .name = "prompt_reuse",
         .kind = .boolean,
         .default_json = "true",
@@ -344,6 +352,9 @@ pub const EngineOptions = struct {
     /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
     /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
     draft_model: ?[]u8 = null,
+    /// Optional cap on the drafter's KV/attention window in tokens (`0` or `null` uses the
+    /// drafter's configured window; larger values cap at that window via `resolveDrafterWindow`).
+    drafter_window: ?u32 = null,
     /// Keep the last conversation for its next turn (#80). False also gives its memory back.
     prompt_reuse: bool = true,
     /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
@@ -372,6 +383,7 @@ pub const ParseError = error{
     InvalidPleModeValue,
     InvalidPleCacheMbValue,
     InvalidDraftModelValue,
+    InvalidDrafterWindowValue,
     InvalidPromptLogitsDumpValue,
     InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
@@ -437,6 +449,15 @@ pub fn selectAutoPrefillChunk(
     return chosen;
 }
 
+/// Resolves the effective drafter KV/attention window from an optional user cap
+/// (`serve.engine_options.drafter_window`). `null` (omitted or `0`) keeps `config_window`
+/// unchanged; any non-zero value caps it at `@min(requested, config_window)`.
+pub fn resolveDrafterWindow(requested: ?u32, config_window: u32) u32 {
+    const req = requested orelse return config_window;
+    if (req == 0) return config_window;
+    return @min(req, config_window);
+}
+
 /// Prompt rows from `pos` to the end of its chunk. Chunks end at multiples of `chunk`, also for a prompt that
 /// is not read from its start, so that it has the steps of one that is.
 pub fn rowsInChunk(pos: u32, chunk: u32) u32 {
@@ -499,6 +520,7 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "ple_mode")) return error.InvalidPleModeValue;
             if (std.mem.eql(u8, bad_key, "ple_cache_mb")) return error.InvalidPleCacheMbValue;
             if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
+            if (std.mem.eql(u8, bad_key, "drafter_window")) return error.InvalidDrafterWindowValue;
             if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
             if (std.mem.eql(u8, bad_key, "prompt_reuse")) return error.InvalidPromptReuseValue;
             if (std.mem.eql(u8, bad_key, "copy_trace")) return error.InvalidCopyTraceValue;
@@ -545,6 +567,9 @@ pub fn parseOptionsJsonWithDiag(
             if (dm_trim.len > 0) {
                 opts.draft_model = try allocator.dupe(u8, dm_trim);
             }
+        } else if (std.mem.eql(u8, k, "drafter_window")) {
+            const win = std.math.cast(u32, v.integer) orelse return error.InvalidDrafterWindowValue;
+            opts.drafter_window = if (win == 0) null else win;
         } else if (std.mem.eql(u8, k, "prompt_reuse")) {
             opts.prompt_reuse = v.bool;
         } else if (std.mem.eql(u8, k, "prompt_logits_dump")) {
@@ -978,4 +1003,29 @@ test "route: selectAutoPrefillChunk climbs candidates within memory reserve and 
     // Small context (4096) clamps candidate; largest_served_chunk (3000) stops before unserved 4096 (keeping 2048).
     try testing.expectEqual(@as(u32, 4096), try selectAutoPrefillChunk(&ladder, 512, 4096, 16384, 96 << 30, model, FakeModel.loadBytes));
     try testing.expectEqual(@as(u32, 2048), try selectAutoPrefillChunk(&ladder, 512, 131072, 3000, 96 << 30, model, FakeModel.loadBytes));
+}
+
+test "route: drafter_window parses, defaults to 0 (null), caps at config_window, and refuses invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(@as(?u32, null), def.drafter_window);
+
+    const zero = try parseOptionsJson(testing.allocator, "{\"drafter_window\":0}");
+    try testing.expectEqual(@as(?u32, null), zero.drafter_window);
+
+    const capped = try parseOptionsJson(testing.allocator, "{\"drafter_window\":512}");
+    try testing.expectEqual(@as(?u32, 512), capped.drafter_window);
+
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(null, 2048));
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(0, 2048));
+    try testing.expectEqual(@as(u32, 512), resolveDrafterWindow(512, 2048));
+    try testing.expectEqual(@as(u32, 2048), resolveDrafterWindow(4096, 2048));
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":-1}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":\"512\"}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
+    try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":4294967296}", &diag));
+    try testing.expectEqualStrings("drafter_window", diag.key());
 }

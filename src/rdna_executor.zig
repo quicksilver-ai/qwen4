@@ -1628,6 +1628,36 @@ pub const RdnaExecutor = struct {
         draft_model_path: ?[]const u8,
         suppress_mask: ?[]const bool,
     ) RdnaExecutorError!RdnaExecutor {
+        return initWithDrafterWindow(
+            allocator,
+            model_dir,
+            cfg,
+            ple_ngram,
+            active_route,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            memory_budget_bytes,
+            draft_model_path,
+            null,
+            suppress_mask,
+        );
+    }
+
+    pub fn initWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_ngram: ?ple_hash.NgramHash,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: u32,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        suppress_mask: ?[]const bool,
+    ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
         _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
@@ -1858,7 +1888,7 @@ pub const RdnaExecutor = struct {
         var dflash2_state: ?rdna_dflash2.RdnaDFlash2State = null;
         errdefer if (dflash2_state) |*df| df.deinit();
         if (df_path_opt) |df_path| {
-            dflash2_state = try rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx);
+            dflash2_state = try rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx, drafter_window);
         }
 
         // Every arena exists now. The model must not hold other memory than `load_bytes` promised.
@@ -2740,9 +2770,9 @@ pub const RdnaExecutor = struct {
         sl.active = true;
         sl.ple_prev_tokens = sl.ple_verify_prev[k];
         sl.verify_len = 0;
-        if (self.dflash2 != null) {
+        if (self.dflash2) |df| {
             sl.df_ring_end = sl.pos;
-            const min_begin = sl.df_ring_end -| rdna_dflash2.DF_WINDOW;
+            const min_begin = sl.df_ring_end -| df.config.sliding_window;
             if (sl.df_ring_begin < min_begin) sl.df_ring_begin = min_begin;
         }
         self.last_receipt = .{
@@ -2795,10 +2825,11 @@ pub const RdnaExecutor = struct {
         self.slots[slot].pos = pos_offset + c;
         self.slots[slot].active = true;
         if (!is_verify and self.dflash2 != null and self.slots[slot].df_tap_enabled) {
+            const df = self.dflash2.?;
             const sl_df = &self.slots[slot];
             if (sl_df.df_ring_end < pos_offset) sl_df.df_ring_begin = pos_offset;
             sl_df.df_ring_end = pos_offset + c;
-            const min_begin = sl_df.df_ring_end -| rdna_dflash2.DF_WINDOW;
+            const min_begin = sl_df.df_ring_end -| df.config.sliding_window;
             if (sl_df.df_ring_begin < min_begin) sl_df.df_ring_begin = min_begin;
         }
         if (tokens.len >= 2) {

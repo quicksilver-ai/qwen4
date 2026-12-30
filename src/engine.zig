@@ -83,6 +83,8 @@ pub const Engine = struct {
     /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
     /// resolving it here too would join a relative `model_dir` twice.
     draft_model: ?[]u8 = null,
+    /// Optional cap on the drafter's KV/attention window (`null` = drafter's configured window).
+    drafter_window: ?u32 = null,
     prefill_router_requested: ?route.PrefillRouter = null,
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     prompt_reuse: bool = true,
@@ -189,6 +191,7 @@ pub const Engine = struct {
             .prefill_chunk_requested = opts.prefill_chunk,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
+            .drafter_window = opts.drafter_window,
             .prefill_router_requested = opts.prefill_router,
             .prefill_router = opts.effectivePrefillRouter(),
             .prompt_reuse = opts.prompt_reuse,
