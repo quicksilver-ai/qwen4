@@ -116,6 +116,40 @@ pub fn trunkLinearNeedsUnpack(rows: u32) bool {
     return rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
 }
 
+/// Single-owner decision for `.hint_v2` `encodeLinear`: whether `(m, n, k, out_dtype)` dispatches
+/// directly to `encodeHintGemv` (chunked when `m > max_chunk`) instead of unpacking into `trunk_i8`.
+/// F32 LM-head bypasses the `MAX_COMPILED_BM` unpack border and chunks in `<= MAX_COMPILED_F32_BM`
+/// (8)-row slices so `M = 13..64` `decode_batch` never requires a ~485 MiB trunk unpack scratch.
+pub fn hintV2UsesMainGemv(m: u32, n: u32, k: u32, out_dtype: qs.DType) bool {
+    const is_large_n_lm = n > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
+    const lm_head_check_m: u32 = if (out_dtype == .float32)
+        @min(m, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)
+    else
+        m;
+    const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n, k, out_dtype);
+    return (!trunkLinearNeedsUnpack(m) or (is_lm_head and out_dtype == .float32)) and
+        n > 0 and k > 0 and k <= turbonax_nax_int8.dispatch.MAX_GEMV_K and (k % 256) == 0 and
+        (is_lm_head or (out_dtype == .bfloat16 and !is_large_n_lm));
+}
+
+test "linear_dispatch: hintV2UsesMainGemv keeps F32 248K LM-head on chunked GEMV through M=64" {
+    const vocab: u32 = 248320;
+    const k: u32 = 2048;
+    // Trunk linear: GEMV for M=1..12 BF16, unpack for M>=13.
+    try std.testing.expect(hintV2UsesMainGemv(1, 12288, k, .bfloat16));
+    try std.testing.expect(hintV2UsesMainGemv(12, 12288, k, .bfloat16));
+    try std.testing.expect(!hintV2UsesMainGemv(13, 12288, k, .bfloat16));
+    // 248K BF16 LM-head: served at {1, 4..8}, unserved at {2, 3, 13..64}.
+    try std.testing.expect(hintV2UsesMainGemv(1, vocab, k, .bfloat16));
+    try std.testing.expect(!hintV2UsesMainGemv(2, vocab, k, .bfloat16));
+    try std.testing.expect(!hintV2UsesMainGemv(3, vocab, k, .bfloat16));
+    try std.testing.expect(hintV2UsesMainGemv(8, vocab, k, .bfloat16));
+    // 248K F32 LM-head: chunked GEMV across all M=1..64 (never falls through to trunk_i8 unpack).
+    for ([_]u32{ 1, 2, 3, 8, 12, 13, 16, 32, 64 }) |rows| {
+        try std.testing.expect(hintV2UsesMainGemv(rows, vocab, k, .float32));
+    }
+}
+
 /// Maps a packed trunk `Hint8ExpertFormat` to the single-owner `turbonax_nax_int8.HintPromptFormat`
 /// when `served_trunk_decode` is enabled in turbonax, or `null` otherwise.
 pub fn hintTrunkFormat(ef: anytype) ?turbonax_nax_int8.HintPromptFormat {
@@ -422,15 +456,12 @@ pub fn encodeLinear(
             const m_u32: u32 = @intCast(m);
             const n_u32: u32 = @intCast(n_out);
             const k_u32: u32 = @intCast(k_in);
-            const is_large_n_lm = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
             const lm_head_check_m: u32 = if (y_out.dtype == .float32)
                 @min(m_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)
             else
                 m_u32;
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
-            const use_main_gemv = !trunkLinearNeedsUnpack(m_u32) and
-                n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
-                (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
+            const use_main_gemv = hintV2UsesMainGemv(m_u32, n_u32, k_u32, y_out.dtype);
             if (use_main_gemv) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
