@@ -843,8 +843,8 @@ pub fn readDrafterConfig(allocator: Allocator, pack: *const pack_fs.ModelPack, r
 }
 
 /// Takes `pack`, also if it fails.
-fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack) DFlash2Error!ckpt.CheckpointIndex {
-    return ckpt.indexCheckpointPack(allocator, pack) catch |err| switch (err) {
+fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack, refusal_out: ?*model_weights.Refusal) DFlash2Error!ckpt.CheckpointIndex {
+    return ckpt.indexCheckpointPack(allocator, pack, refusal_out) catch |err| switch (err) {
         error.NoSafetensorsFound => error.DFlash2WeightsNotFound,
         else => |e| e,
     };
@@ -878,7 +878,7 @@ pub fn planFromDir(
         break :blk parsed;
     };
 
-    var idx = try indexDrafterPack(allocator, pack);
+    var idx = try indexDrafterPack(allocator, pack, refusal_out);
     errdefer idx.deinit();
     const plan = try planWeightsMeta(allocator, &idx, cfg, active_route, quantize_to_q4, refusal_out);
     return .{ .index = idx, .plan = plan };
