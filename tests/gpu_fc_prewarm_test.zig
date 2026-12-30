@@ -31,6 +31,61 @@ fn runtimeCompileCount(dev: qs.Device) u64 {
     return if (@hasDecl(qs.Device, "runtimeCompileCount")) dev.runtimeCompileCount() else 0;
 }
 
+/// The prewarm trusts the sizes that the open has checked, so a test must give it a model that the open accepts.
+fn servedConfig() config.Config {
+    const cfg: config.Config = .{
+        .hidden_size = 2048,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+    };
+    std.debug.assert(qwen4.served_model.firstUnserved(&cfg) == null);
+    return cfg;
+}
+
+/// What an oQ4e pack with a full attention layer needs besides the kernels for its matrices.
+fn warmOq4eFullAttn(dev: qs.Device, cache: *qs.PipelineCache) !void {
+    const unified = turbonax_qsa.qsa_unified;
+    _ = try turbonax_qsa.prewarmDecodePartsFc(dev, cache, .{ .ratio = 4, .kb = 512, .bl_s2 = 1, .q_s1 = 256, .q_s3 = 1, .k_s2 = 256, .k_s3 = 1, .v_s2 = 256, .v_s3 = 1 });
+    if (dev.info.supportsNax()) _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(dev, cache, .{});
+    _ = try turbonax_qsa.prewarmPrepIdxQFc(dev, cache, 64, true, 640, 1, 1);
+    for ([_]turbonax_qsa.SelectPackedPolicy{ .f16_t512_k512_d8, .f32_t512_k512_d11, .f16_t128_k512_d8, .f16_t512_k512_d11 }) |policy| {
+        _ = try turbonax_qsa.prewarmSelectPackedFc(dev, cache, policy, 4);
+    }
+    _ = try turbonax_qsa.prewarmPoolKPrepWithTail(dev, cache, 4, 64);
+    _ = try turbonax_qsa.prewarmPoolKPrepWithTailDyn(dev, cache, 4, 64);
+    for ([_]u32{ 64, 65 }) |ns| {
+        _ = try turbonax_qsa.prewarmDecodeMergeGate(dev, cache, .bf16, unified.OUT_DIM, .pre_sigmoid_bf16, ns);
+    }
+    for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
+        _ = try turbonax_qsa.prewarmAttnGateEpilogue(dev, cache, ge.epi, unified.OUT_DIM, ge.gate_mode, ge.rpt);
+    }
+    for ([_]turbonax_qsa.DenseSdpaUnifiedPlan{ .plan1, .plan2 }) |plan| {
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(dev, cache, plan, false, false);
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(dev, cache, plan, .bf16, unified.OUT_DIM, .pre_sigmoid_bf16);
+    }
+}
+
+/// `warmed` must hold the pipelines of one full attention layer with Q8-G64 matrices, no other and none less:
+/// `o_proj` of `[n_out, k]`, and q, k, v and index projections of `n_group` rows.
+fn expectQ8FullAttnWarmed(dev: qs.Device, warmed: *qs.PipelineCache, k: u32, n_out: u32, n_group: [4]u32) !void {
+    var expected = qs.PipelineCache.init(std.testing.allocator);
+    defer expected.deinit();
+    const n_warmed = warmed.count();
+    for ([_]*qs.PipelineCache{ &expected, warmed }) |cache| {
+        for (turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |rows| {
+            _ = try turbonax_nax_bf16.prewarmQ8G64Fc(dev, cache, rows, n_out, k);
+        }
+        _ = try turbonax_nax_bf16.prewarmGroup4Q8G64M1Fc(dev, cache, k, n_group[0], n_group[1], n_group[2], n_group[3]);
+        try warmOq4eFullAttn(dev, cache);
+    }
+    try std.testing.expectEqual(n_warmed, warmed.count());
+    try std.testing.expectEqual(expected.count(), n_warmed);
+}
+
 test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with rt_jit == 0" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
@@ -113,18 +168,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         }
     }.make;
 
-    var cfg: config.Config = .{};
-    cfg.hidden_size = 2048;
-    cfg.num_attention_heads = 16;
-    cfg.num_key_value_heads = 2;
-    cfg.head_dim = 256;
-    cfg.hc_count = 4;
-    cfg.qsa.compress_ratio = 4;
-    cfg.num_experts = 256;
-    cfg.num_experts_per_tok = 8;
-    cfg.moe_intermediate_size = 512;
-    cfg.shared_expert_intermediate_size = 512;
-    cfg.rms_norm_eps = 1e-6;
+    const cfg = servedConfig();
     const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);
     const floor_s_bits: u32 = @bitCast(@as(f32, 1e-20));
     const moe_spec: turbonax_nax_int8.MoeUnifiedPrewarmSpec = .{
@@ -702,18 +746,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try pcache.getOrCompileBundle(ctx.dev, turbonax_nax_bf16.moe_decode.bundle_gu_q8g128_g_bf16_m4);
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
-        _ = try turbonax_qsa.prewarmPoolKPrepWithTail(ctx.dev, &pcache, 4, @min(@as(u32, 128), oq_cfg.rotaryDims()));
-        _ = try turbonax_qsa.prewarmPoolKPrepWithTailDyn(ctx.dev, &pcache, 4, @min(@as(u32, 128), oq_cfg.rotaryDims()));
-        for ([_]u32{ 64, 65 }) |ns| {
-            _ = try turbonax_qsa.prewarmDecodeMergeGate(ctx.dev, &pcache, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, ns);
-        }
-        for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
-            _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &pcache, ge.epi, turbonax_qsa.qsa_unified.OUT_DIM, ge.gate_mode, ge.rpt);
-        }
-        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, false, false);
-        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan2, false, false);
-        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &pcache, .plan1, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16);
-        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &pcache, .plan2, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16);
+        try warmOq4eFullAttn(ctx.dev, &pcache);
         var m_hc: u32 = 1;
         while (m_hc <= 8) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
@@ -723,7 +756,6 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .q8g64, wi, m_hc);
             }
         }
-        _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         for (turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |m_rep| {
             _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &pcache, m_rep, 2048, 4096);
             _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &pcache, m_rep, 8192, 2048);
@@ -833,13 +865,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             .down = sdn_lin,
             .up = sdn_lin,
         };
-        var cfg: config.Config = .{};
-        cfg.hidden_size = 2048;
-        cfg.hc_count = 4;
-        cfg.num_experts = 256;
-        cfg.num_experts_per_tok = 8;
-        cfg.moe_intermediate_size = 512;
-        cfg.rms_norm_eps = 1e-6;
+        const cfg = servedConfig();
 
         var layers = [_]model_weights.LayerTensors{.{
             .hc_attn = h8Hc,
@@ -997,9 +1023,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             .down = bf_lin,
             .up = bf_lin,
         };
-        var cfg: config.Config = .{};
-        cfg.hidden_size = 2048;
-        cfg.rms_norm_eps = 1e-6;
+        const cfg = servedConfig();
 
         var layers = [_]model_weights.LayerTensors{.{
             .hc_attn = oqHc,
@@ -1182,19 +1206,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             .up_jhs_q = hc_uq,
             .up_jhs_s = hc_us,
         };
-        var cfg: config.Config = .{};
-        cfg.hidden_size = 2048;
-        cfg.hc_count = 4;
-        cfg.num_attention_heads = 16;
-        cfg.num_key_value_heads = 2;
-        cfg.head_dim = 256;
-        cfg.qsa.compress_ratio = 4;
-        cfg.num_experts = 256;
-        cfg.num_experts_per_tok = 8;
-        cfg.moe_intermediate_size = 512;
-        cfg.shared_expert_intermediate_size = 512;
-        cfg.rms_norm_eps = 1e-6;
-        cfg.gdn_state_f32 = false;
+        const cfg = servedConfig();
 
         var layers = [_]model_weights.LayerTensors{
             .{
@@ -1426,9 +1438,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
 
         const bf_lin: model_weights.LinearTensor = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
         const oqHc: model_weights.HcTensorBlock = .{ .hc_norm = dummyTensor(&.{2048}, .bfloat16), .down = bf_lin, .up = bf_lin };
-        var cfg: config.Config = .{};
-        cfg.hidden_size = 2048;
-        cfg.rms_norm_eps = 1e-6;
+        const cfg = servedConfig();
         var layers = [_]model_weights.LayerTensors{.{
             .hc_attn = oqHc,
             .hc_mlp = oqHc,
@@ -1482,9 +1492,9 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             enc.end();
         }
         const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        // single Q8G64_KERNEL_ROWS + Group4 M=1 + QsaPoolKPrepWithTail + QsaPoolKPrepWithTailDyn
-        try testing.expectEqual(turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len + 3, n_warmed);
         const count_after_warm = fc_cache.count();
+        try testing.expectEqual(count_after_warm, n_warmed);
+        try expectQ8FullAttnWarmed(ctx.dev, &fc_cache, k_q8, n0, .{ n0, n1, n2, n3 });
 
         {
             var g4_rt = g4_fc;
@@ -3199,9 +3209,7 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
     const bf_lin: model_weights.LinearTensor = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
     const oq_hc: model_weights.HcTensorBlock = .{ .hc_norm = dummyTensor(&.{2048}, .bfloat16), .down = bf_lin, .up = bf_lin };
 
-    var cfg: config.Config = .{};
-    cfg.hidden_size = 2048;
-    cfg.rms_norm_eps = 1e-6;
+    const cfg = servedConfig();
     var layers = [_]model_weights.LayerTensors{.{
         .hc_attn = oq_hc,
         .hc_mlp = oq_hc,
@@ -3261,8 +3269,9 @@ test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,
     const rt_warm0 = runtimeCompileCount(ctx.dev);
     const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
     const rt_warm1 = runtimeCompileCount(ctx.dev);
-    try testing.expectEqual(turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len + 3, n_warmed);
     if (served_aot.enabled) try testing.expectEqual(rt_warm0, rt_warm1);
+    try testing.expectEqual(fc_cache.count(), n_warmed);
+    try expectQ8FullAttnWarmed(ctx.dev, &fc_cache, k_q8, n_q8, .{ n_q8, n_q8, n_q8, n_q8 });
 
     // 3. Served `fc_dispatch.encodeQ8G64` across M=1,2,4,5,6,7,8 (and padded/2-pass 3,9,10,12,16)
     //    must hit 0 late FC specializations, 0 new cache entries, rt_jit == 0, and 0-ULP parity
