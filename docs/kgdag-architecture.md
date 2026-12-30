@@ -118,7 +118,7 @@ flowchart TD
         GDN_BLK["encodeBlockGdn (30 Layers)\nin_proj_qkvzab ->\nDecode/Verify: GdnStepSplit4Core + GdnNormGateUnifiedCore\n  (or oQ4e 1-disp GdnOq4eDecodeStepCore)\nPrefill: GdnWyPrepV6Core -> GdnWyStateOutV6Dv8Core -> NormGate\n-> out_proj"]
         ATTN_BLK["encodeBlockFullAttn (10 Layers)\nqkvi / Group4 Q8 proj -> Prep + Direct KV Write ->\nDense (kv_pos <= 2051): AttnDenseSdpaUnifiedChains + Combine\nSparse (kv_pos >= 2052): PoolKPrepWithTail -> Score/Select\n  -> QsaDecodeParts -> QsaDecodeMergeGate\n-> o_proj"]
         HC_POST["encodeBlockPostAttnHcRead (Pre-MoE)\nHcL1UnifiedCore (fuses Mixer HC Write)\n-> HcL2UnifiedCore [-> encodeHint8Rot on HINT8/4L]"]
-        MOE_BLK["encodeBlockMoe (40 Layers)\nRouter (RowExactBf16Gemv / RotRouterGate)\nMoeServingPolicy: HINT4L M=1..16 & HINT8 M=1..4 Form 2 (S1->MidFwht256->S2)\nHINT8 M=5..16: served Hint8MoeDecodeS1/S2 | oQ4e M=1..16 Form 1"]
+        MOE_BLK["encodeBlockMoe (40 Layers)\nRouter (RowExactBf16Gemv / MoeRotRouterGateEk)\nMoeServingPolicy: HINT4L M=1..16 & HINT8 M=1..4 Form 2 (S1->MidFwht256->S2)\nHINT8 M=5..16: served Hint8MoeDecodeS1/S2 | oQ4e M=1..16 Form 1"]
         DEFER["Defer Post-MoE HC Write\nh_nxt = h_cur + br_out * inj_cur\n(fused into next layer HC L1 or final_mixer)"]
 
         PLE -- "Yes (li == 1)" --> PLE_BLK --> HC_PRE
