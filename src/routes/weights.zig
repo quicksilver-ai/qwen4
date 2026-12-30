@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed weight, scale, bias, router, and PLE table layout validators for
+//! Fail-closed weight, scale, bias, and PLE table layout validators for
 //! both `routes/hint8` and `routes/oq4e`.
 //!
-//! Enforces three non-negotiable invariants before any GPU kernel dispatch:
-//! 1. Native layout awareness: detects row-major NT (`[N, K]`, strides `[K, 1]`) and
-//!    column-major transposed views (`[K, N]`, strides `[1, K]`) directly — NEVER
-//!    copies weights on the hot path.
-//! 2. Complete shape equality on packed weights, scales, and biases (catching any
-//!    mismatched pack before GPU execution instead of reading out-of-bounds).
-//! 3. Strict F32 router logits/outputs (never truncating router logits to BF16).
+//! Requires complete shape equality on packed weights, scales, and biases, so a
+//! mismatched pack is refused before GPU execution instead of read out-of-bounds.
 
 const std = @import("std");
-
-pub const MatrixLayout = enum(u8) {
-    /// Row-major `[rows, cols]` with strides `[cols, 1]`.
-    row_major,
-    /// Column-major `[rows, cols]` view with strides `[1, rows]` (e.g. `W^T` of `[cols, rows]`).
-    col_major_transposed,
-};
 
 pub const DTypeTag = enum(u8) {
     f32,
@@ -27,14 +15,6 @@ pub const DTypeTag = enum(u8) {
     u8,
     u32,
     u64,
-};
-
-pub const MatrixViewDesc = struct {
-    rows: u64,
-    cols: u64,
-    stride_row: u64,
-    stride_col: u64,
-    dtype: DTypeTag,
 };
 
 pub const AffineQuantMode = enum(u8) {
@@ -70,7 +50,6 @@ pub const AffineQuantSpec = struct {
 };
 
 pub const ValidationError = error{
-    NonContiguousLayout,
     InvalidDimensions,
     InvalidGroupSize,
     InvalidBlockSize,
@@ -81,19 +60,9 @@ pub const ValidationError = error{
     ScaleDtypeMismatch,
     BiasShapeMismatch,
     BiasDtypeMismatch,
-    RouterLogitsMustBeF32,
     PleTableExceedsPageIndexLimit,
     PleTablePageAlignment,
 };
-
-/// Classifies a 2D matrix view as native row-major or native column-major transpose
-/// without copying. Refuses arbitrary strided views fail-closed.
-pub fn classifyMatrixLayout(v: MatrixViewDesc) ValidationError!MatrixLayout {
-    if (v.rows == 0 or v.cols == 0) return error.InvalidDimensions;
-    if (v.stride_col == 1 and v.stride_row == v.cols) return .row_major;
-    if (v.stride_row == 1 and v.stride_col == v.rows) return .col_major_transposed;
-    return error.NonContiguousLayout;
-}
 
 fn validateAffineSpec(spec: AffineQuantSpec) ValidationError!void {
     if (!AffineQuantSpec.isValidBits(spec.bits)) return error.InvalidQuantBits;
@@ -305,27 +274,6 @@ pub fn validateHint4lMoe(
         return error.ScaleShapeMismatch;
     }
     if (ws_dtype != .f32 and ws_dtype != .bf16 and ws_dtype != .f16) return error.ScaleDtypeMismatch;
-}
-
-/// Enforces strict F32 router logits/outputs and validates router weight layout without copying.
-/// Accepts either `[E, K]` row-major NT or `[K, E]` column-major transposed view.
-pub fn validateRouterF32(
-    num_experts: u64,
-    k_dim: u64,
-    w_router: MatrixViewDesc,
-    logits_dtype: DTypeTag,
-) ValidationError!MatrixLayout {
-    if (logits_dtype != .f32) return error.RouterLogitsMustBeF32;
-    const layout = try classifyMatrixLayout(w_router);
-    switch (layout) {
-        .row_major => {
-            if (w_router.rows != num_experts or w_router.cols != k_dim) return error.InvalidDimensions;
-        },
-        .col_major_transposed => {
-            if (w_router.rows != k_dim or w_router.cols != num_experts) return error.InvalidDimensions;
-        },
-    }
-    return layout;
 }
 
 /// Single-owner geometry and index limit for wrapped `uint64 [pages, 512]` PLE n-gram tables
