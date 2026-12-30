@@ -46,7 +46,7 @@ The first two commands install `qpk`, the package manager of Quicksilver. The [q
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Four packs work: HINT4L, HINT8, [HINT8-E4-P4](#the-hint8-e4-p4-pack) and the [oQ4e pack](#the-oq4e-pack). HINT4L and HINT8 need the n-gram table below, a separate download. HINT8-E4-P4 needs its own n-gram table. The oQ4e pack holds its own table. HINT8-E4-P4 and oQ4e need newer commits of this package than version 0.1.0 has.
+A pack is a folder with the model weights, the tokenizer and the chat template. Four packs work: HINT4L, HINT8, [HINT8-E4-P4](#the-hint8-e4-p4-pack) and the [oQ4e pack](#the-oq4e-pack). HINT4L and HINT8 need the n-gram table below, a separate download. HINT8-E4-P4 needs its own n-gram table. The oQ4e pack holds its own table. HINT8-E4-P4 needs a newer commit of this package than version 0.1.0 has. The oQ4e pack needs newer commits of this package and of `qsrv`.
 
 | Download | Hugging Face repository | Revision | Size | `--variant` |
 | --- | --- | --- | --- | --- |
@@ -154,7 +154,7 @@ For end-to-end model runner KGDAG execution order diagrams, single-base recipe &
 - **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
 - **Build-Time AOT `.metallib` (`rt_jit == 0`, Metal):** Every served Metal KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna_gguf`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
-  - **`routes/hint8` (INT8 NAX + HINT4L-G16 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
+  - **`routes/hint8` (INT8 NAX + HINT4L-G16 or HINT4v2 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (peak memory: see [Memory and speed](#memory-and-speed); zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
   - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, F16 scales or biases are refused, except in a Q4-G64 embedding. INT8 only in sparse attention (prompt steps once the context passes 2,051 tokens, and the block scores of plain decode past 262,144), zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
   - `src/route.zig` enforces fail-closed route-pack matching: pinning `--variant hint8` on an `oQ4e` pack (or `--variant oq4e` on a `HINT8`/`HINT4L` pack) refuses cleanly at `open()` before allocating GPU memory.
 
