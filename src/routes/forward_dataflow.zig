@@ -59,6 +59,7 @@ pub const DataflowError = qs.Error ||
     turbonax_qsa.prep.DispatchError ||
     turbonax_qsa.oq4e_attn_decode.DispatchError ||
     turbonax_gdn.DispatchError ||
+    RotRouterGateRouteError ||
     turbonax_hc.common.DispatchError ||
     turbonax_quant.DispatchError ||
     turbonax_nax_bf16.row_exact_qmv.DispatchError ||
@@ -5279,12 +5280,15 @@ pub fn encodeMoeM1Cursor(
 }
 
 /// The router matrix that `rows` rows read: `router_ek` as the checkpoint stores it, or the transposed `router`.
-/// `prefill_router=int8` loads the transposed matrix alone.
-pub const RotRouterGateRoute = enum { stored, transposed };
-
-pub fn rotRouterGateRoute(moe: *const model_weights.MoeTensorBlock, rows: u32) RotRouterGateRoute {
-    return if (rows == 1 and moe.router_ek != null) .stored else .transposed;
+/// `prefill_router=int8` loads the transposed matrix alone. turbonax decides.
+pub fn rotRouterGateRoute(moe: *const model_weights.MoeTensorBlock, rows: u32) RotRouterGateRouteError!turbonax_nax_int8.moe_route_gate.RotRouterGateRoute {
+    return turbonax_nax_int8.moe_route_gate.selectRotRouterGate(.{
+        .stored = moe.router_ek != null,
+        .transposed = moe.router == .bf16,
+    }, rows);
 }
+
+pub const RotRouterGateRouteError = error{ InvalidShape, UnservedRouterLayout };
 
 /// `spec.w_r` is the transposed router; both routes write the same bits.
 fn encodeRotRouterGate(
@@ -5294,7 +5298,7 @@ fn encodeRotRouterGate(
     moe: *const model_weights.MoeTensorBlock,
     spec: turbonax_nax_int8.moe_route_gate.RotRouterGateSpec,
 ) DataflowError!void {
-    switch (rotRouterGateRoute(moe, @intCast(spec.x_in.shape[0]))) {
+    switch (try rotRouterGateRoute(moe,@intCast(spec.x_in.shape[0]))) {
         .stored => {
             var stored = spec;
             stored.w_r = moe.router_ek.?;
@@ -13386,10 +13390,12 @@ test "forward_dataflow (#349): one row reads the router as stored, more rows and
     const testing = std.testing;
     var moe: model_weights.MoeTensorBlock = undefined;
     moe.router_ek = try qs.Tensor.initContiguous(null, 0, null, &.{ 256, 2048 }, .bfloat16);
-    try testing.expectEqual(.stored, rotRouterGateRoute(&moe, 1));
-    for (2..17) |rows| try testing.expectEqual(.transposed, rotRouterGateRoute(&moe, @intCast(rows)));
+    moe.router = .{ .bf16 = try qs.Tensor.initContiguous(null, 0, null, &.{ 2048, 256 }, .bfloat16) };
+    try testing.expectEqual(.stored, try rotRouterGateRoute(&moe, 1));
+    for (2..17) |rows| try testing.expectEqual(.transposed, try rotRouterGateRoute(&moe, @intCast(rows)));
+    try testing.expectError(error.InvalidShape, rotRouterGateRoute(&moe, 17));
     moe.router_ek = null;
-    for (1..17) |rows| try testing.expectEqual(.transposed, rotRouterGateRoute(&moe, @intCast(rows)));
+    for (1..17) |rows| try testing.expectEqual(.transposed, try rotRouterGateRoute(&moe, @intCast(rows)));
 }
 
 test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scratch" {
