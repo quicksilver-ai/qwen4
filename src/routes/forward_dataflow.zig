@@ -8985,6 +8985,23 @@ fn encodeBlockGdn(
                             .b_out = b_out,
                         });
                     },
+                    .rot_first_m1 => {
+                        const qkvz = g.in_proj_qkvz.?.hint_v2;
+                        const x_rot = lin_sc_h.rot_bf16.?;
+                        _ = try fc_dispatch.encodeGdnInRotFirst(dev, pcache, enc, .{
+                            .format = linear_dispatch.hintTrunkFormat(qkvz.format) orelse return error.UnsupportedLinearLayout,
+                            .x = mixed,
+                            .w_q = qkvz.w_q,
+                            .w_ms = qkvz.w_m,
+                            .w_s = qkvz.w_s,
+                            .w_ab = g.in_proj_ab_t.?.raw,
+                            .x_rot = x_rot,
+                            .qkvz_out = gdn_qkvz.?,
+                            .a_out = a_out,
+                            .b_out = b_out,
+                        });
+                        attn_cache.x_rot_bf16 = x_rot;
+                    },
                     .rot_and_ab_gemv => {
                         const x_rot = lin_sc_h.rot_bf16.?;
                         _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache.raw, enc, .{
@@ -13010,7 +13027,8 @@ test "forward_dataflow (#349): one row of an INT8 GDN matrix rotates inside the 
         if (format == .hint3v2_s16d16) {
             try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
         } else {
-            try testing.expectEqual(.rot_and_ab_gemv, try gdnInRoute(&g, 1));
+            try testing.expectEqual(.rot_first_m1, try gdnInRoute(&g, 1));
+            for (2..18) |rows| try testing.expectEqual(.rot_and_ab_gemv, try gdnInRoute(&g, @intCast(rows)));
         }
     }
     g.in_proj_qkvz = .{ .bf16 = lin.t(&.{ 12288, 2048 }, .bfloat16) };
