@@ -28,8 +28,8 @@
         },
         // turbonax branch feat/stock-rounding on batch 37 (cdd1a340): the rounding of the stock model.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/8d5d0a7467df3ab1bfe8275749b018074ecf0d77.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxOqYcgIN1kcbKO74C8fgV95D-F0Scnjx0sHhzdP9",
+            .url = "https://github.com/davidtai/turbonax/archive/e3ac1dd6fa09be8c507e8ae85dfbeae5d550998d.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxLSacgKuSDbnFsiY3gH2Glbn-LL02DYjcA7rzNDO",
         },
     },
 }

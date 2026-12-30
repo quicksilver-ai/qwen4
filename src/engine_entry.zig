@@ -4534,6 +4534,10 @@ test "engine_entry: #33 submit validates context bounds, Caps.penalties, samplin
     try testing.expectEqual(Verdict.Code.unsupported, v_fp.code);
     const v_pp = rt.submit(5, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .presence_penalty = 0.2 } }, sink);
     try testing.expectEqual(Verdict.Code.unsupported, v_pp.code);
+    // The same for logit_bias: no request can bring back a token that the suppression mask blocks (#334).
+    const bias = [_]engine_abi.Bias{.{ .token = 5, .bias = 100.0 }};
+    const v_lb = rt.submit(13, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .temperature = 0.0, .logit_bias = Span(engine_abi.Bias).of(&bias) } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_lb.code);
 
     // 4. Invalid sampling parameters refused via sampling.validate().
     const v_neg_t = rt.submit(6, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .temperature = -0.5 } }, sink);

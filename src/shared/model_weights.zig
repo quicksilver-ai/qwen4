@@ -3394,6 +3394,8 @@ const LinearUse = enum {
     router,
     /// Fused into the router when bf16, else `encodeLinear`; HINT8 kernels need bf16.
     shared_gate,
+    /// Hyper-connection `block_inject_weight`: HINT kernels read transposed BF16 only (`inject_t`).
+    hc_inject,
 };
 
 /// A size that a tensor must have. The kernels take sizes from here and read the tensor without a
@@ -3467,7 +3469,7 @@ fn linearSites(comptime Block: type) []const LinearSite {
         HcTensorBlock => &.{
             .{ .field = "down", .suffix = ".input_mix_weight_down", .rows = .lowrank, .cols = .streams },
             .{ .field = "up", .suffix = ".input_mix_weight_up", .rows = .streams, .cols = .lowrank },
-            .{ .field = "inject", .suffix = ".block_inject_weight", .rows = .hc, .cols = .streams },
+            .{ .field = "inject", .suffix = ".block_inject_weight", .rows = .hc, .cols = .streams, .use = .hc_inject },
         },
         GdnTensorBlock => &.{
             .{ .field = "in_proj_qkv", .suffix = ".linear_attn.in_proj_qkv", .rows = .gdn_qkv, .cols = .hidden },
@@ -3727,6 +3729,8 @@ const ServeCheck = struct {
             },
             .shared_gate => if (lt == .hint8 or (lt != .bf16 and self.active_route != .oq4e))
                 return refuse(self.refusal, base, site.suffix, lt, "no gate kernel on route {s}", .{@tagName(self.active_route)}),
+            .hc_inject => if (self.active_route == .hint8 and lt != .bf16)
+                return refuse(self.refusal, base, site.suffix, lt, "the hyper-connection inject kernels on route {s} read bf16 only", .{@tagName(self.active_route)}),
             .dense, .per_stream => {},
         }
         if (!self.affine_served and (lt == .affine or lt == .q4_g64)) {

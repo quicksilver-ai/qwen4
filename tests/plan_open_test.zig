@@ -4839,3 +4839,101 @@ test "vtable (#327-polish): ple_ngram_table.sha256, PLE verdict .unsupported, an
         try testing.expect(std.mem.indexOf(u8, lp_pre.mlp_or_moe_graph, "hint4v2_s16d16") != null);
     }
 }
+
+test "planOpen (hunt-1231fb F1): non-BF16 block_inject_weight on route hint8 is refused by name at open" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var hctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&hctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    const hint6_trunk_section =
+        "\"hint4l_quant\":{\"trunk_format\":\"hint6v2-g16-m8\",\"expert_format\":\"hint4v2-g16-m8\",\"block_size\":256,\"hadamard\":256}," ++
+        "\"hint4_v2\":{\"table\":\"" ++ qwen4.config.HINT4V2_S16D16_TABLE ++ "\"}," ++
+        "\"hint_v2\":{\"trunk\":{\"bits\":6,\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-RM-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs\"}}";
+
+    const Case = struct {
+        label: []const u8,
+        quant_section: []const u8,
+        packed_trunk_bits: ?u64,
+    };
+    for ([_]Case{
+        .{ .label = "hint6v2 U8 inject", .quant_section = hint6_trunk_section, .packed_trunk_bits = 6 },
+        .{ .label = "hint8 I8 inject", .quant_section = hint_layout.HINT4V2_S16D16_SECTION, .packed_trunk_bits = null },
+    }) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const base = try hint_layout.model(a, .{
+            .experts = 256,
+            .kind = .hint4v2_s16d16,
+            .quant_section = c.quant_section,
+            .norms = .folded,
+        });
+        var entries: hint_layout.List = .{ .a = a };
+        for (base.entries) |e| {
+            const is_target_inject = std.mem.endsWith(u8, e.name, "layers.0.attn_hyper_connection.block_inject_weight.weight");
+            if (is_target_inject) {
+                const stem = e.name[0 .. e.name.len - ".weight".len];
+                if (c.packed_trunk_bits) |bits| {
+                    try entries.add("{s}.weight", .{stem}, "U8", &.{ 4, 8192 * bits / 8 });
+                    try entries.add("{s}.mscales", .{stem}, "U8", &.{ 4, (8192 / 256) * 16 });
+                    try entries.add("{s}.scales", .{stem}, "F32", &.{ 8192 / 256, 4 });
+                } else {
+                    try entries.add("{s}.weight", .{stem}, "I8", &.{ 4, 8192 });
+                    try entries.add("{s}.scales", .{stem}, "F32", &.{ 8192 / 256, 4 });
+                }
+                continue;
+            }
+            if (c.packed_trunk_bits) |bits| {
+                const in_bank = std.mem.indexOf(u8, e.name, ".mlp.experts.") != null;
+                if (!in_bank and std.mem.eql(u8, e.dtype, "I8")) {
+                    const n = e.shape[0];
+                    const k = e.shape[1];
+                    try entries.add("{s}", .{e.name}, "U8", &.{ n, k * bits / 8 });
+                    try entries.add("{s}.mscales", .{e.name[0 .. e.name.len - ".weight".len]}, "U8", &.{ n, (k / 256) * 16 });
+                    continue;
+                }
+            }
+            try entries.items.append(a, e);
+        }
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = base.config_json });
+        try writeHeaderOnlySafetensors(a, tmp.dir, io, "model.safetensors", entries.items.items);
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, base.config_json);
+
+        var refusal: mw.Refusal = .{};
+        errdefer std.debug.print("[{s}] refusal={s}\n", .{ c.label, refusal.slice() });
+        if (exec_mod.MetalExecutor.planOpen(testing.allocator, dir_path, cfg, .hint8, 4096, 512, 1, 0, null, null, true, null, &refusal)) |opened| {
+            var plan = opened;
+            plan.deinit();
+            return error.TestExpectedError;
+        } else |err| try testing.expectEqual(error.UnsupportedLinearLayout, err);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "block_inject_weight") != null);
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), "bf16") != null);
+
+        const o: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(dir_path),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(base.config_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":512}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const v = vt.load_bytes.?(&o, &bytes);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "block_inject_weight") != null);
+    }
+}

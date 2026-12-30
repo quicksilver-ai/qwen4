@@ -11339,6 +11339,15 @@ test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Arg
 }
 
 test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppressMask suppress reserved & padding tokens on every served path" {
+    try checkSuppressWiring("tokenizer.json", "/tmp/qwen4_test_suppress_wiring_e2e");
+}
+
+test "qwen4 #334 GPU E2E wiring: a pack with tiktoken.model and without tokenizer.json suppresses them too" {
+    try checkSuppressWiring("tiktoken.model", "/tmp/qwen4_test_suppress_wiring_tiktoken");
+}
+
+/// `tokenizer` is the file that the pack in `dir` has. The other one is missing.
+fn checkSuppressWiring(tokenizer: []const u8, dir: []const u8) !void {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
@@ -11368,7 +11377,6 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
     }
     _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
 
-    const dir = "/tmp/qwen4_test_suppress_wiring_e2e";
     defer cwd.deleteTree(io, dir) catch {};
 
     const VOCAB: usize = 2048;
@@ -11458,7 +11466,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
     }
     try std.testing.expect(n_raw > 0);
 
-    // 2. Write an invented tokenizer.json + chat_template.jinja into `dir` marking every recorded
+    // 2. Write an invented tokenizer + chat_template.jinja into `dir` marking every recorded
     //    raw winner (< DEFINED_VOCAB) as an unused `"special": true` token and [DEFINED_VOCAB..VOCAB)
     //    as padding rows. Pick exempt EOS/template IDs disjoint from `raw_winners`.
     var eos_id: u32 = 10;
@@ -11466,33 +11474,41 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
     var tpl_id: u32 = eos_id + 1;
     while (std.mem.indexOfScalar(u32, raw_winners[0..n_raw], tpl_id) != null) tpl_id += 1;
 
-    var tok_buf: std.ArrayList(u8) = .empty;
-    defer tok_buf.deinit(alloc);
-    try tok_buf.appendSlice(alloc, "{\"model\":{\"vocab\":{\"base_0\":0,\"last_def\":");
-    var nbuf: [32]u8 = undefined;
-    try tok_buf.appendSlice(alloc, try std.fmt.bufPrint(&nbuf, "{d}", .{DEFINED_VOCAB - 1}));
-    try tok_buf.appendSlice(alloc, "}},\"added_tokens\":[");
-    try tok_buf.appendSlice(alloc, try std.fmt.bufPrint(&nbuf, "{{\"id\":{d},", .{eos_id}));
-    try tok_buf.appendSlice(alloc, "\"content\":\"<|stop|>\",\"special\":true},");
-    try tok_buf.appendSlice(alloc, try std.fmt.bufPrint(&nbuf, "{{\"id\":{d},", .{tpl_id}));
-    try tok_buf.appendSlice(alloc, "\"content\":\"<|turn|>\",\"special\":true}");
+    // tokenizer.json lists the added tokens itself. Beside a tiktoken.model they are in tokenizer_config.json.
+    const tiktoken = std.mem.eql(u8, tokenizer, "tiktoken.model");
+    const last = DEFINED_VOCAB - 1;
+    var tok_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer tok_buf.deinit();
+    var tc_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer tc_buf.deinit();
+    try tc_buf.writer.writeAll("{\"eos_token\":\"<|stop|>\"");
+    if (tiktoken) {
+        // Two bytes for each token, so that no token is there twice.
+        for (0..DEFINED_VOCAB) |rank| try tok_buf.writer.print("{b64} {d}\n", .{ &[_]u8{ @intCast(rank >> 8), @truncate(rank) }, rank });
+        try tc_buf.writer.print(",\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":{{\"{d}\":{{\"content\":\"<|stop|>\",\"special\":true}},\"{d}\":{{\"content\":\"<|turn|>\",\"special\":true}}", .{ eos_id, tpl_id });
+    } else {
+        try tok_buf.writer.print("{{\"model\":{{\"vocab\":{{\"base_0\":0,\"last_def\":{d}}}}},\"added_tokens\":[{{\"id\":{d},\"content\":\"<|stop|>\",\"special\":true}},{{\"id\":{d},\"content\":\"<|turn|>\",\"special\":true}}", .{ last, eos_id, tpl_id });
+    }
     for (raw_winners[0..n_raw], 0..) |wid, wi| {
         if (wid >= DEFINED_VOCAB) continue;
-        var entry_buf: [96]u8 = undefined;
-        const entry = try std.fmt.bufPrint(&entry_buf, ",{{\"id\":{d},\"content\":\"<|unused_{d}|>\",\"special\":true}}", .{ wid, wi });
-        try tok_buf.appendSlice(alloc, entry);
+        if (tiktoken) {
+            try tc_buf.writer.print(",\"{d}\":{{\"content\":\"<|unused_{d}|>\",\"special\":true}}", .{ wid, wi });
+        } else {
+            try tok_buf.writer.print(",{{\"id\":{d},\"content\":\"<|unused_{d}|>\",\"special\":true}}", .{ wid, wi });
+        }
     }
-    try tok_buf.appendSlice(alloc, "]}");
+    try tc_buf.writer.writeAll(if (tiktoken) "}}" else "}");
+    if (!tiktoken) try tok_buf.writer.writeAll("]}");
 
-    const tok_path = try std.fs.path.join(alloc, &.{ dir, "tokenizer.json" });
+    const tok_path = try std.fs.path.join(alloc, &.{ dir, tokenizer });
     defer alloc.free(tok_path);
     const tpl_path = try std.fs.path.join(alloc, &.{ dir, "chat_template.jinja" });
     defer alloc.free(tpl_path);
     const tc_path = try std.fs.path.join(alloc, &.{ dir, "tokenizer_config.json" });
     defer alloc.free(tc_path);
-    try cwd.writeFile(io, .{ .sub_path = tok_path, .data = tok_buf.items });
+    try cwd.writeFile(io, .{ .sub_path = tok_path, .data = tok_buf.written() });
     try cwd.writeFile(io, .{ .sub_path = tpl_path, .data = "<|turn|>hello<|stop|>" });
-    try cwd.writeFile(io, .{ .sub_path = tc_path, .data = "{\"eos_token\":\"<|stop|>\"}" });
+    try cwd.writeFile(io, .{ .sub_path = tc_path, .data = tc_buf.written() });
 
     // 3. Open through `loadVtableV3().open` -> proves `Engine.openFromDir` -> `vtable.modelSuppressMask`
     //    -> `MetalExecutor.initWithSuppressMask` wiring.
@@ -11622,6 +11638,8 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
         const eh = eng_vt.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
         defer eng_vt.close.?(eh);
         try std.testing.expect(e_v.isOk());
+        // So the engine refuses a request with logit_bias, and none can bring back a blocked token (#334).
+        try std.testing.expect(!e_info.caps.logit_bias);
 
         const SyncCol = struct {
             mu: std.Io.Mutex = .init,
@@ -11704,7 +11722,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
         try std.testing.expectEqualSlices(u32, c_greedy.toks[0..4], c_spec.toks[0..4]);
     }
 
-    std.debug.print("[qwen4 #19 E2E wiring] PASS: vtable v3 + engine v2 + MetalExecutor.initWithSuppressMask (Q2/full/TopK/MTP) all suppress {d} planted raw winners + 148 padding rows\n", .{n_raw});
+    std.debug.print("[qwen4 #19 E2E wiring, {s}] PASS: vtable v3 + engine v2 + MetalExecutor.initWithSuppressMask (Q2/full/TopK/MTP) all suppress {d} planted raw winners + 148 padding rows\n", .{ tokenizer, n_raw });
 }
 
 test "qwen4 #33 GPU E2E: context_window boundary, subnormal temperature, and submit refusals" {

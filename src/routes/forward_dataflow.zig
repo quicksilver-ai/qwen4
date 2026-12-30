@@ -10204,7 +10204,7 @@ fn encodeBlockFullAttn(
             const kv_k_act = sliceKvActive(kv_k_dst, total_kv);
             const kv_v_act = sliceKvActive(kv_v_dst, total_kv);
             const has_gate_src = (use_joined_qkvi and sc.attn_qkvi != null) or (!use_joined_qkvi and attn_q_full != null);
-            const hint_rot_epi_ok = profile.qsa_kind == .hint8_joined_qkvi and isHintTrunkLinear(f.o_proj) and hq == 16 and hd == 256 and has_gate_src and
+            const hint_rot_epi_ok = profile.qsa_kind == .hint8_joined_qkvi and isHintTrunkLinear(f.o_proj) and has_gate_src and
                 m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                 lin_sc_attn.rot_bf16 != null;
             var did_fused_sdpa_gate = false;
@@ -10539,10 +10539,7 @@ fn encodeBlockFullAttn(
                         });
                     }
                 }
-            } else if (m_u32 >= 9 and dev.info.supportsNax() and
-                (hd == 64 or hd == 96 or hd == 128 or hd == 256 or hd == 512) and
-                total_kv >= m)
-            {
+            } else if (m_u32 >= 9 and dev.info.supportsNax() and total_kv >= m) {
                 // Match Stock MLX `stockSdpaChoice` (`qL > 8` -> `.full_nax` -> `.full_nax_stock`
                 // `steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16`):
                 // both 2x faster than `qs_dense_sdpa_mlx_bf16` and 0-ULP exact with served plugin.

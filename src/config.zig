@@ -448,6 +448,8 @@ pub const ParseError = error{
     InvalidJson,
     UnsupportedModelType,
     MissingRequiredField,
+    /// A value of `config.json` has the wrong type, or does not fit the type.
+    InvalidConfigValue,
     InvalidGeometry,
     /// The model has more than `MAX_END_TOKENS` end tokens.
     TooManyEndTokens,
@@ -494,19 +496,77 @@ fn getU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
     return std.math.cast(u32, v.integer);
 }
 
-fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
-    const v = obj.get(key) orelse return null;
-    if (v != .integer or v.integer < 0) return null;
-    return std.math.cast(u64, v.integer);
+const File = enum { @"config.json", @"generation_config.json" };
+
+fn refuseValue(file: File, key: []const u8, v: std.json.Value, comptime wanted: []const u8, refusal_out: ?*ParseRefusal) ParseError {
+    const got = switch (v) {
+        .null => "null",
+        .bool => "true or false",
+        .integer, .float, .number_string => "another number",
+        .string => "text",
+        .array => "a list",
+        .object => "an object",
+    };
+    ParseRefusal.setOpt(refusal_out, "{t}: {s} must be " ++ wanted ++ ", but it is {s}", .{ file, key, got });
+    return error.InvalidConfigValue;
 }
 
-fn getF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+/// The number at `key`, null if the key is absent or `null`. A value that is no `T` is refused by name: the default of
+/// the engine in its place would run another model than the file describes.
+fn number(comptime T: type, obj: std.json.ObjectMap, key: []const u8, refusal_out: ?*ParseRefusal) ParseError!?T {
     const v = obj.get(key) orelse return null;
-    return switch (v) {
+    if (v == .null) return null;
+    if (T == f32) return switch (v) {
         .float => |f| @floatCast(f),
         .integer => |i| @floatFromInt(i),
-        else => null,
+        else => refuseValue(.@"config.json", key, v, "a number", refusal_out),
     };
+    if (v == .integer) if (std.math.cast(T, v.integer)) |n| return n;
+    return refuseValue(.@"config.json", key, v, std.fmt.comptimePrint("a whole number from 0 to {d}", .{std.math.maxInt(T)}), refusal_out);
+}
+
+/// The list or the object at `key`, null if the key is absent or `null`.
+fn container(comptime tag: enum { array, object }, obj: std.json.ObjectMap, key: []const u8, refusal_out: ?*ParseRefusal) ParseError!?@FieldType(std.json.Value, @tagName(tag)) {
+    const v = obj.get(key) orelse return null;
+    if (v == .null) return null;
+    if (v != @field(std.meta.Tag(std.json.Value), @tagName(tag))) return refuseValue(.@"config.json", key, v, if (tag == .array) "a list" else "an object", refusal_out);
+    return @field(v, @tagName(tag));
+}
+
+/// The values of the model. `text_config` counts before the root of the file.
+const Values = struct {
+    text: std.json.ObjectMap,
+    root: std.json.ObjectMap,
+    refusal_out: ?*ParseRefusal,
+
+    fn get(self: Values, comptime T: type, key: []const u8) ParseError!?T {
+        return try number(T, self.text, key, self.refusal_out) orelse try number(T, self.root, key, self.refusal_out);
+    }
+
+    fn required(self: Values, key: []const u8) ParseError!u32 {
+        return try self.get(u32, key) orelse {
+            ParseRefusal.setOpt(self.refusal_out, "config.json: {s} is missing", .{key});
+            return error.MissingRequiredField;
+        };
+    }
+
+    fn list(self: Values, key: []const u8) ParseError!?std.json.Array {
+        return try container(.array, self.text, key, self.refusal_out) orelse try container(.array, self.root, key, self.refusal_out);
+    }
+};
+
+/// Adds `eos_token_id`, one number or a list. A negative number stands for no token.
+fn addEndTokens(cfg: *Config, v: std.json.Value, file: File, refusal_out: ?*ParseRefusal) ParseError!void {
+    const one = [_]std.json.Value{v};
+    for (if (v == .array) v.array.items else &one) |item| {
+        if (item == .null) continue;
+        if (item != .integer) return refuseValue(file, "eos_token_id", item, "a whole number or a list of them", refusal_out);
+        if (item.integer < 0) continue;
+        const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
+        // The n-gram hash uses the first end token of `config.json`.
+        if (file == .@"config.json" and cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
+        try cfg.addEos(id);
+    }
 }
 
 fn parseExpertFormatValue(
@@ -894,22 +954,20 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
         return error.UnsupportedModelType;
     };
 
-    const text_obj: std.json.ObjectMap = if (root.get("text_config")) |tc|
-        (if (tc == .object) tc.object else root)
-    else
-        root;
+    const text_obj = try container(.object, root, "text_config", refusal_out) orelse root;
+    const values: Values = .{ .text = text_obj, .root = root, .refusal_out = refusal_out };
 
     var cfg: Config = .{
         .model_type = canonical_mt,
     };
 
-    cfg.vocab_size = getU32(text_obj, "vocab_size") orelse getU32(root, "vocab_size") orelse return error.MissingRequiredField;
-    cfg.hidden_size = getU32(text_obj, "hidden_size") orelse getU32(root, "hidden_size") orelse return error.MissingRequiredField;
-    cfg.num_hidden_layers = getU32(text_obj, "num_hidden_layers") orelse getU32(root, "num_hidden_layers") orelse return error.MissingRequiredField;
-    cfg.num_attention_heads = getU32(text_obj, "num_attention_heads") orelse getU32(root, "num_attention_heads") orelse return error.MissingRequiredField;
-    cfg.num_key_value_heads = getU32(text_obj, "num_key_value_heads") orelse getU32(root, "num_key_value_heads") orelse cfg.num_attention_heads;
-    cfg.head_dim = getU32(text_obj, "head_dim") orelse getU32(root, "head_dim") orelse (if (cfg.num_attention_heads > 0) cfg.hidden_size / cfg.num_attention_heads else 0);
-    cfg.max_position_embeddings = getU32(text_obj, "max_position_embeddings") orelse getU32(root, "max_position_embeddings") orelse 32768;
+    cfg.vocab_size = try values.required("vocab_size");
+    cfg.hidden_size = try values.required("hidden_size");
+    cfg.num_hidden_layers = try values.required("num_hidden_layers");
+    cfg.num_attention_heads = try values.required("num_attention_heads");
+    cfg.num_key_value_heads = try values.get(u32, "num_key_value_heads") orelse cfg.num_attention_heads;
+    cfg.head_dim = try values.get(u32, "head_dim") orelse (if (cfg.num_attention_heads > 0) cfg.hidden_size / cfg.num_attention_heads else 0);
+    cfg.max_position_embeddings = try values.get(u32, "max_position_embeddings") orelse 32768;
 
     if (cfg.vocab_size == 0 or cfg.hidden_size == 0 or cfg.num_hidden_layers == 0 or
         cfg.num_attention_heads == 0 or cfg.num_key_value_heads == 0 or cfg.head_dim == 0 or
@@ -918,94 +976,56 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
         return error.InvalidGeometry;
     }
 
-    if (getF32(text_obj, "rms_norm_eps") orelse getF32(root, "rms_norm_eps")) |v| cfg.rms_norm_eps = v;
-    if (getF32(text_obj, "rope_theta") orelse getF32(root, "rope_theta")) |v| cfg.rope_theta = v;
-    if (getF32(text_obj, "partial_rotary_factor") orelse getF32(root, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
-    if (root.get("rope_parameters")) |rp| {
-        if (rp == .object) {
-            if (getF32(rp.object, "rope_theta")) |v| cfg.rope_theta = v;
-            if (getF32(rp.object, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
-        }
-    }
-    if (text_obj.get("rope_parameters")) |rp| {
-        if (rp == .object) {
-            if (getF32(rp.object, "rope_theta")) |v| cfg.rope_theta = v;
-            if (getF32(rp.object, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
-        }
-    }
+    if (try values.get(f32, "rms_norm_eps")) |v| cfg.rms_norm_eps = v;
+    if (try values.get(f32, "rope_theta")) |v| cfg.rope_theta = v;
+    if (try values.get(f32, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
     for ([_]std.json.ObjectMap{ root, text_obj }) |obj| {
+        if (try container(.object, obj, "rope_parameters", refusal_out)) |rope| {
+            if (try number(f32, rope, "rope_theta", refusal_out)) |v| cfg.rope_theta = v;
+            if (try number(f32, rope, "partial_rotary_factor", refusal_out)) |v| cfg.partial_rotary_factor = v;
+        }
         for ([_][]const u8{ "rope_parameters", "rope_scaling" }) |section| {
-            const s = obj.get(section) orelse continue;
-            if (s != .object) continue;
+            const s = try container(.object, obj, section, refusal_out) orelse continue;
             for ([_][]const u8{ "rope_type", "type" }) |key| {
-                const v = s.object.get(key) orelse continue;
+                const v = s.get(key) orelse continue;
                 if (v == .null) continue;
                 if (v != .string or !std.mem.eql(u8, v.string, "default")) cfg.rope_type_served = false;
             }
         }
     }
-    if (getU32(text_obj, "full_attention_interval") orelse getU32(root, "full_attention_interval")) |v| cfg.full_attention_interval = v;
-    if (text_obj.get("layer_types") orelse root.get("layer_types")) |lt| {
-        if (lt == .array) {
-            cfg.has_explicit_layer_types = true;
-            for (lt.array.items, 0..) |item, i| {
-                if (i >= cfg.layer_is_global.len or item != .string) return error.InvalidGeometry;
-                cfg.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
-            }
+    if (try values.get(u32, "full_attention_interval")) |v| cfg.full_attention_interval = v;
+    if (try values.list("layer_types")) |types| {
+        cfg.has_explicit_layer_types = true;
+        for (types.items, 0..) |item, i| {
+            if (i >= cfg.layer_is_global.len or item != .string) return error.InvalidGeometry;
+            cfg.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
         }
     }
-    if (getU32(text_obj, "bos_token_id") orelse getU32(root, "bos_token_id")) |v| cfg.bos_token_id = v;
-    if (text_obj.get("eos_token_id")) |ev| switch (ev) {
-        .integer => |i| if (i >= 0) {
-            const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
-            cfg.ngram_eos = id;
-            try cfg.addEos(id);
-        },
-        .array => |arr| for (arr.items, 0..) |item, idx| {
-            if (item == .integer and item.integer >= 0) {
-                const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
-                if (idx == 0) cfg.ngram_eos = id;
-                try cfg.addEos(id);
-            }
-        },
-        else => {},
-    };
-    if (root.get("eos_token_id")) |ev| switch (ev) {
-        .integer => |i| if (i >= 0) {
-            const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
-            if (cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
-            try cfg.addEos(id);
-        },
-        .array => |arr| for (arr.items) |item| {
-            if (item == .integer and item.integer >= 0) {
-                const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
-                if (cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
-                try cfg.addEos(id);
-            }
-        },
-        else => {},
-    };
-    if (getU32(text_obj, "hc_count") orelse getU32(root, "hc_count")) |v| cfg.hc_count = v;
-    if (getU32(text_obj, "hc_lowrank") orelse getU32(root, "hc_lowrank")) |v| cfg.hc_lowrank = v;
+    if (try values.get(u32, "bos_token_id")) |v| cfg.bos_token_id = v;
+    for ([_]std.json.ObjectMap{ text_obj, root }) |obj| {
+        if (obj.get("eos_token_id")) |v| try addEndTokens(&cfg, v, .@"config.json", refusal_out);
+    }
+    if (try values.get(u32, "hc_count")) |v| cfg.hc_count = v;
+    if (try values.get(u32, "hc_lowrank")) |v| cfg.hc_lowrank = v;
 
-    if (text_obj.get("ple_layer_ids") orelse root.get("ple_layer_ids")) |pv| {
-        if (pv == .array and pv.array.items.len > 0) {
+    if (try values.list("ple_layer_ids")) |ids| {
+        if (ids.items.len > 0) {
             cfg.has_ple = true;
-            const id = pv.array.items[0];
+            const id = ids.items[0];
             if (id != .integer or id.integer < 1 or id.integer > cfg.num_hidden_layers) return error.InvalidGeometry;
             cfg.ple_layer_idx = @intCast(id.integer - 1);
         }
     }
-    if (getU32(text_obj, "ple_conv_kernel_size") orelse getU32(root, "ple_conv_kernel_size")) |v| {
+    if (try values.get(u32, "ple_conv_kernel_size")) |v| {
         if (v == 0) return error.InvalidGeometry;
         cfg.ple_conv_kernel = v;
     }
-    if (getU32(text_obj, "ngram_size") orelse getU32(root, "ngram_size")) |v| cfg.ple.ngram_size = v;
-    if (getU32(text_obj, "heads_per_ngram") orelse getU32(root, "heads_per_ngram")) |v| cfg.ple.heads_per_ngram = v;
-    if (getU64(text_obj, "ngram_vocab_size_base") orelse getU64(root, "ngram_vocab_size_base")) |v| cfg.ple.ngram_vocab_size_base = v;
-    if (getU64(text_obj, "make_ngram_vocab_size_divisible_by") orelse getU64(root, "make_ngram_vocab_size_divisible_by")) |v| cfg.ple.divisible_by = v;
-    if (getU64(text_obj, "seed") orelse getU64(root, "seed")) |v| cfg.ple.seed = v;
-    if (getU32(text_obj, "split_ngram_parts") orelse getU32(root, "split_ngram_parts")) |v| cfg.ple.split_parts = v;
+    if (try values.get(u32, "ngram_size")) |v| cfg.ple.ngram_size = v;
+    if (try values.get(u32, "heads_per_ngram")) |v| cfg.ple.heads_per_ngram = v;
+    if (try values.get(u64, "ngram_vocab_size_base")) |v| cfg.ple.ngram_vocab_size_base = v;
+    if (try values.get(u64, "make_ngram_vocab_size_divisible_by")) |v| cfg.ple.divisible_by = v;
+    if (try values.get(u64, "seed")) |v| cfg.ple.seed = v;
+    if (try values.get(u32, "split_ngram_parts")) |v| cfg.ple.split_parts = v;
     if (root.get("ple_ngram_table") orelse text_obj.get("ple_ngram_table")) |pt| {
         if (pt == .object) {
             if (pt.object.get("dir")) |dv| switch (dv) {
@@ -1067,25 +1087,26 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
                     return error.InvalidPleTableSha256;
                 },
             };
-        }
+        } else if (pt != .null) return refuseValue(.@"config.json", "ple_ngram_table", pt, "an object", refusal_out);
     }
 
-    if (getU32(text_obj, "indexer_n_heads") orelse getU32(root, "indexer_n_heads")) |v| cfg.qsa.n_heads = v;
-    if (getU32(text_obj, "indexer_head_dim") orelse getU32(root, "indexer_head_dim")) |v| cfg.qsa.head_dim = v;
-    if (getU32(text_obj, "indexer_budget") orelse getU32(root, "indexer_budget")) |v| cfg.qsa.budget = v;
-    if (getU32(text_obj, "indexer_compress_ratio") orelse getU32(root, "indexer_compress_ratio")) |v| cfg.qsa.compress_ratio = v;
+    if (try values.get(u32, "indexer_n_heads")) |v| cfg.qsa.n_heads = v;
+    if (try values.get(u32, "indexer_head_dim")) |v| cfg.qsa.head_dim = v;
+    if (try values.get(u32, "indexer_budget")) |v| cfg.qsa.budget = v;
+    if (try values.get(u32, "indexer_compress_ratio")) |v| cfg.qsa.compress_ratio = v;
 
-    if (getU32(text_obj, "num_experts") orelse getU32(root, "num_experts")) |v| cfg.num_experts = v;
-    if (getU32(text_obj, "num_experts_per_tok") orelse getU32(root, "num_experts_per_tok")) |v| cfg.num_experts_per_tok = v;
-    if (getU32(text_obj, "moe_intermediate_size") orelse getU32(root, "moe_intermediate_size")) |v| cfg.moe_intermediate_size = v;
-    if (getU32(text_obj, "shared_expert_intermediate_size") orelse getU32(root, "shared_expert_intermediate_size")) |v| cfg.shared_expert_intermediate_size = v;
-    // The published packs use the second name.
-    for ([_][]const u8{ "num_nextn_predict_layers", "mtp_num_hidden_layers" }) |key| {
-        if (getU32(text_obj, key) orelse getU32(root, key)) |v| {
-            cfg.num_nextn_predict_layers = v;
-            break;
-        }
-    }
+    if (try values.get(u32, "num_experts")) |v| cfg.num_experts = v;
+    if (try values.get(u32, "num_experts_per_tok")) |v| cfg.num_experts_per_tok = v;
+    if (try values.get(u32, "moe_intermediate_size")) |v| cfg.moe_intermediate_size = v;
+    if (try values.get(u32, "shared_expert_intermediate_size")) |v| cfg.shared_expert_intermediate_size = v;
+    // Two names for one value; the published packs use the second.
+    const mtp_layers = try values.get(u32, "num_nextn_predict_layers");
+    const mtp_layers_published = try values.get(u32, "mtp_num_hidden_layers");
+    if (mtp_layers) |a| if (mtp_layers_published) |b| if (a != b) {
+        ParseRefusal.setOpt(refusal_out, "config.json: num_nextn_predict_layers is {d}, but mtp_num_hidden_layers is {d}", .{ a, b });
+        return error.InvalidConfigValue;
+    };
+    cfg.num_nextn_predict_layers = mtp_layers orelse mtp_layers_published orelse 0;
 
     // Explicit norm convention marker if present (`qwen4_norm_convention` or `norm_convention`).
     if (text_obj.get("qwen4_norm_convention") orelse root.get("qwen4_norm_convention") orelse text_obj.get("norm_convention") orelse root.get("norm_convention")) |nv| {
@@ -1126,8 +1147,8 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
             };
             parsed_ef = try parseExpertFormatValue("hint4l_quant", ef_v, refusal_out);
             ef_section = "hint4l_quant";
-            if (getU32(hv.object, "block_size")) |bs| cfg.hint8.block_size = bs;
-            if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
+            if (try number(u32, hv.object, "block_size", refusal_out)) |bs| cfg.hint8.block_size = bs;
+            if (try number(u32, hv.object, "hadamard", refusal_out)) |h| cfg.hint8.hadamard = h;
         }
         if (h8_val) |hv| {
             if (hv != .object) {
@@ -1151,8 +1172,8 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
                 ef_section = "hint8_quant";
             }
             if (h4_val == null) {
-                if (getU32(hv.object, "block_size")) |bs| cfg.hint8.block_size = bs;
-                if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
+                if (try number(u32, hv.object, "block_size", refusal_out)) |bs| cfg.hint8.block_size = bs;
+                if (try number(u32, hv.object, "hadamard", refusal_out)) |h| cfg.hint8.hadamard = h;
             }
         }
         const trunk_format: Hint8ExpertFormat = if (h4_val) |hv| try parseTrunkFormat(hv.object, refusal_out) else .hint8;
@@ -1184,8 +1205,8 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
             cfg.pack_format = .oq4e;
             cfg.affine.enabled = true;
             cfg.gdn_state_f32 = gdnStateF32ForTrunk(.oq4e);
-            if (getU32(qv.object, "bits")) |b| cfg.affine.bits = b;
-            if (getU32(qv.object, "group_size")) |gs| cfg.affine.group_size = gs;
+            if (try number(u32, qv.object, "bits", refusal_out)) |b| cfg.affine.bits = b;
+            if (try number(u32, qv.object, "group_size", refusal_out)) |gs| cfg.affine.group_size = gs;
             cfg.affine.mode = try parseQuantMode(qv.object, cfg.affine.mode);
         } else {
             cfg.pack_format = .unknown;
@@ -1204,7 +1225,7 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
 /// Merges optional `generation_config.json` `eos_token_id` (int or array of ints) into
 /// `cfg.eos_token_ids` (the generation stop set). NEVER modifies `cfg.ngram_eos`, which must
 /// stay pinned to `config.json`'s `text_config.eos_token_id` for PLE n-gram hashing.
-pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []const u8) ParseError!void {
+pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []const u8, refusal_out: ?*ParseRefusal) ParseError!void {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
@@ -1213,19 +1234,58 @@ pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []cons
 
     if (parsed.value != .object) return error.InvalidJson;
     const root = parsed.value.object;
-    if (root.get("eos_token_id")) |ev| switch (ev) {
-        .integer => |i| if (i >= 0) {
-            const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
-            try cfg.addEos(id);
-        },
-        .array => |arr| for (arr.items) |item| {
-            if (item == .integer and item.integer >= 0) {
-                const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
-                try cfg.addEos(id);
-            }
-        },
-        else => {},
+    if (root.get("eos_token_id")) |v| try addEndTokens(cfg, v, .@"generation_config.json", refusal_out);
+}
+
+test "config: a value of the wrong type is refused by name, not replaced by the default" {
+    const testing = std.testing;
+    const base = "\"vocab_size\":512,\"hidden_size\":2048,\"num_hidden_layers\":4," ++
+        "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256";
+    const cases = [_]struct { extra: []const u8, why: ?[]const u8 }{
+        .{ .extra = "\"rms_norm_eps\":\"1e-5\"", .why = "config.json: rms_norm_eps must be a number, but it is text" },
+        .{ .extra = "\"rms_norm_eps\":{\"value\":1e-5}", .why = "config.json: rms_norm_eps must be a number, but it is an object" },
+        .{ .extra = "\"hc_count\":\"2\"", .why = "config.json: hc_count must be a whole number from 0 to 4294967295, but it is text" },
+        .{ .extra = "\"hc_count\":2.5", .why = "config.json: hc_count must be a whole number from 0 to 4294967295, but it is another number" },
+        .{ .extra = "\"num_experts\":-1", .why = "config.json: num_experts must be a whole number from 0 to 4294967295, but it is another number" },
+        .{ .extra = "\"num_experts\":4294967296", .why = "config.json: num_experts must be a whole number from 0 to 4294967295, but it is another number" },
+        .{ .extra = "\"ngram_vocab_size_base\":true", .why = "config.json: ngram_vocab_size_base must be a whole number from 0 to 18446744073709551615, but it is true or false" },
+        .{ .extra = "\"rope_parameters\":{\"rope_theta\":\"10000\"}", .why = "config.json: rope_theta must be a number, but it is text" },
+        .{ .extra = "\"rope_scaling\":\"yarn\"", .why = "config.json: rope_scaling must be an object, but it is text" },
+        .{ .extra = "\"layer_types\":\"full_attention\"", .why = "config.json: layer_types must be a list, but it is text" },
+        .{ .extra = "\"ple_layer_ids\":2", .why = "config.json: ple_layer_ids must be a list, but it is another number" },
+        .{ .extra = "\"eos_token_id\":\"7\"", .why = "config.json: eos_token_id must be a whole number or a list of them, but it is text" },
+        .{ .extra = "\"eos_token_id\":[7,\"8\"]", .why = "config.json: eos_token_id must be a whole number or a list of them, but it is text" },
+        .{ .extra = "\"num_nextn_predict_layers\":0,\"mtp_num_hidden_layers\":2", .why = "config.json: num_nextn_predict_layers is 0, but mtp_num_hidden_layers is 2" },
+        // Published configs write `null` for a value that they do not set.
+        .{ .extra = "\"bos_token_id\":null,\"hc_count\":null,\"rope_scaling\":null,\"eos_token_id\":null", .why = null },
+        .{ .extra = "\"rms_norm_eps\":1e-6,\"rope_theta\":10000000,\"eos_token_id\":[7,-1,8]", .why = null },
     };
+    for (cases) |c| {
+        const at_root = try std.mem.concat(testing.allocator, u8, &.{ "{\"model_type\":\"qwen4_moe\",", base, ",", c.extra, "}" });
+        defer testing.allocator.free(at_root);
+        const in_text = try std.mem.concat(testing.allocator, u8, &.{ "{\"model_type\":\"qwen4_moe\",\"text_config\":{", base, ",", c.extra, "}}" });
+        defer testing.allocator.free(in_text);
+        for ([_][]const u8{ at_root, in_text }) |json| {
+            errdefer std.debug.print("{s}\n", .{json});
+            var refusal: ParseRefusal = .{};
+            const result = parseConfigJsonWithRefusal(testing.allocator, json, &refusal);
+            if (c.why) |why| {
+                try testing.expectError(error.InvalidConfigValue, result);
+                try testing.expectEqualStrings(why, refusal.slice());
+            } else _ = try result;
+        }
+    }
+    // A wrong value in `text_config` does not fall through to the root.
+    var refusal: ParseRefusal = .{};
+    try testing.expectError(error.InvalidConfigValue, parseConfigJsonWithRefusal(
+        testing.allocator,
+        "{\"model_type\":\"qwen4_moe\",\"hidden_size\":2048,\"text_config\":{\"vocab_size\":512,\"hidden_size\":\"4096\"}}",
+        &refusal,
+    ));
+    try testing.expectError(error.MissingRequiredField, parseConfigJsonWithRefusal(testing.allocator, "{\"model_type\":\"qwen4_moe\"}", &refusal));
+    try testing.expectEqualStrings("config.json: vocab_size is missing", refusal.slice());
+    // The same key twice would open with one of the two values.
+    try testing.expectError(error.InvalidJson, parseConfigJson(testing.allocator, "{\"model_type\":\"qwen4_moe\"," ++ base ++ ",\"hidden_size\":4096}"));
 }
 
 test "config (#44): values that would overflow, trap or run forever are refused" {
@@ -1388,7 +1448,7 @@ test "config: mergeGenerationConfigJson adds <|im_end|> stop id without changing
     try testing.expect(!cfg.isEos(248046));
 
     const gen_json = "{\"eos_token_id\":[248046,248044]}";
-    try mergeGenerationConfigJson(testing.allocator, &cfg, gen_json);
+    try mergeGenerationConfigJson(testing.allocator, &cfg, gen_json, null);
 
     // Must stop on <|im_end|> (248046) AND 248044, while ngram_eos MUST stay 248044 for PLE hash!
     try testing.expect(cfg.isEos(248046));
@@ -1408,14 +1468,14 @@ test "config: a model has up to 32 end tokens, and one with more is refused" {
     for (101..100 + MAX_END_TOKENS) |id| try w.print(",{d}", .{id});
     const len = w.end;
     try w.writeAll(",100]}"); // the first one again takes no room
-    try mergeGenerationConfigJson(testing.allocator, &cfg, w.buffered());
+    try mergeGenerationConfigJson(testing.allocator, &cfg, w.buffered(), null);
     try testing.expectEqual(MAX_END_TOKENS, cfg.endTokens().len);
     for (cfg.endTokens(), 100..) |t, id| try testing.expectEqual(@as(u32, @intCast(id)), t);
 
     w.end = len;
     try w.writeAll(",99]}");
     var more: Config = .{};
-    try testing.expectError(error.TooManyEndTokens, mergeGenerationConfigJson(testing.allocator, &more, w.buffered()));
+    try testing.expectError(error.TooManyEndTokens, mergeGenerationConfigJson(testing.allocator, &more, w.buffered(), null));
 }
 
 test "config (#98): expert_format and GDN state precision come from stated fields, never section presence" {
