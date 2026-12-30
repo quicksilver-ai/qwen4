@@ -2442,6 +2442,8 @@ const TrunkUnpackRows = struct {
 
 /// Where the phases of a layer unpack the matrices of a packed trunk. Each phase has its own slot, so that nothing is
 /// written over experts that are unpacked at the same time.
+/// All phases start at the same address, so the slots of two phases lie over each other. A slot may be written from
+/// the barrier behind the phase before, and read until the phase ends.
 pub fn TrunkUnpackSlots(comptime Slot: type) type {
     return struct { gdn: Slot, attn: Slot, ple: Slot, hc_down: Slot, hc_up: Slot, shared_gu: Slot, shared_dn: Slot };
 }
@@ -13203,6 +13205,81 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
             if (packed_trunk) try testing.expect(end <= gu_off);
             if (packed_trunk and slot.phase == PHASE_MOE) try testing.expect(end <= dn_off);
         }
+    };
+}
+
+test "forward_dataflow (#349): the shared expert may be unpacked beside any step of the MoE" {
+    @setEvalBranchQuota(100_000);
+    const testing = std.testing;
+    const cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .has_ple = true,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+    };
+    var caps = FastWeightCaps.all_fast;
+    caps.transient_hint4l_unpack = true;
+    caps.hint4v2_experts = true;
+    caps.packed_trunk = true;
+    for ([_]u32{ 17, 511, 512, 5120, 8192, 18432 }) |rows| for ([_]route.PrefillRouter{ .bf16, .int8 }) |router| {
+        const sp = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = rows,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 6,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = caps,
+            .prefill_router = router,
+        });
+        // Slots of one phase, and those outside the phases, never share bytes. So the two slots are safe from the router
+        // to the end of the layer while everything that the MoE uses is in its phase or outside the phases.
+        for ([_]usize{ sp.trunk_i8.shared_gu, sp.trunk_i8.shared_dn }) |i| {
+            try testing.expect(sp.plan.slots[i].enabled);
+            try testing.expectEqual(PHASE_MOE, sp.plan.slots[i].phase);
+        }
+        try testing.expect(sp.trunk_i8.shared_gu != sp.trunk_i8.shared_dn);
+        var used: usize = 0;
+        const info = @typeInfo(StepScratchPlan).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            const of_moe = comptime for ([_][]const u8{ "mixed", "br_out", "lin_h", "lin_sh", "r_", "router_", "coop_", "hyb_", "moe_", "det5_", "sh_" }) |start| {
+                if (std.mem.startsWith(u8, name, start)) break true;
+            } else false;
+            if (!of_moe) continue;
+            errdefer std.debug.print("{s}, {d} rows\n", .{ name, rows });
+            const ids = if (T == usize) [_]usize{@field(sp, name)} else ids: {
+                const parts = @typeInfo(T).@"struct".field_names;
+                var all: [parts.len]usize = undefined;
+                inline for (parts, &all) |part, *id| id.* = @field(@field(sp, name), part);
+                break :ids all;
+            };
+            for (ids) |id| {
+                const slot = sp.plan.slots[id];
+                if (!slot.enabled) continue;
+                used += 1;
+                try testing.expect(slot.phase == PHASE_MOE or slot.phase == PHASE_PERSISTENT);
+            }
+        }
+        try testing.expect(used >= 15);
     };
 }
 
