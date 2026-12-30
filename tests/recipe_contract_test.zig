@@ -28,10 +28,8 @@ const RECIPE_SPECS = [_]struct {
     .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
     .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432, .expected_draft_model = null },
-    .{ .stem = "apple10@hint4l", .path = "recipes/metal/apple10@hint4l.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = "Qwen4-35B-A3B-Dflash2" },
     .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null, .expected_draft_model = null },
-    .{ .stem = "apple10-m5-ultra-512@hint4l", .path = "recipes/metal/apple10-m5-ultra-512@hint4l.yaml", .parent = "apple10@hint4l", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512@hint8", .path = "recipes/metal/apple10-m5-ultra-512@hint8.yaml", .parent = "apple10@hint8", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512@oq4e", .path = "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", .parent = "apple10@oq4e", .expected_route = "oq4e", .expected_prefill_chunk = 18432, .expected_draft_model = null },
 };
@@ -148,7 +146,7 @@ fn validateRecipeBytes(
     }
 }
 
-test "recipe_contract: all 9 Metal schema-2 recipes pass inheritance, feature, route, and flat single-base quant checks" {
+test "recipe_contract: all 7 Metal schema-2 recipes pass inheritance, feature, route, and flat single-base quant checks" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     for (RECIPE_SPECS) |spec| {
@@ -177,23 +175,19 @@ fn parsePrefillChunkFromRecipeYaml(bytes: []const u8) !u32 {
     return try std.fmt.parseInt(u32, rest[0..end], 10);
 }
 
-test "recipe_contract: all four M5 Ultra 512 recipes agree dynamically on prefill_chunk" {
+test "recipe_contract: all three M5 Ultra 512 recipes agree dynamically on prefill_chunk" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     const base_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(base_bytes);
-    const hint4l_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@hint4l.yaml", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(hint4l_bytes);
     const hint8_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@hint8.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(hint8_bytes);
     const oq4e_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(oq4e_bytes);
 
     const base_chunk = try parsePrefillChunkFromRecipeYaml(base_bytes);
-    const hint4l_chunk = try parsePrefillChunkFromRecipeYaml(hint4l_bytes);
     const hint8_chunk = try parsePrefillChunkFromRecipeYaml(hint8_bytes);
     const oq4e_chunk = try parsePrefillChunkFromRecipeYaml(oq4e_bytes);
-    try testing.expectEqual(base_chunk, hint4l_chunk);
     try testing.expectEqual(base_chunk, hint8_chunk);
     try testing.expectEqual(base_chunk, oq4e_chunk);
 }
@@ -270,8 +264,8 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
     defer set.deinit(testing.allocator);
 
-    // Exact 12 recipes (9 Metal + 3 RDNA4) sealed with zero skipped entries and zero conflicts.
-    try testing.expectEqual(@as(usize, 12), set.recipes.len);
+    // Exact 10 recipes (7 Metal + 3 RDNA4) sealed with zero skipped entries and zero conflicts.
+    try testing.expectEqual(@as(usize, 10), set.recipes.len);
     try testing.expectEqual(@as(usize, 0), set.skipped.len);
 
     // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
@@ -300,17 +294,13 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model:") == null);
     }
 
-    // Variant `hint4l` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@hint4l` (`prefill_chunk: 18432` + `route: hint8`).
+    // Variant `hint4l` is removed from 0.1.0 recipes and fails closed.
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
-        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "hint4l", &diag);
-        defer sel.deinit(testing.allocator);
-        try testing.expectEqual(@as(usize, 4), sel.chain.len);
-        try testing.expectEqualStrings("metal/apple10@hint4l", set.recipes[sel.chain[2]].name);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model: Qwen4-35B-A3B-Dflash2") != null);
-        try testing.expectEqualStrings("metal/apple10-m5-ultra-512@hint4l", set.recipes[sel.chain[3]].name);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "prefill_chunk: 18432") != null);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "route: hint8") != null);
+        try testing.expectError(
+            error.VariantNotFound,
+            qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "hint4l", &diag),
+        );
     }
 
     // Variant `hint8` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@hint8` (`prefill_chunk: 18432` + `route: hint8`; it inherits `draft_model` from `apple10@hint8`).
@@ -356,13 +346,6 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     }, .metal);
     defer m5_max.deinit(testing.allocator);
 
-    {
-        var diag: qd.recipes.SelectDiagnostic = .{};
-        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_max, "metal", null, "hint4l", &diag);
-        defer sel.deinit(testing.allocator);
-        try testing.expectEqual(@as(usize, 3), sel.chain.len);
-        try testing.expectEqualStrings("metal/apple10@hint4l", set.recipes[sel.chain[2]].name);
-    }
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
         var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_max, "metal", null, "hint8", &diag);
