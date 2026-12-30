@@ -290,31 +290,30 @@ const CudaGpu = if (has_cuda_runtime) struct {
         basalt_path: []const u8,
         cubin_dir: []const u8,
         cfg: config_mod.Config,
-        sections_opt: ?@import("shared/basalt_pack.zig").SectionBytes,
         ctx_win: u32,
         prefill_chunk: u32,
         drafter_window: u32,
         max_concurrent: u32,
         memory_budget: u64,
-        shared_memory: bool,
+        refusal_out: ?*model_weights.Refusal,
     ) !CudaGpu {
         const conc: u32 = @max(max_concurrent, 1);
         if (conc > routes_mod.cuda.MAX_CONCURRENT_SLOTS) return error.InvalidConcurrency;
-        const memory = try routes_mod.cuda.buildMemoryPlanExact(
-            cfg,
-            sections_opt,
-            ctx_win,
-            conc,
-            cfg.num_nextn_predict_layers > 0,
-            prefill_chunk,
-            drafter_window,
-            shared_memory,
-        );
-        if (!memory.fits(memory_budget)) return error.MemoryBudgetExceeded;
 
         const exec = try alloc.create(cuda_exec.CudaExecutor);
         errdefer alloc.destroy(exec);
-        exec.* = try cuda_exec.CudaExecutor.initWithSlots(alloc, basalt_path, cubin_dir, ctx_win, conc);
+        exec.* = try cuda_exec.CudaExecutor.initWithPlan(
+            alloc,
+            basalt_path,
+            cubin_dir,
+            cfg,
+            ctx_win,
+            prefill_chunk,
+            drafter_window,
+            conc,
+            memory_plan.quickplan.budgetFromOpen(memory_budget),
+            refusal_out,
+        );
         errdefer exec.deinit();
         try exec.warmPrefillWithChunk(prefill_chunk);
         try exec.warmVerifyWindows();
@@ -323,7 +322,8 @@ const CudaGpu = if (has_cuda_runtime) struct {
         }
 
         // `load_bytes` conservatively includes MTP from `cfg.num_nextn_predict_layers > 0` before
-        // opening the `.basalt` header; `CudaGpu.init` binds MTP only when both config and pack have it.
+        // opening the `.basalt` header; `CudaGpu.init` and `CudaExecutor.initWithPlan` both bind
+        // MTP iff config and pack both have it.
         const has_mtp = cfg.num_nextn_predict_layers > 0 and exec.pack.mtp != null;
         var mtp: ?cuda_mtp.MtpDrafter = null;
         errdefer if (mtp) |*m| m.deinit();
@@ -334,23 +334,19 @@ const CudaGpu = if (has_cuda_runtime) struct {
             try m.warm();
             mtp = m;
         }
-        const actual_sections = try exec.pack.sectionBytes();
-        const actual_memory = try routes_mod.cuda.buildMemoryPlanExact(
-            cfg,
-            actual_sections,
-            ctx_win,
-            conc,
-            has_mtp,
-            prefill_chunk,
-            drafter_window,
-            exec.dev.info.has_unified_memory,
-        );
-        if (!actual_memory.fits(memory_budget)) return error.MemoryBudgetExceeded;
+        // Non-circular post-load check (#362 B2): sum EVERY real allocated `.device_local`
+        // `qs.Buffer.len` across `CudaExecutor`, `PrefillState`, `CudaVramStreamer`, and
+        // `MtpDrafter`, then verify against `exec.memory_plan` and refuse with exact sizes on drift.
+        const actual_memory = exec.memory_plan;
         var reserved = actual_memory.count();
         try exec.recordReserved(&reserved);
         if (mtp) |*m| try m.recordReserved(&reserved);
         if (actual_memory.verify(&reserved)) |mm| {
-            std.log.err("qwen4 cuda memory plan mismatch on {s}: planned={d} reserved={d}", .{ mm.part, mm.planned, mm.reserved });
+            model_weights.Refusal.setOpt(
+                refusal_out,
+                "qwen4 cuda post-load memory mismatch on part={s}: planned={d} reserved={d}",
+                .{ mm.part, mm.planned, mm.reserved },
+            );
             return error.MemoryPlanMismatch;
         }
 
@@ -437,7 +433,7 @@ const CudaGpu = if (has_cuda_runtime) struct {
         return null;
     }
 
-    fn init(_: std.mem.Allocator, _: []const u8, _: []const u8, _: config_mod.Config, _: u32, _: u32, _: u32, _: u32, _: u64) error{ UnsupportedBackend, MemoryBudgetExceeded, InvalidConcurrency }!@This() {
+    fn init(_: std.mem.Allocator, _: []const u8, _: []const u8, _: config_mod.Config, _: u32, _: u32, _: u32, _: u32, _: u64, _: ?*model_weights.Refusal) error{ UnsupportedBackend, MemoryBudgetExceeded, InvalidConcurrency }!@This() {
         return error.UnsupportedBackend;
     }
 
@@ -756,7 +752,7 @@ fn resolveRdnaPrefillChunk(
 }
 
 const CudaDevicePlanFacts = struct {
-    limit_bytes: u64 = 0,
+    ceiling: ?u64 = null,
     shared_memory: bool = false,
     arch_buf: [16]u8 = @splat(0),
     arch_len: usize = 0,
@@ -766,13 +762,14 @@ const CudaDevicePlanFacts = struct {
     }
 };
 
-fn resolveCudaDeviceFacts(memory_budget: u64, refusal: *model_weights.Refusal) !CudaDevicePlanFacts {
-    var facts: CudaDevicePlanFacts = .{ .limit_bytes = memory_budget };
+fn resolveCudaDevicePlanFacts(refusal: *model_weights.Refusal) !CudaDevicePlanFacts {
+    var facts: CudaDevicePlanFacts = .{};
     if (gpu_device.isHostTestWithoutGpu()) return facts;
     var dev = (try gpu_device.openCudaDevice(refusal)) orelse return facts;
     defer dev.deinit();
+    const raw_lim = gpu_device.memoryLimitBytes(dev);
+    facts.ceiling = if (raw_lim > 0) raw_lim else null;
     facts.shared_memory = dev.info.has_unified_memory;
-    if (facts.limit_bytes == 0) facts.limit_bytes = gpu_device.memoryLimitBytes(dev);
     const arch = dev.info.arch_name_buf[0..dev.info.arch_name_len];
     const trimmed = std.mem.trimEnd(u8, arch, "a");
     if (std.mem.startsWith(u8, trimmed, "sm_") and trimmed.len <= facts.arch_buf.len) {
@@ -791,7 +788,7 @@ fn resolveCudaPlanParams(
     requested_drafter_window: ?u32,
     memory_budget: u64,
     refusal: *model_weights.Refusal,
-) !struct { chunk: u32, drafter_window: u32, shared_memory: bool } {
+) !struct { chunk: u32, drafter_window: u32, facts: CudaDevicePlanFacts } {
     const eff_win = routes_mod.cuda.resolveDrafterWindow(requested_drafter_window, ctx_win) catch |err| {
         if (err == error.InvalidDrafterWindowValue) {
             var win_buf: [160]u8 = undefined;
@@ -800,8 +797,8 @@ fn resolveCudaPlanParams(
         }
         return err;
     };
-    const facts = try resolveCudaDeviceFacts(memory_budget, refusal);
-    const chunk = try routes_mod.cuda.chooseAutoPrefillChunkExact(
+    const facts = try resolveCudaDevicePlanFacts(refusal);
+    const chunk = try routes_mod.cuda.chooseAutoPrefillChunkWithDevice(
         cfg,
         sections_opt,
         ctx_win,
@@ -809,10 +806,11 @@ fn resolveCudaPlanParams(
         conc,
         cfg.num_nextn_predict_layers > 0,
         eff_win,
-        facts.limit_bytes,
         facts.shared_memory,
+        memory_plan.quickplan.budgetFromOpen(memory_budget),
+        facts.ceiling,
     );
-    return .{ .chunk = chunk, .drafter_window = eff_win, .shared_memory = facts.shared_memory };
+    return .{ .chunk = chunk, .drafter_window = eff_win, .facts = facts };
 }
 
 fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict {
@@ -870,19 +868,34 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         };
         if (basalt_path) |bp| {
             defer alloc.free(bp);
-            const plan = routes_mod.cuda.buildMemoryPlanExact(
+            const planned = routes_mod.cuda.planCudaMemory(
                 cfg,
-                loaded.basalt_sections,
                 ctx_win,
                 conc,
                 cfg.num_nextn_predict_layers > 0,
                 params.chunk,
                 params.drafter_window,
-                params.shared_memory,
-            ) catch |err| {
-                return verdictFromOpenError(err, &refusal);
+                params.facts.shared_memory,
+                memory_plan.quickplan.budgetFromOpen(o.memory_budget),
+                params.facts.ceiling,
+                null,
+            ) catch |err| switch (err) {
+                error.BelowMinSlabs => {
+                    const min_p = routes_mod.cuda.computeCudaMinPlan(
+                        cfg,
+                        ctx_win,
+                        conc,
+                        cfg.num_nextn_predict_layers > 0,
+                        params.chunk,
+                        params.drafter_window,
+                        params.facts.shared_memory,
+                    ) catch |mp_err| return verdictFromOpenError(mp_err, &refusal);
+                    bytes.* = min_p.loadBytes();
+                    return Verdict.ok;
+                },
+                else => return verdictFromOpenError(err, &refusal),
             };
-            bytes.* = plan.loadBytes();
+            bytes.* = planned.plan.loadBytes();
             return Verdict.ok;
         }
         return sizeUnknown();
@@ -1404,11 +1417,11 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;
         };
-        const cuda_facts = resolveCudaDeviceFacts(o.memory_budget, &refusal) catch |err| {
+        const cuda_facts = resolveCudaDevicePlanFacts(&refusal) catch |err| {
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;
         };
-        const chosen_chunk = routes_mod.cuda.chooseAutoPrefillChunkExact(
+        const chosen_chunk = routes_mod.cuda.chooseAutoPrefillChunkWithDevice(
             handle.engine.cfg,
             handle.engine.basalt_sections,
             handle.engine.context_window,
@@ -1416,8 +1429,9 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             @intCast(handle.engine.slots.len),
             handle.engine.cfg.num_nextn_predict_layers > 0,
             eff_win,
-            cuda_facts.limit_bytes,
             cuda_facts.shared_memory,
+            memory_plan.quickplan.budgetFromOpen(o.memory_budget),
+            cuda_facts.ceiling,
         ) catch |err| {
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;
@@ -1462,13 +1476,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     bp,
                     cd,
                     handle.engine.cfg,
-                    handle.engine.basalt_sections,
                     handle.engine.context_window,
                     chosen_chunk,
                     eff_win,
                     @intCast(handle.engine.slots.len),
                     o.memory_budget,
-                    cuda_facts.shared_memory,
+                    &refusal,
                 ) catch |err| {
                     var msg_buf: [320]u8 = undefined;
                     const msg = std.fmt.bufPrint(
@@ -4013,7 +4026,7 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
                     ple_st.allocated_bytes,
                     h.engine.cfg.num_hidden_layers,
                     h.engine.context_window,
-                    h.gpu != null or h.rdna_gpu != null,
+                    h.gpu != null or h.rdna_gpu != null or h.cuda_gpu != null,
                 },
             ) catch "";
         },
