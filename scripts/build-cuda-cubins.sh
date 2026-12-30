@@ -57,6 +57,7 @@ HINT_STRICT_UNITS=(
     "groups/qwen4_cuda/kernels/hint_dense.cu"
     "groups/qwen4_cuda/kernels/hint_moe.cu"
     "groups/qwen4_cuda/kernels/hint_ple_v2.cu"
+    "groups/qwen4_cuda/kernels/hint_ops.cu"
 )
 
 # Exact per-file `--use_fast_math` contract from Basalt v0.11.0 `cmake/core_libs.cmake`

@@ -260,6 +260,8 @@ test "routes/cuda: validates SM120 .basalt NVFP4 route, kernel-group catalog, an
     try testing.expectEqualStrings("cuda_moe_nvfp4_zero_drain_prefill", pre_qsa.mlp_or_moe_graph);
 
     // Route cross-mismatch refusals.
-    try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(makeHint8Config()));
+    const hint_summary = try qwen4.routes.cuda.validateAndSummarize(makeHint8Config());
+    try testing.expectEqual(qwen4.route.ActiveRoute.cuda, hint_summary.active_route);
+    try testing.expect(hint_summary.uses_fwht256);
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(makeOq4eConfig()));
 }

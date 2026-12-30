@@ -482,7 +482,8 @@ pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat) ResolveError!Ac
     return switch (pack) {
         .hint8 => switch (requested) {
             .auto, .hint8 => .hint8,
-            .oq4e, .rdna, .cuda => error.RoutePackMismatch,
+            .cuda => .cuda,
+            .oq4e, .rdna => error.RoutePackMismatch,
         },
         .oq4e => switch (requested) {
             .auto, .oq4e => .oq4e,
@@ -506,7 +507,6 @@ pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
         .hint8 => switch (requested) {
             .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L pack (use route=hint8 or route=auto)",
             .rdna => "qwen4: route=rdna refused HINT8/HINT4L pack (requires GGUF pack)",
-            .cuda => "qwen4: route=cuda refused HINT8/HINT4L pack (requires .basalt NVFP4 pack)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {

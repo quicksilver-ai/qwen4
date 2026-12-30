@@ -390,7 +390,7 @@ pub fn buildMemoryPlan(
 }
 
 pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
-    if (cfg.pack_format != .cuda) {
+    if (cfg.pack_format != .cuda and cfg.pack_format != .hint8) {
         return error.RoutePackMismatch;
     }
     if (!isSupportedGeometry(cfg)) {
@@ -399,12 +399,12 @@ pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.Rout
     const counts = try types.checkLayerCounts(cfg);
     return .{
         .active_route = .cuda,
-        .pack_format = .cuda,
+        .pack_format = cfg.pack_format,
         .num_layers = cfg.num_hidden_layers,
         .full_attn_layers = counts.full_attn_layers,
         .gdn_layers = counts.gdn_layers,
         .uses_int8_activations = true,
-        .uses_fwht256 = false,
+        .uses_fwht256 = cfg.pack_format == .hint8,
         .uses_sigtab_bf16_gates = false,
         .uses_q4_row_invariant = false,
         .turbonax_groups = &CUDA_KERNEL_GROUPS,
