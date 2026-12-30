@@ -255,9 +255,18 @@ fn runPack(kind: layout.ExpertKind) !void {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
             .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION,
+            .hint5v2_s16d16 => layout.HINT5V2_S16D16_SECTION,
+            .hint6v2_s16d16 => layout.HINT6V2_S16D16_SECTION,
         },
         .norms = .folded,
         .ple_rows = 1,
+    };
+    const is_v2_kind = kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16;
+    const v2_served = switch (kind) {
+        .hint4v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint4v2_s16d16),
+        .hint5v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint5v2_s16d16),
+        .hint6v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint6v2_s16d16),
+        else => true,
     };
     const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
     const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
@@ -266,6 +275,27 @@ fn runPack(kind: layout.ExpertKind) !void {
     try writePack(io, drafter_tmp.dir, a, try layout.drafter(a, .{ .vocab = VOCAB, .layers = 1, .target_layers = &.{ 0, 1 }, .conv = true }), 0xDF2_0002);
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const drafter_dir = try drafter_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    if (!v2_served) {
+        const eng = entry.loadEngineV2();
+        var info: entry.Info = .{};
+        var v: entry.Verdict = .{};
+        const opts_s = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir});
+        const eh = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of(opts_s),
+            .host = &Server.host,
+        }, &info, &v);
+        try std.testing.expect(eh == null);
+        try std.testing.expectEqual(entry.Verdict.Code.unsupported, v.code);
+        return;
+    }
 
     var prng = std.Random.DefaultPrng.init(0xDF2_0003);
     var prompt: [8400]u32 = undefined;
@@ -347,7 +377,7 @@ fn runPack(kind: layout.ExpertKind) !void {
     // own step, `len = 5122` puts `5121` rows in the first step (crossing Stage 1 5120/5121 while
     // keeping Stage 2 inline) and `len = 7170` puts `7169` rows in the first step (crossing Stage 2
     // 7168/7169).
-    if (kind == .hint4v2_s16d16) {
+    if (is_v2_kind) {
         qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
         defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
 
@@ -419,4 +449,12 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
 
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT4v2 s16d16" {
     try runPack(.hint4v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT5v2 s16d16" {
+    try runPack(.hint5v2_s16d16);
+}
+
+test "DFlash2 through the engine: answers with drafts are the answers without, HINT6v2 s16d16" {
+    try runPack(.hint6v2_s16d16);
 }

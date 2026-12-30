@@ -228,10 +228,18 @@ fn runCachedPlePack(kind: layout.ExpertKind, cache_mb: u32) !void {
             .hint8 => layout.HINT8_SECTION,
             .hint4l => layout.HINT4L_SECTION,
             .hint4v2_s16d16 => layout.HINT4V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
+            .hint5v2_s16d16 => layout.HINT5V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
+            .hint6v2_s16d16 => layout.HINT6V2_S16D16_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION,
         },
         .norms = .folded,
         .ple_rows = 1,
-        .ple_format = if (kind == .hint4v2_s16d16) .hint4v2_s16d16 else .bf16,
+        .ple_format = if (kind == .hint4v2_s16d16 or kind == .hint5v2_s16d16 or kind == .hint6v2_s16d16) .hint4v2_s16d16 else .bf16,
+    };
+    const v2_served = switch (kind) {
+        .hint4v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint4v2_s16d16),
+        .hint5v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint5v2_s16d16),
+        .hint6v2_s16d16 => qwen4.model_weights.servesHintV2Experts(.hint6v2_s16d16),
+        else => true,
     };
     const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
     const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
@@ -240,6 +248,31 @@ fn runCachedPlePack(kind: layout.ExpertKind, cache_mb: u32) !void {
     try writePack(io, drafter_tmp.dir, a, try layout.drafter(a, .{ .vocab = VOCAB, .layers = 1, .target_layers = &.{ 0, 1 }, .conv = true }), 0xDF2_C002);
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const drafter_dir = try drafter_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    if (!v2_served) {
+        const eng = entry.loadEngineV2();
+        var info: entry.Info = .{};
+        var v: entry.Verdict = .{};
+        const opts_s = try std.fmt.allocPrint(
+            a,
+            "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"ple_mode\":\"cached\",\"ple_cache_mb\":{d},\"draft_model\":\"{s}\"}}",
+            .{ cache_mb, drafter_dir },
+        );
+        const eh = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 2560,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of(opts_s),
+            .host = &Server.host,
+        }, &info, &v);
+        try std.testing.expect(eh == null);
+        try std.testing.expectEqual(entry.Verdict.Code.unsupported, v.code);
+        return;
+    }
 
     var prng = std.Random.DefaultPrng.init(0xDF2_C003);
     var prompt: [2100]u32 = undefined;
@@ -352,4 +385,12 @@ test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT4v2
 
 test "DFlash2 1-sync with cached PLE (ple_cache_mb=0): bit-exact parity, HINT4v2 (cached HINT4v2 table)" {
     try runCachedPlePack(.hint4v2_s16d16, 0);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT5v2 (cached HINT4v2 table)" {
+    try runCachedPlePack(.hint5v2_s16d16, 1);
+}
+
+test "DFlash2 1-sync with cached PLE (ple_cache_mb=1): bit-exact parity, HINT6v2 (cached HINT4v2 table)" {
+    try runCachedPlePack(.hint6v2_s16d16, 1);
 }

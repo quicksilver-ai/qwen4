@@ -51,11 +51,13 @@ pub const Pack = struct {
     entries: []const Entry,
 };
 
-pub const ExpertKind = enum { hint8, hint4l, hint4v2_s16d16 };
+pub const ExpertKind = enum { hint8, hint4l, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16 };
 
 pub const HINT8_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
 pub const HINT4L_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"trunk_layout\":\"I8-H256-B256F\",\"expert_layout\":\"L4G16-H256-B256F\",\"block_size\":256,\"hadamard\":256}";
 pub const HINT4V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint4_v2\":{\"table\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\"}";
+pub const HINT5V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint5v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint_v2\":{\"experts\":{\"bits\":5,\"format\":\"hint5v2-g16-m8\",\"layout\":\"L5G16M8-H256-B256F-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs\"}}";
+pub const HINT6V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint6v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint_v2\":{\"experts\":{\"bits\":6,\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs\"}}";
 pub const HINT4V2_PLE_SECTION = "\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\",\"row_bytes\":76}";
 
 /// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
@@ -180,11 +182,17 @@ pub fn model(a: Allocator, o: Model) !Pack {
                 try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U64", &.{ o.experts, 2048, 2 });
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
-            .hint4v2_s16d16 => {
-                try l.add("{s}.mlp.experts.gate_up_proj", .{lb}, "U8", &.{ o.experts, 1024, 1024 });
+            .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+                const bits: u64 = switch (o.kind) {
+                    .hint4v2_s16d16 => 4,
+                    .hint5v2_s16d16 => 5,
+                    .hint6v2_s16d16 => 6,
+                    else => unreachable,
+                };
+                try l.add("{s}.mlp.experts.gate_up_proj", .{lb}, "U8", &.{ o.experts, 1024, (2048 * bits) / 8 });
                 try l.add("{s}.mlp.experts.gate_up_proj.mscales", .{lb}, "U8", &.{ o.experts, 1024, 128 });
                 try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 1024, 8 });
-                try l.add("{s}.mlp.experts.down_proj", .{lb}, "U8", &.{ o.experts, 2048, 256 });
+                try l.add("{s}.mlp.experts.down_proj", .{lb}, "U8", &.{ o.experts, 2048, (512 * bits) / 8 });
                 try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U8", &.{ o.experts, 2048, 32 });
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
