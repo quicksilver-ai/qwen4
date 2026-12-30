@@ -147,6 +147,34 @@ pub const RequestedRoute = enum {
     }
 };
 
+/// Normalized hardware backend kind owned by `gpu_device.probeBackendKind()`.
+/// The device that is opened decides this value, never a compile flag or OS tag.
+pub const BackendKind = enum {
+    metal,
+    cuda,
+    rdna,
+    cpu,
+
+    pub fn name(self: BackendKind) []const u8 {
+        return switch (self) {
+            .metal => "metal",
+            .cuda => "cuda",
+            .rdna => "rdna",
+            .cpu => "cpu",
+        };
+    }
+};
+
+/// Single-owner per-route serving settings derived from `ActiveRoute` (not from pack variants).
+pub const RouteSettings = struct {
+    /// Maximum concurrent requests served by this route through `engine_entry`.
+    max_concurrent: u32,
+    /// Full-attention KV cache storage format used by this route.
+    kv_cache: KvCachePrecision,
+    /// GDN recurrent state precision (`true` = F32, `false` = BF16).
+    gdn_state_f32: bool,
+};
+
 pub const ActiveRoute = enum {
     hint8,
     oq4e,
@@ -158,6 +186,19 @@ pub const ActiveRoute = enum {
             .oq4e => "oq4e",
             .rdna_gguf => "rdna_gguf",
         };
+    }
+
+    /// Single owner of per-route serving settings (concurrency ceiling, KV format, GDN state dtype).
+    pub fn settings(self: ActiveRoute) RouteSettings {
+        return switch (self) {
+            .hint8 => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = false },
+            .oq4e => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+            .rdna_gguf => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+        };
+    }
+
+    pub fn maxConcurrent(self: ActiveRoute) u32 {
+        return self.settings().max_concurrent;
     }
 };
 
@@ -356,6 +397,7 @@ pub fn formatRouterStartup(active: ActiveRoute, requested: ?PrefillRouter, buf: 
 pub const ResolveError = error{
     RoutePackMismatch,
     UnsupportedPackFormat,
+    UnsupportedBackend,
 };
 
 /// Resolves the effective prefill chunk size from an optional requested chunk and `context_window`.
@@ -502,24 +544,53 @@ pub fn parseOptionsJson(allocator: Allocator, raw: []const u8) ParseError!Engine
     return parseOptionsJsonWithDiag(allocator, raw, null);
 }
 
-/// Resolves the active execution route given the requested route and detected pack format.
-/// Never silently falls back when an explicit route pin disagrees with the pack.
-pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat) ResolveError!ActiveRoute {
+pub const RouteRow = struct {
+    pack: PackFormat,
+    backend: BackendKind,
+    requested: RequestedRoute,
+    active: ActiveRoute,
+};
+
+/// Single-owner dispatch matrix mapping `(PackFormat, BackendKind, RequestedRoute)` to `ActiveRoute`.
+/// Each backend lane adds its own rows here together with its executor rather than adding a second
+/// decider in `vtable.zig` or `engine_entry.zig`.
+/// `.cpu` rows serve host tests without a GPU (`gpu_device.isHostTestWithoutGpu()`).
+pub const ROUTE_MATRIX = [_]RouteRow{
+    .{ .pack = .hint8, .backend = .metal, .requested = .auto, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .metal, .requested = .hint8, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .cpu, .requested = .auto, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .cpu, .requested = .hint8, .active = .hint8 },
+    .{ .pack = .oq4e, .backend = .metal, .requested = .auto, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .metal, .requested = .oq4e, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .cpu, .requested = .auto, .active = .oq4e },
+    .{ .pack = .oq4e, .backend = .cpu, .requested = .oq4e, .active = .oq4e },
+    .{ .pack = .rdna_gguf, .backend = .rdna, .requested = .auto, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .rdna, .requested = .rdna_gguf, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .cpu, .requested = .auto, .active = .rdna_gguf },
+    .{ .pack = .rdna_gguf, .backend = .cpu, .requested = .rdna_gguf, .active = .rdna_gguf },
+};
+
+fn isRequestedCompatibleWithPack(requested: RequestedRoute, pack: PackFormat) bool {
     return switch (pack) {
-        .hint8 => switch (requested) {
-            .auto, .hint8 => .hint8,
-            .oq4e, .rdna_gguf => error.RoutePackMismatch,
-        },
-        .oq4e => switch (requested) {
-            .auto, .oq4e => .oq4e,
-            .hint8, .rdna_gguf => error.RoutePackMismatch,
-        },
-        .rdna_gguf => switch (requested) {
-            .auto, .rdna_gguf => .rdna_gguf,
-            .hint8, .oq4e => error.RoutePackMismatch,
-        },
-        .unknown => error.UnsupportedPackFormat,
+        .hint8 => requested == .auto or requested == .hint8,
+        .oq4e => requested == .auto or requested == .oq4e,
+        .rdna_gguf => requested == .auto or requested == .rdna_gguf,
+        .unknown => false,
     };
+}
+
+/// Resolves the active execution route given the requested route, detected pack format, and
+/// active hardware backend (`gpu_device.probeBackendKind()`).
+/// Never silently falls back when an explicit route pin or backend disagrees with the pack.
+pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat, backend: BackendKind) ResolveError!ActiveRoute {
+    if (pack == .unknown) return error.UnsupportedPackFormat;
+    if (!isRequestedCompatibleWithPack(requested, pack)) return error.RoutePackMismatch;
+    for (ROUTE_MATRIX) |row| {
+        if (row.pack == pack and row.backend == backend and row.requested == requested) {
+            return row.active;
+        }
+    }
+    return error.UnsupportedBackend;
 }
 
 /// The refusal text for a pair that `resolveRoute` refuses: the route, the pack format and what to use instead.
@@ -541,6 +612,33 @@ pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
             else => "qwen4: unexpected route resolution error",
         },
         .unknown => "qwen4: pack has neither HINT8/HINT4L/HINT4v2 nor supported affine/BF16 Qwen4 markers",
+    };
+}
+
+/// Full refusal text for any `(requested, pack, backend)` triple refused by `resolveRoute`,
+/// preserving `mismatchReason` verbatim for pack/route mismatches and naming the backend for
+/// `error.UnsupportedBackend`.
+pub fn refusalReason(requested: RequestedRoute, pack: PackFormat, backend: BackendKind) []const u8 {
+    if (pack == .unknown or !isRequestedCompatibleWithPack(requested, pack)) {
+        return mismatchReason(requested, pack);
+    }
+    return switch (pack) {
+        .hint8 => switch (backend) {
+            .cuda => "qwen4: HINT8/HINT4v2 pack is not supported on backend cuda",
+            .rdna => "qwen4: HINT8/HINT4v2 pack is not supported on backend rdna (AMD GPUs need a GGUF pack)",
+            .metal, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .oq4e => switch (backend) {
+            .cuda => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend cuda)",
+            .rdna => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend rdna)",
+            .metal, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .rdna_gguf => switch (backend) {
+            .metal => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend metal)",
+            .cuda => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend cuda)",
+            .rdna, .cpu => "qwen4: unexpected route resolution error",
+        },
+        .unknown => mismatchReason(requested, pack),
     };
 }
 
@@ -643,18 +741,46 @@ test "route: draft_model parses string and empty string and resolves relative to
     try testing.expectEqual(@as(?[]u8, null), try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", null));
 }
 
-test "route: resolveRoute enforces auto selection and fail-closed cross-route mismatch refusal" {
+test "route: resolveRoute enforces auto selection, backend matrix, per-route settings, and fail-closed refusals" {
     const testing = std.testing;
-    try testing.expectEqual(ActiveRoute.hint8, try resolveRoute(.auto, .hint8));
-    try testing.expectEqual(ActiveRoute.hint8, try resolveRoute(.hint8, .hint8));
-    try testing.expectEqual(ActiveRoute.oq4e, try resolveRoute(.auto, .oq4e));
-    try testing.expectEqual(ActiveRoute.oq4e, try resolveRoute(.oq4e, .oq4e));
+    // Exhaustive table check over every (pack, backend, requested) triple.
+    for (std.enums.values(PackFormat)) |pack| {
+        for (std.enums.values(BackendKind)) |backend| {
+            for (std.enums.values(RequestedRoute)) |requested| {
+                var expected: ?ActiveRoute = null;
+                for (ROUTE_MATRIX) |row| {
+                    if (row.pack == pack and row.backend == backend and row.requested == requested) {
+                        expected = row.active;
+                        break;
+                    }
+                }
+                if (expected) |want| {
+                    try testing.expectEqual(want, try resolveRoute(requested, pack, backend));
+                } else if (pack == .unknown) {
+                    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(requested, pack, backend));
+                    try testing.expect(refusalReason(requested, pack, backend).len > 0);
+                } else if (!isRequestedCompatibleWithPack(requested, pack)) {
+                    try testing.expectError(error.RoutePackMismatch, resolveRoute(requested, pack, backend));
+                    try testing.expectEqualStrings(mismatchReason(requested, pack), refusalReason(requested, pack, backend));
+                } else {
+                    try testing.expectError(error.UnsupportedBackend, resolveRoute(requested, pack, backend));
+                    const why = refusalReason(requested, pack, backend);
+                    try testing.expect(std.mem.indexOf(u8, why, backend.name()) != null);
+                }
+            }
+        }
+    }
 
-    try testing.expectError(error.RoutePackMismatch, resolveRoute(.hint8, .oq4e));
-    try testing.expectError(error.RoutePackMismatch, resolveRoute(.oq4e, .hint8));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.auto, .unknown));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.hint8, .unknown));
-    try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.oq4e, .unknown));
+    // Per-route settings owned by ActiveRoute.
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.hint8.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.hint8.settings().kv_cache);
+    try testing.expect(!ActiveRoute.hint8.settings().gdn_state_f32);
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.oq4e.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.oq4e.settings().kv_cache);
+    try testing.expect(ActiveRoute.oq4e.settings().gdn_state_f32);
+    try testing.expectEqual(@as(u32, 1), ActiveRoute.rdna_gguf.maxConcurrent());
+    try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.rdna_gguf.settings().kv_cache);
+    try testing.expect(ActiveRoute.rdna_gguf.settings().gdn_state_f32);
 }
 
 test "route: mismatchReason names the route, the pack and what to use for every refused pair" {
@@ -669,7 +795,10 @@ test "route: mismatchReason names the route, the pack and what to use for every 
         .{ .requested = .oq4e, .pack = .rdna_gguf, .reason = "qwen4: route=oq4e refused GGUF pack (on an AMD GPU use route=auto; a Mac needs an oQ4e pack)" },
     };
     for (cases) |c| {
-        try testing.expectError(error.RoutePackMismatch, resolveRoute(c.requested, c.pack));
+        for (std.enums.values(BackendKind)) |backend| {
+            try testing.expectError(error.RoutePackMismatch, resolveRoute(c.requested, c.pack, backend));
+            try testing.expectEqualStrings(c.reason, refusalReason(c.requested, c.pack, backend));
+        }
         try testing.expectEqualStrings(c.reason, mismatchReason(c.requested, c.pack));
     }
     for (std.enums.values(RequestedRoute)) |requested| {

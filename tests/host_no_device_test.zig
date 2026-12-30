@@ -53,6 +53,62 @@ test "a GPU without neural accelerators and a macOS that is too old are refused,
     try testing.expectError(error.MetalNaxUnavailable, gpu_device.openMetalContext(a, null));
 }
 
+test "probeBackendKind and backendKindFromDevice cover every backend and host-test branch" {
+    const route = qwen4.route;
+    defer gpu_device.host_test_machine = null;
+
+    // Host test without a pretended machine returns .cpu without touching hardware.
+    gpu_device.host_test_machine = null;
+    try testing.expectEqual(route.BackendKind.cpu, try gpu_device.probeBackendKind(null));
+
+    // Direct DeviceInfo mapping for every supported quicksilver backend kind.
+    try testing.expectEqual(route.BackendKind.metal, gpu_device.backendKindFromDevice(&.{ .backend = .metal }));
+    try testing.expectEqual(route.BackendKind.cuda, gpu_device.backendKindFromDevice(&.{ .backend = .cuda }));
+    try testing.expectEqual(route.BackendKind.rdna, gpu_device.backendKindFromDevice(&.{ .backend = .rdna4_hsa }));
+    try testing.expectEqual(route.BackendKind.rdna, gpu_device.backendKindFromDevice(&.{ .backend = .hip }));
+
+    // Host test with host_test_machine set follows the device backend (not OS or build flags).
+    gpu_device.host_test_machine = machine("applegpu_g17s", "Apple M5 Max", "27.2");
+    try testing.expectEqual(route.BackendKind.metal, try gpu_device.probeBackendKind(null));
+    gpu_device.host_test_machine = .{ .gpu = .{ .backend = .cuda }, .macos = "27.2" };
+    try testing.expectEqual(route.BackendKind.cuda, try gpu_device.probeBackendKind(null));
+    gpu_device.host_test_machine = .{ .gpu = .{ .backend = .rdna4_hsa }, .macos = "27.2" };
+    try testing.expectEqual(route.BackendKind.rdna, try gpu_device.probeBackendKind(null));
+    gpu_device.host_test_machine = .{ .gpu = .{ .backend = .hip }, .macos = "27.2" };
+    try testing.expectEqual(route.BackendKind.rdna, try gpu_device.probeBackendKind(null));
+
+    // Production path (probeBackendKindFromOpener): a failed device open NEVER becomes .cpu;
+    // it fails closed with error.NoGpuDevice carrying the backend's lastDefaultError() string.
+    const FailingOpener = struct {
+        fn open() qs.Error!qs.DeviceInfo {
+            return error.BackendUnavailable;
+        }
+        fn lastErr() []const u8 {
+            return "cuda driver init failed: CUDA_ERROR_NO_DEVICE";
+        }
+    };
+    var refusal: qwen4.metal_weights.Refusal = .{};
+    try testing.expectError(
+        error.NoGpuDevice,
+        gpu_device.probeBackendKindFromOpener(FailingOpener.open, FailingOpener.lastErr, &refusal),
+    );
+    try testing.expect(std.mem.indexOf(u8, refusal.slice(), "CUDA_ERROR_NO_DEVICE") != null);
+
+    // Production path with a live CUDA opener returns .cuda directly.
+    const CudaOpener = struct {
+        fn open() qs.Error!qs.DeviceInfo {
+            return .{ .backend = .cuda };
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+    };
+    try testing.expectEqual(
+        route.BackendKind.cuda,
+        try gpu_device.probeBackendKindFromOpener(CudaOpener.open, CudaOpener.lastErr, null),
+    );
+}
+
 test "the minimum macOS of the engine is the one of the package" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const script = try std.Io.Dir.cwd().readFileAlloc(io, "scripts/package-qwen4.sh", a, .limited(1 << 20));

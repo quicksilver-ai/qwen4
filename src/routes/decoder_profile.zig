@@ -206,7 +206,7 @@ pub const DecoderProfile = struct {
                     .lm_head_kind = .hint8_i8,
                     .decode_act_epilogue = .fwht256_rot,
                     .prefill_act_epilogue = .fwht256_quant_i8,
-                    .gdn_gate_dtype = if (cfg.gdn_state_f32) .f32 else .bf16,
+                    .gdn_gate_dtype = if (route.ActiveRoute.hint8.settings().gdn_state_f32) .f32 else .bf16,
                 };
             },
             .oq4e => .{
@@ -220,7 +220,7 @@ pub const DecoderProfile = struct {
                 .lm_head_kind = .oq4e_q6_g64,
                 .decode_act_epilogue = .bf16_identity,
                 .prefill_act_epilogue = .bf16_identity,
-                .gdn_gate_dtype = .f32,
+                .gdn_gate_dtype = if (route.ActiveRoute.oq4e.settings().gdn_state_f32) .f32 else .bf16,
             },
             .rdna_gguf => .{
                 .active_route = .rdna_gguf,
@@ -387,11 +387,12 @@ pub const DecoderProfile = struct {
             }
         }.f;
 
-        if (opts.kv_cache == .q8_5) {
+        const route_kv = self.active_route.settings().kv_cache;
+        if (opts.kv_cache != .auto and opts.kv_cache != route_kv) {
             return fail(
                 diag_buf,
-                "qwen4: kv_cache=q8_5 is not wired yet for pack '{s}' (requires Q8.5 KV kernels; use kv_cache=auto or bf16)",
-                .{self.pack.name()},
+                "qwen4: kv_cache={s} is not wired yet for pack '{s}' (route '{s}' uses kv_cache={s}; use kv_cache=auto or {s})",
+                .{ opts.kv_cache.name(), self.pack.name(), self.active_route.name(), route_kv.name(), route_kv.name() },
             );
         }
 

@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const route = @import("../route.zig");
 const Refusal = @import("metal_weights.zig").Refusal;
 
 const Allocator = std.mem.Allocator;
@@ -20,6 +21,7 @@ pub const min_macos = "27.2";
 pub const needs_macos = "qwen4 needs macOS " ++ min_macos ++ " or later";
 
 pub const MachineError = error{ MetalNaxUnavailable, UnsupportedMacos };
+pub const ProbeError = error{NoGpuDevice};
 
 pub const HostTestMachine = struct { gpu: qs.DeviceInfo, macos: []const u8 };
 
@@ -35,6 +37,60 @@ fn isHostTest() bool {
 /// True only in a host test that pretends no GPU: a handle without an executor is allowed.
 pub fn isHostTestWithoutGpu() bool {
     return isHostTest() and host_test_machine == null;
+}
+
+/// Maps a `quicksilver.DeviceInfo` backend tag to `route.BackendKind`.
+pub fn backendKindFromDevice(info: *const qs.DeviceInfo) route.BackendKind {
+    return switch (info.backend) {
+        .metal => .metal,
+        .cuda => .cuda,
+        .rdna4_hsa, .hip => .rdna,
+    };
+}
+
+/// Testable core of `probeBackendKind`: invokes `open_fn` to open the active GPU device and
+/// fails closed with `error.NoGpuDevice` carrying `last_err_fn()` when no GPU opens (never
+/// falling through to `.cpu` in production).
+pub fn probeBackendKindFromOpener(
+    open_fn: fn () qs.Error!qs.DeviceInfo,
+    last_err_fn: fn () []const u8,
+    refusal_out: ?*Refusal,
+) error{NoGpuDevice}!route.BackendKind {
+    const info = open_fn() catch |err| {
+        const detail = last_err_fn();
+        if (detail.len > 0) {
+            Refusal.setOpt(refusal_out, "qwen4: GPU device unavailable: {s}", .{detail});
+        } else {
+            Refusal.setOpt(refusal_out, "qwen4: GPU device unavailable: {s}", .{@errorName(err)});
+        }
+        return error.NoGpuDevice;
+    };
+    return backendKindFromDevice(&info);
+}
+
+fn openDefaultDeviceInfo() qs.Error!qs.DeviceInfo {
+    var dev = try qs.Device.initDefault();
+    defer dev.deinit();
+    return dev.info;
+}
+
+/// Single owner of the active hardware `BackendKind` read by `load_bytes` and `open`.
+///
+/// Precedence:
+/// 1. In host tests (`QWEN4_HOST_TEST` in test builds):
+///    - If `host_test_machine` is set, maps `host_test_machine.gpu`.
+///    - Otherwise returns `.cpu` without touching any hardware driver.
+/// 2. In production (including builds that include both CUDA and AMD runtimes):
+///    - Opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so the
+///      device that is opened decides, never a compile-time flag or operating system tag.
+///    - If no GPU device opens, fails closed with `error.NoGpuDevice` carrying
+///      `qs.backend.lastDefaultError()` (never silently falls back to `.cpu`).
+pub fn probeBackendKind(refusal_out: ?*Refusal) error{NoGpuDevice}!route.BackendKind {
+    if (isHostTest()) {
+        if (host_test_machine) |*m| return backendKindFromDevice(&m.gpu);
+        return .cpu;
+    }
+    return probeBackendKindFromOpener(openDefaultDeviceInfo, qs.backend.lastDefaultError, refusal_out);
 }
 
 fn macosVersion(buf: []u8) []const u8 {

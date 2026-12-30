@@ -256,14 +256,15 @@ pub const ParseRefusal = struct {
     }
 };
 
-/// Single owner of GDN SSM recurrent-state precision.
-/// HINT8 trunks serve BF16 state; oQ4e and plain BF16 keep F32 (matching stock MLX).
+/// Single owner of GDN SSM recurrent-state precision, delegating directly to
+/// `route.ActiveRoute.settings().gdn_state_f32`.
 /// `text_config.mamba_ssm_dtype` is intentionally NOT used because both published
 /// HINT8/HINT4L packs carry `"float32"` from the source model while serving BF16 state.
 pub fn gdnStateF32ForTrunk(trunk: TrunkFormat) bool {
     return switch (trunk) {
-        .hint8 => false,
-        .oq4e, .bf16, .rdna_gguf => true,
+        .hint8 => route.ActiveRoute.hint8.settings().gdn_state_f32,
+        .oq4e, .bf16 => route.ActiveRoute.oq4e.settings().gdn_state_f32,
+        .rdna_gguf => route.ActiveRoute.rdna_gguf.settings().gdn_state_f32,
     };
 }
 
@@ -1368,8 +1369,8 @@ test "config: parses HINT4L/HINT8 pack and detects PackFormat.hint8" {
     try testing.expect(cfg.isMoe());
     try testing.expect(!cfg.isFullAttnLayer(0));
     try testing.expect(cfg.isFullAttnLayer(3));
-    try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(.auto, cfg.pack_format));
-    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(.oq4e, cfg.pack_format));
+    try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(.auto, cfg.pack_format, .metal));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(.oq4e, cfg.pack_format, .metal));
 }
 
 test "config: parses oQ4e MLX affine pack and detects PackFormat.oq4e" {
@@ -1386,8 +1387,8 @@ test "config: parses oQ4e MLX affine pack and detects PackFormat.oq4e" {
     try testing.expectEqual(@as(u32, 4), cfg.affine.bits);
     try testing.expectEqual(@as(u32, 64), cfg.affine.group_size);
     try testing.expectEqual(@as(u32, 1), cfg.num_nextn_predict_layers);
-    try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(.auto, cfg.pack_format));
-    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(.hint8, cfg.pack_format));
+    try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(.auto, cfg.pack_format, .metal));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(.hint8, cfg.pack_format, .metal));
 }
 
 test "config: rejects non-qwen4, invalid geometry, and ambiguous norm means" {
