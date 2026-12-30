@@ -594,7 +594,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         });
     }
 
-    // 2c. Packed-trunk synthetic Qwen4-35B-A3B layouts (HINT6-E4-P4 and HINT5-E3-P4 when served)
+    // 2c. Packed-trunk synthetic Qwen4-35B-A3B layouts (HINT6-E4-P4, HINT5-E3-P4, HINT4-E2-P4 when served)
     for ([_]struct {
         label: []const u8,
         trunk_ef: config.Hint8ExpertFormat,
@@ -603,6 +603,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
     }{
         .{ .label = "HINT6-E4-P4", .trunk_ef = .hint6v2_s16d16, .expert_ef = .hint4v2_s16d16, .hc_quant = .hint6v2 },
         .{ .label = "HINT5-E3-P4", .trunk_ef = .hint5v2_s16d16, .expert_ef = .hint3v2_s16d16, .hc_quant = .hint5v2 },
+        .{ .label = "HINT4-E2-P4", .trunk_ef = .hint4v2_s16d16, .expert_ef = .hint2v2_s4d8, .hc_quant = .hint4v2 },
     }) |ptc| {
         const tfmt = linear_dispatch.hintTrunkFormat(ptc.trunk_ef) orelse continue;
         const efmt = forward_dataflow.hintPromptFormatFor(ptc.expert_ef) orelse continue;
@@ -611,6 +612,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         if (!forward_dataflow.isServedMoeSharedPair(upack, tfmt)) continue;
         const tbits: i32 = @intCast(tfmt.facts().bits);
         const ebits: i32 = @intCast(efmt.facts().bits);
+        const em_b: i32 = @intCast(efmt.facts().m_bytes_per_256);
         const hv2Lin = struct {
             fn make(fmt: config.Hint8ExpertFormat, bits: i32, n: i32, k: i32) model_weights.LinearTensor {
                 return .{ .hint_v2 = .{
@@ -655,11 +657,11 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                     .experts = .{ .hint_v2 = .{
                         .format = ptc.expert_ef,
                         .gu_w = dummyTensor(&.{ 256, 1024, @divExact(2048 * ebits, 8) }, .uint8),
-                        .gu_m = dummyTensor(&.{ 256, 1024, 128 }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 8 * em_b }, .uint8),
                         .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
                         .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
                         .dn_w = dummyTensor(&.{ 256, 2048, @divExact(512 * ebits, 8) }, .uint8),
-                        .dn_m = dummyTensor(&.{ 256, 2048, 32 }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 2 * em_b }, .uint8),
                         .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
                         .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
                     } },
@@ -699,11 +701,11 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                     .experts = .{ .hint_v2 = .{
                         .format = ptc.expert_ef,
                         .gu_w = dummyTensor(&.{ 256, 1024, @divExact(2048 * ebits, 8) }, .uint8),
-                        .gu_m = dummyTensor(&.{ 256, 1024, 128 }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 8 * em_b }, .uint8),
                         .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
                         .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
                         .dn_w = dummyTensor(&.{ 256, 2048, @divExact(512 * ebits, 8) }, .uint8),
-                        .dn_m = dummyTensor(&.{ 256, 2048, 32 }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 2 * em_b }, .uint8),
                         .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
                         .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
                     } },

@@ -51,7 +51,7 @@ pub const Pack = struct {
     entries: []const Entry,
 };
 
-pub const ExpertKind = enum { hint8, hint4l, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16 };
+pub const ExpertKind = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16 };
 pub const TrunkKind = enum {
     hint8,
     hint4v2_s16d16,
@@ -75,6 +75,7 @@ pub const HINT5V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint5v
 pub const HINT6V2_S16D16_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint6v2-g16-m8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256},\"hint_v2\":{\"experts\":{\"bits\":6,\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs\"}}";
 pub const HINT6_E4_P4_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4v2-g16-m8\",\"trunk_format\":\"hint6v2-g16-m8\",\"trunk_layout\":\"L6G16M8-H256-B256F-RM-V2\",\"expert_layout\":\"L4G16M8-H256-B256F-V2\",\"block_size\":256,\"hadamard\":256},\"hint4_v2\":{\"table\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\"},\"hint_v2\":{\"trunk\":{\"bits\":6,\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-RM-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w6-s104-o40-ns16-nd16-b18-d08-abs\"}}";
 pub const HINT5_E3_P4_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint3v2-g16-m8\",\"trunk_format\":\"hint5v2-g16-m8\",\"trunk_layout\":\"L5G16M8-H256-B256F-RM-V2\",\"expert_layout\":\"L3G16M8-H256-B256F-V2\",\"block_size\":256,\"hadamard\":256},\"hint_v2\":{\"experts\":{\"bits\":3,\"format\":\"hint3v2-g16-m8\",\"layout\":\"L3G16M8-H256-B256F-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs\"},\"trunk\":{\"bits\":5,\"format\":\"hint5v2-g16-m8\",\"layout\":\"L5G16M8-H256-B256F-RM-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w5-s212-o80-ns16-nd16-b17-d12-abs\"}}";
+pub const HINT4_E2_P4_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint2v2-g8-m5\",\"trunk_format\":\"hint4v2-g16-m8\",\"trunk_layout\":\"L4G16M8-H256-B256F-RM-V2\",\"expert_layout\":\"L2G8M5-H256-B256F-V2\",\"block_size\":256,\"hadamard\":256},\"hint_v2\":{\"experts\":{\"bits\":2,\"format\":\"hint2v2-g8-m5\",\"layout\":\"L2G8M5-H256-B256F-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs\"},\"trunk\":{\"bits\":4,\"format\":\"hint4v2-g16-m8\",\"layout\":\"L4G16M8-H256-B256F-RM-V2\",\"packing\":\"b256-plane\",\"emit_as_hint8\":false,\"table\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\"}}";
 pub const HINT4V2_PLE_SECTION = "\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"halfbits-s384-o192-ns16-nd16-b13-d18-abs\",\"row_bytes\":76}";
 
 /// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
@@ -211,19 +212,21 @@ pub fn model(a: Allocator, o: Model) !Pack {
                 try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U64", &.{ o.experts, 2048, 2 });
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
-            .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
+            .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => {
                 const bits: u64 = switch (o.kind) {
+                    .hint2v2_s4d8 => 2,
                     .hint3v2_s16d16 => 3,
                     .hint4v2_s16d16 => 4,
                     .hint5v2_s16d16 => 5,
                     .hint6v2_s16d16 => 6,
                     else => unreachable,
                 };
+                const sel_b: u64 = if (o.kind == .hint2v2_s4d8) 20 else 16;
                 try l.add("{s}.mlp.experts.gate_up_proj", .{lb}, "U8", &.{ o.experts, 1024, (2048 * bits) / 8 });
-                try l.add("{s}.mlp.experts.gate_up_proj.mscales", .{lb}, "U8", &.{ o.experts, 1024, 128 });
+                try l.add("{s}.mlp.experts.gate_up_proj.mscales", .{lb}, "U8", &.{ o.experts, 1024, 8 * sel_b });
                 try l.add("{s}.mlp.experts.gate_up_proj.scales", .{lb}, "F32", &.{ o.experts, 1024, 8 });
                 try l.add("{s}.mlp.experts.down_proj", .{lb}, "U8", &.{ o.experts, 2048, (512 * bits) / 8 });
-                try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U8", &.{ o.experts, 2048, 32 });
+                try l.add("{s}.mlp.experts.down_proj.mscales", .{lb}, "U8", &.{ o.experts, 2048, 2 * sel_b });
                 try l.add("{s}.mlp.experts.down_proj.scales", .{lb}, "F32", &.{ o.experts, 2048, 2 });
             },
         }

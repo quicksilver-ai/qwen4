@@ -10,7 +10,7 @@ const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const spec_decode = @import("spec_decode.zig");
 
-pub const Pack = enum { hint8, hint4l, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
+pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///
@@ -28,7 +28,7 @@ pub const MoeServingPolicy = struct {
     pub fn useUnifiedMoe(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         if (rows < 1 or rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return false;
         return switch (pack) {
-            .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e => true,
+            .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .oq4e => true,
             .hint8 => rows <= HINT8_UNIFIED_MAX_M,
         };
     }
@@ -45,7 +45,7 @@ pub const MoeServingPolicy = struct {
         if (!useUnifiedMoe(pack, rows)) return false;
         return switch (pack) {
             .hint8 => rows == 1 or rows == 2 or rows == 4,
-            .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => rows >= 1 and rows <= 8,
+            .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => rows >= 1 and rows <= 8,
             .oq4e => rows == 1,
         };
     }
@@ -140,6 +140,10 @@ pub fn experts(pack: Pack, rows: u32) ?Experts {
         else
             null,
         .hint4l => if (MoeServingPolicy.useUnifiedMoe(.hint4l, rows))
+            .hint4l_unified
+        else
+            null,
+        .hint2v2_s4d8 => if (MoeServingPolicy.useUnifiedMoe(.hint2v2_g8m5, rows))
             .hint4l_unified
         else
             null,

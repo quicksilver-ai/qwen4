@@ -21,6 +21,8 @@ pub const PackKind = enum {
     hint8,
     /// Hadamard-rotated INT8 trunk + HINT4L-G16 4-bit routed experts.
     hint4l,
+    /// Hadamard-rotated INT8/HINT4 trunk + HINT2v2 G8 4s x 8d (2.75 bpw, b256-plane) routed experts.
+    hint2v2_s4d8,
     /// Hadamard-rotated INT8 trunk + HINT3v2 s16d16 (3.625 bpw, b256-plane) routed experts.
     hint3v2_s16d16,
     /// Hadamard-rotated INT8 trunk + HINT4v2 s16d16 (4.625 bpw, u8 mscales) routed experts.
@@ -38,6 +40,7 @@ pub const PackKind = enum {
         return switch (self) {
             .hint8 => "hint8",
             .hint4l => "hint4l",
+            .hint2v2_s4d8 => "hint2v2_s4d8",
             .hint3v2_s16d16 => "hint3v2_s16d16",
             .hint4v2_s16d16 => "hint4v2_s16d16",
             .hint5v2_s16d16 => "hint5v2_s16d16",
@@ -49,7 +52,7 @@ pub const PackKind = enum {
 
     pub fn isHintFamily(self: PackKind) bool {
         return switch (self) {
-            .hint8, .hint4l, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => true,
+            .hint8, .hint4l, .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => true,
             .oq4e, .rdna_gguf => false,
         };
     }
@@ -99,6 +102,8 @@ pub const QsaKind = enum {
 pub const MoeKind = enum {
     /// HINT4L-G16 routed experts (Form 2 `turbonax_nax_int8.moe_unified` 1..16, `hybrid` 17..511, `coop_b256`).
     hint4l_g16,
+    /// HINT2v2 G8 4s x 8d routed experts (`halfbits-w2-s1792-o1536-ns4-nd8-b3-d44-abs`, b256-plane).
+    hint2v2_s4d8,
     /// HINT3v2 s16d16 routed experts (`halfbits-w3-s672-o320-ns16-nd16-b10-d26-abs`, b256-plane).
     hint3v2_s16d16,
     /// HINT4v2 s16d16 routed experts (`halfbits-s384-o192-ns16-nd16-b13-d18-abs`, u8 mscales).
@@ -172,9 +177,9 @@ pub const DecoderProfile = struct {
         return switch (active_route) {
             .hint8 => blk: {
                 const pk: PackKind = switch (cfg.hint8.expert_format) {
-                    // Unserved HINT2 width is refused at open by the loader until its kernels land.
-                    .hint2v2_s4d8, .hint4v2_s16d16 => .hint4v2_s16d16,
+                    .hint2v2_s4d8 => .hint2v2_s4d8,
                     .hint3v2_s16d16 => .hint3v2_s16d16,
+                    .hint4v2_s16d16 => .hint4v2_s16d16,
                     .hint5v2_s16d16 => .hint5v2_s16d16,
                     .hint6v2_s16d16 => .hint6v2_s16d16,
                     .hint4l_g16 => .hint4l,
@@ -182,6 +187,7 @@ pub const DecoderProfile = struct {
                     .unspecified => if (cfg.hint8.is_hint4l_experts) .hint4l else .hint8,
                 };
                 const mk: MoeKind = switch (pk) {
+                    .hint2v2_s4d8 => .hint2v2_s4d8,
                     .hint3v2_s16d16 => .hint3v2_s16d16,
                     .hint4v2_s16d16 => .hint4v2_s16d16,
                     .hint5v2_s16d16 => .hint5v2_s16d16,
@@ -247,6 +253,10 @@ pub const DecoderProfile = struct {
                     prof.moe_kind = .hint4l_g16;
                 },
                 .hint_v2 => |e| switch (e.format) {
+                    .hint2v2_s4d8 => {
+                        prof.pack = .hint2v2_s4d8;
+                        prof.moe_kind = .hint2v2_s4d8;
+                    },
                     .hint3v2_s16d16 => {
                         prof.pack = .hint3v2_s16d16;
                         prof.moe_kind = .hint3v2_s16d16;
@@ -305,6 +315,7 @@ pub const DecoderProfile = struct {
         return switch (self.pack) {
             .hint8 => .hint8,
             .hint4l => .hint4l,
+            .hint2v2_s4d8 => .hint2v2_s4d8,
             .hint3v2_s16d16 => .hint3v2_s16d16,
             .hint4v2_s16d16 => .hint4v2_s16d16,
             .hint5v2_s16d16 => .hint5v2_s16d16,

@@ -85,9 +85,9 @@ pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.Lay
             "nax_int8_gemv_hint8_packed_m1_bf16",
         .mlp_or_moe_graph = if (is_moe)
             switch (cfg.hint8.expert_format) {
-                // Unserved HINT2 width is refused at open by the loader until its kernels land.
-                .hint2v2_s4d8, .hint4v2_s16d16 => if (is_prefill) "nax_int8_moe_hint4v2_s16d16_b256f_bf16" else "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
+                .hint2v2_s4d8 => if (is_prefill) "nax_int8_moe_hint2v2_g8m5_b256f_bf16" else "nax_int8_moe_unified_decode_s1_hint2v2_g8m5_bf16",
                 .hint3v2_s16d16 => if (is_prefill) "nax_int8_moe_hint3v2_s16d16_b256f_bf16" else "nax_int8_moe_unified_decode_s1_hint3v2_s16d16_bf16",
+                .hint4v2_s16d16 => if (is_prefill) "nax_int8_moe_hint4v2_s16d16_b256f_bf16" else "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
                 .hint5v2_s16d16 => if (is_prefill) "nax_int8_moe_hint5v2_s16d16_b256f_bf16" else "nax_int8_moe_unified_decode_s1_hint5v2_s16d16_bf16",
                 .hint6v2_s16d16 => if (is_prefill) "nax_int8_moe_hint6v2_s16d16_b256f_bf16" else "nax_int8_moe_unified_decode_s1_hint6v2_s16d16_bf16",
                 .hint4l_g16 => if (is_prefill) "nax_int8_moe_hint4l_g16_b256f_bf16" else "nax_int8_moe_hint4l_g16_decode_bf16",
