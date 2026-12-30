@@ -2412,22 +2412,20 @@ const Hint8ServedBuilder = struct {
 
     fn moeHint8(self: Hint8ServedBuilder, ctx: *qs.Context) !model_weights.MoeTensorBlock {
         const a = self.a;
-        const router = try self.bf16(&.{ 2048, 256 }, 0, 0.15);
-        const router_ek = try self.transposed(router);
+        const router = try self.bf16(&.{ 256, 2048 }, 0, 0.15);
         const sg = try self.bf16(&.{ 1, 2048 }, 0, 0.04);
         const router_q = try a.allocTensor(&.{ 256, 2048 }, .int8);
         const router_s = try a.allocTensor(&.{ 8, 256 }, .float32);
         const sg_rot = try a.allocTensor(&.{2048}, .float32);
         var s = try gpu_step.StepScope.begin(ctx, null);
         errdefer s.abort();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router_ek, .q = router_q, .s = router_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router, .q = router_q, .s = router_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = sg, .x_rot = try viewTensorAt(sg_rot, 0, &.{ 1, 2048 }, .float32) });
         _ = try s.commitAndWait();
 
         const gu = try self.h8(1024, 2048, 0.0006);
         return .{
             .router = .{ .bf16 = router },
-            .router_ek = router_ek,
             .router_q = router_q,
             .router_s = router_s,
             .sg_rot_f32 = sg_rot,
@@ -2447,15 +2445,14 @@ const Hint8ServedBuilder = struct {
 
     fn moeHint4l(self: Hint8ServedBuilder, ctx: *qs.Context) !model_weights.MoeTensorBlock {
         const a = self.a;
-        const router = try self.bf16(&.{ 2048, 256 }, 0, 0.15);
-        const router_ek = try self.transposed(router);
+        const router = try self.bf16(&.{ 256, 2048 }, 0, 0.15);
         const sg = try self.bf16(&.{ 1, 2048 }, 0, 0.04);
         const router_q = try a.allocTensor(&.{ 256, 2048 }, .int8);
         const router_s = try a.allocTensor(&.{ 8, 256 }, .float32);
         const sg_rot = try a.allocTensor(&.{2048}, .float32);
         var s = try gpu_step.StepScope.begin(ctx, null);
         errdefer s.abort();
-        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router_ek, .q = router_q, .s = router_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router, .q = router_q, .s = router_s, .variant = .r1 });
         _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = sg, .x_rot = try viewTensorAt(sg_rot, 0, &.{ 1, 2048 }, .float32) });
         _ = try s.commitAndWait();
 
@@ -2471,7 +2468,6 @@ const Hint8ServedBuilder = struct {
         const gu = try self.h8(1024, 2048, 0.0006);
         return .{
             .router = .{ .bf16 = router },
-            .router_ek = router_ek,
             .router_q = router_q,
             .router_s = router_s,
             .sg_rot_f32 = sg_rot,

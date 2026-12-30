@@ -583,8 +583,7 @@ fn buildSyntheticWeights(
     };
 
     const moe_block: model_weights.MoeTensorBlock = .{
-        .router = if (v.active_route == .oq4e) try allocBf16Linear(arena, E, H) else try allocBf16Linear(arena, H, E),
-        .router_ek = if (v.active_route == .hint8) try arena.allocTensor(&.{ E, H }, .bfloat16) else null,
+        .router = try allocBf16Linear(arena, E, H),
         .router_q = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{ E, H }, .int8) else null,
         .router_s = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{ @divExact(H, 256), E }, .float32) else null,
         .sg_rot_f32 = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{H}, .float32) else null,
@@ -2882,7 +2881,6 @@ test "served_capture (#349): the one-row kernels and those of more rows are in t
         "qs_fus__gdn_ab_only_parity_2048_32_bf16",
         "qs_fus__gdn_rot_and_ab_parity_2048_32_bf16",
         "qs_fus__nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
-        "qs_fus__nax_int8_moe_rot_router_gate_k2048_e256_bf16",
     }) |name| {
         for (captured.items) |it| {
             if (std.mem.eql(u8, it.fn_name, name)) break;

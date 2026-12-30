@@ -416,7 +416,7 @@ Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` expert
   - `M = 1` decode: unified 2-launch `MoeUnifiedDecodeS1Core -> barrier -> MoeUnifiedDecodeS2WsumCore` (re-folding `shared_expert_gate` Q8-G64 directly into S1).
   - `M = 2..16` verify: verbatim 2-launch `turbonax_nax_bf16.moe_decode` (`MlxAffineMoeDecodeGateUpCore -> barrier -> MlxAffineMoeDecodeDownCombineCore`, 0-byte AIR diff vs `main`, supporting both Q8-G64 and dense BF16 shared gates, zero duplicated graphs).
 - **Router Prologue:**
-  - **HINT8 / HINT4L:** `MoeRotRouterGateCore` (`Grid = (1 + E/8, M, 1) = (33, M, 1)`, `TG = 256`) fuses `tg_x == 0` FWHT-256 rotation + `shared_expert_gate` dot with `tg_x >= 1` BF16 Router GEMV (`X @ W_R`). One row reads the router as the checkpoint stores it (`[256, 2048]`, 265 groups of 32 threads) and writes the same bits; `rotRouterGateRoute` decides.
+  - **HINT8 / HINT4L:** `MoeRotRouterGateEkCore` (`Grid = (265, M, 1)`, `TG = 32`) fuses the FWHT-256 rotation (8 groups), the `shared_expert_gate` dot (1 group) and the BF16 router GEMV (256 groups, each one row of the router as the checkpoint stores it, `[256, 2048]`).
   - **oQ4e:** `RowExactBf16GemvCore` (`kSplitK = 1` for `N = 256` router) produces exact `M=1`-identical router logits; `shared_expert_gate` (`[1, 2048]` Q8-G64) is folded directly into Stage 1.
 - **Stage 1 (`MoeUnifiedDecodeS1Core`) — `0 B` SMEM, `0` Barriers Across All 3 Packs:**
   - **HINT4L (Form 2 `M = 1..16`):** `Grid = (M, 256, 9)` (`2,304 * M` TGs), `TG = (32, 2, 1) = 64`, `2` cols/TG, double-buffered software prefetch; writes `swiglu_f32_hint` to SLC-resident `sw_out` f32 (`18 KiB * M`).
@@ -434,7 +434,7 @@ Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` expert
 ```mermaid
 flowchart TD
     IN_M["Pre-MoE HC Output\nmixed [M, 2048] bf16"]
-    RTR["Router Prologue\nHINT: MoeRotRouterGateCore (33 x M TGs, TG=256)\noQ4e: RowExactBf16GemvCore (N=256, kSplitK=1)"]
+    RTR["Router Prologue\nHINT: MoeRotRouterGateEkCore (265 x M TGs, TG=32)\noQ4e: RowExactBf16GemvCore (N=256, kSplitK=1)"]
     PATH{"Pack & Step Regime"}
 
     subgraph F2["Form 2: HINT8 & HINT4L (M = 1..16, 3 Launches, Zero RoutePack)"]
@@ -467,7 +467,7 @@ flowchart TD
 
 | Core / Kernel | Pack & Width | Grid (`INTER=512, NS=512, H=2048`) | Threadgroup | Static SMEM | Key Design Detail |
 | --- | --- | --- | --- | --- | --- |
-| `MoeRotRouterGateCore` | HINT8/4L `M = 1..16` | `(33, M, 1)` (`1 + E/8`) | `(256, 1, 1)` | `~5 KiB` | Fuses FWHT-256 + `shared_expert_gate` (`tg_x=0`) + BF16 router (`tg_x>=1`) |
+| `MoeRotRouterGateEkCore` | HINT8/4L `M = 1..16` | `(265, M, 1)` (`8 + 1 + E`) | `(32, 1, 1)` | `0 B` | Fuses FWHT-256 (`tg_x<8`) + `shared_expert_gate` (`tg_x=8`) + BF16 router (`tg_x>=9`) |
 | `RowExactBf16GemvCore` | oQ4e router `M = 1..16` | `(1, M, 32)` (`kSplitK=1`) | `(32, 2, 1)` (`64`) | `0 B` | 0-ULP vs Stock MLX `bf16GemmNt(M=1)` across `M=1..16` |
 | `MoeUnifiedDecodeS1Core` | Form 2 HINT4L / HINT8 (`M=1..16`) & Form 1 oQ4e (`M=1`) | H4L: `(M,256,9)` / H8: `(M,64,9)` / oQ4e: `(129,9,1)` `1,153` active | `(32, 2, 1)` (`64`) | **`0 B`** | 0 barriers; `FC_S1_M` binds `M=1..16` on HINT; oQ4e folds `shared_expert_gate` |
 | `MoeUnifiedMidFwht256Core` | Form 2 HINT4L / HINT8 (`M = 1..16`) | `(2, M * 9, 1)` | `(32, 1, 1)` (`32`) | **`0 B`** | 0 barriers; register-only SLC `sw_in` f32 -> `act_out` bf16 |

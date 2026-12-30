@@ -3300,91 +3300,51 @@ pub const MetalExecutor = struct {
         }
         const t_after_alloc = gpu_step.monotonicNowNs();
 
-        // Load-time GPU pre-quantization of MoE routers (staged through `scratch_arena` instead of
-        // keeping 40 MiB of orphaned `router_ek` permanently in `weights_arena`, `qwen4#72`),
-        // H=256 rotation of `shared_expert_gate`, and RoPE `inv_freq` via `#49` `turbonax_quant`.
+        // Load-time GPU pre-quantization of MoE routers, H=256 rotation of `shared_expert_gate`, and
+        // RoPE `inv_freq` via `#49` `turbonax_quant`.
         const pre_first_cb_rset_slots = countActiveResidencySlots(&ctx);
         const pre_first_cb_wired_bytes = ctx.holdContext().wiredBytes();
         const t_prep_0 = gpu_step.monotonicNowNs();
         {
-            const router_stage_bytes: usize = 256 * 2048 * 2 + qs.arena.ARENA_ALIGN;
-            const max_batch: usize = @max(scratch_arena.capacity() / router_stage_bytes, 1);
-            var layer_idx: usize = 0;
-            var did_rope = (weights.attn_rope_inv_freq_f32 == null);
-            while (!did_rope or layer_idx < weights.layers.len) {
-                var batch_has_work = !did_rope;
-                const scan_start = layer_idx;
-                var queued_routers: usize = 0;
-                var scan = scan_start;
-                while (scan < weights.layers.len and queued_routers < max_batch) : (scan += 1) {
-                    const lw = weights.layers[scan];
-                    if (lw.moe.router_q != null and lw.moe.router_s != null and lw.moe.sg_rot_f32 != null and
-                        lw.moe.router == .bf16 and lw.moe.shared_expert_gate == .bf16)
-                    {
-                        batch_has_work = true;
-                        queued_routers += 1;
-                    }
-                }
-                if (!batch_has_work) break;
-
-                try scratch_arena.reset();
-                var prep_cb = try ctx.beginCommandBuffer(false);
-                errdefer prep_cb.release();
-                var prep_enc = try prep_cb.beginComputeConcurrent();
-                errdefer prep_enc.end();
-                if (!did_rope) {
-                    if (weights.attn_rope_inv_freq_f32) |inv_f32| {
-                        _ = try qwen4_model.dispatch.encodeRopeInvFreqF32(ctx.dev, &ctx.pipelines, &prep_enc, .{
-                            .out_f32 = inv_f32,
-                            .theta = resolved_cfg.rope_theta,
-                        });
-                    }
-                    did_rope = true;
-                }
-                for (weights.layers[scan_start..scan]) |lw| {
-                    const rq = lw.moe.router_q orelse continue;
-                    const rs = lw.moe.router_s orelse continue;
-                    const sgr = lw.moe.sg_rot_f32 orelse continue;
-                    const seg_bf16 = switch (lw.moe.shared_expert_gate) {
-                        .bf16 => |t| t,
-                        else => continue,
-                    };
-                    const r_src: qs.Tensor = if (lw.moe.router_ek) |rek| rek else blk_stage: {
-                        const rke = switch (lw.moe.router) {
-                            .bf16 => |t| t,
-                            else => continue,
-                        };
-                        if (rke.ndim != 2 or rke.shape[0] != 2048 or rke.shape[1] != 256) continue;
-                        const st_ek = try scratch_arena.allocTensor(&.{ 256, 2048 }, .bfloat16);
-                        const src_s = rke.hostSlice(u16) orelse return error.HostSliceUnavailable;
-                        const dst_s = st_ek.hostSlice(u16) orelse return error.HostSliceUnavailable;
-                        for (0..256) |e| {
-                            for (0..2048) |k| {
-                                dst_s[e * 2048 + k] = src_s[k * 256 + e];
-                            }
-                        }
-                        break :blk_stage st_ek;
-                    };
-                    _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &prep_enc, .{
-                        .x = r_src,
-                        .q = rq,
-                        .s = rs,
-                        .variant = .r1,
-                    });
-                    var seg_2d = try qs.Tensor.initContiguous(seg_bf16.mtlBuf(), seg_bf16.byteOffset(), seg_bf16.hostPtr(), &.{ 1, 2048 }, .bfloat16);
-                    seg_2d.owner = seg_bf16.owner;
-                    var sgr_2d = try qs.Tensor.initContiguous(sgr.mtlBuf(), sgr.byteOffset(), sgr.hostPtr(), &.{ 1, 2048 }, .float32);
-                    sgr_2d.owner = sgr.owner;
-                    _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &prep_enc, .{
-                        .x = seg_2d,
-                        .x_rot = sgr_2d,
-                    });
-                }
-                prep_enc.end();
-                _ = try prep_cb.commitAndWait();
-                try scratch_arena.reset();
-                layer_idx = scan;
+            var prep_cb = try ctx.beginCommandBuffer(false);
+            errdefer prep_cb.release();
+            var prep_enc = try prep_cb.beginComputeConcurrent();
+            errdefer prep_enc.end();
+            if (weights.attn_rope_inv_freq_f32) |inv_f32| {
+                _ = try qwen4_model.dispatch.encodeRopeInvFreqF32(ctx.dev, &ctx.pipelines, &prep_enc, .{
+                    .out_f32 = inv_f32,
+                    .theta = resolved_cfg.rope_theta,
+                });
             }
+            for (weights.layers) |lw| {
+                const rq = lw.moe.router_q orelse continue;
+                const rs = lw.moe.router_s orelse continue;
+                const sgr = lw.moe.sg_rot_f32 orelse continue;
+                const seg_bf16 = switch (lw.moe.shared_expert_gate) {
+                    .bf16 => |t| t,
+                    else => continue,
+                };
+                const router_bf16 = switch (lw.moe.router) {
+                    .bf16 => |t| t,
+                    else => continue,
+                };
+                _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &prep_enc, .{
+                    .x = router_bf16,
+                    .q = rq,
+                    .s = rs,
+                    .variant = .r1,
+                });
+                var seg_2d = try qs.Tensor.initContiguous(seg_bf16.mtlBuf(), seg_bf16.byteOffset(), seg_bf16.hostPtr(), &.{ 1, 2048 }, .bfloat16);
+                seg_2d.owner = seg_bf16.owner;
+                var sgr_2d = try qs.Tensor.initContiguous(sgr.mtlBuf(), sgr.byteOffset(), sgr.hostPtr(), &.{ 1, 2048 }, .float32);
+                sgr_2d.owner = sgr.owner;
+                _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &prep_enc, .{
+                    .x = seg_2d,
+                    .x_rot = sgr_2d,
+                });
+            }
+            prep_enc.end();
+            _ = try prep_cb.commitAndWait();
         }
         const t_prep_1 = gpu_step.monotonicNowNs();
 

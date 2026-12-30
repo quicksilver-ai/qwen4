@@ -319,9 +319,9 @@ fn runMoeM1GenericOracleCheck() !void {
     fillBf16(mixed.hostSlice(u16).?, 0x5110_0001, 0.6);
 
     // Router weights with clear separation so experts 3 (0.14) and 1 (0.08) win unambiguously.
-    const r_ke = try w_arena.allocTensor(&.{ h, e_cnt }, .bfloat16);
+    const router = try w_arena.allocTensor(&.{ e_cnt, h }, .bfloat16);
     {
-        const rs = r_ke.hostSlice(u16).?;
+        const rs = router.hostSlice(u16).?;
         @memset(rs, 0);
         const mx = mixed.hostSlice(u16).?;
         for (0..@as(usize, @intCast(h))) |k| {
@@ -333,7 +333,7 @@ fn runMoeM1GenericOracleCheck() !void {
                     0 => 0.02,
                     else => -0.05,
                 };
-                rs[k * @as(usize, @intCast(e_cnt)) + e] = qs.f32ToBf16(sgn * gain);
+                rs[e * @as(usize, @intCast(h)) + k] = qs.f32ToBf16(sgn * gain);
             }
         }
     }
@@ -355,7 +355,7 @@ fn runMoeM1GenericOracleCheck() !void {
     const experts: qwen4.model_weights.RoutedExpertsTensor = .{ .bf16 = .{ .gu_w = gu_bf, .dn_w = dn_bf } };
 
     const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-        .router = .{ .bf16 = r_ke },
+        .router = .{ .bf16 = router },
         .experts = experts,
         .shared_gate = .{ .bf16 = sh_g_t },
         .shared_up = .{ .bf16 = sh_u_t },
@@ -406,11 +406,11 @@ fn runMoeM1GenericOracleCheck() !void {
 
     // Compute exact F64 CPU reference over the BF16 weights (`gu_bf`, `dn_bf`, `sh_*`).
     const mx = mixed.hostSlice(u16).?;
-    const r_s = r_ke.hostSlice(u16).?;
+    const r_s = router.hostSlice(u16).?;
     var r_logits: [128]f64 = @splat(0.0);
     for (0..128) |e| {
         var acc: f64 = 0.0;
-        for (0..256) |k| acc += @as(f64, qs.bf16ToF32(mx[k])) * @as(f64, qs.bf16ToF32(r_s[k * 128 + e]));
+        for (0..256) |k| acc += @as(f64, qs.bf16ToF32(mx[k])) * @as(f64, qs.bf16ToF32(r_s[e * 256 + k]));
         r_logits[e] = acc;
     }
     var top_idx: [2]u32 = undefined;

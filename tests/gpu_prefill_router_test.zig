@@ -187,10 +187,6 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
                 }
             }
         }
-        const r_ke = try w_arena.allocTensor(&.{ 2048, 256 }, .bfloat16);
-        for (0..256) |e| {
-            for (0..2048) |k| r_ke.hostSlice(u16).?[k * 256 + e] = r_ek.hostSlice(u16).?[e * 2048 + k];
-        }
         const r_q = try w_arena.allocTensor(&.{ 256, 2048 }, .int8);
         const r_s = try w_arena.allocTensor(&.{ 8, 256 }, .float32);
         const seg_bf = try Helpers.allocBf(&w_arena, 1, 2048, 0x2111, 0.05);
@@ -266,8 +262,7 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
         @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[0 .. 512 * 2048], sh_g.hint8.w_q.hostSlice(i8).?);
         @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[512 * 2048 ..], sh_u.hint8.w_q.hostSlice(i8).?);
         const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-            .router = .{ .bf16 = r_ke },
-            .router_ek = r_ek,
+            .router = .{ .bf16 = r_ek },
             .router_q = r_q,
             .router_s = r_s,
             .sg_rot_f32 = sg_rot,

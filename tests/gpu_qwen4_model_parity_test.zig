@@ -5228,15 +5228,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
     Helpers.fillF32(dn_s, 0.002);
     Helpers.fillF32(dn_s_enb, 0.002);
 
-    const r_ke = try Helpers.allocBf(&w_arena, 2048, 256, 0xD010, 0.05);
-    const r_ek = try w_arena.allocTensor(&.{ 256, 2048 }, .bfloat16);
-    {
-        const s = r_ke.bf16.hostSlice(u16).?;
-        const d = r_ek.hostSlice(u16).?;
-        for (0..2048) |k| {
-            for (0..256) |e| d[e * 2048 + k] = s[k * 256 + e];
-        }
-    }
+    const router = try Helpers.allocBf(&w_arena, 256, 2048, 0xD010, 0.05);
     const r_q = try w_arena.allocTensor(&.{ 256, 2048 }, .int8);
     const r_s = try w_arena.allocTensor(&.{ 8, 256 }, .float32);
     const seg_bf = try Helpers.allocBf(&w_arena, 1, 2048, 0xD011, 0.05);
@@ -5246,7 +5238,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        _ = try @import("turbonax_quant").encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = r_ek, .q = r_q, .s = r_s, .variant = .r1 });
+        _ = try @import("turbonax_quant").encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = router.bf16, .q = r_q, .s = r_s, .variant = .r1 });
         _ = try @import("turbonax_quant").encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{
             .x = seg_bf.bf16,
             .x_rot = try qs.Tensor.initContiguous(sg_rot.mtlBuf(), sg_rot.byteOffset(), sg_rot.hostPtr(), &.{ 1, 2048 }, .float32),
@@ -5260,8 +5252,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
     @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[0 .. 512 * 2048], sh_g.hint8.w_q.hostSlice(i8).?);
     @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[512 * 2048 ..], sh_u.hint8.w_q.hostSlice(i8).?);
     const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-        .router = r_ke,
-        .router_ek = r_ek,
+        .router = router,
         .router_q = r_q,
         .router_s = r_s,
         .sg_rot_f32 = sg_rot,
@@ -8057,16 +8048,8 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
     // Zero router weights guarantee deterministic top-8 expert selection (experts 0..7) so synthetic
     // random-weight tests cannot suffer artificial 1-ULP top-8 tie-flips between `m=1` sequential
     // decode and `m=8` branching-tree verify while still exercising all 8 routed experts + shared expert.
-    const r_ke = try Helpers.allocBf(&w_arena, 2048, 256, 0xBA10, 0.04);
-    @memset(r_ke.bf16.hostSlice(u16).?, 0);
-    const r_ek = try w_arena.allocTensor(&.{ 256, 2048 }, .bfloat16);
-    {
-        const s = r_ke.bf16.hostSlice(u16).?;
-        const d = r_ek.hostSlice(u16).?;
-        for (0..2048) |k| {
-            for (0..256) |e| d[e * 2048 + k] = s[k * 256 + e];
-        }
-    }
+    const router = try Helpers.allocBf(&w_arena, 256, 2048, 0xBA10, 0.04);
+    @memset(router.bf16.hostSlice(u16).?, 0);
     const r_q = try w_arena.allocTensor(&.{ 256, 2048 }, .int8);
     const r_s = try w_arena.allocTensor(&.{ 8, 256 }, .float32);
     const seg_bf = try Helpers.allocBf(&w_arena, 1, 2048, 0xBA11, 0.04);
@@ -8075,7 +8058,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        _ = try @import("turbonax_quant").encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = r_ek, .q = r_q, .s = r_s, .variant = .r1 });
+        _ = try @import("turbonax_quant").encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = router.bf16, .q = r_q, .s = r_s, .variant = .r1 });
         _ = try @import("turbonax_quant").encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{
             .x = seg_bf.bf16,
             .x_rot = try qs.Tensor.initContiguous(sg_rot.mtlBuf(), sg_rot.byteOffset(), sg_rot.hostPtr(), &.{ 1, 2048 }, .float32),
@@ -8089,8 +8072,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
     @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[0 .. 512 * 2048], sh_g.hint8.w_q.hostSlice(i8).?);
     @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[512 * 2048 ..], sh_u.hint8.w_q.hostSlice(i8).?);
     const moe_block: qwen4.model_weights.MoeTensorBlock = .{
-        .router = r_ke,
-        .router_ek = r_ek,
+        .router = router,
         .router_q = r_q,
         .router_s = r_s,
         .sg_rot_f32 = sg_rot,
