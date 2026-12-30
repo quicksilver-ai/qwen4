@@ -123,6 +123,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
     cfg.num_experts = 256;
     cfg.num_experts_per_tok = 8;
     cfg.moe_intermediate_size = 512;
+    cfg.shared_expert_intermediate_size = 512;
     cfg.rms_norm_eps = 1e-6;
     const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);
     const floor_s_bits: u32 = @bitCast(@as(f32, 1e-20));
@@ -1188,6 +1189,10 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         cfg.num_key_value_heads = 2;
         cfg.head_dim = 256;
         cfg.qsa.compress_ratio = 4;
+        cfg.num_experts = 256;
+        cfg.num_experts_per_tok = 8;
+        cfg.moe_intermediate_size = 512;
+        cfg.shared_expert_intermediate_size = 512;
         cfg.rms_norm_eps = 1e-6;
         cfg.gdn_state_f32 = false;
 
