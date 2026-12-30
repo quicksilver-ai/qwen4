@@ -28,8 +28,8 @@
         },
         // turbonax batch 43 (3a463f9a, merging onto main).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/3a463f9a0487b33039c53251d75f7ec6adec1ef4.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxFz2dgIif2_Oelko6_ZJtgeg2IkNziSlCYh_lnTy",
+            .url = "https://github.com/davidtai/turbonax/archive/7c24198769d98fd5262c0275ce797bfdcf6f82be.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxDb8dgLQsFjQEqauWml-xQ9D5VOW99W5OUPDsHiF",
         },
     },
 }
