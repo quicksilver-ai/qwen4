@@ -2266,7 +2266,8 @@ pub const MetalExecutor = struct {
         ext_ple_index: ?ckpt.CheckpointIndex = null,
         ext_ple_prefix: ?[]const u8 = null,
         ple_table_bytes: u64 = 0,
-        ple_total_rows: u64 = 0,
+        /// The caller's hash with the hash tensors of the checkpoint applied. Every row it can give is in the table.
+        ple_ngram: ?ple_hash.NgramHash = null,
         ple_raw_bytes: u64 = 0,
         ple_cache_mb: u32 = 0,
         ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
@@ -2743,11 +2744,15 @@ pub const MetalExecutor = struct {
         }
         const ple_n_heads: u32 = if (ple_ngram) |nh| nh.n_heads else @max(resolved_cfg.ple.heads_per_ngram * @max(resolved_cfg.ple.ngram_size -| 1, 1), 1);
         const ple_ngram_size: u32 = if (ple_ngram) |nh| nh.ngram_size else @max(resolved_cfg.ple.ngram_size, 2);
+        var resolved_ple_ngram: ?ple_hash.NgramHash = if (ple_ngram) |nh| nh.* else null;
         if (resolved_cfg.has_ple) {
             var lb: [256]u8 = undefined;
             const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
             const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
-            try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads, refusal_out);
+            if (resolved_ple_ngram) |*nh| {
+                try model_weights.maybeOverridePleHash(&idx, lbase, nh, refusal_out);
+                try model_weights.requirePleHashInTable(nh, ple_total_rows, refusal_out);
+            } else try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads, refusal_out);
         }
 
         // 5. Infer exact geometry from planned weight headers (no data read). `planServableWeightsDetailed`
@@ -3026,7 +3031,7 @@ pub const MetalExecutor = struct {
             .scratch_peak = .init(prefill_spec, MAX_STEP_TOKENS, scratch_extras),
             .mtp_keep_commit_bytes = mtp_keep_commit,
             .ple_table_bytes = ple_table_bytes,
-            .ple_total_rows = ple_total_rows,
+            .ple_ngram = resolved_ple_ngram,
             .ple_raw_bytes = ple_raw_bytes,
             .ple_cache_mb = effective_ple_cache_mb,
             .ple_cache_plan = ple_cache_plan,
@@ -3236,14 +3241,7 @@ pub const MetalExecutor = struct {
             ple_prefetch_buf = try allocator.alloc(u16, @intCast(memory.bytes(.ple_read_ahead) / @sizeOf(u16)));
         }
 
-        if (ple_ngram_mut) |nh| {
-            if (resolved_cfg.has_ple) {
-                try model_weights.maybeOverridePleHash(idx, own_base, nh, refusal_out);
-                if (weights.ple_has_table) {
-                    try model_weights.requirePleHashInTable(nh, open_plan.ple_total_rows, refusal_out);
-                }
-            }
-        }
+        if (ple_ngram_mut) |nh| nh.* = open_plan.ple_ngram.?;
         const t_after_ple = gpu_step.monotonicNowNs();
 
         const ple_emb_dim = open_plan.ple_emb_dim;

@@ -453,7 +453,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             conc,
             0,
             auto_limit.bytes,
-            null,
+            if (loaded.ple_ngram) |*nh| nh else null,
             dev_profile,
             true, // openDefaultDevice refuses a GPU without neural accelerators
             opts.draft_model,

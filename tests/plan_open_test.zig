@@ -25,7 +25,9 @@ const SMALL_SIZE: layout.Size = .{
     .vocab = 512,
     .experts = 8,
     .ple_shards = 1,
-    .ple_shard_rows = 64,
+    // The 16 heads take 2, 3, 5, .. 53 rows: 381, rounded up to 512.
+    .ple_shard_rows = 512,
+    .ple_base = 2,
 };
 
 /// The arenas of a plan, without the host memory of a cached PLE table.
@@ -272,6 +274,89 @@ test "planOpen #170: a PLE table with parts 0, 1 and 3 is refused and names part
         try testing.expectError(error.TensorNotFound, qwen4.metal_weights.planWrappedPleTableAnyWithRefusal(&built.idx, layer, &r));
         try testing.expect(std.mem.startsWith(u8, r.slice(), missing));
         try testing.expectError(error.TensorNotFound, qwen4.metal_weights.collectPleDiskLayout(testing.allocator, &built.idx, layer));
+    }
+}
+
+test "planOpen: a later PLE part with 0 rows is refused by name, before any weight is read" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    const layer = "language_model.model.layers.1";
+    const parts = layer ++ ".ple.ple_embedding.ngram_embedding.";
+    for ([_][]const u8{ "weight", "scales", "biases" }) |f| {
+        _ = built.idx.tensors.remove(try std.fmt.allocPrint(a, parts ++ "shards.0.{s}", .{f}));
+    }
+    try putHeader(&built.idx, a, parts ++ "shard_0.weight", "BF16", &.{ 64, 128 });
+    try putHeader(&built.idx, a, parts ++ "shard_1.weight", "BF16", &.{ 0, 128 });
+    var r: mw.Refusal = .{};
+    try testing.expectError(error.ByteLengthMismatch, qwen4.metal_weights.planWrappedPleTableAnyWithRefusal(&built.idx, layer, &r));
+    try testing.expectEqualStrings(parts ++ "shard_1.weight: this part of the PLE table has 0 rows", r.slice());
+}
+
+test "planOpen: the hash tensors of a pack are read and checked against the table before the weights" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeHint8WithPleHeaderDir(a, tmp.dir, io, "", .{ .count = 1, .rows_per_shard = 1600 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"a\":\"model.safetensors\",\"b\":\"hash.safetensors\"}}" });
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    // The hash of config.json needs 160 million rows. The tensors of the pack replace it.
+    const from_config = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, 3, 8, 10_000_000, 512, 1234, 0, cfg.ngram_eos);
+    const key = "model.language_model.layers.1.ple.ple_embedding.";
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&host_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    for ([_]struct { rows_per_head: i64, why: []const u8 }{
+        .{ .rows_per_head = 100, .why = "" },
+        .{ .rows_per_head = 101, .why = "PLE hash head 15 needs 1601 table rows, but the table has 1600" },
+        .{ .rows_per_head = 0, .why = "head 0 has size 0 and offset 0" },
+    }) |case| {
+        errdefer std.debug.print("rows_per_head={d}\n", .{case.rows_per_head});
+        var values: [2][16]i64 = undefined;
+        for (&values[0], 0..) |*offset, head| offset.* = @as(i64, @intCast(head)) * 100;
+        @memset(&values[1], case.rows_per_head);
+        const header = try hint_layout.header(a, &.{
+            .{ .name = key ++ "ngram_heads_offsets", .dtype = "I64", .shape = &.{16} },
+            .{ .name = key ++ "ngram_heads_vocab_sizes", .dtype = "I64", .shape = &.{16} },
+        });
+        const data = try std.mem.concat(a, u8, &.{ header, std.mem.asBytes(&values) });
+        try tmp.dir.writeFile(io, .{ .sub_path = "hash.safetensors", .data = data });
+        const request: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(cfg_json),
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const sized = vt_mod.loadVtableV3().load_bytes.?(&request, &bytes);
+        try testing.expectEqual(case.why.len == 0, sized.isOk());
+        try testing.expect(std.mem.indexOf(u8, sized.whySlice(), case.why) != null);
+
+        var r: mw.Refusal = .{};
+        if (exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, &from_config, null, true, null, &r)) |opened| {
+            var plan = opened;
+            defer plan.deinit();
+            try testing.expectEqualStrings("", case.why);
+            try testing.expectEqualSlices(i64, &values[0], plan.ple_ngram.?.offsets[0..16]);
+            try testing.expectEqualSlices(i64, &values[1], plan.ple_ngram.?.vocab[0..16]);
+        } else |err| {
+            try testing.expectEqual(error.InvalidPleHashOverride, err);
+            errdefer std.debug.print("refusal: {s}\n", .{r.slice()});
+            try testing.expect(case.why.len > 0 and std.mem.indexOf(u8, r.slice(), case.why) != null);
+        }
     }
 }
 
@@ -712,6 +797,8 @@ fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: s
             try entries.append(a, .{ .name = t.name, .dtype = "I32", .shape = t.shape });
             continue;
         }
+        // Their values would be zeros. Without them the hash comes from config.json.
+        if (std.mem.eql(u8, t.dtype, "I64")) continue;
         try entries.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape });
     }
     // The norm convention is given, because the header-only shard has no norm weights to read.
@@ -3754,14 +3841,20 @@ test "planOpen (#127): HINT8 real 128-shard 38.15 GiB BF16 PLE layout opens in p
         try testing.expectEqual(HINT8_TOTAL_BYTES, plan.memory.bytes(.ple_table));
         try testing.expect(plan.verify_ready);
 
-        // #112 PLE hash size check passes on HINT8's exact 38.15 GiB table and refuses 1 row short of max head end.
-        try mw.requirePleHashInTable(&nh, plan.ple_total_rows, &refusal);
-        const min_rows: u64 = @intCast(nh.offsets[nh.n_heads - 1] + nh.vocab[nh.n_heads - 1]);
+        // #112: a hash whose last head ends at the last row of the 38.15 GiB table passes, one row more is refused.
+        const last = nh.n_heads - 1;
+        var edge = nh;
+        edge.offsets[last] = @as(i64, @intCast(HINT8_TOTAL_ROWS)) - edge.vocab[last];
+        var edge_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, &edge, null, true, null, &refusal);
+        defer edge_plan.deinit();
+        try testing.expectEqualDeep(edge, edge_plan.ple_ngram.?);
+        edge.offsets[last] += 1;
         var short_refusal: mw.Refusal = .{};
         try testing.expectError(
             error.InvalidPleHashOverride,
-            mw.requirePleHashInTable(&nh, min_rows - 1, &short_refusal),
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 4096, 512, 1, 0, &edge, null, true, null, &short_refusal),
         );
+        try testing.expectEqualStrings("PLE hash head 15 needs 160003585 table rows, but the table has 160003584", short_refusal.slice());
 
         // Plan mode via vtable load_bytes returns exact total bytes.
         const open_req: vt_mod.Open = .{
@@ -4616,7 +4709,7 @@ test "vtable (#327-polish): ple_ngram_table.sha256, PLE verdict .unsupported, an
                 .experts = 256,
                 .kind = .hint4v2_s16d16,
                 .quant_section = extra_section,
-                .ple_rows = 64,
+                .ple_rows = hint_layout.PLE_ROWS,
             });
             var main_entries: std.ArrayList(hint_layout.Entry) = .empty;
             var tbl_entries: std.ArrayList(hint_layout.Entry) = .empty;
@@ -4624,7 +4717,7 @@ test "vtable (#327-polish): ple_ngram_table.sha256, PLE verdict .unsupported, an
                 if (std.mem.endsWith(u8, e.name, ".ple.ple_embedding.weight")) {
                     var te = e;
                     te.dtype = "U8";
-                    te.shape = try alloc.dupe(u64, &.{ 64, 76 });
+                    te.shape = try alloc.dupe(u64, &.{ hint_layout.PLE_ROWS, 76 });
                     try tbl_entries.append(alloc, te);
                 } else {
                     try main_entries.append(alloc, e);

@@ -81,6 +81,9 @@ pub const HINT4V2_PLE_SECTION = "\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F
 /// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
 pub const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false };
 
+/// The rows that the hash in the config of `model` can reach. With fewer, a start refuses the pack.
+pub const PLE_ROWS: u64 = 17_408;
+
 pub const Model = struct {
     vocab: u64 = 512,
     /// Every `attention_every`-th layer has full attention, the others are linear.

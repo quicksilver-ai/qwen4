@@ -446,6 +446,10 @@ fn countPleParts(
             Refusal.setOpt(refusal_out, "{s}: type or row width differs from part 0", .{name});
             return error.ByteLengthMismatch;
         }
+        if (rec.entry.shape[0] == 0) {
+            Refusal.setOpt(refusal_out, "{s}: this part of the PLE table has 0 rows", .{name});
+            return error.ByteLengthMismatch;
+        }
         total.bytes = std.math.add(u64, total.bytes, rec.entry.byteLen()) catch return refusePleSizeOverflow(name, refusal_out);
         total.rows += rec.entry.shape[0];
     }
