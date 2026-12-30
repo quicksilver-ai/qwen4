@@ -112,6 +112,27 @@ pub fn encodeGemv(
     };
 }
 
+pub fn encodeHintGemv(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.dispatch.HintGemvSpec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    if (!cache.is_prewarmed) return turbonax_nax_int8.encodeHintGemv(dev, cache.raw, enc, spec);
+    return turbonax_nax_int8.encodeHintGemvFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const n: u32 = @intCast(spec.w_q.shape[0]);
+            const k: u32 = @intCast(spec.w_s.shape[0] * 256);
+            const bm: u32 = @intCast(@divExact(spec.x_in.elemCount(), k));
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization hint_gemv fmt={s} bm={d} n={d} k={d} y_dtype={s}", .{ @tagName(spec.format), bm, n, k, @tagName(spec.y_out.dtype) });
+            _ = try turbonax_nax_int8.prewarmHintGemvFc(dev, cache.raw, spec.format, bm, n, k, spec.y_out.dtype);
+            return turbonax_nax_int8.encodeHintGemvFc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 pub fn encodeQ8G64(
     dev: qs.Device,
     cache: FcCache,
@@ -387,6 +408,45 @@ pub fn encodeQ2RerankBlkLse(
             std.log.warn("qwen4[fc]: late specialization q2_rerank_lse vocab={d} num_tgs={d} k={d} topk={d}", .{ key.vocab, key.num_tgs, key.k_dim, key.topk });
             _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(dev, cache.raw, x_rot.dtype, key);
             return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache.raw, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQ2RerankBlkHintV2Lse(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.q2_lm_head.Q2RerankBlkHintV2Spec,
+    x_rot: qs.Tensor,
+    wq: qs.Tensor,
+    w_ms: qs.Tensor,
+    ws: qs.Tensor,
+    out_v: qs.Tensor,
+    out_i: qs.Tensor,
+    out_max: qs.Tensor,
+    out_sum: qs.Tensor,
+    top_ids: qs.Tensor,
+    top_lps: qs.Tensor,
+) !void {
+    if (!cache.is_prewarmed) {
+        const bundle = try turbonax_nax_int8.q2_lm_head.q2RerankBlkHintV2BundleFor(spec.format, true, x_rot.dtype);
+        const pso = try cache.raw.getOrCompileBundle(dev, bundle);
+        return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkHintV2WithPso(enc, pso, spec, x_rot, wq, w_ms, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+    }
+    return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkHintV2LseFc(dev, cache.raw, enc, spec, x_rot, wq, w_ms, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey = .{
+                .vocab = spec.vocab,
+                .num_tgs = spec.num_tgs,
+                .n_tot = spec.n_tot,
+                .k_dim = spec.k_dim,
+                .topk = spec.topk,
+            };
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization q2_rerank_hintv2_lse fmt={s} vocab={d} num_tgs={d} k={d} topk={d}", .{ @tagName(spec.format), key.vocab, key.num_tgs, key.k_dim, key.topk });
+            _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(dev, cache.raw, spec.format, x_rot.dtype, key);
+            return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkHintV2LseFc(dev, cache.raw, enc, spec, x_rot, wq, w_ms, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
         },
         else => return err,
     };

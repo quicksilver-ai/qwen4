@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tight-buffer Metal Shader Validation reach test for all 36 `qwen4_model` contracts (46 graphs).
+//! Tight-buffer Metal Shader Validation reach test for all `qwen4_model` contracts.
 //! Each argument gets its own dedicated `MTLBuffer` sized to the exact byte extent accepted by
 //! `OpContract.validate` at an edge shape, run through the served `.metallib` and real `dispatch.zig`.
 //!
 //! LIMITATION: `MTL_SHADER_VALIDATION=1` instruments plain `device`/`constant` pointer loads and
-//! stores only (0 of 36 `qwen4_model` contracts use MPP). Matrix (MPP `metal::tensor<..., tensor_inline>`)
+//! stores only (no `qwen4_model` contract uses MPP). Matrix (MPP `metal::tensor<..., tensor_inline>`)
 //! reads and writes are NOT seen or reported by Metal Shader Validation; do NOT rely on this for `turbonax`.
 
 const std = @import("std");
@@ -96,7 +96,7 @@ fn fillPleParams(t: qs.Tensor, rb: i64, w_len: ?i64) void {
     if (w_len) |w| ps[80] = w;
 }
 
-test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts (46 graphs)" {
+test "qwen4_model: tight-buffer Metal Shader Validation covers all contracts" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();

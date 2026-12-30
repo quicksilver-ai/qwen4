@@ -1815,13 +1815,13 @@ pub fn encodeMtpDraftChain(
             ((turbonax_qsa.selectDenseSdpaUnifiedPlan(total_kv, total_kv, .bf16) orelse return error.InvalidShape) == .plan1)
         else
             true;
-        const use_hint8_q2_lm = (weights.lm_head == .hint8 and weights.lm_head_q2 != null);
+        const use_hint8_q2_lm = ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and weights.lm_head_q2 != null);
         const use_oq4e_q2_lm = (active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null);
         const use_q2_lm = use_hint8_q2_lm or use_oq4e_q2_lm;
         const oq4e_q6_direct_f32 = active_route == .oq4e and
             model_weights.isAffineQ6G64(weights.lm_head) and
             h_u32 >= 256 and @mod(h_u32, 256) == 0;
-        const lm_direct_f32 = oq4e_q6_direct_f32 or (weights.lm_head == .hint8 and
+        const lm_direct_f32 = oq4e_q6_direct_f32 or ((weights.lm_head == .hint8 or weights.lm_head == .hint_v2) and
             turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32));
 
         const ds = try allocDraftStepScratch(scratch, .{
@@ -2323,7 +2323,7 @@ pub fn encodeMtpDraftChain(
                 pcache,
                 enc,
                 mixed,
-                weights.lm_head.hint8,
+                weights.lm_head,
                 q2,
                 dst_id,
                 host.nonfinite_flag,
@@ -2362,7 +2362,7 @@ pub fn encodeMtpDraftChain(
             );
             enc.memoryBarrierBuffers();
         } else {
-            if (weights.lm_head == .hint8 or (active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head))) {
+            if (weights.lm_head == .hint8 or weights.lm_head == .hint_v2 or (active_route == .oq4e and model_weights.isAffineQ6G64(weights.lm_head))) {
                 try forward_dataflow.guardSlowFallback(.lm_head_spec_no_q2, cfg, null, 1, active_route, "draft_full_lm_head");
             }
             var lm_cache: linear_dispatch.ActCache = .{};

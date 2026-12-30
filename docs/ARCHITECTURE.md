@@ -8,7 +8,7 @@ This repository is the canonical reference implementation for standalone Quicksi
    - `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv --engine qwen4` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
    - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via commit pins in `build.zig.zon`.
    - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore` with `PleDecodeQ4G32Store`, `PleGateSigCore`, `PleTreeConvAddCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore`, `QkviSplitCore`, `Hint4lUnpackG16U64Core`, `Hint8MoeDecode`, `Q4G64MoeDecode`, `QuantBf16ToQ4G64`, `ArgmaxFiniteF32`, `GpuPrefaultPagesCore`).
-   - All **57** generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
+   - All generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
 2. **Build-Time Single-Source AOT `.metallib` (`rt_jit == 0`)**
    - `src/shared/served_capture.zig` is the single source of truth for both build-time `.metallib` generation (`tools/qwen4_aot_metallib.zig`) and load-time pipeline pre-creation (`MetalExecutor.init`).
@@ -31,7 +31,7 @@ This repository is the canonical reference implementation for standalone Quicksi
    - `StepScratchPlan` (`BufferPlan`, `src/routes/forward_dataflow.zig`) overlays strictly sequential phases (`PHASE_PERSISTENT` + overlaid `PHASE_PLE`, `PHASE_HC`, `PHASE_ATTN`, `PHASE_MOE`), verified in lockstep with real allocations.
    - All-arena GPU page-table prefault (`qwen4_gpu_prefault_pages_u32` + scratch/KV zeroing at end of `MetalExecutor.init`) flushes `MTLResidencySet` and eliminates first-request GPU page-fault latency.
    - `quickweights` (`src/shared/quickweights.zig`) enforces comptime-typed layouts and single-owner arena planning (`planWeightsArenaBytes` in lockstep with `loadModelWeights`).
-   - The memory plan (`src/memory_plan.zig`) does not count the memory of single requests, but it has a limit: one running and 16 waiting requests, each with a prompt shorter than the context (4 bytes per token, so 17 MiB in total at 262,144 tokens) and at most 1,024 `eos` tokens, and one sampler buffer of 16 bytes per vocabulary token (4 MB). Metal's own memory for pipelines and the short peaks while a model opens are not in the plan either, and their size is not known.
+   - The memory plan (`src/memory_plan.zig`) does not count the memory of single requests, but it has a limit: one running and 16 waiting requests, each with a prompt shorter than the context (4 bytes per token, so 17 MiB in total at 262,144 tokens) and at most 1,024 `eos` tokens, and one sampler buffer of 16 bytes per vocabulary token (4 MB). In one measurement on an M5 Ultra the process needed about 0.5 GiB more than the plan: after one request with a 16K-token prompt, HINT4L with DFlash2 had a footprint of 36.4 GiB (35.87 planned) and oQ4e with MTP 35.8 GiB (35.29 planned). The peak while the model opened was not higher. The GPU memory mapped in the process was the planned size. The rest was 240 to 272 MiB (tool `footprint`) of GPU memory that is not mapped in the process, about 200 MiB of `malloc` memory of the whole server, half of it free, and page tables, stacks and other small parts.
 
 5. **Unified `quickdraft` Speculative Drafting & Branching-Tree Verification (MTP + DFlash2)**
    - **Single Tree Representation (`src/shared/spec_tree.zig`):** `SpecTree` represents both in-checkpoint MTP linear chains (`parent[i] = i - 1`, depth `1..7`) and DFlash2 branching trees (`W=3..8`, arbitrary topological parent array, per-node `anc_masks` bitmask, and `[6 * TL]` i32 packed table `fillGdnTreeTable` matching `gdn_step_split4_core.qkh.hpp` bit-for-bit).
@@ -82,7 +82,7 @@ qwen4/
 ├── tools/
 │   ├── qwen4_fusion_gen.zig           # Build-time KGDAG -> Metal 4.0 shader generator
 │   ├── qwen4_aot_metallib.zig         # Single-source build-time AOT qwen4_served.metallib builder
-│   └── qwen4_air_check.zig            # LLVM Metal 4.0 AIR linter (57 shaders: 0 allocas, 0 outlined helpers)
+│   └── qwen4_air_check.zig            # LLVM Metal 4.0 AIR linter (all shaders: 0 allocas, 0 outlined helpers)
 ├── groups/qwen4_model/                # Qwen4-only composable KGDAG cores
 │   ├── quickpack.yaml
 │   ├── backends.tsv

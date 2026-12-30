@@ -17,6 +17,8 @@
         "LICENSE",
         "NOTICE",
         "THIRD-PARTY-MLX.txt",
+        // The host tests embed it.
+        "README.md",
     },
     .dependencies = .{
         // One quicksilver for this package and turbonax: main d9f26bfb (batch 68).
@@ -24,10 +26,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/d9f26bfb66bb05551ea757ce66ca86aedfd28c14.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM_SmMgNOpPxbQY9lXAGTHhZSL020TT0aZ7bA4gMk",
         },
-        // turbonax #312 (3b85a087: HINT5v2 & HINT6v2 expert kernels + single-owner HintFormatFacts).
+        // turbonax #322 on #320 on #312 (74578c79: HINT5/6 experts + HINT4/5/6 trunk GEMV, Q2 LM-head, rank-2 trunk unpack, (H4,H6) MoE, and Unified HC decode).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/3b85a0876e77dc08b9d650a4502854e926116572.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxBnn8AG57doe-SJSGqIHr857Q5PCuKXjmhIp50FP",
+            .url = "https://github.com/davidtai/turbonax/archive/74578c792462a26ff8e8175a1e58b66bd54a7dff.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxD2hHAKasui9PaEmVxQi-CHaLuYrhbrwqTSmCXUi",
         },
     },
 }

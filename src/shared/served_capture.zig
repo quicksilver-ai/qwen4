@@ -769,7 +769,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &q2_enc,
                     xv,
-                    .{ .w_q = q2_wq, .w_s = q2_ws },
+                    model_weights.LinearTensor{ .hint8 = .{ .w_q = q2_wq, .w_s = q2_ws } },
                     lm_q2,
                     idv,
                     q2_nf,
@@ -2359,6 +2359,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 if (fmt.facts().served_expert_prompt) {
                     try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &ctx.pipelines, fmt);
                 }
+                if (fmt.facts().served_trunk_decode) {
+                    try turbonax_nax_int8.prewarmHintTrunkUnpack(ctx.dev, &ctx.pipelines, fmt);
+                }
+            }
+            // Capture served packed-trunk Unified MoE `(experts, shared)` pairs (e.g. `(H4, H6)` for `HINT6-E4-P4`).
+            if (turbonax_nax_int8.HintPromptFormat.hint4v2_s16d16.facts().served_expert_decode and
+                turbonax_nax_int8.HintPromptFormat.hint6v2_s16d16.facts().served_trunk_decode)
+            {
+                var h4_h6_spec = moe_cap_spec;
+                h4_h6_spec.shared_format = .hint6v2_s16d16;
+                _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &ctx.pipelines, .hint4v2_s16d16, h4_h6_spec);
             }
         }
         if (filter_route == null or filter_route.? == .oq4e) {
@@ -2366,11 +2377,26 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
     }
 
-    // 4c. Capture all 24 served `turbonax_nax_int8` GEMV bundles (including direct BF16 LM-head
-    //     `fast1_m{1,4,5,6}_bf16`) so load-time `prewarmGemvFc` hits 100% AOT (`rt_jit == 0`).
+    // 4c. Capture all served `turbonax_nax_int8` GEMV bundles (HINT8 + HINT4/5/6v2 packed trunk),
+    //     packed-trunk Q2 LM-head bundles, and packed-trunk Unified HC bundles (`M=1..8`) so
+    //     load-time prewarm hits 100% AOT (`rt_jit == 0`).
     if (filter_route == null or filter_route.? == .hint8) {
         for (turbonax_nax_int8.dispatch.allServedBundles()) |bundle| {
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        }
+        for (turbonax_nax_int8.allServedHintGemvBundles()) |bundle| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        }
+        for (turbonax_nax_int8.allServedHintV2Q2Bundles()) |bundle| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+        }
+        for ([_]turbonax_hc.HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |hq| {
+            for ([_]bool{ false, true }) |with_inj| {
+                for ([_]bool{ false, true }) |with_write| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_write, with_inj, 1);
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, 1);
+            }
         }
     }
 

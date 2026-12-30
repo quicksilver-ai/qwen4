@@ -594,6 +594,178 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         });
     }
 
+    // 2c. Packed-trunk HINT6-E4-P4 synthetic Qwen4-35B-A3B layout (HINT6v2 trunk + HINT4v2 experts)
+    if (linear_dispatch.hintTrunkFormat(config.Hint8ExpertFormat.hint6v2_s16d16)) |tfmt| {
+        const hv2Lin = struct {
+            fn make(n: i32, k: i32) model_weights.LinearTensor {
+                return .{ .hint_v2 = .{
+                    .format = .hint6v2_s16d16,
+                    .w_q = dummyTensor(&.{ n, @divExact(k * 6, 8) }, .uint8),
+                    .w_m = dummyTensor(&.{ n, @divExact(k, 16) }, .uint8),
+                    .w_s = dummyTensor(&.{ @divExact(k, 256), n }, .float32),
+                } };
+            }
+        }.make;
+        const hv2Hc = struct {
+            fn make() model_weights.HcTensorBlock {
+                return .{
+                    .hc_norm = dummyTensor(&.{2048}, .bfloat16),
+                    .down = hv2Lin(256, 8192),
+                    .up = hv2Lin(8192, 256),
+                };
+            }
+        }.make;
+        var pcache = qs.PipelineCache.init(alloc);
+        defer pcache.deinit();
+        var layers = [_]model_weights.LayerTensors{
+            .{
+                .hc_attn = hv2Hc(),
+                .hc_mlp = hv2Hc(),
+                .attn = .{ .linear = .{
+                    .in_proj_qkv = hv2Lin(8192, 2048),
+                    .in_proj_z = hv2Lin(4096, 2048),
+                    .in_proj_a = bf16Lin(32, 2048),
+                    .in_proj_b = bf16Lin(32, 2048),
+                    .in_proj_qkvz = hv2Lin(12288, 2048),
+                    .in_proj_ab_t = .{ .raw = dummyTensor(&.{ 2048, 64 }, .bfloat16) },
+                    .out_proj = hv2Lin(2048, 4096),
+                    .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
+                    .a_log = dummyTensor(&.{32}, .float32),
+                    .a_log_bf16 = dummyTensor(&.{32}, .bfloat16),
+                    .dt_bias = dummyTensor(&.{32}, .bfloat16),
+                    .norm_w = dummyTensor(&.{128}, .bfloat16),
+                } },
+                .moe = .{
+                    .router = bf16Lin(256, 2048),
+                    .experts = .{ .hint_v2 = .{
+                        .format = .hint4v2_s16d16,
+                        .gu_w = dummyTensor(&.{ 256, 1024, 1024 }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 128 }, .uint8),
+                        .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
+                        .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
+                        .dn_w = dummyTensor(&.{ 256, 2048, 256 }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 32 }, .uint8),
+                        .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
+                        .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
+                    } },
+                    .shared_gate = hv2Lin(512, 2048),
+                    .shared_up = hv2Lin(512, 2048),
+                    .shared_gate_up = hv2Lin(1024, 2048),
+                    .shared_down = hv2Lin(2048, 512),
+                    .shared_expert_gate = bf16Lin(1, 2048),
+                },
+                .ple = .{
+                    .key_proj = hv2Lin(8192, 2048),
+                    .value_proj = hv2Lin(2048, 2048),
+                    .joined_kv = hv2Lin(10240, 2048),
+                    .norm_key = dummyTensor(&.{128}, .bfloat16),
+                    .norm_query = dummyTensor(&.{128}, .bfloat16),
+                    .norm_conv = dummyTensor(&.{128}, .bfloat16),
+                    .conv_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
+                },
+            },
+            .{
+                .hc_attn = hv2Hc(),
+                .hc_mlp = hv2Hc(),
+                .attn = .{ .full = .{
+                    .q_proj = hv2Lin(8192, 2048),
+                    .k_proj = hv2Lin(512, 2048),
+                    .v_proj = hv2Lin(512, 2048),
+                    .o_proj = hv2Lin(2048, 4096),
+                    .q_norm = dummyTensor(&.{256}, .bfloat16),
+                    .k_norm = dummyTensor(&.{256}, .bfloat16),
+                    .idx_qk = hv2Lin(640, 2048),
+                    .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
+                    .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
+                    .joined_qkvi = hv2Lin(9856, 2048),
+                } },
+                .moe = .{
+                    .router = bf16Lin(256, 2048),
+                    .experts = .{ .hint_v2 = .{
+                        .format = .hint4v2_s16d16,
+                        .gu_w = dummyTensor(&.{ 256, 1024, 1024 }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 128 }, .uint8),
+                        .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
+                        .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
+                        .dn_w = dummyTensor(&.{ 256, 2048, 256 }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 32 }, .uint8),
+                        .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
+                        .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
+                    } },
+                    .shared_gate = hv2Lin(512, 2048),
+                    .shared_up = hv2Lin(512, 2048),
+                    .shared_gate_up = hv2Lin(1024, 2048),
+                    .shared_down = hv2Lin(2048, 512),
+                    .shared_expert_gate = bf16Lin(1, 2048),
+                },
+                .ple = null,
+            },
+        };
+        var w: model_weights.LoadedQwen4Weights = undefined;
+        w.final_mixer = hv2Hc();
+        w.layers = &layers;
+        w.mtp = null;
+        w.lm_head = hv2Lin(248320, 2048);
+        w.lm_head_q2 = .{
+            .wq_q2 = dummyTensor(&.{ 248320, 128 }, .uint32),
+            .ws_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
+            .wb_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
+            .suppress_mask = dummyTensor(&.{248320}, .uint8),
+            .vocab = 248320,
+            .k_dim = 2048,
+        };
+
+        const rt0 = runtimeCompileCount(ctx.dev);
+        const miss0 = catalog.precompiled_catalog.missCount();
+        const t0 = gpu_step.monotonicNowNs();
+        const n_h6e4 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
+        const t1 = gpu_step.monotonicNowNs();
+        const rt1 = runtimeCompileCount(ctx.dev);
+        const miss1 = catalog.precompiled_catalog.missCount();
+        const count_after_h6e4 = pcache.count();
+
+        var moe_spec_h6e4 = moe_spec;
+        moe_spec_h6e4.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16);
+        moe_spec_h6e4.shared_format = tfmt;
+        const h6e4_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4v2_s16d16, moe_spec_h6e4);
+        try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16)), h6e4_moe_warmed);
+        try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, .hint4v2_s16d16);
+        try turbonax_nax_int8.prewarmHintTrunkUnpack(ctx.dev, &pcache, tfmt);
+        _ = try turbonax_nax_int8.prewarmHintGemvFc(ctx.dev, &pcache, tfmt, 1, 12288, 2048, .bfloat16);
+        _ = try turbonax_nax_int8.prewarmHintGemvFc(ctx.dev, &pcache, tfmt, 1, 248320, 2048, .bfloat16);
+        _ = try turbonax_nax_int8.prewarmHintGemvFc(ctx.dev, &pcache, tfmt, 4, 248320, 2048, .float32);
+        if (forward_dataflow.q2RerankK32Enabled()) {
+            const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForGemv(248320);
+            const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(248320);
+            _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(ctx.dev, &pcache, tfmt, .float16, .{ .vocab = 248320, .num_tgs = nt_gemv, .n_tot = 248320, .k_dim = 2048, .topk = 1 });
+            _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(ctx.dev, &pcache, tfmt, .float16, .{ .vocab = 248320, .num_tgs = nt_nax, .n_tot = 248320, .k_dim = 2048, .topk = 1 });
+        }
+        var m_hc: u32 = 1;
+        while (m_hc <= 8) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                for ([_]bool{ false, true }) |ww| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .hint6v2, ww, wi, m_hc);
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint6v2, wi, m_hc);
+            }
+        }
+        _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
+        try testing.expectEqual(count_after_h6e4, pcache.count());
+        const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
+        const expected_h6e4: usize = v2_base + 1 +
+            @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4v2_s16d16)) +
+            hintPromptPackCount(.hint4v2_s16d16) +
+            forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
+        try testing.expectEqual(expected_h6e4, n_h6e4);
+        if (served_aot.enabled) {
+            try testing.expectEqual(rt0, rt1);
+            try testing.expectEqual(miss0, miss1);
+        }
+        std.debug.print("[qwen4-208-warm] HINT6-E4-P4: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
+            n_h6e4, moe_spec_h6e4.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
+        });
+    }
+
     // 3. oQ4e synthetic Qwen4-35B-A3B real-pack layout (Q4-G64 experts + Q8-G128 shared + Q8-G64 HC/attn + BF16 router)
     {
         var pcache = qs.PipelineCache.init(alloc);
