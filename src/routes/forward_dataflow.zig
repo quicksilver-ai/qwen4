@@ -122,11 +122,10 @@ pub const VerifyCheck = union(enum) {
     unsupported: VerifyRefusal,
 };
 
-fn layerGdnGeometryMatches(cfg: config.Config, g: *const model_weights.GdnTensorBlock) bool {
+fn layerGdnGeometryMatches(g: *const model_weights.GdnTensorBlock) bool {
     return linearOutDim(g.in_proj_a) == served_model.GDN_VALUE_HEADS and
         linearOutDim(g.in_proj_z) == served_model.GDN_GATE_DIM and
-        linearOutDim(g.in_proj_qkv) == served_model.GDN_QKV_DIM and
-        cfg.hidden_size == served_model.HIDDEN;
+        linearOutDim(g.in_proj_qkv) == served_model.GDN_QKV_DIM;
 }
 
 pub fn layerSupportsVerifyGdn(
@@ -137,7 +136,7 @@ pub fn layerSupportsVerifyGdn(
 ) bool {
     return active_route == .hint8 and
         !cfg.gdn_state_f32 and
-        layerGdnGeometryMatches(cfg, g) and
+        layerGdnGeometryMatches(g) and
         weights.gdn_q_scale_bf16 != null and
         weights.gdn_k_scale_bf16 != null and
         g.in_proj_qkvz != null and
@@ -163,8 +162,8 @@ pub fn layerSupportsVerifyFullAttn(
 pub const OQ4E_FUSED_MAX_ROWS: u32 = 16;
 
 /// Whether the fused oQ4e recurrent kernels take the weights of this layer.
-fn layerFitsOq4eGdn(cfg: config.Config, g: *const model_weights.GdnTensorBlock) bool {
-    return layerGdnGeometryMatches(cfg, g) and
+fn layerFitsOq4eGdn(g: *const model_weights.GdnTensorBlock) bool {
+    return layerGdnGeometryMatches(g) and
         model_weights.isAffineQ8G64(g.in_proj_qkv) and
         model_weights.isAffineQ8G64(g.in_proj_z) and
         model_weights.isAffineQ8G64(g.in_proj_b) and
@@ -186,7 +185,7 @@ pub fn layerSupportsVerifyGdnOq4e(
     cfg: config.Config,
     g: *const model_weights.GdnTensorBlock,
 ) bool {
-    return cfg.gdn_state_f32 and g.a_log_bf16 != null and layerFitsOq4eGdn(cfg, g);
+    return cfg.gdn_state_f32 and g.a_log_bf16 != null and layerFitsOq4eGdn(g);
 }
 
 pub fn layerSupportsVerifyFullAttnOq4e(
@@ -250,8 +249,8 @@ pub fn verifyReadyOq4e(
         }
         switch (lw.attn) {
             .linear => |g| {
-                if (!layerGdnGeometryMatches(cfg, &g)) {
-                    return .{ .unsupported = .{ .kind = .unsupported_gdn_geometry, .layer = li_u32, .detail = "GDN weight geometry requires hv=32, hk=16, dk=128, h=2048" } };
+                if (!layerGdnGeometryMatches(&g)) {
+                    return .{ .unsupported = .{ .kind = .unsupported_gdn_geometry, .layer = li_u32, .detail = "GDN weight geometry requires hv=32, hk=16, dk=128" } };
                 }
                 if (!layerSupportsVerifyGdnOq4e(cfg, &g)) {
                     return .{ .unsupported = .{ .kind = .layer_gdn_not_verify_ready, .layer = li_u32, .detail = "oQ4e GDN requires a_log_bf16 and Q8-G64 projections" } };
@@ -306,8 +305,8 @@ pub fn verifyReady(
         const li_u32: u32 = @intCast(li);
         switch (lw.attn) {
             .linear => |g| {
-                if (!layerGdnGeometryMatches(cfg, &g)) {
-                    return .{ .unsupported = .{ .kind = .unsupported_gdn_geometry, .layer = li_u32, .detail = "GDN weight geometry requires hv=32, hk=16, dk=128, h=2048" } };
+                if (!layerGdnGeometryMatches(&g)) {
+                    return .{ .unsupported = .{ .kind = .unsupported_gdn_geometry, .layer = li_u32, .detail = "GDN weight geometry requires hv=32, hk=16, dk=128" } };
                 }
                 if (!layerSupportsVerifyGdn(active_route, cfg, weights, &g)) {
                     const detail: []const u8 = if (g.in_proj_qkvz == null)
@@ -1817,13 +1816,6 @@ fn alignUp4096(v: u64) u64 {
     return (v + 4095) & ~@as(u64, 4095);
 }
 
-fn hasTurbonaxGdnPrefill(tokens_in_step: u32, gdn_hk: u32, gdn_hv: u32, gdn_dk: u32) bool {
-    return tokens_in_step >= turbonax_gdn.wy_prep.MIN_SEQ_LEN and
-        gdn_hk == turbonax_gdn.wy_prep.SUPPORTED_HK and
-        gdn_hv == turbonax_gdn.wy_prep.SUPPORTED_HV and
-        gdn_dk == turbonax_gdn.wy_prep.SUPPORTED_DK;
-}
-
 /// Rows of the first launch of the verify GDN step when it runs a HINT prompt piece; a second launch takes the rest.
 /// Null for the row counts that have a GDN path of their own.
 fn gdnPieceFirstRows(rows: u32) ?u32 {
@@ -2980,7 +2972,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_max_cat: u32 = qsa_blk_sz + spec.tokens_in_step;
     const qsa_k_sel: i32 = @intCast(@min(@max(spec.cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(qsa_nb))));
     const qsa_splits: u32 = @max(turbonax_qsa.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
-    const has_tnx_gdn = hasTurbonaxGdnPrefill(spec.tokens_in_step, spec.gdn_hk, spec.gdn_hv, spec.gdn_dk);
+    const has_tnx_gdn = spec.tokens_in_step >= turbonax_gdn.wy_prep.MIN_SEQ_LEN;
     const has_tnx_qsa_pre = QsaServingPolicy.usesTnxQsaPrefillScratch(spec.regime, spec.tokens_in_step);
     const use_tnx_qsa_scores_f16 = m > 1 and spec.fast_caps.nax_qsa and
         qsa_nb >= @as(i32, @intCast(turbonax_qsa.graphs.PREFILL_TOPK_CAP));
@@ -3015,17 +3007,15 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         1;
     const need_lin_rot = spec.tokens_in_step <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM or
         (spec.active_route == .hint8 and spec.tokens_in_step < HINT4L_UNPACK_MIN_M);
-    const gdn_ok = spec.gdn_hk == served_model.GDN_KEY_HEADS and spec.gdn_hv == served_model.GDN_VALUE_HEADS and spec.gdn_dk == served_model.GDN_HEAD_DIM;
     const has_tnx_gdn_dec_1disp = spec.active_route == .hint8 and
         (turbonax_gdn.gdn_unified.isServedDecodeTl(@intCast(spec.tokens_in_step)) or
             (spec.regime == .tree_verify and
                 (turbonax_gdn.gdn_unified.isServedVerifyTl(@intCast(spec.tokens_in_step)) or
-                    turbonax_gdn.gdn_unified.isServedTreeTl(@intCast(spec.tokens_in_step))))) and
-        gdn_ok;
+                    turbonax_gdn.gdn_unified.isServedTreeTl(@intCast(spec.tokens_in_step)))));
     const has_tnx_gdn_small_pre = spec.active_route == .hint8 and
         spec.tokens_in_step > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
-        spec.tokens_in_step < turbonax_gdn.wy_prep.MIN_SEQ_LEN and gdn_ok;
-    const gdn_piece_rows: ?u32 = if (spec.active_route == .hint8 and spec.regime != .tree_verify and gdn_ok)
+        spec.tokens_in_step < turbonax_gdn.wy_prep.MIN_SEQ_LEN;
+    const gdn_piece_rows: ?u32 = if (spec.active_route == .hint8 and spec.regime != .tree_verify)
         gdnPieceFirstRows(spec.tokens_in_step)
     else
         null;
@@ -3147,11 +3137,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const gdn_wy_gcum = plan.addInPhase("gdn_wy_gcum", &.{ 1, 32, gdn_nc, 64 }, .float32, has_tnx_gdn, PHASE_GDN) catch unreachable;
     const gdn_wy_q = plan.addInPhase("gdn_wy_q", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
     const gdn_wy_k = plan.addInPhase("gdn_wy_k", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
-    const has_oq4e_gdn_dec = spec.active_route == .oq4e and
-        spec.tokens_in_step <= OQ4E_FUSED_MAX_ROWS and
-        spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
+    const has_oq4e_gdn_dec = spec.active_route == .oq4e and spec.tokens_in_step <= OQ4E_FUSED_MAX_ROWS;
     const gdn_conv_next = plan.addInPhase("gdn_conv_next", &.{ 1, 3, 8192 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_oq4e_gdn_dec, PHASE_GDN) catch unreachable;
-    const gdn_state_next = plan.addInPhase("gdn_state_next", &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32, !spec.cfg.gdn_state_f32 or has_tnx_gdn or (spec.gdn_hv == 32 and spec.gdn_dk == 128), PHASE_GDN) catch unreachable;
+    const gdn_state_next = plan.addInPhase("gdn_state_next", &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32, true, PHASE_GDN) catch unreachable;
     // The F32 state between the two scans of a step with a `StateTap`. A slot with F32 state writes it to the tap.
     const gdn_state_mid = plan.addInPhase("gdn_state_mid", &.{ 1, 32, 128, 128 }, .float32, has_tnx_gdn and !spec.cfg.gdn_state_f32 and spec.tokens_in_step >= 2 * StateTap.BLOCK, PHASE_GDN) catch unreachable;
     const gdn_state_next_bf16 = plan.addInPhase("gdn_state_next_bf16", &.{ 1, 32, 128, 128 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp, PHASE_GDN) catch unreachable;
@@ -7081,10 +7069,9 @@ pub fn encodeForwardStepIntoEncoder(
     hc_sc.sigtab_bf16 = weights.sigtab_bf16;
 
     const profile = decoder_profile.DecoderProfile.resolve(active_route, cfg, weights);
-    const has_tnx_gdn = hasTurbonaxGdnPrefill(m_u32, gdn_hk, gdn_hv, gdn_dk);
+    const has_tnx_gdn = m_u32 >= turbonax_gdn.wy_prep.MIN_SEQ_LEN;
     const has_tnx_gdn_dec_1disp = profile.gdn_kind == .hint8_bf16_state and
-        turbonax_gdn.gdn_unified.isServedDecodeTl(m_u32) and
-        h_u32 == 2048 and gdn_hk == 16 and gdn_hv == 32 and gdn_dk == 128;
+        turbonax_gdn.gdn_unified.isServedDecodeTl(m_u32);
 
     const q_tot: i32 = @intCast(hq * hd);
     const kv_tot: i32 = @intCast(hkv * hd);
@@ -8292,7 +8279,6 @@ fn encodeBlockGdn(
     const lin_sc_gdn = sc.lin_sc_gdn;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
-    const h_u32 = bctx.h_u32;
     const gdn_hv = bctx.gdn_hv;
     const gdn_hk = bctx.gdn_hk;
     const gdn_dk = bctx.gdn_dk;
@@ -8714,11 +8700,10 @@ fn encodeBlockGdn(
             } else {
                 const fits_oq4e_gdn_dec = profile.gdn_kind == .oq4e_f32_state and
                     m_u32 <= OQ4E_FUSED_MAX_ROWS and
-                    layerFitsOq4eGdn(cfg, &g);
+                    layerFitsOq4eGdn(&g);
                 const use_gdn_small_pre = profile.gdn_kind == .hint8_bf16_state and
                     m_u32 > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                     m_u32 < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
-                    gdn_hk == 16 and gdn_hv == 32 and gdn_dk == 128 and
                     gdn_qkvz != null and gdn_ab != null and
                     g.in_proj_qkvz != null and g.in_proj_ab_t != null and
                     g.out_proj == .hint8;
@@ -8866,7 +8851,7 @@ fn encodeBlockGdn(
                 const gdn_g_t = gdn_g.?;
                 const gdn_beta_t = gdn_beta.?;
                 const gdn_gated_t = gdn_gated.?;
-                if (m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and h_u32 == 2048 and gdn_hv == 32 and g.in_proj_ab_t != null and g.in_proj_qkv == .hint8) {
+                if (m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and g.in_proj_ab_t != null and g.in_proj_qkv == .hint8) {
                     const x_rot = lin_sc_h.rot_bf16.?;
                     _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache.raw, enc, .{
                         .x = mixed,
@@ -8942,8 +8927,7 @@ fn encodeBlockGdn(
 
                 // GDN Norm + Gate + out_proj (fused INT8 epilogue on 35B HINT8, general BF16 norm_gate + encodeLinear otherwise)
                 const gdn_y_3d = try viewAs(gdn_y, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-                if (g.out_proj == .hint8 and m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and gdn_dk == 128 and
-                    gdn_hv == turbonax_gdn.gdn_unified.SUPPORTED_HV and
+                if (g.out_proj == .hint8 and m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                     g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
                     @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0)
                 {
@@ -12732,13 +12716,13 @@ test "forward_dataflow: the fused oQ4e layers take Q8-G64 weights only (#146)" {
         .dt_bias = z,
         .norm_w = z,
     };
-    try testing.expect(layerFitsOq4eGdn(cfg, &gdn));
+    try testing.expect(layerFitsOq4eGdn(&gdn));
     inline for (.{ "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj" }) |name| {
         const rows = linearOutDim(@field(gdn, name));
         for ([_]model_weights.LinearTensor{ Lin.bf16(rows), Lin.make(rows, 6) }) |other| {
             var g = gdn;
             @field(g, name) = other;
-            try testing.expect(!layerFitsOq4eGdn(cfg, &g));
+            try testing.expect(!layerFitsOq4eGdn(&g));
         }
     }
 
