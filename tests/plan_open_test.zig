@@ -2426,22 +2426,32 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
             .max_concurrent = 1,
             .memory_budget = 0,
             .settings_json = .{},
-            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\"}"),
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}"),
             .host = &host,
         };
         try testing.expect(vt.load_bytes.?(&o_def, &lb_default).isOk());
         try testing.expectEqual(plan_default.memory.loadBytes(), lb_default);
 
+        // Omitting prefill_chunk defaults to auto (0), matching planOpenWithOptions(..., null, ...).
+        var plan_auto = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, null, 8192, null, .bf16, true, 1, 0, 0, null, null, true, null, null);
+        defer plan_auto.deinit();
+        try testing.expectEqual(@as(u32, qwen4.route.PREFILL_CHUNK_WITHOUT_LIMIT), plan_auto.resolved_chunk);
+        var o_auto = o_def;
+        o_auto.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\"}");
+        var lb_auto: u64 = 0;
+        try testing.expect(vt.load_bytes.?(&o_auto, &lb_auto).isOk());
+        try testing.expectEqual(plan_auto.memory.loadBytes(), lb_auto);
+
         var lb_zero_cache: u64 = 0;
         var o_zero_cache = o_def;
-        o_zero_cache.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\",\"ple_cache_mb\":0}");
+        o_zero_cache.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"cached\",\"ple_cache_mb\":0,\"prefill_chunk\":512}");
         try testing.expect(vt.load_bytes.?(&o_zero_cache, &lb_zero_cache).isOk());
         try testing.expectEqual(plan_zero_cache.memory.loadBytes(), lb_zero_cache);
         try testing.expectEqual(lb_zero_cache + plan_default.memory.bytes(.ple_cache), lb_default);
 
         var lb_res: u64 = 0;
         var o_res = o_def;
-        o_res.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\"}");
+        o_res.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":512}");
         try testing.expect(vt.load_bytes.?(&o_res, &lb_res).isOk());
         try testing.expectEqual(plan_res.memory.loadBytes(), lb_res);
 
@@ -2667,7 +2677,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
 
     // 1. Relative path resolves against `model_dir` (NOT CWD or recipe dir).
     {
-        var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, h8_model_dir, h8_cfg, .hint8, 8192, 512, 1, 0, null, null, true, "../sib-df2", null);
+        var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, h8_model_dir, h8_cfg, .hint8, .auto, null, 8192, null, .bf16, true, 1, 0, 0, null, null, true, "../sib-df2", null);
         defer plan.deinit();
         try testing.expect(plan.memory.bytes(.drafter) > 0);
         try testing.expectEqualStrings(expected_sib_df2, plan.df2_path.?);
@@ -2795,7 +2805,7 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
     //    without DFlash2 (no drafter bytes in the plan) and records `df2_unsupported_reason`,
     //    while a broken/empty/file draft_model on oQ4e STILL refuses naming `<path>`.
     {
-        var oq_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, oq_model_dir, oq_cfg, .oq4e, 8192, 512, 1, 0, null, null, true, "../sib-df2", null);
+        var oq_plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, oq_model_dir, oq_cfg, .oq4e, .auto, null, 8192, null, .bf16, true, 1, 0, 0, null, null, true, "../sib-df2", null);
         defer oq_plan.deinit();
         try testing.expectEqual(@as(u64, 0), oq_plan.memory.bytes(.drafter));
         try testing.expectEqual(@as(?[]u8, null), oq_plan.df2_path);
@@ -4929,5 +4939,122 @@ test "planOpen (hunt-1231fb F1): non-BF16 block_inject_weight on route hint8 is 
         const v = vt.load_bytes.?(&o, &bytes);
         try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v.code);
         try testing.expect(std.mem.indexOf(u8, v.whySlice(), "block_inject_weight") != null);
+    }
+}
+
+test "planOpen (#383): explicit prefill_chunk wins over auto default, and load_bytes/open resolve identical auto chunk" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const built = try hint_layout.model(a, .{
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .quant_section = hint_layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = built.config_json });
+    try writeHeaderOnlySafetensors(a, tmp.dir, io, "model.safetensors", built.entries);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, built.config_json);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    // 1. Omitted prefill_chunk (default auto=0) grows via selectAutoPrefillChunk and matches load_bytes.
+    const big_budget: u64 = 64 << 30;
+    var plan_auto = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        dir_path,
+        cfg,
+        .hint8,
+        .auto,
+        null,
+        16384,
+        null,
+        .bf16,
+        true,
+        1,
+        0,
+        big_budget,
+        null,
+        null,
+        true,
+        null,
+        null,
+    );
+    defer plan_auto.deinit();
+    try testing.expect(plan_auto.resolved_chunk > qwen4.route.DEFAULT_PREFILL_CHUNK);
+
+    const o_auto: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(dir_path),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(built.config_json),
+        .context = 16384,
+        .max_concurrent = 1,
+        .memory_budget = big_budget,
+        .settings_json = .{},
+        .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+    var lb_auto: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_auto, &lb_auto).isOk());
+    try testing.expectEqual(plan_auto.memory.loadBytes(), lb_auto);
+
+    // 2. Explicit non-zero prefill_chunk (1024) wins over auto in both planOpenWithOptions and load_bytes.
+    var plan_explicit = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        dir_path,
+        cfg,
+        .hint8,
+        .auto,
+        null,
+        16384,
+        1024,
+        .bf16,
+        true,
+        1,
+        0,
+        big_budget,
+        null,
+        null,
+        true,
+        null,
+        null,
+    );
+    defer plan_explicit.deinit();
+    try testing.expectEqual(@as(u32, 1024), plan_explicit.resolved_chunk);
+
+    var o_explicit = o_auto;
+    o_explicit.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":1024}");
+    var lb_explicit: u64 = 0;
+    try testing.expect(vt.load_bytes.?(&o_explicit, &lb_explicit).isOk());
+    try testing.expectEqual(plan_explicit.memory.loadBytes(), lb_explicit);
+    try testing.expect(lb_explicit < lb_auto);
+
+    // 3. Engine.openFromDir keeps prefill_chunk_requested == null for omitted/0 and Some(1024) for explicit.
+    for ([_]struct { opts: []const u8, want_chunk_req: ?u32 }{
+        .{ .opts = "{\"route\":\"hint8\"}", .want_chunk_req = null },
+        .{ .opts = "{\"route\":\"hint8\",\"prefill_chunk\":0}", .want_chunk_req = null },
+        .{ .opts = "{\"route\":\"hint8\",\"prefill_chunk\":1024}", .want_chunk_req = 1024 },
+    }) |tc| {
+        var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+            .model_dir = dir_path,
+            .host_config_json = built.config_json,
+            .options_json = tc.opts,
+            .context_window = 16384,
+            .max_concurrent = 1,
+            .backend = .cpu,
+        });
+        defer eng.close();
+        try testing.expectEqual(tc.want_chunk_req, eng.prefill_chunk_requested);
     }
 }
