@@ -2396,14 +2396,12 @@ pub const MetalExecutor = struct {
 
     /// Makes sure that the refusal text names the draft model folder, and returns `err`.
     fn refuseDraftModel(refusal_out: ?*model_weights.Refusal, dir: []const u8, err: drafter_dflash2.DFlash2Error) drafter_dflash2.DFlash2Error {
-        const prev = if (refusal_out) |r| r.slice() else "";
+        const out = refusal_out orelse return err;
+        const prev = out.*;
         if (prev.len == 0) {
-            model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}' failed to load: {s}", .{ dir, @errorName(err) });
-        } else if (std.mem.indexOf(u8, prev, dir) == null) {
-            var prev_copy: [256]u8 = undefined;
-            const n = @min(prev.len, prev_copy.len);
-            @memcpy(prev_copy[0..n], prev[0..n]);
-            model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}': {s}", .{ dir, prev_copy[0..n] });
+            out.setFmt("qwen4 draft_model '{s}' failed to load: {s}", .{ dir, @errorName(err) });
+        } else if (std.mem.indexOf(u8, prev.slice(), dir) == null) {
+            out.setFmt("qwen4 draft_model '{s}': {s}", .{ dir, prev.slice() });
         }
         return err;
     }

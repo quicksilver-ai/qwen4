@@ -399,7 +399,7 @@ fn loadBf16Tensor(
     bytes_out: *u64,
 ) DFlash2Error!qs.Tensor {
     var t = try sink.loadTensor(idx, name);
-    if (t.dtype != .bfloat16 and t.dtype != .float16) return error.UnsupportedSafetensorsDType;
+    if (t.dtype != .bfloat16 and t.dtype != .float16) return sink.refuseStored(idx, &.{name}, error.UnsupportedSafetensorsDType);
     if (!sink.isPlan()) model_weights.coerceF16ToBf16InPlace(&t) else t.dtype = .bfloat16;
     count_out.* += 1;
     bytes_out.* += t.nbytes();
@@ -416,6 +416,19 @@ fn loadBf16TensorEither(
 ) DFlash2Error!qs.Tensor {
     const key = if (idx.get(primary) != null) primary else fallback;
     return loadBf16Tensor(sink, idx, key, count_out, bytes_out);
+}
+
+/// `joinLinearPair` of the matrices `bases`, which must have one format.
+fn joinStored(
+    sink: *model_weights.WeightSink,
+    idx: *const ckpt.CheckpointIndex,
+    bases: []const []const u8,
+    first: model_weights.LinearTensor,
+    second: model_weights.LinearTensor,
+    bytes_out: *u64,
+) DFlash2Error!model_weights.LinearTensor {
+    return try model_weights.joinLinearPair(sink, first, second, bytes_out) orelse
+        sink.refuseStored(idx, bases, error.InvalidDimensions);
 }
 
 /// Finds the names under which `idx` holds a dynamic convolution of a layer. Packs use one of two
@@ -507,14 +520,14 @@ pub fn loadWeightsWithSink(
             else blk_kv: {
                 const k_lin = try model_weights.loadLinearTensor(sink, idx, k_base, active_route, &loaded_tensors, &resident_bytes);
                 const v_lin = try model_weights.loadLinearTensor(sink, idx, v_base, active_route, &loaded_tensors, &resident_bytes);
-                break :blk_kv (try model_weights.joinLinearPair(sink, k_lin, v_lin, &resident_bytes)) orelse return error.InvalidDimensions;
+                break :blk_kv try joinStored(sink, idx, &.{ k_base, v_base }, k_lin, v_lin, &resident_bytes);
             }
         else if (try model_weights.tryLoadJoinedLinearGroup(2, sink, idx, .{ k_base, v_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
             grp.joined
         else blk_kv2: {
             const k_lin = try model_weights.loadLinearTensor(sink, idx, k_base, active_route, &loaded_tensors, &resident_bytes);
             const v_lin = try model_weights.loadLinearTensor(sink, idx, v_base, active_route, &loaded_tensors, &resident_bytes);
-            break :blk_kv2 (try model_weights.joinLinearPair(sink, k_lin, v_lin, &resident_bytes)) orelse return error.InvalidDimensions;
+            break :blk_kv2 try joinStored(sink, idx, &.{ k_base, v_base }, k_lin, v_lin, &resident_bytes);
         };
 
         const qkv_proj: model_weights.LinearTensor = if (pending_q4) |pq|
@@ -522,13 +535,13 @@ pub fn loadWeightsWithSink(
                 grp.joined
             else blk_qkv: {
                 const q_lin = try model_weights.loadLinearTensor(sink, idx, q_base, active_route, &loaded_tensors, &resident_bytes);
-                break :blk_qkv (try model_weights.joinLinearPair(sink, q_lin, kv_proj, &resident_bytes)) orelse return error.InvalidDimensions;
+                break :blk_qkv try joinStored(sink, idx, &.{ q_base, k_base, v_base }, q_lin, kv_proj, &resident_bytes);
             }
         else if (try model_weights.tryLoadJoinedLinearGroup(3, sink, idx, .{ q_base, k_base, v_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
             grp.joined
         else blk_qkv2: {
             const q_lin = try model_weights.loadLinearTensor(sink, idx, q_base, active_route, &loaded_tensors, &resident_bytes);
-            break :blk_qkv2 (try model_weights.joinLinearPair(sink, q_lin, kv_proj, &resident_bytes)) orelse return error.InvalidDimensions;
+            break :blk_qkv2 try joinStored(sink, idx, &.{ q_base, k_base, v_base }, q_lin, kv_proj, &resident_bytes);
         };
 
         const o_proj = try model_weights.loadLinearTensorOptQ4(
@@ -563,14 +576,14 @@ pub fn loadWeightsWithSink(
             else blk_gu: {
                 const gate_lin = try model_weights.loadLinearTensor(sink, idx, gate_base, active_route, &loaded_tensors, &resident_bytes);
                 const up_lin = try model_weights.loadLinearTensor(sink, idx, up_base, active_route, &loaded_tensors, &resident_bytes);
-                break :blk_gu (try model_weights.joinLinearPair(sink, gate_lin, up_lin, &resident_bytes)) orelse return error.InvalidDimensions;
+                break :blk_gu try joinStored(sink, idx, &.{ gate_base, up_base }, gate_lin, up_lin, &resident_bytes);
             }
         else if (try model_weights.tryLoadJoinedLinearGroup(2, sink, idx, .{ gate_base, up_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
             grp.joined
         else blk_gu2: {
             const gate_lin = try model_weights.loadLinearTensor(sink, idx, gate_base, active_route, &loaded_tensors, &resident_bytes);
             const up_lin = try model_weights.loadLinearTensor(sink, idx, up_base, active_route, &loaded_tensors, &resident_bytes);
-            break :blk_gu2 (try model_weights.joinLinearPair(sink, gate_lin, up_lin, &resident_bytes)) orelse return error.InvalidDimensions;
+            break :blk_gu2 try joinStored(sink, idx, &.{ gate_base, up_base }, gate_lin, up_lin, &resident_bytes);
         };
 
         const mlp_down = try model_weights.loadLinearTensorOptQ4(
@@ -628,7 +641,7 @@ pub fn loadWeightsWithSink(
         pred.shape[1] != @as(i32, @intCast(cfg.selector_rank)) or
         succ.shape[1] != @as(i32, @intCast(cfg.selector_rank)))
     {
-        return error.InvalidDFlash2Codebook;
+        return sink.refuseStored(idx, &.{ "candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook" }, error.InvalidDFlash2Codebook);
     }
     for ([_]struct { []const u8, qs.Tensor }{ .{ "predecessor", pred }, .{ "successor", succ } }) |codebook| {
         if (codebook[1].shape[0] >= cfg.vocab_size) continue;
