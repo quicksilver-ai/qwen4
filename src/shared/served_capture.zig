@@ -313,7 +313,13 @@ fn buildMockVTable() qs.backend.VTable {
 
 const mock_vtable: qs.backend.VTable = buildMockVTable();
 
-fn makeMockContext(allocator: Allocator, real_facts: ?*qs.DeviceFacts) !struct { ctx: qs.Context, owned_facts: ?*qs.DeviceFacts } {
+const MockContext = struct { ctx: qs.Context, owned_facts: ?*qs.DeviceFacts };
+
+fn makeMockContext(allocator: Allocator, real_facts: ?*qs.DeviceFacts) !MockContext {
+    return makeMockContextOn(&mock_vtable, allocator, real_facts);
+}
+
+fn makeMockContextOn(vt: *const qs.backend.VTable, allocator: Allocator, real_facts: ?*qs.DeviceFacts) !MockContext {
     var info: qs.DeviceInfo = .{};
     const dev_raw = try mock_vtable.deviceInitDefault(.{}, &info);
     var owned_facts: ?*qs.DeviceFacts = null;
@@ -340,7 +346,7 @@ fn makeMockContext(allocator: Allocator, real_facts: ?*qs.DeviceFacts) !struct {
         allocator.destroy(of);
     };
     const dev: qs.Device = .{
-        .vt = &mock_vtable,
+        .vt = vt,
         .raw = dev_raw,
         .info = info,
         .env = try qs.config.snapshot(),
@@ -3687,6 +3693,355 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
         }
     }
     try std.testing.expectEqual(@as(usize, 0), missing);
+}
+
+/// The launches of an encoded step, in order. "+" stands before a launch that starts beside the one before it; all others
+/// come after a wait. "wait" is a wait that no launch needs.
+const LaunchLog = struct {
+    var arena: Allocator = undefined;
+    var names: std.ArrayList([]const u8) = .empty;
+    var steps: std.ArrayList([]const u8) = .empty;
+    var cur: usize = 0;
+    var waited = true;
+
+    const FIRST_KERNEL = 0x100000;
+
+    fn reset(a: Allocator) void {
+        arena = a;
+        names = .empty;
+        steps = .empty;
+        cur = 0;
+        waited = true;
+    }
+    fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, name: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+        const short = if (std.mem.startsWith(u8, name, "qs_fus__")) name["qs_fus__".len..] else name;
+        const copy = arena.dupe(u8, short) catch return qs.Error.OutOfMemory;
+        names.append(arena, copy) catch return qs.Error.OutOfMemory;
+        return .{
+            .raw = @ptrFromInt(FIRST_KERNEL + names.items.len - 1),
+            .max_threads_per_block = 1024,
+            .warp_size = 32,
+            .static_tg_memory_bytes = 0,
+            .written_slots = null,
+        };
+    }
+    fn compileFc(dev: *anyopaque, lang: qs.KernelLanguage, src: []const u8, name: [:0]const u8, mode: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+        return compile(dev, lang, src, name, mode);
+    }
+    fn setKernel(_: *anyopaque, kernel: *anyopaque) void {
+        cur = @intFromPtr(kernel) - FIRST_KERNEL;
+    }
+    fn launch(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+        const name = names.items[cur];
+        const step = if (waited) name else std.mem.concat(arena, u8, &.{ "+", name }) catch unreachable;
+        steps.append(arena, step) catch unreachable;
+        waited = false;
+    }
+    fn wait(_: *anyopaque) void {
+        if (waited) steps.append(arena, "wait") catch unreachable;
+        waited = true;
+    }
+
+    fn vtable() qs.backend.VTable {
+        var vt = buildMockVTable();
+        vt.kernelCompile = compile;
+        vt.kernelCompileFc = compileFc;
+        qs.backend.setTestEncoderHooksForTest(&vt, .{
+            .encSetKernel = setKernel,
+            .encLaunchBlocks = launch,
+            .encLaunchThreads = launch,
+            .encBarrier = wait,
+        });
+        return vt;
+    }
+
+    /// The steps of layer `index`. Each layer starts with the first of its two HC L1 launches.
+    fn layer(index: usize) ![]const []const u8 {
+        var bounds: [2]usize = undefined;
+        var seen: usize = 0;
+        for (steps.items, 0..) |step, i| {
+            if (!std.mem.startsWith(u8, step, "hc_unified_l1_")) continue;
+            if (seen == 2 * index) bounds[0] = i;
+            if (seen == 2 * index + 2) {
+                bounds[1] = i;
+                return steps.items[bounds[0]..bounds[1]];
+            }
+            seen += 1;
+        }
+        return error.LayerNotFound;
+    }
+
+    fn expectLayer(pack: []const u8, index: usize, want: []const []const u8) !void {
+        const got = try layer(index);
+        const same = got.len == want.len and for (got, want) |g, w| {
+            if (!std.mem.eql(u8, g, w)) break false;
+        } else true;
+        if (same) return;
+        std.debug.print("{s}, layer {d}, launches:\n", .{ pack, index });
+        for (got) |step| std.debug.print("            \"{s}\",\n", .{step});
+        return error.TestUnexpectedResult;
+    }
+};
+
+/// Stores every HINT8 matrix of the trunk as HINT6v2.
+fn packTrunkHint6(arena: *qs.Arena, w: *model_weights.LoadedQwen4Weights) !void {
+    const Pack = struct {
+        a: *qs.Arena,
+        fn one(self: @This(), lin: *model_weights.LinearTensor) !void {
+            const n = lin.hint8.w_q.shape[0];
+            const k = lin.hint8.w_q.shape[1];
+            lin.* = .{ .hint_v2 = .{
+                .format = .hint6v2_s16d16,
+                .w_q = try self.a.allocTensor(&.{ n, @divExact(k * 6, 8) }, .uint8),
+                .w_m = try self.a.allocTensor(&.{ n, @divExact(k, 16) }, .uint8),
+                .w_s = try self.a.allocTensor(&.{ @divExact(k, 256), n }, .float32),
+            } };
+        }
+        fn hc(self: @This(), block: *model_weights.HcTensorBlock) !void {
+            try self.one(&block.down);
+            try self.one(&block.up);
+            block.up_jhs_q = null;
+            block.up_jhs_s = null;
+        }
+    };
+    const pack: Pack = .{ .a = arena };
+    try pack.one(&w.lm_head);
+    try pack.hc(&w.final_mixer);
+    for (w.layers) |*ly| {
+        try pack.hc(&ly.hc_attn);
+        try pack.hc(&ly.hc_mlp);
+        switch (ly.attn) {
+            .linear => |*g| for ([_]*model_weights.LinearTensor{ &g.in_proj_qkv, &g.in_proj_z, &g.in_proj_qkvz.?, &g.out_proj }) |lin| try pack.one(lin),
+            .full => |*f| for ([_]*model_weights.LinearTensor{ &f.q_proj, &f.k_proj, &f.v_proj, &f.o_proj, &f.idx_qk, &f.joined_qkvi.? }) |lin| try pack.one(lin),
+        }
+        for ([_]*model_weights.LinearTensor{ &ly.moe.shared_gate, &ly.moe.shared_up, &ly.moe.shared_gate_up.?, &ly.moe.shared_down }) |lin| try pack.one(lin);
+        if (ly.ple) |*p| for ([_]*model_weights.LinearTensor{ &p.key_proj, &p.value_proj, &p.joined_kv.? }) |lin| try pack.one(lin);
+    }
+}
+
+test "served_capture: the launches and waits of one plain decode step, per layer" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    _ = std.c.pthread_mutex_lock(&g_state_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+    var names_arena = std.heap.ArenaAllocator.init(alloc);
+    defer names_arena.deinit();
+    const vt = LaunchLog.vtable();
+
+    // Sparse attention, and the one new token does not fill a block of the index.
+    const POS: u32 = 17800;
+    const CTX_WIN: u32 = 32768;
+    const packs = [_]struct { name: []const u8, route: route.ActiveRoute, packed_trunk: bool, gdn: []const []const u8, attn: []const []const u8 }{
+        .{
+            .name = "HINT8-E4-P4",
+            .route = .hint8,
+            .packed_trunk = false,
+            .gdn = &.{
+                "hc_unified_l1_hint8_write_inj",
+                "hc_unified_l2_hint8_inj",
+                "nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
+                "+gdn_ab_only_parity_2048_32_bf16",
+                "gdn_decode_1disp_tl1_fwht256_rot_bf16",
+                "nax_int8_gemv_i8_b256f_m1_bf16",
+                "hc_unified_l1_hint8_write_inj",
+                "hc_unified_l2_hint8_inj",
+                "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+                "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+                "nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
+            },
+            .attn = &.{
+                "hc_unified_l1_hint8_write_inj",
+                "hc_unified_l2_hint8_inj",
+                "quant_hint8_rot_bf16",
+                "nax_int8_gemv_i8_b256f_m1_bf16",
+                "qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
+                "qsa_score_decode_bf16",
+                "qsa_select_packed_f32_t512_k512_d11",
+                "qsa_decode_parts_gqa8_ch32_bf16",
+                "qsa_decode_merge_gate_rot_bf16",
+                "nax_int8_gemv_i8_b256f_m1_bf16",
+                "hc_unified_l1_hint8_write_inj",
+                "hc_unified_l2_hint8_inj",
+                "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+                "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+                "nax_int8_moe_unified_decode_s2_mid_hint4v2_s16d16_bf16",
+            },
+        },
+        .{
+            .name = "HINT6-E4-P4",
+            .route = .hint8,
+            .packed_trunk = true,
+            .gdn = &.{
+                "hc_unified_l1_hint6v2_write_inj",
+                "hc_unified_l2_hint6v2_inj",
+                "gdn_rot_and_ab_parity_2048_32_bf16",
+                "nax_int8_gemv_hint6v2_b256f_m1_bf16",
+                "gdn_decode_1disp_tl1_fwht256_rot_bf16",
+                "nax_int8_gemv_hint6v2_b256f_m1_bf16",
+                "hc_unified_l1_hint6v2_write_inj",
+                "hc_unified_l2_hint6v2_inj",
+                "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+                "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_sh_hint6v2_bf16",
+                "nax_int8_moe_unified_mid_fwht256_bf16",
+                "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16",
+            },
+            .attn = &.{
+                "hc_unified_l1_hint6v2_write_inj",
+                "hc_unified_l2_hint6v2_inj",
+                "quant_hint8_rot_bf16",
+                "nax_int8_gemv_hint6v2_b256f_m1_bf16",
+                "qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
+                "qsa_score_decode_bf16",
+                "qsa_select_packed_f32_t512_k512_d11",
+                "qsa_decode_parts_gqa8_ch32_bf16",
+                "qsa_decode_merge_gate_rot_bf16",
+                "nax_int8_gemv_hint6v2_b256f_m1_bf16",
+                "hc_unified_l1_hint6v2_write_inj",
+                "hc_unified_l2_hint6v2_inj",
+                "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
+                "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_sh_hint6v2_bf16",
+                "nax_int8_moe_unified_mid_fwht256_bf16",
+                "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_sh_hint6v2_bf16",
+            },
+        },
+        .{
+            .name = "oQ4e",
+            .route = .oq4e,
+            .packed_trunk = false,
+            .gdn = &.{
+                "hc_unified_l1_q8g64_write_inj",
+                "hc_unified_l2_q8g64_inj",
+                "nax_bf16_row_exact_q8_g64_r1_rps4_bf16",
+                "gdn_oq4e_decode_step_s1_f32",
+                "nax_bf16_row_exact_q8_g64_r1_rps1_bf16",
+                "hc_unified_l1_q8g64_write_inj",
+                "hc_unified_l2_q8g64_inj",
+                "nax_bf16_row_exact_bf16_r1_rps1_bf16",
+                "nax_int8_moe_unified_decode_s1_router_oq4e_bf16",
+                "nax_int8_moe_unified_decode_s2_oq4e_bf16",
+            },
+            .attn = &.{
+                "hc_unified_l1_q8g64_write_inj",
+                "hc_unified_l2_q8g64_inj",
+                "nax_bf16_row_exact_q8_g64_r1_rps4_bf16",
+                "qsa_oq4e_prep_qk_bf16",
+                "+qsa_prep_idx_q_bf16",
+                "+qs_strided_slice_copy_bf16",
+                "qsa_score_decode_bf16",
+                "qsa_select_packed_f32_t512_k512_d11",
+                "qsa_decode_parts_gqa8_ch32_bf16",
+                "qsa_decode_merge_gate_bf16",
+                "nax_bf16_row_exact_q8_g64_r1_rps1_bf16",
+                "hc_unified_l1_q8g64_write_inj",
+                "hc_unified_l2_q8g64_inj",
+                "nax_bf16_row_exact_bf16_r1_rps1_bf16",
+                "nax_int8_moe_unified_decode_s1_router_oq4e_bf16",
+                "nax_int8_moe_unified_decode_s2_oq4e_bf16",
+            },
+        },
+    };
+
+    var wrong = false;
+    for (packs) |pack| {
+        LaunchLog.reset(names_arena.allocator());
+        var state: CaptureState = .{ .allocator = alloc };
+        defer state.allocs.deinit(alloc);
+        g_state = &state;
+        defer g_state = null;
+        var mc = try makeMockContextOn(&vt, alloc, null);
+        defer {
+            mc.ctx.deinit();
+            mc.owned_facts.?.ledger.deinit();
+            alloc.destroy(mc.owned_facts.?);
+        }
+
+        const hint = pack.route == .hint8;
+        const v: SyntheticVariant = .{
+            .active_route = pack.route,
+            .expert_kind = if (hint) .hint4l else .q4_g64,
+            .joined = true,
+            .quant_gate = !hint,
+            .ple_format = if (hint) .hint4v2_s16d16 else .q4_g32,
+            .ple_emb_dim = 2048,
+            .ms = &.{1},
+            .kv_positions = &.{POS},
+        };
+        var cfg = makeConfig();
+        cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(trunkFormatForVariant(v));
+        cfg.ple.heads_per_ngram = 8;
+        const nh = try ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+
+        var w_arena = try mc.ctx.createArena(8 * 1024 * 1024 * 1024);
+        defer w_arena.deinit();
+        var s_arena = try mc.ctx.createArena(1024 * 1024 * 1024);
+        defer s_arena.deinit();
+        var weights = try buildSyntheticWeights(alloc, &w_arena, cfg, v);
+        defer weights.deinit();
+        if (hint) {
+            const experts: model_weights.RoutedExpertsTensor = .{ .hint_v2 = .{
+                .format = .hint4v2_s16d16,
+                .gu_w = try w_arena.allocTensor(&.{ 256, 1024, 1024 }, .uint8),
+                .gu_m = try w_arena.allocTensor(&.{ 256, 1024, 128 }, .uint8),
+                .gu_s = try w_arena.allocTensor(&.{ 256, 8, 1024 }, .float32),
+                .gu_s_enb = try w_arena.allocTensor(&.{ 256, 1024, 8 }, .float32),
+                .dn_w = try w_arena.allocTensor(&.{ 256, 2048, 256 }, .uint8),
+                .dn_m = try w_arena.allocTensor(&.{ 256, 2048, 32 }, .uint8),
+                .dn_s = try w_arena.allocTensor(&.{ 256, 2, 2048 }, .float32),
+                .dn_s_enb = try w_arena.allocTensor(&.{ 256, 2048, 2 }, .float32),
+            } };
+            for (weights.layers) |*ly| ly.moe.experts = experts;
+        }
+        if (pack.packed_trunk) try packTrunkHint6(&w_arena, &weights);
+
+        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, pack.route, CTX_WIN, 512, 64, 32, 16, 128, cfg.shared_expert_intermediate_size, @intCast(v.ple_emb_dim), cfg.ple_conv_kernel, true, nh.n_heads, forward_dataflow.FastWeightCaps.fromWeights(&weights, true));
+        var sc_arena = try mc.ctx.createArena(@intCast(scratch_bytes));
+        defer sc_arena.deinit();
+
+        const state_dtype: qs.DType = if (cfg.gdn_state_f32) .float32 else .bfloat16;
+        var states: [2][3]quickweights.GdnStateDvDk = undefined;
+        var convs: [2][3]qs.Tensor = undefined;
+        for (&states, &convs) |*st, *cv| {
+            for (st) |*t| t.* = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, state_dtype) };
+            for (cv) |*t| t.* = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        }
+        var kv_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
+        var kv_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(CTX_WIN), 256 }, .bfloat16)};
+        var pool = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(CTX_WIN / 4), 128 }, .bfloat16)};
+        var tail = [_]qs.Tensor{try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
+        var tail_len = [_]u32{POS % 4};
+        var blocks = [_]u32{POS / 4};
+        const ple_rows: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
+        var slot: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &states[0],
+            .gdn_conv_states = &convs[0],
+            .gdn_states_alt = &states[1],
+            .gdn_conv_states_alt = &convs[1],
+            .gdn_buf_idx = @splat(0),
+            .kv_k_caches = &kv_k,
+            .kv_v_caches = &kv_v,
+            .qsa_k_pools = &pool,
+            .qsa_k_raw_tails = &tail,
+            .qsa_k_tail_lens = &tail_len,
+            .qsa_nb_cached = &blocks,
+            .ple_conv_state = try s_arena.allocTensor(&.{ 1, ple_rows, 8192 }, .bfloat16),
+            .ple_conv_valid = true,
+            .ple_prev_toks = @splat(1),
+            .ple_prev_valid = true,
+            .kv_pos = POS,
+            .logits_f32 = try s_arena.allocTensor(&.{ 1, @intCast(cfg.vocab_size) }, .float32),
+        };
+        var tel: telemetry_mod.CallTelemetry = .{};
+        _ = try forward_dataflow.executeForwardStep(fc_dispatch.FcContext.runtimeOnly(&mc.ctx), &sc_arena, &weights, cfg, pack.route, .decode_batch, &.{7}, &slot, true, null, &nh, &tel);
+
+        // `makeConfig`: layer 2 is a GDN layer without PLE, layer 3 has full attention.
+        LaunchLog.expectLayer(pack.name, 2, pack.gdn) catch {
+            wrong = true;
+        };
+        LaunchLog.expectLayer(pack.name, 3, pack.attn) catch {
+            wrong = true;
+        };
+    }
+    try std.testing.expect(!wrong);
 }
 
 test "served_capture: HINT4 unpack co-schedule grid_blocks per window across M=5121, 7169, 17786" {
