@@ -239,7 +239,7 @@ pub fn verifyReadyOq4e(
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
         const sh_inter = linearOutDim(lw.moe.shared_gate);
-        if (!canUseOq4eMoeDecodeFolded(&lw.moe, cfg, 1, sh_inter)) {
+        if (!canUseOq4eMoeDecodeFolded(&lw.moe, 1, sh_inter)) {
             return .{ .unsupported = .{ .kind = .unsupported_route, .layer = li_u32, .detail = "oQ4e verify requires folded Q4-G64/Q8-G128 MoE decode weights" } };
         }
         if (lw.ple) |pw| {
@@ -2080,9 +2080,6 @@ pub fn shouldUseInlineHint4lStage1(m_u32: u32, cfg: config.Config, inline_max_m:
     const eff_max = @min(inline_max_m, dom.max_m);
     return m_u32 >= dom.min_m and
         m_u32 <= eff_max and
-        cfg.hidden_size == dom.k_dim and
-        cfg.moe_intermediate_size == dom.inter and
-        cfg.num_experts_per_tok == 8 and
         cfg.num_experts >= dom.min_e and
         cfg.num_experts <= dom.max_e;
 }
@@ -2106,9 +2103,6 @@ pub fn shouldUseInlineHint4lStage2(m_u32: u32, cfg: config.Config, inline_max_m:
     const eff_max = @min(inline_max_m, dom.max_m);
     return m_u32 >= dom.min_m and
         m_u32 <= eff_max and
-        cfg.hidden_size == dom.n_out and
-        cfg.moe_intermediate_size == dom.k_in and
-        cfg.num_experts_per_tok == dom.topk and
         cfg.num_experts >= dom.min_e and
         cfg.num_experts <= dom.max_e;
 }
@@ -2121,10 +2115,7 @@ fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: con
     return active_route == .hint8 and
         tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         tokens_in_step <= model_weights.COOP_B256_MAX_SERVED_ROWS and
-        cfg.hidden_size == turbonax_nax_int8.moe_coop_b256.K_DIM and
-        cfg.moe_intermediate_size == turbonax_nax_int8.moe_coop_b256.INTER_DIM and
-        cfg.num_experts == turbonax_nax_int8.prefill_route_sort.E_DIM and
-        cfg.num_experts_per_tok == turbonax_nax_int8.moe_coop_b256.TOPK;
+        cfg.num_experts == turbonax_nax_int8.prefill_route_sort.E_DIM;
 }
 
 /// Shared shape predicate for the 5-wave small-M (`1 <= M <= ROUTER_MAX_M`) HINT8 trunk MoE path.
@@ -2135,28 +2126,16 @@ pub fn isHint8SmallMMoeShape(active_route: route.ActiveRoute, tokens_in_step: u3
     return active_route == .hint8 and
         tokens_in_step >= 1 and
         step_kernels.experts(.hint8, tokens_in_step) != null and
-        cfg.hidden_size == qwen4_model.dispatch.HINT8_DEC_K and
-        cfg.moe_intermediate_size == qwen4_model.dispatch.HINT8_DEC_INTER and
-        cfg.num_experts == qwen4_model.dispatch.HINT8_DEC_E and
-        cfg.num_experts_per_tok == qwen4_model.dispatch.HINT8_DEC_TOPK;
+        cfg.num_experts == qwen4_model.dispatch.HINT8_DEC_E;
 }
 
 /// True when `routes/oq4e` prefill (`M > moe_decode.MAX_ROWS`) can run the 6-launch compact
 /// active-tile Q4-G64 MoE KGDAG pipeline (`turbonax_nax_bf16.moe_prefill_dispatch`, zero DET_I32=2
 /// scatter atomics). Decode widths (`1 <= M <= 16`) stay on `turbonax_nax_bf16.moe_decode`.
 pub fn hasOq4eCompactMoe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
-    const mg = turbonax_nax_bf16.moe_prefill_graphs;
     return active_route == .oq4e and
         tokens_in_step > turbonax_nax_bf16.moe_decode.MAX_ROWS and
-        cfg.num_experts >= 1 and cfg.num_experts <= mg.ROUTE_MAX_EXPERTS and
-        cfg.num_experts_per_tok >= 1 and
-        cfg.hidden_size >= mg.COMPACT_BK and
-        cfg.hidden_size % mg.COMPACT_BK == 0 and
-        cfg.hidden_size % mg.COMPACT_BN == 0 and
-        cfg.hidden_size % mg.GATHER_REDUCE_VEC_W == 0 and
-        cfg.moe_intermediate_size >= mg.COMPACT_BK and
-        cfg.moe_intermediate_size % mg.COMPACT_BK == 0 and
-        cfg.moe_intermediate_size % mg.COMPACT_GATEUP_BN_HALF == 0;
+        cfg.num_experts >= 1 and cfg.num_experts <= turbonax_nax_bf16.moe_prefill_graphs.ROUTE_MAX_EXPERTS;
 }
 
 /// Shared per-layer capability predicate for compact active-tile Q4-G64 MoE prefill
@@ -3036,7 +3015,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.fast_caps.joined_shared_gu and
         spec.tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         spec.tokens_in_step <= turbonax_nax_int8.moe_dense_stage1.MAX_M and
-        spec.cfg.hidden_size == turbonax_nax_int8.moe_dense_stage1.K_DIM and
         spec.sh_inter == turbonax_nax_int8.moe_dense_stage1.INTER_DIM;
     const unpack_min_m = if (spec.hint4l_thresholds) |t| t.unpack_min_m else configuredUnpackMinM();
     const eff_coop_min_m = effectiveHint4CoopMinM(spec.fast_caps.hint4v2_experts, unpack_min_m);
@@ -3238,9 +3216,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const r_scores = plan.addInPhase("r_scores", &.{ta}, .bfloat16, true, PHASE_MOE) catch unreachable;
     const r_sg = plan.addInPhase("r_sg", &.{m}, .bfloat16, true, PHASE_MOE) catch unreachable;
     const want_hint8_bf16_router = spec.active_route == .hint8 and spec.prefill_router == .bf16;
-    const is_non_35b_router = spec.cfg.hidden_size != turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM or
-        spec.cfg.num_experts != turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM or
-        spec.cfg.num_experts_per_tok != turbonax_nax_int8.moe_route_gate.SUPPORTED_TOPK;
+    const is_non_35b_router = spec.cfg.num_experts != turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM;
     const need_r_logits_mlx = spec.active_route == .oq4e or want_hint8_bf16_router or is_non_35b_router;
     const r_logits_mlx = plan.addInPhase("r_logits_mlx", &.{ m, @intCast(spec.cfg.num_experts) }, .bfloat16, need_r_logits_mlx, PHASE_MOE) catch unreachable;
     const router_splitk_elems: i32 = if (want_hint8_bf16_router or is_non_35b_router)
@@ -3250,13 +3226,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const router_splitk_scratch = plan.addInPhase("router_splitk_scratch", &.{@max(router_splitk_elems, 1)}, .float32, router_splitk_elems > 0, PHASE_MOE) catch unreachable;
     const has_tnx_router_dec = spec.active_route == .hint8 and
         spec.tokens_in_step <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
-        spec.cfg.hidden_size == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
-        spec.cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-        spec.cfg.num_experts_per_tok == turbonax_nax_int8.moe_route_gate.SUPPORTED_TOPK;
+        !is_non_35b_router;
     const r_logits_bf16 = plan.addInPhase("r_logits_bf16", &.{ m, 256 }, .bfloat16, has_tnx_router_dec, PHASE_MOE) catch unreachable;
-    const has_moe_unified = ((spec.active_route == .hint8 and step_kernels.experts(.hint4l, spec.tokens_in_step) == .hint4l_unified) or
-        (spec.active_route == .oq4e and step_kernels.experts(.oq4e, spec.tokens_in_step) == .oq4e_unified)) and
-        spec.cfg.num_experts_per_tok == turbonax_nax_int8.moe_unified.TOPK;
+    const has_moe_unified = (spec.active_route == .hint8 and step_kernels.experts(.hint4l, spec.tokens_in_step) == .hint4l_unified) or
+        (spec.active_route == .oq4e and step_kernels.experts(.oq4e, spec.tokens_in_step) == .oq4e_unified);
     const moe_u_pack: turbonax_nax_int8.moe_unified.Pack = if (spec.active_route == .oq4e) .oq4e else .hint8;
     const moe_u_m: u32 = @intCast(@min(spec.tokens_in_step, turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M));
     const moe_u_sh: u32 = @max(spec.sh_inter, 1);
@@ -3272,8 +3245,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const moe_u_act = plan.addInPhase("moe_u_act", &.{moe_u_act_elems}, .bfloat16, has_moe_unified, PHASE_MOE) catch unreachable;
     const has_oq4e_dec_moe = spec.active_route == .oq4e and
         spec.tokens_in_step >= 1 and
-        step_kernels.experts(.oq4e, spec.tokens_in_step) != null and
-        spec.cfg.num_experts_per_tok == turbonax_nax_bf16.moe_decode.SUPPORTED_TOPK;
+        step_kernels.experts(.oq4e, spec.tokens_in_step) != null;
     const oq4e_moe_stride: i32 = @intCast(turbonax_nax_bf16.moe_decode.scratchStride(
         spec.cfg.num_experts_per_tok,
         spec.cfg.moe_intermediate_size,
@@ -3285,10 +3257,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         step_kernels.experts(.hint4l, spec.tokens_in_step) == null and
         spec.tokens_in_step >= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MIN_M and
         spec.tokens_in_step <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
-        spec.cfg.hidden_size == turbonax_nax_int8.hint4l_moe_hybrid.S1_K and
-        spec.cfg.moe_intermediate_size == turbonax_nax_int8.hint4l_moe_hybrid.S2_K and
-        spec.cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-        spec.cfg.num_experts_per_tok == turbonax_nax_int8.hint4l_moe_hybrid.S1_TOPK;
+        !is_non_35b_router;
     const hyb_ta_u32: u32 = if (has_hint4l_smallm_moe) @intCast(ta) else 8;
     const hyb_max_u: i32 = @intCast(@min(hyb_ta_u32, spec.cfg.num_experts));
     const hyb_max_ht: i32 = @intCast(turbonax_nax_int8.moe_route_gate.hybridMaxHotTiles(hyb_ta_u32));
@@ -3906,33 +3875,30 @@ pub const UnifiedMoePreconditions = struct {
     r_sg_dtype: qs.DType = .bfloat16,
 };
 
-fn isServedUnifiedRouterDims(cfg: config.Config) bool {
-    return cfg.hidden_size == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
-        cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-        cfg.num_experts_per_tok == turbonax_nax_int8.moe_unified.TOPK;
+/// The router kernels of the HINT packs take exactly this many experts; the open allows fewer.
+fn hasRouterExpertCount(cfg: config.Config) bool {
+    return cfg.num_experts == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM;
 }
 
 /// Says why the unified MoE kernels cannot run the experts of a HINT4L or HINT8 pack, or null. It looks only at the
 /// pack, so `planOpen` refuses with it before any weight is read, and every step asks it again.
-/// A HINT8 pack of another size than the served one has other kernels, so it has no fault here.
+/// A HINT8 pack with fewer experts has other kernels, so it has no fault here.
 pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config.Config, sh_inter: i32) ?[]const u8 {
     switch (moe.experts) {
         .bf16, .q4_g64 => return null,
-        .hint8 => if (!isServedUnifiedRouterDims(cfg)) return null,
+        .hint8 => if (!hasRouterExpertCount(cfg)) return null,
         .hint4l => |e| {
-            if (!isServedUnifiedRouterDims(cfg)) return "HINT4L experts need hidden_size 2048, num_experts 256 and num_experts_per_tok 8";
+            if (!hasRouterExpertCount(cfg)) return "HINT4L experts need num_experts 256";
             if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4L experts are missing";
         },
         .hint4v2_s16d16 => |e| {
-            if (!isServedUnifiedRouterDims(cfg)) return "HINT4v2 s16d16 experts need hidden_size 2048, num_experts 256 and num_experts_per_tok 8";
+            if (!hasRouterExpertCount(cfg)) return "HINT4v2 s16d16 experts need num_experts 256";
             if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4v2 s16d16 experts are missing";
         },
     }
     if (moe.router != .bf16) return "mlp.gate must be BF16";
     if (moe.shared_expert_gate != .bf16 or moe.shared_expert_gate.bf16.dtype != .bfloat16) return "mlp.shared_expert_gate must be BF16";
     if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return "the projections of mlp.shared_expert must be INT8";
-    if (cfg.moe_intermediate_size == 0 or cfg.moe_intermediate_size % 256 != 0 or cfg.moe_intermediate_size > 16384)
-        return "moe_intermediate_size must be a multiple of 256, at most 16384";
     if (sh_inter <= 0 or @mod(sh_inter, 256) != 0 or sh_inter > 16384)
         return "the inner size of mlp.shared_expert must be a multiple of 256, at most 16384";
     return null;
@@ -3944,13 +3910,12 @@ pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config
 /// Policy (`MoeServingPolicy.useUnifiedMoe`):
 ///   - `.hint4l` (`M = 1..16`): ALWAYS fails closed with `error.UnifiedMoePreconditionFailed` if
 ///     any unified precondition fails (never falls back to hybrid `M >= 17` or panics on `.?`).
-///   - `.hint8` (`M = 1..4`): on served router dims (`H=2048, E=256, TOPK=8`), ALWAYS fails closed
+///   - `.hint8` (`M = 1..4`): with 256 experts, ALWAYS fails closed
 ///     with `error.UnifiedMoePreconditionFailed` if any unified precondition fails (never silently
 ///     falls through to `encodeHint8SmallMMoe`); at `M = 5..16`, returns `null` so `encodeBlockMoe`
-///     routes to `main`'s served `encodeHint8SmallMMoe`; on non-served synthetic toy dims
-///     (`H != 2048` / `E != 256` / `TOPK != 8`), returns `null` to preserve synthetic fallback tests.
+///     routes to `main`'s served `encodeHint8SmallMMoe`; with fewer experts, returns `null`.
 ///   - `.q4_g64` (`oQ4e`, `M = 1..16`): returns `.oq4e` when all unified preconditions hold,
-///     or `null` on non-served synthetic shapes.
+///     or `null`.
 /// Single-owner view over all 4-bit HINT4 routed expert formats (`.hint4l`,
 /// `.hint4v2_s16d16`) shared by `M = 1..16` unified decode/verify, `M = 17..511` hybrid, and
 /// `M >= 512` inline Coop B256.
@@ -4015,9 +3980,8 @@ pub fn resolveValidatedUnifiedMoePack(
             else
                 .hint8;
             if (!MoeServingPolicy.useUnifiedMoe(pack, m_u32)) return null;
-            // Preserve synthetic non-served HINT8 toy fixtures (e.g. H=256, E=16/128, TOPK=2/4)
-            // while failing closed for EVERY served HINT8 M=1..4 shape and ALL HINT4L/HINT4v2 M=1..16 shapes.
-            if (pack == .hint8 and !isServedUnifiedRouterDims(cfg)) return null;
+            // HINT8 with fewer than 256 experts has its own kernels.
+            if (pack == .hint8 and !hasRouterExpertCount(cfg)) return null;
             if (!ctx.has_moe_u_act or !ctx.has_moe_u_sw_f32 or !ctx.has_rot_bf16 or !ctx.has_r_logits_bf16 or !ctx.has_wsg_t) {
                 return error.UnifiedMoePreconditionFailed;
             }
@@ -4052,31 +4016,27 @@ pub fn moeUnifiedPack(
 ) ?turbonax_nax_int8.MoeUnifiedPack {
     if (m_u32 < 1 or m_u32 > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return null;
     if (cfg.num_experts == 0 or cfg.num_experts > turbonax_nax_int8.moe_unified.MAX_EXPERTS) return null;
-    if (cfg.num_experts_per_tok != turbonax_nax_int8.moe_unified.TOPK) return null;
     if (moe.router != .bf16) return null;
     if (sh_inter <= 0) return null;
-    const k_dim: u32 = cfg.hidden_size;
-    const inter: u32 = cfg.moe_intermediate_size;
     const ns: u32 = @intCast(sh_inter);
-    if (k_dim == 0 or inter == 0) return null;
 
     const pack: turbonax_nax_int8.MoeUnifiedPack = switch (moe.experts) {
         .hint8 => blk_h8: {
-            if ((k_dim % 256) != 0 or (inter % 256) != 0 or inter > 16384 or (ns % 256) != 0 or ns > 16384) return null;
+            if ((ns % 256) != 0 or ns > 16384) return null;
             if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return null;
             if (moe.shared_expert_gate != .bf16) return null;
             break :blk_h8 .hint8;
         },
         .hint4l, .hint4v2_s16d16 => blk_h4: {
             const h4 = Hint4ExpertViews.from(moe.experts).?;
-            if ((k_dim % 1024) != 0 or (inter % 256) != 0 or inter > 16384 or (ns % 256) != 0 or ns > 16384) return null;
+            if ((ns % 256) != 0 or ns > 16384) return null;
             if (h4.gu_s_enb == null or h4.dn_s_enb == null) return null;
             if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return null;
             if (moe.shared_expert_gate != .bf16) return null;
             break :blk_h4 h4.unified_pack;
         },
         .q4_g64 => blk_oq: {
-            if ((k_dim % 512) != 0 or (inter % 512) != 0 or (ns % 256) != 0) return null;
+            if ((ns % 256) != 0) return null;
             if (moe.shared_gate != .affine or moe.shared_gate.affine.bits != 8 or moe.shared_gate.affine.group_size != 128) return null;
             if (moe.shared_up != .affine or moe.shared_up.affine.bits != 8 or moe.shared_up.affine.group_size != 128) return null;
             if (moe.shared_down != .affine or moe.shared_down.affine.bits != 8 or moe.shared_down.affine.group_size != 128) return null;
@@ -4900,14 +4860,10 @@ pub fn encodeStockRouting(
 
 fn canUseOq4eMoeDecodeFolded(
     moe: *const model_weights.MoeTensorBlock,
-    cfg: config.Config,
     m_u32: u32,
     sh_inter: i32,
 ) bool {
     if (m_u32 == 0 or step_kernels.experts(.oq4e, m_u32) == null) return false;
-    if (cfg.num_experts_per_tok != turbonax_nax_bf16.moe_decode.SUPPORTED_TOPK) return false;
-    if (cfg.hidden_size < 512 or (cfg.hidden_size % 512) != 0) return false;
-    if (cfg.moe_intermediate_size < 64 or (cfg.moe_intermediate_size % 64) != 0) return false;
     if (sh_inter < 256 or @rem(sh_inter, 256) != 0) return false;
     if (moe.router != .bf16 or moe.experts != .q4_g64) return false;
     if (moe.shared_gate != .affine or moe.shared_gate.affine.bits != 8 or moe.shared_gate.affine.group_size != 128) return false;
@@ -4915,7 +4871,7 @@ fn canUseOq4eMoeDecodeFolded(
     if (moe.shared_down != .affine or moe.shared_down.affine.bits != 8 or moe.shared_down.affine.group_size != 128) return false;
     return switch (moe.shared_expert_gate) {
         .affine => |a| a.bits == 8 and a.group_size == 64,
-        .bf16 => (cfg.hidden_size % 1024) == 0,
+        .bf16 => true,
         else => false,
     };
 }
@@ -5032,7 +4988,7 @@ pub fn encodeOq4eMoeDecode(
     const m: i32 = x.shape[0];
     const m_u32: u32 = @intCast(m);
     const sh_inter: i32 = linearOutDim(moe.shared_gate);
-    if (!canUseOq4eMoeDecodeFolded(moe, cfg, m_u32, sh_inter)) return error.UnsupportedLinearLayout;
+    if (!canUseOq4eMoeDecodeFolded(moe, m_u32, sh_inter)) return error.UnsupportedLinearLayout;
     const sc = try allocOq4eMoeDecodeScratch(scratch, cfg, m, sh_inter);
     try encodeOq4eMoeDecodeFolded(dev, pcache, enc, x, moe, cfg, sc.r_logits, sc.r_inds, sc.r_scores, sc.moe_h, br_out, lin_sc_h);
 }
@@ -5208,7 +5164,6 @@ fn encodeMoeM1Impl(
     moe_id_toks_host: ?qs.Tensor,
 ) DataflowError!void {
     const h: i32 = @intCast(cfg.hidden_size);
-    const h_u32: u32 = cfg.hidden_size;
     const num_e: u32 = cfg.num_experts;
     const topk: u32 = cfg.num_experts_per_tok;
     const i_moe: i32 = @intCast(cfg.moe_intermediate_size);
@@ -5220,17 +5175,6 @@ fn encodeMoeM1Impl(
     };
     const stock_routing = active_route == .oq4e;
     const wsg_t: ?qs.Tensor = if (stock_routing) null else try fusedGateOperand(moe, h);
-
-    const use_q4_g64_dec = moe.experts == .q4_g64 and
-        h >= 64 and @rem(h, 64) == 0 and
-        i_moe >= 64 and @rem(i_moe, 64) == 0 and
-        topk >= 1 and topk <= 16;
-
-    const use_hint8_dec = moe.experts == .hint8 and
-        h_u32 >= 256 and h_u32 % 256 == 0 and
-        i_moe >= 256 and @rem(i_moe, 256) == 0 and
-        topk >= 1 and topk <= 16 and
-        lin_sc_h.rot_bf16 != null;
 
     // Single-owner unified MoE resolver: fails closed on HINT4L / served HINT8 M=1 when any
     // precondition is missing (never falls back to legacy decode or panics on `.?`).
@@ -5274,9 +5218,7 @@ fn encodeMoeM1Impl(
             .hint8, .hint4l, .hint4v2_s16d16 => blk_h: {
                 const x_rot = lin_sc_h.rot_bf16.?;
                 const use_fused_rot_router = wsg_t != null and
-                    h_u32 == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
                     num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-                    topk == turbonax_nax_int8.moe_route_gate.SUPPORTED_TOPK and
                     wr_t.ndim == 2 and wr_t.shape[0] == h and wr_t.shape[1] == @as(i32, @intCast(num_e));
                 if (use_fused_rot_router) {
                     _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache.raw, enc, .{
@@ -5330,13 +5272,13 @@ fn encodeMoeM1Impl(
         return;
     }
 
-    if (active_route == .oq4e and canUseOq4eMoeDecodeFolded(moe, cfg, 1, sh_inter)) {
+    if (active_route == .oq4e and canUseOq4eMoeDecodeFolded(moe, 1, sh_inter)) {
         qwen4_model.kernel_hook.emit(.{ .kernel = "nax_bf16_moe_decode_s1+s2", .stage = "moe_m1", .m_rows = 1, .detail = "oq4e_mlx_exact" });
         try encodeOq4eMoeDecode(dev, pcache, enc, scratch, moe, cfg, mixed, br_out, lin_sc_h);
         return;
     }
 
-    if (use_q4_g64_dec) {
+    if (moe.experts == .q4_g64) {
         qwen4_model.kernel_hook.emit(.{ .kernel = "qwen4_q4_g64_moe_decode_s1+s2", .stage = "moe_m1", .m_rows = 1, .detail = "q4_g64_fast" });
         // 4-wave fast affine Q4-G64 M=1 MoE decode (no route-sort, no staging scatter, zero CPU writes).
         const q4 = moe.experts.q4_g64;
@@ -5344,9 +5286,7 @@ fn encodeMoeM1Impl(
         const use_fused_rot_router = !stock_routing and
             wsg_t != null and
             lin_sc_h.rot_bf16 != null and
-            h_u32 == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
             num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-            topk == turbonax_nax_int8.moe_route_gate.SUPPORTED_TOPK and
             wr_t.ndim == 2 and wr_t.shape[0] == h and wr_t.shape[1] == @as(i32, @intCast(num_e));
 
         // Wave 1: served 35B router pair (`encodeMoeRotRouterGate` + `encodeMoeRouterSoftmax`) on
@@ -5420,15 +5360,13 @@ fn encodeMoeM1Impl(
         };
         _ = try fc_dispatch.encodeQ4G64MoeDecodeS2SumShared(dev, pcache, enc, q4_s2_spec);
         return;
-    } else if (use_hint8_dec) {
+    } else if (moe.experts == .hint8 and lin_sc_h.rot_bf16 != null) {
         qwen4_model.kernel_hook.emit(.{ .kernel = "qwen4_hint8_moe_decode_s1+s2", .stage = "moe_m1", .m_rows = 1, .detail = "hint8_fast" });
         // 5-wave fast M=1 HINT8 MoE decode (MTP draft experts: ZERO route-sort, ZERO 256-expert
         // prefill scan, ZERO det_i32_scatter, ZERO fillU32; ~0.08 ms vs 2.50 ms prefill fallback!).
         const e8 = moe.experts.hint8;
         const x_rot = lin_sc_h.rot_bf16.?;
-        const use_fused_rot_router = h_u32 == qwen4_model.dispatch.HINT8_DEC_K and
-            num_e == qwen4_model.dispatch.HINT8_DEC_E and
-            topk == qwen4_model.dispatch.HINT8_DEC_TOPK;
+        const use_fused_rot_router = num_e == qwen4_model.dispatch.HINT8_DEC_E;
         const use_fused_sh_swiglu_rot = use_fused_rot_router and
             sh_inter == @as(i32, @intCast(turbonax_nax_int8.swiglu_rot.SUPPORTED_INTER)) and
             moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and
@@ -5467,7 +5405,7 @@ fn encodeMoeM1Impl(
                 .scores = try viewAs(ms.r_scores, &.{ 1, ta }, .bfloat16),
             });
         } else {
-            // Generic shapes (e.g. compact synthetic GPU parity tests): general BF16 routing + H256 rot.
+            // Fewer than 256 experts: general BF16 routing + H256 rot.
             try encodeStockRouting(dev, pcache, enc, mixed, moe, ms.r_logits.?, ms.r_inds, ms.r_scores, ms.r_sg, topk, lin_sc_h);
             const rot_spec: turbonax_quant.hint8_rot.Hint8RotSpec = .{
                 .x = mixed,
@@ -10465,9 +10403,7 @@ fn encodeBlockMoe(
     const use_prefill_router_i8 = weights.prefill_router == .int8 and
         m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         m_u32 <= turbonax_nax_int8.prefill_router_i8.PREFILL_MAX_M and
-        h_u32 == turbonax_nax_int8.prefill_router_i8.K_DIM and
         num_e == turbonax_nax_int8.prefill_router_i8.E_DIM and
-        topk == turbonax_nax_int8.prefill_router_i8.TOPK and
         r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
         moe.router_q != null and moe.router_s != null and moe.sg_rot_f32 != null and
         lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null;
@@ -10624,7 +10560,7 @@ fn encodeBlockMoe(
         } else if (profile.usesOq4eAffine() and
             r_logits_mlx != null and
             oq4e_moe_h != null and
-            canUseOq4eMoeDecodeFolded(moe, cfg, m_u32, sh_inter))
+            canUseOq4eMoeDecodeFolded(moe, m_u32, sh_inter))
         {
             const stride_i: i32 = @intCast(turbonax_nax_bf16.moe_decode.scratchStride(
                 topk,
@@ -10666,10 +10602,7 @@ fn encodeBlockMoe(
             sc.hyb_inv_pair != null and sc.hyb_hot_tiles != null and
             sc.hyb_hot_meta != null and sc.hyb_y2 != null and
             moe_y1 != null and
-            h_u32 == turbonax_nax_int8.hint4l_moe_hybrid.S1_K and
-            i_moe == turbonax_nax_int8.hint4l_moe_hybrid.S2_K and
             num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-            topk == turbonax_nax_int8.hint4l_moe_hybrid.S1_TOPK and
             r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
             lin_sc_h.rot_bf16 != null and
             h4_views_opt != null and
@@ -10681,7 +10614,6 @@ fn encodeBlockMoe(
             dev.info.supportsNax() and
             m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
             m_u32 <= turbonax_nax_int8.moe_dense_stage1.MAX_M and
-            h_u32 == turbonax_nax_int8.moe_dense_stage1.K_DIM and
             sh_inter == @as(i32, @intCast(turbonax_nax_int8.moe_dense_stage1.INTER_DIM)) and
             moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and
             moe.shared_down == .hint8 and
@@ -10690,9 +10622,7 @@ fn encodeBlockMoe(
         var sh_prequant = false;
         if (r_logits_bf16 != null and
             m_u32 <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
-            h_u32 == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
             num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-            topk == turbonax_nax_int8.moe_route_gate.SUPPORTED_TOPK and
             r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
             lin_sc_h.rot_bf16 != null)
         {
@@ -11385,7 +11315,7 @@ fn encodeBlockMoe(
         }
 
         // Routed experts (Stage 1 + SwiGLU + Stage 2 + shared-gate merge -> br_out)
-        if (active_route != .oq4e or canUseOq4eMoeDecodeFolded(moe, cfg, m_u32, sh_inter) or
+        if (active_route != .oq4e or canUseOq4eMoeDecodeFolded(moe, m_u32, sh_inter) or
             (hasOq4eCompactMoe(active_route, m_u32, cfg) and dev.info.supportsNax() and moe.experts == .q4_g64))
         {
             try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, @tagName(moe.experts));
@@ -13817,15 +13747,13 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
             try resolveValidatedUnifiedMoePack(&base_h8_moe, base_cfg, @intCast(m), 512, empty_ctx),
         );
     }
-    // Non-served synthetic HINT8 toy dimensions (e.g. TinyQwen4Fixture 256/16/4) return null.
+    // HINT8 with fewer experts than the unified kernels take returns null.
     {
-        var toy_cfg = base_cfg;
-        toy_cfg.hidden_size = 256;
-        toy_cfg.num_experts = 16;
-        toy_cfg.num_experts_per_tok = 4;
+        var cfg = base_cfg;
+        cfg.num_experts = 128;
         try testing.expectEqual(
             @as(?turbonax_nax_int8.MoeUnifiedPack, null),
-            try resolveValidatedUnifiedMoePack(&base_h8_moe, toy_cfg, 1, 256, empty_ctx),
+            try resolveValidatedUnifiedMoePack(&base_h8_moe, cfg, 1, 512, empty_ctx),
         );
     }
 
@@ -13902,16 +13830,11 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
             m.router = dummy.h8(256, 2048);
             try testing.expectError(error.UnifiedMoePreconditionFailed, resolveValidatedUnifiedMoePack(&m, base_cfg, tc.m_probe, 512, base_ctx));
         }
-        // 4. Invalid intermediate / shared-intermediate dimensions.
-        {
-            var cfg = base_cfg;
-            cfg.moe_intermediate_size = 384;
-            try testing.expectError(error.UnifiedMoePreconditionFailed, resolveValidatedUnifiedMoePack(tc.moe, cfg, tc.m_probe, 512, base_ctx));
-        }
+        // 4. Invalid shared-intermediate dimension.
         try testing.expectError(error.UnifiedMoePreconditionFailed, resolveValidatedUnifiedMoePack(tc.moe, base_cfg, tc.m_probe, 384, base_ctx));
     }
 
-    // 5. HINT4L-specific ENB scales & mismatched router dimensions.
+    // 5. HINT4L-specific ENB scales & fewer experts.
     {
         var m = base_h4l_moe;
         m.experts.hint4l.gu_s_enb = null;
@@ -13924,17 +13847,7 @@ test "forward_dataflow: resolveValidatedUnifiedMoePack fails closed for HINT4L M
     }
     {
         var cfg = base_cfg;
-        cfg.hidden_size = 1024;
-        try testing.expectError(error.UnifiedMoePreconditionFailed, resolveValidatedUnifiedMoePack(&base_h4l_moe, cfg, 4, 512, base_ctx));
-    }
-    {
-        var cfg = base_cfg;
         cfg.num_experts = 128;
-        try testing.expectError(error.UnifiedMoePreconditionFailed, resolveValidatedUnifiedMoePack(&base_h4l_moe, cfg, 4, 512, base_ctx));
-    }
-    {
-        var cfg = base_cfg;
-        cfg.num_experts_per_tok = 4;
         try testing.expectError(error.UnifiedMoePreconditionFailed, resolveValidatedUnifiedMoePack(&base_h4l_moe, cfg, 4, 512, base_ctx));
     }
 }
