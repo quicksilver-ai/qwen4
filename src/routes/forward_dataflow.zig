@@ -1657,11 +1657,9 @@ pub fn encodeHcReadFused(
         return;
     }
 
-    const eps_ok = @as(u32, @bitCast(eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
     const hc_quant_opt = hcQuantForHintLinear(hc.down);
     const hc_pair_ok = hc_quant_opt != null and hcQuantForHintLinear(hc.up) == hc_quant_opt;
-    const weights_ok = h_stream.shape[1] == 4 and h_stream.shape[2] == 2048 and eps_ok and
-        hc_pair_ok and
+    const weights_ok = hc_pair_ok and
         (inj_out == null or hc.inject_t != null);
     const dec_up_ready = if (hc_quant_opt) |hq|
         (hq != .hint8 or (hc.up_jhs_q != null and hc.up_jhs_s != null))

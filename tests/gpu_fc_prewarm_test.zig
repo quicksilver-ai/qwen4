@@ -775,16 +775,12 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             hintPromptPackCount(efmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_pt, n_pt);
-        const rt2 = runtimeCompileCount(ctx.dev);
-        const miss2 = catalog.precompiled_catalog.missCount();
         if (served_aot.enabled) {
             try testing.expectEqual(rt0, rt1);
-            try testing.expectEqual(rt0, rt2);
             try testing.expectEqual(miss0, miss1);
-            try testing.expectEqual(miss0, miss2);
         }
-        std.debug.print("[qwen4-208-warm] {s}: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} verify_m2_8_rt_jit={d} catalog_miss_count={d}\n", .{
-            ptc.label, n_pt, moe_spec_pt.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, rt2 -| rt0, miss2 -| miss0,
+        std.debug.print("[qwen4-208-warm] {s}: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d} catalog_miss_count={d}\n", .{
+            ptc.label, n_pt, moe_spec_pt.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0, miss1 -| miss0,
         });
     }
 

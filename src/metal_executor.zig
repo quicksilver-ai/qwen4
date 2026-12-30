@@ -933,17 +933,15 @@ pub fn warmModelFixedFcPipelines(
             }
         }
     }
-    if (eps_bits == turbonax_hc.graphs.SUPPORTED_EPS_BITS) {
-        for ([_]turbonax_hc.HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |hq| {
-            if (!st.hc_hintv2_seen.get(hq)) continue;
-            var m_hc: u32 = 1;
-            while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
-                for ([_]bool{ false, true }) |with_inj| {
-                    for ([_]bool{ false, true }) |with_write| {
-                        try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = hq, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
-                    }
-                    try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = hq, .with_inj = with_inj, .m = m_hc } });
+    for ([_]turbonax_hc.HcQuant{ .hint4v2, .hint5v2, .hint6v2 }) |hq| {
+        if (!st.hc_hintv2_seen.get(hq)) continue;
+        var m_hc: u32 = 1;
+        while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |with_inj| {
+                for ([_]bool{ false, true }) |with_write| {
+                    try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = hq, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
                 }
+                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = hq, .with_inj = with_inj, .m = m_hc } });
             }
         }
     }

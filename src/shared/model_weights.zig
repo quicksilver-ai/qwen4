@@ -3683,27 +3683,6 @@ const ServeCheck = struct {
                 return error.UnsupportedLinearLayout;
             }
         }
-        if (ex == .hint_v2) {
-            // Prompt kernels (`M > 16`: hybrid 17..511 + inline coop 512..5120) require the served
-            // Qwen4 MoE geometry (`K=2048, I=512, E<=256, TOPK=8`; tracked in #312).
-            if (self.rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) {
-                const s1 = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN;
-                const s2 = turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN;
-                if (cfg.hidden_size != s1.k_dim or
-                    cfg.moe_intermediate_size != s1.inter or
-                    cfg.num_experts_per_tok != s2.topk or
-                    cfg.num_experts < s1.min_e or
-                    cfg.num_experts > s1.max_e)
-                {
-                    Refusal.setOpt(
-                        self.refusal,
-                        "{s}.mlp.experts: {s} prompt kernels require hidden_size={d}, moe_intermediate_size={d}, num_experts_per_tok={d}, num_experts in {d}..{d} (found {d}/{d}/{d}/{d})",
-                        .{ base, ex.name(), s1.k_dim, s1.inter, s2.topk, s1.min_e, s1.max_e, cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts_per_tok, cfg.num_experts },
-                    );
-                    return error.UnsupportedLinearLayout;
-                }
-            }
-        }
     }
 
     fn checkLinear(self: *ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
