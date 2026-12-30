@@ -232,8 +232,10 @@ pub const Qwen4EngineRuntime = struct {
     last_fused_commit_draft_rounds: std.atomic.Value(u64) = .init(0),
     last_fused_mtp_verify_consumed_rounds: std.atomic.Value(u64) = .init(0),
     last_copy_rounds: std.atomic.Value(u64) = .init(0),
+    last_copy_trace_lines: std.atomic.Value(u64) = .init(0),
     last_df2_1sync_rounds: std.atomic.Value(u64) = .init(0),
     disable_df2_1sync_for_test: std.atomic.Value(bool) = .init(false),
+    clear_rs_pending_before_commit_for_test: std.atomic.Value(bool) = .init(false),
     last_plain_pipelined_steps: std.atomic.Value(u64) = .init(0),
     last_plain_discarded_steps: std.atomic.Value(u64) = .init(0),
     test_before_commit_hook: ?TestBeforeCommitHook = null,
@@ -364,11 +366,11 @@ pub const Qwen4EngineRuntime = struct {
         };
         const internal_max_draft = vtable_mod.internalMaxDraftTokens(mh);
         const internal_max_copy_draft = vtable_mod.internalMaxCopyDraftTokens(mh);
-        // Calibrate the MTP RoundLadder once during engine open (on idle slot 0, before serving
-        // traffic) so request #1 incurs zero TTFT calibration latency.
+        // Calibrate the MTP or DFlash2 selector-tree RoundLadder once during engine open (on idle
+        // slot 0, before serving traffic) so request #1 incurs zero TTFT calibration latency.
         if (internal_max_draft > 0 and
-            (vtable_mod.activeDrafterKind(mh) orelse .mtp) == .mtp and
-            !vtable_mod.usesDFlash2SelectorTree(mh))
+            ((vtable_mod.activeDrafterKind(mh) orelse .mtp) == .mtp or
+                vtable_mod.usesDFlash2SelectorTree(mh)))
         {
             vtable_mod.calibrateMtpRounds(mh, 0);
         }
@@ -1529,12 +1531,111 @@ pub const Qwen4EngineRuntime = struct {
         return @min(cap, vtable_mod.maxDraftAt(self.model_handle, kv_pos));
     }
 
-    /// Plans the next MTP round with the round times that hold at its position.
-    fn planMtpRound(self: *const Qwen4EngineRuntime, rs: *spec_decode.quickdraft.RoundSession) spec_decode.quickdraft.RoundPlan {
-        if (rs.policy == .controlled) {
-            if (vtable_mod.mtpRoundLadderAt(self.model_handle, rs.pos)) |ladder| rs.policy.controlled.ladder = ladder;
+    /// Single-owner adapter around `quickdraft.RoundSession`: maps every `SessionError`
+    /// to a named request failure (`"quickdraft <errorName>"`) so no call site can catch
+    /// or drop a session error or continue with a desynchronized suffix index / position.
+    pub const RoundSessionGuard = struct {
+        pub const InitResult = union(enum) {
+            ok: spec_decode.quickdraft.RoundSession,
+            failed: Verdict,
+        };
+
+        pub const PlanResult = union(enum) {
+            ok: spec_decode.quickdraft.RoundPlan,
+            failed: Verdict,
+        };
+
+        pub fn verdictForError(err: spec_decode.quickdraft.SessionError) Verdict {
+            return switch (err) {
+                error.OutOfMemory => Verdict.refuse(.failed, "quickdraft OutOfMemory"),
+                error.InvalidConfig => Verdict.refuse(.failed, "quickdraft InvalidConfig"),
+                error.InvalidState => Verdict.refuse(.failed, "quickdraft InvalidState"),
+                error.InvalidShape => Verdict.refuse(.failed, "quickdraft InvalidShape"),
+                error.UnsupportedDraftShape => Verdict.refuse(.failed, "quickdraft UnsupportedDraftShape"),
+            };
         }
-        return rs.planRound() catch .plain;
+
+        pub fn init(allocator: std.mem.Allocator, cfg: spec_decode.quickdraft.RoundSessionConfig) InitResult {
+            return .{ .ok = spec_decode.quickdraft.RoundSession.init(allocator, cfg) catch |err| {
+                return .{ .failed = verdictForError(err) };
+            } };
+        }
+
+        pub fn planRound(rs: *spec_decode.quickdraft.RoundSession, ladder_opt: ?spec_decode.quickdraft.RoundLadder) PlanResult {
+            if (rs.policy == .controlled) {
+                if (ladder_opt) |ladder| rs.policy.controlled.ladder = ladder;
+            }
+            return .{ .ok = rs.planRound() catch |err| {
+                return .{ .failed = verdictForError(err) };
+            } };
+        }
+
+        pub fn commitPlain(rs: *spec_decode.quickdraft.RoundSession, next_token: i32, eos_tokens: []const i32) Verdict {
+            _ = rs.commitPlain(next_token, eos_tokens) catch |err| return verdictForError(err);
+            return Verdict.ok;
+        }
+
+        pub fn commitSpec(
+            rs: *spec_decode.quickdraft.RoundSession,
+            plan: *const spec_decode.quickdraft.RoundPlan,
+            accepted_tokens: []const i32,
+            next_token: i32,
+            verified_drafts: u32,
+            eos_tokens: []const i32,
+        ) Verdict {
+            _ = rs.commitSpec(plan, accepted_tokens, next_token, verified_drafts, eos_tokens) catch |err| {
+                rs.clearPendingPlan();
+                return verdictForError(err);
+            };
+            return Verdict.ok;
+        }
+    };
+
+    /// Plans the next MTP or DFlash2 selector-tree round with the round times that hold at its position.
+    fn planMtpRound(self: *const Qwen4EngineRuntime, rs: *spec_decode.quickdraft.RoundSession) RoundSessionGuard.PlanResult {
+        const ladder_opt = if (rs.policy == .controlled) vtable_mod.mtpRoundLadderAt(self.model_handle, rs.pos) else null;
+        return RoundSessionGuard.planRound(rs, ladder_opt);
+    }
+
+    const PendingDf2CopyObs = struct {
+        kv_pos: u32,
+        n_draft: u32,
+        suffix: u32,
+        accepted: u32,
+        streak: bool,
+        round_num: u64,
+        base_ms: f32,
+    };
+
+    fn flushPendingDf2CopyObs(
+        self: *Qwen4EngineRuntime,
+        pending: *?PendingDf2CopyObs,
+        extra_ms: f32,
+        record_ladder: bool,
+        copy_trace_lines: *u64,
+    ) void {
+        const obs = pending.* orelse return;
+        pending.* = null;
+        const total_ms = obs.base_ms + @max(extra_ms, 0.0);
+        if (record_ladder and obs.n_draft > 0) {
+            vtable_mod.observeMtpCopyRound(self.model_handle, obs.kv_pos, obs.n_draft, total_ms);
+        }
+        if (self.copy_trace) {
+            var trace_buf: [160]u8 = undefined;
+            const line = formatCopyTraceLine(
+                &trace_buf,
+                obs.round_num,
+                obs.suffix,
+                obs.n_draft,
+                obs.accepted,
+                obs.streak,
+                total_ms,
+            );
+            if (line.len > 0) {
+                std.debug.print("{s}", .{line});
+                copy_trace_lines.* += 1;
+            }
+        }
     }
 
     const SpecFallbackOutcome = union(enum) {
@@ -1606,7 +1707,10 @@ pub const Qwen4EngineRuntime = struct {
             }
             return .{ .failed = Verdict.refuse(.failed, "quickdraft advancePlainStep failed") };
         };
-        if (round_sess_opt.*) |*rs| _ = rs.commitPlain(@intCast(t1), req.end_tokens) catch {};
+        if (round_sess_opt.*) |*rs| {
+            const rs_v = RoundSessionGuard.commitPlain(rs, @intCast(t1), req.end_tokens);
+            if (!rs_v.isOk()) return .{ .failed = rs_v };
+        }
         if (self.shouldStopBeforeEmit(req, t1)) {
             return .{ .stopped = .stop };
         }
@@ -1623,6 +1727,7 @@ pub const Qwen4EngineRuntime = struct {
         self.last_fused_commit_draft_rounds.store(0, .release);
         self.last_fused_mtp_verify_consumed_rounds.store(0, .release);
         self.last_copy_rounds.store(0, .release);
+        self.last_copy_trace_lines.store(0, .release);
         self.last_plain_pipelined_steps.store(0, .release);
         self.last_plain_discarded_steps.store(0, .release);
         var stats: Stats = .{};
@@ -1690,8 +1795,11 @@ pub const Qwen4EngineRuntime = struct {
             req.logprobs == 0;
         const spec_drafter_kind = if (use_spec) (vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp) else .mtp;
         // Always take the ladder measured at engine open (for both cold and prefix-cached requests);
-        // never calibrate on the request path. Without a ladder, `RoundSession` runs plain only.
-        const mtp_ladder_opt: ?spec_decode.quickdraft.RoundLadder = if (use_spec and spec_drafter_kind == .mtp and !has_df2_tree)
+        // never calibrate on the request path. Without a ladder, MTP `RoundSession` runs plain only
+        // and DFlash2 selector-tree requests run normally without `.copy`.
+        const mtp_ladder_opt: ?spec_decode.quickdraft.RoundLadder = if (use_spec and
+            ((spec_drafter_kind == .mtp and !has_df2_tree) or
+                (has_df2_tree and isPureGreedy(req.sampling))))
             vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
         else
             null;
@@ -1934,41 +2042,55 @@ pub const Qwen4EngineRuntime = struct {
                     };
                     defer qd_sess.destroy();
 
-                    // Single-owner `quickdraft.RoundSession` for linear MTP rounds: uses the measured
-                    // `RoundLadder` + empirical per-position acceptance to choose `.plain`, `.copy(k)`
-                    // (via `CopyRule.mtp_lookup` up to `copy_max_drafts`), or `.draft(k)` (up to `native_block`).
-                    const use_round_session = (drafter_kind == .mtp and !has_df2_tree);
-                    const effective_copy_max = @max(self.internal_max_draft_tokens, self.internal_max_copy_draft_tokens);
-                    var round_sess_opt: ?spec_decode.quickdraft.RoundSession = if (use_round_session)
-                        spec_decode.quickdraft.RoundSession.init(self.allocator, .{
-                            .prompt_len = @intCast(req.prompt.len),
-                            .max_tokens = req.max_tokens,
-                            .context_window = self.model_info.context_window,
-                            .raw_block = self.internal_max_draft_tokens + 1,
-                            .first_token = @intCast(next_tok),
-                            .eos_tokens = req.end_tokens,
-                            .sampling = .{
-                                .temperature = req.sampling.temperature,
-                                .top_k = req.sampling.top_k,
-                                .penalized = !noSamplingPenalties(req.sampling),
-                                .logprobs_n = req.logprobs,
-                            },
-                            .ladder = mtp_ladder_opt,
-                            .every_round = false,
-                            .depth_bounds = .{
-                                .min = 1,
-                                // Leave `max = 0` so `RoundSession` applies `native_block` (`raw_block - 1`)
-                                // to `.draft` rounds and `copy_max_drafts` to `.copy` rounds independently.
-                                .max = 0,
-                            },
-                            .copy_rule = .mtp_lookup,
-                            .copy_min_suffix = spec_decode.quickdraft.lookup.STRONG_SUFFIX,
-                            .copy_max_drafts = effective_copy_max,
-                            .prompt_tokens = req.prompt,
-                            .defer_prompt_index = true,
-                        }) catch null
+                    // Single-owner `quickdraft.RoundSession` for linear MTP (`.chain`) and pure-greedy
+                    // calibrated DFlash2 selector-tree (`.tree`) rounds: uses the measured `RoundLadder`
+                    // and `CopyRule.mtp_lookup` (`STRONG_SUFFIX = 16` + `Passage`) to choose `.plain`,
+                    // `.copy(k)` (up to `copy_max_drafts`), or `.draft(k)` (up to `native_block`).
+                    const is_pure_greedy_req = isPureGreedy(req.sampling);
+                    const use_df2_round_session = (has_df2_tree and is_pure_greedy_req and mtp_ladder_opt != null);
+                    const use_round_session = (drafter_kind == .mtp and !has_df2_tree) or use_df2_round_session;
+                    const rs_raw_block: u32 = if (use_df2_round_session)
+                        @min(self.internal_max_draft_tokens, vtable_mod.dflash2DraftCount(self.model_handle)) + 1
                     else
-                        null;
+                        self.internal_max_draft_tokens + 1;
+                    // Explicitly choose DFlash2's `draft_tie` by name (do not inherit MTP's constant).
+                    const df2_draft_tie: f32 = 0.0;
+                    const effective_copy_max = @max(self.internal_max_draft_tokens, self.internal_max_copy_draft_tokens);
+                    var round_sess_opt: ?spec_decode.quickdraft.RoundSession = if (use_round_session) switch (RoundSessionGuard.init(self.allocator, .{
+                        .prompt_len = @intCast(req.prompt.len),
+                        .max_tokens = req.max_tokens,
+                        .context_window = self.model_info.context_window,
+                        .raw_block = rs_raw_block,
+                        .first_token = @intCast(next_tok),
+                        .eos_tokens = req.end_tokens,
+                        .sampling = .{
+                            .temperature = req.sampling.temperature,
+                            .top_k = req.sampling.top_k,
+                            .penalized = !noSamplingPenalties(req.sampling),
+                            .logprobs_n = req.logprobs,
+                        },
+                        .ladder = mtp_ladder_opt,
+                        .every_round = false,
+                        .depth_bounds = .{
+                            .min = 1,
+                            // Leave `max = 0` so `RoundSession` applies `native_block` (`raw_block - 1`)
+                            // to `.draft` rounds and `copy_max_drafts` to `.copy` rounds independently.
+                            .max = 0,
+                        },
+                        .draft_tie = if (use_df2_round_session) df2_draft_tie else spec_decode.quickdraft.rounds.ROW_TIE,
+                        .copy_rule = .mtp_lookup,
+                        .draft_shape = if (use_df2_round_session) .tree else .chain,
+                        .copy_min_suffix = spec_decode.quickdraft.lookup.STRONG_SUFFIX,
+                        .copy_max_drafts = effective_copy_max,
+                        .prompt_tokens = req.prompt,
+                        .defer_prompt_index = true,
+                    })) {
+                        .ok => |rs| rs,
+                        .failed => |fv| {
+                            emitFinished(req.sink, req.id, .failed, &stats, fv);
+                            return;
+                        },
+                    } else null;
                     defer if (round_sess_opt) |*rs| rs.deinit();
 
                     var cur_root = next_tok;
@@ -1984,6 +2106,7 @@ pub const Qwen4EngineRuntime = struct {
                     var fused_commit_draft_rounds: u64 = 0;
                     var fused_mtp_verify_consumed_rounds: u64 = 0;
                     var copy_rounds: u64 = 0;
+                    var copy_trace_lines: u64 = 0;
                     var df2_1sync_rounds: u64 = 0;
                     var spec_rounds: u64 = 0;
                     const trace_rounds = blk_tr: {
@@ -2039,8 +2162,10 @@ pub const Qwen4EngineRuntime = struct {
                     var next_mtp_draft_opt: ?PendingMtpDraft = null;
                     var next_mtp_verified_opt: ?PendingMtpVerified = null;
                     var next_rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
+                    var pending_df2_copy_obs: ?PendingDf2CopyObs = null;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
+                            self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
                             next_mtp_verified_opt = null;
@@ -2050,6 +2175,7 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         const rem = stepTokenBudget(emitted, req.max_tokens, kv_pos, ctx_win);
                         if (rem == 0) {
+                            self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
                             next_mtp_verified_opt = null;
@@ -2061,6 +2187,7 @@ pub const Qwen4EngineRuntime = struct {
                             // Pause speculative drafting ONLY while actively forcing the few opener tokens;
                             // advance trunk KV + quickdraft state through the single-owner plain step and
                             // resume full speculation immediately after the last opener token.
+                            self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
                             next_mtp_verified_opt = null;
@@ -2084,6 +2211,7 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         if (rem <= 1) {
                             // Final single token: plain decode_step (never draft past max_tokens or context_window).
+                            self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
                             next_mtp_verified_opt = null;
@@ -2125,9 +2253,18 @@ pub const Qwen4EngineRuntime = struct {
                             const rplan = if (next_rs_plan_opt) |pre_plan| blk_pre: {
                                 next_rs_plan_opt = null;
                                 break :blk_pre pre_plan;
-                            } else self.planMtpRound(rs);
+                            } else switch (self.planMtpRound(rs)) {
+                                .ok => |p| p,
+                                .failed => |fv| {
+                                    self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                    return;
+                                },
+                            };
                             switch (rplan) {
                                 .plain => {
+                                    self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                    next_tree_opt = null;
                                     next_mtp_draft_opt = null;
                                     next_mtp_verified_opt = null;
                                     switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
@@ -2151,6 +2288,8 @@ pub const Qwen4EngineRuntime = struct {
                                     d_lim = @min(d_lim, dr.cap);
                                 },
                                 .copy => |cp| {
+                                    self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                    next_tree_opt = null;
                                     next_mtp_draft_opt = null;
                                     next_mtp_verified_opt = null;
                                     const tree_drafts: u32 = @intCast(cp.tree.len -| 1);
@@ -2200,13 +2339,16 @@ pub const Qwen4EngineRuntime = struct {
                         var stoch_topk_vals: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]f32 = undefined;
                         var stoch_topk_ids: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]i32 = undefined;
                         var copy_verify_ns: u64 = 0;
+                        var df2_draft_vcd_ns: u64 = 0;
+                        var df2_verify_ns: u64 = 0;
+                        var df2_draft_had_wave3 = false;
                         var df2_1sync_res_opt: ?vtable_mod.VerifyCommitAndDraftTreeResult = null;
 
-                        if (is_copy_round) {
-                            // Zero-draft-cost prompt-lookup `.copy` verify path: packs the linear
-                            // suffix-copied continuation directly into `verifySpeculativeTree`
+                        if (is_copy_round and !use_selector_tree) {
+                            // Zero-draft-cost prompt-lookup `.copy` verify path for MTP: packs the
+                            // linear suffix-copied continuation directly into `verifySpeculativeTree`
                             // (skipping MTP draft completely!) and advances all 4 subsystems +
-                            // MTP state + `RoundSession.CopyStats` atomically at commit.
+                            // MTP state + `RoundSession` atomically at commit.
                             n_draft = copy_n_draft;
                             @memcpy(draft_buf[0..n_draft], copy_draft_buf[0..n_draft]);
                             cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
@@ -2251,56 +2393,86 @@ pub const Qwen4EngineRuntime = struct {
                             }
                             copy_rounds += 1;
                         } else if (use_selector_tree) {
-                            // Branching-tree DFlash2 selector path:
-                            // Round 0 runs standalone `draftSpeculativeTree`; Round N+1 consumes the tree
-                            // already drafted inside Round N's fused commit+draft or 1-sync round.
-                            if (next_tree_opt) |nt| {
-                                cur_tree = nt;
-                                next_tree_opt = null;
-                            } else {
-                                const t_dr0 = nowNs();
-                                const dr_v = vtable_mod.draftSpeculativeTree(
-                                    self.model_handle,
-                                    slot,
-                                    cur_root,
-                                    d_lim,
-                                    req.end_tokens,
-                                    &cur_tree,
-                                );
-                                tot_draft_ns += nowNs() -| t_dr0;
-                                if (!dr_v.isOk()) {
-                                    emitFinished(req.sink, req.id, .failed, &stats, dr_v);
+                            // Unified DFlash2 selector-tree path (`.copy` and `.draft`):
+                            // - `.copy`: packs the linear suffix-copied chain into `cur_tree` (0 draft cost)
+                            //   and forces `next_max_draft_1sync = 0` so Wave 3 draft is skipped.
+                            // - `.draft`: consumes `next_tree_opt` produced inside Round N-1, or runs
+                            //   standalone `draftSpeculativeTree` (billing `.copy -> .draft` re-entry
+                            //   latency to `pending_df2_copy_obs` via Fix A1+A2).
+                            if (is_copy_round) {
+                                n_draft = copy_n_draft;
+                                @memcpy(draft_buf[0..n_draft], copy_draft_buf[0..n_draft]);
+                                cur_tree = spec_tree.SpecTree.fromLinearChain(cur_root, draft_buf[0..n_draft]) catch {
+                                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                                    emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "copy round SpecTree build failed"));
                                     return;
-                                }
-                                if (req.cancelled.load(.acquire)) {
-                                    finish_reason = .cancelled;
-                                    break;
-                                }
-                            }
-                            has_cur_tree = true;
-                            n_draft = @intCast(cur_tree.len -| 1);
-                            if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
-                                    .continued => |t1| {
-                                        _ = tg_state.apply(t1);
-                                        cur_root = t1;
-                                        continue;
-                                    },
-                                    .stopped => |r_stop| {
-                                        finish_reason = r_stop;
-                                        break;
-                                    },
-                                    .failed => |fv| {
-                                        emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                };
+                                has_cur_tree = true;
+                                copy_rounds += 1;
+                            } else {
+                                if (next_tree_opt != null and next_tree_opt.?.len >= 2 and next_tree_opt.?.len - 1 <= d_lim) {
+                                    self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                    cur_tree = next_tree_opt.?;
+                                    next_tree_opt = null;
+                                    df2_draft_had_wave3 = true;
+                                } else {
+                                    next_tree_opt = null;
+                                    const t_dr0 = nowNs();
+                                    const dr_v = vtable_mod.draftSpeculativeTree(
+                                        self.model_handle,
+                                        slot,
+                                        cur_root,
+                                        d_lim,
+                                        req.end_tokens,
+                                        &cur_tree,
+                                    );
+                                    const dr_dt = nowNs() -| t_dr0;
+                                    tot_draft_ns += dr_dt;
+                                    if (!dr_v.isOk()) {
+                                        self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                        if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                                        emitFinished(req.sink, req.id, .failed, &stats, dr_v);
                                         return;
-                                    },
+                                    }
+                                    if (req.cancelled.load(.acquire)) {
+                                        self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                        if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                                        finish_reason = .cancelled;
+                                        break;
+                                    }
+                                    self.flushPendingDf2CopyObs(
+                                        &pending_df2_copy_obs,
+                                        @as(f32, @floatFromInt(dr_dt)) / 1.0e6,
+                                        forced_toks.items.len == 0,
+                                        &copy_trace_lines,
+                                    );
                                 }
-                            }
-                            for (0..@min(@as(usize, n_draft), draft_buf.len)) |di| {
-                                draft_buf[di] = cur_tree.tokens[1 + di];
+                                has_cur_tree = true;
+                                n_draft = @intCast(cur_tree.len -| 1);
+                                if (n_draft == 0) {
+                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                        .continued => |t1| {
+                                            _ = tg_state.apply(t1);
+                                            cur_root = t1;
+                                            continue;
+                                        },
+                                        .stopped => |r_stop| {
+                                            finish_reason = r_stop;
+                                            break;
+                                        },
+                                        .failed => |fv| {
+                                            emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                            return;
+                                        },
+                                    }
+                                }
+                                for (0..@min(@as(usize, n_draft), draft_buf.len)) |di| {
+                                    draft_buf[di] = cur_tree.tokens[1 + di];
+                                }
                             }
                             const qd_tree = cur_tree.toQuickDraftTree();
                             packed_round = qd_sess.packTreeRound(&qd_tree) catch {
+                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
                                 emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft packTreeRound failed"));
                                 return;
                             };
@@ -2336,7 +2508,8 @@ pub const Qwen4EngineRuntime = struct {
                                     ctx_win,
                                     self.maxDraftAt(max_possible_kv),
                                 );
-                                const next_max_draft_1sync: u32 = if (df2_cap > 0 and
+                                const next_max_draft_1sync: u32 = if (!is_copy_round and
+                                    df2_cap > 0 and
                                     min_next_d_lim >= df2_cap and
                                     self.maxDraftAt(kv_pos + 1) == self.maxDraftAt(max_possible_kv))
                                     df2_cap
@@ -2358,9 +2531,16 @@ pub const Qwen4EngineRuntime = struct {
                                     &vcd_res,
                                 );
                                 const vr_dt = nowNs() -| t_vr0;
+                                if (is_copy_round) {
+                                    copy_verify_ns = vr_dt;
+                                } else {
+                                    df2_draft_vcd_ns = vr_dt;
+                                    if (next_max_draft_1sync == 0) df2_draft_had_wave3 = false;
+                                }
                                 tot_verify_ns += vr_dt;
                                 tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
                                 if (!vv.isOk()) {
+                                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
                                     qd_sess.abortRound(packed_round.round);
                                     emitFinished(req.sink, req.id, .failed, &stats, vv);
                                     return;
@@ -2393,14 +2573,21 @@ pub const Qwen4EngineRuntime = struct {
                                         &target_argmax,
                                     );
                                 const vr_dt = nowNs() -| t_vr0;
+                                if (is_copy_round) {
+                                    copy_verify_ns = vr_dt;
+                                } else {
+                                    df2_verify_ns = vr_dt;
+                                }
                                 tot_verify_ns += vr_dt;
                                 tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
                                 if (!vv.isOk()) {
+                                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
                                     qd_sess.abortRound(packed_round.round);
                                     emitFinished(req.sink, req.id, .failed, &stats, vv);
                                     return;
                                 }
                                 if (req.cancelled.load(.acquire)) {
+                                    if (round_sess_opt) |*rs| rs.clearPendingPlan();
                                     qd_sess.abortRound(packed_round.round);
                                     finish_reason = .cancelled;
                                     break;
@@ -2757,29 +2944,53 @@ pub const Qwen4EngineRuntime = struct {
                             break;
                         }
 
-                        // When fusing Round N+1 MTP draft into Round N's commit CB, commit Round N in
-                        // `RoundSession` and plan Round N+1 up front so we draft the exact authoritative
-                        // width (or 0 if `RoundSession` chooses `.plain`/`.copy` or `next_d_lim == 0`).
+                        if (comptime @import("builtin").is_test) {
+                            if (self.clear_rs_pending_before_commit_for_test.swap(false, .acq_rel)) {
+                                if (round_sess_opt) |*rs| rs.clearPendingPlan();
+                            }
+                        }
+
+                        // Single-owner pre-plan for fused commit+draft paths (MTP and 2-sync DFlash2):
+                        // commit Round N in `RoundSession` and plan Round N+1 up front so we draft the
+                        // exact authoritative width (or skip Wave 3 draft when Round N+1 is `.copy`/`.plain`).
+                        const need_early_rs_plan = can_fuse_mtp or (will_continue_tree and df2_1sync_res_opt == null);
                         var rs_committed_early = false;
                         var next_mtp_cap: u32 = 0;
-                        if (can_fuse_mtp) {
+                        var next_df2_wants_draft = will_continue_tree;
+                        if (need_early_rs_plan) {
                             if (round_sess_opt) |*rs| {
                                 if (rs_plan_opt) |*rplan| {
                                     var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
                                     const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
                                     for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
-                                    _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens) catch {
-                                        rs.clearPendingPlan();
-                                    };
+                                    const rs_v = RoundSessionGuard.commitSpec(rs, rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens);
+                                    if (!rs_v.isOk()) {
+                                        self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                        qd_sess.abortRound(packed_round.round);
+                                        emitFinished(req.sink, req.id, .failed, &stats, rs_v);
+                                        return;
+                                    }
                                     rs_committed_early = true;
                                 }
-                                const pre_plan = self.planMtpRound(rs);
-                                next_rs_plan_opt = pre_plan;
-                                next_mtp_cap = switch (pre_plan) {
-                                    .draft => |dr| @min(next_d_lim, dr.cap),
-                                    .plain, .copy => 0,
+                                const pre_plan = switch (self.planMtpRound(rs)) {
+                                    .ok => |p| p,
+                                    .failed => |fv| {
+                                        self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                        qd_sess.abortRound(packed_round.round);
+                                        emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                        return;
+                                    },
                                 };
-                            } else {
+                                next_rs_plan_opt = pre_plan;
+                                if (can_fuse_mtp) {
+                                    next_mtp_cap = switch (pre_plan) {
+                                        .draft => |dr| @min(next_d_lim, dr.cap),
+                                        .plain, .copy => 0,
+                                    };
+                                } else {
+                                    next_df2_wants_draft = (pre_plan == .draft);
+                                }
+                            } else if (can_fuse_mtp) {
                                 next_mtp_cap = next_d_lim;
                             }
                         }
@@ -2788,6 +2999,7 @@ pub const Qwen4EngineRuntime = struct {
                         // consuming an already-committed 1-sync greedy DFlash2 result, or 1-sync greedy
                         // MTP draft+verify, or sampled/cached-PLE MTP draft), then commit
                         // `quickdraft.BatchDraftPool`.
+                        const round_kv_pos = kv_pos;
                         var copy_round_ms: f32 = 0.0;
                         const t_cm0 = nowNs();
                         const cv = if (df2_1sync_res_opt) |vcd| blk_cm: {
@@ -2804,22 +3016,35 @@ pub const Qwen4EngineRuntime = struct {
                                 break :blk_cm Verdict.refuse(.failed, "df2 1sync gpu/cpu verdict mismatch");
                             }
                             df2_1sync_rounds += 1;
-                            if (will_continue_tree) {
-                                if (vcd.next_tree) |nt| {
-                                    if (nt.len >= 2 and nt.len - 1 <= next_d_lim) {
-                                        next_tree_opt = nt;
-                                        fused_commit_draft_rounds += 1;
+                            if (is_copy_round) {
+                                copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6;
+                                next_tree_opt = null;
+                            } else {
+                                if (round_sess_opt != null and df2_draft_had_wave3 and forced_toks.items.len == 0 and n_draft > 0) {
+                                    vtable_mod.observeMtpRound(
+                                        self.model_handle,
+                                        round_kv_pos,
+                                        n_draft,
+                                        @as(f32, @floatFromInt(df2_draft_vcd_ns)) / 1.0e6,
+                                    );
+                                }
+                                if (will_continue_tree) {
+                                    if (vcd.next_tree) |nt| {
+                                        if (nt.len >= 2 and nt.len - 1 <= next_d_lim) {
+                                            next_tree_opt = nt;
+                                            fused_commit_draft_rounds += 1;
+                                        } else {
+                                            next_tree_opt = null;
+                                        }
                                     } else {
                                         next_tree_opt = null;
                                     }
                                 } else {
                                     next_tree_opt = null;
                                 }
-                            } else {
-                                next_tree_opt = null;
                             }
                             break :blk_cm Verdict.ok;
-                        } else if (will_continue_tree) blk_cm: {
+                        } else if (will_continue_tree and next_df2_wants_draft) blk_cm: {
                             next_mtp_draft_opt = null;
                             next_mtp_verified_opt = null;
                             var next_tree: spec_tree.SpecTree = undefined;
@@ -2834,7 +3059,18 @@ pub const Qwen4EngineRuntime = struct {
                                 req.end_tokens,
                                 &next_tree,
                             );
+                            const cm_ns = nowNs() -| t_cm0;
                             if (v.isOk()) {
+                                if (is_copy_round) {
+                                    copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns + cm_ns)) / 1.0e6;
+                                } else if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                                    vtable_mod.observeMtpRound(
+                                        self.model_handle,
+                                        round_kv_pos,
+                                        n_draft,
+                                        @as(f32, @floatFromInt(df2_verify_ns + cm_ns)) / 1.0e6,
+                                    );
+                                }
                                 next_tree_opt = next_tree;
                                 fused_commit_draft_rounds += 1;
                             }
@@ -2945,7 +3181,7 @@ pub const Qwen4EngineRuntime = struct {
                             if (is_copy_round and v.isOk()) {
                                 const copy_cm_ns = nowNs() -| t_cm0;
                                 copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns + copy_cm_ns)) / 1.0e6;
-                                if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                                if (!use_selector_tree and round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
                                     vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
                                 }
                             }
@@ -2973,16 +3209,29 @@ pub const Qwen4EngineRuntime = struct {
                                     var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
                                     const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
                                     for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
-                                    _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens) catch {
-                                        rs.clearPendingPlan();
-                                    };
+                                    const rs_v = RoundSessionGuard.commitSpec(rs, rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, req.end_tokens);
+                                    if (!rs_v.isOk()) {
+                                        self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
+                                        emitFinished(req.sink, req.id, .failed, &stats, rs_v);
+                                        return;
+                                    }
                                 }
                             }
                         }
 
                         stats.rounds += 1;
                         spec_rounds += 1;
-                        if (self.copy_trace and is_copy_round) {
+                        if (is_copy_round and use_selector_tree) {
+                            pending_df2_copy_obs = .{
+                                .kv_pos = round_kv_pos,
+                                .n_draft = n_draft,
+                                .suffix = copy_suffix_len,
+                                .accepted = verdict.accepted,
+                                .streak = n_draft > 0 and verdict.accepted == n_draft,
+                                .round_num = stats.rounds,
+                                .base_ms = copy_round_ms,
+                            };
+                        } else if (self.copy_trace and is_copy_round) {
                             var trace_buf: [160]u8 = undefined;
                             const line = formatCopyTraceLine(
                                 &trace_buf,
@@ -2993,7 +3242,10 @@ pub const Qwen4EngineRuntime = struct {
                                 n_draft > 0 and verdict.accepted == n_draft,
                                 copy_round_ms,
                             );
-                            if (line.len > 0) std.debug.print("{s}", .{line});
+                            if (line.len > 0) {
+                                std.debug.print("{s}", .{line});
+                                copy_trace_lines += 1;
+                            }
                         }
                         stats.drafted += effective_drafted;
                         stats.accepted += verdict.accepted;
@@ -3028,9 +3280,11 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         cur_root = next_root;
                     }
+                    self.flushPendingDf2CopyObs(&pending_df2_copy_obs, 0.0, forced_toks.items.len == 0, &copy_trace_lines);
                     self.last_fused_commit_draft_rounds.store(fused_commit_draft_rounds, .release);
                     self.last_fused_mtp_verify_consumed_rounds.store(fused_mtp_verify_consumed_rounds, .release);
                     self.last_copy_rounds.store(copy_rounds, .release);
+                    self.last_copy_trace_lines.store(copy_trace_lines, .release);
                     self.last_df2_1sync_rounds.store(df2_1sync_rounds, .release);
                     if (stats.drafted > 0) {
                         const hit_pct = 100.0 * @as(f64, @floatFromInt(stats.accepted)) / @as(f64, @floatFromInt(stats.drafted));
@@ -3430,6 +3684,13 @@ pub fn lastCopyRoundsForTest(handle: *anyopaque) u64 {
     return rt.last_copy_rounds.load(.acquire);
 }
 
+/// Returns the count of `qwen4[copy_trace]` lines emitted by the most recent request.
+pub fn lastCopyTraceLinesForTest(handle: *anyopaque) u64 {
+    const rt = EngineHandles.acquireLive(handle) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.last_copy_trace_lines.load(.acquire);
+}
+
 /// Returns the count of 1-sync greedy DFlash2 rounds executed by the most recent request.
 pub fn lastDf21SyncRoundsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
@@ -3442,6 +3703,14 @@ pub fn setDisableDf21SyncForTest(handle: *anyopaque, disable: bool) void {
     const rt = EngineHandles.acquireLive(handle) orelse return;
     defer EngineHandles.releaseLive(rt);
     rt.disable_df2_1sync_for_test.store(disable, .release);
+}
+
+/// Test-only one-shot toggle clearing `RoundSession.pending_plan` right before commit so tests can
+/// verify fail-closed `SessionError.InvalidState` handling and clean slot recovery on the next request.
+pub fn setClearRsPendingBeforeCommitForTest(handle: *anyopaque, clear: bool) void {
+    const rt = EngineHandles.acquireLive(handle) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.clear_rs_pending_before_commit_for_test.store(clear, .release);
 }
 
 /// Returns the count of pipelined 1-token-ahead plain greedy steps executed by the most recent request.
@@ -5551,4 +5820,126 @@ test "engine_entry: copy_trace format prints strictly numeric fields (no IDs or 
         Qwen4EngineRuntime.computeCopyTransitionMs(10_500_000, 15.2, null),
         1e-3,
     );
+}
+
+test "engine_entry: RoundSessionGuard maps every SessionError to a named failure" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const Guard = Qwen4EngineRuntime.RoundSessionGuard;
+    const qd = spec_decode.quickdraft;
+
+    // 1. UnsupportedDraftShape (.copy_stats + .tree) -> named failure.
+    switch (Guard.init(alloc, .{
+        .prompt_len = 8,
+        .max_tokens = 16,
+        .context_window = 64,
+        .raw_block = 8,
+        .first_token = 1,
+        .copy_rule = .copy_stats,
+        .draft_shape = .tree,
+    })) {
+        .ok => |s| {
+            var sm = s;
+            sm.deinit();
+            return error.TestUnexpectedResult;
+        },
+        .failed => |v| {
+            try testing.expectEqual(Verdict.Code.failed, v.code);
+            try testing.expectEqualStrings("quickdraft UnsupportedDraftShape", v.whySlice());
+        },
+    }
+
+    // 2. InvalidConfig (prompt_len > context_window) -> named failure.
+    switch (Guard.init(alloc, .{
+        .prompt_len = 128,
+        .max_tokens = 16,
+        .context_window = 64,
+        .raw_block = 5,
+        .first_token = 1,
+    })) {
+        .ok => |s| {
+            var sm = s;
+            sm.deinit();
+            return error.TestUnexpectedResult;
+        },
+        .failed => |v| {
+            try testing.expectEqual(Verdict.Code.failed, v.code);
+            try testing.expectEqualStrings("quickdraft InvalidConfig", v.whySlice());
+        },
+    }
+
+    // 3. Valid controlled session: InvalidState (commitSpec with no pending plan, commitPlain with pending .draft)
+    //    and InvalidShape (commitSpec exceeding plan_limit).
+    var copies: [qd.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    var drafts: [qd.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (copies[0..8], [_]f32{ 7.5, 7.8, 8.1, 8.4, 8.7, 9.0, 9.3, 9.6 }) |*c, ms| c.* = ms;
+    for (drafts[1..8], [_]f32{ 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0 }) |*d, ms| d.* = ms;
+    const lad = @import("shared/round_costs.zig").buildLadderWithCopy(7.5, copies, drafts, 7, 7).?;
+    const prompt = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+
+    var rs = switch (Guard.init(alloc, .{
+        .prompt_len = prompt.len,
+        .max_tokens = 32,
+        .context_window = 64,
+        .raw_block = 8,
+        .first_token = 18,
+        .ladder = lad,
+        .depth_bounds = .{ .min = 1, .max = 0 },
+        .draft_tie = 0.0,
+        .copy_rule = .mtp_lookup,
+        .draft_shape = .tree,
+        .copy_min_suffix = qd.lookup.STRONG_SUFFIX,
+        .copy_max_drafts = spec_decode.MAX_DRAFT_TOKENS,
+        .prompt_tokens = &prompt,
+        .defer_prompt_index = true,
+    })) {
+        .ok => |s| s,
+        .failed => return error.TestUnexpectedResult,
+    };
+    defer rs.deinit();
+
+    // CommitSpec with NO pending plan -> "quickdraft InvalidState".
+    const bogus_plan: qd.RoundPlan = .{ .draft = .{ .cap = 7, .round_ms = &.{} } };
+    const v_no_plan = Guard.commitSpec(&rs, &bogus_plan, &.{}, 19, 7, &.{});
+    try testing.expectEqual(Verdict.Code.failed, v_no_plan.code);
+    try testing.expectEqualStrings("quickdraft InvalidState", v_no_plan.whySlice());
+
+    // Plan a real `.draft(7)` round, then violate with commitPlain -> "quickdraft InvalidState".
+    const plan = switch (Guard.planRound(&rs, lad)) {
+        .ok => |p| p,
+        .failed => return error.TestUnexpectedResult,
+    };
+    try testing.expect(plan == .draft);
+    const v_plain_on_draft = Guard.commitPlain(&rs, 19, &.{});
+    try testing.expectEqual(Verdict.Code.failed, v_plain_on_draft.code);
+    try testing.expectEqualStrings("quickdraft InvalidState", v_plain_on_draft.whySlice());
+
+    // CommitSpec with verified_drafts > plan_limit -> "quickdraft InvalidShape".
+    const v_shape = Guard.commitSpec(&rs, &plan, &.{}, 19, plan.draft.cap + 1, &.{});
+    try testing.expectEqual(Verdict.Code.failed, v_shape.code);
+    try testing.expectEqualStrings("quickdraft InvalidShape", v_shape.whySlice());
+
+    // 4. OutOfMemory on init(prompt_tokens) -> "quickdraft OutOfMemory".
+    switch (Guard.init(std.testing.failing_allocator, .{
+        .prompt_len = prompt.len,
+        .max_tokens = 32,
+        .context_window = 64,
+        .raw_block = 8,
+        .first_token = 18,
+        .ladder = lad,
+        .copy_rule = .mtp_lookup,
+        .draft_shape = .tree,
+        .prompt_tokens = &prompt,
+        .defer_prompt_index = true,
+    })) {
+        .ok => |s| {
+            var sm = s;
+            sm.deinit();
+            return error.TestUnexpectedResult;
+        },
+        .failed => |v| {
+            try testing.expectEqual(Verdict.Code.failed, v.code);
+            try testing.expectEqualStrings("quickdraft OutOfMemory", v.whySlice());
+        },
+    }
 }
