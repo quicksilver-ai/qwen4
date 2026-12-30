@@ -2390,6 +2390,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         for (turbonax_nax_int8.dispatch.allServedBundles()) |bundle| {
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
         }
+        // The gate inputs beside the GDN matrix of one row are a bundle of `turbonax_gdn`.
+        try turbonax_gdn.prewarmGdnInInlineRotM1Fc(ctx.dev, &ctx.pipelines, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K);
         for (turbonax_nax_int8.allServedHintGemvBundles()) |bundle| {
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
         }
@@ -2878,6 +2880,25 @@ test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120
     try std.testing.expect(saw_s2_inline_bm64);
     try std.testing.expect(saw_s2_direct_bm32);
     try std.testing.expect(saw_s2_direct_bm64);
+}
+
+test "served_capture (#349): both forms of the GDN input are in the kernel archive" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    for ([_][]const u8{
+        "qs_fus__nax_int8_gemv_inlrot_i8_b256f_fast1_m1_bf16",
+        "qs_fus__gdn_ab_only_parity_2048_32_bf16",
+        "qs_fus__gdn_rot_and_ab_parity_2048_32_bf16",
+    }) |name| {
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, name)) break;
+        } else {
+            std.debug.print("not captured: {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "served_capture: warmServedPipelines does not mutate process-global fallback_debug_mode for concurrent live model (#43)" {

@@ -59,6 +59,8 @@ pub const DataflowError = qs.Error ||
     turbonax_qsa.prep.DispatchError ||
     turbonax_qsa.oq4e_attn_decode.DispatchError ||
     turbonax_gdn.DispatchError ||
+    turbonax_gdn.GdnInRouteError ||
+    turbonax_gdn.GdnInInlineRotDispatchError ||
     turbonax_hc.common.DispatchError ||
     turbonax_quant.DispatchError ||
     turbonax_nax_bf16.row_exact_qmv.DispatchError ||
@@ -251,6 +253,22 @@ pub fn layerSupportsVerifyGdn(
         isHintTrunkLinear(g.out_proj) and
         linearOutDim(g.out_proj) <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
         @mod(linearInDim(g.out_proj), 256) == 0;
+}
+
+/// The kernels of the GDN input for `rows` rows, for dispatch and for load-time prewarm. turbonax decides.
+pub fn gdnInRoute(g: *const model_weights.GdnTensorBlock, rows: u32) turbonax_gdn.GdnInRouteError!turbonax_gdn.GdnInRoute {
+    const qkvz = g.in_proj_qkvz orelse return error.UnsupportedGdnInFormat;
+    const format: turbonax_gdn.GdnInTrunkFormat = switch (qkvz) {
+        .hint8 => .hint8,
+        .hint_v2 => |h| switch (h.format) {
+            .hint4v2_s16d16 => .hint4v2,
+            .hint5v2_s16d16 => .hint5v2,
+            .hint6v2_s16d16 => .hint6v2,
+            else => .unsupported,
+        },
+        else => .unsupported,
+    };
+    return turbonax_gdn.selectGdnInRoute(format, rows);
 }
 
 pub const VERIFY_SERVED_QSA_BUDGET: u32 = turbonax_qsa.graphs.PREFILL_TOPK_CAP * turbonax_qsa.verify_tree_sdpa.RATIO_SERVED;
@@ -9232,20 +9250,38 @@ fn encodeBlockGdn(
                 enc.memoryBarrierBuffers();
             } else if (!is_readonly_verify and use_gdn_1disp) {
                 // Fast GDN decode path (`GdnStepSplit4Core` TL=1/8 + joined QKVZ + ping-pong BF16 state):
-                // 1) encodeRotAndAbParity -> 2) in_proj_qkvz -> 3) encodeGdnStepSplit4Decode2Disp -> 4) out_proj encodeGemv.
-                // The `Parity` kernel adds the gate inputs in the order of verify, so a check step has
+                // 1) in_proj_qkvz and the gate inputs -> 2) encodeGdnStepSplit4Decode2Disp -> 3) out_proj encodeGemv.
+                // Both forms of 1) add the gate inputs in the order of verify, so a check step has
                 // these bits (#84). `encodeRotAndAb` adds them in another order.
-                const x_rot = lin_sc_h.rot_bf16.?;
-                _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache.raw, enc, .{
-                    .x = mixed,
-                    .w_ab = g.in_proj_ab_t.?.raw,
-                    .x_rot = x_rot,
-                    .a_out = try viewAs(gdn_a.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16),
-                    .b_out = try viewAs(gdn_b.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16),
-                });
-                attn_cache.x_rot_bf16 = x_rot;
-                enc.memoryBarrierBuffers();
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, gdn_qkvz.?, &attn_cache, lin_sc_h);
+                const a_out = try viewAs(gdn_a.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16);
+                const b_out = try viewAs(gdn_b.?, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16);
+                switch (try gdnInRoute(&g, m_u32)) {
+                    .inline_rot_m1 => {
+                        const qkvz = g.in_proj_qkvz.?.hint8;
+                        _ = try fc_dispatch.encodeGdnInInlineRot(dev, pcache, enc, .{
+                            .x = mixed,
+                            .w_q = qkvz.w_q,
+                            .w_s = qkvz.w_s,
+                            .w_ab = g.in_proj_ab_t.?.raw,
+                            .qkvz_out = gdn_qkvz.?,
+                            .a_out = a_out,
+                            .b_out = b_out,
+                        });
+                    },
+                    .rot_and_ab_gemv => {
+                        const x_rot = lin_sc_h.rot_bf16.?;
+                        _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache.raw, enc, .{
+                            .x = mixed,
+                            .w_ab = g.in_proj_ab_t.?.raw,
+                            .x_rot = x_rot,
+                            .a_out = a_out,
+                            .b_out = b_out,
+                        });
+                        attn_cache.x_rot_bf16 = x_rot;
+                        enc.memoryBarrierBuffers();
+                        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, gdn_qkvz.?, &attn_cache, lin_sc_h);
+                    },
+                }
                 enc.memoryBarrierBuffers();
 
                 const y_rot = lin_sc_gdn.rot_bf16.?;
@@ -13354,6 +13390,79 @@ test "forward_dataflow (#349): the shared expert may be unpacked beside any step
         }
         try testing.expect(used >= 15);
     };
+}
+
+test "forward_dataflow (#349): one row of an INT8 GDN matrix rotates inside the matrix, and its three outputs share no bytes" {
+    const testing = std.testing;
+    const lin = struct {
+        fn t(dims: []const i32, dtype: qs.DType) qs.Tensor {
+            return qs.Tensor.initContiguous(null, 0, null, dims, dtype) catch unreachable;
+        }
+    };
+    var g: model_weights.GdnTensorBlock = undefined;
+    g.in_proj_qkvz = .{ .hint8 = .{ .w_q = lin.t(&.{ 12288, 2048 }, .int8), .w_s = lin.t(&.{ 8, 12288 }, .float32) } };
+    for (1..18) |rows| {
+        const want: turbonax_gdn.GdnInRoute = if (rows == 1) .inline_rot_m1 else .rot_and_ab_gemv;
+        try testing.expectEqual(want, try gdnInRoute(&g, @intCast(rows)));
+    }
+    for ([_]config.Hint8ExpertFormat{ .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16, .hint3v2_s16d16 }) |format| {
+        g.in_proj_qkvz = .{ .hint_v2 = .{
+            .format = format,
+            .w_q = lin.t(&.{ 12288, 1024 }, .uint8),
+            .w_m = lin.t(&.{ 12288, 128 }, .uint8),
+            .w_s = lin.t(&.{ 8, 12288 }, .float32),
+        } };
+        if (format == .hint3v2_s16d16) {
+            try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
+        } else {
+            try testing.expectEqual(.rot_and_ab_gemv, try gdnInRoute(&g, 1));
+        }
+    }
+    g.in_proj_qkvz = .{ .bf16 = lin.t(&.{ 12288, 2048 }, .bfloat16) };
+    try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
+    g.in_proj_qkvz = null;
+    try testing.expectError(error.UnsupportedGdnInFormat, gdnInRoute(&g, 1));
+
+    const sp = buildScratchBufferPlan(.{
+        .cfg = .{
+            .vocab_size = 248320,
+            .hidden_size = 2048,
+            .num_hidden_layers = 40,
+            .num_attention_heads = 16,
+            .num_key_value_heads = 2,
+            .head_dim = 256,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .num_experts = 256,
+            .num_experts_per_tok = 8,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+        },
+        .active_route = .hint8,
+        .regime = .decode_batch,
+        .tokens_in_step = 1,
+        .qsa_nb = 8192,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 6,
+        .has_ple = false,
+        .ple_n_heads = 16,
+        .ple_ngram_size = 5,
+        .emit_logits = true,
+        .fast_caps = FastWeightCaps.all_fast,
+    });
+    // Slots of one phase never share bytes, nor do they with a slot outside the phases.
+    const outputs = [_]usize{ sp.gdn_qkvz, sp.gdn_a, sp.gdn_b };
+    for (outputs, 0..) |id, i| {
+        try testing.expect(sp.plan.slots[id].enabled);
+        try testing.expectEqual(PHASE_GDN, sp.plan.slots[id].phase);
+        for (outputs[i + 1 ..]) |other| try testing.expect(id != other);
+    }
+    try testing.expectEqual(PHASE_PERSISTENT, sp.plan.slots[sp.mixed].phase);
 }
 
 test "forward_dataflow (#349): what the unpack of a packed trunk adds to the scratch" {
