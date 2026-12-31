@@ -306,22 +306,29 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, true, true);
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &pcache, .plan1, .fwht256_rot, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, .raw_exact_exp);
         var m_hc: u32 = 1;
-        while (m_hc <= 8) : (m_hc += 1) {
+        while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
                 for ([_]bool{ false, true }) |ww| {
                     _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .hint8, ww, wi, m_hc);
                 }
-                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_hc);
+            }
+        }
+        var m_l2: u32 = 1;
+        while (m_l2 <= turbonax_hc.hc_unified.l2MaxKernelRows(.hint8)) : (m_l2 += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_l2);
             }
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h8, pcache.count());
         // Derive expected HINT8 prewarm count from serving policy helpers (non-policy base + MoE Form 2 + QSA gate epi):
         // base = 244 (246 with k32; incl. turbonax#264 QsaPoolKPrepWithTailDyn + turbonax#263 5 BF16 LM-head BM in {4..8}),
+        // HC L2 native 9..16 (turbonax#384) = (l2MaxKernelRows(.hint8) - MAX_KERNEL_M_ROWS) * 2 (=16),
         // MoE = 1 + 3 * maxUnifiedM(.hint8) (=13 incl. #250 Router-in-S1, dropping 36 unused M=5..16 pipelines),
         // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
+        const hc_l2_16_pipelines: usize = @as(usize, turbonax_hc.hc_unified.l2MaxKernelRows(.hint8) - turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) * 2;
         const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 246 else 244;
-        const expected_h8: usize = h8_base + LM_HEAD_BATCH_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES +
+        const expected_h8: usize = h8_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h8, n_h8);
@@ -457,20 +464,26 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         try testing.expectEqual(@as(u32, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)), h4l_moe_warmed);
         try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, .hint4l);
         var m_hc: u32 = 1;
-        while (m_hc <= 8) : (m_hc += 1) {
+        while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
                 for ([_]bool{ false, true }) |ww| {
                     _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .hint8, ww, wi, m_hc);
                 }
-                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_hc);
+            }
+        }
+        var m_l2: u32 = 1;
+        while (m_l2 <= turbonax_hc.hc_unified.l2MaxKernelRows(.hint8)) : (m_l2 += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_l2);
             }
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_h4l, pcache.count());
         // Derive expected HINT4L prewarm count from serving policy helpers + turbonax's prompt pack
         // (2 fewer legacy hint8_moe tasks than HINT8 base; prompt pack = 4 hybrid + 4 inline Coop).
+        const hc_l2_16_pipelines: usize = @as(usize, turbonax_hc.hc_unified.l2MaxKernelRows(.hint8) - turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) * 2;
         const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_h4l: usize = h4l_base + LM_HEAD_BATCH_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES +
+        const expected_h4l: usize = h4l_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
             hintPromptPackCount(.hint4l) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -607,18 +620,24 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         try turbonax_nax_int8.prewarmHintPrompt(ctx.dev, &pcache, pfmt);
         _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_nax_int8.hint4v2UnpackBundle(pfmt));
         var m_hc: u32 = 1;
-        while (m_hc <= 8) : (m_hc += 1) {
+        while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
                 for ([_]bool{ false, true }) |ww| {
                     _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .hint8, ww, wi, m_hc);
                 }
-                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_hc);
+            }
+        }
+        var m_l2: u32 = 1;
+        while (m_l2 <= turbonax_hc.hc_unified.l2MaxKernelRows(.hint8)) : (m_l2 += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_l2);
             }
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_v2, pcache.count());
+        const hc_l2_16_pipelines: usize = @as(usize, turbonax_hc.hc_unified.l2MaxKernelRows(.hint8) - turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) * 2;
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_v2: usize = v2_base + LM_HEAD_BATCH_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES + mid_fused +
+        const expected_v2: usize = v2_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + GDN_IN_INLINE_ROT_PIPELINES + mid_fused +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(pfmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
@@ -802,12 +821,17 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(ctx.dev, &pcache, tfmt, .float16, .{ .vocab = 248320, .num_tgs = nt_nax, .n_tot = 248320, .k_dim = 2048, .topk = 1 });
         }
         var m_hc: u32 = 1;
-        while (m_hc <= 8) : (m_hc += 1) {
+        while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
                 for ([_]bool{ false, true }) |ww| {
                     _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, ptc.hc_quant, ww, wi, m_hc);
                 }
-                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, ptc.hc_quant, wi, m_hc);
+            }
+        }
+        var m_l2: u32 = 1;
+        while (m_l2 <= turbonax_hc.hc_unified.l2MaxKernelRows(ptc.hc_quant)) : (m_l2 += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, ptc.hc_quant, wi, m_l2);
             }
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
@@ -817,8 +841,9 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         try turbonax_gdn.prewarmGdnInRotFirstM1Fc(ctx.dev, &pcache, tfmt, 12288, 2048);
         const gdn_in_kernels: usize = 2;
         try testing.expectEqual(count_after_pt, pcache.count());
+        const hc_l2_16_pipelines: usize = @as(usize, turbonax_hc.hc_unified.l2MaxKernelRows(ptc.hc_quant) - turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) * 2;
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_pt: usize = v2_base + LM_HEAD_BATCH_PIPELINES + 1 + pt_mid_fused + gdn_in_kernels +
+        const expected_pt: usize = v2_base + hc_l2_16_pipelines + LM_HEAD_BATCH_PIPELINES + 1 + pt_mid_fused + gdn_in_kernels +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(efmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;

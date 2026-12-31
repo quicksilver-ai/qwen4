@@ -946,7 +946,8 @@ pub fn warmModelFixedFcPipelines(
         }
     }
 
-    // Epic #208 Unified HC (`HcL1UnifiedCore` + `HcL2UnifiedCore`, M=1..8 covers M=1..16 chunked).
+    // Epic #208 / turbonax#384 Unified HC (`HcL1UnifiedCore` M=1..8; `HcL2UnifiedCore` M=1..8 +
+    // `HcL2Unified16Core` M=9..16 for HINT formats via single-owner `l2MaxKernelRows`).
     if (st.has_hc_l2_u2v) {
         var m_hc: u32 = 1;
         while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
@@ -954,7 +955,12 @@ pub fn warmModelFixedFcPipelines(
                 for ([_]bool{ false, true }) |with_write| {
                     try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = .hint8, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
                 }
-                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .hint8, .with_inj = with_inj, .m = m_hc } });
+            }
+        }
+        var m_l2: u32 = 1;
+        while (m_l2 <= turbonax_hc.hc_unified.l2MaxKernelRows(.hint8)) : (m_l2 += 1) {
+            for ([_]bool{ false, true }) |with_inj| {
+                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .hint8, .with_inj = with_inj, .m = m_l2 } });
             }
         }
     }
@@ -966,7 +972,12 @@ pub fn warmModelFixedFcPipelines(
                 for ([_]bool{ false, true }) |with_write| {
                     try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = hq, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
                 }
-                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = hq, .with_inj = with_inj, .m = m_hc } });
+            }
+        }
+        var m_l2: u32 = 1;
+        while (m_l2 <= turbonax_hc.hc_unified.l2MaxKernelRows(hq)) : (m_l2 += 1) {
+            for ([_]bool{ false, true }) |with_inj| {
+                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = hq, .with_inj = with_inj, .m = m_l2 } });
             }
         }
     }
@@ -977,7 +988,12 @@ pub fn warmModelFixedFcPipelines(
                 for ([_]bool{ false, true }) |with_write| {
                     try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = .q8g64, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
                 }
-                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .q8g64, .with_inj = with_inj, .m = m_hc } });
+            }
+        }
+        var m_l2: u32 = 1;
+        while (m_l2 <= turbonax_hc.hc_unified.l2MaxKernelRows(.q8g64)) : (m_l2 += 1) {
+            for ([_]bool{ false, true }) |with_inj| {
+                try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .q8g64, .with_inj = with_inj, .m = m_l2 } });
             }
         }
     }

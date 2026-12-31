@@ -2395,6 +2395,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, 1);
             }
         }
+        // Capture all 8 native `HcL2Unified16Core` bundles (`M=9..16`, turbonax#384) across HINT8 + HINT4/5/6v2.
+        for ([_]turbonax_hc.HcQuant{ .hint8, .hint4v2, .hint5v2, .hint6v2 }) |hq| {
+            for ([_]bool{ false, true }) |with_inj| {
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, 9);
+            }
+        }
     }
 
     // 5. Capture & warm EVERY served `turbonax_nax_bf16` bundle (Q8-G64, Q8-G128, Q6-G64, Q4-G32
