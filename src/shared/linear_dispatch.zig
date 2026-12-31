@@ -17,6 +17,7 @@ const qwen4_model = @import("qwen4_model");
 const model_weights = @import("model_weights.zig");
 const fc_dispatch = @import("fc_dispatch.zig");
 const fallback_guard = @import("fallback_guard.zig");
+const step_kernels = @import("step_kernels.zig");
 
 pub const DispatchError = qs.Error ||
     turbonax_nax_bf16.dispatch.DispatchError ||
@@ -115,14 +116,14 @@ pub const LinearScratch = struct {
 };
 
 /// Single-owner border: whether a packed HINTv2 linear matrix of `rows` rows must unpack to INT8
-/// before running served HINT8 dense kernels (`rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM`).
+/// before running served HINT8 dense kernels (`rows > step_kernels.DENSE_GEMV_MAX_ROWS`).
 pub fn trunkLinearNeedsUnpack(rows: u32) bool {
-    return rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+    return rows > step_kernels.DENSE_GEMV_MAX_ROWS;
 }
 
 /// Single-owner decision for `.hint_v2` `encodeLinear`: whether `(m, n, k, out_dtype)` dispatches
 /// directly to `encodeHintGemv` (chunked when `m > max_chunk`) instead of unpacking into `trunk_i8`.
-/// F32 LM-head bypasses the `MAX_COMPILED_BM` unpack border and chunks in `<= MAX_COMPILED_F32_BM`
+/// F32 LM-head bypasses the `DENSE_GEMV_MAX_ROWS` unpack border and chunks in `<= MAX_COMPILED_F32_BM`
 /// (8)-row slices so `M = 13..64` `decode_batch` never requires a ~485 MiB trunk unpack scratch.
 pub fn hintV2UsesMainGemv(m: u32, n: u32, k: u32, out_dtype: qs.DType) bool {
     const is_large_n_lm = n > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
@@ -572,7 +573,7 @@ pub fn encodeLinear(
             const max_gemv_m: u32 = if (scratch.force_hint8_gemv_chunked)
                 16
             else
-                turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+                step_kernels.DENSE_GEMV_MAX_ROWS;
             const use_main_gemv = m_u32 <= max_gemv_m and
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
@@ -662,11 +663,9 @@ test "linear_dispatch: compiles cleanly against turbonax nax_bf16, nax_int8, and
 
 test "linear_dispatch (#349): packed-trunk unpack border and served trunk formats stay single-owner" {
     const testing = std.testing;
-    const max_bm = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
-    try testing.expectEqual(@as(u32, 12), max_bm);
     try testing.expect(!trunkLinearNeedsUnpack(1));
-    try testing.expect(!trunkLinearNeedsUnpack(max_bm));
-    try testing.expect(trunkLinearNeedsUnpack(max_bm + 1));
+    try testing.expect(!trunkLinearNeedsUnpack(12));
+    try testing.expect(trunkLinearNeedsUnpack(13));
     try testing.expect(trunkLinearNeedsUnpack(64));
 
     const EF = @import("../config.zig").Hint8ExpertFormat;
