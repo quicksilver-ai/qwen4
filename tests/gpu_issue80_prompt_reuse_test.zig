@@ -940,7 +940,7 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
         .{ .pack = .oq4e, .chunk = 18432, .cases = Reads.LARGE[2..] },
         // A step that ends inside an attention block of 4: the copy is at its end, with the block open.
         .{ .pack = .hint4_e2_dflash2, .chunk = 1001, .cases = &.{.{ .history = 1100, .opener = 3 }} },
-        .{ .pack = .oq4e, .chunk = 1001, .cases =&.{ .{ .history = 1100, .opener = 3 }, .{ .history = 1200, .opener = 3 } } },
+        .{ .pack = .oq4e, .chunk = 1001, .cases = &.{ .{ .history = 1100, .opener = 3 }, .{ .history = 1200, .opener = 3 } } },
         .{ .pack = .hint4l_dflash2, .chunk = 512, .cases = small },
         .{ .pack = .hint4l_dflash2, .chunk = 18432, .cases = &Reads.LARGE },
         .{ .pack = .hint8, .chunk = 512, .cases = small },
