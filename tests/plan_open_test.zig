@@ -741,8 +741,8 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
             std.debug.print("opens with vocab_size 512 for a model with 513\n", .{});
             opened += 1;
         } else |err| {
-            try testing.expectEqual(error.InvalidDFlash2Config, err);
-            try testing.expect(std.mem.indexOf(u8, r.slice(), "vocab_size=512") != null);
+            try testing.expectEqual(error.ConfigRefused, err);
+            try testing.expectEqualStrings("config.json: vocab_size is 512, it must be at least 513, the vocabulary of the model", r.slice());
         }
     }
     try testing.expectEqual(@as(u32, 0), opened);
@@ -1636,7 +1636,7 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
             p.deinit();
             break :blk null;
         } else |err| err;
-        const want: ?anyerror = if (c.ok) null else error.InvalidDFlash2Config;
+        const want: ?anyerror = if (c.ok) null else error.ConfigRefused;
         if (!std.meta.eql(got, want) or (!c.ok and std.mem.indexOf(u8, r.slice(), "mask_token_id") == null)) {
             std.debug.print("MASK {d}: got {any}, want {any}, refusal '{s}'\n", .{ c.mask, got, want, r.slice() });
             failed += 1;

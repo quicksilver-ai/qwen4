@@ -3070,7 +3070,7 @@ pub const MetalExecutor = struct {
                     var unused: model_weights.Refusal = .{};
                     dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift, refusal_out orelse &unused) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
-                    dcfg.validateVocab(resolved_cfg.vocab_size, refusal_out) catch |err|
+                    dcfg.validateVocab(resolved_cfg.vocab_size, refusal_out orelse &unused) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
                     var rbuf: [256]u8 = undefined;
                     const reason: []const u8 = if (!is_verify_ready)
