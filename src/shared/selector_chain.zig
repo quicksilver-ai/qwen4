@@ -38,8 +38,8 @@ fn roundBf16(v: F) F {
 }
 
 /// Picks one token for each position. `candidates` and `logits` have `top_k` entries per position; an entry with a negative id is
-/// empty. `hidden` has `RANK` values per position. Of two equal scores the first candidate wins. The result is shorter than
-/// `out` if a position has no candidate with a finite score.
+/// empty. `hidden` has `RANK` values per position. Of two equal scores the first candidate wins. A position without a finite score is
+/// an error: its logits are finite, so the selector is broken, and fewer drafts would hide that.
 pub fn pick(
     books: Codebooks,
     anchor: u32,
@@ -48,7 +48,7 @@ pub fn pick(
     hidden: []const f32,
     top_k: usize,
     out: []u32,
-) error{InvalidToken}!usize {
+) error{ InvalidToken, NonFiniteScore }!void {
     std.debug.assert(candidates.len >= out.len * top_k and logits.len >= out.len * top_k and hidden.len >= out.len * RANK);
     var prev = anchor;
     for (out, 0..) |*token, t| {
@@ -72,10 +72,9 @@ pub fn pick(
             best = @intCast(id);
             best_score = score;
         }
-        token.* = best orelse return t;
+        token.* = best orelse return error.NonFiniteScore;
         prev = token.*;
     }
-    return out.len;
 }
 
 const testing = std.testing;
@@ -156,7 +155,7 @@ test "selector chain (#447): the chain is the tree of the Metal formula with one
         try testing.expect(tree.isLinearChain());
 
         var chain: [n]u32 = undefined;
-        try testing.expectEqual(@as(usize, n), try pick(.{ .predecessor = pred, .successor = succ }, anchor, &cands, &logits, &hidden, k, &chain));
+        try pick(.{ .predecessor = pred, .successor = succ }, anchor, &cands, &logits, &hidden, k, &chain);
         try testing.expectEqualSlices(u32, tree.tokens[1..tree.len], &chain);
         for (chain, 0..) |token, t| {
             if (token != @as(u32, @intCast(cands[t * k]))) differs_from_argmax += 1;
@@ -166,16 +165,22 @@ test "selector chain (#447): the chain is the tree of the Metal formula with one
     try testing.expect(differs_from_argmax > 50);
 }
 
-test "selector chain: empty candidates are skipped, and a token outside the codebook is refused" {
+test "selector chain: empty candidates are skipped, and a token outside the codebook or a broken selector is refused" {
     const book: [2 * RANK]u16 = @splat(0);
     const books: Codebooks = .{ .predecessor = &book, .successor = &book };
     const hidden: [2 * RANK]f32 = @splat(0);
     const none = -std.math.inf(f32);
     var out: [2]u32 = undefined;
 
-    try testing.expectEqual(@as(usize, 2), try pick(books, 0, &.{ 1, 0, 0, -1 }, &.{ 2, 2, 1, none }, &hidden, 2, &out));
+    try pick(books, 0, &.{ 1, 0, 0, -1 }, &.{ 2, 2, 1, none }, &hidden, 2, &out);
     try testing.expectEqualSlices(u32, &.{ 1, 0 }, &out);
-    try testing.expectEqual(@as(usize, 1), try pick(books, 0, &.{ 1, 0, -1, -1 }, &.{ 2, 1, none, none }, &hidden, 2, &out));
+    try testing.expectError(error.NonFiniteScore, pick(books, 0, &.{ 1, 0, -1, -1 }, &.{ 2, 1, none, none }, &hidden, 2, &out));
+    // The logits are fine, but the projection of the first or the second position is not.
+    for (0..2) |t| {
+        var broken = hidden;
+        broken[t * RANK + 3] = std.math.nan(f32);
+        try testing.expectError(error.NonFiniteScore, pick(books, 0, &.{ 1, 0, 0, 1 }, &.{ 2, 1, 2, 1 }, &broken, 2, &out));
+    }
     try testing.expectError(error.InvalidToken, pick(books, 2, &.{ 1, 0, 0, 1 }, &.{ 2, 1, 2, 1 }, &hidden, 2, &out));
     try testing.expectError(error.InvalidToken, pick(books, 0, &.{ 2, 0, 0, 1 }, &.{ 2, 1, 2, 1 }, &hidden, 2, &out));
 }

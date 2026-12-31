@@ -1556,6 +1556,10 @@ pub fn computeLoadSizingForArch(
     return .{ .resolved_chunk = resolved_chunk, .conc = conc, .plan = plan, .memory = memory };
 }
 
+fn nowNs() u64 {
+    return @intCast(std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds);
+}
+
 pub const RdnaExecutor = struct {
     allocator: Allocator,
     cfg: config.Config,
@@ -1583,6 +1587,8 @@ pub const RdnaExecutor = struct {
     slots: []SlotState,
     suppress_mask: ?[]const bool = null,
     last_draft_suppressed_rows: u32 = 0,
+    /// The time of the last draft on the CPU, after the GPU was done: copying from the GPU, and choosing the tokens.
+    last_draft_pick: struct { copy_ns: u64 = 0, score_ns: u64 = 0 } = .{},
     last_verify_suppressed_rows: u32 = 0,
     dflash2: ?rdna_dflash2.RdnaDFlash2State = null,
     last_receipt: ?StepReceipt = null,
@@ -2641,20 +2647,21 @@ pub const RdnaExecutor = struct {
         );
         _ = try cb.commitAndWait();
 
-        const n_draft = try self.pickDrafts(df, last_token, out_draft_tokens[0..cap]);
+        try self.pickDrafts(df, last_token, out_draft_tokens[0..cap]);
         self.last_receipt = .{
             .cmd_bufs = 1,
             .host_sync_drains = 0,
             .rt_jit = 0,
             .dispatches = dispatches,
-            .tokens_processed = n_draft,
+            .tokens_processed = cap,
         };
-        return n_draft;
+        return cap;
     }
 
     /// Picks the drafts from what `encodeDraftBlockWith` left on the GPU: the best tokens of each row that may be sent, and of those
-    /// the one that also follows the token before it best (#447). It can be fewer than `out` has room for.
-    fn pickDrafts(self: *RdnaExecutor, df: *const rdna_dflash2.RdnaDFlash2State, anchor: u32, out: []u32) RdnaExecutorError!u32 {
+    /// the one that also follows the token before it best (#447).
+    fn pickDrafts(self: *RdnaExecutor, df: *const rdna_dflash2.RdnaDFlash2State, anchor: u32, out: []u32) RdnaExecutorError!void {
+        const start = nowNs();
         const rows = rdna_dflash2.DF_DRAFT_TOKENS;
         const max_top_k = drafter_dflash2.MAX_SELECTOR_TOP_K;
         const vocab = self.cfg.vocab_size;
@@ -2664,6 +2671,7 @@ pub const RdnaExecutor = struct {
         try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(best[0..out.len]), @intCast(self.mem_plan.scratch_samp_topk_off));
         var hidden: [rows * rdna_dflash2.DF_SELECTOR_RANK]f32 = undefined;
         try df.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(hidden[0 .. out.len * rdna_dflash2.DF_SELECTOR_RANK]), @intCast(df.scratch_plan.selector_hidden_off));
+        const copied = nowNs();
 
         var ids: [rows * max_top_k]i32 = undefined;
         var logits: [rows * max_top_k]f32 = undefined;
@@ -2692,8 +2700,11 @@ pub const RdnaExecutor = struct {
             }
             if (filled == 0) return error.NonFiniteLogits;
         }
-        const n_draft = selector_chain.pick(df.codebooks(), anchor, &ids, &logits, &hidden, top_k, out) catch return error.InvalidTokenCount;
-        return @intCast(n_draft);
+        selector_chain.pick(df.codebooks(), anchor, &ids, &logits, &hidden, top_k, out) catch |err| return switch (err) {
+            error.InvalidToken => error.InvalidTokenCount,
+            error.NonFiniteScore => error.NonFiniteLogits,
+        };
+        self.last_draft_pick = .{ .copy_ns = copied -| start, .score_ns = nowNs() -| copied };
     }
 
     /// Copies the logits of one LM head row to the host. The next call overwrites them.
@@ -3199,7 +3210,7 @@ pub fn selectTopKFromSamp512(
     return filled;
 }
 
-fn selectTopKFromFullLogits(
+pub fn selectTopKFromFullLogits(
     logits: []const f32,
     k_req: usize,
     suppress_mask: ?[]const bool,

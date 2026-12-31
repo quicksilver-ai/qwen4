@@ -19,6 +19,7 @@
 const std = @import("std");
 const qwen4 = @import("qwen4");
 const host_memory = @import("host_memory.zig");
+const aux = @import("quickgroup_fusion").rdna_qwen4_aux_ref;
 
 const engine_mod = qwen4.engine;
 const pack_config = qwen4.pack_config;
@@ -285,6 +286,116 @@ fn greedyArgmax(row: []const f32) u32 {
     return best_i;
 }
 
+/// The selector tensors of the draft model, read from its files and not through the engine (#447).
+const SelectorTensors = struct {
+    const RANK = qwen4.selector_chain.RANK;
+    const HIDDEN = qwen4.rdna_dflash2.DF_HIDDEN;
+    const ROWS = qwen4.rdna_dflash2.DF_DRAFT_TOKENS;
+
+    projection: []u16,
+    predecessor: []u16,
+    successor: []u16,
+
+    fn read(alloc: std.mem.Allocator, draft_dir: []const u8, vocab: usize) !SelectorTensors {
+        const df2 = qwen4.drafter_dflash2;
+        var index = try df2.indexDrafterPack(alloc, try df2.openDrafterPack(alloc, draft_dir, null), null);
+        defer index.deinit();
+        const projection = try readBf16(alloc, &index, "candidate_selector.hidden_projection", RANK * HIDDEN);
+        errdefer alloc.free(projection);
+        const predecessor = try readBf16(alloc, &index, "candidate_selector.predecessor_codebook", vocab * RANK);
+        errdefer alloc.free(predecessor);
+        return .{ .projection = projection, .predecessor = predecessor, .successor = try readBf16(alloc, &index, "candidate_selector.successor_codebook", vocab * RANK) };
+    }
+
+    fn readBf16(alloc: std.mem.Allocator, index: *const qwen4.checkpoint_loader.CheckpointIndex, name: []const u8, len: usize) ![]u16 {
+        var buf: [128]u8 = undefined;
+        const loc = index.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{name})) orelse index.get(name) orelse return error.MissingSelectorTensor;
+        const values = try alloc.alloc(u16, len);
+        errdefer alloc.free(values);
+        try index.readShard(loc.shard_index, loc.file_offset, std.mem.sliceAsBytes(values));
+        return values;
+    }
+
+    fn deinit(self: *const SelectorTensors, alloc: std.mem.Allocator) void {
+        alloc.free(self.projection);
+        alloc.free(self.predecessor);
+        alloc.free(self.successor);
+    }
+
+    /// The largest error of `got` against the projection of `x` on the CPU, as a part of the sum of the absolute products.
+    fn projectionError(self: *const SelectorTensors, x: []const f32, got: []const f32, rows: usize) !f32 {
+        var want: [ROWS * RANK]f32 = undefined;
+        try aux.gemvBf16Ref(&want, self.projection, x, .{ .B = @intCast(rows), .M = RANK, .K = HIDDEN, .y_stride_elems = RANK, .x_stride_elems = HIDDEN });
+        var worst: f32 = 0;
+        for (0..rows) |r| for (0..RANK) |m| {
+            var size: f32 = 0;
+            for (self.projection[m * HIDDEN ..][0..HIDDEN], x[r * HIDDEN ..][0..HIDDEN]) |w, v| {
+                size += @abs(@as(f32, @bitCast(@as(u32, w) << 16)) * v);
+            }
+            const diff = @abs(got[r * RANK + m] - want[r * RANK + m]);
+            if (!std.math.isFinite(diff)) return error.NonFiniteProjection;
+            worst = @max(worst, diff / @max(size, 1e-30));
+        };
+        return worst;
+    }
+
+    /// Checks the last `draftStep`: the projection that the GPU made, and the drafts against the same choice made from the full logits.
+    /// The result is how many drafts are not the best token of their row. Call it before any other step overwrites the logits.
+    fn expectLastDraft(self: *const SelectorTensors, alloc: std.mem.Allocator, exec: *rdna_exec.RdnaExecutor, anchor: u32, drafts: []const u32) !u32 {
+        const df = &exec.dflash2.?;
+        const vocab: usize = @intCast(exec.cfg.vocab_size);
+        try std.testing.expectEqualSlices(u16, self.predecessor, df.codebooks().predecessor);
+        try std.testing.expectEqualSlices(u16, self.successor, df.codebooks().successor);
+
+        const x = try alloc.alloc(f32, ROWS * HIDDEN);
+        defer alloc.free(x);
+        try df.scratch_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(x), @intCast(df.scratch_plan.x_f32_off));
+        var hidden: [ROWS * RANK]f32 = undefined;
+        try df.scratch_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(&hidden), @intCast(df.scratch_plan.selector_hidden_off));
+
+        const TOLERANCE = 1e-5;
+        const err = try self.projectionError(x, &hidden, ROWS);
+        // A planted mistake: the input of each row is taken from the row after it. The check must see that.
+        const planted = try self.projectionError(x[HIDDEN..], &hidden, ROWS - 1);
+        std.debug.print("[447-B1] projection: error={e:.3} with the wrong row={e:.3} (limit {e:.0})\n", .{ err, planted, @as(f32, TOLERANCE) });
+        try std.testing.expect(err <= TOLERANCE);
+        try std.testing.expect(planted > 10 * TOLERANCE);
+
+        try self.expectChoice(alloc, exec, anchor, x, drafts);
+        const row = try alloc.alloc(f32, vocab);
+        defer alloc.free(row);
+        var changed: u32 = 0;
+        for (drafts, 0..) |draft, r| {
+            try readLogits(exec, r, row);
+            if (draft != try rdna_exec.selectGreedyTokenFromLogits(row, exec.suppress_mask)) changed += 1;
+        }
+        return changed;
+    }
+
+    fn expectChoice(self: *const SelectorTensors, alloc: std.mem.Allocator, exec: *rdna_exec.RdnaExecutor, anchor: u32, x: []const f32, drafts: []const u32) !void {
+        var hidden: [ROWS * RANK]f32 = undefined;
+        try aux.gemvBf16Ref(&hidden, self.projection, x, .{ .B = ROWS, .M = RANK, .K = HIDDEN, .y_stride_elems = RANK, .x_stride_elems = HIDDEN });
+        const top_k: usize = exec.dflash2.?.config.selector_top_k;
+        const ids = try alloc.alloc(i32, drafts.len * top_k);
+        defer alloc.free(ids);
+        const logits = try alloc.alloc(f32, drafts.len * top_k);
+        defer alloc.free(logits);
+        const row = try alloc.alloc(f32, @intCast(exec.cfg.vocab_size));
+        defer alloc.free(row);
+        for (0..drafts.len) |r| {
+            try readLogits(exec, r, row);
+            _ = try rdna_exec.selectTopKFromFullLogits(row, top_k, exec.suppress_mask, logits[r * top_k ..][0..top_k], ids[r * top_k ..][0..top_k]);
+        }
+        var want: [ROWS]u32 = undefined;
+        try qwen4.selector_chain.pick(.{ .predecessor = self.predecessor, .successor = self.successor }, anchor, ids, logits, &hidden, top_k, want[0..drafts.len]);
+        try std.testing.expectEqualSlices(u32, want[0..drafts.len], drafts);
+    }
+
+    fn readLogits(exec: *rdna_exec.RdnaExecutor, r: usize, row: []f32) !void {
+        try exec.scratch_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(row), @intCast(exec.mem_plan.scratch_lmhead_off + r * row.len * @sizeOf(f32)));
+    }
+};
+
 test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step plain vs verify" {
     const model_dir_z = std.c.getenv("QWEN4_RDNA_MODEL_DIR") orelse return error.SkipZigTest;
     const draft_dir_z = std.c.getenv("QWEN4_RDNA_DRAFT_DIR") orelse return error.SkipZigTest;
@@ -421,6 +532,12 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
     defer alloc.free(plain_toks);
     const plain_logits = try alloc.alloc(f32, n_steps * vocab);
     defer alloc.free(plain_logits);
+    const selector = try SelectorTensors.read(alloc, draft_dir, vocab);
+    defer selector.deinit(alloc);
+    var changed_by_selector: u32 = 0;
+    var copy_ns: u64 = 0;
+    var score_ns: u64 = 0;
+    var draft_rounds: u64 = 0;
 
     for ([_]usize{ 2560, 5120 }) |regime_p| {
         const regime_prompt = try alloc.alloc(u32, regime_p);
@@ -452,6 +569,10 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
         while (step_idx < n_steps and !diverged) : (round_idx += 1) {
             var draft_buf: [7]u32 = undefined;
             const n_draft = try exec.draftStep(0, cur_root, 7, &draft_buf);
+            copy_ns += exec.last_draft_pick.copy_ns;
+            score_ns += exec.last_draft_pick.score_ns;
+            draft_rounds += 1;
+            changed_by_selector += try selector.expectLastDraft(alloc, &exec, cur_root, draft_buf[0..n_draft]);
             try exec.verifyLinearChain(0, cur_root, draft_buf[0..n_draft]);
 
             var accepted: u32 = 0;
@@ -498,6 +619,11 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
             std.debug.print("  ALL {d} steps matched plain greedy on P={d}!\n", .{ n_steps, regime_p });
         }
     }
+    std.debug.print("[447-B1] the selector changed {d} drafts in {d} rounds\n", .{ changed_by_selector, draft_rounds });
+    std.debug.print("[447-B2] per round, after the GPU: copy {d:.1} us, choose {d:.1} us\n", .{
+        @as(f64, @floatFromInt(copy_ns)) / @as(f64, @floatFromInt(draft_rounds)) / 1e3,
+        @as(f64, @floatFromInt(score_ns)) / @as(f64, @floatFromInt(draft_rounds)) / 1e3,
+    });
 }
 
 test "gpu rdna suppress mask (#243): plain decodeStepTopK vs DFlash-2 greedy draft/verify parity" {
@@ -624,6 +750,14 @@ test "gpu rdna suppress mask (#243): plain decodeStepTopK vs DFlash-2 greedy dra
     var spec_step: usize = 0;
     var draft_hits_ge1: u32 = 0;
     var verify_hits_ge1: u32 = 0;
+    {
+        // The choice with suppressed tokens. A draft changes no state, so round 0 below makes the same one again.
+        const selector = try SelectorTensors.read(alloc, draft_dir, vocab);
+        defer selector.deinit(alloc);
+        var draft_buf: [7]u32 = undefined;
+        const n_draft = try exec.draftStep(0, cur_root, 7, &draft_buf);
+        _ = try selector.expectLastDraft(alloc, &exec, cur_root, draft_buf[0..n_draft]);
+    }
     while (spec_step < n_steps) {
         var draft_buf: [7]u32 = undefined;
         var verify_buf: [8]u32 = undefined;
