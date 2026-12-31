@@ -1758,6 +1758,7 @@ pub const CudaExecutor = struct {
     unusable: bool = false,
     kernels: Kernels,
     pack: basalt_pack.Pack,
+    validated_pack: basalt_pack.ValidatedQwen4Pack,
 
     // Weight VRAM buffers
     dense_buf: qs.Buffer,
@@ -1845,7 +1846,7 @@ pub const CudaExecutor = struct {
             return err;
         };
         errdefer pack.deinit();
-        pack.validateQwen4Pack(&why) catch |err| {
+        const validated_pack = pack.validateQwen4Pack(&why) catch |err| {
             std.debug.print("basalt_pack.validateQwen4Pack failed: {s}\n", .{why.message()});
             return err;
         };
@@ -1889,13 +1890,13 @@ pub const CudaExecutor = struct {
         const staging = stage_buf_a.sliceAs(u8, stage_bytes).?;
         const staging_b = stage_buf_b.sliceAs(u8, stage_bytes).?;
 
-        const sec_dense = pack.sections.get("dense") orelse return error.InvalidPack;
-        const sec_i8 = pack.sections.get("dense_i8") orelse return error.InvalidPack;
-        const sec_hc = pack.sections.get("hc_fp8") orelse return error.InvalidPack;
-        const sec_head = pack.sections.get("head_i8") orelse return error.InvalidPack;
-        const sec_exp = pack.sections.get("experts") orelse return error.InvalidPack;
-        const t_emb = pack.tensors.get("token_embd.weight") orelse return error.InvalidPack;
-        const t_ple = pack.tensors.get("per_layer_token_embd.weight") orelse return error.InvalidPack;
+        const sec_dense = validated_pack.sec_dense;
+        const sec_i8 = validated_pack.sec_dense_i8;
+        const sec_hc = validated_pack.sec_hc_fp8;
+        const sec_head = validated_pack.sec_head_i8;
+        const sec_exp = validated_pack.sec_experts;
+        const t_emb = validated_pack.token_embd;
+        const t_ple = validated_pack.ple_table;
 
         // Start mmap(MAP_POPULATE) of the 10.73 GiB PLE table on a background thread while the
         // main thread uploads dense/i8/experts to VRAM (hides ~2.5s of cold-start latency).
@@ -1980,7 +1981,7 @@ pub const CudaExecutor = struct {
 
         // Expert residency tables (100% VRAM resident, identity slots 0..10239).
         const total_slots = N_LAYERS * N_EXPERT;
-        const blob_bytes: u64 = pack.experts[0].blob_bytes;
+        const blob_bytes: u64 = validated_pack.expert_blob_bytes;
         var d_res_buf = try qs.Buffer.allocDomainWithHoldContext(dev, total_slots * @sizeOf(i32), .device_local, hc);
         errdefer d_res_buf.deinit();
         var slot_off_buf = try qs.Buffer.allocDomainWithHoldContext(dev, total_slots * @sizeOf(u64), .device_local, hc);
@@ -2169,40 +2170,25 @@ pub const CudaExecutor = struct {
             try d_ple_slots_buf.copyFromHost(stream, 0, std.mem.sliceAsBytes(host_pslots));
         }
 
-        // Resolve all weight VRAM addresses cleanly from pack tables.
+        // Resolve all weight VRAM addresses directly from `validated_pack` (single owner; zero raw table lookups).
         const dense_base = try cuda.bufferDeviceAddress(dense_buf);
         const i8_base = try cuda.bufferDeviceAddress(dense_i8_buf);
         const hc_base = try cuda.bufferDeviceAddress(hc_fp8_buf);
         const head_base = try cuda.bufferDeviceAddress(head_i8_buf);
 
-        const addrDense = struct {
-            fn f(pk: *const basalt_pack.Pack, sec_off: u64, base: u64, name: []const u8) !u64 {
-                const t = pk.tensors.get(name) orelse return error.InvalidPack;
-                return base + (t.data.offset - sec_off);
-            }
-        }.f;
-        const addrHc = struct {
-            fn f(pk: *const basalt_pack.Pack, sec_off: u64, base: u64, name: []const u8) !struct { c: u64, s: u64 } {
-                const t = pk.tensors.get(name) orelse return error.InvalidPack;
-                const sc = t.scales orelse return error.InvalidPack;
-                return .{ .c = base + (t.data.offset - sec_off), .s = base + (sc.offset - sec_off) };
-            }
-        }.f;
-        const addrI8 = struct {
-            fn f(pk: *const basalt_pack.Pack, sec_off: u64, base: u64, name: []const u8) !struct { w: u64, s: u64 } {
-                const t = pk.int8.get(name) orelse return error.InvalidPack;
-                const sc = t.scales orelse return error.InvalidPack;
-                return .{ .w = base + (t.data.offset - sec_off), .s = base + (sc.offset - sec_off) };
+        const relAddr = struct {
+            fn f(base: u64, sec_off: u64, r: basalt_pack.Range) u64 {
+                return base + (r.offset - sec_off);
             }
         }.f;
 
         var layers: [N_LAYERS]LayerAddrs = undefined;
         var gdn_i: usize = 0;
         var qsa_i: usize = 0;
-        var nbuf: [128]u8 = undefined;
         for (0..N_LAYERS) |l| {
+            const vl = validated_pack.layers[l];
             var la: LayerAddrs = .{};
-            la.is_qsa = (l % 4 == 3);
+            la.is_qsa = vl.is_qsa;
             if (la.is_qsa) {
                 la.qsa_idx = qsa_i;
                 qsa_i += 1;
@@ -2210,110 +2196,91 @@ pub const CudaExecutor = struct {
                 la.gdn_idx = gdn_i;
                 gdn_i += 1;
             }
-            const nm = struct {
-                fn f(b: *[128]u8, layer: usize, suffix: []const u8) []const u8 {
-                    return std.fmt.bufPrint(b, "blk.{d}.{s}", .{ layer, suffix }) catch unreachable;
-                }
-            }.f;
 
-            la.hc_attn_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "hc_attn_norm.weight"));
-            const ad = try addrHc(&pack, sec_hc.offset, hc_base, nm(&nbuf, l, "hc_attn_down.weight"));
-            la.hc_attn_down_codes = ad.c;
-            la.hc_attn_down_scales = ad.s;
-            const au = try addrHc(&pack, sec_hc.offset, hc_base, nm(&nbuf, l, "hc_attn_up.weight"));
-            la.hc_attn_up_codes = au.c;
-            la.hc_attn_up_scales = au.s;
-            la.hc_attn_inject = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "hc_attn_inject.weight"));
+            la.hc_attn_norm = relAddr(dense_base, sec_dense.offset, vl.hc_attn.norm);
+            la.hc_attn_down_codes = relAddr(hc_base, sec_hc.offset, vl.hc_attn.down.data);
+            la.hc_attn_down_scales = relAddr(hc_base, sec_hc.offset, vl.hc_attn.down.scales);
+            la.hc_attn_up_codes = relAddr(hc_base, sec_hc.offset, vl.hc_attn.up.data);
+            la.hc_attn_up_scales = relAddr(hc_base, sec_hc.offset, vl.hc_attn.up.scales);
+            la.hc_attn_inject = relAddr(dense_base, sec_dense.offset, vl.hc_attn.inject);
 
-            la.hc_ffn_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "hc_ffn_norm.weight"));
-            const fd_hc = try addrHc(&pack, sec_hc.offset, hc_base, nm(&nbuf, l, "hc_ffn_down.weight"));
-            la.hc_ffn_down_codes = fd_hc.c;
-            la.hc_ffn_down_scales = fd_hc.s;
-            const fu_hc = try addrHc(&pack, sec_hc.offset, hc_base, nm(&nbuf, l, "hc_ffn_up.weight"));
-            la.hc_ffn_up_codes = fu_hc.c;
-            la.hc_ffn_up_scales = fu_hc.s;
-            la.hc_ffn_inject = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "hc_ffn_inject.weight"));
+            la.hc_ffn_norm = relAddr(dense_base, sec_dense.offset, vl.hc_ffn.norm);
+            la.hc_ffn_down_codes = relAddr(hc_base, sec_hc.offset, vl.hc_ffn.down.data);
+            la.hc_ffn_down_scales = relAddr(hc_base, sec_hc.offset, vl.hc_ffn.down.scales);
+            la.hc_ffn_up_codes = relAddr(hc_base, sec_hc.offset, vl.hc_ffn.up.data);
+            la.hc_ffn_up_scales = relAddr(hc_base, sec_hc.offset, vl.hc_ffn.up.scales);
+            la.hc_ffn_inject = relAddr(dense_base, sec_dense.offset, vl.hc_ffn.inject);
 
-            if (la.is_qsa) {
-                const aq = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_q.weight"));
-                la.attn_q = aq.w;
-                la.attn_q_s = aq.s;
-                const ak = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_k.weight"));
-                la.attn_k = ak.w;
-                la.attn_k_s = ak.s;
-                const av = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_v.weight"));
-                la.attn_v = av.w;
-                la.attn_v_s = av.s;
-                const ao = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_output.weight"));
-                la.attn_output = ao.w;
-                la.attn_output_s = ao.s;
-                la.attn_q_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "attn_q_norm.weight"));
-                la.attn_k_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "attn_k_norm.weight"));
-                la.idx_q_proj = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "indexer.q_proj.weight"));
-                la.idx_k_proj = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "indexer.k_proj.weight"));
-                if (addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "indexer.q_proj.weight"))) |iq| {
-                    la.idx_q_i8_w = iq.w;
-                    la.idx_q_i8_s = iq.s;
-                } else |_| {}
-                if (addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "indexer.k_proj.weight"))) |ik| {
-                    la.idx_k_i8_w = ik.w;
-                    la.idx_k_i8_s = ik.s;
-                } else |_| {}
-                la.idx_q_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "indexer.q_norm.weight"));
-                la.idx_k_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "indexer.k_norm.weight"));
-            } else {
-                const aqkv = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_qkv.weight"));
-                la.attn_qkv = aqkv.w;
-                la.attn_qkv_s = aqkv.s;
-                const ag = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "attn_gate.weight"));
-                la.attn_gate = ag.w;
-                la.attn_gate_s = ag.s;
-                const so = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "ssm_out.weight"));
-                la.ssm_out = so.w;
-                la.ssm_out_s = so.s;
-                la.ssm_conv1d = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_conv1d.weight"));
-                la.ssm_alpha = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_alpha.weight"));
-                la.ssm_beta = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_beta.weight"));
-                la.ssm_dt_bias = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_dt.bias"));
-                la.ssm_a = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_a"));
-                la.ssm_norm = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ssm_norm.weight"));
+            switch (vl.attn) {
+                .qsa => |q| {
+                    la.attn_q = relAddr(i8_base, sec_i8.offset, q.attn_q.data);
+                    la.attn_q_s = relAddr(i8_base, sec_i8.offset, q.attn_q.scales);
+                    la.attn_k = relAddr(i8_base, sec_i8.offset, q.attn_k.data);
+                    la.attn_k_s = relAddr(i8_base, sec_i8.offset, q.attn_k.scales);
+                    la.attn_v = relAddr(i8_base, sec_i8.offset, q.attn_v.data);
+                    la.attn_v_s = relAddr(i8_base, sec_i8.offset, q.attn_v.scales);
+                    la.attn_output = relAddr(i8_base, sec_i8.offset, q.attn_output.data);
+                    la.attn_output_s = relAddr(i8_base, sec_i8.offset, q.attn_output.scales);
+                    la.attn_q_norm = relAddr(dense_base, sec_dense.offset, q.attn_q_norm);
+                    la.attn_k_norm = relAddr(dense_base, sec_dense.offset, q.attn_k_norm);
+                    la.idx_q_proj = relAddr(dense_base, sec_dense.offset, q.idx_q_proj);
+                    la.idx_k_proj = relAddr(dense_base, sec_dense.offset, q.idx_k_proj);
+                    if (q.idx_q_i8) |iq| {
+                        la.idx_q_i8_w = relAddr(i8_base, sec_i8.offset, iq.data);
+                        la.idx_q_i8_s = relAddr(i8_base, sec_i8.offset, iq.scales);
+                    }
+                    if (q.idx_k_i8) |ik| {
+                        la.idx_k_i8_w = relAddr(i8_base, sec_i8.offset, ik.data);
+                        la.idx_k_i8_s = relAddr(i8_base, sec_i8.offset, ik.scales);
+                    }
+                    la.idx_q_norm = relAddr(dense_base, sec_dense.offset, q.idx_q_norm);
+                    la.idx_k_norm = relAddr(dense_base, sec_dense.offset, q.idx_k_norm);
+                },
+                .gdn => |g| {
+                    la.attn_qkv = relAddr(i8_base, sec_i8.offset, g.attn_qkv.data);
+                    la.attn_qkv_s = relAddr(i8_base, sec_i8.offset, g.attn_qkv.scales);
+                    la.attn_gate = relAddr(i8_base, sec_i8.offset, g.attn_gate.data);
+                    la.attn_gate_s = relAddr(i8_base, sec_i8.offset, g.attn_gate.scales);
+                    la.ssm_out = relAddr(i8_base, sec_i8.offset, g.ssm_out.data);
+                    la.ssm_out_s = relAddr(i8_base, sec_i8.offset, g.ssm_out.scales);
+                    la.ssm_conv1d = relAddr(dense_base, sec_dense.offset, g.ssm_conv1d);
+                    la.ssm_alpha = relAddr(dense_base, sec_dense.offset, g.ssm_alpha);
+                    la.ssm_beta = relAddr(dense_base, sec_dense.offset, g.ssm_beta);
+                    la.ssm_dt_bias = relAddr(dense_base, sec_dense.offset, g.ssm_dt_bias);
+                    la.ssm_a = relAddr(dense_base, sec_dense.offset, g.ssm_a);
+                    la.ssm_norm = relAddr(dense_base, sec_dense.offset, g.ssm_norm);
+                },
             }
 
-            la.router = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ffn_gate_inp.weight"));
-            la.shexp_gate_inp = try addrDense(&pack, sec_dense.offset, dense_base, nm(&nbuf, l, "ffn_gate_inp_shexp.weight"));
-            const sg = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "ffn_gate_shexp.weight"));
-            la.shexp_gate_w = sg.w;
-            la.shexp_gate_s = sg.s;
-            const su = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "ffn_up_shexp.weight"));
-            la.shexp_up_w = su.w;
-            la.shexp_up_s = su.s;
-            const sd = try addrI8(&pack, sec_i8.offset, i8_base, nm(&nbuf, l, "ffn_down_shexp.weight"));
-            la.shexp_down_w = sd.w;
-            la.shexp_down_s = sd.s;
+            la.router = relAddr(dense_base, sec_dense.offset, vl.router);
+            la.shexp_gate_inp = relAddr(dense_base, sec_dense.offset, vl.shexp_gate_inp);
+            la.shexp_gate_w = relAddr(i8_base, sec_i8.offset, vl.shexp_gate.data);
+            la.shexp_gate_s = relAddr(i8_base, sec_i8.offset, vl.shexp_gate.scales);
+            la.shexp_up_w = relAddr(i8_base, sec_i8.offset, vl.shexp_up.data);
+            la.shexp_up_s = relAddr(i8_base, sec_i8.offset, vl.shexp_up.scales);
+            la.shexp_down_w = relAddr(i8_base, sec_i8.offset, vl.shexp_down.data);
+            la.shexp_down_s = relAddr(i8_base, sec_i8.offset, vl.shexp_down.scales);
 
             layers[l] = la;
         }
 
         const ple_addrs: PleAddrs = .{
-            .key_bf16 = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_key.weight"),
-            .value_bf16 = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_value.weight"),
-            .norm_key = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_norm_key.weight"),
-            .norm_query = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_norm_query.weight"),
-            .norm_conv = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_norm_conv.weight"),
-            .conv1d_f16 = try addrDense(&pack, sec_dense.offset, dense_base, "blk.1.ple_conv1d.weight"),
+            .key_bf16 = relAddr(dense_base, sec_dense.offset, validated_pack.ple_key),
+            .value_bf16 = relAddr(dense_base, sec_dense.offset, validated_pack.ple_value),
+            .norm_key = relAddr(dense_base, sec_dense.offset, validated_pack.ple_norm_key),
+            .norm_query = relAddr(dense_base, sec_dense.offset, validated_pack.ple_norm_query),
+            .norm_conv = relAddr(dense_base, sec_dense.offset, validated_pack.ple_norm_conv),
+            .conv1d_f16 = relAddr(dense_base, sec_dense.offset, validated_pack.ple_conv1d),
         };
 
-        const out_hd = try addrHc(&pack, sec_hc.offset, hc_base, "output_hc_down.weight");
-        const out_hu = try addrHc(&pack, sec_hc.offset, hc_base, "output_hc_up.weight");
-        const head_t = pack.int8.get("output.weight") orelse return error.InvalidPack;
         const head_addrs: HeadAddrs = .{
-            .hc_norm = try addrDense(&pack, sec_dense.offset, dense_base, "output_hc_norm.weight"),
-            .hc_down_codes = out_hd.c,
-            .hc_down_scales = out_hd.s,
-            .hc_up_codes = out_hu.c,
-            .hc_up_scales = out_hu.s,
-            .head_codes = head_base,
-            .head_scales = head_base + (head_t.scales.?.offset - sec_head.offset),
+            .hc_norm = relAddr(dense_base, sec_dense.offset, validated_pack.output_hc.norm),
+            .hc_down_codes = relAddr(hc_base, sec_hc.offset, validated_pack.output_hc.down.data),
+            .hc_down_scales = relAddr(hc_base, sec_hc.offset, validated_pack.output_hc.down.scales),
+            .hc_up_codes = relAddr(hc_base, sec_hc.offset, validated_pack.output_hc.up.data),
+            .hc_up_scales = relAddr(hc_base, sec_hc.offset, validated_pack.output_hc.up.scales),
+            .head_codes = relAddr(head_base, sec_head.offset, validated_pack.output_head.data),
+            .head_scales = relAddr(head_base, sec_head.offset, validated_pack.output_head.scales),
         };
 
         const cubin_dir_owned = try gpa.dupe(u8, cubin_dir);
@@ -2329,6 +2296,7 @@ pub const CudaExecutor = struct {
             .step_done_ev = step_done_ev,
             .kernels = kernels,
             .pack = pack,
+            .validated_pack = validated_pack,
             .dense_buf = dense_buf,
             .dense_i8_buf = dense_i8_buf,
             .hc_fp8_buf = hc_fp8_buf,

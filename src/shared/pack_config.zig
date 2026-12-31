@@ -433,7 +433,7 @@ fn loadFromBasaltPack(
     };
     defer bp.deinit();
 
-    bp.validateQwen4Pack(&why) catch |err| {
+    _ = bp.validateQwen4Pack(&why) catch |err| {
         diag.setRefusalFmt("invalid .basalt pack '{s}': {s}", .{ basalt_name, why.message() });
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,

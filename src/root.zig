@@ -27,6 +27,7 @@ pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
 pub const load_policy = @import("shared/load_policy.zig");
 pub const pack_fs = @import("shared/pack_fs.zig");
+pub const owned = @import("shared/owned.zig");
 pub const pack_config = @import("shared/pack_config.zig");
 pub const gpu_device = @import("shared/gpu_device.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
@@ -94,6 +95,7 @@ test {
     _ = qwen4_math_ref;
     _ = gguf_weights;
     _ = basalt_pack;
+    _ = owned;
     _ = basalt_cubin;
     _ = cuda_executor;
     _ = qwen4_cuda;

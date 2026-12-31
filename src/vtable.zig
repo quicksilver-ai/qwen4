@@ -33,6 +33,7 @@ const gguf_weights = @import("shared/gguf_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
+const owned = @import("shared/owned.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const turn_state = @import("turn_state.zig");
@@ -330,13 +331,11 @@ const CudaGpu = if (has_cuda_runtime) struct {
         // opening the `.basalt` header; `CudaGpu.init` binds MTP only when both config and pack have it.
         const has_mtp = cfg.num_nextn_predict_layers > 0 and exec.pack.mtp != null;
         var mtp: ?cuda_mtp.MtpDrafter = null;
-        errdefer if (mtp) |*m| m.deinit();
+        errdefer owned.deinitOpt(cuda_mtp.MtpDrafter, &mtp);
         if (has_mtp) {
             if (conc > 1) try exec.warmVerifyBatchBuckets(conc);
-            var m = try cuda_mtp.MtpDrafter.initWithWindow(exec, drafter_window);
-            errdefer m.deinit();
-            try m.warm();
-            mtp = m;
+            mtp = try cuda_mtp.MtpDrafter.initWithWindow(exec, drafter_window);
+            try mtp.?.warm();
         }
         const actual_sections = try exec.pack.sectionBytes();
         const actual_memory = try routes_mod.cuda.buildMemoryPlanExact(

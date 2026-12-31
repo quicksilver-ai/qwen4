@@ -12,6 +12,7 @@ const qs = @import("quicksilver");
 const qwen4_cuda = @import("qwen4_cuda");
 const cuda = qs.backend.cuda;
 const basalt_pack = @import("shared/basalt_pack.zig");
+const owned = @import("shared/owned.zig");
 const ce_mod = @import("cuda_executor.zig");
 const prefill_mod = @import("cuda_prefill.zig");
 const cuda_plan = @import("routes/cuda/plan.zig");
@@ -588,11 +589,8 @@ pub const MtpDrafter = struct {
     }
 
     pub fn initWithWindow(exec: *ce_mod.CudaExecutor, drafter_window_req: u32) !MtpDrafter {
-        const mtp = exec.pack.mtp orelse return error.UnsupportedPack;
+        const mtp = exec.validated_pack.mtp orelse return error.UnsupportedPack;
         const gpa = exec.gpa;
-
-        // Validate experts section matches 256 x Q2_0 blobs
-        if (mtp.experts.bytes < @as(u64, N_EXPERT) * Q2_BLOB_BYTES) return error.InvalidPack;
 
         var kernels = try MtpKernels.init(exec.dev, gpa, exec.cubin_dir_owned);
         errdefer kernels.deinit();
@@ -613,63 +611,48 @@ pub const MtpDrafter = struct {
         errdefer experts_buf.deinit();
         const experts_base = try cuda.bufferDeviceAddress(experts_buf);
 
-        // Resolve dense + HC FP8 tensor device addresses
-        const hc_fp8_sec = exec.pack.sections.get("hc_fp8") orelse return error.InvalidPack;
+        // Resolve dense + HC FP8 tensor device addresses directly from `ValidatedMtpPack`.
+        const hc_fp8_sec = exec.validated_pack.sec_hc_fp8;
         const hc_fp8_base = try cuda.bufferDeviceAddress(exec.hc_fp8_buf);
-        const getDense = struct {
-            fn f(tbl: *const basalt_pack.Table, base: u64, sec_off: u64, name: []const u8) !u64 {
-                const t = tbl.get(name) orelse return error.InvalidPack;
-                return base + (t.data.offset - sec_off);
+        const rel = struct {
+            fn f(base: u64, sec_off: u64, r: basalt_pack.Range) u64 {
+                return base + (r.offset - sec_off);
             }
         }.f;
-        const getFp8 = struct {
-            fn f(tbl: *const basalt_pack.Table, base: u64, sec_off: u64, name: []const u8) !struct { c: u64, s: u64 } {
-                const t = tbl.get(name) orelse return error.InvalidPack;
-                const sc = t.scales orelse return error.InvalidPack;
-                return .{ .c = base + (t.data.offset - sec_off), .s = base + (sc.offset - sec_off) };
-            }
-        }.f;
-
-        const attn_dn = try getFp8(&exec.pack.tensors, hc_fp8_base, hc_fp8_sec.offset, "mtp.attn_hyper_connection.input_mix_weight_down.weight");
-        const attn_up = try getFp8(&exec.pack.tensors, hc_fp8_base, hc_fp8_sec.offset, "mtp.attn_hyper_connection.input_mix_weight_up.weight");
-        const mlp_dn = try getFp8(&exec.pack.tensors, hc_fp8_base, hc_fp8_sec.offset, "mtp.mlp_hyper_connection.input_mix_weight_down.weight");
-        const mlp_up = try getFp8(&exec.pack.tensors, hc_fp8_base, hc_fp8_sec.offset, "mtp.mlp_hyper_connection.input_mix_weight_up.weight");
-        const mix_dn = try getFp8(&exec.pack.tensors, hc_fp8_base, hc_fp8_sec.offset, "mtp.hyper_connection_mixer.input_mix_weight_down.weight");
-        const mix_up = try getFp8(&exec.pack.tensors, hc_fp8_base, hc_fp8_sec.offset, "mtp.hyper_connection_mixer.input_mix_weight_up.weight");
 
         const addrs: MtpAddrs = .{
-            .fc_embedding = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "fc_embedding.weight"),
-            .fc_hidden = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "fc_hidden.weight"),
-            .pre_fc_norm_embedding = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "pre_fc_norm_embedding.weight"),
-            .pre_fc_norm_hidden = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "pre_fc_norm_hidden.weight"),
-            .attn_hc_norm = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "attn_hyper_connection.hc_norm.weight"),
-            .attn_hc_down_codes = attn_dn.c,
-            .attn_hc_down_scales = attn_dn.s,
-            .attn_hc_up_codes = attn_up.c,
-            .attn_hc_up_scales = attn_up.s,
-            .attn_hc_inject = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "attn_hyper_connection.block_inject_weight.weight"),
-            .mlp_hc_norm = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "mlp_hyper_connection.hc_norm.weight"),
-            .mlp_hc_down_codes = mlp_dn.c,
-            .mlp_hc_down_scales = mlp_dn.s,
-            .mlp_hc_up_codes = mlp_up.c,
-            .mlp_hc_up_scales = mlp_up.s,
-            .mlp_hc_inject = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "mlp_hyper_connection.block_inject_weight.weight"),
-            .mixer_hc_norm = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "hyper_connection_mixer.hc_norm.weight"),
-            .mixer_hc_down_codes = mix_dn.c,
-            .mixer_hc_down_scales = mix_dn.s,
-            .mixer_hc_up_codes = mix_up.c,
-            .mixer_hc_up_scales = mix_up.s,
-            .q_proj = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "self_attn.q_proj.weight"),
-            .k_proj = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "self_attn.k_proj.weight"),
-            .v_proj = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "self_attn.v_proj.weight"),
-            .o_proj = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "self_attn.o_proj.weight"),
-            .q_norm = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "self_attn.q_norm.weight"),
-            .k_norm = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "self_attn.k_norm.weight"),
-            .router = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "mlp.gate.weight"),
-            .shexp_gate = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "mlp.shared_expert.gate_proj.weight"),
-            .shexp_up = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "mlp.shared_expert.up_proj.weight"),
-            .shexp_down = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "mlp.shared_expert.down_proj.weight"),
-            .shexp_gate_inp = try getDense(&mtp.tensors, dense_base, mtp.dense.offset, "mlp.shared_expert_gate.weight"),
+            .fc_embedding = rel(dense_base, mtp.dense.offset, mtp.fc_embedding),
+            .fc_hidden = rel(dense_base, mtp.dense.offset, mtp.fc_hidden),
+            .pre_fc_norm_embedding = rel(dense_base, mtp.dense.offset, mtp.pre_fc_norm_embedding),
+            .pre_fc_norm_hidden = rel(dense_base, mtp.dense.offset, mtp.pre_fc_norm_hidden),
+            .attn_hc_norm = rel(dense_base, mtp.dense.offset, mtp.attn_hc.norm),
+            .attn_hc_down_codes = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.attn_hc.down.data),
+            .attn_hc_down_scales = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.attn_hc.down.scales),
+            .attn_hc_up_codes = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.attn_hc.up.data),
+            .attn_hc_up_scales = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.attn_hc.up.scales),
+            .attn_hc_inject = rel(dense_base, mtp.dense.offset, mtp.attn_hc.inject),
+            .mlp_hc_norm = rel(dense_base, mtp.dense.offset, mtp.mlp_hc.norm),
+            .mlp_hc_down_codes = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.mlp_hc.down.data),
+            .mlp_hc_down_scales = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.mlp_hc.down.scales),
+            .mlp_hc_up_codes = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.mlp_hc.up.data),
+            .mlp_hc_up_scales = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.mlp_hc.up.scales),
+            .mlp_hc_inject = rel(dense_base, mtp.dense.offset, mtp.mlp_hc.inject),
+            .mixer_hc_norm = rel(dense_base, mtp.dense.offset, mtp.mixer_hc.norm),
+            .mixer_hc_down_codes = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.mixer_hc.down.data),
+            .mixer_hc_down_scales = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.mixer_hc.down.scales),
+            .mixer_hc_up_codes = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.mixer_hc.up.data),
+            .mixer_hc_up_scales = rel(hc_fp8_base, hc_fp8_sec.offset, mtp.mixer_hc.up.scales),
+            .q_proj = rel(dense_base, mtp.dense.offset, mtp.q_proj),
+            .k_proj = rel(dense_base, mtp.dense.offset, mtp.k_proj),
+            .v_proj = rel(dense_base, mtp.dense.offset, mtp.v_proj),
+            .o_proj = rel(dense_base, mtp.dense.offset, mtp.o_proj),
+            .q_norm = rel(dense_base, mtp.dense.offset, mtp.q_norm),
+            .k_norm = rel(dense_base, mtp.dense.offset, mtp.k_norm),
+            .router = rel(dense_base, mtp.dense.offset, mtp.router),
+            .shexp_gate = rel(dense_base, mtp.dense.offset, mtp.shexp_gate),
+            .shexp_up = rel(dense_base, mtp.dense.offset, mtp.shexp_up),
+            .shexp_down = rel(dense_base, mtp.dense.offset, mtp.shexp_down),
+            .shexp_gate_inp = rel(dense_base, mtp.dense.offset, mtp.shexp_gate_inp),
         };
 
         // Allocate single-layer INT8 KV ring cache sized to `drafter_window` (default 32768)
@@ -703,25 +686,23 @@ pub const MtpDrafter = struct {
         const mtp_page_table_addr = try cuda.bufferDeviceAddress(mtp_page_table_buf);
 
         // Per-slot backing KV rings & pending residual rows for batched MTP (`max_slots > 1`).
+        // Single-owner slots: assigned directly so `errdefer` never overlaps a local handle.
         var kv_stores_buf: ?qs.Buffer = null;
-        errdefer if (kv_stores_buf) |*b| b.deinit();
+        errdefer owned.deinitOpt(qs.Buffer, &kv_stores_buf);
         var kv_stores_base: u64 = 0;
         var slot_pend_r_buf: ?qs.Buffer = null;
-        errdefer if (slot_pend_r_buf) |*b| b.deinit();
+        errdefer owned.deinitOpt(qs.Buffer, &slot_pend_r_buf);
         var slot_pend_r_base: u64 = 0;
         if (exec.max_slots > 1) {
-            var ks = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * kv_total, .device_local, exec.hc);
-            errdefer ks.deinit();
+            kv_stores_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * kv_total, .device_local, exec.hc);
+            const ks = kv_stores_buf.?;
             kv_stores_base = try cuda.bufferDeviceAddress(ks);
             if (!ce_mod.zeroDeviceRange(exec.dev, kv_stores_base, ks.len)) {
                 try ce_mod.zeroDeviceBuf(exec.stream, ks, staging);
             }
-            kv_stores_buf = ks;
 
-            var pr = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * MAX_VERIFY_T * HC_DIM * @sizeOf(f32), .device_local, exec.hc);
-            errdefer pr.deinit();
-            slot_pend_r_base = try cuda.bufferDeviceAddress(pr);
-            slot_pend_r_buf = pr;
+            slot_pend_r_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * MAX_VERIFY_T * HC_DIM * @sizeOf(f32), .device_local, exec.hc);
+            slot_pend_r_base = try cuda.bufferDeviceAddress(slot_pend_r_buf.?);
         }
 
         // Dense attention cap (always >= 8192 so q4_moe::draft_attn_chunk runs)
@@ -754,7 +735,7 @@ pub const MtpDrafter = struct {
         // Parse optional draft_vocab subset BEFORE constructing `self` so errdefer ownership
         // never overlaps (prevents double-free on InvalidPack / OOM).
         var dvocab_buf: ?qs.Buffer = null;
-        errdefer if (dvocab_buf) |*b| b.deinit();
+        errdefer owned.deinitOpt(qs.Buffer, &dvocab_buf);
         var dvocab_base: u64 = 0;
         var n_dvocab: usize = 0;
         var n_base: usize = 0;
@@ -793,11 +774,9 @@ pub const MtpDrafter = struct {
             @memset(map[n_base .. n_base + n_xcap], -1);
             @memcpy(map[n_base + n_xcap ..], raw_ids[n_base..n_raw]);
 
-            var dv_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, n_dvocab * 4, .device_local, exec.hc);
-            errdefer dv_buf.deinit();
-            try dv_buf.copyFromHost(exec.stream, 0, std.mem.sliceAsBytes(map));
-            dvocab_base = try cuda.bufferDeviceAddress(dv_buf);
-            dvocab_buf = dv_buf;
+            dvocab_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, n_dvocab * 4, .device_local, exec.hc);
+            try dvocab_buf.?.copyFromHost(exec.stream, 0, std.mem.sliceAsBytes(map));
+            dvocab_base = try cuda.bufferDeviceAddress(dvocab_buf.?);
 
             n_tier1 = n_base + n_xcap;
             xbase = n_base;

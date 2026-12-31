@@ -101,6 +101,110 @@ pub const MtpPack = struct {
     draft_vocab: ?Range = null,
 };
 
+pub const ValidatedScaledTensor = struct {
+    data: Range,
+    scales: Range,
+};
+
+pub const ValidatedHcBlock = struct {
+    norm: Range,
+    down: ValidatedScaledTensor,
+    up: ValidatedScaledTensor,
+    inject: Range = .{ .offset = 0, .bytes = 0 },
+};
+
+pub const ValidatedQsaLayer = struct {
+    attn_q: ValidatedScaledTensor,
+    attn_k: ValidatedScaledTensor,
+    attn_v: ValidatedScaledTensor,
+    attn_output: ValidatedScaledTensor,
+    attn_q_norm: Range,
+    attn_k_norm: Range,
+    idx_q_proj: Range,
+    idx_k_proj: Range,
+    idx_q_i8: ?ValidatedScaledTensor,
+    idx_k_i8: ?ValidatedScaledTensor,
+    idx_q_norm: Range,
+    idx_k_norm: Range,
+};
+
+pub const ValidatedGdnLayer = struct {
+    attn_qkv: ValidatedScaledTensor,
+    attn_gate: ValidatedScaledTensor,
+    ssm_out: ValidatedScaledTensor,
+    ssm_conv1d: Range,
+    ssm_alpha: Range,
+    ssm_beta: Range,
+    ssm_dt_bias: Range,
+    ssm_a: Range,
+    ssm_norm: Range,
+};
+
+pub const ValidatedLayer = struct {
+    is_qsa: bool,
+    hc_attn: ValidatedHcBlock,
+    hc_ffn: ValidatedHcBlock,
+    attn: union(enum) {
+        qsa: ValidatedQsaLayer,
+        gdn: ValidatedGdnLayer,
+    },
+    router: Range,
+    shexp_gate_inp: Range,
+    shexp_gate: ValidatedScaledTensor,
+    shexp_up: ValidatedScaledTensor,
+    shexp_down: ValidatedScaledTensor,
+};
+
+pub const ValidatedMtpPack = struct {
+    dense: Range,
+    experts: Range,
+    draft_vocab: ?Range,
+    fc_embedding: Range,
+    fc_hidden: Range,
+    pre_fc_norm_embedding: Range,
+    pre_fc_norm_hidden: Range,
+    attn_hc: ValidatedHcBlock,
+    mlp_hc: ValidatedHcBlock,
+    mixer_hc: ValidatedHcBlock,
+    q_proj: Range,
+    k_proj: Range,
+    v_proj: Range,
+    o_proj: Range,
+    q_norm: Range,
+    k_norm: Range,
+    router: Range,
+    shexp_gate: Range,
+    shexp_up: Range,
+    shexp_down: Range,
+    shexp_gate_inp: Range,
+};
+
+/// Single-owner typed tensor table produced by `Pack.validateQwen4Pack`.
+/// Consumers (`CudaExecutor`, `MtpDrafter`) read every tensor offset exclusively from this
+/// struct instead of re-querying raw `pack.tensors` / `pack.int8` / `pack.sections` maps.
+pub const ValidatedQwen4Pack = struct {
+    sec_dense: Range,
+    sec_dense_i8: Range,
+    sec_hc_fp8: Range,
+    sec_head_i8: Range,
+    sec_experts: Range,
+    sec_gguf: Range,
+    expert_blob_bytes: u64,
+    token_embd: Tensor,
+    ple_table: Tensor,
+    ple: PleConsts,
+    output_head: ValidatedScaledTensor,
+    output_hc: ValidatedHcBlock,
+    ple_key: Range,
+    ple_value: Range,
+    ple_norm_key: Range,
+    ple_norm_query: Range,
+    ple_norm_conv: Range,
+    ple_conv1d: Range,
+    layers: [QWEN4_NUM_LAYERS]ValidatedLayer,
+    mtp: ?ValidatedMtpPack,
+};
+
 /// Exact byte sizes of the loaded `.basalt` sections used by single-owner CUDA memory planning.
 pub const SectionBytes = struct {
     dense: u64,
@@ -390,11 +494,15 @@ pub const Pack = struct {
         return t;
     }
 
+    fn toScaled(t: Tensor) ValidatedScaledTensor {
+        return .{ .data = t.data, .scales = t.scales.? };
+    }
+
     /// Single-owner load-time validator for Qwen4-35B-A3B NVFP4 `.basalt` packs.
     /// Checks every tensor's form, shape, and section bounds, contiguous uniform expert layout,
     /// PLE table bounds (`vocab > 0`, `offset + vocab <= table_rows`, `0 <= eos < vocab`), and
-    /// optional MTP tensors fail-closed.
-    pub fn validateQwen4Pack(self: *const Pack, why: *Why) Error!void {
+    /// optional MTP tensors fail-closed, returning the typed `ValidatedQwen4Pack` table.
+    pub fn validateQwen4Pack(self: *const Pack, why: *Why) Error!ValidatedQwen4Pack {
         const s_dense = try self.section("dense", why);
         const s_i8 = try self.section("dense_i8", why);
         const s_hc = try self.section("hc_fp8", why);
@@ -425,7 +533,7 @@ pub const Pack = struct {
         }
 
         // 2. Embeddings & PLE n-gram table + PLE head bounds.
-        _ = try requireTensor(&self.tensors, s_gguf, "token_embd.weight", .q8_0, QWEN4_HIDDEN_SIZE, QWEN4_VOCAB_SIZE, false, why);
+        const t_emb = try requireTensor(&self.tensors, s_gguf, "token_embd.weight", .q8_0, QWEN4_HIDDEN_SIZE, QWEN4_VOCAB_SIZE, false, why);
         if (!self.ple.present) return why.invalid("missing required PLE n-gram metadata", .{});
         if (self.ple.eos < 0 or @as(u64, @intCast(self.ple.eos)) >= QWEN4_VOCAB_SIZE) {
             return why.invalid("PLE eos_token_id {d} out of vocab range [0, {d})", .{ self.ple.eos, QWEN4_VOCAB_SIZE });
@@ -450,19 +558,22 @@ pub const Pack = struct {
         }
 
         // 3. Output head + output HC + layer 1 PLE weights.
-        _ = try requireTensor(&self.int8, s_head, "output.weight", .int8_rows, QWEN4_HIDDEN_SIZE, QWEN4_VOCAB_SIZE, true, why);
-        _ = try requireTensor(&self.tensors, s_dense, "output_hc_norm.weight", .f32, QWEN4_HC_DIM, 1, false, why);
-        _ = try requireTensor(&self.tensors, s_hc, "output_hc_down.weight", .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why);
-        _ = try requireTensor(&self.tensors, s_hc, "output_hc_up.weight", .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why);
+        const output_head = toScaled(try requireTensor(&self.int8, s_head, "output.weight", .int8_rows, QWEN4_HIDDEN_SIZE, QWEN4_VOCAB_SIZE, true, why));
+        const output_hc: ValidatedHcBlock = .{
+            .norm = (try requireTensor(&self.tensors, s_dense, "output_hc_norm.weight", .f32, QWEN4_HC_DIM, 1, false, why)).data,
+            .down = toScaled(try requireTensor(&self.tensors, s_hc, "output_hc_down.weight", .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why)),
+            .up = toScaled(try requireTensor(&self.tensors, s_hc, "output_hc_up.weight", .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why)),
+        };
 
-        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_key.weight", .bf16, QWEN4_HIDDEN_SIZE, QWEN4_HC_DIM, false, why);
-        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_value.weight", .bf16, QWEN4_HIDDEN_SIZE, QWEN4_HIDDEN_SIZE, false, why);
-        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_key.weight", .f32, QWEN4_HC_DIM, 1, false, why);
-        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_query.weight", .f32, QWEN4_HC_DIM, 1, false, why);
-        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_conv.weight", .f32, QWEN4_HC_DIM, 1, false, why);
-        _ = try requireTensor(&self.tensors, s_dense, "blk.1.ple_conv1d.weight", .f16, 4, QWEN4_HC_DIM, false, why);
+        const ple_key = (try requireTensor(&self.tensors, s_dense, "blk.1.ple_key.weight", .bf16, QWEN4_HIDDEN_SIZE, QWEN4_HC_DIM, false, why)).data;
+        const ple_value = (try requireTensor(&self.tensors, s_dense, "blk.1.ple_value.weight", .bf16, QWEN4_HIDDEN_SIZE, QWEN4_HIDDEN_SIZE, false, why)).data;
+        const ple_norm_key = (try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_key.weight", .f32, QWEN4_HC_DIM, 1, false, why)).data;
+        const ple_norm_query = (try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_query.weight", .f32, QWEN4_HC_DIM, 1, false, why)).data;
+        const ple_norm_conv = (try requireTensor(&self.tensors, s_dense, "blk.1.ple_norm_conv.weight", .f32, QWEN4_HC_DIM, 1, false, why)).data;
+        const ple_conv1d = (try requireTensor(&self.tensors, s_dense, "blk.1.ple_conv1d.weight", .f16, 4, QWEN4_HC_DIM, false, why)).data;
 
         // 4. All 40 transformer layers (30 GDN + 10 QSA).
+        var layers: [QWEN4_NUM_LAYERS]ValidatedLayer = undefined;
         var nbuf: [128]u8 = undefined;
         const nm = struct {
             fn f(b: *[128]u8, l: usize, suffix: []const u8) []const u8 {
@@ -470,86 +581,158 @@ pub const Pack = struct {
             }
         }.f;
         for (0..QWEN4_NUM_LAYERS) |l| {
-            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_attn_norm.weight"), .f32, QWEN4_HC_DIM, 1, false, why);
-            _ = try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_attn_down.weight"), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why);
-            _ = try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_attn_up.weight"), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why);
-            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_attn_inject.weight"), .bf16, QWEN4_HC_DIM, 4, false, why);
+            const hc_attn: ValidatedHcBlock = .{
+                .norm = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_attn_norm.weight"), .f32, QWEN4_HC_DIM, 1, false, why)).data,
+                .down = toScaled(try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_attn_down.weight"), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why)),
+                .up = toScaled(try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_attn_up.weight"), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why)),
+                .inject = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_attn_inject.weight"), .bf16, QWEN4_HC_DIM, 4, false, why)).data,
+            };
+            const hc_ffn: ValidatedHcBlock = .{
+                .norm = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_ffn_norm.weight"), .f32, QWEN4_HC_DIM, 1, false, why)).data,
+                .down = toScaled(try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_ffn_down.weight"), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why)),
+                .up = toScaled(try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_ffn_up.weight"), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why)),
+                .inject = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_ffn_inject.weight"), .bf16, QWEN4_HC_DIM, 4, false, why)).data,
+            };
 
-            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_ffn_norm.weight"), .f32, QWEN4_HC_DIM, 1, false, why);
-            _ = try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_ffn_down.weight"), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why);
-            _ = try requireTensor(&self.tensors, s_hc, nm(&nbuf, l, "hc_ffn_up.weight"), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why);
-            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "hc_ffn_inject.weight"), .bf16, QWEN4_HC_DIM, 4, false, why);
-
-            if (l % 4 == 3) {
-                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_q.weight"), .int8_rows, 2048, 8192, true, why);
-                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_k.weight"), .int8_rows, 2048, 512, true, why);
-                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_v.weight"), .int8_rows, 2048, 512, true, why);
-                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_output.weight"), .int8_rows, 4096, 2048, true, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "attn_q_norm.weight"), .f32, 256, 1, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "attn_k_norm.weight"), .f32, 256, 1, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.q_proj.weight"), .bf16, 2048, 512, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.k_proj.weight"), .bf16, 2048, 128, false, why);
+            const is_qsa = (l % 4 == 3);
+            const attn_union: @FieldType(ValidatedLayer, "attn") = if (is_qsa) blk: {
+                const attn_q = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_q.weight"), .int8_rows, 2048, 8192, true, why));
+                const attn_k = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_k.weight"), .int8_rows, 2048, 512, true, why));
+                const attn_v = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_v.weight"), .int8_rows, 2048, 512, true, why));
+                const attn_output = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_output.weight"), .int8_rows, 4096, 2048, true, why));
+                const attn_q_norm = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "attn_q_norm.weight"), .f32, 256, 1, false, why)).data;
+                const attn_k_norm = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "attn_k_norm.weight"), .f32, 256, 1, false, why)).data;
+                const idx_q_proj = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.q_proj.weight"), .bf16, 2048, 512, false, why)).data;
+                const idx_k_proj = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.k_proj.weight"), .bf16, 2048, 128, false, why)).data;
                 const iq_name = nm(&nbuf, l, "indexer.q_proj.weight");
-                if (self.int8.contains(iq_name)) {
-                    _ = try requireTensor(&self.int8, s_i8, iq_name, .int8_rows, 2048, 512, true, why);
-                }
+                const idx_q_i8: ?ValidatedScaledTensor = if (self.int8.contains(iq_name))
+                    toScaled(try requireTensor(&self.int8, s_i8, iq_name, .int8_rows, 2048, 512, true, why))
+                else
+                    null;
                 const ik_name = nm(&nbuf, l, "indexer.k_proj.weight");
-                if (self.int8.contains(ik_name)) {
-                    _ = try requireTensor(&self.int8, s_i8, ik_name, .int8_rows, 2048, 128, true, why);
-                }
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.q_norm.weight"), .f32, 128, 1, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.k_norm.weight"), .f32, 128, 1, false, why);
-            } else {
-                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_qkv.weight"), .int8_rows, 2048, 8192, true, why);
-                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_gate.weight"), .int8_rows, 2048, 4096, true, why);
-                _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ssm_out.weight"), .int8_rows, 4096, 2048, true, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_conv1d.weight"), .f32, 4, 8192, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_alpha.weight"), .bf16, 2048, 32, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_beta.weight"), .bf16, 2048, 32, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_dt.bias"), .f32, 32, 1, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_a"), .f32, 32, 1, false, why);
-                _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_norm.weight"), .f32, 128, 1, false, why);
-            }
+                const idx_k_i8: ?ValidatedScaledTensor = if (self.int8.contains(ik_name))
+                    toScaled(try requireTensor(&self.int8, s_i8, ik_name, .int8_rows, 2048, 128, true, why))
+                else
+                    null;
+                const idx_q_norm = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.q_norm.weight"), .f32, 128, 1, false, why)).data;
+                const idx_k_norm = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "indexer.k_norm.weight"), .f32, 128, 1, false, why)).data;
+                break :blk .{ .qsa = .{
+                    .attn_q = attn_q,
+                    .attn_k = attn_k,
+                    .attn_v = attn_v,
+                    .attn_output = attn_output,
+                    .attn_q_norm = attn_q_norm,
+                    .attn_k_norm = attn_k_norm,
+                    .idx_q_proj = idx_q_proj,
+                    .idx_k_proj = idx_k_proj,
+                    .idx_q_i8 = idx_q_i8,
+                    .idx_k_i8 = idx_k_i8,
+                    .idx_q_norm = idx_q_norm,
+                    .idx_k_norm = idx_k_norm,
+                } };
+            } else blk: {
+                const attn_qkv = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_qkv.weight"), .int8_rows, 2048, 8192, true, why));
+                const attn_gate = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "attn_gate.weight"), .int8_rows, 2048, 4096, true, why));
+                const ssm_out = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ssm_out.weight"), .int8_rows, 4096, 2048, true, why));
+                const ssm_conv1d = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_conv1d.weight"), .f32, 4, 8192, false, why)).data;
+                const ssm_alpha = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_alpha.weight"), .bf16, 2048, 32, false, why)).data;
+                const ssm_beta = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_beta.weight"), .bf16, 2048, 32, false, why)).data;
+                const ssm_dt_bias = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_dt.bias"), .f32, 32, 1, false, why)).data;
+                const ssm_a = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_a"), .f32, 32, 1, false, why)).data;
+                const ssm_norm = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ssm_norm.weight"), .f32, 128, 1, false, why)).data;
+                break :blk .{ .gdn = .{
+                    .attn_qkv = attn_qkv,
+                    .attn_gate = attn_gate,
+                    .ssm_out = ssm_out,
+                    .ssm_conv1d = ssm_conv1d,
+                    .ssm_alpha = ssm_alpha,
+                    .ssm_beta = ssm_beta,
+                    .ssm_dt_bias = ssm_dt_bias,
+                    .ssm_a = ssm_a,
+                    .ssm_norm = ssm_norm,
+                } };
+            };
 
-            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ffn_gate_inp.weight"), .bf16, 2048, 256, false, why);
-            _ = try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ffn_gate_inp_shexp.weight"), .bf16, 2048, 1, false, why);
-            _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_gate_shexp.weight"), .int8_rows, 2048, 512, true, why);
-            _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_up_shexp.weight"), .int8_rows, 2048, 512, true, why);
-            _ = try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_down_shexp.weight"), .int8_rows, 512, 2048, true, why);
+            layers[l] = .{
+                .is_qsa = is_qsa,
+                .hc_attn = hc_attn,
+                .hc_ffn = hc_ffn,
+                .attn = attn_union,
+                .router = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ffn_gate_inp.weight"), .bf16, 2048, 256, false, why)).data,
+                .shexp_gate_inp = (try requireTensor(&self.tensors, s_dense, nm(&nbuf, l, "ffn_gate_inp_shexp.weight"), .bf16, 2048, 1, false, why)).data,
+                .shexp_gate = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_gate_shexp.weight"), .int8_rows, 2048, 512, true, why)),
+                .shexp_up = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_up_shexp.weight"), .int8_rows, 2048, 512, true, why)),
+                .shexp_down = toScaled(try requireTensor(&self.int8, s_i8, nm(&nbuf, l, "ffn_down_shexp.weight"), .int8_rows, 512, 2048, true, why)),
+            };
         }
 
-        // 5. Optional MTP drafter section.
-        if (self.mtp) |mtp| {
+        // 5. Optional MTP drafter section (dense, experts, and 6 FP8 HC weights in `hc_fp8`).
+        const v_mtp: ?ValidatedMtpPack = if (self.mtp) |mtp| blk: {
             const min_mtp_exp: u64 = @as(u64, QWEN4_NUM_EXPERTS) * QWEN4_MTP_Q2_BLOB_BYTES;
             if (mtp.experts.bytes < min_mtp_exp) {
                 return why.invalid("mtp/experts has {d} bytes, expected at least {d}", .{ mtp.experts.bytes, min_mtp_exp });
             }
-            const mtp_reqs = [_]struct { []const u8, Form, u64, u64 }{
-                .{ "fc_embedding.weight", .q8_0, 2048, 2048 },
-                .{ "fc_hidden.weight", .q8_0, 2048, 2048 },
-                .{ "pre_fc_norm_embedding.weight", .f32, 2048, 1 },
-                .{ "pre_fc_norm_hidden.weight", .f32, 8192, 1 },
-                .{ "attn_hyper_connection.hc_norm.weight", .f32, 8192, 1 },
-                .{ "attn_hyper_connection.block_inject_weight.weight", .bf16, 8192, 4 },
-                .{ "mlp_hyper_connection.hc_norm.weight", .f32, 8192, 1 },
-                .{ "mlp_hyper_connection.block_inject_weight.weight", .bf16, 8192, 4 },
-                .{ "hyper_connection_mixer.hc_norm.weight", .f32, 8192, 1 },
-                .{ "self_attn.q_proj.weight", .q8_0, 2048, 8192 },
-                .{ "self_attn.k_proj.weight", .q8_0, 2048, 512 },
-                .{ "self_attn.v_proj.weight", .q8_0, 2048, 512 },
-                .{ "self_attn.o_proj.weight", .q8_0, 4096, 2048 },
-                .{ "self_attn.q_norm.weight", .f32, 256, 1 },
-                .{ "self_attn.k_norm.weight", .f32, 256, 1 },
-                .{ "mlp.gate.weight", .bf16, 2048, 256 },
-                .{ "mlp.shared_expert.gate_proj.weight", .q8_0, 2048, 512 },
-                .{ "mlp.shared_expert.up_proj.weight", .q8_0, 2048, 512 },
-                .{ "mlp.shared_expert.down_proj.weight", .q8_0, 512, 2048 },
-                .{ "mlp.shared_expert_gate.weight", .bf16, 2048, 1 },
+            break :blk .{
+                .dense = mtp.dense,
+                .experts = mtp.experts,
+                .draft_vocab = mtp.draft_vocab,
+                .fc_embedding = (try requireTensor(&mtp.tensors, mtp.dense, "fc_embedding.weight", .q8_0, 2048, 2048, false, why)).data,
+                .fc_hidden = (try requireTensor(&mtp.tensors, mtp.dense, "fc_hidden.weight", .q8_0, 2048, 2048, false, why)).data,
+                .pre_fc_norm_embedding = (try requireTensor(&mtp.tensors, mtp.dense, "pre_fc_norm_embedding.weight", .f32, 2048, 1, false, why)).data,
+                .pre_fc_norm_hidden = (try requireTensor(&mtp.tensors, mtp.dense, "pre_fc_norm_hidden.weight", .f32, 8192, 1, false, why)).data,
+                .attn_hc = .{
+                    .norm = (try requireTensor(&mtp.tensors, mtp.dense, "attn_hyper_connection.hc_norm.weight", .f32, 8192, 1, false, why)).data,
+                    .down = toScaled(try requireTensor(&self.tensors, s_hc, "mtp.attn_hyper_connection.input_mix_weight_down.weight", .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why)),
+                    .up = toScaled(try requireTensor(&self.tensors, s_hc, "mtp.attn_hyper_connection.input_mix_weight_up.weight", .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why)),
+                    .inject = (try requireTensor(&mtp.tensors, mtp.dense, "attn_hyper_connection.block_inject_weight.weight", .bf16, 8192, 4, false, why)).data,
+                },
+                .mlp_hc = .{
+                    .norm = (try requireTensor(&mtp.tensors, mtp.dense, "mlp_hyper_connection.hc_norm.weight", .f32, 8192, 1, false, why)).data,
+                    .down = toScaled(try requireTensor(&self.tensors, s_hc, "mtp.mlp_hyper_connection.input_mix_weight_down.weight", .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why)),
+                    .up = toScaled(try requireTensor(&self.tensors, s_hc, "mtp.mlp_hyper_connection.input_mix_weight_up.weight", .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why)),
+                    .inject = (try requireTensor(&mtp.tensors, mtp.dense, "mlp_hyper_connection.block_inject_weight.weight", .bf16, 8192, 4, false, why)).data,
+                },
+                .mixer_hc = .{
+                    .norm = (try requireTensor(&mtp.tensors, mtp.dense, "hyper_connection_mixer.hc_norm.weight", .f32, 8192, 1, false, why)).data,
+                    .down = toScaled(try requireTensor(&self.tensors, s_hc, "mtp.hyper_connection_mixer.input_mix_weight_down.weight", .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true, why)),
+                    .up = toScaled(try requireTensor(&self.tensors, s_hc, "mtp.hyper_connection_mixer.input_mix_weight_up.weight", .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true, why)),
+                },
+                .q_proj = (try requireTensor(&mtp.tensors, mtp.dense, "self_attn.q_proj.weight", .q8_0, 2048, 8192, false, why)).data,
+                .k_proj = (try requireTensor(&mtp.tensors, mtp.dense, "self_attn.k_proj.weight", .q8_0, 2048, 512, false, why)).data,
+                .v_proj = (try requireTensor(&mtp.tensors, mtp.dense, "self_attn.v_proj.weight", .q8_0, 2048, 512, false, why)).data,
+                .o_proj = (try requireTensor(&mtp.tensors, mtp.dense, "self_attn.o_proj.weight", .q8_0, 4096, 2048, false, why)).data,
+                .q_norm = (try requireTensor(&mtp.tensors, mtp.dense, "self_attn.q_norm.weight", .f32, 256, 1, false, why)).data,
+                .k_norm = (try requireTensor(&mtp.tensors, mtp.dense, "self_attn.k_norm.weight", .f32, 256, 1, false, why)).data,
+                .router = (try requireTensor(&mtp.tensors, mtp.dense, "mlp.gate.weight", .bf16, 2048, 256, false, why)).data,
+                .shexp_gate = (try requireTensor(&mtp.tensors, mtp.dense, "mlp.shared_expert.gate_proj.weight", .q8_0, 2048, 512, false, why)).data,
+                .shexp_up = (try requireTensor(&mtp.tensors, mtp.dense, "mlp.shared_expert.up_proj.weight", .q8_0, 2048, 512, false, why)).data,
+                .shexp_down = (try requireTensor(&mtp.tensors, mtp.dense, "mlp.shared_expert.down_proj.weight", .q8_0, 512, 2048, false, why)).data,
+                .shexp_gate_inp = (try requireTensor(&mtp.tensors, mtp.dense, "mlp.shared_expert_gate.weight", .bf16, 2048, 1, false, why)).data,
             };
-            for (mtp_reqs) |req| {
-                _ = try requireTensor(&mtp.tensors, mtp.dense, req[0], req[1], req[2], req[3], false, why);
-            }
-        }
+        } else null;
+
+        return .{
+            .sec_dense = s_dense,
+            .sec_dense_i8 = s_i8,
+            .sec_hc_fp8 = s_hc,
+            .sec_head_i8 = s_head,
+            .sec_experts = s_exp,
+            .sec_gguf = s_gguf,
+            .expert_blob_bytes = QWEN4_EXPERT_BLOB_BYTES,
+            .token_embd = t_emb,
+            .ple_table = t_ple,
+            .ple = self.ple,
+            .output_head = output_head,
+            .output_hc = output_hc,
+            .ple_key = ple_key,
+            .ple_value = ple_value,
+            .ple_norm_key = ple_norm_key,
+            .ple_norm_query = ple_norm_query,
+            .ple_norm_conv = ple_norm_conv,
+            .ple_conv1d = ple_conv1d,
+            .layers = layers,
+            .mtp = v_mtp,
+        };
     }
 
     fn readMtp(self: *Pack, source: anytype, why: *Why) Error!void {
@@ -909,7 +1092,10 @@ test "basalt_pack: validateQwen4Pack accepts valid pack and refuses malformed pa
         var ok_pack = try buildSyntheticValidQwen4Pack(gpa);
         defer ok_pack.deinit();
         var why: Why = .{};
-        try ok_pack.validateQwen4Pack(&why);
+        const vp = try ok_pack.validateQwen4Pack(&why);
+        try std.testing.expectEqual(QWEN4_EXPERT_BLOB_BYTES, vp.expert_blob_bytes);
+        try std.testing.expectEqual(true, vp.layers[3].is_qsa);
+        try std.testing.expectEqual(false, vp.layers[0].is_qsa);
     }
 
     const Mutation = enum {
