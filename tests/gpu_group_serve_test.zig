@@ -553,6 +553,77 @@ test "group serve: above the limit nothing drafts, and a request more ends the d
     }
 }
 
+test "group serve: a request that comes just before the choice of the step does not change the text of the first" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    // Drafts for groups off, as the engine opens.
+    var s = try Server.open(&pack, 2, "1");
+    defer s.close();
+    const first = try s.alone(.{ .prompt = 0 });
+    const second = try s.alone(.{ .prompt = 1 });
+
+    const Late = struct {
+        s: *Server,
+        first: *const Answer,
+        at: usize,
+        answer: Answer = .{},
+        sent: bool = false,
+
+        // On the engine's thread, which is also the one that writes `first`.
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.sent or self.first.done or self.first.len < self.at) return;
+            self.sent = true;
+            _ = self.s.submit(.{ .prompt = 1 }, &self.answer) catch @panic("submit");
+        }
+    };
+    var wrong: usize = 0;
+    for ([_]usize{ 5, 20, 41 }) |at| {
+        var got: Answer = .{};
+        var late: Late = .{ .s = &s, .first = &got, .at = at };
+        entry.test_before_mode_check = .{ .ctx = &late, .run = Late.run };
+        defer entry.test_before_mode_check = null;
+        _ = try s.submit(.{ .prompt = 0 }, &got);
+        got.waitDone();
+        try testing.expect(late.sent);
+        late.answer.waitDone();
+        try testing.expect(got.drafted > 0);
+        expectText("first, a second came between the two counts at", at, first.text(), .length, &got) catch {
+            wrong += 1;
+        };
+        try expectText("the second that came at", at, second.text(), .length, &late.answer);
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "group serve: a request that comes during the first token of another ends its work for the drafter" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    const appends = &qwen4.drafter_dflash2.appends_for_test;
+    // Drafts for groups off, as the engine opens.
+    var s = try Server.open(&pack, 2, "1");
+    defer s.close();
+    const first = try s.alone(.{ .prompt = 0 });
+    const second = try s.alone(.{ .prompt = 1 });
+
+    var got: [2]Answer = .{ .{ .wait_at = 1 }, .{ .wait_at = 1 } };
+    _ = try s.submit(.{ .prompt = 0 }, &got[0]);
+    got[0].waitThere();
+    _ = try s.submit(.{ .prompt = 1, .max_tokens = 10 }, &got[1]);
+    got[0].go();
+    got[1].waitThere();
+    // From here on both decode, then the first alone. It does not draft any more.
+    const before = appends.load(.monotonic);
+    got[1].go();
+    for (&got) |*g| g.waitDone();
+    try testing.expectEqual(@as(u64, 0), got[0].drafted);
+    try expectText("first, a second came during its first token", 0, first.text(), .length, &got[0]);
+    try expectText("second, that came during the first token", 0, second.toks[0..10], .length, &got[1]);
+    try testing.expectEqual(before, appends.load(.monotonic));
+}
+
 test "group serve: without drafts no step does work for the drafter" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;
@@ -597,16 +668,18 @@ test "group serve: without drafts no step does work for the drafter" {
     entry.setGroupRowsForTest(s.eh, 4);
     var want: [2]Answer = undefined;
     for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
-    // Also the second pair, which finds the extra block.
-    for (0..2) |_| {
+    // The first pair learns it when the extra block comes. In the second pair also the prompt of the second request, and
+    // the steps of the first one beside it, do no work for the drafter.
+    for (0..2) |pair| {
         var got: [2]Answer = .{ .{ .wait_at = 1 }, .{ .wait_at = 1 } };
         var ids: [2]u64 = undefined;
         ids[0] = try s.submit(.{ .prompt = 0 }, &got[0]);
         got[0].waitThere();
+        var before = appends.load(.monotonic);
         ids[1] = try s.submit(.{ .prompt = 1 }, &got[1]);
         got[0].go();
         got[1].waitThere();
-        const before = appends.load(.monotonic);
+        if (pair == 0) before = appends.load(.monotonic);
         got[1].go();
         for (&got) |*g| g.waitDone();
         try testing.expectEqual(before, appends.load(.monotonic));

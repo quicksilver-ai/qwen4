@@ -442,6 +442,8 @@ pub const Qwen4EngineRuntime = struct {
     group_drafts: GroupDrafts = .{},
     /// The next round, chosen at the end of the last one.
     next_round: ?DraftRound = null,
+    /// `concurrentDemand` at the start of the step that runs. Between steps there is no limit.
+    step_demand: u32 = std.math.maxInt(u32),
 
     sampler_scratch: SamplerScratch = .{},
     prompt_logits_dump_path: ?[]u8 = null,
@@ -3832,11 +3834,14 @@ pub const Qwen4EngineRuntime = struct {
     /// Number of requests that can actually execute concurrently in this engine:
     /// `min(active + pending + inbox, max_batch_size)`. On an `N = 1` server (`max_batch_size == 1`),
     /// queued requests wait behind the running one and NEVER disable solo drafting or pipelining.
+    ///
+    /// Within a step it never goes up: a request that arrives during the step counts from the next one on. Otherwise one
+    /// part of a step acts for one request and a later part for two, and the text can be wrong (#460).
     fn concurrentDemand(self: *Qwen4EngineRuntime) u32 {
         const sched = &self.scheduler.?;
         const max_b: u32 = @max(@as(u32, sched.cfg.max_batch_size), 1);
         const want: u32 = self.effectiveActiveSlots() +| @as(u32, @intCast(sched.pendingCount())) +| @as(u32, @intCast(self.inboxSubmitCount()));
-        return @min(want, max_b);
+        return @min(want, max_b, self.step_demand);
     }
 
     /// Finishes one healthy in-flight plain-greedy step on `lane` WITHOUT discarding/poisoning
@@ -5451,6 +5456,8 @@ pub const Qwen4EngineRuntime = struct {
         }
         self.drainInbox();
         self.sweepFinishedLanes();
+        self.step_demand = self.concurrentDemand();
+        defer self.step_demand = std.math.maxInt(u32);
         self.ensureConcurrencyState();
 
         const sched = &self.scheduler.?;
@@ -5530,6 +5537,7 @@ pub const Qwen4EngineRuntime = struct {
                 }
             },
             .decode_batch => {
+                if (comptime @import("builtin").is_test) if (test_before_mode_check) |h| h.run(h.ctx);
                 const is_solo_decode = (plan.item_count == 1 and self.concurrentDemand() <= 1);
                 if (is_solo_decode) {
                     self.flushAndSweep();
@@ -5744,6 +5752,11 @@ pub fn setTestBeforeCommitHook(
     rt.test_before_commit_hook = hook;
     rt.test_before_commit_ctx = ctx;
 }
+
+pub const TestStepHook = struct { ctx: *anyopaque, run: *const fn (*anyopaque) void };
+/// Test-only: runs on the engine's thread in a decode step, after `ensureConcurrencyState` and before the engine looks
+/// again how many requests want to run. Set it while no request runs.
+pub var test_before_mode_check: ?TestStepHook = null;
 
 /// Test-only: groups that draft always ask for `rows` rows. Set it while no request runs.
 pub fn setGroupRowsForTest(handle: *anyopaque, rows: u32) void {
