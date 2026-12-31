@@ -370,7 +370,7 @@ test "#45: a folder in place of an optional file is refused, not treated as miss
     const readMask = struct {
         fn run(dir: []const u8) !void {
             var why: qwen4.config.ParseRefusal = .{};
-            var mask = try qwen4.suppress.buildSuppressMaskFromModelDir(a, dir, "{}", &.{}, 8, false, &why);
+            var mask = try qwen4.suppress.buildSuppressMaskFromModelDir(a, dir, "{}", &.{}, 8, false, true, &why);
             if (mask) |*m| m.deinit(a);
         }
     }.run;

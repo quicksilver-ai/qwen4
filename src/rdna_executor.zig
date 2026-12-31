@@ -31,6 +31,7 @@ const rdna_attn = @import("quickgroup_rdna_attn");
 const op_contract = qs.op_contract;
 
 const config = @import("config.zig");
+const config_refusal = @import("shared/config_refusal.zig");
 const served_model = @import("shared/served_model.zig");
 const route = @import("route.zig");
 const fallback_guard = @import("shared/fallback_guard.zig");
@@ -1456,6 +1457,12 @@ const DlInfo = extern struct {
 
 extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
 
+/// The prompt kernel of gfx1151 has the frequencies of one `rope_theta` built in.
+fn checkWave1RopeTheta(cfg: *const config.Config, refusal: *config.ParseRefusal) error{ConfigRefused}!void {
+    if (rdna_plan.isWave1RopeThetaSupported(cfg.rope_theta)) return;
+    return config_refusal.refuse(refusal, .{ .file = cfg.fileName(), .key = cfg.keyName("rope_theta") }, .{ .float32 = cfg.rope_theta }, "{d} on this GPU", .{rdna_plan.WAVE1_QK_ROPE_THETA});
+}
+
 var rdna_refusal: config.ParseRefusal = .{};
 
 pub fn lastRefusal() []const u8 {
@@ -1703,10 +1710,7 @@ pub const RdnaExecutor = struct {
         var arch_buf: [64]u8 = @splat(0);
         const arch_str = ctx.dev.archName(&arch_buf);
         const arch = RdnaArch.fromArchName(arch_str) orelse return error.UnsupportedTargetChip;
-        if (arch.usesWave1Prefill() and !rdna_plan.isWave1RopeThetaSupported(cfg.rope_theta)) {
-            setRefusal("gfx1151 Wave 1 QSA KV16 requires rope_theta == 10000000.0 (got {d})", .{cfg.rope_theta});
-            return error.InvalidLayerGeometry;
-        }
+        if (arch.usesWave1Prefill()) try checkWave1RopeTheta(&cfg, &rdna_refusal);
 
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         errdefer idx.deinit();
@@ -1927,7 +1931,7 @@ pub const RdnaExecutor = struct {
         errdefer if (dflash2_state) |*df| df.deinit();
         if (df_path_opt) |df_path| {
             var why: model_weights.Refusal = .{};
-            dflash2_state = rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx, drafter_window, &why) catch |err| {
+            dflash2_state = rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, cfg.vocab_size, &idx, drafter_window, &why) catch |err| {
                 if (why.len > 0) setRefusal("qwen4 draft_model '{s}': {s}", .{ df_path, why.slice() });
                 return err;
             };
@@ -7558,6 +7562,12 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(9_999_999.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(10_000_001.0));
         try std.testing.expect(rdna_plan.isWave1RopeThetaSupported(10_000_000.0));
+        var refusal: config.ParseRefusal = .{};
+        var theta_cfg: config.Config = .{ .from_gguf = true };
+        try checkWave1RopeTheta(&theta_cfg, &refusal);
+        theta_cfg.rope_theta = 1_000_000.0;
+        try std.testing.expectError(error.ConfigRefused, checkWave1RopeTheta(&theta_cfg, &refusal));
+        try std.testing.expectEqualStrings("the GGUF metadata: qwen4exp.rope.freq_base is 1000000, it must be 10000000 on this GPU", refusal.slice());
 
         const dctx = fx.dctx();
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };

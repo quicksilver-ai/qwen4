@@ -402,6 +402,7 @@ pub const RdnaDFlash2State = struct {
         ctx: *qs.Context,
         dir_path: []const u8,
         trunk_layers: u32,
+        trunk_vocab: u32,
         gguf_index: *const gguf.GgufIndex,
         drafter_window: ?u32,
         refusal: *model_weights.Refusal,
@@ -414,6 +415,7 @@ pub const RdnaDFlash2State = struct {
         var cfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cfg_bytes, refusal);
         try drafter_dflash2.validateGeometry(cfg, refusal);
         try checkFixedSizes(&cfg, refusal);
+        try cfg.validateVocab(trunk_vocab, refusal);
         // Physical RDNA HSACO ring stride is fixed at DF_WINDOW (2048); drafter_window caps
         // the live attention window read by `k_df_causal_gqa` via `ring_begin..ring_end`,
         // refusing positive values strictly smaller than `cfg.block_size`.
