@@ -60,6 +60,13 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .help = "Expert selection scores while reading the prompt. int8 is faster with several requests; bf16 is closer to the unquantized model.",
     },
     .{
+        .name = "prefill_interleave",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DEFAULT_PREFILL_INTERLEAVE)}),
+        .choices = enumChoiceNames(PrefillInterleave),
+        .help = "What running answers get while new prompts are read. balanced gives them about a quarter of the time; burst reads waiting prompts faster, and running answers are slower meanwhile.",
+    },
+    .{
         .name = "ple_mode",
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleModeOption.auto)}),
@@ -263,6 +270,15 @@ pub const PrefillRouter = enum {
 
 pub const DEFAULT_PREFILL_ROUTER: PrefillRouter = .bf16;
 
+/// What running answers get while new prompts are read (`serve.engine_options.prefill_interleave`).
+pub const PrefillInterleave = enum {
+    balanced,
+    /// The order of the plugin `qwen4_hint8` on mlx-serve with `--prefill-decode-share 0`.
+    burst,
+};
+
+pub const DEFAULT_PREFILL_INTERLEAVE: PrefillInterleave = .balanced;
+
 /// Orthogonal prefill compute/activation precision switch (`serve.engine_options.prefill_precision`).
 pub const PrefillPrecision = enum {
     auto,
@@ -354,6 +370,8 @@ pub const EngineOptions = struct {
     /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
     /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
     prefill_router: ?PrefillRouter = null,
+    /// Concurrent prefill/decode interleaving policy (defaults to `balanced`).
+    prefill_interleave: PrefillInterleave = DEFAULT_PREFILL_INTERLEAVE,
     /// Orthogonal precision switches (`auto` preserves each pack's canonical default; explicit
     /// non-`auto` values are validated fail-closed by `DecoderProfile.validatePrecisionOptions`).
     prefill_precision: PrefillPrecision = .auto,
@@ -398,6 +416,7 @@ pub const ParseError = error{
     InvalidPromptLogitsDumpValue,
     InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
+    InvalidPrefillInterleaveValue,
     InvalidPromptReuseValue,
     InvalidPrefillPrecisionValue,
     InvalidKvCacheValue,
@@ -520,6 +539,7 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "route")) return error.InvalidRouteValue;
             if (std.mem.eql(u8, bad_key, "prefill_chunk")) return error.InvalidPrefillChunkValue;
             if (std.mem.eql(u8, bad_key, "prefill_router")) return error.InvalidPrefillRouterValue;
+            if (std.mem.eql(u8, bad_key, "prefill_interleave")) return error.InvalidPrefillInterleaveValue;
             if (std.mem.eql(u8, bad_key, "prefill_precision")) return error.InvalidPrefillPrecisionValue;
             if (std.mem.eql(u8, bad_key, "kv_cache")) return error.InvalidKvCacheValue;
             if (std.mem.eql(u8, bad_key, "decode_precision")) return error.InvalidDecodePrecisionValue;
@@ -558,6 +578,8 @@ pub fn parseOptionsJsonWithDiag(
             opts.ple_cache_mb = std.math.cast(u32, v.integer) orelse return error.InvalidPleCacheMbValue;
         } else if (std.mem.eql(u8, k, "prefill_router")) {
             opts.prefill_router = PrefillRouter.parse(v.string) orelse return error.InvalidPrefillRouterValue;
+        } else if (std.mem.eql(u8, k, "prefill_interleave")) {
+            opts.prefill_interleave = std.meta.stringToEnum(PrefillInterleave, v.string) orelse return error.InvalidPrefillInterleaveValue;
         } else if (std.mem.eql(u8, k, "prefill_precision")) {
             opts.prefill_precision = PrefillPrecision.parse(v.string) orelse return error.InvalidPrefillPrecisionValue;
         } else if (std.mem.eql(u8, k, "kv_cache")) {
@@ -1024,4 +1046,19 @@ test "route: drafter_window parses, defaults to 0 (null), caps at config_window,
     try testing.expectEqualStrings("drafter_window", diag.key());
     try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":4294967296}", &diag));
     try testing.expectEqualStrings("drafter_window", diag.key());
+}
+
+test "route: prefill_interleave defaults to balanced, parses burst, and refuses invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(PrefillInterleave.balanced, def.prefill_interleave);
+
+    const bst = try parseOptionsJson(testing.allocator, "{\"prefill_interleave\":\"burst\"}");
+    try testing.expectEqual(PrefillInterleave.burst, bst.prefill_interleave);
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidPrefillInterleaveValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_interleave\":\"fast\"}", &diag));
+    try testing.expectEqualStrings("prefill_interleave", diag.key());
+    try testing.expectError(error.InvalidPrefillInterleaveValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_interleave\":1}", &diag));
+    try testing.expectEqualStrings("prefill_interleave", diag.key());
 }
