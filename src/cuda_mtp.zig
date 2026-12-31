@@ -669,9 +669,7 @@ pub const MtpDrafter = struct {
         var kv_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, kv_total, .device_local, exec.hc);
         errdefer kv_buf.deinit();
         const kv_base = try cuda.bufferDeviceAddress(kv_buf);
-        if (!ce_mod.zeroDeviceRange(exec.dev, kv_base, kv_buf.len)) {
-            try ce_mod.zeroDeviceBuf(exec.stream, kv_buf, staging);
-        }
+        try exec.zeroChecked(kv_buf);
 
         // Modulo ring page table: logical page `p` maps to physical ring page `p % ring_pages`.
         const logical_pages = (exec.max_cells + QSA_PAGE_SIZE - 1) / QSA_PAGE_SIZE;
@@ -695,11 +693,8 @@ pub const MtpDrafter = struct {
         var slot_pend_r_base: u64 = 0;
         if (exec.max_slots > 1) {
             kv_stores_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * kv_total, .device_local, exec.hc);
-            const ks = kv_stores_buf.?;
-            kv_stores_base = try cuda.bufferDeviceAddress(ks);
-            if (!ce_mod.zeroDeviceRange(exec.dev, kv_stores_base, ks.len)) {
-                try ce_mod.zeroDeviceBuf(exec.stream, ks, staging);
-            }
+            kv_stores_base = try cuda.bufferDeviceAddress(kv_stores_buf.?);
+            try exec.zeroChecked(kv_stores_buf.?);
 
             slot_pend_r_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, exec.max_slots * MAX_VERIFY_T * HC_DIM * @sizeOf(f32), .device_local, exec.hc);
             slot_pend_r_base = try cuda.bufferDeviceAddress(slot_pend_r_buf.?);
@@ -723,10 +718,7 @@ pub const MtpDrafter = struct {
         const wo = WorkOffsets.compute(attn_scratch_stride);
         var work_buf = try qs.Buffer.allocDomainWithHoldContext(exec.dev, wo.total, .device_local, exec.hc);
         errdefer work_buf.deinit();
-        const work_base_init = try cuda.bufferDeviceAddress(work_buf);
-        if (!ce_mod.zeroDeviceRange(exec.dev, work_base_init, work_buf.len)) {
-            try ce_mod.zeroDeviceBuf(exec.stream, work_buf, staging);
-        }
+        try exec.zeroChecked(work_buf);
 
         var host_io = try qs.Buffer.allocDomainWithHoldContext(exec.dev, HIO_TOTAL, .host_pinned, exec.hc);
         errdefer host_io.deinit();
@@ -1111,14 +1103,9 @@ pub const MtpDrafter = struct {
     }
 
     /// Resets the drafter's KV cache and tier state so a new request starts cleanly.
-    /// Uses device-side `cuMemsetD8_v2` (<1 ms even at 1M context, zero PCIe traffic).
     pub fn reset(self: *MtpDrafter) !void {
         try self.exec.syncMainStream();
-        if (!ce_mod.zeroDeviceRange(self.exec.dev, self.kv_k_q, self.kv_buf.len)) {
-            const staging = try self.exec.gpa.alloc(u8, 4 << 20);
-            defer self.exec.gpa.free(staging);
-            try ce_mod.zeroDeviceBuf(self.exec.stream, self.kv_buf, staging);
-        }
+        try self.exec.zeroChecked(self.kv_buf);
         self.cur_slot = null;
         for (0..MAX_CONCURRENT_SLOTS) |si| {
             self.slot_pos[si] = 0;

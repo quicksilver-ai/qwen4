@@ -1115,7 +1115,7 @@ pub const Kernels = struct {
             defer gpa.free(manifest_bytes);
             var manifest = try basalt_cubin.Manifest.parse(gpa, manifest_bytes);
             errdefer manifest.deinit();
-            const cc = try CuMemsetFns.queryComputeCap(dev);
+            const cc = try cuda.computeCap(dev);
             try manifest.verifyArchForDevice(cc.major, cc.minor);
             try manifest.verifyAgainstCommittedReference();
             return .{ .gpa = gpa, .dir = dir, .manifest = manifest };
@@ -1598,16 +1598,6 @@ pub fn spinWaitNonNeg(slot: *const i32) qs.Error!i32 {
     return spinWaitNonNegWithEvent(slot, null);
 }
 
-pub fn zeroDeviceBuf(stream: qs.Stream, buf: qs.Buffer, staging: []u8) !void {
-    @memset(staging, 0);
-    var off: usize = 0;
-    while (off < buf.len) {
-        const chunk = @min(staging.len, buf.len - off);
-        try buf.copyFromHost(stream, off, staging[0..chunk]);
-        off += chunk;
-    }
-}
-
 pub const CudaSlotState = struct {
     gdn_state_buf: qs.Buffer,
     gdn_base: u64,
@@ -1623,125 +1613,6 @@ pub const CudaSlotState = struct {
         self.gdn_state_buf.deinit();
     }
 };
-
-const CuMemsetFns = struct {
-    const CuMemsetD8Fn = *const fn (u64, u8, usize) callconv(.c) c_int;
-    const CuStreamSyncFn = *const fn (?*anyopaque) callconv(.c) c_int;
-    const CuDevAttrFn = *const fn (*c_int, c_int, c_int) callconv(.c) c_int;
-    const CuDevByPciFn = *const fn (*c_int, [*:0]const u8) callconv(.c) c_int;
-    const CuPrimaryCtxRetainFn = *const fn (*?*anyopaque, c_int) callconv(.c) c_int;
-    const CuPrimaryCtxReleaseFn = *const fn (c_int) callconv(.c) c_int;
-    const CuCtxPushFn = *const fn (?*anyopaque) callconv(.c) c_int;
-    const CuCtxPopFn = *const fn (*?*anyopaque) callconv(.c) c_int;
-    var loaded: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=ok, 2=unavailable
-    var memset_d8: ?CuMemsetD8Fn = null;
-    var stream_sync: ?CuStreamSyncFn = null;
-    var dev_attr: ?CuDevAttrFn = null;
-    var dev_by_pci: ?CuDevByPciFn = null;
-    var primary_retain: ?CuPrimaryCtxRetainFn = null;
-    var primary_release: ?CuPrimaryCtxReleaseFn = null;
-    var ctx_push: ?CuCtxPushFn = null;
-    var ctx_pop: ?CuCtxPopFn = null;
-
-    fn ensureLoaded() bool {
-        const st = loaded.load(.acquire);
-        if (st != 0) return st == 1;
-        var lib = std.DynLib.open("libcuda.so.1") catch {
-            loaded.store(2, .release);
-            return false;
-        };
-        const m_fn = lib.lookup(CuMemsetD8Fn, "cuMemsetD8_v2");
-        const s_fn = lib.lookup(CuStreamSyncFn, "cuStreamSynchronize");
-        const a_fn = lib.lookup(CuDevAttrFn, "cuDeviceGetAttribute");
-        const p_fn = lib.lookup(CuDevByPciFn, "cuDeviceGetByPCIBusId");
-        const r_fn = lib.lookup(CuPrimaryCtxRetainFn, "cuDevicePrimaryCtxRetain");
-        const rel_fn = lib.lookup(CuPrimaryCtxReleaseFn, "cuDevicePrimaryCtxRelease_v2");
-        const push_fn = lib.lookup(CuCtxPushFn, "cuCtxPushCurrent_v2");
-        const pop_fn = lib.lookup(CuCtxPopFn, "cuCtxPopCurrent_v2");
-        if (m_fn != null and s_fn != null and a_fn != null and p_fn != null and r_fn != null and rel_fn != null and push_fn != null and pop_fn != null) {
-            memset_d8 = m_fn;
-            stream_sync = s_fn;
-            dev_attr = a_fn;
-            dev_by_pci = p_fn;
-            primary_retain = r_fn;
-            primary_release = rel_fn;
-            ctx_push = push_fn;
-            ctx_pop = pop_fn;
-            loaded.store(1, .release);
-            return true;
-        }
-        lib.close();
-        loaded.store(2, .release);
-        return false;
-    }
-
-    /// Resolves the exact `CUdevice` handle for `dev` via its `pci_bus_id` (populated by
-    /// `quicksilver` via `cuDeviceGetPCIBusId`). Never depends on thread-current CUDA context
-    /// and never silently falls back to device 0.
-    fn resolveDeviceOrdinal(dev: qs.Device) !c_int {
-        if (!ensureLoaded()) return error.DeviceInfoFailed;
-        const pci = dev.info.pci_bus_id_buf[0..dev.info.pci_bus_id_len];
-        if (pci.len == 0 or pci.len >= 64) return error.DeviceInfoFailed;
-        var pci_z: [64:0]u8 = @splat(0);
-        @memcpy(pci_z[0..pci.len], pci);
-        pci_z[pci.len] = 0;
-        var ord: c_int = -1;
-        if (dev_by_pci.?(&ord, @ptrCast(&pci_z)) != 0 or ord < 0) {
-            return error.DeviceInfoFailed;
-        }
-        return ord;
-    }
-
-    fn zeroRange(dev: qs.Device, addr: u64, bytes: usize) bool {
-        if (bytes == 0) return true;
-        const ord = resolveDeviceOrdinal(dev) catch return false;
-        var ctx: ?*anyopaque = null;
-        if (primary_retain.?(&ctx, ord) != 0 or ctx == null) return false;
-        defer _ = primary_release.?(ord);
-        if (ctx_push.?(ctx) != 0) return false;
-        defer {
-            var prev: ?*anyopaque = null;
-            _ = ctx_pop.?(&prev);
-        }
-        if (memset_d8.?(addr, 0, bytes) != 0) return false;
-        return stream_sync.?(null) == 0;
-    }
-
-    fn querySmCount(dev: qs.Device) !u32 {
-        if (dev.info.gpu_core_count > 0) return dev.info.gpu_core_count;
-        const ord = resolveDeviceOrdinal(dev) catch return error.UnknownSmCount;
-        var sms: c_int = 0;
-        // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16
-        if (dev_attr.?(&sms, 16, ord) == 0 and sms > 0) return @intCast(sms);
-        return error.UnknownSmCount;
-    }
-
-    pub fn queryComputeCap(dev: qs.Device) !struct { major: u32, minor: u32 } {
-        const arch = dev.info.arch_name_buf[0..dev.info.arch_name_len];
-        if (std.mem.startsWith(u8, arch, "sm_")) {
-            const rest = std.mem.trimEnd(u8, arch["sm_".len..], "a");
-            if (rest.len >= 2) {
-                const major = std.fmt.parseInt(u32, rest[0 .. rest.len - 1], 10) catch 0;
-                const minor = std.fmt.parseInt(u32, rest[rest.len - 1 ..], 10) catch 99;
-                if (major > 0 and minor <= 9) return .{ .major = major, .minor = minor };
-            }
-        }
-        const ord = resolveDeviceOrdinal(dev) catch return error.CubinArchMismatch;
-        var major: c_int = 0;
-        var minor: c_int = 0;
-        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76
-        if (dev_attr.?(&major, 75, ord) == 0 and dev_attr.?(&minor, 76, ord) == 0 and major > 0 and minor >= 0) {
-            return .{ .major = @intCast(major), .minor = @intCast(minor) };
-        }
-        return error.CubinArchMismatch;
-    }
-};
-
-/// Fast device-side zeroing (`cuMemsetD8_v2`, <1 ms even at 1M context) on `dev`. Returns `false`
-/// if unavailable so callers can fall back to `zeroDeviceBuf`.
-pub fn zeroDeviceRange(dev: qs.Device, addr: u64, bytes: usize) bool {
-    return CuMemsetFns.zeroRange(dev, addr, bytes);
-}
 
 // ============================================================================
 // CudaExecutor
@@ -1847,6 +1718,9 @@ pub const CudaExecutor = struct {
 
         var dev = try qs.Device.initBackend(.cuda);
         errdefer dev.deinit();
+        // The launch sizes come from it, so there is no default.
+        const sm_count = try cuda.smCount(dev);
+        if (sm_count == 0) return error.UnknownSmCount;
         var stream = try dev.createStream();
         errdefer stream.deinit();
         const hc = try qs.HoldContext.createForQueue(
@@ -2038,16 +1912,12 @@ pub const CudaExecutor = struct {
             var gdn_buf = try qs.Buffer.allocDomainWithHoldContext(dev, N_GDN_LAYERS * GDN_STATE_BYTES, .device_local, hc);
             errdefer gdn_buf.deinit();
             const gdn_base = try cuda.bufferDeviceAddress(gdn_buf);
-            if (!CuMemsetFns.zeroRange(dev, gdn_base, gdn_buf.len)) {
-                try zeroDeviceBuf(stream, gdn_buf, staging);
-            }
+            try cuda.memsetD8(stream, gdn_buf, 0, 0, gdn_buf.len);
 
             var qsa_buf = try qs.Buffer.allocDomainWithHoldContext(dev, N_QSA_LAYERS * qsa_layer_stride, .device_local, hc);
             errdefer qsa_buf.deinit();
             const qsa_base = try cuda.bufferDeviceAddress(qsa_buf);
-            if (!CuMemsetFns.zeroRange(dev, qsa_base, qsa_buf.len)) {
-                try zeroDeviceBuf(stream, qsa_buf, staging);
-            }
+            try cuda.memsetD8(stream, qsa_buf, 0, 0, qsa_buf.len);
             var qsa_states: [N_QSA_LAYERS]QsaLayerState = undefined;
             for (0..N_QSA_LAYERS) |qi| {
                 var p = qsa_base + @as(u64, qi) * qsa_layer_stride;
@@ -2071,9 +1941,7 @@ pub const CudaExecutor = struct {
             var ple_buf = try qs.Buffer.allocDomainWithHoldContext(dev, PLE_HIST_LEN * HC_DIM * @sizeOf(f32), .device_local, hc);
             errdefer ple_buf.deinit();
             const ple_base = try cuda.bufferDeviceAddress(ple_buf);
-            if (!CuMemsetFns.zeroRange(dev, ple_base, ple_buf.len)) {
-                try zeroDeviceBuf(stream, ple_buf, staging);
-            }
+            try cuda.memsetD8(stream, ple_buf, 0, 0, ple_buf.len);
 
             slot_states[si] = .{
                 .gdn_state_buf = gdn_buf,
@@ -2108,9 +1976,7 @@ pub const CudaExecutor = struct {
         var work_buf = try qs.Buffer.allocDomainWithHoldContext(dev, wo.total, .device_local, hc);
         errdefer work_buf.deinit();
         const work_base = try cuda.bufferDeviceAddress(work_buf);
-        if (!CuMemsetFns.zeroRange(dev, work_base, work_buf.len)) {
-            try zeroDeviceBuf(stream, work_buf, staging);
-        }
+        try cuda.memsetD8(stream, work_buf, 0, 0, work_buf.len);
 
         const align4k = struct {
             fn f(v: usize) usize {
@@ -2302,7 +2168,7 @@ pub const CudaExecutor = struct {
             .plan_err_buf = plan_err_buf,
             .slot_states = slot_states,
             .max_slots = max_slots,
-            .sm_count = try CuMemsetFns.querySmCount(dev),
+            .sm_count = sm_count,
             .gdn_tmaps = gdn_tmaps,
             .qsa_page_table_buf = qsa_page_table_buf,
             .d_qsa_slots_buf = d_qsa_slots_buf,
@@ -2463,6 +2329,14 @@ pub const CudaExecutor = struct {
         try self.commitAndWaitChecked(&cmd);
     }
 
+    /// Fills `buf` with zeros, in the order of the main stream.
+    pub fn zeroChecked(self: *CudaExecutor, buf: qs.Buffer) !void {
+        cuda.memsetD8(self.stream, buf, 0, 0, buf.len) catch |err| {
+            self.unusable = true;
+            return err;
+        };
+    }
+
     /// Reads the exact FP32 logit computed by the most recent LM head dispatch for `(row, tok)`.
     pub fn readHeadLogit(self: *CudaExecutor, row: usize, tok: i32) !f32 {
         if (self.unusable) return error.CommandBufferExecutionFailed;
@@ -2474,26 +2348,14 @@ pub const CudaExecutor = struct {
     }
 
     /// Resets ONLY `slot`'s per-request model state (GDN recurrent/conv, QSA KV/indexer, PLE
-    /// history, and token history) using device-side `cuMemsetD8_v2` (<0.5 ms on Blackwell,
-    /// zero PCIe staging traffic), leaving all other concurrent slots untouched.
+    /// history, and token history) on the device, leaving all other concurrent slots untouched.
     pub fn resetSlot(self: *CudaExecutor, slot: usize) !void {
         if (self.unusable) return error.CommandBufferExecutionFailed;
         if (slot >= self.slot_states.len) return error.InvalidShape;
         if (slot == 0) try self.drainCommit();
         try self.syncMainStream();
         const ss = &self.slot_states[slot];
-        const qsa_base = try cuda.bufferDeviceAddress(ss.qsa_state_buf);
-        const fast_ok =
-            CuMemsetFns.zeroRange(self.dev, ss.gdn_base, ss.gdn_state_buf.len) and
-            CuMemsetFns.zeroRange(self.dev, qsa_base, ss.qsa_state_buf.len) and
-            CuMemsetFns.zeroRange(self.dev, ss.ple_hist_base, ss.ple_hist_buf.len);
-        if (!fast_ok) {
-            const staging = try self.gpa.alloc(u8, 16 << 20);
-            defer self.gpa.free(staging);
-            try zeroDeviceBuf(self.stream, ss.gdn_state_buf, staging);
-            try zeroDeviceBuf(self.stream, ss.qsa_state_buf, staging);
-            try zeroDeviceBuf(self.stream, ss.ple_hist_buf, staging);
-        }
+        for ([_]qs.Buffer{ ss.gdn_state_buf, ss.qsa_state_buf, ss.ple_hist_buf }) |buf| try self.zeroChecked(buf);
         ss.prev_tokens = .{ -1, -1 };
         if (slot == 0) {
             @memset(self.plan_err_buf.sliceAs(u32, 16).?, 0);
