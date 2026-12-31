@@ -945,7 +945,7 @@ fn openPleResidentTable(
 }
 
 fn validateSupportedWidths(cfg: config.Config, refusal: ?*model_weights.Refusal) LoadError!void {
-    if (cfg.hint8.is_hint4l_experts or cfg.hint8.expert_format == .hint4l_g16) {
+    if (cfg.hint8.expert_format == .hint4l_g16 or cfg.hint8.trunk_format == .hint4l_g16) {
         model_weights.Refusal.setOpt(refusal, "RDNA HINT: hint4l-g16 experts are not supported on rdna_hint (use HINT2-8 v2 or HINT8 packs)", .{});
         return error.UnsupportedHintWidth;
     }
@@ -1545,7 +1545,7 @@ test "rdna_hint_weights: header-only pack planner accepts valid packs and refuse
         try t.expect(std.mem.indexOfScalar(u8, msg, 0) == null);
     }
 
-    // 8. HINT4L (`hint4l-g16`) experts refused by name on `rdna_hint`
+    // 8. HINT4L (`hint4l-g16`) experts refused by name on `rdna_hint`, while HINT4v2 (`hint4v2-g16-m8` with `is_hint4l_experts=true`) passes width check
     {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -1560,6 +1560,9 @@ test "rdna_hint_weights: header-only pack planner accepts valid packs and refuse
         var refusal: model_weights.Refusal = .{};
         try t.expectError(error.UnsupportedHintWidth, planWeights(alloc, dir_path, cfg, 256, &refusal));
         try t.expect(std.mem.indexOf(u8, refusal.slice(), "hint4l-g16") != null);
+
+        cfg.hint8.expert_format = .hint4v2_s16d16;
+        try validateSupportedWidths(cfg, &refusal);
     }
 }
 
