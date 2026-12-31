@@ -2404,6 +2404,44 @@ fn moeLaunchRows(regime: forward_plan.ExecRegime, rows: u32) u32 {
     return if (regime == .decode_batch and rows <= step_kernels.MAX_BATCH_SLOTS) step_kernels.BatchGroupPolicy.launchRows(rows) else rows;
 }
 
+test "forward_dataflow: a batch of 17 to 32 rows plans the step kernels for all its rows, a prompt piece does not" {
+    const testing = std.testing;
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    for ([_]u32{ 16, 17, 24, 32 }) |rows| {
+        for ([_]forward_plan.ExecRegime{ .decode_batch, .prefill }) |regime| {
+            const sp = buildScratchBufferPlan(.{
+                .cfg = cfg,
+                .active_route = .hint8,
+                .regime = regime,
+                .tokens_in_step = rows,
+                .qsa_nb = 8192,
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = 512,
+                .ple_emb_dim = 2048,
+                .ple_k_size = 6,
+                .has_ple = true,
+                .ple_n_heads = 16,
+                .ple_ngram_size = 5,
+                .emit_logits = true,
+                .fast_caps = FastWeightCaps.all_fast,
+            });
+            const slots = sp.plan.slots;
+            const steps = regime == .decode_batch or rows == 16;
+            try testing.expectEqual(steps, slots[sp.r_logits_bf16].enabled);
+            try testing.expectEqual(steps, slots[sp.moe_u_act].enabled);
+            try testing.expectEqual(!steps, slots[sp.hyb_y2].enabled);
+            if (regime != .decode_batch) continue;
+            const per_row: u64 = 8 * 512 + 512;
+            try testing.expectEqual(rows * per_row * 2, slots[sp.moe_u_act].elemBytes());
+            try testing.expectEqual(rows * per_row * 4, slots[sp.moe_u_sw_f32].elemBytes());
+            try testing.expectEqual(@as(u64, rows) * 4 * 256 * 4, slots[sp.hc_down_part_f32].elemBytes());
+            try testing.expect(slots[sp.oq4e_sdpa_maxs].enabled);
+        }
+    }
+}
+
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
