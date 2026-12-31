@@ -6085,7 +6085,7 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         var without = try open.plan(requests, LARGE, false);
         defer without.deinit();
         try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with.state_spec.draft_requests);
-        try testing.expectEqual(Policy.stepRows(requests, 2), with.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(Policy.stepRows(Policy.A1_MAX_GROUP_ROWS, requests, 2), with.scratch_peak.base.max_decode_batch);
         try testing.expect(with.memory_contract.first_extra_block_fixed_bytes > 0);
         try testing.expectEqual(@as(u32, 0), without.state_spec.draft_requests);
         try testing.expectEqual(requests, without.scratch_peak.base.max_decode_batch);
@@ -6107,6 +6107,17 @@ test "planOpen (drafts of several requests): without room for them the plan is t
             try testing.expectEqual(@as(u32, if (budget == load) 0 else 1), tight.memory_contract.extra_block_count);
         }
     }
+
+    // Only the option plans steps of more than 16 rows, and no more than the requests that may come.
+    const rows_option = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    defer _ = c_env.unsetenv(rows_option);
+    for ([_]struct { ?[*:0]const u8, u32, u32 }{ .{ null, 32, 16 }, .{ "32", 32, 32 }, .{ "32", 24, 24 }, .{ "32", 64, 32 } }) |c| {
+        if (c[0]) |v| _ = c_env.setenv(rows_option, v, 1) else _ = c_env.unsetenv(rows_option);
+        var wide = try open.plan(c[1], LARGE, false);
+        defer wide.deinit();
+        try testing.expectEqual(c[2], wide.scratch_peak.base.max_decode_batch);
+    }
+    _ = c_env.unsetenv(rows_option);
 
     var alone = try open.plan(1, LARGE, true);
     defer alone.deinit();

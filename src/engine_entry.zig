@@ -779,7 +779,7 @@ pub const Qwen4EngineRuntime = struct {
             .owns_template = minfo.ownsTemplate(),
             .prompt_logprobs = dump_path_opt != null,
         };
-        const group_cap: u32 = step_kernels.BatchGroupPolicy.maxGroupRows(effective_conc);
+        const group_cap = vtable_mod.maxGroupRows(mh, effective_conc);
         const batch_logits_flat: []f32 = if (effective_conc > 1 and minfo.vocab_size > 0 and vtable_mod.hasMetalGpu(mh))
             alloc.alloc(f32, @as(usize, group_cap) * @as(usize, minfo.vocab_size)) catch {
                 if (dump_path_opt) |dp| alloc.free(dp);
@@ -4279,9 +4279,9 @@ pub const Qwen4EngineRuntime = struct {
         emitFinished(req.sink, req.id, reason, &lane.stats, verdict);
 
         if (lane.emitted > 0 or lane.spec_disabled_concurrency or drafts_skipped > 0) {
-            var hist_buf: [192]u8 = undefined;
+            var hist_buf: [384]u8 = undefined;
             var hist_len: usize = 0;
-            var ms_buf: [320]u8 = undefined;
+            var ms_buf: [640]u8 = undefined;
             var ms_len: usize = 0;
             for (1..MAX_BATCH_SLOTS + 1) |bs| {
                 const cnt = lane.decode_steps_by_batch[bs];
@@ -5077,7 +5077,7 @@ pub const Qwen4EngineRuntime = struct {
             return;
         }
 
-        // Split active decode rows into balanced micro-batch groups of `<= G` rows (`G <= 16` in A1),
+        // Split active decode rows into balanced micro-batch groups of `<= G` rows,
         // keeping every request's greedy text 0-ULP bit-identical to solo `M = 1` at any `N`.
         // Each group is submitted asynchronously BEFORE streaming the prior group/step's tokens
         // (`submit-before-stream` pipelining).
@@ -5090,7 +5090,7 @@ pub const Qwen4EngineRuntime = struct {
         const group_cap: u32 = if (ask > 1)
             step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS / ask
         else
-            step_kernels.BatchGroupPolicy.maxGroupRows(@intCast(self.lanes.len));
+            vtable_mod.maxGroupRows(self.model_handle, @intCast(self.lanes.len));
         const g_cnt: u32 = step_kernels.BatchGroupPolicy.groupCount(@intCast(batch_n), group_cap);
         const vocab: usize = @intCast(self.model_info.vocab_size);
         const has_gpu = vtable_mod.hasMetalGpu(self.model_handle);

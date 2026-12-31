@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const route = @import("../route.zig");
 const spec_decode = @import("spec_decode.zig");
 
 pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
@@ -17,12 +18,35 @@ pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16
 /// and Track B (batched speculative verify). Drives micro-batch splitting, `O(G)` scratch
 /// arena sizing, and load-time FC prewarm (`rt_jit == 0`, `late_fc == 0`).
 pub const BatchGroupPolicy = struct {
-    /// PR A1 group ceiling: `1..16` rows stay 0-ULP bit-identical to solo `M = 1` across
-    /// every served pack (HINT8, HINT4L, HINT2..6v2, oQ4e).
+    /// Most rows of one launch of the kernels that a step shares between its rows. The default group has no more, and
+    /// a group that drafts never has more.
     pub const A1_MAX_GROUP_ROWS: u32 = 16;
+    /// The largest group that `configuredGroupRows` may allow. More than `A1_MAX_GROUP_ROWS` rows run the shared
+    /// kernels in several launches of the same wave.
+    pub const MAX_GROUP_ROWS: u32 = 2 * A1_MAX_GROUP_ROWS;
 
-    pub fn maxGroupRows(max_concurrent: u32) u32 {
-        return @min(@max(max_concurrent, 1), A1_MAX_GROUP_ROWS);
+    /// Most rows of a group on this route, from the environment. The default stays at `A1_MAX_GROUP_ROWS` until a
+    /// server test shows that one step of up to 32 rows is faster than two.
+    pub fn configuredGroupRows(active_route: route.ActiveRoute) u32 {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_ROWS") orelse return A1_MAX_GROUP_ROWS;
+        return groupRowsFrom(active_route, std.mem.span(raw));
+    }
+
+    fn groupRowsFrom(active_route: route.ActiveRoute, text: []const u8) u32 {
+        if (active_route != .hint8) return A1_MAX_GROUP_ROWS;
+        const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return A1_MAX_GROUP_ROWS;
+        return std.math.clamp(n, A1_MAX_GROUP_ROWS, MAX_GROUP_ROWS);
+    }
+
+    /// `most_rows` is what `configuredGroupRows` gave when the model was opened.
+    pub fn maxGroupRows(most_rows: u32, max_concurrent: u32) u32 {
+        return @min(@max(max_concurrent, 1), most_rows);
+    }
+
+    /// Rows of the first launch of a group of `rows` rows; the second takes the rest. Both take at least 8 rows,
+    /// because the BF16 LM head has no kernel for 2 and 3.
+    pub fn launchRows(rows: u32) u32 {
+        return if (rows <= A1_MAX_GROUP_ROWS) rows else (rows + 1) / 2;
     }
 
     /// The largest number of requests that may draft while they decode together. With more, a step has one row for
@@ -43,10 +67,10 @@ pub const BatchGroupPolicy = struct {
 
     /// The most rows of a step for several requests: one for each, or those of the requests that draft. Dispatch, scratch
     /// and the kernels made at load all ask here. `draft_requests` is 0 without a drafter for groups.
-    pub fn stepRows(max_concurrent: u32, draft_requests: u32) u32 {
+    pub fn stepRows(most_rows: u32, max_concurrent: u32, draft_requests: u32) u32 {
         const drafting = @min(max_concurrent, draft_requests);
         const with_drafts = if (drafting < 2) 0 else @min(drafting * GROUP_DRAFT_MAX_ROWS, A1_MAX_GROUP_ROWS);
-        return @max(maxGroupRows(max_concurrent), with_drafts);
+        return @max(maxGroupRows(most_rows, max_concurrent), with_drafts);
     }
 
     pub fn groupCount(total_rows: u32, group_cap: u32) u32 {
@@ -70,9 +94,9 @@ pub const BatchGroupPolicy = struct {
     }
 };
 
-/// Single-owner maximum active rows per batched decode group (`1..16`), shared across planner,
+/// Single-owner maximum active rows per batched decode group, shared across planner,
 /// scratch sizing, prewarm, and batched decode dispatch.
-pub const MAX_BATCH_SLOTS: u32 = BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+pub const MAX_BATCH_SLOTS: u32 = BatchGroupPolicy.MAX_GROUP_ROWS;
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///
@@ -281,7 +305,8 @@ pub fn forceChunkedDenseGemv(kind: StepDispatchKind) bool {
     return kind == .batched_decode;
 }
 
-/// Most rows of a BF16 LM head, which is always one launch. More rows run the FP32 head in launches of up to 8.
+/// Most rows of one launch of the BF16 LM head. A batch of more rows takes two launches (`launchRows`), any other step
+/// runs the FP32 head in launches of up to 8.
 pub fn bf16HeadMaxRows(kind: StepDispatchKind) u32 {
     return switch (kind) {
         .batched_decode => turbonax_nax_int8.dispatch.MAX_COMPILED_BM,
@@ -364,21 +389,37 @@ test "step_kernels: only a few requests draft while they decode together" {
         .{ 1, limit, 1 }, .{ 2, limit, 8 },  .{ 4, limit, 8 }, .{ 9, limit, 9 },  .{ 16, limit, 16 }, .{ 64, limit, 16 },
         .{ 2, 0, 2 },     .{ 4, 0, 4 },      .{ 2, 4, 8 },     .{ 3, 4, 12 },     .{ 4, 4, 16 },      .{ 64, 16, 16 },
     }) |c| {
-        try std.testing.expectEqual(c[2], P.stepRows(c[0], c[1]));
+        try std.testing.expectEqual(c[2], P.stepRows(P.A1_MAX_GROUP_ROWS, c[0], c[1]));
         // No group that may form has more rows than the step was planned for.
         for (2..@min(c[0], 8) + 1) |n| {
             const requests: u32 = @intCast(n);
-            try std.testing.expect(requests * P.draftRows(requests, c[1]) <= P.stepRows(c[0], c[1]));
+            try std.testing.expect(requests * P.draftRows(requests, c[1]) <= P.stepRows(P.A1_MAX_GROUP_ROWS, c[0], c[1]));
         }
+    }
+    // Larger groups change only the plain step.
+    try std.testing.expectEqual(@as(u32, 24), P.stepRows(P.MAX_GROUP_ROWS, 24, limit));
+    try std.testing.expectEqual(@as(u32, 16), P.stepRows(P.MAX_GROUP_ROWS, 4, 4));
+}
+
+test "step_kernels: the option for larger groups keeps 16 rows by default and on oQ4e" {
+    const P = BatchGroupPolicy;
+    for ([_]struct { []const u8, u32 }{ .{ "", 16 }, .{ "x", 16 }, .{ "0", 16 }, .{ "8", 16 }, .{ " 24\n", 24 }, .{ "32", 32 }, .{ "512", 32 } }) |c| {
+        try std.testing.expectEqual(c[1], P.groupRowsFrom(.hint8, c[0]));
+        try std.testing.expectEqual(@as(u32, 16), P.groupRowsFrom(.oq4e, c[0]));
     }
 }
 
 test "step_kernels: BatchGroupPolicy borders and balanced micro-batch splitting" {
-    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.maxGroupRows(0));
-    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.maxGroupRows(1));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(16));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(17));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(1024));
+    for ([_][3]u32{ .{ 0, 1, 1 }, .{ 1, 1, 1 }, .{ 16, 16, 16 }, .{ 17, 17, 16 }, .{ 32, 32, 16 }, .{ 33, 32, 16 }, .{ 1024, 32, 16 } }) |c| {
+        try std.testing.expectEqual(c[1], BatchGroupPolicy.maxGroupRows(32, c[0]));
+        try std.testing.expectEqual(c[2], BatchGroupPolicy.maxGroupRows(16, c[0]));
+    }
+    for (1..BatchGroupPolicy.MAX_GROUP_ROWS + 1) |n| {
+        const rows: u32 = @intCast(n);
+        const first = BatchGroupPolicy.launchRows(rows);
+        try std.testing.expect(first <= 16);
+        if (rows <= 16) try std.testing.expectEqual(rows, first) else try std.testing.expect(rows - first >= 8 and rows - first <= first);
+    }
 
     try std.testing.expectEqual(@as(u32, 0), BatchGroupPolicy.groupCount(0, 16));
     try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.groupCount(16, 16));

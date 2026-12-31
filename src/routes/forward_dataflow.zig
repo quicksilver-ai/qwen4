@@ -1759,70 +1759,79 @@ pub fn encodeHcReadFused(
         const up_w = if (hq == .hint8) hc.up_jhs_q.? else hc.up.hint_v2.w_q;
         const up_ms: ?qs.Tensor = if (hq == .hint8) null else hc.up.hint_v2.w_m;
         const up_s = if (hq == .hint8) hc.up_jhs_s.? else hc.up.hint_v2.w_s;
-        var row_off: u32 = 0;
-        while (row_off < m_u32) {
-            const bm_u32: u32 = @min(HC_DEC_ROUND_ROWS, m_u32 - row_off);
-            const bm_i: i32 = @intCast(bm_u32);
-            const h_off_b: usize = @as(usize, row_off) * 4 * 2048 * 2;
-            const m_off_b: usize = @as(usize, row_off) * 2048 * 2;
-            const i_off_b: usize = @as(usize, row_off) * 4 * 2;
-            const h_sl = if (row_off == 0 and bm_u32 == m_u32)
-                h_stream
-            else
-                try viewAs(try h_stream.advanceBytes(h_off_b), &.{ bm_i, 4, 2048 }, .bfloat16);
-            const mixed_sl = if (row_off == 0 and bm_u32 == m_u32)
-                mixed_out
-            else
-                try viewAs(try mixed_out.advanceBytes(m_off_b), &.{ bm_i, 2048 }, .bfloat16);
-            const inj_sl: ?qs.Tensor = if (inj_out) |io| (if (row_off == 0 and bm_u32 == m_u32)
-                io
-            else
-                try viewAs(try io.advanceBytes(i_off_b), &.{ bm_i, 4 }, .bfloat16)) else null;
-            const prev_out_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
-                d.prev_out
-            else
-                try viewAs(try d.prev_out.advanceBytes(m_off_b), &.{ bm_i, 2048 }, .bfloat16)) else null;
-            const prev_inj_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
-                d.prev_inj
-            else
-                try viewAs(try d.prev_inj.advanceBytes(i_off_b), &.{ bm_i, 4 }, .bfloat16)) else null;
-            const h_next_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
-                d.h_next
-            else
-                try viewAs(try d.h_next.advanceBytes(h_off_b), &.{ bm_i, 4, 2048 }, .bfloat16)) else null;
-            const n4_v = try viewAs(sc.n4.?, &.{ bm_i, 4, 2048 }, .bfloat16);
-            const dp_v = try viewAs(sc.down_part_f32.?, &.{ bm_i, 4, 256 }, .float32);
-            const ip_v = try viewAs(sc.inj_part_f32.?, &.{ bm_i, 4, 4 }, .float32);
-            _ = try fc_dispatch.encodeHcL1Unified(dev, cache, enc, .{
-                .quant = hq,
-                .h_in = h_sl,
-                .norm_w = hc.hc_norm,
-                .down_w = down_w,
-                .down_ms = down_ms,
-                .down_s = down_s,
-                .inj_w = if (inj_sl != null) hc.inject_t.?.raw else null,
-                .prev_out = prev_out_sl,
-                .prev_inj = prev_inj_sl,
-                .h_next = h_next_sl,
-                .n4_out = n4_v,
-                .down_part = dp_v,
-                .inj_part = ip_v,
-                .eps = eps,
-            });
+        const Round = struct {
+            h: qs.Tensor,
+            mixed: qs.Tensor,
+            inj: ?qs.Tensor,
+            def: ?DeferredHcWrite,
+            n4: qs.Tensor,
+            down_part: qs.Tensor,
+            inj_part: qs.Tensor,
+        };
+        const h_row_b: usize = 4 * 2048 * 2;
+        const m_row_b: usize = 2048 * 2;
+        const i_row_b: usize = 4 * 2;
+        // Rounds that have their own rows of the scratch run side by side.
+        const wave_rows: u32 = @intCast(sc.down_part_f32.?.shape[0]);
+        var row: u32 = 0;
+        while (row < m_u32) {
+            const wave_start = row;
+            const wave_end = @min(m_u32, wave_start + wave_rows);
+            var buf: [HC_DEC_MAX_M / HC_DEC_ROUND_ROWS]Round = undefined;
+            var n: usize = 0;
+            while (row < wave_end) : (n += 1) {
+                const rows = @min(HC_DEC_ROUND_ROWS, wave_end - row);
+                const m_i: i32 = @intCast(rows);
+                const at: usize = row;
+                const sc_at: usize = row - wave_start;
+                buf[n] = .{
+                    .h = try viewAs(try h_stream.advanceBytes(at * h_row_b), &.{ m_i, 4, 2048 }, .bfloat16),
+                    .mixed = try viewAs(try mixed_out.advanceBytes(at * m_row_b), &.{ m_i, 2048 }, .bfloat16),
+                    .inj = if (inj_out) |io| try viewAs(try io.advanceBytes(at * i_row_b), &.{ m_i, 4 }, .bfloat16) else null,
+                    .def = if (deferred) |d| .{
+                        .prev_out = try viewAs(try d.prev_out.advanceBytes(at * m_row_b), &.{ m_i, 2048 }, .bfloat16),
+                        .prev_inj = try viewAs(try d.prev_inj.advanceBytes(at * i_row_b), &.{ m_i, 4 }, .bfloat16),
+                        .h_next = try viewAs(try d.h_next.advanceBytes(at * h_row_b), &.{ m_i, 4, 2048 }, .bfloat16),
+                    } else null,
+                    .n4 = try viewAs(try sc.n4.?.advanceBytes(sc_at * h_row_b), &.{ m_i, 4, 2048 }, .bfloat16),
+                    .down_part = try viewAs(try sc.down_part_f32.?.advanceBytes(sc_at * 4 * 256 * 4), &.{ m_i, 4, 256 }, .float32),
+                    .inj_part = try viewAs(try sc.inj_part_f32.?.advanceBytes(sc_at * 4 * 4 * 4), &.{ m_i, 4, 4 }, .float32),
+                };
+                row += rows;
+            }
+            for (buf[0..n]) |r| {
+                _ = try fc_dispatch.encodeHcL1Unified(dev, cache, enc, .{
+                    .quant = hq,
+                    .h_in = r.h,
+                    .norm_w = hc.hc_norm,
+                    .down_w = down_w,
+                    .down_ms = down_ms,
+                    .down_s = down_s,
+                    .inj_w = if (r.inj != null) hc.inject_t.?.raw else null,
+                    .prev_out = if (r.def) |d| d.prev_out else null,
+                    .prev_inj = if (r.def) |d| d.prev_inj else null,
+                    .h_next = if (r.def) |d| d.h_next else null,
+                    .n4_out = r.n4,
+                    .down_part = r.down_part,
+                    .inj_part = r.inj_part,
+                    .eps = eps,
+                });
+            }
             enc.memoryBarrierBuffers();
-            _ = try fc_dispatch.encodeHcL2Unified(dev, cache, enc, .{
-                .quant = hq,
-                .down_part = dp_v,
-                .up_w = up_w,
-                .up_ms = up_ms,
-                .up_s = up_s,
-                .n4 = n4_v,
-                .inj_part = if (inj_sl != null) ip_v else null,
-                .mixed = mixed_sl,
-                .inj = inj_sl,
-            });
+            for (buf[0..n]) |r| {
+                _ = try fc_dispatch.encodeHcL2Unified(dev, cache, enc, .{
+                    .quant = hq,
+                    .down_part = r.down_part,
+                    .up_w = up_w,
+                    .up_ms = up_ms,
+                    .up_s = up_s,
+                    .n4 = r.n4,
+                    .inj_part = if (r.inj != null) r.inj_part else null,
+                    .mixed = r.mixed,
+                    .inj = r.inj,
+                });
+            }
             enc.memoryBarrierBuffers();
-            row_off += bm_u32;
         }
         return;
     }
@@ -2401,6 +2410,50 @@ pub fn shouldUseInlineHint4lStage2(m_u32: u32, cfg: config.Config, inline_max_m:
 
 pub fn selectInlineHint4lStage2Variant(m_u32: u32) turbonax_nax_int8.moe_coop_b256.Stage2BmVariant {
     return if (m_u32 <= HINT4L_INLINE_S2_BM32_MAX_M) .bm32 else .bm64;
+}
+
+/// The row count that chooses the kernels of the router and the experts. A batch goes by the rows of one launch: from
+/// 17 rows on, the row count of the step would choose the prompt kernels, whose bits depend on the other rows.
+fn moeLaunchRows(regime: forward_plan.ExecRegime, rows: u32) u32 {
+    return if (regime == .decode_batch and rows <= step_kernels.MAX_BATCH_SLOTS) step_kernels.BatchGroupPolicy.launchRows(rows) else rows;
+}
+
+test "forward_dataflow: a batch of 17 to 32 rows plans the step kernels for all its rows, a prompt piece does not" {
+    const testing = std.testing;
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    for ([_]u32{ 16, 17, 24, 32 }) |rows| {
+        for ([_]forward_plan.ExecRegime{ .decode_batch, .prefill }) |regime| {
+            const sp = buildScratchBufferPlan(.{
+                .cfg = cfg,
+                .active_route = .hint8,
+                .regime = regime,
+                .tokens_in_step = rows,
+                .qsa_nb = 8192,
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = 512,
+                .ple_emb_dim = 2048,
+                .ple_k_size = 6,
+                .has_ple = true,
+                .ple_n_heads = 16,
+                .ple_ngram_size = 5,
+                .emit_logits = true,
+                .fast_caps = FastWeightCaps.all_fast,
+            });
+            const slots = sp.plan.slots;
+            const steps = regime == .decode_batch or rows == 16;
+            try testing.expectEqual(steps, slots[sp.r_logits_bf16].enabled);
+            try testing.expectEqual(steps, slots[sp.moe_u_act].enabled);
+            try testing.expectEqual(!steps, slots[sp.hyb_y2].enabled);
+            if (regime != .decode_batch) continue;
+            const per_row: u64 = 8 * 512 + 512;
+            try testing.expectEqual(rows * per_row * 2, slots[sp.moe_u_act].elemBytes());
+            try testing.expectEqual(rows * per_row * 4, slots[sp.moe_u_sw_f32].elemBytes());
+            try testing.expectEqual(@as(u64, rows) * 4 * 256 * 4, slots[sp.hc_down_part_f32].elemBytes());
+            try testing.expect(slots[sp.oq4e_sdpa_maxs].enabled);
+        }
+    }
 }
 
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
@@ -3355,13 +3408,16 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const has_affine_hc_pre = has_affine_hc and
         spec.tokens_in_step > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
     const hc_affine_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M) m else 1;
-    const hc_m_dec: i32 = if (spec.tokens_in_step <= HC_DEC_MAX_M)
+    const is_batched_decode = spec.regime == .decode_batch and spec.tokens_in_step >= 2 and spec.tokens_in_step <= MAX_BATCHED_DECODE_SLOTS;
+    const moe_rows = moeLaunchRows(spec.regime, spec.tokens_in_step);
+    const hc_m_dec: i32 = if (is_batched_decode)
+        m
+    else if (spec.tokens_in_step <= HC_DEC_MAX_M)
         @intCast(@min(spec.tokens_in_step, HC_DEC_ROUND_ROWS))
     else
         1;
     const need_lin_rot = spec.tokens_in_step <= step_kernels.DENSE_GEMV_MAX_ROWS or
         (spec.active_route == .hint8 and spec.tokens_in_step < HINT4L_UNPACK_MIN_M);
-    const is_batched_decode = spec.regime == .decode_batch and spec.tokens_in_step >= 2 and spec.tokens_in_step <= MAX_BATCHED_DECODE_SLOTS;
     const has_tnx_gdn_dec_1disp = spec.active_route == .hint8 and
         (is_batched_decode or
             turbonax_gdn.gdn_unified.isServedDecodeTl(@intCast(spec.tokens_in_step)) or
@@ -3390,12 +3446,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const need_legacy_attn_qkv = !fast_l267_qkv_prep;
     const fast_shared_s1 = spec.active_route == .hint8 and
         spec.fast_caps.joined_shared_gu and
-        spec.tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        moe_rows > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         spec.tokens_in_step <= turbonax_nax_int8.moe_dense_stage1.MAX_M and
         spec.sh_inter == turbonax_nax_int8.moe_dense_stage1.INTER_DIM;
     const unpack_min_m = if (spec.hint4l_thresholds) |t| t.unpack_min_m else configuredUnpackMinM();
     const eff_coop_min_m = effectiveHint4CoopMinM(spec.fast_caps.hint4v2_experts, unpack_min_m);
-    const has_coop = hasCoopB256Moe(spec.active_route, spec.tokens_in_step, spec.cfg) and
+    const has_coop = hasCoopB256Moe(spec.active_route, moe_rows, spec.cfg) and
         (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= eff_coop_min_m);
     const fast_coop = has_coop and spec.fast_caps.coop_moe;
     const has_oq4e_compact_moe = hasOq4eCompactMoe(spec.active_route, spec.tokens_in_step, spec.cfg);
@@ -3447,7 +3503,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const packed_rows = if (spec.fast_caps.packed_trunk) spec.tokens_in_step else 0;
     // Without the fused kernels the hyper connections go through `encodeLinear`.
     const unpacks_hc = trunkIsUnpacked(.hyper_connection, packed_rows) or (need_legacy_hc and linear_dispatch.trunkLinearNeedsUnpack(packed_rows));
-    const unpacks_shared = trunkIsUnpacked(.shared_expert, packed_rows);
+    const unpacks_shared = spec.fast_caps.packed_trunk and trunkIsUnpacked(.shared_expert, moe_rows);
     const trunk_i8: TrunkUnpackSlots(usize) = .{
         .gdn = plan.addInPhase("trunk_i8_gdn", &.{ TrunkUnpackRows.GDN, h }, .int8, trunkIsUnpacked(.gdn, packed_rows), PHASE_GDN) catch unreachable,
         .attn = plan.addInPhase("trunk_i8_attn", &.{ TrunkUnpackRows.ATTN, h }, .int8, trunkIsUnpacked(.attn, packed_rows), PHASE_ATTN) catch unreachable,
@@ -3530,7 +3586,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const attn_v_raw = plan.addInPhase("attn_v_raw", &.{ m, hkv, hd }, .bfloat16, need_legacy_attn_qkv, PHASE_ATTN) catch unreachable;
     const attn_sdpa_dedicated = plan.addInPhase("attn_sdpa", &.{ 1, hq, m, hd }, .bfloat16, fast_l267_qkv_prep, PHASE_ATTN) catch unreachable;
     const has_unified_dense_sdpa = (spec.active_route == .oq4e or spec.active_route == .hint8) and
-        spec.tokens_in_step <= turbonax_qsa.MAX_SLICED_PROMPT_M;
+        (is_batched_decode or spec.tokens_in_step <= turbonax_qsa.MAX_SLICED_PROMPT_M);
     const dense_sdpa_m: i32 = if (is_batched_decode)
         m
     else if (has_unified_dense_sdpa)
@@ -3640,13 +3696,13 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         0;
     const router_splitk_scratch = plan.addInPhase("router_splitk_scratch", &.{@max(router_splitk_elems, 1)}, .float32, router_splitk_elems > 0, PHASE_MOE) catch unreachable;
     const has_tnx_router_dec = spec.active_route == .hint8 and
-        spec.tokens_in_step <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        moe_rows <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         !is_non_35b_router;
     const r_logits_bf16 = plan.addInPhase("r_logits_bf16", &.{ m, 256 }, .bfloat16, has_tnx_router_dec, PHASE_MOE) catch unreachable;
-    const has_moe_unified = (spec.active_route == .hint8 and step_kernels.experts(.hint4l, spec.tokens_in_step) == .hint4l_unified) or
-        (spec.active_route == .oq4e and step_kernels.experts(.oq4e, spec.tokens_in_step) == .oq4e_unified);
+    const has_moe_unified = (spec.active_route == .hint8 and step_kernels.experts(.hint4l, moe_rows) == .hint4l_unified) or
+        (spec.active_route == .oq4e and step_kernels.experts(.oq4e, moe_rows) == .oq4e_unified);
     const moe_u_pack: turbonax_nax_int8.moe_unified.Pack = if (spec.active_route == .oq4e) .oq4e else .hint8;
-    const moe_u_m: u32 = @intCast(@min(spec.tokens_in_step, turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M));
+    const moe_u_m: u32 = if (has_moe_unified) spec.tokens_in_step else 1;
     const moe_u_sh: u32 = @max(spec.sh_inter, 1);
     const moe_u_sw_elems: i32 = if (has_moe_unified and spec.active_route != .oq4e)
         @intCast(turbonax_nax_int8.moe_unified.verifySwScratchElems(moe_u_pack, moe_u_m, spec.cfg.moe_intermediate_size, moe_u_sh))
@@ -3669,7 +3725,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     ));
     const oq4e_moe_h = plan.addInPhase("oq4e_moe_h", &.{ m, oq4e_moe_stride }, .bfloat16, has_oq4e_dec_moe, PHASE_MOE) catch unreachable;
     const has_hint4l_smallm_moe = spec.active_route == .hint8 and
-        step_kernels.experts(.hint4l, spec.tokens_in_step) == null and
+        step_kernels.experts(.hint4l, moe_rows) == null and
         spec.tokens_in_step >= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MIN_M and
         spec.tokens_in_step <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
         !is_non_35b_router;
@@ -3683,7 +3739,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const hyb_inv_pair = plan.addInPhase("hyb_inv_pair", &.{@intCast(hyb_ta_u32)}, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const hyb_hot_tiles = plan.addInPhase("hyb_hot_tiles", &.{ hyb_max_ht, 4 }, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const hyb_hot_meta = plan.addInPhase("hyb_hot_meta", &.{2}, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
-    const has_hint8_dec_moe = isHint8SmallMMoeShape(spec.active_route, spec.tokens_in_step, spec.cfg);
+    const has_hint8_dec_moe = isHint8SmallMMoeShape(spec.active_route, moe_rows, spec.cfg);
     const hyb_y2 = plan.addInPhase("hyb_y2", &.{ @intCast(hyb_ta_u32), h }, .bfloat16, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const moe_offs = plan.addInPhase("moe_offs", &.{@intCast(spec.cfg.num_experts + 1)}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_toks = plan.addInPhase("moe_toks", &.{ta}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
@@ -5589,7 +5645,57 @@ fn encodeGemvChunked(
     }
 }
 
-/// Single-owner 5-wave small-M (`1 <= M <= ROUTER_MAX_M`) HINT8 MoE trunk encoder.
+/// `encodeMoeRotRouterGateEk` for `m` rows, more than 16 of them in two launches side by side.
+fn encodeRotRouterGateRows(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.moe_route_gate.RotRouterGateSpec,
+    m: u32,
+) DataflowError!void {
+    const first = step_kernels.BatchGroupPolicy.launchRows(m);
+    var row: u32 = 0;
+    while (row < m) : (row += first) {
+        const at: i32 = @intCast(row);
+        const rows: i32 = @intCast(@min(first, m - row));
+        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
+            .x_in = try rowsAs(spec.x_in, at, &.{ rows, spec.x_in.shape[1] }, .bfloat16),
+            .w_r = spec.w_r,
+            .w_sg = spec.w_sg,
+            .x_rot = try rowsAs(spec.x_rot, at, &.{ rows, spec.x_rot.shape[1] }, .bfloat16),
+            .r_logits = try rowsAs(spec.r_logits, at, &.{ rows, spec.r_logits.shape[1] }, .bfloat16),
+            .sg_logit = try rowsAs(spec.sg_logit, at, &.{rows}, .bfloat16),
+        });
+    }
+}
+
+/// `encodeMoeRouterSoftmax` for `m` rows, more than 16 of them in two launches side by side.
+fn encodeRouterSoftmaxRows(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    logits: qs.Tensor,
+    inds: qs.Tensor,
+    scores: qs.Tensor,
+    m: u32,
+) DataflowError!void {
+    const topk: i32 = @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK);
+    const inds_2d = try viewAs(inds, &.{ @intCast(m), topk }, .uint32);
+    const scores_2d = try viewAs(scores, &.{ @intCast(m), topk }, .bfloat16);
+    const first = step_kernels.BatchGroupPolicy.launchRows(m);
+    var row: u32 = 0;
+    while (row < m) : (row += first) {
+        const at: i32 = @intCast(row);
+        const rows: i32 = @intCast(@min(first, m - row));
+        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
+            .logits = try rowsAs(logits, at, &.{ rows, logits.shape[1] }, .bfloat16),
+            .inds = try rowsAs(inds_2d, at, &.{ rows, topk }, .uint32),
+            .scores = try rowsAs(scores_2d, at, &.{ rows, topk }, .bfloat16),
+        });
+    }
+}
+
+/// Single-owner 5-wave small-M (`1 <= M <= ROUTER_MAX_M`, a batch up to twice that) HINT8 MoE trunk encoder.
 /// Shared by `encodeForwardStepIntoEncoder` and block-level GPU parity tests so test
 /// coverage exercises the exact production wave sequence (router -> shared+S1 -> SwiGLU+Rot
 /// -> shared_down -> S2 weighted sum + shared).
@@ -5617,22 +5723,18 @@ pub fn encodeHint8SmallMMoe(
     const has_sgu_h8 = moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8;
     const use_sh_gemv = has_sgu_h8 and sc.sh_gu != null;
 
-    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
+    try encodeRotRouterGateRows(dev, pcache, enc, .{
         .x_in = mixed,
         .w_r = wr_t,
         .w_sg = wsg_t,
         .x_rot = sc.x_rot_m,
         .r_logits = sc.r_logits_bf16,
         .sg_logit = sc.r_sg,
-    });
+    }, @intCast(m));
     moe_cache.x_rot_bf16 = sc.x_rot_m;
     enc.memoryBarrierBuffers();
 
-    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
-        .logits = sc.r_logits_bf16,
-        .inds = try viewAs(sc.r_inds, &.{ m, @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK) }, .uint32),
-        .scores = try viewAs(sc.r_scores, &.{ m, @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK) }, .bfloat16),
-    });
+    try encodeRouterSoftmaxRows(dev, pcache, enc, sc.r_logits_bf16, sc.r_inds, sc.r_scores, @intCast(m));
     if (use_sh_gemv) {
         const sgu = moe.shared_gate_up.?.hint8;
         try encodeGemvChunked(dev, pcache, enc, sc.x_rot_m, sgu.w_q, sgu.w_s, sc.sh_gu.?);
@@ -11123,6 +11225,7 @@ fn encodeBlockMoe(
     lin_sc_sh.trunk_i8 = sc.trunk_i8.shared_dn;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
+    const moe_rows = moeLaunchRows(bctx.regime, m_u32);
     const h_u32 = bctx.h_u32;
     const h = bctx.h;
     const topk = bctx.topk;
@@ -11158,7 +11261,7 @@ fn encodeBlockMoe(
     };
     const wsg_t: ?qs.Tensor = if (profile.usesOq4eAffine()) null else try fusedGateOperand(moe, h);
     const use_prefill_router_i8 = weights.prefill_router == .int8 and
-        m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        moe_rows > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         m_u32 <= turbonax_nax_int8.prefill_router_i8.PREFILL_MAX_M and
         num_e == turbonax_nax_int8.prefill_router_i8.E_DIM and
         r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
@@ -11166,14 +11269,14 @@ fn encodeBlockMoe(
         lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null;
     const use_prefill_router_bf16 = profile.usesHint8Nax() and
         weights.prefill_router == .bf16 and
-        m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        moe_rows > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         r_logits_mlx != null and
         num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM;
 
     // Single-owner unified MoE resolver: fails closed with `error.UnifiedMoePreconditionFailed`
     // for HINT4L (`M = 1..16`) and served HINT8 (`M = 1..4`) if ANY precondition is missing —
     // never silently falls through to `encodeHint8SmallMMoe` or hybrid (`M >= 17`).
-    const unified_moe_pack = try resolveValidatedUnifiedMoePack(moe, cfg, m_u32, sh_inter, .{
+    const unified_moe_pack = try resolveValidatedUnifiedMoePack(moe, cfg, moe_rows, sh_inter, .{
         .has_moe_u_act = sc.moe_u_act != null,
         .has_moe_u_sw_f32 = sc.moe_u_sw_f32 != null,
         .has_rot_bf16 = lin_sc_h.rot_bf16 != null,
@@ -11192,28 +11295,24 @@ fn encodeBlockMoe(
         //   - Form 1 (oQ4e): `M = 1` Router Top-8 folded into `DecodeS1FusedRouter -> DecodeS2` (skipping
         //     standalone `encodeMoeRouterTopkMlx` + barrier); `M = 2..16` standalone `encodeMoeRouterTopkMlx`
         //     -> verbatim `nax_bf16.moe_decode` (2 launches).
-        const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, m_u32);
+        const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, moe_rows);
         var fused_r_logits: ?qs.Tensor = null;
         const x_for_moe: qs.Tensor = switch (u_pack) {
             .hint8, .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
-                _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
+                try encodeRotRouterGateRows(dev, pcache, enc, .{
                     .x_in = mixed,
                     .w_r = wr_t,
                     .w_sg = wsg_t.?,
                     .x_rot = x_rot_m,
                     .r_logits = r_logits_bf16.?,
                     .sg_logit = r_sg,
-                });
+                }, m_u32);
                 enc.memoryBarrierBuffers();
                 if (fuse_router_s1) {
                     fused_r_logits = r_logits_bf16.?;
                 } else {
-                    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
-                        .logits = r_logits_bf16.?,
-                        .inds = try viewAs(r_inds, &.{ m, 8 }, .uint32),
-                        .scores = try viewAs(r_scores, &.{ m, 8 }, .bfloat16),
-                    });
+                    try encodeRouterSoftmaxRows(dev, pcache, enc, r_logits_bf16.?, r_inds, r_scores, m_u32);
                     enc.memoryBarrierBuffers();
                 }
                 telemetry.record(.moe_router);
@@ -11284,7 +11383,7 @@ fn encodeBlockMoe(
         }
         telemetry.record(.moe_stage1);
         telemetry.record(.moe_stage2);
-    } else if (isHint8SmallMMoeShape(active_route, m_u32, cfg) and
+    } else if (isHint8SmallMMoeShape(active_route, moe_rows, cfg) and
             r_logits_bf16 != null and
             moe_y1 != null and sh_act != null and
             sh_g != null and sh_u != null and
@@ -12270,16 +12369,18 @@ pub fn encodeServedLmHead(
     const oq4e_q6_direct = lm_head_kind == .oq4e_q6_g64 and
         lm_rows >= 1 and lm_rows <= 16 and
         model_weights.isAffineQ6G64(lm_head);
-    // The direct BF16 head is always one launch, because each launch reads the whole head. A step of one request uses
-    // it for up to 8 rows, a batch for up to 16; `isServedLmHeadPair` refuses 2 and 3. Other row counts run FP32.
-    const hint8_bf16_served = isHintTrunkLinear(lm_head) and
-        lm_rows >= 1 and
-        lm_rows_u32 <= step_kernels.bf16HeadMaxRows(lin_final.stepKind()) and
-        turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
     const hint8_f32_max_m: i32 = if (lin_final.force_hint8_gemv_chunked)
         @intCast(MAX_BATCHED_DECODE_SLOTS)
     else
         @intCast(step_kernels.DENSE_GEMV_MAX_ROWS);
+    // Each launch reads the whole head, so the BF16 head takes as few as it can. A step of one request uses it for up
+    // to 8 rows, a batch for up to 16 rows in one launch and for more in two halves; `isServedLmHeadPair` refuses 2
+    // and 3. Other row counts run FP32.
+    const bf16_launch_rows = linear_dispatch.lmHeadCheckRows(.bfloat16, lin_final.stepKind(), lm_rows_u32);
+    const hint8_bf16_served = isHintTrunkLinear(lm_head) and
+        lm_rows >= 1 and
+        bf16_launch_rows <= step_kernels.bf16HeadMaxRows(lin_final.stepKind()) and
+        turbonax_nax_int8.dispatch.isServedLmHeadPair(bf16_launch_rows, n_lm, h_u32, .bfloat16);
     const hint8_f32_served = !hint8_bf16_served and
         lm_rows > 1 and
         isHintTrunkLinear(lm_head) and
@@ -12914,6 +13015,8 @@ pub fn checkGroupStep(
 ) DataflowError!void {
     if (served_model.firstUnserved(cfg) != null) return error.ModelValueNotServed;
     if (tokens != group.total or slots.len != group.count) return error.InvalidShape;
+    // Only the HINT packs have kernels for the second launch.
+    if (active_route != .hint8 and tokens > step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS) return error.InvalidShape;
     // DFlash2 is off on oQ4e, and MTP drafts only for one request alone.
     if (group.anyChecks() and active_route != .hint8) return error.VerifyUnsupported;
     for (slots, 0..) |sl, bi| {

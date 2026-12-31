@@ -1232,6 +1232,8 @@ pub const SlotStateSpec = struct {
     df2_num_taps: u32 = 0,
     /// Requests that may draft while they decode together. 0: groups do not draft.
     draft_requests: u32 = 0,
+    /// Most rows of a step in which each request has one row (`BatchGroupPolicy.configuredGroupRows`).
+    group_rows: u32 = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -2693,7 +2695,7 @@ pub const MetalExecutor = struct {
             std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
             self.state_spec.draft_requests = 0;
             var base = self.scratch_peak.base;
-            base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, 0);
+            base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(self.state_spec.group_rows, max_concurrent, 0);
             self.scratch_peak = .init(base, MAX_STEP_TOKENS, self.scratch_peak.extras);
             self.setChunk(try self.sizesFor(self.resolved_chunk));
         }
@@ -3416,6 +3418,7 @@ pub const MetalExecutor = struct {
                 const n = @min(drafter_dflash2.configuredGroupDrafts(), max_concurrent);
                 break :blk if (n < 2) 0 else n;
             },
+            .group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(active_route),
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -3502,7 +3505,7 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, state_spec.draft_requests);
+        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, max_concurrent, state_spec.draft_requests);
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -4300,6 +4303,11 @@ pub const MetalExecutor = struct {
         }
         built.deinit(self.allocator);
         self.allocator.destroy(built);
+    }
+
+    /// Most rows of a step in which each request has one row.
+    pub fn groupRows(self: *const MetalExecutor) u32 {
+        return if (self.state_spec) |spec| spec.group_rows else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
     }
 
     /// How many requests may draft while they decode together. 0: none.
@@ -5424,7 +5432,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
-        if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
+        if (slots.len < 2 or slots.len > self.groupRows() or tokens.len != slots.len) return error.InvalidShape;
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
@@ -5652,8 +5660,8 @@ pub const MetalExecutor = struct {
             const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
             if (!self.verify_ready or draft_requests == 0) return error.VerifyUnsupported;
             // Scratch and kernels are only there for so many rows.
-            if (group.total > step_kernels.BatchGroupPolicy.stepRows(self.max_concurrent, draft_requests)) return error.InvalidShape;
-        }
+            if (group.total > step_kernels.BatchGroupPolicy.stepRows(self.groupRows(), self.max_concurrent, draft_requests)) return error.InvalidShape;
+        } else if (group.total > self.groupRows()) return error.InvalidShape;
 
         var slot_ptrs: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
         var slot_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
@@ -5914,7 +5922,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
-        if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
+        if (slots.len < 2 or slots.len > self.groupRows() or tokens.len != slots.len) return error.InvalidShape;
         if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK or k_req > self.cfg.vocab_size) return error.InvalidShape;
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();

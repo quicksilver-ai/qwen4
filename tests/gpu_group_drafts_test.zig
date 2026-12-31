@@ -814,7 +814,7 @@ test "group drafts: the limit gives the rows, the captures and their place in th
         try testing.expectEqual(fixed, m.exec.group_captures.?.arena.capacity());
 
         // 10 places, so a step has at most 10 rows.
-        const most = Policy.stepRows(PLACES, n);
+        const most = Policy.stepRows(Policy.A1_MAX_GROUP_ROWS, PLACES, n);
         try testing.expectEqual(@as(u32, PLACES), most);
         try testing.expectError(error.InvalidShape, m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0 .. most + 1], &.{ 8, most - 7 }, &m.hash, &m.tel));
         try m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0..most], &.{ 8, most - 8 }, &m.hash, &m.tel);

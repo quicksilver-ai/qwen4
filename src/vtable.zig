@@ -31,6 +31,7 @@ const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const step_kernels = @import("shared/step_kernels.zig");
 const turn_state = @import("turn_state.zig");
 const quickcache = @import("quickcache");
 const TurnSnapshot = quickcache.TurnSnapshot;
@@ -1341,6 +1342,13 @@ pub fn hasMetalGpu(model: *anyopaque) bool {
     return h.gpu != null;
 }
 
+/// Most rows of one batched decode step of this model for `max_concurrent` requests.
+pub fn maxGroupRows(model: *anyopaque, max_concurrent: u32) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    const Policy = step_kernels.BatchGroupPolicy;
+    return Policy.maxGroupRows(if (h.gpu) |*g| g.groupRows() else Policy.A1_MAX_GROUP_ROWS, max_concurrent);
+}
+
 /// Binds a `quickbatch.Scheduler`-opened `SeqHandle` to a physical GPU slot, handling `#80`
 /// `TurnSnapshot` restore/capture through the exact same single owner as `cAllocSlot`.
 /// When `prefer_slot0` is true (solo admit, N1), takes place 0 on a turn miss (evicting any
@@ -2505,8 +2513,8 @@ fn cDecodeStep(
         return Verdict.ok;
     }
     if (h.gpu != null and seqs.len >= 2) {
-        if (seqs.len > metal_exec.MAX_BATCH_SLOTS) {
-            return Verdict.refuse(.failed, "metal decode_step batch exceeds B=16");
+        if (seqs.len > h.gpu.?.groupRows()) {
+            return Verdict.refuse(.failed, "metal decode_step has more requests than one step takes");
         }
         var slot_buf: [metal_exec.MAX_BATCH_SLOTS]u32 = undefined;
         for (seqs.slice(), 0..) |sq, i| slot_buf[i] = slotFromSeq(sq).?;
