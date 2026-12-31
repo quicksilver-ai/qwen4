@@ -5471,6 +5471,7 @@ pub const Qwen4EngineRuntime = struct {
                 }
             },
             .decode_batch => {
+                if (comptime @import("builtin").is_test) if (test_before_mode_check) |h| h.run(h.ctx);
                 const is_solo_decode = (plan.item_count == 1 and self.concurrentDemand() <= 1);
                 if (is_solo_decode) {
                     self.flushAndSweep();
@@ -5685,6 +5686,11 @@ pub fn setTestBeforeCommitHook(
     rt.test_before_commit_hook = hook;
     rt.test_before_commit_ctx = ctx;
 }
+
+pub const TestStepHook = struct { ctx: *anyopaque, run: *const fn (*anyopaque) void };
+/// Test-only: runs on the engine's thread in a decode step, after `ensureConcurrencyState` and before the engine looks
+/// again how many requests want to run. Set it while no request runs.
+pub var test_before_mode_check: ?TestStepHook = null;
 
 /// Test-only: groups that draft always ask for `rows` rows. Set it while no request runs.
 pub fn setGroupRowsForTest(handle: *anyopaque, rows: u32) void {
