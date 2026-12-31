@@ -4527,7 +4527,7 @@ pub const Qwen4EngineRuntime = struct {
                 for (plan.slice()) |item| {
                     self.stepPrefillItem(item);
                 }
-                sched.recordStepDuration(.prefill_chunk, nowNs() -| t_step0);
+                sched.recordStepDuration(.prefill_chunk, plan.total_tokens, nowNs() -| t_step0);
             },
             .decode_batch => {
                 const is_solo_decode = (plan.item_count == 1 and self.concurrentDemand() <= 1);
@@ -4540,7 +4540,7 @@ pub const Qwen4EngineRuntime = struct {
                 } else {
                     self.stepBatchedDecodePlan(&plan);
                 }
-                sched.recordStepDuration(.decode_batch, nowNs() -| t_step0);
+                sched.recordStepDuration(.decode_batch, plan.total_tokens, nowNs() -| t_step0);
             },
         }
         self.syncStatusCounts();
