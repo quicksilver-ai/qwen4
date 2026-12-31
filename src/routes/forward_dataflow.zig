@@ -12614,10 +12614,10 @@ pub const TopKOutSpec = struct {
 /// Returns true if layer `li` should flush the active CommandBuffer asynchronously to overlap
 /// CPU command encoding of remaining layers behind GPU execution (0-ULP bit-exact, 0 drains).
 ///
-/// Default (`verify_stride == null`) for both `M = 1` decode and speculative `tree_verify`
-/// (`2 <= M <= 16`) when `num_layers >= 8`: flush after L0 (immediate GPU kick) and mid-trunk
-/// (`num_layers / 2 - 1`, i.e. L19 on 40L and L3 on 8L) -> 2 flushes, 3 CBs total, staying
-/// strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`.
+/// Default (`verify_stride == null`) for `M = 1` decode, multi-row `.decode_batch` (`M >= 2`),
+/// and speculative `tree_verify` (`2 <= M <= 16`) when `num_layers >= 8`: flush after L0
+/// (immediate GPU kick) and mid-trunk (`num_layers / 2 - 1`, i.e. L19 on 40L and L3 on 8L) ->
+/// 2 flushes, 3 CBs total, staying strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`.
 /// Explicit `verify_stride` overrides `tree_verify` (`0` = off, `>0` = L0 + multiples of stride).
 pub fn shouldFlushLayerAsyncWithVerifyStride(
     regime: forward_plan.ExecRegime,
@@ -12629,6 +12629,9 @@ pub fn shouldFlushLayerAsyncWithVerifyStride(
     if (num_layers < 8 or li + 1 >= num_layers) return false;
     const mid_li = (num_layers / 2) - 1;
     if (m_u32 == 1) {
+        return li == 0 or li == mid_li;
+    }
+    if (regime == .decode_batch and m_u32 >= 2) {
         return li == 0 or li == mid_li;
     }
     if (regime == .tree_verify and m_u32 >= 2 and m_u32 <= 16) {
@@ -15239,11 +15242,37 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode, speculative ver
         try testing.expectEqual(tc.want, cnt);
     }
 
-    // Small prefill (M < 64), out-of-range verify (M > 16), and multi-row decode_batch stay strictly 1-CB.
+    // Multi-row batched decode (`M >= 2`) on 8L and 40L: L0 + mid_li -> 2 flushes (3 CBs total,
+    // strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`), overlapping CPU command encoding of
+    // remaining layers behind GPU execution; 4L and M = 0 stay strictly 1-CB.
+    for ([_]u32{ 2, 4, 8, 9, 16, 32 }) |m| {
+        for (0..4) |li| {
+            try testing.expect(!shouldFlushLayerAsync(.decode_batch, m, 4, li));
+        }
+        var dec8_b_flushes: usize = 0;
+        for (0..8) |li| {
+            const f = shouldFlushLayerAsync(.decode_batch, m, 8, li);
+            try testing.expectEqual(li == 0 or li == 3, f);
+            if (f) dec8_b_flushes += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), dec8_b_flushes);
+
+        var dec40_b_flushes: usize = 0;
+        for (0..40) |li| {
+            const f = shouldFlushLayerAsync(.decode_batch, m, 40, li);
+            try testing.expectEqual(li == 0 or li == 19, f);
+            if (f) dec40_b_flushes += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), dec40_b_flushes);
+        try testing.expect(1 + dec40_b_flushes < qs.HoldContext.MAX_INFLIGHT_CBS);
+    }
+
+    // Small prefill (M < 64), out-of-range verify (M > 16), and M = 0 stay strictly 1-CB.
     try testing.expect(!shouldFlushLayerAsync(.prefill, 32, 40, 3));
     try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 0));
     try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 19));
-    try testing.expect(!shouldFlushLayerAsync(.decode_batch, 8, 40, 19));
+    try testing.expect(!shouldFlushLayerAsync(.decode_batch, 0, 40, 0));
+    try testing.expect(!shouldFlushLayerAsync(.decode_batch, 0, 40, 19));
 }
 
 test "forward_dataflow: the fused oQ4e layers take Q8-G64 weights only (#146)" {

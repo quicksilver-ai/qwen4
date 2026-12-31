@@ -957,7 +957,7 @@ pub const PoolAllocWorker = struct {
         {
             self.mu.lockUncancelable(io);
             self.stop = true;
-            self.cond.signal(io);
+            self.cond.broadcast(io);
             self.mu.unlock(io);
         }
         if (self.thread) |th| {

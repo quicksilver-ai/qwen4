@@ -200,7 +200,6 @@ const ActiveLane = struct {
     emitted: u32 = 0,
     next_tok: u32 = 0,
     req_seed: u64 = 0,
-    rng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0),
     tg_state: ToolGateState = .{},
     dump_active: bool = false,
     dump_start_size: u64 = 0,
@@ -472,6 +471,7 @@ pub const Qwen4EngineRuntime = struct {
     test_idle_hook_ctx: ?*anyopaque = null,
     test_idle_hook_done: bool = false,
     test_idle_hook_ran: bool = false,
+    test_idle_waiters: u32 = 0,
 
     /// Changes the drafts of request `req_id` for a round of a group. Its answer has `emitted` tokens so far.
     pub const TestDraftsHook = *const fn (ctx: *anyopaque, req_id: u64, emitted: u32, drafts: []u32) void;
@@ -642,11 +642,17 @@ pub const Qwen4EngineRuntime = struct {
         self.cancel_id_scratch = .empty;
     }
 
+    /// Single wake owner for every `self.mu`-protected state transition that `workerMain`,
+    /// `cTrim`, or `runIdleHookForTest` may wait on. Caller MUST hold `self.mu`.
+    fn wakeWorkerLocked(self: *Qwen4EngineRuntime) void {
+        self.cond.broadcast(io);
+    }
+
     fn wakeWorkerFromPool(raw: ?*anyopaque) void {
         const ptr = raw orelse return;
         const self: *Qwen4EngineRuntime = @ptrCast(@alignCast(ptr));
         self.mu.lockUncancelable(io);
-        self.cond.broadcast(io);
+        self.wakeWorkerLocked();
         self.mu.unlock(io);
     }
 
@@ -887,6 +893,9 @@ pub const Qwen4EngineRuntime = struct {
         for (self.live_reqs.items, 0..) |r, idx| {
             if (r == req) {
                 _ = self.live_reqs.swapRemove(idx);
+                if (self.test_idle_waiters > 0 and self.live_reqs.items.len == 0 and self.active_lane_count == 0) {
+                    self.wakeWorkerLocked();
+                }
                 return;
             }
         }
@@ -898,7 +907,7 @@ pub const Qwen4EngineRuntime = struct {
         defer self.mu.unlock(io);
         self.closing = true;
         for (self.live_reqs.items) |req| req.cancelled.store(true, .release);
-        self.cond.broadcast(io);
+        self.wakeWorkerLocked();
     }
 
     pub fn onWorker(self: *const Qwen4EngineRuntime) bool {
@@ -1056,7 +1065,7 @@ pub const Qwen4EngineRuntime = struct {
                     self.live_reqs.appendAssumeCapacity(req);
                     self.next_sched_id = sid +% 1;
                     if (self.next_sched_id == 0) self.next_sched_id = 1;
-                    self.cond.broadcast(io);
+                    self.wakeWorkerLocked();
                 }
             }
         }
@@ -1085,7 +1094,7 @@ pub const Qwen4EngineRuntime = struct {
             }
         }
         if (matched_live and removed == null) self.cancel_epoch +%= 1;
-        self.cond.broadcast(io);
+        self.wakeWorkerLocked();
         self.mu.unlock(io);
 
         if (removed) |req| {
@@ -1188,12 +1197,29 @@ pub const Qwen4EngineRuntime = struct {
             sampling.logit_bias.len == 0;
     }
 
+    /// Pure route/mode gate for stochastic speculative verification (`temperature >= 0.01`, no penalties):
+    /// - Requires a Metal GPU route (`supports_gpu_topk_tree == true`; keeps `rdna_gguf` greedy-only so
+    ///   AMD requests never enter Metal-only `verifySpeculativeTreeLogits`).
+    /// - DFlash2 (`has_df2_tree == true`) supports both GPU Top-K and full-vocab stochastic verify.
+    /// - Linear MTP (`has_df2_tree == false`) drafts stochastically only when GPU Top-K is active
+    ///   (`1 <= top_k <= 64`, e.g. card `top_k = 20`), keeping unmeasured full-vocab requests plain.
+    pub fn supportsStochasticSpec(
+        supports_gpu_topk_tree: bool,
+        has_df2_tree: bool,
+        sampling: Sampling,
+        vocab_size: u32,
+    ) bool {
+        if (!supports_gpu_topk_tree) return false;
+        if (has_df2_tree) return true;
+        return usesGpuTopK(sampling, vocab_size);
+    }
+
     pub fn shouldUseSpec(
         no_drafts: bool,
         prompt_logprobs: bool,
         caps_drafts: bool,
         internal_max_draft_tokens: u32,
-        has_df2_tree: bool,
+        supports_stochastic_spec: bool,
         sampling: Sampling,
         logprobs: u32,
     ) bool {
@@ -1202,12 +1228,22 @@ pub const Qwen4EngineRuntime = struct {
             caps_drafts and
             internal_max_draft_tokens > 0 and
             noSamplingPenalties(sampling) and
-            (lifecycle.isGreedyTemperature(sampling.temperature) or has_df2_tree) and
+            std.math.isFinite(sampling.temperature) and
+            (lifecycle.isGreedyTemperature(sampling.temperature) or supports_stochastic_spec) and
             logprobs == 0;
     }
 
     fn isPureGreedy(sampling: Sampling) bool {
         return lifecycle.isGreedyTemperature(sampling.temperature) and noSamplingPenalties(sampling);
+    }
+
+    /// Position-keyed target uniform `u in [0, 1)` determined strictly by `(request_seed, emitted_pos)`.
+    /// Shared across plain decode (prefill, solo, batched, spec-plain) and stochastic linear-MTP
+    /// verification so one seed draws the exact same target token at every emitted position
+    /// regardless of draft width, ladder timings, engine restarts, or drafts on/off.
+    pub fn targetDrawUniform(request_seed: u64, emitted_pos: u64) f64 {
+        const rng = Philox4x32.init(request_seed, emitted_pos, 0);
+        return @floatCast(rng.uniformF32(0));
     }
 
     /// Exact Salmon et al. (2011) Philox-4x32-10 counter-based PRNG (matches quickdraft ABI v3).
@@ -1650,8 +1686,94 @@ pub const Qwen4EngineRuntime = struct {
         masks: suppress.SuppressMaskPair,
         rng: *std.Random.DefaultPrng,
     ) u32 {
+        return sampleNextTokenTopKWithUniform(allocator, scratch, vals, ids, sampling, masks, rng.random().float(f64));
+    }
+
+    pub fn sampleNextTokenTopKWithUniform(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        vals: []const f32,
+        ids: []const i32,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+        u: f64,
+    ) u32 {
         const dist = buildFilteredRowDistFromTopKWithMasks(allocator, scratch, vals, ids, sampling, masks);
-        return dist.sampleResidual(&.{}, 1.0, rng.random().float(f64));
+        return dist.sampleResidual(&.{}, 1.0, u);
+    }
+
+    /// Lazily draws one target token per visited row along `packed_round` using
+    /// `targetDrawUniform(request_seed, emitted_base + depth)` over the exact same filtered
+    /// distribution as plain decode (unvisited branch rows are never touched).
+    /// Callers pass the filled `eval_target_out[0..packed_round.len]` straight to
+    /// `quickdraft.verifyGreedyWithOptions` (`qd_sess.verifyGreedy`) as the single accept path.
+    pub fn drawTargetTokensLazyFromSourceWithMasks(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        packed_round: *const spec_decode.PackedRound,
+        source: RowLogitSource,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+        request_seed: u64,
+        emitted_base: u64,
+        end_tokens: []const i32,
+        max_emit_tokens: ?usize,
+        eval_target_out: []u32,
+    ) usize {
+        const n: usize = packed_round.len;
+        if (n == 0 or eval_target_out.len < n) return 0;
+        if (max_emit_tokens) |cap| {
+            if (cap == 0) return 0;
+        }
+        const max_draft_accepts: usize = if (max_emit_tokens) |cap|
+            cap - 1
+        else
+            spec_decode.MAX_VERIFY_TOKENS - 1;
+
+        var cur: u16 = 0;
+        var depth: usize = 0;
+        var visited: usize = 0;
+        while (true) {
+            const dist = switch (source) {
+                .full => |rows| blk_f: {
+                    const raw_slice: []const f32 = rows[cur] orelse &.{};
+                    break :blk_f buildFilteredRowDistWithMasks(allocator, scratch, raw_slice, sampling, masks);
+                },
+                .topk => |tk| blk_t: {
+                    const base = @as(usize, cur) * tk.k;
+                    break :blk_t buildFilteredRowDistFromTopKWithMasks(
+                        allocator,
+                        scratch,
+                        tk.vals[base .. base + tk.k],
+                        tk.ids[base .. base + tk.k],
+                        sampling,
+                        masks,
+                    );
+                },
+            };
+            const u_pos = targetDrawUniform(request_seed, emitted_base + depth);
+            const target_tok = dist.sampleResidual(&.{}, 1.0, u_pos);
+            eval_target_out[cur] = target_tok;
+            visited += 1;
+
+            if (depth >= max_draft_accepts or spec_decode.isEndToken(end_tokens, target_tok)) break;
+
+            var matched_child: ?u16 = null;
+            for (@as(usize, cur) + 1..n) |ci| {
+                const node = packed_round.tree.nodes[ci];
+                if (node.parent == cur and @as(u32, @intCast(node.token_id)) == target_tok) {
+                    matched_child = @intCast(ci);
+                    break;
+                }
+            }
+            if (matched_child) |child| {
+                cur = child;
+                depth += 1;
+            } else {
+                break;
+            }
+        }
+        return visited;
     }
 
     pub const RowLogitSource = union(enum) {
@@ -1887,6 +2009,25 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
+    fn sampleNextTokenAtPos(
+        self: *Qwen4EngineRuntime,
+        logits_opt: ?[]const f32,
+        sampling: Sampling,
+        request_seed: u64,
+        emitted_pos: u64,
+    ) u32 {
+        const raw = logits_opt orelse return 0;
+        if (raw.len == 0) return 0;
+        return sampleNextTokenSliceWithUniform(
+            self.allocator,
+            &self.sampler_scratch,
+            raw,
+            sampling,
+            .{ .model = self.model_suppress_mask },
+            targetDrawUniform(request_seed, emitted_pos),
+        );
+    }
+
     fn sampleNextToken(
         self: *Qwen4EngineRuntime,
         logits_opt: ?[]const f32,
@@ -1961,8 +2102,19 @@ pub const Qwen4EngineRuntime = struct {
         masks: suppress.SuppressMaskPair,
         rng: *std.Random.DefaultPrng,
     ) u32 {
+        return sampleNextTokenSliceWithUniform(allocator, scratch, raw_logits, sampling, masks, rng.random().float(f64));
+    }
+
+    pub fn sampleNextTokenSliceWithUniform(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        raw_logits: []const f32,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+        u: f64,
+    ) u32 {
         const dist = buildFilteredRowDistWithMasks(allocator, scratch, raw_logits, sampling, masks);
-        return dist.sampleResidual(&.{}, 1.0, rng.random().float(f64));
+        return dist.sampleResidual(&.{}, 1.0, u);
     }
 
     /// Remaining tokens that may still be generated without exceeding either `max_tokens` or
@@ -2029,6 +2181,47 @@ pub const Qwen4EngineRuntime = struct {
         return rs.planRound() catch .plain;
     }
 
+    /// Single-owner speculative verify dispatch across `.copy`, DFlash2 tree, fused-draft linear MTP,
+    /// and standalone linear MTP rounds: greedy runs argmax verify, stochastic runs GPU Top-K (when
+    /// eligible, e.g. card `top_k=20`) or full F32 logits verify.
+    fn verifySpeculativeTreeForMode(
+        self: *Qwen4EngineRuntime,
+        slot: u32,
+        tree: *const spec_tree.SpecTree,
+        is_stochastic_spec: bool,
+        use_gpu_topk_spec: bool,
+        top_k: u32,
+        target_argmax: []u32,
+        stoch_v_logits: []?[]const f32,
+        stoch_topk_vals: []f32,
+        stoch_topk_ids: []i32,
+    ) Verdict {
+        if (use_gpu_topk_spec) {
+            return vtable_mod.verifySpeculativeTreeTopK(
+                self.model_handle,
+                slot,
+                tree,
+                top_k,
+                stoch_topk_vals,
+                stoch_topk_ids,
+            );
+        }
+        if (is_stochastic_spec) {
+            return vtable_mod.verifySpeculativeTreeLogits(
+                self.model_handle,
+                slot,
+                tree,
+                stoch_v_logits,
+            );
+        }
+        return vtable_mod.verifySpeculativeTree(
+            self.model_handle,
+            slot,
+            tree,
+            target_argmax,
+        );
+    }
+
     const SpecFallbackOutcome = union(enum) {
         continued: u32,
         stopped: Reason,
@@ -2048,7 +2241,7 @@ pub const Qwen4EngineRuntime = struct {
         cur_root: u32,
         rem: u32,
         forced_tok: ?u32,
-        rng: *std.Random.DefaultPrng,
+        req_seed: u64,
         stats: *Stats,
         kv_pos: *u32,
         emitted: *u32,
@@ -2065,14 +2258,17 @@ pub const Qwen4EngineRuntime = struct {
         }
         stats.rounds += 1;
         var d_logits: ?[]const f32 = null;
-        var best_val: [1]f32 = undefined;
-        var best_id: [1]i32 = undefined;
-        // As in plain decode: for a greedy token the GPU picks it, and no logits come to the host.
-        const on_gpu = vtable_mod.supportsGpuTopK(self.model_handle) and
-            gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size) == 1;
+        var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
+        var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
+        // As in plain decode: when GPU Top-K handles `k_req` (`1` for greedy, `<= 64` for card),
+        // read only Top-K instead of transferring full logits to the host.
+        const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+            gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+        else
+            null;
         const t_plain0 = nowNs();
-        const dv = if (on_gpu)
-            vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, 1, &best_val, &best_id)
+        const dv = if (topk_req) |k_req|
+            vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, k_req, tk_vals[0..k_req], tk_ids[0..k_req])
         else
             vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
         if (!dv.isOk()) {
@@ -2088,7 +2284,18 @@ pub const Qwen4EngineRuntime = struct {
             }
             return .{ .stopped = .cancelled };
         }
-        const t1: u32 = forced_tok orelse if (on_gpu) @intCast(best_id[0]) else self.sampleNextToken(d_logits, req.sampling, rng);
+        const t1: u32 = forced_tok orelse if (topk_req) |k_req|
+            (if (k_req == 1) @intCast(tk_ids[0]) else sampleNextTokenTopKWithUniform(
+                self.allocator,
+                &self.sampler_scratch,
+                tk_vals[0..k_req],
+                tk_ids[0..k_req],
+                req.sampling,
+                .{ .model = self.model_suppress_mask },
+                targetDrawUniform(req_seed, emitted.*),
+            ))
+        else
+            self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted.*);
         if (round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
@@ -2115,6 +2322,12 @@ pub const Qwen4EngineRuntime = struct {
         const req = lane.req;
         const drafter_kind = vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp;
         lane.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, if (drafter_kind == .dflash2) "dflash2" else "mtp");
+
+        const is_pure_greedy = isPureGreedy(req.sampling);
+        const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
+        const use_selector_tree = noSamplingPenalties(req.sampling) and lane.has_df2_tree;
+        const is_stochastic_spec = noSamplingPenalties(req.sampling) and !is_pure_greedy;
+        const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
 
         const mtp_ladder_opt: ?spec_decode.quickdraft.RoundLadder = if (drafter_kind == .mtp and !lane.has_df2_tree)
             vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
@@ -2201,12 +2414,6 @@ pub const Qwen4EngineRuntime = struct {
             }
             cur_root = forced_toks.items[0];
         }
-        const is_pure_greedy = isPureGreedy(req.sampling);
-        const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
-        const use_selector_tree = noSamplingPenalties(req.sampling) and lane.has_df2_tree;
-        const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
-        const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
-
         lane.solo_spec = .{
             .qd_sess = qd_sess,
             .round_sess_opt = round_sess_opt,
@@ -2247,7 +2454,6 @@ pub const Qwen4EngineRuntime = struct {
         _ = has_df2_tree;
 
         var stats = lane.stats;
-        var rng = lane.rng;
         var tg_state = lane.tg_state;
         var kv_pos = lane.kv_pos;
         var emitted = lane.emitted;
@@ -2275,7 +2481,6 @@ pub const Qwen4EngineRuntime = struct {
 
         defer {
             lane.stats = stats;
-            lane.rng = rng;
             lane.tg_state = tg_state;
             lane.kv_pos = kv_pos;
             lane.emitted = emitted;
@@ -2335,7 +2540,7 @@ pub const Qwen4EngineRuntime = struct {
                             const had_pre_plan = next_rs_plan_opt != null;
                             next_rs_plan_opt = null;
                             const forced_t = tg_state.apply(0);
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, forced_t, &rng, &stats, &kv_pos, &emitted, had_pre_plan)) {
+                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, forced_t, req_seed, &stats, &kv_pos, &emitted, had_pre_plan)) {
                                 .continued => |t1| {
                                     cur_root = t1;
                                     continue;
@@ -2357,7 +2562,16 @@ pub const Qwen4EngineRuntime = struct {
                             next_rs_plan_opt = null;
                             stats.rounds += 1;
                             var d_logits: ?[]const f32 = null;
-                            const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
+                var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
+                var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
+                const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+                    gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                else
+                    null;
+                const dv = if (topk_req) |k_req|
+                    vtable_mod.decodeStepTopK(self.model_handle, slot, cur_root, k_req, tk_vals[0..k_req], tk_ids[0..k_req])
+                else
+                    vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
                             if (!dv.isOk()) {
                                 return .{ .failed = dv };
                             }
@@ -2366,7 +2580,19 @@ pub const Qwen4EngineRuntime = struct {
                                 finish_reason = .cancelled;
                                 break;
                             }
-                            const last_t = tg_state.apply(self.sampleNextToken(d_logits, req.sampling, &rng));
+                const sampled_last: u32 = if (topk_req) |k_req|
+                    (if (k_req == 1) @intCast(tk_ids[0]) else sampleNextTokenTopKWithUniform(
+                        self.allocator,
+                        &self.sampler_scratch,
+                        tk_vals[0..k_req],
+                        tk_ids[0..k_req],
+                        req.sampling,
+                        .{ .model = self.model_suppress_mask },
+                        targetDrawUniform(req_seed, emitted),
+                    ))
+                else
+                    self.sampleNextTokenAtPos(d_logits, req.sampling, req_seed, emitted);
+                const last_t = tg_state.apply(sampled_last);
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
                                 break;
@@ -2391,12 +2617,12 @@ pub const Qwen4EngineRuntime = struct {
                             const rplan = if (next_rs_plan_opt) |pre_plan| blk_pre: {
                                 next_rs_plan_opt = null;
                                 break :blk_pre pre_plan;
-                            } else self.planMtpRound(rs);
+                } else self.planMtpRound(rs);
                             switch (rplan) {
                                 .plain => {
                                     next_mtp_draft_opt = null;
                                     next_mtp_verified_opt = null;
-                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
+                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, false)) {
                                         .continued => |t1| {
                                             _ = tg_state.apply(t1);
                                             cur_root = t1;
@@ -2432,7 +2658,7 @@ pub const Qwen4EngineRuntime = struct {
                                         }
                                     }
                                     if (!copy_ok) {
-                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
                                             .continued => |t1| {
                                                 _ = tg_state.apply(t1);
                                                 cur_root = t1;
@@ -2488,11 +2714,16 @@ pub const Qwen4EngineRuntime = struct {
                                 return .{ .failed = Verdict.refuse(.failed, "quickdraft copy packLinearRound truncated") };
                             }
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.verifySpeculativeTree(
-                                self.model_handle,
+                            const vv = self.verifySpeculativeTreeForMode(
                                 slot,
                                 &cur_tree,
+                                is_stochastic_spec,
+                                use_gpu_topk_spec,
+                                req.sampling.top_k,
                                 &target_argmax,
+                                &stoch_v_logits,
+                                &stoch_topk_vals,
+                                &stoch_topk_ids,
                             );
                             const vr_dt = nowNs() -| t_vr0;
                             copy_verify_ns = vr_dt;
@@ -2539,7 +2770,7 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2625,29 +2856,17 @@ pub const Qwen4EngineRuntime = struct {
                                 df2_1sync_res_opt = vcd_res;
                             } else {
                                 const t_vr0 = nowNs();
-                                const vv = if (use_gpu_topk_spec)
-                                    vtable_mod.verifySpeculativeTreeTopK(
-                                        self.model_handle,
-                                        slot,
-                                        &cur_tree,
-                                        req.sampling.top_k,
-                                        &stoch_topk_vals,
-                                        &stoch_topk_ids,
-                                    )
-                                else if (is_stochastic_spec)
-                                    vtable_mod.verifySpeculativeTreeLogits(
-                                        self.model_handle,
-                                        slot,
-                                        &cur_tree,
-                                        &stoch_v_logits,
-                                    )
-                                else
-                                    vtable_mod.verifySpeculativeTree(
-                                        self.model_handle,
-                                        slot,
-                                        &cur_tree,
-                                        &target_argmax,
-                                    );
+                                const vv = self.verifySpeculativeTreeForMode(
+                                    slot,
+                                    &cur_tree,
+                                    is_stochastic_spec,
+                                    use_gpu_topk_spec,
+                                    req.sampling.top_k,
+                                    &target_argmax,
+                                    &stoch_v_logits,
+                                    &stoch_topk_vals,
+                                    &stoch_topk_ids,
+                                );
                                 const vr_dt = nowNs() -| t_vr0;
                                 tot_verify_ns += vr_dt;
                                 tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
@@ -2661,7 +2880,8 @@ pub const Qwen4EngineRuntime = struct {
                                     break;
                                 }
                             }
-                        } else if (next_mtp_verified_opt != null and
+                        } else if (!is_stochastic_spec and
+                            next_mtp_verified_opt != null and
                             next_mtp_verified_opt.?.root_token == cur_root and
                             next_mtp_verified_opt.?.len > 0 and
                             next_mtp_verified_opt.?.len <= d_lim)
@@ -2686,7 +2906,7 @@ pub const Qwen4EngineRuntime = struct {
                             next_mtp_verified_opt = null;
                             n_draft = @min(pre_draft.len, d_lim);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2711,11 +2931,16 @@ pub const Qwen4EngineRuntime = struct {
                             };
                             has_cur_tree = true;
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.verifySpeculativeTree(
-                                self.model_handle,
+                            const vv = self.verifySpeculativeTreeForMode(
                                 slot,
                                 &cur_tree,
+                                is_stochastic_spec,
+                                use_gpu_topk_spec,
+                                req.sampling.top_k,
                                 &target_argmax,
+                                &stoch_v_logits,
+                                &stoch_topk_vals,
+                                &stoch_topk_ids,
                             );
                             tot_verify_ns += nowNs() -| t_vr0;
                             if (!vv.isOk()) {
@@ -2723,7 +2948,7 @@ pub const Qwen4EngineRuntime = struct {
                                 return .{ .failed = vv };
                             }
                             tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
-                            if (n_draft == pre_draft.len) {
+                if (n_draft == pre_draft.len) {
                                 vtable_mod.observeMtpRound(self.model_handle, kv_pos, n_draft, pre_draft.commit_ms + msSince(t_vr0));
                             }
                             if (req.cancelled.load(.acquire)) {
@@ -2756,7 +2981,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2786,7 +3011,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, req_seed, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2812,11 +3037,16 @@ pub const Qwen4EngineRuntime = struct {
                             };
                             has_cur_tree = true;
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.verifySpeculativeTree(
-                                self.model_handle,
+                            const vv = self.verifySpeculativeTreeForMode(
                                 slot,
                                 &cur_tree,
+                                is_stochastic_spec,
+                                use_gpu_topk_spec,
+                                req.sampling.top_k,
                                 &target_argmax,
+                                &stoch_v_logits,
+                                &stoch_topk_vals,
+                                &stoch_topk_ids,
                             );
                             tot_verify_ns += nowNs() -| t_vr0;
                             if (!vv.isOk()) {
@@ -2861,7 +3091,42 @@ pub const Qwen4EngineRuntime = struct {
                                 }
                             }
                         }
-                        var verdict = if (is_stochastic_spec) blk_sv: {
+            var verdict = if (is_stochastic_spec and drafter_kind == .mtp) blk_td: {
+                const t_sv0 = nowNs();
+                const src: RowLogitSource = if (use_gpu_topk_spec) .{
+                    .topk = .{
+                        .k = @intCast(req.sampling.top_k),
+                        .vals = stoch_topk_vals[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                        .ids = stoch_topk_ids[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                    },
+                } else .{
+                    .full = stoch_v_logits[0..packed_round.len],
+                };
+                if (forced_toks.items.len == 0) {
+                    const vis = drawTargetTokensLazyFromSourceWithMasks(
+                        self.allocator,
+                        &self.sampler_scratch,
+                        &packed_round,
+                        src,
+                        req.sampling,
+                        .{ .model = self.model_suppress_mask },
+                        req_seed,
+                        emitted,
+                        req.end_tokens,
+                        rem,
+                        eval_target[0..packed_round.len],
+                    );
+                    tot_vis_rows += vis;
+                }
+                const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], req.end_tokens, rem) catch {
+                    qd_sess.abortRound(packed_round.round);
+                    return .{ .failed = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
+                };
+                const sv_dt = nowNs() -| t_sv0;
+                tot_verify_ns += sv_dt;
+                tot_verify_cpu_ns += sv_dt;
+                break :blk_td v;
+            } else if (is_stochastic_spec) blk_sv: {
                             const t_sv0 = nowNs();
                             const src: RowLogitSource = if (use_gpu_topk_spec) .{
                                 .topk = .{
@@ -3014,7 +3279,7 @@ pub const Qwen4EngineRuntime = struct {
                                     };
                                     rs_committed_early = true;
                                 }
-                                const pre_plan = self.planMtpRound(rs);
+                    const pre_plan = self.planMtpRound(rs);
                                 next_rs_plan_opt = pre_plan;
                                 next_mtp_cap = switch (pre_plan) {
                                     .draft => |dr| @min(next_d_lim, dr.cap),
@@ -3156,7 +3421,7 @@ pub const Qwen4EngineRuntime = struct {
                                 // With drafts the commit counts for the next round (`commit_ms`), as for rounds with drafts.
                                 copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6;
                                 if (next_mtp_n == 0) copy_round_ms += msSince(t_cm0);
-                                if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
                                     vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
                                 }
                             }
@@ -3186,7 +3451,7 @@ pub const Qwen4EngineRuntime = struct {
                             if (is_copy_round and v.isOk()) {
                                 const copy_cm_ns = nowNs() -| t_cm0;
                                 copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns + copy_cm_ns)) / 1.0e6;
-                                if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                    if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
                                     vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
                                 }
                             }
@@ -3385,12 +3650,18 @@ pub const Qwen4EngineRuntime = struct {
 
     fn canReqUseSpec(self: *const Qwen4EngineRuntime, req: *const QueuedReq) bool {
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
+        const supports_stoch = supportsStochasticSpec(
+            vtable_mod.supportsGpuTopKTree(self.model_handle),
+            has_df2_tree,
+            req.sampling,
+            self.model_info.vocab_size,
+        );
         return shouldUseSpec(
             req.no_drafts,
             req.prompt_logprobs,
             self.caps.drafts,
             self.internal_max_draft_tokens,
-            has_df2_tree,
+            supports_stoch,
             req.sampling,
             req.logprobs,
         );
@@ -4061,8 +4332,8 @@ pub const Qwen4EngineRuntime = struct {
         if (self.has_pool_blocks) vtable_mod.onRequestEnded(self.model_handle);
 
         lane.active = false;
-        self.active_lane_count -|= 1;
         self.mu.lockUncancelable(io);
+        self.active_lane_count -|= 1;
         self.removeLiveReqLocked(req);
         self.running_cnt = self.effectiveActiveSlots();
         self.waiting_cnt = if (self.scheduler) |*s| @intCast(s.pendingCount()) else 0;
@@ -4109,9 +4380,8 @@ pub const Qwen4EngineRuntime = struct {
 
         const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         lane.req_seed = req_seed;
-        lane.rng = std.Random.DefaultPrng.init(req_seed);
         lane.tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
-        const first_tok = lane.tg_state.apply(self.sampleNextToken(last_logits, req.sampling, &lane.rng));
+        const first_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(last_logits, req.sampling, req_seed, 0));
         lane.t_dec_start = nowNs();
         lane.prefill_done = true;
 
@@ -4408,14 +4678,14 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 lane.kv_pos += 1;
                 const t_sc0 = nowNs();
-                new_tok = lane.tg_state.apply(sampleNextTokenTopKWithMasks(
+                new_tok = lane.tg_state.apply(sampleNextTokenTopKWithUniform(
                     self.allocator,
                     &self.sampler_scratch,
                     tk_vals[0..k_req],
                     tk_ids[0..k_req],
                     req.sampling,
                     .{ .model = self.model_suppress_mask },
-                    &lane.rng,
+                    targetDrawUniform(lane.req_seed, lane.emitted),
                 ));
                 lane.plain_sample_cpu_ns += nowNs() -| t_sc0;
                 lane.plain_steps += 1;
@@ -4434,7 +4704,7 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 lane.kv_pos += 1;
                 const t_sc0 = nowNs();
-                new_tok = lane.tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &lane.rng));
+                new_tok = lane.tg_state.apply(self.sampleNextTokenAtPos(cur_logits, req.sampling, lane.req_seed, lane.emitted));
                 lane.plain_sample_cpu_ns += nowNs() -| t_sc0;
                 lane.plain_steps += 1;
                 lane.cpu_sample_steps += 1;
@@ -5002,7 +5272,7 @@ pub const Qwen4EngineRuntime = struct {
                 else blk_samp: {
                     lane.cpu_sample_steps += 1;
                     const row: []const f32 = self.batch_logits_flat[bi * vocab .. (bi + 1) * vocab];
-                    const sampled = lane.tg_state.apply(self.sampleNextToken(row, req.sampling, &lane.rng));
+                    const sampled = lane.tg_state.apply(self.sampleNextTokenAtPos(row, req.sampling, lane.req_seed, lane.emitted));
                     if (req.logprobs > 0) {
                         const top_k = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
                         lp_val = computeLogprobFromRow(row, sampled, top_buf[0..top_k]);
@@ -5281,19 +5551,27 @@ pub const Qwen4EngineRuntime = struct {
                 self.trim_pending = false;
                 self.trim_done = true;
                 self.trim_freed_bytes = 0;
-                self.cond.broadcast(io);
             }
+            if (self.test_idle_hook != null) {
+                self.test_idle_hook = null;
+                self.test_idle_hook_ctx = null;
+                self.test_idle_hook_done = true;
+                self.test_idle_hook_ran = false;
+            }
+            self.wakeWorkerLocked();
             self.mu.unlock(io);
         }
 
         while (true) {
             if (self.stepOnce()) continue;
             self.mu.lockUncancelable(io);
+            // `stepOnce()` just returned `false` (scheduler idle); sleep until any new submit,
+            // cancel, pool-block publish, trim, idle hook, or close arrives. `done` below still
+            // requires `pendingCount() == 0` so closing always drains Scheduler-pending requests.
             while (self.inbox_submit.items.len == 0 and
                 self.active_lane_count == 0 and
                 self.cancel_epoch == self.seen_cancel_epoch and
                 self.test_idle_hook == null and
-                (self.scheduler_faulted or (if (self.scheduler) |*s| s.pendingCount() == 0 else true)) and
                 !self.closing and
                 !self.trim_pending)
             {
@@ -5302,6 +5580,9 @@ pub const Qwen4EngineRuntime = struct {
                         self.setSchedulerReadyPlaces(new_ready, "workerMain.publish");
                         break;
                     }
+                }
+                if (self.test_idle_waiters > 0 and self.live_reqs.items.len == 0) {
+                    self.wakeWorkerLocked();
                 }
                 self.cond.waitUncancelable(io, &self.mu);
             }
@@ -5321,7 +5602,7 @@ pub const Qwen4EngineRuntime = struct {
                 self.trim_pending = false;
                 self.trim_freed_bytes = freed;
                 self.trim_done = true;
-                self.cond.broadcast(io);
+                self.wakeWorkerLocked();
                 self.mu.unlock(io);
                 continue;
             }
@@ -5342,7 +5623,7 @@ pub const Qwen4EngineRuntime = struct {
                     self.test_idle_hook_ran = false;
                 }
                 self.test_idle_hook_done = true;
-                self.cond.broadcast(io);
+                self.wakeWorkerLocked();
                 self.mu.unlock(io);
                 continue;
             }
@@ -5563,15 +5844,27 @@ pub const TestIdleHook = *const fn (ctx: *anyopaque, model_handle: *anyopaque) v
 
 /// Runs `hook(ctx, model_handle)` synchronously on the engine's worker thread (the `Ledger` owner
 /// thread) ONLY when no lane is active and no request is live/pending; refuses (returns `false`)
-/// otherwise, without weakening `Ledger.enforce_owner_thread`.
+/// immediately otherwise, without weakening `Ledger.enforce_owner_thread`.
 pub fn runIdleHookForTest(handle: *anyopaque, hook: TestIdleHook, ctx: *anyopaque) bool {
+    return runIdleHookWithTimeout(handle, hook, ctx, 0);
+}
+
+/// Like `runIdleHookForTest`, but waits on the runtime condition variable up to `timeout_ns` for
+/// any just-finished request's worker cleanup (`finishLane`) to drop `active_lane_count` and
+/// `live_reqs` to zero before running `hook` on the worker thread. Returns `false` on timeout or
+/// close (so a stuck engine still fails loudly).
+pub fn runIdleHookWaitForTest(handle: *anyopaque, hook: TestIdleHook, ctx: *anyopaque, timeout_ns: u64) bool {
+    return runIdleHookWithTimeout(handle, hook, ctx, timeout_ns);
+}
+
+fn runIdleHookWithTimeout(handle: *anyopaque, hook: TestIdleHook, ctx: *anyopaque, timeout_ns: u64) bool {
     const rt = EngineHandles.acquireLive(handle) orelse return false;
     defer EngineHandles.releaseLive(rt);
     rt.mu.lockUncancelable(io);
     defer rt.mu.unlock(io);
-    if (rt.closing or rt.test_idle_hook != null) return false;
-    if (rt.inbox_submit.items.len != 0 or rt.active_lane_count != 0 or rt.live_reqs.items.len != 0) return false;
+    if (rt.closing) return false;
     if (rt.onWorker()) {
+        if (rt.test_idle_hook != null or rt.inbox_submit.items.len != 0 or rt.active_lane_count != 0 or rt.live_reqs.items.len != 0) return false;
         if (!rt.scheduler_faulted) {
             if (rt.scheduler) |*s| {
                 if (s.pendingCount() != 0) return false;
@@ -5582,11 +5875,25 @@ pub fn runIdleHookForTest(handle: *anyopaque, hook: TestIdleHook, ctx: *anyopaqu
         hook(ctx, rt.model_handle);
         return true;
     }
+    if (timeout_ns == 0) {
+        if (rt.test_idle_hook != null or rt.inbox_submit.items.len != 0 or rt.active_lane_count != 0 or rt.live_reqs.items.len != 0) return false;
+    } else {
+        const deadline = std.Io.Timeout.toDeadline(.{ .duration = .{
+            .raw = .fromNanoseconds(@intCast(timeout_ns)),
+            .clock = .awake,
+        } }, io);
+        rt.test_idle_waiters += 1;
+        defer rt.test_idle_waiters -= 1;
+        while (!rt.closing and (rt.test_idle_hook != null or rt.inbox_submit.items.len != 0 or rt.active_lane_count != 0 or rt.live_reqs.items.len != 0)) {
+            rt.cond.waitTimeout(io, &rt.mu, deadline) catch return false;
+        }
+        if (rt.closing) return false;
+    }
     rt.test_idle_hook = hook;
     rt.test_idle_hook_ctx = ctx;
     rt.test_idle_hook_done = false;
     rt.test_idle_hook_ran = false;
-    rt.cond.broadcast(io);
+    rt.wakeWorkerLocked();
     while (!rt.test_idle_hook_done and !rt.closing) {
         rt.cond.waitUncancelable(io, &rt.mu);
     }
@@ -5657,7 +5964,7 @@ fn cTrim(e: *anyopaque, _: u64) callconv(.c) u64 {
     rt.trim_pending = true;
     rt.trim_done = false;
     rt.trim_freed_bytes = 0;
-    rt.cond.broadcast(io);
+    rt.wakeWorkerLocked();
     while (!rt.trim_done and !rt.closing) {
         rt.cond.waitUncancelable(io, &rt.mu);
     }
@@ -6505,8 +6812,34 @@ test "engine_entry (#2252): greedy temperature floor matches qslifecycle.isGreed
     try testing.expect(!Qwen4EngineRuntime.usesGpuTopK(.{ .temperature = 0.005, .top_k = 4 }, 1024));
     try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.005, .top_k = 4 }, 0, 1024));
     try testing.expectEqual(@as(?u32, 4), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.01, .top_k = 4 }, 0, 1024));
+    const card_k20: Sampling = .{ .temperature = 0.7, .top_k = 20, .top_p = 0.8, .min_p = 0.05 };
+    const full_vocab_k0: Sampling = .{ .temperature = 0.7, .top_k = 0, .top_p = 0.9 };
+    const wide_k65: Sampling = .{ .temperature = 0.7, .top_k = 65, .top_p = 0.9 };
+    const metal_mtp_card = Qwen4EngineRuntime.supportsStochasticSpec(true, false, card_k20, 248320);
+    const metal_mtp_full = Qwen4EngineRuntime.supportsStochasticSpec(true, false, full_vocab_k0, 248320);
+    const metal_mtp_wide = Qwen4EngineRuntime.supportsStochasticSpec(true, false, wide_k65, 248320);
+    const metal_df2_full = Qwen4EngineRuntime.supportsStochasticSpec(true, true, full_vocab_k0, 248320);
+    const rdna_mtp_card = Qwen4EngineRuntime.supportsStochasticSpec(false, false, card_k20, 248320);
+
+    try testing.expect(metal_mtp_card);
+    try testing.expect(!metal_mtp_full);
+    try testing.expect(!metal_mtp_wide);
+    try testing.expect(metal_df2_full);
+    try testing.expect(!rdna_mtp_card);
+
+    // Greedy works on both Metal and AMD (`rdna_gguf`); card MTP works only on Metal GPU Top-K;
+    // AMD (`rdna_gguf`) card and unmeasured full-vocab linear MTP stay plain.
     try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_below, 0));
+    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_card, card_k20, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, rdna_mtp_card, card_k20, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_full, full_vocab_k0, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_wide, wide_k65, 0));
+    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_df2_full, full_vocab_k0, 0));
     try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_at, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, .{ .temperature = std.math.nan(f32) }, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, .{ .temperature = 0.7, .top_k = 20, .repeat_penalty = 1.1 }, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, card_k20, 1));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(true, false, true, 4, true, card_k20, 0));
 }
 
 test "engine_entry: verifyTreeStochasticLazy is unbiased across T=0.7/top_p=0.9/top_k=4, T=1.0 unfiltered, and flat dist; biased mutant fails" {
@@ -8770,16 +9103,260 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
         try testing.expect(runIdleHookForTest(handle, Hook.run, @ptrCast(&h)));
         try testing.expect(h.ran_on_worker);
 
-        // When a lane is active, runIdleHookForTest refuses immediately.
+        // When a lane is active, runIdleHookForTest refuses immediately and runIdleHookWaitForTest times out.
         h.ran_on_worker = false;
         rt.mu.lockUncancelable(io);
         rt.active_lane_count = 1;
         rt.mu.unlock(io);
         try testing.expect(!runIdleHookForTest(handle, Hook.run, @ptrCast(&h)));
         try testing.expect(!h.ran_on_worker);
-        rt.mu.lockUncancelable(io);
-        rt.active_lane_count = 0;
-        rt.mu.unlock(io);
+        try testing.expect(!runIdleHookWaitForTest(handle, Hook.run, @ptrCast(&h), 20 * std.time.ns_per_ms));
+        try testing.expect(!h.ran_on_worker);
+
+        // When the lane finishes and wakes condvar while runIdleHookWaitForTest is waiting, it runs on the worker.
+        const Clearer = struct {
+            r: *Qwen4EngineRuntime,
+            fn run(self: @This()) void {
+                self.r.mu.lockUncancelable(io);
+                while (self.r.test_idle_waiters == 0 and !self.r.closing) {
+                    self.r.mu.unlock(io);
+                    std.Thread.yield() catch {};
+                    self.r.mu.lockUncancelable(io);
+                }
+                self.r.active_lane_count = 0;
+                self.r.cond.broadcast(io);
+                self.r.mu.unlock(io);
+            }
+        };
+        const t = try std.Thread.spawn(.{}, Clearer.run, .{Clearer{ .r = rt }});
+        defer t.join();
+        try testing.expect(runIdleHookWaitForTest(handle, Hook.run, @ptrCast(&h), 5 * std.time.ns_per_s));
+        try testing.expect(h.ran_on_worker);
+    }
+}
+
+test "engine_entry: linear MTP stochastic verify preserves exact target distribution (full + Top-K) and is bit-deterministic per seed" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+
+    // 4-node linear MTP chain: root(0) -> d1(tok=1) -> d2(tok=2) -> d3(tok=0).
+    var pr: spec_decode.PackedRound = .{
+        .round = 7,
+        .tree = .{},
+        .len = 4,
+    };
+    pr.tree.len = 4;
+    pr.tree.nodes[0] = .{ .token_id = 0, .parent = null, .depth = 0 };
+    pr.tree.nodes[1] = .{ .token_id = 1, .parent = 0, .depth = 1 };
+    pr.tree.nodes[2] = .{ .token_id = 2, .parent = 1, .depth = 2 };
+    pr.tree.nodes[3] = .{ .token_id = 0, .parent = 2, .depth = 3 };
+    pr.tokens_u32[0] = 0;
+    pr.tokens_u32[1] = 1;
+    pr.tokens_u32[2] = 2;
+    pr.tokens_u32[3] = 0;
+
+    // 6-token toy vocab; card sampling (T=0.7, top_k=4, top_p=0.8, min_p=0.05) and unfiltered (T=1.0).
+    const rows = [4][6]f32{
+        .{ 0.8, 1.35, 1.05, 0.25, -0.4, -1.2 },
+        .{ 0.5, 0.9, 1.45, 0.65, -0.3, -1.0 },
+        .{ 1.25, 0.7, 0.4, 0.95, 0.1, -0.8 },
+        .{ 0.6, 1.1, 0.9, 0.8, 0.2, -0.5 },
+    };
+    const full_views = [4]?[]const f32{ &rows[0], &rows[1], &rows[2], &rows[3] };
+
+    // Build exact sorted Top-4 arrays matching GPU `verifySpeculativeTreeTopK`.
+    const k_top: usize = 4;
+    var tk_vals: [4 * k_top]f32 = undefined;
+    var tk_ids: [4 * k_top]i32 = undefined;
+    for (0..4) |r| {
+        var order = [6]usize{ 0, 1, 2, 3, 4, 5 };
+        for (0..6) |i| {
+            for (i + 1..6) |j| {
+                if (rows[r][order[j]] > rows[r][order[i]]) {
+                    const tmp = order[i];
+                    order[i] = order[j];
+                    order[j] = tmp;
+                }
+            }
+        }
+        for (0..k_top) |ki| {
+            tk_vals[r * k_top + ki] = rows[r][order[ki]];
+            tk_ids[r * k_top + ki] = @intCast(order[ki]);
+        }
+    }
+
+    const card_samp: Sampling = .{ .temperature = 0.7, .top_k = k_top, .top_p = 0.8, .min_p = 0.05, .seeded = true, .seed = 1234 };
+    const unfilt_samp: Sampling = .{ .temperature = 1.0, .top_k = 0, .top_p = 1.0, .min_p = 0.0, .seeded = true, .seed = 4321 };
+
+    // 1. Position-keyed target draw + `quickdraft.verifyGreedyWithOptions`: deterministic per seed,
+    //    0-ULP full vs Top-K parity, and bit-identical across plain (drafts off), width-1, and width-3.
+    const topk_src: Qwen4EngineRuntime.RowLogitSource = .{ .topk = .{ .k = k_top, .vals = &tk_vals, .ids = &tk_ids } };
+    const full_src: Qwen4EngineRuntime.RowLogitSource = .{ .full = &full_views };
+    for (0..64) |si| {
+        const seed: u64 = 1234 + @as(u64, si);
+        var tgt_f: [4]u32 = @splat(0);
+        var tgt_t: [4]u32 = @splat(0);
+        const vis_f = Qwen4EngineRuntime.drawTargetTokensLazyFromSourceWithMasks(alloc, &scratch, &pr, full_src, card_samp, .{}, seed, 1, &.{}, 32, &tgt_f);
+        const vis_t = Qwen4EngineRuntime.drawTargetTokensLazyFromSourceWithMasks(alloc, &scratch, &pr, topk_src, card_samp, .{}, seed, 1, &.{}, 32, &tgt_t);
+        try testing.expectEqual(vis_f, vis_t);
+        const vf = try spec_decode.quickdraft.verifyGreedyWithOptions(&pr.tree, &.{ @intCast(tgt_f[0]), @intCast(tgt_f[1]), @intCast(tgt_f[2]), @intCast(tgt_f[3]) }, .{ .eos_tokens = &.{}, .max_emit_tokens = 32 });
+        const vt = try spec_decode.quickdraft.verifyGreedyWithOptions(&pr.tree, &.{ @intCast(tgt_t[0]), @intCast(tgt_t[1]), @intCast(tgt_t[2]), @intCast(tgt_t[3]) }, .{ .eos_tokens = &.{}, .max_emit_tokens = 32 });
+        try testing.expectEqual(vis_f, vf.kvCommitLen());
+        try testing.expectEqual(vf.draftAcceptedCount(), vt.draftAcceptedCount());
+        try testing.expectEqual(vf.bonus_token, vt.bonus_token);
+        try testing.expectEqualSlices(i32, vf.emitted_tokens[0..vf.emitted_len], vt.emitted_tokens[0..vt.emitted_len]);
+
+        // Plain position-keyed draw at pos 1..emitted_len matches emitted tokens bit-for-bit!
+        for (0..vf.emitted_len) |ei| {
+            const plain_tok = Qwen4EngineRuntime.sampleNextTokenSliceWithUniform(
+                alloc,
+                &scratch,
+                &rows[ei],
+                card_samp,
+                .{},
+                Qwen4EngineRuntime.targetDrawUniform(seed, 1 + ei),
+            );
+            try testing.expectEqual(plain_tok, @as(u32, @intCast(vf.emitted_tokens[ei])));
+        }
+    }
+
+    // 2. Multi-step sequence invariance: plain (no drafts), fixed width-1, fixed width-3, and
+    //    alternating width (1, 3, 2, ...) over a 16-step deterministic model produce 4 identical texts.
+    {
+        const seq_len: usize = 16;
+        const seq_seed: u64 = 0x51a7_c0de;
+        const modelRow = struct {
+            fn at(pos: usize) [6]f32 {
+                var r: [6]f32 = undefined;
+                for (0..6) |t| {
+                    const phase: f32 = @floatFromInt((pos * 7 + t * 13) % 11);
+                    r[t] = (phase - 5.0) * 0.25;
+                }
+                return r;
+            }
+        }.at;
+
+        var plain_seq: [seq_len]u32 = undefined;
+        for (0..seq_len) |p| {
+            const r = modelRow(p);
+            plain_seq[p] = Qwen4EngineRuntime.sampleNextTokenSliceWithUniform(
+                alloc,
+                &scratch,
+                &r,
+                card_samp,
+                .{},
+                Qwen4EngineRuntime.targetDrawUniform(seq_seed, p),
+            );
+        }
+
+        const schedules = [_][]const usize{
+            &.{1},
+            &.{3},
+            &.{ 1, 3, 2, 1, 2, 3 },
+        };
+        for (schedules) |sched| {
+            var got_seq: [seq_len]u32 = undefined;
+            var pos: usize = 0;
+            var round_i: usize = 0;
+            while (pos < seq_len) : (round_i += 1) {
+                const rem = seq_len - pos;
+                const d_cnt: usize = @min(sched[round_i % sched.len], rem - 1);
+                const w: usize = 1 + d_cnt;
+                var r_pr: spec_decode.PackedRound = .{
+                    .round = @intCast(round_i + 1),
+                    .len = w,
+                    .tree = .{},
+                    .tokens_u32 = @splat(0),
+                    .parents = @splat(-1),
+                };
+                r_pr.tree.len = @intCast(w);
+                r_pr.tree.nodes[0] = .{ .token_id = 0, .parent = null, .depth = 0 };
+                var row_bufs: [4][6]f32 = undefined;
+                var row_views: [4]?[]const f32 = @splat(null);
+                row_bufs[0] = modelRow(pos);
+                row_views[0] = &row_bufs[0];
+                for (1..w) |di| {
+                    // Arbitrary draft tokens (mix of high/low probability) to exercise accept & reject.
+                    const draft_tok: u32 = @intCast((pos + di * 2) % 6);
+                    r_pr.tree.nodes[di] = .{ .token_id = @intCast(draft_tok), .parent = @intCast(di - 1), .depth = @intCast(di) };
+                    r_pr.tokens_u32[di] = draft_tok;
+                    row_bufs[di] = modelRow(pos + di);
+                    row_views[di] = &row_bufs[di];
+                }
+                var eval_t: [4]u32 = @splat(0);
+                _ = Qwen4EngineRuntime.drawTargetTokensLazyFromSourceWithMasks(
+                    alloc,
+                    &scratch,
+                    &r_pr,
+                    .{ .full = row_views[0..w] },
+                    card_samp,
+                    .{},
+                    seq_seed,
+                    pos,
+                    &.{},
+                    rem,
+                    eval_t[0..w],
+                );
+                var tgt_i32: [4]i32 = @splat(0);
+                for (0..w) |i| tgt_i32[i] = @intCast(eval_t[i]);
+                const vr = try spec_decode.quickdraft.verifyGreedyWithOptions(&r_pr.tree, tgt_i32[0..w], .{ .eos_tokens = &.{}, .max_emit_tokens = rem });
+                for (0..vr.emitted_len) |ei| {
+                    got_seq[pos + ei] = @intCast(vr.emitted_tokens[ei]);
+                }
+                pos += vr.emitted_len;
+            }
+            try testing.expectEqualSlices(u32, &plain_seq, &got_seq);
+        }
+    }
+
+    // 3. Unbiased target distribution & exact acceptance probability `P(accept d) = p(d)` across 20,000 seeds.
+    const N_TRIALS: usize = 20_000;
+    const arms = [_]Sampling{ card_samp, unfilt_samp };
+    for (arms) |samp| {
+        const exact_dist = Qwen4EngineRuntime.buildFilteredRowDistWithMasks(alloc, &scratch, &rows[0], samp, .{});
+        var p_exact: [6]f64 = @splat(0.0);
+        for (0..6) |t| p_exact[t] = exact_dist.probOf(@intCast(t));
+
+        var counts_ok: [6]usize = @splat(0);
+        var acc_count: usize = 0;
+        for (0..N_TRIALS) |ti| {
+            const seed: u64 = 0x51a7_0000 + @as(u64, ti);
+            var eval_t: [4]u32 = @splat(0);
+            _ = Qwen4EngineRuntime.drawTargetTokensLazyFromSourceWithMasks(alloc, &scratch, &pr, full_src, samp, .{}, seed, 0, &.{}, 32, &eval_t);
+            const vr = try spec_decode.quickdraft.verifyGreedyWithOptions(&pr.tree, &.{ @intCast(eval_t[0]), @intCast(eval_t[1]), @intCast(eval_t[2]), @intCast(eval_t[3]) }, .{ .eos_tokens = &.{}, .max_emit_tokens = 32 });
+            counts_ok[@intCast(vr.emitted_tokens[0])] += 1;
+            if (vr.draftAcceptedCount() >= 1) acc_count += 1;
+        }
+        var max_err_ok: f64 = 0.0;
+        for (0..6) |t| {
+            const e_ok = @abs(@as(f64, @floatFromInt(counts_ok[t])) / @as(f64, N_TRIALS) - p_exact[t]);
+            if (e_ok > max_err_ok) max_err_ok = e_ok;
+        }
+        try testing.expect(max_err_ok < 0.015);
+        // Draft 1 is token 1 (`pr.tree.nodes[1].token_id == 1`); acceptance rate MUST match `p_exact[1]`.
+        const acc_rate = @as(f64, @floatFromInt(acc_count)) / @as(f64, N_TRIALS);
+        try testing.expect(@abs(acc_rate - p_exact[1]) < 0.015);
+    }
+
+    // 4. Laziness: rejected branch row = `null` is never touched (`visited == 1` when root rejects).
+    {
+        var tree_pr: spec_decode.PackedRound = .{
+            .round = 1,
+            .len = 3,
+            .tree = .{},
+            .tokens_u32 = @splat(0),
+            .parents = @splat(-1),
+        };
+        tree_pr.tree.len = 3;
+        tree_pr.tree.nodes[0] = .{ .token_id = 0, .parent = null, .depth = 0 };
+        tree_pr.tree.nodes[1] = .{ .token_id = 5, .parent = 0, .depth = 1 }; // token 5 has prob 0 under top_k=4
+        tree_pr.tree.nodes[2] = .{ .token_id = 4, .parent = 0, .depth = 1 }; // token 4 has prob 0 under top_k=4
+        const sparse_views = [3]?[]const f32{ &rows[0], null, null };
+        var eval_t: [3]u32 = @splat(0);
+        const vis = Qwen4EngineRuntime.drawTargetTokensLazyFromSourceWithMasks(alloc, &scratch, &tree_pr, .{ .full = &sparse_views }, card_samp, .{}, 1234, 0, &.{}, 32, &eval_t);
+        try testing.expectEqual(@as(usize, 1), vis);
     }
 }
 
@@ -9341,5 +9918,145 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         try testing.expectEqual(Reason.stop, s_inf.reason);
         try testing.expectEqual(@as(u32, 1), s_inf.tok_count);
         try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+    }
+}
+
+test "engine_entry (#434 hang guard): bounded open-queue-cancel-close loop never stalls" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io_t = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":32,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"eos_token_id":30},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io_t, .{ .sub_path = "config.json", .data = cfg_json });
+    const dir_path = try tmp.dir.realPathFileAlloc(io_t, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const CountSink = struct {
+        finish_count: std.atomic.Value(u32) = .init(0),
+        reason: std.atomic.Value(u32) = .init(0),
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (ev.kind == .finished) {
+                self.reason.store(@intFromEnum(ev.reason), .release);
+                _ = self.finish_count.fetchAdd(1, .acq_rel);
+            }
+            return .go;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":64}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
+    const mh = vtable_mod.openForServe(&open_req, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+    try testing.expect(mv.isOk());
+
+    const prompt = [_]u32{ 1, 3, 5, 7 };
+
+    // 16 iterations of: start single-stream worker -> fill queue with 20 requests (>16) while
+    // ready_places=0 (sleeping worker) or 1 -> cancel half -> refuseNewWork() -> join() under a
+    // strict 2,000 ms wall-clock bound per iteration (never hangs, zero lost wake-ups).
+    for (0..16) |iter| {
+        const t0 = nowNs();
+        var rt: Qwen4EngineRuntime = .{
+            .allocator = alloc,
+            .model_handle = mh,
+            .model_info = minfo,
+            .host = host,
+            .caps = .{ .logprobs = true },
+        };
+        try rt.initScheduler();
+        // Alternate sleeping-worker pending queue (ready_places=0) and active single-stream (1).
+        if (iter % 2 == 0) {
+            rt.setSchedulerReadyPlaces(0, "test.hang_guard");
+            try testing.expect(!rt.scheduler_faulted);
+        }
+        try vtable_mod.ledgerPtr(mh).releaseOwnerForHandoff();
+        const worker = try std.Thread.spawn(.{}, Qwen4EngineRuntime.workerMain, .{&rt});
+        defer {
+            rt.refuseNewWork();
+            worker.join();
+            vtable_mod.ledgerPtr(mh).claimOwnerThread() catch {};
+            rt.inbox_submit.deinit(alloc);
+            rt.live_reqs.deinit(alloc);
+        }
+
+        const N_Q: usize = 20;
+        var sinks: [N_Q]CountSink = @splat(.{});
+        for (0..N_Q) |qi| {
+            const rid: u64 = @intCast(iter * 100 + qi + 1);
+            const sv = rt.submit(rid, &.{
+                .prompt = Span(u32).of(&prompt),
+                .max_tokens = 2,
+                .no_drafts = true,
+            }, .{ .ctx = @ptrCast(&sinks[qi]), .event = CountSink.onEvent });
+            try testing.expect(sv.isOk());
+        }
+        if (iter % 2 == 0) {
+            // Wait until worker drains inbox into Scheduler pending queue and sleeps on `cond`.
+            var drained = false;
+            for (0..200) |_| {
+                rt.mu.lockUncancelable(io_t);
+                const empty = (rt.inbox_submit.items.len == 0);
+                rt.mu.unlock(io_t);
+                if (empty) {
+                    drained = true;
+                    break;
+                }
+                std.Io.sleep(io_t, .fromMilliseconds(1), .awake) catch {};
+            }
+            try testing.expect(drained);
+            std.Io.sleep(io_t, .fromMilliseconds(2), .awake) catch {};
+        }
+        // Cancel every even-indexed request explicitly; odd-indexed ones must drain on close.
+        for (0..N_Q) |qi| {
+            if (qi % 2 == 0) rt.cancel(@intCast(iter * 100 + qi + 1));
+        }
+
+        // Bounded close: refuseNewWork() MUST wake worker and drain every pending/queued request.
+        rt.refuseNewWork();
+        var done_all = false;
+        for (0..400) |_| {
+            var finished_n: usize = 0;
+            for (&sinks) |*sk| {
+                if (sk.finish_count.load(.acquire) >= 1) finished_n += 1;
+            }
+            if (finished_n == N_Q) {
+                done_all = true;
+                break;
+            }
+            std.Io.sleep(io_t, .fromMilliseconds(5), .awake) catch {};
+        }
+        try testing.expect(done_all);
+        for (&sinks) |*sk| {
+            try testing.expectEqual(@as(u32, 1), sk.finish_count.load(.acquire));
+        }
+        const elapsed_ms = (nowNs() -| t0) / std.time.ns_per_ms;
+        try testing.expect(elapsed_ms < 2000);
     }
 }

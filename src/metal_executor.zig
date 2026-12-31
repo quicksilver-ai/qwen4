@@ -4564,6 +4564,7 @@ pub const MetalExecutor = struct {
     /// `*SlotGpuState` for `slot` (`0..max_concurrent-1`). Keeps production lazy Block-0-only
     /// open intact while giving direct `MetalExecutor` tests one call for any slot.
     pub fn ensureTestSlotState(self: *MetalExecutor, slot: u32) ExecutorError!*SlotGpuState {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
         if (self.slotStatePtr(slot)) |p| return p;
         try self.materializeExtraBlocksSync();
         return self.slotStatePtr(slot) orelse error.InvalidSlot;

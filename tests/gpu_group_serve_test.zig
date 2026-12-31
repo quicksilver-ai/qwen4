@@ -578,6 +578,7 @@ test "group serve: without drafts no step does work for the drafter" {
                 got[0].waitThere();
                 try testing.expect(got[1].done);
                 const before = appends.load(.monotonic);
+                try testing.expect(before > 0);
                 got[0].go();
                 got[0].waitDone();
                 try testing.expectEqual(before, appends.load(.monotonic));
