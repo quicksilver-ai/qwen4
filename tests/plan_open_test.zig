@@ -2352,6 +2352,13 @@ test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the
     try testing.expectEqual(Mode.cached, larger.mode);
     try testing.expect(larger.chunk >= 2048);
     try testing.expectEqual(larger, try planFor(model_dir, cfg, .cached, context, null, room - 1, 0));
+    o.options_json = vt_mod.Str.of("{\"ple_cache_mb\":1}");
+    for ([_]Planned{ good, larger }, [_]u64{ room, room - 1 }) |opened, budget| {
+        var bytes: u64 = 0;
+        o.memory_budget = budget;
+        try testing.expect(load_bytes(&o, &bytes).isOk());
+        try testing.expectEqual(opened.bytes, bytes);
+    }
     // The user's options win.
     const kept = try planFor(model_dir, cfg, .resident, context, null, room - 1, 0);
     try testing.expectEqual(Planned{ .chunk = 512, .bytes = kept.bytes, .mode = .resident }, kept);
