@@ -999,7 +999,10 @@ pub const RdnaHintExecutor = struct {
         if (w_plan.has_ple) {
             if (resolved_ple_mode == .resident and can_resident) {
                 ple_mem_bytes = w_plan.ple_raw_bytes;
-                try mem.add(.ple_table, ple_mem_bytes);
+                // On unified APUs (gfx1151), resident host PLE shares the GPU budget (`.ple_table`);
+                // on discrete GPUs (gfx1201), `PleResidentTable` lives strictly in host RAM (`.ple_cache`,
+                // `.host_budget`), never consuming GPU VRAM `load_bytes`.
+                try mem.add(if (unified) .ple_table else .ple_cache, ple_mem_bytes);
             } else {
                 ple_mem_bytes = w_plan.ple_cache_bytes;
                 try mem.add(.ple_cache, ple_mem_bytes);
@@ -5321,6 +5324,9 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
     const p_r9700_64g = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_ple, .auto, 32768, 0, 1, 0, dev_32g, host_64g, null);
     try t.expectEqual(@as(u32, 2048), p_r9700_64g.resolved_chunk);
     try t.expectEqual(ple_storage.PleMode.resident, p_r9700_64g.resolved_ple_mode);
+    // Resident host PLE on discrete R9700 must NOT inflate GPU VRAM `load_bytes` past the 28.5 GiB ceiling!
+    try t.expect(p_r9700_64g.memory.loadBytes() < 26 * 1024 * 1024 * 1024);
+    try t.expectEqual(w_plan_ple.ple_raw_bytes, p_r9700_64g.memory.plan.hostBytes());
     // Discrete 32 GiB R9700 + 12 GiB host RAM (`auto`, `prefill_chunk=0`): 11.3 GiB PLE exceeds 12 GiB - 4 GiB reserve -> switches to `.cached`!
     const p_r9700_12g = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_ple, .auto, 32768, 0, 1, 0, dev_32g, host_12g, null);
     try t.expectEqual(@as(u32, 2048), p_r9700_12g.resolved_chunk);
