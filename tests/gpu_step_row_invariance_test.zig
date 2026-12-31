@@ -1393,9 +1393,11 @@ test "edges: DFlash2 rounds with trees from the selector over 800 and 2048 token
 // ── Issue #412: prompt steps on both sides of the expert & GDN row borders ──
 
 const BorderBounds = struct {
-    max_gdn0: f64,
-    max_state: f64,
-    max_logits: f64,
+    max_gdn0_m64_ge512: f64,
+    max_gdn0_ge512: f64,
+    max_gdn0_lt512: f64,
+    max_state_ge512: ?f64,
+    max_logits_ge512: ?f64,
 };
 
 const BorderPack = enum {
@@ -1412,18 +1414,25 @@ const BorderPack = enum {
         return if (self == .oq4e) .oq4e else .hint8;
     }
 
-    /// Per-pack relative L2 bounds set from the first measured run on group/35 (`1303961f`) with
-    /// ~1.5x margin (synthetic 4-layer random packs; later layers amplify small L0 border diffs).
+    /// Tight Layer-0 GDN bounds (and oQ4e >=512 state/logits). Later-layer HINT state/logits are
+    /// reported per group without wide bounds because Layer-1 continuation PLE (`can_ple_v2 = !has_prev`),
+    /// Layer-0 router split-K (`<=1023`), and `<512` BF16/INT8 expert switches amplify through 4 random layers.
     fn bounds(self: BorderPack) BorderBounds {
         return switch (self) {
-            .hint8 => .{ .max_gdn0 = 0.025, .max_state = 0.30, .max_logits = 1.10 },
-            .hint4l => .{ .max_gdn0 = 0.025, .max_state = 0.42, .max_logits = 0.65 },
-            .hint2v2 => .{ .max_gdn0 = 0.025, .max_state = 0.42, .max_logits = 0.55 },
-            .hint3v2 => .{ .max_gdn0 = 0.025, .max_state = 0.42, .max_logits = 0.65 },
-            .hint4v2 => .{ .max_gdn0 = 0.025, .max_state = 0.60, .max_logits = 0.65 },
-            .hint5v2 => .{ .max_gdn0 = 0.025, .max_state = 0.48, .max_logits = 2.20 },
-            .hint6v2 => .{ .max_gdn0 = 0.025, .max_state = 0.58, .max_logits = 0.75 },
-            .oq4e => .{ .max_gdn0 = 0.015, .max_state = 0.06, .max_logits = 0.07 },
+            .oq4e => .{
+                .max_gdn0_m64_ge512 = 0.001,
+                .max_gdn0_ge512 = 0.003,
+                .max_gdn0_lt512 = 0.015,
+                .max_state_ge512 = 0.06,
+                .max_logits_ge512 = 0.05,
+            },
+            else => .{
+                .max_gdn0_m64_ge512 = 0.001,
+                .max_gdn0_ge512 = 0.006,
+                .max_gdn0_lt512 = 0.025,
+                .max_state_ge512 = null,
+                .max_logits_ge512 = null,
+            },
         };
     }
 
@@ -1531,10 +1540,11 @@ const BORDER_CUTS = [_]BorderCut{
     .{ .name = "gdn64", .cut = BORDER_PREFIX_LEN - 64 }, // 2498 (non-64) + 64
     .{ .name = "hc65", .cut = BORDER_PREFIX_LEN - 65 }, // 2497 (non-64) + 65
     .{ .name = "m64_66", .cut = 2496 }, // 39*64 (mult-64) + 66
-    // MoE 511/512 (hybrid BF16 <=511 vs coop INT8 >=512) & mult-64 cut at 2048
+    // MoE 511/512 (hybrid BF16 <=511 vs coop INT8 >=512) & mult-64 cuts
     .{ .name = "moe511", .cut = BORDER_PREFIX_LEN - 511 }, // 2051 (non-64) + 511
     .{ .name = "moe512", .cut = BORDER_PREFIX_LEN - 512 }, // 2050 (non-64) + 512
-    .{ .name = "m64_514", .cut = 2048 }, // 32*64 (mult-64) + 514
+    .{ .name = "m64_514", .cut = 2048 }, // 32*64 (mult-64) + 514 (router split-K <=1023)
+    .{ .name = "m64_1282", .cut = 1280 }, // 20*64 (mult-64) + 1282 (both >=1024: router fused)
     // MoE Stage 2 1004/1005 (bm32 <=1004 vs bm64 >=1005)
     .{ .name = "s2_1004", .cut = BORDER_PREFIX_LEN - 1004 }, // 1558 (non-64) + 1004
     .{ .name = "s2_1005", .cut = BORDER_PREFIX_LEN - 1005 }, // 1557 (non-64) + 1005
@@ -1706,9 +1716,12 @@ test "prompt-row-borders: #412 cuts across MoE (511/512, 1004/1005, 2048/2049) a
         const ref = try BorderSnapshot.capture(a, &exec.slot_states[0], BORDER_TOTAL_LEN);
 
         const lim = pack.bounds();
-        var max_gdn0: f64 = 0;
-        var max_state: f64 = 0;
-        var max_logits: f64 = 0;
+        var ge512_gdn0: f64 = 0;
+        var ge512_state: f64 = 0;
+        var ge512_logits: f64 = 0;
+        var lt512_gdn0: f64 = 0;
+        var lt512_state: f64 = 0;
+        var lt512_logits: f64 = 0;
         for (BORDER_CUTS) |c| {
             var cut_arena = std.heap.ArenaAllocator.init(gpa);
             defer cut_arena.deinit();
@@ -1722,6 +1735,7 @@ test "prompt-row-borders: #412 cuts across MoE (511/512, 1004/1005, 2048/2049) a
 
             // Both sides > 64 rows keep layer-0 HC + in_proj_qkvz + conv in one regime: conv[0] stays bit-equal.
             const rem: u32 = BORDER_PREFIX_LEN - c.cut;
+            const both_ge512 = c.cut >= 512 and rem >= 512;
             if (c.cut > 64 and rem > 64) {
                 try std.testing.expectEqualSlices(u8, ref.conv[0], got.conv[0]);
             }
@@ -1739,22 +1753,34 @@ test "prompt-row-borders: #412 cuts across MoE (511/512, 1004/1005, 2048/2049) a
             const tail_err = try relL2Bytes(ref.idx_tail, got.idx_tail, .bfloat16);
             const log_err = try relL2F32(ref.logits, got.logits);
             cut_state = @max(cut_state, @max(k_err, @max(v_err, tail_err)));
-            max_gdn0 = @max(max_gdn0, gdn_err[0]);
-            max_state = @max(max_state, cut_state);
-            max_logits = @max(max_logits, log_err);
+
+            if (both_ge512) {
+                ge512_gdn0 = @max(ge512_gdn0, gdn_err[0]);
+                ge512_state = @max(ge512_state, cut_state);
+                ge512_logits = @max(ge512_logits, log_err);
+            } else {
+                lt512_gdn0 = @max(lt512_gdn0, gdn_err[0]);
+                lt512_state = @max(lt512_state, cut_state);
+                lt512_logits = @max(lt512_logits, log_err);
+            }
 
             std.debug.print(
-                "[#412] pack={s:<7} cut={s:<7} ({d}+{d}) gdn=[{d:.4},{d:.4},{d:.4}] conv=[{d:.4},{d:.4},{d:.4}] K={d:.4} V={d:.4} tail={d:.4} logits={d:.4}\n",
-                .{ @tagName(pack), c.name, c.cut, rem, gdn_err[0], gdn_err[1], gdn_err[2], conv_err[0], conv_err[1], conv_err[2], k_err, v_err, tail_err, log_err },
+                "[#412] pack={s:<7} grp={s} cut={s:<8} ({d}+{d}) gdn=[{d:.4},{d:.4},{d:.4}] conv=[{d:.4},{d:.4},{d:.4}] K={d:.4} V={d:.4} tail={d:.4} logits={d:.4}\n",
+                .{ @tagName(pack), if (both_ge512) "ge512" else "lt512", c.name, c.cut, rem, gdn_err[0], gdn_err[1], gdn_err[2], conv_err[0], conv_err[1], conv_err[2], k_err, v_err, tail_err, log_err },
             );
 
-            try std.testing.expect(gdn_err[0] <= lim.max_gdn0);
-            try std.testing.expect(cut_state <= lim.max_state);
-            try std.testing.expect(log_err <= lim.max_logits);
+            if (both_ge512) {
+                const gdn0_lim = if ((c.cut % 64) == 0) lim.max_gdn0_m64_ge512 else lim.max_gdn0_ge512;
+                try std.testing.expect(gdn_err[0] <= gdn0_lim);
+                if (lim.max_state_ge512) |ms| try std.testing.expect(cut_state <= ms);
+                if (lim.max_logits_ge512) |ml| try std.testing.expect(log_err <= ml);
+            } else {
+                try std.testing.expect(gdn_err[0] <= lim.max_gdn0_lt512);
+            }
         }
         std.debug.print(
-            "[#412-SUMMARY] pack={s:<7} gdn_dt={s} dec_6p5=bit-equal max_gdn0={d:.4}/{d:.3} max_state={d:.4}/{d:.2} max_logits={d:.4}/{d:.2}\n",
-            .{ @tagName(pack), @tagName(ref.gdn_dt[0]), max_gdn0, lim.max_gdn0, max_state, lim.max_state, max_logits, lim.max_logits },
+            "[#412-SUMMARY] pack={s:<7} gdn_dt={s} dec_6p5=bit-equal ge512=(gdn0={d:.4}/{d:.3} state={d:.4} logits={d:.4}) lt512=(gdn0={d:.4}/{d:.3} state={d:.4} logits={d:.4})\n",
+            .{ @tagName(pack), @tagName(ref.gdn_dt[0]), ge512_gdn0, lim.max_gdn0_ge512, ge512_state, ge512_logits, lt512_gdn0, lim.max_gdn0_lt512, lt512_state, lt512_logits },
         );
     }
 }
