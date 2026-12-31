@@ -397,16 +397,18 @@ fn verifyExecutorBatchedParity(
         } else {
             try std.testing.expect(!exec.canPipelinePlainGreedy(0, has_mask));
             solo_bf16_logits[si] = refs[si].logits_bf16;
-            var best_tok: u32 = 1;
-            var best_val: f32 = qs.bf16ToF32(refs[si].logits_bf16[1]);
-            for (2..vocab) |vi| {
+            const mask_u8 = exec.weights.suppressMaskGpuOpt().?.hostSlice(u8).?;
+            var best_tok: ?u32 = null;
+            var best_val: f32 = -std.math.inf(f32);
+            for (0..vocab) |vi| {
+                if (mask_u8[vi] != 0) continue;
                 const v = qs.bf16ToF32(refs[si].logits_bf16[vi]);
-                if (v > best_val) {
+                if (best_tok == null or v > best_val) {
                     best_val = v;
                     best_tok = @intCast(vi);
                 }
             }
-            solo_greedy_toks[si] = best_tok;
+            solo_greedy_toks[si] = best_tok.?;
         }
     }
 
