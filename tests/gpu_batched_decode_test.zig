@@ -433,6 +433,12 @@ fn verifyExecutorBatchedParity(
         }
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeStep(slot_ids[0..b], toks16[0..b], nh, &tel, out_logits[0 .. b * vocab]);
+        if (b >= 4) {
+            if (exec.active_route == .hint8) {
+                try std.testing.expect(exec.last_qsa_commit_requests_launches > 0);
+            }
+            try std.testing.expect(exec.last_qsa_score_select_requests_launches > 0);
+        }
 
         var b_state: usize = 0;
         var b_logit: usize = 0;
@@ -2576,4 +2582,169 @@ test "gpu-batched-decode (N1 + N2 + S1): alternating solo keeps draft & resume, 
             probe.tok_events, probe.first_tok_seq, probe.last_tok_seq,
         });
     }
+}
+
+test "gpu-batched-decode (#374 split select): B=2 long requests at 65,536 blocks 0-ULP vs solo with rt_jit=0 & late_fc=0" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    const LONG_CTX: u32 = 262_152;
+    const LONG_POS: u32 = 65_536 * 4; // nb = 65,536 == turbonax#374 SPLIT_MIN_BLOCKS
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x3740_0001);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // max_concurrent=4 -> Block 0 (place 0) + Block 1 (places 1..3); places 1 & 2 share Block 1 pool.
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        LONG_CTX,
+        64,
+        .bf16,
+        false,
+        4,
+        0,
+        &nh,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    exec.step_log_count = 1000;
+    try exec.materializeExtraBlocksSync();
+
+    const seedLongSlot = struct {
+        fn run(sl: *fd.SlotDataflowState, pos: u32, seed: u64) void {
+            var prng = std.Random.DefaultPrng.init(seed);
+            const r = prng.random();
+            sl.kv_pos = pos;
+            sl.dirty = true;
+            sl.plain_pipe_discarded = false;
+            sl.gdn_buf_idx = @splat(0);
+            for (sl.gdn_states, sl.gdn_conv_states) |gs, cs| {
+                for (gs.raw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.2);
+                for (cs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.2);
+            }
+            const kv_stride: usize = @intCast(sl.kv_k_caches[0].shape[2] * 256);
+            const nb: u32 = pos / 4;
+            const tl: u32 = pos % 4;
+            for (sl.kv_k_caches, sl.kv_v_caches, sl.qsa_k_pools, sl.qsa_k_raw_tails, 0..) |kc, vc, kp, kt, fi| {
+                const ks = kc.hostSlice(u16).?;
+                const vs = vc.hostSlice(u16).?;
+                @memset(ks, 0);
+                @memset(vs, 0);
+                // Seed representative KV blocks across all 8 split partitions so gather reads non-zero data.
+                for ([_]usize{ 0, 1024, 16_384, 32_768, 49_152, 65_530 }) |blk_b| {
+                    const p0 = blk_b * 4;
+                    for (0..2) |h_i| {
+                        const base = h_i * kv_stride + p0 * 256;
+                        for (ks[base .. base + 16 * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                        for (vs[base .. base + 16 * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                    }
+                }
+                sl.qsa_nb_cached[fi] = nb;
+                sl.qsa_k_tail_lens[fi] = tl;
+                sl.qsa_k_pool_q_len[fi] = 0;
+                const kps = kp.hostSlice(u16).?[0 .. @as(usize, nb) * 128];
+                @memset(kps, 0);
+                // Populate dense stripes across all 8 split chunks of the 65,536-block key pool.
+                for (0..8) |part| {
+                    const p_off = (part * 8192 + 13) * 128;
+                    for (kps[p_off .. p_off + 96 * 128]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+                }
+                @memset(kt.hostSlice(u16).?[0 .. @as(usize, @max(tl, 4)) * 128], 0);
+            }
+            if (sl.ple_conv_state) |pcs| {
+                for (pcs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                sl.ple_conv_buf_idx = 0;
+                sl.ple_conv_valid = true;
+            }
+            sl.ple_prev_toks = .{ @intCast((seed * 13 + 7) % VOCAB), @intCast((seed * 29 + 3) % VOCAB), 0, 0, 0, 0, 0, 0 };
+            sl.ple_prev_valid = true;
+        }
+    }.run;
+
+    // Confirm #374 split select activates for this 2-request group.
+    const mr = fd.qsa_many_requests;
+    const split_reqs = [_]mr.Request{
+        .{ .place = 0, .row0 = 0, .rows = 1, .pos = LONG_POS },
+        .{ .place = 1, .row0 = 1, .rows = 1, .pos = LONG_POS },
+    };
+    const split_extras = [_]u32{ 0, 0 };
+    try std.testing.expect(mr.selectRequestsSplit(&split_reqs, &split_extras));
+
+    const slots = [_]u32{ 1, 2 };
+    const toks = [_]u32{ 37, 91 };
+    const seeds = [_]u64{ 0x3740_A101, 0x3740_B202 };
+
+    // Reference: two solo M=1 decode steps on identical seeded long states.
+    var solo_snaps: [2]SlotSnap = undefined;
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    for (slots, toks, seeds, 0..) |sl_id, tk, sd, bi| {
+        const sl = exec.slotStatePtr(sl_id).?;
+        seedLongSlot(sl, LONG_POS, sd);
+        _ = try exec.runForwardStep(sl_id, &.{tk}, .decode_batch, true, &nh, &tel);
+        const lptr: [*]const f32 = @ptrCast(@alignCast(exec.logitsRowPtr(sl_id, 0).?));
+        solo_snaps[bi] = try SlotSnap.capture(a, sl, lptr[0..VOCAB]);
+    }
+
+    // Batched B=2 step sharing Block 1 pool with split-select active; assert 0 rt_jit & 0 late_fc.
+    for (slots, seeds) |sl_id, sd| {
+        seedLongSlot(exec.slotStatePtr(sl_id).?, LONG_POS, sd);
+    }
+    const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    const late_before = qwen4.fc_dispatch.lateFcSpecializations();
+    var out_logits = try a.alloc(f32, 2 * VOCAB);
+    _ = try exec.runBatchedDecodeStep(&slots, &toks, &nh, &tel, out_logits);
+    try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
+    if (metal_exec.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
+        try std.testing.expectEqual(rt_before, exec.ctx.dev.runtimeCompileCount());
+    }
+    try std.testing.expect(exec.last_qsa_commit_requests_launches > 0);
+    try std.testing.expect(exec.last_qsa_score_select_requests_launches > 0);
+
+    for (slots, 0..) |sl_id, bi| {
+        const got = try SlotSnap.capture(a, exec.slotStateConstPtr(sl_id).?, out_logits[bi * VOCAB .. (bi + 1) * VOCAB]);
+        const diff = compareSnap(&solo_snaps[bi], &got);
+        try std.testing.expectEqual(@as(usize, 0), diff.state_mismatches);
+        try std.testing.expectEqual(@as(usize, 0), diff.logit_mismatches);
+        try std.testing.expectEqual(@as(usize, 0), diff.greedy_mismatches);
+    }
+    std.debug.print("[batched-decode #374 split] B=2 @ 65536 blocks (262144 tokens): 0-ULP state/logits/greedy, commit={d} score_sel={d}, late_fc=0, rt_jit=0: PASS\n", .{
+        exec.last_qsa_commit_requests_launches, exec.last_qsa_score_select_requests_launches,
+    });
 }

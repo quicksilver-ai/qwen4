@@ -1018,6 +1018,15 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const cast_f32 = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
         const cast_bf16 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
         try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, cast_f32, cast_bf16);
+        // Capture `turbonax#368` + `#372` pooled QSA many-requests kernels (`rt_jit == 0`)
+        // plus strided 3D BF16 transpose used to convert `[1, H, B, D]` <-> `[B, H, 1, D]`.
+        _ = try turbonax_qsa.many_requests.prewarmCommitRequests(ctx.dev, &ctx.pipelines);
+        _ = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(ctx.dev, &ctx.pipelines);
+        const oq_bhsd = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
+        const oq_bh_dst = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
+        var oq_bhsd_tr = oq_bhsd;
+        oq_bhsd_tr.strides = .{ 256, 2 * 256, 1, 0, 0, 0, 0, 0 };
+        try qs_ops.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, oq_bhsd_tr, oq_bh_dst);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -3597,6 +3606,12 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
         "qs_fus__qsa_pool_k_prep_with_tail_bf16",
         "qs_fus__qsa_pool_k_prep_with_tail_dyn_bf16",
         "qs_fus__qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
+        "qs_fus__qsa_kv_append_requests_bf16",
+        "qs_fus__qsa_pool_k_prep_with_tail_requests_bf16",
+        "qs_fus__qsa_score_decode_requests_bf16",
+        "qs_fus__qsa_select_packed_requests_f32",
+        "qs_fus__qsa_select_split_local_requests_f32",
+        "qs_fus__qsa_select_split_merge_requests_f32",
         // Batch 15 (#212) oQ4e wins + unified F32 GDN gate across M=1..16, M=17..63, M>=64
         "qs_fus__nax_bf16_row_exact_bf16_r1_rps1_bf16",
         "qs_fus__gdn_oq4e_decode_step_s1_f32",

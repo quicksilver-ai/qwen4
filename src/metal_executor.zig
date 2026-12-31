@@ -584,6 +584,8 @@ pub fn warmModelFixedFcPipelines(
         qsa_pool_k_with_tail: struct { ratio: u32, rope_dims: u32 },
         qsa_pool_k_with_tail_dyn: struct { ratio: u32, rope_dims: u32 },
         qsa_prep_direct_kv: void,
+        qsa_commit_requests: void,
+        qsa_score_select_requests: void,
         hc_l1_unified: struct { quant: turbonax_hc.HcQuant, with_write: bool, with_inj: bool, m: u32 },
         hc_l2_unified: struct { quant: turbonax_hc.HcQuant, with_inj: bool, m: u32 },
     };
@@ -875,6 +877,10 @@ pub fn warmModelFixedFcPipelines(
         const qsa_rope_dim: u32 = @min(cfg.qsa.head_dim, cfg.rotaryDims());
         try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
         try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail_dyn = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
+        if (forward_dataflow.canUseManyRequestsQsa(qsa_ratio, qsa_rope_dim)) {
+            try pushTask(alloc, &tasks, .{ .qsa_commit_requests = {} });
+            try pushTask(alloc, &tasks, .{ .qsa_score_select_requests = {} });
+        }
         if (st.has_full_attn_oq4e) {
             for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
                 try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
@@ -1038,6 +1044,8 @@ pub fn warmModelFixedFcPipelines(
                 .qsa_pool_k_with_tail => |pk| _ = try turbonax_qsa.prewarmPoolKPrepWithTail(d, pc, pk.ratio, pk.rope_dims),
                 .qsa_pool_k_with_tail_dyn => |pk| _ = try turbonax_qsa.prewarmPoolKPrepWithTailDyn(d, pc, pk.ratio, pk.rope_dims),
                 .qsa_prep_direct_kv => _ = try pc.getOrCompileBundle(d, turbonax_qsa.qsa_unified.PREP_DIRECT_KV_KRAW_IDXQ_BUNDLE),
+                .qsa_commit_requests => _ = try turbonax_qsa.many_requests.prewarmCommitRequests(d, pc),
+                .qsa_score_select_requests => _ = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(d, pc),
                 .hc_l1_unified => |h1| _ = try turbonax_hc.prewarmHcL1UnifiedFc(d, pc, h1.quant, h1.with_write, h1.with_inj, h1.m),
                 .hc_l2_unified => |h2| _ = try turbonax_hc.prewarmHcL2UnifiedFc(d, pc, h2.quant, h2.with_inj, h2.m),
             }
@@ -2397,6 +2405,10 @@ pub const MetalExecutor = struct {
     /// Zero-copy view into the step's scratch arena — valid only until the next step, tests only
     /// (never expose on `engine` or `vtable`).
     last_bf16_logits_for_test: ?[]const u16 = null,
+    /// Counters of `#368` commit-requests and `#372` score/select-requests launches from the most
+    /// recent batched decode step (tests only).
+    last_qsa_commit_requests_launches: u32 = 0,
+    last_qsa_score_select_requests_launches: u32 = 0,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -5566,6 +5578,8 @@ pub const MetalExecutor = struct {
         }
 
         self.last_receipt = out_res.receipt;
+        self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
+        self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming("batch_decode", pb.count, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -5849,6 +5863,8 @@ pub const MetalExecutor = struct {
         }
 
         self.last_receipt = out_res.receipt;
+        self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
+        self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming(if (pb.group.anyChecks()) "group_check" else "batch_greedy", pb.group.total, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
