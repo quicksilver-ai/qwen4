@@ -201,7 +201,9 @@ const Handle = struct {
 
     /// The PLE mode in use, or the option if no executor holds the weights.
     fn pleModeName(self: *const Handle) []const u8 {
-        return if (self.gpu) |*g| g.ple_mode.name() else self.engine.ple_mode.name();
+        if (self.gpu) |*g| return g.ple_mode.name();
+        if (self.rdna_hint) |*rh| return rh.ple_mode.name();
+        return self.engine.ple_mode.name();
     }
 
     /// The memory plan of the open executor. Null for a model without weights, which holds no memory of its own.
@@ -470,6 +472,7 @@ fn resolveRdnaHintPrefillChunk(
     alloc: std.mem.Allocator,
     model_dir: []const u8,
     cfg: config_mod.Config,
+    ple_mode: ple_storage.PleModeOption,
     ple_cache_mb: ?u32,
     ctx_win: u32,
     requested: ?u32,
@@ -486,6 +489,7 @@ fn resolveRdnaHintPrefillChunk(
         alloc: std.mem.Allocator,
         model_dir: []const u8,
         cfg: config_mod.Config,
+        ple_mode: ple_storage.PleModeOption,
         ple_cache_mb: ?u32,
         ctx_win: u32,
         conc: u32,
@@ -496,6 +500,7 @@ fn resolveRdnaHintPrefillChunk(
                 p.alloc,
                 p.model_dir,
                 p.cfg,
+                p.ple_mode,
                 p.ple_cache_mb,
                 p.ctx_win,
                 chunk,
@@ -515,6 +520,7 @@ fn resolveRdnaHintPrefillChunk(
             .alloc = alloc,
             .model_dir = model_dir,
             .cfg = cfg,
+            .ple_mode = ple_mode,
             .ple_cache_mb = ple_cache_mb,
             .ctx_win = ctx_win,
             .conc = conc,
@@ -605,10 +611,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             return verdictFromOpenError(err, &refusal);
         });
         if (has_st) {
-            const chunk = resolveRdnaHintPrefillChunk(alloc, model_dir, cfg, opts.ple_cache_mb, ctx_win, opts.prefill_chunk, conc, o.memory_budget, &refusal) catch |err| {
+            const chunk = resolveRdnaHintPrefillChunk(alloc, model_dir, cfg, ple_mode, opts.ple_cache_mb, ctx_win, opts.prefill_chunk, conc, o.memory_budget, &refusal) catch |err| {
                 return verdictFromOpenError(err, &refusal);
             };
-            bytes.* = rdna_hint_exec.RdnaHintExecutor.planLoadBytes(alloc, model_dir, cfg, opts.ple_cache_mb, ctx_win, chunk, conc, o.memory_budget, &refusal) catch |err| {
+            bytes.* = rdna_hint_exec.RdnaHintExecutor.planLoadBytes(alloc, model_dir, cfg, ple_mode, opts.ple_cache_mb, ctx_win, chunk, conc, o.memory_budget, &refusal) catch |err| {
                 return verdictFromOpenError(err, &refusal);
             };
             return Verdict.ok;
@@ -1119,6 +1125,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             alloc,
             o.model_dir.slice(),
             handle.engine.cfg,
+            handle.engine.ple_mode,
             handle.engine.ple_cache_mb,
             handle.engine.context_window,
             handle.engine.prefill_chunk_requested,
@@ -1135,6 +1142,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             o.model_dir.slice(),
             handle.engine.cfg,
             handle.engine.ple_ngram,
+            handle.engine.ple_mode,
             handle.engine.ple_cache_mb,
             handle.engine.context_window,
             hint_chunk,

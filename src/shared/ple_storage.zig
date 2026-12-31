@@ -77,9 +77,10 @@ pub const ResolveModeError = error{
     UnsupportedPleModeForRoute,
 };
 
-/// `rdna_gguf` and `rdna_hint` always load the table, so there `auto` means `resident`, and `cached` is refused.
+/// `rdna_gguf` reads its GGUF PLE tensor directly, so there `auto` means `resident`, and `cached` is refused.
+/// All SafeTensors routes (Metal `hint8`/`oq4e` and RDNA `rdna_hint`) share the unified `ple_storage` policy.
 pub fn pleModeForRoute(requested: PleModeOption, active_route: route.ActiveRoute) ResolveModeError!PleModeOption {
-    if (active_route != .rdna_gguf and active_route != .rdna_hint) return requested;
+    if (active_route != .rdna_gguf) return requested;
     return if (requested == .cached) error.UnsupportedPleModeForRoute else .resident;
 }
 

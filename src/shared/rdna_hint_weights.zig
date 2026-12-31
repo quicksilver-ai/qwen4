@@ -157,9 +157,9 @@ pub const HintPlanSummary = struct {
     prefix: []const u8,
 };
 
-/// In-RAM compressed PLE table (`ple_mode=resident`, 0 B GPU VRAM, 0 NVMe `pread`s on hot path).
-/// Holds the raw compressed `HINT4v2` / `HINT4` / `BF16` rows contiguously in host RAM and
-/// decodes 0-ULP identically to `PleDiskTable` via `ple_storage.decodePleRowBf16`.
+/// In-RAM resident compressed PLE table (`ple_mode=resident`, 0 B GPU VRAM, 0 NVMe `pread`s and
+/// 0 minor page faults on hot path). Holds the raw compressed `HINT4v2` / `HINT4` / `BF16` rows
+/// contiguously in host RAM and decodes 0-ULP identically to `PleDiskTable` via `ple_storage.decodePleRowBf16`.
 pub const PleResidentTable = struct {
     allocator: Allocator,
     format: mw.WrappedPleFormat,
@@ -266,7 +266,8 @@ pub const RdnaHintWeights = struct {
     allocator: Allocator,
     arena: qs.Arena,
     gpu_bytes: u64,
-    embed_bf16_host: []u16,
+    embed_bf16_map: pack_fs.MappedShard,
+    embed_bf16_bytes: []const u8,
     vocab_size: u32,
     hidden_size: u32,
     trunk_bits: u8,
@@ -291,15 +292,19 @@ pub const RdnaHintWeights = struct {
         if (self.ple_ext_index) |*ix| ix.deinit();
         if (self.ple_own_index) |*ix| ix.deinit();
         self.allocator.free(self.layers);
-        self.allocator.free(self.embed_bf16_host);
+        self.embed_bf16_map.deinit();
         self.arena.deinit();
     }
 
     pub fn gatherEmbedRowF32(self: *const RdnaHintWeights, token_id: u32, dst: []f32) void {
         std.debug.assert(dst.len == self.hidden_size);
         const tid: usize = if (token_id < self.vocab_size) token_id else 0;
-        const row = self.embed_bf16_host[tid * self.hidden_size ..][0..self.hidden_size];
-        for (row, dst) |b16, *out| out.* = bf16ToF32(b16);
+        const row_off: usize = tid * self.hidden_size * 2;
+        const row = self.embed_bf16_bytes[row_off .. row_off + self.hidden_size * 2];
+        for (0..self.hidden_size) |i| {
+            const b16 = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
+            dst[i] = bf16ToF32(b16);
+        }
     }
 };
 
@@ -1073,13 +1078,25 @@ pub fn loadWeights(
         model_weights.resolveNormConvention(&own_idx, prefix, cfg) catch return error.AmbiguousNormConvention;
     if (norm_conv == .unknown) return error.AmbiguousNormConvention;
 
-    // 1. Load host-resident embed_tokens BF16 [vocab, hidden] (0 B GPU VRAM).
+    // 1. Read-only mmap embed_tokens BF16 [vocab, hidden] (0 B GPU VRAM, 0 B anonymous heap).
     var eb_buf: [160]u8 = undefined;
     const emb_name = std.fmt.bufPrint(&eb_buf, "{s}.embed_tokens.weight", .{prefix}) catch return error.MissingHintTensor;
     const emb = try requireTensor(&own_idx, emb_name, refusal);
-    const embed_bf16 = try allocator.alloc(u16, @as(usize, cfg.vocab_size) * @as(usize, cfg.hidden_size));
-    errdefer allocator.free(embed_bf16);
-    try own_idx.readShard(emb.shard_index, emb.file_offset, std.mem.sliceAsBytes(embed_bf16));
+    const emb_byte_len: u64 = @as(u64, cfg.vocab_size) * @as(u64, cfg.hidden_size) * 2;
+    var embed_map = blk: {
+        var sh_file = try own_idx.openShard(emb.shard_index);
+        defer sh_file.close();
+        var mapped = sh_file.mapReadOnly(true) catch return error.ShardReadFailed;
+        errdefer mapped.deinit();
+        try own_idx.requireUnchanged(emb.shard_index, &sh_file);
+        break :blk mapped;
+    };
+    errdefer embed_map.deinit();
+    const emb_map_bytes = embed_map.bytes();
+    if (emb.file_offset > emb_map_bytes.len or emb_byte_len > emb_map_bytes.len - emb.file_offset) {
+        return error.ShardReadFailed;
+    }
+    const embed_bf16_bytes = emb_map_bytes[@intCast(emb.file_offset) .. @intCast(emb.file_offset + emb_byte_len)];
 
     // 2. Allocate single GPU weights arena and stream tensors cleanly.
     var arena = try ctx.createArena(@intCast(plan.gpu_weight_bytes));
@@ -1154,7 +1171,8 @@ pub fn loadWeights(
         .allocator = allocator,
         .arena = arena,
         .gpu_bytes = plan.gpu_weight_bytes,
-        .embed_bf16_host = embed_bf16,
+        .embed_bf16_map = embed_map,
+        .embed_bf16_bytes = embed_bf16_bytes,
         .vocab_size = cfg.vocab_size,
         .hidden_size = cfg.hidden_size,
         .trunk_bits = cfg.hint8.trunk_bits,
