@@ -3714,6 +3714,21 @@ pub const RdnaExecutor = struct {
         var total_dispatches: u32 = 0;
         var total_cmd_bufs: u32 = 0;
 
+        // On discrete RDNA GPUs (e.g. R9700 over KFD PM4), CPU reads from device-local VRAM BAR
+        // run at ~9 MiB/s (14+ min per 8192-token KLD chunk). Stage the 8-row logits stripe into a
+        // temporary host-pinned GTT buffer on the GPU via `qs_fusion_copy_strided_f32` (PCIe write
+        // at ~25 GB/s, cached host CPU read at ~40 GB/s), leaving unified APUs zero-copy.
+        var host_logits: ?qs.Buffer = if (!self.ctx.dev.info.has_unified_memory)
+            try qs.Buffer.allocDomainWithHoldContext(
+                self.ctx.dev,
+                @as(usize, MAX_DECODE_BATCH) * vocab * @sizeOf(f32),
+                .host_pinned,
+                self.ctx.hold_ctx,
+            )
+        else
+            null;
+        defer if (host_logits) |*hb| hb.deinit();
+
         while (off < tokens.len) {
             const step = prefillSubChunkLenForArch(self.arch, tokens.len - off, self.prefill_chunk);
             const c: u32 = @intCast(step);
@@ -3743,8 +3758,49 @@ pub const RdnaExecutor = struct {
                     var dispatches: u32 = 0;
                     const dctx = self.dispatchContext();
                     var sink: LiveHsaSink = .{ .exec = self, .dctx = &dctx, .cb = &cb, .dispatches = &dispatches };
-                    defer sink.deinit();
+                    errdefer sink.deinit();
                     try encodeFinalLmHeadWith(&dctx, &sink, r0, batch, false);
+                    sink.deinit();
+                    if (host_logits) |hb| {
+                        const p_copy = self.pipelines_by_id.get(.qs_fusion_copy_strided_f32) orelse return error.KernelSymbolMissing;
+                        const cp: CopyStridedParams = .{
+                            .B = batch,
+                            .cols = self.cfg.vocab_size,
+                            .src_stride = self.cfg.vocab_size,
+                            .dst_stride = self.cfg.vocab_size,
+                        };
+                        const blocks_per_row: u32 = (self.cfg.vocab_size + 255) / 256;
+                        const grid_x: u32 = batch * blocks_per_row;
+                        var slots_arr: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+                        slots_arr[0] = rdna_contracts.BoundSlot.buffer(.scratch, 0, hb.len);
+                        slots_arr[1] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_lmhead_off, @as(u64, batch) * @as(u64, vocab) * @sizeOf(f32));
+                        slots_arr[2] = rdna_contracts.BoundSlot.value(CopyStridedParams, &cp);
+                        const val = try rdna_contracts.validateDispatchById(
+                            .qs_fusion_copy_strided_f32,
+                            self.arch.toTargetChip(),
+                            self.arenaBounds(),
+                            &slots_arr,
+                            grid_x,
+                            256,
+                        );
+                        const ticket = val.ticket();
+                        var enc = try cb.beginCompute();
+                        if (hb.hold) |hold| {
+                            try enc.setBufferHeld(hb.raw, &hold.hold, 0, 0);
+                        } else {
+                            try enc.setBuffer(hb.raw, 0, 0);
+                        }
+                        if (self.scratch_arena.ownerHold()) |hold| {
+                            try enc.setBufferHeld(self.scratch_arena.buf.raw, hold, @intCast(mp.scratch_lmhead_off), 1);
+                        } else {
+                            try enc.setBuffer(self.scratch_arena.buf.raw, @intCast(mp.scratch_lmhead_off), 1);
+                        }
+                        try enc.setBytes(@ptrCast(&cp), @sizeOf(CopyStridedParams), 2);
+                        try enc.bindPipeline(ticket, p_copy);
+                        try enc.launchThreadgroups(ticket, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        dispatches += 1;
+                    }
                     _ = try cb.commitAndWait();
                     total_dispatches += dispatches;
                     total_cmd_bufs += 1;
@@ -3752,11 +3808,15 @@ pub const RdnaExecutor = struct {
 
                 const v_elems: usize = @as(usize, batch) * vocab;
                 const row_logits = self.logits_buf[0..v_elems];
-                try self.scratch_arena.buf.copyToHost(
-                    self.ctx.queue,
-                    std.mem.sliceAsBytes(row_logits),
-                    @intCast(mp.scratch_lmhead_off),
-                );
+                if (host_logits) |hb| {
+                    try hb.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(row_logits), 0);
+                } else {
+                    try self.scratch_arena.buf.copyToHost(
+                        self.ctx.queue,
+                        std.mem.sliceAsBytes(row_logits),
+                        @intCast(mp.scratch_lmhead_off),
+                    );
+                }
                 for (row_logits) |v| {
                     if (!std.math.isFinite(v)) return error.NonFiniteLogits;
                 }
