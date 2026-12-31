@@ -149,6 +149,19 @@ pub const VerifyCaptureState = struct {
     dflash2_taps: [MAX_DFLASH2_TAPS]qs.Tensor = undefined,
     dflash2_num_taps: usize = 0,
     dflash2_captured_rows: u32 = 0,
+    /// Set after a step for several requests: the rows of this request in the taps of that step. Until the commit.
+    dflash2_group_taps: ?[MAX_DFLASH2_TAPS]qs.Tensor = null,
+
+    /// The own tap buffers, for a check step of this request alone.
+    pub fn ownTaps(self: *VerifyCaptureState, count: usize) []const qs.Tensor {
+        self.dflash2_group_taps = null;
+        return self.dflash2_taps[0..count];
+    }
+
+    /// The taps of the last check step.
+    pub fn checkedTaps(self: *const VerifyCaptureState) []const qs.Tensor {
+        return if (self.dflash2_group_taps) |*taps| taps[0..self.dflash2_num_taps] else self.dflash2_taps[0..self.dflash2_num_taps];
+    }
 
     pub fn deinitSlices(self: *VerifyCaptureState, allocator: Allocator) void {
         if (self.gdn_pk.len > 0) allocator.free(self.gdn_pk);
@@ -187,6 +200,7 @@ pub const VerifyCaptureState = struct {
         self.gdn_full_accept_valid = false;
         self.gdn_replay_valid = false;
         self.dflash2_captured_rows = 0;
+        self.dflash2_group_taps = null;
     }
 };
 
@@ -803,6 +817,17 @@ pub fn verifyLinearGreedy(
     target_argmax: []const u32,
     end_tokens: []const i32,
 ) quickdraft.VerifyError!VerifiedRound {
+    return verifyLinearGreedyUpTo(root_token, draft_tokens, target_argmax, end_tokens, null);
+}
+
+/// `verifyLinearGreedy` for a request that may give `max_emit_tokens` more tokens.
+pub fn verifyLinearGreedyUpTo(
+    root_token: u32,
+    draft_tokens: []const u32,
+    target_argmax: []const u32,
+    end_tokens: []const i32,
+    max_emit_tokens: ?usize,
+) quickdraft.VerifyError!VerifiedRound {
     const m_len: usize = 1 + draft_tokens.len;
     if (draft_tokens.len == 0 or m_len > MAX_VERIFY_TOKENS or target_argmax.len < m_len) {
         return quickdraft.VerifyError.InvalidShape;
@@ -816,7 +841,7 @@ pub fn verifyLinearGreedy(
     }
     const tree = quickdraft.TreeDraft.fromLinearDraft(@intCast(root_token), d_i32[0..draft_tokens.len]) catch
         return quickdraft.VerifyError.InvalidShape;
-    return verifyTreeGreedyCore(&tree, node_u32[0..m_len], target_argmax, end_tokens, null);
+    return verifyTreeGreedyCore(&tree, node_u32[0..m_len], target_argmax, end_tokens, max_emit_tokens);
 }
 
 test "spec_decode: DFlash2TapSpec capturesLayer honors layer_shift (+1 default vs 0)" {

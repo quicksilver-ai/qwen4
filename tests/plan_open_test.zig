@@ -5840,22 +5840,44 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
     );
     defer plan_16.deinit();
 
-    // 1. Per-slot arena split: slot 0 + 15 extra arenas (zero single-buffer overflow at 16x 128K).
+    // 1. Pool Blocks: at `open()`, ONLY Block 0 (`slot0_bytes`) is allocated (`extra_slot_count == 0`).
+    //    `plan_16` opens cleanly for up to 16 (or 64+) places without eagerly allocating 15 extra slots.
     try testing.expectEqual(@as(u32, 0), plan_1.state_layout.extra_slot_count);
-    try testing.expectEqual(@as(u32, 15), plan_16.state_layout.extra_slot_count);
+    try testing.expectEqual(@as(u32, 0), plan_16.state_layout.extra_slot_count);
     try testing.expectEqual(plan_1.state_layout.slot0_bytes, plan_16.state_layout.slot0_bytes);
-    // Extra slots omit shared 1x verify_capture + dflash2 rings/taps + 64-row logits, so extra < slot0.
-    try testing.expect(plan_16.state_layout.extra_slot_bytes > 0);
-    try testing.expect(plan_16.state_layout.extra_slot_bytes < plan_16.state_layout.slot0_bytes);
+    try testing.expectEqual(plan_1.memory.bytes(.slot_state), plan_16.memory.bytes(.slot_state));
 
-    // 2. Exact `GpuArenas.differsFrom(&plan) == null` check (load_bytes == open) at BOTH 1 and 16 slots.
+    // Also verify memory-fitted contract with a 96 GiB server budget at 16x and 64x (128K) + 256K (>4 GiB page!).
+    const budget_96g: u64 = 96 * 1024 * 1024 * 1024;
+    var plan_64 = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        ctx_128k,
+        512,
+        .bf16,
+        true,
+        64,
+        budget_96g,
+        budget_96g,
+        null,
+        null,
+        true,
+        df2_dir,
+        null,
+    );
+    defer plan_64.deinit();
+    try testing.expect(plan_64.memory_contract.num_pages >= 2);
+    try testing.expect(plan_64.memory_contract.num_pages <= 64);
+    try testing.expectEqual(plan_64.memory_contract.num_pages, plan_64.memory_contract.max_batch_size);
+    try testing.expect(plan_64.memory.loadBytes() + plan_64.memory_contract.totalExtraBlockBytes() <= budget_96g);
+
+    // 2. Exact `GpuArenas.differsFrom(&plan) == null` check (load_bytes == open) at 1, 16, and 64 slots.
     const page: u64 = 16384;
     const ArenaT = @FieldType(exec_mod.MetalExecutor, "weights_arena");
-    const alignPage = struct {
-        fn f(n: u64) u64 {
-            return std.mem.alignForward(u64, n, page);
-        }
-    }.f;
     const makeArena = struct {
         fn f(n: u64) ArenaT {
             var ar: ArenaT = undefined;
@@ -5863,15 +5885,11 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
             return ar;
         }
     }.f;
-    for ([_]*const exec_mod.MetalExecutor.OpenPlan{ &plan_1, &plan_16 }) |pl| {
+    for ([_]*const exec_mod.MetalExecutor.OpenPlan{ &plan_1, &plan_16, &plan_64 }) |pl| {
         var exec_stub: exec_mod.MetalExecutor = undefined;
         exec_stub.weights_arena = makeArena(pl.memory.bytes(.weights));
         exec_stub.ple_arena = if (pl.memory.bytes(.ple_table) > 0) makeArena(pl.memory.bytes(.ple_table)) else null;
         exec_stub.state_arena = makeArena(pl.state_layout.slot0_bytes);
-        exec_stub.extra_state_arenas = @splat(null);
-        for (0..pl.state_layout.extra_slot_count) |ei| {
-            exec_stub.extra_state_arenas[ei] = makeArena(pl.state_layout.extra_slot_bytes);
-        }
         exec_stub.scratch_arena = makeArena(pl.memory.bytes(.scratch));
         exec_stub.plain_scratch_arenas = @splat(null);
         if (pl.memory.bytes(.plain_scratch) > 0) {
@@ -5890,15 +5908,12 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
         try testing.expectEqual(pl.memory.loadBytes(), exec_stub.allocatedGpuArenaBytes());
     }
 
-    // 3. Drafter weights & kept_turn are 1x (identical between 1 and 16 slots).
+    // 3. Drafter weights, kept_turn, and open-time slot_state (Block 0) are 1x across 1, 16, and 64.
     try testing.expectEqual(plan_1.memory.bytes(.drafter), plan_16.memory.bytes(.drafter));
     try testing.expectEqual(plan_1.memory.bytes(.kept_turn), plan_16.memory.bytes(.kept_turn));
-    try testing.expectEqual(
-        alignPage(plan_1.state_layout.slot0_bytes) + 15 * alignPage(plan_16.state_layout.extra_slot_bytes),
-        plan_16.memory.bytes(.slot_state),
-    );
+    try testing.expectEqual(plan_1.memory.bytes(.slot_state), plan_64.memory.bytes(.slot_state));
 
-    // 4. Fail-closed budget refusal at 16 slots names slots, ctx, and planned/budget GiB.
+    // 4. Fail-closed budget refusal below base + Block 0 names slots, ctx, and planned/budget GiB.
     var refusal: qwen4.model_weights.Refusal = .{};
     const tight_budget = plan_16.memory.loadBytes() - 1;
     try testing.expectError(
@@ -5928,8 +5943,8 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
     try testing.expect(std.mem.indexOf(u8, refusal.slice(), "ctx=131072") != null);
     try testing.expect(std.mem.indexOf(u8, refusal.slice(), "GiB") != null);
 
-    // 5. Out-of-range max_concurrent (0 or 17) fails closed with InvalidSlot.
-    for ([_]u32{ 0, 17 }) |bad_slots| {
+    // 5. Out-of-range max_concurrent (0 or above hard cap) fails closed with InvalidSlot.
+    for ([_]u32{ 0, qwen4.pool_blocks.MAX_CONCURRENT_HARD_CAP + 1 }) |bad_slots| {
         try testing.expectError(
             error.InvalidSlot,
             exec_mod.MetalExecutor.planOpenWithOptions(
@@ -6007,15 +6022,11 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
             null,
         );
         defer plan_auto_16.deinit();
-        try testing.expectEqual(@as(u32, 15), plan_auto_16.state_layout.extra_slot_count);
+        try testing.expectEqual(@as(u32, 0), plan_auto_16.state_layout.extra_slot_count);
         var exec_stub: exec_mod.MetalExecutor = undefined;
         exec_stub.weights_arena = makeArena(plan_auto_16.memory.bytes(.weights));
         exec_stub.ple_arena = if (plan_auto_16.memory.bytes(.ple_table) > 0) makeArena(plan_auto_16.memory.bytes(.ple_table)) else null;
         exec_stub.state_arena = makeArena(plan_auto_16.state_layout.slot0_bytes);
-        exec_stub.extra_state_arenas = @splat(null);
-        for (0..plan_auto_16.state_layout.extra_slot_count) |ei| {
-            exec_stub.extra_state_arenas[ei] = makeArena(plan_auto_16.state_layout.extra_slot_bytes);
-        }
         exec_stub.scratch_arena = makeArena(plan_auto_16.memory.bytes(.scratch));
         exec_stub.plain_scratch_arenas = @splat(null);
         if (plan_auto_16.memory.bytes(.plain_scratch) > 0) {
@@ -6033,6 +6044,74 @@ test "planOpen (16x concurrency): shared 1x drafter, per-slot arenas, load_bytes
         try testing.expect(try exec_stub.gpuArenas().differsFrom(&plan_auto_16.memory) == null);
         try testing.expectEqual(plan_auto_16.memory.loadBytes(), exec_stub.allocatedGpuArenaBytes());
     }
+}
+
+test "planOpen (drafts of several requests): without room for them the plan is the one without them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Policy = qwen4.step_kernels.BatchGroupPolicy;
+    const Plan = exec_mod.MetalExecutor.OpenPlan;
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+    const Open = struct {
+        dir: []const u8,
+        drafter: []const u8,
+        cfg: qwen4.config.Config,
+
+        fn plan(self: @This(), requests: u32, budget: u64, drafts: bool) !Plan {
+            // Off is how the engine opens.
+            if (drafts) _ = c_env.setenv(option, "2", 1) else _ = c_env.unsetenv(option);
+            defer _ = c_env.unsetenv(option);
+            return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, self.dir, self.cfg, .hint8, .resident, null, 32768, 512, .bf16, true, requests, budget, budget, null, null, true, self.drafter, null);
+        }
+    };
+    const open: Open = .{ .dir = model_dir, .drafter = df2_dir, .cfg = cfg };
+    const LARGE: u64 = 96 * 1024 * 1024 * 1024;
+
+    for ([_]u32{ 2, 4 }) |requests| {
+        var with = try open.plan(requests, LARGE, true);
+        defer with.deinit();
+        var without = try open.plan(requests, LARGE, false);
+        defer without.deinit();
+        try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with.state_spec.draft_requests);
+        try testing.expectEqual(Policy.stepRows(requests, 2), with.scratch_peak.base.max_decode_batch);
+        try testing.expect(with.memory_contract.first_extra_block_fixed_bytes > 0);
+        try testing.expectEqual(@as(u32, 0), without.state_spec.draft_requests);
+        try testing.expectEqual(requests, without.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(@as(u64, 0), without.memory_contract.first_extra_block_fixed_bytes);
+        try testing.expect(with.memory.loadBytes() >= without.memory.loadBytes());
+
+        const load = without.memory.loadBytes();
+        const one = if (requests == 2) without.memory_contract.totalExtraBlockBytes() else without.memory_contract.bytes_per_page;
+        // Room for one more request but not for the captures, and room for the load alone.
+        for ([_]u64{ load + one, load }) |budget| {
+            var tight = try open.plan(requests, budget, true);
+            defer tight.deinit();
+            var plain = try open.plan(requests, budget, false);
+            defer plain.deinit();
+            try testing.expectEqual(@as(u32, 0), tight.state_spec.draft_requests);
+            try testing.expectEqual(requests, tight.scratch_peak.base.max_decode_batch);
+            try testing.expectEqual(plain.memory.loadBytes(), tight.memory.loadBytes());
+            try testing.expectEqual(plain.memory_contract, tight.memory_contract);
+            try testing.expectEqual(@as(u32, if (budget == load) 0 else 1), tight.memory_contract.extra_block_count);
+        }
+    }
+
+    var alone = try open.plan(1, LARGE, true);
+    defer alone.deinit();
+    try testing.expectEqual(@as(u32, 0), alone.state_spec.draft_requests);
+    try testing.expectEqual(@as(u32, 1), alone.scratch_peak.base.max_decode_batch);
 }
 
 test "config refusal (#411): the list of tensors in config.json and the config of the draft model" {

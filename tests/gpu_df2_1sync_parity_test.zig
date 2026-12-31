@@ -856,6 +856,7 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
     const state_layout = try qwen4.metal_executor.planStateArenaLayout(alloc, state_spec);
     var state_arena = try ctx.createArena(@intCast(@max(state_layout.slot0_bytes, 64 * 1024 * 1024)));
     var extra_state_arena = try ctx.createArena(@intCast(@max(state_layout.extra_slot_bytes, 64 * 1024 * 1024)));
+    defer extra_state_arena.deinit();
     const slot_states = try alloc.alloc(qwen4.metal_executor.SlotGpuState, 2);
     var state_sink0: qwen4.metal_executor.StateArenaSink = .{ .load = &state_arena };
     slot_states[0] = try qwen4.metal_executor.buildOneSlotStateWithSink(alloc, &state_sink0, state_spec, 0);
@@ -922,11 +923,6 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
         .verify_ready = true,
         .weights_arena = w_arena,
         .state_arena = state_arena,
-        .extra_state_arenas = blk_ea: {
-            var ea: [qwen4.metal_executor.MAX_BATCH_SLOTS - 1]?qs.Arena = @splat(null);
-            ea[0] = extra_state_arena;
-            break :blk_ea ea;
-        },
         .scratch_arena = scratch_arena,
         .weights = weights,
         .dflash2 = df2_weights,

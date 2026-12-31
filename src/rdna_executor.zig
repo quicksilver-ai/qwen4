@@ -31,7 +31,6 @@ const rdna_attn = @import("quickgroup_rdna_attn");
 const op_contract = qs.op_contract;
 
 const config = @import("config.zig");
-const config_refusal = @import("shared/config_refusal.zig");
 const served_model = @import("shared/served_model.zig");
 const route = @import("route.zig");
 const fallback_guard = @import("shared/fallback_guard.zig");
@@ -1457,12 +1456,6 @@ const DlInfo = extern struct {
 
 extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
 
-/// The prompt kernel of gfx1151 has the frequencies of one `rope_theta` built in.
-fn checkWave1RopeTheta(cfg: *const config.Config, refusal: *config.ParseRefusal) error{ConfigRefused}!void {
-    if (rdna_plan.isWave1RopeThetaSupported(cfg.rope_theta)) return;
-    return config_refusal.refuse(refusal, .{ .file = cfg.fileName(), .key = cfg.keyName("rope_theta") }, .{ .float32 = cfg.rope_theta }, "{d} on this GPU", .{rdna_plan.WAVE1_QK_ROPE_THETA});
-}
-
 var rdna_refusal: config.ParseRefusal = .{};
 
 pub fn lastRefusal() []const u8 {
@@ -1534,7 +1527,6 @@ pub fn computeLoadSizingForArch(
     max_concurrent: u32,
     include_dflash2: bool,
 ) RdnaExecutorError!LoadSizing {
-    if (arch.usesWave1Prefill()) try checkWave1RopeTheta(&cfg, &rdna_refusal);
     const resolved_chunk = @min(route.resolvePrefillChunk(prefill_chunk, context_window), MAX_PREFILL_CHUNK);
     const conc = try validateConcurrency(max_concurrent);
     try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram, &rdna_refusal);
@@ -4181,6 +4173,7 @@ pub fn encodeChunkedForwardWith(
     if (@as(u64, pos_offset) + c > dctx.context_window) return error.InvalidTokenCount;
     // Refuse QSA sparse budget > 2048 before any launch of the step (#108).
     if (dctx.cfg.qsa.budget > rdna_plan.MAX_QSA_SPARSE_BUDGET) return error.InvalidShape;
+    if (!rdna_plan.isWave1RopeThetaSupported(dctx.cfg.rope_theta)) return error.InvalidLayerGeometry;
 
     if (dctx.arch.usesWave1Prefill()) {
         // Wave 1 prefill (`gfx1151`) is prefill-only; speculative verification always runs via
@@ -4863,7 +4856,7 @@ fn encodeFastB8StepWith(
     const one_gdn_state: usize = @intCast(@as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32));
     const one_conv_state: usize = @intCast(@as(u64, GDN_CONV_HISTORY) * GDN_CONV_CHANNELS * @sizeOf(f32));
     const one_ple_state: usize = @intCast(@as(u64, PLE_CONV_HISTORY) * ple_channels * @sizeOf(f32));
-    if (dctx.arch.usesWave1Prefill() and !rdna_plan.isWave1RopeThetaSupported(dctx.cfg.rope_theta)) {
+    if (!rdna_plan.isWave1RopeThetaSupported(dctx.cfg.rope_theta)) {
         return error.InvalidLayerGeometry;
     }
     const gdn_layer_ckpt_stride: usize = (1 + MAX_DECODE_BATCH) * one_gdn_state;
@@ -7561,21 +7554,27 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
     //    - k_qsa_attn_kv16 nrows=65 refused by op_contract
     //    - pf_qsa_fattn_kv16 mode 1 with unpadded KV plane (3 tokens instead of 4-token block) refused by op_contract
     {
+        try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(500_000.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(9_999_999.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(10_000_001.0));
         try std.testing.expect(rdna_plan.isWave1RopeThetaSupported(10_000_000.0));
-        var refusal: config.ParseRefusal = .{};
-        var theta_cfg: config.Config = .{ .from_gguf = true };
-        try checkWave1RopeTheta(&theta_cfg, &refusal);
-        theta_cfg.rope_theta = 1_000_000.0;
-        try std.testing.expectError(error.ConfigRefused, checkWave1RopeTheta(&theta_cfg, &refusal));
-        try std.testing.expectEqualStrings("the GGUF metadata: qwen4exp.rope.freq_base is 1000000, it must be 10000000 on this GPU", refusal.slice());
-        // `load_bytes` and `init` take their sizes here, so both refuse it (#418). The kernels of gfx1201 take any value.
-        clearRefusal();
-        try std.testing.expectError(error.ConfigRefused, computeLoadSizingForArch(4096, .gfx1151, &fx.idx, theta_cfg, null, 1024, 512, 1, false));
-        try std.testing.expectEqualStrings(refusal.slice(), lastRefusal());
-        if (computeLoadSizingForArch(4096, .gfx1201, &fx.idx, theta_cfg, null, 1024, 512, 1, false)) |_| {} else |err| {
-            try std.testing.expect(err != error.ConfigRefused);
+        var why_buf: [192]u8 = undefined;
+        var theta_cfg = fx.cfg;
+        theta_cfg.from_gguf = true;
+        try std.testing.expect(rdna_plan.isSupportedGeometry(theta_cfg));
+        theta_cfg.rope_theta = 500_000.0;
+        try std.testing.expect(!rdna_plan.isSupportedGeometry(theta_cfg));
+        try std.testing.expectError(error.InvalidLayerGeometry, rdna_plan.validateAndSummarize(theta_cfg));
+        const why = rdna_plan.unsupportedValue(theta_cfg, &why_buf);
+        try std.testing.expectEqualStrings(
+            "the GGUF metadata: qwen4exp.rope.freq_base is 500000, the AMD kernels serve 10000000",
+            why,
+        );
+        // Both gfx1151 and gfx1201 refuse rope_theta != 1e7 with the single-owner message (#389).
+        for ([_]RdnaArch{ .gfx1151, .gfx1201 }) |chip| {
+            clearRefusal();
+            try std.testing.expectError(error.InvalidTensorDims, computeLoadSizingForArch(4096, chip, &fx.idx, theta_cfg, null, 1024, 512, 1, false));
+            try std.testing.expectEqualStrings(why, lastRefusal());
         }
 
         const dctx = fx.dctx();
@@ -7587,6 +7586,15 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         bad_dctx.cfg.rope_theta = 10_000_001.0;
         try std.testing.expectError(error.InvalidLayerGeometry, encodeChunkedForwardWith(&bad_dctx, &sink, 0, 4, 0, false, false));
         try std.testing.expectError(error.InvalidLayerGeometry, encodeDecodeStepWith(&bad_dctx, &sink, &.{0}));
+
+        var fx12 = try buildSyntheticDispatchFixture(a, .gfx1201, 1);
+        defer fx12.deinit(a);
+        var bad_dctx12 = fx12.dctx();
+        bad_dctx12.cfg.rope_theta = 500_000.0;
+        var sink12: RecordingSink = .{ .allocator = a, .dctx = &bad_dctx12, .arenas = fx12.arenas() };
+        defer sink12.deinit();
+        try std.testing.expectError(error.InvalidLayerGeometry, encodeChunkedForwardWith(&bad_dctx12, &sink12, 0, 4, 0, false, false));
+        try std.testing.expectError(error.InvalidLayerGeometry, encodeDecodeStepWith(&bad_dctx12, &sink12, &.{0}));
     }
     {
         var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
