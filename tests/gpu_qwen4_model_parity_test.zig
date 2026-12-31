@@ -4647,7 +4647,10 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
         );
         defer exec.deinit();
         try std.testing.expect(exec.weights.mtp != null);
+        // The depth is the one of the plan, also if the variable changes after the open.
+        try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "1", 1));
         try std.testing.expectEqual(@as(u32, 2), exec.maxDraftTokens());
+        try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1));
 
         // Reference plain decode on slot 1: prefill + 12 plain 1-token steps.
         var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
