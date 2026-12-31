@@ -28,7 +28,6 @@ const config_refusal = @import("shared/config_refusal.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
-const pack_fs = @import("shared/pack_fs.zig");
 const rdna_contracts = @import("rdna_contracts.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 const route = @import("route.zig");
@@ -396,40 +395,19 @@ pub const RdnaDFlash2State = struct {
         self.weights_arena.deinit();
     }
 
-    /// Loads HF `Qwen4-35B-A3B-Dflash2` (`config.json` + `model.safetensors`) onto GPU in lossless Q8_0.
-    pub fn initFromDir(
+    /// Loads a checked HF `Qwen4-35B-A3B-Dflash2` (`config.json` + `model.safetensors`) onto GPU in lossless Q8_0.
+    pub fn init(
         allocator: Allocator,
         ctx: *qs.Context,
-        dir_path: []const u8,
-        trunk_layers: u32,
-        trunk_vocab: u32,
+        drafter: *const CheckedDrafter,
         gguf_index: *const gguf.GgufIndex,
-        drafter_window: ?u32,
-        refusal: *model_weights.Refusal,
     ) RdnaDFlash2Error!RdnaDFlash2State {
-        var pack = pack_fs.ModelPack.open(allocator, dir_path) catch return error.DFlash2DirNotFound;
-        defer pack.deinit();
-
-        const cfg_bytes = (pack.readOptional(allocator, "config.json", 1 << 20) catch return error.DFlash2ConfigNotFound) orelse return error.DFlash2ConfigNotFound;
-        defer allocator.free(cfg_bytes);
-        var cfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cfg_bytes, refusal);
-        try drafter_dflash2.validateGeometry(cfg, refusal);
-        try checkFixedSizes(&cfg, refusal);
-        try cfg.validateVocab(trunk_vocab, refusal);
-        // Physical RDNA HSACO ring stride is fixed at DF_WINDOW (2048); drafter_window caps
-        // the live attention window read by `k_df_causal_gqa` via `ring_begin..ring_end`,
-        // refusing positive values strictly smaller than `cfg.block_size`.
-        cfg.sliding_window = try route.resolveDrafterWindowChecked(drafter_window, cfg.sliding_window, @max(cfg.block_size, 1));
-        const layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
-        try cfg.validateTrunkLayers(trunk_layers, layer_shift, refusal);
-
+        const cfg = drafter.config;
+        const layer_shift = drafter.layer_shift;
         var tap_layers: [DF_TAPS]u32 = undefined;
         for (cfg.targetLayers(), 0..) |tid, i| {
             tap_layers[i] = @intCast(@as(i64, @intCast(tid)) + @as(i64, @intCast(layer_shift)));
         }
-
-        var idx = ckpt.indexCheckpointDir(allocator, dir_path) catch return error.DFlash2WeightsNotFound;
-        defer idx.deinit();
 
         const w_layout = computeWeightLayout();
         const s_plan = computeScratchPlan();
@@ -448,29 +426,14 @@ pub const RdnaDFlash2State = struct {
         const f32_stage = allocator.alloc(f32, DF_CONV_BASE_ELEMS) catch return error.OutOfMemory;
         defer allocator.free(f32_stage);
 
-        try uploadLinearQ8_0(ctx, &weights_arena, &idx, "fc.weight", DF_HIDDEN, DF_TAPS_DIM, w_layout.fc, bf16_stage, q8_stage);
-        try uploadTensorF32(ctx, &weights_arena, &idx, "hidden_norm.weight", DF_HIDDEN, w_layout.hidden_norm, bf16_stage, f32_stage);
-        try uploadTensorF32(ctx, &weights_arena, &idx, "norm.weight", DF_HIDDEN, w_layout.final_norm, bf16_stage, f32_stage);
-
-        var nb: [128]u8 = undefined;
-        for (0..DF_LAYERS) |li| {
-            const lw = w_layout.layers[li];
-            try uploadTensorF32(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.input_layernorm.weight", .{li}), DF_HIDDEN, lw.input_norm, bf16_stage, f32_stage);
-            try uploadTensorF32(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.attention_conv.base_kernel", .{li}), DF_CONV_BASE_ELEMS, lw.attn_conv_base, bf16_stage, f32_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.attention_conv.kernel_projection.weight", .{li}), DF_CONV_DYN_DIM, DF_HIDDEN, lw.attn_conv_proj, bf16_stage, q8_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.self_attn.q_proj.weight", .{li}), DF_HIDDEN, DF_HIDDEN, lw.q_proj, bf16_stage, q8_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.self_attn.k_proj.weight", .{li}), DF_KV_DIM, DF_HIDDEN, lw.k_proj, bf16_stage, q8_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.self_attn.v_proj.weight", .{li}), DF_KV_DIM, DF_HIDDEN, lw.v_proj, bf16_stage, q8_stage);
-            try uploadTensorF32(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.self_attn.q_norm.weight", .{li}), DF_HEAD_DIM, lw.q_norm, bf16_stage, f32_stage);
-            try uploadTensorF32(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.self_attn.k_norm.weight", .{li}), DF_HEAD_DIM, lw.k_norm, bf16_stage, f32_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.self_attn.o_proj.weight", .{li}), DF_HIDDEN, DF_HIDDEN, lw.o_proj, bf16_stage, q8_stage);
-            try uploadTensorF32(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.post_attention_layernorm.weight", .{li}), DF_HIDDEN, lw.post_norm, bf16_stage, f32_stage);
-            try uploadTensorF32(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.mlp_conv.base_kernel", .{li}), DF_CONV_BASE_ELEMS, lw.mlp_conv_base, bf16_stage, f32_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}), DF_CONV_DYN_DIM, DF_HIDDEN, lw.mlp_conv_proj, bf16_stage, q8_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.mlp.gate_proj.weight", .{li}), DF_INTER, DF_HIDDEN, lw.gate_proj, bf16_stage, q8_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.mlp.up_proj.weight", .{li}), DF_INTER, DF_HIDDEN, lw.up_proj, bf16_stage, q8_stage);
-            try uploadLinearQ8_0(ctx, &weights_arena, &idx, fmtName(&nb, "layers.{d}.mlp.down_proj.weight", .{li}), DF_HIDDEN, DF_INTER, lw.down_proj, bf16_stage, q8_stage);
-        }
+        try visitTensors(&w_layout, Upload{
+            .ctx = ctx,
+            .arena = &weights_arena,
+            .idx = &drafter.index,
+            .bf16_stage = bf16_stage,
+            .q8_stage = q8_stage,
+            .f32_stage = f32_stage,
+        });
 
         var mask_emb: [DF_HIDDEN]f32 = undefined;
         const mask_tok = [_]u32{cfg.mask_token_id};
@@ -501,6 +464,128 @@ pub const RdnaDFlash2State = struct {
 fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, fmt, args) catch unreachable;
 }
+
+/// A draft model that the AMD kernels can run. Only its headers are read; nothing is on a GPU.
+pub const CheckedDrafter = struct {
+    config: drafter_dflash2.DFlash2Config,
+    layer_shift: i32,
+    index: ckpt.CheckpointIndex,
+
+    pub fn deinit(self: *CheckedDrafter) void {
+        self.index.deinit();
+    }
+
+    /// Every check of the draft model, for `load_bytes` and for `open` before it loads any weights (#418).
+    pub fn fromDir(
+        allocator: Allocator,
+        dir_path: []const u8,
+        trunk_layers: u32,
+        trunk_vocab: u32,
+        drafter_window: ?u32,
+        refusal: *model_weights.Refusal,
+    ) RdnaDFlash2Error!CheckedDrafter {
+        const layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
+        var pack = try drafter_dflash2.openDrafterPack(allocator, dir_path, refusal);
+        const cfg = blk: {
+            errdefer pack.deinit();
+            var cfg = try drafter_dflash2.readDrafterConfig(allocator, &pack, refusal);
+            try drafter_dflash2.validateGeometry(cfg, refusal);
+            try checkFixedSizes(&cfg, refusal);
+            try cfg.validateVocab(trunk_vocab, refusal);
+            // Physical RDNA HSACO ring stride is fixed at DF_WINDOW (2048); drafter_window caps
+            // the live attention window read by `k_df_causal_gqa` via `ring_begin..ring_end`,
+            // refusing positive values strictly smaller than `cfg.block_size`.
+            cfg.sliding_window = try route.resolveDrafterWindowChecked(drafter_window, cfg.sliding_window, @max(cfg.block_size, 1));
+            try cfg.validateTrunkLayers(trunk_layers, layer_shift, refusal);
+            break :blk cfg;
+        };
+        var index = try drafter_dflash2.indexDrafterPack(allocator, pack, refusal);
+        errdefer index.deinit();
+        const layout = computeWeightLayout();
+        try visitTensors(&layout, HeaderCheck{ .idx = &index, .refusal = refusal });
+        return .{ .config = cfg, .layer_shift = layer_shift, .index = index };
+    }
+};
+
+/// Calls `visitor` for every tensor of the draft model, with its size and its place in the weight arena.
+fn visitTensors(layout: *const WeightLayout, visitor: anytype) RdnaDFlash2Error!void {
+    try visitor.linear("fc.weight", DF_HIDDEN, DF_TAPS_DIM, layout.fc);
+    try visitor.floats("hidden_norm.weight", DF_HIDDEN, layout.hidden_norm);
+    try visitor.floats("norm.weight", DF_HIDDEN, layout.final_norm);
+
+    var nb: [128]u8 = undefined;
+    for (layout.layers, 0..) |lw, li| {
+        try visitor.floats(fmtName(&nb, "layers.{d}.input_layernorm.weight", .{li}), DF_HIDDEN, lw.input_norm);
+        try visitor.floats(fmtName(&nb, "layers.{d}.attention_conv.base_kernel", .{li}), DF_CONV_BASE_ELEMS, lw.attn_conv_base);
+        try visitor.linear(fmtName(&nb, "layers.{d}.attention_conv.kernel_projection.weight", .{li}), DF_CONV_DYN_DIM, DF_HIDDEN, lw.attn_conv_proj);
+        try visitor.linear(fmtName(&nb, "layers.{d}.self_attn.q_proj.weight", .{li}), DF_HIDDEN, DF_HIDDEN, lw.q_proj);
+        try visitor.linear(fmtName(&nb, "layers.{d}.self_attn.k_proj.weight", .{li}), DF_KV_DIM, DF_HIDDEN, lw.k_proj);
+        try visitor.linear(fmtName(&nb, "layers.{d}.self_attn.v_proj.weight", .{li}), DF_KV_DIM, DF_HIDDEN, lw.v_proj);
+        try visitor.floats(fmtName(&nb, "layers.{d}.self_attn.q_norm.weight", .{li}), DF_HEAD_DIM, lw.q_norm);
+        try visitor.floats(fmtName(&nb, "layers.{d}.self_attn.k_norm.weight", .{li}), DF_HEAD_DIM, lw.k_norm);
+        try visitor.linear(fmtName(&nb, "layers.{d}.self_attn.o_proj.weight", .{li}), DF_HIDDEN, DF_HIDDEN, lw.o_proj);
+        try visitor.floats(fmtName(&nb, "layers.{d}.post_attention_layernorm.weight", .{li}), DF_HIDDEN, lw.post_norm);
+        try visitor.floats(fmtName(&nb, "layers.{d}.mlp_conv.base_kernel", .{li}), DF_CONV_BASE_ELEMS, lw.mlp_conv_base);
+        try visitor.linear(fmtName(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}), DF_CONV_DYN_DIM, DF_HIDDEN, lw.mlp_conv_proj);
+        try visitor.linear(fmtName(&nb, "layers.{d}.mlp.gate_proj.weight", .{li}), DF_INTER, DF_HIDDEN, lw.gate_proj);
+        try visitor.linear(fmtName(&nb, "layers.{d}.mlp.up_proj.weight", .{li}), DF_INTER, DF_HIDDEN, lw.up_proj);
+        try visitor.linear(fmtName(&nb, "layers.{d}.mlp.down_proj.weight", .{li}), DF_HIDDEN, DF_INTER, lw.down_proj);
+    }
+}
+
+const HeaderCheck = struct {
+    idx: *const ckpt.CheckpointIndex,
+    refusal: *model_weights.Refusal,
+
+    fn linear(self: HeaderCheck, name: []const u8, m: usize, k: usize, _: u64) RdnaDFlash2Error!void {
+        const entry = (try self.find(name)).entry;
+        if (!std.mem.eql(u8, entry.dtype, "BF16")) return self.wrongType(name, entry.dtype, "BF16");
+        const shape = entry.shape[0..entry.ndim];
+        if (std.mem.eql(u64, shape, &.{ m, k })) return;
+        self.refusal.setFmt("tensor '{s}' has shape {any}, it must be {any}", .{ name, shape, [_]u64{ m, k } });
+        return error.InvalidDFlash2TensorShape;
+    }
+
+    fn floats(self: HeaderCheck, name: []const u8, elems: usize, _: u64) RdnaDFlash2Error!void {
+        const entry = (try self.find(name)).entry;
+        if (!std.mem.eql(u8, entry.dtype, "BF16") and !std.mem.eql(u8, entry.dtype, "F32")) return self.wrongType(name, entry.dtype, "BF16 or F32");
+        const shape = entry.shape[0..entry.ndim];
+        var total: u64 = 1;
+        for (shape) |d| total *|= d;
+        if (total == elems) return;
+        self.refusal.setFmt("tensor '{s}' has shape {any}, it must have {d} values", .{ name, shape, elems });
+        return error.InvalidDFlash2TensorShape;
+    }
+
+    fn find(self: HeaderCheck, name: []const u8) error{MissingDFlash2Tensor}!ckpt.IndexedTensor {
+        return self.idx.get(name) orelse {
+            self.refusal.setFmt("the weights have no tensor '{s}'", .{name});
+            return error.MissingDFlash2Tensor;
+        };
+    }
+
+    fn wrongType(self: HeaderCheck, name: []const u8, got: []const u8, want: []const u8) error{InvalidDFlash2TensorDType} {
+        self.refusal.setFmt("tensor '{s}' has the type {s}, it must be {s}", .{ name, got, want });
+        return error.InvalidDFlash2TensorDType;
+    }
+};
+
+const Upload = struct {
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    bf16_stage: []u8,
+    q8_stage: []u8,
+    f32_stage: []f32,
+
+    fn linear(self: Upload, name: []const u8, m: usize, k: usize, off: u64) RdnaDFlash2Error!void {
+        return uploadLinearQ8_0(self.ctx, self.arena, self.idx, name, m, k, off, self.bf16_stage, self.q8_stage);
+    }
+
+    fn floats(self: Upload, name: []const u8, elems: usize, off: u64) RdnaDFlash2Error!void {
+        return uploadTensorF32(self.ctx, self.arena, self.idx, name, elems, off, self.bf16_stage, self.f32_stage);
+    }
+};
 
 fn uploadLinearQ8_0(
     ctx: *qs.Context,
