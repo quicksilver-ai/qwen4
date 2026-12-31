@@ -149,6 +149,7 @@ pub const Engine = struct {
             cfg.eos_token_ids[0..cfg.num_eos_tokens],
             cfg.vocab_size,
             false,
+            &diag.refusal_text,
         );
         errdefer if (suppress_built) |*sb| sb.deinit(allocator);
 

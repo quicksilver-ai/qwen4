@@ -9898,10 +9898,10 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             var c_s: u32 = 0;
             const hint: qwen4.vtable.CacheHint = .{};
             const pspan = qwen4.vtable.Span(u32).of(prompt_buf[0..tc.past]);
-            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(100 + ci * 2), pspan, &hint, &sl_plain, &c_p).isOk());
-            defer vt.free_slot.?(handle, sl_plain, 0, 0);
-            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(101 + ci * 2), pspan, &hint, &sl_spec, &c_s).isOk());
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(100 + ci * 2), pspan, &hint, &sl_spec, &c_s).isOk());
             defer vt.free_slot.?(handle, sl_spec, 0, 0);
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(101 + ci * 2), pspan, &hint, &sl_plain, &c_p).isOk());
+            defer vt.free_slot.?(handle, sl_plain, 0, 0);
 
             // Prefill both slots identically.
             for ([_]u64{ sl_plain, sl_spec }) |sl| {
@@ -15141,6 +15141,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             null,
         );
         defer exec_ref.deinit();
+        const rt_before_139_ref = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec_ref.ctx.dev.runtimeCompileCount() else 0;
 
         const S: i32 = 512;
         const kh: i32 = @intCast(cfg.hc_count * cfg.hidden_size);
@@ -15275,6 +15276,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         try std.testing.expectEqual(late_before_139, qwen4.fc_dispatch.lateFcSpecializations());
         if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
             try std.testing.expectEqual(rt_before_139, exec.ctx.dev.runtimeCompileCount());
+            try std.testing.expectEqual(rt_before_139_ref, exec_ref.ctx.dev.runtimeCompileCount());
         }
         std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool, late_fc=0, rt_jit=0)\n", .{});
     }

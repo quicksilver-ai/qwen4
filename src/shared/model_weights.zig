@@ -462,7 +462,7 @@ pub const LoadedQwen4Weights = struct {
 /// The layer `layer_base` of an index, as a place of PLE tensors.
 pub const PleSource = struct { idx: *const ckpt.CheckpointIndex, layer_base: []const u8 };
 
-pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.ParseError || error{
+pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.LoadQuantError || error{
     MissingModelPrefix,
     MissingRequiredWeight,
     UnsupportedRouteWeightDtype,
@@ -4087,7 +4087,11 @@ fn loadModelWeightsWithSink(
         qm
     else if (active_route == .oq4e) blk_qm: {
         const pack = if (idx.pack) |*p| p else break :blk_qm null;
-        local_quant_map = try config.loadQuantConfigFromPack(allocator, pack);
+        var why: config.ParseRefusal = .{};
+        local_quant_map = config.loadQuantConfigFromPack(allocator, pack, &why) catch |err| {
+            if (why.len > 0) sink.setRefusalFmt("{s}", .{why.slice()});
+            return err;
+        };
         break :blk_qm if (local_quant_map) |*qm| qm else null;
     } else null;
 

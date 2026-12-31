@@ -915,6 +915,7 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
     defer exec_ref.deinit();
 
     const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    const rt_before_ref = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec_ref.ctx.dev.runtimeCompileCount() else 0;
     const kh: usize = @intCast(@max(cfg.hc_count, 1) * cfg.hidden_size);
     const qsa_hd: usize = @max(cfg.qsa.head_dim, 128);
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
@@ -1242,6 +1243,8 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
 
     const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     try testing.expectEqual(rt_before, rt_after);
+    const rt_after_ref = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec_ref.ctx.dev.runtimeCompileCount() else 0;
+    try testing.expectEqual(rt_before_ref, rt_after_ref);
 }
 
 test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity, stop-token, and cancel safety" {
@@ -1544,6 +1547,7 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
     defer exec_ref.deinit();
 
     const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    const rt_before_ref = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec_ref.ctx.dev.runtimeCompileCount() else 0;
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
     const DRAFTS: u32 = qwen4.metal_executor.MetalExecutor.OQ4E_MAX_DRAFTS;
     const LINE_PATH = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -1875,4 +1879,6 @@ test "qwen4 #207 item 2 GPU parity: single-sync commitAndDraftVerifyNextMtp vs u
 
     const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     try testing.expectEqual(rt_before, rt_after);
+    const rt_after_ref = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec_ref.ctx.dev.runtimeCompileCount() else 0;
+    try testing.expectEqual(rt_before_ref, rt_after_ref);
 }

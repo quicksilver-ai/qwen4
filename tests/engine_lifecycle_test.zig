@@ -125,7 +125,7 @@ test "engine: fails closed on malformed generation_config.json while allowing mi
     const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer testing.allocator.free(dir_path);
 
-    try testing.expectError(error.InvalidJson, qwen4.engine.Engine.openFromDir(testing.allocator, .{
+    try testing.expectError(error.ConfigRefused, qwen4.engine.Engine.openFromDir(testing.allocator, .{
         .model_dir = dir_path,
     }));
 }

@@ -30,6 +30,7 @@
 const std = @import("std");
 const qf = @import("quickformats");
 const config = @import("../config.zig");
+const config_refusal = @import("config_refusal.zig");
 const rdna_plan = @import("../routes/rdna/plan.zig");
 const ple_hash = @import("ple_hash.zig");
 const gguf_weights = @import("gguf_weights.zig");
@@ -164,6 +165,7 @@ pub fn isSpecialEogLiteral(tok: []const u8) bool {
 
 pub const LoadError = config.ParseError || error{
     ConfigFileNotFound,
+    ConfigReadFailed,
     WeightsUnreadable,
     NoGgufFound,
     ShardReadFailed,
@@ -184,14 +186,17 @@ pub const LoadError = config.ParseError || error{
     ContradictsTensorShape,
     IndexOutOfBounds,
     MetadataOutOfRange,
+    /// `general.architecture` of a GGUF.
+    UnsupportedModelType,
+    /// Of a GGUF: its tokenizer names them.
+    TooManyEndTokens,
 };
 
 /// Diagnostic record filled by `loadPackConfig`: exact refusal message (if refused),
 /// ignored-source log line (if competing sources were ignored), and every per-key warning
 /// emitted under the warn-and-continue policy.
 pub const PackConfigDiag = struct {
-    refusal_buf: [512]u8 = @splat(0),
-    refusal_len: usize = 0,
+    refusal_text: config.ParseRefusal = .{},
     ignored_buf: [256]u8 = @splat(0),
     ignored_len: usize = 0,
     warn_count: usize = 0,
@@ -200,7 +205,7 @@ pub const PackConfigDiag = struct {
     emit_logs: bool = true,
 
     pub fn refusal(self: *const PackConfigDiag) []const u8 {
-        return self.refusal_buf[0..self.refusal_len];
+        return self.refusal_text.slice();
     }
 
     pub fn ignoredLine(self: *const PackConfigDiag) []const u8 {
@@ -213,8 +218,7 @@ pub const PackConfigDiag = struct {
     }
 
     pub fn setRefusalFmt(self: *PackConfigDiag, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.refusal_buf, fmt, args) catch self.refusal_buf[0..0];
-        self.refusal_len = s.len;
+        self.refusal_text.setFmt(fmt, args);
     }
 
     pub fn setIgnoredFmt(self: *PackConfigDiag, comptime fmt: []const u8, args: anytype) void {
@@ -278,12 +282,8 @@ pub fn loadPackConfig(
 ) LoadError!LoadedPackConfig {
     // Path 1: Empty `model_dir` -> synthetic host `Open.config_json` only.
     if (model_dir.len == 0) {
-        var pr: config.ParseRefusal = .{};
-        const cfg = config.parseConfigJsonWithRefusal(allocator, host_config_json, &pr) catch |err| {
-            if (pr.len > 0) diag.setRefusalFmt("{s}", .{pr.slice()});
-            return err;
-        };
-        const ple_ng = try buildSafetensorsPleNgram(cfg);
+        const cfg = try config.parseConfigJsonWithRefusal(allocator, host_config_json, &diag.refusal_text);
+        const ple_ng = try buildSafetensorsPleNgram(cfg, &diag.refusal_text);
         return .{
             .cfg = cfg,
             .ple_ngram = ple_ng,
@@ -298,12 +298,8 @@ pub fn loadPackConfig(
             // Synthetic host-JSON probe/plan calls (e.g. `cProbe("/tmp/m", cfg_json)`) pass a
             // non-existent `model_dir` alongside `Open.config_json`; there can be no GGUF shards.
             if (std.mem.trim(u8, host_config_json, " \t\r\n").len > 0) {
-                var pr: config.ParseRefusal = .{};
-                const cfg = config.parseConfigJsonWithRefusal(allocator, host_config_json, &pr) catch |perr| {
-                    if (pr.len > 0) diag.setRefusalFmt("{s}", .{pr.slice()});
-                    return perr;
-                };
-                const ple_ng = try buildSafetensorsPleNgram(cfg);
+                const cfg = try config.parseConfigJsonWithRefusal(allocator, host_config_json, &diag.refusal_text);
+                const ple_ng = try buildSafetensorsPleNgram(cfg, &diag.refusal_text);
                 return .{
                     .cfg = cfg,
                     .ple_ngram = ple_ng,
@@ -369,19 +365,12 @@ pub fn loadPackConfig(
     };
     errdefer allocator.free(cfg_bytes);
 
-    var pr: config.ParseRefusal = .{};
-    var cfg = config.parseConfigJsonWithRefusal(allocator, cfg_bytes, &pr) catch |err| {
-        if (pr.len > 0) diag.setRefusalFmt("{s}", .{pr.slice()});
-        return err;
-    };
+    var cfg = try config.parseConfigJsonWithRefusal(allocator, cfg_bytes, &diag.refusal_text);
     if (try readOptionalPackFile(allocator, &pack, "generation_config.json", 256 * 1024)) |gen_bytes| {
         defer allocator.free(gen_bytes);
-        config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes, &pr) catch |err| {
-            if (pr.len > 0) diag.setRefusalFmt("{s}", .{pr.slice()});
-            return err;
-        };
+        try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes, &diag.refusal_text);
     }
-    const ple_ng = try buildSafetensorsPleNgram(cfg);
+    const ple_ng = try buildSafetensorsPleNgram(cfg, &diag.refusal_text);
     return .{
         .cfg = cfg,
         .ple_ngram = ple_ng,
@@ -391,7 +380,7 @@ pub fn loadPackConfig(
     };
 }
 
-fn buildSafetensorsPleNgram(cfg: config.Config) LoadError!?ple_hash.NgramHash {
+fn buildSafetensorsPleNgram(cfg: config.Config, refusal: *config.ParseRefusal) error{ConfigRefused}!?ple_hash.NgramHash {
     if (!cfg.has_ple) return null;
     return ple_hash.NgramHash.init(
         cfg.vocab_size,
@@ -402,7 +391,13 @@ fn buildSafetensorsPleNgram(cfg: config.Config) LoadError!?ple_hash.NgramHash {
         cfg.ple.seed,
         0,
         cfg.ngram_eos,
-    ) catch return error.InvalidGeometry;
+    ) catch |err| return config_refusal.refuse(
+        refusal,
+        .{ .file = "config.json", .key = "ngram_vocab_size_base" },
+        .{ .int = cfg.ple.ngram_vocab_size_base },
+        "a value that the n-gram hash can use ({s})",
+        .{@errorName(err)},
+    );
 }
 
 // ── Exact Numeric Type Conversion & Multi-Shard KV Merge ────────────────────
@@ -1471,10 +1466,8 @@ fn loadFromGgufPack(
         } else |_| {}
     }
 
-    cfg.validate() catch |err| {
-        diag.setRefusalFmt("{s}: GGUF config failed geometry validation ({s})", .{ primary_shard, @errorName(err) });
-        return err;
-    };
+    // The refusal has the name of the value in config.json, not the GGUF key.
+    try cfg.validate(primary_shard, &diag.refusal_text);
 
     return .{
         .cfg = cfg,
