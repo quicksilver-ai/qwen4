@@ -1486,6 +1486,7 @@ fn runPackedPackRowInvariance(
         null,
     );
     defer exec.deinit();
+    const slot1 = try exec.ensureTestSlotState(1);
     exec.step_log_count = 1000;
 
     // Attach read-only verify capture buffers on slot 0 (no MTP weights in synthetic pack).
@@ -1580,12 +1581,12 @@ fn runPackedPackRowInvariance(
     for ([_]u32{ 100, 2055 }) |pos| {
         for ([_]step_kernels.Shape{ .line, .tree }) |shape| {
             const path: []const usize = if (shape == .line) &line_path else &branch_path;
-            seedPair(&exec.slot_states[0], &exec.slot_states[1], pos, 0x9900 + pos);
+            seedPair(&exec.slot_states[0], slot1, pos, 0x9900 + pos);
             var alone: [8][VOCAB]u16 = undefined;
             for (path, alone[0..path.len]) |node, *o| {
                 var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tokens[node .. node + 1], &exec.slot_states[1], true, null, &nh, &tel);
-                for (o, exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB]) |*dst, l| dst.* = qs.f32ToBf16(l);
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tokens[node .. node + 1], slot1, true, null, &nh, &tel);
+                for (o, slot1.logits_f32.hostSlice(f32).?[0..VOCAB]) |*dst, l| dst.* = qs.f32ToBf16(l);
             }
             for (if (shape == .line) 2 else 3..tokens.len + 1) |n| {
                 const parents: []const i16 = if (shape == .line) &chain else &branching;
@@ -1658,8 +1659,8 @@ const BorderPack = enum {
     /// The 0-ULP checks (`dec_6p5` and Layer-0 `conv[0]`) are the state-handoff proof. The
     /// relative-L2 bounds below are a record of the `#412` border limits and a blow-up guard
     /// (Layer-0 GDN and oQ4e `>=512`); later-layer HINT state/logits are printed without wide
-    /// bounds because Layer-1 continuation PLE (`can_ple_v2 = !has_prev`), Layer-0 router split-K
-    /// (`<=1023`), and `<512` BF16/INT8 expert switches amplify through 4 random layers.
+    /// bounds because Layer-0 router split-K (`<=1023`) and `<512` BF16/INT8 expert switches
+    /// amplify through 4 random layers.
     fn bounds(self: BorderPack) BorderBounds {
         return switch (self) {
             .oq4e => .{

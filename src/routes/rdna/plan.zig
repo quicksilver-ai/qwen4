@@ -97,7 +97,7 @@ comptime {
         .{ GDN_CONV_HISTORY, served_model.GDN_CONV_TAPS - 1 },
     }) |pair| if (pair[0] != pair[1]) @compileError(std.fmt.comptimePrint("the RDNA kernels are built for {d}, served_model says {d}", .{ pair[0], pair[1] }));
 }
-/// Built-in RoPE base frequency inside Wave 1B `k_qsa_qk_rope_kv16` (`gfx1151`).
+/// Built-in RoPE base frequency inside the AMD RDNA QSA rotary kernels (`gfx1151` and `gfx1201`).
 pub const WAVE1_QK_ROPE_THETA: f32 = 10_000_000.0;
 /// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
 pub const EINFO_BYTES: u64 = 65_536;
@@ -121,7 +121,7 @@ pub fn defaultPrefillChunkForChip(chip: TargetChip) u32 {
 }
 
 /// Fail-closed check that `cfg.rope_theta` matches the built-in `1e7` frequency of
-/// `k_qsa_qk_rope_kv16` used on AMD RDNA (`gfx1151` and `gfx1201`).
+/// the AMD RDNA QSA rotary kernels (`gfx1151` and `gfx1201`).
 pub fn isWave1RopeThetaSupported(rope_theta: f32) bool {
     return rope_theta == WAVE1_QK_ROPE_THETA;
 }
@@ -660,4 +660,25 @@ test "routes/rdna/plan: per-chip prefill chunk ladders keep gfx1151=8192 and gfx
     try std.testing.expectEqual(@as(u32, 8192), g11[g11.len - 1]);
     const g12 = prefillChunksForChip(.gfx1201);
     try std.testing.expectEqual(@as(u32, 512), g12[g12.len - 1]);
+}
+
+test "routes/rdna/plan (#389): rope_theta != 10000000 refused with single-owner message" {
+    var cfg = served_model.withServedSizes(.{
+        .pack_format = .rdna_gguf,
+        .from_gguf = true,
+        .num_hidden_layers = 4,
+        .vocab_size = 248_320,
+        .full_attention_interval = 4,
+    });
+    try std.testing.expect(isSupportedGeometry(cfg));
+    _ = try validateAndSummarize(cfg);
+
+    cfg.rope_theta = 500_000.0;
+    try std.testing.expect(!isSupportedGeometry(cfg));
+    try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg));
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "the GGUF metadata: qwen4exp.rope.freq_base is 500000, the AMD kernels serve 10000000",
+        unsupportedValue(cfg, &buf),
+    );
 }

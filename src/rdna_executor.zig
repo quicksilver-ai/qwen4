@@ -2262,22 +2262,6 @@ pub fn lastRefusal() []const u8 {
     return rdna_refusal.slice();
 }
 
-/// Formats a refusal diagnostic into `dst`, never returning empty on overflow: if the formatted
-/// message exceeds `dst.len`, writes the prefix that fit plus a trailing `"..."` marker.
-pub fn formatRefusalInto(dst: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-    var w: std.Io.Writer = .fixed(dst);
-    w.print(fmt, args) catch {
-        const marker = "...";
-        if (dst.len >= marker.len) {
-            const keep = @min(w.end, dst.len - marker.len);
-            @memcpy(dst[keep .. keep + marker.len], marker);
-            return dst[0 .. keep + marker.len];
-        }
-        return dst[0..w.end];
-    };
-    return w.buffered();
-}
-
 fn setRefusal(comptime fmt: []const u8, args: anytype) void {
     rdna_refusal.setFmt(fmt, args);
 }
@@ -2306,9 +2290,9 @@ pub fn formatHsacoOrigin(
 ) []const u8 {
     const file_name = arch.hsacoBundleFileName();
     return switch (source) {
-        .sibling => formatRefusalInto(dst, "sibling:{s}", .{sibling_path orelse file_name}),
-        .embedded => formatRefusalInto(dst, "embedded:{s}", .{file_name}),
-        .model_pack => formatRefusalInto(dst, "model_pack:{s}/{s}", .{ model_dir, file_name }),
+        .sibling => config_refusal.printCut(dst, "sibling:{s}", .{sibling_path orelse file_name}),
+        .embedded => config_refusal.printCut(dst, "embedded:{s}", .{file_name}),
+        .model_pack => config_refusal.printCut(dst, "model_pack:{s}/{s}", .{ model_dir, file_name }),
     };
 }
 
@@ -2407,7 +2391,7 @@ pub fn computeLoadSizingForArch(
 ) RdnaExecutorError!LoadSizing {
     const resolved_chunk = resolvePrefillChunkForArch(arch, prefill_chunk, context_window);
     const conc = try validateConcurrency(max_concurrent);
-    try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram);
+    try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram, &rdna_refusal);
     const plan = computeRdnaMemoryPlanForArchEx(arch, cfg, context_window, resolved_chunk, conc, include_dflash2);
     // No part of this route is `host_budget`, so it does not matter here whether the GPU uses the memory of the host.
     var memory: memory_plan.MemoryPlan = try .init(page, false);
@@ -2551,17 +2535,10 @@ pub const RdnaExecutor = struct {
         drafter_window: ?u32,
         repack_dense_q4: bool,
     ) RdnaExecutorError!u64 {
-        clearRefusal();
-        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
-            var why: [160]u8 = undefined;
-            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
-            return err;
-        };
+        var drafter = try checkBeforeGpu(allocator, model_dir, cfg, draft_model_path, drafter_window);
+        defer if (drafter) |*d| d.deinit();
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         defer idx.deinit();
-        const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
-        defer if (df_path_opt) |p| allocator.free(p);
-        try validateDrafterWindow(df_path_opt != null, drafter_window);
         var probed_arch: RdnaArch = .gfx1201;
         var page: u64 = std.heap.pageSize();
         if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
@@ -2571,8 +2548,34 @@ pub const RdnaExecutor = struct {
             if (RdnaArch.fromArchName(ctx.dev.archName(&arch_buf))) |a| probed_arch = a;
             if (ctx.dev.pageSize()) |ps| page = ps else |_| {}
         } else |_| {}
-        const sizing = try computeLoadSizingForArch(page, probed_arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null, repack_dense_q4);
+        const sizing = try computeLoadSizingForArch(page, probed_arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, drafter != null, repack_dense_q4);
         return sizing.memory.loadBytes();
+    }
+
+    /// What `load_bytes` and `open` check first, without a GPU: the sizes of the model and the whole draft model.
+    /// The result is the draft model, if there is one.
+    fn checkBeforeGpu(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+    ) RdnaExecutorError!?rdna_dflash2.CheckedDrafter {
+        clearRefusal();
+        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
+            return err;
+        };
+        const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
+        defer if (df_path_opt) |p| allocator.free(p);
+        try validateDrafterWindow(df_path_opt != null, drafter_window);
+        const df_path = df_path_opt orelse return null;
+        var why: model_weights.Refusal = .{};
+        return rdna_dflash2.CheckedDrafter.fromDir(allocator, df_path, cfg.num_hidden_layers, cfg.vocab_size, drafter_window, &why) catch |err| {
+            if (why.len > 0) setRefusal("qwen4 draft_model '{s}': {s}", .{ df_path, why.slice() });
+            return err;
+        };
     }
 
     pub fn init(
@@ -2623,11 +2626,8 @@ pub const RdnaExecutor = struct {
     ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
-        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
-            var why: [160]u8 = undefined;
-            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
-            return err;
-        };
+        var drafter = try checkBeforeGpu(allocator, model_dir, cfg, draft_model_path, drafter_window);
+        defer if (drafter) |*d| d.deinit();
 
         var open_err: gpu_device.Refusal = .{};
         var ctx = gpu_device.openRdnaContextDetailed(allocator, &open_err) catch |err| {
@@ -2645,10 +2645,7 @@ pub const RdnaExecutor = struct {
 
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         errdefer idx.deinit();
-        const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
-        defer if (df_path_opt) |p| allocator.free(p);
-        try validateDrafterWindow(df_path_opt != null, drafter_window);
-        const sizing = try computeLoadSizingForArch(try ctx.dev.pageSize(), arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null, repack_dense_q4);
+        const sizing = try computeLoadSizingForArch(try ctx.dev.pageSize(), arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, drafter != null, repack_dense_q4);
         const resolved_chunk = sizing.resolved_chunk;
         const conc = sizing.conc;
         const plan = sizing.plan;
@@ -2930,10 +2927,10 @@ pub const RdnaExecutor = struct {
 
         var dflash2_state: ?rdna_dflash2.RdnaDFlash2State = null;
         errdefer if (dflash2_state) |*df| df.deinit();
-        if (df_path_opt) |df_path| {
-            var why: model_weights.Refusal = .{};
-            dflash2_state = rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, cfg.vocab_size, &idx, drafter_window, &why) catch |err| {
-                if (why.len > 0) setRefusal("qwen4 draft_model '{s}': {s}", .{ df_path, why.slice() });
+        if (drafter) |*d| {
+            var df_refusal: model_weights.Refusal = .{};
+            dflash2_state = rdna_dflash2.RdnaDFlash2State.init(allocator, &ctx, d, &idx, &df_refusal) catch |err| {
+                if (df_refusal.slice().len > 0) setRefusal("{s}", .{df_refusal.slice()});
                 return err;
             };
         }
@@ -7413,6 +7410,7 @@ pub fn encodeChunkedForwardWith(
     if (@as(u64, pos_offset) + c > dctx.context_window) return error.InvalidTokenCount;
     // Refuse QSA sparse budget > 2048 before any launch of the step (#108).
     if (dctx.cfg.qsa.budget > rdna_plan.MAX_QSA_SPARSE_BUDGET) return error.InvalidShape;
+    if (!rdna_plan.isWave1RopeThetaSupported(dctx.cfg.rope_theta)) return error.InvalidLayerGeometry;
 
     if (dctx.arch.usesWave1Prefill()) {
         // Wave 1 prefill (`gfx1151`) is prefill-only; speculative verification always runs via
@@ -11078,6 +11076,7 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
     //    - k_qsa_attn_kv16 nrows=65 refused by op_contract
     //    - pf_qsa_fattn_kv16 mode 1 with unpadded KV plane (3 tokens instead of 4-token block) refused by op_contract
     {
+        try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(500_000.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(9_999_999.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(10_000_001.0));
         try std.testing.expect(rdna_plan.isWave1RopeThetaSupported(10_000_000.0));
@@ -11089,9 +11088,16 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         try std.testing.expect(!rdna_plan.isSupportedGeometry(theta_cfg));
         try std.testing.expectError(error.InvalidLayerGeometry, rdna_plan.validateAndSummarize(theta_cfg));
         const why = rdna_plan.unsupportedValue(theta_cfg, &why_buf);
-        try std.testing.expect(std.mem.indexOf(u8, why, "qwen4exp.rope.freq_base") != null);
-        try std.testing.expect(std.mem.indexOf(u8, why, "500000") != null);
-        try std.testing.expect(std.mem.indexOf(u8, why, "10000000") != null);
+        try std.testing.expectEqualStrings(
+            "the GGUF metadata: qwen4exp.rope.freq_base is 500000, the AMD kernels serve 10000000",
+            why,
+        );
+        // Both gfx1151 and gfx1201 refuse rope_theta != 1e7 with the single-owner message (#389).
+        for ([_]RdnaArch{ .gfx1151, .gfx1201 }) |chip| {
+            clearRefusal();
+            try std.testing.expectError(error.InvalidTensorDims, computeLoadSizingForArch(4096, chip, &fx.idx, theta_cfg, null, 1024, 512, 1, false, false));
+            try std.testing.expectEqualStrings(why, lastRefusal());
+        }
 
         // 331-B5: budget exceeded against device_limit when memory_budget=0, and arena allocation failure.
         var mem_over = try memory_plan.MemoryPlan.init(4096, false);
@@ -11119,6 +11125,15 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         bad_dctx.cfg.rope_theta = 10_000_001.0;
         try std.testing.expectError(error.InvalidLayerGeometry, encodeChunkedForwardWith(&bad_dctx, &sink, 0, 4, 0, false, false));
         try std.testing.expectError(error.InvalidLayerGeometry, encodeDecodeStepWith(&bad_dctx, &sink, &.{0}));
+
+        var fx12 = try buildSyntheticDispatchFixture(a, .gfx1201, 1);
+        defer fx12.deinit(a);
+        var bad_dctx12 = fx12.dctx();
+        bad_dctx12.cfg.rope_theta = 500_000.0;
+        var sink12: RecordingSink = .{ .allocator = a, .dctx = &bad_dctx12, .arenas = fx12.arenas() };
+        defer sink12.deinit();
+        try std.testing.expectError(error.InvalidLayerGeometry, encodeChunkedForwardWith(&bad_dctx12, &sink12, 0, 4, 0, false, false));
+        try std.testing.expectError(error.InvalidLayerGeometry, encodeDecodeStepWith(&bad_dctx12, &sink12, &.{0}));
     }
     {
         var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
@@ -12193,7 +12208,7 @@ test "rdna_executor: missing HSACO refusal preserves 120-byte paths and truncate
     var huge_path: [1200]u8 = @splat('x');
     huge_path[0] = '/';
     var small_buf: [128]u8 = @splat(0);
-    const trunc = formatRefusalInto(&small_buf, "missing HSACO bundle {s}", .{&huge_path});
+    const trunc = config_refusal.printCut(&small_buf, "missing HSACO bundle {s}", .{&huge_path});
     try std.testing.expect(trunc.len > 3);
     try std.testing.expect(trunc.len <= small_buf.len);
     try std.testing.expect(std.mem.endsWith(u8, trunc, "..."));

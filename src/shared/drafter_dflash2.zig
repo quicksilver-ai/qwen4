@@ -34,6 +34,7 @@ const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
+const step_kernels = @import("step_kernels.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
@@ -102,6 +103,14 @@ fn parseEnvF32Clamped(name: [*:0]const u8, default_val: f32, min_val: f32, max_v
     const parsed = std.fmt.parseFloat(f32, val) catch return def;
     if (!std.math.isFinite(parsed)) return def;
     return std.math.clamp(parsed, min_val, max_val);
+}
+
+/// How many requests may draft while they decode together, from the environment. The default is 1: groups do not draft.
+/// It becomes `GROUP_DRAFT_MAX_REQUESTS` when a server test shows that text with bad drafts stays within 1 % of plain
+/// steps.
+pub fn configuredGroupDrafts() u32 {
+    const Policy = step_kernels.BatchGroupPolicy;
+    return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", 1, 1, Policy.A1_MAX_GROUP_ROWS);
 }
 
 /// Parses DFlash2 candidate-selector & best-first EV tree configuration from `MLX_SERVE_QWEN4_DFLASH2_*`
@@ -819,7 +828,7 @@ pub fn readDrafterConfig(allocator: Allocator, pack: *const pack_fs.ModelPack, r
 }
 
 /// Takes `pack`, also if it fails.
-fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack, refusal_out: ?*model_weights.Refusal) DFlash2Error!ckpt.CheckpointIndex {
+pub fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack, refusal_out: ?*model_weights.Refusal) DFlash2Error!ckpt.CheckpointIndex {
     return ckpt.indexCheckpointPack(allocator, pack, refusal_out) catch |err| switch (err) {
         error.NoSafetensorsFound => error.DFlash2WeightsNotFound,
         else => |e| e,
@@ -1340,6 +1349,17 @@ pub const DFlash2SlotState = struct {
         return self.absLen();
     }
 
+    /// Whether the rings and the waiting rows hold every token that a draft at `kv_pos` can look at: the whole window,
+    /// or the whole text if it is shorter. The end alone does not say it: rings that start again after a gap end at the
+    /// right token too.
+    pub fn completeAt(self: *const DFlash2SlotState, kv_pos: u32) bool {
+        if (self.effectiveAbsLen() != kv_pos) return false;
+        const waiting = self.pending_append_rows;
+        const joins = waiting == 0 or self.pending_append_first_pos == self.absLen();
+        const held = waiting + (if (joins) self.ctx_len else 0);
+        return held >= @min(kv_pos, self.sliding_window);
+    }
+
     pub const RingWritePlan = struct {
         write_start: u32,
         first_len: u32,
@@ -1409,6 +1429,9 @@ pub const DFlash2HostStage = struct {
     attn_meta: ?qs.Tensor = null,
 };
 
+/// How often rows went into rings, so that a test can see that a request without drafts does no work for them.
+pub var appends_for_test: std.atomic.Value(u64) = .init(0);
+
 /// Projects committed target-layer taps `taps[0..num_taps]` (each `[>= n_rows, H] bf16`) through
 /// `w.fc` + `w.hidden_norm` + per-layer `kv_proj` + `turbonax_dflash2.kv_norm_rope_ring`, writing
 /// the resulting K/V rows directly into `slot.k_rings` / `slot.v_rings` according to `DFlash2SlotState.planAppend`.
@@ -1437,6 +1460,7 @@ pub fn encodeAppendContext(
     const plan = try slot.planAppend(n_rows);
     const keep_in: u32 = plan.first_len + plan.wrap_len;
     if (keep_in == 0) return plan;
+    if (comptime @import("builtin").is_test) _ = appends_for_test.fetchAdd(1, .monotonic);
 
     const drop_in: u32 = n_rows - keep_in;
     const h: i32 = @intCast(cfg.hidden_size);
@@ -2462,6 +2486,44 @@ test "drafter_dflash2: DFlash2Config.parseFromJson parses Qwen4-35B-A3B-Dflash2 
     try testing.expectEqual(@as(u16, 8), qd_cfg.block_size);
     try testing.expectEqual(@as(i32, 248077), qd_cfg.mask_token_id);
     try testing.expect(qd_cfg.is_causal);
+}
+
+test "drafter_dflash2: rings with a gap are not complete, also if they end at the right token" {
+    const testing = std.testing;
+    var st: DFlash2SlotState = .{ .ring_cap = 16, .sliding_window = 16 };
+    const fill = struct {
+        fn rows(s: *DFlash2SlotState, n: u32) !void {
+            s.commitAppendPlan(try s.planAppend(n));
+        }
+    }.rows;
+
+    try testing.expect(st.completeAt(0));
+    try fill(&st, 10);
+    try testing.expect(st.completeAt(10));
+    try testing.expect(!st.completeAt(11));
+    // The rows of a prompt that still wait count, if they join the rings.
+    st.pending_append_first_pos = 10;
+    st.pending_append_rows = 5;
+    try testing.expect(st.completeAt(15));
+    st.pending_append_first_pos = 12;
+    try testing.expect(!st.completeAt(17));
+    // Alone they are enough if they fill the window.
+    st.pending_append_rows = 16;
+    try testing.expect(st.completeAt(28));
+    st.pending_append_rows = 0;
+    st.pending_append_first_pos = 0;
+
+    // The token at 10 is missing, and the rings start again after it.
+    st.reset();
+    st.base_pos = 11;
+    for (12..27) |kv_pos| {
+        try fill(&st, 1);
+        try testing.expectEqual(@as(u32, @intCast(kv_pos)), st.absLen());
+        try testing.expect(!st.completeAt(@intCast(kv_pos)));
+    }
+    // Now the window does not reach back to the gap.
+    try fill(&st, 1);
+    try testing.expect(st.completeAt(27));
 }
 
 test "drafter_dflash2: DFlash2SlotState circular ring write + sliding-window eviction + planDraftAttn" {

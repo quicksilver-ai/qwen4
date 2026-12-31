@@ -178,6 +178,7 @@ test "issue14 P3: MetalExecutor.rewindSlotState refuses partial rewind without m
     exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
+    exec.pending_batched = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 
@@ -310,6 +311,7 @@ test "issue14 P6: rewindSlotState(0) forces full GPU reset even when kv_pos == 0
     exec.cfg = std.mem.zeroes(qwen4.config.Config);
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
+    exec.pending_batched = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &.{};
 
@@ -782,6 +784,7 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
     exec.verify_ready = true;
     exec.context_window = 16384;
     exec.slot_states = &slots;
+    exec.pending_batched = null;
     exec.dflash2 = null;
     exec.dflash2_slots = &.{};
     exec.weights.mtp = null;

@@ -28,10 +28,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/767920a5ffb3be210ce866f9346adbbb38cd627d.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSMyDfUAM_h5s1Ozh1BjcQQUk-26w9TtkU2ZXCSlCC",
         },
-        // turbonax main (2c4c8962) + quicksilver batch/91 pin 332e64ad (#367 / batch 48).
+        // turbonax main 84b2d65d + #386 (l2MaxKernelRows = 8, side-by-side 8-row HC L2 for M=9..16).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/332e64ad2e9f87d24c3e0d10a8a11255af30071c.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxOqNewL9WJWJKhOOle9dOoG3zD95N9-U1JBk-VQ3",
+            .url = "https://github.com/davidtai/turbonax/archive/d73f779e04f21e9b098ce1fc55b5a4e1a41128ea.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxGBDhAKqg9fKHKdYRjAZtwk7GtBfzkG1JXaDM5Mv",
         },
     },
 }

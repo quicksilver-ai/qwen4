@@ -1,0 +1,922 @@
+// SPDX-License-Identifier: Apache-2.0
+//! DFlash2 drafts for several requests: each request has its drafter state in its own place, also in an extra pool
+//! block. Every place must draft what place 0 drafts alone, and drafts must not change the greedy text.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qwen4 = @import("qwen4");
+const layout = @import("hint_pack_layout.zig");
+const writePack = @import("hint_pack_write.zig").writePack;
+
+const testing = std.testing;
+const alloc = testing.allocator;
+const metal_executor = qwen4.metal_executor;
+const SpecTree = qwen4.spec_tree.SpecTree;
+const Telemetry = qwen4.call_telemetry.CallTelemetry;
+
+const VOCAB = 1024;
+const CONTEXT = 4096;
+const CHUNK = 512;
+/// Place 0, and two extra blocks or one, as the plan chooses.
+const PLACES = 10;
+const TEXT = 96;
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+const Model = struct {
+    exec: metal_executor.MetalExecutor,
+    hash: qwen4.ple_hash.NgramHash,
+    tel: Telemetry = .{},
+
+    /// Null without a GPU that can run the packs.
+    fn open(a: std.mem.Allocator, dirs: *[2]testing.TmpDir) !?Model {
+        return openWith(a, dirs, "16");
+    }
+
+    /// `draft_requests`: how many requests may draft together. Null as the engine has it.
+    fn openWith(a: std.mem.Allocator, dirs: *[2]testing.TmpDir, draft_requests: ?[*:0]const u8) !?Model {
+        const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+        if (draft_requests) |n| _ = setenv(option, n, 1) else _ = unsetenv(option);
+        defer _ = unsetenv(option);
+        {
+            var ctx = qs.Context.init(alloc) catch return null;
+            defer ctx.deinit();
+            if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return null;
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        // Two linear layers, one of them with a PLE, and one with full attention.
+        var spec: layout.Model = .{
+            .vocab = VOCAB,
+            .layers = 3,
+            .attention_every = 3,
+            .experts = 256,
+            .kind = .hint4v2_s16d16,
+            .trunk_kind = .hint8,
+            .quant_section = layout.HINT4V2_S16D16_SECTION,
+            .norms = .folded,
+            .ple_rows = 1,
+        };
+        const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+        var hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+        spec.ple_rows = hash.total_rows;
+        try writePack(io, dirs[0].dir, a, try layout.model(a, spec), 0xDF2_0001);
+        try writePack(io, dirs[1].dir, a, try layout.drafter(a, .{ .vocab = VOCAB, .layers = 1, .target_layers = &.{ 0, 1 }, .conv = true }), 0xDF2_0002);
+        var refusal: qwen4.model_weights.Refusal = .{};
+        errdefer std.debug.print("open: {s}\n", .{refusal.slice()});
+        var exec = try metal_executor.MetalExecutor.initWithOptions(
+            alloc,
+            try dirs[0].dir.realPathFileAlloc(io, ".", a),
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            CONTEXT,
+            CHUNK,
+            .bf16,
+            false,
+            PLACES,
+            0,
+            &hash,
+            null,
+            try dirs[1].dir.realPathFileAlloc(io, ".", a),
+            &refusal,
+        );
+        errdefer exec.deinit();
+        try exec.materializeExtraBlocksSync();
+        try testing.expect(exec.usesDFlash2SelectorTree());
+        return .{ .exec = exec, .hash = hash };
+    }
+
+    fn argmax(self: *Model, slot: u32) u32 {
+        const row: [*]const f32 = @ptrCast(@alignCast(self.exec.logitsRowPtr(slot, 0).?));
+        return @intCast(std.mem.indexOfMax(f32, row[0..VOCAB]));
+    }
+
+    /// Reads the part of `prompt` up to `end`.
+    fn read(self: *Model, slot: u32, prompt: []const u32, end: usize) !void {
+        const from = self.exec.slotStateConstPtr(slot).?.kv_pos;
+        const last = end == prompt.len;
+        _ = try self.exec.runForwardStepWithLookahead(slot, prompt[from..end], .prefill, last, .{ .rem_after_chunk = prompt.len - end }, &self.hash, &self.tel);
+    }
+
+    fn step(self: *Model, slot: u32, token: u32) !u32 {
+        _ = try self.exec.runForwardStep(slot, &.{token}, .decode_batch, true, &self.hash, &self.tel);
+        return self.argmax(slot);
+    }
+};
+
+/// One request that runs in `slot`.
+const Request = struct {
+    slot: u32,
+    text: std.ArrayList(u32) = .empty,
+    trees: std.ArrayList(SpecTree) = .empty,
+    accepted: usize = 0,
+
+    fn deinit(self: *Request) void {
+        self.text.deinit(alloc);
+        self.trees.deinit(alloc);
+    }
+
+    /// Drafts, checks and commits one round. The verify capture is borrowed only for this time.
+    fn round(self: *Request, m: *Model) !void {
+        const root = self.text.items[self.text.items.len - 1];
+        const at = m.exec.slotStateConstPtr(self.slot).?.kv_pos;
+        const most: u32 = @min(7, m.exec.maxDraftAt(at));
+        if (most == 0) return self.text.append(alloc, try m.step(self.slot, root));
+
+        try m.exec.lendVerifyCapture(self.slot);
+        defer m.exec.returnVerifyCapture(self.slot);
+        const tree = try m.exec.draftSpeculativeTree(self.slot, root, most, &.{}, &m.tel);
+        try self.trees.append(alloc, tree);
+        var best: [8]u32 = undefined;
+        _ = try m.exec.verifySpeculativeTree(self.slot, &tree, &best, &m.hash, &m.tel);
+
+        var path: [8]u32 = undefined;
+        var tokens: [8]u32 = undefined;
+        path[0] = 0;
+        tokens[0] = root;
+        var n: usize = 1;
+        while (childWith(&tree, path[n - 1], best[path[n - 1]])) |child| : (n += 1) {
+            path[n] = child;
+            tokens[n] = tree.tokens[child];
+        }
+        try m.exec.commitSpeculativeRoundPath(self.slot, @intCast(n - 1), tokens[0..n], path[0..n], &m.hash, &m.tel);
+        self.accepted += n - 1;
+        try self.text.appendSlice(alloc, tokens[1..n]);
+        try self.text.append(alloc, best[path[n - 1]]);
+    }
+
+    fn childWith(tree: *const SpecTree, parent: u32, token: u32) ?u32 {
+        for (1..tree.len) |i| {
+            if (tree.parents[i] == parent and tree.tokens[i] == token) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn sameTrees(self: *const Request, other: *const Request) bool {
+        if (self.trees.items.len != other.trees.items.len) return false;
+        for (self.trees.items, other.trees.items) |*x, *y| {
+            if (x.len != y.len) return false;
+            if (!std.mem.eql(u32, x.tokens[0..x.len], y.tokens[0..y.len])) return false;
+            if (!std.mem.eql(i16, x.parents[0..x.len], y.parents[0..y.len])) return false;
+        }
+        return true;
+    }
+};
+
+/// The live state of a place: what the next step reads, the drafter's rings included.
+fn liveState(a: std.mem.Allocator, m: *Model, slot: u32) ![]const []const u8 {
+    const sl = m.exec.slotStateConstPtr(slot).?;
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.append(a, try a.dupe(u8, std.mem.asBytes(&[_]u32{sl.kv_pos})));
+    for (0..sl.gdn_states.len) |gi| {
+        const alt = sl.gdnBufIdx(gi) == 1;
+        const state = if (alt) sl.gdn_states_alt.?[gi].raw else sl.gdn_states[gi].raw;
+        const conv = if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi];
+        try out.append(a, try a.dupe(u8, state.hostSlice(u8).?));
+        try out.append(a, try a.dupe(u8, conv.hostSlice(u8).?));
+    }
+    for (sl.kv_k_caches, sl.kv_v_caches, sl.qsa_k_pools, sl.qsa_k_raw_tails, sl.qsa_nb_cached, sl.qsa_k_tail_lens) |k, v, pool, tail, blocks, tail_len| {
+        const head_bytes: usize = @intCast(k.shape[2] * k.shape[3] * 2);
+        const row_bytes: usize = @intCast(k.shape[3] * 2);
+        for ([_]qs.Tensor{ k, v }) |t| {
+            for (0..@intCast(t.shape[1])) |h| try out.append(a, try a.dupe(u8, t.hostSlice(u8).?[h * head_bytes ..][0 .. sl.kv_pos * row_bytes]));
+        }
+        try out.append(a, try a.dupe(u8, std.mem.asBytes(&[_]u32{ blocks, tail_len })));
+        const key_bytes: usize = @intCast(pool.shape[1] * 2);
+        try out.append(a, try a.dupe(u8, pool.hostSlice(u8).?[0 .. blocks * key_bytes]));
+        try out.append(a, try a.dupe(u8, tail.hostSlice(u8).?[0 .. tail_len * key_bytes]));
+    }
+    try out.append(a, try a.dupe(u8, sl.activePleConvState().?.hostSlice(u8).?));
+
+    const ds = m.exec.dflash2Slot(slot).?;
+    try testing.expectEqual(@as(u32, 0), ds.pending_append_rows);
+    try out.append(a, try a.dupe(u8, std.mem.asBytes(&[_]u32{ ds.ctx_len, ds.base_pos })));
+    for ([_][]const qs.Tensor{ ds.k_rings, ds.v_rings }) |rings| {
+        for (rings) |ring| {
+            const row: usize = @intCast(ring.shape[2] * 2);
+            const bytes = ring.hostSlice(u8).?;
+            for (0..@intCast(ring.shape[0])) |h| {
+                const live = try a.alloc(u8, ds.ctx_len * row);
+                for (0..ds.ctx_len) |i| {
+                    const at = h * ds.ring_cap + (ds.head + i) % ds.ring_cap;
+                    @memcpy(live[i * row ..][0..row], bytes[at * row ..][0..row]);
+                }
+                try out.append(a, live);
+            }
+        }
+    }
+    return out.items;
+}
+
+fn makePrompt(out: []u32, seed: u64) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    for (out) |*t| t.* = prng.random().uintLessThan(u32, VOCAB);
+}
+
+test "group drafts: every place drafts, checks and commits like place 0 alone" {
+    // The selector stops early otherwise, because no draft of a random model looks good.
+    const min_nodes = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
+    _ = setenv(min_nodes, "8", 1);
+    defer _ = unsetenv(min_nodes);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    // Short, over a change to sparse attention at 2052 tokens, and long.
+    var tokens: [2600]u32 = undefined;
+    const lens = [_]usize{ 20, 760, 2030, 2600 };
+    const slots = [_]u32{ 0, 1, 5, PLACES - 1 };
+    var wrong: usize = 0;
+
+    // 1. Each request alone in place 0, without and with drafts.
+    var alone: [lens.len]Request = undefined;
+    for (&alone) |*r| r.* = .{ .slot = 0 };
+    defer for (&alone) |*r| r.deinit();
+    for (lens, &alone, 0..) |len, *r, i| {
+        makePrompt(tokens[0..len], 0x6D00 + i);
+        m.exec.setSlotDFlash2TapEnabled(0, false);
+        try m.read(0, tokens[0..len], len);
+        var plain: [TEXT + 8]u32 = undefined;
+        plain[0] = m.argmax(0);
+        for (1..plain.len) |t| plain[t] = try m.step(0, plain[t - 1]);
+        m.exec.resetSlotState(0);
+
+        try m.read(0, tokens[0..len], len);
+        try r.text.append(alloc, m.argmax(0));
+        while (r.text.items.len < TEXT) try r.round(&m);
+        m.exec.resetSlotState(0);
+        const n = @min(r.text.items.len, plain.len);
+        if (!std.mem.eql(u32, plain[0..n], r.text.items[0..n])) {
+            std.debug.print("[group drafts] prompt of {d}: the drafts change the text\n", .{len});
+            wrong += 1;
+        }
+    }
+
+    // 2. All of them at the same time. The prompts are read in turns, piece by piece, and then the rounds take turns.
+    var together: [lens.len]Request = undefined;
+    for (&together, slots) |*r, slot| r.* = .{ .slot = slot };
+    defer for (&together) |*r| r.deinit();
+    var at: usize = 0;
+    while (at < tokens.len) : (at += CHUNK) {
+        for (lens, &together, 0..) |len, *r, i| {
+            if (at >= len) continue;
+            makePrompt(tokens[0..len], 0x6D00 + i);
+            const end = @min(at + CHUNK, len);
+            try m.read(r.slot, tokens[0..len], end);
+            if (end == len) try r.text.append(alloc, m.argmax(r.slot));
+        }
+    }
+    for (0..TEXT) |_| {
+        for (&together) |*r| if (r.text.items.len < TEXT) try r.round(&m);
+    }
+    var accepted: usize = 0;
+    for (lens, &alone, &together) |len, *want, *got| {
+        accepted += got.accepted;
+        // The last round can go past `TEXT`, by a number of tokens that depends on the drafts.
+        const text_differs = std.mem.indexOfDiff(u32, want.text.items[0..TEXT], got.text.items[0..TEXT]);
+        const same_drafts = want.sameTrees(got);
+        if (text_differs == null and same_drafts) continue;
+        wrong += 1;
+        std.debug.print("[group drafts] prompt of {d} in place {d}: the text differs from token {?d} on, same drafts {}\n", .{ len, got.slot, text_differs, same_drafts });
+    }
+    std.debug.print("[group drafts] {d} drafts accepted in 4 requests\n", .{accepted});
+    // Else the commits of a draft are not tested.
+    try testing.expect(accepted > 20);
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "group drafts: the state after a commit is the state of place 0, for 0 to 7 accepted drafts" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    var wrong: usize = 0;
+    for ([_]usize{ 101, 2300 }) |len| {
+        const prompt = try a.alloc(u32, len);
+        makePrompt(prompt, 0x57A7E + len);
+        var chain: [8]u32 = undefined;
+        makePrompt(&chain, 0xC4A1);
+        const tree = try SpecTree.fromLinearChain(chain[0], chain[1..]);
+        for ([_]u32{ 0, 1, 3, 7 }) |accepted| {
+            var want: []const []const u8 = &.{};
+            for ([_]u32{ 0, 1, PLACES - 1 }) |slot| {
+                m.exec.resetSlotState(slot);
+                try m.read(slot, prompt, len);
+                try m.exec.lendVerifyCapture(slot);
+                defer m.exec.returnVerifyCapture(slot);
+                var best: [8]u32 = undefined;
+                _ = try m.exec.verifySpeculativeTree(slot, &tree, &best, &m.hash, &m.tel);
+                try m.exec.commitSpeculativeRound(slot, accepted, chain[0 .. accepted + 1], &m.hash, &m.tel);
+                const got = try liveState(a, &m, slot);
+                if (slot == 0) {
+                    want = got;
+                    continue;
+                }
+                try testing.expectEqual(want.len, got.len);
+                for (want, got, 0..) |w, g, i| {
+                    if (std.mem.eql(u8, w, g)) continue;
+                    wrong += 1;
+                    std.debug.print("[group drafts] prompt of {d}, {d} accepted, place {d}: part {d} of {d} differs\n", .{ len, accepted, slot, i, want.len });
+                }
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+/// Compares the live state of a place with `want` and names the parts that differ.
+fn countWrong(what: []const u8, step: usize, i: usize, want: []const []const u8, got: []const []const u8) !usize {
+    try testing.expectEqual(want.len, got.len);
+    var wrong: usize = 0;
+    for (want, got, 0..) |w, g, part| {
+        if (std.mem.eql(u8, w, g)) continue;
+        wrong += 1;
+        std.debug.print("[group drafts] {s} {d}, request {d}: part {d} of {d} differs\n", .{ what, step, i, part, want.len });
+    }
+    return wrong;
+}
+
+/// Fills all verify captures with garbage, so that a step cannot pass with what an earlier one left there.
+fn spoilCaptures(m: *Model) void {
+    if (m.exec.group_captures) |gc| @memset(gc.arena.buf.ptr.?[0..gc.arena.capacity()], 0x7F);
+    const vc = &m.exec.slotStatePtr(0).?.verify_capture.?;
+    for ([_][]const qs.Tensor{ vc.gdn_pk, vc.gdn_pv, vc.gdn_pg, vc.gdn_conv_in, vc.attn_cand_k, vc.attn_cand_v, vc.attn_cand_kraw, vc.dflash2_taps[0..vc.dflash2_num_taps] }) |list| {
+        for (list) |t| @memset(t.hostSlice(u8).?, 0x7F);
+    }
+    @memset(vc.ple_conv_cat.?.hostSlice(u8).?, 0x7F);
+}
+
+fn roundLogits(row: []const f32, out: []u16) void {
+    for (row, out) |x, *y| y.* = qs.f32ToBf16(x);
+}
+
+test "group drafts: one step for several requests gives each the logits, tokens and state of its own step" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(arena.allocator(), &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    // Below and above 2052 tokens in one step, with all rests of a block of four.
+    const lens = [_]usize{ 101, 2300, 20, 2061, 762, 2603, 6, 1503 };
+    const groups = [_][]const u32{
+        &.{ 8, 8 },          &.{ 4, 4, 4, 4 },             &.{ 2, 2, 2, 2, 2, 2, 2, 2 }, &.{ 1, 3, 8, 2 },
+        &.{ 6, 1, 1, 7, 1 }, &.{ 5, 5, 5 },                &.{ 1, 1, 1, 2 },             &.{ 3, 1 },
+        &.{ 8, 1 },          &.{ 1, 1, 1, 1, 1, 1, 1, 1 },
+    };
+    var prompts: [lens.len][]u32 = undefined;
+    for (&prompts, lens, 0..) |*p, len, i| {
+        p.* = try arena.allocator().alloc(u32, len);
+        makePrompt(p.*, 0x6120 + i);
+    }
+    // The first step makes the shared taps. From then on every step feeds the drafter.
+    const compiled = m.exec.ctx.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+    var wrong: usize = 0;
+    for (groups, 0..) |rows, gi| {
+        var step_arena = std.heap.ArenaAllocator.init(alloc);
+        defer step_arena.deinit();
+        const a = step_arena.allocator();
+        var tokens: [16]u32 = undefined;
+        makePrompt(&tokens, 0x70C + gi);
+        var slots: [8]u32 = undefined;
+        var want_tokens: [16]u32 = undefined;
+        var want_state: [8][]const []const u8 = undefined;
+        const want_logits = try a.alloc(u16, 16 * VOCAB);
+        var total: usize = 0;
+        for (rows, 0..) |n, i| {
+            // The groups start at another prompt each time, and the places are in another order than the requests.
+            const slot: u32 = @intCast((i * 3 + gi) % PLACES);
+            const prompt = prompts[(i + gi) % prompts.len];
+            slots[i] = slot;
+            const own = tokens[total..][0..n];
+            m.exec.resetSlotStateForce(slot);
+            try m.read(slot, prompt, prompt.len);
+            if (n == 1) {
+                want_tokens[total] = try m.step(slot, own[0]);
+                roundLogits(@as([*]const f32, @ptrCast(@alignCast(m.exec.logitsRowPtr(slot, 0).?)))[0..VOCAB], want_logits[total * VOCAB ..][0..VOCAB]);
+            } else {
+                const chain = try SpecTree.fromLinearChain(own[0], own[1..]);
+                try m.exec.lendVerifyCapture(slot);
+                // A check only reads, so it can run twice: for the logits and for the tokens.
+                var logits: [8]?[]const f32 = undefined;
+                _ = try m.exec.verifySpeculativeTreeLogits(slot, &chain, logits[0..n], &m.hash, &m.tel);
+                for (logits[0..n], total..) |row, at| roundLogits(row.?, want_logits[at * VOCAB ..][0..VOCAB]);
+                _ = try m.exec.verifySpeculativeTree(slot, &chain, want_tokens[total..][0..n], &m.hash, &m.tel);
+                const accepted: u32 = @intCast((i + gi) % n);
+                try m.exec.commitSpeculativeRound(slot, accepted, own[0 .. accepted + 1], &m.hash, &m.tel);
+                m.exec.returnVerifyCapture(slot);
+            }
+            want_state[i] = try liveState(a, &m, slot);
+            m.exec.resetSlotStateForce(slot);
+            total += n;
+        }
+
+        for (rows, 0..) |n, i| {
+            const prompt = prompts[(i + gi) % prompts.len];
+            try m.read(slots[i], prompt, prompt.len);
+            if (n > 1) try m.exec.lendVerifyCapture(slots[i]);
+        }
+        spoilCaptures(&m);
+        try m.exec.submitGroupGreedy(slots[0..rows.len], tokens[0..total], rows, &m.hash, &m.tel);
+        const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expectEqual(@as(usize, 1), out.receipt.command_buffers);
+        for (0..total) |at| {
+            const want = want_logits[at * VOCAB ..][0..VOCAB];
+            const got = m.exec.last_bf16_logits_for_test.?[at * VOCAB ..][0..VOCAB];
+            if (std.mem.eql(u16, want, got)) continue;
+            wrong += 1;
+            std.debug.print("[group drafts] group {d}: the logits of row {d} differ from token {d} on\n", .{ gi, at, std.mem.indexOfDiff(u16, want, got).? });
+        }
+        if (std.mem.indexOfDiff(u32, want_tokens[0..total], out.out_tokens[0..total])) |at| {
+            wrong += 1;
+            std.debug.print("[group drafts] group {d}: row {d} gives token {d}, alone {d}\n", .{ gi, at, out.out_tokens[at], want_tokens[at] });
+        }
+        var first: usize = 0;
+        for (rows, 0..) |n, i| {
+            try testing.expect(out.row_finite[i]);
+            if (n > 1) {
+                const accepted: u32 = @intCast((i + gi) % n);
+                try m.exec.commitSpeculativeRound(slots[i], accepted, tokens[first..][0 .. accepted + 1], &m.hash, &m.tel);
+                m.exec.returnVerifyCapture(slots[i]);
+            }
+            wrong += try countWrong("group", gi, i, want_state[i], try liveState(a, &m, slots[i]));
+            first += n;
+        }
+        for (slots[0..rows.len]) |slot| m.exec.resetSlotStateForce(slot);
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+    try testing.expectEqual(compiled, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
+test "group drafts: the text of requests that draft in one step is the text without drafts" {
+    const min_nodes = "MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W";
+    _ = setenv(min_nodes, "8", 1);
+    defer _ = unsetenv(min_nodes);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(arena.allocator(), &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const lens = [_]usize{ 20, 2030, 2600, 763 };
+    var tokens: [2600]u32 = undefined;
+    var plain: [lens.len][TEXT]u32 = undefined;
+    m.exec.setSlotDFlash2TapEnabled(0, false);
+    for (lens, &plain, 0..) |len, *text, i| {
+        makePrompt(tokens[0..len], 0x7E87 + i);
+        try m.read(0, tokens[0..len], len);
+        text[0] = m.argmax(0);
+        for (1..text.len) |t| text[t] = try m.step(0, text[t - 1]);
+        m.exec.resetSlotStateForce(0);
+    }
+
+    var wrong: usize = 0;
+    for ([_]usize{ 2, 4 }) |n_req| {
+        var text: [lens.len]std.ArrayList(u32) = @splat(.empty);
+        defer for (&text) |*t| t.deinit(alloc);
+        for (0..n_req) |i| {
+            makePrompt(tokens[0..lens[i]], 0x7E87 + i);
+            try m.read(@intCast(i), tokens[0..lens[i]], lens[i]);
+            try text[i].append(alloc, m.argmax(@intCast(i)));
+        }
+        var accepted: usize = 0;
+        var round: usize = 0;
+        while (true) : (round += 1) {
+            var shortest: usize = TEXT;
+            for (text[0..n_req]) |*t| shortest = @min(shortest, t.items.len);
+            if (shortest == TEXT) break;
+            const slots = [_]u32{ 0, 1, 2, 3 };
+            var rows: [4]u32 = undefined;
+            var step_tokens: [16]u32 = undefined;
+            var total: usize = 0;
+            for (0..n_req) |i| {
+                const root = text[i].items[text[i].items.len - 1];
+                step_tokens[total] = root;
+                rows[i] = 1;
+                const most: u32 = @min(16 / n_req - 1, m.exec.maxDraftAt(m.exec.slotStateConstPtr(slots[i]).?.kv_pos));
+                // Now and then a request has no draft. Its rings must not miss that token.
+                if (most > 0 and (round + i) % 5 != 4) {
+                    const tree = try m.exec.draftSpeculativeTree(slots[i], root, 7, &.{}, &m.tel);
+                    // The first branch, as a line.
+                    var node: i16 = 0;
+                    for (1..tree.len) |c| {
+                        if (rows[i] > most) break;
+                        if (tree.parents[c] != node) continue;
+                        step_tokens[total + rows[i]] = tree.tokens[c];
+                        rows[i] += 1;
+                        node = @intCast(c);
+                    }
+                    if (rows[i] > 1) try m.exec.lendVerifyCapture(slots[i]);
+                }
+                total += rows[i];
+            }
+            try m.exec.submitGroupGreedy(slots[0..n_req], step_tokens[0..total], rows[0..n_req], &m.hash, &m.tel);
+            const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            var first: usize = 0;
+            for (0..n_req) |i| {
+                const own = step_tokens[first..][0..rows[i]];
+                const best = out.out_tokens[first..][0..rows[i]];
+                var k: usize = 0;
+                while (k + 1 < own.len and own[k + 1] == best[k]) k += 1;
+                if (own.len > 1) {
+                    try m.exec.commitSpeculativeRound(slots[i], @intCast(k), own[0 .. k + 1], &m.hash, &m.tel);
+                    m.exec.returnVerifyCapture(slots[i]);
+                }
+                accepted += k;
+                try text[i].appendSlice(alloc, own[1 .. k + 1]);
+                try text[i].append(alloc, best[k]);
+                first += rows[i];
+            }
+        }
+        std.debug.print("[group drafts] {d} requests in one step: {d} rounds, {d} drafts accepted\n", .{ n_req, round, accepted });
+        try testing.expect(accepted > 10);
+        for (0..n_req) |i| {
+            if (std.mem.indexOfDiff(u32, &plain[i], text[i].items[0..TEXT])) |at| {
+                wrong += 1;
+                std.debug.print("[group drafts] {d} requests, request {d}: the text differs from token {d} on\n", .{ n_req, i, at });
+            }
+            m.exec.resetSlotStateForce(@intCast(i));
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "group drafts: a request with a bad state does not change the others in the step" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const slots = [_]u32{ 0, 4, 2, 7 };
+    const rows = [_]u32{ 4, 4, 1, 4 };
+    var tokens: [13]u32 = undefined;
+    makePrompt(&tokens, 0xBAD);
+    var good: metal_executor.MetalExecutor.BatchedDecodeOutcome = undefined;
+    var want: [4][]const []const u8 = undefined;
+    // The bad one has drafts, then the bad one has none.
+    for ([_]?usize{ null, 1, 2 }) |bad| {
+        for (slots, rows, 0..) |slot, n, i| {
+            m.exec.resetSlotStateForce(slot);
+            const prompt = try a.alloc(u32, 200 + 700 * i);
+            makePrompt(prompt, 0xBAD0 + i);
+            try m.read(slot, prompt, prompt.len);
+            if (n > 1) try m.exec.lendVerifyCapture(slot);
+            if (bad == i) for (m.exec.slotStatePtr(slot).?.gdn_states) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+            if (bad == i) for (m.exec.slotStatePtr(slot).?.gdn_states_alt.?) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+        }
+        try m.exec.submitGroupGreedy(&slots, &tokens, &rows, &m.hash, &m.tel);
+        const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        if (bad == null) good = out;
+        var first: usize = 0;
+        for (slots, rows, 0..) |slot, n, i| {
+            try testing.expectEqual(bad != i, out.row_finite[i]);
+            if (bad != i) {
+                try testing.expectEqualSlices(u32, good.out_tokens[first..][0..n], out.out_tokens[first..][0..n]);
+                if (n > 1) try m.exec.commitSpeculativeRound(slot, 2, tokens[first..][0..3], &m.hash, &m.tel);
+                const state = try liveState(a, &m, slot);
+                if (bad == null) want[i] = state else try testing.expectEqual(@as(usize, 0), try countWrong("bad request", bad.?, i, want[i], state));
+            } else {
+                // Nothing of the bad request counts, so it cannot commit.
+                try testing.expectEqual(@as(u32, @intCast(200 + 700 * i)), m.exec.slotStateConstPtr(slot).?.kv_pos);
+                if (n > 1) try testing.expectError(error.InvalidAcceptedCount, m.exec.commitSpeculativeRound(slot, 0, tokens[first..][0..1], &m.hash, &m.tel));
+                m.exec.resetSlotStateForce(slot);
+            }
+            first += n;
+        }
+        // After the commits and the reset, no capture is out.
+        for (m.exec.group_captures.?.lent_to) |lent| try testing.expect(lent == null);
+    }
+}
+
+test "group drafts: a request can end while its step runs, and the others keep their result" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const slots = [_]u32{ 0, 3, 5 };
+    const rows = [_]u32{ 3, 4, 1 };
+    var tokens: [8]u32 = undefined;
+    makePrompt(&tokens, 0xE4D);
+    var want_tokens: [8]u32 = undefined;
+    var want: [3][]const []const u8 = undefined;
+    // Nobody ends, then each of them, the first in place 0.
+    for ([_]?usize{ null, 0, 1, 2 }) |ends| {
+        for (slots, rows, 0..) |slot, n, i| {
+            m.exec.resetSlotStateForce(slot);
+            const prompt = try a.alloc(u32, 90 + 400 * i);
+            makePrompt(prompt, 0xE4D0 + i);
+            try m.read(slot, prompt, prompt.len);
+            if (n > 1) try m.exec.lendVerifyCapture(slot);
+        }
+        try m.exec.submitGroupGreedy(&slots, &tokens, &rows, &m.hash, &m.tel);
+        if (ends) |i| {
+            m.exec.resetSlotStateForce(slots[i]);
+            // Its place and a capture can go to a new request at once.
+            try m.exec.lendVerifyCapture(slots[i]);
+            m.exec.returnVerifyCapture(slots[i]);
+        }
+        const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        var first: usize = 0;
+        for (slots, rows, 0..) |slot, n, i| {
+            defer first += n;
+            try testing.expectEqual(ends == i, out.gone[i]);
+            try testing.expectEqual(ends != i, out.row_finite[i]);
+            if (ends == i) {
+                try testing.expectEqual(@as(u32, 0), m.exec.slotStateConstPtr(slot).?.kv_pos);
+                continue;
+            }
+            if (n > 1) try m.exec.commitSpeculativeRound(slot, 1, tokens[first..][0..2], &m.hash, &m.tel);
+            const state = try liveState(a, &m, slot);
+            if (ends == null) {
+                @memcpy(want_tokens[first..][0..n], out.out_tokens[first..][0..n]);
+                want[i] = state;
+                continue;
+            }
+            try testing.expectEqualSlices(u32, want_tokens[first..][0..n], out.out_tokens[first..][0..n]);
+            try testing.expectEqual(@as(usize, 0), try countWrong("ended request", ends.?, i, want[i], state));
+        }
+        for (m.exec.group_captures.?.lent_to) |lent| try testing.expect(lent == null);
+    }
+}
+
+test "group drafts: only the end of a request changes it while its step runs" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    // Place 0 decodes in the first step and drafts in the second.
+    const slots = [_]u32{ 0, 1 };
+    const tokens = [_]u32{ 21, 22, 23, 24, 25, 26 };
+    for ([_][2]u32{ .{ 1, 3 }, .{ 3, 3 } }) |rows| {
+        const all = tokens[0 .. rows[0] + rows[1]];
+        var want_tokens: [6]u32 = undefined;
+        var want: [2][]const []const u8 = undefined;
+        for ([_]bool{ false, true }) |disturb| {
+            for (slots, rows, 0..) |slot, n, i| {
+                m.exec.resetSlotStateForce(slot);
+                const prompt = try a.alloc(u32, 60 + 50 * i);
+                makePrompt(prompt, 0x0E4 + i);
+                try m.read(slot, prompt, prompt.len);
+                if (n > 1) try m.exec.lendVerifyCapture(slot);
+            }
+            try m.exec.submitGroupGreedy(&slots, all, &rows, &m.hash, &m.tel);
+            if (disturb) {
+                const owner = m.exec.df2_owner_slot;
+                try testing.expectError(error.GroupStepRunning, m.exec.setDrafterOwner(null));
+                try testing.expectError(error.GroupStepRunning, m.exec.setDrafterOwner(0));
+                try testing.expectEqual(owner, m.exec.df2_owner_slot);
+                for (slots) |slot| {
+                    try testing.expectError(error.GroupStepRunning, m.exec.commitSpeculativeRound(slot, 0, all[0..1], &m.hash, &m.tel));
+                    try testing.expectError(error.GroupStepRunning, m.exec.draftSpeculativeTree(slot, 5, 3, &.{}, &m.tel));
+                    // The step keeps the capture.
+                    m.exec.returnVerifyCapture(slot);
+                    try testing.expect(m.exec.slotStateConstPtr(slot).?.verify_capture != null);
+                }
+            }
+            const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            if (disturb) {
+                try testing.expectEqualSlices(u32, want_tokens[0..all.len], out.out_tokens[0..all.len]);
+            } else {
+                @memcpy(want_tokens[0..all.len], out.out_tokens[0..all.len]);
+            }
+            var first: usize = 0;
+            for (slots, rows, 0..) |slot, n, i| {
+                try testing.expect(out.row_finite[i] and !out.gone[i]);
+                if (n > 1) try m.exec.commitSpeculativeRound(slot, 1, all[first..][0..2], &m.hash, &m.tel);
+                const state = try liveState(a, &m, slot);
+                if (!disturb) want[i] = state else try testing.expectEqual(@as(usize, 0), try countWrong("disturbed step", 0, i, want[i], state));
+                first += n;
+            }
+        }
+    }
+    // After the step the owner can change.
+    try m.exec.setDrafterOwner(null);
+    try testing.expectEqual(@as(?u32, null), m.exec.df2_owner_slot);
+}
+
+test "group drafts: the next step waits for the commits, and without drafts it is the plain step" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    var prompt: [40]u32 = undefined;
+    makePrompt(&prompt, 0x4E7);
+    for ([_]u32{ 0, 1, 2 }) |slot| try m.read(slot, &prompt, prompt.len);
+    const tokens = [_]u32{ 5, 6, 7, 8, 9 };
+    for ([_]u32{ 0, 1 }) |slot| try m.exec.lendVerifyCapture(slot);
+    try m.exec.submitGroupGreedy(&.{ 0, 1 }, tokens[0..4], &.{ 2, 2 }, &m.hash, &m.tel);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+
+    const next = struct {
+        fn of(model: *Model) !void {
+            try model.exec.submitGroupGreedy(&.{ 1, 2 }, &.{ 9, 9 }, &.{ 1, 1 }, &model.hash, &model.tel);
+        }
+    }.of;
+    try testing.expectError(error.GroupStepNotCommitted, next(&m));
+    try m.exec.commitSpeculativeRound(1, 1, tokens[2..4], &m.hash, &m.tel);
+    // Place 0 is not in the next step, but its rows would be lost too.
+    try testing.expectError(error.GroupStepNotCommitted, next(&m));
+    try m.exec.commitSpeculativeRound(0, 0, tokens[0..1], &m.hash, &m.tel);
+
+    // The drafter is still on: the row of each request goes into its rings.
+    try next(&m);
+    try testing.expect(m.exec.pending_batched.?.has_taps);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    const before = m.exec.dflash2Slot(1).?.absLen();
+    try testing.expectEqual(m.exec.slotStateConstPtr(1).?.kv_pos, before);
+
+    // Off for all of them, as above the limit: no taps, and the rings stay.
+    for ([_]u32{ 0, 1, 2 }) |slot| m.exec.setSlotDFlash2TapEnabled(slot, false);
+    try next(&m);
+    try testing.expect(!m.exec.pending_batched.?.has_taps);
+    for (m.exec.pending_batched.?.ring_plans) |plan| try testing.expect(plan == null);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    try testing.expectEqual(before, m.exec.dflash2Slot(1).?.absLen());
+
+    // On again: the token of the last step is missing in the rings, so they are not filled any more.
+    for ([_]u32{ 0, 1, 2 }) |slot| m.exec.setSlotDFlash2TapEnabled(slot, true);
+    for (0..3) |_| {
+        for ([_]u32{ 1, 2 }) |slot| try testing.expect(!m.exec.mayDraft(slot));
+        try next(&m);
+        for (m.exec.pending_batched.?.ring_plans) |plan| try testing.expect(plan == null);
+        _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    }
+    try testing.expectEqual(before, m.exec.dflash2Slot(1).?.absLen());
+    // Place 0 was in none of these steps, and a new request in place 1 starts with full rings.
+    try testing.expect(m.exec.mayDraft(0));
+    m.exec.resetSlotStateForce(1);
+    try m.read(1, &prompt, prompt.len);
+    try testing.expect(m.exec.mayDraft(1));
+}
+
+test "group drafts: the limit gives the rows, the captures and their place in the memory plan" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Policy = qwen4.step_kernels.BatchGroupPolicy;
+    // With drafts for groups, then as the engine opens: without.
+    for ([_]?[*:0]const u8{ "2", null }) |option| {
+        var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        defer for (&dirs) |*d| d.cleanup();
+        var m = try Model.openWith(a, &dirs, option) orelse return error.SkipZigTest;
+        defer m.exec.deinit();
+        const spec = m.exec.state_spec.?;
+        const fixed = m.exec.memory_contract.first_extra_block_fixed_bytes;
+        var prompt: [30]u32 = undefined;
+        makePrompt(&prompt, 0x117);
+        for ([_]u32{ 1, 2, 3 }) |slot| try m.read(slot, &prompt, prompt.len);
+        var tokens: [16]u32 = undefined;
+        makePrompt(&tokens, 0x118);
+
+        if (option == null) {
+            try testing.expectEqual(@as(u32, 0), spec.draft_requests);
+            try testing.expectEqual(@as(u64, 0), fixed);
+            try testing.expect(!m.exec.mayDraft(1));
+            try testing.expectError(error.VerifyUnsupported, m.exec.lendVerifyCapture(1));
+            try testing.expectError(error.VerifyUnsupported, m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0..3], &.{ 2, 1 }, &m.hash, &m.tel));
+            try testing.expect(m.exec.group_captures == null);
+            continue;
+        }
+        const n = Policy.GROUP_DRAFT_MAX_REQUESTS;
+        try testing.expectEqual(n, spec.draft_requests);
+        try testing.expect(m.exec.mayDraft(1));
+        for (1..n + 1) |slot| try m.exec.lendVerifyCapture(@intCast(slot));
+        try testing.expectError(error.NoActiveVerifyCapture, m.exec.lendVerifyCapture(n + 1));
+        try testing.expectEqual(fixed, m.exec.group_captures.?.arena.capacity());
+
+        // 10 places, so a step has at most 10 rows.
+        const most = Policy.stepRows(PLACES, n);
+        try testing.expectEqual(@as(u32, PLACES), most);
+        try testing.expectError(error.InvalidShape, m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0 .. most + 1], &.{ 8, most - 7 }, &m.hash, &m.tel));
+        try m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0..most], &.{ 8, most - 8 }, &m.hash, &m.tel);
+        const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expect(out.row_finite[0] and out.row_finite[1]);
+    }
+}
+
+test "group drafts: a step that is not possible is refused before the GPU" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(arena.allocator(), &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    var prompt: [2050]u32 = undefined;
+    makePrompt(&prompt, 0x4EF);
+    try m.read(1, &prompt, prompt.len);
+    try m.read(2, prompt[0..50], 50);
+    var tokens: [18]u32 = undefined;
+    makePrompt(&tokens, 0x4F0);
+    const submit = struct {
+        fn of(model: *Model, slots: []const u32, all: []const u32, rows: []const u32) !void {
+            return model.exec.submitGroupGreedy(slots, all, rows, &model.hash, &model.tel);
+        }
+    }.of;
+    // The last rows of a prompt wait for the rings. A step that puts them in has started to change things.
+    const Rings = struct {
+        fn of(model: *Model) [2][3]u64 {
+            var out: [2][3]u64 = undefined;
+            for ([_]u32{ 1, 2 }, &out) |slot, *o| {
+                const ds = model.exec.dflash2Slot(slot).?;
+                o.* = .{ ds.ctx_len, @intCast(ds.base_pos), ds.pending_append_rows };
+            }
+            return out;
+        }
+    };
+    const rings = Rings.of(&m);
+    try testing.expect(rings[1][2] > 0);
+    // More than 16 rows, more than 8 for one request, none for one, and too few tokens.
+    try testing.expectError(error.InvalidShape, submit(&m, &.{ 1, 2, 3 }, &tokens, &.{ 8, 8, 2 }));
+    try testing.expectError(error.InvalidShape, submit(&m, &.{ 1, 2 }, tokens[0..10], &.{ 9, 1 }));
+    try testing.expectError(error.InvalidShape, submit(&m, &.{ 1, 2 }, tokens[0..1], &.{ 1, 0 }));
+    try testing.expectError(error.InvalidShape, submit(&m, &.{ 1, 2 }, tokens[0..4], &.{ 4, 1 }));
+    // The same place twice.
+    try testing.expectError(error.InvalidShape, submit(&m, &.{ 2, 2 }, tokens[0..2], &.{ 1, 1 }));
+    // Without a verify capture.
+    try testing.expectError(error.NoActiveVerifyCapture, submit(&m, &.{ 2, 1 }, tokens[0..5], &.{ 4, 1 }));
+    try testing.expect(m.exec.group_captures == null);
+    // Over the change to sparse attention.
+    try m.exec.lendVerifyCapture(1);
+    try testing.expectError(error.VerifyUnsupported, submit(&m, &.{ 1, 2 }, tokens[0..5], &.{ 4, 1 }));
+
+    try testing.expectEqual(@as(u32, 2050), m.exec.slotStateConstPtr(1).?.kv_pos);
+    try testing.expectEqual(@as(u32, 50), m.exec.slotStateConstPtr(2).?.kv_pos);
+    try testing.expect(!m.exec.hasPendingBatchedDecode());
+    try testing.expectEqual(rings, Rings.of(&m));
+    try testing.expect(m.exec.slotStateConstPtr(2).?.verify_capture == null);
+}
+
+test "group drafts: a verify capture is lent to one request at a time and comes back" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(arena.allocator(), &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    // Place 0 has its own, so it needs no memory.
+    try m.exec.lendVerifyCapture(0);
+    try testing.expect(m.exec.group_captures == null);
+
+    const before = m.exec.liveMemoryStats(false).active;
+    const count = metal_executor.GroupCaptures.MOST;
+    try testing.expectEqual(@as(usize, PLACES - 2), count);
+    for (1..count + 1) |slot| try m.exec.lendVerifyCapture(@intCast(slot));
+    for (1..count + 1) |i| {
+        const x = m.exec.slotStateConstPtr(@intCast(i)).?.verify_capture.?.gdn_pk[0].hostPtr().?;
+        for (1..i) |j| try testing.expect(x != m.exec.slotStateConstPtr(@intCast(j)).?.verify_capture.?.gdn_pk[0].hostPtr().?);
+    }
+    try testing.expectError(error.NoActiveVerifyCapture, m.exec.lendVerifyCapture(PLACES - 1));
+    // Again for a request that has one: nothing changes.
+    try m.exec.lendVerifyCapture(1);
+
+    m.exec.returnVerifyCapture(3);
+    try testing.expect(m.exec.slotStateConstPtr(3).?.verify_capture == null);
+    try m.exec.lendVerifyCapture(PLACES - 1);
+    // A request that ends gives it back.
+    m.exec.resetSlotStateForce(PLACES - 1);
+    try testing.expect(m.exec.slotStateConstPtr(PLACES - 1).?.verify_capture == null);
+    try m.exec.lendVerifyCapture(3);
+
+    const plan = try metal_executor.GroupCaptures.planBytes(alloc, m.exec.state_spec.?);
+    try testing.expect(m.exec.group_captures.?.arena.capacity() >= plan);
+    try testing.expectEqual(before + m.exec.group_captures.?.arena.capacity(), m.exec.liveMemoryStats(false).active);
+
+    // The blocks go, the captures stay.
+    _ = m.exec.trimEmptyExtraBlocks();
+    try testing.expect(m.exec.slotStateConstPtr(1) == null);
+    try m.exec.materializeExtraBlocksSync();
+    // To other places than before: the loans of the old blocks do not count for the new ones.
+    for (2..count + 2) |slot| try m.exec.lendVerifyCapture(@intCast(slot));
+    try testing.expect(m.exec.slotStateConstPtr(1).?.verify_capture == null);
+}
