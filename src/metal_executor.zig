@@ -1296,6 +1296,136 @@ pub fn perSlotStateParams(spec: SlotStateSpec, slot_idx: usize) PerSlotStatePara
     };
 }
 
+/// The buffers that a check step of one request writes and its commit reads. Place 0 has its own; the requests in the
+/// other places borrow one of `GroupCaptures`.
+pub fn buildVerifyCaptureWithSink(allocator: Allocator, sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError!spec_decode.VerifyCaptureState {
+    const vmax: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
+    const kh: i32 = @intCast(@max(spec.hc_count, 1) * spec.hidden_size);
+
+    const is_oq4e_slot = spec.active_route == .oq4e;
+    const gdn_pk: []qs.Tensor = if (!is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
+    errdefer if (gdn_pk.len > 0) allocator.free(gdn_pk);
+    const gdn_pv: []qs.Tensor = if (!is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
+    errdefer if (gdn_pv.len > 0) allocator.free(gdn_pv);
+    const gdn_pg: []qs.Tensor = if (!is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
+    errdefer if (gdn_pg.len > 0) allocator.free(gdn_pg);
+    const gdn_ci: []qs.Tensor = if (!is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
+    errdefer if (gdn_ci.len > 0) allocator.free(gdn_ci);
+    if (!is_oq4e_slot) {
+        for (0..spec.gdn_layers) |gi| {
+            gdn_pk[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hk), @intCast(spec.gdn_dk) }, .float32);
+            gdn_pv[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk) }, .float32);
+            gdn_pg[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv), 2 }, .float32);
+            gdn_ci[gi] = try sink.allocTensor(&.{ spec.conv_hist + vmax, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
+        }
+    }
+
+    const oq4e_qkv: []qs.Tensor = if (is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
+    errdefer if (oq4e_qkv.len > 0) allocator.free(oq4e_qkv);
+    const oq4e_z: []qs.Tensor = if (is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
+    errdefer if (oq4e_z.len > 0) allocator.free(oq4e_z);
+    const oq4e_b: []qs.Tensor = if (is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
+    errdefer if (oq4e_b.len > 0) allocator.free(oq4e_b);
+    const oq4e_a: []qs.Tensor = if (is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
+    errdefer if (oq4e_a.len > 0) allocator.free(oq4e_a);
+    if (is_oq4e_slot) {
+        for (0..spec.gdn_layers) |gi| {
+            oq4e_qkv[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
+            oq4e_z[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv * spec.gdn_dk) }, .bfloat16);
+            oq4e_b[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv) }, .bfloat16);
+            oq4e_a[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv) }, .bfloat16);
+        }
+    }
+
+    const cand_k = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+    errdefer allocator.free(cand_k);
+    const cand_v = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+    errdefer allocator.free(cand_v);
+    const cand_kr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+    errdefer allocator.free(cand_kr);
+    for (0..spec.full_attn_layers) |fi| {
+        cand_k[fi] = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), vmax, @intCast(spec.head_dim) }, .bfloat16);
+        cand_v[fi] = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), vmax, @intCast(spec.head_dim) }, .bfloat16);
+        cand_kr[fi] = try sink.allocTensor(&.{ vmax, @intCast(spec.qsa_hd) }, .bfloat16);
+    }
+
+    const ple_cat_opt: ?qs.Tensor = if (spec.has_ple_layer)
+        try sink.allocTensor(&.{ 1, @as(i32, @intCast(spec.ple_state_len)) + vmax, @intCast(spec.ple_c_tot) }, .bfloat16)
+    else
+        null;
+    const vh_stream = try sink.allocTensor(&.{ vmax, kh }, .bfloat16);
+
+    var vc_val: spec_decode.VerifyCaptureState = .{
+        .max_verify = spec_decode.MAX_VERIFY_TOKENS,
+        .gdn_pk = gdn_pk,
+        .gdn_pv = gdn_pv,
+        .gdn_pg = gdn_pg,
+        .gdn_conv_in = gdn_ci,
+        .oq4e_gdn_qkv = oq4e_qkv,
+        .oq4e_gdn_z = oq4e_z,
+        .oq4e_gdn_b = oq4e_b,
+        .oq4e_gdn_a = oq4e_a,
+        .attn_cand_k = cand_k,
+        .attn_cand_v = cand_v,
+        .attn_cand_kraw = cand_kr,
+        .ple_conv_cat = ple_cat_opt,
+        .verify_h_stream = vh_stream,
+        .has_verify_h_stream = true,
+    };
+    if (spec.has_dflash2 and spec.df2_num_taps > 0) {
+        const n_taps = @min(@as(usize, spec.df2_num_taps), spec_decode.MAX_DFLASH2_TAPS);
+        for (0..n_taps) |ti| {
+            vc_val.dflash2_taps[ti] = try sink.allocTensor(&.{ vmax, @intCast(spec.hidden_size) }, .bfloat16);
+        }
+        vc_val.dflash2_num_taps = n_taps;
+    }
+    return vc_val;
+}
+
+/// The verify captures for the requests outside place 0. A request borrows one from its check step to its commit.
+/// They belong to the engine and not to a pool block, so `trimEmptyExtraBlocks` cannot free them.
+pub const GroupCaptures = struct {
+    /// A check step has at most 16 rows, and a request with a draft at least 2.
+    pub const COUNT: usize = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS / 2;
+
+    arena: qs.Arena,
+    captures: [COUNT]spec_decode.VerifyCaptureState,
+    lent_to: [COUNT]?u32 = @splat(null),
+
+    fn build(allocator: Allocator, sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError![COUNT]spec_decode.VerifyCaptureState {
+        var captures: [COUNT]spec_decode.VerifyCaptureState = undefined;
+        var built: usize = 0;
+        errdefer for (captures[0..built]) |*vc| vc.deinitSlices(allocator);
+        for (&captures) |*vc| {
+            vc.* = try buildVerifyCaptureWithSink(allocator, sink, spec);
+            built += 1;
+        }
+        return captures;
+    }
+
+    /// The size of the arena before the rounding to pages.
+    pub fn planBytes(allocator: Allocator, spec: SlotStateSpec) ExecutorError!u64 {
+        var sink: StateArenaSink = .{ .plan = 0 };
+        var captures = try build(allocator, &sink, spec);
+        for (&captures) |*vc| vc.deinitSlices(allocator);
+        return sink.plan;
+    }
+
+    fn init(allocator: Allocator, ctx: *qs.Context, spec: SlotStateSpec) ExecutorError!GroupCaptures {
+        var arena = try memory_plan.createArena(ctx, .slot_state, try planBytes(allocator, spec), null);
+        errdefer arena.deinit();
+        var sink: StateArenaSink = .{ .load = &arena };
+        const captures = try build(allocator, &sink, spec);
+        _ = arena.buf.wire();
+        return .{ .arena = arena, .captures = captures };
+    }
+
+    fn deinit(self: *GroupCaptures, allocator: Allocator) void {
+        for (&self.captures) |*vc| vc.deinitSlices(allocator);
+        self.arena.deinit();
+    }
+};
+
 pub fn buildOneSlotStateWithSink(
     allocator: Allocator,
     sink: *StateArenaSink,
@@ -1394,88 +1524,9 @@ pub fn buildOneSlotStateWithSink(
     var mtp_st_opt: ?spec_decode.MtpSlotState = null;
     errdefer if (verify_cap_opt) |*vc| vc.deinitSlices(allocator);
     if (include_shared_drafter and (spec.has_mtp or spec.has_dflash2)) {
-        const vmax: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
         const dmax: i32 = @intCast(spec_decode.MAX_DRAFT_TOKENS);
         const kh: i32 = @intCast(@max(spec.hc_count, 1) * spec.hidden_size);
-
-        const is_oq4e_slot = spec.active_route == .oq4e;
-        const gdn_pk: []qs.Tensor = if (!is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
-        errdefer if (gdn_pk.len > 0) allocator.free(gdn_pk);
-        const gdn_pv: []qs.Tensor = if (!is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
-        errdefer if (gdn_pv.len > 0) allocator.free(gdn_pv);
-        const gdn_pg: []qs.Tensor = if (!is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
-        errdefer if (gdn_pg.len > 0) allocator.free(gdn_pg);
-        const gdn_ci: []qs.Tensor = if (!is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
-        errdefer if (gdn_ci.len > 0) allocator.free(gdn_ci);
-        if (!is_oq4e_slot) {
-            for (0..spec.gdn_layers) |gi| {
-                gdn_pk[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hk), @intCast(spec.gdn_dk) }, .float32);
-                gdn_pv[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk) }, .float32);
-                gdn_pg[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv), 2 }, .float32);
-                gdn_ci[gi] = try sink.allocTensor(&.{ spec.conv_hist + vmax, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
-            }
-        }
-
-        const oq4e_qkv: []qs.Tensor = if (is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
-        errdefer if (oq4e_qkv.len > 0) allocator.free(oq4e_qkv);
-        const oq4e_z: []qs.Tensor = if (is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
-        errdefer if (oq4e_z.len > 0) allocator.free(oq4e_z);
-        const oq4e_b: []qs.Tensor = if (is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
-        errdefer if (oq4e_b.len > 0) allocator.free(oq4e_b);
-        const oq4e_a: []qs.Tensor = if (is_oq4e_slot) try allocator.alloc(qs.Tensor, spec.gdn_layers) else &.{};
-        errdefer if (oq4e_a.len > 0) allocator.free(oq4e_a);
-        if (is_oq4e_slot) {
-            for (0..spec.gdn_layers) |gi| {
-                oq4e_qkv[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
-                oq4e_z[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv * spec.gdn_dk) }, .bfloat16);
-                oq4e_b[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv) }, .bfloat16);
-                oq4e_a[gi] = try sink.allocTensor(&.{ vmax, @intCast(spec.gdn_hv) }, .bfloat16);
-            }
-        }
-
-        const cand_k = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-        errdefer allocator.free(cand_k);
-        const cand_v = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-        errdefer allocator.free(cand_v);
-        const cand_kr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-        errdefer allocator.free(cand_kr);
-        for (0..spec.full_attn_layers) |fi| {
-            cand_k[fi] = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), vmax, @intCast(spec.head_dim) }, .bfloat16);
-            cand_v[fi] = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), vmax, @intCast(spec.head_dim) }, .bfloat16);
-            cand_kr[fi] = try sink.allocTensor(&.{ vmax, @intCast(spec.qsa_hd) }, .bfloat16);
-        }
-
-        const ple_cat_opt: ?qs.Tensor = if (spec.has_ple_layer)
-            try sink.allocTensor(&.{ 1, @as(i32, @intCast(spec.ple_state_len)) + vmax, @intCast(spec.ple_c_tot) }, .bfloat16)
-        else
-            null;
-        const vh_stream = try sink.allocTensor(&.{ vmax, kh }, .bfloat16);
-
-        var vc_val: spec_decode.VerifyCaptureState = .{
-            .max_verify = spec_decode.MAX_VERIFY_TOKENS,
-            .gdn_pk = gdn_pk,
-            .gdn_pv = gdn_pv,
-            .gdn_pg = gdn_pg,
-            .gdn_conv_in = gdn_ci,
-            .oq4e_gdn_qkv = oq4e_qkv,
-            .oq4e_gdn_z = oq4e_z,
-            .oq4e_gdn_b = oq4e_b,
-            .oq4e_gdn_a = oq4e_a,
-            .attn_cand_k = cand_k,
-            .attn_cand_v = cand_v,
-            .attn_cand_kraw = cand_kr,
-            .ple_conv_cat = ple_cat_opt,
-            .verify_h_stream = vh_stream,
-            .has_verify_h_stream = true,
-        };
-        if (spec.has_dflash2 and spec.df2_num_taps > 0) {
-            const n_taps = @min(@as(usize, spec.df2_num_taps), spec_decode.MAX_DFLASH2_TAPS);
-            for (0..n_taps) |ti| {
-                vc_val.dflash2_taps[ti] = try sink.allocTensor(&.{ vmax, @intCast(spec.hidden_size) }, .bfloat16);
-            }
-            vc_val.dflash2_num_taps = n_taps;
-        }
-        verify_cap_opt = vc_val;
+        verify_cap_opt = try buildVerifyCaptureWithSink(allocator, sink, spec);
 
         if (spec.has_mtp) {
             const mk = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
@@ -2244,6 +2295,11 @@ pub const MetalExecutor = struct {
     /// Slot that currently owns the shared 1x drafter (`dflash2_slots[0]`, `verify_capture`, `mtp`).
     /// `null` defaults to slot 0 when `dflash2_slots.len == 1`.
     df2_owner_slot: ?u32 = null,
+    /// The slot whose prompt rows are in the prompt taps. There is one set of taps for all places.
+    df2_taps_slot: u32 = 0,
+    /// Null until a request outside place 0 needs one (`lendVerifyCapture`). Not in the plan of the open, as the extra
+    /// blocks: `liveMemoryStats` adds both.
+    group_captures: ?*GroupCaptures = null,
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
     /// Per-executor env snapshots populated ONCE in `MetalExecutor.init()` (null on struct-literal
@@ -4055,22 +4111,64 @@ pub const MetalExecutor = struct {
         }
     };
 
-    fn dflash2Slot(self: *MetalExecutor, slot: u32) ?*drafter_dflash2.DFlash2SlotState {
+    /// The rings of `slot`: those of the drafter's owner (`setDrafterOwner`), or the ones in its own place.
+    pub fn dflash2Slot(self: *MetalExecutor, slot: u32) ?*drafter_dflash2.DFlash2SlotState {
         if (self.dflash2_slots.len == 0) return null;
-        if (self.dflash2_slots.len == 1) {
-            const owner = self.df2_owner_slot orelse 0;
-            return if (slot == owner) &self.dflash2_slots[0] else null;
-        }
-        return if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null;
+        if (self.dflash2_slots.len > 1) return if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null;
+        if (slot == self.df2_owner_slot orelse 0) return &self.dflash2_slots[0];
+        const reg = &(self.pool_registry orelse return null);
+        const c = reg.coordForHandle(slot) orelse return null;
+        if (c.block_idx == 0 or c.block_idx > self.extra_blocks.len) return null;
+        const blk = &(self.extra_blocks[c.block_idx - 1] orelse return null);
+        return if (c.place_idx < blk.df2_slots.len) &blk.df2_slots[c.place_idx] else null;
     }
 
     fn dflash2SlotConst(self: *const MetalExecutor, slot: u32) ?*const drafter_dflash2.DFlash2SlotState {
-        if (self.dflash2_slots.len == 0) return null;
-        if (self.dflash2_slots.len == 1) {
-            const owner = self.df2_owner_slot orelse 0;
-            return if (slot == owner) &self.dflash2_slots[0] else null;
+        return @constCast(self).dflash2Slot(slot);
+    }
+
+    fn promptTaps(self: *const MetalExecutor) []const qs.Tensor {
+        return if (self.dflash2_slots.len > 0) self.dflash2_slots[0].prefill_taps else &.{};
+    }
+
+    /// Makes the prompt taps free for a step of `slot`: rows of another request that wait there go into its rings.
+    fn takePromptTaps(self: *MetalExecutor, slot: u32) ExecutorError!void {
+        if (self.df2_taps_slot == slot) return;
+        try self.flushPendingDFlash2AppendSync(self.df2_taps_slot);
+        self.df2_taps_slot = slot;
+    }
+
+    /// Gives `slot` a verify capture for its next check step, if its place has none. `returnVerifyCapture` takes it
+    /// back after the commit.
+    pub fn lendVerifyCapture(self: *MetalExecutor, slot: u32) ExecutorError!void {
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
+        if (sl.verify_capture != null) return;
+        if (self.group_captures == null) {
+            const spec = self.state_spec orelse return error.InvalidSlot;
+            const made = try self.allocator.create(GroupCaptures);
+            errdefer self.allocator.destroy(made);
+            made.* = try GroupCaptures.init(self.allocator, &self.ctx, spec);
+            self.group_captures = made;
         }
-        return if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null;
+        const gc = self.group_captures.?;
+        for (&gc.lent_to, &gc.captures) |*lent, *vc| {
+            // The block of a borrower can be gone.
+            if (lent.*) |other| if (other != slot and self.slotStatePtr(other) != null) continue;
+            vc.clearActive();
+            lent.* = slot;
+            sl.verify_capture = vc.*;
+            return;
+        }
+        return error.NoActiveVerifyCapture;
+    }
+
+    pub fn returnVerifyCapture(self: *MetalExecutor, slot: u32) void {
+        const gc = self.group_captures orelse return;
+        for (&gc.lent_to) |*lent| {
+            if (lent.* != slot) continue;
+            lent.* = null;
+            if (self.slotStatePtr(slot)) |sl| sl.verify_capture = null;
+        }
     }
 
     /// Resolves a logical `gpu_slot` (`0` = Block 0; `> 0` = place in an extra `PoolBlock`)
@@ -4104,6 +4202,11 @@ pub const MetalExecutor = struct {
             st.active += reg.live_extra_bytes;
             const peak_with_extra = self.memory.stats(kept_turn_held).active + reg.peak_extra_bytes + st.cache;
             if (peak_with_extra > st.peak) st.peak = peak_with_extra;
+        }
+        // Never freed before the model closes.
+        if (self.group_captures) |gc| {
+            st.active += gc.arena.capacity();
+            st.peak += gc.arena.capacity();
         }
         return st;
     }
@@ -4388,17 +4491,17 @@ pub const MetalExecutor = struct {
         var enc = try cb.beginComputeConcurrent();
         errdefer enc.end();
         const sc_start = sc_cur.save();
-        _ = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &enc, &sc_cur, kept.pos_arr, dw, &kept.ds_before, ds.prefill_taps, kept.n_rows);
+        _ = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &enc, &sc_cur, kept.pos_arr, dw, &kept.ds_before, self.promptTaps(), kept.n_rows);
         enc.memoryBarrierBuffers();
         try turn.encodeRings(self.ctx.dev, &self.ctx.pipelines, &enc, ds);
         if (rest_opt) |rest| {
             var taps: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
             const skip: usize = @as(usize, rows) * @as(usize, dw.config.hidden_size) * 2;
-            for (ds.prefill_taps, 0..) |t, ti| taps[ti] = try t.advanceBytes(skip);
+            for (self.promptTaps(), 0..) |t, ti| taps[ti] = try t.advanceBytes(skip);
             enc.memoryBarrierBuffers();
             // The plan has scratch for one append of a full window.
             sc_cur.rewind(sc_start);
-            _ = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &enc, &sc_cur, rest.pos_arr, dw, &rest.ds_before, taps[0..ds.prefill_taps.len], rest.n_rows);
+            _ = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &enc, &sc_cur, rest.pos_arr, dw, &rest.ds_before, taps[0..self.promptTaps().len], rest.n_rows);
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -4500,6 +4603,10 @@ pub const MetalExecutor = struct {
             }
         }
         self.scratch_arena.deinit();
+        if (self.group_captures) |gc| {
+            gc.deinit(self.allocator);
+            self.allocator.destroy(gc);
+        }
         for (self.extra_blocks) |*blk_opt| {
             if (blk_opt.*) |*blk| {
                 blk.deinit();
@@ -4541,6 +4648,7 @@ pub const MetalExecutor = struct {
                 if (reg.coordForHandle(slot)) |c| {
                     if (c.block_idx > 0) {
                         self.dropTurnPlan(slot);
+                        self.returnVerifyCapture(slot);
                         self.resetPoolPlace(c.block_idx, c.place_idx, force);
                         return;
                     }
@@ -4814,7 +4922,7 @@ pub const MetalExecutor = struct {
             prep.pos_arr,
             dw,
             &prep.ds_before,
-            ds.prefill_taps,
+            self.promptTaps(),
             prep.n_rows,
         );
         enc.end();
@@ -4922,20 +5030,22 @@ pub const MetalExecutor = struct {
         var tap_views: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
         if (do_df2_tap) {
             const dw = &self.dflash2.?;
+            try self.takePromptTaps(slot);
             const ds = self.dflash2Slot(slot).?;
+            const prompt_taps = self.promptTaps();
             if (!tap_policy.defer_append and ds.pending_append_rows > 0) {
                 try self.flushPendingDFlash2AppendSync(slot);
             }
             const win = dw.config.sliding_window;
-            const avail_rows: u32 = ds.tapRows() -| tap_policy.tap_row_offset;
+            const avail_rows: u32 = self.dflash2_slots[0].tapRows() -| tap_policy.tap_row_offset;
             const max_rows: u32 = @min(tap_policy.max_rows_override orelse win, avail_rows);
             if (max_rows > 0) {
                 const row_off_b: usize = @as(usize, tap_policy.tap_row_offset) * @as(usize, dw.config.hidden_size) * 2;
                 for (0..dw.config.num_target_layers) |ti| {
                     tap_views[ti] = if (row_off_b > 0)
-                        try ds.prefill_taps[ti].advanceBytes(row_off_b)
+                        try prompt_taps[ti].advanceBytes(row_off_b)
                     else
-                        ds.prefill_taps[ti];
+                        prompt_taps[ti];
                 }
                 sl.dflash2_tap = dw.config.toTapSpec(
                     self.dflash2_tap_mode,
@@ -5016,7 +5126,7 @@ pub const MetalExecutor = struct {
                 pos_arr,
                 dw,
                 ds,
-                ds.prefill_taps,
+                self.promptTaps(),
                 cap_n,
             );
             enc.end();
@@ -6746,7 +6856,7 @@ pub const MetalExecutor = struct {
                         pp.pos_arr,
                         &self.dflash2.?,
                         &pp.ds_before,
-                        self.dflash2Slot(slot).?.prefill_taps,
+                        self.promptTaps(),
                         pp.n_rows,
                     );
                     enc.memoryBarrierBuffers();
@@ -6873,7 +6983,7 @@ pub const MetalExecutor = struct {
     /// Strictly READ-ONLY on live slot state.
     /// Pre-GPU validation for `draftSpeculativeTree` (zero GPU or slot state mutation).
     pub fn validateDraftSpeculativeTree(self: *const MetalExecutor, slot: u32) ExecutorError!void {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (self.slotStateConstPtr(slot) == null) return error.InvalidSlot;
         if (!self.usesDFlash2SelectorTree() or self.dflash2 == null or self.dflash2SlotConst(slot) == null) {
             return error.UnsupportedDFlash2Geometry;
         }
@@ -6946,7 +7056,7 @@ pub const MetalExecutor = struct {
                 pp.pos_arr,
                 dw,
                 &pp.ds_before,
-                ds.prefill_taps,
+                self.promptTaps(),
                 pp.n_rows,
             );
             step.enc.memoryBarrierBuffers();
