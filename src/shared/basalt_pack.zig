@@ -254,6 +254,8 @@ pub const QWEN4_HIDDEN_SIZE: u64 = 2048;
 pub const QWEN4_HC_DIM: u64 = 8192;
 pub const QWEN4_HC_LR: u64 = 256;
 pub const QWEN4_PLE_HEAD_DIM: u64 = 128;
+/// Rows the drafter adds to the draft vocabulary for tokens of the context.
+pub const QWEN4_DRAFT_CTX_ROWS: usize = 512;
 
 const Pack = struct {
     arena: std.heap.ArenaAllocator,
@@ -675,6 +677,11 @@ const Pack = struct {
             if (mtp.experts.bytes < min_mtp_exp) {
                 return why.invalid("mtp/experts has {d} bytes, expected at least {d}", .{ mtp.experts.bytes, min_mtp_exp });
             }
+            if (mtp.draft_vocab) |dv| {
+                const max_ids = QWEN4_VOCAB_SIZE - QWEN4_DRAFT_CTX_ROWS;
+                if (dv.bytes == 0 or dv.bytes % 4 != 0 or dv.bytes / 4 > max_ids)
+                    return why.invalid("section 'mtp/draft_vocab' has {d} bytes, expected 1 to {d} ids of 4 bytes", .{ dv.bytes, max_ids });
+            }
             break :blk .{
                 .dense = mtp.dense,
                 .experts = mtp.experts,
@@ -747,10 +754,6 @@ const Pack = struct {
             .experts = experts,
             .draft_vocab = self.sections.get("mtp/draft_vocab"),
         };
-        if (mtp.draft_vocab) |dv| {
-            if (dv.bytes == 0 or dv.bytes % 4 != 0)
-                return why.invalid("section 'mtp/draft_vocab' has {d} bytes (not a non-empty multiple of 4)", .{dv.bytes});
-        }
         var lines = std.mem.tokenizeAny(u8, index, "\r\n\x00");
         while (lines.next()) |line| {
             if (line[0] == '#') continue;
@@ -1154,6 +1157,9 @@ test "basalt_pack: validateQwen4Pack accepts valid pack and refuses malformed pa
         tensor_missing_scales,
         tensor_wrong_section,
         tensor_missing,
+        draft_vocab_empty,
+        draft_vocab_partial_id,
+        draft_vocab_too_long,
     };
     const Case = struct { mut: Mutation, says: []const u8 };
     const cases = [_]Case{
@@ -1170,6 +1176,9 @@ test "basalt_pack: validateQwen4Pack accepts valid pack and refuses malformed pa
         .{ .mut = .tensor_missing_scales, .says = "missing scales" },
         .{ .mut = .tensor_wrong_section, .says = "outside its expected section" },
         .{ .mut = .tensor_missing, .says = "missing required tensor" },
+        .{ .mut = .draft_vocab_empty, .says = "mtp/draft_vocab" },
+        .{ .mut = .draft_vocab_partial_id, .says = "mtp/draft_vocab" },
+        .{ .mut = .draft_vocab_too_long, .says = "mtp/draft_vocab" },
     };
 
     for (cases) |tc| {
@@ -1201,6 +1210,9 @@ test "basalt_pack: validateQwen4Pack accepts valid pack and refuses malformed pa
             .tensor_missing_scales => p.int8.getPtr("blk.0.attn_qkv.weight").?.scales = null,
             .tensor_wrong_section => p.tensors.getPtr("blk.0.hc_attn_norm.weight").?.data.offset = 0,
             .tensor_missing => _ = p.tensors.remove("blk.1.ple_conv1d.weight"),
+            .draft_vocab_empty => p.mtp.?.draft_vocab.?.bytes = 0,
+            .draft_vocab_partial_id => p.mtp.?.draft_vocab.?.bytes += 2,
+            .draft_vocab_too_long => p.mtp.?.draft_vocab.?.bytes = (QWEN4_VOCAB_SIZE - QWEN4_DRAFT_CTX_ROWS + 1) * 4,
         }
         var why: Why = .{};
         try std.testing.expectError(error.InvalidPack, p.validateQwen4Pack(&why));

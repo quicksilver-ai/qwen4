@@ -567,6 +567,9 @@ const Handle = struct {
     fn beginCudaStep(self: *Handle, slots: []const u32, runs: []const []const i32, lease: *quickcache.LeaseToken) Verdict {
         const max_slots = if (self.cuda_gpu) |*c| c.max_slots else return Verdict.refuse(.unsupported, "cuda gpu executor not bound");
         if (slots.len == 0 or slots.len > max_slots or runs.len != slots.len) return Verdict.refuse(.failed, "invalid qwen4 cuda batch");
+        if (comptime has_cuda_runtime) {
+            if (self.cuda_gpu.?.exec.unusable) return Verdict.named(.failed, "ExecutorUnusable");
+        }
         var items: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]quickcache.BindItem = undefined;
         for (slots, runs, 0..) |slot, run, i| {
             const chk = self.checkSlotStep(slot, null, @intCast(run.len));
@@ -584,6 +587,18 @@ const Handle = struct {
         }
         lease.* = self.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
         return Verdict.ok;
+    }
+
+    /// `beginCudaStep` for a round that reads `rows[i]` rows past the end of `slots[i]` and appends nothing.
+    /// A slot without room for its rows is refused here, before the lease, so it stays usable.
+    fn beginCudaRead(self: *Handle, slots: []const u32, rows: []const u32, lease: *quickcache.LeaseToken) Verdict {
+        const no_tokens: [routes_mod.cuda.MAX_CONCURRENT_SLOTS][]const i32 = @splat(&.{});
+        if (slots.len > no_tokens.len or rows.len != slots.len) return Verdict.refuse(.failed, "invalid qwen4 cuda batch");
+        for (slots, rows) |slot, n| {
+            const chk = self.checkSlotStep(slot, null, n);
+            if (!chk.isOk()) return chk;
+        }
+        return self.beginCudaStep(slots, no_tokens[0..slots.len], lease);
     }
 
     /// Ends the lease of a CUDA step that failed. Its slots accept only a reset.
@@ -3605,7 +3620,7 @@ pub fn runCudaSpeculativeRound(
                 return Verdict.ok;
             }
             var lease: quickcache.LeaseToken = undefined;
-            const begun = h.beginCudaStep(&.{slot}, &.{&.{}}, &lease);
+            const begun = h.beginCudaRead(&.{slot}, &.{cap + 1}, &lease);
             if (!begun.isOk()) return begun;
             out_n_draft.* = draftAndVerifyCudaSlot0(c, &c.mtp.?, root_token, cap, sampler_opt, out_draft_tokens, out_verify_tokens) catch |err|
                 return h.failCudaStep(&.{slot}, lease, "speculative round", err);
@@ -3679,12 +3694,17 @@ pub fn runCudaBatchedSpeculativeRound(
     if (comptime has_cuda_runtime) {
         if (h.cuda_gpu) |*c| {
             const m = if (c.mtp) |*mtp| mtp else return Verdict.refuse(.unsupported, "cuda mtp drafter not bound");
-            const no_tokens: [routes_mod.cuda.MAX_CONCURRENT_SLOTS][]const i32 = @splat(&.{});
-            var lease: quickcache.LeaseToken = undefined;
-            const begun = h.beginCudaStep(slots, no_tokens[0..S], &lease);
-            if (!begun.isOk()) return begun;
             const row_budget_per_slot: usize = @max(c.exec.max_work_rows / S, 1);
             const draft_budget_per_slot: u32 = @intCast(@min(row_budget_per_slot -| 1, cuda_exec.MAX_VERIFY_T - 1));
+            var caps: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+            var rows: [routes_mod.cuda.MAX_CONCURRENT_SLOTS]u32 = undefined;
+            for (max_drafts, caps[0..S], rows[0..S]) |max_draft, *cap, *n| {
+                cap.* = @min(max_draft, draft_budget_per_slot, c.maxDraftTokens());
+                n.* = cap.* + 1;
+            }
+            var lease: quickcache.LeaseToken = undefined;
+            const begun = h.beginCudaRead(slots, rows[0..S], &lease);
+            if (!begun.isOk()) return begun;
 
             var total_r: usize = 0;
             var row_samplers: [cuda_exec.MAX_WORK_ROWS_BATCH]cuda_exec.SamplerParams = undefined;
@@ -3692,7 +3712,7 @@ pub fn runCudaBatchedSpeculativeRound(
 
             for (0..S) |sg| {
                 const sl = slots[sg];
-                const cap = @min(@min(max_drafts[sg], draft_budget_per_slot), c.maxDraftTokens());
+                const cap = caps[sg];
                 var draft_i32: [cuda_exec.MAX_VERIFY_T - 1]i32 = @splat(0);
                 var n_d: usize = 0;
                 if (cap > 0 and c.slots[sl].mtp_synced and m.slot_pend_t[sl] > 0) {

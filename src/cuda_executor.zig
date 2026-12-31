@@ -25,18 +25,18 @@ pub const MAX_CONCURRENT_SLOTS: usize = 16;
 pub const MAX_BATCH_B: usize = 16;
 pub const MAX_WORK_ROWS_BATCH: usize = cuda_plan.MAX_WORK_ROWS_BATCH;
 pub const QSA_SEG_MAX_ROWS: usize = 256;
-pub const N_LAYERS: usize = 40;
+pub const N_LAYERS: usize = basalt_pack.QWEN4_NUM_LAYERS;
 pub const N_GDN_LAYERS: usize = 30;
 pub const N_QSA_LAYERS: usize = 10;
-pub const N_EMBD: usize = 2048;
+pub const N_EMBD: usize = basalt_pack.QWEN4_HIDDEN_SIZE;
 pub const HC: usize = 4;
-pub const HC_DIM: usize = N_EMBD * HC; // 8192
-pub const HC_LR: usize = 256;
-pub const N_EXPERT: usize = 256;
+pub const HC_DIM: usize = basalt_pack.QWEN4_HC_DIM; // N_EMBD * HC
+pub const HC_LR: usize = basalt_pack.QWEN4_HC_LR;
+pub const N_EXPERT: usize = basalt_pack.QWEN4_NUM_EXPERTS;
 pub const K_USED: usize = 8;
 pub const FF_EXP: usize = 512;
 pub const FF_SHARED: usize = 512;
-pub const N_VOCAB: usize = 248320;
+pub const N_VOCAB: usize = basalt_pack.QWEN4_VOCAB_SIZE;
 pub const RMS_EPS: f32 = 1e-6;
 
 // GDN geometry
@@ -68,7 +68,7 @@ pub const QSA_ATTN_SCRATCH_STRIDE: usize = 0x22480; // 140416 floats
 
 // PLE geometry
 pub const PLE_N_HEADS: usize = 16;
-pub const PLE_HEAD_DIM: usize = 128;
+pub const PLE_HEAD_DIM: usize = basalt_pack.QWEN4_PLE_HEAD_DIM;
 pub const PLE_ROW_BYTES: usize = (PLE_HEAD_DIM / 32) * 18; // 72 bytes (IQ4_NL)
 pub const PLE_HIST_LEN: usize = 9; // dilated conv1d (kernel=4, dilation=3 -> 9 history slots)
 

@@ -50,7 +50,7 @@ const RopeArgs = ce_mod.RopeArgs;
 const AttnArgs = ce_mod.AttnArgs;
 const MtpEnc = ce_mod.CudaEnc(MtpRoute);
 
-const Q2_BLOB_BYTES: usize = 884736; // 2048x512 Q2_0 blob: (2*512*512 + 2048*128) + (2*512*32 + 2048*8)*2
+const Q2_BLOB_BYTES: usize = basalt_pack.QWEN4_MTP_Q2_BLOB_BYTES; // 2048x512 Q2_0 blob: (2*512*512 + 2048*128) + (2*512*32 + 2048*8)*2
 const DRAFT_CTX_ROWS: usize = cuda_plan.MTP_DRAFT_CTX_ROWS;
 const DRAFT_CTX_PROMPT_ROWS: usize = 384;
 const DRAFT_ATTN_SMEM: usize = 79424; // sizeof(q4_moe::DSmem)
@@ -743,7 +743,6 @@ pub const MtpDrafter = struct {
 
         if (mtp.draft_vocab) |dv| {
             n_xcap = DRAFT_CTX_ROWS;
-            if (dv.bytes / 4 > N_VOCAB - n_xcap) return error.InvalidPack;
             const n_raw: usize = @intCast(dv.bytes / 4);
             const raw_ids = try gpa.alloc(i32, n_raw);
             defer gpa.free(raw_ids);
