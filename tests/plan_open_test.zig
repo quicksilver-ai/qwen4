@@ -2385,6 +2385,100 @@ test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the
     }
 }
 
+test "planOpen: 1M context load_bytes agrees with open and core-floor tile height leaves <=64-core Macs and <=512K untouched" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDirOpts(a, tmp.dir, io, true, 8);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    cfg.max_position_embeddings = 1_048_576;
+
+    const cfg_json_1m = try std.mem.replaceOwned(u8, a, cfg_json, "\"max_position_embeddings\":32768", "\"max_position_embeddings\":1048576");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json_1m });
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&host_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    var o: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(cfg_json_1m),
+        .context = 1_048_576,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt_mod.Str.of("{\"prefill_chunk\":18432,\"ple_mode\":\"resident\"}"),
+        .host = &host,
+    };
+    const load_bytes = vt_mod.loadVtableV3().load_bytes.?;
+    var reported_1m: u64 = 0;
+    try testing.expect(load_bytes(&o, &reported_1m).isOk());
+
+    // Match `vtable.load_bytes` device profile lookup so this comparison is host-independent
+    // across Linux (no Metal device), Paravirtual CI Macs, <=64-core laptops, and 80-core M5 Ultra.
+    var dev_profile: ?@TypeOf(M5_ULTRA.profile) = null;
+    if (qwen4.gpu_device.openDefaultDevice(null) catch null) |dev_val| {
+        var dev = dev_val;
+        defer dev.deinit();
+        dev_profile = .fromDevice(&dev);
+    }
+    var plan_1m = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        1,
+        1_048_576,
+        18_432,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        dev_profile,
+        true,
+        null,
+        null,
+    );
+    defer plan_1m.deinit();
+    try testing.expectEqual(plan_1m.memory.loadBytes(), reported_1m);
+    if (dev_profile) |dp| try testing.expectEqual(dp.gpu_cores, plan_1m.planned_gpu_cores);
+
+    // Per-device core floor via DeviceProfile: identical at <=512K for 40c vs 80c; +32 MiB at 1M on 80c only.
+    var p512_40 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 524_288, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'c', .gpu_cores = 40 }, true, null, null);
+    defer p512_40.deinit();
+    var p512_80 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 524_288, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'd', .gpu_cores = 80 }, true, null, null);
+    defer p512_80.deinit();
+    try testing.expectEqual(p512_40.memory.loadBytes(), p512_80.memory.loadBytes());
+    try testing.expectEqual(@as(u32, 40), p512_40.planned_gpu_cores);
+    try testing.expectEqual(@as(u32, 80), p512_80.planned_gpu_cores);
+
+    var p1m_40 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 1_048_576, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'c', .gpu_cores = 40 }, true, null, null);
+    defer p1m_40.deinit();
+    var p1m_80 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 1_048_576, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'd', .gpu_cores = 80 }, true, null, null);
+    defer p1m_80.deinit();
+    try testing.expectEqual(p1m_40.memory.loadBytes() + 32 * 1024 * 1024, p1m_80.memory.loadBytes());
+    try testing.expectEqual(@as(u32, 40), p1m_40.planned_gpu_cores);
+    try testing.expectEqual(@as(u32, 80), p1m_80.planned_gpu_cores);
+
+    // Non-NAX (f32 scores): core floor does not apply, so 40c and 80c stay identical at 512K and 1M.
+    var p1m_80_nonax = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 1_048_576, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'd', .gpu_cores = 80 }, false, null, null);
+    defer p1m_80_nonax.deinit();
+    var p1m_40_nonax = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 1_048_576, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'c', .gpu_cores = 40 }, false, null, null);
+    defer p1m_40_nonax.deinit();
+    try testing.expectEqual(p1m_40_nonax.memory.loadBytes(), p1m_80_nonax.memory.loadBytes());
+}
+
 test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, without more scratch" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

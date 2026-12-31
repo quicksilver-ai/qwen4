@@ -2285,6 +2285,8 @@ pub const MetalExecutor = struct {
         ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
         /// Every size that `init` allocates, and the answer of `load_bytes`.
         memory: memory_plan.MemoryPlan,
+        /// GPU core count from the `DeviceProfile` used to size `scratch_peak` (single owner into step dispatch).
+        planned_gpu_cores: u32 = 0,
         /// The parts of `memory` that are the same for every prefill chunk.
         fixed_memory: memory_plan.MemoryPlan,
         scratch_peak: forward_dataflow.ScratchPeak,
@@ -3119,6 +3121,7 @@ pub const MetalExecutor = struct {
             .emit_logits = true,
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
+            .gpu_cores = profile.gpu_cores,
         };
         // A queued plain step is one decode row.
         const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
@@ -3150,6 +3153,7 @@ pub const MetalExecutor = struct {
             .ext_ple_index = ext_ple_index,
             .ext_ple_prefix = ext_ple_prefix,
             .memory = memory,
+            .planned_gpu_cores = profile.gpu_cores,
             .fixed_memory = memory,
             .scratch_peak = .init(prefill_spec, MAX_STEP_TOKENS, scratch_extras),
             .mtp_keep_commit_bytes = mtp_keep_commit,
@@ -3541,9 +3545,12 @@ pub const MetalExecutor = struct {
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
-        for (slot_states) |*sl| if (sl.mtp) |*mtp_st| {
-            mtp_st.observe_rows = open_plan.mtp_observe_rows;
-        };
+        for (slot_states) |*sl| {
+            sl.planned_gpu_cores = open_plan.planned_gpu_cores;
+            if (sl.mtp) |*mtp_st| {
+                mtp_st.observe_rows = open_plan.mtp_observe_rows;
+            }
+        }
         errdefer {
             for (slot_states) |*sl| freeSlotStateSlices(allocator, sl);
             allocator.free(slot_states);
