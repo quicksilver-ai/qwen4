@@ -3604,6 +3604,8 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
         "qs_fus__qsa_pool_k_prep_with_tail_requests_bf16",
         "qs_fus__qsa_score_decode_requests_bf16",
         "qs_fus__qsa_select_packed_requests_f32",
+        "qs_fus__qsa_select_split_local_requests_f32",
+        "qs_fus__qsa_select_split_merge_requests_f32",
         // Batch 15 (#212) oQ4e wins + unified F32 GDN gate across M=1..16, M=17..63, M>=64
         "qs_fus__nax_bf16_row_exact_bf16_r1_rps1_bf16",
         "qs_fus__gdn_oq4e_decode_step_s1_f32",

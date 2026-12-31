@@ -879,7 +879,7 @@ pub fn warmModelFixedFcPipelines(
         const qsa_rope_dim: u32 = @min(cfg.qsa.head_dim, cfg.rotaryDims());
         try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
         try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail_dyn = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
-        if (qsa_ratio == 4 and qsa_rope_dim == 64) {
+        if (forward_dataflow.canUseManyRequestsQsa(qsa_ratio, qsa_rope_dim)) {
             try pushTask(alloc, &tasks, .{ .qsa_commit_requests = {} });
             try pushTask(alloc, &tasks, .{ .qsa_score_select_requests = {} });
         }

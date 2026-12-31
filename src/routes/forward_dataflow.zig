@@ -13400,6 +13400,35 @@ fn encodeBlockGdnBatched(
     st.gdn_idx += 1;
 }
 
+pub const qsa_many_requests = turbonax_qsa.many_requests;
+
+/// Single-owner geometry predicate for `turbonax#368`/`#372`/`#374` multi-request QSA kernels,
+/// shared by load-time prewarm (`metal_executor.zig`) and batched decode dispatch.
+pub fn canUseManyRequestsQsa(qsa_blk_sz: u32, qsa_rope_dim: u32) bool {
+    return qsa_blk_sz == 4 and qsa_rope_dim == 64;
+}
+
+/// Returns the `[m, SELECT_LOCAL_IDS]` i32 view of `split_local_opt` when `selectRequestsSplit`
+/// activates two-stage split selection (`turbonax#374`), or `null` for single-stage select.
+pub fn selectRequestsLocalIdsView(
+    requests: []const turbonax_qsa.many_requests.Request,
+    extra_blocks: []const u32,
+    m: i32,
+    split_local_opt: ?qs.Tensor,
+) qs.Error!?qs.Tensor {
+    comptime std.debug.assert(
+        turbonax_qsa.many_requests.SELECT_LOCAL_IDS ==
+            turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK,
+    );
+    if (!turbonax_qsa.many_requests.selectRequestsSplit(requests, extra_blocks)) return null;
+    const split_local = split_local_opt orelse return error.InvalidShape;
+    return try viewAs(
+        split_local,
+        &.{ m, @intCast(turbonax_qsa.many_requests.SELECT_LOCAL_IDS) },
+        .int32,
+    );
+}
+
 fn encodeBlockFullAttnBatched(
     bctx: *const BlockEncodeCtx,
     st: *BlockLoopState,
@@ -13542,10 +13571,10 @@ fn encodeBlockFullAttnBatched(
     }
     enc.memoryBarrierBuffers();
 
-    // Plan per-pool-block groups for `turbonax#368` (commit) and `#372` (score/select).
+    // Plan per-pool-block groups for `turbonax#368` (commit) and `#372`/`#374` (score/select).
     const req_words = turbonax_qsa.many_requests.REQUEST_WORDS;
     const req_row_bytes: usize = req_words * @sizeOf(u32);
-    const can_many_qsa_dims = qsa_blk_sz == 4 and qsa_rope_dim == 64;
+    const can_many_qsa_dims = canUseManyRequestsQsa(qsa_blk_sz, qsa_rope_dim);
     const CommitGroup = struct {
         block_id: usize = 0,
         k_pool: qs.Tensor = undefined,
@@ -13713,13 +13742,16 @@ fn encodeBlockFullAttnBatched(
     }
     var any_score_group = false;
     for (0..n_score_groups) |gi| {
-        if (score_groups[gi].count >= 2 and score_groups[gi].eligible) {
+        const sg = &score_groups[gi];
+        const needs_split = sg.count >= 2 and sg.eligible and
+            turbonax_qsa.many_requests.selectRequestsSplit(sg.reqs[0..sg.count], sg.extras[0..sg.count]);
+        if (sg.count >= 2 and sg.eligible and (!needs_split or sc.qsa_select_split_local != null)) {
             any_score_group = true;
-            for (score_groups[gi].members[0..score_groups[gi].count]) |bi| {
+            for (sg.members[0..sg.count]) |bi| {
                 slot_in_score_group[bi] = true;
             }
         } else {
-            score_groups[gi].eligible = false;
+            sg.eligible = false;
         }
     }
     var any_solo_sparse = false;
@@ -13969,6 +14001,12 @@ fn encodeBlockFullAttnBatched(
                 .uint32,
             );
             score_table_row_off += sg.count;
+            const local_ids_g = try selectRequestsLocalIdsView(
+                sg.reqs[0..sg.count],
+                sg.extras[0..sg.count],
+                m,
+                sc.qsa_select_split_local,
+            );
             score_specs[gi] = .{
                 .requests = sg.reqs[0..sg.count],
                 .extra_blocks = sg.extras[0..sg.count],
@@ -13983,6 +14021,7 @@ fn encodeBlockFullAttnBatched(
                 .gids = sc.batched_qsa_gids.?,
                 .scores = scores_g,
                 .ids = ids_2d,
+                .local_ids = local_ids_g,
                 .rope_dims = 64,
                 .eps = cfg.rms_norm_eps,
                 .rope_theta = cfg.rope_theta,
@@ -17113,6 +17152,100 @@ test "forward_dataflow (#349): HINT2/3/4/5/6v2 single-owner route mapping" {
             try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(pk, rows));
         }
     }
+}
+
+test "forward_dataflow: QSA many-requests predicate & #374 split local_ids border contract" {
+    const testing = std.testing;
+    const mr = turbonax_qsa.many_requests;
+
+    // Single-owner predicate borders shared by prewarm and dispatch.
+    try testing.expect(canUseManyRequestsQsa(4, 64));
+    try testing.expect(!canUseManyRequestsQsa(4, 32));
+    try testing.expect(!canUseManyRequestsQsa(8, 64));
+    try testing.expect(!canUseManyRequestsQsa(2, 64));
+
+    const fake_local: qs.Tensor = .{
+        .dtype = .int32,
+        .ndim = 3,
+        .shape = .{ 1, 4, @intCast(mr.SELECT_LOCAL_IDS), 0, 0, 0, 0, 0 },
+        .strides = .{ @as(i64, 4) * @as(i64, mr.SELECT_LOCAL_IDS), @as(i64, mr.SELECT_LOCAL_IDS), 1, 0, 0, 0, 0, 0 },
+    };
+    const fake_local_5: qs.Tensor = .{
+        .dtype = .int32,
+        .ndim = 3,
+        .shape = .{ 1, 5, @intCast(mr.SELECT_LOCAL_IDS), 0, 0, 0, 0, 0 },
+        .strides = .{ @as(i64, 5) * @as(i64, mr.SELECT_LOCAL_IDS), @as(i64, mr.SELECT_LOCAL_IDS), 1, 0, 0, 0, 0, 0 },
+    };
+
+    const extras4 = [_]u32{ 0, 0, 0, 0 };
+    const extras5 = [_]u32{ 0, 0, 0, 0, 0 };
+
+    // 1. Below #374 split border (`16,384` blocks and `65,535` blocks): no split -> `local_ids == null`.
+    for ([_]u32{ 16_384, mr.SPLIT_MIN_BLOCKS - 1 }) |nb| {
+        const reqs = [_]mr.Request{
+            .{ .place = 0, .row0 = 0, .rows = 1, .pos = nb * 4 },
+            .{ .place = 1, .row0 = 1, .rows = 1, .pos = nb * 4 },
+        };
+        try testing.expectEqual(@as(?qs.Tensor, null), try selectRequestsLocalIdsView(&reqs, extras4[0..2], 4, fake_local));
+        try testing.expectEqual(@as(?qs.Tensor, null), try selectRequestsLocalIdsView(&reqs, extras4[0..2], 4, null));
+    }
+
+    // 2. At #374 split border (`n = 2` and `n = 4`, `nb = SPLIT_MIN_BLOCKS = 65,536`): split active ->
+    //    `local_ids` shaped `[m, SELECT_LOCAL_IDS]`, and missing buffer refuses `error.InvalidShape`.
+    const reqs_split4 = [_]mr.Request{
+        .{ .place = 0, .row0 = 0, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+        .{ .place = 1, .row0 = 1, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+        .{ .place = 2, .row0 = 2, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+        .{ .place = 3, .row0 = 3, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+    };
+    const v2 = (try selectRequestsLocalIdsView(reqs_split4[0..2], extras4[0..2], 4, fake_local)).?;
+    try testing.expectEqual(@as(u8, 2), v2.ndim);
+    try testing.expectEqual(@as(i32, 4), v2.shape[0]);
+    try testing.expectEqual(@as(i32, @intCast(mr.SELECT_LOCAL_IDS)), v2.shape[1]);
+    const v4 = (try selectRequestsLocalIdsView(&reqs_split4, &extras4, 4, fake_local)).?;
+    try testing.expectEqual(@as(i32, 4), v4.shape[0]);
+    try testing.expectEqual(@as(i32, @intCast(mr.SELECT_LOCAL_IDS)), v4.shape[1]);
+    try testing.expectError(error.InvalidShape, selectRequestsLocalIdsView(reqs_split4[0..2], extras4[0..2], 4, null));
+
+    // 3. Above #374 request-count border (`n = 5` at `65,536` blocks): no split -> `local_ids == null`.
+    const reqs_5 = [_]mr.Request{
+        .{ .place = 0, .row0 = 0, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+        .{ .place = 1, .row0 = 1, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+        .{ .place = 2, .row0 = 2, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+        .{ .place = 3, .row0 = 3, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+        .{ .place = 4, .row0 = 4, .rows = 1, .pos = mr.SPLIT_MIN_BLOCKS * 4 },
+    };
+    try testing.expectEqual(@as(?qs.Tensor, null), try selectRequestsLocalIdsView(&reqs_5, &extras5, 5, fake_local_5));
+
+    // 4. Scratch planner allocates `qsa_select_split_local` for batched decode at 256K+ context.
+    const cfg = try config.parseConfigJson(testing.allocator,
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":512,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262152,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    );
+    const plan = buildScratchBufferPlan(.{
+        .cfg = cfg,
+        .active_route = .hint8,
+        .regime = .decode_batch,
+        .tokens_in_step = 4,
+        .qsa_nb = mr.SPLIT_MIN_BLOCKS,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 0,
+        .ple_k_size = 4,
+        .has_ple = false,
+        .ple_n_heads = 0,
+        .ple_ngram_size = 3,
+        .emit_logits = true,
+        .max_decode_batch = 4,
+    });
+    const split_slot = plan.plan.slots[plan.qsa_select_split_local];
+    try testing.expect(split_slot.enabled);
+    try testing.expectEqual(@as(u64, 4 * @as(u64, mr.SELECT_LOCAL_IDS) * @sizeOf(i32)), split_slot.elemBytes());
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

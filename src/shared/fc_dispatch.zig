@@ -1010,7 +1010,7 @@ pub fn encodeQsaSelectRequests(
 ) !void {
     const before = cache.count();
     const psos = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(dev, cache.raw);
-    try turbonax_qsa.many_requests.encodeSelectRequestsWithPso(enc, psos.select, spec);
+    try turbonax_qsa.many_requests.encodeSelectRequestsWithPsos(enc, psos, spec);
     checkLateCacheGrowth(cache, before, "qsa_select_requests");
 }
 
