@@ -2351,6 +2351,128 @@ test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the
     try testing.expectEqual(Mode.cached, cached.mode);
 }
 
+test "planOpen: 1M context load_bytes agrees with open and small-Mac chunk selection is invariant to QSA score cap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const route = qwen4.route;
+    const fd = qwen4.routes.forward_dataflow;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDirOpts(a, tmp.dir, io, true, 8);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    cfg.max_position_embeddings = 1_048_576;
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&host_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    const cfg_json_1m = try std.mem.replaceOwned(u8, a, cfg_json, "\"max_position_embeddings\":32768", "\"max_position_embeddings\":1048576");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json_1m });
+    var o: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(cfg_json_1m),
+        .context = 1_048_576,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt_mod.Str.of("{\"prefill_chunk\":18432,\"ple_mode\":\"resident\"}"),
+        .host = &host,
+    };
+    const load_bytes = vt_mod.loadVtableV3().load_bytes.?;
+    var reported_1m: u64 = 0;
+    try testing.expect(load_bytes(&o, &reported_1m).isOk());
+    var plan_1m = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        1,
+        1_048_576,
+        18_432,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        null,
+        true,
+        null,
+        null,
+    );
+    defer plan_1m.deinit();
+    try testing.expectEqual(plan_1m.memory.loadBytes(), reported_1m);
+
+    const cfg_35b = qwen4.served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    const ModelBudget = struct {
+        cfg: qwen4.config.Config,
+        fixed_bytes: u64,
+        ctx: u32,
+        extra_qsa_bytes: u64,
+        fn loadBytes(self: @This(), chunk: u32) !u64 {
+            const scratch = fd.computeExecutorScratchBytesWithCaps(
+                self.cfg,
+                .hint8,
+                self.ctx,
+                chunk,
+                8,
+                32,
+                16,
+                128,
+                512,
+                2048,
+                4,
+                true,
+                4,
+                .all_fast,
+            );
+            return self.fixed_bytes + (scratch -| self.extra_qsa_bytes);
+        }
+    };
+    const qsa_delta_vs_48m: u64 = fd.QSA_SCORE_MAX_BYTES -| (48 * 1024 * 1024);
+    const mac_cases = [_]struct { limit_gib: u64, fixed_gib: u64 }{
+        .{ .limit_gib = 24, .fixed_gib = 20 },
+        .{ .limit_gib = 27, .fixed_gib = 22 },
+        .{ .limit_gib = 36, .fixed_gib = 29 },
+        .{ .limit_gib = 36, .fixed_gib = 30 },
+        .{ .limit_gib = 48, .fixed_gib = 37 },
+    };
+    for (mac_cases) |mc| {
+        for ([_]u32{ 16384, 32768, 65536, 131072 }) |ctx| {
+            const kv_bytes: u64 = @as(u64, ctx) * 21_450;
+            const fixed = (mc.fixed_gib << 30) + kv_bytes;
+            const limit = mc.limit_gib << 30;
+            const cur_chunk = try route.selectAutoPrefillChunk(
+                &route.PREFILL_CHUNKS,
+                route.DEFAULT_PREFILL_CHUNK,
+                ctx,
+                18_432,
+                limit,
+                ModelBudget{ .cfg = cfg_35b, .fixed_bytes = fixed, .ctx = ctx, .extra_qsa_bytes = 0 },
+                ModelBudget.loadBytes,
+            );
+            const base_chunk = try route.selectAutoPrefillChunk(
+                &route.PREFILL_CHUNKS,
+                route.DEFAULT_PREFILL_CHUNK,
+                ctx,
+                18_432,
+                limit,
+                ModelBudget{ .cfg = cfg_35b, .fixed_bytes = fixed, .ctx = ctx, .extra_qsa_bytes = qsa_delta_vs_48m },
+                ModelBudget.loadBytes,
+            );
+            try testing.expectEqual(base_chunk, cur_chunk);
+        }
+    }
+}
+
 test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, without more scratch" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

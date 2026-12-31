@@ -11006,6 +11006,112 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
     std.debug.print("[qsa-1m-tiled-loops] PASS (M=192 & M=150, 64-row forced tiling 0-ULP bit-exact vs untiled on NAX INT8 and BF16 fallback)\n", .{});
 }
 
+test "qwen4-1m: tiled QSA NAX score+select bit-exact across tile heights 64, 128, 160, 192 at nb > 131072" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+
+    const testing = std.testing;
+    const fd = qwen4.routes.forward_dataflow;
+    const qsa_nh: u32 = 4;
+    const qsa_hd: u32 = 128;
+    const qsa_blk_sz: u32 = 4;
+    const block_topk: u32 = 512;
+    const nb_after: u32 = 131_080;
+    const m_u32: u32 = 256;
+    const m_i: i32 = @intCast(m_u32);
+    const kv_pos: u32 = nb_after * qsa_blk_sz - m_u32;
+
+    var arena = try ctx.createArena(96 * 1024 * 1024);
+    defer arena.deinit();
+
+    const q_q = try arena.allocTensor(&.{ 1, @intCast(qsa_nh), m_i, @intCast(qsa_hd) }, .int8);
+    const q_s = try arena.allocTensor(&.{@intCast(qsa_nh * m_u32)}, .float32);
+    const pool_q = try arena.allocTensor(&.{ 1, @intCast(nb_after), @intCast(qsa_hd) }, .int8);
+    const pool_s = try arena.allocTensor(&.{@intCast(nb_after)}, .float32);
+    const scores_buf = try arena.allocTensor(&.{ 192, @intCast(nb_after) }, .float16);
+    const ids_ref = try arena.allocTensor(&.{ m_i, @intCast(block_topk) }, .int32);
+    const ids_cur = try arena.allocTensor(&.{ m_i, @intCast(block_topk) }, .int32);
+    var ids_ref_3d = try qs.Tensor.initContiguous(ids_ref.mtlBuf(), ids_ref.byteOffset(), ids_ref.hostPtr(), &.{ 1, m_i, @intCast(block_topk) }, .int32);
+    ids_ref_3d.owner = ids_ref.owner;
+    var ids_cur_3d = try qs.Tensor.initContiguous(ids_cur.mtlBuf(), ids_cur.byteOffset(), ids_cur.hostPtr(), &.{ 1, m_i, @intCast(block_topk) }, .int32);
+    ids_cur_3d.owner = ids_cur.owner;
+
+    var rng = std.Random.DefaultPrng.init(0x5120_1310_8064);
+    const rgen = rng.random();
+    for (q_q.hostSlice(i8).?) |*v| v.* = rgen.intRangeAtMost(i8, -127, 127);
+    for (q_s.hostSlice(f32).?) |*v| v.* = 0.005 + 0.02 * rgen.float(f32);
+    for (pool_q.hostSlice(i8).?, 0..) |*v, idx| {
+        const s: u32 = @truncate((idx *% 2654435761) ^ (idx >> 7));
+        v.* = @as(i8, @intCast(@as(i32, @intCast(s & 0xFF)) - 128));
+    }
+    for (pool_s.hostSlice(f32).?, 0..) |*v, idx| {
+        v.* = 0.004 + 0.015 * @as(f32, @floatFromInt(idx & 63)) / 63.0;
+    }
+
+    const tile_heights = [_]u32{ 64, 128, 160, 192 };
+    for (tile_heights, 0..) |th, ti| {
+        const scores_view = try qs.Tensor.initContiguous(
+            scores_buf.mtlBuf(),
+            scores_buf.byteOffset(),
+            scores_buf.hostPtr(),
+            &.{ @intCast(th), @intCast(nb_after) },
+            .float16,
+        );
+        var sv = scores_view;
+        sv.owner = scores_buf.owner;
+        try testing.expectEqual(th, fd.computeQsaScoreRuntimeTileRows(m_u32, nb_after, sv.elemCount()));
+
+        const dst = if (ti == 0) ids_ref else ids_cur;
+        const dst_3d = if (ti == 0) ids_ref_3d else ids_cur_3d;
+        @memset(dst.hostSlice(i32).?, -999);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try fd.encodeQsaScoreSelectTiledNax(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
+            &enc,
+            q_q,
+            q_s,
+            pool_q,
+            pool_s,
+            sv,
+            dst,
+            dst_3d,
+            m_u32,
+            nb_after,
+            block_topk,
+            kv_pos,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const out_ids = dst.hostSlice(i32).?;
+        for (0..m_u32) |r| {
+            const max_valid_blk: i32 = @intCast((kv_pos + @as(u32, @intCast(r)) + 1) / qsa_blk_sz);
+            var valid_cnt: usize = 0;
+            for (0..block_topk) |k| {
+                const bid = out_ids[r * block_topk + k];
+                if (bid != 0x7fffffff) {
+                    try testing.expect(bid >= 0 and bid < max_valid_blk);
+                    valid_cnt += 1;
+                }
+            }
+            try testing.expectEqual(@as(usize, block_topk), valid_cnt);
+        }
+        if (ti > 0) {
+            try testing.expectEqualSlices(i32, ids_ref.hostSlice(i32).?, out_ids);
+        }
+    }
+    std.debug.print("[qsa-1m-tile-heights] PASS (nb=131080 > 131072, M=256: tile heights 64 == 128 == 160 == 192 0-ULP bit-exact)\n", .{});
+}
+
 test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Argmax/TopK, padding tail TGs, and host mask union" {
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch |err| switch (err) {
