@@ -295,7 +295,7 @@ test "metal_executor: arena residency audit proves empty pre-wire, full wire, an
 
 /// A small copy of the real oQ4e pack with the real vocabulary, so that a buffer of one logits row counts with its real size.
 /// All weights are zero (a hole in the file), except the tables of the PLE hash, which open checks.
-fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, bf16: bool) !void {
     const VOCAB = 248320;
     const PLE_BASE = 20000;
     const hash = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
@@ -306,6 +306,7 @@ fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
         .ple_shards = 2,
         .ple_shard_rows = @divExact(hash.total_rows, 2),
         .ple_base = PLE_BASE,
+        .bf16 = bf16,
     });
     // Zero weights do not show the norm convention, so the config names it. The padded vocabulary gives the engine a suppress mask.
     const model_type = "{\"model_type\":\"qwen4_moe\",";
@@ -363,7 +364,7 @@ test "metal_executor: an arena that cannot be allocated refuses the load with it
     defer arena.deinit();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir);
+    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir, false);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
 
     var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
@@ -404,6 +405,50 @@ test "metal_executor: an arena that cannot be allocated refuses the load with it
     }
 }
 
+test "vtable: a BF16 pack with an MTP head opens with the default settings, and the startup line says why it has no drafts" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const abi = qwen4.vtable;
+    {
+        var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
+        defer ctx.deinit();
+        if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir, true);
+    const Host = struct {
+        fn log(_: *anyopaque, _: *const abi.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: abi.Host = .{ .ctx = @ptrCast(&dummy), .log = Host.log, .wake = Host.wake };
+    const args: abi.Open = .{
+        .model_dir = abi.Str.of(try tmp.dir.realPathFileAlloc(io, ".", arena.allocator())),
+        .model_type = abi.Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 8192,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    const vt = abi.loadVtableV3();
+    var info: abi.QsModelInfo = .{};
+    var verdict: abi.Verdict = .{};
+    const model = vt.open.?(&args, &info, &verdict) orelse {
+        std.debug.print("refused: {s}\n", .{verdict.whySlice()});
+        return error.TestUnexpectedResult;
+    };
+    defer vt.close.?(model);
+    errdefer std.debug.print("startup: {s}\n", .{info.startupSlice()});
+    try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none (mtp: ") != null);
+    try testing.expect(abi.activeDrafterKind(model) == null);
+}
+
 test "metal_executor: the host memory that stays after open is in the memory plan (#176)" {
     const testing = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -416,7 +461,7 @@ test "metal_executor: the host memory that stays after open is in the memory pla
     defer arena.deinit();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir);
+    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir, false);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
 
     for ([_][]const u8{

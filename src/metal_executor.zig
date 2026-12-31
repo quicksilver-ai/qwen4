@@ -2139,6 +2139,7 @@ pub const MetalExecutor = struct {
     dflash2_path: ?[]u8 = null,
     dflash2_missing_path: ?[]u8 = null,
     dflash2_unsupported_reason: ?[]u8 = null,
+    mtp_unsupported_reason: ?[]u8 = null,
     dflash2_slots: []drafter_dflash2.DFlash2SlotState = &.{},
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
@@ -2307,6 +2308,8 @@ pub const MetalExecutor = struct {
         df2_path: ?[]u8 = null,
         df2_missing_path: ?[]u8 = null,
         df2_unsupported_reason: ?[]u8 = null,
+        /// Why the MTP head of the pack makes no drafts. Null: it does, the user turned it off, or the pack has none.
+        mtp_unsupported_reason: ?[]u8 = null,
         df2_q4: bool = true,
         df2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
         df2_layer_shift: i32 = 1,
@@ -2326,6 +2329,7 @@ pub const MetalExecutor = struct {
             if (self.df2_path) |p| self.allocator.free(p);
             if (self.df2_missing_path) |p| self.allocator.free(p);
             if (self.df2_unsupported_reason) |r| self.allocator.free(r);
+            if (self.mtp_unsupported_reason) |r| self.allocator.free(r);
         }
 
         /// Everything that depends on the prefill chunk.
@@ -2765,7 +2769,8 @@ pub const MetalExecutor = struct {
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
         const mtp_q4_enabled = model_weights.mtpQ4Enabled();
-        const mtp_depth = configuredMtpDepthForRoute(active_route);
+        var mtp_depth = configuredMtpDepthForRoute(active_route);
+        const mtp_requested = requestedMtpDepth() != null;
         const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
         const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
         const df2_q4 = drafter_dflash2.configuredQ4();
@@ -2775,6 +2780,8 @@ pub const MetalExecutor = struct {
         errdefer if (df2_missing_path_owned) |p| allocator.free(p);
         var df2_unsupported_reason_owned: ?[]u8 = null;
         errdefer if (df2_unsupported_reason_owned) |r| allocator.free(r);
+        var mtp_unsupported_reason_owned: ?[]u8 = null;
+        errdefer if (mtp_unsupported_reason_owned) |r| allocator.free(r);
 
         var idx = try ckpt.indexCheckpointDirWithRefusal(allocator, model_dir, refusal_out);
         errdefer idx.deinit();
@@ -3017,12 +3024,17 @@ pub const MetalExecutor = struct {
             }
         }
         const has_dflash2_cfg = df2_path_owned != null;
-        const drafter_configured = has_dflash2_cfg or (weights.mtp != null and mtp_depth > 0);
-        if (drafter_configured and !is_verify_ready) {
+        // Above, a pack that cannot check drafts has lost its DFlash2 path. An MTP head is in the pack, so its drafts are
+        // refused only if the user asked for them. Else the model opens without drafts, and the startup line says why.
+        if (weights.mtp != null and mtp_depth > 0 and !is_verify_ready) {
             var rbuf: [256]u8 = undefined;
             const reason = vr.unsupported.formatMessage(&rbuf);
-            model_weights.Refusal.setOpt(refusal_out, "drafter configured but pack cannot verify: {s}", .{reason});
-            return error.VerifyUnsupported;
+            if (mtp_requested) {
+                model_weights.Refusal.setOpt(refusal_out, "MLX_SERVE_QWEN4_MTP_DEPTH={d} asks for drafts, but this model cannot check them ({s}); unset it or set it to 0", .{ mtp_depth, reason });
+                return error.VerifyUnsupported;
+            }
+            mtp_unsupported_reason_owned = try allocator.dupe(u8, reason);
+            mtp_depth = 0;
         }
         if (df2_plan_opt) |dp| try memory.add(.drafter, dp.arena_bytes);
 
@@ -3179,6 +3191,7 @@ pub const MetalExecutor = struct {
             .df2_path = df2_path_owned,
             .df2_missing_path = df2_missing_path_owned,
             .df2_unsupported_reason = df2_unsupported_reason_owned,
+            .mtp_unsupported_reason = mtp_unsupported_reason_owned,
             .df2_q4 = df2_q4,
             .df2_tap_mode = df2_tap_mode,
             .df2_layer_shift = df2_layer_shift,
@@ -3637,6 +3650,8 @@ pub const MetalExecutor = struct {
         errdefer if (dflash2_missing_owned) |p| allocator.free(p);
         const dflash2_unsupported_owned: ?[]u8 = if (open_plan.df2_unsupported_reason) |r| try allocator.dupe(u8, r) else null;
         errdefer if (dflash2_unsupported_owned) |r| allocator.free(r);
+        const mtp_unsupported_owned: ?[]u8 = if (open_plan.mtp_unsupported_reason) |r| try allocator.dupe(u8, r) else null;
+        errdefer if (mtp_unsupported_owned) |r| allocator.free(r);
 
         const exec: MetalExecutor = .{
             .allocator = allocator,
@@ -3663,6 +3678,7 @@ pub const MetalExecutor = struct {
             .dflash2_path = dflash2_path_owned,
             .dflash2_missing_path = dflash2_missing_owned,
             .dflash2_unsupported_reason = dflash2_unsupported_owned,
+            .mtp_unsupported_reason = mtp_unsupported_owned,
             .dflash2_slots = dflash2_slots,
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
@@ -4032,6 +4048,7 @@ pub const MetalExecutor = struct {
         if (self.dflash2_path) |p| self.allocator.free(p);
         if (self.dflash2_missing_path) |p| self.allocator.free(p);
         if (self.dflash2_unsupported_reason) |r| self.allocator.free(r);
+        if (self.mtp_unsupported_reason) |r| self.allocator.free(r);
         for (self.dflash2_slots) |*ds| ds.deinitSlices(self.allocator);
         if (self.dflash2_slots.len > 0) self.allocator.free(self.dflash2_slots);
         if (self.dflash2) |*dw| dw.deinit();
@@ -5338,13 +5355,15 @@ pub const MetalExecutor = struct {
     pub const OQ4E_MAX_DRAFTS: u32 = 4;
 
     pub fn configuredMtpDepthForRoute(active_route: route.ActiveRoute) u32 {
-        if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |raw| {
-            const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-            if (std.fmt.parseInt(u32, s, 10)) |d| {
-                return @min(d, spec_decode.MAX_DRAFT_TOKENS);
-            } else |_| {}
-        }
-        return if (active_route == .oq4e) OQ4E_MAX_DRAFTS else 0;
+        return requestedMtpDepth() orelse if (active_route == .oq4e) OQ4E_MAX_DRAFTS else 0;
+    }
+
+    /// The depth that the user set. Null: the user did not set one, or not a number.
+    fn requestedMtpDepth() ?u32 {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH") orelse return null;
+        const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+        const d = std.fmt.parseInt(u32, s, 10) catch return null;
+        return @min(d, spec_decode.MAX_DRAFT_TOKENS);
     }
 
     /// Configured speculative draft depth (`0` = OFF by default on non-oQ4e routes; opt-in via

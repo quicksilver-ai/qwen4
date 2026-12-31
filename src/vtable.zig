@@ -1044,6 +1044,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 const lead = std.fmt.bufPrint(&lead_buf, "{s} (draft_model not found: ", .{active_name}) catch "none (draft_model not found: ";
                 break :blk_dr formatTailCapped(rem_slice, lead, mp, ")");
             }
+            if (g.mtp_unsupported_reason) |reason| break :blk_dr formatHeadCapped(rem_slice, "none (mtp: ", reason, ")");
             const n = @min(rem_slice.len, active_name.len);
             @memcpy(rem_slice[0..n], active_name[0..n]);
             break :blk_dr rem_slice[0..n];

@@ -864,8 +864,11 @@ fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: s
     bad_ple_hash_i32: bool = false,
     /// With `omit_ple_table`: the scale of the table stays in the checkpoint.
     keep_ple_scale: bool = false,
+    bf16: bool = false,
 }) ![]const u8 {
-    const pack = try layout.build(a, SMALL_SIZE);
+    var size = SMALL_SIZE;
+    size.bf16 = opts.bf16;
+    const pack = try layout.build(a, size);
     var entries: std.ArrayList(HdrEntry) = .empty;
     for (pack.tensors) |t| {
         if (opts.omit_ple_table and std.mem.indexOf(u8, t.name, ".ple.ple_embedding.") != null and
@@ -5769,4 +5772,53 @@ test "config refusal (#411): the list of tensors in config.json and the config o
         }
     }
     try testing.expectEqual(@as(u32, 0), wrong);
+}
+
+test "planOpen: a pack with an MTP head that cannot check drafts opens without drafts, unless the user asks for them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const DEPTH = "MLX_SERVE_QWEN4_MTP_DEPTH";
+    defer _ = c_env.unsetenv(DEPTH);
+
+    for ([_]bool{ true, false }) |bf16| {
+        errdefer std.debug.print("bf16 {}\n", .{bf16});
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg = try qwen4.config.parseConfigJson(a, try writeOq4eHeaderDir(a, tmp.dir, io, .{ .bf16 = bf16 }));
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const plan = struct {
+            fn of(d: []const u8, c: qwen4.config.Config, r: *mw.Refusal) !exec_mod.MetalExecutor.OpenPlan {
+                return exec_mod.MetalExecutor.planOpen(testing.allocator, d, c, .oq4e, 8192, 512, 1, 0, null, null, true, null, r);
+            }
+        }.of;
+        var r: mw.Refusal = .{};
+
+        _ = c_env.unsetenv(DEPTH);
+        var default = try plan(dir, cfg, &r);
+        defer default.deinit();
+        try testing.expectEqual(!bf16, default.verify_ready);
+        try testing.expectEqual(bf16, default.mtp_unsupported_reason != null);
+        try testing.expectEqual(@as(u32, if (bf16) 0 else exec_mod.MetalExecutor.OQ4E_MAX_DRAFTS), default.mtp_depth);
+
+        _ = c_env.setenv(DEPTH, "0", 1);
+        var off = try plan(dir, cfg, &r);
+        defer off.deinit();
+        try testing.expect(off.mtp_unsupported_reason == null);
+        // Without drafts, there is no memory for them.
+        if (bf16) try testing.expectEqual(off.memory.loadBytes(), default.memory.loadBytes());
+
+        _ = c_env.setenv(DEPTH, "2", 1);
+        if (plan(dir, cfg, &r)) |opened| {
+            var asked = opened;
+            defer asked.deinit();
+            try testing.expect(!bf16);
+            try testing.expectEqual(@as(u32, 2), asked.mtp_depth);
+        } else |err| {
+            try testing.expect(bf16);
+            try testing.expectEqual(error.VerifyUnsupported, err);
+            try testing.expect(std.mem.startsWith(u8, r.slice(), DEPTH ++ "=2 asks for drafts, but this model cannot check them ("));
+        }
+    }
 }
