@@ -1659,8 +1659,8 @@ const BorderPack = enum {
     /// The 0-ULP checks (`dec_6p5` and Layer-0 `conv[0]`) are the state-handoff proof. The
     /// relative-L2 bounds below are a record of the `#412` border limits and a blow-up guard
     /// (Layer-0 GDN and oQ4e `>=512`); later-layer HINT state/logits are printed without wide
-    /// bounds because Layer-1 continuation PLE (`can_ple_v2 = !has_prev`), Layer-0 router split-K
-    /// (`<=1023`), and `<512` BF16/INT8 expert switches amplify through 4 random layers.
+    /// bounds because Layer-0 router split-K (`<=1023`) and `<512` BF16/INT8 expert switches
+    /// amplify through 4 random layers.
     fn bounds(self: BorderPack) BorderBounds {
         return switch (self) {
             .oq4e => .{

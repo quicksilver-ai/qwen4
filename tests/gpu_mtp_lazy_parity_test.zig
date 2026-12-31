@@ -1352,9 +1352,11 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 try testing.expect(exec2.pending_mtp_lazy != null);
                 try testing.expectEqual(@as(u32, 0), exec2.pending_mtp_lazy.?.slot);
 
-                // M2: Requesting drafter ownership on Block-1 place 1 clears ownership (`null`) and
-                // drains Slot 0's pending lazy draft cleanly (solo drafter never leaves Block 0).
-                exec2.setDrafterOwner(1);
+                // The drafter never leaves place 0: another owner is refused, and the pending draft stays.
+                // Without an owner it is drained.
+                try testing.expectError(error.DrafterStaysInPlace0, exec2.setDrafterOwner(1));
+                try testing.expect(exec2.pending_mtp_lazy != null);
+                try exec2.setDrafterOwner(null);
                 try testing.expect(exec2.pending_mtp_lazy == null);
                 try testing.expectEqual(@as(?u32, null), exec2.df2_owner_slot);
                 exec2.resetSlotStateForce(1);
@@ -1367,7 +1369,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 // Restoring ownership to Slot 0 resumes lazy drafting; while a plain-greedy step is
                 // in flight on Slot 1, `submitPlainGreedyFirst` drains Slot 0's pending lazy draft
                 // and `submitMtpLazyCommitAndNext` MUST return null (`pending_plain_len > 0`).
-                exec2.setDrafterOwner(0);
+                try exec2.setDrafterOwner(0);
                 exec2.resetSlotStateForce(0);
                 _ = try exec2.runForwardStep(0, p_hw, .prefill, true, &ple_nh, &tel);
                 const r_s0b = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec2.logitsRowPtr(0, 0).?)))[0..VOCAB]);
@@ -1682,9 +1684,9 @@ test "shared 1x drafter ownership: non-owner slot returns 0 and increments draft
     try testing.expectEqual(@as(u32, 0), (try exec.runGreedySpeculativeRound(1, 11, 4, &d1, &a1, &ple_nh, &tel)).n_draft);
     try testing.expectEqual(@as(u64, 2), exec.drafts_skipped_not_owner);
 
-    // M2: Solo drafter stays pinned to Block 0; requesting Block-1 place 1 clears ownership (`null`)
-    // without moving `mtp` off Block 0, so both slots skip drafting while `df2_owner_slot == null`.
-    exec.setDrafterOwner(1);
+    // The drafter stays in place 0. Without an owner both slots skip drafting.
+    try testing.expectError(error.DrafterStaysInPlace0, exec.setDrafterOwner(1));
+    try exec.setDrafterOwner(null);
     try testing.expectEqual(@as(?u32, null), exec.df2_owner_slot);
     try testing.expect(exec.slotStateConstPtr(0).?.mtp != null);
     try testing.expect(exec.slotStateConstPtr(1).?.mtp == null);
@@ -1692,7 +1694,7 @@ test "shared 1x drafter ownership: non-owner slot returns 0 and increments draft
     try testing.expectEqual(@as(u64, 3), exec.drafts_skipped_not_owner);
 
     // Restoring ownership to Block 0 (slot 0) drafts bit-identically to a fresh `max_concurrent=1` executor.
-    exec.setDrafterOwner(0);
+    try exec.setDrafterOwner(0);
     exec.resetSlotStateForce(0);
     _ = try exec.runForwardStep(0, &prompt, .prefill, true, &ple_nh, &tel);
     const root0 = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);

@@ -13685,11 +13685,10 @@ test "qwen4 prefill chunk GPU E2E: open takes the chunk of the load plan, and 51
         }
     }
 
-    // 2. The same prompt in chunks of 512 and in one chunk. The logits differ for two reasons:
-    //    - The PLE runs `PleGateNormConvAddV2` in the first chunk of a prompt and the generic path in later
-    //      chunks over 64 rows (the choice is in `forward_dataflow.zig`), and they round differently (#146).
-    //    - Up to 2051 tokens every chunk uses dense attention. Above that, the first four chunks of 512 are
-    //      dense, but the one large chunk is sparse.
+    // 2. The same prompt in chunks of 512 and in one chunk:
+    //    - Up to 2051 tokens every chunk uses dense attention (and PLE runs `PleGateNormConvAddV2` on
+    //      both chunk 0 and continuation chunks >= 64 rows, #423). Above 2051 tokens, the first four
+    //      chunks of 512 are dense, while the one large chunk is sparse.
     const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
     var nh = try pleE2eNgramHash(cfg);
     var prompt: [6001]u32 = undefined;

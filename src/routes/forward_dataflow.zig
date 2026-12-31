@@ -73,6 +73,7 @@ pub const DataflowError = qs.Error ||
         UnsupportedLinearLayout,
         InsufficientHotPathCalls,
         ContextOverflow,
+        NoActiveVerifyCapture,
         NonFiniteLogits,
         MtpWeightsMissing,
         MissingJoinedM1Scratch,
@@ -3392,9 +3393,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const verify_tree_rope_depths = plan.addInPhase("verify_tree_rope_depths", &.{m}, .int32, is_verify_step and has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_gdn_parents = plan.addInPhase("verify_tree_gdn_parents", &.{6 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_ple_taps = plan.addInPhase("verify_tree_ple_taps", &.{m * @as(i32, @intCast(@max(spec.ple_k_size, 2)))}, .int32, is_verify_step and spec.has_ple, PHASE_PERSISTENT) catch unreachable;
-    const verify_qsa_ancb = plan.addInPhase("verify_qsa_ancb", &.{m}, .uint32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
-    const verify_qsa_gids = plan.addInPhase("verify_qsa_gids", &.{8 * m * @as(i32, @intCast(qsa_blk_sz))}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
-    const verify_qsa_vflags = plan.addInPhase("verify_qsa_vflags", &.{8 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
+    const verify_qsa_ancb = plan.addInPhase("verify_qsa_ancb", &.{m}, .uint32, is_verify_step or is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const verify_qsa_gids = plan.addInPhase("verify_qsa_gids", &.{8 * m * @as(i32, @intCast(qsa_blk_sz))}, .int32, is_verify_step or is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const verify_qsa_vflags = plan.addInPhase("verify_qsa_vflags", &.{8 * m}, .int32, is_verify_step or is_batched_decode, PHASE_PERSISTENT) catch unreachable;
 
     // The first slots of their phases: experts are unpacked at the same time as `o_proj`, the hyper connections and the
     // shared expert, and their slab lies behind the start of every other phase.
@@ -8219,7 +8220,7 @@ fn encodeBlockPle(
                 const next_pcs = slot_state.nextPleConvState();
                 const has_prev = active_pcs != null and slot_state.ple_conv_valid;
                 const has_joined_kv = pw.joined_kv != null and sc.ple_kv != null;
-                const can_ple_v2 = has_joined_kv and !has_prev and m_u32 >= 64 and m_u32 <= turbonax_hc.ple.V2_MAX_S;
+                const can_ple_v2 = has_joined_kv and !is_readonly_verify and m_u32 >= 64 and m_u32 <= turbonax_hc.ple.V2_MAX_S;
                 const can_ple_joined = has_joined_kv and !can_ple_v2 and
                     m_u32 >= turbonax_hc.ple.JOINED_MIN_M and m_u32 <= turbonax_hc.ple.JOINED_MAX_M;
                 const can_direct_write_pcs = !is_readonly_verify and !has_prev and
@@ -8228,7 +8229,7 @@ fn encodeBlockPle(
                     active_pcs.?.shape[0] == 1 and
                     active_pcs.?.shape[1] == @as(i32, @intCast(turbonax_hc.ple.STATE_LEN)) and
                     active_pcs.?.shape[2] == kh;
-                const can_pingpong_joined_pcs = !is_readonly_verify and has_prev and
+                const can_pingpong_pcs = !is_readonly_verify and has_prev and
                     next_pcs != null and
                     next_pcs.?.ndim == 3 and
                     next_pcs.?.shape[0] == 1 and
@@ -8238,13 +8239,15 @@ fn encodeBlockPle(
                 var ple_conv_cat_built = false;
                 var ple_state_written_direct = false;
                 if (can_ple_v2 and !is_branching_tree) {
-                    // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64, !has_prev).
-                    // On cold chunk 0 (`!has_prev`), write `new_state` directly into `active_pcs`
-                    // when shape-compatible (eliminating a `copyStrided` + barrier).
+                    // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64,
+                    // both cold `!has_prev` and continuation `has_prev`). Writes `new_state` directly into
+                    // `next_pcs` (ping-pong when `has_prev`) or `active_pcs` (cold `!has_prev`) to avoid `copyStrided`.
                     const pkv = sc.ple_kv.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.joined_kv.?, pkv, &ple_emb_cache, lin_sc_ple);
                     enc.memoryBarrierBuffers();
-                    const v2_state_dst = if (can_direct_write_pcs)
+                    const v2_state_dst = if (can_pingpong_pcs)
+                        next_pcs.?
+                    else if (can_direct_write_pcs)
                         active_pcs.?
                     else
                         ple_conv_next;
@@ -8255,6 +8258,7 @@ fn encodeBlockPle(
                         .norm_query = pw.norm_query,
                         .norm_conv = pw.norm_conv,
                         .conv_w = pw.conv_w,
+                        .prev_state = if (has_prev) active_pcs.? else null,
                         .prev_out = if (st.deferred_write) br_out else null,
                         .prev_inj = if (st.deferred_write) st.inj_cur else null,
                         .out = st.h_nxt,
@@ -8273,6 +8277,7 @@ fn encodeBlockPle(
                             .norm_query = pw.norm_query,
                             .norm_conv = pw.norm_conv,
                             .conv_w = pw.conv_w,
+                            .prev_state = null,
                             .prev_out = if (st.deferred_write) try rowsAs(br_out, first, &.{ n, h }, .bfloat16) else null,
                             .prev_inj = if (st.deferred_write) try rowsAs(st.inj_cur, first, &.{ n, hc }, .bfloat16) else null,
                             .out = try rowsAs(ple_tmp_a, 0, &.{ n, hc, h }, .bfloat16),
@@ -8281,7 +8286,11 @@ fn encodeBlockPle(
                         });
                     }
                     enc.memoryBarrierBuffers();
-                    if (can_direct_write_pcs) {
+                    if (can_pingpong_pcs) {
+                        ple_state_written_direct = true;
+                        st.ple_conv_updated = true;
+                        st.ple_conv_wrote_alt = true;
+                    } else if (can_direct_write_pcs) {
                         ple_state_written_direct = true;
                         st.ple_conv_updated = true;
                     }
@@ -8339,7 +8348,7 @@ fn encodeBlockPle(
                             .k_size = ple_k_size_u32,
                         });
                     } else {
-                        const joined_state_dst = if (can_pingpong_joined_pcs)
+                        const joined_state_dst = if (can_pingpong_pcs)
                             next_pcs.?
                         else if (can_direct_write_pcs)
                             active_pcs.?
@@ -8354,7 +8363,7 @@ fn encodeBlockPle(
                             .out = st.h_nxt,
                             .new_state = joined_state_dst,
                         });
-                        if (can_pingpong_joined_pcs) {
+                        if (can_pingpong_pcs) {
                             ple_state_written_direct = true;
                             st.ple_conv_updated = true;
                             st.ple_conv_wrote_alt = true;
@@ -8366,7 +8375,7 @@ fn encodeBlockPle(
                     enc.memoryBarrierBuffers();
                     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
                 } else {
-                    // Generic PLE fallback (no joined key/value matrix, or M > 64 with has_prev).
+                    // Generic PLE fallback (no joined key/value matrix, read-only verify with M >= 64, or M > V2_MAX_S).
                     if (st.deferred_write) {
                         try encodeBlockHcWrite(bctx, st.h_cur, br_out, st.inj_cur, st.h_nxt, ple_tmp_a);
                         std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
@@ -12737,8 +12746,41 @@ pub const BatchedDecodeLmMode = union(enum) {
     },
 };
 
+/// Which rows of a step for several requests belong to which request. A request with one row decodes, one with more
+/// checks a chain of drafts: that only reads its state and fills its verify capture.
+pub const GroupRows = struct {
+    first: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(0),
+    rows: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(0),
+    count: usize = 0,
+    total: u32 = 0,
+
+    pub fn init(rows: []const u32) error{InvalidShape}!GroupRows {
+        if (rows.len < 2 or rows.len > MAX_BATCHED_DECODE_SLOTS) return error.InvalidShape;
+        var out: GroupRows = .{ .count = rows.len };
+        for (rows, 0..) |n, i| {
+            if (n == 0 or n > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
+            out.first[i] = out.total;
+            out.rows[i] = n;
+            out.total += n;
+        }
+        if (out.total > MAX_BATCHED_DECODE_SLOTS) return error.InvalidShape;
+        return out;
+    }
+
+    pub fn checks(self: *const GroupRows, i: usize) bool {
+        return self.rows[i] > 1;
+    }
+
+    pub fn anyChecks(self: *const GroupRows) bool {
+        return self.total > self.count;
+    }
+};
+
 pub const PreparedBatchedDecodeStep = struct {
     m_u32: u32,
+    group: GroupRows,
+    /// Set by the caller if DFlash2 needs the target layers of this step.
+    dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
     sc: StepScratchTensors,
     gdn_hv: u32,
     gdn_hk: u32,
@@ -12782,16 +12824,51 @@ pub fn prepareBatchedDecodeStep(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedBatchedDecodeStep {
-    if (served_model.firstUnserved(&cfg) != null) return error.ModelValueNotServed;
-    if (tokens.len < 2 or tokens.len > MAX_BATCHED_DECODE_SLOTS or slots.len != tokens.len) {
-        return error.InvalidShape;
-    }
-    // Fail closed if caller passes duplicate slot pointers (would alias stateful KV/GDN writes).
-    for (slots, 0..) |sa, ai| {
-        for (slots[ai + 1 ..]) |sb| {
-            if (sa == sb) return error.InvalidShape;
+    if (slots.len != tokens.len or slots.len > MAX_BATCHED_DECODE_SLOTS) return error.InvalidShape;
+    const one_each: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(1);
+    return prepareGroupStep(dev, scratch, weights, cfg, active_route, tokens, one_each[0..slots.len], slots, cached_ple_disk, ple_ngram, hint4l_thresholds_opt);
+}
+
+/// The same with `rows[i]` tokens for `slots[i]`, one request after the other in `tokens`: its next token and the
+/// drafts that follow it. The caller checks that no request goes over the change to sparse attention.
+/// Refuses a group step that is not possible. It changes nothing, so a caller asks before its first change.
+pub fn checkGroupStep(
+    cfg: *const config.Config,
+    active_route: route.ActiveRoute,
+    tokens: usize,
+    group: *const GroupRows,
+    slots: []const *SlotDataflowState,
+) DataflowError!void {
+    if (served_model.firstUnserved(cfg) != null) return error.ModelValueNotServed;
+    if (tokens != group.total or slots.len != group.count) return error.InvalidShape;
+    // DFlash2 is off on oQ4e, and MTP drafts only for one request alone.
+    if (group.anyChecks() and active_route != .hint8) return error.VerifyUnsupported;
+    for (slots, 0..) |sl, bi| {
+        // The same place twice would write its KV and GDN state twice.
+        for (slots[bi + 1 ..]) |other| if (sl == other) return error.InvalidShape;
+        if (sl.kv_k_caches.len > 0) {
+            const cap: u32 = @intCast(sl.kv_k_caches[0].shape[2]);
+            if (sl.kv_pos + group.rows[bi] > cap) return error.ContextOverflow;
         }
+        if (group.checks(bi) and sl.verify_capture == null) return error.NoActiveVerifyCapture;
     }
+}
+
+pub fn prepareGroupStep(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    tokens: []const u32,
+    rows: []const u32,
+    slots: []const *SlotDataflowState,
+    cached_ple_disk: ?*ple_storage.PleDiskTable,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+) DataflowError!PreparedBatchedDecodeStep {
+    const group = try GroupRows.init(rows);
+    try checkGroupStep(&cfg, active_route, tokens.len, &group, slots);
 
     const m_u32: u32 = @intCast(tokens.len);
     const m: i32 = @intCast(m_u32);
@@ -12834,10 +12911,6 @@ pub fn prepareBatchedDecodeStep(
     var has_persistent_qsa_pool_q = true;
     var any_ple_cold = false;
     for (slots) |sl| {
-        if (sl.kv_k_caches.len > 0) {
-            const cap: u32 = @intCast(sl.kv_k_caches[0].shape[2]);
-            if (sl.kv_pos + 1 > cap) return error.ContextOverflow;
-        }
         if (sl.qsa_k_pools.len > 0) {
             qsa_nb = @max(qsa_nb, sl.qsa_k_pools[0].shape[0]);
         }
@@ -12937,15 +13010,18 @@ pub fn prepareBatchedDecodeStep(
             const ple_out = sc.ple_out.?;
             const ctx_len: usize = @intCast(nsz - 1);
             const toks_s = ple_toks.hostSlice(u32).?;
-            for (slots, tokens, 0..) |sl, tok, bi| {
+            for (slots, 0..) |sl, bi| {
                 var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
                 if (sl.ple_prev_valid) {
                     for (0..ctx_len) |k| prev_ctx[k] = sl.ple_prev_toks[k];
                 }
-                const one_tok = [_]u32{tok};
-                const base_w = bi * @as(usize, @intCast(nsz));
-                ple_hash.buildLinearWindow(prev_ctx[0..ctx_len], &one_tok, 0, toks_s[base_w .. base_w + @as(usize, @intCast(nsz))]);
-                ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], &one_tok, ple_next_prev_toks[bi][0..ctx_len]);
+                const own = tokens[group.first[bi]..][0..group.rows[bi]];
+                for (0..own.len) |ti| {
+                    const base_w = (group.first[bi] + ti) * @as(usize, @intCast(nsz));
+                    ple_hash.buildLinearWindow(prev_ctx[0..ctx_len], own, ti, toks_s[base_w .. base_w + @as(usize, @intCast(nsz))]);
+                }
+                if (group.checks(bi)) continue;
+                ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], own, ple_next_prev_toks[bi][0..ctx_len]);
                 ple_prev_updated[bi] = true;
             }
             const ple_fmt: qwen4_model.dispatch.PleRowFormat = @fromBackingInt(@intCast(@backingInt(weights.ple_format)));
@@ -13000,8 +13076,26 @@ pub fn prepareBatchedDecodeStep(
         }
     }
 
+    if (group.anyChecks()) {
+        const blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+        // A chain has no branches.
+        @memset(sc.verify_qsa_ancb.?.hostSlice(u32).?, 0);
+        for (slots, 0..) |sl, bi| {
+            if (!group.checks(bi)) continue;
+            const n = group.rows[bi];
+            // The layers of a request have the same tail.
+            const tail_len: u32 = if (sl.qsa_k_tail_lens.len > 0) sl.qsa_k_tail_lens[0] else (sl.kv_pos % blk_sz);
+            for (sl.qsa_k_tail_lens) |other| if (other != tail_len) return error.InvalidShape;
+            const n_new = (tail_len + n) / blk_sz;
+            if (n_new == 0) continue;
+            const t = try groupScoreTables(&sc, &group, bi, n_new, blk_sz);
+            drafter_mtp.fillLinearScoreExtraTables(t.gids.hostSlice(i32).?, t.vflags.hostSlice(i32).?, n, tail_len, n_new, blk_sz);
+        }
+    }
+
     return .{
         .m_u32 = m_u32,
+        .group = group,
         .sc = sc,
         .gdn_hv = gdn_hv,
         .gdn_hk = gdn_hk,
@@ -13016,6 +13110,32 @@ pub fn prepareBatchedDecodeStep(
         .ple_next_prev_toks = ple_next_prev_toks,
         .hint4l_thresholds = hint4l_thresholds,
     };
+}
+
+/// The tables of the blocks that the drafts of request `bi` complete, for `encodeScoreDecodeExtra`.
+fn groupScoreTables(sc: *const StepScratchTensors, group: *const GroupRows, bi: usize, n_new: u32, blk_sz: u32) DataflowError!struct { gids: qs.Tensor, vflags: qs.Tensor } {
+    if (n_new > 8) return error.VerifyUnsupported;
+    const n = group.rows[bi];
+    const at: usize = @as(usize, 8) * group.first[bi] * @sizeOf(i32);
+    return .{
+        .gids = try viewAs(try sc.verify_qsa_gids.?.advanceBytes(at * blk_sz), &.{@intCast(n_new * n * blk_sz)}, .int32),
+        .vflags = try viewAs(try sc.verify_qsa_vflags.?.advanceBytes(at), &.{@intCast(n_new * n)}, .int32),
+    };
+}
+
+/// Keeps the conv input of a checked chain, from which its commit takes the next PLE state.
+fn encodeGroupPleCapture(bctx: *const BlockEncodeCtx, prep_b: *const PreparedBatchedDecodeStep, slots: []const *SlotDataflowState, gvn: qs.Tensor) DataflowError!void {
+    for (slots, 0..) |sl, bi| {
+        if (!prep_b.group.checks(bi)) continue;
+        const cat = sl.verify_capture.?.ple_conv_cat orelse return error.VerifyUnsupported;
+        const prev = sl.activePleConvState() orelse return error.InvalidShape;
+        const n: i32 = @intCast(prep_b.group.rows[bi]);
+        const state_len: i32 = prev.shape[1];
+        const src = try resolveColdPlePrev2d(prep_b.ple_zero_state_hoisted, try viewAs(prev, &.{ state_len, bctx.kh }, .bfloat16), sl.ple_conv_valid, @intCast(state_len), bctx.kh);
+        const row_bytes: usize = @as(usize, @intCast(bctx.kh)) * @sizeOf(u16);
+        const own = try viewAs(try gvn.advanceBytes(prep_b.group.first[bi] * row_bytes), &.{ n, bctx.kh }, .bfloat16);
+        try qs_ops.ops.concatAxis2(bctx.dev, bctx.pcache.raw, bctx.enc, src, own, try viewAs(cat, &.{ state_len + n, bctx.kh }, .bfloat16), 1, @intCast(state_len), @intCast(n), @intCast(bctx.kh));
+    }
 }
 
 fn encodeBlockPleBatched(
@@ -13098,17 +13218,22 @@ fn encodeBlockPleBatched(
             .eps = cfg.rms_norm_eps,
         });
         enc.memoryBarrierBuffers();
-        // Per-slot concurrent 1-row dilated conv (ZERO inter-slot barriers!).
+        // Per-slot concurrent dilated conv (ZERO inter-slot barriers!).
         for (slots, 0..) |sl, bi| {
             const active_pcs = sl.activePleConvState() orelse return error.InvalidShape;
             const next_pcs = sl.nextPleConvState();
             const has_prev = sl.ple_conv_valid;
-            const can_pp = has_prev and next_pcs != null;
+            const checks = prep_b.group.checks(bi);
+            const can_pp = (has_prev or checks) and next_pcs != null;
+            // A check must not write the live state. What it writes to the other one is never read.
+            if (checks and !can_pp) return error.VerifyUnsupported;
             const dst_pcs = if (can_pp) next_pcs.? else active_pcs;
-            const gvn_bi = try viewAs(try ple_tmp_c.advanceBytes(bi * row_kh_bytes), &.{ 1, hc, h }, .bfloat16);
-            const gv_bi = try viewAs(try ple_tmp_a.advanceBytes(bi * row_kh_bytes), &.{ 1, hc, h }, .bfloat16);
-            const h_cur_bi = try viewAs(try st.h_cur.advanceBytes(bi * row_kh_bytes), &.{ 1, hc, h }, .bfloat16);
-            const h_nxt_bi = try viewAs(try st.h_nxt.advanceBytes(bi * row_kh_bytes), &.{ 1, hc, h }, .bfloat16);
+            const n: i32 = @intCast(prep_b.group.rows[bi]);
+            const off = prep_b.group.first[bi] * row_kh_bytes;
+            const gvn_bi = try viewAs(try ple_tmp_c.advanceBytes(off), &.{ n, hc, h }, .bfloat16);
+            const gv_bi = try viewAs(try ple_tmp_a.advanceBytes(off), &.{ n, hc, h }, .bfloat16);
+            const h_cur_bi = try viewAs(try st.h_cur.advanceBytes(off), &.{ n, hc, h }, .bfloat16);
+            const h_nxt_bi = try viewAs(try st.h_nxt.advanceBytes(off), &.{ n, hc, h }, .bfloat16);
             _ = try turbonax_hc.encodePleDilatedConvAdd(dev, pcache.raw, enc, .{
                 .prev_state = if (has_prev) active_pcs else null,
                 .gvn = gvn_bi,
@@ -13118,10 +13243,14 @@ fn encodeBlockPleBatched(
                 .out = h_nxt_bi,
                 .new_state = dst_pcs,
             });
+            if (checks) continue;
             meta.ple_conv_updated[bi] = true;
             meta.ple_conv_wrote_alt[bi] = can_pp;
         }
+        try encodeGroupPleCapture(bctx, prep_b, slots, ple_tmp_c);
     } else {
+        // Every HINT pack has the joined matrix.
+        if (prep_b.group.anyChecks()) return error.VerifyUnsupported;
         const ple_key_raw_2d = try viewAs(ple_tmp_a, &.{ m, kh }, .bfloat16);
         if (profile.ple_kind == .oq4e_affine_q8 and m_u32 >= 1 and m_u32 <= 16 and
             ple_emb.shape[1] >= 256 and @mod(ple_emb.shape[1], 256) == 0 and
@@ -13200,6 +13329,7 @@ fn encodeBlockPleBatched(
 fn encodeBlockGdnBatched(
     bctx: *const BlockEncodeCtx,
     st: *BlockLoopState,
+    group: *const GroupRows,
     slots: []const *SlotDataflowState,
     meta: *BatchedDecodeMeta,
     g_ptr: *const model_weights.GdnTensorBlock,
@@ -13255,11 +13385,30 @@ fn encodeBlockGdnBatched(
             const gdn_conv_in = if (b_idx == 1 and sl.gdn_conv_states_alt != null) sl.gdn_conv_states_alt.?[gdn_idx] else sl.gdn_conv_states[gdn_idx];
             const gdn_st_alt = if (sl.gdn_states_alt) |alt| (if (b_idx == 0) alt[gdn_idx].raw else sl.gdn_states[gdn_idx].raw) else return error.InvalidShape;
             const gdn_conv_alt = if (sl.gdn_conv_states_alt) |alt| (if (b_idx == 0) alt[gdn_idx] else sl.gdn_conv_states[gdn_idx]) else return error.InvalidShape;
-            const qkvz_bi = try viewAs(try sc.gdn_qkvz.?.advanceBytes(bi * qkvz_row_bytes), &.{ 1, 12288 }, .bfloat16);
-            const a_bi = try viewAs(try sc.gdn_a.?.advanceBytes(bi * ab_row_bytes), &.{ 1, @intCast(gdn_hv) }, .bfloat16);
-            const b_bi = try viewAs(try sc.gdn_b.?.advanceBytes(bi * ab_row_bytes), &.{ 1, @intCast(gdn_hv) }, .bfloat16);
-            const y_bi = try viewAs(try sc.gdn_y.advanceBytes(bi * y_row_bytes), &.{ 1, 1, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-            const y_rot_bi = try viewAs(try y_rot.advanceBytes(bi * y_row_bytes), &.{ 1, @intCast(gdn_hv * gdn_dk) }, .bfloat16);
+            const row: usize = group.first[bi];
+            if (group.checks(bi)) {
+                // The state after the last draft goes into the other buffers: if all drafts are accepted, the commit
+                // only has to switch to them.
+                if (!layerSupportsVerifyGdn(bctx.active_route, cfg, weights, &g) or !turbonax_gdn.gdn_unified.isServedVerifyTl(group.rows[bi])) return error.VerifyUnsupported;
+                const vc = &sl.verify_capture.?;
+                const n: i32 = @intCast(group.rows[bi]);
+                try encodeGdnLinearRows(bctx, &g, @intCast(row), n, .{
+                    .conv_in = gdn_conv_in,
+                    .state_in = gdn_st_in,
+                    .conv_out = gdn_conv_alt,
+                    .state_out = gdn_st_alt,
+                    .pk = try viewAs(vc.gdn_pk[gdn_idx], &.{ n, 16, 128 }, .float32),
+                    .pv = try viewAs(vc.gdn_pv[gdn_idx], &.{ n, 32, 128 }, .float32),
+                    .pg = try viewAs(vc.gdn_pg[gdn_idx], &.{ n, 32, 2 }, .float32),
+                    .conv_replay = try viewAs(vc.gdn_conv_in[gdn_idx], &.{ 3 + n, 8192 }, .bfloat16),
+                });
+                continue;
+            }
+            const qkvz_bi = try viewAs(try sc.gdn_qkvz.?.advanceBytes(row * qkvz_row_bytes), &.{ 1, 12288 }, .bfloat16);
+            const a_bi = try viewAs(try sc.gdn_a.?.advanceBytes(row * ab_row_bytes), &.{ 1, @intCast(gdn_hv) }, .bfloat16);
+            const b_bi = try viewAs(try sc.gdn_b.?.advanceBytes(row * ab_row_bytes), &.{ 1, @intCast(gdn_hv) }, .bfloat16);
+            const y_bi = try viewAs(try sc.gdn_y.advanceBytes(row * y_row_bytes), &.{ 1, 1, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
+            const y_rot_bi = try viewAs(try y_rot.advanceBytes(row * y_row_bytes), &.{ 1, @intCast(gdn_hv * gdn_dk) }, .bfloat16);
             _ = try fc_dispatch.encodeGdnDecodeStep(dev, pcache, enc, .{
                 .step = .{
                     .qkv = qkvz_bi,
@@ -13369,6 +13518,7 @@ fn encodeBlockGdnBatched(
 fn encodeBlockFullAttnBatched(
     bctx: *const BlockEncodeCtx,
     st: *BlockLoopState,
+    group: *const GroupRows,
     slots: []const *SlotDataflowState,
     meta: *BatchedDecodeMeta,
     f_ptr: *const model_weights.FullAttnTensorBlock,
@@ -13434,9 +13584,37 @@ fn encodeBlockFullAttnBatched(
 
     for (slots, 0..) |sl, bi| {
         const kv_pos = sl.kv_pos;
-        const total_kv = kv_pos + 1;
+        const total_kv = kv_pos + group.rows[bi];
         const tail_len: u32 = if (full_idx < sl.qsa_k_tail_lens.len) sl.qsa_k_tail_lens[full_idx] else 0;
         const nb_cached: u32 = if (full_idx < sl.qsa_nb_cached.len) sl.qsa_nb_cached[full_idx] else (kv_pos / qsa_blk_sz);
+        if (group.checks(bi)) {
+            if (!is_hint_attn or !layerSupportsVerifyFullAttn(bctx.active_route, cfg, &f)) return error.VerifyUnsupported;
+            const n_new = (tail_len + group.rows[bi]) / qsa_blk_sz;
+            const nb_after = nb_cached + n_new;
+            const use_sparse = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, total_kv, nb_after);
+            if (use_sparse and (nb_cached == 0 or n_new > 8)) return error.VerifyUnsupported;
+            const unified_dense = !use_sparse and
+                !QsaServingPolicy.useLegacyHintDenseSdpa(true, group.rows[bi], kv_pos) and
+                sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and sc.oq4e_sdpa_p1_outs != null and
+                turbonax_qsa.selectDenseSdpaUnifiedPlan(kv_pos + 1, total_kv, .fwht256_rot) != null;
+            if (use_sparse) any_sparse = true else if (!unified_dense) any_dense_legacy = true;
+            infos[bi] = .{
+                .kv_pos = kv_pos,
+                .total_kv = total_kv,
+                .tail_len = tail_len,
+                .nb_cached = nb_cached,
+                .n_new = n_new,
+                .rem = 0,
+                .n_new_clamped = 0,
+                .nb_after = nb_after,
+                .use_sparse = use_sparse,
+                .block_topk = if (use_sparse) @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after) else 0,
+                .pool_k_dispatch = .tail_copy_only,
+                .direct_tail_write = false,
+                .use_unified_dense = unified_dense,
+            };
+            continue;
+        }
         const cat_len: u32 = tail_len + 1;
         const n_new: u32 = cat_len / qsa_blk_sz;
         const rem: u32 = cat_len % qsa_blk_sz;
@@ -13521,18 +13699,25 @@ fn encodeBlockFullAttnBatched(
 
     for (slots, 0..) |sl, bi| {
         const info = infos[bi];
-        const kv_k_dst = sl.kv_k_caches[full_idx];
-        const kv_v_dst = sl.kv_v_caches[full_idx];
-        const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(bi * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
-        const qsa_q_bi = try viewAs(try batched_qsa_q.advanceBytes(bi * qsa_q_row_bytes), &.{ 1, @intCast(qsa_nh), 1, @intCast(qsa_hd) }, .bfloat16);
-        const k_raw_dst_bi: qs.Tensor = if (info.direct_tail_write)
+        const row: usize = group.first[bi];
+        const n: i32 = @intCast(group.rows[bi]);
+        // A check puts its keys and values beside the cache, for the commit.
+        const cand: ?*const spec_decode.VerifyCaptureState = if (group.checks(bi)) &sl.verify_capture.? else null;
+        const cand_dims = [_]i32{ 1, @intCast(bctx.hkv), n, @intCast(hd) };
+        const kv_k_dst = if (cand) |vc| try viewAs(vc.attn_cand_k[full_idx], &cand_dims, .bfloat16) else sl.kv_k_caches[full_idx];
+        const kv_v_dst = if (cand) |vc| try viewAs(vc.attn_cand_v[full_idx], &cand_dims, .bfloat16) else sl.kv_v_caches[full_idx];
+        const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(row * q_rot_row_bytes), &.{ 1, @intCast(hq), n, @intCast(hd) }, .bfloat16);
+        const qsa_q_bi = try viewAs(try batched_qsa_q.advanceBytes(row * qsa_q_row_bytes), &.{ 1, @intCast(qsa_nh), n, @intCast(qsa_hd) }, .bfloat16);
+        const k_raw_dst_bi: qs.Tensor = if (cand) |vc|
+            try viewAs(vc.attn_cand_kraw[full_idx], &.{ n, @intCast(qsa_hd) }, .bfloat16)
+        else if (info.direct_tail_write)
             try viewAs(try sl.qsa_k_raw_tails[full_idx].advanceBytes(@as(usize, info.tail_len) * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16)
         else
-            try viewAs(try sc.qsa_k_raw.advanceBytes(bi * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+            try viewAs(try sc.qsa_k_raw.advanceBytes(row * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
 
         if (is_hint_attn) {
-            const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(bi * qkvi_row_bytes), &.{ 1, 9856 }, .bfloat16);
-            const ang_bi = try viewAs(try sc.attn_rope_angles.?.advanceBytes(bi * ang_row_bytes), &.{ 1, 64 }, .float32);
+            const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(row * qkvi_row_bytes), &.{ n, 9856 }, .bfloat16);
+            const ang_bi = try viewAs(try sc.attn_rope_angles.?.advanceBytes(row * ang_row_bytes), &.{ n, 64 }, .float32);
             _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
                 .j_all = qkvi_bi,
                 .qw = f.q_norm,
@@ -13544,7 +13729,7 @@ fn encodeBlockFullAttnBatched(
                 .kv_v_cache = kv_v_dst,
                 .ok_raw = k_raw_dst_bi,
                 .oq_idx = qsa_q_bi,
-                .kv_write_off = info.kv_pos,
+                .kv_write_off = if (cand == null) info.kv_pos else 0,
                 .eps = cfg.rms_norm_eps,
             });
         } else {
@@ -13588,8 +13773,9 @@ fn encodeBlockFullAttnBatched(
 
     // 3. Wave B: Per-slot concurrent QSA PoolK maintenance (only slots completing a block or copying tail).
     for (slots, 0..) |sl, bi| {
+        if (group.checks(bi)) continue;
         const info = infos[bi];
-        const k_raw_bi = try viewAs(try sc.qsa_k_raw.advanceBytes(bi * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+        const k_raw_bi = try viewAs(try sc.qsa_k_raw.advanceBytes(group.first[bi] * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
         switch (info.pool_k_dispatch) {
             .unified_with_tail => {
                 _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
@@ -13642,21 +13828,30 @@ fn encodeBlockFullAttnBatched(
         const info = infos[bi];
         const kv_k_dst = sl.kv_k_caches[full_idx];
         const kv_v_dst = sl.kv_v_caches[full_idx];
-        const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(bi * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
-        const out_bi = try viewAs(try out_act_buf.advanceBytes(bi * out_act_row_bytes), &.{ 1, q_tot }, .bfloat16);
+        const row: usize = group.first[bi];
+        const n: i32 = @intCast(group.rows[bi]);
+        const cand: ?*const spec_decode.VerifyCaptureState = if (group.checks(bi)) &sl.verify_capture.? else null;
+        const cand_dims = [_]i32{ 1, @intCast(bctx.hkv), n, @intCast(hd) };
+        const cand_k: ?qs.Tensor = if (cand) |vc| try viewAs(vc.attn_cand_k[full_idx], &cand_dims, .bfloat16) else null;
+        const cand_v: ?qs.Tensor = if (cand) |vc| try viewAs(vc.attn_cand_v[full_idx], &cand_dims, .bfloat16) else null;
+        const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(row * q_rot_row_bytes), &.{ 1, @intCast(hq), n, @intCast(hd) }, .bfloat16);
+        const out_bi = try viewAs(try out_act_buf.advanceBytes(row * out_act_row_bytes), &.{ n, q_tot }, .bfloat16);
         if (!info.use_sparse) {
             if (info.use_unified_dense) {
-                const maxs_bi = try viewAs(try sc.oq4e_sdpa_maxs.?.advanceBytes(bi * sdpa_ms_row_bytes), &.{ 1, 16, @intCast(sdpa_blks) }, .float32);
-                const sums_bi = try viewAs(try sc.oq4e_sdpa_sums.?.advanceBytes(bi * sdpa_ms_row_bytes), &.{ 1, 16, @intCast(sdpa_blks) }, .float32);
-                const third_bi = try sc.oq4e_sdpa_p2_partials.?.advanceBytes(bi * sdpa_third_row_bytes);
-                const p1_bi = try viewAs(third_bi, &.{ 1, 16, 32, 256 }, .float32);
-                const p2_bi = try viewAs(third_bi, &.{ 1, 16, @intCast(sdpa_third_blks), 256 }, .bfloat16);
+                const maxs_bi = try viewAs(try sc.oq4e_sdpa_maxs.?.advanceBytes(row * sdpa_ms_row_bytes), &.{ n, 16, @intCast(sdpa_blks) }, .float32);
+                const sums_bi = try viewAs(try sc.oq4e_sdpa_sums.?.advanceBytes(row * sdpa_ms_row_bytes), &.{ n, 16, @intCast(sdpa_blks) }, .float32);
+                const third_bi = try sc.oq4e_sdpa_p2_partials.?.advanceBytes(row * sdpa_third_row_bytes);
+                const p1_bi = try viewAs(third_bi, &.{ n, 16, 32, 256 }, .float32);
+                const p2_bi = try viewAs(third_bi, &.{ n, 16, @intCast(sdpa_third_blks), 256 }, .bfloat16);
                 if (is_hint_attn) {
-                    const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(bi * qkvi_row_bytes), &.{ 1, 9856 }, .bfloat16);
+                    const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(row * qkvi_row_bytes), &.{ n, 9856 }, .bfloat16);
                     _ = try fc_dispatch.encodeQsaDenseSdpaUnified(dev, pcache, enc, .{
                         .queries = q_rot_bi,
                         .kv_k_cache = kv_k_dst,
                         .kv_v_cache = kv_v_dst,
+                        .k_cand = cand_k,
+                        .v_cand = cand_v,
+                        .kv_pos = info.kv_pos,
                         .gate_in = qkvi_bi,
                         .x_rot = out_bi,
                         .n_keys = info.total_kv,
@@ -13666,7 +13861,7 @@ fn encodeBlockFullAttnBatched(
                         .scratch = .{ .maxs = maxs_bi, .sums = sums_bi, .p1_outs = p1_bi },
                     });
                 } else {
-                    const gate_sig_bi = try viewAs(try sc.attn_q_gate.?.advanceBytes(bi * gate_row_bytes), &.{ 1, q_tot }, .bfloat16);
+                    const gate_sig_bi = try viewAs(try sc.attn_q_gate.?.advanceBytes(row * gate_row_bytes), &.{ 1, q_tot }, .bfloat16);
                     _ = try fc_dispatch.encodeQsaDenseSdpaUnified(dev, pcache, enc, .{
                         .queries = q_rot_bi,
                         .kv_k_cache = kv_k_dst,
@@ -13680,13 +13875,47 @@ fn encodeBlockFullAttnBatched(
                         .scratch = .{ .maxs = maxs_bi, .sums = sums_bi, .p1_outs = p1_bi, .p2_partials = p2_bi },
                     });
                 }
+            } else if (cand != null) {
+                _ = try qwen4_model.dispatch.encodeDenseSdpaTreeD256(dev, pcache.raw, enc, .{
+                    .q = q_rot_bi,
+                    .k_hist = kv_k_dst,
+                    .v_hist = kv_v_dst,
+                    .k_cand = cand_k.?,
+                    .v_cand = cand_v.?,
+                    .anc_masks = try rowsAs(sc.verify_qsa_ancb.?, @intCast(row), &.{n}, .uint32),
+                    .out = try viewAs(try batched_sdpa.advanceBytes(row * q_rot_row_bytes), &.{ 1, @intCast(hq), n, @intCast(hd) }, .bfloat16),
+                    .kv_pos = info.kv_pos,
+                    .scale = sdpa_scale,
+                });
             } else {
-                const sdpa_bi = try viewAs(try batched_sdpa.advanceBytes(bi * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
+                const sdpa_bi = try viewAs(try batched_sdpa.advanceBytes(row * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
                 try qs_ops.ops.sdpa(dev, pcache.raw, enc, q_rot_bi, sliceKvActive(kv_k_dst, @intCast(info.total_kv)), sliceKvActive(kv_v_dst, @intCast(info.total_kv)), sdpa_bi, sdpa_scale, true, info.kv_pos, .mlx);
             }
         } else {
-            const qsa_q_bi = try viewAs(try batched_qsa_q.advanceBytes(bi * qsa_q_row_bytes), &.{ 1, @intCast(qsa_nh), 1, @intCast(qsa_hd) }, .bfloat16);
-            const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(bi * score_stride_bytes), &.{ 1, 1, @intCast(info.nb_after) }, .float32);
+            const qsa_q_bi = try viewAs(try batched_qsa_q.advanceBytes(row * qsa_q_row_bytes), &.{ 1, @intCast(qsa_nh), n, @intCast(qsa_hd) }, .bfloat16);
+            const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(row * score_stride_bytes), &.{ 1, n, @intCast(info.nb_after) }, .float32);
+            if (cand != null and info.n_new > 0) {
+                const t = try groupScoreTables(&sc, group, bi, info.n_new, qsa_blk_sz);
+                _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache.raw, enc, .{
+                    .q = qsa_q_bi,
+                    .pool = try viewAs(sl.qsa_k_pools[full_idx], &.{ 1, @intCast(info.nb_cached), 128 }, .bfloat16),
+                    .tail = try viewAs(sl.qsa_k_raw_tails[full_idx], &.{ 1, @intCast(@max(info.tail_len, 1)), 128 }, .bfloat16),
+                    .kraw = try viewAs(cand.?.attn_cand_kraw[full_idx], &.{ 1, n, 128 }, .bfloat16),
+                    .knorm = f.idx_k_norm,
+                    .gids = t.gids,
+                    .vflags = t.vflags,
+                    .out = scores_bi,
+                    .nb_hist = info.nb_cached,
+                    .n_extra = info.n_new,
+                    .ratio = qsa_blk_sz,
+                    .n_htail = info.tail_len,
+                    .rope_dims = 64,
+                    .abs_blk0 = @intCast(info.nb_cached * qsa_blk_sz),
+                    .rope_theta = cfg.rope_theta,
+                    .eps = cfg.rms_norm_eps,
+                });
+                continue;
+            }
             const pool_bi = try viewAs(sl.qsa_k_pools[full_idx], &.{ 1, @intCast(info.nb_after), 128 }, .bfloat16);
             _ = try turbonax_qsa.encodeScoreDecode(dev, pcache.raw, enc, .{
                 .q = qsa_q_bi,
@@ -13701,11 +13930,13 @@ fn encodeBlockFullAttnBatched(
         // Finish dense legacy gate epilogue concurrently with sparse SelectAuto.
         for (slots, 0..) |sl, bi| {
             const info = infos[bi];
-            const out_bi = try viewAs(try out_act_buf.advanceBytes(bi * out_act_row_bytes), &.{ 1, q_tot }, .bfloat16);
+            const row: usize = group.first[bi];
+            const n: i32 = @intCast(group.rows[bi]);
+            const out_bi = try viewAs(try out_act_buf.advanceBytes(row * out_act_row_bytes), &.{ n, q_tot }, .bfloat16);
             if (!info.use_sparse and !info.use_unified_dense) {
-                const sdpa_bi = try viewAs(try batched_sdpa.advanceBytes(bi * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
+                const sdpa_bi = try viewAs(try batched_sdpa.advanceBytes(row * q_rot_row_bytes), &.{ 1, @intCast(hq), n, @intCast(hd) }, .bfloat16);
                 if (is_hint_attn) {
-                    const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(bi * qkvi_row_bytes), &.{ 1, 9856 }, .bfloat16);
+                    const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(row * qkvi_row_bytes), &.{ n, 9856 }, .bfloat16);
                     _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
                         .attn_out = sdpa_bi,
                         .gate_in = qkvi_bi,
@@ -13714,7 +13945,7 @@ fn encodeBlockFullAttnBatched(
                         .gate_mode = .raw_exact_exp,
                     });
                 } else {
-                    const gate_sig_bi = try viewAs(try sc.attn_q_gate.?.advanceBytes(bi * gate_row_bytes), &.{ 1, q_tot }, .bfloat16);
+                    const gate_sig_bi = try viewAs(try sc.attn_q_gate.?.advanceBytes(row * gate_row_bytes), &.{ 1, q_tot }, .bfloat16);
                     _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
                         .attn_out = sdpa_bi,
                         .gate_in = gate_sig_bi,
@@ -13724,17 +13955,18 @@ fn encodeBlockFullAttnBatched(
                     });
                 }
             } else if (info.use_sparse) {
-                const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(bi * score_stride_bytes), &.{ 1, 1, @intCast(info.nb_after) }, .float32);
-                const ids_bi = try viewAs(try sc.qsa_ids.advanceBytes(bi * ids_stride_bytes), &.{ 1, 1, @intCast(info.block_topk) }, .int32);
-                const split_local_bi: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, 1, info.nb_after, info.block_topk))
-                    try viewAs(try sc.qsa_select_split_local.?.advanceBytes(bi * split_local_stride_bytes), &.{ 1, 1, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32)
+                const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(row * score_stride_bytes), &.{ 1, n, @intCast(info.nb_after) }, .float32);
+                const ids_bi = try viewAs(try sc.qsa_ids.advanceBytes(row * ids_stride_bytes), &.{ 1, n, @intCast(info.block_topk) }, .int32);
+                const split_local_bi: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, group.rows[bi], info.nb_after, info.block_topk))
+                    try viewAs(try sc.qsa_select_split_local.?.advanceBytes(row * split_local_stride_bytes), &.{ 1, n, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32)
                 else
                     null;
                 _ = try fc_dispatch.encodeQsaSelectAuto(dev, pcache, enc, .{
                     .scores = scores_bi,
                     .ids = ids_bi,
                     .local_ids = split_local_bi,
-                    .q_offset = @intCast(sl.kv_pos),
+                    // In a check, every block is allowed: the scores of the unfinished ones are -inf.
+                    .q_offset = @intCast(if (group.checks(bi)) info.nb_after * qsa_blk_sz else sl.kv_pos),
                     .ratio = 4,
                     .policy = .f32_t512_k512_d11,
                 });
@@ -13746,14 +13978,37 @@ fn encodeBlockFullAttnBatched(
         enc.memoryBarrierBuffers();
         // Sub-wave C3: Sparse DecodeParts concurrently across all sparse slots.
         var dec_plans: [MAX_BATCHED_DECODE_SLOTS]turbonax_qsa.QsaDecodeSplitPlan = undefined;
+        var check_splits: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(0);
         for (slots, 0..) |sl, bi| {
             const info = infos[bi];
             if (!info.use_sparse) continue;
+            const row: usize = group.first[bi];
+            const n: i32 = @intCast(group.rows[bi]);
+            const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(row * q_rot_row_bytes), &.{ 1, @intCast(hq), n, @intCast(hd) }, .bfloat16);
+            const ids_bi = try viewAs(try sc.qsa_ids.advanceBytes(row * ids_stride_bytes), &.{ 1, n, @intCast(info.block_topk) }, .int32);
+            if (group.checks(bi)) {
+                const vc = &sl.verify_capture.?;
+                const cand_dims = [_]i32{ 1, @intCast(bctx.hkv), n, @intCast(hd) };
+                const plan = try turbonax_qsa.QsaDecodeTreeSplitPlan.init(info.kv_pos, group.rows[bi], group.rows[bi], info.nb_after, false, info.block_topk, qsa_blk_sz);
+                check_splits[bi] = plan.n_splits;
+                _ = try turbonax_qsa.encodeDecodePartsTree(dev, pcache.raw, enc, .{
+                    .q = q_rot_bi,
+                    .k = sl.kv_k_caches[full_idx],
+                    .v = sl.kv_v_caches[full_idx],
+                    .nk = try viewAs(vc.attn_cand_k[full_idx], &cand_dims, .bfloat16),
+                    .nv = try viewAs(vc.attn_cand_v[full_idx], &cand_dims, .bfloat16),
+                    .blocks = ids_bi,
+                    .ancb = try rowsAs(sc.verify_qsa_ancb.?, @intCast(row), &.{n}, .uint32),
+                    .pacc = try viewAs(try sc.verify_qsa_pacc.?.advanceBytes(row * pacc_slot_bytes), &.{ n, 16, @intCast(plan.n_splits), 256 }, .float32),
+                    .pml = try viewAs(try sc.verify_qsa_pml.?.advanceBytes(row * pml_slot_bytes), &.{ n, 16, @intCast(plan.n_splits), 2 }, .float32),
+                    .scale = sdpa_scale,
+                    .plan = plan,
+                });
+                continue;
+            }
             dec_plans[bi] = try turbonax_qsa.QsaDecodeSplitPlan.init(info.total_kv, 512, 4);
-            const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(bi * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
-            const ids_bi = try viewAs(try sc.qsa_ids.advanceBytes(bi * ids_stride_bytes), &.{ 1, 1, @intCast(info.block_topk) }, .int32);
-            const pacc_bi = try viewAs(try sc.verify_qsa_pacc.?.advanceBytes(bi * pacc_slot_bytes), &.{ 16, @intCast(dec_plans[bi].n_splits), 256 }, .float32);
-            const pml_bi = try viewAs(try sc.verify_qsa_pml.?.advanceBytes(bi * pml_slot_bytes), &.{ 16, @intCast(dec_plans[bi].n_splits), 2 }, .float32);
+            const pacc_bi = try viewAs(try sc.verify_qsa_pacc.?.advanceBytes(row * pacc_slot_bytes), &.{ 16, @intCast(dec_plans[bi].n_splits), 256 }, .float32);
+            const pml_bi = try viewAs(try sc.verify_qsa_pml.?.advanceBytes(row * pml_slot_bytes), &.{ 16, @intCast(dec_plans[bi].n_splits), 2 }, .float32);
             _ = try fc_dispatch.encodeQsaDecodeParts(dev, pcache, enc, .{
                 .q = q_rot_bi,
                 .k = sl.kv_k_caches[full_idx],
@@ -13770,11 +14025,22 @@ fn encodeBlockFullAttnBatched(
         for (slots, 0..) |_, bi| {
             const info = infos[bi];
             if (!info.use_sparse) continue;
-            const pacc_bi = try viewAs(try sc.verify_qsa_pacc.?.advanceBytes(bi * pacc_slot_bytes), &.{ 16, @intCast(dec_plans[bi].n_splits), 256 }, .float32);
-            const pml_bi = try viewAs(try sc.verify_qsa_pml.?.advanceBytes(bi * pml_slot_bytes), &.{ 16, @intCast(dec_plans[bi].n_splits), 2 }, .float32);
-            const out_bi = try viewAs(try out_act_buf.advanceBytes(bi * out_act_row_bytes), &.{ 1, q_tot }, .bfloat16);
+            const row: usize = group.first[bi];
+            const n: i32 = @intCast(group.rows[bi]);
+            const pacc_at = try sc.verify_qsa_pacc.?.advanceBytes(row * pacc_slot_bytes);
+            const pml_at = try sc.verify_qsa_pml.?.advanceBytes(row * pml_slot_bytes);
+            const checks = group.checks(bi);
+            const pacc_bi = if (checks)
+                try viewAs(pacc_at, &.{ n, 16, @intCast(check_splits[bi]), 256 }, .float32)
+            else
+                try viewAs(pacc_at, &.{ 16, @intCast(dec_plans[bi].n_splits), 256 }, .float32);
+            const pml_bi = if (checks)
+                try viewAs(pml_at, &.{ n, 16, @intCast(check_splits[bi]), 2 }, .float32)
+            else
+                try viewAs(pml_at, &.{ 16, @intCast(dec_plans[bi].n_splits), 2 }, .float32);
+            const out_bi = try viewAs(try out_act_buf.advanceBytes(row * out_act_row_bytes), &.{ n, q_tot }, .bfloat16);
             if (is_hint_attn) {
-                const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(bi * qkvi_row_bytes), &.{ 1, 9856 }, .bfloat16);
+                const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(row * qkvi_row_bytes), &.{ n, 9856 }, .bfloat16);
                 _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
                     .pacc = pacc_bi,
                     .pml = pml_bi,
@@ -13839,9 +14105,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     if (step_opt) |stp| {
         if (enc != &stp.enc) return error.InvalidShape;
     }
-    if (slots.len != prep_b.m_u32 or slots.len < 2 or slots.len > MAX_BATCHED_DECODE_SLOTS) {
-        return error.InvalidShape;
-    }
+    if (slots.len != prep_b.group.count) return error.InvalidShape;
 
     const m_u32 = prep_b.m_u32;
     const m: i32 = @intCast(m_u32);
@@ -13908,8 +14172,10 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     if (sc.attn_rope_angles) |ang_t| {
         if (sc.attn_rope_probe) |probe_t| {
             for (slots, 0..) |sl, bi| {
-                const probe_bi = try viewAs(try probe_t.advanceBytes(bi * 64 * @sizeOf(f32)), &.{ 1, 1, 1, 64 }, .float32);
-                const ang_bi = try viewAs(try ang_t.advanceBytes(bi * 64 * @sizeOf(f32)), &.{ 1, 1, 1, 64 }, .float32);
+                const n: i32 = @intCast(prep_b.group.rows[bi]);
+                const off: usize = @as(usize, prep_b.group.first[bi]) * 64 * @sizeOf(f32);
+                const probe_bi = try viewAs(try probe_t.advanceBytes(off), &.{ 1, 1, n, 64 }, .float32);
+                const ang_bi = try viewAs(try ang_t.advanceBytes(off), &.{ 1, 1, n, 64 }, .float32);
                 try qs_ops.ops.rope(dev, pcache.raw, enc, probe_bi, ang_bi, 64, false, cfg.rope_theta, 1.0, @intCast(sl.kv_pos), .mlx);
             }
             wave0_launched = true;
@@ -13926,7 +14192,8 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
 
     // Non-tapping dummy slot for shared HC / MoE block encoders so they never touch per-slot state.
     var shared_slot_dummy = slots[0].*;
-    shared_slot_dummy.dflash2_tap = null;
+    // One copy of the target layers for all rows. The caller gives each request its rows.
+    shared_slot_dummy.dflash2_tap = prep_b.dflash2_tap;
     shared_slot_dummy.state_tap = null;
     shared_slot_dummy.verify_capture = null;
     shared_slot_dummy.mtp = null;
@@ -14047,9 +14314,9 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         try encodeBlockHcRead(&bctx, &st, lw.hc_attn, li);
         var unpack: LayerUnpackOverlap = .{};
         if (!is_full) {
-            try encodeBlockGdnBatched(&bctx, &st, slots, &meta, &lw.attn.linear);
+            try encodeBlockGdnBatched(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.linear);
         } else {
-            try encodeBlockFullAttnBatched(&bctx, &st, slots, &meta, &lw.attn.full);
+            try encodeBlockFullAttnBatched(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.full);
         }
         try encodeBlockPostAttnHcRead(&bctx, &st, lw.hc_mlp, li);
         try encodeBlockMoe(&bctx, &lw.moe, &unpack, li);
