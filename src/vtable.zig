@@ -1644,6 +1644,36 @@ fn cDecodeStep(
         h.publishSnapshots();
         return Verdict.ok;
     }
+    if (h.gpu) |*gpu| {
+        if (seqs.len >= 2) {
+            if (seqs.len > metal_exec.MAX_BATCH_SLOTS) {
+                return Verdict.refuse(.failed, "metal decode_step batch exceeds B=16");
+            }
+            var slot_buf: [metal_exec.MAX_BATCH_SLOTS]u32 = undefined;
+            for (seqs.slice(), 0..) |sq, i| {
+                slot_buf[i] = slotFromSeq(sq).?;
+                h.engine.beginStep(slot_buf[i], null, 1) catch |err| return verdictFromSlotError(err);
+            }
+            const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
+            _ = gpu.runBatchedDecodeStep(
+                slot_buf[0..seqs.len],
+                tokens.slice(),
+                ple_nh,
+                &h.engine.telemetry,
+                out_logits[0..need],
+            ) catch |err| {
+                std.log.err("qwen4 metal batched decode_step failed: {s}", .{@errorName(err)});
+                h.publishSnapshots();
+                return Verdict.named(.failed, @errorName(err));
+            };
+            for (slot_buf[0..seqs.len]) |sl| {
+                _ = h.engine.commitStep(sl, 1) catch |err| return verdictFromSlotError(err);
+            }
+            out_logits_len.* = need;
+            h.publishSnapshots();
+            return Verdict.ok;
+        }
+    }
     for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
         const sl = slotFromSeq(sq).?;
         var row_opt: ?[]const f32 = null;
@@ -3196,6 +3226,16 @@ test "vtable: verdictFromOpenError maps UnsupportedPackFormat to .unsupported (#
     const v = verdictFromOpenError(error.UnsupportedPackFormat, &refusal);
     try testing.expectEqual(Verdict.Code.unsupported, v.code);
     try testing.expect(std.mem.indexOf(u8, v.whySlice(), "pack format") != null);
+}
+
+test "vtable: an arena without memory is too large, in the words of the refusal, on both routes (#411)" {
+    const testing = std.testing;
+    var refusal: model_weights.Refusal = .{};
+    refusal.setFmt("its part weights needs 7 bytes", .{});
+    for ([_]Verdict{ verdictFromOpenError(error.ArenaOutOfMemory, &refusal), verdictFromRdnaError(error.ArenaOutOfMemory, &refusal) }) |v| {
+        try testing.expectEqual(Verdict.Code.too_large, v.code);
+        try testing.expectEqualStrings("its part weights needs 7 bytes", v.whySlice());
+    }
 }
 
 test "vtable (#111): supportsGpuTopK returns false on rdna_gguf and config-only handles" {

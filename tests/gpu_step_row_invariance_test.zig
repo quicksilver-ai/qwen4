@@ -1386,3 +1386,244 @@ test "edges: DFlash2 rounds with trees from the selector over 800 and 2048 token
 test "edges: DFlash2 rounds with trees from the selector over 800 and 2048 tokens, HINT4L experts" {
     try runSelectorTrees(.hint4l);
 }
+
+const pack_layout = @import("hint_pack_layout.zig");
+
+fn fillPackedTestEntry(e: pack_layout.Entry, bytes: []u8, r: std.Random) void {
+    const has = struct {
+        fn f(name: []const u8, part: []const u8) bool {
+            return std.mem.indexOf(u8, name, part) != null;
+        }
+    }.f;
+    if (std.mem.eql(u8, e.dtype, "F32")) {
+        const v: []align(1) f32 = std.mem.bytesAsSlice(f32, bytes);
+        if (has(e.name, "A_log")) {
+            for (v) |*x| x.* = -2.0 + (r.float(f32) - 0.5) * 2.0;
+        } else {
+            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
+            for (v) |*x| x.* = scale;
+        }
+        return;
+    }
+    if (!std.mem.eql(u8, e.dtype, "BF16")) {
+        r.bytes(bytes);
+        return;
+    }
+    const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
+    const amp: f32 = if (has(e.name, "norm")) 0.2 else if (has(e.name, "embed_tokens") or has(e.name, "dt_bias")) 0.25 else if (has(e.name, "block_inject_weight")) 0.02 else if (has(e.name, "conv1d")) 0.15 else if (has(e.name, "ple_embedding")) 0.3 else if (has(e.name, "mlp.gate.weight")) 0.15 else 0.04;
+    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
+    for (v) |*x| x.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
+}
+
+fn runPackedPackRowInvariance(
+    label: []const u8,
+    trunk_kind: pack_layout.TrunkKind,
+    expert_kind: pack_layout.ExpertKind,
+    quant_section: []const u8,
+) !void {
+    const alloc = std.testing.allocator;
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var spec: pack_layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = expert_kind,
+        .trunk_kind = trunk_kind,
+        .quant_section = quant_section,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try pack_layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    const pack = try pack_layout.model(a, spec);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+    var prng = std.Random.DefaultPrng.init(0x84_5500);
+    var f = try tmp.dir.createFile(io, "model.safetensors", .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, try pack_layout.header(a, pack.entries));
+    var largest: u64 = 0;
+    for (pack.entries) |e| largest = @max(largest, pack_layout.byteLen(e));
+    const buf = try a.alloc(u8, @intCast(largest));
+    for (pack.entries) |e| {
+        const n: usize = @intCast(pack_layout.byteLen(e));
+        fillPackedTestEntry(e, buf[0..n], prng.random());
+        try f.writeStreamingAll(io, buf[0..n]);
+    }
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const test_ctx: u32 = 4096;
+    var exec = try qwen4.metal_executor.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        test_ctx,
+        64,
+        .bf16,
+        false,
+        2,
+        0,
+        &nh,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    exec.step_log_count = 1000;
+
+    // Attach read-only verify capture buffers on slot 0 (no MTP weights in synthetic pack).
+    var vc_arena = try exec.ctx.createArena(64 * 1024 * 1024);
+    defer vc_arena.deinit();
+    var vc_pk: [2]qs.Tensor = undefined;
+    var vc_pv: [2]qs.Tensor = undefined;
+    var vc_pg: [2]qs.Tensor = undefined;
+    var vc_ci: [2]qs.Tensor = undefined;
+    for (0..2) |gi| {
+        vc_pk[gi] = try vc_arena.allocTensor(&.{ 8, 16, 128 }, .float32);
+        vc_pv[gi] = try vc_arena.allocTensor(&.{ 8, 32, 128 }, .float32);
+        vc_pg[gi] = try vc_arena.allocTensor(&.{ 8, 32, 2 }, .float32);
+        vc_ci[gi] = try vc_arena.allocTensor(&.{ 11, 8192 }, .bfloat16);
+    }
+    var vc_ck = [_]qs.Tensor{try vc_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+    var vc_cv = [_]qs.Tensor{try vc_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+    var vc_ckr = [_]qs.Tensor{try vc_arena.allocTensor(&.{ 8, 128 }, .bfloat16)};
+    const vc_ple_cat = try vc_arena.allocTensor(&.{ 1, 17, 8192 }, .bfloat16);
+    const vc_stream = try vc_arena.allocTensor(&.{ 8, 8192 }, .bfloat16);
+    exec.slot_states[0].verify_capture = .{
+        .gdn_pk = &vc_pk,
+        .gdn_pv = &vc_pv,
+        .gdn_pg = &vc_pg,
+        .gdn_conv_in = &vc_ci,
+        .attn_cand_k = &vc_ck,
+        .attn_cand_v = &vc_cv,
+        .attn_cand_kraw = &vc_ckr,
+        .ple_conv_cat = vc_ple_cat,
+        .verify_h_stream = vc_stream,
+        .has_verify_h_stream = true,
+    };
+    defer exec.slot_states[0].verify_capture = null;
+
+    // Seed slot 0 and slot 1 identically at dense (`pos=100`) and sparse (`pos=2055`) positions.
+    const seedPair = struct {
+        fn init(sl0: *fd.SlotDataflowState, sl1: *fd.SlotDataflowState, pos: u32, seed: u64) void {
+            var rng = std.Random.DefaultPrng.init(seed);
+            const r = rng.random();
+            for ([_]*fd.SlotDataflowState{ sl0, sl1 }) |sl| {
+                sl.kv_pos = pos;
+                sl.dirty = true;
+                sl.gdn_buf_idx = @splat(0);
+            }
+            for (sl0.gdn_states, sl1.gdn_states) |s0, s1| {
+                fillBf16(s0.raw, r, 0, 0.25);
+                @memcpy(s1.raw.hostSlice(u16).?, s0.raw.hostSlice(u16).?);
+            }
+            for (sl0.gdn_conv_states, sl1.gdn_conv_states) |c0, c1| {
+                fillBf16(c0, r, 0, 0.25);
+                @memcpy(c1.hostSlice(u16).?, c0.hostSlice(u16).?);
+            }
+            const kv_stride: usize = @intCast(sl0.kv_k_caches[0].shape[2] * 256);
+            const pos_u: usize = @intCast(pos);
+            for (sl0.kv_k_caches, sl1.kv_k_caches, sl0.kv_v_caches, sl1.kv_v_caches, 0..) |k0, k1, v0, v1, fi| {
+                for (0..2) |hi| {
+                    for (k0.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256]) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                    for (v0.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256]) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                    @memcpy(k1.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256], k0.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256]);
+                    @memcpy(v1.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256], v0.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256]);
+                }
+                const nb: u32 = pos / 4;
+                const tl: u32 = pos % 4;
+                sl0.qsa_nb_cached[fi] = nb;
+                sl1.qsa_nb_cached[fi] = nb;
+                sl0.qsa_k_tail_lens[fi] = tl;
+                sl1.qsa_k_tail_lens[fi] = tl;
+                sl0.qsa_k_pool_q_len[fi] = 0;
+                sl1.qsa_k_pool_q_len[fi] = 0;
+                for (sl0.qsa_k_pools[fi].hostSlice(u16).?[0 .. @as(usize, nb) * 128]) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                @memcpy(sl1.qsa_k_pools[fi].hostSlice(u16).?[0 .. @as(usize, nb) * 128], sl0.qsa_k_pools[fi].hostSlice(u16).?[0 .. @as(usize, nb) * 128]);
+                for (sl0.qsa_k_raw_tails[fi].hostSlice(u16).?[0 .. @as(usize, tl) * 128]) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                @memcpy(sl1.qsa_k_raw_tails[fi].hostSlice(u16).?[0 .. @as(usize, tl) * 128], sl0.qsa_k_raw_tails[fi].hostSlice(u16).?[0 .. @as(usize, tl) * 128]);
+            }
+            if (sl0.ple_conv_state) |p0| {
+                fillBf16(p0, r, 0, 0.25);
+                @memcpy(sl1.ple_conv_state.?.hostSlice(u16).?, p0.hostSlice(u16).?);
+                sl0.ple_conv_buf_idx = 0;
+                sl1.ple_conv_buf_idx = 0;
+                sl0.ple_conv_valid = true;
+                sl1.ple_conv_valid = true;
+            }
+            sl0.ple_prev_toks = .{ 33, 44, 0, 0, 0, 0, 0, 0 };
+            sl1.ple_prev_toks = sl0.ple_prev_toks;
+            sl0.ple_prev_valid = true;
+            sl1.ple_prev_valid = true;
+        }
+    }.init;
+
+    const line_path = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var total_bad: usize = 0;
+    for ([_]u32{ 100, 2055 }) |pos| {
+        for ([_]step_kernels.Shape{ .line, .tree }) |shape| {
+            const path: []const usize = if (shape == .line) &line_path else &branch_path;
+            seedPair(&exec.slot_states[0], &exec.slot_states[1], pos, 0x9900 + pos);
+            var alone: [8][VOCAB]u16 = undefined;
+            for (path, alone[0..path.len]) |node, *o| {
+                var tel: qwen4.call_telemetry.CallTelemetry = .{};
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tokens[node .. node + 1], &exec.slot_states[1], true, null, &nh, &tel);
+                for (o, exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB]) |*dst, l| dst.* = qs.f32ToBf16(l);
+            }
+            for (if (shape == .line) 2 else 3..tokens.len + 1) |n| {
+                const parents: []const i16 = if (shape == .line) &chain else &branching;
+                const tree = try qwen4.spec_tree.SpecTree.fromNodes(tokens[0..n], parents[0..n]);
+                var tel: qwen4.call_telemetry.CallTelemetry = .{};
+                // Slot 0 holds `verify_capture` (shared 1x) and runs read-only verify (never mutating live state).
+                _ = try fd.executeForwardStepTree(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &exec.slot_states[0], true, null, &nh, &tel);
+                const got = exec.slot_states[0].logits_f32.hostSlice(f32).?[0 .. n * VOCAB];
+                var c: Count = .{};
+                for (path, 0..) |node, i| {
+                    if (node < n) try c.add(&alone[i], got[node * VOCAB ..][0..VOCAB]);
+                }
+                if (c.bad > 0) {
+                    total_bad += c.bad;
+                    std.debug.print("[step row invariance] {s} pos={d} {s} m={d}: {d}/{d} differ (max_abs={e:.3})\n", .{
+                        label, pos, @tagName(shape), n, c.bad, c.total, c.max_abs,
+                    });
+                }
+            }
+        }
+    }
+    std.debug.print("[step row invariance] {s}: packed trunk+experts B=2..8 diff={d}\n", .{ label, total_bad });
+    try std.testing.expectEqual(@as(usize, 0), total_bad);
+}
+
+test "step row invariance: packed trunk + HINT2v2 experts (HINT4-E2-P4, B=2..8)" {
+    try runPackedPackRowInvariance("HINT4-E2-P4", .hint4v2_s16d16, .hint2v2_s4d8, pack_layout.HINT4_E2_P4_SECTION);
+}
+
+test "step row invariance: packed trunk + HINT3v2 experts (HINT5-E3-P4, B=2..8)" {
+    try runPackedPackRowInvariance("HINT5-E3-P4", .hint5v2_s16d16, .hint3v2_s16d16, pack_layout.HINT5_E3_P4_SECTION);
+}
+
+test "step row invariance: packed trunk + HINT4v2 experts (HINT6-E4-P4, B=2..8)" {
+    try runPackedPackRowInvariance("HINT6-E4-P4", .hint6v2_s16d16, .hint4v2_s16d16, pack_layout.HINT6_E4_P4_SECTION);
+}
+
+test "step row invariance: HINT8 trunk + HINT5v2 experts (B=2..8)" {
+    try runPackedPackRowInvariance("HINT8-E5", .hint8, .hint5v2_s16d16, pack_layout.HINT5V2_S16D16_SECTION);
+}
+
+test "step row invariance: HINT8 trunk + HINT6v2 experts (B=2..8)" {
+    try runPackedPackRowInvariance("HINT8-E6", .hint8, .hint6v2_s16d16, pack_layout.HINT6V2_S16D16_SECTION);
+}
