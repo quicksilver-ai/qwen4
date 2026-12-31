@@ -664,8 +664,8 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
 
     // The kernels, the buffers or the checks against the model read these fields.
     const used = [_][]const u8{
-        "vocab_size",         "num_hidden_layers", "sliding_window", "block_size", "mask_token_id", "target_layer_ids",
-        "num_target_layers", "rms_norm_eps",      "rope_theta",     "target_layers_section",
+        "vocab_size",        "num_hidden_layers", "sliding_window", "block_size",       "mask_token_id", "target_layer_ids",
+        "num_target_layers", "rms_norm_eps",     "rope_theta",     "in_dflash_config",
     };
     // The kernels have one value of these fields. The refusal names the field.
     const refused = [_]struct { field: []const u8, json: []const u8, says: []const u8 }{
@@ -4666,7 +4666,7 @@ test "planOpen (#312): every config value outside the table is refused by name, 
     no_index.qsa.n_heads = 0;
     no_index.qsa.budget = 0;
     try testing.expectError(error.InvalidLayerGeometry, rdna.validateAndSummarize(no_index));
-    try testing.expectEqualStrings("indexer_n_heads is 0, this engine serves 4", rdna.unsupportedValue(no_index, &why));
+    try testing.expectEqualStrings("config.json: indexer_n_heads is 0, this engine serves 4", rdna.unsupportedValue(no_index, &why));
     inline for (qwen4.served_model.CONFIG_ROWS) |row| {
         const case = comptime for (UNSERVED) |c| {
             if (std.mem.eql(u8, c[0], row.name)) break c;
@@ -4682,12 +4682,11 @@ test "planOpen (#312): every config value outside the table is refused by name, 
             } else @field(c, case[1]) = case[2];
         }
         try testing.expectError(error.InvalidLayerGeometry, rdna.validateAndSummarize(amd));
-        const path = try std.mem.concat(a, u8, &.{ if (row.section) |section| section(&base) else "", if (row.section != null) "." else "", row.name, " is " });
+        const path = try std.mem.concat(a, u8, &.{ "config.json: ", if (row.section) |section| section(&base) else "", if (row.section != null) "." else "", row.name, " is " });
         try testing.expect(std.mem.startsWith(u8, rdna.unsupportedValue(amd, &why), path));
         var r: mw.Refusal = .{};
         try testing.expectError(error.ModelValueNotServed, openWith(a, tmp.dir, cfg, &r));
-        try testing.expect(std.mem.startsWith(u8, r.slice(), "config.json: "));
-        try testing.expect(std.mem.startsWith(u8, r.slice()["config.json: ".len..], path));
+        try testing.expect(std.mem.startsWith(u8, r.slice(), path));
     }
 
     const rope = "\"rope_parameters\":{";

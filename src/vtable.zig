@@ -367,7 +367,6 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         // `config_refusal.refuse` returns this error and always says why.
         error.ConfigRefused => withDetail(.unsupported, "a config file has a value that this engine refuses", detail),
         error.RoutePackMismatch => withDetail(.unsupported, "qwen4 route does not match model pack format", detail),
-        error.UnsupportedModelType => withDetail(.unsupported, "unsupported model_type for qwen4", detail),
         error.UnsupportedPackFormat => withDetail(.unsupported, "unsupported qwen4 pack format", detail),
         error.UnsupportedBackend => withDetail(.unsupported, "qwen4 pack is not supported on this backend", detail),
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json value for 'route'", detail),
@@ -405,7 +404,6 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
-        error.TooManyEndTokens => withDetail(.unsupported, std.fmt.comptimePrint("the model has more than {d} end tokens (eos_token_id or GGUF tokenizer)", .{config_mod.MAX_END_TOKENS}), detail),
         error.TooManyGdnLayers => withDetail(.unsupported, "qwen4 checkpoint exceeds maximum supported GDN layers (128)", detail),
         error.DFlash2DirNotFound => withDetail(.failed, "qwen4 draft_model directory is not readable", detail),
         error.DFlash2ConfigNotFound => withDetail(.failed, "qwen4 draft_model config.json not found", detail),
@@ -424,15 +422,9 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.MalformedRanks => withDetail(.failed, "malformed tiktoken.model: each line must be a base64 token and its rank, and the ranks must count up from 0", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
         error.InvalidOptionsJson => withDetail(.failed, "malformed json", detail),
-        error.ConflictingShardMetadata => withDetail(.unsupported, "conflicting metadata across GGUF shards", detail),
-        error.MissingRequiredMetadata => withDetail(.unsupported, "missing required GGUF metadata", detail),
-        error.ContradictsTensorShape => withDetail(.unsupported, "GGUF metadata contradicts tensor shape", detail),
-        error.IndexOutOfBounds => withDetail(.unsupported, "GGUF metadata index out of bounds", detail),
-        error.MetadataOutOfRange => withDetail(.unsupported, "GGUF metadata value out of range", detail),
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions are invalid", detail),
         error.UnalignedBlockShape => withDetail(.unsupported, "qwen4 GGUF tensor block shape is unaligned", detail),
-        error.IncompleteSplitSet => withDetail(.failed, "incomplete GGUF split set", detail),
         error.DuplicateTensorName => withDetail(.failed, "duplicate tensor name across GGUF shards", detail),
         error.IntegerOverflow => withDetail(.failed, "GGUF tensor offset or size integer overflow", detail),
         error.InvalidAlignment => withDetail(.failed, "invalid GGUF alignment", detail),
@@ -1057,10 +1049,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 std.log.err("{s}", .{msg});
                 var rdna_refusal: model_weights.Refusal = .{};
                 if (detail.len > 0) rdna_refusal.setFmt("{s}", .{detail});
-                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded and err != error.InvalidDrafterWindowValue and err != error.ConfigRefused)
-                    Verdict.named(.failed, detail)
-                else
-                    verdictFromRdnaError(err, &rdna_refusal);
+                out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
                 return err;
             },
         };
@@ -3507,7 +3496,7 @@ test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, and load_bytes refuse
     const four_kv_heads = try std.mem.replaceOwned(u8, testing.allocator, rdna_cfg_json, "\"num_key_value_heads\":2", "\"num_key_value_heads\":4");
     defer testing.allocator.free(four_kv_heads);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = four_kv_heads });
-    const why = "num_key_value_heads is 4, this engine serves 2";
+    const why = "config.json: num_key_value_heads is 4, this engine serves 2";
     const lv_sizes = vt.load_bytes.?(&open_args, &out_bytes);
     try testing.expectEqual(Verdict.Code.unsupported, lv_sizes.code);
     try testing.expectEqualStrings(why, lv_sizes.whySlice());

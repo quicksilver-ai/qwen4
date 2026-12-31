@@ -24,6 +24,7 @@ const kg_llm = @import("quickgroup_llm");
 const qf = @import("quickformats");
 
 const ckpt = @import("shared/checkpoint_loader.zig");
+const config_refusal = @import("shared/config_refusal.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
@@ -72,6 +73,21 @@ pub const RdnaDFlash2Error = qs.Error || drafter_dflash2.DFlash2Error || gguf.Pa
     InvalidDrafterWindowValue,
     OutOfMemory,
 };
+
+/// The AMD kernels and buffers have one value for each of these sizes.
+fn checkFixedSizes(cfg: *const drafter_dflash2.DFlash2Config, refusal: *model_weights.Refusal) error{ConfigRefused}!void {
+    for ([_]struct { []const u8, u32, u32 }{
+        .{ "num_hidden_layers", cfg.num_hidden_layers, DF_LAYERS },
+        .{ "sliding_window", cfg.sliding_window, DF_WINDOW },
+        .{ "block_size", cfg.block_size, DF_BLOCK_SIZE },
+        .{ "conv_kernel_size", cfg.conv_kernel_size, 2 },
+        .{ "conv_group_size", cfg.conv_group_size, 16 },
+    }) |c| {
+        const key, const value, const fixed = c;
+        if (value != fixed) return config_refusal.refuse(refusal, cfg.placeOf(key), .{ .int = value }, "{d} on this GPU", .{fixed});
+    }
+    if (cfg.num_target_layers != DF_TAPS) return config_refusal.refuse(refusal, cfg.placeOf("target_layer_ids"), .{ .list = cfg.num_target_layers }, "a list of {d} layers on this GPU", .{DF_TAPS});
+}
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
@@ -396,13 +412,8 @@ pub const RdnaDFlash2State = struct {
         const cfg_bytes = (pack.readOptional(allocator, "config.json", 1 << 20) catch return error.DFlash2ConfigNotFound) orelse return error.DFlash2ConfigNotFound;
         defer allocator.free(cfg_bytes);
         var cfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cfg_bytes, refusal);
-        try drafter_dflash2.validateGeometry(cfg, null);
-        if (cfg.num_hidden_layers != DF_LAYERS or cfg.num_target_layers != DF_TAPS or
-            cfg.sliding_window != DF_WINDOW or cfg.block_size != DF_BLOCK_SIZE or
-            cfg.conv_kernel_size != 2 or cfg.conv_group_size != 16)
-        {
-            return error.UnsupportedDFlash2Geometry;
-        }
+        try drafter_dflash2.validateGeometry(cfg, refusal);
+        try checkFixedSizes(&cfg, refusal);
         // Physical RDNA HSACO ring stride is fixed at DF_WINDOW (2048); drafter_window caps
         // the live attention window read by `k_df_causal_gqa` via `ring_begin..ring_end`,
         // refusing positive values strictly smaller than `cfg.block_size`.
@@ -1069,6 +1080,28 @@ pub fn encodeDraftBlockWith(
 }
 
 // ── Unit Tests ──────────────────────────────────────────────────────────────
+
+test "rdna_dflash2 (#411): a size that the AMD kernels do not have is refused with its key" {
+    for ([_]struct { json: []const u8, why: ?[]const u8 }{
+        .{ .json = "{}", .why = null },
+        .{ .json = "{\"num_hidden_layers\":4}", .why = "num_hidden_layers is 4, it must be 5 on this GPU" },
+        .{ .json = "{\"sliding_window\":4096}", .why = "sliding_window is 4096, it must be 2048 on this GPU" },
+        .{ .json = "{\"dflash_config\":{\"block_size\":4}}", .why = "dflash_config.block_size is 4, it must be 8 on this GPU" },
+        .{ .json = "{\"conv_kernel_size\":0}", .why = "conv_kernel_size is 0, it must be 2 on this GPU" },
+        .{ .json = "{\"dflash_config\":{\"conv_group_size\":32}}", .why = "dflash_config.conv_group_size is 32, it must be 16 on this GPU" },
+        .{ .json = "{\"target_layer_ids\":[1,2]}", .why = "target_layer_ids is a list of 2 entries, it must be a list of 5 layers on this GPU" },
+    }) |c| {
+        var refusal: model_weights.Refusal = .{};
+        const cfg = try drafter_dflash2.DFlash2Config.parseFromJson(std.testing.allocator, c.json, &refusal);
+        const result = checkFixedSizes(&cfg, &refusal);
+        const why = c.why orelse {
+            try result;
+            continue;
+        };
+        try std.testing.expectError(error.ConfigRefused, result);
+        try std.testing.expectEqualStrings(why, refusal.slice()["config.json: ".len..]);
+    }
+}
 
 test "rdna_dflash2: weight layout and scratch plan are 4096-aligned and compact" {
     const wl = computeWeightLayout();
