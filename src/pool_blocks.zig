@@ -201,6 +201,8 @@ pub const QuickbatchMemoryContract = struct {
     tail_places: u32,
     /// Total number of extra blocks (`num_full_blocks + @intFromBool(tail_places > 0)`).
     extra_block_count: u32,
+    /// Optional one-time fixed bytes reserved on the first extra block (e.g. B1 group verify captures).
+    first_extra_block_fixed_bytes: u64 = 0,
     /// Exact bytes of one full extra block (`0` if `num_full_blocks == 0`).
     full_block_bytes: u64,
     /// Exact bytes of the tail block (`0` if `tail_places == 0`).
@@ -218,9 +220,10 @@ pub const QuickbatchMemoryContract = struct {
         return 0;
     }
 
-    /// Total physical extra-block bytes across all planned extra blocks.
+    /// Total physical extra-block bytes across all planned extra blocks (including fixed cost if any extra block exists).
     pub fn totalExtraBlockBytes(self: QuickbatchMemoryContract) u64 {
-        return @as(u64, self.num_full_blocks) * self.full_block_bytes + self.tail_block_bytes;
+        const blocks_bytes = @as(u64, self.num_full_blocks) * self.full_block_bytes + self.tail_block_bytes;
+        return if (self.extra_block_count > 0) blocks_bytes + self.first_extra_block_fixed_bytes else 0;
     }
 };
 
@@ -228,7 +231,8 @@ pub const QuickbatchMemoryContract = struct {
 /// `memory_budget_bytes`, and `PoolBlock` counts (`engine-pool-blocks.md` §1.2).
 ///
 /// Whole-block fit invariant:
-///   `open_load_bytes + num_full_blocks * block_bytes(P) + block_bytes(tail_places) <= server_budget`
+///   `open_load_bytes + (extra_block_count > 0 ? first_extra_block_fixed_bytes : 0)
+///    + num_full_blocks * block_bytes(P) + block_bytes(tail_places) <= server_budget`
 /// holds unconditionally, with `tail_places` chosen as the largest `t` whose exact per-layer-rounded
 /// `computeBlockBufferSizes(spec, t, page_size).total_bytes <= remainder`.
 pub fn planQuickbatchMemoryContract(
@@ -240,6 +244,7 @@ pub fn planQuickbatchMemoryContract(
     max_buffer_bytes: u64,
     requested_max_concurrent: u32,
     places_per_block_override: u32,
+    first_extra_block_fixed_bytes: u64,
 ) QuickbatchMemoryContract {
     const one_place_bytes = computeBlockBufferSizes(spec, 1, page_size).total_bytes;
     const bytes_per_page = @max(one_place_bytes, page_size);
@@ -260,7 +265,9 @@ pub fn planQuickbatchMemoryContract(
         1
     else
         @min(requested_max_concurrent, @max(ledger_max_pages, 1));
-    if (cap_places <= 1 or server_budget <= open_load_bytes) {
+    const fixed_first = if (first_extra_block_fixed_bytes > 0) roundedArena(first_extra_block_fixed_bytes, page_size) else 0;
+    const min_extra_floor = std.math.add(u64, open_load_bytes, fixed_first) catch std.math.maxInt(u64);
+    if (cap_places <= 1 or server_budget <= min_extra_floor) {
         return .{
             .bytes_per_page = bytes_per_page,
             .num_pages = 1,
@@ -271,6 +278,7 @@ pub fn planQuickbatchMemoryContract(
             .num_full_blocks = 0,
             .tail_places = 0,
             .extra_block_count = 0,
+            .first_extra_block_fixed_bytes = 0,
             .full_block_bytes = 0,
             .tail_block_bytes = 0,
         };
@@ -279,7 +287,7 @@ pub fn planQuickbatchMemoryContract(
     const max_extra_cap: u32 = cap_places - 1;
     const base_p = PoolBlockPolicy.slotsPerBlock(spec, page_size, max_buffer_bytes, places_per_block_override);
     const p: u32 = @min(base_p, max_extra_cap);
-    const remaining_bytes: u64 = server_budget - open_load_bytes;
+    const remaining_bytes: u64 = server_budget - min_extra_floor;
     const full_sz = computeBlockBufferSizes(spec, p, page_size).total_bytes;
 
     var num_full: u32 = 0;
@@ -321,6 +329,7 @@ pub fn planQuickbatchMemoryContract(
         .num_full_blocks = num_full,
         .tail_places = tail_places,
         .extra_block_count = extra_block_count,
+        .first_extra_block_fixed_bytes = if (extra_block_count > 0) fixed_first else 0,
         .full_block_bytes = if (num_full > 0) full_sz else 0,
         .tail_block_bytes = tail_bytes,
     };
@@ -394,6 +403,127 @@ pub const PoolBlock = struct {
     in_use: []bool,
     active_places: u32 = 0,
     in_flight: u32 = 0,
+
+    const PlaceHostArrays = struct {
+        places: []forward_dataflow.SlotDataflowState,
+        df2_slots: []drafter_dflash2.DFlash2SlotState,
+
+        fn deinit(self: *PlaceHostArrays, allocator: Allocator) void {
+            for (self.df2_slots) |*ds| ds.deinitSlices(allocator);
+            if (self.df2_slots.len > 0) allocator.free(self.df2_slots);
+            for (self.places) |*sl| freePlaceSlices(allocator, sl);
+            allocator.free(self.places);
+        }
+    };
+
+    /// Allocates every per-place host slice (`places[0..places_cap]` and optional `df2_slots`)
+    /// with atomic per-iteration commit of `built_places` / `built_df2` so OOM at any allocation
+    /// point (including `df2_slots` `k_rings`/`v_rings`) runs inner `errdefer`s without double-free (M4).
+    fn allocAllPlaceHostArrays(
+        allocator: Allocator,
+        spec: PoolPlaceSpec,
+        places_cap: u32,
+        has_df2_rings: bool,
+        planned_gpu_cores: u32,
+    ) Allocator.Error!PlaceHostArrays {
+        const places = try allocator.alloc(forward_dataflow.SlotDataflowState, places_cap);
+        var built_places: usize = 0;
+        errdefer {
+            for (places[0..built_places]) |*sl| freePlaceSlices(allocator, sl);
+            allocator.free(places);
+        }
+
+        const df2_slots: []drafter_dflash2.DFlash2SlotState = if (has_df2_rings)
+            try allocator.alloc(drafter_dflash2.DFlash2SlotState, places_cap)
+        else
+            &.{};
+        var built_df2: usize = 0;
+        errdefer {
+            for (df2_slots[0..built_df2]) |*ds| ds.deinitSlices(allocator);
+            if (df2_slots.len > 0) allocator.free(df2_slots);
+        }
+
+        for (0..places_cap) |pi| {
+            const gdn_arr = try allocator.alloc(quickweights.GdnStateDvDk, spec.gdn_layers);
+            errdefer allocator.free(gdn_arr);
+            const conv_arr = try allocator.alloc(qs.Tensor, spec.gdn_layers);
+            errdefer allocator.free(conv_arr);
+            const gdn_alt_arr: ?[]quickweights.GdnStateDvDk = if (spec.use_gdn_pingpong) try allocator.alloc(quickweights.GdnStateDvDk, spec.gdn_layers) else null;
+            errdefer if (gdn_alt_arr) |a| allocator.free(a);
+            const conv_alt_arr: ?[]qs.Tensor = if (spec.use_gdn_pingpong) try allocator.alloc(qs.Tensor, spec.gdn_layers) else null;
+            errdefer if (conv_alt_arr) |a| allocator.free(a);
+
+            const kvk_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+            errdefer allocator.free(kvk_arr);
+            const kvv_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+            errdefer allocator.free(kvv_arr);
+            const qsa_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+            errdefer allocator.free(qsa_arr);
+            const qsa_q_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+            errdefer allocator.free(qsa_q_arr);
+            const qsa_s_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+            errdefer allocator.free(qsa_s_arr);
+            const qsa_q_len = try allocator.alloc(u32, spec.full_attn_layers);
+            errdefer allocator.free(qsa_q_len);
+            const qsa_tail_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+            errdefer allocator.free(qsa_tail_arr);
+            const qsa_tail_lens = try allocator.alloc(u32, spec.full_attn_layers);
+            errdefer allocator.free(qsa_tail_lens);
+            const qsa_nb_arr = try allocator.alloc(u32, spec.full_attn_layers);
+            errdefer allocator.free(qsa_nb_arr);
+
+            var df2_kr: []qs.Tensor = &.{};
+            var df2_vr: []qs.Tensor = &.{};
+            if (has_df2_rings) {
+                df2_kr = try allocator.alloc(qs.Tensor, spec.df2_layers);
+                errdefer allocator.free(df2_kr);
+                df2_vr = try allocator.alloc(qs.Tensor, spec.df2_layers);
+            }
+
+            // All fallible allocations for iteration `pi` succeeded; commit infallibly.
+            @memset(qsa_q_len, 0);
+            @memset(qsa_tail_lens, 0);
+            @memset(qsa_nb_arr, 0);
+            places[pi] = .{
+                .gdn_states = gdn_arr,
+                .gdn_conv_states = conv_arr,
+                .gdn_states_alt = gdn_alt_arr,
+                .gdn_conv_states_alt = conv_alt_arr,
+                .gdn_buf_idx = @splat(0),
+                .kv_k_caches = kvk_arr,
+                .kv_v_caches = kvv_arr,
+                .qsa_k_pools = qsa_arr,
+                .qsa_k_pool_q = qsa_q_arr,
+                .qsa_k_pool_s = qsa_s_arr,
+                .qsa_k_pool_q_len = qsa_q_len,
+                .qsa_k_raw_tails = qsa_tail_arr,
+                .qsa_k_tail_lens = qsa_tail_lens,
+                .qsa_nb_cached = qsa_nb_arr,
+                .ple_conv_state = null,
+                .ple_conv_state_alt = null,
+                .ple_conv_buf_idx = 0,
+                .ple_conv_valid = false,
+                .ple_prev_toks = @splat(0),
+                .ple_prev_valid = false,
+                .kv_pos = 0,
+                .dirty = false,
+                .logits_f32 = undefined,
+                .planned_gpu_cores = planned_gpu_cores,
+            };
+            built_places = pi + 1;
+            if (has_df2_rings) {
+                df2_slots[pi] = .{
+                    .k_rings = df2_kr,
+                    .v_rings = df2_vr,
+                    .prefill_taps = &.{},
+                    .ring_cap = spec.df2_ring_cap,
+                    .sliding_window = spec.df2_sliding_window,
+                };
+                built_df2 = pi + 1;
+            }
+        }
+        return .{ .places = places, .df2_slots = df2_slots };
+    }
 
     pub fn createAndPrefault(
         allocator: Allocator,
@@ -515,22 +645,10 @@ pub const PoolBlock = struct {
 
         const logits_f32_pool = try compact_arena.allocTensor(&.{ p_i32, @intCast(spec_decode.MAX_VERIFY_TOKENS), @intCast(spec.vocab_size) }, .float32);
 
-        const places = try allocator.alloc(forward_dataflow.SlotDataflowState, places_cap);
-        var built_places: usize = 0;
-        errdefer {
-            for (places[0..built_places]) |*sl| freePlaceSlices(allocator, sl);
-            allocator.free(places);
-        }
-
-        const df2_slots: []drafter_dflash2.DFlash2SlotState = if (has_df2_rings)
-            try allocator.alloc(drafter_dflash2.DFlash2SlotState, places_cap)
-        else
-            &.{};
-        var built_df2: usize = 0;
-        errdefer {
-            for (df2_slots[0..built_df2]) |*ds| ds.deinitSlices(allocator);
-            if (df2_slots.len > 0) allocator.free(df2_slots);
-        }
+        var host_arrays = try allocAllPlaceHostArrays(allocator, spec, places_cap, has_df2_rings, planned_gpu_cores);
+        errdefer host_arrays.deinit(allocator);
+        const places = host_arrays.places;
+        const df2_slots = host_arrays.df2_slots;
 
         const kv_place_bytes: usize = @intCast(@as(u64, spec.num_key_value_heads) * @as(u64, spec.kv_cap) * @as(u64, spec.head_dim) * 2);
         const qsa_pool_place_bytes: usize = @intCast(@as(u64, spec.qsa_pool_blocks) * @as(u64, spec.qsa_hd) * 2);
@@ -548,64 +666,35 @@ pub const PoolBlock = struct {
 
         for (0..places_cap) |pi| {
             const p_u32: u32 = @intCast(pi);
-            const gdn_arr = try allocator.alloc(quickweights.GdnStateDvDk, spec.gdn_layers);
-            errdefer allocator.free(gdn_arr);
-            const conv_arr = try allocator.alloc(qs.Tensor, spec.gdn_layers);
-            errdefer allocator.free(conv_arr);
-            const gdn_alt_arr: ?[]quickweights.GdnStateDvDk = if (spec.use_gdn_pingpong) try allocator.alloc(quickweights.GdnStateDvDk, spec.gdn_layers) else null;
-            errdefer if (gdn_alt_arr) |a| allocator.free(a);
-            const conv_alt_arr: ?[]qs.Tensor = if (spec.use_gdn_pingpong) try allocator.alloc(qs.Tensor, spec.gdn_layers) else null;
-            errdefer if (conv_alt_arr) |a| allocator.free(a);
+            const sl = &places[pi];
 
             for (0..spec.gdn_layers) |gi| {
-                gdn_arr[gi] = .{ .raw = try slicePooledTensor(gdn_state_pools[gi], p_u32, gdn_state_place_bytes, &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }) };
-                conv_arr[gi] = try slicePooledTensor(gdn_conv_pools[gi], p_u32, gdn_conv_place_bytes, &.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) });
+                sl.gdn_states[gi] = .{ .raw = try slicePooledTensor(gdn_state_pools[gi], p_u32, gdn_state_place_bytes, &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }) };
+                sl.gdn_conv_states[gi] = try slicePooledTensor(gdn_conv_pools[gi], p_u32, gdn_conv_place_bytes, &.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) });
                 if (spec.use_gdn_pingpong) {
-                    gdn_alt_arr.?[gi] = .{ .raw = try slicePooledTensor(gdn_state_alt_pools[gi], p_u32, gdn_state_place_bytes, &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }) };
-                    conv_alt_arr.?[gi] = try slicePooledTensor(gdn_conv_alt_pools[gi], p_u32, gdn_conv_place_bytes, &.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) });
+                    sl.gdn_states_alt.?[gi] = .{ .raw = try slicePooledTensor(gdn_state_alt_pools[gi], p_u32, gdn_state_place_bytes, &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }) };
+                    sl.gdn_conv_states_alt.?[gi] = try slicePooledTensor(gdn_conv_alt_pools[gi], p_u32, gdn_conv_place_bytes, &.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) });
                 }
             }
 
-            const kvk_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-            errdefer allocator.free(kvk_arr);
-            const kvv_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-            errdefer allocator.free(kvv_arr);
-            const qsa_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-            errdefer allocator.free(qsa_arr);
-            const qsa_q_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-            errdefer allocator.free(qsa_q_arr);
-            const qsa_s_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-            errdefer allocator.free(qsa_s_arr);
-            const qsa_q_len = try allocator.alloc(u32, spec.full_attn_layers);
-            errdefer allocator.free(qsa_q_len);
-            const qsa_tail_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
-            errdefer allocator.free(qsa_tail_arr);
-            const qsa_tail_lens = try allocator.alloc(u32, spec.full_attn_layers);
-            errdefer allocator.free(qsa_tail_lens);
-            const qsa_nb_arr = try allocator.alloc(u32, spec.full_attn_layers);
-            errdefer allocator.free(qsa_nb_arr);
-            @memset(qsa_q_len, 0);
-            @memset(qsa_tail_lens, 0);
-            @memset(qsa_nb_arr, 0);
-
             for (0..spec.full_attn_layers) |fi| {
-                kvk_arr[fi] = try slicePooledTensor(kv_k_pools[fi], p_u32, kv_place_bytes, &.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) });
-                kvv_arr[fi] = try slicePooledTensor(kv_v_pools[fi], p_u32, kv_place_bytes, &.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) });
-                qsa_arr[fi] = try slicePooledTensor(qsa_k_pools[fi], p_u32, qsa_pool_place_bytes, &.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) });
-                qsa_q_arr[fi] = try slicePooledTensor(qsa_k_pool_qs[fi], p_u32, qsa_q_place_bytes, &.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) });
-                qsa_s_arr[fi] = try slicePooledTensor(qsa_k_pool_ss[fi], p_u32, qsa_s_place_bytes, &.{@intCast(spec.qsa_pool_blocks)});
-                qsa_tail_arr[fi] = try slicePooledTensor(qsa_k_raw_tails[fi], p_u32, qsa_tail_place_bytes, &.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) });
+                sl.kv_k_caches[fi] = try slicePooledTensor(kv_k_pools[fi], p_u32, kv_place_bytes, &.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) });
+                sl.kv_v_caches[fi] = try slicePooledTensor(kv_v_pools[fi], p_u32, kv_place_bytes, &.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) });
+                sl.qsa_k_pools[fi] = try slicePooledTensor(qsa_k_pools[fi], p_u32, qsa_pool_place_bytes, &.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) });
+                sl.qsa_k_pool_q[fi] = try slicePooledTensor(qsa_k_pool_qs[fi], p_u32, qsa_q_place_bytes, &.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) });
+                sl.qsa_k_pool_s[fi] = try slicePooledTensor(qsa_k_pool_ss[fi], p_u32, qsa_s_place_bytes, &.{@intCast(spec.qsa_pool_blocks)});
+                sl.qsa_k_raw_tails[fi] = try slicePooledTensor(qsa_k_raw_tails[fi], p_u32, qsa_tail_place_bytes, &.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) });
             }
 
-            const ple_cs: ?qs.Tensor = if (ple_conv_pool) |pp|
+            sl.ple_conv_state = if (ple_conv_pool) |pp|
                 try slicePooledTensor(pp, p_u32, ple_place_bytes, &.{ 1, @intCast(spec.ple_state_len), @intCast(spec.ple_c_tot) })
             else
                 null;
-            const ple_cs_alt: ?qs.Tensor = if (ple_conv_alt_pool) |pp|
+            sl.ple_conv_state_alt = if (ple_conv_alt_pool) |pp|
                 try slicePooledTensor(pp, p_u32, ple_place_bytes, &.{ 1, @intCast(spec.ple_state_len), @intCast(spec.ple_c_tot) })
             else
                 null;
-            const logits_t = try slicePooledTensor(logits_f32_pool, p_u32, logits_place_bytes, &.{ @intCast(spec_decode.MAX_VERIFY_TOKENS), @intCast(spec.vocab_size) });
+            sl.logits_f32 = try slicePooledTensor(logits_f32_pool, p_u32, logits_place_bytes, &.{ @intCast(spec_decode.MAX_VERIFY_TOKENS), @intCast(spec.vocab_size) });
 
             const pp_ones_lr = try compact_arena.allocTensor(&.{ 1, lr_i }, .bfloat16);
             const pp_two_s = try compact_arena.allocTensor(&.{1}, .bfloat16);
@@ -623,6 +712,14 @@ pub const PoolBlock = struct {
                 pp_nonfinite[bi] = try compact_arena.allocTensor(&.{1}, .uint32);
                 pp_ple_hist[bi] = try compact_arena.allocTensor(&.{ 1, @intCast(ple_hash.MAX_NGRAM_SIZE - 1) }, .uint32);
             }
+
+            if (has_df2_rings) {
+                for (0..spec.df2_layers) |li| {
+                    df2_slots[pi].k_rings[li] = try slicePooledTensor(df2_k_ring_pools[li], p_u32, df2_ring_place_bytes, &.{ @intCast(spec.df2_hkv), @intCast(spec.df2_ring_cap), @intCast(spec.df2_head_dim) });
+                    df2_slots[pi].v_rings[li] = try slicePooledTensor(df2_v_ring_pools[li], p_u32, df2_ring_place_bytes, &.{ @intCast(spec.df2_hkv), @intCast(spec.df2_ring_cap), @intCast(spec.df2_head_dim) });
+                }
+            }
+
             @memset(pp_ones_lr.hostSlice(u16).?, qs.f32ToBf16(1.0));
             pp_two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
             const pr = pp_rope_probe.hostSlice(f32).?;
@@ -631,65 +728,19 @@ pub const PoolBlock = struct {
             const mit = pp_moe_ids.hostSlice(u32).?;
             for (0..@as(usize, @intCast(topk_i))) |idx| mit[idx] = @intCast(idx);
 
-            places[pi] = .{
-                .gdn_states = gdn_arr,
-                .gdn_conv_states = conv_arr,
-                .gdn_states_alt = gdn_alt_arr,
-                .gdn_conv_states_alt = conv_alt_arr,
-                .gdn_buf_idx = @splat(0),
-                .kv_k_caches = kvk_arr,
-                .kv_v_caches = kvv_arr,
-                .qsa_k_pools = qsa_arr,
-                .qsa_k_pool_q = qsa_q_arr,
-                .qsa_k_pool_s = qsa_s_arr,
-                .qsa_k_pool_q_len = qsa_q_len,
-                .qsa_k_raw_tails = qsa_tail_arr,
-                .qsa_k_tail_lens = qsa_tail_lens,
-                .qsa_nb_cached = qsa_nb_arr,
-                .ple_conv_state = ple_cs,
-                .ple_conv_state_alt = ple_cs_alt,
-                .ple_conv_buf_idx = 0,
-                .ple_conv_valid = false,
-                .ple_prev_toks = @splat(0),
-                .ple_prev_valid = false,
-                .kv_pos = 0,
-                .dirty = false,
-                .logits_f32 = logits_t,
-                .planned_gpu_cores = planned_gpu_cores,
-                .plain_pipe = .{
-                    .ones_lr = pp_ones_lr,
-                    .two_s = pp_two_s,
-                    .qsa_pos_i32 = pp_qsa_pos,
-                    .attn_rope_probe = pp_rope_probe,
-                    .moe_id_toks = pp_moe_ids,
-                    .ple_params = pp_ple_params,
-                    .ple_params_ready = false,
-                    .tok_id = pp_tok_id,
-                    .tok_val = pp_tok_val,
-                    .nonfinite = pp_nonfinite,
-                    .ple_prev_hist = pp_ple_hist,
-                },
+            sl.plain_pipe = .{
+                .ones_lr = pp_ones_lr,
+                .two_s = pp_two_s,
+                .qsa_pos_i32 = pp_qsa_pos,
+                .attn_rope_probe = pp_rope_probe,
+                .moe_id_toks = pp_moe_ids,
+                .ple_params = pp_ple_params,
+                .ple_params_ready = false,
+                .tok_id = pp_tok_id,
+                .tok_val = pp_tok_val,
+                .nonfinite = pp_nonfinite,
+                .ple_prev_hist = pp_ple_hist,
             };
-            built_places = pi + 1;
-
-            if (has_df2_rings) {
-                const kr = try allocator.alloc(qs.Tensor, spec.df2_layers);
-                errdefer allocator.free(kr);
-                const vr = try allocator.alloc(qs.Tensor, spec.df2_layers);
-                errdefer allocator.free(vr);
-                for (0..spec.df2_layers) |li| {
-                    kr[li] = try slicePooledTensor(df2_k_ring_pools[li], p_u32, df2_ring_place_bytes, &.{ @intCast(spec.df2_hkv), @intCast(spec.df2_ring_cap), @intCast(spec.df2_head_dim) });
-                    vr[li] = try slicePooledTensor(df2_v_ring_pools[li], p_u32, df2_ring_place_bytes, &.{ @intCast(spec.df2_hkv), @intCast(spec.df2_ring_cap), @intCast(spec.df2_head_dim) });
-                }
-                df2_slots[pi] = .{
-                    .k_rings = kr,
-                    .v_rings = vr,
-                    .prefill_taps = &.{},
-                    .ring_cap = spec.df2_ring_cap,
-                    .sliding_window = spec.df2_sliding_window,
-                };
-                built_df2 = pi + 1;
-            }
         }
 
         const in_use = try allocator.alloc(bool, places_cap);
@@ -756,62 +807,13 @@ pub const PoolBlock = struct {
         a.free(self.kv_k_arenas);
     }
 
-    /// Resets ONLY `place_idx`'s recurrent/PLE/DFlash2/logits rows and host cursors inside this
-    /// block, never touching any byte of neighbor places `j != place_idx`.
+    /// Resets ONLY `place_idx` inside this block using the single shared `resetSlotDataflowState`
+    /// rules (Block 0 rules: skips alt/logits/ring-byte memsets; resets DFlash2 ring cursors only;
+    /// never touches neighbor places `j != place_idx`).
     pub fn resetPoolPlace(self: *PoolBlock, place_idx: u32, force: bool) void {
         if (place_idx >= self.places.len) return;
-        const sl = &self.places[place_idx];
-        if (!force and !sl.dirty and sl.kv_pos == 0 and !sl.plain_pipe_discarded) return;
-        for (sl.gdn_states) |st| {
-            if (st.raw.hostPtr()) |hp| @memset(hp[0..st.raw.nbytes()], 0);
-        }
-        for (sl.gdn_conv_states) |cs| {
-            if (cs.hostPtr()) |hp| @memset(hp[0..cs.nbytes()], 0);
-        }
-        if (sl.gdn_states_alt) |alts| {
-            for (alts) |st| {
-                if (st.raw.hostPtr()) |hp| @memset(hp[0..st.raw.nbytes()], 0);
-            }
-        }
-        if (sl.gdn_conv_states_alt) |alts| {
-            for (alts) |cs| {
-                if (cs.hostPtr()) |hp| @memset(hp[0..cs.nbytes()], 0);
-            }
-        }
-        if (sl.ple_conv_state) |pcs| {
-            if (pcs.hostPtr()) |hp| @memset(hp[0..pcs.nbytes()], 0);
-        }
-        if (sl.ple_conv_state_alt) |pcs| {
-            if (pcs.hostPtr()) |hp| @memset(hp[0..pcs.nbytes()], 0);
-        }
-        if (sl.logits_f32.hostPtr()) |hp| @memset(hp[0..sl.logits_f32.nbytes()], 0);
-        if (sl.plain_pipe) |*pp| {
-            for (0..2) |bi| {
-                if (pp.tok_id[bi].hostSlice(i32)) |s| s[0] = 0;
-                if (pp.tok_val[bi].hostSlice(f32)) |s| s[0] = 0.0;
-                if (pp.nonfinite[bi].hostSlice(u32)) |s| s[0] = 0;
-                if (pp.ple_prev_hist[bi].hostSlice(u32)) |s| @memset(s, 0);
-            }
-        }
-        if (place_idx < self.df2_slots.len) {
-            const ds = &self.df2_slots[place_idx];
-            for (ds.k_rings) |t| {
-                if (t.hostPtr()) |hp| @memset(hp[0..t.nbytes()], 0);
-            }
-            for (ds.v_rings) |t| {
-                if (t.hostPtr()) |hp| @memset(hp[0..t.nbytes()], 0);
-            }
-            ds.reset();
-        }
-        sl.gdn_buf_idx = @splat(0);
-        sl.ple_conv_buf_idx = 0;
-        sl.ple_conv_valid = false;
-        sl.ple_prev_toks = @splat(0);
-        sl.ple_prev_valid = false;
-        sl.resetQsaCursors();
-        sl.kv_pos = 0;
-        sl.dirty = false;
-        sl.plain_pipe_discarded = false;
+        const ds: ?*drafter_dflash2.DFlash2SlotState = if (place_idx < self.df2_slots.len) &self.df2_slots[place_idx] else null;
+        resetSlotDataflowState(&self.places[place_idx], ds, force);
     }
 
     fn freePlaceSlices(allocator: Allocator, sl: *forward_dataflow.SlotDataflowState) void {
@@ -830,6 +832,62 @@ pub const PoolBlock = struct {
         allocator.free(sl.qsa_nb_cached);
     }
 };
+
+/// Single shared reset function for ANY `SlotDataflowState` (Block 0 AND extra Pool Block places, M3).
+/// Follows Block 0's rules (`qwen4#70`): zeroes primary GDN state/conv and PLE conv, resets QSA/PLE/
+/// DFlash2/MTP/verify_capture cursors, and skips write-before-read alt buffers, `logits_f32`, KV/QSA
+/// storage, and DFlash2 ring bytes (~90 MiB/request memset stall avoided on the step thread).
+pub fn resetSlotDataflowState(
+    sl: *forward_dataflow.SlotDataflowState,
+    df2_slot: ?*drafter_dflash2.DFlash2SlotState,
+    force: bool,
+) void {
+    sl.dflash2_tap_enabled = true;
+    if (!force and !sl.dirty and sl.kv_pos == 0 and !sl.plain_pipe_discarded) return;
+    for (sl.gdn_states) |st| {
+        if (st.raw.hostPtr()) |hp| @memset(hp[0..st.raw.nbytes()], 0);
+    }
+    for (sl.gdn_conv_states) |cs| {
+        if (cs.hostPtr()) |hp| @memset(hp[0..cs.nbytes()], 0);
+    }
+    // `gdn_states_alt` / `gdn_conv_states_alt`, `ple_conv_state_alt`, `logits_f32`, KV/QSA pools,
+    // and DFlash2 `k_rings`/`v_rings` are write-before-read after cursor reset; skip host memset.
+    sl.gdn_buf_idx = @splat(0);
+    sl.resetQsaCursors();
+    if (sl.ple_conv_state) |pcs| {
+        if (pcs.hostPtr()) |hp| @memset(hp[0..pcs.nbytes()], 0);
+    }
+    sl.ple_conv_buf_idx = 0;
+    sl.ple_conv_valid = false;
+    sl.ple_prev_toks = @splat(0);
+    sl.ple_prev_valid = false;
+    if (sl.plain_pipe) |*pp| {
+        for (0..2) |bi| {
+            if (pp.tok_id[bi].hostSlice(i32)) |s| s[0] = 0;
+            if (pp.tok_val[bi].hostSlice(f32)) |s| s[0] = 0.0;
+            if (pp.nonfinite[bi].hostSlice(u32)) |s| s[0] = 0;
+            if (pp.ple_prev_hist[bi].hostSlice(u32)) |s| @memset(s, 0);
+        }
+    }
+    if (sl.verify_capture) |*vc| vc.clearActive();
+    if (sl.mtp) |*ms| {
+        ms.reset();
+        @memset(ms.last_stream.hostSlice(u16).?, 0);
+        @memset(ms.draft_stream.hostSlice(u16).?, 0);
+        @memset(ms.draft_k.hostSlice(u16).?, 0);
+        @memset(ms.draft_v.hostSlice(u16).?, 0);
+        @memset(ms.draft_kraw.hostSlice(u16).?, 0);
+        @memset(ms.qsa_k_raw_tail.hostSlice(u16).?, 0);
+    }
+    if (df2_slot) |ds| ds.reset();
+    sl.dflash2_tap = null;
+    sl.dflash2_tap_captured_rows = 0;
+    sl.dflash2_tap_enabled = true;
+    sl.mtp_observe_enabled = true;
+    sl.plain_pipe_discarded = false;
+    sl.kv_pos = 0;
+    sl.dirty = false;
+}
 
 /// Result posted by `PoolAllocWorker` for single-thread step-boundary publication.
 pub const CompletedBlock = union(enum) {
@@ -1024,7 +1082,13 @@ pub const PoolRegistry = struct {
     live_extra_bytes: u64 = 0,
     peak_extra_bytes: u64 = 0,
     os_refused_latch: bool = false,
-    os_alloc_refusals: u64 = 0,
+    os_refusal_retry_armed: bool = false,
+    os_refusal_last_ns: i128 = 0,
+    os_refusal_retry_after_ns: i128 = 30 * std.time.ns_per_s,
+    os_alloc_refusals: std.atomic.Value(u64) = .init(0),
+    os_refusal_retries: std.atomic.Value(u64) = .init(0),
+    building_block_idx: std.atomic.Value(u32) = .init(0),
+    building_bytes: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: Allocator, contract: QuickbatchMemoryContract) !PoolRegistry {
         const extra = try allocator.alloc(BlockSlot, contract.extra_block_count);
@@ -1075,6 +1139,14 @@ pub const PoolRegistry = struct {
         const c = self.coordForHandle(gpu_slot) orelse return false;
         if (c.block_idx == 0) return true;
         return self.extra_blocks[c.block_idx - 1].ready;
+    }
+
+    pub fn activePlaces(self: *const PoolRegistry) u32 {
+        var active: u32 = if (self.occupied[0]) 1 else 0;
+        for (self.extra_blocks) |eb| {
+            if (eb.ready) active += eb.active_places;
+        }
+        return active;
     }
 
     pub fn freeReadyPlaces(self: *const PoolRegistry) u32 {
@@ -1130,16 +1202,59 @@ pub const PoolRegistry = struct {
         if (c.block_idx > 0) self.extra_blocks[c.block_idx - 1].active_places -|= 1;
     }
 
+    pub fn osAllocRefusals(self: *const PoolRegistry) u64 {
+        return self.os_alloc_refusals.load(.acquire);
+    }
+
+    pub fn osRefusalRetries(self: *const PoolRegistry) u64 {
+        return self.os_refusal_retries.load(.acquire);
+    }
+
+    pub fn buildingBlockIdx(self: *const PoolRegistry) u32 {
+        return self.building_block_idx.load(.acquire);
+    }
+
+    pub fn buildingBytes(self: *const PoolRegistry) u64 {
+        return self.building_bytes.load(.acquire);
+    }
+
+    pub fn setBuilding(self: *PoolRegistry, extra_idx: u32, block_bytes: u64) void {
+        self.building_block_idx.store(extra_idx + 1, .release);
+        self.building_bytes.store(block_bytes, .release);
+    }
+
+    pub fn clearBuilding(self: *PoolRegistry) void {
+        self.building_block_idx.store(0, .release);
+        self.building_bytes.store(0, .release);
+    }
+
     /// Selects the lowest-index unallocated extra block to build when demand warrants it.
-    /// Returns `null` when `os_refused_latch` is active (no per-step retry!).
-    pub fn nextBlockToAllocate(self: *const PoolRegistry, pending_count: usize) ?u32 {
-        if (self.os_refused_latch) return null;
-        const need_more = (pending_count > 0) or (self.freeReadyPlaces() <= 1);
-        if (!need_more) return null;
+    /// M1: never builds while completely idle (`activePlaces() == 0 && pending_count == 0`).
+    /// M5: single retry owner after OS refusal — retries once after a request ends OR after
+    /// `os_refusal_retry_after_ns`, never on every step, and counts every retry.
+    pub fn nextBlockToAllocate(self: *PoolRegistry, pending_count: usize) ?u32 {
+        return self.nextBlockToAllocateAt(pending_count, std.Io.Clock.awake.now(io).nanoseconds);
+    }
+
+    pub fn nextBlockToAllocateAt(self: *PoolRegistry, pending_count: usize, now_ns: i128) ?u32 {
+        const has_demand = (pending_count > 0) or (self.activePlaces() > 0 and self.freeReadyPlaces() <= 1);
+        if (!has_demand) return null;
+        var candidate: ?u32 = null;
         for (self.extra_blocks, 0..) |eb, ei| {
-            if (!eb.ready) return @intCast(ei);
+            if (!eb.ready) {
+                candidate = @intCast(ei);
+                break;
+            }
         }
-        return null;
+        const cand = candidate orelse return null;
+        if (self.os_refused_latch) {
+            const elapsed_ok = (now_ns - self.os_refusal_last_ns) >= self.os_refusal_retry_after_ns;
+            if (!self.os_refusal_retry_armed and !elapsed_ok) return null;
+            self.os_refused_latch = false;
+            self.os_refusal_retry_armed = false;
+            _ = self.os_refusal_retries.fetchAdd(1, .acq_rel);
+        }
+        return cand;
     }
 
     /// Step-thread publication of a completed extra block.
@@ -1148,6 +1263,7 @@ pub const PoolRegistry = struct {
         std.debug.assert(!eb.ready);
         eb.ready = true;
         eb.block_bytes = actual_bytes;
+        self.clearBuilding();
         self.ready_places += eb.places_cap;
         self.live_extra_bytes += actual_bytes;
         if (self.live_extra_bytes > self.peak_extra_bytes) {
@@ -1156,15 +1272,29 @@ pub const PoolRegistry = struct {
         return self.ready_places;
     }
 
-    /// Step-thread record of OS allocation refusal (latches until trim or budget change).
+    /// Step-thread record of OS allocation refusal (latches until trim, budget change,
+    /// request completion, or cooldown elapsed).
     pub fn recordOsRefusal(self: *PoolRegistry) void {
+        self.recordOsRefusalAt(std.Io.Clock.awake.now(io).nanoseconds);
+    }
+
+    pub fn recordOsRefusalAt(self: *PoolRegistry, now_ns: i128) void {
+        self.clearBuilding();
         self.os_refused_latch = true;
-        self.os_alloc_refusals += 1;
+        self.os_refusal_retry_armed = false;
+        self.os_refusal_last_ns = now_ns;
+        _ = self.os_alloc_refusals.fetchAdd(1, .acq_rel);
+    }
+
+    /// Called when a request ends so an OS refusal on Block 1 (with nothing to trim) can retry once.
+    pub fn onRequestEnded(self: *PoolRegistry) void {
+        if (self.os_refused_latch) self.os_refusal_retry_armed = true;
     }
 
     /// Clears refusal latch when budget changes.
     pub fn onBudgetChanged(self: *PoolRegistry) void {
         self.os_refused_latch = false;
+        self.os_refusal_retry_armed = false;
     }
 
     /// Marks an empty, non-in-flight extra block trimmed (returns freed bytes, or 0 if not trimmable).
@@ -1177,6 +1307,7 @@ pub const PoolRegistry = struct {
         self.ready_places -|= eb.places_cap;
         self.live_extra_bytes -|= freed;
         self.os_refused_latch = false;
+        self.os_refusal_retry_armed = false;
         return freed;
     }
 };
@@ -1222,7 +1353,7 @@ test "pool_blocks: every per-layer buffer stays <= 8 GiB across 16K..1M and whol
     for ([_]u32{ 16_384, 131_072, 262_144, 1_048_576 }) |ctx| {
         const spec = sampleHint8Spec(ctx);
         for ([_]u64{ budget_96, budget_420 }) |budget| {
-            const c = planQuickbatchMemoryContract(spec, open_bytes, page, budget, budget, 0, MAX_CONCURRENT_HARD_CAP, 0);
+            const c = planQuickbatchMemoryContract(spec, open_bytes, page, budget, budget, 0, MAX_CONCURRENT_HARD_CAP, 0, 0);
             try testing.expect(c.num_pages >= 1);
             try testing.expectEqual(c.num_pages, c.max_batch_size);
             try testing.expectEqual(@as(u64, c.num_pages) * c.bytes_per_page, c.memory_budget_bytes);
@@ -1235,11 +1366,19 @@ test "pool_blocks: every per-layer buffer stays <= 8 GiB across 16K..1M and whol
         }
     }
 
-    // N=1 default: zero extra blocks, memory_budget == 1 page.
-    const c1 = planQuickbatchMemoryContract(sampleHint8Spec(16_384), open_bytes, page, budget_96, budget_96, 0, 1, 0);
+    // N=1 default: zero extra blocks, memory_budget == 1 page, fixed_first == 0 even if B1 passes 92 MiB.
+    const c1 = planQuickbatchMemoryContract(sampleHint8Spec(16_384), open_bytes, page, budget_96, budget_96, 0, 1, 0, 92 * 1024 * 1024);
     try testing.expectEqual(@as(u32, 1), c1.num_pages);
     try testing.expectEqual(@as(u32, 0), c1.extra_block_count);
+    try testing.expectEqual(@as(u64, 0), c1.first_extra_block_fixed_bytes);
     try testing.expectEqual(@as(u64, 0), c1.totalExtraBlockBytes());
+
+    // B1 fixed cost on first extra block (~92 MiB verify capture arena): whole-block fit includes it.
+    const fixed_92m: u64 = 92 * 1024 * 1024;
+    const c_b1 = planQuickbatchMemoryContract(sampleHint8Spec(16_384), open_bytes, page, budget_96, budget_96, 0, MAX_CONCURRENT_HARD_CAP, 0, fixed_92m);
+    try testing.expect(c_b1.extra_block_count >= 1);
+    try testing.expectEqual(roundedArena(fixed_92m, page), c_b1.first_extra_block_fixed_bytes);
+    try testing.expect(open_bytes + c_b1.totalExtraBlockBytes() <= budget_96);
 }
 
 test "pool_blocks: tail_places rounding boundary picks largest t with block_bytes(t) <= remainder" {
@@ -1275,7 +1414,7 @@ test "pool_blocks: tail_places rounding boundary picks largest t with block_byte
 
     // Remainder is 1 byte shy of `block_bytes(3)` -> tail_places MUST be 2, and invariant holds.
     const budget_under = open_bytes + full_b + (b3 - 1);
-    const c_under = planQuickbatchMemoryContract(spec, open_bytes, page, budget_under, budget_under, 0, 100, p);
+    const c_under = planQuickbatchMemoryContract(spec, open_bytes, page, budget_under, budget_under, 0, 100, p, 0);
     try testing.expectEqual(@as(u32, 1), c_under.num_full_blocks);
     try testing.expectEqual(@as(u32, 2), c_under.tail_places);
     try testing.expectEqual(b2, c_under.tail_block_bytes);
@@ -1283,7 +1422,7 @@ test "pool_blocks: tail_places rounding boundary picks largest t with block_byte
 
     // Exact `block_bytes(3)` -> tail_places MUST be 3, and invariant holds.
     const budget_exact = open_bytes + full_b + b3;
-    const c_exact = planQuickbatchMemoryContract(spec, open_bytes, page, budget_exact, budget_exact, 0, 100, p);
+    const c_exact = planQuickbatchMemoryContract(spec, open_bytes, page, budget_exact, budget_exact, 0, 100, p, 0);
     try testing.expectEqual(@as(u32, 1), c_exact.num_full_blocks);
     try testing.expectEqual(@as(u32, 3), c_exact.tail_places);
     try testing.expectEqual(b3, c_exact.tail_block_bytes);
@@ -1299,7 +1438,7 @@ test "pool_blocks: middle-block trim (block 1 of 3) and admit P+1 never lands in
     const full_b = computeBlockBufferSizes(spec, p, page).total_bytes;
     // Budget for Block 0 (1) + 3 extra blocks of P=4 (12) = 13 places.
     const budget = open_bytes + 3 * full_b;
-    const contract = planQuickbatchMemoryContract(spec, open_bytes, page, budget, budget, 0, 13, p);
+    const contract = planQuickbatchMemoryContract(spec, open_bytes, page, budget, budget, 0, 13, p, 0);
     try testing.expectEqual(@as(u32, 3), contract.extra_block_count);
 
     var reg = try PoolRegistry.init(testing.allocator, contract);
@@ -1330,36 +1469,109 @@ test "pool_blocks: middle-block trim (block 1 of 3) and admit P+1 never lands in
     for (admitted) |h| reg.releasePlace(h);
 }
 
-test "pool_blocks: OS allocation refusal latches until trim or budget change (no per-step retry)" {
+test "pool_blocks (M1): idle step after trim builds nothing; active request builds ahead" {
     const testing = std.testing;
     const page: u64 = 16384;
     const spec = sampleHint8Spec(16_384);
     const open_bytes: u64 = 36 * 1024 * 1024 * 1024;
     const p: u32 = 4;
     const full_b = computeBlockBufferSizes(spec, p, page).total_bytes;
-    const contract = planQuickbatchMemoryContract(spec, open_bytes, page, open_bytes + 2 * full_b, open_bytes + 2 * full_b, 0, 9, p);
+    const contract = planQuickbatchMemoryContract(spec, open_bytes, page, open_bytes + 2 * full_b, open_bytes + 2 * full_b, 0, 9, p, 0);
 
     var reg = try PoolRegistry.init(testing.allocator, contract);
     defer reg.deinit();
 
-    // First block publishes fine.
+    // Idle right after open (0 active, 0 pending): MUST build nothing.
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(0));
+
+    // Publish block 1, use a place, release it, trim block 1 -> back to Block 0 only (free=1, active=0).
     _ = reg.publishReadyBlock(0, full_b);
-    try testing.expectEqual(@as(?u32, 1), reg.nextBlockToAllocate(1));
-
-    // OS refuses second block -> latches, increments counter, nextBlockToAllocate returns null on every step.
-    reg.recordOsRefusal();
-    try testing.expectEqual(@as(u64, 1), reg.os_alloc_refusals);
-    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(10));
-    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(10));
-
-    // Freeing a block clears the latch and allows retrying.
+    try testing.expect(reg.acquirePlace(1));
+    reg.releasePlace(1);
     try testing.expectEqual(full_b, reg.trimExtraBlock(0));
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocate(1));
+    try testing.expectEqual(@as(u32, 1), reg.ready_places);
+    try testing.expectEqual(@as(u32, 0), reg.activePlaces());
 
-    // Budget change also clears latch.
-    reg.recordOsRefusal();
-    try testing.expectEqual(@as(u64, 2), reg.os_alloc_refusals);
-    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(1));
-    reg.onBudgetChanged();
+    // Idle step after trim (0 active, 0 pending): MUST NOT rebuild block 1!
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(0));
+
+    // Running 1 request on Block 0 (active=1, free=0) OR pending > 0 builds ahead.
+    try testing.expect(reg.acquirePlace(0));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocate(0));
+    reg.releasePlace(0);
     try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocate(1));
+}
+
+test "pool_blocks (M4): FailingAllocator sweep over partial block place+df2 build has zero double-free or leak" {
+    const testing = std.testing;
+    const spec = sampleHint8Spec(256);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const res = PoolBlock.allocAllPlaceHostArrays(fa.allocator(), spec, 3, true, 40);
+        if (res) |*arrays_const| {
+            var arrays = arrays_const.*;
+            arrays.deinit(fa.allocator());
+            try testing.expect(fail_index > 20);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "pool_blocks (M5 + M6): OS refusal on Block 1 retries after cooldown or request end, never per step, and atomic building stats track in-flight block" {
+    const testing = std.testing;
+    const page: u64 = 16384;
+    const spec = sampleHint8Spec(16_384);
+    const open_bytes: u64 = 36 * 1024 * 1024 * 1024;
+    const p: u32 = 4;
+    const full_b = computeBlockBufferSizes(spec, p, page).total_bytes;
+    const contract = planQuickbatchMemoryContract(spec, open_bytes, page, open_bytes + 2 * full_b, open_bytes + 2 * full_b, 0, 9, p, 0);
+
+    var reg = try PoolRegistry.init(testing.allocator, contract);
+    defer reg.deinit();
+    reg.os_refusal_retry_after_ns = 30 * std.time.ns_per_s;
+
+    const t0: i128 = 1_000_000_000;
+    // Mark Block 1 as building -> atomic building stats show it immediately.
+    reg.setBuilding(0, full_b);
+    try testing.expectEqual(@as(u32, 1), reg.buildingBlockIdx());
+    try testing.expectEqual(full_b, reg.buildingBytes());
+
+    // First extra block itself refused (nothing to trim!): clears building, latches refusal.
+    reg.recordOsRefusalAt(t0);
+    try testing.expectEqual(@as(u32, 0), reg.buildingBlockIdx());
+    try testing.expectEqual(@as(u64, 0), reg.buildingBytes());
+    try testing.expectEqual(@as(u64, 1), reg.osAllocRefusals());
+    try testing.expectEqual(@as(u64, 0), reg.osRefusalRetries());
+
+    // Per-step calls within cooldown MUST return null (never retry every step!).
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocateAt(5, t0 + 1 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocateAt(5, t0 + 29 * std.time.ns_per_s));
+    try testing.expectEqual(@as(u64, 0), reg.osRefusalRetries());
+
+    // Cooldown elapsed -> retries once and increments retry counter.
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(1, t0 + 30 * std.time.ns_per_s));
+    try testing.expectEqual(@as(u64, 1), reg.osRefusalRetries());
+
+    // Second refusal -> request completion arms one retry without waiting for cooldown.
+    reg.recordOsRefusalAt(t0 + 31 * std.time.ns_per_s);
+    try testing.expectEqual(@as(u64, 2), reg.osAllocRefusals());
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocateAt(1, t0 + 32 * std.time.ns_per_s));
+    reg.onRequestEnded();
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(1, t0 + 32 * std.time.ns_per_s));
+    try testing.expectEqual(@as(u64, 2), reg.osRefusalRetries());
+
+    // Trim & budget change still clear the latch as well.
+    reg.setBuilding(0, full_b);
+    _ = reg.publishReadyBlock(0, full_b);
+    try testing.expectEqual(@as(u32, 0), reg.buildingBlockIdx());
+    try testing.expectEqual(@as(u64, 0), reg.buildingBytes());
+    reg.recordOsRefusalAt(t0 + 40 * std.time.ns_per_s);
+    try testing.expectEqual(full_b, reg.trimExtraBlock(0));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(1, t0 + 41 * std.time.ns_per_s));
+    reg.recordOsRefusalAt(t0 + 42 * std.time.ns_per_s);
+    reg.onBudgetChanged();
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(1, t0 + 43 * std.time.ns_per_s));
 }

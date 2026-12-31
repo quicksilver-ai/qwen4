@@ -1279,17 +1279,24 @@ pub fn memoryContract(model: *anyopaque) ?pool_blocks.QuickbatchMemoryContract {
     return if (h.gpu) |*g| g.memory_contract else null;
 }
 
-/// Step-thread poll for a completed extra pool block; updates live `memory_stats` and returns
-/// the new total `ready_places` count if a block was published.
+pub fn hasExtraPoolBlocks(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.hasExtraPoolBlocks() else false;
+}
+
+/// Step-thread poll for a completed extra pool block; updates live `memory_stats` ONLY when a
+/// block actually published or was refused (S1: zero per-token snapshot work at N=1/idle).
 pub fn pollPoolBlockReady(model: *anyopaque) ?u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
     const g = if (h.gpu) |*gpu| gpu else return null;
-    const res = g.pollPoolBlockReady();
-    h.publishSnapshots();
-    return res;
+    if (!g.hasExtraPoolBlocks()) return null;
+    const res = g.pollPoolBlockReadyDetailed();
+    if (res.changed) h.publishSnapshots();
+    return res.ready_places;
 }
 
 /// Requests off-step creation of the next unallocated extra pool block when needed.
+/// Publishes live `memory_stats` immediately when a block starts building or fails to start (M6).
 pub fn requestPoolBlockIfNeeded(
     model: *anyopaque,
     pending_count: usize,
@@ -1298,7 +1305,15 @@ pub fn requestPoolBlockIfNeeded(
 ) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
     const g = if (h.gpu) |*gpu| gpu else return false;
-    return g.requestPoolBlockIfNeeded(pending_count, wake_fn, wake_ctx);
+    if (!g.hasExtraPoolBlocks()) return false;
+    const res = g.requestPoolBlockIfNeededDetailed(pending_count, wake_fn, wake_ctx);
+    if (res.changed) h.publishSnapshots();
+    return res.started;
+}
+
+pub fn onRequestEnded(model: *anyopaque) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| g.onRequestEnded();
 }
 
 pub fn readyPlacesCount(model: *anyopaque) u32 {
@@ -1315,6 +1330,9 @@ pub fn trimEmptyExtraBlocks(model: *anyopaque) metal_exec.MetalExecutor.TrimBloc
     const h: *Handle = @ptrCast(@alignCast(model));
     const g = if (h.gpu) |*gpu| gpu else return .{ .freed_bytes = 0, .ready_places = h.engine.max_concurrent };
     const res = g.trimEmptyExtraBlocks();
+    if (h.turn.keptSlot()) |ks| {
+        if (g.slotStateConstPtr(ks) == null) h.turn.invalidate();
+    }
     if (res.freed_bytes > 0) h.publishSnapshots();
     return res;
 }
@@ -1322,6 +1340,30 @@ pub fn trimEmptyExtraBlocks(model: *anyopaque) metal_exec.MetalExecutor.TrimBloc
 pub fn osAllocRefusals(model: *anyopaque) u64 {
     const h: *const Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.osAllocRefusals() else 0;
+}
+
+pub const PoolMemoryStats = struct {
+    building_block_idx: u32 = 0,
+    building_bytes: u64 = 0,
+    os_alloc_refusals: u64 = 0,
+    os_refusal_retries: u64 = 0,
+};
+
+pub fn poolMemoryStats(model: *anyopaque) PoolMemoryStats {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*gpu| gpu else return .{};
+    return .{
+        .building_block_idx = g.poolBuildingBlockIdx(),
+        .building_bytes = g.poolBuildingBytes(),
+        .os_alloc_refusals = g.osAllocRefusals(),
+        .os_refusal_retries = g.osRefusalRetries(),
+    };
+}
+
+/// Test-only snapshot sequence counter for S1 zero-overhead verification.
+pub fn debugMemSnapSeq(model: *anyopaque) u64 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return h.mem_snap.seq.load(.acquire);
 }
 
 pub fn lastBlockAllocMs(model: *anyopaque) f64 {
@@ -3427,9 +3469,12 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
         .metrics => blk_m: {
             const snap = h.metrics_snap.read();
             const os_refusals = if (h.gpu) |*g| g.osAllocRefusals() else 0;
+            const os_retries = if (h.gpu) |*g| g.osRefusalRetries() else 0;
+            const bld_blk = if (h.gpu) |*g| g.poolBuildingBlockIdx() else 0;
+            const bld_bytes = if (h.gpu) |*g| g.poolBuildingBytes() else 0;
             break :blk_m std.fmt.bufPrint(
                 &tmp,
-                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d},\"ple_cache_bytes\":{d},\"ple_cache_hits\":{d},\"ple_cache_misses\":{d},\"ple_cache_evictions\":{d},\"os_alloc_refusals\":{d}}}",
+                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d},\"ple_cache_bytes\":{d},\"ple_cache_hits\":{d},\"ple_cache_misses\":{d},\"ple_cache_evictions\":{d},\"os_alloc_refusals\":{d},\"os_alloc_refusal_retries\":{d},\"pool_building_block\":{d},\"pool_building_bytes\":{d}}}",
                 .{
                     @tagName(h.engine.active_route),
                     snap[0],
@@ -3441,6 +3486,9 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
                     ple_st.misses,
                     ple_st.evictions,
                     os_refusals,
+                    os_retries,
+                    bld_blk,
+                    bld_bytes,
                 },
             ) catch "";
         },
