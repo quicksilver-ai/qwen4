@@ -4390,10 +4390,32 @@ pub const Qwen4EngineRuntime = struct {
 
         for (0..g_cnt) |gi| {
             const rg = step_kernels.BatchGroupPolicy.groupRange(@intCast(batch_n), group_cap, @intCast(gi));
-            const g_sidx = slot_indices[rg.start..rg.end];
-            const g_gpu = gpu_slots[rg.start..rg.end];
-            const g_tok = input_toks[rg.start..rg.end];
-            const g_len: usize = g_sidx.len;
+            // Re-filter against live lanes before submitting group `gi`: `flushPendingEmits()`
+            // during an earlier group can finish a lane belonging to group `gi` via sink `.stop`.
+            var eff_sidx_buf: [MAX_BATCH_SLOTS]u32 = undefined;
+            var eff_gpu_buf: [MAX_BATCH_SLOTS]u32 = undefined;
+            var eff_tok_buf: [MAX_BATCH_SLOTS]u32 = undefined;
+            var g_len: usize = 0;
+            for (slot_indices[rg.start..rg.end], gpu_slots[rg.start..rg.end], input_toks[rg.start..rg.end]) |sidx, gsl, tok| {
+                const lane = &self.lanes[sidx];
+                if (!lane.active) continue;
+                if (lane.req.cancelled.load(.acquire) or lane.stopped_during_inflight) {
+                    const rsn: Reason = if (lane.req.cancelled.load(.acquire) or lane.stopped_was_cancel) .cancelled else .stop;
+                    self.finishLane(sidx, rsn, Verdict.ok, false, false);
+                    continue;
+                }
+                if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
+                    self.finishLane(sidx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
+                    continue;
+                }
+                eff_sidx_buf[g_len] = sidx;
+                eff_gpu_buf[g_len] = gsl;
+                eff_tok_buf[g_len] = tok;
+                g_len += 1;
+            }
+            const g_sidx = eff_sidx_buf[0..g_len];
+            const g_gpu = eff_gpu_buf[0..g_len];
+            const g_tok = eff_tok_buf[0..g_len];
             if (g_len == 0) continue;
 
             if (g_len == 1 or !has_gpu) {

@@ -1563,6 +1563,17 @@ test "gpu-batched-decode: engine_entry N=20 (>16) pool blocks, micro-batching, l
     try std.testing.expect(mem_after.active > mem_open.active);
     try std.testing.expect(mem_after.peak >= mem_after.active);
 
+    // Wait for worker teardown (`detachSchedulerSeq` + `removeLiveReqLocked`) after `emitFinished`
+    // so the engine reports idle before calling `trim()`.
+    var st_idle: entry.Status = .{};
+    for (0..200) |_| {
+        eng.status.?(eh, &st_idle);
+        if (st_idle.running == 0 and st_idle.waiting == 0) break;
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 0), st_idle.running);
+    try std.testing.expectEqual(@as(u32, 0), st_idle.waiting);
+
     // Idle `trim()` MUST free the extra Pool Block(s) back down to open-time `Block 0` memory.
     const freed = eng.trim.?(eh, 0);
     try std.testing.expect(freed > 0);
