@@ -154,7 +154,9 @@ done
 #     when split from $QS_ROOT, and compile HINT2-8 v2 + universal INT8 WMMA Form A units
 if [ "$HINT_QS_ROOT" != "$QS_ROOT" ]; then
     for hf_k in pf_gdn_scan_hf k_delta128_cb_hf k_delta128_b4_fast_hf; do
-        HINT_ASM_S="$HINT_QS_ROOT/packages/groups/rdna_recurrent/kernels/$CHIP/${hf_k}.s"
+        rel="packages/groups/rdna_recurrent/kernels/$CHIP/${hf_k}.s"
+        [ -f "$QS_ROOT/$rel" ] && continue
+        HINT_ASM_S="$HINT_QS_ROOT/$rel"
         if [ ! -f "$HINT_ASM_S" ]; then
             echo "error: missing HINT Form B kernel: $HINT_ASM_S" >&2
             exit 1
@@ -205,6 +207,7 @@ if [ "$HINT_QS_ROOT" != "$QS_ROOT" ]; then
             "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b8_y16_w256.s"
         )
         for rel in "${HINT_GFX1151_ASM_PATHS[@]}"; do
+            [ -f "$QS_ROOT/$rel" ] && continue
             HINT_ASM_S="$HINT_QS_ROOT/$rel"
             if [ ! -f "$HINT_ASM_S" ]; then
                 echo "error: missing HINT gfx1151 wave-tile Form B kernel: $HINT_ASM_S" >&2

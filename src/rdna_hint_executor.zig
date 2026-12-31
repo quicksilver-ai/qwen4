@@ -30,6 +30,7 @@ const rdna_hint_weights = @import("shared/rdna_hint_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
+const load_policy = @import("shared/load_policy.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const suppress_mod = @import("shared/suppress.zig");
 const gpu_device = @import("shared/gpu_device.zig");
@@ -656,7 +657,7 @@ pub const SlotState = struct {
     mtp_observe_enabled: bool = true,
 };
 
-pub const RdnaHintExecutorError = rdna_hint_weights.LoadError || rdna_exec.RdnaExecutorError || op_contract.Error || error{
+pub const RdnaHintExecutorError = rdna_hint_weights.LoadError || rdna_exec.RdnaExecutorError || op_contract.Error || ple_storage.ResolveModeError || error{
     PleDiskReadFailed,
     PleRowOutOfBounds,
     PleRowWidthMismatch,
@@ -816,10 +817,29 @@ pub const RdnaHintExecutor = struct {
         lmh_draft_s4_q_bytes: u64,
         lmh_draft_s4_bytes: u64,
         resolved_ple_mode: ple_storage.PleMode,
-        ple_choice: ple_storage.PleChoice,
+        policy_choice: load_policy.Choice,
         ple_mem_bytes: u64,
         memory: memory_plan.MemoryPlan,
     };
+
+    fn probeHostRamBytes() u64 {
+        if (@import("builtin").os.tag != .linux) return 0;
+        const fd = std.posix.openatZ(std.posix.AT.FDCWD, "/proc/meminfo", .{ .ACCMODE = .RDONLY }, 0) catch return 0;
+        defer std.posix.close(fd);
+        var buf: [512]u8 = undefined;
+        const n = std.posix.read(fd, &buf) catch return 0;
+        var it = std.mem.splitScalar(u8, buf[0..n], '\n');
+        while (it.next()) |line| {
+            if (std.mem.startsWith(u8, line, "MemTotal:")) {
+                const rest = std.mem.trim(u8, line["MemTotal:".len..], " \t");
+                var tok = std.mem.tokenizeScalar(u8, rest, ' ');
+                const kb_str = tok.next() orelse return 0;
+                const kb = std.fmt.parseInt(u64, kb_str, 10) catch return 0;
+                return kb * 1024;
+            }
+        }
+        return 0;
+    }
 
     pub fn computeExecBytePlan(
         chip: rdna_plan.TargetChip,
@@ -831,83 +851,155 @@ pub const RdnaHintExecutor = struct {
         max_concurrent: u32,
         memory_budget: u64,
         dev_vram: u64,
+        refusal: ?*model_weights.Refusal,
     ) RdnaHintExecutorError!HintExecBytePlan {
-        const limit = ple_storage.MemoryLimit.of(memory_budget, dev_vram);
+        return computeExecBytePlanWithHostRam(
+            chip,
+            cfg,
+            w_plan,
+            ple_mode_opt,
+            context_window,
+            prefill_chunk_opt,
+            max_concurrent,
+            memory_budget,
+            dev_vram,
+            if (chip == .gfx1151) 0 else probeHostRamBytes(),
+            refusal,
+        );
+    }
+
+    pub fn computeExecBytePlanWithHostRam(
+        chip: rdna_plan.TargetChip,
+        cfg: config.Config,
+        w_plan: rdna_hint_weights.HintPlanSummary,
+        ple_mode_opt: ple_storage.PleModeOption,
+        context_window: u32,
+        prefill_chunk_opt: ?u32,
+        max_concurrent: u32,
+        memory_budget: u64,
+        dev_vram: u64,
+        host_ram_bytes: u64,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaHintExecutorError!HintExecBytePlan {
+        const can_resident = w_plan.has_ple and w_plan.ple_resident_eligible and w_plan.ple_raw_bytes > 0;
+        if (w_plan.has_ple and !w_plan.ple_resident_eligible and ple_mode_opt == .resident) {
+            model_weights.Refusal.setOpt(
+                refusal,
+                "qwen4[rdna_hint]: ple_mode=resident is unsupported for q4_g32 PLE tables; use ple_mode=cached or auto",
+                .{},
+            );
+            return error.UnsupportedPleModeForRoute;
+        }
+        const eff_ple_opt: ple_storage.PleModeOption = if (w_plan.has_ple and !can_resident) .cached else ple_mode_opt;
+
+        const limit = load_policy.MemoryLimit.of(memory_budget, dev_vram);
         const eff_budget = limit.bytes;
         const max_chunk = hint_policy.maxHintPrefillChunk(chip);
-        const req_chunk = prefill_chunk_opt orelse max_chunk;
-        const resolved_chunk = @min(@max(if (req_chunk == 0) max_chunk else req_chunk, 1), @min(max_chunk, context_window));
         const slot_layout = rdna_plan.computeRdnaSlotLayoutForChipEx(chip, cfg, context_window, false);
         const state_zero_off = align256(slot_layout.total_bytes * @as(u64, max_concurrent));
         const state_total = align256(state_zero_off + 4096);
+        const unified = (chip == .gfx1151);
+
+        var cand_chunks: [hint_policy.HINT_PREFILL_CHUNKS_GFX1151.len]u32 = undefined;
+        var n_cand: usize = 0;
+        if (prefill_chunk_opt) |req| {
+            if (req > 0) {
+                cand_chunks[0] = @min(@max(req, 1), @min(max_chunk, context_window));
+                n_cand = 1;
+            }
+        }
+        if (n_cand == 0) {
+            for (hint_policy.hintPrefillChunksForChip(chip)) |c| {
+                if (c <= context_window) {
+                    cand_chunks[n_cand] = c;
+                    n_cand += 1;
+                }
+            }
+            if (n_cand == 0) {
+                cand_chunks[0] = @min(max_chunk, @max(context_window, 1));
+                n_cand = 1;
+            }
+        }
+
+        const optExtras = struct {
+            fn compute(
+                wp: rdna_hint_weights.HintPlanSummary,
+                c_cfg: config.Config,
+                sl: rdna_plan.RdnaSlotLayout,
+                base_gpu: u64,
+                budget: u64,
+            ) struct { e64_rows: u32, e64_bytes: u64, s4_rows: u32, s4_q: u64, s4_bytes: u64 } {
+                var e64_rows: u32 = 0;
+                var e64_bytes: u64 = 0;
+                if (wp.has_mtp and sl.mtp_attn_layers > 0) {
+                    const rows: u32 = @min(c_cfg.vocab_size, LMH_DRAFT_ROWS);
+                    const b: u64 = align256(@as(u64, rows) * @as(u64, H) * 2);
+                    if (budget == 0 or base_gpu + b <= budget) {
+                        e64_rows = rows;
+                        e64_bytes = b;
+                    }
+                }
+                var s4_rows: u32 = 0;
+                var s4_q: u64 = 0;
+                var s4_bytes: u64 = 0;
+                if (wp.has_mtp and sl.mtp_attn_layers > 0 and c_cfg.hidden_size == H and
+                    (wp.trunk_bits == 4 or wp.trunk_bits == 5 or wp.trunk_bits == 6 or wp.trunk_bits == 8))
+                {
+                    const rows: u32 = @min(c_cfg.vocab_size, LMH_DRAFT_ROWS);
+                    const q_b: u64 = align256(@as(u64, rows) * @as(u64, H / 2));
+                    const s_b: u64 = align256(@as(u64, H / 256) * @as(u64, rows) * 4);
+                    const tot: u64 = q_b + s_b;
+                    if (budget == 0 or base_gpu + e64_bytes + tot <= budget) {
+                        s4_rows = rows;
+                        s4_q = q_b;
+                        s4_bytes = tot;
+                    }
+                }
+                return .{ .e64_rows = e64_rows, .e64_bytes = e64_bytes, .s4_rows = s4_rows, .s4_q = s4_q, .s4_bytes = s4_bytes };
+            }
+        }.compute;
+
+        var costs: [hint_policy.HINT_PREFILL_CHUNKS_GFX1151.len]load_policy.ChunkCost = undefined;
+        for (cand_chunks[0..n_cand], 0..) |c, idx| {
+            const sc = HintScratchLayout.compute(c, context_window, cfg.vocab_size);
+            const base_gpu = w_plan.gpu_weight_bytes + state_total + sc.total_bytes;
+            const ex = optExtras(w_plan, cfg, slot_layout, base_gpu, eff_budget);
+            const gpu_total = base_gpu + ex.e64_bytes + ex.s4_bytes;
+            const ple_res: u64 = if (can_resident) w_plan.ple_raw_bytes else w_plan.ple_cache_bytes;
+            const ple_disk: u64 = if (w_plan.has_ple) w_plan.ple_cache_bytes else 0;
+            costs[idx] = .{
+                .chunk = c,
+                .in_memory = if (unified)
+                    .{ .gpu = gpu_total + ple_res }
+                else
+                    .{ .gpu = gpu_total, .host = ple_res },
+                .on_disk = if (unified)
+                    .{ .gpu = gpu_total + ple_disk }
+                else
+                    .{ .gpu = gpu_total, .host = ple_disk },
+            };
+        }
+
+        const host_limit: ?load_policy.MemoryLimit = if (!unified and host_ram_bytes > 0)
+            .{ .bytes = host_ram_bytes, .source = .host }
+        else
+            null;
+        const policy_choice = load_policy.choose(.{
+            .ple_mode = eff_ple_opt,
+            .table_bytes = if (w_plan.has_ple) w_plan.ple_raw_bytes else 0,
+            .chunks = costs[0..n_cand],
+            .gpu_limit = limit,
+            .host_limit = host_limit,
+        });
+
+        const resolved_chunk = policy_choice.chunk;
+        const resolved_ple_mode: ple_storage.PleMode = if (can_resident) policy_choice.mode else .cached;
         const scratch = HintScratchLayout.compute(resolved_chunk, context_window, cfg.vocab_size);
         const base_gpu_need = w_plan.gpu_weight_bytes + state_total + scratch.total_bytes;
+        const ex = optExtras(w_plan, cfg, slot_layout, base_gpu_need, eff_budget);
 
-        var embed64k_rows: u32 = 0;
-        var embed64k_bytes: u64 = 0;
-        if (w_plan.has_mtp and slot_layout.mtp_attn_layers > 0) {
-            const rows: u32 = @min(cfg.vocab_size, LMH_DRAFT_ROWS);
-            const e64_b: u64 = align256(@as(u64, rows) * @as(u64, H) * 2);
-            if (eff_budget == 0 or base_gpu_need + e64_b <= eff_budget) {
-                embed64k_rows = rows;
-                embed64k_bytes = e64_b;
-            }
-        }
-
-        var lmh_draft_s4_rows: u32 = 0;
-        var lmh_draft_s4_q_bytes: u64 = 0;
-        var lmh_draft_s4_bytes: u64 = 0;
-        if (w_plan.has_mtp and slot_layout.mtp_attn_layers > 0 and cfg.hidden_size == H and
-            (w_plan.trunk_bits == 4 or w_plan.trunk_bits == 5 or w_plan.trunk_bits == 6 or w_plan.trunk_bits == 8))
-        {
-            const s4_rows: u32 = @min(cfg.vocab_size, LMH_DRAFT_ROWS);
-            const s4_q: u64 = align256(@as(u64, s4_rows) * @as(u64, H / 2));
-            const s4_s: u64 = align256(@as(u64, H / 256) * @as(u64, s4_rows) * 4);
-            const s4_tot: u64 = s4_q + s4_s;
-            if (eff_budget == 0 or base_gpu_need + embed64k_bytes + s4_tot <= eff_budget) {
-                lmh_draft_s4_rows = s4_rows;
-                lmh_draft_s4_q_bytes = s4_q;
-                lmh_draft_s4_bytes = s4_tot;
-            }
-        }
-
-        // Single-owner PLE storage policy shared with Metal (`ple_storage.autoPleMode` + `PleChoice`):
-        // - `auto`: `.resident` if the full resident plan (including `ple_raw_bytes`) fits `limit`, else `.cached`.
-        // - `resident` / `cached`: honour the explicit option (falling back to `.cached` only for `.q4_g32`).
-        var resident_mem = try memory_plan.MemoryPlan.init(4096, chip == .gfx1151);
-        try resident_mem.add(.weights, w_plan.gpu_weight_bytes + embed64k_bytes + lmh_draft_s4_bytes);
-        try resident_mem.add(.slot_state, state_total);
-        try resident_mem.add(.scratch, scratch.total_bytes);
-        const can_resident = w_plan.has_ple and w_plan.ple_resident_eligible and w_plan.ple_raw_bytes > 0;
-        if (can_resident) try resident_mem.add(.ple_table, w_plan.ple_raw_bytes);
-        const resident_plan_bytes = resident_mem.loadBytes();
-
-        var resolved_ple_mode: ple_storage.PleMode = .cached;
-        var choice: ple_storage.PleChoice = .{
-            .mode = .cached,
-            .table_bytes = w_plan.ple_raw_bytes,
-            .plan_bytes = undefined,
-        };
-        if (can_resident) {
-            switch (ple_mode_opt) {
-                .cached => {
-                    resolved_ple_mode = .cached;
-                    choice.mode = .cached;
-                },
-                .resident => {
-                    resolved_ple_mode = .resident;
-                    choice.mode = .resident;
-                },
-                .auto => {
-                    resolved_ple_mode = ple_storage.autoPleMode(resident_plan_bytes, limit);
-                    choice.mode = resolved_ple_mode;
-                    choice.auto = .{ .resident_plan_bytes = resident_plan_bytes, .limit = limit };
-                },
-            }
-        }
-
-        var mem = try memory_plan.MemoryPlan.init(4096, chip == .gfx1151);
-        try mem.add(.weights, w_plan.gpu_weight_bytes + embed64k_bytes + lmh_draft_s4_bytes);
+        var mem = try memory_plan.MemoryPlan.init(4096, unified);
+        try mem.add(.weights, w_plan.gpu_weight_bytes + ex.e64_bytes + ex.s4_bytes);
         try mem.add(.slot_state, state_total);
         try mem.add(.scratch, scratch.total_bytes);
         var ple_mem_bytes: u64 = 0;
@@ -920,7 +1012,6 @@ pub const RdnaHintExecutor = struct {
                 try mem.add(.ple_cache, ple_mem_bytes);
             }
         }
-        choice.plan_bytes = mem.loadBytes();
 
         return .{
             .resolved_chunk = resolved_chunk,
@@ -929,13 +1020,13 @@ pub const RdnaHintExecutor = struct {
             .state_total = state_total,
             .scratch = scratch,
             .base_gpu_need = base_gpu_need,
-            .embed64k_rows = embed64k_rows,
-            .embed64k_bytes = embed64k_bytes,
-            .lmh_draft_s4_rows = lmh_draft_s4_rows,
-            .lmh_draft_s4_q_bytes = lmh_draft_s4_q_bytes,
-            .lmh_draft_s4_bytes = lmh_draft_s4_bytes,
+            .embed64k_rows = ex.e64_rows,
+            .embed64k_bytes = ex.e64_bytes,
+            .lmh_draft_s4_rows = ex.s4_rows,
+            .lmh_draft_s4_q_bytes = ex.s4_q,
+            .lmh_draft_s4_bytes = ex.s4_bytes,
             .resolved_ple_mode = resolved_ple_mode,
-            .ple_choice = choice,
+            .policy_choice = policy_choice,
             .ple_mem_bytes = ple_mem_bytes,
             .memory = mem,
         };
@@ -967,11 +1058,11 @@ pub const RdnaHintExecutor = struct {
             );
             return error.MemoryBudgetExceeded;
         }
-        if (memory_budget > 0 and !plan.memory.fits(memory_budget)) {
+        if (eff_budget > 0 and !plan.memory.fits(eff_budget)) {
             model_weights.Refusal.setOpt(
                 refusal,
                 "memory budget exceeded for chunk={d}: needed={d} ({f}) > budget={d}",
-                .{ plan.resolved_chunk, plan.memory.loadBytes(), plan.memory, memory_budget },
+                .{ plan.resolved_chunk, plan.memory.loadBytes(), plan.memory, eff_budget },
             );
             return error.MemoryBudgetExceeded;
         }
@@ -980,12 +1071,40 @@ pub const RdnaHintExecutor = struct {
     /// Single-owner effective VRAM budget shared by `planLoadBytes` (`cLoadBytes`) and `init` (`open`):
     /// uses the explicit `requested_budget` when non-zero, otherwise falls back to `dev_vram` (0 = unlimited).
     pub fn effectiveBudget(dev_vram: u64, requested_budget: u64) u64 {
-        return ple_storage.MemoryLimit.of(requested_budget, dev_vram).bytes;
+        return load_policy.MemoryLimit.of(requested_budget, dev_vram).bytes;
     }
 
-    /// Single-owner load-bytes planner used by `vtable.cLoadBytes` on Linux RDNA HINT2–8 packs
-    /// (shares `ple_storage` policy + `computeExecBytePlan` with `init` so both agree byte-for-byte
-    /// including `ple_mode` and optional MTP caches under `--memory-budget-mb`).
+    /// Single-owner load-bytes & chunk planner used by `vtable.cLoadBytes` and `vtable.openInternal`:
+    /// delegates directly to `load_policy.choose` via `computeExecBytePlan` so `load_bytes` and `open`
+    /// agree byte-for-byte on `prefill_chunk`, `ple_mode`, and total memory.
+    pub fn planLoadChoice(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk_opt: ?u32,
+        max_concurrent: u32,
+        memory_budget: u64,
+        refusal: ?*model_weights.Refusal,
+    ) RdnaHintExecutorError!struct { load_bytes: u64, chunk: u32, ple_mode: ple_storage.PleMode } {
+        if (!rdna_plan.isSupportedGeometry(cfg)) {
+            var why: [160]u8 = undefined;
+            model_weights.Refusal.setOpt(refusal, "{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
+            return error.InvalidLayerGeometry;
+        }
+        const dev_info = rdna_exec.RdnaExecutor.probeHostDevice(allocator);
+        const ple_cache_mb = ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB;
+        const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
+        const plan = try computeExecBytePlan(dev_info.chip, cfg, w_plan, ple_mode_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, dev_info.device_limit, refusal);
+        return .{
+            .load_bytes = plan.memory.loadBytes(),
+            .chunk = plan.resolved_chunk,
+            .ple_mode = plan.resolved_ple_mode,
+        };
+    }
+
     pub fn planLoadBytes(
         allocator: Allocator,
         model_dir: []const u8,
@@ -998,23 +1117,7 @@ pub const RdnaHintExecutor = struct {
         memory_budget: u64,
         refusal: ?*model_weights.Refusal,
     ) RdnaHintExecutorError!u64 {
-        if (!rdna_plan.isSupportedGeometry(cfg)) return error.InvalidGeometry;
-        const dev_info: struct { chip: rdna_plan.TargetChip, vram: u64 } = blk: {
-            if (gpu_device.probeKfdRdnaDevice()) |kfd| {
-                if (kfd.gfx_target_version == 110501) break :blk .{ .chip = .gfx1151, .vram = kfd.vram_bytes };
-                if (kfd.gfx_target_version == 120001) break :blk .{ .chip = .gfx1201, .vram = kfd.vram_bytes };
-            }
-            var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch break :blk .{ .chip = .gfx1201, .vram = 0 };
-            defer ctx.deinit();
-            var arch_buf: [64]u8 = @splat(0);
-            const arch = RdnaArch.fromArchName(ctx.dev.archName(&arch_buf)) orelse break :blk .{ .chip = .gfx1201, .vram = 0 };
-            const vram = ctx.dev.recommendedWorkingSetBytes() catch 0;
-            break :blk .{ .chip = arch.toTargetChip(), .vram = vram };
-        };
-        const ple_cache_mb = ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB;
-        const w_plan = try rdna_hint_weights.planWeights(allocator, model_dir, cfg, ple_cache_mb, refusal);
-        const plan = try computeExecBytePlan(dev_info.chip, cfg, w_plan, ple_mode_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, dev_info.vram);
-        return plan.memory.loadBytes();
+        return (try planLoadChoice(allocator, model_dir, cfg, ple_mode_opt, ple_cache_mb_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, refusal)).load_bytes;
     }
 
     pub fn init(
@@ -1031,7 +1134,11 @@ pub const RdnaHintExecutor = struct {
         suppress_mask: ?[]const bool,
         refusal: ?*model_weights.Refusal,
     ) RdnaHintExecutorError!RdnaHintExecutor {
-        if (!rdna_plan.isSupportedGeometry(cfg)) return error.InvalidGeometry;
+        if (!rdna_plan.isSupportedGeometry(cfg)) {
+            var why: [160]u8 = undefined;
+            model_weights.Refusal.setOpt(refusal, "{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
+            return error.InvalidLayerGeometry;
+        }
         if (!served_rdna_hsaco.enabled) return error.HsacoBundleMissing;
 
         var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch return error.RdnaHsaUnavailable;
@@ -1047,9 +1154,9 @@ pub const RdnaHintExecutor = struct {
         const dev_vram = ctx.dev.recommendedWorkingSetBytes() catch 0;
         const eff_budget = effectiveBudget(dev_vram, memory_budget);
 
-        const exec_plan = try computeExecBytePlan(chip, cfg, w_plan, ple_mode_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, dev_vram);
+        const exec_plan = try computeExecBytePlan(chip, cfg, w_plan, ple_mode_opt, context_window, prefill_chunk_opt, max_concurrent, memory_budget, dev_vram, refusal);
         try checkBudgetFromPlan(exec_plan, w_plan, chip, memory_budget, dev_vram, refusal);
-        if (w_plan.has_ple) std.log.info("qwen4: {f}", .{exec_plan.ple_choice});
+        if (w_plan.has_ple) std.log.info("qwen4[ple]: {f}", .{exec_plan.policy_choice});
 
         const resolved_chunk = exec_plan.resolved_chunk;
         const slot_layout = exec_plan.slot_layout;
@@ -1073,13 +1180,13 @@ pub const RdnaHintExecutor = struct {
         errdefer weights.deinit();
 
         var state_arena = ctx.createArena(@intCast(state_total)) catch |err| {
-            std.log.err("rdna_hint: state_arena alloc ({d} B) failed: {s}", .{ state_total, @errorName(err) });
-            return err;
+            model_weights.Refusal.setOpt(refusal, "qwen4[rdna_hint]: state_arena allocation failed ({d} B): {s}", .{ state_total, @errorName(err) });
+            return error.ArenaOutOfMemory;
         };
         errdefer state_arena.deinit();
         var scratch_arena = ctx.createArena(@intCast(scratch.total_bytes)) catch |err| {
-            std.log.err("rdna_hint: scratch_arena alloc ({d} B) failed: {s}", .{ scratch.total_bytes, @errorName(err) });
-            return err;
+            model_weights.Refusal.setOpt(refusal, "qwen4[rdna_hint]: scratch_arena allocation failed ({d} B): {s}", .{ scratch.total_bytes, @errorName(err) });
+            return error.ArenaOutOfMemory;
         };
         errdefer scratch_arena.deinit();
 
@@ -5102,7 +5209,7 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
     };
 
     // 1. With unlimited budget (0) on Halo, MTP caches (256 MiB embed64k + 66 MiB lmh_draft_s4) are included!
-    const plan_unlim = try RdnaHintExecutor.computeExecBytePlan(.gfx1151, cfg, w_plan_mtp, .auto, 32768, null, 1, 0, 0);
+    const plan_unlim = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1151, cfg, w_plan_mtp, .auto, 32768, null, 1, 0, 0, 0, null);
     const want_e64: u64 = align256(@as(u64, LMH_DRAFT_ROWS) * @as(u64, H) * 2); // 256 MiB
     const want_s4: u64 = align256(@as(u64, LMH_DRAFT_ROWS) * @as(u64, H / 2)) +
         align256(@as(u64, H / 256) * @as(u64, LMH_DRAFT_ROWS) * 4); // 66 MiB
@@ -5118,13 +5225,13 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         .expert_bits = 6,
         .prefix = "model.language_model",
     };
-    const plan_nomtp = try RdnaHintExecutor.computeExecBytePlan(.gfx1151, cfg, w_plan_nomtp, .auto, 32768, null, 1, 0, 0);
+    const plan_nomtp = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1151, cfg, w_plan_nomtp, .auto, 32768, null, 1, 0, 0, 0, null);
     try t.expectEqual(@as(u64, 0), plan_nomtp.embed64k_bytes);
     try t.expectEqual(@as(u64, 0), plan_nomtp.lmh_draft_s4_bytes);
     try t.expectEqual(plan_nomtp.memory.loadBytes() + want_e64 + want_s4, plan_unlim.memory.loadBytes());
 
     // 2. Dynamic VRAM budget refusal from planned bytes (e.g. HINT8-E6 on 32 GiB R9700).
-    const plan_r9700 = try RdnaHintExecutor.computeExecBytePlan(.gfx1201, cfg, w_plan_mtp, .auto, 32768, 1024, 1, 0, plan_unlim.base_gpu_need);
+    const plan_r9700 = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_mtp, .auto, 32768, 1024, 1, 0, plan_unlim.base_gpu_need, 64 * 1024 * 1024 * 1024, null);
     // Budget 1 byte below base_gpu_need MUST refuse with MemoryBudgetExceeded!
     var refusal: model_weights.Refusal = .{};
     try t.expectError(
@@ -5133,7 +5240,7 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
     );
     try t.expect(std.mem.indexOf(u8, refusal.slice(), "exceeding budget") != null);
     // Exact base_gpu_need budget passes base check and omits optional MTP caches cleanly!
-    const plan_tight = try RdnaHintExecutor.computeExecBytePlan(.gfx1201, cfg, w_plan_mtp, .auto, 32768, 1024, 1, 0, plan_r9700.base_gpu_need);
+    const plan_tight = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_mtp, .auto, 32768, 1024, 1, 0, plan_r9700.base_gpu_need, 64 * 1024 * 1024 * 1024, null);
     try RdnaHintExecutor.checkBudgetFromPlan(plan_tight, w_plan_mtp, .gfx1201, 0, plan_r9700.base_gpu_need, null);
     try t.expectEqual(@as(u64, 0), plan_tight.embed64k_bytes);
     try t.expectEqual(@as(u64, 0), plan_tight.lmh_draft_s4_bytes);
@@ -5146,7 +5253,7 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
     try t.expectEqual(huge_dev_vram, RdnaHintExecutor.effectiveBudget(huge_dev_vram, 0));
     const mid_budget_drop_both: u64 = plan_r9700.base_gpu_need + 32 * 1024 * 1024; // < base + 66 MiB
     try t.expectEqual(mid_budget_drop_both, RdnaHintExecutor.effectiveBudget(huge_dev_vram, mid_budget_drop_both));
-    const plan_mid_both = try RdnaHintExecutor.computeExecBytePlan(
+    const plan_mid_both = try RdnaHintExecutor.computeExecBytePlanWithHostRam(
         .gfx1201,
         cfg,
         w_plan_mtp,
@@ -5156,6 +5263,8 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         1,
         mid_budget_drop_both,
         huge_dev_vram,
+        64 * 1024 * 1024 * 1024,
+        null,
     );
     try t.expectEqual(@as(u64, 0), plan_mid_both.embed64k_bytes);
     try t.expectEqual(@as(u64, 0), plan_mid_both.lmh_draft_s4_bytes);
@@ -5165,7 +5274,7 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
     // Budget between base + 256 MiB and base + 322 MiB keeps embed64k (256 MiB) and drops s4 (66 MiB),
     // still staying <= budget (whereas ignoring memory_budget would add 322 MiB and exceed budget!).
     const mid_budget_drop_s4: u64 = plan_r9700.base_gpu_need + want_e64 + 16 * 1024 * 1024;
-    const plan_mid_s4 = try RdnaHintExecutor.computeExecBytePlan(
+    const plan_mid_s4 = try RdnaHintExecutor.computeExecBytePlanWithHostRam(
         .gfx1201,
         cfg,
         w_plan_mtp,
@@ -5175,13 +5284,15 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         1,
         mid_budget_drop_s4,
         huge_dev_vram,
+        64 * 1024 * 1024 * 1024,
+        null,
     );
     try t.expectEqual(want_e64, plan_mid_s4.embed64k_bytes);
     try t.expectEqual(@as(u64, 0), plan_mid_s4.lmh_draft_s4_bytes);
     try t.expect(plan_mid_s4.memory.loadBytes() <= mid_budget_drop_s4);
     try RdnaHintExecutor.checkBudgetFromPlan(plan_mid_s4, w_plan_mtp, .gfx1201, mid_budget_drop_s4, huge_dev_vram, null);
     // And without passing memory_budget (using huge_dev_vram), loadBytes() WOULD have exceeded mid_budget_drop_s4!
-    const plan_no_budget = try RdnaHintExecutor.computeExecBytePlan(
+    const plan_no_budget = try RdnaHintExecutor.computeExecBytePlanWithHostRam(
         .gfx1201,
         cfg,
         w_plan_mtp,
@@ -5191,10 +5302,12 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         1,
         0,
         huge_dev_vram,
+        64 * 1024 * 1024 * 1024,
+        null,
     );
     try t.expect(plan_no_budget.memory.loadBytes() > mid_budget_drop_s4);
 
-    // 4. Unified `ple_storage` auto/resident/cached policy (shared 1:1 with Metal):
+    // 4. Unified `load_policy.choose` auto/resident/cached + prefill_chunk policy (shared 1:1 with Metal):
     const w_plan_ple: rdna_hint_weights.HintPlanSummary = .{
         .gpu_weight_bytes = 21 * 1024 * 1024 * 1024,
         .host_embed_bytes = 947 * 1024 * 1024,
@@ -5208,29 +5321,47 @@ test "rdna_hint_executor: single-owner byte plan includes MTP caches and refuses
         .prefix = "model.language_model",
     };
     const dev_32g: u64 = 32 * 1024 * 1024 * 1024;
-    // 32 GiB R9700 + HINT8-E4-P4 (`auto`): 23 + 11.3 = 34.3 GiB > 32 GiB -> switches to `.cached` (256 MiB)!
-    const p_r9700_auto = try RdnaHintExecutor.computeExecBytePlan(.gfx1201, cfg, w_plan_ple, .auto, 32768, 2048, 1, 0, dev_32g);
-    try t.expectEqual(ple_storage.PleMode.cached, p_r9700_auto.resolved_ple_mode);
-    try t.expectEqual(w_plan_ple.ple_cache_bytes, p_r9700_auto.memory.bytes(.ple_cache));
-    try t.expectEqual(@as(u64, 0), p_r9700_auto.memory.bytes(.ple_table));
-    // 96 GiB Halo + HINT8-E4-P4 (`auto`): 24 + 11.3 = 35.3 GiB <= 96 GiB -> picks `.resident`!
-    const p_halo_auto = try RdnaHintExecutor.computeExecBytePlan(.gfx1151, cfg, w_plan_ple, .auto, 32768, 8192, 1, 0, huge_dev_vram);
+    const host_64g: u64 = 64 * 1024 * 1024 * 1024;
+    const host_12g: u64 = 12 * 1024 * 1024 * 1024;
+    // Discrete 32 GiB R9700 + 64 GiB host RAM (`auto`, `prefill_chunk=0`): GPU VRAM picks chunk=2048,
+    // host RAM (64 GiB - 4 GiB reserve >= 11.3 GiB) keeps PLE `.resident` in host RAM!
+    const p_r9700_64g = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_ple, .auto, 32768, 0, 1, 0, dev_32g, host_64g, null);
+    try t.expectEqual(@as(u32, 2048), p_r9700_64g.resolved_chunk);
+    try t.expectEqual(ple_storage.PleMode.resident, p_r9700_64g.resolved_ple_mode);
+    // Discrete 32 GiB R9700 + 12 GiB host RAM (`auto`, `prefill_chunk=0`): 11.3 GiB PLE exceeds 12 GiB - 4 GiB reserve -> switches to `.cached`!
+    const p_r9700_12g = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1201, cfg, w_plan_ple, .auto, 32768, 0, 1, 0, dev_32g, host_12g, null);
+    try t.expectEqual(@as(u32, 2048), p_r9700_12g.resolved_chunk);
+    try t.expectEqual(ple_storage.PleMode.cached, p_r9700_12g.resolved_ple_mode);
+    try t.expectEqual(w_plan_ple.ple_cache_bytes, p_r9700_12g.memory.bytes(.ple_cache));
+    try t.expectEqual(@as(u64, 0), p_r9700_12g.memory.bytes(.ple_table));
+    // Unified 96 GiB Halo (`auto`, `prefill_chunk=0`): 24 + 11.3 = 35.3 GiB <= 96 GiB -> picks chunk=8192 + `.resident`!
+    const p_halo_auto = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1151, cfg, w_plan_ple, .auto, 32768, 0, 1, 0, huge_dev_vram, 0, null);
+    try t.expectEqual(@as(u32, 8192), p_halo_auto.resolved_chunk);
     try t.expectEqual(ple_storage.PleMode.resident, p_halo_auto.resolved_ple_mode);
     try t.expectEqual(w_plan_ple.ple_raw_bytes, p_halo_auto.memory.bytes(.ple_table));
     try t.expectEqual(@as(u64, 0), p_halo_auto.memory.bytes(.ple_cache));
     // Explicit `.cached` on Halo forces `.cached` (256 MiB), even on 96 GiB!
-    const p_halo_cached = try RdnaHintExecutor.computeExecBytePlan(.gfx1151, cfg, w_plan_ple, .cached, 32768, 8192, 1, 0, huge_dev_vram);
+    const p_halo_cached = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1151, cfg, w_plan_ple, .cached, 32768, 8192, 1, 0, huge_dev_vram, 0, null);
     try t.expectEqual(ple_storage.PleMode.cached, p_halo_cached.resolved_ple_mode);
     try t.expectEqual(w_plan_ple.ple_cache_bytes, p_halo_cached.memory.bytes(.ple_cache));
     // Tight `--memory-budget-mb` on Halo (28 GiB) with `.auto` switches to `.cached` automatically!
-    const p_halo_budget = try RdnaHintExecutor.computeExecBytePlan(.gfx1151, cfg, w_plan_ple, .auto, 32768, 8192, 1, 28 * 1024 * 1024 * 1024, huge_dev_vram);
+    const p_halo_budget = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1151, cfg, w_plan_ple, .auto, 32768, 8192, 1, 28 * 1024 * 1024 * 1024, huge_dev_vram, 0, null);
     try t.expectEqual(ple_storage.PleMode.cached, p_halo_budget.resolved_ple_mode);
     // Explicit `.resident` on Halo with a 28 GiB budget refuses `MemoryBudgetExceeded` (matches Metal).
-    const p_halo_res_over = try RdnaHintExecutor.computeExecBytePlan(.gfx1151, cfg, w_plan_ple, .resident, 32768, 8192, 1, 28 * 1024 * 1024 * 1024, huge_dev_vram);
+    const p_halo_res_over = try RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1151, cfg, w_plan_ple, .resident, 32768, 8192, 1, 28 * 1024 * 1024 * 1024, huge_dev_vram, 0, null);
     try t.expectError(
         error.MemoryBudgetExceeded,
         RdnaHintExecutor.checkBudgetFromPlan(p_halo_res_over, w_plan_ple, .gfx1151, 28 * 1024 * 1024 * 1024, huge_dev_vram, null),
     );
+    // Explicit `.resident` on non-resident-eligible (`q4_g32`) PLE table MUST fail closed with named refusal!
+    var w_plan_q4_ple = w_plan_ple;
+    w_plan_q4_ple.ple_resident_eligible = false;
+    var ple_refusal: model_weights.Refusal = .{};
+    try t.expectError(
+        error.UnsupportedPleModeForRoute,
+        RdnaHintExecutor.computeExecBytePlanWithHostRam(.gfx1151, cfg, w_plan_q4_ple, .resident, 32768, 8192, 1, 0, huge_dev_vram, 0, &ple_refusal),
+    );
+    try t.expect(std.mem.indexOf(u8, ple_refusal.slice(), "q4_g32") != null);
 }
 
 test "HintScratchLayout: phase-overlay shrinks Halo 8K < 2 GiB and R9700 2K < 550 MiB with zero live overlap" {

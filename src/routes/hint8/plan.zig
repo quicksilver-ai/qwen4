@@ -28,22 +28,13 @@ pub const QWEN4_MODEL_GRAPHS = [_][]const u8{
 };
 
 /// Validates that `cfg` is a legal HINT8 / HINT4L Qwen4 pack and produces its route summary.
-/// Refuses non-HINT8 packs (`error.RoutePackMismatch`), invalid block sizes (!= 256), and
-/// invalid Hadamard sizes (!= 256) fail-closed.
+/// Refuses non-HINT8 packs (`error.RoutePackMismatch`) and every value that `served_model` does not serve
+/// (`error.ModelValueNotServed`), the block and Hadamard sizes among them.
 pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
     if (cfg.pack_format != .hint8 or !cfg.hint8.enabled) {
         return error.RoutePackMismatch;
     }
-    if (cfg.hint8.block_size != 256) {
-        return error.UnsupportedBlockSize;
-    }
-    if (cfg.hint8.hadamard != 256) {
-        return error.UnsupportedHadamard;
-    }
-    if (cfg.hidden_size == 0 or (cfg.hidden_size % 256) != 0) {
-        return error.InvalidLayerGeometry;
-    }
-    const counts = try types.checkLayerCounts(cfg);
+    const counts = try types.checkSizes(cfg);
     return .{
         .active_route = .hint8,
         .pack_format = cfg.pack_format,

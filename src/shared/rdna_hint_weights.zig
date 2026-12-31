@@ -35,6 +35,7 @@ pub const LoadError = ckpt.LoadIndexError || ckpt.ReadShardError || ple_storage.
     AmbiguousNormConvention,
     MissingPleTable,
     MemoryBudgetExceeded,
+    ArenaOutOfMemory,
     OutOfMemory,
 };
 
@@ -1103,7 +1104,10 @@ pub fn loadWeights(
     const embed_bf16_bytes = emb_map_bytes[@intCast(emb.file_offset) .. @intCast(emb.file_offset + emb_byte_len)];
 
     // 2. Allocate single GPU weights arena and stream tensors cleanly.
-    var arena = try ctx.createArena(@intCast(plan.gpu_weight_bytes));
+    var arena = ctx.createArena(@intCast(plan.gpu_weight_bytes)) catch |err| {
+        model_weights.Refusal.setOpt(refusal, "qwen4[rdna_hint]: weights_arena allocation failed ({d} B): {s}", .{ plan.gpu_weight_bytes, @errorName(err) });
+        return error.ArenaOutOfMemory;
+    };
     errdefer arena.deinit();
 
     const stage = try allocator.alloc(u8, STREAM_CHUNK_BYTES);

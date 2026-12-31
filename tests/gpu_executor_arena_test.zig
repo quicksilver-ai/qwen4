@@ -295,7 +295,7 @@ test "metal_executor: arena residency audit proves empty pre-wire, full wire, an
 
 /// A small copy of the real oQ4e pack with the real vocabulary, so that a buffer of one logits row counts with its real size.
 /// All weights are zero (a hole in the file), except the tables of the PLE hash, which open checks.
-fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, bf16: bool) !void {
     const VOCAB = 248320;
     const PLE_BASE = 20000;
     const hash = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
@@ -306,6 +306,7 @@ fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
         .ple_shards = 2,
         .ple_shard_rows = @divExact(hash.total_rows, 2),
         .ple_base = PLE_BASE,
+        .bf16 = bf16,
     });
     // Zero weights do not show the norm convention, so the config names it. The padded vocabulary gives the engine a suppress mask.
     const model_type = "{\"model_type\":\"qwen4_moe\",";
@@ -350,6 +351,105 @@ fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
     for (tables.items) |t| try file.writePositionalAll(io, std.mem.sliceAsBytes(t.values), data_start + t.offset);
 }
 
+test "metal_executor: an arena that cannot be allocated refuses the load with its name and its size (#411)" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const memory_plan = qwen4.memory_plan;
+    {
+        var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
+        defer ctx.deinit();
+        if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir, false);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+
+    var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = model_dir,
+        .options_json = "{\"prefill_chunk\":2048,\"ple_mode\":\"resident\"}",
+        .context_window = 8192,
+    });
+    defer eng.close();
+    const init = struct {
+        fn run(dir: []const u8, e: *qwen4.engine.Engine, refusal: *qwen4.model_weights.Refusal) !metal_executor.MetalExecutor {
+            return metal_executor.MetalExecutor.initWithOptions(testing.allocator, dir, e.cfg, e.active_route, e.ple_mode, e.ple_cache_mb, e.context_window, e.prefill_chunk, e.prefill_router, e.prompt_reuse, 1, 0, &e.ple_ngram.?, e.suppress_mask, e.draft_model, refusal);
+        }
+    }.run;
+
+    // The load opens if the memory is there, and says how large each arena is.
+    var refusal: qwen4.model_weights.Refusal = .{};
+    const planned = blk: {
+        var exec = try init(model_dir, &eng, &refusal);
+        defer exec.deinit();
+        break :blk exec.memory;
+    };
+    defer memory_plan.fail_part_for_test = null;
+    for ([_]struct { part: memory_plan.Part, arenas: u64 = 1 }{
+        .{ .part = .weights },
+        .{ .part = .slot_state },
+        .{ .part = .scratch },
+        .{ .part = .plain_scratch, .arenas = metal_executor.PLAIN_SCRATCH_ARENAS },
+        .{ .part = .mtp_draft, .arenas = metal_executor.MTP_DRAFT_ARENAS },
+        .{ .part = .kept_turn },
+    }) |c| {
+        errdefer std.debug.print("part {t}: {s}\n", .{ c.part, refusal.slice() });
+        memory_plan.fail_part_for_test = c.part;
+        refusal = .{};
+        try testing.expectError(error.ArenaOutOfMemory, init(model_dir, &eng, &refusal));
+        var want: [96]u8 = undefined;
+        const text = try std.fmt.bufPrint(&want, "its part {t} needs {d} bytes (", .{ c.part, planned.bytes(c.part) / c.arenas });
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), text) != null);
+    }
+}
+
+test "vtable: a BF16 pack with an MTP head opens with the default settings, and the startup line says why it has no drafts" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const abi = qwen4.vtable;
+    {
+        var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
+        defer ctx.deinit();
+        if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir, true);
+    const Host = struct {
+        fn log(_: *anyopaque, _: *const abi.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: abi.Host = .{ .ctx = @ptrCast(&dummy), .log = Host.log, .wake = Host.wake };
+    const args: abi.Open = .{
+        .model_dir = abi.Str.of(try tmp.dir.realPathFileAlloc(io, ".", arena.allocator())),
+        .model_type = abi.Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 8192,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    const vt = abi.loadVtableV3();
+    var info: abi.QsModelInfo = .{};
+    var verdict: abi.Verdict = .{};
+    const model = vt.open.?(&args, &info, &verdict) orelse {
+        std.debug.print("refused: {s}\n", .{verdict.whySlice()});
+        return error.TestUnexpectedResult;
+    };
+    defer vt.close.?(model);
+    errdefer std.debug.print("startup: {s}\n", .{info.startupSlice()});
+    try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none (mtp: ") != null);
+    try testing.expect(abi.activeDrafterKind(model) == null);
+    try testing.expectEqual(@as(u32, 0), abi.internalMaxDraftTokens(model));
+}
+
 test "metal_executor: the host memory that stays after open is in the memory plan (#176)" {
     const testing = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -362,7 +462,7 @@ test "metal_executor: the host memory that stays after open is in the memory pla
     defer arena.deinit();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir);
+    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir, false);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
 
     for ([_][]const u8{

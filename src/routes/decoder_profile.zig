@@ -9,7 +9,6 @@
 //! compile-time hooks cleanly inside each block without duplicating trunk control flow.
 
 const std = @import("std");
-const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const model_weights = @import("../shared/model_weights.zig");
@@ -166,9 +165,9 @@ pub const DecoderProfile = struct {
     qsa_kind: QsaKind,
     moe_kind: MoeKind,
     lm_head_kind: LmHeadKind,
-    /// Default activation epilogue for small-M decode (`M <= MAX_COMPILED_BM`).
+    /// Default activation epilogue for small-M decode (`M <= step_kernels.DENSE_GEMV_MAX_ROWS`).
     decode_act_epilogue: ActEpilogue,
-    /// Default activation epilogue for prefill (`M > MAX_COMPILED_BM`).
+    /// Default activation epilogue for prefill (`M > step_kernels.DENSE_GEMV_MAX_ROWS`).
     prefill_act_epilogue: ActEpilogue,
     gdn_gate_dtype: GdnGateDtype,
 
@@ -326,7 +325,7 @@ pub const DecoderProfile = struct {
     }
 
     pub fn actEpilogueForRows(self: DecoderProfile, m_rows: u32) ActEpilogue {
-        if (m_rows <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) {
+        if (m_rows <= step_kernels.DENSE_GEMV_MAX_ROWS) {
             return self.decode_act_epilogue;
         }
         return self.prefill_act_epilogue;

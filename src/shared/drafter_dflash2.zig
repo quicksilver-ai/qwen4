@@ -23,7 +23,9 @@ const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const qwen4_model = @import("qwen4_model");
 
 const config = @import("../config.zig");
+const config_refusal = @import("config_refusal.zig");
 const route = @import("../route.zig");
+const memory_plan = @import("../memory_plan.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
 const pack_fs = @import("pack_fs.zig");
@@ -41,9 +43,7 @@ pub const DEFAULT_TARGET_LAYERS = [_]u32{ 19, 23, 27, 31, 35 };
 
 pub const ScratchCursor = drafter_mtp.ScratchCursor;
 
-pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || forward_dataflow.DataflowError || turbonax_dflash2.Error || error{
-    InvalidDFlash2Config,
-    InvalidDFlash2TargetLayers,
+pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || forward_dataflow.DataflowError || turbonax_dflash2.Error || config_refusal.Error || error{
     InvalidDFlash2Codebook,
     DFlash2DirNotFound,
     DFlash2ConfigNotFound,
@@ -145,6 +145,8 @@ pub const DFlash2Config = struct {
         break :blk arr;
     },
     num_target_layers: usize = DEFAULT_TARGET_LAYERS.len,
+    /// The keys that are in `dflash_config` and not at the root of `config.json`, for a refusal.
+    in_dflash_config: std.EnumSet(ContractKey) = .empty,
     conv_kernel_size: u32 = 2,
     conv_group_size: u32 = 16,
     selector_rank: u32 = 256,
@@ -169,25 +171,31 @@ pub const DFlash2Config = struct {
         return @min(self.block_size -| 1, spec_decode.MAX_DRAFT_TOKENS);
     }
 
-    pub fn validateTrunkLayers(self: *const DFlash2Config, trunk_layers: u32, layer_shift: i32) DFlash2Error!void {
-        for (self.targetLayers()) |tid| {
-            const shifted: i64 = @as(i64, @intCast(tid)) + @as(i64, @intCast(layer_shift));
-            if (shifted < 0 or shifted >= @as(i64, @intCast(trunk_layers))) {
-                return error.InvalidDFlash2TargetLayers;
-            }
+    /// Where `key` is in the file.
+    pub fn placeOf(self: *const DFlash2Config, key: []const u8) config_refusal.Place {
+        const nested = if (std.meta.stringToEnum(ContractKey, key)) |k| self.in_dflash_config.contains(k) else false;
+        return .{ .file = "config.json", .sections = .{ if (nested) "dflash_config" else "", "", "" }, .key = key };
+    }
+
+    pub fn validateTrunkLayers(self: *const DFlash2Config, trunk_layers: u32, layer_shift: i32, refusal: *model_weights.Refusal) error{ConfigRefused}!void {
+        const least = @max(0, -@as(i64, layer_shift));
+        const end = @as(i64, trunk_layers) - layer_shift;
+        for (self.targetLayers(), 0..) |tid, i| {
+            if (tid >= least and tid < end) continue;
+            var place = self.placeOf("target_layer_ids");
+            place.index = i;
+            return config_refusal.refuse(refusal, place, .{ .int = tid }, "from {d} to {d} for a model of {d} layers", .{ least, end - 1, trunk_layers });
         }
     }
 
     /// The drafter works on tokens of the trunk, so it must know all of them. The mask token is a row of the
     /// trunk's embedding table, and the kernels take it as an i32.
-    pub fn validateVocab(self: *const DFlash2Config, trunk_vocab: u32, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
-        if (self.vocab_size < trunk_vocab) {
-            model_weights.Refusal.setOpt(refusal_out, "dflash2 vocab_size={d} is smaller than the model's ({d})", .{ self.vocab_size, trunk_vocab });
-            return error.InvalidDFlash2Config;
-        }
-        if (self.mask_token_id < trunk_vocab and self.mask_token_id <= std.math.maxInt(i32)) return;
-        model_weights.Refusal.setOpt(refusal_out, "dflash2 mask_token_id={d} is not a token of the model (vocab_size={d})", .{ self.mask_token_id, trunk_vocab });
-        return error.InvalidDFlash2Config;
+    pub fn validateVocab(self: *const DFlash2Config, trunk_vocab: u32, refusal: *model_weights.Refusal) error{ConfigRefused}!void {
+        if (self.vocab_size < trunk_vocab)
+            return config_refusal.refuse(refusal, self.placeOf("vocab_size"), .{ .int = self.vocab_size }, "at least {d}, the vocabulary of the model", .{trunk_vocab});
+        const last = @min(trunk_vocab -| 1, std.math.maxInt(i32));
+        if (self.mask_token_id > last)
+            return config_refusal.refuse(refusal, self.placeOf("mask_token_id"), .{ .int = self.mask_token_id }, "from 0 to {d}, a token of the model", .{last});
     }
 
     pub fn toTapSpec(
@@ -221,127 +229,94 @@ pub const DFlash2Config = struct {
         };
     }
 
-    pub fn parseFromJson(allocator: Allocator, json_bytes: []const u8) DFlash2Error!DFlash2Config {
+    pub fn parseFromJson(allocator: Allocator, json_bytes: []const u8, refusal: *model_weights.Refusal) config_refusal.Error!DFlash2Config {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const aa = arena.allocator();
-
-        var parsed = std.json.parseFromSlice(std.json.Value, aa, json_bytes, .{}) catch return error.InvalidDFlash2Config;
-        defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidDFlash2Config;
-        const root = parsed.value.object;
-        const dc_obj: ?std.json.ObjectMap = if (root.get("dflash_config")) |dc_val|
-            (if (dc_val == .object) dc_val.object else return error.InvalidDFlash2Config)
-        else
-            null;
+        const root = try config_refusal.parseFile(arena.allocator(), "config.json", json_bytes, refusal);
+        const contract: Contract = .{
+            .root = root,
+            .draft = if (root.obj.get("dflash_config")) |v| try root.within("dflash_config", v) else null,
+        };
 
         var cfg: DFlash2Config = .{};
-        if (root.get("hidden_size")) |v| if (v != .null) {
-            cfg.hidden_size = try parseJsonU32(v);
-        };
-        if (root.get("vocab_size")) |v| if (v != .null) {
-            cfg.vocab_size = try parseJsonU32(v);
-        };
-        if (root.get("num_hidden_layers")) |v| if (v != .null) {
-            cfg.num_hidden_layers = try parseJsonU32(v);
-        };
-        if (root.get("num_attention_heads")) |v| if (v != .null) {
-            cfg.num_attention_heads = try parseJsonU32(v);
-        };
-        if (root.get("num_key_value_heads")) |v| if (v != .null) {
-            cfg.num_key_value_heads = try parseJsonU32(v);
-        };
-        if (root.get("head_dim")) |v| if (v != .null) {
-            cfg.head_dim = try parseJsonU32(v);
-        };
-        if (root.get("intermediate_size")) |v| if (v != .null) {
-            cfg.intermediate_size = try parseJsonU32(v);
-        };
-        if (root.get("sliding_window")) |v| if (v != .null) {
-            cfg.sliding_window = try parseJsonU32(v);
-        };
-        if (root.get("rms_norm_eps")) |v| if (v != .null) {
-            cfg.rms_norm_eps = try parseJsonF32(v);
-        };
-        if (root.get("rope_theta")) |v| if (v != .null) {
-            cfg.rope_theta = try parseJsonF32(v);
-        };
-        if (root.get("rope_parameters")) |rp| if (rp == .object) {
-            if (rp.object.get("rope_theta")) |v| if (v != .null) {
-                cfg.rope_theta = try parseJsonF32(v);
-            };
-        };
-        if (root.get("rope_is_neox_style")) |v| if (v != .null) {
-            cfg.rope_traditional = !try parseJsonBool(v);
-        };
-        if (root.get("is_causal")) |v| if (v != .null) {
-            cfg.is_causal = try parseJsonBool(v);
-        };
-
-        if (contractGet(dc_obj, root, "block_size")) |v| cfg.block_size = try parseJsonU32(v);
-        if (contractGet(dc_obj, root, "mask_token_id")) |v| cfg.mask_token_id = try parseJsonU32(v);
-        if (contractGet(dc_obj, root, "conv_kernel_size")) |v| cfg.conv_kernel_size = try parseJsonU32(v);
-        if (contractGet(dc_obj, root, "conv_group_size")) |v| cfg.conv_group_size = try parseJsonU32(v);
-        if (contractGet(dc_obj, root, "selector_rank")) |v| cfg.selector_rank = try parseJsonU32(v);
-        if (contractGet(dc_obj, root, "selector_top_k")) |v| cfg.selector_top_k = try parseJsonU32(v);
-        if (contractGet(dc_obj, root, "output_multiplier")) |v| cfg.output_multiplier = try parseJsonF32(v);
-        if (contractGet(dc_obj, root, "final_logit_softcapping")) |v| cfg.logit_softcap = try parseJsonF32(v);
-        if (contractGet(dc_obj, root, "target_layer_ids")) |tl| {
-            if (tl != .array or tl.array.items.len == 0 or tl.array.items.len > MAX_TARGET_LAYERS) {
-                return error.InvalidDFlash2TargetLayers;
+        for (std.enums.values(ContractKey)) |key| cfg.in_dflash_config.setPresent(key, contract.at(@tagName(key)).sections[0].len > 0);
+        inline for (.{ "hidden_size", "vocab_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size", "sliding_window" }) |key| {
+            if (try root.number(u32, key)) |v| @field(cfg, key) = v;
+        }
+        if (try root.number(f32, "rms_norm_eps")) |v| cfg.rms_norm_eps = v;
+        var theta_in = root;
+        if (try root.number(f32, "rope_theta")) |v| cfg.rope_theta = v;
+        if (root.obj.get("rope_parameters")) |rope| if (rope == .object) {
+            const r = try root.within("rope_parameters", rope);
+            if (try r.number(f32, "rope_theta")) |v| {
+                cfg.rope_theta = v;
+                theta_in = r;
             }
-            cfg.num_target_layers = tl.array.items.len;
-            for (tl.array.items, 0..) |item, i| {
-                cfg.target_layer_ids[i] = try parseJsonU32(item);
+        };
+        if (try root.boolean("rope_is_neox_style")) |v| cfg.rope_traditional = !v;
+        if (try root.boolean("is_causal")) |v| cfg.is_causal = v;
+
+        inline for (.{ "block_size", "mask_token_id", "conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k" }) |key| {
+            if (try contract.at(key).number(u32, key)) |v| @field(cfg, key) = v;
+        }
+        if (try contract.at("output_multiplier").number(f32, "output_multiplier")) |v| cfg.output_multiplier = v;
+        if (try contract.at("final_logit_softcapping").number(f32, "final_logit_softcapping")) |v| cfg.logit_softcap = v;
+        const layers_in = contract.at("target_layer_ids");
+        if (layers_in.get("target_layer_ids")) |ids| {
+            if (ids != .array or ids.array.items.len == 0 or ids.array.items.len > MAX_TARGET_LAYERS)
+                return layers_in.refuseKey("target_layer_ids", .{ .json = ids }, "a list of 1 to {d} layers", .{MAX_TARGET_LAYERS});
+            cfg.num_target_layers = ids.array.items.len;
+            for (ids.array.items, 0..) |item, i| {
+                cfg.target_layer_ids[i] = (if (item == .integer) std.math.cast(u32, item.integer) else null) orelse
+                    return layers_in.refuseEntry("target_layer_ids", i, .{ .json = item }, "the number of a layer, from 0", .{});
             }
         }
 
-        if (cfg.hidden_size == 0 or cfg.num_hidden_layers == 0 or cfg.num_attention_heads == 0 or
-            cfg.num_key_value_heads == 0 or cfg.head_dim == 0 or cfg.sliding_window == 0 or
-            cfg.block_size < 2 or cfg.num_target_layers == 0)
-        {
-            return error.InvalidDFlash2Config;
+        // The upper limits are far above every published drafter, and low enough that products of two sizes stay in range.
+        const max = std.math.maxInt(u32);
+        for ([_]struct { Reader, []const u8, u32, u32, u32 }{
+            .{ root, "hidden_size", cfg.hidden_size, 1, max },
+            .{ root, "num_hidden_layers", cfg.num_hidden_layers, 1, 128 },
+            .{ root, "num_attention_heads", cfg.num_attention_heads, 1, max },
+            .{ root, "num_key_value_heads", cfg.num_key_value_heads, 1, max },
+            .{ root, "head_dim", cfg.head_dim, 1, max },
+            .{ root, "sliding_window", cfg.sliding_window, 1, 1 << 20 },
+            .{ contract.at("block_size"), "block_size", cfg.block_size, 2, 1024 },
+            .{ contract.at("selector_rank"), "selector_rank", cfg.selector_rank, 0, 1 << 16 },
+            .{ contract.at("conv_kernel_size"), "conv_kernel_size", cfg.conv_kernel_size, 0, 64 },
+        }) |c| {
+            const in, const key, const value, const least, const most = c;
+            if (value < least or value > most) return in.refuseKey(key, .{ .int = value }, "from {d} to {d}", .{ least, most });
         }
-        // Far above every published drafter, and low enough that products of two sizes stay in range.
-        if (cfg.num_hidden_layers > 128 or cfg.block_size > 1024 or cfg.sliding_window > 1 << 20 or
-            cfg.selector_rank > 1 << 16 or cfg.conv_kernel_size > 64)
-        {
-            return error.InvalidDFlash2Config;
+        for ([_]struct { Reader, []const u8, f32 }{
+            .{ root, "rms_norm_eps", cfg.rms_norm_eps },
+            .{ theta_in, "rope_theta", cfg.rope_theta },
+            .{ contract.at("output_multiplier"), "output_multiplier", cfg.output_multiplier },
+        }) |c| {
+            const in, const key, const value = c;
+            if (value <= 0.0) return in.refuseKey(key, .{ .float32 = value }, "above 0", .{});
         }
-        for ([_]f32{ cfg.rms_norm_eps, cfg.rope_theta, cfg.output_multiplier }) |v| {
-            if (!std.math.isFinite(v) or v <= 0.0) return error.InvalidDFlash2Config;
-        }
-        if (!std.math.isFinite(cfg.logit_softcap) or cfg.logit_softcap < 0.0) return error.InvalidDFlash2Config;
+        if (cfg.logit_softcap < 0.0) return contract.at("final_logit_softcapping").refuseKey("final_logit_softcapping", .{ .float32 = cfg.logit_softcap }, "0 or more", .{});
         return cfg;
     }
 };
 
-fn contractGet(dc_obj: ?std.json.ObjectMap, root: std.json.ObjectMap, key: []const u8) ?std.json.Value {
-    if (dc_obj) |dc| {
-        if (dc.get(key)) |v| if (v != .null) return v;
+const Reader = config_refusal.Reader(*model_weights.Refusal);
+
+/// The keys that `dflash_config` may have in place of the root.
+const ContractKey = enum { block_size, mask_token_id, conv_kernel_size, conv_group_size, selector_rank, selector_top_k, output_multiplier, final_logit_softcapping, target_layer_ids };
+
+/// The values of the draft method. `dflash_config` counts before the root of the file.
+const Contract = struct {
+    draft: ?Reader,
+    root: Reader,
+
+    /// The object that has `key`.
+    fn at(self: Contract, key: []const u8) Reader {
+        if (self.draft) |d| if (d.get(key) != null) return d;
+        return self.root;
     }
-    if (root.get(key)) |v| if (v != .null) return v;
-    return null;
-}
-
-fn parseJsonU32(v: std.json.Value) DFlash2Error!u32 {
-    return switch (v) {
-        .integer => |iv| if (iv >= 0 and iv <= std.math.maxInt(u32)) @intCast(iv) else error.InvalidDFlash2Config,
-        else => error.InvalidDFlash2Config,
-    };
-}
-
-fn parseJsonBool(v: std.json.Value) DFlash2Error!bool {
-    return if (v == .bool) v.bool else error.InvalidDFlash2Config;
-}
-
-fn parseJsonF32(v: std.json.Value) DFlash2Error!f32 {
-    return switch (v) {
-        .float => |fv| @floatCast(fv),
-        .integer => |iv| @floatFromInt(iv),
-        else => error.InvalidDFlash2Config,
-    };
-}
+};
 
 pub const DynConvWeights = struct {
     base_kernel: qs.Tensor, // [2, ksize, hidden] bf16
@@ -839,12 +814,13 @@ pub fn readDrafterConfig(allocator: Allocator, pack: *const pack_fs.ModelPack, r
         return error.DFlash2ConfigNotFound;
     };
     defer allocator.free(bytes);
-    return DFlash2Config.parseFromJson(allocator, bytes);
+    var unused: model_weights.Refusal = .{};
+    return DFlash2Config.parseFromJson(allocator, bytes, refusal_out orelse &unused);
 }
 
 /// Takes `pack`, also if it fails.
-fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack) DFlash2Error!ckpt.CheckpointIndex {
-    return ckpt.indexCheckpointPack(allocator, pack) catch |err| switch (err) {
+fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack, refusal_out: ?*model_weights.Refusal) DFlash2Error!ckpt.CheckpointIndex {
+    return ckpt.indexCheckpointPack(allocator, pack, refusal_out) catch |err| switch (err) {
         error.NoSafetensorsFound => error.DFlash2WeightsNotFound,
         else => |e| e,
     };
@@ -872,13 +848,14 @@ pub fn planFromDir(
     const cfg = blk: {
         errdefer pack.deinit();
         const parsed = try readDrafterConfig(allocator, &pack, refusal_out);
-        try parsed.validateTrunkLayers(trunk_layers, layer_shift);
-        try parsed.validateVocab(trunk_vocab, refusal_out);
+        var unused: model_weights.Refusal = .{};
+        try parsed.validateTrunkLayers(trunk_layers, layer_shift, refusal_out orelse &unused);
+        try parsed.validateVocab(trunk_vocab, refusal_out orelse &unused);
         try validateGeometry(parsed, refusal_out);
         break :blk parsed;
     };
 
-    var idx = try indexDrafterPack(allocator, pack);
+    var idx = try indexDrafterPack(allocator, pack, refusal_out);
     errdefer idx.deinit();
     const plan = try planWeightsMeta(allocator, &idx, cfg, active_route, quantize_to_q4, refusal_out);
     return .{ .index = idx, .plan = plan };
@@ -1226,6 +1203,7 @@ pub fn loadWithPlan(
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
     plan: DFlash2OpenPlan,
+    refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2Weights {
     const cfg = plan.config;
 
@@ -1235,8 +1213,7 @@ pub fn loadWithPlan(
     var q4_len: u32 = 0;
     const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = q4_jobs, .len = &q4_len } else null;
 
-    const arena_cap: usize = @intCast(plan.arena_bytes);
-    const arena = try ctx.createArena(arena_cap);
+    const arena = try memory_plan.createArena(ctx, .drafter, plan.arena_bytes, refusal_out);
 
     const LoadCtx = struct {
         allocator: Allocator,
@@ -1438,6 +1415,11 @@ pub const DFlash2HostStage = struct {
 ///
 /// Caller MUST stage `host_pos_arr[0..2] = { first_pos + drop_in, keep_in }` BEFORE opening `enc`,
 /// and call `slot.commitAppendPlan(plan)` only after the enclosing CommandBuffer succeeds.
+///
+/// **Barrier contract:** Whenever `plan.first_len + plan.wrap_len > 0`, `encodeAppendContext`
+/// ends with `enc.memoryBarrierBuffers()` (in both parallel and serial branches), so callers
+/// that immediately chain `encodeDraftSelector*` on the same encoder do not need a duplicate
+/// barrier. When `plan.first_len + plan.wrap_len == 0`, no dispatches or barriers are emitted.
 pub fn encodeAppendContext(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -2107,6 +2089,19 @@ pub fn encodeDraftSelectorHead(
     );
 }
 
+/// Optional barrier-free overlap callbacks invoked across the 3 selector-head waves
+/// (Pass-1 Q2 LM-head, Pass-2 7-TG rerank, and `edges_probs`) so independent commit work
+/// (`10x QSA pool+tail`, `30x GDN replay`) runs concurrently without stalling `DFlash2` start.
+pub const SelectorOverlapHooks = struct {
+    ctx: ?*anyopaque = null,
+    /// Runs after `quant_hint8_rot_f16` barrier, BEFORE `q2_g64_nax_smallm_lse1` (zero barrier).
+    during_pass1: ?*const fn (ctx: *anyopaque, enc: *qs.Encoder) forward_dataflow.DataflowError!void = null,
+    /// Runs concurrently with `q2_top32_rerank_blk_lse` + `argmax_finite_f32_stage1` (zero barrier).
+    during_pass2: ?*const fn (ctx: *anyopaque, enc: *qs.Encoder) forward_dataflow.DataflowError!void = null,
+    /// Runs concurrently with `edges_probs` (zero barrier).
+    during_edges: ?*const fn (ctx: *anyopaque, enc: *qs.Encoder) forward_dataflow.DataflowError!void = null,
+};
+
 pub fn encodeDraftSelectorHeadWithConfig(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -2122,6 +2117,42 @@ pub fn encodeDraftSelectorHeadWithConfig(
     out_probs_f32: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
     selector_cfg: SelectorConfig,
+) DFlash2Error!void {
+    return encodeDraftSelectorHeadWithOverlap(
+        dev,
+        pcache,
+        enc,
+        sc,
+        weights,
+        w,
+        trunk_cfg,
+        draft_ids_gpu,
+        h_draft,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        selector_cfg,
+        .{},
+    );
+}
+
+pub fn encodeDraftSelectorHeadWithOverlap(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    draft_ids_gpu: qs.Tensor,
+    h_draft: qs.Tensor,
+    q_len: u32,
+    out_cands_i32: qs.Tensor,
+    out_probs_f32: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
+    hooks: SelectorOverlapHooks,
 ) DFlash2Error!void {
     const sel = w.selector orelse return error.UnsupportedDFlash2Geometry;
     if ((weights.lm_head != .hint8 and weights.lm_head != .hint_v2) or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
@@ -2146,13 +2177,48 @@ pub fn encodeDraftSelectorHeadWithConfig(
     const anchor_1d = try viewAs(draft_ids_gpu, &.{1}, .int32);
     const probs_1d = try viewAs(out_probs_f32, &.{rkk_i32}, .float32);
 
-    // Concurrent wave: both `hidden_projection` and 248K Q2-G64 Top-K LM-Head read `h_draft`
-    // read-only with non-overlapping outputs; no barrier between them lets Metal 4.0 overlap
-    // `hidden_projection` behind the LM-Head!
-    var hp_cache: linear_dispatch.ActCache = .{};
-    try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, sel.hidden_projection, hp, &hp_cache, s.hp_lin);
+    // Real RadixArk DFlash2 checkpoints keep `hidden_projection` in BF16 (1 barrier-free launch,
+    // `s.hp_lin.affine_splitk_scratch == null`). Deferring it into `before_pass1` (AFTER
+    // `quant_hint8_rot_f16`'s barrier, BEFORE `q2_g64_nax_smallm_lse1`) lets `hidden_projection`
+    // truly overlap the ~210 us Q2 LM-head instead of blocking `BAR D_H1`.
+    const hp_is_single_launch = sel.hidden_projection == .bf16 and s.hp_lin.affine_splitk_scratch == null;
+    if (!hp_is_single_launch) {
+        var hp_cache: linear_dispatch.ActCache = .{};
+        try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, sel.hidden_projection, hp, &hp_cache, s.hp_lin);
+    }
 
-    try forward_dataflow.encodeQ2LmHeadTopK(
+    const Pass1Ctx = struct {
+        dev: qs.Device,
+        pcache: fc_dispatch.FcCache,
+        h_draft: qs.Tensor,
+        hp_weight: model_weights.LinearTensor,
+        hp_out: qs.Tensor,
+        hp_lin: linear_dispatch.LinearScratch,
+        run_hp: bool,
+        hooks: SelectorOverlapHooks,
+
+        fn onBeforePass1(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            if (self.hooks.during_pass1) |f| try f(self.hooks.ctx.?, e);
+            if (self.run_hp) {
+                var hp_cache: linear_dispatch.ActCache = .{};
+                try linear_dispatch.encodeLinear(self.dev, self.pcache, e, self.h_draft, self.hp_weight, self.hp_out, &hp_cache, self.hp_lin);
+            }
+        }
+    };
+    var p1_ctx: Pass1Ctx = .{
+        .dev = dev,
+        .pcache = pcache,
+        .h_draft = h_draft,
+        .hp_weight = sel.hidden_projection,
+        .hp_out = hp,
+        .hp_lin = s.hp_lin,
+        .run_hp = hp_is_single_launch,
+        .hooks = hooks,
+    };
+    const need_p1_hook = hp_is_single_launch or hooks.during_pass1 != null;
+
+    try forward_dataflow.encodeQ2LmHeadTopKWithOverlap(
         dev,
         pcache,
         enc,
@@ -2164,6 +2230,16 @@ pub fn encodeDraftSelectorHeadWithConfig(
         unary_2d,
         nonfinite_flag,
         s.q2,
+        .{
+            .ctx = @ptrCast(&p1_ctx),
+            .before_pass1 = if (need_p1_hook) Pass1Ctx.onBeforePass1 else null,
+            .during_pass2 = if (hooks.during_pass2 != null) struct {
+                fn call(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+                    const self: *Pass1Ctx = @ptrCast(@alignCast(raw_ctx));
+                    try self.hooks.during_pass2.?(self.hooks.ctx.?, e);
+                }
+            }.call else null,
+        },
     );
     enc.memoryBarrierBuffers();
 
@@ -2185,6 +2261,7 @@ pub fn encodeDraftSelectorHeadWithConfig(
         anchor_1d,
         probs_1d,
     );
+    if (hooks.during_edges) |f| try f(hooks.ctx.?, enc);
 }
 
 pub fn encodeDraftSelector(
@@ -2245,6 +2322,48 @@ pub fn encodeDraftSelectorWithConfig(
     nonfinite_flag: ?qs.Tensor,
     selector_cfg: SelectorConfig,
 ) DFlash2Error!void {
+    return encodeDraftSelectorWithOverlap(
+        dev,
+        pcache,
+        enc,
+        sc,
+        host_q_pos,
+        host_attn_meta,
+        attn_plan,
+        weights,
+        w,
+        trunk_cfg,
+        slot,
+        draft_ids_gpu,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        selector_cfg,
+        .{},
+    );
+}
+
+pub fn encodeDraftSelectorWithOverlap(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    host_q_pos: qs.Tensor,
+    host_attn_meta: qs.Tensor,
+    attn_plan: DraftAttnPlan,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    slot: *const DFlash2SlotState,
+    draft_ids_gpu: qs.Tensor, // [q_len] i32: row 0 = anchor, rows 1..q_len-1 = mask_token_id
+    q_len: u32,
+    out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
+    out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
+    hooks: SelectorOverlapHooks,
+) DFlash2Error!void {
     if (w.selector == null) return error.UnsupportedDFlash2Geometry;
     if ((weights.lm_head != .hint8 and weights.lm_head != .hint_v2) or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
     if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
@@ -2277,7 +2396,7 @@ pub fn encodeDraftSelectorWithConfig(
         normed_out,
     );
 
-    try encodeDraftSelectorHeadWithConfig(
+    try encodeDraftSelectorHeadWithOverlap(
         dev,
         pcache,
         enc,
@@ -2292,6 +2411,7 @@ pub fn encodeDraftSelectorWithConfig(
         out_probs_f32,
         nonfinite_flag,
         selector_cfg,
+        hooks,
     );
 }
 
@@ -2324,13 +2444,14 @@ test "drafter_dflash2: DFlash2Config.parseFromJson parses Qwen4-35B-A3B-Dflash2 
         \\  }
         \\}
     ;
-    const cfg = try DFlash2Config.parseFromJson(testing.allocator, json);
+    var refusal: model_weights.Refusal = .{};
+    const cfg = try DFlash2Config.parseFromJson(testing.allocator, json, &refusal);
     try testing.expectEqual(@as(u32, 2048), cfg.hidden_size);
     try testing.expectEqual(@as(u32, 5), cfg.num_hidden_layers);
     try testing.expectEqual(@as(u32, 7), cfg.draftCount());
     try testing.expectEqual(@as(u32, 248077), cfg.mask_token_id);
     try testing.expect(cfg.is_causal);
-    try cfg.validateTrunkLayers(40, 1);
+    try cfg.validateTrunkLayers(40, 1, &refusal);
 
     const tap = cfg.toTapSpec(.attn_mix, 1, 2048, &.{});
     try testing.expectEqual(@as(?usize, 0), tap.capturesLayer(20));
@@ -2487,13 +2608,40 @@ test "drafter_dflash2: [review-fix] failed Q4 job frees arena exactly once (B1)"
 test "drafter_dflash2: planFromDir accepts trunk_layers and layer_shift instead of hardcoding 0 (#68 item 7d)" {
     const testing = std.testing;
     const cfg = withServedSizes(.{});
-    try testing.expectError(error.InvalidDFlash2TargetLayers, cfg.validateTrunkLayers(0, 0));
-    try cfg.validateTrunkLayers(40, 0);
+    var refusal: model_weights.Refusal = .{};
+    try testing.expectError(error.ConfigRefused, cfg.validateTrunkLayers(0, 0, &refusal));
+    try testing.expectError(error.ConfigRefused, cfg.validateTrunkLayers(35, 0, &refusal));
+    try testing.expectEqualStrings("config.json: target_layer_ids[4] is 35, it must be from 0 to 34 for a model of 35 layers", refusal.slice());
+    try testing.expectError(error.ConfigRefused, cfg.validateTrunkLayers(40, -20, &refusal));
+    try testing.expectEqualStrings("config.json: target_layer_ids[0] is 19, it must be from 20 to 59 for a model of 40 layers", refusal.slice());
+    try cfg.validateTrunkLayers(40, 0, &refusal);
 
     try testing.expectError(
         error.DFlash2DirNotFound,
         planFromDir(testing.allocator, "/nonexistent-dflash2-dir", .hint8, false, 40, 248320, 0, null),
     );
+}
+
+test "drafter_dflash2 (#411): a vocabulary or a mask token that does not fit the model is refused with its key" {
+    const max_i32 = std.math.maxInt(i32);
+    for ([_]struct { json: []const u8, trunk_vocab: u32, why: ?[]const u8 }{
+        .{ .json = "{\"dflash_config\":{\"mask_token_id\":512}}", .trunk_vocab = 513, .why = null },
+        .{ .json = "{\"dflash_config\":{\"mask_token_id\":512}}", .trunk_vocab = 512, .why = "dflash_config.mask_token_id is 512, it must be from 0 to 511, a token of the model" },
+        .{ .json = "{\"vocab_size\":513,\"mask_token_id\":0}", .trunk_vocab = 513, .why = null },
+        .{ .json = "{\"vocab_size\":512,\"mask_token_id\":0}", .trunk_vocab = 513, .why = "vocab_size is 512, it must be at least 513, the vocabulary of the model" },
+        .{ .json = "{\"vocab_size\":4000000000,\"mask_token_id\":2147483647}", .trunk_vocab = 4_000_000_000, .why = null },
+        .{ .json = "{\"vocab_size\":4000000000,\"mask_token_id\":2147483648}", .trunk_vocab = 4_000_000_000, .why = std.fmt.comptimePrint("mask_token_id is 2147483648, it must be from 0 to {d}, a token of the model", .{max_i32}) },
+    }) |c| {
+        var refusal: model_weights.Refusal = .{};
+        const cfg = try DFlash2Config.parseFromJson(std.testing.allocator, c.json, &refusal);
+        const result = cfg.validateVocab(c.trunk_vocab, &refusal);
+        const why = c.why orelse {
+            try result;
+            continue;
+        };
+        try std.testing.expectError(error.ConfigRefused, result);
+        try std.testing.expectEqualStrings(why, refusal.slice()["config.json: ".len..]);
+    }
 }
 
 test "drafter_dflash2: device attn_meta formula matches planAppend + planDraftAttn across k_commit and ring states (#274 B2)" {

@@ -25,6 +25,7 @@ pub const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 pub const drafter_mtp = @import("shared/drafter_mtp.zig");
 pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
+pub const load_policy = @import("shared/load_policy.zig");
 pub const pack_fs = @import("shared/pack_fs.zig");
 pub const pack_config = @import("shared/pack_config.zig");
 pub const gpu_device = @import("shared/gpu_device.zig");
@@ -78,6 +79,7 @@ test {
     _ = drafter_mtp;
     _ = drafter_dflash2;
     _ = ple_storage;
+    _ = load_policy;
     _ = pack_config;
     _ = checkpoint_loader;
     _ = metal_weights;

@@ -1,0 +1,1578 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Multi-stream batched Metal decode parity test (`B in {2, 4, 8, 9, 12, 13, 16}`):
+//!
+//! Opens real packed checkpoints via `MetalExecutor.init` (`max_concurrent = 16`, verifying
+//! `load_bytes == open` and shared 1x drafter/per-slot arenas) across ALL 7 HINT packs + `oQ4e`,
+//! seeds `B` slots at heterogeneous `kv_pos` (mixing dense `< 2052` and sparse `>= 2052` slots,
+//! QSA tail lengths `0..3`, and warm PLE state), runs ONE batched decode step (`runBatchedDecodeStep`
+//! + `runBatchedDecodeGreedyStep`), and compares EVERY slot bit-for-bit against that exact slot
+//! running alone at `M = 1` (`runForwardStep` `.decode_batch`):
+//!   - Every output logit (BF16-rounded, matching plain M=1 decode)
+//!   - Every persistent state tensor (GDN state, GDN conv, KV K/V, QSA pool, QSA tail, PLE conv, cursors)
+//!   - Q2 greedy LM head argmax tokens (including `oQ4e` `<= 12`-row split at `B = 13, 16`)
+//!   - `prewarm_late_fc == 0` and `rt_jit == 0` across ALL `B in {2, 4, 8, 9, 12, 13, 16}`
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qwen4 = @import("qwen4");
+const layout = @import("hint_pack_layout.zig");
+const oq4e_layout = @import("oq4e_pack_layout.zig");
+
+const alloc = std.testing.allocator;
+const fd = qwen4.routes.forward_dataflow;
+const metal_exec = qwen4.metal_executor;
+const fc_dispatch = qwen4.fc_dispatch;
+
+const VOCAB: u64 = 1024;
+const CTX_WIN: u32 = 4096;
+const BATCH_SIZES = [_]usize{ 2, 4, 8, 9, 12, 13, 16 };
+/// Heterogeneous per-slot `kv_pos` mixing cold `kv_pos=0`, dense (`< 2052`), exact
+/// dense-to-sparse transition (`2051 -> 2052`), sparse (`>= 2052`), and all four QSA
+/// tail residues (`0, 1, 2, 3`) within every batch!
+const SLOT_POSITIONS = [16]u32{
+    0,    2052, 2051, 2055,
+    514,  2100, 1027, 2501,
+    199,  2053, 888,  2054,
+    1500, 3000, 2047, 2056,
+};
+
+fn runtimeCompileCount(dev: qs.Device) u64 {
+    return if (@hasDecl(qs.Device, "runtimeCompileCount")) dev.runtimeCompileCount() else 0;
+}
+
+fn isLive(token: usize) bool {
+    return token % (VOCAB / 8) == 7;
+}
+
+fn fillHeadI8(bytes: []u8) void {
+    const levels = [4]i8{ -96, -32, 32, 96 };
+    for (bytes) |*x| x.* = @bitCast(levels[x.* & 3]);
+    const row = 2048;
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        for (bytes[t * row ..][0..row], bytes[(t + VOCAB / 2) * row ..][0..row]) |x, *y| y.* = @bitCast(-@as(i8, @bitCast(x)));
+    }
+}
+
+fn fillHeadHintV2Weight(bytes: []u8, row_bytes: usize) void {
+    const blocks_per_row: usize = 2048 / 256;
+    const block_bytes: usize = row_bytes / blocks_per_row;
+    const planes: usize = block_bytes / 32;
+    for (0..VOCAB) |t| {
+        const row = bytes[t * row_bytes ..][0..row_bytes];
+        for (0..blocks_per_row) |b| {
+            const blk = row[b * block_bytes ..][0..block_bytes];
+            for (1..planes) |p| @memcpy(blk[p * 32 ..][0..32], blk[0..32]);
+        }
+    }
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        for (bytes[t * row_bytes ..][0..row_bytes], bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes]) |x, *y| y.* = ~x;
+    }
+}
+
+fn fillHeadHintV2Mscales(bytes: []u8, row_bytes: usize) void {
+    for (0..VOCAB / 2) |t| {
+        if (!isLive(t)) continue;
+        @memcpy(bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes], bytes[t * row_bytes ..][0..row_bytes]);
+    }
+}
+
+fn fillHintEntry(e: layout.Entry, bytes: []u8, r: std.Random) void {
+    const has = struct {
+        fn f(name: []const u8, part: []const u8) bool {
+            return std.mem.indexOf(u8, name, part) != null;
+        }
+    }.f;
+    if (std.mem.eql(u8, e.dtype, "F32")) {
+        const v: []align(1) f32 = std.mem.bytesAsSlice(f32, bytes);
+        if (has(e.name, "A_log")) {
+            for (v) |*x| x.* = -2.0 + (r.float(f32) - 0.5) * 2.0;
+        } else if (has(e.name, "lm_head")) {
+            for (v, 0..) |*x, i| x.* = if (isLive(i % VOCAB)) 0.008 else 1e-6;
+        } else {
+            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
+            for (v) |*x| x.* = scale;
+        }
+        return;
+    }
+    if (!std.mem.eql(u8, e.dtype, "BF16")) {
+        r.bytes(bytes);
+        if (has(e.name, "lm_head")) {
+            if (std.mem.eql(u8, e.dtype, "I8")) {
+                fillHeadI8(bytes);
+            } else if (std.mem.endsWith(u8, e.name, ".weight") and e.shape.len == 2) {
+                fillHeadHintV2Weight(bytes, @intCast(e.shape[1]));
+            } else if (std.mem.endsWith(u8, e.name, ".mscales") and e.shape.len == 2) {
+                fillHeadHintV2Mscales(bytes, @intCast(e.shape[1]));
+            }
+        }
+        return;
+    }
+    const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
+    const amp: f32 = if (has(e.name, "norm")) 0.2 else if (has(e.name, "embed_tokens") or has(e.name, "dt_bias")) 0.25 else if (has(e.name, "block_inject_weight")) 0.02 else if (has(e.name, "conv1d")) 0.15 else if (has(e.name, "ple_embedding")) 0.3 else if (has(e.name, "mlp.gate.weight")) 0.15 else 0.04;
+    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
+    for (v) |*x| x.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
+}
+
+fn writeHintPack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout.Pack, seed: u64) !void {
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+    var prng = std.Random.DefaultPrng.init(seed);
+    var f = try dir.createFile(io, "model.safetensors", .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, try layout.header(a, pack.entries));
+    var largest: u64 = 0;
+    for (pack.entries) |e| largest = @max(largest, layout.byteLen(e));
+    const buf = try a.alloc(u8, @intCast(largest));
+    for (pack.entries) |e| {
+        const n: usize = @intCast(layout.byteLen(e));
+        fillHintEntry(e, buf[0..n], prng.random());
+        try f.writeStreamingAll(io, buf[0..n]);
+    }
+}
+
+fn writeOq4ePack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: oq4e_layout.Pack, hash: *const qwen4.ple_hash.NgramHash) !void {
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+    var entries: std.ArrayList(layout.Entry) = .empty;
+    for (pack.tensors) |t| try entries.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape });
+    var f = try dir.createFile(io, "model.safetensors", .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, try layout.header(a, entries.items));
+    for (pack.tensors, 0..) |t, ti| {
+        var elems: usize = 1;
+        for (t.shape) |d| elems *= @intCast(d);
+        const is_gate = std.mem.indexOf(u8, t.name, ".shared_expert_gate.") != null;
+        var rng = std.Random.DefaultPrng.init(0xBA7C_0000 + ti);
+        const r = rng.random();
+        if (std.mem.eql(u8, t.dtype, "U32")) {
+            const bytes = try a.alloc(u8, elems * 4);
+            r.bytes(bytes);
+            try f.writeStreamingAll(io, bytes);
+        } else if (std.mem.eql(u8, t.dtype, "I64")) {
+            const v = try a.alloc(i64, elems);
+            const from: []const i64 = if (std.mem.endsWith(u8, t.name, "vocab_sizes"))
+                &hash.vocab
+            else if (std.mem.endsWith(u8, t.name, "offsets"))
+                &hash.offsets
+            else
+                &hash.multipliers;
+            @memcpy(v, from[0..v.len]);
+            try f.writeStreamingAll(io, std.mem.sliceAsBytes(v));
+        } else {
+            const v = try a.alloc(u16, elems);
+            const af = t.affine;
+            for (v) |*e| e.* = qs.f32ToBf16(if (af) |q| blk: {
+                if (is_gate) break :blk if (q.field == .scales) 1.0 / 1024.0 else 0.0;
+                const k_f: f32 = @floatFromInt(t.shape[t.shape.len - 1] * q.group);
+                const top: f32 = @floatFromInt((@as(u32, 1) << @intCast(q.bits)) - 1);
+                const step = @sqrt(12.0 / k_f) / top;
+                break :blk if (q.field == .scales) step else -step * top / 2.0;
+            } else if (std.mem.endsWith(u8, t.name, "linear_attn.norm.weight"))
+                1.0
+            else if (std.mem.endsWith(u8, t.name, ".weight_scale"))
+                0.5
+            else if (std.mem.indexOf(u8, t.name, "norm") != null)
+                0.0
+            else
+                r.floatNorm(f32) * 0.05);
+            try f.writeStreamingAll(io, std.mem.sliceAsBytes(v));
+        }
+    }
+}
+
+/// Deterministic random live state snapshot for one slot at `kv_pos`.
+fn seedSlotState(sl: *fd.SlotDataflowState, pos: u32, seed: u64) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    sl.kv_pos = pos;
+    sl.dirty = true;
+    sl.gdn_buf_idx = @splat(0);
+    for (sl.gdn_states) |st| {
+        if (st.raw.dtype == .bfloat16) {
+            for (st.raw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        } else {
+            for (st.raw.hostSlice(f32).?) |*v| v.* = (r.float(f32) - 0.5) * 0.4;
+        }
+    }
+    for (sl.gdn_conv_states) |cs| {
+        for (cs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+    }
+    const kv_stride: usize = @intCast(sl.kv_k_caches[0].shape[2] * 256);
+    const pos_u: usize = @intCast(pos);
+    for (sl.kv_k_caches, sl.kv_v_caches, sl.qsa_k_pools, sl.qsa_k_raw_tails, 0..) |kc, vc, kp, kt, fi| {
+        const ks = kc.hostSlice(u16).?;
+        const vs = vc.hostSlice(u16).?;
+        for (0..2) |h_i| {
+            for (ks[h_i * kv_stride ..][0 .. pos_u * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+            for (vs[h_i * kv_stride ..][0 .. pos_u * 256]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        }
+        const nb: u32 = pos / 4;
+        const tl: u32 = pos % 4;
+        sl.qsa_nb_cached[fi] = nb;
+        sl.qsa_k_tail_lens[fi] = tl;
+        sl.qsa_k_pool_q_len[fi] = 0;
+        for (kp.hostSlice(u16).?[0 .. @as(usize, nb) * 128]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        for (kt.hostSlice(u16).?[0 .. @as(usize, tl) * 128]) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+    }
+    if (sl.ple_conv_state) |pcs| {
+        if (pos > 0) {
+            for (pcs.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        } else {
+            @memset(pcs.hostSlice(u16).?, 0);
+        }
+        sl.ple_conv_buf_idx = 0;
+        sl.ple_conv_valid = (pos > 0);
+    }
+    sl.ple_prev_toks = if (pos > 0)
+        .{ @intCast((seed * 13 + 7) % VOCAB), @intCast((seed * 29 + 3) % VOCAB), 0, 0, 0, 0, 0, 0 }
+    else
+        @splat(0);
+    sl.ple_prev_valid = (pos > 0);
+}
+
+const SlotSnap = struct {
+    kv_pos: u32,
+    ple_prev_toks: [8]u32,
+    gdn_bytes: [][]u8,
+    conv_bytes: [][]u8,
+    kv_k_last: [][]u16,
+    kv_v_last: [][]u16,
+    pool_bytes: [][]u16,
+    tail_bytes: [][]u16,
+    ple_conv_bytes: ?[]u16,
+    nb: []u32,
+    tl: []u32,
+    logits_bf16: []u16,
+    argmax_tok: u32,
+
+    fn capture(a: std.mem.Allocator, sl: *const fd.SlotDataflowState, logits_f32: []const f32) !SlotSnap {
+        const ng = sl.gdn_states.len;
+        const nf = sl.kv_k_caches.len;
+        const gdn_bytes = try a.alloc([]u8, ng);
+        const conv_bytes = try a.alloc([]u8, ng);
+        for (0..ng) |gi| {
+            const b_idx = sl.gdnBufIdx(gi);
+            const g_t = if (b_idx == 1 and sl.gdn_states_alt != null) sl.gdn_states_alt.?[gi].raw else sl.gdn_states[gi].raw;
+            const c_t = if (b_idx == 1 and sl.gdn_conv_states_alt != null) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi];
+            gdn_bytes[gi] = try a.dupe(u8, g_t.hostSlice(u8).?);
+            conv_bytes[gi] = try a.dupe(u8, c_t.hostSlice(u8).?);
+        }
+        const kv_k_last = try a.alloc([]u16, nf);
+        const kv_v_last = try a.alloc([]u16, nf);
+        const pool_bytes = try a.alloc([]u16, nf);
+        const tail_bytes = try a.alloc([]u16, nf);
+        const kv_stride: usize = @intCast(sl.kv_k_caches[0].shape[2] * 256);
+        const last_pos: usize = sl.kv_pos - 1;
+        for (0..nf) |fi| {
+            var kl = try a.alloc(u16, 2 * 256);
+            var vl = try a.alloc(u16, 2 * 256);
+            const ks = sl.kv_k_caches[fi].hostSlice(u16).?;
+            const vs = sl.kv_v_caches[fi].hostSlice(u16).?;
+            for (0..2) |h_i| {
+                @memcpy(kl[h_i * 256 ..][0..256], ks[h_i * kv_stride + last_pos * 256 ..][0..256]);
+                @memcpy(vl[h_i * 256 ..][0..256], vs[h_i * kv_stride + last_pos * 256 ..][0..256]);
+            }
+            kv_k_last[fi] = kl;
+            kv_v_last[fi] = vl;
+            pool_bytes[fi] = try a.dupe(u16, sl.qsa_k_pools[fi].hostSlice(u16).?[0 .. @as(usize, sl.qsa_nb_cached[fi]) * 128]);
+            tail_bytes[fi] = try a.dupe(u16, sl.qsa_k_raw_tails[fi].hostSlice(u16).?[0 .. @as(usize, sl.qsa_k_tail_lens[fi]) * 128]);
+        }
+        const ple_conv_bytes: ?[]u16 = if (sl.activePleConvState()) |pcs| try a.dupe(u16, pcs.hostSlice(u16).?) else null;
+        const logits_bf16 = try a.alloc(u16, logits_f32.len);
+        var best_i: usize = 0;
+        for (logits_f32, logits_bf16, 0..) |f, *b, i| {
+            try std.testing.expect(std.math.isFinite(f));
+            b.* = qs.f32ToBf16(f);
+            if (f > logits_f32[best_i]) best_i = i;
+        }
+        return .{
+            .kv_pos = sl.kv_pos,
+            .ple_prev_toks = sl.ple_prev_toks,
+            .gdn_bytes = gdn_bytes,
+            .conv_bytes = conv_bytes,
+            .kv_k_last = kv_k_last,
+            .kv_v_last = kv_v_last,
+            .pool_bytes = pool_bytes,
+            .tail_bytes = tail_bytes,
+            .ple_conv_bytes = ple_conv_bytes,
+            .nb = try a.dupe(u32, sl.qsa_nb_cached),
+            .tl = try a.dupe(u32, sl.qsa_k_tail_lens),
+            .logits_bf16 = logits_bf16,
+            .argmax_tok = @intCast(best_i),
+        };
+    }
+};
+
+const DiffSummary = struct {
+    state_mismatches: usize = 0,
+    logit_mismatches: usize = 0,
+    max_logit_abs: f32 = 0.0,
+    greedy_mismatches: usize = 0,
+};
+
+fn compareSnap(ref: *const SlotSnap, got: *const SlotSnap) DiffSummary {
+    var d: DiffSummary = .{};
+    if (ref.kv_pos != got.kv_pos or !std.mem.eql(u32, &ref.ple_prev_toks, &got.ple_prev_toks) or
+        !std.mem.eql(u32, ref.nb, got.nb) or !std.mem.eql(u32, ref.tl, got.tl))
+    {
+        d.state_mismatches += 1;
+    }
+    for (ref.gdn_bytes, got.gdn_bytes) |a, b| {
+        if (!std.mem.eql(u8, a, b)) d.state_mismatches += 1;
+    }
+    for (ref.conv_bytes, got.conv_bytes) |a, b| {
+        if (!std.mem.eql(u8, a, b)) d.state_mismatches += 1;
+    }
+    for (ref.kv_k_last, got.kv_k_last) |a, b| {
+        if (!std.mem.eql(u16, a, b)) d.state_mismatches += 1;
+    }
+    for (ref.kv_v_last, got.kv_v_last) |a, b| {
+        if (!std.mem.eql(u16, a, b)) d.state_mismatches += 1;
+    }
+    for (ref.pool_bytes, got.pool_bytes) |a, b| {
+        if (!std.mem.eql(u16, a, b)) d.state_mismatches += 1;
+    }
+    for (ref.tail_bytes, got.tail_bytes) |a, b| {
+        if (!std.mem.eql(u16, a, b)) d.state_mismatches += 1;
+    }
+    if (ref.ple_conv_bytes) |a| {
+        if (!std.mem.eql(u16, a, got.ple_conv_bytes.?)) d.state_mismatches += 1;
+    }
+    for (ref.logits_bf16, got.logits_bf16) |a, b| {
+        if (a != b) {
+            d.logit_mismatches += 1;
+            d.max_logit_abs = @max(d.max_logit_abs, @abs(qs.bf16ToF32(a) - qs.bf16ToF32(b)));
+        }
+    }
+    if (ref.argmax_tok != got.argmax_tok) d.greedy_mismatches += 1;
+    return d;
+}
+
+fn verifyExecutorBatchedParity(
+    label: []const u8,
+    exec: *metal_exec.MetalExecutor,
+    nh: *const qwen4.ple_hash.NgramHash,
+) !void {
+    const vocab: usize = @intCast(exec.cfg.vocab_size);
+    // Verify `load_bytes == open` at max_concurrent = 16!
+    try std.testing.expect(try exec.gpuArenas().differsFrom(&exec.memory) == null);
+    try std.testing.expectEqual(exec.memory.loadBytes(), exec.allocatedGpuArenaBytes());
+    try std.testing.expect(exec.fc_pipelines_prewarmed);
+
+    var snap_arena = std.heap.ArenaAllocator.init(alloc);
+    defer snap_arena.deinit();
+    const sa = snap_arena.allocator();
+
+    // 1. Compute single-slot `M = 1` reference outputs for all 16 heterogeneous slots on slot 0:
+    //    - F32 logits + slot state via `runForwardStep` (reference for `runBatchedDecodeStep`)
+    //    - Served solo plain-greedy token + raw BF16 logits via `submitPlainGreedyFirst` +
+    //      `finishPlainGreedyStep` with `suppress_mask` (reference for `runBatchedDecodeGreedyStep`
+    //      on all 15 post-prefill slots `kv_pos > 0`; cold `kv_pos == 0` has `ple_conv_valid == false`
+    //      so `canPipelinePlainGreedy` intentionally refuses it and its BF16 reference comes from `refs[0]`).
+    const has_mask = exec.weights.suppressMaskGpuOpt() != null;
+    try std.testing.expect(has_mask);
+    exec.setSlotDFlash2TapEnabled(0, false);
+    exec.setSlotMtpObserveEnabled(0, false);
+    var toks16: [16]u32 = undefined;
+    var refs: [16]SlotSnap = undefined;
+    var solo_greedy_toks: [16]u32 = undefined;
+    var solo_bf16_logits: [16][]u16 = undefined;
+    for (0..16) |si| {
+        toks16[si] = @intCast((si * 67 + 19) % vocab);
+        seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[si], 0x5107_0000 + si);
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(0, toks16[si .. si + 1], .decode_batch, true, nh, &tel);
+        const r0 = exec.logitsRowPtr(0, 0).?;
+        refs[si] = try SlotSnap.capture(sa, &exec.slot_states[0], @as([*]const f32, @ptrCast(@alignCast(r0)))[0..vocab]);
+
+        seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[si], 0x5107_0000 + si);
+        if (SLOT_POSITIONS[si] > 0) {
+            try std.testing.expect(exec.canPipelinePlainGreedy(0, has_mask));
+            var tel_sg: qwen4.call_telemetry.CallTelemetry = .{};
+            try exec.submitPlainGreedyFirst(0, toks16[si], has_mask, nh, &tel_sg);
+            solo_greedy_toks[si] = try exec.finishPlainGreedyStep(0, nh, &tel_sg);
+            const s_bf16 = exec.last_bf16_logits_for_test.?;
+            try std.testing.expectEqual(vocab, s_bf16.len);
+            solo_bf16_logits[si] = try sa.dupe(u16, s_bf16);
+        } else {
+            try std.testing.expect(!exec.canPipelinePlainGreedy(0, has_mask));
+            solo_bf16_logits[si] = refs[si].logits_bf16;
+            const mask_u8 = exec.weights.suppressMaskGpuOpt().?.hostSlice(u8).?;
+            var best_tok: ?u32 = null;
+            var best_val: f32 = -std.math.inf(f32);
+            for (0..vocab) |vi| {
+                if (mask_u8[vi] != 0) continue;
+                const v = qs.bf16ToF32(refs[si].logits_bf16[vi]);
+                if (best_tok == null or v > best_val) {
+                    best_val = v;
+                    best_tok = @intCast(vi);
+                }
+            }
+            solo_greedy_toks[si] = best_tok.?;
+        }
+    }
+
+    // 2. Test EVERY batch size `B in {2, 4, 8, 9, 12, 13, 16}` with ZERO late FC and ZERO rt_jit!
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(exec.ctx.dev);
+
+    const out_logits = try sa.alloc(f32, 16 * vocab);
+    var total_state_diff: usize = 0;
+    var total_logit_diff: usize = 0;
+    var total_bf16_logit_diff: usize = 0;
+    var total_greedy_diff: usize = 0;
+    var max_logit_abs: f32 = 0.0;
+
+    for (BATCH_SIZES) |b| {
+        var slot_ids: [16]u32 = undefined;
+        for (0..b) |bi| {
+            slot_ids[bi] = @intCast(bi);
+            seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[bi], 0x5107_0000 + bi);
+        }
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runBatchedDecodeStep(slot_ids[0..b], toks16[0..b], nh, &tel, out_logits[0 .. b * vocab]);
+
+        var b_state: usize = 0;
+        var b_logit: usize = 0;
+        var b_greedy: usize = 0;
+        var b_max_abs: f32 = 0.0;
+        for (0..b) |bi| {
+            const got = try SlotSnap.capture(sa, &exec.slot_states[bi], out_logits[bi * vocab .. (bi + 1) * vocab]);
+            const d = compareSnap(&refs[bi], &got);
+            b_state += d.state_mismatches;
+            b_logit += d.logit_mismatches;
+            b_greedy += d.greedy_mismatches;
+            b_max_abs = @max(b_max_abs, d.max_logit_abs);
+        }
+        total_state_diff += b_state;
+        total_logit_diff += b_logit;
+        total_greedy_diff += b_greedy;
+        max_logit_abs = @max(max_logit_abs, b_max_abs);
+
+        // Exercise `runBatchedDecodeGreedyStep` (exact full-vocab BF16 + encodeTopKFiniteBf16 k=1,
+        // identical to solo plain greedy) and assert EVERY batched greedy token AND every raw BF16
+        // logit bit matches the served solo plain-greedy path!
+        for (0..b) |bi| seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[bi], 0x5107_0000 + bi);
+        var greedy_toks: [16]u32 = @splat(0);
+        var tel_g: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runBatchedDecodeGreedyStep(slot_ids[0..b], toks16[0..b], nh, &tel_g, greedy_toks[0..b]);
+        const batch_bf16 = exec.last_bf16_logits_for_test.?;
+        try std.testing.expect(batch_bf16.len >= b * vocab);
+        for (0..b) |bi| {
+            try std.testing.expectEqual(solo_greedy_toks[bi], greedy_toks[bi]);
+            try std.testing.expectEqual(SLOT_POSITIONS[bi] + 1, exec.slot_states[bi].kv_pos);
+            for (solo_bf16_logits[bi], batch_bf16[bi * vocab .. (bi + 1) * vocab]) |sb, bb| {
+                if (sb != bb) total_bf16_logit_diff += 1;
+            }
+        }
+
+        if (b_state > 0 or b_logit > 0) {
+            std.debug.print("[batched-decode] {s} B={d}: state_diff={d} logit_diff={d} max_abs={e:.3} greedy_diff={d}\n", .{
+                label, b, b_state, b_logit, b_max_abs, b_greedy,
+            });
+        }
+    }
+
+    // Also test non-trivial `slot_ids` permutations: slot 0 at `bi > 0` (`{5, 0, 11}`) and
+    // a batch excluding slot 0 (`{2, 7, 13}`), for both F32 logits and BF16 greedy tokens + BF16 logits.
+    for ([_][3]u32{ .{ 5, 0, 11 }, .{ 2, 7, 13 } }) |perm| {
+        var p_toks: [3]u32 = undefined;
+        for (perm, 0..) |sl_id, bi| {
+            seedSlotState(&exec.slot_states[sl_id], SLOT_POSITIONS[sl_id], 0x5107_0000 + sl_id);
+            p_toks[bi] = toks16[sl_id];
+        }
+        var tel_p: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runBatchedDecodeStep(&perm, &p_toks, nh, &tel_p, out_logits[0 .. 3 * vocab]);
+        for (perm, 0..) |sl_id, bi| {
+            const got = try SlotSnap.capture(sa, &exec.slot_states[sl_id], out_logits[bi * vocab .. (bi + 1) * vocab]);
+            const d = compareSnap(&refs[sl_id], &got);
+            total_state_diff += d.state_mismatches;
+            total_logit_diff += d.logit_mismatches;
+            total_greedy_diff += d.greedy_mismatches;
+            max_logit_abs = @max(max_logit_abs, d.max_logit_abs);
+        }
+
+        for (perm) |sl_id| seedSlotState(&exec.slot_states[sl_id], SLOT_POSITIONS[sl_id], 0x5107_0000 + sl_id);
+        var p_greedy: [3]u32 = @splat(0);
+        var tel_pg: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runBatchedDecodeGreedyStep(&perm, &p_toks, nh, &tel_pg, &p_greedy);
+        const perm_bf16 = exec.last_bf16_logits_for_test.?;
+        try std.testing.expect(perm_bf16.len >= 3 * vocab);
+        for (perm, 0..) |sl_id, bi| {
+            try std.testing.expectEqual(solo_greedy_toks[sl_id], p_greedy[bi]);
+            try std.testing.expectEqual(SLOT_POSITIONS[sl_id] + 1, exec.slot_states[sl_id].kv_pos);
+            for (solo_bf16_logits[sl_id], perm_bf16[bi * vocab .. (bi + 1) * vocab]) |sb, bb| {
+                if (sb != bb) total_bf16_logit_diff += 1;
+            }
+        }
+    }
+
+    const late1 = fc_dispatch.lateFcSpecializations();
+    const rt1 = runtimeCompileCount(exec.ctx.dev);
+    std.debug.print("[batched-decode] {s}: B={{2,4,8,9,12,13,16}} state_diff={d} logit_diff={d} bf16_logit_diff={d} max_abs={e:.3} greedy_diff={d} late_fc={d} rt_jit={d}\n", .{
+        label, total_state_diff, total_logit_diff, total_bf16_logit_diff, max_logit_abs, total_greedy_diff, late1 - late0, rt1 -| rt0,
+    });
+    try std.testing.expectEqual(late0, late1);
+    if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
+    try std.testing.expectEqual(@as(usize, 0), total_state_diff);
+    try std.testing.expectEqual(@as(usize, 0), total_logit_diff);
+    try std.testing.expectEqual(@as(usize, 0), total_bf16_logit_diff);
+    try std.testing.expectEqual(@as(usize, 0), total_greedy_diff);
+}
+
+fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.ExpertKind, quant_section: []const u8) !void {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = kind,
+        .trunk_kind = trunk_kind,
+        .quant_section = quant_section,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_0001);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var mask: [VOCAB]bool = @splat(false);
+    mask[0] = true;
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        16,
+        0,
+        &nh,
+        &mask,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    exec.step_log_count = 1000;
+    try verifyExecutorBatchedParity(label, &exec, &nh);
+}
+
+fn verifyPromptTailInvariance(
+    label: []const u8,
+    trunk_kind: layout.TrunkKind,
+    kind: layout.ExpertKind,
+    quant_section: []const u8,
+) !void {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = kind,
+        .trunk_kind = trunk_kind,
+        .quant_section = quant_section,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_F313);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // Confirm single-owner StepDispatchKind never forces chunked GEMV on prompt/verify steps (F3).
+    try std.testing.expect(!qwen4.step_kernels.forceChunkedDenseGemv(.prompt_or_verify));
+    try std.testing.expect(qwen4.step_kernels.forceChunkedDenseGemv(.batched_decode));
+
+    var exec1 = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        1,
+        0,
+        &nh,
+        null,
+        null,
+        null,
+    );
+    defer exec1.deinit();
+    exec1.step_log_count = 1000;
+
+    var exec16 = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        16,
+        0,
+        &nh,
+        null,
+        null,
+        null,
+    );
+    defer exec16.deinit();
+    exec16.step_log_count = 1000;
+
+    const vocab: usize = @intCast(cfg.vocab_size);
+    var prompt16: [16]u32 = undefined;
+    for (0..16) |i| prompt16[i] = @intCast((i * 83 + 29) % vocab);
+
+    for ([_]usize{ 13, 16 }) |plen| {
+        exec1.resetSlotState(0);
+        exec16.resetSlotState(0);
+        var tel1: qwen4.call_telemetry.CallTelemetry = .{};
+        var tel16: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec1.runForwardStep(0, prompt16[0..plen], .prefill, true, &nh, &tel1);
+        _ = try exec16.runForwardStep(0, prompt16[0..plen], .prefill, true, &nh, &tel16);
+        const r1 = @as([*]const f32, @ptrCast(@alignCast(exec1.logitsRowPtr(0, 0).?)))[0..vocab];
+        const r16 = @as([*]const f32, @ptrCast(@alignCast(exec16.logitsRowPtr(0, 0).?)))[0..vocab];
+        for (r1, r16) |a_f, b_f| {
+            try std.testing.expectEqual(@as(u32, @bitCast(a_f)), @as(u32, @bitCast(b_f)));
+        }
+        try std.testing.expectEqual(exec1.slot_states[0].kv_pos, exec16.slot_states[0].kv_pos);
+    }
+    std.debug.print("[batched-decode] F3 prompt-tail invariance {s} (M=13,16, max_concurrent=1 vs 16): 0-ULP bit-exact\n", .{label});
+}
+
+test "gpu-batched-decode: F3 prompt tail invariance (13 & 16 rows on HINT8 and packed trunks)" {
+    try verifyPromptTailInvariance("HINT8-E4-P4", .hint8, .hint4v2_s16d16, layout.HINT4V2_S16D16_SECTION);
+    try verifyPromptTailInvariance("HINT4-E2-P4", .hint4v2_s16d16, .hint2v2_s4d8, layout.HINT4_E2_P4_SECTION);
+}
+
+test "gpu-batched-decode: HINT8-E8 (B=2..16 all heterogeneous dense+sparse)" {
+    try runHintPack("HINT8-E8", .hint8, .hint8, layout.HINT8_SECTION);
+}
+
+test "gpu-batched-decode: HINT8-E4L (B=2..16 all heterogeneous dense+sparse)" {
+    try runHintPack("HINT8-E4L", .hint8, .hint4l, layout.HINT4L_SECTION);
+}
+
+test "gpu-batched-decode: HINT8-E4-P4 (B=2..16 all heterogeneous dense+sparse)" {
+    try runHintPack("HINT8-E4-P4", .hint8, .hint4v2_s16d16, layout.HINT4V2_S16D16_SECTION);
+}
+
+test "gpu-batched-decode: HINT4-E2-P4 (B=2..16 all heterogeneous dense+sparse)" {
+    try runHintPack("HINT4-E2-P4", .hint4v2_s16d16, .hint2v2_s4d8, layout.HINT4_E2_P4_SECTION);
+}
+
+test "gpu-batched-decode: HINT5-E3-P4 (B=2..16 all heterogeneous dense+sparse)" {
+    try runHintPack("HINT5-E3-P4", .hint5v2_s16d16, .hint3v2_s16d16, layout.HINT5_E3_P4_SECTION);
+}
+
+test "gpu-batched-decode: HINT8-E5 (B=2..16 all heterogeneous dense+sparse)" {
+    try runHintPack("HINT8-E5", .hint8, .hint5v2_s16d16, layout.HINT5V2_S16D16_SECTION);
+}
+
+test "gpu-batched-decode: HINT6-E4-P4 (B=2..16 all heterogeneous dense+sparse)" {
+    try runHintPack("HINT6-E4-P4", .hint6v2_s16d16, .hint4v2_s16d16, layout.HINT6_E4_P4_SECTION);
+}
+
+test "gpu-batched-decode: HINT8-E6 (B=2..16 all heterogeneous dense+sparse)" {
+    try runHintPack("HINT8-E6", .hint8, .hint6v2_s16d16, layout.HINT6V2_S16D16_SECTION);
+}
+
+test "gpu-batched-decode: oQ4e (B=2..16 all heterogeneous dense+sparse + Q2 LM-head <=12 split)" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    const OQ_PLE_BASE: u32 = 61;
+    var nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, OQ_PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const pack = try oq4e_layout.build(a, .{
+        .layers = 4,
+        .vocab = VOCAB,
+        .experts = 16,
+        .ple_shards = 2,
+        .ple_shard_rows = @divExact(nh.total_rows, 2),
+        .ple_base = OQ_PLE_BASE,
+    });
+    try writeOq4ePack(io, model_tmp.dir, a, pack, &nh);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
+
+    var mask: [VOCAB]bool = @splat(false);
+    mask[0] = true;
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .oq4e,
+        .resident,
+        null,
+        CTX_WIN,
+        64,
+        .bf16,
+        false,
+        16,
+        0,
+        &nh,
+        &mask,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    exec.step_log_count = 1000;
+    try verifyExecutorBatchedParity("oQ4e", &exec, &nh);
+}
+
+test "gpu-batched-decode: planted BF16 tie (distinct F32) and suppressed top token picks lowest unsuppressed index" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // Part A: Planted kernel-level proof on `encodeTopKFiniteBf16` (`M = 1` solo vs `M = 4` batched):
+    //   - `sup_idx` (17): highest logit (+20.0) AND suppressed (`mask[17] = 1`) -> MUST be skipped.
+    //   - `tie_hi` (91): F32 10.025 (strictly higher in F32 than 10.000, rounds to BF16 10.0 = 0x4120).
+    //   - `tie_lo` (43 < 91): F32 10.000 (rounds to identical BF16 10.0 = 0x4120).
+    // Both solo and batched MUST pick `43` (lowest unsuppressed index on a BF16 tie).
+    {
+        const f_lo: f32 = 10.0;
+        const f_hi: f32 = 10.025;
+        try std.testing.expect(f_hi > f_lo);
+        const b_lo = qs.f32ToBf16(f_lo);
+        const b_hi = qs.f32ToBf16(f_hi);
+        try std.testing.expectEqual(b_lo, b_hi);
+
+        const sup_idx: usize = 17;
+        const tie_lo: usize = 43;
+        const tie_hi: usize = 91;
+
+        var ctx = try qs.Context.init(alloc);
+        defer ctx.deinit();
+        var arena = try ctx.createArena(4 * 1024 * 1024);
+        defer arena.deinit();
+
+        const mask_t = try arena.allocTensor(&.{@as(i32, VOCAB)}, .uint8);
+        @memset(mask_t.hostSlice(u8).?, 0);
+        mask_t.hostSlice(u8).?[sup_idx] = 1;
+
+        for ([_]i32{ 1, 4 }) |m| {
+            const logits_t = try arena.allocTensor(&.{ m, @as(i32, VOCAB) }, .bfloat16);
+            const part_val = try arena.allocTensor(&.{ m, 64 }, .float32);
+            const part_idx = try arena.allocTensor(&.{ m, 64 }, .int32);
+            const out_val = try arena.allocTensor(&.{ m, 1 }, .float32);
+            const out_idx = try arena.allocTensor(&.{ m, 1 }, .int32);
+            const nf_t = try arena.allocTensor(&.{1}, .uint32);
+            nf_t.hostSlice(u32).?[0] = 0;
+
+            const ls = logits_t.hostSlice(u16).?;
+            @memset(ls, qs.f32ToBf16(-3.0));
+            for (0..@as(usize, @intCast(m))) |row| {
+                ls[row * VOCAB + sup_idx] = qs.f32ToBf16(20.0);
+                ls[row * VOCAB + tie_hi] = b_hi;
+                ls[row * VOCAB + tie_lo] = b_lo;
+            }
+
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try @import("qwen4_model").dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = logits_t,
+                .part_val = part_val,
+                .part_idx = part_idx,
+                .out_val = out_val,
+                .out_idx = out_idx,
+                .nonfinite_flag = nf_t,
+                .k_req = 1,
+                .suppress_mask = mask_t,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqual(@as(u32, 0), nf_t.hostSlice(u32).?[0]);
+            for (0..@as(usize, @intCast(m))) |row| {
+                try std.testing.expectEqual(@as(i32, @intCast(tie_lo)), out_idx.hostSlice(i32).?[row]);
+            }
+        }
+    }
+
+    // Part B: End-to-end executor proof — suppress the unmasked top token of a real HINT8-E4-P4
+    // checkpoint and verify solo `finishPlainGreedyStep` and batched `runBatchedDecodeGreedyStep`
+    // skip the suppressed winner and pick the exact same lowest unsuppressed BF16 winner.
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model_tmp = std.testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+
+        var spec: layout.Model = .{
+            .vocab = VOCAB,
+            .layers = 3,
+            .attention_every = 3,
+            .experts = 256,
+            .kind = .hint4v2_s16d16,
+            .trunk_kind = .hint8,
+            .quant_section = layout.HINT4V2_S16D16_SECTION,
+            .norms = .folded,
+            .ple_rows = 1,
+        };
+        const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+        var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+        spec.ple_rows = nh.total_rows;
+        try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_5099);
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        // Discover unmasked top token on slot 0 first.
+        var unmasked_top: u32 = 0;
+        {
+            var exec0 = try metal_exec.MetalExecutor.initWithOptions(
+                alloc,
+                model_dir,
+                cfg,
+                .hint8,
+                .resident,
+                null,
+                CTX_WIN,
+                64,
+                .bf16,
+                false,
+                1,
+                0,
+                &nh,
+                null,
+                null,
+                null,
+            );
+            defer exec0.deinit();
+            exec0.step_log_count = 1000;
+            exec0.setSlotDFlash2TapEnabled(0, false);
+            exec0.setSlotMtpObserveEnabled(0, false);
+            seedSlotState(&exec0.slot_states[0], SLOT_POSITIONS[4], 0x5107_0000);
+            try std.testing.expect(exec0.canPipelinePlainGreedy(0, false));
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            try exec0.submitPlainGreedyFirst(0, 19, false, &nh, &tel);
+            unmasked_top = try exec0.finishPlainGreedyStep(0, &nh, &tel);
+        }
+
+        // Re-open with `suppress_mask[unmasked_top] = true` at max_concurrent = 4.
+        var sup_mask: [VOCAB]bool = @splat(false);
+        sup_mask[unmasked_top] = true;
+        var exec = try metal_exec.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            CTX_WIN,
+            64,
+            .bf16,
+            false,
+            4,
+            0,
+            &nh,
+            &sup_mask,
+            null,
+            null,
+        );
+        defer exec.deinit();
+        exec.step_log_count = 1000;
+        exec.setSlotDFlash2TapEnabled(0, false);
+        exec.setSlotMtpObserveEnabled(0, false);
+
+        seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[4], 0x5107_0000);
+        try std.testing.expect(exec.canPipelinePlainGreedy(0, true));
+        var tel_s: qwen4.call_telemetry.CallTelemetry = .{};
+        try exec.submitPlainGreedyFirst(0, 19, true, &nh, &tel_s);
+        const solo_masked = try exec.finishPlainGreedyStep(0, &nh, &tel_s);
+        try std.testing.expect(solo_masked != unmasked_top);
+
+        var slot_ids = [_]u32{ 0, 1, 2, 3 };
+        var toks = [_]u32{ 19, 19, 19, 19 };
+        for (0..4) |bi| seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[4], 0x5107_0000);
+        var got_toks: [4]u32 = @splat(0);
+        var tel_b: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runBatchedDecodeGreedyStep(&slot_ids, &toks, &nh, &tel_b, &got_toks);
+        for (got_toks) |gt| {
+            try std.testing.expect(gt != unmasked_top);
+            try std.testing.expectEqual(solo_masked, gt);
+        }
+        std.debug.print("[batched-decode] planted BF16-tie + suppressed-top (suppressed={d} -> picked={d}): PASS\n", .{ unmasked_top, solo_masked });
+    }
+}
+
+test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent greedy, sampling, and cancel parity vs solo N=1 (#415 PR 2)" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_E2E4);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const entry = qwen4.engine_entry;
+    const vt = qwen4.vtable;
+    const Span = vt.Span(u32);
+
+    const Collector = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: entry.Reason = .failed,
+        toks: [128]u32 = @splat(0),
+        len: usize = 0,
+        cancel_after: ?usize = null,
+        explicit_cancel_eng: ?@TypeOf(entry.loadEngineV2()) = null,
+        explicit_cancel_handle: ?*anyopaque = null,
+        explicit_cancel_id: u64 = 0,
+        explicit_cancel_after: ?usize = null,
+        poison_handle: ?*anyopaque = null,
+        poison_id: u64 = 0,
+        poison_after: ?usize = null,
+
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ev_io = std.Io.Threaded.global_single_threaded.io();
+            var do_cancel = false;
+            var do_poison = false;
+            var do_stop = false;
+            {
+                self.mu.lockUncancelable(ev_io);
+                defer self.mu.unlock(ev_io);
+                switch (ev.kind) {
+                    .tokens => {
+                        for (ev.tokensSlice()) |tk| {
+                            if (self.len < self.toks.len) self.toks[self.len] = tk;
+                            self.len += 1;
+                        }
+                        if (self.cancel_after) |ca| {
+                            if (self.len >= ca) do_stop = true;
+                        }
+                        if (self.explicit_cancel_after) |eca| {
+                            if (self.len == eca) do_cancel = true;
+                        }
+                        if (self.poison_after) |pa| {
+                            if (self.len == pa) do_poison = true;
+                        }
+                    },
+                    .finished => {
+                        self.done = true;
+                        self.reason = ev.reason;
+                        self.cond.broadcast(ev_io);
+                    },
+                    else => {},
+                }
+            }
+            if (do_cancel) {
+                if (self.explicit_cancel_eng) |e2| {
+                    if (self.explicit_cancel_handle) |h2| _ = e2.cancel.?(h2, self.explicit_cancel_id);
+                }
+            }
+            if (do_poison) {
+                if (self.poison_handle) |h2| _ = entry.poisonActiveRequestSlotForTest(h2, self.poison_id);
+            }
+            return if (do_stop) .stop else .go;
+        }
+
+        fn waitDone(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            defer self.mu.unlock(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+        }
+    };
+
+    var host_ctx: u8 = 0;
+    const HostFn = struct {
+        fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const host: vt.Host = .{ .ctx = @ptrCast(&host_ctx), .log = HostFn.log, .wake = HostFn.wake };
+
+    const eng = entry.loadEngineV2();
+    var info: entry.Info = .{};
+    var open_v: entry.Verdict = .{};
+    const eh = eng.open.?(&.{
+        .model_dir = vt.Str.of(model_dir),
+        .model_type = vt.Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 512,
+        .max_concurrent = 16,
+        .memory_budget = 0,
+        .settings_json = .{},
+        // `prefill_chunk=256` >= sum(12,20,28,36)=96 so scheduler prefill chunking never splits a
+        // prompt across the M=16/17 kernel border (#412) depending on worker wakeup timing.
+        .options_json = vt.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":256}"),
+        .host = &host,
+    }, &info, &open_v) orelse {
+        std.debug.print("[batched-e2e] open refused: {s}\n", .{open_v.whySlice()});
+        return error.TestUnexpectedResult;
+    };
+    defer eng.close.?(eh);
+    try std.testing.expectEqual(@as(u32, 16), info.max_concurrent);
+
+    var p0: [12]u32 = undefined;
+    var p1: [20]u32 = undefined;
+    var p2: [28]u32 = undefined;
+    var p3: [36]u32 = undefined;
+    for (&p0, 0..) |*t, i| t.* = @intCast((i * 31 + 11) % VOCAB);
+    for (&p1, 0..) |*t, i| t.* = @intCast((i * 37 + 23) % VOCAB);
+    for (&p2, 0..) |*t, i| t.* = @intCast((i * 43 + 41) % VOCAB);
+    for (&p3, 0..) |*t, i| t.* = @intCast((i * 53 + 59) % VOCAB);
+    const prompts = [_][]const u32{ &p0, &p1, &p2, &p3 };
+    const GEN: u32 = 16;
+
+    // 1. Solo `N = 1` greedy reference for each prompt.
+    var solo: [4]Collector = .{ .{}, .{}, .{}, .{} };
+    for (prompts, 0..) |pr, idx| {
+        const sv = eng.submit.?(eh, @intCast(1 + idx), &.{
+            .prompt = Span.of(pr),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+        }, .{ .ctx = @ptrCast(&solo[idx]), .event = Collector.onEvent });
+        try std.testing.expect(sv.isOk());
+        solo[idx].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, solo[idx].reason);
+        try std.testing.expectEqual(@as(usize, GEN), solo[idx].len);
+    }
+
+    // 2. Concurrent `N = 4` greedy requests submitted together: every stream must match solo bit-for-bit!
+    var conc: [4]Collector = .{ .{}, .{}, .{}, .{} };
+    for (prompts, 0..) |pr, idx| {
+        const sv = eng.submit.?(eh, @intCast(10 + idx), &.{
+            .prompt = Span.of(pr),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+        }, .{ .ctx = @ptrCast(&conc[idx]), .event = Collector.onEvent });
+        try std.testing.expect(sv.isOk());
+    }
+    for (0..4) |idx| {
+        conc[idx].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, conc[idx].reason);
+        try std.testing.expectEqual(@as(usize, GEN), conc[idx].len);
+        try std.testing.expectEqualSlices(u32, solo[idx].toks[0..GEN], conc[idx].toks[0..GEN]);
+    }
+
+    // 2b. Four equal-length requests submitted together: >= 90% of decode steps MUST run at batch size 4
+    //     AND every stream MUST match solo `N=1` bit-for-bit (Review #7b).
+    {
+        var eq_prompts: [4][24]u32 = undefined;
+        for (&eq_prompts, 0..) |*ep, pi| {
+            for (ep, 0..) |*t, i| t.* = @intCast((i * (29 + pi * 6) + 17 + pi * 13) % VOCAB);
+        }
+        const EQ_GEN: u32 = 100;
+        var eq_solo: [4]Collector = .{ .{}, .{}, .{}, .{} };
+        for (0..4) |idx| {
+            const sv = eng.submit.?(eh, @intCast(110 + idx), &.{
+                .prompt = Span.of(&eq_prompts[idx]),
+                .max_tokens = EQ_GEN,
+                .no_drafts = true,
+                .cache = .{ .keep = false, .cold = true },
+                .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+            }, .{ .ctx = @ptrCast(&eq_solo[idx]), .event = Collector.onEvent });
+            try std.testing.expect(sv.isOk());
+            eq_solo[idx].waitDone(io);
+            try std.testing.expectEqual(entry.Reason.length, eq_solo[idx].reason);
+            try std.testing.expectEqual(@as(usize, EQ_GEN), eq_solo[idx].len);
+        }
+
+        const ct_before = entry.concurrencyTelemetryForTest(eh);
+        var eq: [4]Collector = .{ .{}, .{}, .{}, .{} };
+        for (0..4) |idx| {
+            const sv = eng.submit.?(eh, @intCast(15 + idx), &.{
+                .prompt = Span.of(&eq_prompts[idx]),
+                .max_tokens = EQ_GEN,
+                .no_drafts = true,
+                .cache = .{ .keep = false, .cold = true },
+                .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+            }, .{ .ctx = @ptrCast(&eq[idx]), .event = Collector.onEvent });
+            try std.testing.expect(sv.isOk());
+        }
+        for (0..4) |idx| {
+            eq[idx].waitDone(io);
+            try std.testing.expectEqual(entry.Reason.length, eq[idx].reason);
+            try std.testing.expectEqual(@as(usize, EQ_GEN), eq[idx].len);
+            try std.testing.expectEqualSlices(u32, eq_solo[idx].toks[0..EQ_GEN], eq[idx].toks[0..EQ_GEN]);
+        }
+        const ct_after = entry.concurrencyTelemetryForTest(eh);
+        var tot_steps: u64 = 0;
+        for (1..ct_after.decode_steps_by_batch.len) |bs| {
+            tot_steps += ct_after.decode_steps_by_batch[bs] - ct_before.decode_steps_by_batch[bs];
+        }
+        const b4_steps = ct_after.decode_steps_by_batch[4] - ct_before.decode_steps_by_batch[4];
+        try std.testing.expect(tot_steps > 0);
+        try std.testing.expect(b4_steps * 10 >= tot_steps * 9);
+    }
+
+    // 3. Concurrent `N = 2` stochastic sampling requests (`decodeBatchSlice` path) complete cleanly.
+    var samp: [2]Collector = .{ .{}, .{} };
+    for (0..2) |idx| {
+        const sv = eng.submit.?(eh, @intCast(20 + idx), &.{
+            .prompt = Span.of(prompts[idx]),
+            .max_tokens = 8,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 20, .seed = 42 + idx, .seeded = true },
+        }, .{ .ctx = @ptrCast(&samp[idx]), .event = Collector.onEvent });
+        try std.testing.expect(sv.isOk());
+    }
+    for (0..2) |idx| {
+        samp[idx].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, samp[idx].reason);
+        try std.testing.expectEqual(@as(usize, 8), samp[idx].len);
+    }
+    const ct = entry.concurrencyTelemetryForTest(eh);
+    try std.testing.expect(ct.batched_decode_steps > 0);
+    try std.testing.expect(ct.max_observed_batch_size >= 2);
+    try std.testing.expect(ct.batched_cpu_sample_steps > 0);
+
+    // 4. Mid-stream sink-stop (`.stop`) and explicit `cancel()` (`.cancelled`) of 1 of 2 concurrent
+    //    requests each leave the survivor bit-identical to solo.
+    var c_keep: Collector = .{};
+    var c_drop: Collector = .{ .cancel_after = 4 };
+    try std.testing.expect(eng.submit.?(eh, 30, &.{
+        .prompt = Span.of(&p0),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_keep), .event = Collector.onEvent }).isOk());
+    try std.testing.expect(eng.submit.?(eh, 31, &.{
+        .prompt = Span.of(&p1),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_drop), .event = Collector.onEvent }).isOk());
+    c_drop.waitDone(io);
+    c_keep.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.stop, c_drop.reason);
+    try std.testing.expectEqual(@as(usize, 4), c_drop.len);
+    try std.testing.expectEqual(entry.Reason.length, c_keep.reason);
+    try std.testing.expectEqualSlices(u32, solo[0].toks[0..GEN], c_keep.toks[0..GEN]);
+
+    // Explicit `eng.cancel` mid-stream AFTER emitting 4 tokens while a second request decodes
+    // concurrently; require `.cancelled`, `< GEN` tokens, bit-exact survivor, and clean slot reuse (Review #7a).
+    var c_keep2: Collector = .{};
+    var c_cancel: Collector = .{
+        .explicit_cancel_eng = eng,
+        .explicit_cancel_handle = eh,
+        .explicit_cancel_id = 41,
+        .explicit_cancel_after = 4,
+    };
+    try std.testing.expect(eng.submit.?(eh, 40, &.{
+        .prompt = Span.of(&p2),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_keep2), .event = Collector.onEvent }).isOk());
+    try std.testing.expect(eng.submit.?(eh, 41, &.{
+        .prompt = Span.of(&p3),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_cancel), .event = Collector.onEvent }).isOk());
+    c_cancel.waitDone(io);
+    c_keep2.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.cancelled, c_cancel.reason);
+    try std.testing.expect(c_cancel.len >= 4 and c_cancel.len < GEN);
+    try std.testing.expectEqual(entry.Reason.length, c_keep2.reason);
+    try std.testing.expectEqualSlices(u32, solo[2].toks[0..GEN], c_keep2.toks[0..GEN]);
+
+    // Reuse slot after mid-stream cancel.
+    var c_reuse: Collector = .{};
+    try std.testing.expect(eng.submit.?(eh, 42, &.{
+        .prompt = Span.of(&p1),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_reuse), .event = Collector.onEvent }).isOk());
+    c_reuse.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.length, c_reuse.reason);
+    try std.testing.expectEqualSlices(u32, solo[1].toks[0..GEN], c_reuse.toks[0..GEN]);
+
+    // 5. Batch of 3 where 1 slot is poisoned mid-stream: ONLY the poisoned slot fails while the
+    //    other 2 healthy slots finish bit-exact with solo (Review #2).
+    var p_ok0: Collector = .{};
+    var p_bad: Collector = .{ .poison_handle = eh, .poison_id = 51, .poison_after = 3 };
+    var p_ok2: Collector = .{};
+    try std.testing.expect(eng.submit.?(eh, 50, &.{
+        .prompt = Span.of(&p0),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&p_ok0), .event = Collector.onEvent }).isOk());
+    try std.testing.expect(eng.submit.?(eh, 51, &.{
+        .prompt = Span.of(&p1),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&p_bad), .event = Collector.onEvent }).isOk());
+    try std.testing.expect(eng.submit.?(eh, 52, &.{
+        .prompt = Span.of(&p2),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&p_ok2), .event = Collector.onEvent }).isOk());
+    p_bad.waitDone(io);
+    p_ok0.waitDone(io);
+    p_ok2.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.failed, p_bad.reason);
+    try std.testing.expectEqual(entry.Reason.length, p_ok0.reason);
+    try std.testing.expectEqual(entry.Reason.length, p_ok2.reason);
+    try std.testing.expectEqualSlices(u32, solo[0].toks[0..GEN], p_ok0.toks[0..GEN]);
+    try std.testing.expectEqualSlices(u32, solo[2].toks[0..GEN], p_ok2.toks[0..GEN]);
+
+    const ct_final = entry.concurrencyTelemetryForTest(eh);
+    std.debug.print("[batched-e2e] engine_entry quickbatch max_concurrent=16 (N=4 greedy bit-exact, 4x100 B=4>=90% bit-exact, N=2 sampling, sink-stop + mid-stream cancel + reuse, 1-of-3 poisoned isolation, max_batch={d}, batched_steps={d}, cpu_sample_steps={d}): PASS\n", .{
+        ct_final.max_observed_batch_size,
+        ct_final.batched_decode_steps,
+        ct_final.batched_cpu_sample_steps,
+    });
+}
+
+test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.seqTokens matches emitted tokens (#428 review #1 & #4)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const is_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!is_nax) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, tmp.dir, a, try layout.model(a, spec), 0xB47C_E2E5);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const entry = qwen4.engine_entry;
+    const vt = qwen4.vtable;
+    const Span = vt.Span(u32);
+
+    var host_ctx: u8 = 0;
+    const HostFn = struct {
+        fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const host: vt.Host = .{ .ctx = @ptrCast(&host_ctx), .log = HostFn.log, .wake = HostFn.wake };
+
+    var p0: [12]u32 = undefined;
+    var p1: [16]u32 = undefined;
+    for (&p0, 0..) |*t, i| t.* = @intCast((i * 31 + 11) % VOCAB);
+    for (&p1, 0..) |*t, i| t.* = @intCast((i * 37 + 23) % VOCAB);
+    const GEN: u32 = 16;
+
+    // Part A (Review #1): max_concurrent=1 engine with 2 requests submitted back-to-back keeps
+    // solo 1-ahead pipelining active on the first request (`spec_disabled_concurrency_count == 0`).
+    {
+        const Collector = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: entry.Reason = .failed,
+            toks: [32]u32 = @splat(0),
+            len: usize = 0,
+            fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const ev_io = std.Io.Threaded.global_single_threaded.io();
+                self.mu.lockUncancelable(ev_io);
+                defer self.mu.unlock(ev_io);
+                switch (ev.kind) {
+                    .tokens => for (ev.tokensSlice()) |tk| {
+                        if (self.len < self.toks.len) self.toks[self.len] = tk;
+                        self.len += 1;
+                    },
+                    .finished => {
+                        self.done = true;
+                        self.reason = ev.reason;
+                        self.cond.broadcast(ev_io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+            fn waitDone(self: *@This(), wait_io: std.Io) void {
+                self.mu.lockUncancelable(wait_io);
+                defer self.mu.unlock(wait_io);
+                while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+            }
+        };
+
+        const eng = entry.loadEngineV2();
+        var info: entry.Info = .{};
+        var ov: entry.Verdict = .{};
+        const eh = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":256}"),
+            .host = &host,
+        }, &info, &ov) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh);
+
+        var solo0: Collector = .{};
+        var solo1: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 1, &.{
+            .prompt = Span.of(&p0),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+        }, .{ .ctx = @ptrCast(&solo0), .event = Collector.onEvent }).isOk());
+        solo0.waitDone(io);
+        try std.testing.expect(eng.submit.?(eh, 2, &.{
+            .prompt = Span.of(&p1),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+        }, .{ .ctx = @ptrCast(&solo1), .event = Collector.onEvent }).isOk());
+        solo1.waitDone(io);
+
+        // Submit both back-to-back while max_concurrent == 1 (q1 queues while q0 runs).
+        // Assert directly on q0's OWN finished record (NOT lastPlainPipelinedStepsForTest, which
+        // would read q1 after q1 ran alone): q0 MUST keep 1-ahead pipelining (`plain_pipelined_steps > 0`)
+        // and `spec_disabled_conc == false` even though q1 was queued behind it!
+        var q0: Collector = .{};
+        var q1: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 10, &.{
+            .prompt = Span.of(&p0),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+        }, .{ .ctx = @ptrCast(&q0), .event = Collector.onEvent }).isOk());
+        try std.testing.expect(eng.submit.?(eh, 11, &.{
+            .prompt = Span.of(&p1),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+        }, .{ .ctx = @ptrCast(&q1), .event = Collector.onEvent }).isOk());
+        q0.waitDone(io);
+        q1.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, q0.reason);
+        try std.testing.expectEqual(entry.Reason.length, q1.reason);
+        try std.testing.expectEqualSlices(u32, solo0.toks[0..GEN], q0.toks[0..GEN]);
+        try std.testing.expectEqualSlices(u32, solo1.toks[0..GEN], q1.toks[0..GEN]);
+        const q0_rec = entry.finishedReqRecordForTest(eh, 10) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(q0_rec.plain_pipelined_steps > 0);
+        try std.testing.expect(!q0_rec.spec_disabled_conc);
+        const q1_rec = entry.finishedReqRecordForTest(eh, 11) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(q1_rec.plain_pipelined_steps > 0);
+        try std.testing.expectEqual(@as(u64, 0), entry.concurrencyTelemetryForTest(eh).spec_disabled_concurrency_count);
+    }
+
+    // Part B (Review #4): GPU-fed pipelined `finishPlainGreedyStep` binds the true input tokens
+    // into `Ledger.seqTokens` (zero bogus 0 tokens).
+    {
+        const vtb = vt.loadVtableV3();
+        var minfo: vt.QsModelInfo = .{};
+        var mv: vt.Verdict = .{};
+        const mh = vtb.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":256}"),
+            .host = &host,
+        }, &minfo, &mv) orelse return error.TestUnexpectedResult;
+        defer vtb.close.?(mh);
+
+        var slot_u64: u64 = 0;
+        var cached: u32 = 0;
+        const ch: vt.CacheHint = .{ .keep = false, .cold = true };
+        try std.testing.expect(vtb.alloc_slot.?(mh, 1, Span.of(&p0), &ch, &slot_u64, &cached).isOk());
+        defer vtb.free_slot.?(mh, slot_u64, 0, 0);
+        const sl: u32 = @intCast(slot_u64);
+        vt.setSlotDFlash2TapEnabled(mh, sl, false);
+        vt.setSlotMtpObserveEnabled(mh, sl, false);
+
+        var pf_logits: [VOCAB]f32 = undefined;
+        var pf_len: usize = 0;
+        try std.testing.expect(vtb.prefill.?(mh, slot_u64, Span.of(&p0), 0, true, &pf_logits, VOCAB, &pf_len).isOk());
+        var first_tok: u32 = 0;
+        for (1..VOCAB) |vi| {
+            if (pf_logits[vi] > pf_logits[first_tok]) first_tok = @intCast(vi);
+        }
+
+        // Run 5 pipelined steps (`submitPlainGreedyFirst` + 4x `submitPlainGreedyNext`).
+        var emitted: [6]u32 = undefined;
+        emitted[0] = first_tok;
+        try std.testing.expect(vt.submitPlainGreedyFirst(mh, sl, first_tok, false).isOk());
+        for (0..5) |step_i| {
+            if (step_i < 4) try std.testing.expect(vt.submitPlainGreedyNext(mh, sl, false).isOk());
+            var out_t: u32 = 0;
+            try std.testing.expect(vt.finishPlainGreedyStep(mh, sl, &out_t).isOk());
+            emitted[step_i + 1] = out_t;
+        }
+        const ledger = vt.ledgerPtr(mh);
+        const seq_h = vt.seqHandleForSlotForTest(mh, sl) orelse return error.TestUnexpectedResult;
+        const seq_toks = try ledger.seqTokens(seq_h);
+        try std.testing.expectEqual(p0.len + 5, seq_toks.len);
+        for (p0, 0..) |pt, i| try std.testing.expectEqual(@as(i32, @intCast(pt)), seq_toks[i]);
+        for (emitted[0..5], 0..) |et, i| try std.testing.expectEqual(@as(i32, @intCast(et)), seq_toks[p0.len + i]);
+    }
+
+    // Part C (Review #4 + #428 group 40): same direct vtable pipelining + `Ledger.seqTokens`
+    // check on an `oQ4e` MTP pack (where `mtp_observe_enabled` defaults true at slot reset).
+    {
+        var oq_tmp = std.testing.tmpDir(.{});
+        defer oq_tmp.cleanup();
+        const OQ_PLE_BASE: u32 = 61;
+        var oq_nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, OQ_PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+        const oq_pack = try oq4e_layout.build(a, .{
+            .layers = 4,
+            .vocab = VOCAB,
+            .experts = 16,
+            .ple_shards = 2,
+            .ple_shard_rows = @divExact(oq_nh.total_rows, 2),
+            .ple_base = OQ_PLE_BASE,
+        });
+        try writeOq4ePack(io, oq_tmp.dir, a, oq_pack, &oq_nh);
+        const oq_dir = try oq_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        const vtb = vt.loadVtableV3();
+        var minfo: vt.QsModelInfo = .{};
+        var mv: vt.Verdict = .{};
+        const mh = vtb.open.?(&.{
+            .model_dir = vt.Str.of(oq_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":256}"),
+            .host = &host,
+        }, &minfo, &mv) orelse return error.TestUnexpectedResult;
+        defer vtb.close.?(mh);
+
+        var slot_u64: u64 = 0;
+        var cached: u32 = 0;
+        const ch: vt.CacheHint = .{ .keep = false, .cold = true };
+        try std.testing.expect(vtb.alloc_slot.?(mh, 1, Span.of(&p0), &ch, &slot_u64, &cached).isOk());
+        defer vtb.free_slot.?(mh, slot_u64, 0, 0);
+        const sl: u32 = @intCast(slot_u64);
+        vt.setSlotDFlash2TapEnabled(mh, sl, false);
+        vt.setSlotMtpObserveEnabled(mh, sl, false);
+
+        var pf_logits: [VOCAB]f32 = undefined;
+        var pf_len: usize = 0;
+        try std.testing.expect(vtb.prefill.?(mh, slot_u64, Span.of(&p0), 0, true, &pf_logits, VOCAB, &pf_len).isOk());
+        var first_tok: u32 = 0;
+        for (1..VOCAB) |vi| {
+            if (pf_logits[vi] > pf_logits[first_tok]) first_tok = @intCast(vi);
+        }
+
+        var emitted: [6]u32 = undefined;
+        emitted[0] = first_tok;
+        try std.testing.expect(vt.submitPlainGreedyFirst(mh, sl, first_tok, false).isOk());
+        for (0..5) |step_i| {
+            if (step_i < 4) try std.testing.expect(vt.submitPlainGreedyNext(mh, sl, false).isOk());
+            var out_t: u32 = 0;
+            try std.testing.expect(vt.finishPlainGreedyStep(mh, sl, &out_t).isOk());
+            emitted[step_i + 1] = out_t;
+        }
+        const ledger = vt.ledgerPtr(mh);
+        const seq_h = vt.seqHandleForSlotForTest(mh, sl) orelse return error.TestUnexpectedResult;
+        const seq_toks = try ledger.seqTokens(seq_h);
+        try std.testing.expectEqual(p0.len + 5, seq_toks.len);
+        for (p0, 0..) |pt, i| try std.testing.expectEqual(@as(i32, @intCast(pt)), seq_toks[i]);
+        for (emitted[0..5], 0..) |et, i| try std.testing.expectEqual(@as(i32, @intCast(et)), seq_toks[p0.len + i]);
+    }
+}

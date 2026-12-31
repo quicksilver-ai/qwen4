@@ -190,7 +190,9 @@ test "config: parses realistic Qwen4-35B-A3B-oQ4e-mtp quantization block with pe
     const bad_mode_json =
         \\{"model_type":"qwen4_moe","quantization":{"bits":4,"group_size":64,"mode":"mxfp4"}}
     ;
-    try testing.expectError(error.UnsupportedQuantMode, config.parseQuantConfig(testing.allocator, bad_mode_json));
+    var refusal: config.ParseRefusal = .{};
+    try testing.expectError(error.ConfigRefused, config.parseQuantConfigWithRefusal(testing.allocator, bad_mode_json, &refusal));
+    try testing.expectEqualStrings("config.json: quantization.mode is \"mxfp4\", it must be \"affine\"", refusal.slice());
 }
 
 test "routes/weights: validateAffineQuant & inferLogicalK pass all 5 real oQ4e shapes and fail closed on negatives" {

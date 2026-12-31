@@ -14,6 +14,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 const layout = @import("hint_pack_layout.zig");
+const writePack = @import("hint_pack_write.zig").writePack;
 
 const vt = qwen4.vtable;
 const entry = qwen4.engine_entry;
@@ -21,120 +22,10 @@ const Span = vt.Span(u32);
 const alloc = std.testing.allocator;
 
 const VOCAB = 1024;
-const LIVE = 8;
 const TEXT = 64;
-
-fn isLive(token: usize) bool {
-    return token % (VOCAB / LIVE) == 7;
-}
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-
-fn fillHead(bytes: []u8) void {
-    const levels = [4]i8{ -96, -32, 32, 96 };
-    for (bytes) |*x| x.* = @bitCast(levels[x.* & 3]);
-    const row = 2048;
-    for (0..VOCAB / 2) |t| {
-        if (!isLive(t)) continue;
-        for (bytes[t * row ..][0..row], bytes[(t + VOCAB / 2) * row ..][0..row]) |x, *y| y.* = @bitCast(-@as(i8, @bitCast(x)));
-    }
-}
-
-fn fillHeadHintV2Weight(bytes: []u8, row_bytes: usize) void {
-    const blocks_per_row: usize = 2048 / 256;
-    const block_bytes: usize = row_bytes / blocks_per_row;
-    const planes: usize = block_bytes / 32;
-    for (0..VOCAB) |t| {
-        const row = bytes[t * row_bytes ..][0..row_bytes];
-        for (0..blocks_per_row) |b| {
-            const blk = row[b * block_bytes ..][0..block_bytes];
-            for (1..planes) |p| {
-                @memcpy(blk[p * 32 ..][0..32], blk[0..32]);
-            }
-        }
-    }
-    for (0..VOCAB / 2) |t| {
-        if (!isLive(t)) continue;
-        for (bytes[t * row_bytes ..][0..row_bytes], bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes]) |x, *y| y.* = ~x;
-    }
-}
-
-fn fillHeadHintV2Mscales(bytes: []u8, row_bytes: usize) void {
-    for (0..VOCAB / 2) |t| {
-        if (!isLive(t)) continue;
-        @memcpy(bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes], bytes[t * row_bytes ..][0..row_bytes]);
-    }
-}
-
-fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
-    const has = struct {
-        fn f(name: []const u8, part: []const u8) bool {
-            return std.mem.indexOf(u8, name, part) != null;
-        }
-    }.f;
-    if (std.mem.eql(u8, e.dtype, "F32")) {
-        const v: []align(1) f32 = std.mem.bytesAsSlice(f32, bytes);
-        if (has(e.name, "A_log")) {
-            for (v) |*x| x.* = -2.0 + (r.float(f32) - 0.5) * 2.0;
-        } else if (has(e.name, "lm_head")) {
-            for (v, 0..) |*x, i| x.* = if (isLive(i % VOCAB)) 0.008 else 1e-6;
-        } else {
-            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
-            for (v) |*x| x.* = scale;
-        }
-        return;
-    }
-    if (!std.mem.eql(u8, e.dtype, "BF16")) {
-        r.bytes(bytes);
-        if (has(e.name, "lm_head")) {
-            if (std.mem.eql(u8, e.dtype, "I8")) {
-                fillHead(bytes);
-            } else if (std.mem.endsWith(u8, e.name, ".weight") and e.shape.len == 2) {
-                fillHeadHintV2Weight(bytes, @intCast(e.shape[1]));
-            } else if (std.mem.endsWith(u8, e.name, ".mscales") and e.shape.len == 2) {
-                fillHeadHintV2Mscales(bytes, @intCast(e.shape[1]));
-            }
-        }
-        if (has(e.name, "ple_embedding") and std.mem.eql(u8, e.dtype, "U8") and e.shape.len == 2 and e.shape[1] == 76) {
-            const rows: usize = @intCast(e.shape[0]);
-            for (0..rows) |ri| {
-                const sc: f32 = 0.01 + r.float(f32) * 0.05;
-                std.mem.writeInt(u32, bytes[ri * 76 + 72 ..][0..4], @bitCast(sc), .little);
-            }
-        }
-        return;
-    }
-    const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
-    const amp: f32 = if (has(e.name, "norm")) 0.2 //
-        else if (has(e.name, "embed_tokens") or has(e.name, "dt_bias")) 0.25 //
-        else if (has(e.name, "block_inject_weight")) 0.02 //
-        else if (has(e.name, "conv1d")) 0.15 //
-        else if (has(e.name, "ple_embedding")) 0.3 //
-        else if (has(e.name, "mlp.gate.weight") or has(e.name, "codebook")) 0.15 //
-        else if (has(e.name, "base_kernel")) 0.1 //
-        else if (has(e.name, "hidden_projection")) 0.08 //
-        else 0.04;
-    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
-    for (v) |*x| x.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
-}
-
-fn writePack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout.Pack, seed: u64) !void {
-    try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
-    var prng = std.Random.DefaultPrng.init(seed);
-    var f = try dir.createFile(io, "model.safetensors", .{ .truncate = true });
-    defer f.close(io);
-    try f.writeStreamingAll(io, try layout.header(a, pack.entries));
-    var largest: u64 = 0;
-    for (pack.entries) |e| largest = @max(largest, layout.byteLen(e));
-    const buf = try alloc.alloc(u8, @intCast(largest));
-    defer alloc.free(buf);
-    for (pack.entries) |e| {
-        const bytes = buf[0..@intCast(layout.byteLen(e))];
-        fill(e, bytes, prng.random());
-        try f.writeStreamingAll(io, bytes);
-    }
-}
 
 const Answer = struct {
     mu: std.Io.Mutex = .init,

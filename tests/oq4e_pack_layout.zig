@@ -27,6 +27,8 @@ pub const Size = struct {
     ple_shard_rows: u64 = 1250028,
     /// `ngram_vocab_size_base`: each PLE head hashes into about this many rows.
     ple_base: u64 = 10000000,
+    /// Every matrix as BF16, as in the pack before its quantization. It has the MTP head too.
+    bf16: bool = false,
 };
 
 pub const Pack = struct {
@@ -80,6 +82,12 @@ pub fn build(a: std.mem.Allocator, size: Size) !Pack {
                     try tensors.append(a, .{ .name = name, .dtype = format, .shape = dims.items });
                     continue;
                 }
+                if (size.bf16) {
+                    // The parts of the PLE table have other names there.
+                    const plain = try std.mem.replaceOwned(u8, a, name, ".shards.", ".shard_");
+                    try tensors.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.weight", .{plain}), .dtype = "BF16", .shape = dims.items });
+                    continue;
+                }
                 const bits = try std.fmt.parseInt(u64, format, 10);
                 const gs = try std.fmt.parseInt(u64, group, 10);
                 if (std.mem.eql(u8, source, "override")) {
@@ -101,6 +109,7 @@ pub fn build(a: std.mem.Allocator, size: Size) !Pack {
             }
         }
     }
+    const quantization = if (size.bf16) "" else try std.fmt.allocPrint(a, ",\n\"quantization\":{{\"group_size\":64,\"bits\":4,\"mode\":\"affine\"{s}}}", .{quant.items});
     // Fields of the pack's config.json that the engine reads.
     const config_json = try std.fmt.allocPrint(a,
         \\{{"model_type":"qwen4_moe","text_config":{{"model_type":"qwen4_moe_text","vocab_size":{d},"eos_token_id":248044,
@@ -115,8 +124,7 @@ pub fn build(a: std.mem.Allocator, size: Size) !Pack {
         \\"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"mtp_num_hidden_layers":1,
         \\"rms_norm_eps":1e-06,"output_gate_type":"sigmoid","hidden_act":"silu","rope_parameters":{{
         \\"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_theta":10000000,
-        \\"partial_rotary_factor":0.25,"type":"default"}}}},
-        \\"quantization":{{"group_size":64,"bits":4,"mode":"affine"{s}}}}}
-    , .{ size.vocab, size.layers, size.ple_base, size.ple_shards, size.experts, quant.items });
+        \\"partial_rotary_factor":0.25,"type":"default"}}}}{s}}}
+    , .{ size.vocab, size.layers, size.ple_base, size.ple_shards, size.experts, quantization });
     return .{ .tensors = tensors.items, .config_json = config_json };
 }

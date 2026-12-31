@@ -12,18 +12,31 @@ pub const oq4e = @import("oq4e/plan.zig");
 pub const rdna = @import("rdna/plan.zig");
 pub const rdna_hint = @import("rdna/hint_policy.zig");
 
+const std = @import("std");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
+const served_model = @import("../shared/served_model.zig");
 
 pub fn validateAndSummarizeRoute(
     active: route.ActiveRoute,
     cfg: config.Config,
 ) types.ValidationError!types.RouteManifestSummary {
     return switch (active) {
-        .hint8, .rdna_hint => hint8.validateAndSummarize(cfg),
+        .hint8 => hint8.validateAndSummarize(cfg),
+        .rdna_hint => {
+            if (!rdna.isSupportedGeometry(cfg)) return error.InvalidLayerGeometry;
+            return hint8.validateAndSummarize(cfg);
+        },
         .oq4e => oq4e.validateAndSummarize(cfg),
         .rdna_gguf => rdna.validateAndSummarize(cfg),
     };
+}
+
+/// The value that `validateAndSummarizeRoute` refused, as text in `buf`. Empty if it was none of the served values.
+pub fn refusedValue(active: route.ActiveRoute, cfg: config.Config, buf: []u8) []const u8 {
+    if (active == .rdna_gguf or active == .rdna_hint) return rdna.unsupportedValue(cfg, buf);
+    const value = served_model.firstUnserved(&cfg) orelse return "";
+    return std.fmt.bufPrint(buf, "config.json: {f}", .{value}) catch "";
 }
 
 pub fn layerPlanForRoute(

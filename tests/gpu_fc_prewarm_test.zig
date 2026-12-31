@@ -808,9 +808,14 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             }
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
+        // One row of the GDN input: the rotation and the gate inputs beside the matrix. The matrix itself is counted
+        // with the other GEMV kernels.
+        try testing.expectEqual(.rot_first_m1, try forward_dataflow.gdnInRoute(&layers[0].attn.linear, 1));
+        try turbonax_gdn.prewarmGdnInRotFirstM1Fc(ctx.dev, &pcache, tfmt, 12288, 2048);
+        const gdn_in_kernels: usize = 2;
         try testing.expectEqual(count_after_pt, pcache.count());
         const v2_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 244 else 242;
-        const expected_pt: usize = v2_base + 1 + pt_mid_fused +
+        const expected_pt: usize = v2_base + 1 + pt_mid_fused + gdn_in_kernels +
             @as(usize, 1 + 3 * forward_dataflow.MoeServingPolicy.maxUnifiedM(upack)) +
             hintPromptPackCount(efmt) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
