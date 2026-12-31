@@ -114,8 +114,8 @@ pub fn build(b: *std.Build) void {
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/close_contract.zig"), "close_contract.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
-    const abi_root = abi_wf.add(
-        "abi_root.zig",
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/sampler.zig"), "sampler.zig");
+    const abi_root = abi_wf.add("abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
         \\pub const ModelSlot = @import("model_slot.zig").ModelSlot;
@@ -123,6 +123,7 @@ pub fn build(b: *std.Build) void {
         \\pub const CloseContract = @import("close_contract.zig").CloseContract;
         \\pub const logits_dump = @import("logits_dump.zig");
         \\pub const options_schema = @import("options_schema.zig");
+        \\pub const sampler = @import("sampler.zig");
         \\
     );
     const abi_qsyaml_mod = quickformats_mod.import_table.get("qsyaml").?;
@@ -658,8 +659,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const lock_qd_wf = b.addWriteFiles();
-    const lock_qd_root = lock_qd_wf.add(
-        "quickdevice_devmatch.zig",
+    const lock_qd_root = lock_qd_wf.add("quickdevice_devmatch.zig",
         \\pub const devmatch = @import("devmatch");
         \\
     );
