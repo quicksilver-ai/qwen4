@@ -209,6 +209,13 @@ pub const ActiveRoute = enum {
     pub fn maxConcurrent(self: ActiveRoute) u32 {
         return self.settings().max_concurrent;
     }
+
+    /// Single owner for resolving requested concurrency against this route's ceiling.
+    /// `requested == 0` resolves to `1`; when `clamp_to_route_max` is true, clamps to `maxConcurrent()`.
+    pub fn effectiveMaxConcurrent(self: ActiveRoute, requested: u32, clamp_to_route_max: bool) u32 {
+        const req: u32 = if (requested > 0) requested else 1;
+        return if (clamp_to_route_max) @min(req, self.maxConcurrent()) else req;
+    }
 };
 
 pub const PackFormat = enum {

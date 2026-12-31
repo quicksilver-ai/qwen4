@@ -145,6 +145,9 @@ const Handle = struct {
     /// Per-slot fail-closed poison flag for zero-append errors at `cur_len == context_window`
     /// where `Ledger` cannot bind an extra token to transition `.live -> .failed`.
     slot_poisoned: []bool = &.{},
+    /// Last output token emitted by `finishPlainGreedyStep` per GPU slot so GPU-fed pipelined
+    /// steps (`fed_token == null`) bind the true input token into `Ledger` history.
+    last_plain_greedy_out: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(0),
     /// Reusable `u32 -> i32` token scratch for `Ledger.bind` (zero per-step allocs after warm-up).
     token_scratch: std.ArrayListUnmanaged(i32) = .empty,
     /// The last conversation, for its next turn (#80). Only used with `gpu`.
@@ -542,8 +545,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
     const ctx_win = memory_plan.contextLength(cfg, o.context) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
-    const req_conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
-    const conc: u32 = if (clamp_to_route_max) @min(req_conc, active.maxConcurrent()) else req_conc;
+    const conc: u32 = active.effectiveMaxConcurrent(o.max_concurrent, clamp_to_route_max);
 
     // Before every branch below, as in `open`: both refuse the same packs.
     _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
@@ -704,6 +706,7 @@ fn verdictFromLedgerError(err: quickcache.Error) Verdict {
         error.InvalidRewind => Verdict.refuse(.failed, "invalid qwen4 rewind length"),
         error.InvalidState => Verdict.refuse(.failed, "qwen4 slot unusable after failed step; rewind to 0 or free_slot"),
         error.ActiveLease => Verdict.refuse(.failed, "qwen4 slot has an active step in flight"),
+        error.WrongThread => Verdict.refuse(.failed, "qwen4 vtable calls must run on the opening thread (wrong Ledger owner thread)"),
         error.OutOfMemory => Verdict.refuse(.failed, "out of memory"),
         else => Verdict.refuse(.failed, "invalid qwen4 slot"),
     };
@@ -1299,6 +1302,42 @@ pub fn verifyGpuSlotSeq(model: *anyopaque, gpu_slot: u32, seq: quickcache.SeqHan
     return std.meta.eql(bound, seq);
 }
 
+/// Per-slot pre-check before admitting a lane into a batched GPU decode step so one bad/poisoned
+/// or diverged slot fails only itself without aborting healthy peers in the batch.
+pub fn checkSlotDecodeReady(model: *anyopaque, slot: u32, token: u32) Verdict {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    const chk = h.checkSlotStep(slot, null, 1);
+    if (!chk.isOk()) return chk;
+    if (executorSlotPos(h, slot)) |exec_pos| {
+        if (exec_pos != h.slotSeqLen(slot)) {
+            return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+        }
+    }
+    if (token > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch token out of range");
+    _ = h.resolveSeq(slot) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
+    return Verdict.ok;
+}
+
+/// Test-only helper: returns the active `Ledger` sequence handle currently bound to `slot`.
+pub fn seqHandleForSlotForTest(model: *anyopaque, slot: u32) ?quickcache.SeqHandle {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.gpu_to_seq.len) return null;
+    return h.gpu_to_seq[slot];
+}
+
+pub const StepTimingMs = struct {
+    gpu_ms: f64 = 0.0,
+    host_ms: f64 = 0.0,
+};
+
+/// Returns the most recent Metal GPU + host-encode duration recorded by `MetalExecutor.last_receipt`.
+pub fn lastStepTimingMs(model: *anyopaque) StepTimingMs {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*g| g else return .{};
+    const r = g.last_receipt orelse return .{};
+    return .{ .gpu_ms = r.gpu_elapsed_ms, .host_ms = r.encode_elapsed_ms };
+}
+
 /// Number of draft attempts skipped because the caller's slot did not own the shared 1x drafter.
 pub fn draftsSkippedNotOwner(model: *anyopaque) u64 {
     const h: *const Handle = @ptrCast(@alignCast(model));
@@ -1328,6 +1367,7 @@ pub fn discardPendingMtpLazyAll(model: *anyopaque) void {
 pub fn discardPendingPlainGreedyAll(model: *anyopaque) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| g.discardPendingPlainGreedyAll();
+    @memset(&h.last_plain_greedy_out, 0);
 }
 
 fn attachSeqInternal(
@@ -1395,6 +1435,7 @@ fn detachSlotInternal(h: *Handle, slot: u32, keep: bool, usable_override: ?bool,
     }
     h.gpu_to_seq[slot] = null;
     if (slot < h.slot_poisoned.len) h.slot_poisoned[slot] = false;
+    if (slot < h.last_plain_greedy_out.len) h.last_plain_greedy_out[slot] = 0;
     if (end_in_ledger) {
         _ = h.engine.ledger.end(seq, 0, null) catch {};
     }
@@ -1406,6 +1447,8 @@ fn slotFromSeq(seq: u64) ?u32 {
     return @intCast(seq);
 }
 
+/// Allocates a slot in `Ledger` and attaches it to a physical GPU slot.
+/// Must be called from the opening thread (or the thread that claimed `Ledger` ownership).
 fn cAllocSlot(
     model: *anyopaque,
     _: u64,
@@ -1429,12 +1472,14 @@ fn cAllocSlot(
     return Verdict.ok;
 }
 
+/// Releases a slot and ends its `Ledger` sequence. Must be called from the `Ledger` owner thread.
 fn cFreeSlot(model: *anyopaque, seq: u64, keep: u32, _: u64) callconv(.c) void {
     const slot = slotFromSeq(seq) orelse return;
     const h: *Handle = @ptrCast(@alignCast(model));
     detachSlotInternal(h, slot, keep != 0, null, true);
 }
 
+/// Rewinds a live or failed slot to `new_len`. Must be called from the `Ledger` owner thread.
 fn cRewindSlot(model: *anyopaque, seq_u64: u64, new_len: u32) callconv(.c) Verdict {
     const slot = slotFromSeq(seq_u64) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -1753,6 +1798,7 @@ pub fn prefillAllLogitsSlice(
     return prefillAllLogitsWithExec(h, slot, tokens, @ptrCast(h), MetalRunner.run, row_sink, true);
 }
 
+/// Runs prompt prefill for `seq`. Must be called from the `Ledger` owner thread.
 fn cPrefill(
     model: *anyopaque,
     seq: u64,
@@ -1955,6 +2001,7 @@ pub fn decodeBatchGreedy(
     return Verdict.ok;
 }
 
+/// Runs batched decode (`1..MAX_BATCH_SLOTS`). Must be called from the `Ledger` owner thread.
 fn cDecodeStep(
     model: *anyopaque,
     seqs: Span(u64),
@@ -2603,6 +2650,8 @@ pub fn finishPlainGreedyStep(
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound");
     const fed_tok: u32 = if (gpu.pending_plain_len > 0 and gpu.pending_plain[0] != null and gpu.pending_plain[0].?.fed_token != null)
         gpu.pending_plain[0].?.fed_token.?
+    else if (slot < h.last_plain_greedy_out.len)
+        h.last_plain_greedy_out[slot]
     else
         0;
     const one = [_]u32{fed_tok};
@@ -2618,6 +2667,7 @@ pub fn finishPlainGreedyStep(
         h.publishSnapshots();
         return verdictFromLedgerError(err);
     };
+    if (slot < h.last_plain_greedy_out.len) h.last_plain_greedy_out[slot] = tok;
     out_token.* = tok;
     h.publishSnapshots();
     return Verdict.ok;
@@ -2627,6 +2677,7 @@ pub fn finishPlainGreedyStep(
 pub fn discardPlainGreedyPending(model: *anyopaque, slot: u32) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| g.discardPendingPlainGreedyForSlot(slot);
+    if (slot < h.last_plain_greedy_out.len) h.last_plain_greedy_out[slot] = 0;
 }
 
 /// 1-CB chained greedy speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`).
@@ -3788,4 +3839,16 @@ test "vtable: supportsPromptLogprobs and prefillAllLogitsSlice fail closed witho
     try testing.expectEqual(Verdict.Code.unsupported, v_unsup.code);
     const v_empty = prefillAllLogitsSlice(mh, @intCast(seq), &.{}, sink);
     try testing.expectEqual(Verdict.Code.failed, v_empty.code);
+}
+
+test "vtable (#428): WrongThread maps to named opening-thread verdict and ActiveRoute.effectiveMaxConcurrent is single owner" {
+    const testing = std.testing;
+    const wt = verdictFromLedgerError(error.WrongThread);
+    try testing.expectEqual(Verdict.Code.failed, wt.code);
+    try testing.expect(std.mem.indexOf(u8, wt.whySlice(), "opening thread") != null);
+
+    try testing.expectEqual(@as(u32, 1), route_mod.ActiveRoute.hint8.effectiveMaxConcurrent(0, true));
+    try testing.expectEqual(@as(u32, 16), route_mod.ActiveRoute.hint8.effectiveMaxConcurrent(64, true));
+    try testing.expectEqual(@as(u32, 64), route_mod.ActiveRoute.hint8.effectiveMaxConcurrent(64, false));
+    try testing.expectEqual(@as(u32, 1), route_mod.ActiveRoute.rdna_gguf.effectiveMaxConcurrent(8, true));
 }
