@@ -1633,6 +1633,36 @@ fn cDecodeStep(
         h.publishSnapshots();
         return Verdict.ok;
     }
+    if (h.gpu) |*gpu| {
+        if (seqs.len >= 2) {
+            if (seqs.len > metal_exec.MAX_BATCH_SLOTS) {
+                return Verdict.refuse(.failed, "metal decode_step batch exceeds B=16");
+            }
+            var slot_buf: [metal_exec.MAX_BATCH_SLOTS]u32 = undefined;
+            for (seqs.slice(), 0..) |sq, i| {
+                slot_buf[i] = slotFromSeq(sq).?;
+                h.engine.beginStep(slot_buf[i], null, 1) catch |err| return verdictFromSlotError(err);
+            }
+            const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
+            _ = gpu.runBatchedDecodeStep(
+                slot_buf[0..seqs.len],
+                tokens.slice(),
+                ple_nh,
+                &h.engine.telemetry,
+                out_logits[0..need],
+            ) catch |err| {
+                std.log.err("qwen4 metal batched decode_step failed: {s}", .{@errorName(err)});
+                h.publishSnapshots();
+                return Verdict.named(.failed, @errorName(err));
+            };
+            for (slot_buf[0..seqs.len]) |sl| {
+                _ = h.engine.commitStep(sl, 1) catch |err| return verdictFromSlotError(err);
+            }
+            out_logits_len.* = need;
+            h.publishSnapshots();
+            return Verdict.ok;
+        }
+    }
     for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
         const sl = slotFromSeq(sq).?;
         var row_opt: ?[]const f32 = null;
