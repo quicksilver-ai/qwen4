@@ -4127,6 +4127,126 @@ test "vtable (#331): RDNA prefill chunk resolver clamps per chip and uses device
     try testing.expectEqual(@as(u32, 512), try resolveRdnaPrefillChunkForChipWithPlanner(.gfx1201, 32768, null, 0, 32 * gib, p, MockPlanner.loadBytes));
 }
 
+test "vtable (#331-B5): device limit exceeded and failing arena both map to too_large with size" {
+    const testing = std.testing;
+    var mem_over = try memory_plan.MemoryPlan.init(4096, false);
+    try mem_over.add(.weights, 28 * (@as(u64, 1) << 30));
+    try mem_over.add(.slot_state, 6 * (@as(u64, 1) << 30));
+    const dev_limit: u64 = 32 * (@as(u64, 1) << 30);
+
+    // 1. memory_budget == 0 checked against device_limit before arena allocation.
+    const budget_err = rdna_exec.checkMemoryBudget(mem_over, 0, dev_limit);
+    try testing.expectError(error.MemoryBudgetExceeded, budget_err);
+    var ref_budget: model_weights.Refusal = .{};
+    ref_budget.setFmt("{s}", .{rdna_exec.lastRefusal()});
+    const v_budget = verdictFromRdnaError(error.MemoryBudgetExceeded, &ref_budget);
+    try testing.expectEqual(Verdict.Code.too_large, v_budget.code);
+    try testing.expect(std.mem.indexOf(u8, v_budget.whySlice(), "36507222016") != null);
+    try testing.expect(std.mem.indexOf(u8, v_budget.whySlice(), "34359738368") != null);
+
+    // 2. Failing GPU arena returns ArenaOutOfMemory -> too_large with arena name and byte size.
+    const arena_err = rdna_exec.failNamedArena("state_arena", 123456789, error.BufferAllocFailed);
+    try testing.expectEqual(error.ArenaOutOfMemory, arena_err);
+    var ref_arena: model_weights.Refusal = .{};
+    ref_arena.setFmt("{s}", .{rdna_exec.lastRefusal()});
+    const v_arena = verdictFromRdnaError(arena_err, &ref_arena);
+    try testing.expectEqual(Verdict.Code.too_large, v_arena.code);
+    try testing.expect(std.mem.indexOf(u8, v_arena.whySlice(), "state_arena") != null);
+    try testing.expect(std.mem.indexOf(u8, v_arena.whySlice(), "123456789") != null);
+}
+
+test "vtable (#331-B6): rope_theta != 10000000 gives identical unsupported text from load_bytes and open" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Build a minimal valid GGUF v3 shard with qwen4exp.rope.freq_base = 500000.0.
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(alloc);
+    const putU32 = struct {
+        fn run(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: u32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .little);
+            try out.appendSlice(a, &b);
+        }
+    }.run;
+    const putU64 = struct {
+        fn run(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: u64) !void {
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, v, .little);
+            try out.appendSlice(a, &b);
+        }
+    }.run;
+    const putStr = struct {
+        fn run(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+            try putU64(a, out, s.len);
+            try out.appendSlice(a, s);
+        }
+    }.run;
+    try buf.appendSlice(alloc, "GGUF");
+    try putU32(alloc, &buf, 3); // version
+    try putU64(alloc, &buf, 1); // tensor_count
+    try putU64(alloc, &buf, 3); // kv_count
+    // KV 0: general.architecture = "qwen4exp" (type 8 = string)
+    try putStr(alloc, &buf, "general.architecture");
+    try putU32(alloc, &buf, 8);
+    try putStr(alloc, &buf, "qwen4exp");
+    // KV 1: qwen4exp.block_count = 4 (type 4 = u32)
+    try putStr(alloc, &buf, "qwen4exp.block_count");
+    try putU32(alloc, &buf, 4);
+    try putU32(alloc, &buf, 4);
+    // KV 2: qwen4exp.rope.freq_base = 500000.0 (type 6 = f32)
+    try putStr(alloc, &buf, "qwen4exp.rope.freq_base");
+    try putU32(alloc, &buf, 6);
+    try putU32(alloc, &buf, @bitCast(@as(f32, 500_000.0)));
+    // Tensor 0: token_embd.weight [2048, 4] Q4_0 (type 2), offset 0
+    try putStr(alloc, &buf, "token_embd.weight");
+    try putU32(alloc, &buf, 2);
+    try putU64(alloc, &buf, 2048);
+    try putU64(alloc, &buf, 4);
+    try putU32(alloc, &buf, 2);
+    try putU64(alloc, &buf, 0);
+    // Pad past header alignment + tensor bytes (2048*4 Q4_0 = 4608 B).
+    while (buf.items.len < 8192) try buf.append(alloc, 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = buf.items });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const oa: Open = .{
+        .model_dir = Str.of(dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 4096,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+
+    const vt = loadVtableV3();
+    var out_bytes: u64 = 0;
+    const lv = vt.load_bytes.?(&oa, &out_bytes);
+    var info: QsModelInfo = .{};
+    var ov: Verdict = .{};
+    try testing.expect(vt.open.?(&oa, &info, &ov) == null);
+
+    try testing.expectEqual(Verdict.Code.unsupported, lv.code);
+    try testing.expectEqual(Verdict.Code.unsupported, ov.code);
+    try testing.expectEqualStrings(lv.whySlice(), ov.whySlice());
+    try testing.expect(std.mem.indexOf(u8, lv.whySlice(), "qwen4exp.rope.freq_base") != null);
+    try testing.expect(std.mem.indexOf(u8, lv.whySlice(), "500000") != null);
+    try testing.expect(std.mem.indexOf(u8, lv.whySlice(), "10000000") != null);
+}
+
 test "vtable (#428): WrongThread maps to named opening-thread verdict and ActiveRoute.effectiveMaxConcurrent is single owner" {
     const testing = std.testing;
     const wt = verdictFromLedgerError(error.WrongThread);

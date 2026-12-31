@@ -121,7 +121,7 @@ pub fn defaultPrefillChunkForChip(chip: TargetChip) u32 {
 }
 
 /// Fail-closed check that `cfg.rope_theta` matches the built-in `1e7` frequency of
-/// `k_qsa_qk_rope_kv16` before `gfx1151` Wave 1 QSA KV16 execution is selected.
+/// `k_qsa_qk_rope_kv16` used on AMD RDNA (`gfx1151` and `gfx1201`).
 pub fn isWave1RopeThetaSupported(rope_theta: f32) bool {
     return rope_theta == WAVE1_QK_ROPE_THETA;
 }
@@ -130,15 +130,15 @@ fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
-/// Single-owner geometry predicate shared between `validateAndSummarize` and `gguf_weights`.
-/// The values that the kernels serve are those of `served_model`; the RDNA kernels take exactly 256 experts.
+/// Single-owner geometry predicate shared between `validateAndSummarize`, `load_bytes`, and `open`.
+/// The values that the kernels serve are those of `served_model`; the RDNA kernels take exactly
+/// 256 experts and built-in `rope_theta = 1e7`.
 pub fn isSupportedGeometry(cfg: config.Config) bool {
     return cfg.num_hidden_layers > 0 and
         cfg.vocab_size > 0 and
         served_model.firstUnserved(&cfg) == null and
         cfg.num_experts == SUPPORTED_MOE_EXPERTS and
-        std.math.isFinite(cfg.rope_theta) and
-        cfg.rope_theta > 0.0;
+        isWave1RopeThetaSupported(cfg.rope_theta);
 }
 
 /// The value that makes `isSupportedGeometry` false, as text in `buf`. Empty if it is none of the served values.
@@ -146,6 +146,8 @@ pub fn unsupportedValue(cfg: config.Config, buf: []u8) []const u8 {
     const file = cfg.fileName();
     if (cfg.num_experts != SUPPORTED_MOE_EXPERTS)
         return std.fmt.bufPrint(buf, "{s}: {s} is {d}, the AMD kernels serve {d}", .{ file, cfg.keyName("num_experts"), cfg.num_experts, SUPPORTED_MOE_EXPERTS }) catch "";
+    if (!isWave1RopeThetaSupported(cfg.rope_theta))
+        return std.fmt.bufPrint(buf, "{s}: {s} is {d}, the AMD kernels serve {d}", .{ file, cfg.keyName("rope_theta"), cfg.rope_theta, WAVE1_QK_ROPE_THETA }) catch "";
     const value = served_model.firstUnserved(&cfg) orelse return "";
     return std.fmt.bufPrint(buf, "{s}: {f}", .{ file, value }) catch "";
 }
