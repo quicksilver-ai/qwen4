@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The one place that refuses a value of a config file (#411). `refuse` cannot be called without the file, the key, the
+//! The one place that refuses a value of a config file or of the metadata of a GGUF (#411). `refuse` cannot be called without the file, the key, the
 //! value and what is allowed, and it is the only code that returns `error.ConfigRefused`. A function that reads a config
 //! file has the error set `Error`, so a refusal without a reason does not compile.
 
@@ -54,11 +54,15 @@ pub const Value = union(enum) {
     json: std.json.Value,
     int: u64,
     float: f64,
+    /// Printed with the digits of a 32-bit float: 1e-6, not 9.999999974752427e-7.
+    float32: f32,
+    /// A list of this many entries.
+    list: u64,
     missing,
-    /// For a value that is better described than printed, for example "a list of 129 entries".
+    /// For a value that is better described than printed.
     words: []const u8,
 
-    fn printFloat(w: *std.Io.Writer, f: f64) std.Io.Writer.Error!void {
+    fn printFloat(w: *std.Io.Writer, f: anytype) std.Io.Writer.Error!void {
         const size = @abs(f);
         // Without an exponent, 1e300 has 301 digits.
         return if (size == 0 or (size >= 1e-3 and size < 1e15)) w.print("{d}", .{f}) else w.print("{e}", .{f});
@@ -68,7 +72,8 @@ pub const Value = union(enum) {
         switch (self) {
             .missing => return w.writeAll("missing"),
             .int => |n| return w.print("{d}", .{n}),
-            .float => |f| return printFloat(w, f),
+            inline .float, .float32 => |f| return printFloat(w, f),
+            .list => |n| return w.print("a list of {d} entries", .{n}),
             .words => |s| return w.writeAll(s),
             .json => |v| switch (v) {
                 .null => return w.writeAll("null"),

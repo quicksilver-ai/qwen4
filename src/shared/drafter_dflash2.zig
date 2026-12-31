@@ -147,8 +147,8 @@ pub const DFlash2Config = struct {
         break :blk arr;
     },
     num_target_layers: usize = DEFAULT_TARGET_LAYERS.len,
-    /// Where `target_layer_ids` is in `config.json`, for a refusal.
-    target_layers_section: []const u8 = "",
+    /// The keys that are in `dflash_config` and not at the root of `config.json`, for a refusal.
+    in_dflash_config: std.EnumSet(ContractKey) = .empty,
     conv_kernel_size: u32 = 2,
     conv_group_size: u32 = 16,
     selector_rank: u32 = 256,
@@ -173,12 +173,19 @@ pub const DFlash2Config = struct {
         return @min(self.block_size -| 1, spec_decode.MAX_DRAFT_TOKENS);
     }
 
+    /// Where `key` is in the file.
+    pub fn placeOf(self: *const DFlash2Config, key: []const u8) config_refusal.Place {
+        const nested = if (std.meta.stringToEnum(ContractKey, key)) |k| self.in_dflash_config.contains(k) else false;
+        return .{ .file = "config.json", .sections = .{ if (nested) "dflash_config" else "", "", "" }, .key = key };
+    }
+
     pub fn validateTrunkLayers(self: *const DFlash2Config, trunk_layers: u32, layer_shift: i32, refusal: *model_weights.Refusal) error{ConfigRefused}!void {
         const least = @max(0, -@as(i64, layer_shift));
         const end = @as(i64, trunk_layers) - layer_shift;
         for (self.targetLayers(), 0..) |tid, i| {
             if (tid >= least and tid < end) continue;
-            const place: config_refusal.Place = .{ .file = "config.json", .sections = .{ self.target_layers_section, "", "" }, .key = "target_layer_ids", .index = i };
+            var place = self.placeOf("target_layer_ids");
+            place.index = i;
             return config_refusal.refuse(refusal, place, .{ .int = tid }, "from {d} to {d} for a model of {d} layers", .{ least, end - 1, trunk_layers });
         }
     }
@@ -236,6 +243,7 @@ pub const DFlash2Config = struct {
         };
 
         var cfg: DFlash2Config = .{};
+        for (std.enums.values(ContractKey)) |key| cfg.in_dflash_config.setPresent(key, contract.at(@tagName(key)).sections[0].len > 0);
         inline for (.{ "hidden_size", "vocab_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size", "sliding_window" }) |key| {
             if (try root.number(u32, key)) |v| @field(cfg, key) = v;
         }
@@ -262,7 +270,6 @@ pub const DFlash2Config = struct {
             if (ids != .array or ids.array.items.len == 0 or ids.array.items.len > MAX_TARGET_LAYERS)
                 return layers_in.refuseKey("target_layer_ids", .{ .json = ids }, "a list of 1 to {d} layers", .{MAX_TARGET_LAYERS});
             cfg.num_target_layers = ids.array.items.len;
-            if (layers_in.sections[0].len > 0) cfg.target_layers_section = "dflash_config";
             for (ids.array.items, 0..) |item, i| {
                 cfg.target_layer_ids[i] = (if (item == .integer) std.math.cast(u32, item.integer) else null) orelse
                     return layers_in.refuseEntry("target_layer_ids", i, .{ .json = item }, "the number of a layer, from 0", .{});
@@ -291,14 +298,17 @@ pub const DFlash2Config = struct {
             .{ contract.at("output_multiplier"), "output_multiplier", cfg.output_multiplier },
         }) |c| {
             const in, const key, const value = c;
-            if (value <= 0.0) return in.refuseKey(key, .{ .float = value }, "above 0", .{});
+            if (value <= 0.0) return in.refuseKey(key, .{ .float32 = value }, "above 0", .{});
         }
-        if (cfg.logit_softcap < 0.0) return contract.at("final_logit_softcapping").refuseKey("final_logit_softcapping", .{ .float = cfg.logit_softcap }, "0 or more", .{});
+        if (cfg.logit_softcap < 0.0) return contract.at("final_logit_softcapping").refuseKey("final_logit_softcapping", .{ .float32 = cfg.logit_softcap }, "0 or more", .{});
         return cfg;
     }
 };
 
 const Reader = config_refusal.Reader(*model_weights.Refusal);
+
+/// The keys that `dflash_config` may have in place of the root.
+const ContractKey = enum { block_size, mask_token_id, conv_kernel_size, conv_group_size, selector_rank, selector_top_k, output_multiplier, final_logit_softcapping, target_layer_ids };
 
 /// The values of the draft method. `dflash_config` counts before the root of the file.
 const Contract = struct {
