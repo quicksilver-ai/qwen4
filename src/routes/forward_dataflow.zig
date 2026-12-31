@@ -2024,10 +2024,10 @@ fn selectQsaPackedPolicy(m: u32, nb: u32) turbonax_qsa.SelectPackedPolicy {
     return .f16_t512_k512_d11;
 }
 
-/// SLC-resident cap on `qsa_scores` scratch allocation (`48 MiB`, ~0.5-0.6x usable SLC),
-/// keeping `ScoreI8 -> SelectPacked` SLC-resident (32 MiB at 1M alongside 32 MiB `pool_q`),
-/// eliminating ~1.95 GiB peak scratch bloat, and preventing signed 32-bit element overflow.
-pub const QSA_SCORE_MAX_BYTES: u64 = 48 * 1024 * 1024;
+/// SLC-resident cap on `qsa_scores` scratch allocation (`64 MiB`), keeping `ScoreI8 -> SelectPacked`
+/// near M5 Ultra's SLC ceiling while ensuring `>= 128` rows (`>= 128` TGs > 80 GPU cores) at 1M,
+/// avoiding the 64-TG core-starvation cliff above 512K and preventing signed 32-bit element overflow.
+pub const QSA_SCORE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Minimum step row count where BF16 `embed_tokens` gathers on GPU via `qs.ops.embedTakeTile`
 /// instead of host `@memcpy` (eliminating multi-hundred-MiB CPU stalls on prefill while keeping
@@ -2036,17 +2036,17 @@ pub const GPU_EMBED_TAKE_MIN_M: u32 = 64;
 
 /// Computes the query sub-chunk row count `tile_rows <= m` for `qsa_scores` allocation so that
 /// `tile_rows * qsa_nb * elem_bytes <= QSA_SCORE_MAX_BYTES` and `tile_rows * qsa_nb <= maxInt(i32)`.
-/// Whenever tiling is required (`tile_rows < m`), aligns `tile_rows` down to a multiple of 64
-/// (min 64) so every sub-chunk matches `QsaScoreI8NaxCore`'s 64-row threadgroup boundaries
-/// for 0-ULP bit-exact equivalence with untiled execution.
+/// Whenever tiling is required (`tile_rows < m`), aligns `tile_rows` down to a multiple of 16
+/// (min 16) matching `QsaScoreI8NaxCore`'s 16-row simdgroup boundary so the allocated budget is
+/// actually used without 64-row rounding cliffs while preserving 0-ULP bit-exact equivalence.
 pub fn computeQsaScoreTileRows(m: u32, qsa_nb: u32, dtype: qs.DType) u32 {
     if (m <= 1 or qsa_nb == 0) return @max(m, 1);
     const elem_bytes: u64 = @max(dtype.byteSize(), 1);
     const max_elems: u64 = @min(QSA_SCORE_MAX_BYTES / elem_bytes, @as(u64, std.math.maxInt(i32)));
     if (@as(u64, m) * @as(u64, qsa_nb) <= max_elems) return m;
     const raw_rows: u64 = max_elems / @as(u64, qsa_nb);
-    const aligned: u64 = (raw_rows / 64) * 64;
-    return @intCast(@max(aligned, @min(@as(u64, m), 64)));
+    const aligned: u64 = (raw_rows / 16) * 16;
+    return @intCast(@max(aligned, @min(@as(u64, m), 16)));
 }
 
 /// Runtime sub-chunk row count for a step with `nb_after <= qsa_nb` active history blocks inside
@@ -2056,8 +2056,8 @@ pub fn computeQsaScoreRuntimeTileRows(m: u32, nb_after: u32, buf_elems: usize) u
     const max_elems: u64 = @min(@as(u64, buf_elems), @as(u64, std.math.maxInt(i32)));
     if (@as(u64, m) * @as(u64, nb_after) <= max_elems) return m;
     const raw_rows: u64 = max_elems / @as(u64, nb_after);
-    const aligned: u64 = (raw_rows / 64) * 64;
-    return @intCast(@max(aligned, @min(@as(u64, m), 64)));
+    const aligned: u64 = (raw_rows / 16) * 16;
+    return @intCast(@max(aligned, @min(@as(u64, m), 16)));
 }
 
 /// Tiles NAX INT8 QSA scoring (`encodeScoreI8` with `q_row_off = r0`) and top-K block selection
@@ -13720,33 +13720,35 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
     }
 }
 
-test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 48 MiB SLC cap and prevents i32 overflow up to 1M" {
+test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 64 MiB cap and prevents i32 overflow up to 1M" {
     const testing = std.testing;
-    // 16K (nb=4096) with chunk 4096: 4096 * 4096 * 2B = 32 MiB <= 48 MiB -> single tile (zero extra launches).
+    // 16K (nb=4096) with chunk 4096: 4096 * 4096 * 2B = 32 MiB <= 64 MiB -> single tile (zero extra launches).
     try testing.expectEqual(@as(u32, 4096), computeQsaScoreTileRows(4096, 4096, .float16));
-    // 64K (nb=16384): 48 MiB / (16384 * 2) = 1536 rows (exact 64-aligned SLC tile).
-    try testing.expectEqual(@as(u32, 1536), computeQsaScoreTileRows(18432, 16384, .float16));
-    // 128K (nb=32768): 48 MiB / (32768 * 2) = 768 rows (exact 64-aligned).
-    try testing.expectEqual(@as(u32, 768), computeQsaScoreTileRows(18432, 32768, .float16));
-    // 256K (nb=65536): 384 rows (48 MiB exact).
-    try testing.expectEqual(@as(u32, 384), computeQsaScoreTileRows(18432, 65536, .float16));
-    // 512K (nb=131072): 192 rows (48 MiB exact).
-    try testing.expectEqual(@as(u32, 192), computeQsaScoreTileRows(18432, 131072, .float16));
-    // 1M (nb=262144): floor64(48 MiB / (262144 * 2)) = 64 rows (32 MiB, fits in SLC alongside 32 MiB pool_q!).
+    // 64K (nb=16384): 64 MiB / (16384 * 2) = 2048 rows (64 MiB exact).
+    try testing.expectEqual(@as(u32, 2048), computeQsaScoreTileRows(18432, 16384, .float16));
+    // 128K (nb=32768): 64 MiB / (32768 * 2) = 1024 rows (64 MiB exact).
+    try testing.expectEqual(@as(u32, 1024), computeQsaScoreTileRows(18432, 32768, .float16));
+    // 256K (nb=65536): 512 rows (64 MiB exact).
+    try testing.expectEqual(@as(u32, 512), computeQsaScoreTileRows(18432, 65536, .float16));
+    // 512K (nb=131072): 256 rows (64 MiB exact).
+    try testing.expectEqual(@as(u32, 256), computeQsaScoreTileRows(18432, 131072, .float16));
+    // 1M (nb=262144): 64 MiB / (262144 * 2) = 128 rows (full 64 MiB used, >= 80 GPU cores).
     const tile_1m = computeQsaScoreTileRows(18432, 262144, .float16);
-    try testing.expectEqual(@as(u32, 64), tile_1m);
-    try testing.expectEqual(@as(u32, 0), tile_1m % 64);
+    try testing.expectEqual(@as(u32, 128), tile_1m);
+    try testing.expectEqual(@as(u32, 0), tile_1m % 16);
+    try testing.expectEqual(QSA_SCORE_MAX_BYTES, @as(u64, tile_1m) * 262144 * 2);
     try testing.expect(@as(u64, tile_1m) * 262144 <= @as(u64, std.math.maxInt(i32)));
-    try testing.expect(@as(u64, tile_1m) * 262144 * 2 <= QSA_SCORE_MAX_BYTES);
 
-    // Runtime tiling inside a 1M-sized buffer (`64 * 262144` = 16,777,216 elems = 32 MiB):
-    // at 128K (nb=32768) yields 512 rows (32 MiB); at 1M yields 64 rows.
+    // Runtime tiling inside a 1M-sized buffer (`128 * 262144` = 33,554,432 elems = 64 MiB):
+    // at 128K yields 1024 rows; at 768K (nb=196608) uses floor16 -> 160 rows (60 MiB); at 1M yields 128 rows.
     const buf_elems_1m: usize = @as(usize, tile_1m) * 262144;
-    try testing.expectEqual(@as(u32, 512), computeQsaScoreRuntimeTileRows(18432, 32768, buf_elems_1m));
-    try testing.expectEqual(@as(u32, 64), computeQsaScoreRuntimeTileRows(18432, 262144, buf_elems_1m));
+    try testing.expectEqual(@as(u32, 1024), computeQsaScoreRuntimeTileRows(18432, 32768, buf_elems_1m));
+    try testing.expectEqual(@as(u32, 160), computeQsaScoreRuntimeTileRows(18432, 196608, buf_elems_1m));
+    try testing.expectEqual(@as(u32, 128), computeQsaScoreRuntimeTileRows(18432, 262144, buf_elems_1m));
 
-    // Full 35B scratch arena sizing at 1M context stays bounded well below the old 2 GiB+ score spike.
+    // Full 35B scratch arena sizing at 1M context stays bounded and `exactStepScratchBytes == buildScratchBufferPlan`.
     const cfg_35b = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    const caps_35b: FastWeightCaps = .all_fast;
     const scratch_1m = computeExecutorScratchBytesWithCaps(
         cfg_35b,
         .hint8,
@@ -13761,9 +13763,30 @@ test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 48 MiB SLC 
         4,
         true,
         4,
-        .{ .nax_qsa = true, .joined_qkvi = true, .hint8_o_proj = true, .joined_hc = true, .joined_gdn = true, .joined_shared_gu = true, .coop_moe = true },
+        caps_35b,
     );
     try testing.expect(scratch_1m < 3 * 1024 * 1024 * 1024);
+    const spec_1m: StepScratchSpec = .{
+        .cfg = cfg_35b,
+        .active_route = .hint8,
+        .regime = .prefill,
+        .tokens_in_step = 18_432,
+        .qsa_nb = 262_144,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 4,
+        .has_ple = true,
+        .ple_n_heads = 4,
+        .ple_ngram_size = 2,
+        .emit_logits = true,
+        .fast_caps = caps_35b,
+    };
+    const exact_1m = exactStepScratchBytes(spec_1m);
+    try testing.expect(exact_1m <= scratch_1m);
+    try testing.expectEqual(buildScratchBufferPlan(spec_1m).plan.exactBytes(), exact_1m);
 }
 
 test "forward_dataflow (#21): prefill_router=bf16 default sizes r_logits_mlx and split-K scratch; int8 override disables both" {
