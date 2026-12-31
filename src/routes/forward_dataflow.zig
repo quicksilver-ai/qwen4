@@ -8219,7 +8219,7 @@ fn encodeBlockPle(
                 const next_pcs = slot_state.nextPleConvState();
                 const has_prev = active_pcs != null and slot_state.ple_conv_valid;
                 const has_joined_kv = pw.joined_kv != null and sc.ple_kv != null;
-                const can_ple_v2 = has_joined_kv and !has_prev and m_u32 >= 64 and m_u32 <= turbonax_hc.ple.V2_MAX_S;
+                const can_ple_v2 = has_joined_kv and !is_readonly_verify and m_u32 >= 64 and m_u32 <= turbonax_hc.ple.V2_MAX_S;
                 const can_ple_joined = has_joined_kv and !can_ple_v2 and
                     m_u32 >= turbonax_hc.ple.JOINED_MIN_M and m_u32 <= turbonax_hc.ple.JOINED_MAX_M;
                 const can_direct_write_pcs = !is_readonly_verify and !has_prev and
@@ -8228,7 +8228,7 @@ fn encodeBlockPle(
                     active_pcs.?.shape[0] == 1 and
                     active_pcs.?.shape[1] == @as(i32, @intCast(turbonax_hc.ple.STATE_LEN)) and
                     active_pcs.?.shape[2] == kh;
-                const can_pingpong_joined_pcs = !is_readonly_verify and has_prev and
+                const can_pingpong_pcs = !is_readonly_verify and has_prev and
                     next_pcs != null and
                     next_pcs.?.ndim == 3 and
                     next_pcs.?.shape[0] == 1 and
@@ -8238,13 +8238,15 @@ fn encodeBlockPle(
                 var ple_conv_cat_built = false;
                 var ple_state_written_direct = false;
                 if (can_ple_v2 and !is_branching_tree) {
-                    // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64, !has_prev).
-                    // On cold chunk 0 (`!has_prev`), write `new_state` directly into `active_pcs`
-                    // when shape-compatible (eliminating a `copyStrided` + barrier).
+                    // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64,
+                    // both cold `!has_prev` and continuation `has_prev`). Writes `new_state` directly into
+                    // `next_pcs` (ping-pong when `has_prev`) or `active_pcs` (cold `!has_prev`) to avoid `copyStrided`.
                     const pkv = sc.ple_kv.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.joined_kv.?, pkv, &ple_emb_cache, lin_sc_ple);
                     enc.memoryBarrierBuffers();
-                    const v2_state_dst = if (can_direct_write_pcs)
+                    const v2_state_dst = if (can_pingpong_pcs)
+                        next_pcs.?
+                    else if (can_direct_write_pcs)
                         active_pcs.?
                     else
                         ple_conv_next;
@@ -8255,6 +8257,7 @@ fn encodeBlockPle(
                         .norm_query = pw.norm_query,
                         .norm_conv = pw.norm_conv,
                         .conv_w = pw.conv_w,
+                        .prev_state = if (has_prev) active_pcs.? else null,
                         .prev_out = if (st.deferred_write) br_out else null,
                         .prev_inj = if (st.deferred_write) st.inj_cur else null,
                         .out = st.h_nxt,
@@ -8273,6 +8276,7 @@ fn encodeBlockPle(
                             .norm_query = pw.norm_query,
                             .norm_conv = pw.norm_conv,
                             .conv_w = pw.conv_w,
+                            .prev_state = null,
                             .prev_out = if (st.deferred_write) try rowsAs(br_out, first, &.{ n, h }, .bfloat16) else null,
                             .prev_inj = if (st.deferred_write) try rowsAs(st.inj_cur, first, &.{ n, hc }, .bfloat16) else null,
                             .out = try rowsAs(ple_tmp_a, 0, &.{ n, hc, h }, .bfloat16),
@@ -8281,7 +8285,11 @@ fn encodeBlockPle(
                         });
                     }
                     enc.memoryBarrierBuffers();
-                    if (can_direct_write_pcs) {
+                    if (can_pingpong_pcs) {
+                        ple_state_written_direct = true;
+                        st.ple_conv_updated = true;
+                        st.ple_conv_wrote_alt = true;
+                    } else if (can_direct_write_pcs) {
                         ple_state_written_direct = true;
                         st.ple_conv_updated = true;
                     }
@@ -8339,7 +8347,7 @@ fn encodeBlockPle(
                             .k_size = ple_k_size_u32,
                         });
                     } else {
-                        const joined_state_dst = if (can_pingpong_joined_pcs)
+                        const joined_state_dst = if (can_pingpong_pcs)
                             next_pcs.?
                         else if (can_direct_write_pcs)
                             active_pcs.?
@@ -8354,7 +8362,7 @@ fn encodeBlockPle(
                             .out = st.h_nxt,
                             .new_state = joined_state_dst,
                         });
-                        if (can_pingpong_joined_pcs) {
+                        if (can_pingpong_pcs) {
                             ple_state_written_direct = true;
                             st.ple_conv_updated = true;
                             st.ple_conv_wrote_alt = true;
@@ -8366,7 +8374,7 @@ fn encodeBlockPle(
                     enc.memoryBarrierBuffers();
                     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
                 } else {
-                    // Generic PLE fallback (no joined key/value matrix, or M > 64 with has_prev).
+                    // Generic PLE fallback (no joined key/value matrix, read-only verify with M >= 64, or M > V2_MAX_S).
                     if (st.deferred_write) {
                         try encodeBlockHcWrite(bctx, st.h_cur, br_out, st.inj_cur, st.h_nxt, ple_tmp_a);
                         std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
