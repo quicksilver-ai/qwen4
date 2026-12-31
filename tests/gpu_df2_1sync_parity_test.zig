@@ -851,11 +851,16 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
         .df2_num_taps = 2,
         .df2_ring_cap = df2_cfg.sliding_window,
         .df2_sliding_window = df2_cfg.sliding_window,
+        .shared_drafter_once = false,
     };
-    const state_bytes = try qwen4.metal_executor.planStateArenaBytes(alloc, state_spec);
-    var state_arena = try ctx.createArena(@intCast(@max(state_bytes, 64 * 1024 * 1024)));
-    var state_sink: qwen4.metal_executor.StateArenaSink = .{ .load = &state_arena };
-    const slot_states = try qwen4.metal_executor.buildSlotStatesWithSink(alloc, &state_sink, state_spec);
+    const state_layout = try qwen4.metal_executor.planStateArenaLayout(alloc, state_spec);
+    var state_arena = try ctx.createArena(@intCast(@max(state_layout.slot0_bytes, 64 * 1024 * 1024)));
+    var extra_state_arena = try ctx.createArena(@intCast(@max(state_layout.extra_slot_bytes, 64 * 1024 * 1024)));
+    const slot_states = try alloc.alloc(qwen4.metal_executor.SlotGpuState, 2);
+    var state_sink0: qwen4.metal_executor.StateArenaSink = .{ .load = &state_arena };
+    slot_states[0] = try qwen4.metal_executor.buildOneSlotStateWithSink(alloc, &state_sink0, state_spec, 0);
+    var state_sink1: qwen4.metal_executor.StateArenaSink = .{ .load = &extra_state_arena };
+    slot_states[1] = try qwen4.metal_executor.buildOneSlotStateWithSink(alloc, &state_sink1, state_spec, 1);
 
     // Allocate DFlash2 slot rings + prefill taps for 2 slots directly in `state_arena`.
     const df2_slots = try alloc.alloc(qwen4.drafter_dflash2.DFlash2SlotState, 2);
@@ -917,6 +922,11 @@ test "GPU E2E: MetalExecutor.verifyCommitAndDraftNextTree 0-ULP parity vs unfuse
         .verify_ready = true,
         .weights_arena = w_arena,
         .state_arena = state_arena,
+        .extra_state_arenas = blk_ea: {
+            var ea: [qwen4.metal_executor.MAX_BATCH_SLOTS - 1]?qs.Arena = @splat(null);
+            ea[0] = extra_state_arena;
+            break :blk_ea ea;
+        },
         .scratch_arena = scratch_arena,
         .weights = weights,
         .dflash2 = df2_weights,
