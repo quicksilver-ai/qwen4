@@ -707,6 +707,28 @@ pub fn encodeGdnInInlineRot(
     };
 }
 
+/// One row of a packed GDN input: the rotation, a barrier, then the gate inputs beside the packed matrix.
+pub fn encodeGdnInRotFirst(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.GdnInRotFirstM1Spec,
+) !turbonax_gdn.GdnInRotFirstM1Result {
+    const n: u32 = @intCast(spec.w_q.shape[0]);
+    const k: u32 = @intCast(spec.w_s.shape[0] * 256);
+    // This entry has only the prepared form.
+    if (!cache.is_prewarmed) try turbonax_gdn.prewarmGdnInRotFirstM1Fc(dev, cache.raw, spec.format, n, k);
+    return turbonax_gdn.encodeGdnInRotFirstM1Fc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_in_rot_first fmt={s} n={d} k={d}", .{ @tagName(spec.format), n, k });
+            try turbonax_gdn.prewarmGdnInRotFirstM1Fc(dev, cache.raw, spec.format, n, k);
+            return turbonax_gdn.encodeGdnInRotFirstM1Fc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 /// The GDN step of plain decode with its norm, gate and output rotation, in one launch or in two. turbonax decides.
 pub fn encodeGdnDecodeStep(
     dev: qs.Device,

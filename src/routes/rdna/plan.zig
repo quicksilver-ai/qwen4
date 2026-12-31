@@ -17,7 +17,7 @@ pub const MAX_PREFILL_CHUNK: u32 = 512;
 /// and outer MoE-grouped chunk size (`PF_MOE_C = 8192`).
 pub const WAVE15_TRUNK_CHUNK: u32 = 2048;
 pub const WAVE15_MOE_CHUNK: u32 = 8192;
-/// Supported per-chip RDNA prefill chunk ladders for `route.selectAutoPrefillChunk` (`prefill_chunk = 0`).
+/// Supported per-chip RDNA prefill chunk ladders for `load_policy.choose` (`prefill_chunk = 0`), smallest first.
 pub const PREFILL_CHUNKS_GFX1151 = [_]u32{ 512, 2048, 4096, WAVE15_MOE_CHUNK };
 pub const PREFILL_CHUNKS_GFX1201 = [_]u32{ MAX_PREFILL_CHUNK };
 pub const PREFILL_CHUNKS = PREFILL_CHUNKS_GFX1201;
@@ -143,10 +143,11 @@ pub fn isSupportedGeometry(cfg: config.Config) bool {
 
 /// The value that makes `isSupportedGeometry` false, as text in `buf`. Empty if it is none of the served values.
 pub fn unsupportedValue(cfg: config.Config, buf: []u8) []const u8 {
+    const file = cfg.fileName();
     if (cfg.num_experts != SUPPORTED_MOE_EXPERTS)
-        return std.fmt.bufPrint(buf, "num_experts is {d}, the AMD kernels serve {d}", .{ cfg.num_experts, SUPPORTED_MOE_EXPERTS }) catch "";
+        return std.fmt.bufPrint(buf, "{s}: {s} is {d}, the AMD kernels serve {d}", .{ file, cfg.keyName("num_experts"), cfg.num_experts, SUPPORTED_MOE_EXPERTS }) catch "";
     const value = served_model.firstUnserved(&cfg) orelse return "";
-    return std.fmt.bufPrint(buf, "{f}", .{value}) catch "";
+    return std.fmt.bufPrint(buf, "{s}: {f}", .{ file, value }) catch "";
 }
 
 /// Single-owner per-slot GPU state breakdown of `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`): F32 KV, QSA

@@ -32,12 +32,14 @@ const rdna_attn = @import("quickgroup_rdna_attn");
 const op_contract = qs.op_contract;
 
 const config = @import("config.zig");
+const config_refusal = @import("shared/config_refusal.zig");
 const served_model = @import("shared/served_model.zig");
 const route = @import("route.zig");
 const fallback_guard = @import("shared/fallback_guard.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const gguf = @import("shared/gguf_weights.zig");
+const model_weights = @import("shared/model_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_hash = @import("shared/ple_hash.zig");
@@ -2225,11 +2227,16 @@ const DlInfo = extern struct {
 
 extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
 
-var rdna_refusal_buf: [1024]u8 = @splat(0);
-var rdna_refusal_len: usize = 0;
+/// The prompt kernel has the frequencies of one `rope_theta` built in.
+fn checkWave1RopeTheta(cfg: *const config.Config, refusal: *config.ParseRefusal) error{ConfigRefused}!void {
+    if (rdna_plan.isWave1RopeThetaSupported(cfg.rope_theta)) return;
+    return config_refusal.refuse(refusal, .{ .file = cfg.fileName(), .key = cfg.keyName("rope_theta") }, .{ .float32 = cfg.rope_theta }, "{d} on this GPU", .{rdna_plan.WAVE1_QK_ROPE_THETA});
+}
+
+var rdna_refusal: config.ParseRefusal = .{};
 
 pub fn lastRefusal() []const u8 {
-    return rdna_refusal_buf[0..rdna_refusal_len];
+    return rdna_refusal.slice();
 }
 
 /// Formats a refusal diagnostic into `dst`, never returning empty on overflow: if the formatted
@@ -2249,8 +2256,7 @@ pub fn formatRefusalInto(dst: []u8, comptime fmt: []const u8, args: anytype) []c
 }
 
 fn setRefusal(comptime fmt: []const u8, args: anytype) void {
-    const s = formatRefusalInto(&rdna_refusal_buf, fmt, args);
-    rdna_refusal_len = s.len;
+    rdna_refusal.setFmt(fmt, args);
 }
 
 pub fn setMissingHsacoRefusal(sibling_path: ?[]const u8, model_dir: []const u8, arch: RdnaArch) void {
@@ -2284,7 +2290,7 @@ pub fn formatHsacoOrigin(
 }
 
 fn clearRefusal() void {
-    rdna_refusal_len = 0;
+    rdna_refusal.len = 0;
 }
 
 /// Resolves the precompiled AOT HSACO bundle path strictly beside the engine shared library
@@ -2443,14 +2449,29 @@ pub const RdnaExecutor = struct {
     }
 
     /// Probes the active AMD RDNA chip when ROCr HSA is available, falling back to `gfx1201` on hosts without an AMD GPU.
-    pub fn probeHostChip(allocator: Allocator) rdna_plan.TargetChip {
+    pub const HostDeviceProbe = struct {
+        chip: rdna_plan.TargetChip,
+        device_limit: u64,
+    };
+
+    /// Probes the host RDNA device once for both its chip architecture and its allocation
+    /// memory limit (0 when no ROCr HSA device is available).
+    pub fn probeHostDevice(allocator: Allocator) HostDeviceProbe {
         if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
             var ctx = ctx_val;
             defer ctx.deinit();
             var arch_buf: [64]u8 = @splat(0);
-            if (RdnaArch.fromArchName(ctx.dev.archName(&arch_buf))) |a| return a.toTargetChip();
+            const chip = if (RdnaArch.fromArchName(ctx.dev.archName(&arch_buf))) |a| a.toTargetChip() else .gfx1201;
+            return .{
+                .chip = chip,
+                .device_limit = gpu_device.memoryLimitBytes(ctx.dev),
+            };
         } else |_| {}
-        return .gfx1201;
+        return .{ .chip = .gfx1201, .device_limit = 0 };
+    }
+
+    pub fn probeHostChip(allocator: Allocator) rdna_plan.TargetChip {
+        return probeHostDevice(allocator).chip;
     }
 
     /// Single-owner load-time byte planner for `cLoadBytes` and `RdnaExecutor.init` (#69 P0-3 / B1).
@@ -2594,10 +2615,7 @@ pub const RdnaExecutor = struct {
         const arch_str = ctx.dev.archName(&arch_buf);
         const arch = RdnaArch.fromArchName(arch_str) orelse return error.UnsupportedTargetChip;
         const repack_dense_q4 = repack_dense_q4_opt;
-        if (!rdna_plan.isWave1RopeThetaSupported(cfg.rope_theta)) {
-            setRefusal("QSA KV16 requires rope_theta == 10000000.0 (got {d})", .{cfg.rope_theta});
-            return error.InvalidLayerGeometry;
-        }
+        if (arch.usesWave1Prefill()) try checkWave1RopeTheta(&cfg, &rdna_refusal);
 
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         errdefer idx.deinit();
@@ -2887,7 +2905,11 @@ pub const RdnaExecutor = struct {
         var dflash2_state: ?rdna_dflash2.RdnaDFlash2State = null;
         errdefer if (dflash2_state) |*df| df.deinit();
         if (df_path_opt) |df_path| {
-            dflash2_state = try rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx, drafter_window);
+            var why: model_weights.Refusal = .{};
+            dflash2_state = rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, cfg.vocab_size, &idx, drafter_window, &why) catch |err| {
+                if (why.len > 0) setRefusal("qwen4 draft_model '{s}': {s}", .{ df_path, why.slice() });
+                return err;
+            };
         }
 
         // Every arena exists now. The model must not hold other memory than `load_bytes` promised.
@@ -10973,6 +10995,12 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(9_999_999.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(10_000_001.0));
         try std.testing.expect(rdna_plan.isWave1RopeThetaSupported(10_000_000.0));
+        var refusal: config.ParseRefusal = .{};
+        var theta_cfg: config.Config = .{ .from_gguf = true };
+        try checkWave1RopeTheta(&theta_cfg, &refusal);
+        theta_cfg.rope_theta = 1_000_000.0;
+        try std.testing.expectError(error.ConfigRefused, checkWave1RopeTheta(&theta_cfg, &refusal));
+        try std.testing.expectEqualStrings("the GGUF metadata: qwen4exp.rope.freq_base is 1000000, it must be 10000000 on this GPU", refusal.slice());
 
         const dctx = fx.dctx();
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
@@ -12072,4 +12100,24 @@ test "rdna_executor: missing HSACO refusal preserves 120-byte paths and truncate
     try std.testing.expect(std.mem.indexOf(u8, o_emb, sib_path) == null);
     const o_mod = formatHsacoOrigin(&origin_buf, .model_pack, sib_path, model_dir, .gfx1201);
     try std.testing.expectEqualStrings("model_pack:" ++ model_dir ++ "/qwen4_rdna_gfx1201.hsaco", o_mod);
+}
+
+test "rdna_executor (#331): drafter_window refused by name with MTP or no drafter and enforced for DFlash-2" {
+    clearRefusal();
+    // Without DFlash-2 (MTP or plain): null / 0 accepted; non-zero refused by name.
+    try RdnaExecutor.validateDrafterWindow(false, null);
+    try RdnaExecutor.validateDrafterWindow(false, 0);
+    try std.testing.expectError(error.InvalidDrafterWindowValue, RdnaExecutor.validateDrafterWindow(false, 512));
+    const mtp_msg = lastRefusal();
+    try std.testing.expect(std.mem.indexOf(u8, mtp_msg, "drafter_window=512") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mtp_msg, "MTP") != null);
+
+    // With DFlash-2: values below block_size (8) refused naming drafter_window; >= 8 accepted.
+    clearRefusal();
+    try std.testing.expectError(error.InvalidDrafterWindowValue, RdnaExecutor.validateDrafterWindow(true, 7));
+    const df_msg = lastRefusal();
+    try std.testing.expect(std.mem.indexOf(u8, df_msg, "drafter_window=7") != null);
+    try RdnaExecutor.validateDrafterWindow(true, 8);
+    try RdnaExecutor.validateDrafterWindow(true, 512);
+    try RdnaExecutor.validateDrafterWindow(true, null);
 }

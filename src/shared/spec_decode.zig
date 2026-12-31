@@ -590,6 +590,7 @@ pub const QuickDraftSession = struct {
         var tok_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
         var pos_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
         var par_i32: [MAX_VERIFY_TOKENS]i32 = @splat(-1);
+        var out_slots: [1]quickdraft.PackedSlot = undefined;
         const batch = try self.pool.packTrees(
             &handles,
             &trees,
@@ -597,10 +598,11 @@ pub const QuickDraftSession = struct {
             tok_i32[0..tree.len],
             pos_i32[0..tree.len],
             par_i32[0..tree.len],
+            &out_slots,
         );
 
         var out: PackedRound = .{
-            .round = batch.slot_rounds[0],
+            .round = batch.slots[0].round,
             .tree = tree.*,
             .len = tree.len,
         };
