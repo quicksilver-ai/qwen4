@@ -250,7 +250,7 @@ test "planOpen #170: a tensor whose shape or type config.json does not allow is 
     }
 }
 
-test "planOpen: each tensor in turn missing or with another type or shape: a refusal names its matrix or expert group" {
+test "planOpen: each tensor in turn missing or with another type or shape: it is unsupported, and the text names its matrix or expert group" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -301,7 +301,8 @@ test "planOpen: each tensor in turn missing or with another type or shape: a ref
                 const result = if (p.cfg) |cfg|
                     mw.planServableWeights(testing.allocator, &p.idx, cfg, if (p.qm != null) .oq4e else .hint8, p.qm, M5_ULTRA, &r)
                 else if (qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &p.idx, drafter.cfg, .hint8, true, &r)) |meta| meta.arena_bytes else |err| err;
-                if (result) |_| continue else |_| refused += 1;
+                const err = if (result) |_| continue else |e| e;
+                refused += 1;
                 const experts = ".mlp.experts";
                 const want = if (std.mem.indexOf(u8, name, experts)) |at|
                     name[0 .. at + experts.len]
@@ -313,9 +314,10 @@ test "planOpen: each tensor in turn missing or with another type or shape: a ref
                     "lm_head.weight"
                 else
                     name[0 .. std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len];
-                if (std.mem.indexOf(u8, r.slice(), want) != null) continue;
+                const verdict = vt_mod.verdictFromOpenError(err, &r);
+                if (std.mem.indexOf(u8, verdict.whySlice(), want) != null and verdict.code == .unsupported) continue;
                 bad += 1;
-                std.debug.print("UNNAMED {s} {s} {s}: {any} '{s}'\n", .{ p.name, @tagName(fault), name, result, r.slice() });
+                std.debug.print("{s} {s} {s}: {s} {s} '{s}'\n", .{ p.name, @tagName(fault), name, @errorName(err), @tagName(verdict.code), verdict.whySlice() });
             }
         }
         try testing.expect(refused > 100);
@@ -2931,6 +2933,107 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         };
         try testing.expectEqual(vt_mod.Verdict.Code.unsupported, vt.load_bytes.?(&o_rdna_bad, &lb_rdna).code);
     }
+}
+
+test "AMD (#418): load_bytes and open refuse the same draft model, before they read the weights of the model" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 4 layers and 4 tokens, and most weights are missing. A draft model that passes gets to that.
+    const model = try qwen4.pack_config.buildBaselineQwen4Gguf(a, null);
+    const good: hint_layout.Drafter = .{ .layers = 5, .target_layers = &.{ 0, 1, 2, 2, 2 }, .conv = true };
+    const no_conv: hint_layout.Drafter = .{ .layers = 5, .target_layers = &.{ 0, 1, 2, 2, 2 } };
+    const four_layers: hint_layout.Drafter = .{ .layers = 4, .target_layers = &.{ 0, 1, 2, 2, 2 }, .conv = true };
+    const small_vocab: hint_layout.Drafter = .{ .layers = 5, .vocab = 3, .target_layers = &.{ 0, 1, 2, 2, 2 }, .conv = true };
+    const late_tap: hint_layout.Drafter = .{ .layers = 5, .target_layers = &.{ 0, 1, 2, 3, 9 }, .conv = true };
+    const up = "layers.4.mlp.up_proj.weight";
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    var wrong: u32 = 0;
+    for ([_]struct {
+        drafter: ?hint_layout.Drafter = good,
+        weights: bool = true,
+        /// Takes the place of `up`. Without a shape, `up` is left out.
+        entry: ?struct { dtype: []const u8 = "BF16", shape: []const u64 = &.{} } = null,
+        window: []const u8 = "",
+        about_draft: bool = true,
+        why: []const u8,
+    }{
+        .{ .about_draft = false, .why = "output_hc_norm.weight: the tensor is missing" },
+        .{ .drafter = null, .why = "drafter folder" },
+        .{ .drafter = four_layers, .why = "config.json: num_hidden_layers is 4, it must be 5 on this GPU" },
+        .{ .drafter = no_conv, .why = "config.json: conv_kernel_size is 0, it must be 2 on this GPU" },
+        .{ .drafter = small_vocab, .why = "config.json: vocab_size is 3, it must be at least 4" },
+        .{ .drafter = late_tap, .why = "target_layer_ids" },
+        .{ .weights = false, .why = "" },
+        .{ .entry = .{}, .why = "the weights have no tensor '" ++ up ++ "'" },
+        .{ .entry = .{ .shape = &.{ 2048, 2048 } }, .why = "tensor '" ++ up ++ "' has shape { 2048, 2048 }, it must be { 6144, 2048 }" },
+        .{ .entry = .{ .dtype = "F32", .shape = &.{ 6144, 2048 } }, .why = "tensor '" ++ up ++ "' has the type F32, it must be BF16" },
+        .{ .window = ",\"drafter_window\":4", .why = "drafter_window" },
+    }) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "model");
+        try tmp.dir.writeFile(io, .{ .sub_path = "model/model.gguf", .data = model });
+        {
+            // The headers name more bytes than the test writes.
+            var file = try tmp.dir.openFile(io, "model/model.gguf", .{ .mode = .read_write });
+            defer file.close(io);
+            try file.setLength(io, 512 * 1024 * 1024);
+        }
+        if (c.drafter) |d| {
+            const pack = try hint_layout.drafter(a, d);
+            var entries: std.ArrayList(HdrEntry) = .empty;
+            for (pack.entries) |e| {
+                const other = if (std.mem.eql(u8, e.name, up)) c.entry else null;
+                if (other) |o| {
+                    if (o.shape.len > 0) try entries.append(a, .{ .name = e.name, .dtype = o.dtype, .shape = o.shape });
+                } else try entries.append(a, e);
+            }
+            try tmp.dir.createDirPath(io, "draft");
+            var dir = try tmp.dir.openDir(io, "draft", .{});
+            defer dir.close(io);
+            try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+            if (c.weights) try writeHeaderOnlySafetensors(a, dir, io, "model.safetensors", entries.items);
+        }
+        for ([_][]const u8{ "", ",\"prefill_chunk\":512" }) |chunk| {
+            const args: vt_mod.Open = .{
+                .model_dir = vt_mod.Str.of(try tmp.dir.realPathFileAlloc(io, "model", a)),
+                .model_type = vt_mod.Str.of("qwen4_moe"),
+                .config_json = .{},
+                .context = 4096,
+                .max_concurrent = 1,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = vt_mod.Str.of(try std.fmt.allocPrint(a, "{{\"draft_model\":\"../draft\"{s}{s}}}", .{ c.window, chunk })),
+                .host = &host,
+            };
+            var bytes: u64 = 0;
+            const loaded = vt.load_bytes.?(&args, &bytes);
+            var info: vt_mod.QsModelInfo = .{};
+            var opened: vt_mod.Verdict = .{};
+            if (vt.open.?(&args, &info, &opened)) |h| vt.close.?(h);
+            // Without a GPU `open` does not come to the weights of the model.
+            if (!c.about_draft) opened = loaded;
+            for ([_]*const vt_mod.Verdict{ &loaded, &opened }) |v| {
+                if (!v.isOk() and v.code == loaded.code and (c.about_draft or v.code == .unsupported) and std.mem.eql(u8, v.whySlice(), loaded.whySlice()) and
+                    (std.mem.indexOf(u8, v.whySlice(), "draft") != null) == c.about_draft and std.mem.indexOf(u8, v.whySlice(), c.why) != null) continue;
+                std.debug.print("want: {s}\nload_bytes: {s}: {s}\nopen: {s}: {s}\n", .{ c.why, @tagName(loaded.code), loaded.whySlice(), @tagName(opened.code), opened.whySlice() });
+                wrong += 1;
+                break;
+            }
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), wrong);
 }
 
 test "draft_model option: relative to model_dir, empty gives none, missing starts cleanly, broken/non-string/unverifiable refuse" {
