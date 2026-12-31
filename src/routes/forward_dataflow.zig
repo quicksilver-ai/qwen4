@@ -175,7 +175,7 @@ fn encodeHintOutProjGemv(
     y_out: qs.Tensor,
 ) DataflowError!void {
     const m_u32: u32 = @intCast(x_rot.shape[0]);
-    const max_bm: u32 = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+    const max_bm: u32 = step_kernels.DENSE_GEMV_MAX_ROWS;
     if (m_u32 <= max_bm) {
         switch (weight) {
             .hint8 => |h8| {
@@ -2398,7 +2398,7 @@ fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: con
 /// Shared shape predicate for the 5-wave small-M (`1 <= M <= ROUTER_MAX_M`) HINT8 trunk MoE path.
 /// Matches the served HINT8 plugin's activation precision 1:1 across `1 <= M <= 16`: W8A16 routed
 /// experts (`qwen4_hint8_moe_decode_s1/s2`) and W8A16 shared expert (`encodeGemv` chunked in
-/// `<= MAX_COMPILED_BM = 12`-row slices when `13 <= M <= 16`); `M >= 17` routes to `hasCoopB256Moe`.
+/// slices of up to `DENSE_GEMV_MAX_ROWS = 12` rows when `13 <= M <= 16`); `M >= 17` routes to `hasCoopB256Moe`.
 pub fn isHint8SmallMMoeShape(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step >= 1 and
@@ -3335,7 +3335,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const need_gdn_bf16_gate = need_legacy_gdn or spec.active_route != .hint8;
     const has_joined_qkvi = spec.active_route == .hint8;
     const has_attn_rope_angles = has_joined_qkvi and spec.tokens_in_step <= turbonax_qsa.qsa_unified.ATTN_PREP_JOINED_MAX_S;
-    const fast_qkvi = has_joined_qkvi and spec.tokens_in_step > 12 and spec.fast_caps.joined_qkvi;
+    const fast_qkvi = has_joined_qkvi and spec.tokens_in_step > step_kernels.DENSE_GEMV_MAX_ROWS and spec.fast_caps.joined_qkvi;
     const fast_l267_qkv_prep = fast_qkvi and
         use_tnx_qsa_scores_f16 and
         spec.fast_caps.hint8_o_proj and
@@ -5478,7 +5478,7 @@ pub const Hint8SmallMMoeScratch = struct {
 };
 
 /// Encodes W8A16 `turbonax_nax_int8.encodeGemv` across any `1 <= M <= ROUTER_MAX_M`, splitting
-/// rows `> MAX_COMPILED_BM` (`12`) into consecutive row slices (`0..12`, `12..M`) so `13 <= M <= 16`
+/// rows `> DENSE_GEMV_MAX_ROWS` (`12`) into consecutive row slices (`0..12`, `12..M`) so `13 <= M <= 16`
 /// preserves exact 0-ULP W8A16 per-row math matching the served HINT8 plugin (`max_m = 16`).
 fn encodeGemvChunked(
     dev: qs.Device,
@@ -5489,7 +5489,7 @@ fn encodeGemvChunked(
     w_s: qs.Tensor,
     y_out: qs.Tensor,
 ) DataflowError!void {
-    const max_bm: usize = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+    const max_bm: usize = step_kernels.DENSE_GEMV_MAX_ROWS;
     const m_total: usize = @intCast(x_in.shape[0]);
     const k_dim: i32 = x_in.shape[1];
     const n_dim: i32 = y_out.shape[1];
@@ -8374,7 +8374,7 @@ fn encodeBlockPle(
                     }
                     const ple_key_raw_2d = try viewAs(ple_tmp_a, &.{ m, kh }, .bfloat16);
                     // 1) key_raw = emb @ key_proj^T [m, hc*h], val = emb @ value_proj^T [m, h]
-                    if (has_joined_kv and m_u32 > 12) {
+                    if (has_joined_kv and m_u32 > step_kernels.DENSE_GEMV_MAX_ROWS) {
                         const pkv = sc.ple_kv.?;
                         try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.joined_kv.?, pkv, &ple_emb_cache, lin_sc_ple);
                         enc.memoryBarrierBuffers();
@@ -12190,12 +12190,11 @@ pub fn encodeServedLmHead(
     const oq4e_q6_direct = lm_head_kind == .oq4e_q6_g64 and
         lm_rows >= 1 and lm_rows <= 16 and
         model_weights.isAffineQ6G64(lm_head);
-    // Single-owner `isServedLmHeadPair(..., .bfloat16)` governs direct BF16 HINT8/HINT4L LM head
-    // (`M in {1, 4, 5, 6, 7, 8}`; `M in {2, 3}` and chunked `M in {9..12}` stay on FP32 so remainder
-    // chunks never hit an unserved `M=2, 3` BF16 pair).
+    // The direct BF16 head is always one launch, because each launch reads the whole head. A step of one request uses
+    // it for up to 8 rows, a batch for up to 16; `isServedLmHeadPair` refuses 2 and 3. Other row counts run FP32.
     const hint8_bf16_served = isHintTrunkLinear(lm_head) and
         lm_rows >= 1 and
-        lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)) and
+        lm_rows_u32 <= step_kernels.bf16HeadMaxRows(lin_final.stepKind()) and
         turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
     const hint8_f32_max_m: i32 = if (lin_final.force_hint8_gemv_chunked)
         @intCast(MAX_BATCHED_DECODE_SLOTS)
