@@ -978,6 +978,42 @@ pub fn encodeQsaAttnPrepJoinedDirectKv(
     return res;
 }
 
+pub fn encodeQsaCommitRequests(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.many_requests.CommitRequestsSpec,
+) !void {
+    const before = cache.count();
+    const psos = try turbonax_qsa.many_requests.prewarmCommitRequests(dev, cache.raw);
+    try turbonax_qsa.many_requests.encodeCommitRequestsWithPsos(enc, psos, spec);
+    checkLateCacheGrowth(cache, before, "qsa_commit_requests");
+}
+
+pub fn encodeQsaScoreRequests(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.many_requests.ScoreSelectRequestsSpec,
+) !void {
+    const before = cache.count();
+    const psos = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(dev, cache.raw);
+    try turbonax_qsa.many_requests.encodeScoreRequestsWithPso(enc, psos.score, spec);
+    checkLateCacheGrowth(cache, before, "qsa_score_requests");
+}
+
+pub fn encodeQsaSelectRequests(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.many_requests.ScoreSelectRequestsSpec,
+) !void {
+    const before = cache.count();
+    const psos = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(dev, cache.raw);
+    try turbonax_qsa.many_requests.encodeSelectRequestsWithPso(enc, psos.select, spec);
+    checkLateCacheGrowth(cache, before, "qsa_select_requests");
+}
+
 pub fn encodeHcL1Unified(
     dev: qs.Device,
     cache: FcCache,

@@ -540,6 +540,17 @@ pub fn canTapInside(weights: *const model_weights.LoadedQwen4Weights, cfg: confi
     return true;
 }
 
+pub const QsaPoolBinding = struct {
+    /// Stable per-`PoolBlock` identity (`@intFromPtr(kv_k_pools.ptr)`).
+    block_id: usize,
+    /// Slice index `0..places_cap-1` inside the pool block's `[P, ...]` tensors.
+    place: u32,
+    kv_k_pools: []const qs.Tensor,
+    kv_v_pools: []const qs.Tensor,
+    qsa_k_pools: []const qs.Tensor,
+    qsa_k_raw_tails: []const qs.Tensor,
+};
+
 pub const SlotDataflowState = struct {
     pub const MAX_GDN_LAYERS: usize = route_types.MAX_GDN_LAYERS;
 
@@ -617,6 +628,9 @@ pub const SlotDataflowState = struct {
     plain_pipe_discarded: bool = false,
     /// GPU core count used by `OpenPlan` when sizing `scratch_arena` (single owner between plan and step).
     planned_gpu_cores: ?u32 = null,
+    /// Optional pool-block backing tensors for places inside an extra `PoolBlock` (`k >= 1`),
+    /// enabling single-launch many-requests QSA commit/score/select (`turbonax#368`, `#372`).
+    qsa_pool: ?QsaPoolBinding = null,
 
     pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
         return if (gdn_layer_idx < self.gdn_buf_idx.len) self.gdn_buf_idx[gdn_layer_idx] else 0;
@@ -2447,7 +2461,7 @@ pub const LegacyMoeScratch = struct {
     }
 };
 
-const SCRATCH_PLAN_CAP: usize = 240;
+const SCRATCH_PLAN_CAP: usize = 256;
 
 pub const TrunkPart = enum { gdn, attn, ple, hyper_connection, shared_expert };
 
@@ -2710,6 +2724,17 @@ pub const StepScratchTensors = struct {
     batched_attn_q_rot: ?qs.Tensor,
     batched_qsa_q_rot: ?qs.Tensor,
     batched_attn_sdpa: ?qs.Tensor,
+    // Pooled many-requests QSA buffers (`turbonax#368` commit + `#372` score/select), `is_batched_decode` only.
+    batched_attn_oq_bhsd: ?qs.Tensor,
+    batched_qsa_k_new: ?qs.Tensor,
+    batched_qsa_v_new: ?qs.Tensor,
+    batched_qsa_commit_table: ?qs.Tensor,
+    batched_qsa_score_table: ?qs.Tensor,
+    batched_qsa_extra_table: ?qs.Tensor,
+    batched_qsa_acc_lens: ?qs.Tensor,
+    batched_qsa_path: ?qs.Tensor,
+    batched_qsa_vflags: ?qs.Tensor,
+    batched_qsa_gids: ?qs.Tensor,
 };
 
 pub const StepScratchPlan = struct {
@@ -2914,6 +2939,16 @@ pub const StepScratchPlan = struct {
     batched_attn_q_rot: usize,
     batched_qsa_q_rot: usize,
     batched_attn_sdpa: usize,
+    batched_attn_oq_bhsd: usize,
+    batched_qsa_k_new: usize,
+    batched_qsa_v_new: usize,
+    batched_qsa_commit_table: usize,
+    batched_qsa_score_table: usize,
+    batched_qsa_extra_table: usize,
+    batched_qsa_acc_lens: usize,
+    batched_qsa_path: usize,
+    batched_qsa_vflags: usize,
+    batched_qsa_gids: usize,
 
     pub fn allocTensors(self: *const StepScratchPlan, arena: *qs.Arena) qs.Error!StepScratchTensors {
         var slots: [SCRATCH_PLAN_CAP]?qs.Tensor = @splat(null);
@@ -3177,6 +3212,16 @@ pub const StepScratchPlan = struct {
             .batched_attn_q_rot = slots[self.batched_attn_q_rot],
             .batched_qsa_q_rot = slots[self.batched_qsa_q_rot],
             .batched_attn_sdpa = slots[self.batched_attn_sdpa],
+            .batched_attn_oq_bhsd = slots[self.batched_attn_oq_bhsd],
+            .batched_qsa_k_new = slots[self.batched_qsa_k_new],
+            .batched_qsa_v_new = slots[self.batched_qsa_v_new],
+            .batched_qsa_commit_table = slots[self.batched_qsa_commit_table],
+            .batched_qsa_score_table = slots[self.batched_qsa_score_table],
+            .batched_qsa_extra_table = slots[self.batched_qsa_extra_table],
+            .batched_qsa_acc_lens = slots[self.batched_qsa_acc_lens],
+            .batched_qsa_path = slots[self.batched_qsa_path],
+            .batched_qsa_vflags = slots[self.batched_qsa_vflags],
+            .batched_qsa_gids = slots[self.batched_qsa_gids],
         };
     }
 };
@@ -3506,6 +3551,22 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const batched_attn_q_rot = plan.addInPhase("batched_attn_q_rot", &.{ m, hq, 1, hd }, .bfloat16, is_batched_decode, PHASE_ATTN) catch unreachable;
     const batched_qsa_q_rot = plan.addInPhase("batched_qsa_q_rot", &.{ m, @intCast(qsa_nh), 1, @intCast(qsa_hd) }, .bfloat16, is_batched_decode, PHASE_ATTN) catch unreachable;
     const batched_attn_sdpa = plan.addInPhase("batched_attn_sdpa", &.{ m, hq, 1, hd }, .bfloat16, is_batched_decode, PHASE_ATTN) catch unreachable;
+    const batched_attn_oq_bhsd = plan.addInPhase("batched_attn_oq_bhsd", &.{ 1, hq, m, hd }, .bfloat16, is_batched_decode, PHASE_ATTN) catch unreachable;
+    const batched_qsa_k_new = plan.addInPhase("batched_qsa_k_new", &.{ 1, hkv, m, hd }, .bfloat16, is_batched_decode, PHASE_ATTN) catch unreachable;
+    const batched_qsa_v_new = plan.addInPhase("batched_qsa_v_new", &.{ 1, hkv, m, hd }, .bfloat16, is_batched_decode, PHASE_ATTN) catch unreachable;
+    var n_full_layers_u32: u32 = 0;
+    for (0..spec.cfg.num_hidden_layers) |li| {
+        if (spec.cfg.isFullAttnLayer(@intCast(li))) n_full_layers_u32 += 1;
+    }
+    const n_full_layers_i32: i32 = @intCast(@max(n_full_layers_u32, 1));
+    const qsa_req_words: i32 = @intCast(turbonax_qsa.many_requests.REQUEST_WORDS);
+    const batched_qsa_commit_table = plan.addInPhase("batched_qsa_commit_table", &.{ n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_score_table = plan.addInPhase("batched_qsa_score_table", &.{ n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_extra_table = plan.addInPhase("batched_qsa_extra_table", &.{n_full_layers_i32 * m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_acc_lens = plan.addInPhase("batched_qsa_acc_lens", &.{m}, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_path = plan.addInPhase("batched_qsa_path", &.{m}, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_vflags = plan.addInPhase("batched_qsa_vflags", &.{ m, 1 }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_gids = plan.addInPhase("batched_qsa_gids", &.{ m, 1, 4 }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
 
     // ── PHASE_PLE (4): Per-Layer Embedding injection (layer 2 only) ──
     const lin_ple: ?LinearScratchIds = if (spec.has_ple and ple_emb_d != h)
@@ -3841,6 +3902,16 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .batched_attn_q_rot = batched_attn_q_rot,
         .batched_qsa_q_rot = batched_qsa_q_rot,
         .batched_attn_sdpa = batched_attn_sdpa,
+        .batched_attn_oq_bhsd = batched_attn_oq_bhsd,
+        .batched_qsa_k_new = batched_qsa_k_new,
+        .batched_qsa_v_new = batched_qsa_v_new,
+        .batched_qsa_commit_table = batched_qsa_commit_table,
+        .batched_qsa_score_table = batched_qsa_score_table,
+        .batched_qsa_extra_table = batched_qsa_extra_table,
+        .batched_qsa_acc_lens = batched_qsa_acc_lens,
+        .batched_qsa_path = batched_qsa_path,
+        .batched_qsa_vflags = batched_qsa_vflags,
+        .batched_qsa_gids = batched_qsa_gids,
     };
 }
 
@@ -12722,6 +12793,8 @@ pub const BatchedDecodeMeta = struct {
     pending_qsa_nb: [MAX_BATCHED_DECODE_SLOTS][128]u32 = @splat(@splat(0)),
     pending_qsa_rem: [MAX_BATCHED_DECODE_SLOTS][128]u32 = @splat(@splat(0)),
     pending_qsa_q_len: [MAX_BATCHED_DECODE_SLOTS][128]u32 = @splat(@splat(0)),
+    qsa_commit_requests_launches: u32 = 0,
+    qsa_score_select_requests_launches: u32 = 0,
 };
 
 /// Prepares a `B = 2..16` batched Metal decode step inside an already-reset `scratch` arena
@@ -12955,6 +13028,11 @@ pub fn prepareBatchedDecodeStep(
             @memset(row[32..64], 0.0);
         }
     }
+    if (sc.batched_qsa_extra_table) |t| @memset(t.hostSlice(u32).?, 0);
+    if (sc.batched_qsa_acc_lens) |t| @memset(t.hostSlice(i32).?, 1);
+    if (sc.batched_qsa_path) |t| @memset(t.hostSlice(i32).?, 0);
+    if (sc.batched_qsa_vflags) |t| @memset(t.hostSlice(i32).?, 0);
+    if (sc.batched_qsa_gids) |t| @memset(t.hostSlice(i32).?, 0);
 
     return .{
         .m_u32 = m_u32,
@@ -13464,7 +13542,205 @@ fn encodeBlockFullAttnBatched(
     }
     enc.memoryBarrierBuffers();
 
-    // 2. Wave A: Per-slot concurrent 1-row Q/K norm + RoPE + KV append + raw idx_k / idx_q (ZERO inter-slot barriers!).
+    // Plan per-pool-block groups for `turbonax#368` (commit) and `#372` (score/select).
+    const req_words = turbonax_qsa.many_requests.REQUEST_WORDS;
+    const req_row_bytes: usize = req_words * @sizeOf(u32);
+    const can_many_qsa_dims = qsa_blk_sz == 4 and qsa_rope_dim == 64;
+    const CommitGroup = struct {
+        block_id: usize = 0,
+        k_pool: qs.Tensor = undefined,
+        v_pool: qs.Tensor = undefined,
+        idx_pool: qs.Tensor = undefined,
+        raw_tail: qs.Tensor = undefined,
+        reqs: [MAX_BATCHED_DECODE_SLOTS]turbonax_qsa.many_requests.Request = undefined,
+        count: usize = 0,
+    };
+    const ScoreGroup = struct {
+        block_id: usize = 0,
+        idx_pool: qs.Tensor = undefined,
+        raw_tail: qs.Tensor = undefined,
+        reqs: [MAX_BATCHED_DECODE_SLOTS]turbonax_qsa.many_requests.Request = undefined,
+        extras: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(0),
+        members: [MAX_BATCHED_DECODE_SLOTS]usize = undefined,
+        count: usize = 0,
+        max_nb: u32 = 0,
+        eligible: bool = true,
+    };
+    var commit_groups: [MAX_BATCHED_DECODE_SLOTS]CommitGroup = undefined;
+    var n_commit_groups: usize = 0;
+    var all_commit_eligible = can_many_qsa_dims and is_hint_attn and
+        sc.batched_attn_oq_bhsd != null and sc.batched_qsa_k_new != null and sc.batched_qsa_v_new != null and
+        sc.batched_qsa_commit_table != null and sc.batched_qsa_acc_lens != null and sc.batched_qsa_path != null and
+        (full_idx + 1) * slots.len <= @as(usize, @intCast(sc.batched_qsa_commit_table.?.shape[0]));
+    var has_multi_commit_block = false;
+
+    if (all_commit_eligible) {
+        for (slots, 0..) |sl, bi| {
+            const info = infos[bi];
+            if (info.pool_k_dispatch == .legacy_pool_full_fallback or
+                info.nb_cached != info.kv_pos / 4 or
+                info.tail_len != info.kv_pos % 4 or
+                info.n_new_clamped != info.n_new or
+                full_idx >= sl.qsa_k_raw_tails.len or
+                sl.qsa_k_raw_tails[full_idx].shape[0] < 4)
+            {
+                all_commit_eligible = false;
+                break;
+            }
+            const kv_cap_u: u32 = @intCast(sl.kv_k_caches[full_idx].shape[2]);
+            const pool_cap_u: u32 = @intCast(sl.qsa_k_pools[full_idx].shape[0]);
+            const cap_eff = @min(kv_cap_u, pool_cap_u *| 4 +| 3);
+            if (info.kv_pos + 1 > cap_eff) {
+                all_commit_eligible = false;
+                break;
+            }
+            if (sl.qsa_pool) |pb| {
+                if (full_idx >= pb.kv_k_pools.len or full_idx >= pb.kv_v_pools.len or
+                    full_idx >= pb.qsa_k_pools.len or full_idx >= pb.qsa_k_raw_tails.len or
+                    pb.kv_k_pools[full_idx].shape[0] > @as(i32, @intCast(turbonax_qsa.many_requests.MAX_REQUESTS)))
+                {
+                    all_commit_eligible = false;
+                    break;
+                }
+                var found: ?usize = null;
+                for (0..n_commit_groups) |gi| {
+                    if (commit_groups[gi].block_id == pb.block_id) {
+                        found = gi;
+                        break;
+                    }
+                }
+                const gi = found orelse blk_cg: {
+                    const idx = n_commit_groups;
+                    n_commit_groups += 1;
+                    commit_groups[idx] = .{
+                        .block_id = pb.block_id,
+                        .k_pool = pb.kv_k_pools[full_idx],
+                        .v_pool = pb.kv_v_pools[full_idx],
+                        .idx_pool = pb.qsa_k_pools[full_idx],
+                        .raw_tail = pb.qsa_k_raw_tails[full_idx],
+                        .count = 0,
+                    };
+                    break :blk_cg idx;
+                };
+                commit_groups[gi].reqs[commit_groups[gi].count] = .{
+                    .place = pb.place,
+                    .row0 = @intCast(bi),
+                    .rows = 1,
+                    .pos = info.kv_pos,
+                };
+                commit_groups[gi].count += 1;
+                if (commit_groups[gi].count >= 2) has_multi_commit_block = true;
+            } else {
+                const idx = n_commit_groups;
+                n_commit_groups += 1;
+                const tail_cap_i: i32 = sl.qsa_k_raw_tails[full_idx].shape[0];
+                commit_groups[idx] = .{
+                    .block_id = 0,
+                    .k_pool = sl.kv_k_caches[full_idx],
+                    .v_pool = sl.kv_v_caches[full_idx],
+                    .idx_pool = try viewAs(sl.qsa_k_pools[full_idx], &.{ 1, @intCast(pool_cap_u), @intCast(qsa_hd) }, .bfloat16),
+                    .raw_tail = try viewAs(sl.qsa_k_raw_tails[full_idx], &.{ 1, tail_cap_i, @intCast(qsa_hd) }, .bfloat16),
+                    .count = 1,
+                };
+                commit_groups[idx].reqs[0] = .{
+                    .place = 0,
+                    .row0 = @intCast(bi),
+                    .rows = 1,
+                    .pos = info.kv_pos,
+                };
+            }
+        }
+    }
+    const use_commit_requests = all_commit_eligible and has_multi_commit_block;
+
+    var score_groups: [MAX_BATCHED_DECODE_SLOTS]ScoreGroup = undefined;
+    var n_score_groups: usize = 0;
+    var slot_in_score_group: [MAX_BATCHED_DECODE_SLOTS]bool = @splat(false);
+    const can_score_requests = can_many_qsa_dims and
+        sc.qsa_ids.shape[1] == @as(i32, @intCast(turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk)) and
+        sc.batched_qsa_score_table != null and sc.batched_qsa_extra_table != null and
+        sc.batched_qsa_vflags != null and sc.batched_qsa_gids != null and
+        (full_idx + 1) * slots.len <= @as(usize, @intCast(sc.batched_qsa_score_table.?.shape[0]));
+    if (can_score_requests and any_sparse) {
+        for (slots, 0..) |sl, bi| {
+            const info = infos[bi];
+            if (!info.use_sparse) continue;
+            const pb = sl.qsa_pool orelse continue;
+            if (full_idx >= pb.qsa_k_pools.len or full_idx >= pb.qsa_k_raw_tails.len) continue;
+            const idx_pool = pb.qsa_k_pools[full_idx];
+            const raw_tail = pb.qsa_k_raw_tails[full_idx];
+            const pool_cap_u: u32 = @intCast(idx_pool.shape[1]);
+            if (idx_pool.shape[0] > @as(i32, @intCast(turbonax_qsa.many_requests.MAX_REQUESTS)) or
+                raw_tail.shape[1] < 4 or
+                info.nb_after < turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk or
+                info.nb_after > turbonax_qsa.verify_score_decode.MAX_NB_HIST or
+                info.nb_after > pool_cap_u)
+            {
+                continue;
+            }
+            var found: ?usize = null;
+            for (0..n_score_groups) |gi| {
+                if (score_groups[gi].block_id == pb.block_id) {
+                    found = gi;
+                    break;
+                }
+            }
+            const gi = found orelse blk_sg: {
+                const idx = n_score_groups;
+                n_score_groups += 1;
+                score_groups[idx] = .{
+                    .block_id = pb.block_id,
+                    .idx_pool = idx_pool,
+                    .raw_tail = raw_tail,
+                    .count = 0,
+                    .max_nb = 0,
+                    .eligible = true,
+                };
+                break :blk_sg idx;
+            };
+            const k = score_groups[gi].count;
+            score_groups[gi].reqs[k] = .{
+                .place = pb.place,
+                .row0 = @intCast(bi),
+                .rows = 1,
+                .pos = info.nb_after * 4,
+            };
+            score_groups[gi].extras[k] = 0;
+            score_groups[gi].members[k] = bi;
+            score_groups[gi].count = k + 1;
+            score_groups[gi].max_nb = @max(score_groups[gi].max_nb, info.nb_after);
+        }
+    }
+    var any_score_group = false;
+    for (0..n_score_groups) |gi| {
+        if (score_groups[gi].count >= 2 and score_groups[gi].eligible) {
+            any_score_group = true;
+            for (score_groups[gi].members[0..score_groups[gi].count]) |bi| {
+                slot_in_score_group[bi] = true;
+            }
+        } else {
+            score_groups[gi].eligible = false;
+        }
+    }
+    var any_solo_sparse = false;
+    for (slots, 0..) |_, bi| {
+        if (infos[bi].use_sparse and !slot_in_score_group[bi]) {
+            any_solo_sparse = true;
+            break;
+        }
+    }
+
+    const stridedView3d = struct {
+        fn make(src: qs.Tensor, dims: [3]i32, strides: [3]i64) qs.Tensor {
+            var v = src;
+            v.ndim = 3;
+            v.shape = .{ dims[0], dims[1], dims[2], 0, 0, 0, 0, 0 };
+            v.strides = .{ strides[0], strides[1], strides[2], 0, 0, 0, 0, 0 };
+            return v;
+        }
+    }.make;
+
+    // 2. Wave A: Q/K norm + RoPE + KV prep (1 launch at S=B when `#368` active, else per-slot 1-row).
     const q_rot_row_bytes: usize = @as(usize, hq) * @as(usize, hd) * @sizeOf(u16);
     const qsa_q_row_bytes: usize = @as(usize, qsa_nh) * @as(usize, qsa_hd) * @sizeOf(u16);
     const k_raw_row_bytes: usize = @as(usize, qsa_hd) * @sizeOf(u16);
@@ -13475,115 +13751,186 @@ fn encodeBlockFullAttnBatched(
     const qsa_qk_row_bytes: usize = @as(usize, @intCast(qsa_qk_dim)) * @sizeOf(u16);
     const gate_row_bytes: usize = @as(usize, @intCast(q_tot)) * @sizeOf(u16);
 
-    for (slots, 0..) |sl, bi| {
-        const info = infos[bi];
-        const kv_k_dst = sl.kv_k_caches[full_idx];
-        const kv_v_dst = sl.kv_v_caches[full_idx];
-        const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(bi * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
-        const qsa_q_bi = try viewAs(try batched_qsa_q.advanceBytes(bi * qsa_q_row_bytes), &.{ 1, @intCast(qsa_nh), 1, @intCast(qsa_hd) }, .bfloat16);
-        const k_raw_dst_bi: qs.Tensor = if (info.direct_tail_write)
-            try viewAs(try sl.qsa_k_raw_tails[full_idx].advanceBytes(@as(usize, info.tail_len) * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16)
-        else
-            try viewAs(try sc.qsa_k_raw.advanceBytes(bi * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+    if (use_commit_requests) {
+        _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
+            .j_all = sc.attn_qkvi.?,
+            .qw = f.q_norm,
+            .kw = f.k_norm,
+            .iqw = f.idx_q_norm,
+            .angles = sc.attn_rope_angles.?,
+            .oq = sc.batched_attn_oq_bhsd.?,
+            .kv_k_cache = sc.batched_qsa_k_new.?,
+            .kv_v_cache = sc.batched_qsa_v_new.?,
+            .ok_raw = sc.qsa_k_raw,
+            .oq_idx = sc.qsa_q_rot,
+            .kv_write_off = 0,
+            .eps = cfg.rms_norm_eps,
+        });
+    } else {
+        for (slots, 0..) |sl, bi| {
+            const info = infos[bi];
+            const kv_k_dst = sl.kv_k_caches[full_idx];
+            const kv_v_dst = sl.kv_v_caches[full_idx];
+            const q_rot_bi = try viewAs(try batched_q_rot.advanceBytes(bi * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
+            const qsa_q_bi = try viewAs(try batched_qsa_q.advanceBytes(bi * qsa_q_row_bytes), &.{ 1, @intCast(qsa_nh), 1, @intCast(qsa_hd) }, .bfloat16);
+            const k_raw_dst_bi: qs.Tensor = if (info.direct_tail_write)
+                try viewAs(try sl.qsa_k_raw_tails[full_idx].advanceBytes(@as(usize, info.tail_len) * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16)
+            else
+                try viewAs(try sc.qsa_k_raw.advanceBytes(bi * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
 
-        if (is_hint_attn) {
-            const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(bi * qkvi_row_bytes), &.{ 1, 9856 }, .bfloat16);
-            const ang_bi = try viewAs(try sc.attn_rope_angles.?.advanceBytes(bi * ang_row_bytes), &.{ 1, 64 }, .float32);
-            _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
-                .j_all = qkvi_bi,
-                .qw = f.q_norm,
-                .kw = f.k_norm,
-                .iqw = f.idx_q_norm,
-                .angles = ang_bi,
-                .oq = q_rot_bi,
-                .kv_k_cache = kv_k_dst,
-                .kv_v_cache = kv_v_dst,
-                .ok_raw = k_raw_dst_bi,
-                .oq_idx = qsa_q_bi,
-                .kv_write_off = info.kv_pos,
-                .eps = cfg.rms_norm_eps,
-            });
-        } else {
-            const q_full_bi = try viewAs(try sc.attn_q_full.?.advanceBytes(bi * q_full_row_bytes), &.{ 1, q_tot * 2 }, .bfloat16);
-            const k_raw_bi = try viewAs(try sc.attn_k_raw.?.advanceBytes(bi * kv_row_bytes), &.{ 1, kv_tot }, .bfloat16);
-            const v_raw_bi = try viewAs(try sc.attn_v_raw.?.advanceBytes(bi * kv_row_bytes), &.{ 1, kv_tot }, .bfloat16);
-            const gate_sig_bi = try viewAs(try sc.attn_q_gate.?.advanceBytes(bi * gate_row_bytes), &.{ 1, q_tot }, .bfloat16);
-            const idx_qk_bi = try viewAs(try sc.qsa_qk_raw.advanceBytes(bi * qsa_qk_row_bytes), &.{ 1, qsa_qk_dim }, .bfloat16);
-            _ = try turbonax_qsa.encodeOq4ePrepQk(dev, pcache.raw, enc, .{
-                .q_proj = q_full_bi,
-                .k_proj = k_raw_bi,
-                .v_proj = v_raw_bi,
-                .q_scale = f.q_norm_f32.?,
-                .k_scale = f.k_norm_f32.?,
-                .inv_freq = weights.attn_rope_inv_freq_f32.?,
-                .queries = q_rot_bi,
-                .kv_k_cache = kv_k_dst,
-                .kv_v_cache = kv_v_dst,
-                .gate_sig = gate_sig_bi,
-                .kv_pos = info.kv_pos,
-                .eps = cfg.rms_norm_eps,
-            });
-            if (info.use_sparse) {
-                _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
-                    .qk = try viewAs(idx_qk_bi, &.{ 1, 1, qsa_qk_dim }, .bfloat16),
-                    .q_norm = f.idx_q_norm,
-                    .pos = sc.qsa_pos_i32.?,
-                    .out = qsa_q_bi,
-                    .rope_dims = 64,
-                    .rope_theta = cfg.rope_theta,
+            if (is_hint_attn) {
+                const qkvi_bi = try viewAs(try sc.attn_qkvi.?.advanceBytes(bi * qkvi_row_bytes), &.{ 1, 9856 }, .bfloat16);
+                const ang_bi = try viewAs(try sc.attn_rope_angles.?.advanceBytes(bi * ang_row_bytes), &.{ 1, 64 }, .float32);
+                _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
+                    .j_all = qkvi_bi,
+                    .qw = f.q_norm,
+                    .kw = f.k_norm,
+                    .iqw = f.idx_q_norm,
+                    .angles = ang_bi,
+                    .oq = q_rot_bi,
+                    .kv_k_cache = kv_k_dst,
+                    .kv_v_cache = kv_v_dst,
+                    .ok_raw = k_raw_dst_bi,
+                    .oq_idx = qsa_q_bi,
+                    .kv_write_off = info.kv_pos,
                     .eps = cfg.rms_norm_eps,
-                    .use_offset = true,
-                    .offset = @intCast(info.kv_pos),
                 });
+            } else {
+                const q_full_bi = try viewAs(try sc.attn_q_full.?.advanceBytes(bi * q_full_row_bytes), &.{ 1, q_tot * 2 }, .bfloat16);
+                const k_raw_bi = try viewAs(try sc.attn_k_raw.?.advanceBytes(bi * kv_row_bytes), &.{ 1, kv_tot }, .bfloat16);
+                const v_raw_bi = try viewAs(try sc.attn_v_raw.?.advanceBytes(bi * kv_row_bytes), &.{ 1, kv_tot }, .bfloat16);
+                const gate_sig_bi = try viewAs(try sc.attn_q_gate.?.advanceBytes(bi * gate_row_bytes), &.{ 1, q_tot }, .bfloat16);
+                const idx_qk_bi = try viewAs(try sc.qsa_qk_raw.advanceBytes(bi * qsa_qk_row_bytes), &.{ 1, qsa_qk_dim }, .bfloat16);
+                _ = try turbonax_qsa.encodeOq4ePrepQk(dev, pcache.raw, enc, .{
+                    .q_proj = q_full_bi,
+                    .k_proj = k_raw_bi,
+                    .v_proj = v_raw_bi,
+                    .q_scale = f.q_norm_f32.?,
+                    .k_scale = f.k_norm_f32.?,
+                    .inv_freq = weights.attn_rope_inv_freq_f32.?,
+                    .queries = q_rot_bi,
+                    .kv_k_cache = kv_k_dst,
+                    .kv_v_cache = kv_v_dst,
+                    .gate_sig = gate_sig_bi,
+                    .kv_pos = info.kv_pos,
+                    .eps = cfg.rms_norm_eps,
+                });
+                if (info.use_sparse) {
+                    _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
+                        .qk = try viewAs(idx_qk_bi, &.{ 1, 1, qsa_qk_dim }, .bfloat16),
+                        .q_norm = f.idx_q_norm,
+                        .pos = sc.qsa_pos_i32.?,
+                        .out = qsa_q_bi,
+                        .rope_dims = 64,
+                        .rope_theta = cfg.rope_theta,
+                        .eps = cfg.rms_norm_eps,
+                        .use_offset = true,
+                        .offset = @intCast(info.kv_pos),
+                    });
+                }
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, idx_qk_bi, k_raw_dst_bi, 1, qsa_nh + 1, qsa_nh, 1, qsa_hd);
             }
-            try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, idx_qk_bi, k_raw_dst_bi, 1, qsa_nh + 1, qsa_nh, 1, qsa_hd);
         }
     }
     telemetry.record(.kv_append);
     enc.memoryBarrierBuffers();
 
-    // 3. Wave B: Per-slot concurrent QSA PoolK maintenance (only slots completing a block or copying tail).
-    for (slots, 0..) |sl, bi| {
-        const info = infos[bi];
-        const k_raw_bi = try viewAs(try sc.qsa_k_raw.advanceBytes(bi * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
-        switch (info.pool_k_dispatch) {
-            .unified_with_tail => {
-                _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
-                    .raw_tail = sl.qsa_k_raw_tails[full_idx],
-                    .k_raw = k_raw_bi,
-                    .norm_w = f.idx_k_norm,
-                    .k_pool = sl.qsa_k_pools[full_idx],
-                    .t_len = info.tail_len,
-                    .k_commit = 1,
-                    .ratio = qsa_blk_sz,
-                    .nb_cached = info.nb_cached,
-                    .rope_dims = qsa_rope_dim,
-                    .pos_base = 0,
-                    .eps = cfg.rms_norm_eps,
-                    .rope_theta = cfg.rope_theta,
-                });
-            },
-            .tail_copy_only => {
-                if (!info.direct_tail_write and info.rem > 0 and full_idx < sl.qsa_k_raw_tails.len) {
-                    const tail_dst = try viewAs(try sl.qsa_k_raw_tails[full_idx].advanceBytes(@as(usize, info.tail_len) * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, k_raw_bi, tail_dst);
-                }
-            },
-            .legacy_pool_full_fallback => {
-                // Capacity-clamped tail: save remaining raw tail if any.
-                if (info.rem > 0 and full_idx < sl.qsa_k_raw_tails.len) {
-                    const tail_dst = try viewAs(sl.qsa_k_raw_tails[full_idx], &.{ 1, @intCast(qsa_hd) }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache.raw, enc, k_raw_bi, tail_dst);
-                }
-            },
+    // 3. Wave B: Pooled `#368` KV+PoolK commit (concurrent with `[1,H,B,D]` -> `[B,H,1,D]` transpose) or per-slot PoolK.
+    if (use_commit_requests) {
+        const oq_src = stridedView3d(
+            sc.batched_attn_oq_bhsd.?,
+            .{ m, @intCast(hq), @intCast(hd) },
+            .{ @as(i64, @intCast(hd)), @as(i64, m) * @as(i64, @intCast(hd)), 1 },
+        );
+        const oq_dst = try viewAs(batched_q_rot, &.{ m, @intCast(hq), @intCast(hd) }, .bfloat16);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, oq_src, oq_dst);
+        if (any_solo_sparse) {
+            const qsa_q_src = stridedView3d(
+                sc.qsa_q_rot,
+                .{ m, @intCast(qsa_nh), @intCast(qsa_hd) },
+                .{ @as(i64, @intCast(qsa_hd)), @as(i64, m) * @as(i64, @intCast(qsa_hd)), 1 },
+            );
+            const qsa_q_dst = try viewAs(batched_qsa_q, &.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
+            try qs_ops.ops.copyStrided(dev, pcache.raw, enc, qsa_q_src, qsa_q_dst);
         }
+        var table_row_off: usize = full_idx * slots.len;
+        for (commit_groups[0..n_commit_groups]) |*cg| {
+            const tbl_g = try viewAs(
+                try sc.batched_qsa_commit_table.?.advanceBytes(table_row_off * req_row_bytes),
+                &.{ @intCast(cg.count), @intCast(req_words) },
+                .uint32,
+            );
+            table_row_off += cg.count;
+            try fc_dispatch.encodeQsaCommitRequests(dev, pcache, enc, .{
+                .requests = cg.reqs[0..cg.count],
+                .table = tbl_g,
+                .acc_lens = sc.batched_qsa_acc_lens.?,
+                .path = sc.batched_qsa_path.?,
+                .k_new = sc.batched_qsa_k_new.?,
+                .v_new = sc.batched_qsa_v_new.?,
+                .k_raw = sc.qsa_k_raw,
+                .norm_w = f.idx_k_norm,
+                .k_pool = cg.k_pool,
+                .v_pool = cg.v_pool,
+                .idx_pool = cg.idx_pool,
+                .raw_tail = cg.raw_tail,
+                .eps = cfg.rms_norm_eps,
+                .rope_theta = cfg.rope_theta,
+            });
+            meta.qsa_commit_requests_launches += 1;
+        }
+        enc.memoryBarrierBuffers();
+    } else {
+        for (slots, 0..) |sl, bi| {
+            const info = infos[bi];
+            const k_raw_bi = try viewAs(try sc.qsa_k_raw.advanceBytes(bi * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+            switch (info.pool_k_dispatch) {
+                .unified_with_tail => {
+                    _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
+                        .raw_tail = sl.qsa_k_raw_tails[full_idx],
+                        .k_raw = k_raw_bi,
+                        .norm_w = f.idx_k_norm,
+                        .k_pool = sl.qsa_k_pools[full_idx],
+                        .t_len = info.tail_len,
+                        .k_commit = 1,
+                        .ratio = qsa_blk_sz,
+                        .nb_cached = info.nb_cached,
+                        .rope_dims = qsa_rope_dim,
+                        .pos_base = 0,
+                        .eps = cfg.rms_norm_eps,
+                        .rope_theta = cfg.rope_theta,
+                    });
+                },
+                .tail_copy_only => {
+                    if (!info.direct_tail_write and info.rem > 0 and full_idx < sl.qsa_k_raw_tails.len) {
+                        const tail_dst = try viewAs(try sl.qsa_k_raw_tails[full_idx].advanceBytes(@as(usize, info.tail_len) * k_raw_row_bytes), &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+                        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, k_raw_bi, tail_dst);
+                    }
+                },
+                .legacy_pool_full_fallback => {
+                    // Capacity-clamped tail: save remaining raw tail if any.
+                    if (info.rem > 0 and full_idx < sl.qsa_k_raw_tails.len) {
+                        const tail_dst = try viewAs(sl.qsa_k_raw_tails[full_idx], &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+                        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, k_raw_bi, tail_dst);
+                    }
+                },
+            }
+        }
+        if (any_score_group) {
+            const qsa_q_src = stridedView3d(
+                batched_qsa_q,
+                .{ @intCast(qsa_nh), m, @intCast(qsa_hd) },
+                .{ @as(i64, @intCast(qsa_hd)), @as(i64, @intCast(qsa_nh)) * @as(i64, @intCast(qsa_hd)), 1 },
+            );
+            const qsa_q_dst = try viewAs(sc.qsa_q_rot, &.{ @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16);
+            try qs_ops.ops.copyStrided(dev, pcache.raw, enc, qsa_q_src, qsa_q_dst);
+        }
+        if (any_sparse_pool_new or any_score_group) enc.memoryBarrierBuffers();
     }
-    if (any_sparse_pool_new) enc.memoryBarrierBuffers();
 
-    // 4. Wave C: Per-slot concurrent SDPA / Sparse QSA (mixed dense + sparse slots supported simultaneously!).
+    // 4. Wave C: Per-slot SDPA + pooled `#372` Score/Select (mixed dense + sparse slots supported simultaneously!).
     const out_act_buf: qs.Tensor = if (is_hint_attn) sc.lin_sc_attn.rot_bf16.? else sc.attn_gated.?;
     const out_act_row_bytes: usize = @as(usize, @intCast(q_tot)) * @sizeOf(u16);
-    const score_stride_bytes: usize = @as(usize, @intCast(qsa_nb + 8)) * @sizeOf(f32);
     const ids_stride_bytes: usize = @as(usize, @intCast(sc.qsa_ids.shape[1])) * @sizeOf(i32);
     const split_local_stride_bytes: usize = @as(usize, turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) * @sizeOf(i32);
     const pacc_slot_bytes: usize = @as(usize, 16) * @as(usize, turbonax_qsa.graphs.DECODE_NS_65) * 256 * @sizeOf(f32);
@@ -13593,7 +13940,65 @@ fn encodeBlockFullAttnBatched(
     const sdpa_third_blks: usize = if (sc.oq4e_sdpa_p2_partials) |p2| @intCast(p2.shape[2]) else 64;
     const sdpa_third_row_bytes: usize = 16 * sdpa_third_blks * 256 * @sizeOf(u16);
 
-    // Sub-wave C1: Dense slots run SDPA; sparse slots run ScoreDecode concurrently.
+    // Assign disjoint, 16-byte-aligned score buffer slices inside `verify_scores_f32` (`[1, B, qsa_nb + 8]`).
+    var score_byte_cursor: usize = 0;
+    var score_specs: [MAX_BATCHED_DECODE_SLOTS]turbonax_qsa.many_requests.ScoreSelectRequestsSpec = undefined;
+    var score_table_row_off: usize = full_idx * slots.len;
+    if (any_score_group) {
+        const qsa_q_4d = try viewAs(sc.qsa_q_rot, &.{ 1, 4, m, 128 }, .bfloat16);
+        const k_raw_2d_qsa = try viewAs(sc.qsa_k_raw, &.{ m, 128 }, .bfloat16);
+        const ids_2d = try viewAs(sc.qsa_ids, &.{ m, @intCast(turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk) }, .int32);
+        for (0..n_score_groups) |gi| {
+            const sg = &score_groups[gi];
+            if (!sg.eligible) continue;
+            const nb_max_g: u32 = (sg.max_nb + 3) & ~@as(u32, 3);
+            const scores_g = try viewAs(
+                try sc.verify_scores_f32.?.advanceBytes(score_byte_cursor),
+                &.{ @intCast(sg.count), 1, @intCast(nb_max_g) },
+                .float32,
+            );
+            score_byte_cursor += sg.count * @as(usize, nb_max_g) * @sizeOf(f32);
+            const tbl_g = try viewAs(
+                try sc.batched_qsa_score_table.?.advanceBytes(score_table_row_off * req_row_bytes),
+                &.{ @intCast(sg.count), @intCast(req_words) },
+                .uint32,
+            );
+            const ext_g = try viewAs(
+                try sc.batched_qsa_extra_table.?.advanceBytes(score_table_row_off * @sizeOf(u32)),
+                &.{@intCast(sg.count)},
+                .uint32,
+            );
+            score_table_row_off += sg.count;
+            score_specs[gi] = .{
+                .requests = sg.reqs[0..sg.count],
+                .extra_blocks = sg.extras[0..sg.count],
+                .table = tbl_g,
+                .extra_table = ext_g,
+                .q = qsa_q_4d,
+                .k_raw = k_raw_2d_qsa,
+                .norm_w = f.idx_k_norm,
+                .idx_pool = sg.idx_pool,
+                .raw_tail = sg.raw_tail,
+                .vflags = sc.batched_qsa_vflags.?,
+                .gids = sc.batched_qsa_gids.?,
+                .scores = scores_g,
+                .ids = ids_2d,
+                .rope_dims = 64,
+                .eps = cfg.rms_norm_eps,
+                .rope_theta = cfg.rope_theta,
+            };
+        }
+    }
+    var solo_score_off: [MAX_BATCHED_DECODE_SLOTS]usize = @splat(0);
+    for (slots, 0..) |_, bi| {
+        if (infos[bi].use_sparse and !slot_in_score_group[bi]) {
+            solo_score_off[bi] = score_byte_cursor;
+            const nb_aligned: usize = (infos[bi].nb_after + 3) & ~@as(u32, 3);
+            score_byte_cursor += nb_aligned * @sizeOf(f32);
+        }
+    }
+
+    // Sub-wave C1: Dense slots run SDPA; sparse slots run `#372` ScoreRequests or solo ScoreDecode concurrently.
     for (slots, 0..) |sl, bi| {
         const info = infos[bi];
         const kv_k_dst = sl.kv_k_caches[full_idx];
@@ -13640,9 +14045,9 @@ fn encodeBlockFullAttnBatched(
                 const sdpa_bi = try viewAs(try batched_sdpa.advanceBytes(bi * q_rot_row_bytes), &.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
                 try qs_ops.ops.sdpa(dev, pcache.raw, enc, q_rot_bi, sliceKvActive(kv_k_dst, @intCast(info.total_kv)), sliceKvActive(kv_v_dst, @intCast(info.total_kv)), sdpa_bi, sdpa_scale, true, info.kv_pos, .mlx);
             }
-        } else {
+        } else if (!slot_in_score_group[bi]) {
             const qsa_q_bi = try viewAs(try batched_qsa_q.advanceBytes(bi * qsa_q_row_bytes), &.{ 1, @intCast(qsa_nh), 1, @intCast(qsa_hd) }, .bfloat16);
-            const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(bi * score_stride_bytes), &.{ 1, 1, @intCast(info.nb_after) }, .float32);
+            const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(solo_score_off[bi]), &.{ 1, 1, @intCast(info.nb_after) }, .float32);
             const pool_bi = try viewAs(sl.qsa_k_pools[full_idx], &.{ 1, @intCast(info.nb_after), 128 }, .bfloat16);
             _ = try turbonax_qsa.encodeScoreDecode(dev, pcache.raw, enc, .{
                 .q = qsa_q_bi,
@@ -13651,10 +14056,16 @@ fn encodeBlockFullAttnBatched(
             });
         }
     }
+    if (any_score_group) {
+        for (0..n_score_groups) |gi| {
+            if (!score_groups[gi].eligible) continue;
+            try fc_dispatch.encodeQsaScoreRequests(dev, pcache, enc, score_specs[gi]);
+        }
+    }
 
     if (any_dense_legacy or any_sparse) {
         enc.memoryBarrierBuffers();
-        // Finish dense legacy gate epilogue concurrently with sparse SelectAuto.
+        // Finish dense legacy gate epilogue concurrently with `#372` SelectRequests and solo SelectAuto.
         for (slots, 0..) |sl, bi| {
             const info = infos[bi];
             const out_bi = try viewAs(try out_act_buf.advanceBytes(bi * out_act_row_bytes), &.{ 1, q_tot }, .bfloat16);
@@ -13679,8 +14090,8 @@ fn encodeBlockFullAttnBatched(
                         .gate_mode = .pre_sigmoid_bf16,
                     });
                 }
-            } else if (info.use_sparse) {
-                const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(bi * score_stride_bytes), &.{ 1, 1, @intCast(info.nb_after) }, .float32);
+            } else if (info.use_sparse and !slot_in_score_group[bi]) {
+                const scores_bi = try viewAs(try sc.verify_scores_f32.?.advanceBytes(solo_score_off[bi]), &.{ 1, 1, @intCast(info.nb_after) }, .float32);
                 const ids_bi = try viewAs(try sc.qsa_ids.advanceBytes(bi * ids_stride_bytes), &.{ 1, 1, @intCast(info.block_topk) }, .int32);
                 const split_local_bi: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, 1, info.nb_after, info.block_topk))
                     try viewAs(try sc.qsa_select_split_local.?.advanceBytes(bi * split_local_stride_bytes), &.{ 1, 1, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32)
@@ -13694,6 +14105,13 @@ fn encodeBlockFullAttnBatched(
                     .ratio = 4,
                     .policy = .f32_t512_k512_d11,
                 });
+            }
+        }
+        if (any_score_group) {
+            for (0..n_score_groups) |gi| {
+                if (!score_groups[gi].eligible) continue;
+                try fc_dispatch.encodeQsaSelectRequests(dev, pcache, enc, score_specs[gi]);
+                meta.qsa_score_select_requests_launches += 1;
             }
         }
     }

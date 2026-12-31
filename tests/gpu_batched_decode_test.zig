@@ -433,6 +433,12 @@ fn verifyExecutorBatchedParity(
         }
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeStep(slot_ids[0..b], toks16[0..b], nh, &tel, out_logits[0 .. b * vocab]);
+        if (b >= 4) {
+            if (exec.active_route == .hint8) {
+                try std.testing.expect(exec.last_qsa_commit_requests_launches > 0);
+            }
+            try std.testing.expect(exec.last_qsa_score_select_requests_launches > 0);
+        }
 
         var b_state: usize = 0;
         var b_logit: usize = 0;
