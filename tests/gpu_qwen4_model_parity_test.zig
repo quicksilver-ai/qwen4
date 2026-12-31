@@ -9898,10 +9898,10 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             var c_s: u32 = 0;
             const hint: qwen4.vtable.CacheHint = .{};
             const pspan = qwen4.vtable.Span(u32).of(prompt_buf[0..tc.past]);
-            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(100 + ci * 2), pspan, &hint, &sl_plain, &c_p).isOk());
-            defer vt.free_slot.?(handle, sl_plain, 0, 0);
-            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(101 + ci * 2), pspan, &hint, &sl_spec, &c_s).isOk());
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(100 + ci * 2), pspan, &hint, &sl_spec, &c_s).isOk());
             defer vt.free_slot.?(handle, sl_spec, 0, 0);
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(101 + ci * 2), pspan, &hint, &sl_plain, &c_p).isOk());
+            defer vt.free_slot.?(handle, sl_plain, 0, 0);
 
             // Prefill both slots identically.
             for ([_]u64{ sl_plain, sl_spec }) |sl| {
@@ -15122,19 +15122,34 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             .hint8,
             1024,
             512,
-            2,
+            1,
             16 * 1024 * 1024 * 1024,
             null,
             null,
         );
         defer exec.deinit();
+        var exec_ref = try qwen4.metal_executor.MetalExecutor.init(
+            alloc,
+            dir,
+            cfg,
+            .hint8,
+            1024,
+            512,
+            1,
+            16 * 1024 * 1024 * 1024,
+            null,
+            null,
+        );
+        defer exec_ref.deinit();
+        const rt_before_139_ref = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec_ref.ctx.dev.runtimeCompileCount() else 0;
 
         const S: i32 = 512;
         const kh: i32 = @intCast(cfg.hc_count * cfg.hidden_size);
         const lr: i32 = @intCast(cfg.hc_lowrank);
         const mtp_w = &exec.weights.mtp.?;
+        const mtp_w_ref = &exec_ref.weights.mtp.?;
         const s0 = &exec.slot_states[0].mtp.?;
-        const s1 = &exec.slot_states[1].mtp.?;
+        const s1 = &exec_ref.slot_states[0].mtp.?;
         s0.reset();
         s1.reset();
         @memset(s0.k_cache.hostSlice(u8).?, 0);
@@ -15155,6 +15170,18 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         const two_s = try obs_arena.allocTensor(&.{1}, .bfloat16);
         two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
         const sc_base = obs_arena.offset;
+
+        var obs_arena_ref = try exec_ref.ctx.createArena(160 * 1024 * 1024);
+        defer obs_arena_ref.deinit();
+        const h_all_ref = try obs_arena_ref.allocTensor(&.{ S, kh }, .bfloat16);
+        @memcpy(h_all_ref.hostSlice(u16).?, h_all.hostSlice(u16).?);
+        const tok_all_ref = try obs_arena_ref.allocTensor(&.{S}, .int32);
+        @memcpy(tok_all_ref.hostSlice(i32).?, tok_all.hostSlice(i32).?);
+        const ones_all_ref = try obs_arena_ref.allocTensor(&.{ S, lr }, .bfloat16);
+        @memcpy(ones_all_ref.hostSlice(u16).?, ones_all.hostSlice(u16).?);
+        const two_s_ref = try obs_arena_ref.allocTensor(&.{1}, .bfloat16);
+        two_s_ref.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+        const sc_base_ref = obs_arena_ref.offset;
 
         const viewT = struct {
             fn make(t: qs.Tensor, byte_off: usize, shape: []const i32, dt: qs.DType) !qs.Tensor {
@@ -15189,22 +15216,27 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 two_s,
                 null,
             );
-            enc.memoryBarrierBuffers();
-            sc.rewind(sc_base);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            var cb_ref = try exec_ref.ctx.beginCommandBuffer(true);
+            var enc_ref = try cb_ref.beginComputeConcurrent();
+            var sc_ref = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&obs_arena_ref, sc_base_ref);
             // Candidate: two 256-row passes
             const half: usize = 256;
-            const h_lo = try viewT(h_all, 0, &.{ 256, kh }, .bfloat16);
-            const h_hi = try viewT(h_all, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
-            const t_lo = try viewT(tok_all, 0, &.{256}, .int32);
-            const t_hi = try viewT(tok_all, half * 4, &.{256}, .int32);
-            const ones_256 = try viewT(ones_all, 0, &.{ 256, lr }, .bfloat16);
+            const h_lo = try viewT(h_all_ref, 0, &.{ 256, kh }, .bfloat16);
+            const h_hi = try viewT(h_all_ref, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
+            const t_lo = try viewT(tok_all_ref, 0, &.{256}, .int32);
+            const t_hi = try viewT(tok_all_ref, half * 4, &.{256}, .int32);
+            const ones_256 = try viewT(ones_all_ref, 0, &.{ 256, lr }, .bfloat16);
             try qwen4.drafter_mtp.encodeMtpObservePairs(
-                exec.ctx.dev,
-                exec.fcCache(),
-                &enc,
-                &sc,
-                &exec.weights,
-                mtp_w,
+                exec_ref.ctx.dev,
+                exec_ref.fcCache(),
+                &enc_ref,
+                &sc_ref,
+                &exec_ref.weights,
+                mtp_w_ref,
                 cfg,
                 s1,
                 &cur1,
@@ -15212,18 +15244,18 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 t_lo,
                 1,
                 ones_256,
-                two_s,
+                two_s_ref,
                 null,
             );
-            enc.memoryBarrierBuffers();
-            sc.rewind(sc_base);
+            enc_ref.memoryBarrierBuffers();
+            sc_ref.rewind(sc_base_ref);
             try qwen4.drafter_mtp.encodeMtpObservePairs(
-                exec.ctx.dev,
-                exec.fcCache(),
-                &enc,
-                &sc,
-                &exec.weights,
-                mtp_w,
+                exec_ref.ctx.dev,
+                exec_ref.fcCache(),
+                &enc_ref,
+                &sc_ref,
+                &exec_ref.weights,
+                mtp_w_ref,
                 cfg,
                 s1,
                 &cur1,
@@ -15231,11 +15263,11 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 t_hi,
                 257,
                 ones_256,
-                two_s,
+                two_s_ref,
                 null,
             );
-            enc.end();
-            _ = try cb.commitAndWait();
+            enc_ref.end();
+            _ = try cb_ref.commitAndWait();
         }
         try std.testing.expectEqual(cur0, cur1);
         try std.testing.expectEqualSlices(u8, s0.k_cache.hostSlice(u8).?, s1.k_cache.hostSlice(u8).?);
@@ -15244,6 +15276,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         try std.testing.expectEqual(late_before_139, qwen4.fc_dispatch.lateFcSpecializations());
         if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
             try std.testing.expectEqual(rt_before_139, exec.ctx.dev.runtimeCompileCount());
+            try std.testing.expectEqual(rt_before_139_ref, exec_ref.ctx.dev.runtimeCompileCount());
         }
         std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool, late_fc=0, rt_jit=0)\n", .{});
     }

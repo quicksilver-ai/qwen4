@@ -264,6 +264,33 @@ pub const Hint8Quant = struct {
     section: []const u8 = "hint4l_quant",
 };
 
+/// The names of `config.json` keys in the metadata of a GGUF.
+const GGUF_KEYS = [_][2][]const u8{
+    .{ "hidden_size", "qwen4exp.embedding_length" },
+    .{ "num_attention_heads", "qwen4exp.attention.head_count" },
+    .{ "num_key_value_heads", "qwen4exp.attention.head_count_kv" },
+    .{ "head_dim", "qwen4exp.attention.key_length" },
+    .{ "partial_rotary_factor x head_dim", "qwen4exp.rope.dimension_count" },
+    .{ "indexer_n_heads", "qwen4exp.attention.indexer.head_count" },
+    .{ "indexer_head_dim", "qwen4exp.attention.indexer.key_length" },
+    .{ "indexer_compress_ratio", "qwen4exp.attention.compress_ratios" },
+    .{ "indexer_budget", "qwen4exp.attention.indexer.top_k" },
+    .{ "rms_norm_eps", "qwen4exp.attention.layer_norm_rms_epsilon" },
+    .{ "hc_count", "qwen4exp.hyper_connection.count" },
+    .{ "hc_lowrank", "qwen4exp.hyper_connection.low_rank" },
+    .{ "ple_conv_kernel_size", "qwen4exp.ple.conv_kernel" },
+    .{ "ngram_size", "qwen4exp.ple.ngram_size" },
+    .{ "heads_per_ngram", "qwen4exp.ple.heads_per_ngram" },
+    .{ "num_experts", "qwen4exp.expert_count" },
+    .{ "num_experts_per_tok", "qwen4exp.expert_used_count" },
+    .{ "moe_intermediate_size", "qwen4exp.expert_feed_forward_length" },
+    .{ "shared_expert_intermediate_size", "qwen4exp.expert_shared_feed_forward_length" },
+    .{ "mtp_num_hidden_layers", "qwen4exp.nextn_predict_layers" },
+    .{ "num_hidden_layers", "qwen4exp.block_count" },
+    .{ "full_attention_interval", "qwen4exp.full_attention_interval" },
+    .{ "rope_theta", "qwen4exp.rope.freq_base" },
+};
+
 /// Published models have at most 8192.
 const MAX_ROW_WIDTH: u64 = 1 << 24;
 /// Published models have 10 million.
@@ -335,6 +362,15 @@ pub const Config = struct {
     hint8: Hint8Quant = .{},
     affine: AffineQuant = .{},
 
+    /// The values come from the metadata of a GGUF, not from `config.json`.
+    from_gguf: bool = false,
+
+    /// The name of the `config.json` key `key` in the file that this config comes from, for a refusal.
+    pub fn keyName(self: *const Config, key: []const u8) []const u8 {
+        if (self.from_gguf) for (GGUF_KEYS) |k| if (std.mem.eql(u8, k[0], key)) return k[1];
+        return key;
+    }
+
     pub fn isFullAttnLayer(self: Config, layer: u32) bool {
         if (self.has_explicit_layer_types and layer < self.layer_is_global.len) {
             return self.layer_is_global[layer];
@@ -388,14 +424,15 @@ pub const Config = struct {
     /// the values come from, and `sink` takes the reason.
     pub fn validate(self: *const Config, file: []const u8, sink: anytype) error{ConfigRefused}!void {
         const Check = struct {
+            cfg: *const Config,
             file: []const u8,
             sink: @TypeOf(sink),
 
             fn refuse(c: @This(), key: []const u8, value: config_refusal.Value, comptime allowed: []const u8, args: anytype) error{ConfigRefused} {
-                return config_refusal.refuse(c.sink, .{ .file = c.file, .key = key }, value, allowed, args);
+                return config_refusal.refuse(c.sink, .{ .file = c.file, .key = c.cfg.keyName(key) }, value, allowed, args);
             }
         };
-        const check: Check = .{ .file = file, .sink = sink };
+        const check: Check = .{ .cfg = self, .file = file, .sink = sink };
         // The executors have tables of this fixed length: one kind for the full-attention layers, counted
         // here, and one for the GDN layers, which `routes/types.zig` counts (`MAX_GDN_LAYERS`).
         const table_len = self.layer_is_global.len;
@@ -408,9 +445,9 @@ pub const Config = struct {
         }
         if (full_layers > table_len) return check.refuse("full_attention_interval", .{ .int = self.full_attention_interval }, "large enough for at most {d} full-attention layers ({d} of {d} layers are)", .{ table_len, full_layers, self.num_hidden_layers });
         const rotary = self.partial_rotary_factor;
-        if (!(rotary >= 0.0 and rotary <= 1.0)) return check.refuse("partial_rotary_factor", .{ .float = rotary }, "from 0 to 1", .{});
+        if (!(rotary >= 0.0 and rotary <= 1.0)) return check.refuse("partial_rotary_factor", .{ .float32 = rotary }, "from 0 to 1", .{});
         for ([_][]const u8{ "rms_norm_eps", "rope_theta" }, [_]f32{ self.rms_norm_eps, self.rope_theta }) |key, v| {
-            if (!std.math.isFinite(v) or v <= 0.0) return check.refuse(key, .{ .float = v }, "above 0", .{});
+            if (!std.math.isFinite(v) or v <= 0.0) return check.refuse(key, .{ .float32 = v }, "above 0", .{});
         }
         // Row widths of tensors, which have `i32` dimensions. The limit leaves room for small factors in
         // later code, for example for the gate that is stored with the queries.
@@ -420,7 +457,7 @@ pub const Config = struct {
             .{ "indexer_n_heads", @max(self.qsa.n_heads, 1), "indexer_head_dim", self.qsa.head_dim },
         };
         for (widths) |w| {
-            if (@as(u64, w[1]) * w[3] > MAX_ROW_WIDTH) return check.refuse(w[0], .{ .int = w[1] }, "at most {d} for {s} {d}", .{ MAX_ROW_WIDTH / w[3], w[2], w[3] });
+            if (@as(u64, w[1]) * w[3] > MAX_ROW_WIDTH) return check.refuse(w[0], .{ .int = w[1] }, "at most {d} for {s} {d}", .{ MAX_ROW_WIDTH / w[3], self.keyName(w[2]), w[3] });
         }
         if (self.num_experts > 0 and self.num_experts_per_tok > self.num_experts) return check.refuse("num_experts_per_tok", .{ .int = self.num_experts_per_tok }, "at most num_experts ({d})", .{self.num_experts});
         if (self.has_ple) {

@@ -106,6 +106,10 @@ pub const LinearScratch = struct {
     trunk_i8: ?qs.Tensor = null,
     /// Test-only flag to force `q4_row_inv` on `M = 2..16`, as the reference of the parity test.
     q4_force_row_inv: bool = false,
+    /// When true (batched Metal decode `B = 13..16`), keep `.hint8` and `.hint_v2` dense trunk
+    /// linears on chunked BF16-act GEMV (`12 + (B - 12)`) instead of switching to INT8-act NAX
+    /// GEMM or transient `trunk_i8` unpack. Never set on prefill.
+    force_hint8_gemv_chunked: bool = false,
     /// Optional split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`).
     affine_splitk_scratch: ?qs.Tensor = null,
 };
@@ -461,7 +465,11 @@ pub fn encodeLinear(
             else
                 m_u32;
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
-            const use_main_gemv = hintV2UsesMainGemv(m_u32, n_u32, k_u32, y_out.dtype);
+            const is_large_n_lm_v2 = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
+            const use_main_gemv = hintV2UsesMainGemv(m_u32, n_u32, k_u32, y_out.dtype) or
+                (scratch.force_hint8_gemv_chunked and m_u32 <= 16 and
+                    n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
+                    (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm_v2)));
             if (use_main_gemv) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
@@ -561,7 +569,11 @@ pub fn encodeLinear(
             else
                 m_u32;
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
-            const use_main_gemv = m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+            const max_gemv_m: u32 = if (scratch.force_hint8_gemv_chunked)
+                16
+            else
+                turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+            const use_main_gemv = m_u32 <= max_gemv_m and
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
             if (use_main_gemv or m <= 4) {
