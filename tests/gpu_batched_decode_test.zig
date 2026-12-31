@@ -1420,7 +1420,10 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         }, .{ .ctx = @ptrCast(&solo1), .event = Collector.onEvent }).isOk());
         solo1.waitDone(io);
 
-        // Submit both back-to-back while max_concurrent == 1 (second queues behind first).
+        // Submit both back-to-back while max_concurrent == 1 (q1 queues while q0 runs).
+        // Assert directly on q0's OWN finished record (NOT lastPlainPipelinedStepsForTest, which
+        // would read q1 after q1 ran alone): q0 MUST keep 1-ahead pipelining (`plain_pipelined_steps > 0`)
+        // and `spec_disabled_conc == false` even though q1 was queued behind it!
         var q0: Collector = .{};
         var q1: Collector = .{};
         try std.testing.expect(eng.submit.?(eh, 10, &.{
@@ -1443,7 +1446,11 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         try std.testing.expectEqual(entry.Reason.length, q1.reason);
         try std.testing.expectEqualSlices(u32, solo0.toks[0..GEN], q0.toks[0..GEN]);
         try std.testing.expectEqualSlices(u32, solo1.toks[0..GEN], q1.toks[0..GEN]);
-        try std.testing.expect(entry.lastPlainPipelinedStepsForTest(eh) > 0);
+        const q0_rec = entry.finishedReqRecordForTest(eh, 10) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(q0_rec.plain_pipelined_steps > 0);
+        try std.testing.expect(!q0_rec.spec_disabled_conc);
+        const q1_rec = entry.finishedReqRecordForTest(eh, 11) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(q1_rec.plain_pipelined_steps > 0);
         try std.testing.expectEqual(@as(u64, 0), entry.concurrencyTelemetryForTest(eh).spec_disabled_concurrency_count);
     }
 

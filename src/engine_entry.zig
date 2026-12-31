@@ -379,6 +379,8 @@ pub const Qwen4EngineRuntime = struct {
     max_observed_batch_size: std.atomic.Value(u32) = .init(0),
     spec_disabled_concurrency_count: std.atomic.Value(u64) = .init(0),
     decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]std.atomic.Value(u64) = @splat(.init(0)),
+    finished_rec_ring: [16]FinishedReqRecord = @splat(.{}),
+    finished_rec_pos: usize = 0,
     test_before_commit_hook: ?TestBeforeCommitHook = null,
     test_before_commit_ctx: ?*anyopaque = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
@@ -3707,6 +3709,18 @@ pub const Qwen4EngineRuntime = struct {
         }
         const drafts_skipped = vtable_mod.draftsSkippedNotOwner(self.model_handle);
         const cpu_sample_steps = self.batched_cpu_sample_steps.load(.acquire);
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            self.finished_rec_ring[self.finished_rec_pos % self.finished_rec_ring.len] = .{
+                .valid = true,
+                .req_id = req.id,
+                .plain_pipelined_steps = lane.plain_pipelined_steps,
+                .draft_steps = lane.draft_steps,
+                .spec_disabled_conc = lane.spec_disabled_concurrency,
+            };
+            self.finished_rec_pos +%= 1;
+        }
 
         // Emit `.finished` BEFORE resetting the GPU slot or logging summary so callers never wait.
         emitFinished(req.sink, req.id, reason, &lane.stats, verdict);
@@ -4710,6 +4724,26 @@ pub fn lastPlainDiscardedStepsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
     defer EngineHandles.releaseLive(rt);
     return rt.last_plain_discarded_steps.load(.acquire);
+}
+
+pub const FinishedReqRecord = struct {
+    valid: bool = false,
+    req_id: u64 = 0,
+    plain_pipelined_steps: u64 = 0,
+    draft_steps: u32 = 0,
+    spec_disabled_conc: bool = false,
+};
+
+/// Returns per-request finished pipelining/drafting record for `req_id` (most recent 16 requests).
+pub fn finishedReqRecordForTest(handle: *anyopaque, req_id: u64) ?FinishedReqRecord {
+    const rt = EngineHandles.acquireLive(handle) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    for (rt.finished_rec_ring) |rec| {
+        if (rec.valid and rec.req_id == req_id) return rec;
+    }
+    return null;
 }
 
 pub const ConcurrencyTelemetry = struct {
@@ -7700,7 +7734,10 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
     defer vtable_mod.vtable.close.?(mh);
     try testing.expect(mv.isOk());
 
-    // Part A (Review #1): with max_concurrent=1, queued requests in pending/inbox keep concurrentDemand() == 1.
+    // Part A (Review #1): with max_concurrent=1, an ACTIVE solo lane (`spec_active=true`, `can_pipe_plain=true`)
+    // MUST keep both flags intact when a second request is queued in `pending` (`spec_disabled_conc == false`).
+    // On pre-fix 30bade5c (`total_want = 1 + 1 >= 2`), `ensureConcurrencyState` flipped both flags to `false`
+    // and incremented `spec_disabled_concurrency_count` to 1.
     {
         var rt: Qwen4EngineRuntime = .{
             .allocator = alloc,
@@ -7710,6 +7747,8 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
             .caps = .{ .logprobs = true, .batches = true },
         };
         defer {
+            rt.lanes[0].active = false;
+            rt.active_lane_count = 0;
             rt.failAllActiveAndPending(Verdict.ok);
             rt.deinitSchedulerOwned();
             rt.pending_reqs.deinit(alloc);
@@ -7723,9 +7762,19 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
         try testing.expect(rt.submit(1, &.{ .prompt = Span(u32).of(&p), .max_tokens = 4 }, .{ .ctx = @ptrCast(&s1), .event = TrackSink.onEvent }).isOk());
         try testing.expect(rt.submit(2, &.{ .prompt = Span(u32).of(&p), .max_tokens = 4 }, .{ .ctx = @ptrCast(&s2), .event = TrackSink.onEvent }).isOk());
         rt.drainInbox();
+        // Mark lane 0 as an active solo speculative+pipelined lane while req 2 waits in Scheduler.pending.
+        rt.lanes[0].active = true;
+        rt.lanes[0].req = rt.live_reqs.items[0];
+        rt.lanes[0].gpu_slot = 0;
+        rt.lanes[0].spec_active = true;
+        rt.lanes[0].can_pipe_plain = true;
+        rt.active_lane_count = 1;
         try testing.expectEqual(@as(usize, 2), rt.scheduler.?.pendingCount());
         try testing.expectEqual(@as(u32, 1), rt.concurrentDemand());
         rt.ensureConcurrencyState();
+        try testing.expect(rt.lanes[0].spec_active);
+        try testing.expect(rt.lanes[0].can_pipe_plain);
+        try testing.expect(!rt.lanes[0].spec_disabled_concurrency);
         try testing.expectEqual(@as(u64, 0), rt.spec_disabled_concurrency_count.load(.acquire));
     }
 
