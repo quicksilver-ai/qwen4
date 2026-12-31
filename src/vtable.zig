@@ -3877,3 +3877,105 @@ test "vtable (quicksilver#2339): cOpen and openForServe bind a general-purpose a
     try testing.expect(ledgerPtr(mh_c).allocator.vtable != std.heap.page_allocator.vtable);
     try testing.expectEqual(std.heap.smp_allocator.vtable, ledgerPtr(mh_c).allocator.vtable);
 }
+
+test "vtable (#331-B6 / #389): rope_theta != 10000000 gives identical unsupported text from load_bytes and open" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Build a minimal valid GGUF v3 shard with qwen4exp.rope.freq_base = 500000.0.
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(alloc);
+    const putU32 = struct {
+        fn run(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: u32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .little);
+            try out.appendSlice(a, &b);
+        }
+    }.run;
+    const putU64 = struct {
+        fn run(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: u64) !void {
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, v, .little);
+            try out.appendSlice(a, &b);
+        }
+    }.run;
+    const putStr = struct {
+        fn run(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+            try putU64(a, out, s.len);
+            try out.appendSlice(a, s);
+        }
+    }.run;
+    try buf.appendSlice(alloc, "GGUF");
+    try putU32(alloc, &buf, 3); // version
+    try putU64(alloc, &buf, 1); // tensor_count
+    try putU64(alloc, &buf, 3); // kv_count
+    // KV 0: general.architecture = "qwen4exp" (type 8 = string)
+    try putStr(alloc, &buf, "general.architecture");
+    try putU32(alloc, &buf, 8);
+    try putStr(alloc, &buf, "qwen4exp");
+    // KV 1: qwen4exp.block_count = 4 (type 4 = u32)
+    try putStr(alloc, &buf, "qwen4exp.block_count");
+    try putU32(alloc, &buf, 4);
+    try putU32(alloc, &buf, 4);
+    // KV 2: qwen4exp.rope.freq_base = 500000.0 (type 6 = f32)
+    try putStr(alloc, &buf, "qwen4exp.rope.freq_base");
+    try putU32(alloc, &buf, 6);
+    try putU32(alloc, &buf, @bitCast(@as(f32, 500_000.0)));
+    // Tensor 0: token_embd.weight [2048, 4] Q4_0 (type 2), offset 0
+    try putStr(alloc, &buf, "token_embd.weight");
+    try putU32(alloc, &buf, 2);
+    try putU64(alloc, &buf, 2048);
+    try putU64(alloc, &buf, 4);
+    try putU32(alloc, &buf, 2);
+    try putU64(alloc, &buf, 0);
+    // Pad past header alignment + tensor bytes (2048*4 Q4_0 = 4608 B).
+    while (buf.items.len < 8192) try buf.append(alloc, 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = buf.items });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const oa: Open = .{
+        .model_dir = Str.of(dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 4096,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+
+    const vt = loadVtableV3();
+    var out_bytes: u64 = 0;
+    const lv = vt.load_bytes.?(&oa, &out_bytes);
+    var info: QsModelInfo = .{};
+    var ov: Verdict = .{};
+    try testing.expect(vt.open.?(&oa, &info, &ov) == null);
+
+    try testing.expectEqual(Verdict.Code.unsupported, lv.code);
+    try testing.expectEqual(Verdict.Code.unsupported, ov.code);
+    try testing.expectEqualStrings(lv.whySlice(), ov.whySlice());
+    try testing.expectEqualStrings(
+        "the GGUF metadata: qwen4exp.rope.freq_base is 500000, the AMD kernels serve 10000000",
+        lv.whySlice(),
+    );
+
+    // Serve entry points must return the exact same unsupported verdict and message.
+    const slv = loadBytesForServe(&oa, &out_bytes);
+    var sov: Verdict = .{};
+    try testing.expect(openForServe(&oa, &info, &sov) == null);
+    try testing.expectEqual(Verdict.Code.unsupported, slv.code);
+    try testing.expectEqual(Verdict.Code.unsupported, sov.code);
+    try testing.expectEqualStrings(lv.whySlice(), slv.whySlice());
+    try testing.expectEqualStrings(lv.whySlice(), sov.whySlice());
+}
