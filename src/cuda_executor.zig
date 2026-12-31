@@ -1757,8 +1757,7 @@ pub const CudaExecutor = struct {
     step_done_ev: cuda.GpuEvent,
     unusable: bool = false,
     kernels: Kernels,
-    pack: basalt_pack.Pack,
-    validated_pack: basalt_pack.ValidatedQwen4Pack,
+    pack: basalt_pack.ValidatedQwen4Pack,
 
     // Weight VRAM buffers
     dense_buf: qs.Buffer,
@@ -1841,13 +1840,8 @@ pub const CudaExecutor = struct {
         errdefer model_file.close();
         const fd = model_file.fd();
         var why: basalt_pack.Why = .{};
-        var pack = basalt_pack.Pack.open(gpa, model_file, &why) catch |err| {
+        const pack = basalt_pack.open(gpa, model_file, &why) catch |err| {
             std.debug.print("basalt_pack.open failed: {s}\n", .{why.message()});
-            return err;
-        };
-        errdefer pack.deinit();
-        const validated_pack = pack.validateQwen4Pack(&why) catch |err| {
-            std.debug.print("basalt_pack.validateQwen4Pack failed: {s}\n", .{why.message()});
             return err;
         };
 
@@ -1890,13 +1884,13 @@ pub const CudaExecutor = struct {
         const staging = stage_buf_a.sliceAs(u8, stage_bytes).?;
         const staging_b = stage_buf_b.sliceAs(u8, stage_bytes).?;
 
-        const sec_dense = validated_pack.sec_dense;
-        const sec_i8 = validated_pack.sec_dense_i8;
-        const sec_hc = validated_pack.sec_hc_fp8;
-        const sec_head = validated_pack.sec_head_i8;
-        const sec_exp = validated_pack.sec_experts;
-        const t_emb = validated_pack.token_embd;
-        const t_ple = validated_pack.ple_table;
+        const sec_dense = pack.sec_dense;
+        const sec_i8 = pack.sec_dense_i8;
+        const sec_hc = pack.sec_hc_fp8;
+        const sec_head = pack.sec_head_i8;
+        const sec_exp = pack.sec_experts;
+        const t_emb = pack.token_embd;
+        const t_ple = pack.ple_table;
 
         // Start mmap(MAP_POPULATE) of the 10.73 GiB PLE table on a background thread while the
         // main thread uploads dense/i8/experts to VRAM (hides ~2.5s of cold-start latency).
@@ -1981,7 +1975,7 @@ pub const CudaExecutor = struct {
 
         // Expert residency tables (100% VRAM resident, identity slots 0..10239).
         const total_slots = N_LAYERS * N_EXPERT;
-        const blob_bytes: u64 = validated_pack.expert_blob_bytes;
+        const blob_bytes: u64 = pack.expert_blob_bytes;
         var d_res_buf = try qs.Buffer.allocDomainWithHoldContext(dev, total_slots * @sizeOf(i32), .device_local, hc);
         errdefer d_res_buf.deinit();
         var slot_off_buf = try qs.Buffer.allocDomainWithHoldContext(dev, total_slots * @sizeOf(u64), .device_local, hc);
@@ -2170,7 +2164,7 @@ pub const CudaExecutor = struct {
             try d_ple_slots_buf.copyFromHost(stream, 0, std.mem.sliceAsBytes(host_pslots));
         }
 
-        // Resolve all weight VRAM addresses directly from `validated_pack` (single owner; zero raw table lookups).
+        // The device address of every weight, from the checked pack.
         const dense_base = try cuda.bufferDeviceAddress(dense_buf);
         const i8_base = try cuda.bufferDeviceAddress(dense_i8_buf);
         const hc_base = try cuda.bufferDeviceAddress(hc_fp8_buf);
@@ -2186,7 +2180,7 @@ pub const CudaExecutor = struct {
         var gdn_i: usize = 0;
         var qsa_i: usize = 0;
         for (0..N_LAYERS) |l| {
-            const vl = validated_pack.layers[l];
+            const vl = pack.layers[l];
             var la: LayerAddrs = .{};
             la.is_qsa = vl.is_qsa;
             if (la.is_qsa) {
@@ -2265,22 +2259,22 @@ pub const CudaExecutor = struct {
         }
 
         const ple_addrs: PleAddrs = .{
-            .key_bf16 = relAddr(dense_base, sec_dense.offset, validated_pack.ple_key),
-            .value_bf16 = relAddr(dense_base, sec_dense.offset, validated_pack.ple_value),
-            .norm_key = relAddr(dense_base, sec_dense.offset, validated_pack.ple_norm_key),
-            .norm_query = relAddr(dense_base, sec_dense.offset, validated_pack.ple_norm_query),
-            .norm_conv = relAddr(dense_base, sec_dense.offset, validated_pack.ple_norm_conv),
-            .conv1d_f16 = relAddr(dense_base, sec_dense.offset, validated_pack.ple_conv1d),
+            .key_bf16 = relAddr(dense_base, sec_dense.offset, pack.ple_key),
+            .value_bf16 = relAddr(dense_base, sec_dense.offset, pack.ple_value),
+            .norm_key = relAddr(dense_base, sec_dense.offset, pack.ple_norm_key),
+            .norm_query = relAddr(dense_base, sec_dense.offset, pack.ple_norm_query),
+            .norm_conv = relAddr(dense_base, sec_dense.offset, pack.ple_norm_conv),
+            .conv1d_f16 = relAddr(dense_base, sec_dense.offset, pack.ple_conv1d),
         };
 
         const head_addrs: HeadAddrs = .{
-            .hc_norm = relAddr(dense_base, sec_dense.offset, validated_pack.output_hc.norm),
-            .hc_down_codes = relAddr(hc_base, sec_hc.offset, validated_pack.output_hc.down.data),
-            .hc_down_scales = relAddr(hc_base, sec_hc.offset, validated_pack.output_hc.down.scales),
-            .hc_up_codes = relAddr(hc_base, sec_hc.offset, validated_pack.output_hc.up.data),
-            .hc_up_scales = relAddr(hc_base, sec_hc.offset, validated_pack.output_hc.up.scales),
-            .head_codes = relAddr(head_base, sec_head.offset, validated_pack.output_head.data),
-            .head_scales = relAddr(head_base, sec_head.offset, validated_pack.output_head.scales),
+            .hc_norm = relAddr(dense_base, sec_dense.offset, pack.output_hc.norm),
+            .hc_down_codes = relAddr(hc_base, sec_hc.offset, pack.output_hc.down.data),
+            .hc_down_scales = relAddr(hc_base, sec_hc.offset, pack.output_hc.down.scales),
+            .hc_up_codes = relAddr(hc_base, sec_hc.offset, pack.output_hc.up.data),
+            .hc_up_scales = relAddr(hc_base, sec_hc.offset, pack.output_hc.up.scales),
+            .head_codes = relAddr(head_base, sec_head.offset, pack.output_head.data),
+            .head_scales = relAddr(head_base, sec_head.offset, pack.output_head.scales),
         };
 
         const cubin_dir_owned = try gpa.dupe(u8, cubin_dir);
@@ -2296,7 +2290,6 @@ pub const CudaExecutor = struct {
             .step_done_ev = step_done_ev,
             .kernels = kernels,
             .pack = pack,
-            .validated_pack = validated_pack,
             .dense_buf = dense_buf,
             .dense_i8_buf = dense_i8_buf,
             .hc_fp8_buf = hc_fp8_buf,
@@ -2392,7 +2385,6 @@ pub const CudaExecutor = struct {
         self.hc.destroy();
         self.stream.deinit();
         self.dev.deinit();
-        self.pack.deinit();
     }
 
     pub fn residualRowAddr(self: *const CudaExecutor, row: usize) u64 {

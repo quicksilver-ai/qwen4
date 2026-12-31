@@ -422,7 +422,7 @@ fn loadFromBasaltPack(
     defer shard.close();
 
     var why: basalt_pack.Why = .{};
-    var bp = basalt_pack.Pack.open(allocator, shard, &why) catch |err| {
+    const bp = basalt_pack.open(allocator, shard, &why) catch |err| {
         diag.setRefusalFmt("invalid .basalt pack '{s}': {s}", .{ basalt_name, why.message() });
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -431,25 +431,13 @@ fn loadFromBasaltPack(
             error.UnsupportedPack => error.UnsupportedVersion,
         };
     };
-    defer bp.deinit();
-
-    _ = bp.validateQwen4Pack(&why) catch |err| {
-        diag.setRefusalFmt("invalid .basalt pack '{s}': {s}", .{ basalt_name, why.message() });
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.ReadFailed => error.WeightsUnreadable,
-            error.InvalidPack => error.InvalidPack,
-            error.UnsupportedPack => error.UnsupportedVersion,
-        };
-    };
-    const sec_bytes = bp.sectionBytes() catch return error.InvalidPack;
 
     var cfg = config.Config{
         .model_type = "qwen4_moe",
         .pack_format = .cuda,
         .vocab_size = cuda_plan.SUPPORTED_VOCAB_SIZE,
         .hidden_size = cuda_plan.SUPPORTED_HIDDEN_SIZE,
-        .num_hidden_layers = @intCast(bp.experts.len),
+        .num_hidden_layers = bp.layers.len,
         .num_attention_heads = cuda_plan.SUPPORTED_Q_HEADS,
         .num_key_value_heads = cuda_plan.SUPPORTED_KV_HEADS,
         .head_dim = cuda_plan.SUPPORTED_HEAD_DIM,
@@ -457,9 +445,9 @@ fn loadFromBasaltPack(
         .max_position_embeddings = GGUF_REPLACEMENTS.DEFAULT_CONTEXT_LENGTH,
         .rms_norm_eps = cuda_plan.SUPPORTED_RMS_EPS,
         .rope_theta = GGUF_REPLACEMENTS.DEFAULT_ROPE_FREQ_BASE,
-        .has_ple = bp.ple.present,
+        .has_ple = true,
         .ple_conv_kernel = cuda_plan.SUPPORTED_PLE_CONV_KERNEL,
-        .num_experts = bp.experts_per_layer,
+        .num_experts = basalt_pack.QWEN4_NUM_EXPERTS,
         .num_experts_per_tok = cuda_plan.SUPPORTED_MOE_TOPK,
         .moe_intermediate_size = cuda_plan.SUPPORTED_MOE_INTER,
         .shared_expert_intermediate_size = cuda_plan.SUPPORTED_SHARED_INTER,
@@ -476,7 +464,7 @@ fn loadFromBasaltPack(
         .source = .cuda,
         .raw_config_json = "",
         .owns_raw_config_json = false,
-        .basalt_sections = sec_bytes,
+        .basalt_sections = bp.sectionBytes(),
     };
 }
 

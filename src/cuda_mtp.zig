@@ -589,7 +589,7 @@ pub const MtpDrafter = struct {
     }
 
     pub fn initWithWindow(exec: *ce_mod.CudaExecutor, drafter_window_req: u32) !MtpDrafter {
-        const mtp = exec.validated_pack.mtp orelse return error.UnsupportedPack;
+        const mtp = exec.pack.mtp orelse return error.UnsupportedPack;
         const gpa = exec.gpa;
 
         var kernels = try MtpKernels.init(exec.dev, gpa, exec.cubin_dir_owned);
@@ -612,7 +612,7 @@ pub const MtpDrafter = struct {
         const experts_base = try cuda.bufferDeviceAddress(experts_buf);
 
         // Resolve dense + HC FP8 tensor device addresses directly from `ValidatedMtpPack`.
-        const hc_fp8_sec = exec.validated_pack.sec_hc_fp8;
+        const hc_fp8_sec = exec.pack.sec_hc_fp8;
         const hc_fp8_base = try cuda.bufferDeviceAddress(exec.hc_fp8_buf);
         const rel = struct {
             fn f(base: u64, sec_off: u64, r: basalt_pack.Range) u64 {
@@ -750,6 +750,8 @@ pub const MtpDrafter = struct {
         var tier: usize = 1;
 
         if (mtp.draft_vocab) |dv| {
+            n_xcap = DRAFT_CTX_ROWS;
+            if (dv.bytes / 4 > N_VOCAB - n_xcap) return error.InvalidPack;
             const n_raw: usize = @intCast(dv.bytes / 4);
             const raw_ids = try gpa.alloc(i32, n_raw);
             defer gpa.free(raw_ids);
@@ -764,9 +766,6 @@ pub const MtpDrafter = struct {
                     break;
                 }
             }
-            n_xcap = DRAFT_CTX_ROWS;
-            if (n_raw + n_xcap > N_VOCAB) return error.InvalidPack;
-
             n_dvocab = n_raw + n_xcap;
             const map = try gpa.alloc(i32, n_dvocab);
             defer gpa.free(map);

@@ -400,7 +400,7 @@ pub fn validateLinearProjection(
         },
         .rdna_gguf, .cuda => {
             // RDNA GGUF and CUDA Basalt checkpoints store quantized blocks in their native containers,
-            // validated through `quickformats.GgufFile` / `basalt_pack.Pack` rather than Safetensors layouts.
+            // validated through `quickformats.GgufFile` / `basalt_pack.open` rather than Safetensors layouts.
             return error.WeightDtypeMismatch;
         },
     }

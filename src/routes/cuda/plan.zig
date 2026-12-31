@@ -42,7 +42,7 @@ pub const MAX_QSA_SPARSE_BUDGET: u32 = 2048;
 
 /// Published Qwen4-35B-A3B NVFP4 `.basalt` section sizes used ONLY when planning without an
 /// opened `.basalt` file (synthetic config-only tests). Live `load_bytes`, `context_for`, and
-/// `open` always pass exact section byte sizes read from `basalt_pack.Pack.sectionBytes()`.
+/// `open` always pass exact section byte sizes read from `ValidatedQwen4Pack.sectionBytes()`.
 pub const PUBLISHED_QWEN4_SECTIONS: basalt_pack.SectionBytes = .{
     .dense = 130_175_488,
     .dense_i8 = 1_420_887_040,

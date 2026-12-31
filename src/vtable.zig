@@ -337,7 +337,7 @@ const CudaGpu = if (has_cuda_runtime) struct {
             mtp = try cuda_mtp.MtpDrafter.initWithWindow(exec, drafter_window);
             try mtp.?.warm();
         }
-        const actual_sections = try exec.pack.sectionBytes();
+        const actual_sections = exec.pack.sectionBytes();
         const actual_memory = try routes_mod.cuda.buildMemoryPlanExact(
             cfg,
             actual_sections,

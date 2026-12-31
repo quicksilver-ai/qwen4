@@ -179,9 +179,15 @@ pub const ValidatedMtpPack = struct {
     shexp_gate_inp: Range,
 };
 
-/// Single-owner typed tensor table produced by `Pack.validateQwen4Pack`.
-/// Consumers (`CudaExecutor`, `MtpDrafter`) read every tensor offset exclusively from this
-/// struct instead of re-querying raw `pack.tensors` / `pack.int8` / `pack.sections` maps.
+/// Reads the index of a pack and checks everything that the CUDA executor uses. This is the only way to the place of a
+/// tensor: the tables by name are private, so a tensor that nobody checked cannot be read.
+pub fn open(gpa: Allocator, source: anytype, why: *Why) Error!ValidatedQwen4Pack {
+    var pack = try Pack.open(gpa, source, why);
+    defer pack.deinit();
+    return pack.validateQwen4Pack(why);
+}
+
+/// The checked places of all tensors, as absolute ranges of the file. It owns no memory.
 pub const ValidatedQwen4Pack = struct {
     sec_dense: Range,
     sec_dense_i8: Range,
@@ -203,6 +209,26 @@ pub const ValidatedQwen4Pack = struct {
     ple_conv1d: Range,
     layers: [QWEN4_NUM_LAYERS]ValidatedLayer,
     mtp: ?ValidatedMtpPack,
+
+    /// What the memory plan counts for the weights.
+    pub fn sectionBytes(self: *const ValidatedQwen4Pack) SectionBytes {
+        var bytes: SectionBytes = .{
+            .dense = self.sec_dense.bytes,
+            .dense_i8 = self.sec_dense_i8.bytes,
+            .hc_fp8 = self.sec_hc_fp8.bytes,
+            .head_i8 = self.sec_head_i8.bytes,
+            .experts = self.sec_experts.bytes,
+            .emb = self.token_embd.data.bytes,
+            .ple = self.ple_table.data.bytes,
+        };
+        if (self.mtp) |m| {
+            bytes.mtp_dense = m.dense.bytes;
+            // The drafter loads only the experts, not what may follow them.
+            bytes.mtp_experts = @as(u64, QWEN4_NUM_EXPERTS) * QWEN4_MTP_Q2_BLOB_BYTES;
+            if (m.draft_vocab) |dv| bytes.mtp_draft_vocab = dv.bytes;
+        }
+        return bytes;
+    }
 };
 
 /// Exact byte sizes of the loaded `.basalt` sections used by single-owner CUDA memory planning.
@@ -229,7 +255,7 @@ pub const QWEN4_HC_DIM: u64 = 8192;
 pub const QWEN4_HC_LR: u64 = 256;
 pub const QWEN4_PLE_HEAD_DIM: u64 = 128;
 
-pub const Pack = struct {
+const Pack = struct {
     arena: std.heap.ArenaAllocator,
     sections: std.StringHashMapUnmanaged(Range) = .empty,
     tensors: Table = .empty,
@@ -436,29 +462,6 @@ pub const Pack = struct {
                 self.ple.present = true;
             }
         }
-    }
-
-    /// Returns exact byte sizes of the pack's weight sections for memory planning.
-    pub fn sectionBytes(self: *const Pack) Error!SectionBytes {
-        const s_dense = self.sections.get("dense") orelse return error.InvalidPack;
-        const s_i8 = self.sections.get("dense_i8") orelse return error.InvalidPack;
-        const s_hc = self.sections.get("hc_fp8") orelse return error.InvalidPack;
-        const s_head = self.sections.get("head_i8") orelse return error.InvalidPack;
-        const s_exp = self.sections.get("experts") orelse return error.InvalidPack;
-        const t_emb = self.tensors.get("token_embd.weight") orelse return error.InvalidPack;
-        const ple_bytes: u64 = if (self.tensors.get("per_layer_token_embd.weight")) |tp| tp.data.bytes else 0;
-        return .{
-            .dense = s_dense.bytes,
-            .dense_i8 = s_i8.bytes,
-            .hc_fp8 = s_hc.bytes,
-            .head_i8 = s_head.bytes,
-            .experts = s_exp.bytes,
-            .emb = t_emb.data.bytes,
-            .ple = ple_bytes,
-            .mtp_dense = if (self.mtp) |m| m.dense.bytes else 0,
-            .mtp_experts = if (self.mtp) |m| @min(m.experts.bytes, @as(u64, QWEN4_NUM_EXPERTS) * QWEN4_MTP_Q2_BLOB_BYTES) else 0,
-            .mtp_draft_vocab = if (self.mtp) |m| (if (m.draft_vocab) |dv| dv.bytes else 0) else 0,
-        };
     }
 
     fn checkRangeInSection(sec: Range, r: Range) bool {
@@ -932,49 +935,21 @@ test "basalt_pack: broken and foreign packs are refused with a reason" {
     try std.testing.expectError(error.UnsupportedPack, Pack.open(gpa, TestSource{ .bytes = bytes }, &why));
 }
 
-/// Validates that a live published Qwen4 35B `.basalt` pack exposes every tensor across all 40 layers.
-/// Called by the GPU/box CUDA verification suite (never env-skipped inside the headless unit suite).
+/// For the GPU tests on a box with the published pack: it passes the check and has the drafter, the indexer's int8 rows
+/// and the draft vocabulary, which a pack may leave out.
 pub fn verifyPublishedQwen4Pack(allocator: Allocator, path: []const u8) !void {
     const pack_fs = @import("pack_fs.zig");
     var f = try pack_fs.openOperatorFile(allocator, path);
     defer f.close();
     var why: Why = .{};
     errdefer std.debug.print("{s}\n", .{why.message()});
-    var pack = try Pack.open(allocator, f, &why);
-    defer pack.deinit();
-    try std.testing.expectEqual(@as(usize, 40), pack.experts.len);
-    try std.testing.expectEqual(@as(u32, 256), pack.experts_per_layer);
-    var gdn: u32 = 0;
-    for (0..40) |l| {
-        for ([_][]const u8{ "hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_ffn_down", "hc_ffn_up", "ffn_gate_inp" }) |n|
-            try expectTensor(&pack.tensors, l, n);
-        for ([_][]const u8{ "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp" }) |n| try expectTensor(&pack.int8, l, n);
-        var buf: [64]u8 = undefined;
-        if (pack.int8.contains(try std.fmt.bufPrint(&buf, "blk.{d}.attn_qkv.weight", .{l}))) {
-            gdn += 1;
-            for ([_][]const u8{ "attn_gate", "ssm_out" }) |n| try expectTensor(&pack.int8, l, n);
-            for ([_][]const u8{ "ssm_conv1d", "ssm_alpha", "ssm_beta", "ssm_norm" }) |n| try expectTensor(&pack.tensors, l, n);
-        } else {
-            for ([_][]const u8{ "attn_q", "attn_k", "attn_v", "attn_output", "indexer.q_proj", "indexer.k_proj" }) |n| try expectTensor(&pack.int8, l, n);
-            for ([_][]const u8{ "attn_q_norm", "attn_k_norm", "indexer.q_proj", "indexer.k_proj" }) |n| try expectTensor(&pack.tensors, l, n);
-        }
-    }
-    try std.testing.expect(pack.int8.contains("output.weight"));
-    try std.testing.expectEqual(Form.iq4_nl, pack.tensors.get("per_layer_token_embd.weight").?.form);
-    try std.testing.expectEqual(@as(u32, 30), gdn);
+    const pack = try open(allocator, f, &why);
+    for (pack.layers) |layer| switch (layer.attn) {
+        .qsa => |q| try std.testing.expect(q.idx_q_i8 != null and q.idx_k_i8 != null),
+        .gdn => {},
+    };
     const mtp = pack.mtp orelse return error.TestUnexpectedResult;
-    try std.testing.expect(mtp.tensors.contains("fc_embedding.weight"));
-    try std.testing.expect(mtp.tensors.contains("self_attn.q_proj.weight"));
     try std.testing.expect(mtp.draft_vocab != null);
-}
-
-fn expectTensor(table: *const Table, layer: usize, name: []const u8) !void {
-    var buf: [64]u8 = undefined;
-    const full = try std.fmt.bufPrint(&buf, "blk.{d}.{s}.weight", .{ layer, name });
-    if (!table.contains(full)) {
-        std.debug.print("missing {s}\n", .{full});
-        return error.TestUnexpectedResult;
-    }
 }
 
 fn buildSyntheticValidQwen4Pack(gpa: Allocator) !Pack {
@@ -1083,7 +1058,74 @@ fn buildSyntheticValidQwen4Pack(gpa: Allocator) !Pack {
         .eos = 248044,
         .present = true,
     };
+
+    const s_mtp: Range = .{ .offset = 21000 * SECTION_ALIGN, .bytes = 64 << 20 };
+    pack.mtp = .{
+        .dense = s_mtp,
+        .experts = .{ .offset = 21100 * SECTION_ALIGN, .bytes = QWEN4_NUM_EXPERTS * QWEN4_MTP_Q2_BLOB_BYTES },
+        .draft_vocab = .{ .offset = 21300 * SECTION_ALIGN, .bytes = 65536 * 4 },
+    };
+    for ([_]struct { []const u8, Form, u64, u64 }{
+        .{ "fc_embedding.weight", .q8_0, 2048, 2048 },
+        .{ "fc_hidden.weight", .q8_0, 2048, 2048 },
+        .{ "pre_fc_norm_embedding.weight", .f32, 2048, 1 },
+        .{ "pre_fc_norm_hidden.weight", .f32, 8192, 1 },
+        .{ "attn_hyper_connection.hc_norm.weight", .f32, 8192, 1 },
+        .{ "attn_hyper_connection.block_inject_weight.weight", .bf16, 8192, 4 },
+        .{ "mlp_hyper_connection.hc_norm.weight", .f32, 8192, 1 },
+        .{ "mlp_hyper_connection.block_inject_weight.weight", .bf16, 8192, 4 },
+        .{ "hyper_connection_mixer.hc_norm.weight", .f32, 8192, 1 },
+        .{ "self_attn.q_proj.weight", .q8_0, 2048, 8192 },
+        .{ "self_attn.k_proj.weight", .q8_0, 2048, 512 },
+        .{ "self_attn.v_proj.weight", .q8_0, 2048, 512 },
+        .{ "self_attn.o_proj.weight", .q8_0, 4096, 2048 },
+        .{ "self_attn.q_norm.weight", .f32, 256, 1 },
+        .{ "self_attn.k_norm.weight", .f32, 256, 1 },
+        .{ "mlp.gate.weight", .bf16, 2048, 256 },
+        .{ "mlp.shared_expert.gate_proj.weight", .q8_0, 2048, 512 },
+        .{ "mlp.shared_expert.up_proj.weight", .q8_0, 2048, 512 },
+        .{ "mlp.shared_expert.down_proj.weight", .q8_0, 512, 2048 },
+        .{ "mlp.shared_expert_gate.weight", .bf16, 2048, 1 },
+    }) |t| try putT(a, &pack.mtp.?.tensors, s_mtp, t[0], t[1], t[2], t[3], false);
+    for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer" }) |block| {
+        var name_buf: [96]u8 = undefined;
+        try putT(a, &pack.tensors, s_hc, try std.fmt.bufPrint(&name_buf, "mtp.{s}.input_mix_weight_down.weight", .{block}), .fp8_rows, QWEN4_HC_DIM, QWEN4_HC_LR, true);
+        try putT(a, &pack.tensors, s_hc, try std.fmt.bufPrint(&name_buf, "mtp.{s}.input_mix_weight_up.weight", .{block}), .fp8_rows, QWEN4_HC_LR, QWEN4_HC_DIM, true);
+    }
     return pack;
+}
+
+test "basalt_pack: every tensor of a pack must be there with its shape, its scales and in its section" {
+    const gpa = std.testing.allocator;
+    var pack = try buildSyntheticValidQwen4Pack(gpa);
+    defer pack.deinit();
+    var why: Why = .{};
+    for ([_]*Table{ &pack.tensors, &pack.int8, &pack.mtp.?.tensors }) |table| {
+        var it = table.iterator();
+        while (it.next()) |entry| {
+            errdefer std.debug.print("not checked: {s}\n", .{entry.key_ptr.*});
+            const good = entry.value_ptr.*;
+            defer entry.value_ptr.* = good;
+
+            entry.value_ptr.rows += 1;
+            // Any number of rows is right for the PLE table, but each must be 128 wide.
+            if (std.mem.eql(u8, entry.key_ptr.*, "per_layer_token_embd.weight")) entry.value_ptr.cols += 1;
+            try std.testing.expectError(error.InvalidPack, pack.validateQwen4Pack(&why));
+            try std.testing.expect(std.mem.indexOf(u8, why.message(), entry.key_ptr.*) != null);
+
+            entry.value_ptr.* = good;
+            entry.value_ptr.data.offset = 0;
+            try std.testing.expectError(error.InvalidPack, pack.validateQwen4Pack(&why));
+
+            if (good.scales == null) continue;
+            entry.value_ptr.* = good;
+            entry.value_ptr.scales = null;
+            try std.testing.expectError(error.InvalidPack, pack.validateQwen4Pack(&why));
+        }
+    }
+    _ = try pack.validateQwen4Pack(&why);
+    pack.mtp.?.experts.bytes -= 1;
+    try std.testing.expectError(error.InvalidPack, pack.validateQwen4Pack(&why));
 }
 
 test "basalt_pack: validateQwen4Pack accepts valid pack and refuses malformed packs fail-closed" {
