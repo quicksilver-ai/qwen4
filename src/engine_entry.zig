@@ -232,14 +232,19 @@ const ActiveLane = struct {
     logged_ple_summary: bool = false,
     /// True while this lane is included in an async submitted batched decode CB.
     in_flight_batch: bool = false,
-    /// Set if the sink returned `.stop` while `in_flight_batch == true`; lane is torn down
-    /// cleanly with 0 further emitted tokens once the in-flight CB finishes.
-    stopped_during_inflight: bool = false,
-    stopped_was_cancel: bool = false,
+    /// Deferred finish recorded by `flushPendingEmits`; executed exclusively by `sweepFinishedLanes`.
+    pending_finish: ?PendingFinish = null,
     /// Per-request prefill chunk sizes logged next to `decode_steps=` for adaptive prompt-piece tracing.
     prefill_chunks: [16]u32 = @splat(0),
     prefill_chunk_count: u8 = 0,
     prefill_chunk_overflow: u32 = 0,
+};
+
+const PendingFinish = struct {
+    reason: Reason,
+    verdict: Verdict = Verdict.ok,
+    keep_turn: bool = false,
+    already_ended_in_sched: bool = false,
 };
 
 const PendingEmit = struct {
@@ -3443,13 +3448,6 @@ pub const Qwen4EngineRuntime = struct {
             }
         }
 
-        // Sweep cancelled active lanes before planning (never tear down a lane while in flight).
-        for (self.lanes, 0..) |*lane, idx| {
-            if (!lane.active or lane.in_flight_batch) continue;
-            if (lane.req.cancelled.load(.acquire)) {
-                self.finishLane(@intCast(idx), .cancelled, Verdict.ok, false, false);
-            }
-        }
         self.syncStatusCounts();
     }
 
@@ -4459,16 +4457,10 @@ pub const Qwen4EngineRuntime = struct {
         self.stepSoloPlainDecode(slot_idx);
     }
 
-    fn pendingEmitsHasFinish(self: *const Qwen4EngineRuntime) bool {
-        for (self.pending_emits[0..self.pending_emit_count]) |pe| {
-            if (pe.finish_reason != null) return true;
-        }
-        return false;
-    }
-
-    /// Streams staged tokens and finish events from the previous batched decode group/step to
-    /// the HTTP server. Called WHILE the next GPU batch is already executing (`submit-before-stream`)
-    /// or before going idle / prefill / solo / shutdown.
+    /// Streams staged tokens from the previous batched decode group/step to the HTTP server.
+    /// NEVER calls `finishLane`: records `lane.pending_finish` for `sweepFinishedLanes()`.
+    /// Bare calls are permitted ONLY while a group CB is in flight (`in_flight_batch == true`),
+    /// followed unconditionally by `sweepFinishedLanes()` once `in_flight_batch` clears.
     fn flushPendingEmits(self: *Qwen4EngineRuntime) void {
         const cnt = self.pending_emit_count;
         if (cnt == 0) return;
@@ -4488,20 +4480,46 @@ pub const Qwen4EngineRuntime = struct {
                 const act = emitTokens(pe.req.sink, pe.req.id, &tok_arr, lp_slice);
                 if (act == .stop) stop_from_sink = true;
             }
-            if (pe.finish_reason) |rsn| {
-                self.finishLane(pe.lane_idx, rsn, pe.finish_verdict, pe.keep_turn, pe.already_ended_in_sched);
-            } else if (stop_from_sink) {
-                const is_cancel = pe.req.cancelled.load(.acquire);
-                if (lane.in_flight_batch) {
-                    // Next CB already runs on this place: defer teardown until CB completes (0 further tokens).
-                    lane.stopped_during_inflight = true;
-                    lane.stopped_was_cancel = is_cancel;
-                } else {
-                    const rsn: Reason = if (is_cancel) .cancelled else .stop;
-                    self.finishLane(pe.lane_idx, rsn, Verdict.ok, rsn == .stop, false);
-                }
+            if (stop_from_sink) {
+                const rsn: Reason = if (pe.req.cancelled.load(.acquire)) .cancelled else .stop;
+                lane.pending_finish = .{
+                    .reason = rsn,
+                    .verdict = Verdict.ok,
+                    .keep_turn = (rsn == .stop) and !lane.in_flight_batch,
+                    .already_ended_in_sched = pe.already_ended_in_sched,
+                };
+            } else if (pe.finish_reason) |rsn| {
+                lane.pending_finish = .{
+                    .reason = rsn,
+                    .verdict = pe.finish_verdict,
+                    .keep_turn = pe.keep_turn,
+                    .already_ended_in_sched = pe.already_ended_in_sched,
+                };
             }
         }
+    }
+
+    /// Single finish owner for deferred, streamed, and cancelled lanes (`R1`).
+    /// Never tears down a lane while `in_flight_batch == true`.
+    fn sweepFinishedLanes(self: *Qwen4EngineRuntime) void {
+        for (self.lanes, 0..) |*lane, idx| {
+            if (!lane.active or lane.in_flight_batch) continue;
+            if (lane.pending_finish) |pf| {
+                lane.pending_finish = null;
+                const rsn: Reason = if (pf.reason == .stop and lane.req.cancelled.load(.acquire)) .cancelled else pf.reason;
+                const keep: bool = if (rsn == .cancelled) false else pf.keep_turn;
+                self.finishLane(@intCast(idx), rsn, pf.verdict, keep, pf.already_ended_in_sched);
+            } else if (lane.req.cancelled.load(.acquire)) {
+                self.finishLane(@intCast(idx), .cancelled, Verdict.ok, false, false);
+            }
+        }
+    }
+
+    /// Structural non-inflight flush: streams staged tokens and immediately finishes every
+    /// lane that stopped, completed, or cancelled so callers only ever see live lanes (`R1`).
+    fn flushAndSweep(self: *Qwen4EngineRuntime) void {
+        self.flushPendingEmits();
+        self.sweepFinishedLanes();
     }
 
     fn stepBatchedDecodePlan(self: *Qwen4EngineRuntime, plan: *const quickbatch.StepPlan) void {
@@ -4518,26 +4536,25 @@ pub const Qwen4EngineRuntime = struct {
             if (seq.slot >= self.lanes.len) continue;
             const lane = &self.lanes[seq.slot];
             if (!lane.active) continue;
-            if (lane.req.cancelled.load(.acquire) or lane.stopped_during_inflight) {
-                self.flushPendingEmits();
-                const rsn: Reason = if (lane.req.cancelled.load(.acquire) or lane.stopped_was_cancel) .cancelled else .stop;
-                self.finishLane(seq.slot, rsn, Verdict.ok, false, false);
+            if (lane.req.cancelled.load(.acquire) or lane.pending_finish != null) {
+                self.flushAndSweep();
                 continue;
             }
             if (lane.emitted >= lane.req.max_tokens or lane.kv_pos >= ctx_win) {
-                self.flushPendingEmits();
-                self.finishLane(seq.slot, .length, Verdict.ok, true, false);
+                self.flushAndSweep();
+                if (lane.active) self.finishLane(seq.slot, .length, Verdict.ok, true, false);
                 continue;
             }
             if (batch_n >= slot_indices.len) break;
             if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
-                self.flushPendingEmits();
-                self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
+                self.flushAndSweep();
+                if (lane.active) self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
                 continue;
             }
             const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot, lane.next_tok);
             if (!ready_v.isOk()) {
-                self.finishLane(seq.slot, .failed, ready_v, false, false);
+                self.flushAndSweep();
+                if (lane.active) self.finishLane(seq.slot, .failed, ready_v, false, false);
                 continue;
             }
             slot_indices[batch_n] = seq.slot;
@@ -4546,14 +4563,15 @@ pub const Qwen4EngineRuntime = struct {
             batch_n += 1;
         }
         if (batch_n == 0) {
-            self.flushPendingEmits();
+            self.flushAndSweep();
             return;
         }
 
-        // Single decoder interleaved with an active prefilling slot: flush pending emits then solo step.
+        // Single decoder interleaved with an active prefilling slot: flush & sweep then solo step.
         if (batch_n == 1) {
-            self.flushPendingEmits();
+            self.flushAndSweep();
             const sidx = slot_indices[0];
+            if (!self.lanes[sidx].active) return;
             self.lanes[sidx].can_pipe_plain = false;
             self.stepSoloPlainDecode(sidx);
             return;
@@ -4570,29 +4588,13 @@ pub const Qwen4EngineRuntime = struct {
 
         for (0..g_cnt) |gi| {
             const rg = step_kernels.BatchGroupPolicy.groupRange(@intCast(batch_n), group_cap, @intCast(gi));
-            // Re-filter against live lanes before submitting group `gi`: `flushPendingEmits()`
-            // during an earlier group can finish a lane belonging to group `gi` via sink `.stop`.
+            // Keep only lanes still active after the preceding group's `sweepFinishedLanes()`.
             var eff_sidx_buf: [MAX_BATCH_SLOTS]u32 = undefined;
             var eff_gpu_buf: [MAX_BATCH_SLOTS]u32 = undefined;
             var eff_tok_buf: [MAX_BATCH_SLOTS]u32 = undefined;
             var g_len: usize = 0;
             for (slot_indices[rg.start..rg.end], gpu_slots[rg.start..rg.end], input_toks[rg.start..rg.end]) |sidx, gsl, tok| {
-                const lane = &self.lanes[sidx];
-                if (!lane.active) continue;
-                if (lane.req.cancelled.load(.acquire) or lane.stopped_during_inflight) {
-                    const rsn: Reason = if (lane.req.cancelled.load(.acquire) or lane.stopped_was_cancel) .cancelled else .stop;
-                    self.finishLane(sidx, rsn, Verdict.ok, false, false);
-                    continue;
-                }
-                if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
-                    self.finishLane(sidx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
-                    continue;
-                }
-                const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot, tok);
-                if (!ready_v.isOk()) {
-                    self.finishLane(sidx, .failed, ready_v, false, false);
-                    continue;
-                }
+                if (!self.lanes[sidx].active) continue;
                 eff_sidx_buf[g_len] = sidx;
                 eff_gpu_buf[g_len] = gsl;
                 eff_tok_buf[g_len] = tok;
@@ -4604,8 +4606,9 @@ pub const Qwen4EngineRuntime = struct {
             if (g_len == 0) continue;
 
             if (g_len == 1 or !has_gpu) {
-                self.flushPendingEmits();
+                self.flushAndSweep();
                 for (g_sidx) |sidx| {
+                    if (!self.lanes[sidx].active) continue;
                     self.lanes[sidx].can_pipe_plain = false;
                     self.stepSoloPlainDecode(sidx);
                 }
@@ -4624,9 +4627,11 @@ pub const Qwen4EngineRuntime = struct {
             if (!all_pure_greedy) {
                 const need = g_len * vocab;
                 if (self.batch_logits_flat.len < need) {
-                    self.flushPendingEmits();
+                    self.flushAndSweep();
                     const fv = Verdict.refuse(.failed, "decode_batch out_logits buffer too small");
-                    for (g_sidx) |sidx| self.finishLane(sidx, .failed, fv, false, false);
+                    for (g_sidx) |sidx| {
+                        if (self.lanes[sidx].active) self.finishLane(sidx, .failed, fv, false, false);
+                    }
                     continue;
                 }
             }
@@ -4638,26 +4643,33 @@ pub const Qwen4EngineRuntime = struct {
             else
                 vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease);
             if (!sub_v.isOk()) {
-                self.flushPendingEmits();
-                for (g_sidx) |sidx| self.finishLane(sidx, .failed, sub_v, false, false);
+                self.flushAndSweep();
+                for (g_sidx) |sidx| {
+                    if (self.lanes[sidx].active) self.finishLane(sidx, .failed, sub_v, false, false);
+                }
                 continue;
             }
             for (g_sidx) |sidx| self.lanes[sidx].in_flight_batch = true;
 
             // 2. Stream previous group/step's tokens while group `gi` runs on the GPU!
+            //    This is the ONLY bare `flushPendingEmits()` call; `sweepFinishedLanes()` runs
+            //    unconditionally right after `in_flight_batch` clears below.
             self.flushPendingEmits();
 
-            // 3. Await group `gi` completion on GPU.
+            // 3. Await group `gi` completion on GPU, clear `in_flight_batch`, then sweep.
             var outcome: vtable_mod.BatchDecodeOutcome = undefined;
             const fin_v = if (all_pure_greedy)
                 vtable_mod.finishBatchDecodeGreedy(self.model_handle, lease, &outcome)
             else
                 vtable_mod.finishBatchDecode(self.model_handle, lease, self.batch_logits_flat[0 .. g_len * vocab], &outcome);
             for (g_sidx) |sidx| self.lanes[sidx].in_flight_batch = false;
+            self.sweepFinishedLanes();
 
             if (!fin_v.isOk()) {
-                // Fail-closed GPU CB error: end ALL requests in this group (places already force-reset).
-                for (g_sidx) |sidx| self.finishLane(sidx, .failed, fin_v, false, false);
+                // Fail-closed GPU CB error: end ALL remaining active requests in this group.
+                for (g_sidx) |sidx| {
+                    if (self.lanes[sidx].active) self.finishLane(sidx, .failed, fin_v, false, false);
+                }
                 continue;
             }
 
@@ -4671,16 +4683,12 @@ pub const Qwen4EngineRuntime = struct {
             _ = self.max_observed_batch_size.fetchMax(g_len_u32, .monotonic);
             if (!all_pure_greedy) _ = self.batched_cpu_sample_steps.fetchAdd(1, .monotonic);
 
+            var any_finish_staged = false;
             for (g_sidx, g_tok, 0..) |sidx, in_tok, bi| {
                 const lane = &self.lanes[sidx];
+                // Already torn down by `sweepFinishedLanes()` if sink stopped or client cancelled during CB.
+                if (!lane.active) continue;
                 const req = lane.req;
-
-                // Client returned `.stop` while this CB was in flight: emit 0 tokens, skip commit, tear down cleanly.
-                if (lane.stopped_during_inflight) {
-                    const rsn: Reason = if (lane.stopped_was_cancel or req.cancelled.load(.acquire)) .cancelled else .stop;
-                    self.finishLane(sidx, rsn, Verdict.ok, false, false);
-                    continue;
-                }
 
                 // Per-request non-finite isolation: end ONLY this request; healthy peers continue.
                 if (!outcome.row_finite[bi]) {
@@ -4735,6 +4743,7 @@ pub const Qwen4EngineRuntime = struct {
                     continue;
                 };
 
+                if (is_done) any_finish_staged = true;
                 self.pending_emits[self.pending_emit_count] = .{
                     .lane_idx = sidx,
                     .req = req,
@@ -4748,6 +4757,11 @@ pub const Qwen4EngineRuntime = struct {
                     .already_ended_in_sched = is_done,
                 };
                 self.pending_emit_count += 1;
+            }
+            // If the last group staged a finish whose slot is already ended in `Scheduler`,
+            // flush & sweep now so no stale active lane crosses into the next `planNextStep()`.
+            if (gi + 1 == g_cnt and any_finish_staged) {
+                self.flushAndSweep();
             }
         }
     }
@@ -4785,12 +4799,12 @@ pub const Qwen4EngineRuntime = struct {
             return self.drain_scratch.items.len > 0;
         }
         if (self.scheduler_faulted) {
-            self.flushPendingEmits();
+            self.flushAndSweep();
             self.failAllActiveAndPending(Verdict.refuse(.failed, "qwen4 scheduler faulted"));
             return false;
         }
-        if (self.pendingEmitsHasFinish()) self.flushPendingEmits();
         self.drainInbox();
+        self.sweepFinishedLanes();
         self.ensureConcurrencyState();
 
         const sched = &self.scheduler.?;
@@ -4800,7 +4814,7 @@ pub const Qwen4EngineRuntime = struct {
             if (vtable_mod.pollPoolBlockReady(self.model_handle)) |new_ready| {
                 self.setSchedulerReadyPlaces(new_ready, "stepOnce.publish");
                 if (self.scheduler_faulted) {
-                    self.flushPendingEmits();
+                    self.flushAndSweep();
                     self.failAllActiveAndPending(Verdict.refuse(.failed, "qwen4 scheduler setReadyPlaces failed"));
                     return false;
                 }
@@ -4814,7 +4828,7 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         const plan = sched.planNextStep() catch |err| {
-            self.flushPendingEmits();
+            self.flushAndSweep();
             // Fail closed on unexpected Scheduler OOM/error: finish BOTH active and pending clients
             // so workerMain never spins and no client hangs waiting for `.finished`.
             self.failAllActiveAndPending(verdictFromSchedError(err));
@@ -4822,7 +4836,7 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         if (plan.stepKind() == .idle) {
-            self.flushPendingEmits();
+            self.flushAndSweep();
             self.syncStatusCounts();
             return false;
         }
@@ -4839,7 +4853,7 @@ pub const Qwen4EngineRuntime = struct {
             const seq = sl.seq;
             if (seq.slot < self.lanes.len and !self.lanes[seq.slot].active) {
                 if (self.pending_reqs.fetchRemove(sl.request_id)) |kv| {
-                    self.flushPendingEmits();
+                    self.flushAndSweep();
                     if (self.attachLane(sh, seq, kv.value)) {
                         need_replan = true;
                     }
@@ -4853,13 +4867,13 @@ pub const Qwen4EngineRuntime = struct {
 
         switch (plan.stepKind()) {
             .idle => {
-                self.flushPendingEmits();
+                self.flushAndSweep();
                 return false;
             },
             .prefill_chunk => {
                 // T1: flush pending emits BEFORE starting `t_step0` so HTTP streaming time never
                 // pollutes `quickbatch`'s prompt-piece rate estimator.
-                self.flushPendingEmits();
+                self.flushAndSweep();
                 const t_step0 = nowNs();
                 var committed_tokens: u32 = 0;
                 for (plan.slice()) |item| {
@@ -4872,14 +4886,16 @@ pub const Qwen4EngineRuntime = struct {
             .decode_batch => {
                 const is_solo_decode = (plan.item_count == 1 and self.concurrentDemand() <= 1);
                 if (is_solo_decode) {
-                    self.flushPendingEmits();
+                    self.flushAndSweep();
                     const t_step0 = nowNs();
                     const seq = sched.slot_pool.seqHandle(plan.items[0].slot_handle) catch {
                         self.syncStatusCounts();
                         return true;
                     };
-                    self.stepSoloDecodeLane(seq.slot);
-                    sched.recordStepDuration(.decode_batch, plan.total_tokens, nowNs() -| t_step0);
+                    if (seq.slot < self.lanes.len and self.lanes[seq.slot].active) {
+                        self.stepSoloDecodeLane(seq.slot);
+                        sched.recordStepDuration(.decode_batch, plan.total_tokens, nowNs() -| t_step0);
+                    }
                 } else {
                     const t_step0 = nowNs();
                     self.stepBatchedDecodePlan(&plan);
@@ -4924,7 +4940,7 @@ pub const Qwen4EngineRuntime = struct {
         const has_sched = self.scheduler != null;
         if (has_sched) vtable_mod.ledgerPtr(self.model_handle).claimOwnerThread() catch {};
         defer {
-            self.flushPendingEmits();
+            self.flushAndSweep();
             // Drain every active/pending/inbox request with `.cancelled` before releasing Ledger ownership.
             for (self.lanes, 0..) |*lane, idx| {
                 if (lane.active) self.finishLane(@intCast(idx), .cancelled, Verdict.ok, false, false);
@@ -8728,5 +8744,260 @@ test "engine_entry (#434 review W1, W2, S1, T1): pending cancel wakes worker, se
         try testing.expectEqual(@as(u8, 2), l0.prefill_chunk_count);
         try testing.expectEqual(@as(u32, 64), l0.prefill_chunks[0]);
         try testing.expectEqual(@as(u32, 16), l0.prefill_chunks[1]);
+    }
+}
+
+test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path stop, and in-flight deferral" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io_t = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":32,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"eos_token_id":30},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io_t, .{ .sub_path = "config.json", .data = cfg_json });
+    const dir_path = try tmp.dir.realPathFileAlloc(io_t, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const StopSink = struct {
+        stop_after_toks: u32 = 1,
+        tok_count: u32 = 0,
+        done: bool = false,
+        reason: Reason = .failed,
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev.kind) {
+                .tokens => {
+                    self.tok_count += @intCast(ev.tokens.len);
+                    if (self.tok_count >= self.stop_after_toks) return .stop;
+                },
+                .finished => {
+                    self.done = true;
+                    self.reason = ev.reason;
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    const open_args: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 512,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":64}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
+    const mh = vtable_mod.openForServe(&open_args, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+    try testing.expect(mv.isOk());
+
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = mh,
+        .model_info = minfo,
+        .host = host,
+        .caps = .{ .logprobs = true, .batches = true, .prompt_logprobs = true },
+    };
+    defer {
+        rt.failAllActiveAndPending(Verdict.ok);
+        rt.deinitSchedulerOwned();
+        rt.pending_reqs.deinit(alloc);
+        rt.inbox_submit.deinit(alloc);
+        rt.live_reqs.deinit(alloc);
+    }
+    try rt.initScheduler();
+
+    const admitToDecode = struct {
+        fn run(r: *Qwen4EngineRuntime, req_id: u64, sink: *StopSink) !u32 {
+            const p = [_]u32{ 1, 2, 3, 4 };
+            try testing.expect(r.submit(req_id, &.{
+                .prompt = Span(u32).of(&p),
+                .max_tokens = 4,
+            }, .{ .ctx = @ptrCast(sink), .event = StopSink.onEvent }).isOk());
+            r.drainInbox();
+            const sched = &r.scheduler.?;
+            _ = try sched.planNextStep();
+            for (sched.slot_pool.activeSlots()) |sh| {
+                const sl = sched.slot_pool.getConst(sh) catch continue;
+                const seq = sl.seq;
+                if (seq.slot < r.lanes.len and !r.lanes[seq.slot].active) {
+                    if (r.pending_reqs.fetchRemove(sl.request_id)) |kv| {
+                        _ = r.attachLane(sh, seq, kv.value);
+                    }
+                }
+            }
+            for (r.lanes, 0..) |*l, idx| {
+                if (l.active and l.req.id == req_id) {
+                    _ = try sched.commitPrefill(l.slot_handle, p.len, true);
+                    l.kv_pos = p.len;
+                    l.prefill_done = true;
+                    l.emitted = 1;
+                    l.next_tok = 5;
+                    return @intCast(idx);
+                }
+            }
+            return error.TestUnexpectedResult;
+        }
+    }.run;
+
+    // 1. 1-lane fallback UAF (`batch_n == 1` in `stepBatchedDecodePlan`): staged token sink
+    //    returns `.stop` -> `flushAndSweep()` finishes & frees `lane.req`, and `stepBatchedDecodePlan`
+    //    skips `stepSoloPlainDecode` instead of dereferencing freed `lane.req`.
+    {
+        var s: StopSink = .{ .stop_after_toks = 1 };
+        const lidx = try admitToDecode(&rt, 1001, &s);
+        try testing.expect(!s.done);
+        rt.pending_emits[0] = .{
+            .lane_idx = lidx,
+            .req = rt.lanes[lidx].req,
+            .tok = 7,
+            .emit_tok = true,
+        };
+        rt.pending_emit_count = 1;
+        const plan = try rt.scheduler.?.planNextStep();
+        try testing.expectEqual(quickbatch.StepKind.decode_batch, plan.stepKind());
+        try testing.expectEqual(@as(u32, 1), plan.item_count);
+        rt.stepBatchedDecodePlan(&plan);
+        try testing.expect(s.done);
+        try testing.expectEqual(Reason.stop, s.reason);
+        try testing.expectEqual(@as(u32, 1), s.tok_count);
+        try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+    }
+
+    // 1b. Second 1-lane fallback (`g_len == 1 or !has_gpu` in `stepBatchedDecodePlan`): two
+    //     active lanes, lane A has staged token whose sink returns `.stop` -> lane A finishes
+    //     cleanly with `.stop` and is skipped without UAF while lane B proceeds.
+    {
+        var sa: StopSink = .{ .stop_after_toks = 1 };
+        var sb: StopSink = .{ .stop_after_toks = 99 };
+        const la = try admitToDecode(&rt, 1002, &sa);
+        const lb = try admitToDecode(&rt, 1003, &sb);
+        try testing.expect(la != lb);
+        rt.pending_emits[0] = .{
+            .lane_idx = la,
+            .req = rt.lanes[la].req,
+            .tok = 8,
+            .emit_tok = true,
+        };
+        rt.pending_emit_count = 1;
+        const plan = try rt.scheduler.?.planNextStep();
+        try testing.expectEqual(quickbatch.StepKind.decode_batch, plan.stepKind());
+        try testing.expectEqual(@as(u32, 2), plan.item_count);
+        rt.stepBatchedDecodePlan(&plan);
+        try testing.expect(sa.done);
+        try testing.expectEqual(Reason.stop, sa.reason);
+        try testing.expectEqual(@as(u32, 1), sa.tok_count);
+        // Lane B runs `stepSoloPlainDecode` on config-only handle (`.unsupported` -> `.failed`),
+        // proving Lane A was cleanly skipped without UAF and both lanes tore down cleanly.
+        try testing.expect(sb.done);
+        try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+    }
+
+    // 2. Last-token sink `.stop` overrides staged `.length` (and `.cancelled` overrides both).
+    {
+        var s_stop: StopSink = .{ .stop_after_toks = 1 };
+        const lidx = try admitToDecode(&rt, 1004, &s_stop);
+        rt.pending_emits[0] = .{
+            .lane_idx = lidx,
+            .req = rt.lanes[lidx].req,
+            .tok = 9,
+            .emit_tok = true,
+            .finish_reason = .length,
+            .keep_turn = true,
+            .already_ended_in_sched = false,
+        };
+        rt.pending_emit_count = 1;
+        rt.flushAndSweep();
+        try testing.expect(s_stop.done);
+        try testing.expectEqual(Reason.stop, s_stop.reason);
+        try testing.expectEqual(@as(u32, 1), s_stop.tok_count);
+        try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+
+        var s_cancel: StopSink = .{ .stop_after_toks = 1 };
+        const lidx2 = try admitToDecode(&rt, 1005, &s_cancel);
+        rt.lanes[lidx2].req.cancelled.store(true, .release);
+        rt.pending_emits[0] = .{
+            .lane_idx = lidx2,
+            .req = rt.lanes[lidx2].req,
+            .tok = 10,
+            .emit_tok = true,
+            .finish_reason = .length,
+            .keep_turn = true,
+            .already_ended_in_sched = false,
+        };
+        rt.pending_emit_count = 1;
+        rt.flushAndSweep();
+        try testing.expect(s_cancel.done);
+        try testing.expectEqual(Reason.cancelled, s_cancel.reason);
+        try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+    }
+
+    // 3. Solo path after staged `.stop` (`stepOnce()` -> `.decode_batch` -> `is_solo_decode`):
+    //    must end with `.stop` and emit 0 further tokens (fails if solo path flushes without sweeping).
+    {
+        var s_solo: StopSink = .{ .stop_after_toks = 1 };
+        const lidx = try admitToDecode(&rt, 1006, &s_solo);
+        rt.pending_emits[0] = .{
+            .lane_idx = lidx,
+            .req = rt.lanes[lidx].req,
+            .tok = 11,
+            .emit_tok = true,
+        };
+        rt.pending_emit_count = 1;
+        try testing.expect(rt.stepOnce());
+        try testing.expect(s_solo.done);
+        try testing.expectEqual(Reason.stop, s_solo.reason);
+        try testing.expectEqual(@as(u32, 1), s_solo.tok_count);
+        try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+    }
+
+    // 4. In-flight CB deferral: bare `flushPendingEmits` never finishes an `in_flight_batch` lane;
+    //    `sweepFinishedLanes` skips it until `in_flight_batch = false`, then finishes cleanly.
+    {
+        var s_inf: StopSink = .{ .stop_after_toks = 1 };
+        const lidx = try admitToDecode(&rt, 1007, &s_inf);
+        rt.lanes[lidx].in_flight_batch = true;
+        rt.pending_emits[0] = .{
+            .lane_idx = lidx,
+            .req = rt.lanes[lidx].req,
+            .tok = 12,
+            .emit_tok = true,
+        };
+        rt.pending_emit_count = 1;
+        rt.flushPendingEmits();
+        try testing.expect(rt.lanes[lidx].active);
+        try testing.expect(!s_inf.done);
+        try testing.expect(rt.lanes[lidx].pending_finish != null);
+        try testing.expectEqual(Reason.stop, rt.lanes[lidx].pending_finish.?.reason);
+        try testing.expect(!rt.lanes[lidx].pending_finish.?.keep_turn);
+        rt.sweepFinishedLanes();
+        try testing.expect(rt.lanes[lidx].active);
+        try testing.expect(!s_inf.done);
+        rt.lanes[lidx].in_flight_batch = false;
+        rt.sweepFinishedLanes();
+        try testing.expect(s_inf.done);
+        try testing.expectEqual(Reason.stop, s_inf.reason);
+        try testing.expectEqual(@as(u32, 1), s_inf.tok_count);
+        try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
     }
 }
