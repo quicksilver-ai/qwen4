@@ -1479,6 +1479,7 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         try std.testing.expect(vtb.alloc_slot.?(mh, 1, Span.of(&p0), &ch, &slot_u64, &cached).isOk());
         defer vtb.free_slot.?(mh, slot_u64, 0, 0);
         const sl: u32 = @intCast(slot_u64);
+        vt.setSlotDFlash2TapEnabled(mh, sl, false);
         vt.setSlotMtpObserveEnabled(mh, sl, false);
 
         var pf_logits: [VOCAB]f32 = undefined;
@@ -1547,6 +1548,7 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         try std.testing.expect(vtb.alloc_slot.?(mh, 1, Span.of(&p0), &ch, &slot_u64, &cached).isOk());
         defer vtb.free_slot.?(mh, slot_u64, 0, 0);
         const sl: u32 = @intCast(slot_u64);
+        vt.setSlotDFlash2TapEnabled(mh, sl, false);
         vt.setSlotMtpObserveEnabled(mh, sl, false);
 
         var pf_logits: [VOCAB]f32 = undefined;
