@@ -2241,6 +2241,9 @@ pub const MetalExecutor = struct {
     mtp_lazy_built: u64 = 0,
     mtp_lazy_kept: u64 = 0,
     mtp_lazy_boundary_refused: u64 = 0,
+    /// Host-visible BF16 logits slice from the most recent solo plain-greedy or batched greedy step
+    /// (zero-copy view into the step's scratch arena for bit-exact BF16 parity tests).
+    last_bf16_logits_for_test: ?[]const u16 = null,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -2298,6 +2301,7 @@ pub const MetalExecutor = struct {
         t_submit_ns: u64,
         encode_ms: f64,
         rt_compiles_at_submit: u64,
+        logits_bf16: ?[]const u16 = null,
     };
 
     /// Initializes the live Metal 4.0 executor from a real SafeTensors checkpoint directory.
@@ -4850,9 +4854,8 @@ pub const MetalExecutor = struct {
         return rcpt;
     }
 
-    /// Executes a `B = 2..16` batched Metal greedy decode step using Q2-G64 coarse shortlist +
-    /// exact Top-32 rerank (`encodeQ2LmHeadGreedyArgmax` on HINT packs, `<= 12`-chunked
-    /// `encodeOq4eQ2LmHeadGreedyArgmax` on oQ4e, or exact F32 argmax fallback when `lm_head_q2 == null`).
+    /// Executes a `B = 2..16` batched Metal greedy decode step using the exact solo plain-greedy
+    /// final step (`encodeServedLmHead(.bf16_only)` + `encodeTopKFiniteBf16(k_req = 1, suppress_mask)`).
     pub fn runBatchedDecodeGreedyStep(
         self: *MetalExecutor,
         slots: []const u32,
@@ -4935,6 +4938,7 @@ pub const MetalExecutor = struct {
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+        self.last_bf16_logits_for_test = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null;
         const ids_s = out_idx_gpu.hostSlice(i32) orelse return error.InvalidShape;
         try gpu_token_ids.read(ids_s[0..slots.len], self.cfg.vocab_size, out_tokens[0..slots.len]);
         forward_dataflow.advanceBatchedSlotCursors(active_slots, &meta);
@@ -5462,6 +5466,7 @@ pub const MetalExecutor = struct {
             .t_submit_ns = t_start_ns,
             .encode_ms = encode_ms,
             .rt_compiles_at_submit = rt0,
+            .logits_bf16 = logits_bf16.hostSlice(u16),
         };
     }
 
@@ -5591,6 +5596,7 @@ pub const MetalExecutor = struct {
             return err;
         };
         const tok_u32: u32 = @intCast(id_out[0]);
+        self.last_bf16_logits_for_test = cur.logits_bf16;
         const fed = cur.fed_token orelse {
             self.discardPendingPlainGreedyForSlot(slot);
             return error.InvalidShape;

@@ -363,9 +363,16 @@ fn verifyExecutorBatchedParity(
     defer snap_arena.deinit();
     const sa = snap_arena.allocator();
 
-    // 1. Compute single-slot `M = 1` reference outputs for all 16 heterogeneous slots on slot 0.
+    // 1. Compute single-slot `M = 1` reference outputs for all 16 heterogeneous slots on slot 0:
+    //    - F32 logits + slot state via `runForwardStep` (reference for `runBatchedDecodeStep`)
+    //    - Served solo plain-greedy token + raw BF16 logits via `submitPlainGreedyFirst` +
+    //      `finishPlainGreedyStep` with `suppress_mask` (reference for `runBatchedDecodeGreedyStep`).
+    const has_mask = exec.weights.suppressMaskGpuOpt() != null;
+    try std.testing.expect(exec.canPipelinePlainGreedy(0, has_mask));
     var toks16: [16]u32 = undefined;
     var refs: [16]SlotSnap = undefined;
+    var solo_greedy_toks: [16]u32 = undefined;
+    var solo_bf16_logits: [16][]u16 = undefined;
     for (0..16) |si| {
         toks16[si] = @intCast((si * 67 + 19) % vocab);
         seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[si], 0x5107_0000 + si);
@@ -373,6 +380,14 @@ fn verifyExecutorBatchedParity(
         _ = try exec.runForwardStep(0, toks16[si .. si + 1], .decode_batch, true, nh, &tel);
         const r0 = exec.logitsRowPtr(0, 0).?;
         refs[si] = try SlotSnap.capture(sa, &exec.slot_states[0], @as([*]const f32, @ptrCast(@alignCast(r0)))[0..vocab]);
+
+        seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[si], 0x5107_0000 + si);
+        var tel_sg: qwen4.call_telemetry.CallTelemetry = .{};
+        try exec.submitPlainGreedyFirst(0, toks16[si], has_mask, nh, &tel_sg);
+        solo_greedy_toks[si] = try exec.finishPlainGreedyStep(0, nh, &tel_sg);
+        const s_bf16 = exec.last_bf16_logits_for_test.?;
+        try std.testing.expectEqual(vocab, s_bf16.len);
+        solo_bf16_logits[si] = try sa.dupe(u16, s_bf16);
     }
 
     // 2. Test EVERY batch size `B in {2, 4, 8, 9, 12, 13, 16}` with ZERO late FC and ZERO rt_jit!
@@ -382,6 +397,7 @@ fn verifyExecutorBatchedParity(
     const out_logits = try sa.alloc(f32, 16 * vocab);
     var total_state_diff: usize = 0;
     var total_logit_diff: usize = 0;
+    var total_bf16_logit_diff: usize = 0;
     var total_greedy_diff: usize = 0;
     var max_logit_abs: f32 = 0.0;
 
@@ -412,14 +428,20 @@ fn verifyExecutorBatchedParity(
         max_logit_abs = @max(max_logit_abs, b_max_abs);
 
         // Exercise `runBatchedDecodeGreedyStep` (exact full-vocab BF16 + encodeTopKFiniteBf16 k=1,
-        // identical to solo plain greedy) and assert EVERY batched greedy token matches solo M=1!
+        // identical to solo plain greedy) and assert EVERY batched greedy token AND every raw BF16
+        // logit bit matches the served solo plain-greedy path!
         for (0..b) |bi| seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[bi], 0x5107_0000 + bi);
         var greedy_toks: [16]u32 = @splat(0);
         var tel_g: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeGreedyStep(slot_ids[0..b], toks16[0..b], nh, &tel_g, greedy_toks[0..b]);
+        const batch_bf16 = exec.last_bf16_logits_for_test.?;
+        try std.testing.expect(batch_bf16.len >= b * vocab);
         for (0..b) |bi| {
-            try std.testing.expectEqual(refs[bi].argmax_tok, greedy_toks[bi]);
+            try std.testing.expectEqual(solo_greedy_toks[bi], greedy_toks[bi]);
             try std.testing.expectEqual(SLOT_POSITIONS[bi] + 1, exec.slot_states[bi].kv_pos);
+            for (solo_bf16_logits[bi], batch_bf16[bi * vocab .. (bi + 1) * vocab]) |sb, bb| {
+                if (sb != bb) total_bf16_logit_diff += 1;
+            }
         }
 
         if (b_state > 0 or b_logit > 0) {
@@ -430,7 +452,7 @@ fn verifyExecutorBatchedParity(
     }
 
     // Also test non-trivial `slot_ids` permutations: slot 0 at `bi > 0` (`{5, 0, 11}`) and
-    // a batch excluding slot 0 (`{2, 7, 13}`), for both F32 logits and BF16 greedy tokens.
+    // a batch excluding slot 0 (`{2, 7, 13}`), for both F32 logits and BF16 greedy tokens + BF16 logits.
     for ([_][3]u32{ .{ 5, 0, 11 }, .{ 2, 7, 13 } }) |perm| {
         var p_toks: [3]u32 = undefined;
         for (perm, 0..) |sl_id, bi| {
@@ -452,21 +474,27 @@ fn verifyExecutorBatchedParity(
         var p_greedy: [3]u32 = @splat(0);
         var tel_pg: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeGreedyStep(&perm, &p_toks, nh, &tel_pg, &p_greedy);
+        const perm_bf16 = exec.last_bf16_logits_for_test.?;
+        try std.testing.expect(perm_bf16.len >= 3 * vocab);
         for (perm, 0..) |sl_id, bi| {
-            try std.testing.expectEqual(refs[sl_id].argmax_tok, p_greedy[bi]);
+            try std.testing.expectEqual(solo_greedy_toks[sl_id], p_greedy[bi]);
             try std.testing.expectEqual(SLOT_POSITIONS[sl_id] + 1, exec.slot_states[sl_id].kv_pos);
+            for (solo_bf16_logits[sl_id], perm_bf16[bi * vocab .. (bi + 1) * vocab]) |sb, bb| {
+                if (sb != bb) total_bf16_logit_diff += 1;
+            }
         }
     }
 
     const late1 = fc_dispatch.lateFcSpecializations();
     const rt1 = runtimeCompileCount(exec.ctx.dev);
-    std.debug.print("[batched-decode] {s}: B={{2,4,8,9,12,13,16}} state_diff={d} logit_diff={d} max_abs={e:.3} greedy_diff={d} late_fc={d} rt_jit={d}\n", .{
-        label, total_state_diff, total_logit_diff, max_logit_abs, total_greedy_diff, late1 - late0, rt1 -| rt0,
+    std.debug.print("[batched-decode] {s}: B={{2,4,8,9,12,13,16}} state_diff={d} logit_diff={d} bf16_logit_diff={d} max_abs={e:.3} greedy_diff={d} late_fc={d} rt_jit={d}\n", .{
+        label, total_state_diff, total_logit_diff, total_bf16_logit_diff, max_logit_abs, total_greedy_diff, late1 - late0, rt1 -| rt0,
     });
     try std.testing.expectEqual(late0, late1);
     if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
     try std.testing.expectEqual(@as(usize, 0), total_state_diff);
     try std.testing.expectEqual(@as(usize, 0), total_logit_diff);
+    try std.testing.expectEqual(@as(usize, 0), total_bf16_logit_diff);
     try std.testing.expectEqual(@as(usize, 0), total_greedy_diff);
 }
 
@@ -499,6 +527,8 @@ fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.Exp
     try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_0001);
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
 
+    var mask: [VOCAB]bool = @splat(false);
+    mask[0] = true;
     var exec = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
         model_dir,
@@ -513,7 +543,7 @@ fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.Exp
         16,
         0,
         &nh,
-        null,
+        &mask,
         null,
         null,
     );
@@ -686,6 +716,8 @@ test "gpu-batched-decode: oQ4e (B=2..16 all heterogeneous dense+sparse + Q2 LM-h
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
 
+    var mask: [VOCAB]bool = @splat(false);
+    mask[0] = true;
     var exec = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
         model_dir,
@@ -700,11 +732,183 @@ test "gpu-batched-decode: oQ4e (B=2..16 all heterogeneous dense+sparse + Q2 LM-h
         16,
         0,
         &nh,
-        null,
+        &mask,
         null,
         null,
     );
     defer exec.deinit();
     exec.step_log_count = 1000;
     try verifyExecutorBatchedParity("oQ4e", &exec, &nh);
+}
+
+test "gpu-batched-decode: planted BF16 tie (distinct F32) and suppressed top token picks lowest unsuppressed index" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // Part A: Planted kernel-level proof on `encodeTopKFiniteBf16` (`M = 1` solo vs `M = 4` batched):
+    //   - `sup_idx` (17): highest logit (+20.0) AND suppressed (`mask[17] = 1`) -> MUST be skipped.
+    //   - `tie_hi` (91): F32 10.025 (strictly higher in F32 than 10.000, rounds to BF16 10.0 = 0x4120).
+    //   - `tie_lo` (43 < 91): F32 10.000 (rounds to identical BF16 10.0 = 0x4120).
+    // Both solo and batched MUST pick `43` (lowest unsuppressed index on a BF16 tie).
+    {
+        const f_lo: f32 = 10.0;
+        const f_hi: f32 = 10.025;
+        try std.testing.expect(f_hi > f_lo);
+        const b_lo = qs.f32ToBf16(f_lo);
+        const b_hi = qs.f32ToBf16(f_hi);
+        try std.testing.expectEqual(b_lo, b_hi);
+
+        const sup_idx: usize = 17;
+        const tie_lo: usize = 43;
+        const tie_hi: usize = 91;
+
+        var ctx = try qs.Context.init(alloc);
+        defer ctx.deinit();
+        var arena = try ctx.createArena(4 * 1024 * 1024);
+        defer arena.deinit();
+
+        const mask_t = try arena.allocTensor(&.{@as(i32, VOCAB)}, .uint8);
+        @memset(mask_t.hostSlice(u8).?, 0);
+        mask_t.hostSlice(u8).?[sup_idx] = 1;
+
+        for ([_]i32{ 1, 4 }) |m| {
+            const logits_t = try arena.allocTensor(&.{ m, @as(i32, VOCAB) }, .bfloat16);
+            const part_val = try arena.allocTensor(&.{ m, 64 }, .float32);
+            const part_idx = try arena.allocTensor(&.{ m, 64 }, .int32);
+            const out_val = try arena.allocTensor(&.{ m, 1 }, .float32);
+            const out_idx = try arena.allocTensor(&.{ m, 1 }, .int32);
+            const nf_t = try arena.allocTensor(&.{1}, .uint32);
+            nf_t.hostSlice(u32).?[0] = 0;
+
+            const ls = logits_t.hostSlice(u16).?;
+            @memset(ls, qs.f32ToBf16(-3.0));
+            for (0..@as(usize, @intCast(m))) |row| {
+                ls[row * VOCAB + sup_idx] = qs.f32ToBf16(20.0);
+                ls[row * VOCAB + tie_hi] = b_hi;
+                ls[row * VOCAB + tie_lo] = b_lo;
+            }
+
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try @import("qwen4_model").dispatch.encodeTopKFiniteBf16(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = logits_t,
+                .part_val = part_val,
+                .part_idx = part_idx,
+                .out_val = out_val,
+                .out_idx = out_idx,
+                .nonfinite_flag = nf_t,
+                .k_req = 1,
+                .suppress_mask = mask_t,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqual(@as(u32, 0), nf_t.hostSlice(u32).?[0]);
+            for (0..@as(usize, @intCast(m))) |row| {
+                try std.testing.expectEqual(@as(i32, @intCast(tie_lo)), out_idx.hostSlice(i32).?[row]);
+            }
+        }
+    }
+
+    // Part B: End-to-end executor proof — suppress the unmasked top token of a real HINT8-E4-P4
+    // checkpoint and verify solo `finishPlainGreedyStep` and batched `runBatchedDecodeGreedyStep`
+    // skip the suppressed winner and pick the exact same lowest unsuppressed BF16 winner.
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model_tmp = std.testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+
+        var spec: layout.Model = .{
+            .vocab = VOCAB,
+            .layers = 3,
+            .attention_every = 3,
+            .experts = 256,
+            .kind = .hint4v2_s16d16,
+            .trunk_kind = .hint8,
+            .quant_section = layout.HINT4V2_S16D16_SECTION,
+            .norms = .folded,
+            .ple_rows = 1,
+        };
+        const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+        var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+        spec.ple_rows = nh.total_rows;
+        try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_5099);
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        // Discover unmasked top token on slot 0 first.
+        var unmasked_top: u32 = 0;
+        {
+            var exec0 = try metal_exec.MetalExecutor.initWithOptions(
+                alloc,
+                model_dir,
+                cfg,
+                .hint8,
+                .resident,
+                null,
+                CTX_WIN,
+                64,
+                .bf16,
+                false,
+                1,
+                0,
+                &nh,
+                null,
+                null,
+                null,
+            );
+            defer exec0.deinit();
+            exec0.step_log_count = 1000;
+            seedSlotState(&exec0.slot_states[0], SLOT_POSITIONS[0], 0x5107_0000);
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            try exec0.submitPlainGreedyFirst(0, 19, false, &nh, &tel);
+            unmasked_top = try exec0.finishPlainGreedyStep(0, &nh, &tel);
+        }
+
+        // Re-open with `suppress_mask[unmasked_top] = true` at max_concurrent = 4.
+        var sup_mask: [VOCAB]bool = @splat(false);
+        sup_mask[unmasked_top] = true;
+        var exec = try metal_exec.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .hint8,
+            .resident,
+            null,
+            CTX_WIN,
+            64,
+            .bf16,
+            false,
+            4,
+            0,
+            &nh,
+            &sup_mask,
+            null,
+            null,
+        );
+        defer exec.deinit();
+        exec.step_log_count = 1000;
+
+        seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[0], 0x5107_0000);
+        var tel_s: qwen4.call_telemetry.CallTelemetry = .{};
+        try exec.submitPlainGreedyFirst(0, 19, true, &nh, &tel_s);
+        const solo_masked = try exec.finishPlainGreedyStep(0, &nh, &tel_s);
+        try std.testing.expect(solo_masked != unmasked_top);
+
+        var slot_ids = [_]u32{ 0, 1, 2, 3 };
+        var toks = [_]u32{ 19, 19, 19, 19 };
+        for (0..4) |bi| seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[0], 0x5107_0000);
+        var got_toks: [4]u32 = @splat(0);
+        var tel_b: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runBatchedDecodeGreedyStep(&slot_ids, &toks, &nh, &tel_b, &got_toks);
+        for (got_toks) |gt| {
+            try std.testing.expect(gt != unmasked_top);
+            try std.testing.expectEqual(solo_masked, gt);
+        }
+        std.debug.print("[batched-decode] planted BF16-tie + suppressed-top (suppressed={d} -> picked={d}): PASS\n", .{ unmasked_top, solo_masked });
+    }
 }
