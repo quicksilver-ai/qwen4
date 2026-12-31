@@ -1456,13 +1456,17 @@ fn attachSeqInternal(
     }
     const avoid_slot: ?u32 = if (prefer_slot0) null else h.turn.keptSlot();
     var slot_opt = h.pickFreeGpuSlotAvoiding(avoid_slot);
-    if (slot_opt == null and !slot0_only_capture) {
-        // Raw vtable callers (`cAllocSlot`) have no off-step worker loop; materialize planned
-        // extra pool blocks on demand if a second concurrent slot is requested.
-        if (h.gpu) |*g| {
-            if (g.hasExtraPoolBlocks()) {
-                g.materializeExtraBlocksSync() catch {};
-                slot_opt = h.pickFreeGpuSlotAvoiding(avoid_slot);
+    if (!slot0_only_capture) {
+        const hit_avoid = avoid_slot != null and slot_opt != null and slot_opt.? == avoid_slot.?;
+        if (slot_opt == null or hit_avoid) {
+            // Raw vtable callers (`cAllocSlot`) have no off-step worker loop; materialize planned
+            // extra pool blocks on demand if a second concurrent slot or non-kept slot is needed.
+            if (h.gpu) |*g| {
+                if (g.hasExtraPoolBlocks() and g.readyPlacesCount() < g.max_concurrent) {
+                    if (slot_opt) |s| g.releaseReadyPlace(s);
+                    g.materializeExtraBlocksSync() catch {};
+                    slot_opt = h.pickFreeGpuSlotAvoiding(avoid_slot);
+                }
             }
         }
     }

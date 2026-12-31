@@ -4646,6 +4646,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             null,
         );
         defer exec.deinit();
+        _ = try exec.ensureTestSlotState(1);
         try std.testing.expect(exec.weights.mtp != null);
         // The depth is the one of the plan, also if the variable changes after the open.
         try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "1", 1));

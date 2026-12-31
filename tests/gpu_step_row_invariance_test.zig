@@ -1486,6 +1486,7 @@ fn runPackedPackRowInvariance(
         null,
     );
     defer exec.deinit();
+    const sl1 = try exec.ensureTestSlotState(1);
     exec.step_log_count = 1000;
 
     // Attach read-only verify capture buffers on slot 0 (no MTP weights in synthetic pack).
@@ -1580,12 +1581,12 @@ fn runPackedPackRowInvariance(
     for ([_]u32{ 100, 2055 }) |pos| {
         for ([_]step_kernels.Shape{ .line, .tree }) |shape| {
             const path: []const usize = if (shape == .line) &line_path else &branch_path;
-            seedPair(&exec.slot_states[0], &exec.slot_states[1], pos, 0x9900 + pos);
+            seedPair(&exec.slot_states[0], sl1, pos, 0x9900 + pos);
             var alone: [8][VOCAB]u16 = undefined;
             for (path, alone[0..path.len]) |node, *o| {
                 var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tokens[node .. node + 1], &exec.slot_states[1], true, null, &nh, &tel);
-                for (o, exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB]) |*dst, l| dst.* = qs.f32ToBf16(l);
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tokens[node .. node + 1], sl1, true, null, &nh, &tel);
+                for (o, sl1.logits_f32.hostSlice(f32).?[0..VOCAB]) |*dst, l| dst.* = qs.f32ToBf16(l);
             }
             for (if (shape == .line) 2 else 3..tokens.len + 1) |n| {
                 const parents: []const i16 = if (shape == .line) &chain else &branching;

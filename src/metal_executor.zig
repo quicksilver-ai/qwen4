@@ -4291,6 +4291,15 @@ pub const MetalExecutor = struct {
         }
     }
 
+    /// Test helper: materializes lazy extra pool blocks on demand and returns the live
+    /// `*SlotGpuState` for `slot` (`0..max_concurrent-1`). Keeps production lazy Block-0-only
+    /// open intact while giving direct `MetalExecutor` tests one call for any slot.
+    pub fn ensureTestSlotState(self: *MetalExecutor, slot: u32) ExecutorError!*SlotGpuState {
+        if (self.slotStatePtr(slot)) |p| return p;
+        try self.materializeExtraBlocksSync();
+        return self.slotStatePtr(slot) orelse error.InvalidSlot;
+    }
+
     pub const TrimBlocksResult = struct {
         freed_bytes: u64 = 0,
         ready_places: u32 = 1,
