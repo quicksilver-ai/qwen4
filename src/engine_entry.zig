@@ -212,6 +212,13 @@ const ActiveLane = struct {
     plain_steps: u64 = 0,
     plain_pipelined_steps: u64 = 0,
     plain_discarded_steps: u64 = 0,
+    plain_decode_tokens: u32 = 0,
+    batched_decode_tokens: u32 = 0,
+    decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]u32 = @splat(0),
+    cpu_sample_steps: u32 = 0,
+    draft_steps: u32 = 0,
+    spec_disabled_concurrency: bool = false,
+    max_batch_seen: u32 = 1,
     logged_ple_summary: bool = false,
 };
 
@@ -364,6 +371,11 @@ pub const Qwen4EngineRuntime = struct {
     disable_df2_1sync_for_test: std.atomic.Value(bool) = .init(false),
     last_plain_pipelined_steps: std.atomic.Value(u64) = .init(0),
     last_plain_discarded_steps: std.atomic.Value(u64) = .init(0),
+    batched_decode_steps: std.atomic.Value(u64) = .init(0),
+    batched_cpu_sample_steps: std.atomic.Value(u64) = .init(0),
+    max_observed_batch_size: std.atomic.Value(u32) = .init(0),
+    spec_disabled_concurrency_count: std.atomic.Value(u64) = .init(0),
+    decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]std.atomic.Value(u64) = @splat(.init(0)),
     test_before_commit_hook: ?TestBeforeCommitHook = null,
     test_before_commit_ctx: ?*anyopaque = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
@@ -3319,6 +3331,13 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
+    /// Single owner for shared 1x drafter ownership transfers across the entire engine.
+    fn syncDrafterOwner(self: *Qwen4EngineRuntime, desired_owner: ?u32) void {
+        if (vtable_mod.drafterOwner(self.model_handle) != desired_owner) {
+            vtable_mod.setDrafterOwner(self.model_handle, desired_owner);
+        }
+    }
+
     /// Ensures solo-only speculative / pipelined state is cleanly detached before `N >= 2` execution.
     fn ensureConcurrencyState(self: *Qwen4EngineRuntime) void {
         const sched = &self.scheduler.?;
@@ -3340,15 +3359,18 @@ pub const Qwen4EngineRuntime = struct {
             }
             if (lane.spec_active) {
                 lane.spec_active = false;
+                lane.spec_disabled_concurrency = true;
+                _ = self.spec_disabled_concurrency_count.fetchAdd(1, .monotonic);
+                if (lane.stats.drafted == 0) {
+                    lane.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, "none");
+                }
                 vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, lane.gpu_slot, false);
                 vtable_mod.setSlotMtpObserveEnabled(self.model_handle, lane.gpu_slot, false);
             }
             lane.can_pipe_plain = false;
         }
         vtable_mod.discardPendingMtpLazyAll(self.model_handle);
-        if (vtable_mod.drafterOwner(self.model_handle) != null) {
-            vtable_mod.setDrafterOwner(self.model_handle, null);
-        }
+        self.syncDrafterOwner(null);
     }
 
     /// Attaches a newly admitted `Scheduler` slot to a physical GPU slot and initializes its `ActiveLane`.
@@ -3378,6 +3400,18 @@ pub const Qwen4EngineRuntime = struct {
             eff_cache.cold = true;
             eff_cache.keep = false;
         }
+        const is_solo_admit = (self.active_lane_count == 0 and sched.activeSlotCount() == 1 and sched.pendingCount() == 0 and self.inboxSubmitCount() == 0);
+        const use_spec = is_solo_admit and self.canReqUseSpec(req);
+        if (use_spec) {
+            // Pre-bind drafter ownership to any kept `#80` turn slot BEFORE `attachSchedulerSeq` so
+            // `restoreTurn` populates its DFlash2/MTP state cleanly under our single owner policy.
+            if (vtable_mod.keptTurnSlot(self.model_handle)) |kept_slot| {
+                self.syncDrafterOwner(kept_slot);
+            }
+        } else {
+            self.syncDrafterOwner(null);
+        }
+
         var gpu_slot: u32 = 0;
         var cached: u32 = 0;
         const attach_v = vtable_mod.attachSchedulerSeq(
@@ -3455,16 +3489,10 @@ pub const Qwen4EngineRuntime = struct {
             };
         }
 
-        const is_solo_admit = (self.active_lane_count == 0 and sched.activeSlotCount() == 1 and sched.pendingCount() == 0 and self.inboxSubmitCount() == 0);
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        const use_spec = is_solo_admit and self.canReqUseSpec(req);
         const spec_drafter_kind = if (use_spec) (vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp) else .mtp;
         if (use_spec) {
-            // On `#80` turn hit (`cached > 0`), `attachSchedulerSeq` already moved drafter ownership
-            // to `gpu_slot` BEFORE `restoreTurn` so restored DFlash2/MTP state is preserved intact.
-            if (cached == 0 and vtable_mod.drafterOwner(self.model_handle) != gpu_slot) {
-                vtable_mod.setDrafterOwner(self.model_handle, gpu_slot);
-            }
+            self.syncDrafterOwner(gpu_slot);
             self.last_fused_commit_draft_rounds.store(0, .release);
             self.last_fused_mtp_verify_consumed_rounds.store(0, .release);
             self.last_copy_rounds.store(0, .release);
@@ -3592,8 +3620,47 @@ pub const Qwen4EngineRuntime = struct {
             lane.dump_last_buf = null;
         }
 
-        // Emit `.finished` BEFORE resetting the GPU slot so callers do not wait for reset latency.
+        if (lane.spec_disabled_concurrency and lane.stats.drafted == 0) {
+            lane.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, "none");
+        }
+        const drafts_skipped = vtable_mod.draftsSkippedNotOwner(self.model_handle);
+        const cpu_sample_steps = self.batched_cpu_sample_steps.load(.acquire);
+
+        // Emit `.finished` BEFORE resetting the GPU slot or logging summary so callers never wait.
         emitFinished(req.sink, req.id, reason, &lane.stats, verdict);
+
+        if (lane.emitted > 0 or lane.spec_disabled_concurrency or drafts_skipped > 0) {
+            var hist_buf: [192]u8 = undefined;
+            var hist_len: usize = 0;
+            for (1..MAX_BATCH_SLOTS + 1) |bs| {
+                const cnt = lane.decode_steps_by_batch[bs];
+                if (cnt == 0) continue;
+                const sep: []const u8 = if (hist_len == 0) "" else ",";
+                const piece = std.fmt.bufPrint(hist_buf[hist_len..], "{s}{d}:{d}", .{ sep, bs, cnt }) catch break;
+                hist_len += piece.len;
+            }
+            const hist_str: []const u8 = if (hist_len > 0) hist_buf[0..hist_len] else "none";
+            std.debug.print(
+                "qwen4[conc_summary]: req={d} gen={d} decode_steps={s} cpu_sample_steps={d} draft_steps={d} plain_tokens={d} batched_tokens={d} drafted={d} accepted={d} spec_mode={s} spec_disabled_conc={} max_batch={d} batched_steps={d} batched_cpu_sample_steps={d} drafts_skipped_not_owner={d}\n",
+                .{
+                    req.id,
+                    lane.emitted,
+                    hist_str,
+                    lane.cpu_sample_steps,
+                    lane.draft_steps,
+                    lane.plain_decode_tokens,
+                    lane.batched_decode_tokens,
+                    lane.stats.drafted,
+                    lane.stats.accepted,
+                    std.mem.sliceTo(&lane.stats.spec_mode, 0),
+                    lane.spec_disabled_concurrency,
+                    lane.max_batch_seen,
+                    self.batched_decode_steps.load(.acquire),
+                    cpu_sample_steps,
+                    drafts_skipped,
+                },
+            );
+        }
 
         if (!already_ended_in_sched) {
             if (self.scheduler) |*s| _ = s.cancel(req.sched_id) catch {};
@@ -3602,7 +3669,7 @@ pub const Qwen4EngineRuntime = struct {
         const keep_turn = keep_slot_cache and eff_cache.keep;
         vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, keep_turn, usable);
         if (!keep_turn and vtable_mod.drafterOwner(self.model_handle) == gpu_slot) {
-            vtable_mod.setDrafterOwner(self.model_handle, null);
+            self.syncDrafterOwner(null);
         }
 
         lane.active = false;
@@ -3714,6 +3781,10 @@ pub const Qwen4EngineRuntime = struct {
         const req = lane.req;
         if (req.cancelled.load(.acquire)) {
             self.finishLane(seq.slot, .cancelled, Verdict.ok, false, false);
+            return;
+        }
+        if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
+            self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
             return;
         }
 
@@ -3864,6 +3935,10 @@ pub const Qwen4EngineRuntime = struct {
             self.finishLane(slot_idx, .length, Verdict.ok, true, false);
             return;
         }
+        if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
+            self.finishLane(slot_idx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
+            return;
+        }
 
         const input_tok = lane.next_tok;
         const host_has_model_mask = self.model_suppress_mask != null;
@@ -3962,10 +4037,14 @@ pub const Qwen4EngineRuntime = struct {
                 new_tok = lane.tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &lane.rng));
                 lane.plain_sample_cpu_ns += nowNs() -| t_sc0;
                 lane.plain_steps += 1;
+                lane.cpu_sample_steps += 1;
             }
         }
 
         lane.stats.rounds += 1;
+        lane.plain_decode_tokens += 1;
+        lane.decode_steps_by_batch[1] += 1;
+        _ = self.decode_steps_by_batch[1].fetchAdd(1, .monotonic);
         lane.next_tok = new_tok;
         var finish_reason: ?Reason = null;
         if (req.cancelled.load(.acquire)) {
@@ -4006,8 +4085,12 @@ pub const Qwen4EngineRuntime = struct {
         if (!lane.active) return;
         if (lane.solo_spec != null) {
             const kv_before = lane.kv_pos;
+            const drafted_before = lane.stats.drafted;
             const res = self.stepOneSpecRound(lane);
             const kv_after = lane.kv_pos;
+            lane.decode_steps_by_batch[1] += 1;
+            _ = self.decode_steps_by_batch[1].fetchAdd(1, .monotonic);
+            if (lane.stats.drafted > drafted_before) lane.draft_steps += 1;
             const sched = &self.scheduler.?;
             const ledger = vtable_mod.ledgerPtr(self.model_handle);
 
@@ -4076,6 +4159,10 @@ pub const Qwen4EngineRuntime = struct {
                 self.finishLane(seq.slot, .length, Verdict.ok, true, false);
                 continue;
             }
+            if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
+                self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
+                continue;
+            }
             slot_indices[batch_n] = seq.slot;
             gpu_slots[batch_n] = lane.gpu_slot;
             input_toks[batch_n] = lane.next_tok;
@@ -4092,6 +4179,14 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         // Batched decode (`B in 2..16`): fast GPU greedy path when every lane is pure greedy with logprobs=0.
+        const batch_n_u32: u32 = @intCast(batch_n);
+        _ = self.batched_decode_steps.fetchAdd(1, .monotonic);
+        _ = self.decode_steps_by_batch[batch_n].fetchAdd(1, .monotonic);
+        _ = self.max_observed_batch_size.fetchMax(batch_n_u32, .monotonic);
+        for (slot_indices[0..batch_n]) |sidx| {
+            self.lanes[sidx].max_batch_seen = @max(self.lanes[sidx].max_batch_seen, batch_n_u32);
+            self.lanes[sidx].decode_steps_by_batch[batch_n] += 1;
+        }
         var all_pure_greedy = vtable_mod.hasMetalGpu(self.model_handle);
         if (all_pure_greedy) {
             for (slot_indices[0..batch_n]) |sidx| {
@@ -4122,6 +4217,8 @@ pub const Qwen4EngineRuntime = struct {
                 const req = lane.req;
                 lane.kv_pos += 1;
                 lane.stats.rounds += 1;
+                lane.plain_decode_tokens += 1;
+                lane.batched_decode_tokens += 1;
                 const new_tok = lane.tg_state.apply(raw_tok);
                 lane.next_tok = new_tok;
 
@@ -4161,6 +4258,7 @@ pub const Qwen4EngineRuntime = struct {
             for (slot_indices[0..batch_n]) |sidx| self.finishLane(sidx, .failed, fv, false, false);
             return;
         }
+        _ = self.batched_cpu_sample_steps.fetchAdd(1, .monotonic);
         const bv = vtable_mod.decodeBatchSlice(
             self.model_handle,
             gpu_slots[0..batch_n],
@@ -4178,6 +4276,9 @@ pub const Qwen4EngineRuntime = struct {
             const req = lane.req;
             lane.kv_pos += 1;
             lane.stats.rounds += 1;
+            lane.plain_decode_tokens += 1;
+            lane.batched_decode_tokens += 1;
+            lane.cpu_sample_steps += 1;
             const row: []const f32 = self.batch_logits_flat[bi * vocab .. (bi + 1) * vocab];
             const new_tok = lane.tg_state.apply(self.sampleNextToken(row, req.sampling, &lane.rng));
             lane.next_tok = new_tok;
@@ -4492,6 +4593,29 @@ pub fn lastPlainDiscardedStepsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
     defer EngineHandles.releaseLive(rt);
     return rt.last_plain_discarded_steps.load(.acquire);
+}
+
+pub const ConcurrencyTelemetry = struct {
+    batched_decode_steps: u64 = 0,
+    batched_cpu_sample_steps: u64 = 0,
+    max_observed_batch_size: u32 = 0,
+    spec_disabled_concurrency_count: u64 = 0,
+    decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]u64 = @splat(0),
+};
+
+/// Returns multi-stream batch execution counters for testing and verification.
+pub fn concurrencyTelemetryForTest(handle: *anyopaque) ConcurrencyTelemetry {
+    const rt = EngineHandles.acquireLive(handle) orelse return .{};
+    defer EngineHandles.releaseLive(rt);
+    var hist: [MAX_BATCH_SLOTS + 1]u64 = @splat(0);
+    for (1..MAX_BATCH_SLOTS + 1) |bs| hist[bs] = rt.decode_steps_by_batch[bs].load(.acquire);
+    return .{
+        .batched_decode_steps = rt.batched_decode_steps.load(.acquire),
+        .batched_cpu_sample_steps = rt.batched_cpu_sample_steps.load(.acquire),
+        .max_observed_batch_size = rt.max_observed_batch_size.load(.acquire),
+        .spec_disabled_concurrency_count = rt.spec_disabled_concurrency_count.load(.acquire),
+        .decode_steps_by_batch = hist,
+    };
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {

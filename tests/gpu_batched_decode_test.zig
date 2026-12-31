@@ -1086,6 +1086,40 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         try std.testing.expectEqualSlices(u32, solo[idx].toks[0..GEN], conc[idx].toks[0..GEN]);
     }
 
+    // 2b. Four equal-length requests submitted together: >= 90% of decode steps MUST run at batch size 4
+    //     (guards against silent serialization like #138).
+    {
+        var eq_prompts: [4][24]u32 = undefined;
+        for (&eq_prompts, 0..) |*ep, pi| {
+            for (ep, 0..) |*t, i| t.* = @intCast((i * (29 + pi * 6) + 17 + pi * 13) % VOCAB);
+        }
+        const ct_before = entry.concurrencyTelemetryForTest(eh);
+        var eq: [4]Collector = .{ .{}, .{}, .{}, .{} };
+        for (0..4) |idx| {
+            const sv = eng.submit.?(eh, @intCast(15 + idx), &.{
+                .prompt = Span.of(&eq_prompts[idx]),
+                .max_tokens = 24,
+                .no_drafts = true,
+                .cache = .{ .keep = false, .cold = true },
+                .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+            }, .{ .ctx = @ptrCast(&eq[idx]), .event = Collector.onEvent });
+            try std.testing.expect(sv.isOk());
+        }
+        for (0..4) |idx| {
+            eq[idx].waitDone(io);
+            try std.testing.expectEqual(entry.Reason.length, eq[idx].reason);
+            try std.testing.expectEqual(@as(usize, 24), eq[idx].len);
+        }
+        const ct_after = entry.concurrencyTelemetryForTest(eh);
+        var tot_steps: u64 = 0;
+        for (1..ct_after.decode_steps_by_batch.len) |bs| {
+            tot_steps += ct_after.decode_steps_by_batch[bs] - ct_before.decode_steps_by_batch[bs];
+        }
+        const b4_steps = ct_after.decode_steps_by_batch[4] - ct_before.decode_steps_by_batch[4];
+        try std.testing.expect(tot_steps > 0);
+        try std.testing.expect(b4_steps * 10 >= tot_steps * 9);
+    }
+
     // 3. Concurrent `N = 2` stochastic sampling requests (`decodeBatchSlice` path) complete cleanly.
     var samp: [2]Collector = .{ .{}, .{} };
     for (0..2) |idx| {
@@ -1103,8 +1137,13 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         try std.testing.expectEqual(entry.Reason.length, samp[idx].reason);
         try std.testing.expectEqual(@as(usize, 8), samp[idx].len);
     }
+    const ct = entry.concurrencyTelemetryForTest(eh);
+    try std.testing.expect(ct.batched_decode_steps > 0);
+    try std.testing.expect(ct.max_observed_batch_size >= 2);
+    try std.testing.expect(ct.batched_cpu_sample_steps > 0);
 
-    // 4. Mid-stream cancel of 1 of 2 concurrent requests leaves the survivor bit-identical to solo.
+    // 4. Mid-stream sink-stop (`.stop`) and explicit `cancel()` (`.cancelled`) of 1 of 2 concurrent
+    //    requests each leave the survivor bit-identical to solo.
     var c_keep: Collector = .{};
     var c_drop: Collector = .{ .cancel_after = 4 };
     try std.testing.expect(eng.submit.?(eh, 30, &.{
@@ -1123,8 +1162,38 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
     }, .{ .ctx = @ptrCast(&c_drop), .event = Collector.onEvent }).isOk());
     c_drop.waitDone(io);
     c_keep.waitDone(io);
-    try std.testing.expectEqual(entry.Reason.cancelled, c_drop.reason);
+    try std.testing.expectEqual(entry.Reason.stop, c_drop.reason);
+    try std.testing.expectEqual(@as(usize, 4), c_drop.len);
     try std.testing.expectEqual(entry.Reason.length, c_keep.reason);
     try std.testing.expectEqualSlices(u32, solo[0].toks[0..GEN], c_keep.toks[0..GEN]);
-    std.debug.print("[batched-e2e] engine_entry quickbatch max_concurrent=16 (N=4 greedy bit-exact, N=2 sampling, mid-stream cancel): PASS\n", .{});
+
+    // Explicit `eng.cancel` mid-stream while a second request decodes concurrently.
+    var c_keep2: Collector = .{};
+    var c_cancel: Collector = .{};
+    try std.testing.expect(eng.submit.?(eh, 40, &.{
+        .prompt = Span.of(&p2),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_keep2), .event = Collector.onEvent }).isOk());
+    try std.testing.expect(eng.submit.?(eh, 41, &.{
+        .prompt = Span.of(&p3),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_cancel), .event = Collector.onEvent }).isOk());
+    _ = eng.cancel.?(eh, 41);
+    c_cancel.waitDone(io);
+    c_keep2.waitDone(io);
+    try std.testing.expect(c_cancel.reason == .cancelled or c_cancel.reason == .length);
+    try std.testing.expectEqual(entry.Reason.length, c_keep2.reason);
+    try std.testing.expectEqualSlices(u32, solo[2].toks[0..GEN], c_keep2.toks[0..GEN]);
+    const ct_final = entry.concurrencyTelemetryForTest(eh);
+    std.debug.print("[batched-e2e] engine_entry quickbatch max_concurrent=16 (N=4 greedy bit-exact, N=2 sampling, sink-stop + cancel, max_batch={d}, batched_steps={d}, cpu_sample_steps={d}): PASS\n", .{
+        ct_final.max_observed_batch_size,
+        ct_final.batched_decode_steps,
+        ct_final.batched_cpu_sample_steps,
+    });
 }

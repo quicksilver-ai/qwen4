@@ -256,9 +256,9 @@ const Handle = struct {
         if (kept_slot >= self.gpu_to_seq.len or self.gpu_to_seq[kept_slot] != null) return null;
         const hit = self.turn.take(prompt, hint.key) orelse return null;
         const pos = hit.point.token_pos;
-        // Move shared drafter ownership to `hit.slot` BEFORE `restoreTurn` so restoring `#80`
-        // DFlash2/MTP state populates `hit.slot` and is never wiped by a post-restore switch.
-        if (g.df2_owner_slot != hit.slot) g.setDrafterOwner(hit.slot);
+        // Drafter ownership is controlled exclusively by `engine_entry.syncDrafterOwner`:
+        // solo speculative admits pre-bind `keptTurnSlot()` before `attachSchedulerSeq`, while
+        // concurrent (`N >= 2`) admits keep `df2_owner_slot == null` so `restoreTurn` restores KV/GDN only.
         const restored = g.restoreTurn(hit.slot, hit.point.recurrent_handle) catch |err| blk: {
             std.log.warn("qwen4: the last conversation cannot be reused: {s}", .{@errorName(err)});
             break :blk 0;
@@ -1305,6 +1305,26 @@ pub fn attachSchedulerSeq(
 pub fn detachSchedulerSeq(model: *anyopaque, slot: u32, keep: bool, usable: bool) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     detachSlotInternal(h, slot, keep, usable, false);
+}
+
+/// Physical GPU slot currently holding a kept `#80` `TurnSnapshot`, or `null`.
+pub fn keptTurnSlot(model: *anyopaque) ?u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return h.turn.keptSlot();
+}
+
+/// Verifies the `gpu_to_seq[gpu_slot] == seq` invariant before executing a scheduled step.
+pub fn verifyGpuSlotSeq(model: *anyopaque, gpu_slot: u32, seq: quickcache.SeqHandle) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    if (gpu_slot >= h.gpu_to_seq.len) return false;
+    const bound = h.gpu_to_seq[gpu_slot] orelse return false;
+    return std.meta.eql(bound, seq);
+}
+
+/// Number of draft attempts skipped because the caller's slot did not own the shared 1x drafter.
+pub fn draftsSkippedNotOwner(model: *anyopaque) u64 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.drafts_skipped_not_owner else 0;
 }
 
 /// Current owner of the single shared drafter (`MetalExecutor.df2_owner_slot`), or `null`.
