@@ -122,7 +122,24 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}],"temperature":0}'
 ```
 
-Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. The `hint4l` and `hint8` variants use the DFlash2 draft model if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
+Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. On an M5 Mac, a HINT pack uses the DFlash2 draft model if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
+
+By default the server answers one request after the other. To answer several at the same time, add `--max-concurrent 16`, or another number:
+
+```sh
+qsrv --variant hint4l --model ~/models/Qwen4-35B-A3B-HINT4L --served-model-name qwen4 --max-concurrent 16
+```
+
+This takes more memory. Peak memory with the HINT8-E4-P4 pack, a context of 32,768 tokens and prompts of 16K tokens, on an M5 Ultra:
+
+| Requests at the same time | Peak memory (GiB) |
+| ---: | ---: |
+| 3 | 38.8 |
+| 9 | 43.2 |
+| 16 | 48.4 |
+| 32 | 60.3 |
+
+If the number does not fit into the memory, the engine lowers it and says so. The engine takes the memory for up to 16 requests together when the first request runs, also if no other request comes.
 
 ### Several requests at once
 
