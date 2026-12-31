@@ -944,6 +944,10 @@ fn openPleResidentTable(
 }
 
 fn validateSupportedWidths(cfg: config.Config, refusal: ?*model_weights.Refusal) LoadError!void {
+    if (cfg.hint8.is_hint4l_experts or cfg.hint8.expert_format == .hint4l_g16) {
+        model_weights.Refusal.setOpt(refusal, "RDNA HINT: hint4l-g16 experts are not supported on rdna_hint (use HINT2-8 v2 or HINT8 packs)", .{});
+        return error.UnsupportedHintWidth;
+    }
     const tb = cfg.hint8.trunk_bits;
     const eb = cfg.hint8.expert_bits;
     if (tb != 4 and tb != 5 and tb != 6 and tb != 8) {
@@ -1535,5 +1539,115 @@ test "rdna_hint_weights: header-only pack planner accepts valid packs and refuse
         const msg = refusal.slice();
         try t.expect(std.mem.indexOf(u8, msg, "'model.language_model.layers.3.self_attn.q_norm.weight': expected dtype BF16, got F32") != null);
         try t.expect(std.mem.indexOfScalar(u8, msg, 0) == null);
+    }
+
+    // 8. HINT4L (`hint4l-g16`) experts refused by name on `rdna_hint`
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var cfg: config.Config = .{};
+        cfg.hint8.enabled = true;
+        cfg.hint8.trunk_bits = 8;
+        cfg.hint8.expert_bits = 4;
+        cfg.hint8.is_hint4l_experts = true;
+        cfg.hint8.expert_format = .hint4l_g16;
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        defer alloc.free(dir_path);
+        var refusal: model_weights.Refusal = .{};
+        try t.expectError(error.UnsupportedHintWidth, planWeights(alloc, dir_path, cfg, 256, &refusal));
+        try t.expect(std.mem.indexOf(u8, refusal.slice(), "hint4l-g16") != null);
+    }
+}
+
+test "rdna_hint_weights: PleResidentTable matches PleDiskTable 0-ULP on <=32 and >32 token prompts" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = t.io;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const n_heads: usize = 4;
+    const head_dim: usize = 16;
+    const rows_per_head: usize = 32;
+    const total_rows: usize = n_heads * rows_per_head;
+    const row_bytes: usize = head_dim * 2; // BF16
+    const data_bytes: usize = total_rows * row_bytes;
+
+    // Build deterministic BF16 table tensor in a minimal safetensors file.
+    const hdr = std.fmt.comptimePrint(
+        "{{\"model.language_model.layers.1.ple_ngram_table.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ total_rows, head_dim, data_bytes },
+    );
+    var file_buf = try alloc.alloc(u8, 8 + hdr.len + data_bytes);
+    defer alloc.free(file_buf);
+    std.mem.writeInt(u64, file_buf[0..8], hdr.len, .little);
+    @memcpy(file_buf[8 .. 8 + hdr.len], hdr);
+    const raw_bf16 = std.mem.bytesAsSlice(u16, file_buf[8 + hdr.len ..]);
+    var prng = std.Random.DefaultPrng.init(0x51E0_2026);
+    for (raw_bf16) |*w| {
+        const f: f32 = (prng.random().float(f32) - 0.5) * 4.0;
+        w.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_buf });
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    var idx = try ckpt.indexCheckpointDir(alloc, dir_path);
+    defer idx.deinit();
+
+    var cfg: config.Config = .{};
+    cfg.has_ple = true;
+    cfg.ple_layer_idx = 1;
+    cfg.ple_ngram_size = 3;
+    cfg.ple_ngram_heads = n_heads;
+    cfg.ple_ngram_dim = head_dim;
+
+    var nh: ple_hash.NgramHash = .{
+        .ngram_size = 3,
+        .n_heads = n_heads,
+        .head_dim = head_dim,
+        .vocab_size = 1024,
+        .table_sizes = @splat(0),
+        .table_offsets = @splat(0),
+        .multipliers = @splat(0),
+        .prime = 2_147_483_647,
+    };
+    for (0..n_heads) |h| {
+        nh.table_sizes[h] = rows_per_head;
+        nh.table_offsets[h] = h * rows_per_head;
+        nh.multipliers[h] = 1_000_003 + h * 97;
+    }
+
+    const lbase = "model.language_model.layers.1";
+    const plan = (try mw.planWrappedPleTableAnyForConfig(&idx, lbase, cfg, null)).?;
+    const cache_plan = try ple_storage.PleRowCache.planForTable(plan.format, plan.row_bytes, plan.total_rows, plan.table.nbytes(), 16);
+    var disk = try ple_storage.PleDiskTable.createWithPlanForConfig(alloc, &idx, lbase, null, cache_plan, cfg);
+    defer disk.destroy();
+
+    var resident = try loadPleResidentFromIndex(alloc, &idx, lbase, cfg);
+    defer resident.deinit();
+
+    const prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = .{ 42, 137, 0, 0, 0, 0, 0, 0 };
+    for ([_]usize{ 12, 97 }) |n_tok| {
+        const toks = try alloc.alloc(u32, n_tok);
+        defer alloc.free(toks);
+        for (toks, 0..) |*tk, i| tk.* = @intCast((i * 73 + 19) % 1024);
+
+        const out_elems = n_tok * n_heads * head_dim;
+        const disk_bf16 = try alloc.alloc(u16, out_elems);
+        defer alloc.free(disk_bf16);
+        const res_f32 = try alloc.alloc(f32, out_elems);
+        defer alloc.free(res_f32);
+
+        try disk.gatherLinear(&nh, prev_ctx, toks, head_dim, disk_bf16);
+        try resident.gatherLinearF32(&nh, prev_ctx, toks, res_f32);
+
+        for (disk_bf16, res_f32) |b16, got_f32| {
+            const want_bits: u32 = @as(u32, b16) << 16;
+            const got_bits: u32 = @bitCast(got_f32);
+            try t.expectEqual(want_bits, got_bits);
+        }
     }
 }

@@ -31,6 +31,7 @@ const model_weights = @import("shared/model_weights.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const spec_decode = @import("shared/spec_decode.zig");
+const suppress_mod = @import("shared/suppress.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const forward_dataflow = @import("routes/forward_dataflow.zig");
@@ -683,6 +684,8 @@ pub const RdnaHintExecutor = struct {
     ple_ngram: ?ple_hash.NgramHash,
     ple_mode: ple_storage.PleMode = .cached,
     suppress_mask: ?[]const bool,
+    last_draft_suppressed_rows: u32 = 0,
+    last_verify_suppressed_rows: u32 = 0,
     memory: memory_plan.MemoryPlan,
 
     // Compiled pipelines (strictly launched kernels only; zero dead pipelines)
@@ -4194,6 +4197,20 @@ pub const RdnaHintExecutor = struct {
             .inject_bf16_off = 0,
         };
 
+        // On discrete RDNA GPUs (e.g. R9700 over KFD PM4), CPU reads from device-local VRAM BAR
+        // run at ~9 MiB/s; stage each 8-row logits stripe into host-pinned GTT via `p_copy_strided`
+        // (PCIe DMA write + cached host read), leaving unified APUs zero-copy.
+        var host_logits: ?qs.Buffer = if (!self.ctx.dev.info.has_unified_memory)
+            try qs.Buffer.allocDomainWithHoldContext(
+                self.ctx.dev,
+                @as(usize, 8) * vocab * @sizeOf(f32),
+                .host_pinned,
+                self.ctx.hold_ctx,
+            )
+        else
+            null;
+        defer if (host_logits) |*hb| hb.deinit();
+
         var last_stripe_len: usize = 1;
         var done: usize = 0;
         while (done < tokens.len) {
@@ -4231,13 +4248,38 @@ pub const RdnaHintExecutor = struct {
                 }
                 try self.encodeHcPreMix(&cb, ticket, stripe, final_hc, s.inject_off, false, false, false, false, false, &dispatches);
                 try self.encodeHintDense(&cb, ticket, stripe, self.weights.lm_head, s.lmhead_off, self.cfg.vocab_size, 0, false, false, &dispatches);
+                if (host_logits) |hb| {
+                    const blocks_per_row: u32 = (self.cfg.vocab_size + 255) / 256;
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(ticket, self.p_copy_strided);
+                    try enc.setBuffer(hb.raw, 0, 0);
+                    try enc.setBuffer(self.scratch_arena.buf.raw, s.lmhead_off, 1);
+                    const p: CopyStridedParams = .{
+                        .B = stripe,
+                        .cols = self.cfg.vocab_size,
+                        .src_stride = self.cfg.vocab_size,
+                        .dst_stride = self.cfg.vocab_size,
+                    };
+                    try enc.setValue(CopyStridedParams, &p, 2);
+                    try enc.launchThreadgroups(ticket, .{ stripe * blocks_per_row, 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    dispatches += 1;
+                }
                 _ = try cb.commitAndWait();
 
-                try self.scratch_arena.buf.copyToHost(
-                    self.ctx.queue,
-                    std.mem.sliceAsBytes(self.logits_buf[0 .. @as(usize, stripe) * vocab]),
-                    s.lmhead_off,
-                );
+                if (host_logits) |hb| {
+                    try hb.copyToHost(
+                        self.ctx.queue,
+                        std.mem.sliceAsBytes(self.logits_buf[0 .. @as(usize, stripe) * vocab]),
+                        0,
+                    );
+                } else {
+                    try self.scratch_arena.buf.copyToHost(
+                        self.ctx.queue,
+                        std.mem.sliceAsBytes(self.logits_buf[0 .. @as(usize, stripe) * vocab]),
+                        s.lmhead_off,
+                    );
+                }
                 sink.on_rows(sink.ctx, done + row0, stripe, self.logits_buf[0 .. @as(usize, stripe) * vocab]) catch return error.PromptLogitsSinkFailed;
             }
 
@@ -4383,6 +4425,182 @@ pub const RdnaHintExecutor = struct {
         dispatches.* += 1;
     }
 
+    /// Returns true if any raw GPU argmax ID in `raw_ids` is suppressed by `self.suppress_mask` (#243).
+    fn hasAnySuppressedId(self: *const RdnaHintExecutor, raw_ids: []const i32) bool {
+        const mask = self.suppress_mask orelse return false;
+        const vocab = self.cfg.vocab_size;
+        for (raw_ids) |rid| {
+            if (rid < 0) continue;
+            const tok: u32 = @intCast(rid);
+            if (suppress_mod.isSuppressedOutputToken(tok, vocab, mask)) return true;
+        }
+        return false;
+    }
+
+    /// Resolves `raw_ids` returned by the fused LM-head argmax (`qs_rdna_hint_lmhead_argmax_b*`)
+    /// through `self.suppress_mask` (#243). Zero extra GPU work on the unsuppressed path; if any
+    /// row hits a suppressed token, lazily materializes full `[m, vocab]` F32 logits from the
+    /// already-resident `s.rot_q_off`/`s.rot_s_off` buffers and runs masked argmax on CPU.
+    fn resolveVerifyGpuArgmaxWithSuppress(
+        self: *RdnaHintExecutor,
+        raw_ids: []const i32,
+        out_tokens: []u32,
+    ) RdnaHintExecutorError!u32 {
+        const Reader = struct {
+            exec: *RdnaHintExecutor,
+            m: u32,
+            materialized: bool = false,
+            fn readRow(ctx: *@This(), row_idx: usize) RdnaHintExecutorError![]const f32 {
+                const vocab = ctx.exec.cfg.vocab_size;
+                if (!ctx.materialized) {
+                    const val = try validateHintContract(@max(ctx.exec.scratch_arena.buf.len, ctx.exec.state_arena.buf.len));
+                    const ticket = val.ticket();
+                    var cb = try ctx.exec.ctx.beginCommandBuffer(true);
+                    defer cb.release();
+                    var dispatches: u32 = 0;
+                    try ctx.exec.encodeHintDenseExt(
+                        &cb,
+                        ticket,
+                        ctx.m,
+                        ctx.exec.weights.lm_head,
+                        ctx.exec.scratch.lmhead_off,
+                        vocab,
+                        0,
+                        vocab,
+                        false,
+                        false,
+                        &dispatches,
+                    );
+                    _ = try cb.commitAndWait();
+                    ctx.materialized = true;
+                }
+                const vocab_usize: usize = @intCast(vocab);
+                const row_off: usize = @intCast(ctx.exec.scratch.lmhead_off +
+                    @as(u64, row_idx) * @as(u64, vocab_usize) * @sizeOf(f32));
+                const dst = ctx.exec.logits_buf[0..vocab_usize];
+                try ctx.exec.scratch_arena.buf.copyToHost(
+                    ctx.exec.ctx.queue,
+                    std.mem.sliceAsBytes(dst),
+                    row_off,
+                );
+                return dst;
+            }
+        };
+        var reader: Reader = .{ .exec = self, .m = @intCast(raw_ids.len) };
+        return try rdna_exec.resolveGreedyTokensFromGpuArgmax(
+            raw_ids,
+            self.cfg.vocab_size,
+            self.suppress_mask,
+            out_tokens,
+            &reader,
+            Reader.readRow,
+        );
+    }
+
+    /// Resolves a single MTP draft GPU argmax ID through `self.suppress_mask` (#243).
+    /// Zero extra GPU work when unsuppressed; if suppressed, lazily materializes the 1-row
+    /// `[1, draft_rows]` logits from `s.rot_q_off`/`s.rot_s_off` and runs masked argmax.
+    fn resolveMtpDraftArgmaxWithSuppress(
+        self: *RdnaHintExecutor,
+        raw_id: *const [1]i32,
+        out_tok: *[1]u32,
+    ) RdnaHintExecutorError!u32 {
+        const draft_rows: u32 = @min(self.cfg.vocab_size, LMH_DRAFT_ROWS);
+        const Reader = struct {
+            exec: *RdnaHintExecutor,
+            draft_rows: u32,
+            materialized: bool = false,
+            fn readRow(ctx: *@This(), _: usize) RdnaHintExecutorError![]const f32 {
+                if (!ctx.materialized) {
+                    const val = try validateHintContract(@max(ctx.exec.scratch_arena.buf.len, ctx.exec.state_arena.buf.len));
+                    const ticket = val.ticket();
+                    var cb = try ctx.exec.ctx.beginCommandBuffer(true);
+                    defer cb.release();
+                    var dispatches: u32 = 0;
+                    try ctx.exec.encodeHintDenseExt(
+                        &cb,
+                        ticket,
+                        1,
+                        ctx.exec.weights.lm_head,
+                        ctx.exec.scratch.lmhead_off,
+                        ctx.draft_rows,
+                        0,
+                        ctx.draft_rows,
+                        false,
+                        false,
+                        &dispatches,
+                    );
+                    _ = try cb.commitAndWait();
+                    ctx.materialized = true;
+                }
+                const n: usize = @intCast(ctx.draft_rows);
+                const dst = ctx.exec.logits_buf[0..n];
+                try ctx.exec.scratch_arena.buf.copyToHost(
+                    ctx.exec.ctx.queue,
+                    std.mem.sliceAsBytes(dst),
+                    @intCast(ctx.exec.scratch.lmhead_off),
+                );
+                return dst;
+            }
+        };
+        var reader: Reader = .{ .exec = self, .draft_rows = draft_rows };
+        return try rdna_exec.resolveGreedyTokensFromGpuArgmax(
+            raw_id[0..1],
+            draft_rows,
+            self.suppress_mask,
+            out_tok[0..1],
+            &reader,
+            Reader.readRow,
+        );
+    }
+
+    /// Replays `cap` sequential MTP draft steps starting from `h_start_off` at `base_pos`,
+    /// enforcing `self.suppress_mask` at every step (used both for non-`embed64k` fallback and
+    /// as the slow-path fallback when the 1-CB chained fast path hits a suppressed draft token).
+    fn draftMtpSequentialWithSuppress(
+        self: *RdnaHintExecutor,
+        ticket: anytype,
+        slot: u32,
+        base_pos: u32,
+        h_start_off: u64,
+        root_token: u32,
+        cap: u32,
+        out_draft_tokens: []u32,
+    ) RdnaHintExecutorError!u32 {
+        const sl = &self.slots[slot];
+        var cur_tok = root_token;
+        var produced: u32 = 0;
+        var sup_rows: u32 = 0;
+        for (0..cap) |di| {
+            const mtp_pos: u32 = base_pos + @as(u32, @intCast(di));
+            if (mtp_pos >= self.context_window) break;
+
+            self.weights.gatherEmbedRowF32(cur_tok, self.emb_stage_buf[0..H]);
+            try self.scratch_arena.buf.copyFromHost(
+                self.ctx.queue,
+                self.scratch.emb_off,
+                std.mem.sliceAsBytes(self.emb_stage_buf[0..H]),
+            );
+
+            var cb = try self.ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var dispatches: u32 = 0;
+            const h_in_off: u64 = if (di == 0) h_start_off else sl.mtp_h_tmp_off;
+            try self.encodeMtpStep(&cb, ticket, slot, mtp_pos, h_in_off, self.scratch.emb_off, true, self.scratch.argmax_out_off, &dispatches);
+            _ = try cb.commitAndWait();
+
+            var id_i32: [1]i32 = undefined;
+            try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(&id_i32), self.scratch.argmax_out_off);
+            var next_tok: [1]u32 = undefined;
+            sup_rows += try self.resolveMtpDraftArgmaxWithSuppress(&id_i32, &next_tok);
+            out_draft_tokens[di] = next_tok[0];
+            cur_tok = next_tok[0];
+            produced += 1;
+        }
+        self.last_draft_suppressed_rows = sup_rows;
+        return produced;
+    }
+
     pub fn draftStep(
         self: *RdnaHintExecutor,
         slot: u32,
@@ -4427,40 +4645,17 @@ pub const RdnaHintExecutor = struct {
 
             var ids: [MTP_MAX_DRAFT_TOKENS]i32 = undefined;
             try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(ids[0..produced]), self.scratch.argmax_out_off);
-            try gpu_token_ids.read(ids[0..produced], self.cfg.vocab_size, out_draft_tokens[0..produced]);
-            return produced;
+            if (!self.hasAnySuppressedId(ids[0..produced])) {
+                try gpu_token_ids.read(ids[0..produced], self.cfg.vocab_size, out_draft_tokens[0..produced]);
+                self.last_draft_suppressed_rows = 0;
+                return produced;
+            }
+            // Rare slow path (#243): a chained draft hit a suppressed token; replay step-by-step
+            // from the unmodified `sl.mtp_h_off` with masked full-logit argmax.
+            return try self.draftMtpSequentialWithSuppress(ticket, slot, sl.pos - 1, sl.mtp_h_off, last_token, produced, out_draft_tokens);
         }
 
-        var cur_tok = last_token;
-        var produced: u32 = 0;
-
-        for (0..cap) |di| {
-            const mtp_pos: u32 = (sl.pos - 1) + @as(u32, @intCast(di));
-            if (mtp_pos >= self.context_window) break;
-
-            self.weights.gatherEmbedRowF32(cur_tok, self.emb_stage_buf[0..H]);
-            try self.scratch_arena.buf.copyFromHost(
-                self.ctx.queue,
-                self.scratch.emb_off,
-                std.mem.sliceAsBytes(self.emb_stage_buf[0..H]),
-            );
-
-            var cb = try self.ctx.beginCommandBuffer(true);
-            defer cb.release();
-            var dispatches: u32 = 0;
-            const h_in_off: u64 = if (di == 0) sl.mtp_h_off else sl.mtp_h_tmp_off;
-            try self.encodeMtpStep(&cb, ticket, slot, mtp_pos, h_in_off, self.scratch.emb_off, true, self.scratch.argmax_out_off, &dispatches);
-            _ = try cb.commitAndWait();
-
-            var id_i32: [1]i32 = undefined;
-            try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(&id_i32), self.scratch.argmax_out_off);
-            var next_tok: [1]u32 = undefined;
-            try gpu_token_ids.read(&id_i32, self.cfg.vocab_size, &next_tok);
-            out_draft_tokens[di] = next_tok[0];
-            cur_tok = next_tok[0];
-            produced += 1;
-        }
-        return produced;
+        return try self.draftMtpSequentialWithSuppress(ticket, slot, sl.pos - 1, sl.mtp_h_off, last_token, cap, out_draft_tokens);
     }
 
     fn runVerifyChain(
@@ -4500,7 +4695,10 @@ pub const RdnaHintExecutor = struct {
                 std.mem.sliceAsBytes(ids[0..m_usize]),
                 self.scratch.argmax_out_off,
             );
-            try gpu_token_ids.read(ids[0..m_usize], self.cfg.vocab_size, dst[0..m_usize]);
+            self.last_verify_suppressed_rows = try self.resolveVerifyGpuArgmaxWithSuppress(
+                ids[0..m_usize],
+                dst[0..m_usize],
+            );
         }
     }
 
@@ -4693,8 +4891,16 @@ pub const RdnaHintExecutor = struct {
             if (produced > 0) {
                 var ids: [MTP_MAX_DRAFT_TOKENS]i32 = undefined;
                 try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(ids[0..produced]), self.scratch.argmax_out_off);
-                try gpu_token_ids.read(ids[0..produced], self.cfg.vocab_size, out_next_draft[0..produced]);
+                if (!self.hasAnySuppressedId(ids[0..produced])) {
+                    try gpu_token_ids.read(ids[0..produced], self.cfg.vocab_size, out_next_draft[0..produced]);
+                    self.last_draft_suppressed_rows = 0;
+                    return produced;
+                }
+                // Rare slow path (#243): chained draft hit a suppressed token; replay step-by-step
+                // from the unmodified `h_acc_off` with masked full-logit argmax.
+                return try self.draftMtpSequentialWithSuppress(ticket, slot, new_pos - 1, h_acc_off, next_root_token, produced, out_next_draft);
             }
+            self.last_draft_suppressed_rows = 0;
             return produced;
         }
 
@@ -4725,7 +4931,7 @@ pub const RdnaHintExecutor = struct {
         var id_i32: [1]i32 = undefined;
         try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(&id_i32), self.scratch.argmax_out_off);
         var tok0: [1]u32 = undefined;
-        try gpu_token_ids.read(&id_i32, self.cfg.vocab_size, &tok0);
+        var sup_rows: u32 = try self.resolveMtpDraftArgmaxWithSuppress(&id_i32, &tok0);
         out_next_draft[0] = tok0[0];
         var produced: u32 = 1;
         var cur_tok = tok0[0];
@@ -4750,11 +4956,12 @@ pub const RdnaHintExecutor = struct {
 
             try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(&id_i32), self.scratch.argmax_out_off);
             var next_t: [1]u32 = undefined;
-            try gpu_token_ids.read(&id_i32, self.cfg.vocab_size, &next_t);
+            sup_rows += try self.resolveMtpDraftArgmaxWithSuppress(&id_i32, &next_t);
             out_next_draft[di] = next_t[0];
             cur_tok = next_t[0];
             produced += 1;
         }
+        self.last_draft_suppressed_rows = sup_rows;
         return produced;
     }
 

@@ -58,8 +58,9 @@ pub const HintMoeWmmaSpec = struct {
 
 /// Single-owner regime decision driving BOTH runtime dispatch and scratch sizing (`BufferPlan`).
 /// Invariants:
-///   - `M <= 8` ALWAYS uses `.gemv_q8` (guaranteeing 0-ULP `M=1 == M=2..8` verify row invariance;
-///     every served GEMV row count `1..8` is 0-ULP value-tested in `qs-rdna-hint-verify`).
+///   - `M <= 8` ALWAYS uses `.gemv_q8` (covers `M=1` plain decode, `M=2..4` MTP speculative
+///     verify with 0-ULP `M=1 == M=2..4` row invariance, and short `M=1..8` prompt tails; every
+///     served GEMV row count `1..8` is 0-ULP value-tested in `qs-rdna-hint-verify`).
 ///   - `M >= 9` ALWAYS uses `.wmma_inline_i8` on both chips for all widths.
 ///   - `0 B` unpacked-weight scratch across all inline-LDS WMMA regimes (critical for R9700 32 GiB).
 pub fn selectHintRegime(chip: rdna_plan.TargetChip, kind: HintOpKind, width: u8, m: u32) HintRegime {
@@ -71,10 +72,10 @@ pub fn selectHintRegime(chip: rdna_plan.TargetChip, kind: HintOpKind, width: u8,
 }
 
 /// Single-owner dense inline INT8 WMMA tile selector (`kernel_name`, `bm`, `bn`, `tg_x`).
-/// Driven by live clock-warmed hardware sweeps (`bench_gfx1151_t128.log` & `bench_gfx1201_t128.log`):
+/// Driven by live clock-warmed hardware sweeps on `gfx1151` and `gfx1201`:
 ///   - `gfx1151`:
-///       * `width == 4, 5, 6, 8`: `_i8_t128` (128x128, tg=512) wins across ALL `M >= 9`
-///         (beats both 64x64 and m128_k256 after local TG barriers + bank-free vectorized LDS).
+///       * `width == 4, 5, 6, 8`: hand-written `.s` `_i8_w256` (128x128, tg=256) across `M >= 9`,
+///         with `selectDenseWmmaForShape` selecting `_i8_n256` (32x256, tg=256) when `N <= 512, M >= 64`.
 ///   - `gfx1201`:
 ///       * `width == 4, 5`: `_i8` (64x64, tg=128) for `M <= 64`, `_i8_t128` (128x128, tg=512) for `M > 64`
 ///       * `width == 6, 8`: `_i8` (64x64, tg=128) for `M < 64`, `_i8_t128` (128x128, tg=512) for `M >= 64`
@@ -141,28 +142,25 @@ pub fn denseWmmaSpecForVariant(width: u8, variant: HintDenseWmmaVariant) error{U
 }
 
 /// Single-owner grouped MoE inline INT8 WMMA tile selector parameterized by `(chip, op, width, n_slots, n_experts)`.
-/// Every border comes directly from `bench_gfx1151_t128.log` (`M=16..8192`, `0.5..256 rows/expert`) and
-/// `bench_gfx1201_t128.log` (`M=16..2048`, `0.5..64 rows/expert`) across all 6 widths `HINT2..8` and both
-/// `gate_up [256,1024,2048]` and `down [256,2048,512]`:
+/// Every border comes from live clock-warmed hardware sweeps on `gfx1151` (`M=16..8192`) and `gfx1201`
+/// (`M=16..2048`) across all 6 widths `HINT2..8` and both `gate_up [256,1024,2048]` and `down [256,2048,512]`:
 ///   - `gfx1151 gate_up`:
-///       * `HINT2,3`: `<= 16*E` -> `k256`, `> 16*E` -> `t64_n128_k128`
-///       * `HINT4`:   `<= 16*E` -> `k256`, `<= 32*E` -> `t32_k256`, `> 32*E` -> `t64_n128_k128`
-///       * `HINT5,6`: `<= 16*E` -> `k256`, `<= 64*E` -> `t64_n128_k128`, `> 64*E` -> `t128_n128_k64`
-///       * `HINT8`:   `<= 32*E` -> `t128_n128_k64`, `> 32*E` -> `t64_n128_k128`
+///       * `HINT2,3,5,6`: `<= 16*E` -> `k256`, `<= 32*E` -> `t64_n128_k128`, `> 32*E` -> `w256`
+///       * `HINT4`:       `<= 16*E` -> `k256`, `<= 32*E` -> `t32_k256`, `> 32*E` -> `w256`
+///       * `HINT8`:       all -> `w256`
 ///   - `gfx1151 down`:
-///       * `HINT2,3,5,6`: `<= 16*E` -> `k256`, `<= 48*E` -> `t64_n128_k128`, `> 48*E` -> `t128_n128_k64`
-///       * `HINT4`:       `<= 8*E`  -> `k256`, `> 8*E`  -> `t128_n128_k64`
-///       * `HINT8`:       all -> `t128_n128_k64` (wins across M=16..8192, +13.1% at M=8192)
+///       * `HINT2,3,5,6`: `<= 16*E` -> `k256`, `<= 32*E` -> `t64_n128_k128`, `> 32*E` -> `w256`
+///       * `HINT4`:       `<= 8*E`  -> `k256`, `> 8*E`  -> `w256`
+///       * `HINT8`:       all -> `w256`
 ///   - `gfx1201 gate_up`:
 ///       * `HINT2,3`: `<= 8*E`  -> `k256`, `> 8*E`  -> `t64_n128_k128`
-///       * `HINT4,8`: `<= 16*E` -> `k256`, `> 16*E` -> `t128_n128_k64` (+5.5% H4, +30.9% H8 at M=2048!)
+///       * `HINT4,8`: `<= 16*E` -> `k256`, `> 16*E` -> `t128_n128_k64`
 ///       * `HINT5,6`: `<= 16*E` -> `k256`, `> 16*E` -> `t64_n128_k128`
 ///   - `gfx1201 down`:
 ///       * `HINT2,4`: `<= 1*E`  -> `k256`, `> 1*E`  -> `t64_n128_k128`
 ///       * `HINT3`:   `<= 4*E`  -> `k256`, `> 4*E`  -> `t64_n128_k128`
-///       * `HINT5`:   all -> `t64_n128_k128`
-///       * `HINT6`:   `<= 40*E` -> `t64_n128_k128`, `> 40*E` -> `t128_n128_k64` (+6.9% at M=2048!)
-///       * `HINT8`:   all -> `t64_n128_k128` (ties/edges `t128_n128_k64` at M=2048)
+///       * `HINT5,8`: all -> `t64_n128_k128`
+///       * `HINT6`:   `<= 40*E` -> `t64_n128_k128`, `> 40*E` -> `t128_n128_k64`
 pub fn selectMoeWmma(
     chip: rdna_plan.TargetChip,
     op: HintMoeOp,
@@ -316,16 +314,6 @@ pub fn denseGemvQ8K64KernelName(width: u8) error{UnsupportedHintWidth}![:0]const
     };
 }
 
-pub fn denseWmmaN256K128KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
-    return switch (width) {
-        4 => "qs_rdna_hint_gemm_wmma_b4_i8_n256_k128",
-        5 => "qs_rdna_hint_gemm_wmma_b5_i8_n256_k128",
-        6 => "qs_rdna_hint_gemm_wmma_b6_i8_n256_k128",
-        8 => "qs_rdna_hint_gemm_wmma_b8_i8_n256_k128",
-        else => error.UnsupportedHintWidth,
-    };
-}
-
 pub fn denseWmmaN256KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
     return switch (width) {
         4 => "qs_rdna_hint_gemm_wmma_b4_i8_n256",
@@ -352,16 +340,6 @@ pub fn hcUpMixRnWmmaKernelName(width: u8) error{UnsupportedHintWidth}![:0]const 
         5 => "qs_rdna_hint_hc_up_mix_rn_b5_i8",
         6 => "qs_rdna_hint_hc_up_mix_rn_b6_i8",
         8 => "qs_rdna_hint_hc_up_mix_rn_b8_i8",
-        else => error.UnsupportedHintWidth,
-    };
-}
-
-pub fn denseGemvQ8R4KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
-    return switch (width) {
-        4 => "qs_rdna_hint_gemv_q8_b4_r4",
-        5 => "qs_rdna_hint_gemv_q8_b5_r4",
-        6 => "qs_rdna_hint_gemv_q8_b6_r4",
-        8 => "qs_rdna_hint_gemv_q8_b8_r4",
         else => error.UnsupportedHintWidth,
     };
 }
@@ -436,18 +414,6 @@ pub fn moeDecGuDedupQ8R4KernelName(width: u8) error{UnsupportedHintWidth}![:0]co
         5 => "qs_rdna_hint_moe_gu_dedup_q8_b5_r4",
         6 => "qs_rdna_hint_moe_gu_dedup_q8_b6_r4",
         8 => "qs_rdna_hint_moe_gu_dedup_q8_b8_r4",
-        else => error.UnsupportedHintWidth,
-    };
-}
-
-pub fn moeDecGuDedupQ8K32KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
-    return switch (width) {
-        2 => "qs_rdna_hint_moe_gu_dedup_q8_b2_k32",
-        3 => "qs_rdna_hint_moe_gu_dedup_q8_b3_k32",
-        4 => "qs_rdna_hint_moe_gu_dedup_q8_b4_k32",
-        5 => "qs_rdna_hint_moe_gu_dedup_q8_b5_k32",
-        6 => "qs_rdna_hint_moe_gu_dedup_q8_b6_k32",
-        8 => "qs_rdna_hint_moe_gu_dedup_q8_b8_k32",
         else => error.UnsupportedHintWidth,
     };
 }

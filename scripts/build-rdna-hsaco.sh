@@ -121,12 +121,17 @@ compile_form_a() {
     local base="$2"
     local extra_inc="${3:-$QS_ROOT/packages/groups/formats/kernels}"
     local common_inc="${4:-$QS_ROOT/packages/groups/common/include}"
+    local denorm_flag="${5:-}"
     local s_out="$TMP_DIR/${base}.s"
     local obj="$TMP_DIR/${base}.o"
+    local extra_flags=()
+    if [ -n "$denorm_flag" ]; then
+        extra_flags+=("$denorm_flag")
+    fi
     "$CLANG" -x hip --offload-arch="$CHIP" --cuda-device-only --no-offload-new-driver \
         -cuid="$base" \
         -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
-        -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee \
+        -fno-fast-math -ffp-contract=off "${extra_flags[@]}" \
         -I "$common_inc" \
         -I "$QS_ROOT/src/metal" \
         -I "$extra_inc" \
@@ -228,7 +233,7 @@ for rel in "${HINT_FORM_A_UNITS[@]}"; do
         exit 1
     fi
     base="hint_$(basename "$rel" .qk.hpp)"
-    compile_form_a "$src" "$base" "$HINT_QS_ROOT/packages/groups/formats/kernels" "$HINT_QS_ROOT/packages/groups/common/include"
+    compile_form_a "$src" "$base" "$HINT_QS_ROOT/packages/groups/formats/kernels" "$HINT_QS_ROOT/packages/groups/common/include" "-fdenormal-fp-math=ieee"
     s_out="$TMP_DIR/${base}.s"
     spills="$(grep -c 'private_segment_fixed_size: [^0]' "$s_out" || true)"
     if [ "$spills" -ne 0 ]; then
@@ -308,28 +313,34 @@ REQUIRED_SYMBOLS=(
     pf_gdn_scan_hf k_delta128_cb_hf k_delta128_b4_fast_hf
     qs_fmt_hint_v2_unpack_b2_i8 qs_fmt_hint_v2_unpack_b3_i8 qs_fmt_hint_v2_unpack_b4_i8
     qs_fmt_hint_v2_unpack_b5_i8 qs_fmt_hint_v2_unpack_b6_i8
-    qs_fmt_hint_fwht256_quant_i8_w4 qs_fmt_hint_swiglu_fwht256_quant_i8_w4
+    qs_fmt_hint_fwht256_quant_i8_w4 qs_fmt_hint_swiglu_fwht256_quant_i8_w4 qs_fmt_hint_swiglu_fwht256_quant_i8_w1
     qs_fmt_hint_scale_silu_fwht256_quant_i8 qs_fmt_hint_gdn_norm_gate_fwht256_q8
     qs_fmt_hint_hc_comb_norm_f32 qs_fmt_hint_hc_comb_norm_fwht256_q8
+    qs_fmt_hint_hc_comb_norm_inj_f32 qs_fmt_hint_hc_comb_norm_fwht256_inj_q8
+    qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8 qs_fmt_hint_hc_comb_moe16_norm_inj_f32
     qs_fmt_hint_gemm_f32_f32 qs_fmt_hint_mtp_eh_add_f32 qs_fmt_hint_embed_bf16_idx_f32
-    qs_fmt_hint_inject_f32 qs_fmt_hint_gemm_f32_tall qs_fmt_hint_router_bf16_m4
+    qs_fmt_hint_inject_f32 qs_fmt_hint_gemm_bf16_tall qs_fmt_hint_router_bf16_m4
     qs_rdna_hint_gemv_q8_b4_m1 qs_rdna_hint_gemv_q8_b5_m1 qs_rdna_hint_gemv_q8_b6_m1 qs_rdna_hint_gemv_q8_b8_m1
     qs_rdna_hint_gemv_q8_b4_f32 qs_rdna_hint_gemv_q8_b5_f32 qs_rdna_hint_gemv_q8_b6_f32 qs_rdna_hint_gemv_q8_b8_f32
     qs_rdna_hint_gemv_q8_b4_k64 qs_rdna_hint_gemv_q8_b5_k64 qs_rdna_hint_gemv_q8_b6_k64 qs_rdna_hint_gemv_q8_b8_k64
     qs_rdna_hint_hc_up_mix_q8_b4_m1 qs_rdna_hint_hc_up_mix_q8_b5_m1 qs_rdna_hint_hc_up_mix_q8_b6_m1 qs_rdna_hint_hc_up_mix_q8_b8_m1
     qs_rdna_hint_hc_up_mix_q8_b4_m4 qs_rdna_hint_hc_up_mix_q8_b5_m4 qs_rdna_hint_hc_up_mix_q8_b6_m4 qs_rdna_hint_hc_up_mix_q8_b8_m4
     qs_rdna_hint_hc_up_mix_q8_b4_f32 qs_rdna_hint_hc_up_mix_q8_b5_f32 qs_rdna_hint_hc_up_mix_q8_b6_f32 qs_rdna_hint_hc_up_mix_q8_b8_f32
-    qs_rdna_hint_pack_lmh_s4 qs_rdna_hint_lmh_draft_s4_m1
+    qs_rdna_hint_pack_lmh_s4 qs_rdna_hint_pack_lmh_s4_b4 qs_rdna_hint_pack_lmh_s4_b5 qs_rdna_hint_pack_lmh_s4_b6
+    qs_rdna_hint_lmh_draft_s4_m1 qs_rdna_hint_lmh_draft_s4_argmax_m1
+    qs_rdna_hint_lmhead_argmax_b4 qs_rdna_hint_lmhead_argmax_b5 qs_rdna_hint_lmhead_argmax_b6 qs_rdna_hint_lmhead_argmax_b8
+    qs_rdna_hint_lmhead_argmax_reduce
     qs_rdna_hint_gemm_wmma_b4_i8 qs_rdna_hint_gemm_wmma_b5_i8 qs_rdna_hint_gemm_wmma_b6_i8 qs_rdna_hint_gemm_wmma_b8_i8
     qs_rdna_hint_gemm_wmma_b4_i8_t128 qs_rdna_hint_gemm_wmma_b5_i8_t128 qs_rdna_hint_gemm_wmma_b6_i8_t128 qs_rdna_hint_gemm_wmma_b8_i8_t128
     qs_rdna_hint_gemm_wmma_b4_i8_m128_k256
     qs_rdna_hint_hc_up_mix_b4_i8 qs_rdna_hint_hc_up_mix_b5_i8 qs_rdna_hint_hc_up_mix_b6_i8 qs_rdna_hint_hc_up_mix_b8_i8
+    qs_rdna_hint_hc_up_mix_rn_b4_i8 qs_rdna_hint_hc_up_mix_rn_b5_i8 qs_rdna_hint_hc_up_mix_rn_b6_i8 qs_rdna_hint_hc_up_mix_rn_b8_i8
     qs_rdna_hint_moe_gu_q8_b2_k64 qs_rdna_hint_moe_gu_q8_b3_k64 qs_rdna_hint_moe_gu_q8_b4_k64
     qs_rdna_hint_moe_gu_q8_b5_k64 qs_rdna_hint_moe_gu_q8_b6_k64 qs_rdna_hint_moe_gu_q8_b8_k64
+    qs_rdna_hint_moe_gu_dedup_q8_b2_r4 qs_rdna_hint_moe_gu_dedup_q8_b3_r4 qs_rdna_hint_moe_gu_dedup_q8_b4_r4
+    qs_rdna_hint_moe_gu_dedup_q8_b5_r4 qs_rdna_hint_moe_gu_dedup_q8_b6_r4 qs_rdna_hint_moe_gu_dedup_q8_b8_r4
     qs_rdna_hint_moe_dn_q8_b2_w1 qs_rdna_hint_moe_dn_q8_b3_w1 qs_rdna_hint_moe_dn_q8_b4_w1
     qs_rdna_hint_moe_dn_q8_b5_w1 qs_rdna_hint_moe_dn_q8_b6_w1 qs_rdna_hint_moe_dn_q8_b8_w1
-    qs_rdna_hint_moe_gu_dedup_q8_b2_k32 qs_rdna_hint_moe_gu_dedup_q8_b3_k32 qs_rdna_hint_moe_gu_dedup_q8_b4_k32
-    qs_rdna_hint_moe_gu_dedup_q8_b5_k32 qs_rdna_hint_moe_gu_dedup_q8_b6_k32 qs_rdna_hint_moe_gu_dedup_q8_b8_k32
     qs_rdna_hint_moe_dn_dedup_q8_b2_k32 qs_rdna_hint_moe_dn_dedup_q8_b3_k32 qs_rdna_hint_moe_dn_dedup_q8_b4_k32
     qs_rdna_hint_moe_dn_dedup_q8_b5_k32 qs_rdna_hint_moe_dn_dedup_q8_b6_k32 qs_rdna_hint_moe_dn_dedup_q8_b8_k32
     qs_rdna_hint_moe_tiles qs_rdna_hint_moe_group_any
