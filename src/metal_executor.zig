@@ -3342,7 +3342,7 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.maxGroupRows(max_concurrent);
+        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.maxGroupRows(active_route, max_concurrent);
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,

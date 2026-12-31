@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const route = @import("../route.zig");
 const spec_decode = @import("spec_decode.zig");
 
 pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
@@ -17,12 +18,26 @@ pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16
 /// and Track B (batched speculative verify). Drives micro-batch splitting, `O(G)` scratch
 /// arena sizing, and load-time FC prewarm (`rt_jit == 0`, `late_fc == 0`).
 pub const BatchGroupPolicy = struct {
-    /// PR A1 group ceiling: `1..16` rows stay 0-ULP bit-identical to solo `M = 1` across
-    /// every served pack (HINT8, HINT4L, HINT2..6v2, oQ4e).
-    pub const A1_MAX_GROUP_ROWS: u32 = 16;
+    /// Most rows of one launch of the kernels that a step shares between its rows.
+    pub const MAX_LAUNCH_ROWS: u32 = 16;
+    /// The largest group of any route. More than `MAX_LAUNCH_ROWS` rows run these kernels twice in the same wave.
+    pub const MAX_GROUP_ROWS: u32 = 2 * MAX_LAUNCH_ROWS;
 
-    pub fn maxGroupRows(max_concurrent: u32) u32 {
-        return @min(@max(max_concurrent, 1), A1_MAX_GROUP_ROWS);
+    pub fn routeGroupRows(active_route: route.ActiveRoute) u32 {
+        return switch (active_route) {
+            .hint8 => MAX_GROUP_ROWS,
+            .oq4e, .rdna_gguf => MAX_LAUNCH_ROWS,
+        };
+    }
+
+    pub fn maxGroupRows(active_route: route.ActiveRoute, max_concurrent: u32) u32 {
+        return @min(@max(max_concurrent, 1), routeGroupRows(active_route));
+    }
+
+    /// Rows of the first launch of a group of `rows` rows; the second takes the rest. Both take at least 8 rows,
+    /// because the BF16 LM head has no kernel for 2 and 3.
+    pub fn launchRows(rows: u32) u32 {
+        return if (rows <= MAX_LAUNCH_ROWS) rows else (rows + 1) / 2;
     }
 
     pub fn groupCount(total_rows: u32, group_cap: u32) u32 {
@@ -46,9 +61,9 @@ pub const BatchGroupPolicy = struct {
     }
 };
 
-/// Single-owner maximum active rows per batched decode group (`1..16`), shared across planner,
+/// Single-owner maximum active rows per batched decode group, shared across planner,
 /// scratch sizing, prewarm, and batched decode dispatch.
-pub const MAX_BATCH_SLOTS: u32 = BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+pub const MAX_BATCH_SLOTS: u32 = BatchGroupPolicy.MAX_GROUP_ROWS;
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///
@@ -332,11 +347,16 @@ test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
 }
 
 test "step_kernels: BatchGroupPolicy borders and balanced micro-batch splitting" {
-    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.maxGroupRows(0));
-    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.maxGroupRows(1));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(16));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(17));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(1024));
+    for ([_][3]u32{ .{ 0, 1, 1 }, .{ 1, 1, 1 }, .{ 16, 16, 16 }, .{ 17, 17, 16 }, .{ 32, 32, 16 }, .{ 33, 32, 16 }, .{ 1024, 32, 16 } }) |c| {
+        try std.testing.expectEqual(c[1], BatchGroupPolicy.maxGroupRows(.hint8, c[0]));
+        try std.testing.expectEqual(c[2], BatchGroupPolicy.maxGroupRows(.oq4e, c[0]));
+    }
+    for (1..BatchGroupPolicy.MAX_GROUP_ROWS + 1) |n| {
+        const rows: u32 = @intCast(n);
+        const first = BatchGroupPolicy.launchRows(rows);
+        try std.testing.expect(first <= 16);
+        if (rows <= 16) try std.testing.expectEqual(rows, first) else try std.testing.expect(rows - first >= 8 and rows - first <= first);
+    }
 
     try std.testing.expectEqual(@as(u32, 0), BatchGroupPolicy.groupCount(0, 16));
     try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.groupCount(16, 16));

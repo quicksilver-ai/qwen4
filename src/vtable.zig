@@ -31,6 +31,7 @@ const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const step_kernels = @import("shared/step_kernels.zig");
 const turn_state = @import("turn_state.zig");
 const quickcache = @import("quickcache");
 const TurnSnapshot = quickcache.TurnSnapshot;
@@ -1347,6 +1348,12 @@ pub fn ledgerPtr(model: *anyopaque) *quickcache.Ledger {
 pub fn hasMetalGpu(model: *anyopaque) bool {
     const h: *const Handle = @ptrCast(@alignCast(model));
     return h.gpu != null;
+}
+
+/// Most rows of one batched decode step of this model for `max_concurrent` requests.
+pub fn maxGroupRows(model: *anyopaque, max_concurrent: u32) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return step_kernels.BatchGroupPolicy.maxGroupRows(h.engine.active_route, max_concurrent);
 }
 
 /// Binds a `quickbatch.Scheduler`-opened `SeqHandle` to a physical GPU slot, handling `#80`
