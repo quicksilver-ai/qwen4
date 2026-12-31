@@ -3,8 +3,10 @@
 //! `load_bytes`, the budget check, `memory_stats` and the check after loading are all read from this plan. quickplan does the sums.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const config = @import("config.zig");
+const Refusal = @import("shared/metal_weights.zig").Refusal;
 
 pub const quickplan = qs.quickplan;
 pub const Error = quickplan.Error;
@@ -109,6 +111,27 @@ pub const MemoryPlan = struct {
         }
     }
 };
+
+/// For tests: the arenas of this part cannot be allocated.
+pub var fail_part_for_test: ?Part = null;
+
+/// Creates one arena of `size` bytes for `part`. If there is no memory for it, the refusal names the part and the size, and
+/// the error is `ArenaOutOfMemory`, which the user sees as `too_large`. Both executors create the arenas of a load with it.
+pub fn createArena(ctx: *qs.Context, part: Part, size: u64, refusal_out: ?*Refusal) qs.Error!qs.Arena {
+    const created: qs.Error!qs.Arena = if (builtin.is_test and fail_part_for_test == part)
+        error.BufferAllocFailed
+    else
+        ctx.createArena(@intCast(size));
+    return created catch |err| switch (err) {
+        error.BufferAllocFailed, error.OutOfMemory, error.MemoryBudgetExceeded => {
+            Refusal.setOpt(refusal_out, "not enough GPU memory for the model: its part {t} needs {d} bytes ({d:.2} GiB) in one piece, and the allocation failed ({s})", .{
+                part, size, @as(f64, @floatFromInt(size)) / (1 << 30), @errorName(err),
+            });
+            return error.ArenaOutOfMemory;
+        },
+        else => err,
+    };
+}
 
 /// The memory that an executor really reserved.
 pub const Reserved = struct {
