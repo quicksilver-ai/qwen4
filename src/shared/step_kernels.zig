@@ -249,7 +249,7 @@ pub const DENSE_GEMV_MAX_ROWS: u32 = 12;
 
 /// Most rows of one GEMV launch of a dense layer. A batch with more rows takes several launches. The bits are the same
 /// for every value. The LM head has its own limit (`isServedLmHeadPair` of turbonax).
-pub const DENSE_LAUNCH_ROWS: u32 = 12;
+pub const DENSE_LAUNCH_ROWS: u32 = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
 
 /// Single-owner step classification for dense-trunk and full-LM-head chunked GEMV dispatch.
 /// Only `.batched_decode` widens `<= 12`-row BF16-act GEMV chunking across `B = 13..16`;
