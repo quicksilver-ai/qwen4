@@ -15929,21 +15929,18 @@ test "forward_dataflow: MoeServingPolicy edge table (HINT8/HINT4L/oQ4e)" {
 
     // #250 Router-in-S1 edge table (restricted to timed rows; untimed rows keep standalone router):
     //   - HINT8: M in {1, 2, 4} (`M=3` and `M=5..16` -> false)
-    //   - HINT4L / HINT4v2 (s16d16): M in 1..8 (`M=9..16` -> false)
+    //   - packed HINT experts: M in 1..16
     //   - oQ4e: M == 1 ONLY (`M=2..16` Form 1 -> false)
     for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint8, .hint4l, .hint4v2_s16d16, .oq4e }) |pk| {
         try testing.expect(!MoeServingPolicy.useFusedRouterInS1(pk, 0));
         try testing.expect(!MoeServingPolicy.useFusedRouterInS1(pk, 17));
     }
     try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint8, 3));
-    try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint4l, 9));
-    try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint4l, 16));
-    try testing.expect(!MoeServingPolicy.useFusedRouterInS1(.hint4v2_s16d16, 9));
     rows = 1;
     while (rows <= 16) : (rows += 1) {
         try testing.expectEqual(rows == 1 or rows == 2 or rows == 4, MoeServingPolicy.useFusedRouterInS1(.hint8, rows));
-        try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(.hint4l, rows));
-        try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(.hint4v2_s16d16, rows));
+        try testing.expect(MoeServingPolicy.useFusedRouterInS1(.hint4l, rows));
+        try testing.expect(MoeServingPolicy.useFusedRouterInS1(.hint4v2_s16d16, rows));
         try testing.expectEqual(rows == 1, MoeServingPolicy.useFusedRouterInS1(.oq4e, rows));
     }
 }
@@ -16726,7 +16723,7 @@ test "forward_dataflow (#349): HINT2/3/4/5/6v2 single-owner route mapping" {
         for (1..17) |m| {
             const rows: u32 = @intCast(m);
             try testing.expect(MoeServingPolicy.useUnifiedMoe(pk, rows));
-            try testing.expectEqual(rows <= 8, MoeServingPolicy.useFusedRouterInS1(pk, rows));
+            try testing.expect(MoeServingPolicy.useFusedRouterInS1(pk, rows));
         }
     }
 }
