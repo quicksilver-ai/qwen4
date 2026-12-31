@@ -1391,6 +1391,18 @@ pub const GroupCaptures = struct {
     arena: qs.Arena,
     captures: [COUNT]spec_decode.VerifyCaptureState,
     lent_to: [COUNT]?u32 = @splat(null),
+    /// The target layers of all rows of the last step for several requests, for the drafter.
+    taps: Taps,
+
+    const Taps = [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor;
+
+    fn buildTaps(sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError!Taps {
+        var taps: Taps = undefined;
+        for (taps[0..@min(@as(usize, spec.df2_num_taps), taps.len)]) |*t| {
+            t.* = try sink.allocTensor(&.{ @intCast(MAX_BATCH_SLOTS), @intCast(spec.hidden_size) }, .bfloat16);
+        }
+        return taps;
+    }
 
     fn build(allocator: Allocator, sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError![COUNT]spec_decode.VerifyCaptureState {
         var captures: [COUNT]spec_decode.VerifyCaptureState = undefined;
@@ -1408,6 +1420,7 @@ pub const GroupCaptures = struct {
         var sink: StateArenaSink = .{ .plan = 0 };
         var captures = try build(allocator, &sink, spec);
         for (&captures) |*vc| vc.deinitSlices(allocator);
+        _ = try buildTaps(&sink, spec);
         return sink.plan;
     }
 
@@ -1415,9 +1428,11 @@ pub const GroupCaptures = struct {
         var arena = try memory_plan.createArena(ctx, .slot_state, try planBytes(allocator, spec), null);
         errdefer arena.deinit();
         var sink: StateArenaSink = .{ .load = &arena };
-        const captures = try build(allocator, &sink, spec);
+        var captures = try build(allocator, &sink, spec);
+        errdefer for (&captures) |*vc| vc.deinitSlices(allocator);
+        const taps = try buildTaps(&sink, spec);
         _ = arena.buf.wire();
-        return .{ .arena = arena, .captures = captures };
+        return .{ .arena = arena, .captures = captures, .taps = taps };
     }
 
     fn deinit(self: *GroupCaptures, allocator: Allocator) void {
@@ -2359,6 +2374,13 @@ pub const MetalExecutor = struct {
         mode: Mode,
         slots: [MAX_BATCH_SLOTS]u32 = @splat(0),
         count: usize = 0,
+        /// Only in mode `bf16_greedy`.
+        group: forward_dataflow.GroupRows = .{},
+        /// The drafts of the requests that check some, at their rows.
+        tokens: [MAX_BATCH_SLOTS]u32 = @splat(0),
+        /// The ring positions of a request with one row after this step.
+        ring_plans: [MAX_BATCH_SLOTS]?drafter_dflash2.DFlash2SlotState.RingWritePlan = @splat(null),
+        has_taps: bool = false,
         step: gpu_step.StepScope,
         meta: forward_dataflow.BatchedDecodeMeta,
         out_idx_gpu: ?qs.Tensor = null,
@@ -2375,7 +2397,8 @@ pub const MetalExecutor = struct {
         /// Per-row finiteness: `true` for every healthy request, `false` ONLY for row(s) with
         /// non-finite logits so healthy requests commit normally while only bad row(s) fail+reset.
         row_finite: [MAX_BATCH_SLOTS]bool = @splat(true),
-        /// Sampled greedy token IDs for `.bf16_greedy` (valid iff `row_finite[bi]`).
+        /// Sampled greedy token IDs for `.bf16_greedy` (valid iff `row_finite[bi]`). One for each row of the step: request
+        /// `bi` has `rows[bi]` of them, after those of the requests before it.
         out_tokens: [MAX_BATCH_SLOTS]u32 = @splat(0),
     };
 
@@ -3400,7 +3423,11 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.maxGroupRows(max_concurrent);
+        // With drafts, two requests can already fill a step.
+        batched_prefill_spec.max_decode_batch = if (max_concurrent > 1 and has_dflash2_cfg)
+            step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS
+        else
+            step_kernels.BatchGroupPolicy.maxGroupRows(max_concurrent);
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -4158,19 +4185,22 @@ pub const MetalExecutor = struct {
         self.df2_taps_slot = slot;
     }
 
+    fn groupCaptures(self: *MetalExecutor) ExecutorError!*GroupCaptures {
+        if (self.group_captures) |gc| return gc;
+        const spec = self.state_spec orelse return error.InvalidSlot;
+        const made = try self.allocator.create(GroupCaptures);
+        errdefer self.allocator.destroy(made);
+        made.* = try GroupCaptures.init(self.allocator, &self.ctx, spec);
+        self.group_captures = made;
+        return made;
+    }
+
     /// Gives `slot` a verify capture for its next check step, if its place has none. `returnVerifyCapture` takes it
     /// back after the commit.
     pub fn lendVerifyCapture(self: *MetalExecutor, slot: u32) ExecutorError!void {
         const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         if (sl.verify_capture != null) return;
-        if (self.group_captures == null) {
-            const spec = self.state_spec orelse return error.InvalidSlot;
-            const made = try self.allocator.create(GroupCaptures);
-            errdefer self.allocator.destroy(made);
-            made.* = try GroupCaptures.init(self.allocator, &self.ctx, spec);
-            self.group_captures = made;
-        }
-        const gc = self.group_captures.?;
+        const gc = try self.groupCaptures();
         for (&gc.lent_to, &gc.captures) |*lent, *vc| {
             // The block of a borrower can be gone.
             if (lent.*) |other| if (other != slot and self.slotStatePtr(other) != null) continue;
@@ -5408,8 +5438,27 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
+        if (slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
+        const one_each: [MAX_BATCH_SLOTS]u32 = @splat(1);
+        return self.submitGroupGreedy(slots, tokens, one_each[0..slots.len], ple_ngram, telemetry);
+    }
+
+    /// One step for several requests. `tokens` holds `rows[i]` tokens for `slots[i]`, one request after the other. With
+    /// one row the request decodes. With more, the first is its next token and the others are drafts in a line: the
+    /// step checks them and changes nothing in the request until `commitSpeculativeRound`. Such a request needs a verify
+    /// capture (`lendVerifyCapture`). `finishBatchedDecodeGreedy` gives the tokens.
+    pub fn submitGroupGreedy(
+        self: *MetalExecutor,
+        slots: []const u32,
+        tokens: []const u32,
+        rows: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
-        if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
+        const group = try forward_dataflow.GroupRows.init(rows);
+        if (slots.len != group.count or tokens.len != group.total) return error.InvalidShape;
+        if (group.anyChecks() and !self.verify_ready) return error.VerifyUnsupported;
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
@@ -5421,15 +5470,35 @@ pub const MetalExecutor = struct {
             for (slots[0..bi]) |prev| {
                 if (prev == sl_idx) return error.InvalidShape;
             }
+            if (group.checks(bi)) try self.checkVerifyAt(sl.kv_pos, group.rows[bi]);
             slot_ptrs[bi] = sl;
             slot_copy[bi] = sl_idx;
         }
         const active_slots = slot_ptrs[0..slots.len];
-        const b_i32: i32 = @intCast(slots.len);
+        const b_i32: i32 = @intCast(group.total);
+
+        // The group captures are there once requests draft in groups. Then every row feeds the drafter.
+        if (group.anyChecks() and self.dflash2 != null) _ = try self.groupCaptures();
+        const taps: ?[]const qs.Tensor = if (self.group_captures) |gc| (if (self.dflash2) |*dw| gc.taps[0..dw.config.num_target_layers] else null) else null;
+        var rings: [MAX_BATCH_SLOTS]?*drafter_dflash2.DFlash2SlotState = @splat(null);
+        if (taps != null) {
+            for (slots, active_slots, rings[0..slots.len]) |sl_idx, sl, *ring| {
+                if (!sl.dflash2_tap_enabled) continue;
+                const ds = self.dflash2Slot(sl_idx) orelse continue;
+                try self.flushPendingDFlash2AppendSync(sl_idx);
+                // Tokens are missing in the rings: they start again here.
+                if (ds.absLen() != sl.kv_pos) {
+                    ds.reset();
+                    ds.base_pos = sl.kv_pos;
+                }
+                ring.* = ds;
+            }
+        }
 
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
         try self.scratch_arena.reset();
+        const ring_pos = try self.scratch_arena.allocTensor(&.{ @intCast(MAX_BATCH_SLOTS), 2 }, .int32);
 
         const out_idx_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 1 }, .int32);
         const out_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 1 }, .float32);
@@ -5438,21 +5507,28 @@ pub const MetalExecutor = struct {
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-        const prep = try forward_dataflow.prepareBatchedDecodeStep(
+        var prep = try forward_dataflow.prepareGroupStep(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
             self.cfg,
             self.active_route,
             tokens,
+            rows,
             active_slots,
             self.ple_disk,
             ple_ngram,
             self.hint4l_thresholds,
         );
+        if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, MAX_BATCH_SLOTS, t);
+        for (active_slots, rings[0..slots.len], 0..) |sl, ring, bi| {
+            if (ring == null) continue;
+            const pos = ring_pos.hostSlice(i32).?[2 * bi ..][0..2];
+            pos.* = .{ @intCast(sl.kv_pos), 1 };
+        }
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
-        step.track_inflight = self.willLogStepTiming(slots.len);
+        step.track_inflight = self.willLogStepTiming(group.total);
         errdefer step.abort();
         const meta = try forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
             self.ctx.dev,
@@ -5476,13 +5552,34 @@ pub const MetalExecutor = struct {
             } },
             telemetry,
         );
+        // A request with one row is done after this step, so its row goes into its rings now. The others append what is
+        // accepted when they commit.
+        var ring_plans: [MAX_BATCH_SLOTS]?drafter_dflash2.DFlash2SlotState.RingWritePlan = @splat(null);
+        var ring_sc = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena);
+        const ring_sc_start = ring_sc.save();
+        for (rings[0..slots.len], 0..) |ring, bi| {
+            const ds = ring orelse continue;
+            if (group.checks(bi)) continue;
+            var row_taps: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
+            for (taps.?, 0..) |t, ti| row_taps[ti] = try tapRow(t, group.first[bi], 1);
+            step.enc.memoryBarrierBuffers();
+            ring_sc.rewind(ring_sc_start);
+            const pos = try forward_dataflow.viewAs(try ring_pos.advanceBytes(bi * 2 * @sizeOf(i32)), &.{2}, .int32);
+            ring_plans[bi] = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &step.enc, &ring_sc, pos, &self.dflash2.?, ds, row_taps[0..taps.?.len], 1);
+        }
         const t_before_commit_ns = gpu_step.monotonicNowNs();
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
+        var token_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
+        @memcpy(token_copy[0..tokens.len], tokens);
         self.pending_batched = .{
             .mode = .bf16_greedy,
             .slots = slot_copy,
             .count = slots.len,
+            .group = group,
+            .tokens = token_copy,
+            .ring_plans = ring_plans,
+            .has_taps = taps != null,
             .step = step,
             .meta = meta,
             .out_idx_gpu = out_idx_gpu,
@@ -5492,6 +5589,11 @@ pub const MetalExecutor = struct {
             .t_before_commit_ns = t_before_commit_ns,
             .rt0 = rt0,
         };
+    }
+
+    fn tapRow(t: qs.Tensor, first: u32, rows: u32) qs.Error!qs.Tensor {
+        const width: usize = @intCast(t.shape[1]);
+        return forward_dataflow.viewAs(try t.advanceBytes(@as(usize, first) * width * @sizeOf(u16)), &.{ @intCast(rows), t.shape[1] }, .bfloat16);
     }
 
     /// Awaits an in-flight `.bf16_greedy` batched decode step. On healthy steps (`nonfinite_flag == 0`),
@@ -5530,8 +5632,9 @@ pub const MetalExecutor = struct {
         if (nf_val != 0) {
             if (pb.logits_bf16) |lb| {
                 for (0..pb.count) |bi| {
-                    const start = bi * vocab;
-                    out_res.row_finite[bi] = if (start + vocab <= lb.len) bf16RowAllFinite(lb[start .. start + vocab]) else false;
+                    const start = pb.group.first[bi] * vocab;
+                    const end = start + pb.group.rows[bi] * vocab;
+                    out_res.row_finite[bi] = if (end <= lb.len) bf16RowAllFinite(lb[start..end]) else false;
                 }
             } else {
                 for (0..pb.count) |bi| out_res.row_finite[bi] = false;
@@ -5541,20 +5644,38 @@ pub const MetalExecutor = struct {
         const ids_s = pb.out_idx_gpu.?.hostSlice(i32) orelse return error.InvalidShape;
         for (0..pb.count) |bi| {
             if (!out_res.row_finite[bi]) continue;
-            var one_out: [1]u32 = undefined;
-            gpu_token_ids.read(ids_s[bi .. bi + 1], self.cfg.vocab_size, &one_out) catch {
+            const first = pb.group.first[bi];
+            const n = pb.group.rows[bi];
+            gpu_token_ids.read(ids_s[first..][0..n], self.cfg.vocab_size, out_res.out_tokens[first..][0..n]) catch {
                 out_res.row_finite[bi] = false;
                 continue;
             };
-            out_res.out_tokens[bi] = one_out[0];
-            if (self.slotStatePtr(pb.slots[bi])) |sl| {
+            const sl = self.slotStatePtr(pb.slots[bi]) orelse continue;
+            if (!pb.group.checks(bi)) {
                 forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+                if (pb.ring_plans[bi]) |plan| self.dflash2Slot(pb.slots[bi]).?.commitAppendPlan(plan);
+                continue;
+            }
+            const vc = &sl.verify_capture.?;
+            vc.clearActive();
+            vc.active_len = n;
+            vc.active_kv_pos = sl.kv_pos;
+            @memcpy(vc.active_tokens[0..n], pb.tokens[first..][0..n]);
+            // As in a check of one request with drafts in a line.
+            vc.gdn_full_accept_valid = true;
+            vc.gdn_replay_valid = true;
+            sl.dirty = true;
+            if (pb.has_taps) {
+                var own: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
+                for (self.group_captures.?.taps[0..vc.dflash2_num_taps], 0..) |t, ti| own[ti] = try tapRow(t, first, n);
+                vc.dflash2_group_taps = own;
+                vc.dflash2_captured_rows = n;
             }
         }
 
         self.last_receipt = out_res.receipt;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
-        self.logStepTiming("batch_greedy", pb.count, kv0, true, out_res.receipt, pb.rt0);
+        self.logStepTiming(if (pb.group.anyChecks()) "group_check" else "batch_greedy", pb.group.total, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
     }
 
@@ -6814,7 +6935,7 @@ pub const MetalExecutor = struct {
                 self.dflash2_tap_mode,
                 self.dflash2_layer_shift,
                 spec_decode.MAX_VERIFY_TOKENS,
-                vc_ptr.dflash2_taps[0..dw.config.num_target_layers],
+                vc_ptr.ownTaps(dw.config.num_target_layers),
             );
             sl.dflash2_tap_captured_rows = 0;
         }
@@ -7293,7 +7414,7 @@ pub const MetalExecutor = struct {
                 self.dflash2_tap_mode,
                 self.dflash2_layer_shift,
                 spec_decode.MAX_VERIFY_TOKENS,
-                vc_ptr.dflash2_taps[0..dw.config.num_target_layers],
+                vc_ptr.ownTaps(dw.config.num_target_layers),
             );
             sl.dflash2_tap_captured_rows = 0;
         }
@@ -7846,7 +7967,7 @@ pub const MetalExecutor = struct {
             self.dflash2_tap_mode,
             self.dflash2_layer_shift,
             spec_decode.MAX_VERIFY_TOKENS,
-            vc.dflash2_taps[0..dw.config.num_target_layers],
+            vc.ownTaps(dw.config.num_target_layers),
         );
         sl.dflash2_tap_captured_rows = 0;
         defer sl.dflash2_tap = null;
@@ -10125,13 +10246,13 @@ pub const MetalExecutor = struct {
             wave1_wrote_drafter = true;
         }
         var df2_taps_gathered: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
-        var df2_taps_use: []const qs.Tensor = vc.dflash2_taps[0..vc.dflash2_num_taps];
+        var df2_taps_use: []const qs.Tensor = vc.checkedTaps();
         if (!is_seq_prefix and df2_ctx_pos_opt != null) {
             const dw = &self.dflash2.?;
             const h_dim: i32 = @intCast(dw.config.hidden_size);
             for (0..dw.config.num_target_layers) |ti| {
                 const g_tap = try sc_cur.allocTensor(&.{ k_i, h_dim }, .bfloat16);
-                const src_tap = vc.dflash2_taps[ti];
+                const src_tap = vc.checkedTaps()[ti];
                 var src_2d = try qs.Tensor.initContiguous(src_tap.mtlBuf(), src_tap.byteOffset(), src_tap.hostPtr(), &.{ active_i, h_dim }, .bfloat16);
                 src_2d.owner = src_tap.owner;
                 _ = try qwen4_model.dispatch.encodeRowGatherBf16(dev, pcache, enc, .{

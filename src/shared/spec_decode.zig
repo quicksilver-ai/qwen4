@@ -149,6 +149,19 @@ pub const VerifyCaptureState = struct {
     dflash2_taps: [MAX_DFLASH2_TAPS]qs.Tensor = undefined,
     dflash2_num_taps: usize = 0,
     dflash2_captured_rows: u32 = 0,
+    /// Set after a step for several requests: the rows of this request in the taps of that step. Until the commit.
+    dflash2_group_taps: ?[MAX_DFLASH2_TAPS]qs.Tensor = null,
+
+    /// The own tap buffers, for a check step of this request alone.
+    pub fn ownTaps(self: *VerifyCaptureState, count: usize) []const qs.Tensor {
+        self.dflash2_group_taps = null;
+        return self.dflash2_taps[0..count];
+    }
+
+    /// The taps of the last check step.
+    pub fn checkedTaps(self: *const VerifyCaptureState) []const qs.Tensor {
+        return if (self.dflash2_group_taps) |*taps| taps[0..self.dflash2_num_taps] else self.dflash2_taps[0..self.dflash2_num_taps];
+    }
 
     pub fn deinitSlices(self: *VerifyCaptureState, allocator: Allocator) void {
         if (self.gdn_pk.len > 0) allocator.free(self.gdn_pk);
@@ -187,6 +200,7 @@ pub const VerifyCaptureState = struct {
         self.gdn_full_accept_valid = false;
         self.gdn_replay_valid = false;
         self.dflash2_captured_rows = 0;
+        self.dflash2_group_taps = null;
     }
 };
 
