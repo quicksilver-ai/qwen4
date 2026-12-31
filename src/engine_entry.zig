@@ -154,6 +154,7 @@ const SoloSpecState = struct {
     use_selector_tree: bool = false,
     is_stochastic_spec: bool = false,
     use_gpu_topk_spec: bool = false,
+    freeze_mtp_ladder: bool = false,
     ple_wait_before: u64 = 0,
     lazy_before: @TypeOf(vtable_mod.mtpLazyStats(@as(*anyopaque, undefined))) = .{ .built = 0, .kept = 0, .boundary_refused = 0 },
     next_tree_opt: ?spec_tree.SpecTree = null,
@@ -1015,13 +1016,20 @@ pub const Qwen4EngineRuntime = struct {
         sampling: Sampling,
         logprobs: u32,
     ) bool {
+        _ = has_df2_tree;
         return !no_drafts and
             !prompt_logprobs and
             caps_drafts and
             internal_max_draft_tokens > 0 and
             noSamplingPenalties(sampling) and
-            (lifecycle.isGreedyTemperature(sampling.temperature) or has_df2_tree) and
+            std.math.isFinite(sampling.temperature) and
             logprobs == 0;
+    }
+
+    /// Seeded stochastic MTP freezes `RoundSession` to the immutable startup ladder so wall-clock
+    /// timing drift never alters draft width or Philox round IDs across repeat runs with the same seed.
+    pub fn shouldFreezeMtpLadder(is_stochastic_spec: bool, seeded: bool) bool {
+        return is_stochastic_spec and seeded;
     }
 
     fn isPureGreedy(sampling: Sampling) bool {
@@ -1840,11 +1848,53 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     /// Plans the next MTP round with the round times that hold at its position.
-    fn planMtpRound(self: *const Qwen4EngineRuntime, rs: *spec_decode.quickdraft.RoundSession) spec_decode.quickdraft.RoundPlan {
-        if (rs.policy == .controlled) {
+    /// When `freeze_ladder` is true (seeded stochastic MTP), keeps the immutable startup ladder.
+    fn planMtpRound(self: *const Qwen4EngineRuntime, rs: *spec_decode.quickdraft.RoundSession, freeze_ladder: bool) spec_decode.quickdraft.RoundPlan {
+        if (!freeze_ladder and rs.policy == .controlled) {
             if (vtable_mod.mtpRoundLadderAt(self.model_handle, rs.pos)) |ladder| rs.policy.controlled.ladder = ladder;
         }
         return rs.planRound() catch .plain;
+    }
+
+    /// Single-owner speculative verify dispatch across `.copy`, DFlash2 tree, fused-draft linear MTP,
+    /// and standalone linear MTP rounds: greedy runs argmax verify, stochastic runs GPU Top-K (when
+    /// eligible, e.g. card `top_k=20`) or full F32 logits verify.
+    fn verifySpeculativeTreeForMode(
+        self: *Qwen4EngineRuntime,
+        slot: u32,
+        tree: *const spec_tree.SpecTree,
+        is_stochastic_spec: bool,
+        use_gpu_topk_spec: bool,
+        top_k: u32,
+        target_argmax: []u32,
+        stoch_v_logits: []?[]const f32,
+        stoch_topk_vals: []f32,
+        stoch_topk_ids: []i32,
+    ) Verdict {
+        if (use_gpu_topk_spec) {
+            return vtable_mod.verifySpeculativeTreeTopK(
+                self.model_handle,
+                slot,
+                tree,
+                top_k,
+                stoch_topk_vals,
+                stoch_topk_ids,
+            );
+        }
+        if (is_stochastic_spec) {
+            return vtable_mod.verifySpeculativeTreeLogits(
+                self.model_handle,
+                slot,
+                tree,
+                stoch_v_logits,
+            );
+        }
+        return vtable_mod.verifySpeculativeTree(
+            self.model_handle,
+            slot,
+            tree,
+            target_argmax,
+        );
     }
 
     const SpecFallbackOutcome = union(enum) {
@@ -1871,6 +1921,7 @@ pub const Qwen4EngineRuntime = struct {
         kv_pos: *u32,
         emitted: *u32,
         clear_pending_plan: bool,
+        observe_timing: bool,
     ) SpecFallbackOutcome {
         if (clear_pending_plan) {
             if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
@@ -1907,7 +1958,7 @@ pub const Qwen4EngineRuntime = struct {
             return .{ .stopped = .cancelled };
         }
         const t1: u32 = forced_tok orelse if (on_gpu) @intCast(best_id[0]) else self.sampleNextToken(d_logits, req.sampling, rng);
-        if (round_sess_opt.* != null and forced_tok == null) {
+        if (observe_timing and round_sess_opt.* != null and forced_tok == null) {
             vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
         }
         _ = qd_sess.advancePlainStep(cur_root, t1, req.end_tokens, rem) catch {
@@ -1934,8 +1985,15 @@ pub const Qwen4EngineRuntime = struct {
         const drafter_kind = vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp;
         lane.stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, if (drafter_kind == .dflash2) "dflash2" else "mtp");
 
+        const is_pure_greedy = isPureGreedy(req.sampling);
+        const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
+        const use_selector_tree = noSamplingPenalties(req.sampling) and lane.has_df2_tree;
+        const is_stochastic_spec = noSamplingPenalties(req.sampling) and !is_pure_greedy;
+        const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+        const freeze_mtp_ladder = shouldFreezeMtpLadder(is_stochastic_spec, req.sampling.seeded);
+
         const mtp_ladder_opt: ?spec_decode.quickdraft.RoundLadder = if (drafter_kind == .mtp and !lane.has_df2_tree)
-            vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
+            (if (freeze_mtp_ladder) vtable_mod.mtpStartupLadder(self.model_handle) else vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len)))
         else
             null;
 
@@ -2019,12 +2077,6 @@ pub const Qwen4EngineRuntime = struct {
             }
             cur_root = forced_toks.items[0];
         }
-        const is_pure_greedy = isPureGreedy(req.sampling);
-        const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
-        const use_selector_tree = noSamplingPenalties(req.sampling) and lane.has_df2_tree;
-        const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
-        const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
-
         lane.solo_spec = .{
             .qd_sess = qd_sess,
             .round_sess_opt = round_sess_opt,
@@ -2038,6 +2090,7 @@ pub const Qwen4EngineRuntime = struct {
             .use_selector_tree = use_selector_tree,
             .is_stochastic_spec = is_stochastic_spec,
             .use_gpu_topk_spec = use_gpu_topk_spec,
+            .freeze_mtp_ladder = freeze_mtp_ladder,
             .ple_wait_before = vtable_mod.pleCacheStats(self.model_handle).wait_ns,
             .lazy_before = vtable_mod.mtpLazyStats(self.model_handle),
         };
@@ -2059,6 +2112,7 @@ pub const Qwen4EngineRuntime = struct {
         const use_selector_tree = sp.use_selector_tree;
         const is_stochastic_spec = sp.is_stochastic_spec;
         const use_gpu_topk_spec = sp.use_gpu_topk_spec;
+        const freeze_mtp_ladder = sp.freeze_mtp_ladder;
         const trace_rounds = sp.trace_rounds;
         const forced_toks = &sp.forced_toks;
         const req_seed = lane.req_seed;
@@ -2153,7 +2207,7 @@ pub const Qwen4EngineRuntime = struct {
                             const had_pre_plan = next_rs_plan_opt != null;
                             next_rs_plan_opt = null;
                             const forced_t = tg_state.apply(0);
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, forced_t, &rng, &stats, &kv_pos, &emitted, had_pre_plan)) {
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, forced_t, &rng, &stats, &kv_pos, &emitted, had_pre_plan, !freeze_mtp_ladder)) {
                                 .continued => |t1| {
                                     cur_root = t1;
                                     continue;
@@ -2209,12 +2263,12 @@ pub const Qwen4EngineRuntime = struct {
                             const rplan = if (next_rs_plan_opt) |pre_plan| blk_pre: {
                                 next_rs_plan_opt = null;
                                 break :blk_pre pre_plan;
-                            } else self.planMtpRound(rs);
+                            } else self.planMtpRound(rs, freeze_mtp_ladder);
                             switch (rplan) {
                                 .plain => {
                                     next_mtp_draft_opt = null;
                                     next_mtp_verified_opt = null;
-                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
+                                    switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, false, !freeze_mtp_ladder)) {
                                         .continued => |t1| {
                                             _ = tg_state.apply(t1);
                                             cur_root = t1;
@@ -2250,7 +2304,7 @@ pub const Qwen4EngineRuntime = struct {
                                         }
                                     }
                                     if (!copy_ok) {
-                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                        switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true, !freeze_mtp_ladder)) {
                                             .continued => |t1| {
                                                 _ = tg_state.apply(t1);
                                                 cur_root = t1;
@@ -2306,11 +2360,16 @@ pub const Qwen4EngineRuntime = struct {
                                 return .{ .failed = Verdict.refuse(.failed, "quickdraft copy packLinearRound truncated") };
                             }
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.verifySpeculativeTree(
-                                self.model_handle,
+                            const vv = self.verifySpeculativeTreeForMode(
                                 slot,
                                 &cur_tree,
+                                is_stochastic_spec,
+                                use_gpu_topk_spec,
+                                req.sampling.top_k,
                                 &target_argmax,
+                                &stoch_v_logits,
+                                &stoch_topk_vals,
+                                &stoch_topk_ids,
                             );
                             const vr_dt = nowNs() -| t_vr0;
                             copy_verify_ns = vr_dt;
@@ -2357,7 +2416,7 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true, !freeze_mtp_ladder)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2443,29 +2502,17 @@ pub const Qwen4EngineRuntime = struct {
                                 df2_1sync_res_opt = vcd_res;
                             } else {
                                 const t_vr0 = nowNs();
-                                const vv = if (use_gpu_topk_spec)
-                                    vtable_mod.verifySpeculativeTreeTopK(
-                                        self.model_handle,
-                                        slot,
-                                        &cur_tree,
-                                        req.sampling.top_k,
-                                        &stoch_topk_vals,
-                                        &stoch_topk_ids,
-                                    )
-                                else if (is_stochastic_spec)
-                                    vtable_mod.verifySpeculativeTreeLogits(
-                                        self.model_handle,
-                                        slot,
-                                        &cur_tree,
-                                        &stoch_v_logits,
-                                    )
-                                else
-                                    vtable_mod.verifySpeculativeTree(
-                                        self.model_handle,
-                                        slot,
-                                        &cur_tree,
-                                        &target_argmax,
-                                    );
+                                const vv = self.verifySpeculativeTreeForMode(
+                                    slot,
+                                    &cur_tree,
+                                    is_stochastic_spec,
+                                    use_gpu_topk_spec,
+                                    req.sampling.top_k,
+                                    &target_argmax,
+                                    &stoch_v_logits,
+                                    &stoch_topk_vals,
+                                    &stoch_topk_ids,
+                                );
                                 const vr_dt = nowNs() -| t_vr0;
                                 tot_verify_ns += vr_dt;
                                 tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
@@ -2479,7 +2526,8 @@ pub const Qwen4EngineRuntime = struct {
                                     break;
                                 }
                             }
-                        } else if (next_mtp_verified_opt != null and
+                        } else if (!is_stochastic_spec and
+                            next_mtp_verified_opt != null and
                             next_mtp_verified_opt.?.root_token == cur_root and
                             next_mtp_verified_opt.?.len > 0 and
                             next_mtp_verified_opt.?.len <= d_lim)
@@ -2504,7 +2552,7 @@ pub const Qwen4EngineRuntime = struct {
                             next_mtp_verified_opt = null;
                             n_draft = @min(pre_draft.len, d_lim);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true, !freeze_mtp_ladder)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2529,11 +2577,16 @@ pub const Qwen4EngineRuntime = struct {
                             };
                             has_cur_tree = true;
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.verifySpeculativeTree(
-                                self.model_handle,
+                            const vv = self.verifySpeculativeTreeForMode(
                                 slot,
                                 &cur_tree,
+                                is_stochastic_spec,
+                                use_gpu_topk_spec,
+                                req.sampling.top_k,
                                 &target_argmax,
+                                &stoch_v_logits,
+                                &stoch_topk_vals,
+                                &stoch_topk_ids,
                             );
                             tot_verify_ns += nowNs() -| t_vr0;
                             if (!vv.isOk()) {
@@ -2541,7 +2594,7 @@ pub const Qwen4EngineRuntime = struct {
                                 return .{ .failed = vv };
                             }
                             tot_verify_gpu_ms += vtable_mod.lastStepGpuMs(self.model_handle);
-                            if (n_draft == pre_draft.len) {
+                            if (!freeze_mtp_ladder and n_draft == pre_draft.len) {
                                 vtable_mod.observeMtpRound(self.model_handle, kv_pos, n_draft, pre_draft.commit_ms + msSince(t_vr0));
                             }
                             if (req.cancelled.load(.acquire)) {
@@ -2574,7 +2627,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true, !freeze_mtp_ladder)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2604,7 +2657,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, rem, null, &rng, &stats, &kv_pos, &emitted, true, !freeze_mtp_ladder)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2630,11 +2683,16 @@ pub const Qwen4EngineRuntime = struct {
                             };
                             has_cur_tree = true;
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.verifySpeculativeTree(
-                                self.model_handle,
+                            const vv = self.verifySpeculativeTreeForMode(
                                 slot,
                                 &cur_tree,
+                                is_stochastic_spec,
+                                use_gpu_topk_spec,
+                                req.sampling.top_k,
                                 &target_argmax,
+                                &stoch_v_logits,
+                                &stoch_topk_vals,
+                                &stoch_topk_ids,
                             );
                             tot_verify_ns += nowNs() -| t_vr0;
                             if (!vv.isOk()) {
@@ -2832,7 +2890,7 @@ pub const Qwen4EngineRuntime = struct {
                                     };
                                     rs_committed_early = true;
                                 }
-                                const pre_plan = self.planMtpRound(rs);
+                                const pre_plan = self.planMtpRound(rs, freeze_mtp_ladder);
                                 next_rs_plan_opt = pre_plan;
                                 next_mtp_cap = switch (pre_plan) {
                                     .draft => |dr| @min(next_d_lim, dr.cap),
@@ -2974,7 +3032,7 @@ pub const Qwen4EngineRuntime = struct {
                                 // With drafts the commit counts for the next round (`commit_ms`), as for rounds with drafts.
                                 copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6;
                                 if (next_mtp_n == 0) copy_round_ms += msSince(t_cm0);
-                                if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                                if (!freeze_mtp_ladder and round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
                                     vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
                                 }
                             }
@@ -3004,7 +3062,7 @@ pub const Qwen4EngineRuntime = struct {
                             if (is_copy_round and v.isOk()) {
                                 const copy_cm_ns = nowNs() -| t_cm0;
                                 copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns + copy_cm_ns)) / 1.0e6;
-                                if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
+                                if (!freeze_mtp_ladder and round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
                                     vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
                                 }
                             }
@@ -5788,7 +5846,12 @@ test "engine_entry (#2252): greedy temperature floor matches qslifecycle.isGreed
     try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.005, .top_k = 4 }, 0, 1024));
     try testing.expectEqual(@as(?u32, 4), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.01, .top_k = 4 }, 0, 1024));
     try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_below, 0));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_at, 0));
+    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_at, 0));
+    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, .{ .temperature = 0.7, .top_k = 20, .top_p = 0.8, .min_p = 0.05 }, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, .{ .temperature = std.math.nan(f32) }, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, .{ .temperature = 0.7, .repeat_penalty = 1.1 }, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, .{ .temperature = 0.7, .top_k = 20 }, 1));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(true, false, true, 4, false, .{ .temperature = 0.7, .top_k = 20 }, 0));
 }
 
 test "engine_entry: verifyTreeStochasticLazy is unbiased across T=0.7/top_p=0.9/top_k=4, T=1.0 unfiltered, and flat dist; biased mutant fails" {
@@ -7980,4 +8043,110 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
         rt.active_lane_count = 0;
         rt.mu.unlock(io);
     }
+}
+
+test "engine_entry: linear MTP stochastic verify preserves exact target distribution (full + Top-K) and is bit-deterministic per seed" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+
+    // 4-node linear MTP chain: root(0) -> d1(tok=1) -> d2(tok=2) -> d3(tok=0).
+    var pr: spec_decode.PackedRound = .{
+        .round = 7,
+        .tree = .{},
+        .len = 4,
+    };
+    pr.tree.len = 4;
+    pr.tree.nodes[0] = .{ .token_id = 0, .parent = null, .depth = 0 };
+    pr.tree.nodes[1] = .{ .token_id = 1, .parent = 0, .depth = 1 };
+    pr.tree.nodes[2] = .{ .token_id = 2, .parent = 1, .depth = 2 };
+    pr.tree.nodes[3] = .{ .token_id = 0, .parent = 2, .depth = 3 };
+    pr.tokens_u32[0] = 0;
+    pr.tokens_u32[1] = 1;
+    pr.tokens_u32[2] = 2;
+    pr.tokens_u32[3] = 0;
+
+    // 6-token toy vocab; card sampling (T=0.7, top_k=4, top_p=0.8, min_p=0.05) and unfiltered (T=1.0).
+    const rows = [4][6]f32{
+        .{ 0.8, 1.35, 1.05, 0.25, -0.4, -1.2 },
+        .{ 0.5, 0.9, 1.45, 0.65, -0.3, -1.0 },
+        .{ 1.25, 0.7, 0.4, 0.95, 0.1, -0.8 },
+        .{ 0.6, 1.1, 0.9, 0.8, 0.2, -0.5 },
+    };
+    const full_views = [4]?[]const f32{ &rows[0], &rows[1], &rows[2], &rows[3] };
+
+    // Build exact sorted Top-4 arrays matching GPU `verifySpeculativeTreeTopK`.
+    const k_top: usize = 4;
+    var tk_vals: [4 * k_top]f32 = undefined;
+    var tk_ids: [4 * k_top]i32 = undefined;
+    for (0..4) |r| {
+        var order = [6]usize{ 0, 1, 2, 3, 4, 5 };
+        for (0..6) |i| {
+            for (i + 1..6) |j| {
+                if (rows[r][order[j]] > rows[r][order[i]]) {
+                    const tmp = order[i];
+                    order[i] = order[j];
+                    order[j] = tmp;
+                }
+            }
+        }
+        for (0..k_top) |ki| {
+            tk_vals[r * k_top + ki] = rows[r][order[ki]];
+            tk_ids[r * k_top + ki] = @intCast(order[ki]);
+        }
+    }
+
+    const card_samp: Sampling = .{ .temperature = 0.7, .top_k = k_top, .top_p = 0.8, .min_p = 0.05, .seeded = true, .seed = 1234 };
+    const unfilt_samp: Sampling = .{ .temperature = 1.0, .top_k = 0, .top_p = 1.0, .min_p = 0.0, .seeded = true, .seed = 4321 };
+
+    // 1. Seeded determinism + exact full vs Top-K parity on every single seed.
+    for (0..64) |si| {
+        const seed: u64 = 1234 + @as(u64, si);
+        const vf1 = Qwen4EngineRuntime.verifyTreeStochasticLazy(alloc, &scratch, &pr, &full_views, card_samp, seed, &.{}, 32, 0.0);
+        const vf2 = Qwen4EngineRuntime.verifyTreeStochasticLazy(alloc, &scratch, &pr, &full_views, card_samp, seed, &.{}, 32, 0.0);
+        const vt1 = Qwen4EngineRuntime.verifyTreeStochasticLazyFromSource(alloc, &scratch, &pr, .{ .topk = .{ .k = k_top, .vals = &tk_vals, .ids = &tk_ids } }, card_samp, seed, &.{}, 32, 0.0);
+        try testing.expectEqual(vf1.accepted, vf2.accepted);
+        try testing.expectEqual(vf1.k_commit, vf2.k_commit);
+        try testing.expectEqual(vf1.bonus_token, vf2.bonus_token);
+        try testing.expectEqualSlices(u32, vf1.emitted[0..vf1.emitted_len], vf2.emitted[0..vf2.emitted_len]);
+        try testing.expectEqual(vf1.accepted, vt1.accepted);
+        try testing.expectEqual(vf1.bonus_token, vt1.bonus_token);
+        try testing.expectEqualSlices(u32, vf1.emitted[0..vf1.emitted_len], vt1.emitted[0..vt1.emitted_len]);
+    }
+
+    // 2. Unbiased distribution check across 20,000 seeds on row 0 (card Top-K and unfiltered) + mutant kill.
+    const N_TRIALS: usize = 20_000;
+    const arms = [_]Sampling{ card_samp, unfilt_samp };
+    for (arms) |samp| {
+        const exact_dist = Qwen4EngineRuntime.buildFilteredRowDistWithMasks(alloc, &scratch, &rows[0], samp, .{});
+        var p_exact: [6]f64 = @splat(0.0);
+        for (0..6) |t| p_exact[t] = exact_dist.probOf(@intCast(t));
+
+        var counts_ok: [6]usize = @splat(0);
+        var counts_mut: [6]usize = @splat(0);
+        for (0..N_TRIALS) |ti| {
+            const seed: u64 = 0x51a7_0000 + @as(u64, ti);
+            const v_ok = Qwen4EngineRuntime.verifyTreeStochasticLazy(alloc, &scratch, &pr, &full_views, samp, seed, &.{}, 32, 0.0);
+            counts_ok[v_ok.emitted[0]] += 1;
+            const v_mut = Qwen4EngineRuntime.verifyTreeStochasticLazy(alloc, &scratch, &pr, &full_views, samp, seed, &.{}, 32, 0.15);
+            counts_mut[v_mut.emitted[0]] += 1;
+        }
+        var max_err_ok: f64 = 0.0;
+        var max_err_mut: f64 = 0.0;
+        for (0..6) |t| {
+            const e_ok = @abs(@as(f64, @floatFromInt(counts_ok[t])) / @as(f64, N_TRIALS) - p_exact[t]);
+            const e_mut = @abs(@as(f64, @floatFromInt(counts_mut[t])) / @as(f64, N_TRIALS) - p_exact[t]);
+            if (e_ok > max_err_ok) max_err_ok = e_ok;
+            if (e_mut > max_err_mut) max_err_mut = e_mut;
+        }
+        try testing.expect(max_err_ok < 0.015);
+        try testing.expect(max_err_mut > 0.05);
+    }
+
+    // 3. Seeded stochastic ladder-freeze policy: freezes seeded stochastic runs, leaves greedy/unseeded adaptive.
+    try testing.expect(Qwen4EngineRuntime.shouldFreezeMtpLadder(true, true));
+    try testing.expect(!Qwen4EngineRuntime.shouldFreezeMtpLadder(true, false));
+    try testing.expect(!Qwen4EngineRuntime.shouldFreezeMtpLadder(false, true));
+    try testing.expect(!Qwen4EngineRuntime.shouldFreezeMtpLadder(false, false));
 }

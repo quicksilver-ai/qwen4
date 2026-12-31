@@ -5831,6 +5831,12 @@ pub const MetalExecutor = struct {
         return if (self.mtp_round_costs) |*costs| costs.ladder(self.attentionAt(kv_pos)) else null;
     }
 
+    /// The immutable startup round ladder (never mutated by served-round timing); used for
+    /// seeded stochastic MTP so repeat runs with the same seed take identical round widths.
+    pub fn mtpStartupLadder(self: *const MetalExecutor) ?spec_decode.quickdraft.RoundLadder {
+        return if (self.mtp_round_costs) |*costs| costs.startup else null;
+    }
+
     /// Records the time of a served round at `kv_pos` with `drafts` drafts (0: a plain step).
     pub fn observeMtpRound(self: *MetalExecutor, kv_pos: u32, drafts: u32, ms: f32) void {
         if (self.mtp_round_costs) |*costs| costs.observe(self.attentionAt(kv_pos), drafts, ms);

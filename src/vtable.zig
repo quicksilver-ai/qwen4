@@ -2284,6 +2284,13 @@ pub fn mtpRoundLadderAt(model: *anyopaque, kv_pos: u32) ?spec_decode.quickdraft.
     return gpu.mtpRoundLadderAt(kv_pos);
 }
 
+/// The immutable startup MTP round ladder (never mutated by served-round timing).
+pub fn mtpStartupLadder(model: *anyopaque) ?spec_decode.quickdraft.RoundLadder {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return null;
+    return gpu.mtpStartupLadder();
+}
+
 /// Records the time of a served MTP round at `kv_pos` (`drafts == 0`: a plain step).
 pub fn observeMtpRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) void {
     const h: *Handle = @ptrCast(@alignCast(model));
