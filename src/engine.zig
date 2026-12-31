@@ -153,10 +153,10 @@ pub const Engine = struct {
         );
         errdefer if (suppress_built) |*sb| sb.deinit(allocator);
 
-        const effective_conc: u32 = if (params.clamp_to_route_max_concurrent)
-            @min(params.max_concurrent, active_route.maxConcurrent())
-        else
-            params.max_concurrent;
+        const effective_conc: u32 = active_route.effectiveMaxConcurrent(
+            params.max_concurrent,
+            params.clamp_to_route_max_concurrent,
+        );
         var ledger = try quickcache.Ledger.init(allocator, .{
             .max_slots = effective_conc,
             .num_pages = effective_conc,

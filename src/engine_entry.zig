@@ -217,6 +217,8 @@ const ActiveLane = struct {
     plain_decode_tokens: u32 = 0,
     batched_decode_tokens: u32 = 0,
     decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]u32 = @splat(0),
+    batch_gpu_ms_sum: [MAX_BATCH_SLOTS + 1]f64 = @splat(0.0),
+    batch_host_ms_sum: [MAX_BATCH_SLOTS + 1]f64 = @splat(0.0),
     cpu_sample_steps: u32 = 0,
     draft_steps: u32 = 0,
     spec_disabled_concurrency: bool = false,
@@ -383,6 +385,7 @@ pub const Qwen4EngineRuntime = struct {
 
     /// Worker-owned scheduling & per-slot execution state (`quickbatch.Scheduler` borrows `Engine.ledger`).
     scheduler: ?quickbatch.Scheduler = null,
+    scheduler_faulted: bool = false,
     pending_reqs: std.AutoHashMapUnmanaged(u64, *QueuedReq) = .empty,
     /// Dynamically sized to `effective_conc` (memory-fitted `num_pages`, up to 65,534 under ABI 6).
     lanes: []ActiveLane = &.{},
@@ -2142,6 +2145,9 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn stepOneSpecRound(self: *Qwen4EngineRuntime, lane: *ActiveLane) SpecRoundStatus {
+        if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
+            return .{ .failed = Verdict.refuse(.failed, "gpu slot / ledger seq mismatch") };
+        }
         const sp = &lane.solo_spec.?;
         const req = lane.req;
         const slot = lane.gpu_slot;
@@ -3356,7 +3362,7 @@ pub const Qwen4EngineRuntime = struct {
                 continue;
             };
             self.pending_reqs.put(self.allocator, req.sched_id, req) catch {
-                _ = sched.cancel(req.sched_id) catch {};
+                self.cancelSchedLogged(req.sched_id, "drainInbox.pending_reqs.put");
                 const zero_stats: Stats = .{};
                 emitFinished(req.sink, req.id, .failed, &zero_stats, Verdict.refuse(.failed, "out of memory"));
                 self.mu.lockUncancelable(io);
@@ -3378,7 +3384,7 @@ pub const Qwen4EngineRuntime = struct {
         for (self.cancel_id_scratch.items) |sid| {
             if (self.pending_reqs.fetchRemove(sid)) |kv| {
                 const req = kv.value;
-                _ = sched.cancel(sid) catch {};
+                self.cancelSchedLogged(sid, "drainInbox.pending_cancel");
                 const zero_stats: Stats = .{};
                 emitFinished(req.sink, req.id, .cancelled, &zero_stats, Verdict.ok);
                 self.mu.lockUncancelable(io);
@@ -3398,6 +3404,74 @@ pub const Qwen4EngineRuntime = struct {
         self.syncStatusCounts();
     }
 
+    /// Cancels `sched_id` in `quickbatch.Scheduler`; logs and faults closed on unexpected error
+    /// (other than benign `RequestNotFound`) so an orphaned slot can never spin the worker.
+    fn cancelSchedLogged(self: *Qwen4EngineRuntime, sched_id: u64, site: []const u8) void {
+        const sched = if (self.scheduler) |*s| s else return;
+        _ = sched.cancel(sched_id) catch |err| {
+            if (err == error.RequestNotFound) return;
+            self.scheduler_faulted = true;
+            var msg_buf: [192]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "qwen4 scheduler cancel failed at {s} (sched_id={d}): {s}", .{ site, sched_id, @errorName(err) }) catch "qwen4 scheduler cancel failed";
+            const lm = LogMsg.from(2, msg);
+            self.host.log(self.host.ctx, &lm);
+        };
+    }
+
+    /// Fails closed on every active lane, every scheduler-pending request, and any queued inbox
+    /// request so `workerMain` never spins or strands clients after a scheduler fault.
+    fn failAllActiveAndPending(self: *Qwen4EngineRuntime, fv: Verdict) void {
+        self.scheduler_faulted = true;
+        for (self.lanes, 0..) |*lane, idx| {
+            if (lane.active) self.finishLane(@intCast(idx), .failed, fv, false, false);
+        }
+        var it = self.pending_reqs.iterator();
+        while (it.next()) |entry| {
+            const req = entry.value_ptr.*;
+            self.cancelSchedLogged(req.sched_id, "failAllActiveAndPending");
+            const zero_stats: Stats = .{};
+            emitFinished(req.sink, req.id, .failed, &zero_stats, fv);
+            self.mu.lockUncancelable(io);
+            self.removeLiveReqLocked(req);
+            self.mu.unlock(io);
+            self.freeReq(req);
+        }
+        self.pending_reqs.clearRetainingCapacity();
+
+        var batch: [64]*QueuedReq = undefined;
+        while (true) {
+            var count: usize = 0;
+            {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                while (self.inbox_submit.items.len > 0 and count < batch.len) {
+                    batch[count] = self.inbox_submit.orderedRemove(0);
+                    count += 1;
+                }
+            }
+            if (count == 0) break;
+            for (batch[0..count]) |req| {
+                const zero_stats: Stats = .{};
+                emitFinished(req.sink, req.id, .failed, &zero_stats, fv);
+                self.mu.lockUncancelable(io);
+                self.removeLiveReqLocked(req);
+                self.mu.unlock(io);
+                self.freeReq(req);
+            }
+        }
+        self.syncStatusCounts();
+    }
+
+    /// Number of requests that can actually execute concurrently in this engine:
+    /// `min(active + pending + inbox, max_batch_size)`. On an `N = 1` server (`max_batch_size == 1`),
+    /// queued requests wait behind the running one and NEVER disable solo drafting or pipelining.
+    fn concurrentDemand(self: *Qwen4EngineRuntime) u32 {
+        const sched = &self.scheduler.?;
+        const max_b: u32 = @max(@as(u32, sched.cfg.max_batch_size), 1);
+        const want: u32 = self.effectiveActiveSlots() +| @as(u32, @intCast(sched.pendingCount())) +| @as(u32, @intCast(self.inboxSubmitCount()));
+        return @min(want, max_b);
+    }
+
     /// Finishes one healthy in-flight plain-greedy step on `lane` WITHOUT discarding/poisoning
     /// `plain_pipe_discarded` so the lane can cleanly enter `N >= 2` batched decode.
     fn finishSoloPlainInflight(self: *Qwen4EngineRuntime, lane_idx: u32) void {
@@ -3407,6 +3481,10 @@ pub const Qwen4EngineRuntime = struct {
         while (lane.active and lane.pipe_inflight > 0) {
             if (req.cancelled.load(.acquire)) {
                 self.finishLane(lane_idx, .cancelled, Verdict.ok, false, false);
+                return;
+            }
+            if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
+                self.finishLane(lane_idx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
                 return;
             }
             const input_tok = lane.next_tok;
@@ -3420,10 +3498,16 @@ pub const Qwen4EngineRuntime = struct {
                 self.finishLane(lane_idx, .failed, fv, false, false);
                 return;
             }
+            const tm = vtable_mod.lastStepTimingMs(self.model_handle);
             lane.pipe_inflight -= 1;
             lane.kv_pos += 1;
             lane.plain_steps += 1;
             lane.plain_pipelined_steps += 1;
+            lane.plain_decode_tokens += 1;
+            lane.decode_steps_by_batch[1] += 1;
+            lane.batch_gpu_ms_sum[1] += tm.gpu_ms;
+            lane.batch_host_ms_sum[1] += tm.host_ms;
+            _ = self.decode_steps_by_batch[1].fetchAdd(1, .monotonic);
             lane.stats.rounds += 1;
             const applied_tok = lane.tg_state.apply(raw_tok);
             if (applied_tok != raw_tok and lane.pipe_inflight > 0) {
@@ -3466,9 +3550,7 @@ pub const Qwen4EngineRuntime = struct {
 
     /// Ensures solo-only speculative / pipelined state is cleanly detached before `N >= 2` execution.
     fn ensureConcurrencyState(self: *Qwen4EngineRuntime) void {
-        const sched = &self.scheduler.?;
-        const total_want = self.effectiveActiveSlots() + @as(u32, @intCast(sched.pendingCount())) + @as(u32, @intCast(self.inboxSubmitCount()));
-        if (total_want < 2) return;
+        if (self.concurrentDemand() < 2) return;
 
         vtable_mod.drainPendingPlePrefetch(self.model_handle);
         for (self.lanes, 0..) |*lane, idx| {
@@ -3510,7 +3592,7 @@ pub const Qwen4EngineRuntime = struct {
     ) bool {
         const sched = &self.scheduler.?;
         if (req.cancelled.load(.acquire)) {
-            _ = sched.cancel(req.sched_id) catch {};
+            self.cancelSchedLogged(req.sched_id, "attachLane.cancelled");
             const zero_stats: Stats = .{};
             emitFinished(req.sink, req.id, .cancelled, &zero_stats, Verdict.ok);
             self.mu.lockUncancelable(io);
@@ -3526,7 +3608,7 @@ pub const Qwen4EngineRuntime = struct {
             eff_cache.cold = true;
             eff_cache.keep = false;
         }
-        const is_solo_admit = (self.active_lane_count == 0 and sched.activeSlotCount() == 1 and sched.pendingCount() == 0 and self.inboxSubmitCount() == 0);
+        const is_solo_admit = (self.active_lane_count == 0 and sched.activeSlotCount() == 1 and self.concurrentDemand() <= 1);
         const use_spec = is_solo_admit and self.canReqUseSpec(req);
         if (use_spec) {
             // Pre-bind drafter ownership to any kept `#80` turn slot BEFORE `attachSchedulerSeq` so
@@ -3549,7 +3631,7 @@ pub const Qwen4EngineRuntime = struct {
             &cached,
         );
         if (!attach_v.isOk()) {
-            _ = sched.cancel(req.sched_id) catch {};
+            self.cancelSchedLogged(req.sched_id, "attachLane.attach_failed");
             const zero_stats: Stats = .{};
             emitFinished(req.sink, req.id, .failed, &zero_stats, attach_v);
             self.mu.lockUncancelable(io);
@@ -3561,7 +3643,7 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         if (req.prompt_logprobs and cached != 0) {
-            _ = sched.cancel(req.sched_id) catch {};
+            self.cancelSchedLogged(req.sched_id, "attachLane.prompt_logprobs_cached");
             vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, false, false);
             const zero_stats: Stats = .{};
             emitFinished(req.sink, req.id, .failed, &zero_stats, Verdict.refuse(.failed, "prompt_logprobs requires uncached prefill"));
@@ -3578,7 +3660,7 @@ pub const Qwen4EngineRuntime = struct {
         var dump_last_buf: ?[]f32 = null;
         if (dump_active) {
             if (self.dump_poisoned) {
-                _ = sched.cancel(req.sched_id) catch {};
+                self.cancelSchedLogged(req.sched_id, "attachLane.dump_poisoned");
                 vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, false, false);
                 const zero_stats: Stats = .{};
                 emitFinished(req.sink, req.id, .failed, &zero_stats, Verdict.refuse(.failed, "prompt_logits_dump poisoned by prior rollback failure"));
@@ -3590,7 +3672,7 @@ pub const Qwen4EngineRuntime = struct {
                 return true;
             }
             dump_start_size = pack_fs.promptLogitsDumpSize(self.allocator, self.prompt_logits_dump_path.?) catch {
-                _ = sched.cancel(req.sched_id) catch {};
+                self.cancelSchedLogged(req.sched_id, "attachLane.dump_size");
                 vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, false, false);
                 const zero_stats: Stats = .{};
                 emitFinished(req.sink, req.id, .failed, &zero_stats, Verdict.refuse(.failed, "failed inspecting prompt logits dump file"));
@@ -3602,7 +3684,7 @@ pub const Qwen4EngineRuntime = struct {
                 return true;
             };
             dump_last_buf = self.allocator.alloc(f32, @intCast(self.model_info.vocab_size)) catch {
-                _ = sched.cancel(req.sched_id) catch {};
+                self.cancelSchedLogged(req.sched_id, "attachLane.dump_oom");
                 vtable_mod.detachSchedulerSeq(self.model_handle, gpu_slot, false, false);
                 const zero_stats: Stats = .{};
                 emitFinished(req.sink, req.id, .failed, &zero_stats, Verdict.refuse(.failed, "out of memory"));
@@ -3758,14 +3840,26 @@ pub const Qwen4EngineRuntime = struct {
         if (lane.emitted > 0 or lane.spec_disabled_concurrency or drafts_skipped > 0) {
             var hist_buf: [192]u8 = undefined;
             var hist_len: usize = 0;
+            var ms_buf: [320]u8 = undefined;
+            var ms_len: usize = 0;
             for (1..MAX_BATCH_SLOTS + 1) |bs| {
                 const cnt = lane.decode_steps_by_batch[bs];
                 if (cnt == 0) continue;
                 const sep: []const u8 = if (hist_len == 0) "" else ",";
                 const piece = std.fmt.bufPrint(hist_buf[hist_len..], "{s}{d}:{d}", .{ sep, bs, cnt }) catch break;
                 hist_len += piece.len;
+                const ms_sep: []const u8 = if (ms_len == 0) "" else ",";
+                const denom: f64 = @floatFromInt(cnt);
+                const ms_piece = std.fmt.bufPrint(ms_buf[ms_len..], "{s}{d}:{d:.2}/{d:.2}", .{
+                    ms_sep,
+                    bs,
+                    lane.batch_gpu_ms_sum[bs] / denom,
+                    lane.batch_host_ms_sum[bs] / denom,
+                }) catch break;
+                ms_len += ms_piece.len;
             }
             const hist_str: []const u8 = if (hist_len > 0) hist_buf[0..hist_len] else "none";
+            const ms_str: []const u8 = if (ms_len > 0) ms_buf[0..ms_len] else "none";
             var pbuf: [192]u8 = undefined;
             var plen: usize = 0;
             const p_cnt: usize = lane.prefill_chunk_count;
@@ -3778,12 +3872,13 @@ pub const Qwen4EngineRuntime = struct {
                 plen += s.len;
             }
             std.debug.print(
-                "qwen4[conc_summary]: req={d} gen={d} decode_steps={s} prefill_chunks=[{s}] cpu_sample_steps={d} draft_steps={d} plain_tokens={d} batched_tokens={d} drafted={d} accepted={d} spec_mode={s} spec_disabled_conc={} max_batch={d} batched_steps={d} batched_cpu_sample_steps={d} drafts_skipped_not_owner={d}\n",
+                "qwen4[conc_summary]: req={d} gen={d} decode_steps={s} prefill_chunks=[{s}] batch_ms={s} cpu_sample_steps={d} draft_steps={d} plain_tokens={d} batched_tokens={d} drafted={d} accepted={d} spec_mode={s} spec_disabled_conc={} max_batch={d} engine_batched_steps={d} engine_batched_cpu_sample_steps={d} engine_drafts_skipped_not_owner={d}\n",
                 .{
                     req.id,
                     lane.emitted,
                     hist_str,
                     pbuf[0..plen],
+                    ms_str,
                     lane.cpu_sample_steps,
                     lane.draft_steps,
                     lane.plain_decode_tokens,
@@ -3801,7 +3896,7 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         if (!already_ended_in_sched) {
-            if (self.scheduler) |*s| _ = s.cancel(req.sched_id) catch {};
+            self.cancelSchedLogged(req.sched_id, "finishLane");
         }
         const usable = (reason == .stop or reason == .length);
         const keep_turn = keep_slot_cache and eff_cache.keep;
@@ -3896,7 +3991,7 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         const host_has_model_mask = self.model_suppress_mask != null;
-        const solo_now = (self.effectiveActiveSlots() == 1 and self.scheduler.?.pendingCount() == 0 and self.inboxSubmitCount() == 0);
+        const solo_now = (self.concurrentDemand() <= 1);
         if (lane.spec_active and solo_now) {
             const sv = self.initSoloSpecState(lane);
             if (!sv.isOk()) {
@@ -3938,7 +4033,7 @@ pub const Qwen4EngineRuntime = struct {
         }
         if (rem_prompt == 0) return;
 
-        const is_solo = (self.effectiveActiveSlots() == 1 and sched.pendingCount() == 0 and self.inboxSubmitCount() == 0);
+        const is_solo = (self.concurrentDemand() <= 1);
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
         const max_step: usize = if (is_solo and !lane.dump_active)
             @min(@as(usize, item.token_count), @as(usize, route_mod.rowsInChunk(@intCast(pos), @intCast(chunk_sz))))
@@ -4187,9 +4282,12 @@ pub const Qwen4EngineRuntime = struct {
             }
         }
 
+        const tm = vtable_mod.lastStepTimingMs(self.model_handle);
         lane.stats.rounds += 1;
         lane.plain_decode_tokens += 1;
         lane.decode_steps_by_batch[1] += 1;
+        lane.batch_gpu_ms_sum[1] += tm.gpu_ms;
+        lane.batch_host_ms_sum[1] += tm.host_ms;
         _ = self.decode_steps_by_batch[1].fetchAdd(1, .monotonic);
         lane.next_tok = new_tok;
         var finish_reason: ?Reason = null;
@@ -4229,12 +4327,19 @@ pub const Qwen4EngineRuntime = struct {
     fn stepSoloDecodeLane(self: *Qwen4EngineRuntime, slot_idx: u32) void {
         const lane = &self.lanes[slot_idx];
         if (!lane.active) return;
+        if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
+            self.finishLane(slot_idx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
+            return;
+        }
         if (lane.solo_spec != null) {
             const kv_before = lane.kv_pos;
             const drafted_before = lane.stats.drafted;
             const res = self.stepOneSpecRound(lane);
             const kv_after = lane.kv_pos;
+            const tm = vtable_mod.lastStepTimingMs(self.model_handle);
             lane.decode_steps_by_batch[1] += 1;
+            lane.batch_gpu_ms_sum[1] += tm.gpu_ms;
+            lane.batch_host_ms_sum[1] += tm.host_ms;
             _ = self.decode_steps_by_batch[1].fetchAdd(1, .monotonic);
             if (lane.stats.drafted > drafted_before) lane.draft_steps += 1;
             const sched = &self.scheduler.?;
@@ -4360,6 +4465,11 @@ pub const Qwen4EngineRuntime = struct {
                 self.finishLane(seq.slot, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
                 continue;
             }
+            const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot, lane.next_tok);
+            if (!ready_v.isOk()) {
+                self.finishLane(seq.slot, .failed, ready_v, false, false);
+                continue;
+            }
             slot_indices[batch_n] = seq.slot;
             gpu_slots[batch_n] = lane.gpu_slot;
             input_toks[batch_n] = lane.next_tok;
@@ -4406,6 +4516,11 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 if (!vtable_mod.verifyGpuSlotSeq(self.model_handle, lane.gpu_slot, lane.seq)) {
                     self.finishLane(sidx, .failed, Verdict.refuse(.failed, "gpu slot / ledger seq mismatch"), false, false);
+                    continue;
+                }
+                const ready_v = vtable_mod.checkSlotDecodeReady(self.model_handle, lane.gpu_slot, tok);
+                if (!ready_v.isOk()) {
+                    self.finishLane(sidx, .failed, ready_v, false, false);
                     continue;
                 }
                 eff_sidx_buf[g_len] = sidx;
@@ -4478,6 +4593,7 @@ pub const Qwen4EngineRuntime = struct {
 
             // 4. Process per-request results: isolate any non-finite row, stage healthy tokens
             //    for submit-before-stream overlap with the next group/step.
+            const tm = vtable_mod.lastStepTimingMs(self.model_handle);
             const g_len_u32: u32 = @intCast(g_len);
             const hist_bucket: usize = @min(g_len, MAX_BATCH_SLOTS);
             _ = self.batched_decode_steps.fetchAdd(1, .monotonic);
@@ -4508,6 +4624,8 @@ pub const Qwen4EngineRuntime = struct {
                 lane.batched_decode_tokens += 1;
                 lane.max_batch_seen = @max(lane.max_batch_seen, g_len_u32);
                 lane.decode_steps_by_batch[hist_bucket] += 1;
+                lane.batch_gpu_ms_sum[hist_bucket] += tm.gpu_ms;
+                lane.batch_host_ms_sum[hist_bucket] += tm.host_ms;
                 var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
                 var has_lp = false;
                 var lp_val: Logprob = undefined;
@@ -4596,6 +4714,11 @@ pub const Qwen4EngineRuntime = struct {
             }
             return self.drain_scratch.items.len > 0;
         }
+        if (self.scheduler_faulted) {
+            self.flushPendingEmits();
+            self.failAllActiveAndPending(Verdict.refuse(.failed, "qwen4 scheduler faulted"));
+            return false;
+        }
         if (self.pendingEmitsHasFinish()) self.flushPendingEmits();
         self.drainInbox();
         self.ensureConcurrencyState();
@@ -4616,11 +4739,9 @@ pub const Qwen4EngineRuntime = struct {
 
         const plan = sched.planNextStep() catch |err| {
             self.flushPendingEmits();
-            const fv = verdictFromSchedError(err);
-            for (self.lanes, 0..) |*lane, idx| {
-                if (lane.active) self.finishLane(@intCast(idx), .failed, fv, false, false);
-            }
-            self.syncStatusCounts();
+            // Fail closed on unexpected Scheduler OOM/error: finish BOTH active and pending clients
+            // so workerMain never spins and no client hangs waiting for `.finished`.
+            self.failAllActiveAndPending(verdictFromSchedError(err));
             return false;
         };
 
@@ -4668,10 +4789,7 @@ pub const Qwen4EngineRuntime = struct {
                 sched.recordStepDuration(.prefill_chunk, plan.total_tokens, nowNs() -| t_step0);
             },
             .decode_batch => {
-                const is_solo_decode = (plan.item_count == 1 and
-                    self.effectiveActiveSlots() == 1 and
-                    sched.pendingCount() == 0 and
-                    self.inboxSubmitCount() == 0);
+                const is_solo_decode = (plan.item_count == 1 and self.concurrentDemand() <= 1);
                 if (is_solo_decode) {
                     self.flushPendingEmits();
                     const seq = sched.slot_pool.seqHandle(plan.items[0].slot_handle) catch {
@@ -4730,7 +4848,7 @@ pub const Qwen4EngineRuntime = struct {
             var it = self.pending_reqs.iterator();
             while (it.next()) |entry| {
                 const req = entry.value_ptr.*;
-                if (self.scheduler) |*s| _ = s.cancel(req.sched_id) catch {};
+                self.cancelSchedLogged(req.sched_id, "workerMain.shutdown");
                 const zero_stats: Stats = .{};
                 emitFinished(req.sink, req.id, .cancelled, &zero_stats, Verdict.ok);
                 self.mu.lockUncancelable(io);
@@ -4789,7 +4907,7 @@ pub const Qwen4EngineRuntime = struct {
             const done = self.closing and
                 self.inbox_submit.items.len == 0 and
                 self.active_lane_count == 0 and
-                (if (self.scheduler) |*s| s.pendingCount() == 0 else true);
+                (self.scheduler_faulted or (if (self.scheduler) |*s| s.pendingCount() == 0 else true));
             self.mu.unlock(io);
             if (done) return;
         }
@@ -4909,6 +5027,20 @@ pub const ConcurrencyTelemetry = struct {
     spec_disabled_concurrency_count: u64 = 0,
     decode_steps_by_batch: [MAX_BATCH_SLOTS + 1]u64 = @splat(0),
 };
+
+/// Test-only helper: poisons the physical GPU slot currently bound to active request `req_id`
+/// so multi-stream per-slot failure isolation can be tested on live GPU batches.
+pub fn poisonActiveRequestSlotForTest(handle: *anyopaque, req_id: u64) bool {
+    const rt = EngineHandles.acquireLive(handle) orelse return false;
+    defer EngineHandles.releaseLive(rt);
+    for (&rt.lanes) |*lane| {
+        if (lane.active and lane.req.id == req_id) {
+            vtable_mod.poisonSlotForTest(rt.model_handle, lane.gpu_slot) catch return false;
+            return true;
+        }
+    }
+    return false;
+}
 
 /// Returns multi-stream batch execution counters for testing and verification.
 pub fn concurrencyTelemetryForTest(handle: *anyopaque) ConcurrencyTelemetry {
@@ -7906,5 +8038,135 @@ test "engine_entry (PR A1): ABI 7 setReadyPlaces, N=100 (>64) slots, and 256K (>
         var sched = try quickbatch.Scheduler.initWithLedger(alloc, sched_cfg, &ledger);
         defer sched.deinit();
         try sched.setReadyPlaces(1);
+    }
+}
+
+test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode and planNextStep OOM finishes active+pending without spin" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io_t = std.Io.Threaded.global_single_threaded.io();
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":32,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"eos_token_id":30},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io_t, .{ .sub_path = "config.json", .data = cfg_json });
+    const dir_path = try tmp.dir.realPathFileAlloc(io_t, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const HostNoop = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const TrackSink = struct {
+        finished: bool = false,
+        reason: Reason = .stop,
+        verdict: Verdict = Verdict.ok,
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev.kind == .finished) {
+                self.finished = true;
+                self.reason = ev.reason;
+                self.verdict = ev.verdict;
+            }
+            return .go;
+        }
+    };
+    var dummy: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy), .log = HostNoop.log, .wake = HostNoop.wake };
+    const open_args: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 64,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
+    const mh = vtable_mod.openForServe(&open_args, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+    try testing.expect(mv.isOk());
+
+    // Part A (Review #1): with max_concurrent=1, queued requests in pending/inbox keep concurrentDemand() == 1.
+    {
+        var rt: Qwen4EngineRuntime = .{
+            .allocator = alloc,
+            .model_handle = mh,
+            .model_info = minfo,
+            .host = host,
+            .caps = .{ .logprobs = true, .batches = true },
+        };
+        defer {
+            rt.failAllActiveAndPending(Verdict.ok);
+            rt.deinitSchedulerOwned();
+            rt.pending_reqs.deinit(alloc);
+            rt.inbox_submit.deinit(alloc);
+            rt.live_reqs.deinit(alloc);
+        }
+        try rt.initScheduler();
+        var s1: TrackSink = .{};
+        var s2: TrackSink = .{};
+        const p = [_]u32{ 1, 2, 3, 4 };
+        try testing.expect(rt.submit(1, &.{ .prompt = Span(u32).of(&p), .max_tokens = 4 }, .{ .ctx = @ptrCast(&s1), .event = TrackSink.onEvent }).isOk());
+        try testing.expect(rt.submit(2, &.{ .prompt = Span(u32).of(&p), .max_tokens = 4 }, .{ .ctx = @ptrCast(&s2), .event = TrackSink.onEvent }).isOk());
+        rt.drainInbox();
+        try testing.expectEqual(@as(usize, 2), rt.scheduler.?.pendingCount());
+        try testing.expectEqual(@as(u32, 1), rt.concurrentDemand());
+        rt.ensureConcurrencyState();
+        try testing.expectEqual(@as(u64, 0), rt.spec_disabled_concurrency_count.load(.acquire));
+    }
+
+    // Part B (Review #3): planNextStep OOM fails BOTH active and pending requests without spinning.
+    {
+        var fa = testing.FailingAllocator.init(alloc, .{ .fail_index = std.math.maxInt(usize) });
+        const ledger = vtable_mod.ledgerPtr(mh);
+        const scfg = Qwen4EngineRuntime.buildSchedulerConfig(1, 512, 0, ledger.config(), quickbatch.MEMORY_BUDGET_NOT_SET);
+        var rt: Qwen4EngineRuntime = .{
+            .allocator = alloc,
+            .model_handle = mh,
+            .model_info = minfo,
+            .host = host,
+            .caps = .{ .logprobs = true, .batches = true },
+        };
+        defer {
+            rt.deinitSchedulerOwned();
+            rt.pending_reqs.deinit(alloc);
+            rt.inbox_submit.deinit(alloc);
+            rt.live_reqs.deinit(alloc);
+        }
+        try rt.ensureLaneStorage(1);
+        rt.scheduler = try quickbatch.Scheduler.initWithLedger(fa.allocator(), scfg, ledger);
+
+        var s1: TrackSink = .{};
+        var s2: TrackSink = .{};
+        const p = [_]u32{ 1, 2, 3, 4 };
+        try testing.expect(rt.submit(10, &.{ .prompt = Span(u32).of(&p), .max_tokens = 4 }, .{ .ctx = @ptrCast(&s1), .event = TrackSink.onEvent }).isOk());
+        try testing.expect(rt.submit(11, &.{ .prompt = Span(u32).of(&p), .max_tokens = 4 }, .{ .ctx = @ptrCast(&s2), .event = TrackSink.onEvent }).isOk());
+        rt.drainInbox();
+        try testing.expectEqual(@as(usize, 2), rt.pending_reqs.count());
+
+        // Arm the FailingAllocator right before planNextStep so Scheduler allocation fails with OOM.
+        fa.fail_index = fa.alloc_index;
+        const more = rt.stepOnce();
+        try testing.expect(!more);
+        try testing.expect(rt.scheduler_faulted);
+        try testing.expectEqual(@as(usize, 0), rt.pending_reqs.count());
+        try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+        try testing.expect(s1.finished);
+        try testing.expectEqual(Reason.failed, s1.reason);
+        try testing.expect(s2.finished);
+        try testing.expectEqual(Reason.failed, s2.reason);
+        // Subsequent stepOnce() stays false (no worker spin).
+        try testing.expect(!rt.stepOnce());
     }
 }
