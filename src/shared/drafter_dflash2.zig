@@ -1429,6 +1429,9 @@ pub const DFlash2HostStage = struct {
     attn_meta: ?qs.Tensor = null,
 };
 
+/// How often rows went into rings, so that a test can see that a request without drafts does no work for them.
+pub var appends_for_test: std.atomic.Value(u64) = .init(0);
+
 /// Projects committed target-layer taps `taps[0..num_taps]` (each `[>= n_rows, H] bf16`) through
 /// `w.fc` + `w.hidden_norm` + per-layer `kv_proj` + `turbonax_dflash2.kv_norm_rope_ring`, writing
 /// the resulting K/V rows directly into `slot.k_rings` / `slot.v_rings` according to `DFlash2SlotState.planAppend`.
@@ -1457,6 +1460,7 @@ pub fn encodeAppendContext(
     const plan = try slot.planAppend(n_rows);
     const keep_in: u32 = plan.first_len + plan.wrap_len;
     if (keep_in == 0) return plan;
+    if (comptime @import("builtin").is_test) _ = appends_for_test.fetchAdd(1, .monotonic);
 
     const drop_in: u32 = n_rows - keep_in;
     const h: i32 = @intCast(cfg.hidden_size);

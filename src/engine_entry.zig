@@ -3659,7 +3659,15 @@ pub const Qwen4EngineRuntime = struct {
     /// Ensures solo-only speculative / pipelined state is cleanly detached before `N >= 2` execution. Requests that can
     /// draft together keep their rings; if one cannot, all stop for good.
     fn ensureConcurrencyState(self: *Qwen4EngineRuntime) void {
-        if (self.concurrentDemand() < 2) return;
+        // 0 also when the block worker found no memory for the captures.
+        self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
+        if (self.concurrentDemand() < 2) {
+            // What is left of a group decodes without drafts, so its steps do no work for the drafter.
+            for (self.lanes) |*lane| {
+                if (lane.active and !lane.spec_active) self.stopRings(lane);
+            }
+            return;
+        }
         const keep = self.requestsKeepDrafting();
         if (!keep) self.next_round = null;
 
@@ -4066,7 +4074,7 @@ pub const Qwen4EngineRuntime = struct {
         const lane = &self.lanes[slot_idx];
         const req = lane.req;
         vtable_mod.drainPendingPlePrefetch(self.model_handle);
-        // Alone again, a request from a group decodes without drafts as before: the step ahead needs the drafter off.
+        // The partner can have left during this prompt. The step ahead needs the drafter off.
         if (!lane.spec_active and self.concurrentDemand() <= 1) self.stopRings(lane);
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, lane.gpu_slot, lane.spec_active or lane.keeps_rings);
         const t_pf_end = nowNs();

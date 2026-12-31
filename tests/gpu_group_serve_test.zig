@@ -553,6 +553,76 @@ test "group serve: above the limit nothing drafts, and a request more ends the d
     }
 }
 
+test "group serve: without drafts no step does work for the drafter" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    const appends = &qwen4.drafter_dflash2.appends_for_test;
+    const fail = &qwen4.metal_executor.MetalExecutor.fail_captures_for_test;
+    defer fail.* = false;
+
+    // Two requests draft, and the first is left alone. Its last 36 tokens are plain steps.
+    {
+        var s = try Server.open(&pack, 2, "2");
+        defer s.close();
+        entry.setGroupRowsForTest(s.eh, 4);
+        var want: [2]Answer = undefined;
+        for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+        // The first pair waits for the extra block. The second finds it.
+        for (0..2) |pair| {
+            var got: [2]Answer = @splat(.{});
+            if (pair == 1) got[0].wait_at = 60;
+            const first = try s.submit(.{ .prompt = 0 }, &got[0]);
+            _ = try s.submit(.{ .prompt = 1, .max_tokens = 10 }, &got[1]);
+            if (pair == 1) {
+                got[0].waitThere();
+                try testing.expect(got[1].done);
+                const before = appends.load(.monotonic);
+                got[0].go();
+                got[0].waitDone();
+                try testing.expectEqual(before, appends.load(.monotonic));
+                try testing.expect(s.draftRounds(first) > 0);
+            }
+            for (&got) |*g| g.waitDone();
+            try expectText("left alone, pair", pair, want[0].text(), .length, &got[0]);
+            try expectText("the partner that ends first, pair", pair, want[1].toks[0..10], .length, &got[1]);
+        }
+    }
+
+    // No memory for the captures. From the first token of the second request on, every step is plain.
+    fail.* = true;
+    var s = try Server.open(&pack, 2, "2");
+    defer s.close();
+    entry.setGroupRowsForTest(s.eh, 4);
+    var want: [2]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+    // Also the second pair, which finds the extra block.
+    for (0..2) |_| {
+        var got: [2]Answer = .{ .{ .wait_at = 1 }, .{ .wait_at = 1 } };
+        var ids: [2]u64 = undefined;
+        ids[0] = try s.submit(.{ .prompt = 0 }, &got[0]);
+        got[0].waitThere();
+        ids[1] = try s.submit(.{ .prompt = 1 }, &got[1]);
+        got[0].go();
+        got[1].waitThere();
+        const before = appends.load(.monotonic);
+        got[1].go();
+        for (&got) |*g| g.waitDone();
+        try testing.expectEqual(before, appends.load(.monotonic));
+        for (&got, &want, ids, 0..) |*g, *w, id, i| {
+            try expectText("without captures, request", i, w.text(), .length, g);
+            try testing.expectEqual(@as(u64, 0), g.drafted);
+            for (s.record(id).group_rounds) |r| try testing.expectEqual(@as(u32, 0), r);
+        }
+    }
+    // One request alone drafts as always.
+    var solo: Answer = .{};
+    _ = try s.submit(.{ .prompt = 0 }, &solo);
+    solo.waitDone();
+    try testing.expect(solo.drafted > 0);
+    try expectText("alone after that", 0, want[0].text(), .length, &solo);
+}
+
 test "group serve: a partner that comes during tree rounds drafts too, and one that cannot draft ends the drafts" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;

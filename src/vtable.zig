@@ -1448,7 +1448,7 @@ pub fn mayDraft(model: *anyopaque, slot: u32) bool {
 
 /// Transfers ownership of the single shared drafter (`dflash2` / `mtp`) to `new_owner` (or `null` when
 /// switching to `N >= 2` batched decode).
-pub fn setDrafterOwner(model: *anyopaque, new_owner: ?u32) error{GroupStepRunning}!void {
+pub fn setDrafterOwner(model: *anyopaque, new_owner: ?u32) metal_exec.MetalExecutor.DrafterOwnerError!void {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| try g.setDrafterOwner(new_owner);
 }

@@ -2332,6 +2332,10 @@ pub const MetalExecutor = struct {
     group_captures: ?*GroupCaptures = null,
     /// What the block worker made, until the step thread takes it (`takeBuiltCaptures`).
     built_captures: ?*GroupCaptures = null,
+    /// The block worker could not make them. Also until the step thread takes it.
+    captures_failed: bool = false,
+    /// No memory for the captures: groups decode without drafts until the engine closes.
+    group_drafts_off: bool = false,
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
     /// Per-executor env snapshots populated ONCE in `MetalExecutor.init()` (null on struct-literal
@@ -4235,7 +4239,8 @@ pub const MetalExecutor = struct {
     fn makeGroupCaptures(self: *MetalExecutor) ExecutorError!*GroupCaptures {
         const spec = self.state_spec orelse return error.InvalidSlot;
         // Without drafts for groups they are not in the memory plan.
-        if (spec.draft_requests == 0) return error.VerifyUnsupported;
+        if (self.groupDraftRequests() == 0) return error.VerifyUnsupported;
+        if (comptime @import("builtin").is_test) if (fail_captures_for_test) return error.OutOfMemory;
         const made = try self.allocator.create(GroupCaptures);
         errdefer self.allocator.destroy(made);
         made.* = try GroupCaptures.init(self.allocator, &self.ctx, spec);
@@ -4247,12 +4252,16 @@ pub const MetalExecutor = struct {
         const self: *MetalExecutor = @ptrCast(@alignCast(ctx));
         self.built_captures = self.makeGroupCaptures() catch |err| {
             std.log.warn("qwen4: no memory for the drafts of several requests ({s}), they decode without", .{@errorName(err)});
+            self.captures_failed = true;
             return;
         };
     }
 
+    pub var fail_captures_for_test = false;
+
     /// On the step thread, when the block worker is idle.
     fn takeBuiltCaptures(self: *MetalExecutor) void {
+        if (self.captures_failed) self.group_drafts_off = true;
         const built = self.built_captures orelse return;
         self.built_captures = null;
         if (self.group_captures == null) {
@@ -4265,6 +4274,7 @@ pub const MetalExecutor = struct {
 
     /// How many requests may draft while they decode together. 0: none.
     pub fn groupDraftRequests(self: *const MetalExecutor) u32 {
+        if (self.group_drafts_off) return 0;
         return if (self.state_spec) |spec| spec.draft_requests else 0;
     }
 
@@ -4293,10 +4303,9 @@ pub const MetalExecutor = struct {
     /// Whether `slot` can draft in a group: drafting is on for it, and the rings of the drafter miss no token that a draft
     /// can look at. After a gap it is false until the request ends.
     pub fn mayDraft(self: *const MetalExecutor, slot: u32) bool {
-        const spec = self.state_spec orelse return false;
         const sl = self.slotStateConstPtr(slot) orelse return false;
         const ds = self.dflash2SlotConst(slot) orelse return false;
-        return spec.draft_requests > 0 and self.verify_ready and sl.dflash2_tap_enabled and ds.completeAt(sl.kv_pos);
+        return self.groupDraftRequests() > 0 and self.verify_ready and sl.dflash2_tap_enabled and ds.completeAt(sl.kv_pos);
     }
 
     /// Whether a request still needs its rows of the last group step: it has neither committed nor given them up.
@@ -4629,42 +4638,22 @@ pub const MetalExecutor = struct {
     }
 
     /// Transfers ownership of the single process-wide drafter (`dflash2_slots[0]`, `verify_capture`,
-    /// `mtp`, `mtp_lazy`) within Block 0 (`slot 0`) or detaches (`null`).
-    /// M2 invariant: solo drafter ownership NEVER moves into an extra Pool Block (`slot >= slot_states.len`),
-    /// so `trimEmptyExtraBlocks` can never free or leak `verify_capture`/`mtp`/`mtp_lazy`.
-    pub fn setDrafterOwner(self: *MetalExecutor, new_owner: ?u32) error{GroupStepRunning}!void {
+    /// `mtp`, `mtp_lazy`) to place 0, or to nobody (`null`), and empties it. It never leaves place 0, so
+    /// `trimEmptyExtraBlocks` cannot free it. Another place is refused, and then nothing changes.
+    pub fn setDrafterOwner(self: *MetalExecutor, new_owner: ?u32) DrafterOwnerError!void {
+        if (new_owner) |o| if (o != 0) return error.DrafterStaysInPlace0;
         if (self.dflash2_slots.len > 1) return;
-        const effective_owner: ?u32 = if (new_owner) |o|
-            (if (o < self.slot_states.len) o else null)
-        else
-            null;
-        const prev_owner = self.df2_owner_slot orelse 0;
-        const target = effective_owner orelse 0;
-        if (self.inGroupStep(prev_owner) or self.inGroupStep(target)) return error.GroupStepRunning;
+        if (self.inGroupStep(0)) return error.GroupStepRunning;
         self.discardPendingMtpLazyAll();
         if (self.dflash2_slots.len == 1) self.dflash2_slots[0].reset();
-        if (self.slotStatePtr(prev_owner)) |prev_sl| {
-            if (prev_sl.verify_capture) |*vc| vc.clearActive();
-            if (prev_sl.mtp) |*ms| ms.reset();
-            if (prev_owner != target) {
-                if (self.slotStatePtr(target)) |dst_sl| {
-                    if (dst_sl.verify_capture == null and prev_sl.verify_capture != null) {
-                        dst_sl.verify_capture = prev_sl.verify_capture;
-                        prev_sl.verify_capture = null;
-                    }
-                    if (dst_sl.mtp == null and prev_sl.mtp != null) {
-                        dst_sl.mtp = prev_sl.mtp;
-                        prev_sl.mtp = null;
-                    }
-                    if (dst_sl.mtp_lazy == null and prev_sl.mtp_lazy != null) {
-                        dst_sl.mtp_lazy = prev_sl.mtp_lazy;
-                        prev_sl.mtp_lazy = null;
-                    }
-                }
-            }
+        if (self.slotStatePtr(0)) |sl| {
+            if (sl.verify_capture) |*vc| vc.clearActive();
+            if (sl.mtp) |*ms| ms.reset();
         }
-        self.df2_owner_slot = effective_owner;
+        self.df2_owner_slot = new_owner;
     }
+
+    pub const DrafterOwnerError = error{ GroupStepRunning, DrafterStaysInPlace0 };
 
     /// `handle` is the one of `TurnSnapshot`. The copy has it once the step is done.
     const TurnPlan = struct { slot: u32, at: u32, prompt_len: u32, handle: u64 };
