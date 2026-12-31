@@ -180,8 +180,8 @@ test "mtp lazy kernels: direct 0-ULP GPU parity for verdict, prep_qk_dyn, and qs
         const out_ids = try arena.allocTensor(&.{5}, .int32);
         const out_ctrl = try arena.allocTensor(&.{136}, .int32);
         const out_ancb = try arena.allocTensor(&.{4}, .uint32);
-        const out_gids = try arena.allocTensor(&.{ 4 * 64 }, .int32);
-        const out_vflags = try arena.allocTensor(&.{ 4 * 64 }, .int32);
+        const out_gids = try arena.allocTensor(&.{4 * 64}, .int32);
+        const out_vflags = try arena.allocTensor(&.{4 * 64}, .int32);
 
         const Case = struct {
             va: [5]i32,
@@ -1853,9 +1853,10 @@ test "oQ4e stochastic MTP: linear-chain Top-K & full-logit verify 0-ULP parity, 
         try testing.expectEqualSlices(u32, &next_drafts_fresh, &next_drafts_commit);
     }
 
-    // 2(b): Engine-level seeded card MTP test: repeat run with same seed gives bit-identical text
-    // even after mutating live round timings between runs (proving startup-ladder freeze), keeps
-    // `kv_pos == ledger len`, and keeps unmeasured full-vocab (`top_k = 0`) sampling plain.
+    // 2(b): Engine-level seeded card MTP invariance across drafts OFF, two distinct forced ladders,
+    // and two separate engine opens (proving position-keyed target draw makes one seed give one text
+    // regardless of server restarts, ladder widths, or drafts on/off), plus condvar idle-hook check
+    // and unmeasured full-vocab (`top_k = 0`) staying plain.
     {
         var dummy_ctx: u8 = 0;
         const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopHostLog, .wake = noopHostWake };
@@ -1871,11 +1872,6 @@ test "oQ4e stochastic MTP: linear-chain Top-K & full-logit verify 0-ULP parity, 
             .host = &host,
         };
         const eng = qwen4.engine_entry.loadEngineV2();
-        var e_info: qwen4.engine_entry.Info = .{};
-        var e_v: qwen4.engine_entry.Verdict = .{};
-        const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
-        defer eng.close.?(eh);
-        try testing.expect(e_v.isOk());
 
         var prompt: [16]u32 = undefined;
         for (&prompt, 0..) |*t, i| t.* = @intCast((i * 29 + 3) % VOCAB);
@@ -1887,66 +1883,103 @@ test "oQ4e stochastic MTP: linear-chain Top-K & full-logit verify 0-ULP parity, 
             .seed = 1234,
             .seeded = true,
         };
+        const GEN_TOKS: usize = 20;
 
-        var c1: E2eCol = .{};
-        try testing.expect(eng.submit.?(eh, 101, &.{
-            .prompt = qwen4.vtable.Span(u32).of(&prompt),
-            .max_tokens = 12,
-            .no_drafts = false,
-            .sampling = card_samp,
-            .cache = .{ .cold = true },
-        }, .{ .ctx = @ptrCast(&c1), .event = E2eCol.onEvent }).isOk());
-        c1.waitDone(io);
-        try testing.expectEqual(qwen4.engine_entry.Reason.length, c1.reason);
-        try testing.expectEqual(@as(usize, 12), c1.len);
-        try testing.expect(c1.stats.drafted > 0);
+        // Ladder A forces width-1 drafts (drafts[0]=10, drafts[1]=10.01, drafts[2..4]=500).
+        // Ladder B forces width-4 drafts (drafts[0]=10, drafts[1..4]=10.01).
+        const LADDER_D1 = "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10,10.01,500,500,500";
+        const LADDER_D4 = "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10,10.01,10.01,10.01,10.01";
 
-        // Mutate live `RoundCosts` heavily (999 ms drafted rounds) between Run 1 and Run 2 via idle hook,
-        // and confirm `mtpRoundLadderAt` moved while `mtpStartupLadder` stayed immutable.
-        const MutHook = struct {
-            ladder_moved: bool = false,
-            fn run(ctx_ptr: *anyopaque, mh: *anyopaque) void {
-                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
-                const before = qwen4.vtable.mtpStartupLadder(mh) orelse return;
-                for (0..32) |_| {
-                    for (1..5) |d| qwen4.vtable.observeMtpRound(mh, 16, @intCast(d), 999.0);
+        // Engine Open 1: drafts OFF vs forced width-1 ladder (LADDER_D1).
+        var c_plain: E2eCol = .{};
+        var c_lad_d1: E2eCol = .{};
+        {
+            _ = setenv(env_name, LADDER_D1, 1);
+            var e_info: qwen4.engine_entry.Info = .{};
+            var e_v: qwen4.engine_entry.Verdict = .{};
+            const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+            defer eng.close.?(eh);
+            try testing.expect(e_v.isOk());
+
+            try testing.expect(eng.submit.?(eh, 101, &.{
+                .prompt = qwen4.vtable.Span(u32).of(&prompt),
+                .max_tokens = GEN_TOKS,
+                .no_drafts = true,
+                .sampling = card_samp,
+                .cache = .{ .cold = true },
+            }, .{ .ctx = @ptrCast(&c_plain), .event = E2eCol.onEvent }).isOk());
+            c_plain.waitDone(io);
+            try testing.expectEqual(qwen4.engine_entry.Reason.length, c_plain.reason);
+            try testing.expectEqual(GEN_TOKS, c_plain.len);
+            try testing.expectEqual(@as(u64, 0), c_plain.stats.drafted);
+
+            try testing.expect(eng.submit.?(eh, 102, &.{
+                .prompt = qwen4.vtable.Span(u32).of(&prompt),
+                .max_tokens = GEN_TOKS,
+                .no_drafts = false,
+                .sampling = card_samp,
+                .cache = .{ .cold = true },
+            }, .{ .ctx = @ptrCast(&c_lad_d1), .event = E2eCol.onEvent }).isOk());
+            c_lad_d1.waitDone(io);
+            try testing.expectEqual(qwen4.engine_entry.Reason.length, c_lad_d1.reason);
+            try testing.expectEqual(GEN_TOKS, c_lad_d1.len);
+            try testing.expect(c_lad_d1.stats.drafted > 0);
+
+            // Immediately after `waitDone`, verify condvar-backed `runIdleHookWaitForTest` succeeds
+            // cleanly once `finishLane` clears worker state (no race / no sleep).
+            const IdleCheck = struct {
+                ran: bool = false,
+                fn run(ctx_ptr: *anyopaque, _: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                    self.ran = true;
                 }
-                const after_live = qwen4.vtable.mtpRoundLadderAt(mh, 16) orelse return;
-                const after_start = qwen4.vtable.mtpStartupLadder(mh) orelse return;
-                self.ladder_moved = (after_live.drafts[1] > before.drafts[1] * 1.1) and (after_start.drafts[1] == before.drafts[1]);
-            }
-        };
-        var mh_ctx: MutHook = .{};
-        try testing.expect(qwen4.engine_entry.runIdleHookForTest(eh, MutHook.run, @ptrCast(&mh_ctx)));
-        try testing.expect(mh_ctx.ladder_moved);
+            };
+            var ic: IdleCheck = .{};
+            try testing.expect(qwen4.engine_entry.runIdleHookWaitForTest(eh, IdleCheck.run, @ptrCast(&ic), 5 * std.time.ns_per_s));
+            try testing.expect(ic.ran);
 
-        // Run 2 with the exact same seed: MUST produce bit-identical tokens & identical draft count.
-        var c2: E2eCol = .{};
-        try testing.expect(eng.submit.?(eh, 102, &.{
-            .prompt = qwen4.vtable.Span(u32).of(&prompt),
-            .max_tokens = 12,
-            .no_drafts = false,
-            .sampling = card_samp,
-            .cache = .{ .cold = true },
-        }, .{ .ctx = @ptrCast(&c2), .event = E2eCol.onEvent }).isOk());
-        c2.waitDone(io);
-        try testing.expectEqual(qwen4.engine_entry.Reason.length, c2.reason);
-        try testing.expectEqual(@as(usize, 12), c2.len);
-        try testing.expectEqualSlices(u32, c1.toks[0..12], c2.toks[0..12]);
-        try testing.expectEqual(c1.stats.drafted, c2.stats.drafted);
+            try testing.expectEqualSlices(u32, c_plain.toks[0..GEN_TOKS], c_lad_d1.toks[0..GEN_TOKS]);
+        }
 
-        // Unmeasured full-vocab (`top_k = 0`) sampling on linear MTP stays plain (`drafted == 0`).
-        var c_full: E2eCol = .{};
-        try testing.expect(eng.submit.?(eh, 103, &.{
-            .prompt = qwen4.vtable.Span(u32).of(&prompt),
-            .max_tokens = 8,
-            .no_drafts = false,
-            .sampling = .{ .temperature = 0.7, .top_k = 0, .top_p = 0.9, .seed = 1234, .seeded = true },
-            .cache = .{ .cold = true },
-        }, .{ .ctx = @ptrCast(&c_full), .event = E2eCol.onEvent }).isOk());
-        c_full.waitDone(io);
-        try testing.expectEqual(qwen4.engine_entry.Reason.length, c_full.reason);
-        try testing.expectEqual(@as(usize, 8), c_full.len);
-        try testing.expectEqual(@as(u64, 0), c_full.stats.drafted);
+        // Engine Open 2 (separate engine open): forced width-4 ladder (LADDER_D4) MUST draft a
+        // different width (`drafted > c_lad_d1.stats.drafted`) yet emit bit-identical tokens to
+        // both drafts OFF and LADDER_D1.
+        var c_lad_d4: E2eCol = .{};
+        {
+            _ = setenv(env_name, LADDER_D4, 1);
+            var e_info: qwen4.engine_entry.Info = .{};
+            var e_v: qwen4.engine_entry.Verdict = .{};
+            const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+            defer eng.close.?(eh);
+            try testing.expect(e_v.isOk());
+
+            try testing.expect(eng.submit.?(eh, 201, &.{
+                .prompt = qwen4.vtable.Span(u32).of(&prompt),
+                .max_tokens = GEN_TOKS,
+                .no_drafts = false,
+                .sampling = card_samp,
+                .cache = .{ .cold = true },
+            }, .{ .ctx = @ptrCast(&c_lad_d4), .event = E2eCol.onEvent }).isOk());
+            c_lad_d4.waitDone(io);
+            try testing.expectEqual(qwen4.engine_entry.Reason.length, c_lad_d4.reason);
+            try testing.expectEqual(GEN_TOKS, c_lad_d4.len);
+            try testing.expect(c_lad_d4.stats.drafted > c_lad_d1.stats.drafted);
+            try testing.expectEqualSlices(u32, c_plain.toks[0..GEN_TOKS], c_lad_d4.toks[0..GEN_TOKS]);
+            try testing.expectEqualSlices(u32, c_lad_d1.toks[0..GEN_TOKS], c_lad_d4.toks[0..GEN_TOKS]);
+
+            // Unmeasured full-vocab (`top_k = 0`) sampling on linear MTP stays plain (`drafted == 0`).
+            var c_full: E2eCol = .{};
+            try testing.expect(eng.submit.?(eh, 202, &.{
+                .prompt = qwen4.vtable.Span(u32).of(&prompt),
+                .max_tokens = 8,
+                .no_drafts = false,
+                .sampling = .{ .temperature = 0.7, .top_k = 0, .top_p = 0.9, .seed = 1234, .seeded = true },
+                .cache = .{ .cold = true },
+            }, .{ .ctx = @ptrCast(&c_full), .event = E2eCol.onEvent }).isOk());
+            c_full.waitDone(io);
+            try testing.expectEqual(qwen4.engine_entry.Reason.length, c_full.reason);
+            try testing.expectEqual(@as(usize, 8), c_full.len);
+            try testing.expectEqual(@as(u64, 0), c_full.stats.drafted);
+        }
     }
 }
