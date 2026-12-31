@@ -595,17 +595,16 @@ pub fn warmModelFixedFcPipelines(
         }
     }.add;
 
-    // Tier-1 Rank 1: NaxInt8GemvCore across all compiled decode/verify widths (M=1..12),
-    // including the served HINT8 LM head (bm=1 bf16 + bm=1..12 f32).
+    // Tier-1 Rank 1: NaxInt8GemvCore for every row count that one dense launch takes, and the served HINT8 LM head.
     for (st.h8_shapes.items) |s| {
         var bm: u32 = 1;
-        while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
+        while (bm <= step_kernels.DENSE_LAUNCH_ROWS) : (bm += 1) {
             try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
         }
     }
     for (st.hv2_shapes.items) |s| {
         var bm: u32 = 1;
-        while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
+        while (bm <= step_kernels.DENSE_LAUNCH_ROWS) : (bm += 1) {
             try pushTask(alloc, &tasks, .{ .hint_gemv = .{ .fmt = s.fmt, .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
         }
     }
@@ -617,11 +616,10 @@ pub fn warmModelFixedFcPipelines(
     if (weights.lm_head == .hint8) {
         const n_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[0]);
         const k_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[1]);
-        // Single-owner `isServedLmHeadPair` drives both `.bfloat16` and `.float32` LM-head prewarm
-        // (`bm=1..MAX_COMPILED_F32_BM`). F32 GEMV (`bm9..bm12`) is retired (`#201`); `linear_dispatch`
-        // chunks large-N LM-head rows at `<= 8`.
+        // Single-owner `isServedLmHeadPair` drives both `.bfloat16` and `.float32` LM-head prewarm.
+        // It serves no FP32 head above 8 rows; `linear_dispatch` cuts such a head into launches.
         var bm: u32 = 1;
-        while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM) : (bm += 1) {
+        while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
             if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .bfloat16)) {
                 try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
             }
@@ -634,7 +632,7 @@ pub fn warmModelFixedFcPipelines(
             const n_lm: u32 = @intCast(weights.lm_head.hint_v2.w_q.shape[0]);
             const k_lm: u32 = @intCast(weights.lm_head.hint_v2.w_s.shape[0] * 256);
             var bm: u32 = 1;
-            while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM) : (bm += 1) {
+            while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
                 if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .bfloat16)) {
                     try pushTask(alloc, &tasks, .{ .hint_gemv = .{ .fmt = pfmt, .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
                 }

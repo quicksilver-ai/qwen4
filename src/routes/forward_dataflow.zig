@@ -175,7 +175,7 @@ fn encodeHintOutProjGemv(
     y_out: qs.Tensor,
 ) DataflowError!void {
     const m_u32: u32 = @intCast(x_rot.shape[0]);
-    const max_bm: u32 = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+    const max_bm: u32 = step_kernels.DENSE_LAUNCH_ROWS;
     if (m_u32 <= max_bm) {
         switch (weight) {
             .hint8 => |h8| {
@@ -2394,7 +2394,7 @@ fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: con
 /// Shared shape predicate for the 5-wave small-M (`1 <= M <= ROUTER_MAX_M`) HINT8 trunk MoE path.
 /// Matches the served HINT8 plugin's activation precision 1:1 across `1 <= M <= 16`: W8A16 routed
 /// experts (`qwen4_hint8_moe_decode_s1/s2`) and W8A16 shared expert (`encodeGemv` chunked in
-/// `<= MAX_COMPILED_BM = 12`-row slices when `13 <= M <= 16`); `M >= 17` routes to `hasCoopB256Moe`.
+/// slices of up to `step_kernels.DENSE_LAUNCH_ROWS` rows); `M >= 17` routes to `hasCoopB256Moe`.
 pub fn isHint8SmallMMoeShape(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step >= 1 and
@@ -5474,8 +5474,8 @@ pub const Hint8SmallMMoeScratch = struct {
 };
 
 /// Encodes W8A16 `turbonax_nax_int8.encodeGemv` across any `1 <= M <= ROUTER_MAX_M`, splitting
-/// rows `> MAX_COMPILED_BM` (`12`) into consecutive row slices (`0..12`, `12..M`) so `13 <= M <= 16`
-/// preserves exact 0-ULP W8A16 per-row math matching the served HINT8 plugin (`max_m = 16`).
+/// rows `> step_kernels.DENSE_LAUNCH_ROWS` into consecutive row slices. Every row keeps the exact 0-ULP W8A16
+/// math of the served HINT8 plugin (`max_m = 16`).
 fn encodeGemvChunked(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -5485,7 +5485,7 @@ fn encodeGemvChunked(
     w_s: qs.Tensor,
     y_out: qs.Tensor,
 ) DataflowError!void {
-    const max_bm: usize = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+    const max_bm: usize = step_kernels.DENSE_LAUNCH_ROWS;
     const m_total: usize = @intCast(x_in.shape[0]);
     const k_dim: i32 = x_in.shape[1];
     const n_dim: i32 = y_out.shape[1];
@@ -5518,9 +5518,8 @@ fn encodeGemvChunked(
 /// coverage exercises the exact production wave sequence (router -> shared+S1 -> SwiGLU+Rot
 /// -> shared_down -> S2 weighted sum + shared).
 /// Across the entire `1 <= M <= 16` range (plain decode, speculative verify, and short prefill),
-/// both routed experts and shared expert run W8A16 (`encodeGemvChunked` splits `13..16` into
-/// `12 + (M-12)` rows), giving 0-ULP bit-exact per-row parity with `M = 1` `encodeMoeM1Impl`
-/// and matching the served HINT8 plugin (`hint8_moe.zig:1733-1781, 3255-3273`; `max_m = 16`).
+/// both routed experts and shared expert run W8A16 (the latter through `encodeGemvChunked`),
+/// giving 0-ULP bit-exact per-row parity with `M = 1` `encodeMoeM1Impl` and matching the served HINT8 plugin (`hint8_moe.zig:1733-1781, 3255-3273`; `max_m = 16`).
 pub fn encodeHint8SmallMMoe(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -12186,22 +12185,21 @@ pub fn encodeServedLmHead(
     const oq4e_q6_direct = lm_head_kind == .oq4e_q6_g64 and
         lm_rows >= 1 and lm_rows <= 16 and
         model_weights.isAffineQ6G64(lm_head);
-    // Single-owner `isServedLmHeadPair(..., .bfloat16)` governs direct BF16 HINT8/HINT4L LM head
-    // (`M in {1, 4, 5, 6, 7, 8}`; `M in {2, 3}` and chunked `M in {9..12}` stay on FP32 so remainder
-    // chunks never hit an unserved `M=2, 3` BF16 pair).
-    const hint8_bf16_served = isHintTrunkLinear(lm_head) and
-        lm_rows >= 1 and
-        lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)) and
-        turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
-    const hint8_f32_max_m: i32 = if (lin_final.force_hint8_gemv_chunked)
+    const hint8_gemv_max_m: i32 = if (lin_final.force_hint8_gemv_chunked)
         @intCast(MAX_BATCHED_DECODE_SLOTS)
     else
         @intCast(step_kernels.DENSE_GEMV_MAX_ROWS);
+    // `isServedLmHeadPair(..., .bfloat16)` of turbonax decides which row counts run the direct BF16 head. That is
+    // always one launch, because each launch reads the whole head. Other row counts run FP32 in chunks.
+    const hint8_bf16_served = isHintTrunkLinear(lm_head) and
+        lm_rows >= 1 and
+        lm_rows <= hint8_gemv_max_m and
+        turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
     const hint8_f32_served = !hint8_bf16_served and
         lm_rows > 1 and
         isHintTrunkLinear(lm_head) and
         ((lm_head != .hint_v2 and
-            lm_rows <= hint8_f32_max_m and
+            lm_rows <= hint8_gemv_max_m and
             turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32)) or
             (lm_head == .hint_v2 and lin_final.rot_bf16 != null and
                 linear_dispatch.hintV2UsesMainGemv(lm_rows_u32, n_lm, h_u32, .float32)));

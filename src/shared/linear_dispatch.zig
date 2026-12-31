@@ -121,6 +121,13 @@ pub fn trunkLinearNeedsUnpack(rows: u32) bool {
     return rows > step_kernels.DENSE_GEMV_MAX_ROWS;
 }
 
+/// Most rows of one GEMV launch. A BF16 LM head is never cut: `isServedLmHeadPair` accepted all its rows, but it can
+/// refuse the rows of a remainder (2 and 3).
+fn gemvLaunchRows(is_lm_head: bool, out_dtype: qs.DType) u32 {
+    if (out_dtype == .float32) return turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM;
+    return if (is_lm_head) turbonax_nax_int8.dispatch.MAX_COMPILED_BM else step_kernels.DENSE_LAUNCH_ROWS;
+}
+
 /// Single-owner decision for `.hint_v2` `encodeLinear`: whether `(m, n, k, out_dtype)` dispatches
 /// directly to `encodeHintGemv` (chunked when `m > max_chunk`) instead of unpacking into `trunk_i8`.
 /// F32 LM-head bypasses the `DENSE_GEMV_MAX_ROWS` unpack border and chunks in `<= MAX_COMPILED_F32_BM`
@@ -487,10 +494,7 @@ pub fn encodeLinear(
                     break :blk dst;
                 };
                 qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_hint_gemv", .stage = "linear", .m_rows = m_u32 });
-                const max_chunk: u32 = if (y_out.dtype == .float32 or is_lm_head)
-                    turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM
-                else
-                    turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+                const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype);
                 if (m_u32 <= max_chunk) {
                     _ = try fc_dispatch.encodeHintGemv(dev, cache, enc, .{
                         .format = pfmt,
@@ -564,7 +568,7 @@ pub fn encodeLinear(
             const k_u32: u32 = @intCast(k_in);
             const is_large_n_lm = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
             // F32 LM-head accepts all `1..MAX_COMPILED_F32_BM` chunks; BF16 LM-head is non-contiguous
-            // (`{1, 4..8}`, keeping `2, 3` on F32) so only unchunked exact-`m_u32` pairs take direct BF16.
+            // (`{1, 4..16}`, keeping `2, 3` on F32) so only unchunked exact-`m_u32` pairs take direct BF16.
             const lm_head_check_m: u32 = if (y_out.dtype == .float32)
                 @min(m_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)
             else
@@ -594,12 +598,7 @@ pub fn encodeLinear(
                 };
                 if (use_main_gemv) {
                     qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
-                    // Large-N LM-head GEMV (both `.float32` and `.bfloat16`) chunks at `<= MAX_COMPILED_F32_BM` (`8`)
-                    // because F32 `bm9..bm12` are retired and large-N BF16 LM-head serves `bm1..bm8`.
-                    const max_chunk: u32 = if (y_out.dtype == .float32 or is_lm_head)
-                        turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM
-                    else
-                        turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+                    const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype);
                     if (m_u32 <= max_chunk) {
                         const gemv_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
                             .x_in = x_rot,

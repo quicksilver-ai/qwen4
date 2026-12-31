@@ -420,7 +420,7 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
     try runPackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16);
 }
 
-test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-bit" {
+test "packed HINTv2 248K lm_head decode_batch at 9..16 rows and M=64 matches M=1 bit-for-bit" {
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -538,9 +538,22 @@ test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-
         @memcpy(ref_bf16, logits_bf16.hostSlice(u16).?);
     }
 
-    // Verify decode_batch M=13 (chunks 8+5) and M=64 (8x8) with trunk_i8=null match M=1 0-ULP!
+    // A batch of 9 to 16 rows runs one BF16 launch. 13 rows outside a batch and 64 rows run FP32 launches of up to 8.
     var nonzero: usize = 0;
-    for ([_]i32{ 13, 64 }) |rows| {
+    for ([_]struct { rows: i32, batch: bool, f32_launches: bool }{
+        .{ .rows = 9, .batch = true, .f32_launches = false },
+        .{ .rows = 10, .batch = true, .f32_launches = false },
+        .{ .rows = 11, .batch = true, .f32_launches = false },
+        .{ .rows = 12, .batch = true, .f32_launches = false },
+        .{ .rows = 13, .batch = true, .f32_launches = false },
+        .{ .rows = 14, .batch = true, .f32_launches = false },
+        .{ .rows = 15, .batch = true, .f32_launches = false },
+        .{ .rows = 16, .batch = true, .f32_launches = false },
+        .{ .rows = 12, .batch = false, .f32_launches = false },
+        .{ .rows = 13, .batch = false, .f32_launches = true },
+        .{ .rows = 64, .batch = false, .f32_launches = true },
+    }) |case| {
+        const rows = case.rows;
         const elems: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(N));
         @memset(logits_f32.hostSlice(f32).?[0..elems], @bitCast(@as(u32, 0x7FC00000)));
         @memset(logits_bf16.hostSlice(u16).?[0..elems], 0xDEAD);
@@ -560,13 +573,13 @@ test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-
             x_m,
             bf16_m,
             logits_f32,
-            .{ .rot_bf16 = rot_m, .trunk_i8 = null },
+            .{ .rot_bf16 = rot_m, .trunk_i8 = null, .force_hint8_gemv_chunked = case.batch },
             rows,
             N,
             @intCast(K),
             .f32_host,
         );
-        try std.testing.expect(used_f32);
+        try std.testing.expectEqual(case.f32_launches, used_f32);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -584,7 +597,7 @@ test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-
         }
     }
     try std.testing.expect(nonzero > 1000);
-    std.debug.print("[hintv2 lm_head] decode_batch M=13 and M=64 (N=248320, K=2048, trunk_i8=null) 0-ULP bit-identical to M=1 ({d} nonzero logits)\n", .{nonzero});
+    std.debug.print("[hintv2 lm_head] decode_batch M=9..16 and M=64 (N=248320, K=2048, trunk_i8=null) 0-ULP bit-identical to M=1 ({d} nonzero logits)\n", .{nonzero});
 }
 
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT5-E3-P4" {

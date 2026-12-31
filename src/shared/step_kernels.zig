@@ -247,6 +247,10 @@ pub const Q2LmHeadPolicy = struct {
 /// launch of turbonax takes: if that grows, prompt ends must keep their kernels.
 pub const DENSE_GEMV_MAX_ROWS: u32 = 12;
 
+/// Most rows of one GEMV launch of a dense layer. A batch with more rows takes several launches. The bits are the same
+/// for every value. The LM head has its own limit (`isServedLmHeadPair` of turbonax).
+pub const DENSE_LAUNCH_ROWS: u32 = 12;
+
 /// Single-owner step classification for dense-trunk and full-LM-head chunked GEMV dispatch.
 /// Only `.batched_decode` widens `<= 12`-row BF16-act GEMV chunking across `B = 13..16`;
 /// `.prompt_or_verify` leaves all existing `13..16`-row prompt-piece INT8 borders untouched.
