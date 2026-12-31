@@ -60,7 +60,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleModeOption.auto)}),
         .choices = enumChoiceNames(ple_storage.PleModeOption),
         .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is resident if the model with the table fits the memory budget (or the device's limit without a budget), otherwise cached.",
+        .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is cached if the model with the table does not fit the memory budget (or the device's limit without a budget), or if beside the table there is room only for a prefill chunk below 2048 and without it for a larger one; otherwise resident.",
     },
     .{
         .name = "ple_cache_mb",
@@ -221,12 +221,11 @@ pub const PackFormat = enum {
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 
 /// The sizes that auto-chunking (`prefill_chunk = 0`, default) tries, smallest first. A large chunk
-/// reads a long prompt faster, but needs more scratch memory (`selectAutoPrefillChunk`,
-/// `MetalExecutor.OpenPlan.growChunk`).
+/// reads a long prompt faster, but needs more scratch memory (`load_policy.choose`).
 pub const PREFILL_CHUNKS = [_]u32{ DEFAULT_PREFILL_CHUNK, 2048, 4096, 8192, 18432 };
 
 /// A chunk above the smallest one must leave this much of the memory limit free, because a running
-/// server takes more memory than its load plan says.
+/// server takes more memory than its load plan says. A first value (#314), not measured.
 pub const PREFILL_CHUNK_RESERVE_BYTES: u64 = 1 << 30;
 
 /// The largest chunk that a load plan picks if no memory limit is known.
@@ -414,39 +413,12 @@ pub const ResolveError = error{
 };
 
 /// Resolves the effective prefill chunk size from an optional requested chunk and `context_window`.
-/// `null` (auto) starts at `DEFAULT_PREFILL_CHUNK` (`512`) so a backend load plan (`growChunk` /
-/// `selectAutoPrefillChunk`) can grow it up to the largest size that fits available memory. A chunk
+/// `null` (auto) starts at `DEFAULT_PREFILL_CHUNK` (`512`), and `load_policy.choose` may take a larger one. A chunk
 /// larger than `context_window` is clamped to `context_window` (never refused as an error).
 pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     const raw = requested orelse DEFAULT_PREFILL_CHUNK;
     const ctx = @max(context_window, 1);
     return @min(raw, ctx);
-}
-
-/// Platform-agnostic auto prefill chunk selector shared across all backends (`prefill_chunk = 0`).
-/// Starts at `initial_chunk` and climbs `candidates` (ascending) while each size is served by the
-/// pack (`<= largest_served_chunk`) and fits within `limit_bytes` with `PREFILL_CHUNK_RESERVE_BYTES`
-/// to spare (or up to `PREFILL_CHUNK_WITHOUT_LIMIT` when `limit_bytes == 0`).
-pub fn selectAutoPrefillChunk(
-    candidates: []const u32,
-    initial_chunk: u32,
-    context_window: u32,
-    largest_served_chunk: u32,
-    limit_bytes: u64,
-    ctx: anytype,
-    comptime loadBytesForChunk: anytype,
-) !u32 {
-    var chosen: u32 = initial_chunk;
-    for (candidates) |size| {
-        if (limit_bytes == 0 and size > PREFILL_CHUNK_WITHOUT_LIMIT) break;
-        const chunk = resolvePrefillChunk(size, context_window);
-        if (chunk <= chosen) continue;
-        if (chunk > largest_served_chunk) break;
-        const load_bytes = try loadBytesForChunk(ctx, chunk);
-        if (limit_bytes > 0 and load_bytes +| PREFILL_CHUNK_RESERVE_BYTES > limit_bytes) break;
-        chosen = chunk;
-    }
-    return chosen;
 }
 
 /// Resolves the effective drafter KV/attention window from an optional user cap
@@ -1000,31 +972,6 @@ test "route: DET5 coop_y2_acc SLC diagnostic reports footprint without altering 
     try testing.expectEqual(@as(u64, 150_994_944), det5CoopY2AccBytes(18432, 2048));
     try testing.expect(det5CoopY2AccOverflowsSlc(18432, 2048));
     try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
-}
-
-test "route: selectAutoPrefillChunk climbs candidates within memory reserve and clamps to context and largest_served_chunk" {
-    const testing = std.testing;
-    const FakeModel = struct {
-        base_bytes: u64,
-        bytes_per_tok: u64,
-        fn loadBytes(self: @This(), chunk: u32) !u64 {
-            return self.base_bytes + @as(u64, chunk) * self.bytes_per_tok;
-        }
-    };
-    const model = FakeModel{ .base_bytes = 22 << 30, .bytes_per_tok = 128 << 10 }; // ~128 KiB/tok
-    const ladder = [_]u32{ 512, 2048, 4096, 8192, 16384 };
-
-    // Generous 96 GiB limit -> reaches full 16384.
-    try testing.expectEqual(@as(u32, 16384), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 96 << 30, model, FakeModel.loadBytes));
-    // Tight 24 GiB limit (22 GiB base + 1 GiB reserve leaves 1 GiB -> 8192 needs 1 GiB, fits; 16384 needs 2 GiB, stops at 8192).
-    try testing.expectEqual(@as(u32, 8192), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 24 << 30, model, FakeModel.loadBytes));
-    // Very tight 23 GiB limit -> stops at floor 512.
-    try testing.expectEqual(@as(u32, 512), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 23 << 30, model, FakeModel.loadBytes));
-    // Unknown limit (0) -> stops at PREFILL_CHUNK_WITHOUT_LIMIT (2048).
-    try testing.expectEqual(@as(u32, PREFILL_CHUNK_WITHOUT_LIMIT), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 0, model, FakeModel.loadBytes));
-    // Small context (4096) clamps candidate; largest_served_chunk (3000) stops before unserved 4096 (keeping 2048).
-    try testing.expectEqual(@as(u32, 4096), try selectAutoPrefillChunk(&ladder, 512, 4096, 16384, 96 << 30, model, FakeModel.loadBytes));
-    try testing.expectEqual(@as(u32, 2048), try selectAutoPrefillChunk(&ladder, 512, 131072, 3000, 96 << 30, model, FakeModel.loadBytes));
 }
 
 test "route: drafter_window parses, defaults to 0 (null), caps at config_window, and refuses invalid values" {

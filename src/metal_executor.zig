@@ -38,6 +38,7 @@ const gpu_step = @import("routes/gpu_step.zig");
 const telemetry_mod = @import("shared/call_telemetry.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
+const load_policy = @import("shared/load_policy.zig");
 const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
@@ -2262,7 +2263,7 @@ pub const MetalExecutor = struct {
         resolved_cfg: config.Config,
         active_route: route.ActiveRoute,
         resolved_ple_mode: ple_storage.PleMode = .cached,
-        ple_choice: ?ple_storage.PleChoice = null,
+        ple_choice: ?load_policy.Choice = null,
         /// The prefill chunk that `memory` is sized for. `setChunk` is the only writer.
         resolved_chunk: u32,
         /// The largest chunk whose row counts all have a kernel in this pack.
@@ -2284,6 +2285,8 @@ pub const MetalExecutor = struct {
         ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
         /// Every size that `init` allocates, and the answer of `load_bytes`.
         memory: memory_plan.MemoryPlan,
+        /// GPU core count from the `DeviceProfile` used to size `scratch_peak` (single owner into step dispatch).
+        planned_gpu_cores: u32 = 0,
         /// The parts of `memory` that are the same for every prefill chunk.
         fixed_memory: memory_plan.MemoryPlan,
         scratch_peak: forward_dataflow.ScratchPeak,
@@ -2390,27 +2393,24 @@ pub const MetalExecutor = struct {
             self.drafter_chained_scratch_bytes = sizes.drafter_chained_scratch_bytes;
         }
 
-        /// Takes the largest size of `route.PREFILL_CHUNKS` that the pack can run and that fits `limit`
-        /// with `route.PREFILL_CHUNK_RESERVE_BYTES` to spare, delegating to the single platform-agnostic
-        /// `route.selectAutoPrefillChunk` owner. If none does, the chunk stays as it is.
-        pub fn growChunk(self: *OpenPlan, limit: ple_storage.MemoryLimit) ExecutorError!void {
-            const Probe = struct {
-                fn loadBytes(plan: *OpenPlan, chunk: u32) ExecutorError!u64 {
-                    return (try plan.sizesFor(chunk)).memory.loadBytes();
-                }
-            };
-            const chosen = try route.selectAutoPrefillChunk(
-                &route.PREFILL_CHUNKS,
-                self.resolved_chunk,
-                self.context_window,
-                self.largest_served_chunk,
-                limit.bytes,
-                self,
-                Probe.loadBytes,
-            );
-            if (chosen > self.resolved_chunk) {
-                self.setChunk(try self.sizesFor(chosen));
+        /// The chunk of the plan, and the larger sizes of `route.PREFILL_CHUNKS` that the pack can run.
+        pub fn servedChunks(self: *const OpenPlan, buf: *[route.PREFILL_CHUNKS.len]u32) []const u32 {
+            buf[0] = self.resolved_chunk;
+            var n: usize = 1;
+            for (route.PREFILL_CHUNKS[1..]) |size| {
+                const chunk = route.resolvePrefillChunk(size, self.context_window);
+                if (chunk <= buf[n - 1]) continue;
+                if (chunk > self.largest_served_chunk) break;
+                buf[n] = chunk;
+                n += 1;
             }
+            return buf[0..n];
+        }
+
+        /// Everything of the load with this chunk. Apple GPUs use the memory of the host.
+        fn needFor(self: *const OpenPlan, chunk: u32) ExecutorError!load_policy.Need {
+            if (chunk == self.resolved_chunk) return .{ .gpu = self.memory.loadBytes() };
+            return .{ .gpu = (try self.sizesFor(chunk)).memory.loadBytes() };
         }
     };
 
@@ -2584,8 +2584,7 @@ pub const MetalExecutor = struct {
 
     /// `planOpen` with every engine option. Without a memory budget, `ple_mode` `auto` and the prefill
     /// chunk measure the plan against `device_memory_limit_bytes` (0 = not known); no plan is refused
-    /// for that limit. If `prefill_chunk` is null, the plan picks the chunk after the PLE mode, so a
-    /// large chunk never pushes the PLE table out of memory.
+    /// for that limit. `load_policy.choose` picks the PLE mode (`auto`) and the chunk (null) together.
     pub fn planOpenWithOptions(
         allocator: Allocator,
         model_dir: []const u8,
@@ -2656,40 +2655,87 @@ pub const MetalExecutor = struct {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
         const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, prompt_reuse, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, drafter_window, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
-        const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
         errdefer plan.deinit();
+        var on_disk: ?OpenPlan = if (requested == .auto and plan.ple_table_bytes > 0)
+            try @call(.auto, planOpenForPleMode, .{ple_storage.PleMode.cached} ++ args)
+        else
+            null;
+        defer if (on_disk) |*p| p.deinit();
 
-        var choice: ple_storage.PleChoice = .{ .mode = first, .table_bytes = plan.ple_table_bytes, .plan_bytes = undefined };
-        if (requested == .auto and plan.ple_table_bytes > 0) {
-            const resident_plan_bytes = plan.memory.loadBytes();
-            choice.mode = ple_storage.autoPleMode(resident_plan_bytes, limit);
-            choice.auto = .{ .resident_plan_bytes = resident_plan_bytes, .limit = limit };
-            if (choice.mode == .cached) {
-                const cached_plan = try @call(.auto, planOpenForPleMode, .{ple_storage.PleMode.cached} ++ args);
-                plan.deinit();
-                plan = cached_plan;
-            }
+        var chunk_buf: [route.PREFILL_CHUNKS.len]u32 = undefined;
+        chunk_buf[0] = plan.resolved_chunk;
+        const chunks: []const u32 = if (prefill_chunk == null) plan.servedChunks(&chunk_buf) else chunk_buf[0..1];
+        var costs: [route.PREFILL_CHUNKS.len]load_policy.ChunkCost = undefined;
+        for (chunks, costs[0..chunks.len]) |chunk, *cost| {
+            // With one plan, `choose` reads only the need of its mode.
+            const need = try plan.needFor(chunk);
+            cost.* = .{ .chunk = chunk, .in_memory = need, .on_disk = if (on_disk) |*p| try p.needFor(chunk) else need };
         }
-        if (prefill_chunk == null) try plan.growChunk(limit);
-        choice.plan_bytes = plan.memory.loadBytes();
+        const choice = load_policy.choose(.{
+            .ple_mode = requested,
+            .table_bytes = plan.ple_table_bytes,
+            .chunks = costs[0..chunks.len],
+            .gpu_limit = .of(memory_budget_bytes, device_memory_limit_bytes),
+        });
+        if (choice.mode != first) std.mem.swap(OpenPlan, &plan, &on_disk.?);
+        if (choice.chunk > plan.resolved_chunk) plan.setChunk(try plan.sizesFor(choice.chunk));
         plan.ple_choice = choice;
 
         // The budget check includes the drafter and the PLE cache, and comes before any allocation
         // or weight read (P09, P10, R3).
-        if (!plan.memory.fits(memory_budget_bytes)) {
-            model_weights.Refusal.setOpt(
-                refusal_out,
-                "memory budget exceeded for ctx={d} chunk={d}: needed={d} ({f}) > budget={d}",
-                .{ context_window, plan.resolved_chunk, plan.memory.loadBytes(), plan.memory, memory_budget_bytes },
-            );
-            return error.MemoryBudgetExceeded;
+        if (plan.memory.fits(memory_budget_bytes)) return plan;
+
+        // Name the setting of the user that makes the load too large, with a value that fits.
+        var advice_buf: [96]u8 = undefined;
+        var advice: []const u8 = "";
+        for ([_]struct { drop_mode: bool, drop_chunk: bool }{
+            .{ .drop_mode = true, .drop_chunk = false },
+            .{ .drop_mode = false, .drop_chunk = true },
+            .{ .drop_mode = true, .drop_chunk = true },
+        }) |t| {
+            if (t.drop_mode and ple_mode_opt != .resident) continue;
+            if (t.drop_chunk and prefill_chunk == null) continue;
+            var fitting = planOpenWithDrafterWindow(
+                allocator,
+                model_dir,
+                cfg,
+                active_route,
+                if (t.drop_mode) .cached else ple_mode_opt,
+                ple_cache_mb_opt,
+                context_window,
+                if (t.drop_chunk) null else prefill_chunk,
+                prefill_router,
+                prompt_reuse,
+                max_concurrent,
+                memory_budget_bytes,
+                device_memory_limit_bytes,
+                ple_ngram,
+                device_profile_opt,
+                supports_nax,
+                draft_model_path,
+                drafter_window,
+                null,
+            ) catch continue;
+            defer fitting.deinit();
+            advice = (if (!t.drop_chunk)
+                std.fmt.bufPrint(&advice_buf, " (ple_mode=cached fits)", .{})
+            else if (!t.drop_mode)
+                std.fmt.bufPrint(&advice_buf, " (prefill_chunk={d} fits)", .{fitting.resolved_chunk})
+            else
+                std.fmt.bufPrint(&advice_buf, " (ple_mode=cached with prefill_chunk={d} fits)", .{fitting.resolved_chunk})) catch "";
+            break;
         }
-        return plan;
+        model_weights.Refusal.setOpt(
+            refusal_out,
+            "memory budget exceeded for ctx={d} chunk={d}{s}: needed={d} ({f}) > budget={d}",
+            .{ context_window, plan.resolved_chunk, advice, plan.memory.loadBytes(), plan.memory, memory_budget_bytes },
+        );
+        return error.MemoryBudgetExceeded;
     }
 
     /// The load plan for one PLE mode, without a memory check. If `prefill_chunk` is null, it is
-    /// sized for the smallest chunk, and `OpenPlan.growChunk` may take a larger one.
+    /// sized for the smallest chunk, and `OpenPlan.setChunk` may take a larger one.
     fn planOpenForPleMode(
         ple_mode: ple_storage.PleMode,
         allocator: Allocator,
@@ -3075,6 +3121,7 @@ pub const MetalExecutor = struct {
             .emit_logits = true,
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
+            .gpu_cores = profile.gpu_cores,
         };
         // A queued plain step is one decode row.
         const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
@@ -3106,6 +3153,7 @@ pub const MetalExecutor = struct {
             .ext_ple_index = ext_ple_index,
             .ext_ple_prefix = ext_ple_prefix,
             .memory = memory,
+            .planned_gpu_cores = profile.gpu_cores,
             .fixed_memory = memory,
             .scratch_peak = .init(prefill_spec, MAX_STEP_TOKENS, scratch_extras),
             .mtp_keep_commit_bytes = mtp_keep_commit,
@@ -3497,9 +3545,12 @@ pub const MetalExecutor = struct {
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
-        for (slot_states) |*sl| if (sl.mtp) |*mtp_st| {
-            mtp_st.observe_rows = open_plan.mtp_observe_rows;
-        };
+        for (slot_states) |*sl| {
+            sl.planned_gpu_cores = open_plan.planned_gpu_cores;
+            if (sl.mtp) |*mtp_st| {
+                mtp_st.observe_rows = open_plan.mtp_observe_rows;
+            }
+        }
         errdefer {
             for (slot_states) |*sl| freeSlotStateSlices(allocator, sl);
             allocator.free(slot_states);

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner PLE storage policy (`cached` vs `resident`), OS file-cache shard store
+//! The two PLE storage modes (`cached` and `resident`; `load_policy.zig` picks one), OS file-cache shard store
 //! (`PleFileStore`), bounded fixed-at-load sharded CLOCK hot-row cache
 //! (`PleRowCache`), parallel on-demand row gather/decoder (`PleDiskTable`), and speculative
 //! partial-accept rewind state (`PleHistoryTracker`).
 //!
 //! Design (`quicksilver-ai/qwen4#53`):
-//! - Default `ple_mode` is `auto`: `resident` if the whole load plan with the table fits the memory
-//!   budget (or the device's limit if there is no budget), otherwise `cached`.
+//! - Default `ple_mode` is `auto`: `load_policy.choose` decides it together with the prefill chunk.
 //! - `.cached` leaves the PLE table out of wired GPU memory (0 bytes in `weights_arena` / `ple_arena`),
 //!   fronts `PleFileStore` reads with a fixed-at-load sharded CLOCK cache of decoded BF16 rows
 //!   (default `ple_cache_mb = 256`, capped to table size, `0` = no in-process cache), and falls back
@@ -58,7 +57,7 @@ pub const PleMode = enum(u8) {
     }
 };
 
-/// The `ple_mode` engine option. `planOpen` turns `auto` into a `PleMode` with `autoPleMode`.
+/// The `ple_mode` engine option. `load_policy.choose` turns `auto` into a `PleMode`.
 pub const PleModeOption = enum(u8) {
     auto,
     resident,
@@ -77,57 +76,11 @@ pub const ResolveModeError = error{
     UnsupportedPleModeForRoute,
 };
 
-/// `rdna_gguf` always loads the table, so there `auto` means `resident`, and `cached` is refused.
+/// `rdna_gguf` cannot read the table from disk yet, so there `auto` means `resident`, and `cached` is refused.
 pub fn pleModeForRoute(requested: PleModeOption, active_route: route.ActiveRoute) ResolveModeError!PleModeOption {
     if (active_route != .rdna_gguf) return requested;
     return if (requested == .cached) error.UnsupportedPleModeForRoute else .resident;
 }
-
-/// The memory that `auto` may fill: the server's budget, or else the limit of the device.
-pub const MemoryLimit = struct {
-    /// 0 if no limit is known.
-    bytes: u64,
-    source: enum { memory_budget, device },
-
-    pub fn of(memory_budget_bytes: u64, device_limit_bytes: u64) MemoryLimit {
-        if (memory_budget_bytes > 0) return .{ .bytes = memory_budget_bytes, .source = .memory_budget };
-        return .{ .bytes = device_limit_bytes, .source = .device };
-    }
-};
-
-/// The `auto` rule: `resident` if the whole load plan with the table fits the limit.
-pub fn autoPleMode(resident_plan_bytes: u64, limit: MemoryLimit) PleMode {
-    return if (qs.quickplan.fits(resident_plan_bytes, qs.quickplan.budgetFromOpen(limit.bytes))) .resident else .cached;
-}
-
-/// How `planOpen` came to the PLE mode, for the log at open.
-pub const PleChoice = struct {
-    mode: PleMode,
-    table_bytes: u64,
-    /// Bytes of the chosen load plan.
-    plan_bytes: u64,
-    /// Null if the option or the route set the mode.
-    auto: ?struct { resident_plan_bytes: u64, limit: MemoryLimit } = null,
-
-    pub fn format(self: PleChoice, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("ple_mode={s} table={d:.2} GiB plan={d:.2} GiB", .{ self.mode.name(), gib(self.table_bytes), gib(self.plan_bytes) });
-        const auto = self.auto orelse return w.writeAll(" (not auto)");
-        if (auto.limit.bytes == 0) return w.writeAll(" (auto: no memory limit is known)");
-        try w.print(" (auto: the plan with the table in memory needs {d:.2} GiB, {s} the {s} of {d:.2} GiB)", .{
-            gib(auto.resident_plan_bytes),
-            if (self.mode == .resident) "within" else "more than",
-            switch (auto.limit.source) {
-                .memory_budget => "memory budget",
-                .device => "device memory limit",
-            },
-            gib(auto.limit.bytes),
-        });
-    }
-
-    fn gib(bytes: u64) f64 {
-        return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
-    }
-};
 
 pub const PleReadError = error{
     PleDiskReadFailed,
