@@ -3160,7 +3160,8 @@ pub const MetalExecutor = struct {
                 if (!is_verify_ready or active_route == .oq4e) {
                     const dcfg = drafter_dflash2.readDrafterConfig(allocator, &df2_pack, refusal_out) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
-                    dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift) catch |err|
+                    var unused: model_weights.Refusal = .{};
+                    dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift, refusal_out orelse &unused) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
                     dcfg.validateVocab(resolved_cfg.vocab_size, refusal_out) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);

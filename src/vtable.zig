@@ -15,6 +15,7 @@ const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const engine_mod = @import("engine.zig");
 const route_mod = @import("route.zig");
 const config_mod = @import("config.zig");
+const config_refusal = @import("shared/config_refusal.zig");
 const routes_mod = @import("routes/root.zig");
 const memory_plan = @import("memory_plan.zig");
 const metal_exec = @import("metal_executor.zig");
@@ -261,9 +262,9 @@ const Handle = struct {
         if (g.slotStateConstPtr(kept_slot) == null) return null;
         const hit = self.turn.take(prompt, hint.key) orelse return null;
         const pos = hit.point.token_pos;
-        // Move shared drafter ownership to `hit.slot` BEFORE `restoreTurn` so restoring `#80`
-        // DFlash2/MTP state populates `hit.slot` and is never wiped by a post-restore switch.
-        if (g.df2_owner_slot != hit.slot) g.setDrafterOwner(hit.slot);
+        // Drafter ownership is controlled exclusively by `engine_entry.syncDrafterOwner`:
+        // solo speculative admits pre-bind `keptTurnSlot()` before `attachSchedulerSeq`, while
+        // concurrent (`N >= 2`) admits keep `df2_owner_slot == null` so `restoreTurn` restores KV/GDN only.
         const restored = g.restoreTurn(hit.slot, hit.point.recurrent_handle) catch |err| blk: {
             std.log.warn("qwen4: the last conversation cannot be reused: {s}", .{@errorName(err)});
             break :blk 0;
@@ -373,8 +374,9 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         }
     }.make;
     return switch (err) {
+        // `config_refusal.refuse` returns this error and always says why.
+        error.ConfigRefused => withDetail(.unsupported, "a config file has a value that this engine refuses", detail),
         error.RoutePackMismatch => withDetail(.unsupported, "qwen4 route does not match model pack format", detail),
-        error.UnsupportedModelType => withDetail(.unsupported, "unsupported model_type for qwen4", detail),
         error.UnsupportedPackFormat => withDetail(.unsupported, "unsupported qwen4 pack format", detail),
         error.UnsupportedBackend => withDetail(.unsupported, "qwen4 pack is not supported on this backend", detail),
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json value for 'route'", detail),
@@ -406,52 +408,33 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.UnsupportedRouteWeightDtype => withDetail(.unsupported, "qwen4 checkpoint weight dtype does not match route/config.json quant section", detail),
-        error.InvalidConfigValue => withDetail(.unsupported, "config.json or generation_config.json: a value has the wrong type", detail),
-        error.MissingRequiredField => withDetail(.unsupported, "config.json: a required value is missing", detail),
-        error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be " ++ config_mod.EXPERT_FORMATS, detail),
-        error.InvalidTrunkFormat => withDetail(.unsupported, "config.json: hint4l_quant.trunk_format must be " ++ config_mod.TRUNK_FORMATS, detail),
-        error.InvalidHintV2Record => withDetail(.unsupported, "config.json: hint_v2 is missing or contradicts hint4l_quant", detail),
-        error.InvalidHint4v2Table => withDetail(.unsupported, "config.json: unsupported or mismatched hint4_v2.table", detail),
         error.InvalidPleNgramQuant => withDetail(.unsupported, "config.json: unsupported or mismatched ple_ngram_quant", detail),
         error.ExpertFormatMismatch => withDetail(.unsupported, "config.json: expert_format contradicts loaded expert tensors", detail),
         error.ModelValueNotServed, error.InvalidLayerGeometry => withDetail(.unsupported, "the model sizes are not supported on this qwen4 route", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
-        error.TooManyEndTokens => withDetail(.unsupported, std.fmt.comptimePrint("the model has more than {d} end tokens (eos_token_id or GGUF tokenizer)", .{config_mod.MAX_END_TOKENS}), detail),
         error.TooManyGdnLayers => withDetail(.unsupported, "qwen4 checkpoint exceeds maximum supported GDN layers (128)", detail),
         error.DFlash2DirNotFound => withDetail(.failed, "qwen4 draft_model directory is not readable", detail),
         error.DFlash2ConfigNotFound => withDetail(.failed, "qwen4 draft_model config.json not found", detail),
         error.DFlash2WeightsNotFound => withDetail(.failed, "qwen4 draft_model safetensors weights not found", detail),
         error.InvalidDFlash2Config => withDetail(.failed, "qwen4 draft_model config.json is invalid", detail),
-        error.InvalidDFlash2TargetLayers => withDetail(.failed, "qwen4 draft_model target_layer_ids are invalid", detail),
         error.InvalidDFlash2Codebook => withDetail(.failed, "qwen4 draft_model selector codebook is invalid", detail),
         error.UnsupportedDFlash2Geometry => withDetail(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported", detail),
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
         error.ConfigReadFailed => withDetail(.failed, "config.json or generation_config.json exists but cannot be read", detail),
-        error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name and ple_ngram_table.repo must be owner/repo", detail),
-        error.InvalidPleTableSha256 => withDetail(.unsupported, "config.json: ple_ngram_table.sha256 must be a 64-char hex SHA-256 digest", detail),
         error.PleTableDigestMismatch => withDetail(.unsupported, "PLE table manifest ple_ngram_table.json is missing or its SHA-256 disagrees with config.json", detail),
         error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
         error.WeightFileChanged => withDetail(.failed, "a weight file changed while the model was loading; the log names it", detail),
         error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
         error.TokenizerFileNotFound => withDetail(.failed, "neither tokenizer.json nor tiktoken.model found", detail),
         error.MalformedRanks => withDetail(.failed, "malformed tiktoken.model: each line must be a base64 token and its rank, and the ranks must count up from 0", detail),
-        error.MissingPretokenizeRegex => withDetail(.failed, "tiktoken.model needs the split regex 'pretokenize_regex' in tokenizer_config.json", detail),
-        error.MissingAddedTokens => withDetail(.failed, "tiktoken.model needs the special tokens 'added_tokens_decoder' in tokenizer_config.json", detail),
-        error.InvalidAddedToken => withDetail(.failed, "tokenizer_config.json: each entry of 'added_tokens_decoder' must be a token id with an object", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
-        error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig, error.InvalidTokenizerJson, error.InvalidTokenizerConfigJson, error.InvalidConfigJson => withDetail(.failed, "malformed json", detail),
-        error.ConflictingShardMetadata => withDetail(.unsupported, "conflicting metadata across GGUF shards", detail),
-        error.MissingRequiredMetadata => withDetail(.unsupported, "missing required GGUF metadata", detail),
-        error.ContradictsTensorShape => withDetail(.unsupported, "GGUF metadata contradicts tensor shape", detail),
-        error.IndexOutOfBounds => withDetail(.unsupported, "GGUF metadata index out of bounds", detail),
-        error.MetadataOutOfRange => withDetail(.unsupported, "GGUF metadata value out of range", detail),
+        error.InvalidOptionsJson => withDetail(.failed, "malformed json", detail),
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions are invalid", detail),
         error.UnalignedBlockShape => withDetail(.unsupported, "qwen4 GGUF tensor block shape is unaligned", detail),
-        error.IncompleteSplitSet => withDetail(.failed, "incomplete GGUF split set", detail),
         error.DuplicateTensorName => withDetail(.failed, "duplicate tensor name across GGUF shards", detail),
         error.IntegerOverflow => withDetail(.failed, "GGUF tensor offset or size integer overflow", detail),
         error.InvalidAlignment => withDetail(.failed, "invalid GGUF alignment", detail),
@@ -911,10 +894,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     }, &cfg_diag) catch |err| {
         if (cfg_diag.refusal().len > 0) refusal.setFmt("{s}", .{cfg_diag.refusal()});
         var msg_buf: [512]u8 = undefined;
-        const msg = if (cfg_diag.refusal().len > 0)
-            std.fmt.bufPrint(&msg_buf, "qwen4 openFromDir failed: {s}", .{cfg_diag.refusal()}) catch "qwen4 openFromDir failed"
-        else
-            std.fmt.bufPrint(&msg_buf, "qwen4 openFromDir failed: {s}", .{@errorName(err)}) catch "qwen4 openFromDir failed";
+        const why = if (cfg_diag.refusal().len > 0) cfg_diag.refusal() else @errorName(err);
+        const msg = config_refusal.printCut(&msg_buf, "qwen4 openFromDir failed: {s}", .{why});
         const log_msg = LogMsg.from(2, msg);
         o.host.log(o.host.ctx, &log_msg);
         out_verdict.* = verdictFromOpenError(err, &refusal);
@@ -1085,10 +1066,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 std.log.err("{s}", .{msg});
                 var rdna_refusal: model_weights.Refusal = .{};
                 if (detail.len > 0) rdna_refusal.setFmt("{s}", .{detail});
-                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded and err != error.InvalidDrafterWindowValue)
-                    Verdict.named(.failed, detail)
-                else
-                    verdictFromRdnaError(err, &rdna_refusal);
+                out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
                 return err;
             },
         };
@@ -1379,6 +1357,26 @@ pub fn attachSchedulerSeq(
 pub fn detachSchedulerSeq(model: *anyopaque, slot: u32, keep: bool, usable: bool) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     detachSlotInternal(h, slot, keep, usable, false);
+}
+
+/// Physical GPU slot currently holding a kept `#80` `TurnSnapshot`, or `null`.
+pub fn keptTurnSlot(model: *anyopaque) ?u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return h.turn.keptSlot();
+}
+
+/// Verifies the `gpu_to_seq[gpu_slot] == seq` invariant before executing a scheduled step.
+pub fn verifyGpuSlotSeq(model: *anyopaque, gpu_slot: u32, seq: quickcache.SeqHandle) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    if (gpu_slot >= h.gpu_to_seq.len) return false;
+    const bound = h.gpu_to_seq[gpu_slot] orelse return false;
+    return std.meta.eql(bound, seq);
+}
+
+/// Number of draft attempts skipped because the caller's slot did not own the shared 1x drafter.
+pub fn draftsSkippedNotOwner(model: *anyopaque) u64 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.drafts_skipped_not_owner else 0;
 }
 
 /// Current owner of the single shared drafter (`MetalExecutor.df2_owner_slot`), or `null`.
@@ -3701,7 +3699,7 @@ test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-c
     var out_ctx: u32 = 0;
     const v2 = vt.context_for.?(&bad_json_open, &out_ctx);
     try testing.expect(!v2.isOk());
-    try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "malformed json") != null);
+    try testing.expect(std.mem.startsWith(u8, v2.whySlice(), "config.json: the file is not valid JSON ("));
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown engine option") == null);
 }
 
@@ -3758,7 +3756,7 @@ test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, and load_bytes refuse
     const four_kv_heads = try std.mem.replaceOwned(u8, testing.allocator, rdna_cfg_json, "\"num_key_value_heads\":2", "\"num_key_value_heads\":4");
     defer testing.allocator.free(four_kv_heads);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = four_kv_heads });
-    const why = "num_key_value_heads is 4, this engine serves 2";
+    const why = "config.json: num_key_value_heads is 4, this engine serves 2";
     const lv_sizes = vt.load_bytes.?(&open_args, &out_bytes);
     try testing.expectEqual(Verdict.Code.unsupported, lv_sizes.code);
     try testing.expectEqualStrings(why, lv_sizes.whySlice());
@@ -3769,8 +3767,8 @@ test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, and load_bytes refuse
     // The route's own check, which comes before the table, names the value too. So does the reader of `config.json`.
     const metal_cases = [_]struct { size: []const u8, generation: []const u8 = "{}", why: []const u8 }{
         .{ .size = "2000", .why = "config.json: hidden_size is 2000, this engine serves 2048" },
-        .{ .size = "\"2048\"", .why = "config.json: hidden_size must be a whole number from 0 to 4294967295, but it is text" },
-        .{ .size = "2048", .generation = "{\"eos_token_id\":[7,\"8\"]}", .why = "generation_config.json: eos_token_id must be a whole number or a list of them, but it is text" },
+        .{ .size = "\"2048\"", .why = "config.json: text_config.hidden_size is \"2048\", it must be a whole number from 0 to 4294967295" },
+        .{ .size = "2048", .generation = "{\"eos_token_id\":[7,\"8\"]}", .why = "generation_config.json: eos_token_id[1] is \"8\", it must be a whole number up to 4294967295, or a list of them" },
     };
     for (metal_cases) |c| {
         const json = try std.mem.concat(testing.allocator, u8, &.{

@@ -15,6 +15,7 @@ const ple_hash = @import("shared/ple_hash.zig");
 const qsa_geom = @import("shared/qsa_geom.zig");
 const wval = @import("routes/weights.zig");
 const pack_fs = @import("shared/pack_fs.zig");
+const config_refusal = @import("shared/config_refusal.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -39,6 +40,8 @@ pub const AffineQuant = struct {
     bits: u32 = 4,
     group_size: u32 = 64,
     mode: AffineQuantMode = .affine,
+    /// Where the values are in `config.json`, for a refusal.
+    section: []const u8 = "quantization",
 
     pub fn defaultSpec(self: AffineQuant) AffineQuantSpec {
         return .{
@@ -238,24 +241,6 @@ pub const PleNgramQuantFormat = enum(u8) {
     }
 };
 
-pub const ParseRefusal = struct {
-    buf: [512]u8 = @splat(0),
-    len: usize = 0,
-
-    pub fn slice(self: *const ParseRefusal) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    pub fn setFmt(self: *ParseRefusal, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..0];
-        self.len = s.len;
-    }
-
-    pub fn setOpt(opt: ?*ParseRefusal, comptime fmt: []const u8, args: anytype) void {
-        if (opt) |r| r.setFmt(fmt, args);
-    }
-};
-
 /// Single owner of GDN SSM recurrent-state precision, delegating directly to
 /// `route.ActiveRoute.settings().gdn_state_f32`.
 /// `text_config.mamba_ssm_dtype` is intentionally NOT used because both published
@@ -275,6 +260,35 @@ pub const Hint8Quant = struct {
     is_hint4l_experts: bool = false,
     block_size: u32 = 256,
     hadamard: u32 = 256,
+    /// Where the sizes are in `config.json`, for a refusal.
+    section: []const u8 = "hint4l_quant",
+};
+
+/// The names of `config.json` keys in the metadata of a GGUF.
+const GGUF_KEYS = [_][2][]const u8{
+    .{ "hidden_size", "qwen4exp.embedding_length" },
+    .{ "num_attention_heads", "qwen4exp.attention.head_count" },
+    .{ "num_key_value_heads", "qwen4exp.attention.head_count_kv" },
+    .{ "head_dim", "qwen4exp.attention.key_length" },
+    .{ "partial_rotary_factor x head_dim", "qwen4exp.rope.dimension_count" },
+    .{ "indexer_n_heads", "qwen4exp.attention.indexer.head_count" },
+    .{ "indexer_head_dim", "qwen4exp.attention.indexer.key_length" },
+    .{ "indexer_compress_ratio", "qwen4exp.attention.compress_ratios" },
+    .{ "indexer_budget", "qwen4exp.attention.indexer.top_k" },
+    .{ "rms_norm_eps", "qwen4exp.attention.layer_norm_rms_epsilon" },
+    .{ "hc_count", "qwen4exp.hyper_connection.count" },
+    .{ "hc_lowrank", "qwen4exp.hyper_connection.low_rank" },
+    .{ "ple_conv_kernel_size", "qwen4exp.ple.conv_kernel" },
+    .{ "ngram_size", "qwen4exp.ple.ngram_size" },
+    .{ "heads_per_ngram", "qwen4exp.ple.heads_per_ngram" },
+    .{ "num_experts", "qwen4exp.expert_count" },
+    .{ "num_experts_per_tok", "qwen4exp.expert_used_count" },
+    .{ "moe_intermediate_size", "qwen4exp.expert_feed_forward_length" },
+    .{ "shared_expert_intermediate_size", "qwen4exp.expert_shared_feed_forward_length" },
+    .{ "mtp_num_hidden_layers", "qwen4exp.nextn_predict_layers" },
+    .{ "num_hidden_layers", "qwen4exp.block_count" },
+    .{ "full_attention_interval", "qwen4exp.full_attention_interval" },
+    .{ "rope_theta", "qwen4exp.rope.freq_base" },
 };
 
 /// Published models have at most 8192.
@@ -348,6 +362,15 @@ pub const Config = struct {
     hint8: Hint8Quant = .{},
     affine: AffineQuant = .{},
 
+    /// The values come from the metadata of a GGUF, not from `config.json`.
+    from_gguf: bool = false,
+
+    /// The name of the `config.json` key `key` in the file that this config comes from, for a refusal.
+    pub fn keyName(self: *const Config, key: []const u8) []const u8 {
+        if (self.from_gguf) for (GGUF_KEYS) |k| if (std.mem.eql(u8, k[0], key)) return k[1];
+        return key;
+    }
+
     pub fn isFullAttnLayer(self: Config, layer: u32) bool {
         if (self.has_explicit_layer_types and layer < self.layer_is_global.len) {
             return self.layer_is_global[layer];
@@ -397,41 +420,54 @@ pub const Config = struct {
         return if (self.has_ple_table_sha256) self.ple_table_sha256_buf[0..64] else null;
     }
 
-    /// Refuses values that later code would divide by, convert or multiply without a check.
-    pub fn validate(self: *const Config) error{InvalidGeometry}!void {
+    /// Refuses values that later code would divide by, convert or multiply without a check. `file` is the file that
+    /// the values come from, and `sink` takes the reason.
+    pub fn validate(self: *const Config, file: []const u8, sink: anytype) error{ConfigRefused}!void {
+        const Check = struct {
+            cfg: *const Config,
+            file: []const u8,
+            sink: @TypeOf(sink),
+
+            fn refuse(c: @This(), key: []const u8, value: config_refusal.Value, comptime allowed: []const u8, args: anytype) error{ConfigRefused} {
+                return config_refusal.refuse(c.sink, .{ .file = c.file, .key = c.cfg.keyName(key) }, value, allowed, args);
+            }
+        };
+        const check: Check = .{ .cfg = self, .file = file, .sink = sink };
         // The executors have tables of this fixed length: one kind for the full-attention layers, counted
         // here, and one for the GDN layers, which `routes/types.zig` counts (`MAX_GDN_LAYERS`).
         const table_len = self.layer_is_global.len;
-        if (self.num_hidden_layers > 2 * table_len) return error.InvalidGeometry;
-        if (self.has_explicit_layer_types and self.num_hidden_layers > table_len) return error.InvalidGeometry;
+        const layers: config_refusal.Value = .{ .int = self.num_hidden_layers };
+        if (self.num_hidden_layers > 2 * table_len) return check.refuse("num_hidden_layers", layers, "at most {d}", .{2 * table_len});
+        if (self.has_explicit_layer_types and self.num_hidden_layers > table_len) return check.refuse("num_hidden_layers", layers, "at most {d} with layer_types", .{table_len});
         var full_layers: usize = 0;
         for (0..self.num_hidden_layers) |layer| {
             if (self.isFullAttnLayer(@intCast(layer))) full_layers += 1;
         }
-        if (full_layers > table_len) return error.InvalidGeometry;
+        if (full_layers > table_len) return check.refuse("full_attention_interval", .{ .int = self.full_attention_interval }, "large enough for at most {d} full-attention layers ({d} of {d} layers are)", .{ table_len, full_layers, self.num_hidden_layers });
         const rotary = self.partial_rotary_factor;
-        if (!(rotary >= 0.0 and rotary <= 1.0)) return error.InvalidGeometry;
-        for ([_]f32{ self.rms_norm_eps, self.rope_theta }) |v| {
-            if (!std.math.isFinite(v) or v <= 0.0) return error.InvalidGeometry;
+        if (!(rotary >= 0.0 and rotary <= 1.0)) return check.refuse("partial_rotary_factor", .{ .float32 = rotary }, "from 0 to 1", .{});
+        for ([_][]const u8{ "rms_norm_eps", "rope_theta" }, [_]f32{ self.rms_norm_eps, self.rope_theta }) |key, v| {
+            if (!std.math.isFinite(v) or v <= 0.0) return check.refuse(key, .{ .float32 = v }, "above 0", .{});
         }
         // Row widths of tensors, which have `i32` dimensions. The limit leaves room for small factors in
         // later code, for example for the gate that is stored with the queries.
-        const widths = [_][2]u32{
-            .{ @max(self.hc_count, 1), self.hidden_size },
-            .{ self.num_attention_heads, self.head_dim },
-            .{ @max(self.qsa.n_heads, 1), self.qsa.head_dim },
+        const widths = [_]struct { []const u8, u32, []const u8, u32 }{
+            .{ "hc_count", @max(self.hc_count, 1), "hidden_size", self.hidden_size },
+            .{ "num_attention_heads", self.num_attention_heads, "head_dim", self.head_dim },
+            .{ "indexer_n_heads", @max(self.qsa.n_heads, 1), "indexer_head_dim", self.qsa.head_dim },
         };
         for (widths) |w| {
-            if (@as(u64, w[0]) * w[1] > MAX_ROW_WIDTH) return error.InvalidGeometry;
+            if (@as(u64, w[1]) * w[3] > MAX_ROW_WIDTH) return check.refuse(w[0], .{ .int = w[1] }, "at most {d} for {s} {d}", .{ MAX_ROW_WIDTH / w[3], self.keyName(w[2]), w[3] });
         }
-        if (self.num_experts > 0 and self.num_experts_per_tok > self.num_experts) return error.InvalidGeometry;
+        if (self.num_experts > 0 and self.num_experts_per_tok > self.num_experts) return check.refuse("num_experts_per_tok", .{ .int = self.num_experts_per_tok }, "at most num_experts ({d})", .{self.num_experts});
         if (self.has_ple) {
             const p = self.ple;
-            if (p.ngram_size < 2 or p.ngram_size > ple_hash.MAX_NGRAM_SIZE) return error.InvalidGeometry;
-            if (p.heads_per_ngram == 0 or p.heads_per_ngram > ple_hash.MAX_HEADS / (p.ngram_size - 1)) return error.InvalidGeometry;
+            if (p.ngram_size < 2 or p.ngram_size > ple_hash.MAX_NGRAM_SIZE) return check.refuse("ngram_size", .{ .int = p.ngram_size }, "from 2 to {d}", .{ple_hash.MAX_NGRAM_SIZE});
+            const max_heads = ple_hash.MAX_HEADS / (p.ngram_size - 1);
+            if (p.heads_per_ngram == 0 or p.heads_per_ngram > max_heads) return check.refuse("heads_per_ngram", .{ .int = p.heads_per_ngram }, "from 1 to {d} for ngram_size {d}", .{ max_heads, p.ngram_size });
             // The hash searches primes from the base upward, which takes far too long for a huge base.
-            if (p.ngram_vocab_size_base < 2 or p.ngram_vocab_size_base > MAX_NGRAM_VOCAB) return error.InvalidGeometry;
-            if (p.divisible_by == 0 or p.divisible_by > MAX_NGRAM_VOCAB) return error.InvalidGeometry;
+            if (p.ngram_vocab_size_base < 2 or p.ngram_vocab_size_base > MAX_NGRAM_VOCAB) return check.refuse("ngram_vocab_size_base", .{ .int = p.ngram_vocab_size_base }, "from 2 to {d}", .{MAX_NGRAM_VOCAB});
+            if (p.divisible_by == 0 or p.divisible_by > MAX_NGRAM_VOCAB) return check.refuse("make_ngram_vocab_size_divisible_by", .{ .int = p.divisible_by }, "from 1 to {d}", .{MAX_NGRAM_VOCAB});
         }
     }
 
@@ -445,34 +481,10 @@ pub const Config = struct {
     }
 };
 
-pub const ParseError = error{
-    InvalidJson,
-    UnsupportedModelType,
-    MissingRequiredField,
-    /// A value of `config.json` has the wrong type, or does not fit the type.
-    InvalidConfigValue,
-    InvalidGeometry,
-    /// The model has more than `MAX_END_TOKENS` end tokens.
-    TooManyEndTokens,
-    UnsupportedQuantMode,
-    /// `hint4l_quant.expert_format` is missing, non-string, unsupported, or contradictory.
-    InvalidExpertFormat,
-    /// `hint4_v2.table` is missing, non-string, unknown, or contradicts `hint4l_quant.expert_format`.
-    InvalidHint4v2Table,
-    /// `hint4l_quant.trunk_format` is unsupported.
-    InvalidTrunkFormat,
-    /// `hint_v2` is missing for a format that needs it, or does not say what `hint4l_quant` says.
-    InvalidHintV2Record,
-    /// `ple_ngram_quant` (`format`, `lut`, or `row_bytes`) is unsupported or contradictory.
-    InvalidPleNgramQuant,
-    /// `ple_ngram_table.dir` is not one plain folder name, or `ple_ngram_table.repo` is not a safe `owner/repo` id.
-    InvalidPleTableDir,
-    /// `ple_ngram_table.sha256` is not a 64-character hex SHA-256 digest.
-    InvalidPleTableSha256,
-    /// `config.json` exists but cannot be read.
-    ConfigReadFailed,
-    OutOfMemory,
-};
+/// The errors of every function that reads `config.json` or `generation_config.json`. The text says what was refused.
+pub const ParseError = config_refusal.Error;
+pub const ParseRefusal = config_refusal.Text;
+const Reader = config_refusal.Reader(*ParseRefusal);
 
 pub fn isSupportedModelType(mt: []const u8) bool {
     for (supported_model_types) |cand| {
@@ -491,472 +503,265 @@ pub fn detectNormConventionFromMean(mean_weight: f64) NormConvention {
     return .unknown;
 }
 
-fn getU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
-    const v = obj.get(key) orelse return null;
-    if (v != .integer or v.integer < 0) return null;
-    return std.math.cast(u32, v.integer);
-}
-
-const File = enum { @"config.json", @"generation_config.json" };
-
-fn refuseValue(file: File, key: []const u8, v: std.json.Value, comptime wanted: []const u8, refusal_out: ?*ParseRefusal) ParseError {
-    const got = switch (v) {
-        .null => "null",
-        .bool => "true or false",
-        .integer, .float, .number_string => "another number",
-        .string => "text",
-        .array => "a list",
-        .object => "an object",
-    };
-    ParseRefusal.setOpt(refusal_out, "{t}: {s} must be " ++ wanted ++ ", but it is {s}", .{ file, key, got });
-    return error.InvalidConfigValue;
-}
-
-/// The number at `key`, null if the key is absent or `null`. A value that is no `T` is refused by name: the default of
-/// the engine in its place would run another model than the file describes.
-fn number(comptime T: type, obj: std.json.ObjectMap, key: []const u8, refusal_out: ?*ParseRefusal) ParseError!?T {
-    const v = obj.get(key) orelse return null;
-    if (v == .null) return null;
-    if (T == f32) return switch (v) {
-        .float => |f| @floatCast(f),
-        .integer => |i| @floatFromInt(i),
-        else => refuseValue(.@"config.json", key, v, "a number", refusal_out),
-    };
-    if (v == .integer) if (std.math.cast(T, v.integer)) |n| return n;
-    return refuseValue(.@"config.json", key, v, std.fmt.comptimePrint("a whole number from 0 to {d}", .{std.math.maxInt(T)}), refusal_out);
-}
-
-/// The list or the object at `key`, null if the key is absent or `null`.
-fn container(comptime tag: enum { array, object }, obj: std.json.ObjectMap, key: []const u8, refusal_out: ?*ParseRefusal) ParseError!?@FieldType(std.json.Value, @tagName(tag)) {
-    const v = obj.get(key) orelse return null;
-    if (v == .null) return null;
-    if (v != @field(std.meta.Tag(std.json.Value), @tagName(tag))) return refuseValue(.@"config.json", key, v, if (tag == .array) "a list" else "an object", refusal_out);
-    return @field(v, @tagName(tag));
-}
-
 /// The values of the model. `text_config` counts before the root of the file.
 const Values = struct {
-    text: std.json.ObjectMap,
-    root: std.json.ObjectMap,
-    refusal_out: ?*ParseRefusal,
+    text: Reader,
+    root: Reader,
 
     fn get(self: Values, comptime T: type, key: []const u8) ParseError!?T {
-        return try number(T, self.text, key, self.refusal_out) orelse try number(T, self.root, key, self.refusal_out);
+        return try self.text.number(T, key) orelse try self.root.number(T, key);
     }
 
     fn required(self: Values, key: []const u8) ParseError!u32 {
-        return try self.get(u32, key) orelse {
-            ParseRefusal.setOpt(self.refusal_out, "config.json: {s} is missing", .{key});
-            return error.MissingRequiredField;
-        };
+        return try self.get(u32, key) orelse self.text.refuseKey(key, .missing, "a whole number above 0", .{});
     }
 
-    fn list(self: Values, key: []const u8) ParseError!?std.json.Array {
-        return try container(.array, self.text, key, self.refusal_out) orelse try container(.array, self.root, key, self.refusal_out);
+    /// The object that has `key`, for a refusal of its value.
+    fn at(self: Values, key: []const u8) Reader {
+        return if (self.text.get(key) != null) self.text else self.root;
+    }
+
+    /// The object that has `key`, with the root first. A key with `null` counts as there.
+    fn rootFirst(self: Values, key: []const u8) ?struct { in: Reader, value: std.json.Value } {
+        for ([_]Reader{ self.root, self.text }) |r| if (r.obj.get(key)) |v| return .{ .in = r, .value = v };
+        return null;
     }
 };
 
 /// Adds `eos_token_id`, one number or a list. A negative number stands for no token.
-fn addEndTokens(cfg: *Config, v: std.json.Value, file: File, refusal_out: ?*ParseRefusal) ParseError!void {
+fn addEndTokens(cfg: *Config, r: Reader) ParseError!void {
+    const key = "eos_token_id";
+    const v = r.get(key) orelse return;
     const one = [_]std.json.Value{v};
-    for (if (v == .array) v.array.items else &one) |item| {
+    for (if (v == .array) v.array.items else &one, 0..) |item, i| {
         if (item == .null) continue;
-        if (item != .integer) return refuseValue(file, "eos_token_id", item, "a whole number or a list of them", refusal_out);
-        if (item.integer < 0) continue;
-        const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
+        if (item == .integer and item.integer < 0) continue;
+        const id: u32 = (if (item == .integer) std.math.cast(u32, item.integer) else null) orelse {
+            const allowed = "a whole number up to 4294967295, or a list of them";
+            return if (v == .array) r.refuseEntry(key, i, .{ .json = item }, allowed, .{}) else r.refuseKey(key, .{ .json = item }, allowed, .{});
+        };
         // The n-gram hash uses the first end token of `config.json`.
-        if (file == .@"config.json" and cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
-        try cfg.addEos(id);
+        if (std.mem.eql(u8, r.file, "config.json") and cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
+        cfg.addEos(id) catch return r.refuseKey(key, .{ .json = v }, "at most {d} different tokens, in config.json and generation_config.json together", .{MAX_END_TOKENS});
     }
-}
-
-fn parseExpertFormatValue(
-    section_key: []const u8,
-    v: std.json.Value,
-    refusal_out: ?*ParseRefusal,
-) ParseError!Hint8ExpertFormat {
-    if (v != .string) {
-        ParseRefusal.setOpt(refusal_out, "config.json: {s}.expert_format must be a string", .{section_key});
-        return error.InvalidExpertFormat;
-    }
-    for (std.enums.values(Hint8ExpertFormat)) |f| {
-        if (f != .unspecified and std.mem.eql(u8, v.string, f.jsonName())) return f;
-    }
-    ParseRefusal.setOpt(
-        refusal_out,
-        "config.json: unsupported {s}.expert_format=\"{s}\" (expected " ++ EXPERT_FORMATS ++ ")",
-        .{ section_key, v.string },
-    );
-    return error.InvalidExpertFormat;
 }
 
 pub const EXPERT_FORMATS = "\"hint8\", \"hint4l-g16\", \"hint2v2-g8-m5\", or \"hint3v2-g16-m8\" to \"hint6v2-g16-m8\"";
 pub const TRUNK_FORMATS = "\"hint8\", or \"hint4v2-g16-m8\" to \"hint6v2-g16-m8\"";
 
+fn parseExpertFormat(section: Reader) ParseError!?Hint8ExpertFormat {
+    const v = section.obj.get("expert_format") orelse return null;
+    if (v == .string) for (std.enums.values(Hint8ExpertFormat)) |f| {
+        if (f != .unspecified and std.mem.eql(u8, v.string, f.jsonName())) return f;
+    };
+    return section.refuseKey("expert_format", .{ .json = v }, EXPERT_FORMATS, .{});
+}
+
 /// Packs from before the packed trunks need not have the field.
-fn parseTrunkFormat(hint4l_quant: std.json.ObjectMap, refusal_out: ?*ParseRefusal) ParseError!Hint8ExpertFormat {
-    const v = hint4l_quant.get("trunk_format") orelse return .hint8;
-    if (v != .string) {
-        ParseRefusal.setOpt(refusal_out, "config.json: hint4l_quant.trunk_format must be a string", .{});
-        return error.InvalidTrunkFormat;
+fn parseTrunkFormat(section: Reader) ParseError!Hint8ExpertFormat {
+    const v = section.obj.get("trunk_format") orelse return .hint8;
+    if (v == .string) {
+        if (std.mem.eql(u8, v.string, "hint8")) return .hint8;
+        for (std.enums.values(Hint8ExpertFormat)) |f| {
+            const facts = f.hintV2() orelse continue;
+            if (facts.trunk_layout != null and std.mem.eql(u8, v.string, f.jsonName())) return f;
+        }
     }
-    if (std.mem.eql(u8, v.string, "hint8")) return .hint8;
-    for (std.enums.values(Hint8ExpertFormat)) |f| {
-        const facts = f.hintV2() orelse continue;
-        if (facts.trunk_layout != null and std.mem.eql(u8, v.string, f.jsonName())) return f;
-    }
-    ParseRefusal.setOpt(refusal_out, "config.json: unsupported hint4l_quant.trunk_format=\"{s}\" (expected " ++ TRUNK_FORMATS ++ ")", .{v.string});
-    return error.InvalidTrunkFormat;
+    return section.refuseKey("trunk_format", .{ .json = v }, TRUNK_FORMATS, .{});
 }
 
 const HintV2Scope = enum { experts, trunk };
 
 /// `hint_v2.<scope>` says in which format of HINT v2 the weights of `scope` are stored, and with which table. A format
 /// needs its record, and a record needs its format. For HINT4 experts `hint4_v2` is enough: older packs have only that.
-fn parseHintV2Record(
-    hint_v2: ?std.json.Value,
-    scope: HintV2Scope,
-    stored: Hint8ExpertFormat,
-    has_hint4_v2: bool,
-    refusal_out: ?*ParseRefusal,
-) ParseError!void {
+/// `root` is where `hint_v2` would be.
+fn parseHintV2Record(root: Reader, hint_v2: ?Reader, scope: HintV2Scope, stored: Hint8ExpertFormat, has_hint4_v2: bool) ParseError!void {
     const name = @tagName(scope);
-    const record: ?std.json.Value = if (hint_v2) |h| blk: {
-        if (h != .object) {
-            ParseRefusal.setOpt(refusal_out, "config.json: hint_v2 must be a JSON object", .{});
-            return error.InvalidHintV2Record;
-        }
-        break :blk h.object.get(name);
-    } else null;
     const facts = stored.hintV2();
-    const r = record orelse {
+    const record = if (hint_v2) |h| h.obj.get(name) else null;
+    const v = record orelse {
         if (facts == null or (scope == .experts and stored == .hint4v2_s16d16 and has_hint4_v2)) return;
-        ParseRefusal.setOpt(refusal_out, "config.json: {s} stored as \"{s}\" need hint_v2.{s}", .{ name, stored.jsonName(), name });
-        return error.InvalidHintV2Record;
+        const allowed = "an object with the format, the layout and the table, because the format of the {s} is \"{s}\"";
+        return if (hint_v2) |h|
+            h.refuseKey(name, .missing, allowed, .{ name, stored.jsonName() })
+        else
+            root.refuseKey(if (scope == .experts) "hint_v2.experts" else "hint_v2.trunk", .missing, allowed, .{ name, stored.jsonName() });
     };
-    if (r != .object) {
-        ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s} must be a JSON object", .{name});
-        return error.InvalidHintV2Record;
-    }
-    const want = facts orelse {
-        ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s} is set, but the {s} are stored as \"{s}\"", .{ name, name, stored.jsonName() });
-        return error.InvalidHintV2Record;
-    };
+    const r = try hint_v2.?.within(name, v);
+    const want = facts orelse return hint_v2.?.refuseKey(name, .{ .json = v }, "absent, because the format of the {s} is \"{s}\"", .{ name, stored.jsonName() });
     const layout = if (scope == .trunk) want.trunk_layout.? else want.expert_layout;
     for ([_][]const u8{ "format", "layout", "table" }, [_][]const u8{ stored.jsonName(), layout, want.table }) |field, text| {
-        const have = r.object.get(field) orelse {
-            ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s}.{s} is missing (expected \"{s}\")", .{ name, field, text });
-            return error.InvalidHintV2Record;
-        };
-        if (have == .string and std.mem.eql(u8, have.string, text)) continue;
-        ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s}.{s}=\"{s}\" does not fit \"{s}\" (expected \"{s}\")", .{
-            name, field, if (have == .string) have.string else "not a string", stored.jsonName(), text,
-        });
-        return error.InvalidHintV2Record;
+        const have = r.obj.get(field);
+        if (have) |h| if (h == .string and std.mem.eql(u8, h.string, text)) continue;
+        return r.refuseKey(field, if (have) |h| .{ .json = h } else .missing, "\"{s}\" for \"{s}\"", .{ text, stored.jsonName() });
     }
-    if (r.object.get("bits")) |b| if (b != .integer or b.integer != want.bits) {
-        ParseRefusal.setOpt(refusal_out, "config.json: hint_v2.{s}.bits does not fit \"{s}\" (expected {d})", .{ name, stored.jsonName(), want.bits });
-        return error.InvalidHintV2Record;
-    };
+    if (r.obj.get("bits")) |b| if (b != .integer or b.integer != want.bits)
+        return r.refuseKey("bits", .{ .json = b }, "{d} for \"{s}\"", .{ want.bits, stored.jsonName() });
 }
 
 /// A scope that this loader does not know must not be ignored: its weights are stored in another way.
-fn refuseOtherHintV2Scopes(hint_v2: ?std.json.Value, refusal_out: ?*ParseRefusal) ParseError!void {
+fn refuseOtherHintV2Scopes(hint_v2: ?Reader) ParseError!void {
     const h = hint_v2 orelse return;
-    if (h != .object) return;
-    for (h.object.keys()) |key| {
-        if (std.meta.stringToEnum(HintV2Scope, key) != null) continue;
-        ParseRefusal.setOpt(refusal_out, "config.json: unsupported hint_v2.{s} (expected experts or trunk)", .{key});
-        return error.InvalidHintV2Record;
+    for (h.obj.keys(), h.obj.values()) |key, v| {
+        if (std.meta.stringToEnum(HintV2Scope, key) == null) return h.refuseKey(key, .{ .json = v }, "absent: this engine knows only experts and trunk", .{});
     }
 }
 
-fn parseHint4v2Table(
-    h4v2_val: ?std.json.Value,
-    ef: Hint8ExpertFormat,
-    section_key: ?[]const u8,
-    /// `hint_v2.experts` is there and says the same.
-    has_record: bool,
-    refusal_out: ?*ParseRefusal,
-) ParseError!void {
+/// `experts` is the section with `expert_format`, null if the pack has none. `has_record`: `hint_v2.experts` is there.
+fn parseHint4v2Table(values: Values, ef: Hint8ExpertFormat, experts: ?Reader, has_record: bool) ParseError!void {
     const expects_v2 = ef == .hint4v2_s16d16;
-    const hv = h4v2_val orelse {
-        if (expects_v2 and !has_record) {
-            ParseRefusal.setOpt(
-                refusal_out,
-                "config.json: {s}.expert_format=\"{s}\" requires hint4_v2.table",
-                .{ section_key orelse "hint4l_quant", ef.jsonName() },
-            );
-            return error.InvalidHint4v2Table;
-        }
+    const found = values.rootFirst("hint4_v2") orelse {
+        if (expects_v2 and !has_record) return values.root.refuseKey("hint4_v2.table", .missing, "\"" ++ HINT4V2_S16D16_TABLE ++ "\", because {s}.expert_format is \"{s}\"", .{ sectionName(experts.?), ef.jsonName() });
         return;
     };
-    if (hv != .object) {
-        ParseRefusal.setOpt(refusal_out, "config.json: hint4_v2 must be a JSON object", .{});
-        return error.InvalidHint4v2Table;
-    }
-    const tv = hv.object.get("table") orelse {
-        ParseRefusal.setOpt(refusal_out, "config.json: hint4_v2.table is missing", .{});
-        return error.InvalidHint4v2Table;
-    };
-    if (tv != .string or tv.string.len == 0) {
-        ParseRefusal.setOpt(refusal_out, "config.json: hint4_v2.table must be a non-empty string", .{});
-        return error.InvalidHint4v2Table;
-    }
-    const table_ef: Hint8ExpertFormat = if (std.mem.eql(u8, tv.string, HINT4V2_S16D16_TABLE))
-        .hint4v2_s16d16
-    else {
-        ParseRefusal.setOpt(
-            refusal_out,
-            "config.json: unsupported hint4_v2.table=\"{s}\" (supported: \"{s}\")",
-            .{ tv.string, HINT4V2_S16D16_TABLE },
-        );
-        return error.InvalidHint4v2Table;
-    };
-    if (!expects_v2 or table_ef != ef) {
-        if (section_key) |sk| {
-            ParseRefusal.setOpt(
-                refusal_out,
-                "config.json: hint4_v2.table=\"{s}\" contradicts {s}.expert_format=\"{s}\"",
-                .{ tv.string, sk, ef.jsonName() },
-            );
-        } else {
-            ParseRefusal.setOpt(
-                refusal_out,
-                "config.json: hint4_v2.table=\"{s}\" is set but no expert_format is set",
-                .{tv.string},
-            );
-        }
-        return error.InvalidHint4v2Table;
-    }
+    const h = try found.in.within("hint4_v2", found.value);
+    const table = h.obj.get("table") orelse return h.refuseKey("table", .missing, "\"" ++ HINT4V2_S16D16_TABLE ++ "\"", .{});
+    if (table != .string or !std.mem.eql(u8, table.string, HINT4V2_S16D16_TABLE)) return h.refuseKey("table", .{ .json = table }, "\"" ++ HINT4V2_S16D16_TABLE ++ "\"", .{});
+    if (expects_v2) return;
+    return if (experts) |e|
+        h.refuseKey("table", .{ .json = table }, "absent, because {s}.expert_format is \"{s}\"", .{ sectionName(e), ef.jsonName() })
+    else
+        h.refuseKey("table", .{ .json = table }, "absent, because no expert_format is set", .{});
 }
 
-fn parsePleNgramQuant(
-    pq_val: ?std.json.Value,
-    refusal_out: ?*ParseRefusal,
-) ParseError!PleNgramQuantFormat {
-    const pv = pq_val orelse return .unspecified;
-    if (pv != .object) {
-        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant must be a JSON object", .{});
-        return error.InvalidPleNgramQuant;
-    }
-    const obj = pv.object;
-    const fv = obj.get("format") orelse {
-        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.format is missing", .{});
-        return error.InvalidPleNgramQuant;
+fn parsePleNgramQuant(values: Values) ParseError!PleNgramQuantFormat {
+    const found = values.rootFirst("ple_ngram_quant") orelse return .unspecified;
+    const r = try found.in.within("ple_ngram_quant", found.value);
+    const Format = struct { name: []const u8, format: PleNgramQuantFormat, lut: []const u8, needs_lut: bool = false };
+    const formats = [_]Format{
+        .{ .name = "L4G16M8-B128F-V2", .format = .hint4v2_s16d16, .lut = HINT4V2_S16D16_TABLE, .needs_lut = true },
+        .{ .name = "L4G16-B128F", .format = .hint4l_g16, .lut = "HINT4_LUT_G16" },
+        .{ .name = "L4G16M8-B128F", .format = .hint4xl_g16_m8, .lut = "HINT4_LUT_G16_M8" },
     };
-    if (fv != .string or fv.string.len == 0) {
-        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.format must be a non-empty string", .{});
-        return error.InvalidPleNgramQuant;
+    const name = r.obj.get("format");
+    const f = for (formats) |f| {
+        if (name) |n| if (n == .string and std.mem.eql(u8, n.string, f.name)) break f;
+    } else return r.refuseKey("format", if (name) |n| .{ .json = n } else .missing, "\"L4G16M8-B128F-V2\", \"L4G16-B128F\" or \"L4G16M8-B128F\"", .{});
+    if (r.get("lut")) |lut| {
+        if (lut != .string or !std.mem.eql(u8, lut.string, f.lut)) return r.refuseKey("lut", .{ .json = lut }, "\"{s}\" for the format \"{s}\"", .{ f.lut, f.name });
+    } else if (f.needs_lut) return r.refuseKey("lut", .missing, "\"{s}\" for the format \"{s}\"", .{ f.lut, f.name });
+    if (r.obj.get("row_bytes")) |rb| {
+        const want = f.format.expectedRowBytes().?;
+        if (rb != .integer or rb.integer != want) return r.refuseKey("row_bytes", .{ .json = rb }, "{d} for the format \"{s}\"", .{ want, f.name });
     }
-    const fmt_str = fv.string;
-    const lut_opt: ?[]const u8 = if (obj.get("lut")) |lv| blk: {
-        if (lv == .null) break :blk null;
-        if (lv != .string or lv.string.len == 0) {
-            ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.lut must be a non-empty string", .{});
-            return error.InvalidPleNgramQuant;
-        }
-        break :blk lv.string;
-    } else null;
-
-    const resolved: PleNgramQuantFormat = if (std.mem.eql(u8, fmt_str, "L4G16M8-B128F-V2")) blk: {
-        const lut = lut_opt orelse {
-            ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.format=\"L4G16M8-B128F-V2\" requires lut=\"{s}\"", .{HINT4V2_S16D16_TABLE});
-            return error.InvalidPleNgramQuant;
-        };
-        if (!std.mem.eql(u8, lut, HINT4V2_S16D16_TABLE)) {
-            ParseRefusal.setOpt(refusal_out, "config.json: unsupported ple_ngram_quant.lut=\"{s}\" for format=\"{s}\" (expected \"{s}\")", .{ lut, fmt_str, HINT4V2_S16D16_TABLE });
-            return error.InvalidPleNgramQuant;
-        }
-        break :blk .hint4v2_s16d16;
-    } else if (std.mem.eql(u8, fmt_str, "L4G16-B128F")) blk: {
-        if (lut_opt) |lut| {
-            if (!std.mem.eql(u8, lut, "HINT4_LUT_G16")) {
-                ParseRefusal.setOpt(refusal_out, "config.json: unsupported ple_ngram_quant.lut=\"{s}\" for format=\"{s}\" (expected \"HINT4_LUT_G16\")", .{ lut, fmt_str });
-                return error.InvalidPleNgramQuant;
-            }
-        }
-        break :blk .hint4l_g16;
-    } else if (std.mem.eql(u8, fmt_str, "L4G16M8-B128F")) blk: {
-        if (lut_opt) |lut| {
-            if (!std.mem.eql(u8, lut, "HINT4_LUT_G16_M8")) {
-                ParseRefusal.setOpt(refusal_out, "config.json: unsupported ple_ngram_quant.lut=\"{s}\" for format=\"{s}\" (expected \"HINT4_LUT_G16_M8\")", .{ lut, fmt_str });
-                return error.InvalidPleNgramQuant;
-            }
-        }
-        break :blk .hint4xl_g16_m8;
-    } else {
-        ParseRefusal.setOpt(refusal_out, "config.json: unsupported ple_ngram_quant.format=\"{s}\"", .{fmt_str});
-        return error.InvalidPleNgramQuant;
-    };
-
-    if (obj.get("row_bytes")) |rbv| {
-        const rb = getU32(obj, "row_bytes") orelse {
-            _ = rbv;
-            ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_quant.row_bytes must be a positive integer", .{});
-            return error.InvalidPleNgramQuant;
-        };
-        const want = resolved.expectedRowBytes().?;
-        if (rb != want) {
-            ParseRefusal.setOpt(
-                refusal_out,
-                "config.json: ple_ngram_quant.row_bytes={d} contradicts format=\"{s}\" (expected {d})",
-                .{ rb, fmt_str, want },
-            );
-            return error.InvalidPleNgramQuant;
-        }
-    }
-    return resolved;
+    return f.format;
 }
 
-fn parseQuantMode(obj: std.json.ObjectMap, fallback: AffineQuantMode) ParseError!AffineQuantMode {
-    const mv = obj.get("mode") orelse return fallback;
-    if (mv != .string) return error.UnsupportedQuantMode;
-    if (std.mem.eql(u8, mv.string, "affine")) return .affine;
-    return error.UnsupportedQuantMode;
+fn parseQuantMode(r: Reader, fallback: AffineQuantMode) ParseError!AffineQuantMode {
+    const v = r.obj.get("mode") orelse return fallback;
+    if (v == .string and std.mem.eql(u8, v.string, "affine")) return .affine;
+    return r.refuseKey("mode", .{ .json = v }, "\"affine\"", .{});
 }
 
-fn ingestQuantObject(qm: *QuantMap, qobj: std.json.ObjectMap, is_primary: bool) ParseError!void {
+fn ingestQuantObject(qm: *QuantMap, q: Reader, is_primary: bool) ParseError!void {
     if (is_primary or !qm.enabled) {
         qm.enabled = true;
-        if (qobj.get("bits") != null) {
-            qm.default_spec.bits = getU32(qobj, "bits") orelse return error.InvalidGeometry;
-        }
-        if (qobj.get("group_size") != null) {
-            qm.default_spec.group_size = getU32(qobj, "group_size") orelse return error.InvalidGeometry;
-        }
-        qm.default_spec.mode = try parseQuantMode(qobj, qm.default_spec.mode);
+        if (try q.number(u32, "bits")) |b| qm.default_spec.bits = b;
+        if (try q.number(u32, "group_size")) |gs| qm.default_spec.group_size = gs;
+        qm.default_spec.mode = try parseQuantMode(q, qm.default_spec.mode);
     }
 
-    var it = qobj.iterator();
+    var it = q.obj.iterator();
     while (it.next()) |kv| {
         const k = kv.key_ptr.*;
         const v = kv.value_ptr.*;
-        if (std.mem.eql(u8, k, "bits") or std.mem.eql(u8, k, "group_size") or std.mem.eql(u8, k, "mode")) {
-            continue;
-        }
+        if (std.mem.eql(u8, k, "bits") or std.mem.eql(u8, k, "group_size") or std.mem.eql(u8, k, "mode")) continue;
         if (v != .object) continue;
-        const has_b = v.object.get("bits") != null;
-        const has_gs = v.object.get("group_size") != null;
-        const has_mode = v.object.get("mode") != null;
-        if (!has_b and !has_gs and !has_mode) continue;
-
+        if (v.object.get("bits") == null and v.object.get("group_size") == null and v.object.get("mode") == null) continue;
         if (!is_primary and qm.overrides.contains(k)) continue;
-        const bits: u32 = if (has_b)
-            (getU32(v.object, "bits") orelse return error.InvalidGeometry)
-        else
-            qm.default_spec.bits;
-        const group_size: u32 = if (has_gs)
-            (getU32(v.object, "group_size") orelse return error.InvalidGeometry)
-        else
-            qm.default_spec.group_size;
-        const mode = try parseQuantMode(v.object, qm.default_spec.mode);
-        try qm.putOverride(k, .{ .bits = bits, .group_size = group_size, .mode = mode });
+        const tensor = try q.within(k, v);
+        try qm.putOverride(k, .{
+            .bits = try tensor.number(u32, "bits") orelse qm.default_spec.bits,
+            .group_size = try tensor.number(u32, "group_size") orelse qm.default_spec.group_size,
+            .mode = try parseQuantMode(tensor, qm.default_spec.mode),
+        });
     }
 }
 
 /// Parses pack default and per-tensor affine quantization overrides from `config.json`.
 /// Supports BOTH `"quantization"` and `"quantization_config"` (at root or under `"text_config"`).
 /// Caller owns the returned `QuantMap` and must call `deinit()`.
-pub fn parseQuantConfig(allocator: Allocator, raw: []const u8) ParseError!QuantMap {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidJson,
-    };
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidJson;
-    const root = parsed.value.object;
-    const text_obj: ?std.json.ObjectMap = if (root.get("text_config")) |tc|
-        (if (tc == .object) tc.object else null)
-    else
-        null;
+pub fn parseQuantConfigWithRefusal(allocator: Allocator, raw: []const u8, refusal: *ParseRefusal) ParseError!QuantMap {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const root: Reader = try config_refusal.parseFile(arena.allocator(), "config.json", raw, refusal);
+    const text: ?Reader = if (root.obj.get("text_config")) |tc| (if (tc == .object) try root.within("text_config", tc) else null) else null;
 
     var qm = QuantMap.initDefault(allocator, .{}, false);
     errdefer qm.deinit();
-
     var has_primary = false;
-    if (root.get("quantization")) |qv| {
-        if (qv == .object) {
-            try ingestQuantObject(&qm, qv.object, true);
+    for ([_][]const u8{ "quantization", "quantization_config" }) |key| {
+        for ([_]?Reader{ root, text }) |at| {
+            const r = at orelse continue;
+            const v = r.obj.get(key) orelse continue;
+            if (v != .object) continue;
+            try ingestQuantObject(&qm, try r.within(key, v), !has_primary);
             has_primary = true;
-        }
-    }
-    if (text_obj) |to| {
-        if (to.get("quantization")) |qv| {
-            if (qv == .object) {
-                try ingestQuantObject(&qm, qv.object, !has_primary);
-                has_primary = true;
-            }
-        }
-    }
-    if (root.get("quantization_config")) |qv| {
-        if (qv == .object) {
-            try ingestQuantObject(&qm, qv.object, !has_primary);
-            has_primary = true;
-        }
-    }
-    if (text_obj) |to| {
-        if (to.get("quantization_config")) |qv| {
-            if (qv == .object) {
-                try ingestQuantObject(&qm, qv.object, !has_primary);
-            }
         }
     }
     return qm;
 }
 
+/// For callers that do not show the reason.
+pub fn parseQuantConfig(allocator: Allocator, raw: []const u8) ParseError!QuantMap {
+    var refusal: ParseRefusal = .{};
+    return parseQuantConfigWithRefusal(allocator, raw, &refusal);
+}
+
 pub const parseQuantMap = parseQuantConfig;
+
+/// `config.json` exists but cannot be read, or `parseQuantConfigWithRefusal` refuses it.
+pub const LoadQuantError = ParseError || error{ConfigReadFailed};
 
 /// Loads `<model_dir>/config.json` and parses its `QuantMap` if present.
 /// Returns `null` only if `config.json` or `model_dir` does not exist.
-pub fn loadQuantConfigFromDir(allocator: Allocator, model_dir: []const u8) ParseError!?QuantMap {
+pub fn loadQuantConfigFromDir(allocator: Allocator, model_dir: []const u8) LoadQuantError!?QuantMap {
     var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
         error.NotFound => null,
         error.OutOfMemory => error.OutOfMemory,
         else => error.ConfigReadFailed,
     };
     defer pack.deinit();
-    return loadQuantConfigFromPack(allocator, &pack);
+    var refusal: ParseRefusal = .{};
+    return loadQuantConfigFromPack(allocator, &pack, &refusal);
 }
 
-pub fn loadQuantConfigFromPack(allocator: Allocator, pack: *const pack_fs.ModelPack) ParseError!?QuantMap {
+pub fn loadQuantConfigFromPack(allocator: Allocator, pack: *const pack_fs.ModelPack, refusal: *ParseRefusal) LoadQuantError!?QuantMap {
     const raw_opt = pack.readOptional(allocator, "config.json", 32 * 1024 * 1024) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.ConfigReadFailed,
     };
     const raw = raw_opt orelse return null;
     defer allocator.free(raw);
-    return try parseQuantConfig(allocator, raw);
+    return try parseQuantConfigWithRefusal(allocator, raw, refusal);
 }
 
-/// Parses Qwen4 `config.json` and determines pack format (`hint8` vs `oq4e`).
+/// Parses Qwen4 `config.json`, for callers that do not show the reason.
 /// Note: `Config.model_type` is assigned a static canonical string slice (no lifetime coupling to `raw`).
 pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config {
-    return parseConfigJsonWithRefusal(allocator, raw, null);
+    var refusal: ParseRefusal = .{};
+    return parseConfigJsonWithRefusal(allocator, raw, &refusal);
 }
 
-pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal_out: ?*ParseRefusal) ParseError!Config {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidJson,
-    };
-    defer parsed.deinit();
+const MODEL_TYPES = blk: {
+    var text: []const u8 = "";
+    for (supported_model_types, 0..) |t, i| text = text ++ (if (i == 0) "\"" else ", \"") ++ t ++ "\"";
+    break :blk text;
+};
 
-    if (parsed.value != .object) return error.InvalidJson;
-    const root = parsed.value.object;
+/// Parses Qwen4 `config.json` and determines pack format (`hint8` vs `oq4e`).
+pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal: *ParseRefusal) ParseError!Config {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const root: Reader = try config_refusal.parseFile(arena.allocator(), "config.json", raw, refusal);
 
-    const mt_val = root.get("model_type") orelse return error.UnsupportedModelType;
-    if (mt_val != .string) return error.UnsupportedModelType;
-    const canonical_mt: []const u8 = blk: {
-        for (supported_model_types) |cand| {
-            if (std.mem.eql(u8, mt_val.string, cand)) break :blk cand;
-        }
-        return error.UnsupportedModelType;
-    };
+    const model_type = root.obj.get("model_type");
+    const canonical_mt: []const u8 = for (supported_model_types) |cand| {
+        if (model_type) |mt| if (mt == .string and std.mem.eql(u8, mt.string, cand)) break cand;
+    } else return root.refuseKey("model_type", if (model_type) |mt| .{ .json = mt } else .missing, "one of " ++ MODEL_TYPES, .{});
 
-    const text_obj = try container(.object, root, "text_config", refusal_out) orelse root;
-    const values: Values = .{ .text = text_obj, .root = root, .refusal_out = refusal_out };
+    const text = try root.object("text_config") orelse root;
+    const values: Values = .{ .text = text, .root = root };
 
     var cfg: Config = .{
         .model_type = canonical_mt,
@@ -970,55 +775,54 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
     cfg.head_dim = try values.get(u32, "head_dim") orelse (if (cfg.num_attention_heads > 0) cfg.hidden_size / cfg.num_attention_heads else 0);
     cfg.max_position_embeddings = try values.get(u32, "max_position_embeddings") orelse 32768;
 
-    if (cfg.vocab_size == 0 or cfg.hidden_size == 0 or cfg.num_hidden_layers == 0 or
-        cfg.num_attention_heads == 0 or cfg.num_key_value_heads == 0 or cfg.head_dim == 0 or
-        (cfg.num_attention_heads % cfg.num_key_value_heads) != 0)
-    {
-        return error.InvalidGeometry;
+    inline for (.{ "vocab_size", "hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim" }) |key| {
+        if (@field(cfg, key) == 0) return values.at(key).refuseKey(key, .{ .int = 0 }, "above 0", .{});
     }
+    if (cfg.num_attention_heads % cfg.num_key_value_heads != 0)
+        return values.at("num_attention_heads").refuseKey("num_attention_heads", .{ .int = cfg.num_attention_heads }, "a multiple of num_key_value_heads ({d})", .{cfg.num_key_value_heads});
 
     if (try values.get(f32, "rms_norm_eps")) |v| cfg.rms_norm_eps = v;
     if (try values.get(f32, "rope_theta")) |v| cfg.rope_theta = v;
     if (try values.get(f32, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
-    for ([_]std.json.ObjectMap{ root, text_obj }) |obj| {
-        if (try container(.object, obj, "rope_parameters", refusal_out)) |rope| {
-            if (try number(f32, rope, "rope_theta", refusal_out)) |v| cfg.rope_theta = v;
-            if (try number(f32, rope, "partial_rotary_factor", refusal_out)) |v| cfg.partial_rotary_factor = v;
+    for ([_]Reader{ root, text }) |r| {
+        if (try r.object("rope_parameters")) |rope| {
+            if (try rope.number(f32, "rope_theta")) |v| cfg.rope_theta = v;
+            if (try rope.number(f32, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
         }
         for ([_][]const u8{ "rope_parameters", "rope_scaling" }) |section| {
-            const s = try container(.object, obj, section, refusal_out) orelse continue;
+            const s = try r.object(section) orelse continue;
             for ([_][]const u8{ "rope_type", "type" }) |key| {
                 const v = s.get(key) orelse continue;
-                if (v == .null) continue;
                 if (v != .string or !std.mem.eql(u8, v.string, "default")) cfg.rope_type_served = false;
             }
         }
     }
     if (try values.get(u32, "full_attention_interval")) |v| cfg.full_attention_interval = v;
-    if (try values.list("layer_types")) |types| {
+    if (try text.list("layer_types") orelse try root.list("layer_types")) |types| {
         cfg.has_explicit_layer_types = true;
-        for (types.items, 0..) |item, i| {
-            if (i >= cfg.layer_is_global.len or item != .string) return error.InvalidGeometry;
+        const at = values.at("layer_types");
+        if (types.len > cfg.layer_is_global.len) return at.refuseKey("layer_types", .{ .json = at.get("layer_types").? }, "a list of at most {d} entries", .{cfg.layer_is_global.len});
+        for (types, 0..) |item, i| {
+            if (item != .string) return at.refuseEntry("layer_types", i, .{ .json = item }, "the name of a kind of layer, for example \"full_attention\"", .{});
             cfg.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
         }
     }
     if (try values.get(u32, "bos_token_id")) |v| cfg.bos_token_id = v;
-    for ([_]std.json.ObjectMap{ text_obj, root }) |obj| {
-        if (obj.get("eos_token_id")) |v| try addEndTokens(&cfg, v, .@"config.json", refusal_out);
-    }
+    for ([_]Reader{ text, root }) |r| try addEndTokens(&cfg, r);
     if (try values.get(u32, "hc_count")) |v| cfg.hc_count = v;
     if (try values.get(u32, "hc_lowrank")) |v| cfg.hc_lowrank = v;
 
-    if (try values.list("ple_layer_ids")) |ids| {
-        if (ids.items.len > 0) {
+    if (try text.list("ple_layer_ids") orelse try root.list("ple_layer_ids")) |ids| {
+        if (ids.len > 0) {
             cfg.has_ple = true;
-            const id = ids.items[0];
-            if (id != .integer or id.integer < 1 or id.integer > cfg.num_hidden_layers) return error.InvalidGeometry;
+            const id = ids[0];
+            if (id != .integer or id.integer < 1 or id.integer > cfg.num_hidden_layers)
+                return values.at("ple_layer_ids").refuseEntry("ple_layer_ids", 0, .{ .json = id }, "a layer from 1 to num_hidden_layers ({d})", .{cfg.num_hidden_layers});
             cfg.ple_layer_idx = @intCast(id.integer - 1);
         }
     }
     if (try values.get(u32, "ple_conv_kernel_size")) |v| {
-        if (v == 0) return error.InvalidGeometry;
+        if (v == 0) return values.at("ple_conv_kernel_size").refuseKey("ple_conv_kernel_size", .{ .int = 0 }, "above 0", .{});
         cfg.ple_conv_kernel = v;
     }
     if (try values.get(u32, "ngram_size")) |v| cfg.ple.ngram_size = v;
@@ -1027,69 +831,7 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
     if (try values.get(u64, "make_ngram_vocab_size_divisible_by")) |v| cfg.ple.divisible_by = v;
     if (try values.get(u64, "seed")) |v| cfg.ple.seed = v;
     if (try values.get(u32, "split_ngram_parts")) |v| cfg.ple.split_parts = v;
-    if (root.get("ple_ngram_table") orelse text_obj.get("ple_ngram_table")) |pt| {
-        if (pt == .object) {
-            if (pt.object.get("dir")) |dv| switch (dv) {
-                .null => {},
-                .string => |dir| if (dir.len > 0) {
-                    if (dir.len > cfg.ple_table_dir_buf.len or !pack_fs.isSafeName(dir)) {
-                        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.dir must be one plain folder name", .{});
-                        return error.InvalidPleTableDir;
-                    }
-                    @memcpy(cfg.ple_table_dir_buf[0..dir.len], dir);
-                    cfg.ple_table_dir_len = dir.len;
-                },
-                else => {
-                    ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.dir must be a string", .{});
-                    return error.InvalidPleTableDir;
-                },
-            };
-            if (pt.object.get("repo")) |rv| switch (rv) {
-                .null => {},
-                .string => |repo| if (repo.len > 0) {
-                    if (repo.len > cfg.ple_table_repo_buf.len or !pack_fs.isSafeRepoId(repo)) {
-                        ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.repo must be a safe owner/repo id", .{});
-                        return error.InvalidPleTableDir;
-                    }
-                    @memcpy(cfg.ple_table_repo_buf[0..repo.len], repo);
-                    cfg.ple_table_repo_len = repo.len;
-                },
-                else => {
-                    ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.repo must be a string", .{});
-                    return error.InvalidPleTableDir;
-                },
-            };
-            if (pt.object.get("sha256")) |sv| switch (sv) {
-                .null => {},
-                .string => |hex| if (hex.len > 0) {
-                    if (hex.len != cfg.ple_table_sha256_buf.len) {
-                        ParseRefusal.setOpt(
-                            refusal_out,
-                            "config.json: ple_ngram_table.sha256 must be 64 hex characters (got {d})",
-                            .{hex.len},
-                        );
-                        return error.InvalidPleTableSha256;
-                    }
-                    for (hex, 0..) |c, i| {
-                        if (!std.ascii.isHex(c)) {
-                            ParseRefusal.setOpt(
-                                refusal_out,
-                                "config.json: ple_ngram_table.sha256 contains non-hex character",
-                                .{},
-                            );
-                            return error.InvalidPleTableSha256;
-                        }
-                        cfg.ple_table_sha256_buf[i] = std.ascii.toLower(c);
-                    }
-                    cfg.has_ple_table_sha256 = true;
-                },
-                else => {
-                    ParseRefusal.setOpt(refusal_out, "config.json: ple_ngram_table.sha256 must be a 64-char hex string", .{});
-                    return error.InvalidPleTableSha256;
-                },
-            };
-        } else if (pt != .null) return refuseValue(.@"config.json", "ple_ngram_table", pt, "an object", refusal_out);
-    }
+    try parsePleTable(&cfg, values);
 
     if (try values.get(u32, "indexer_n_heads")) |v| cfg.qsa.n_heads = v;
     if (try values.get(u32, "indexer_head_dim")) |v| cfg.qsa.head_dim = v;
@@ -1103,14 +845,12 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
     // Two names for one value; the published packs use the second.
     const mtp_layers = try values.get(u32, "num_nextn_predict_layers");
     const mtp_layers_published = try values.get(u32, "mtp_num_hidden_layers");
-    if (mtp_layers) |a| if (mtp_layers_published) |b| if (a != b) {
-        ParseRefusal.setOpt(refusal_out, "config.json: num_nextn_predict_layers is {d}, but mtp_num_hidden_layers is {d}", .{ a, b });
-        return error.InvalidConfigValue;
-    };
+    if (mtp_layers) |a| if (mtp_layers_published) |b| if (a != b)
+        return values.at("num_nextn_predict_layers").refuseKey("num_nextn_predict_layers", .{ .int = a }, "the same as mtp_num_hidden_layers ({d})", .{b});
     cfg.num_nextn_predict_layers = mtp_layers orelse mtp_layers_published orelse 0;
 
     // Explicit norm convention marker if present (`qwen4_norm_convention` or `norm_convention`).
-    if (text_obj.get("qwen4_norm_convention") orelse root.get("qwen4_norm_convention") orelse text_obj.get("norm_convention") orelse root.get("norm_convention")) |nv| {
+    if (text.obj.get("qwen4_norm_convention") orelse root.obj.get("qwen4_norm_convention") orelse text.obj.get("norm_convention") orelse root.obj.get("norm_convention")) |nv| {
         if (nv == .string) {
             if (std.mem.eql(u8, nv.string, "delta")) cfg.norm_convention = .delta;
             if (std.mem.eql(u8, nv.string, "folded")) cfg.norm_convention = .folded;
@@ -1123,95 +863,62 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
     cfg.gdn_state_f32 = gdnStateF32ForTrunk(.bf16);
 
     // Detect pack format (`hint8`, `rdna_gguf`, or `oq4e`).
-    const h4_val = root.get("hint4l_quant") orelse text_obj.get("hint4l_quant");
-    const h8_val = root.get("hint8_quant") orelse text_obj.get("hint8_quant");
-    const h4v2_val = root.get("hint4_v2") orelse text_obj.get("hint4_v2");
-    const hint_v2_val = root.get("hint_v2") orelse text_obj.get("hint_v2");
-    cfg.ple_ngram_quant = try parsePleNgramQuant(root.get("ple_ngram_quant") orelse text_obj.get("ple_ngram_quant"), refusal_out);
-    const has_gguf = root.get("gguf_quant") != null or text_obj.get("gguf_quant") != null or
-        root.get("rdna_gguf") != null or text_obj.get("rdna_gguf") != null;
+    const h4_val = values.rootFirst("hint4l_quant");
+    const h8_val = values.rootFirst("hint8_quant");
+    const has_hint4_v2 = values.rootFirst("hint4_v2") != null;
+    cfg.ple_ngram_quant = try parsePleNgramQuant(values);
+    const has_gguf = values.rootFirst("gguf_quant") != null or values.rootFirst("rdna_gguf") != null;
     if (h4_val != null or h8_val != null) {
         cfg.pack_format = .hint8;
         cfg.hint8.enabled = true;
         cfg.gdn_state_f32 = gdnStateF32ForTrunk(.hint8);
 
-        var parsed_ef: Hint8ExpertFormat = .unspecified;
-        var ef_section: []const u8 = if (h4_val != null) "hint4l_quant" else "hint8_quant";
-        if (h4_val) |hv| {
-            if (hv != .object) {
-                ParseRefusal.setOpt(refusal_out, "config.json: hint4l_quant must be a JSON object", .{});
-                return error.InvalidExpertFormat;
-            }
-            const ef_v = hv.object.get("expert_format") orelse {
-                ParseRefusal.setOpt(refusal_out, "config.json: hint4l_quant.expert_format is missing", .{});
-                return error.InvalidExpertFormat;
-            };
-            parsed_ef = try parseExpertFormatValue("hint4l_quant", ef_v, refusal_out);
-            ef_section = "hint4l_quant";
-            if (try number(u32, hv.object, "block_size", refusal_out)) |bs| cfg.hint8.block_size = bs;
-            if (try number(u32, hv.object, "hadamard", refusal_out)) |h| cfg.hint8.hadamard = h;
-        }
-        if (h8_val) |hv| {
-            if (hv != .object) {
-                ParseRefusal.setOpt(refusal_out, "config.json: hint8_quant must be a JSON object", .{});
-                return error.InvalidExpertFormat;
-            }
-            if (hv.object.get("expert_format")) |ef_v| {
-                const h8_ef = try parseExpertFormatValue("hint8_quant", ef_v, refusal_out);
-                if (parsed_ef != .unspecified and parsed_ef != h8_ef) {
-                    ParseRefusal.setOpt(
-                        refusal_out,
-                        "config.json: hint4l_quant.expert_format=\"{s}\" contradicts hint8_quant.expert_format=\"{s}\"",
-                        .{ parsed_ef.jsonName(), h8_ef.jsonName() },
-                    );
-                    return error.InvalidExpertFormat;
-                }
-                parsed_ef = h8_ef;
-                if (h4_val == null) ef_section = "hint8_quant";
-            } else if (parsed_ef == .unspecified) {
-                parsed_ef = .hint8;
-                ef_section = "hint8_quant";
-            }
-            if (h4_val == null) {
-                if (try number(u32, hv.object, "block_size", refusal_out)) |bs| cfg.hint8.block_size = bs;
-                if (try number(u32, hv.object, "hadamard", refusal_out)) |h| cfg.hint8.hadamard = h;
-            }
-        }
-        const trunk_format: Hint8ExpertFormat = if (h4_val) |hv| try parseTrunkFormat(hv.object, refusal_out) else .hint8;
-        const has_expert_record = if (hint_v2_val) |hv| hv == .object and hv.object.get("experts") != null else false;
-        try parseHint4v2Table(h4v2_val, parsed_ef, ef_section, has_expert_record, refusal_out);
-        try parseHintV2Record(hint_v2_val, .experts, parsed_ef, h4v2_val != null, refusal_out);
-        try parseHintV2Record(hint_v2_val, .trunk, trunk_format, false, refusal_out);
-        try refuseOtherHintV2Scopes(hint_v2_val, refusal_out);
+        const h4: ?Reader = if (h4_val) |f| try f.in.within("hint4l_quant", f.value) else null;
+        const h8: ?Reader = if (h8_val) |f| try f.in.within("hint8_quant", f.value) else null;
+        // The section that has the sizes. `hint4l_quant` counts before `hint8_quant`.
+        const section = h4 orelse h8.?;
+        cfg.hint8.section = sectionName(section);
+        var parsed_ef: Hint8ExpertFormat = .hint8;
+        if (h4) |r| parsed_ef = try parseExpertFormat(r) orelse return r.refuseKey("expert_format", .missing, EXPERT_FORMATS, .{});
+        if (h8) |r| if (try parseExpertFormat(r)) |h8_ef| {
+            if (h4 != null and parsed_ef != h8_ef) return r.refuseKey("expert_format", .{ .json = r.obj.get("expert_format").? }, "the same as hint4l_quant.expert_format (\"{s}\")", .{parsed_ef.jsonName()});
+            parsed_ef = h8_ef;
+        };
+        if (try section.number(u32, "block_size")) |bs| cfg.hint8.block_size = bs;
+        if (try section.number(u32, "hadamard")) |h| cfg.hint8.hadamard = h;
+        const trunk_format: Hint8ExpertFormat = if (h4) |r| try parseTrunkFormat(r) else .hint8;
+
+        const hint_v2_val = values.rootFirst("hint_v2");
+        const has_expert_record = if (hint_v2_val) |f| f.value == .object and f.value.object.get("experts") != null else false;
+        try parseHint4v2Table(values, parsed_ef, section, has_expert_record);
+        const hint_v2: ?Reader = if (hint_v2_val) |f| try f.in.within("hint_v2", f.value) else null;
+        try parseHintV2Record(root, hint_v2, .experts, parsed_ef, has_hint4_v2);
+        try parseHintV2Record(root, hint_v2, .trunk, trunk_format, false);
+        try refuseOtherHintV2Scopes(hint_v2);
         cfg.hint8.trunk_format = trunk_format;
-        if (parsed_ef.isHintV2() and cfg.ple_ngram_quant != .unspecified) {
-            if (cfg.ple_ngram_quant != .hint4v2_s16d16) {
-                ParseRefusal.setOpt(
-                    refusal_out,
-                    "config.json: ple_ngram_quant=\"{s}\" contradicts {s}.expert_format=\"{s}\"",
-                    .{ cfg.ple_ngram_quant.jsonName(), ef_section, parsed_ef.jsonName() },
-                );
-                return error.InvalidPleNgramQuant;
-            }
+        if (parsed_ef.isHintV2() and cfg.ple_ngram_quant != .unspecified and cfg.ple_ngram_quant != .hint4v2_s16d16) {
+            const found = values.rootFirst("ple_ngram_quant").?;
+            const quant = try found.in.within("ple_ngram_quant", found.value);
+            return quant.refuseKey("format", .{ .json = quant.obj.get("format").? }, "\"L4G16M8-B128F-V2\", because {s}.expert_format is \"{s}\"", .{ cfg.hint8.section, parsed_ef.jsonName() });
         }
         cfg.hint8.expert_format = parsed_ef;
         cfg.hint8.is_hint4l_experts = parsed_ef.isPacked();
-    } else if (h4v2_val != null) {
-        try parseHint4v2Table(h4v2_val, .unspecified, null, false, refusal_out);
+    } else if (has_hint4_v2) {
+        try parseHint4v2Table(values, .unspecified, null, false);
     } else if (has_gguf) {
         cfg.pack_format = .rdna_gguf;
         cfg.gdn_state_f32 = gdnStateF32ForTrunk(.rdna_gguf);
-    } else if (root.get("quantization") orelse text_obj.get("quantization") orelse root.get("quantization_config") orelse text_obj.get("quantization_config")) |qv| {
-        if (qv == .object) {
-            cfg.pack_format = .oq4e;
-            cfg.affine.enabled = true;
-            cfg.gdn_state_f32 = gdnStateF32ForTrunk(.oq4e);
-            if (try number(u32, qv.object, "bits", refusal_out)) |b| cfg.affine.bits = b;
-            if (try number(u32, qv.object, "group_size", refusal_out)) |gs| cfg.affine.group_size = gs;
-            cfg.affine.mode = try parseQuantMode(qv.object, cfg.affine.mode);
-        } else {
-            cfg.pack_format = .unknown;
-        }
+    } else for ([_][]const u8{ "quantization", "quantization_config" }) |key| {
+        const found = values.rootFirst(key) orelse continue;
+        const q = try found.in.within(key, found.value);
+        cfg.pack_format = .oq4e;
+        cfg.affine.enabled = true;
+        cfg.affine.section = sectionName(q);
+        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.oq4e);
+        if (try q.number(u32, "bits")) |b| cfg.affine.bits = b;
+        if (try q.number(u32, "group_size")) |gs| cfg.affine.group_size = gs;
+        cfg.affine.mode = try parseQuantMode(q, cfg.affine.mode);
+        break;
     } else {
         // Unquantized BF16 Qwen4 checkpoint uses the BF16 (`oq4e`) route.
         cfg.pack_format = .oq4e;
@@ -1219,44 +926,75 @@ pub fn parseConfigJsonWithRefusal(allocator: Allocator, raw: []const u8, refusal
         cfg.gdn_state_f32 = gdnStateF32ForTrunk(.bf16);
     }
 
-    try cfg.validate();
+    try cfg.validate("config.json", refusal);
     return cfg;
+}
+
+/// The path of a section with the quantization, as text that outlives the file.
+fn sectionName(r: Reader) []const u8 {
+    const in_text = std.mem.eql(u8, r.sections[0], "text_config");
+    inline for (.{ "quantization", "quantization_config", "hint4l_quant", "hint8_quant" }) |name| {
+        if (std.mem.eql(u8, r.sections[if (in_text) 1 else 0], name)) return if (in_text) "text_config." ++ name else name;
+    }
+    unreachable;
+}
+
+/// `ple_ngram_table`: the folder of a PLE table that is not in the pack, and where to get it.
+fn parsePleTable(cfg: *Config, values: Values) ParseError!void {
+    const found = values.rootFirst("ple_ngram_table") orelse return;
+    if (found.value == .null) return;
+    const r = try found.in.within("ple_ngram_table", found.value);
+    inline for (.{
+        .{ "dir", &cfg.ple_table_dir_buf, &cfg.ple_table_dir_len, pack_fs.isSafeName, "one plain folder name" },
+        .{ "repo", &cfg.ple_table_repo_buf, &cfg.ple_table_repo_len, pack_fs.isSafeRepoId, "one owner/repo id" },
+    }) |c| {
+        const key, const buf, const len, const isSafe, const allowed = c;
+        if (r.get(key)) |v| {
+            if (v != .string or v.string.len > buf.len or (v.string.len > 0 and !isSafe(v.string))) return r.refuseKey(key, .{ .json = v }, allowed, .{});
+            @memcpy(buf[0..v.string.len], v.string);
+            len.* = v.string.len;
+        }
+    }
+    const v = r.get("sha256") orelse return;
+    const ok = v == .string and (v.string.len == 0 or v.string.len == cfg.ple_table_sha256_buf.len) and for (v.string) |c| {
+        if (!std.ascii.isHex(c)) break false;
+    } else true;
+    if (!ok) return r.refuseKey("sha256", .{ .json = v }, "{d} hex characters", .{cfg.ple_table_sha256_buf.len});
+    if (v.string.len == 0) return;
+    for (v.string, &cfg.ple_table_sha256_buf) |c, *out| out.* = std.ascii.toLower(c);
+    cfg.has_ple_table_sha256 = true;
 }
 
 /// Merges optional `generation_config.json` `eos_token_id` (int or array of ints) into
 /// `cfg.eos_token_ids` (the generation stop set). NEVER modifies `cfg.ngram_eos`, which must
 /// stay pinned to `config.json`'s `text_config.eos_token_id` for PLE n-gram hashing.
-pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []const u8, refusal_out: ?*ParseRefusal) ParseError!void {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidJson,
-    };
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidJson;
-    const root = parsed.value.object;
-    if (root.get("eos_token_id")) |v| try addEndTokens(cfg, v, .@"generation_config.json", refusal_out);
+pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []const u8, refusal: *ParseRefusal) ParseError!void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try addEndTokens(cfg, try config_refusal.parseFile(arena.allocator(), "generation_config.json", raw, refusal));
 }
 
 test "config: a value of the wrong type is refused by name, not replaced by the default" {
     const testing = std.testing;
     const base = "\"vocab_size\":512,\"hidden_size\":2048,\"num_hidden_layers\":4," ++
         "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256";
+    const U32 = "a whole number from 0 to 4294967295";
+    // The text after the file and the object that has the key.
     const cases = [_]struct { extra: []const u8, why: ?[]const u8 }{
-        .{ .extra = "\"rms_norm_eps\":\"1e-5\"", .why = "config.json: rms_norm_eps must be a number, but it is text" },
-        .{ .extra = "\"rms_norm_eps\":{\"value\":1e-5}", .why = "config.json: rms_norm_eps must be a number, but it is an object" },
-        .{ .extra = "\"hc_count\":\"2\"", .why = "config.json: hc_count must be a whole number from 0 to 4294967295, but it is text" },
-        .{ .extra = "\"hc_count\":2.5", .why = "config.json: hc_count must be a whole number from 0 to 4294967295, but it is another number" },
-        .{ .extra = "\"num_experts\":-1", .why = "config.json: num_experts must be a whole number from 0 to 4294967295, but it is another number" },
-        .{ .extra = "\"num_experts\":4294967296", .why = "config.json: num_experts must be a whole number from 0 to 4294967295, but it is another number" },
-        .{ .extra = "\"ngram_vocab_size_base\":true", .why = "config.json: ngram_vocab_size_base must be a whole number from 0 to 18446744073709551615, but it is true or false" },
-        .{ .extra = "\"rope_parameters\":{\"rope_theta\":\"10000\"}", .why = "config.json: rope_theta must be a number, but it is text" },
-        .{ .extra = "\"rope_scaling\":\"yarn\"", .why = "config.json: rope_scaling must be an object, but it is text" },
-        .{ .extra = "\"layer_types\":\"full_attention\"", .why = "config.json: layer_types must be a list, but it is text" },
-        .{ .extra = "\"ple_layer_ids\":2", .why = "config.json: ple_layer_ids must be a list, but it is another number" },
-        .{ .extra = "\"eos_token_id\":\"7\"", .why = "config.json: eos_token_id must be a whole number or a list of them, but it is text" },
-        .{ .extra = "\"eos_token_id\":[7,\"8\"]", .why = "config.json: eos_token_id must be a whole number or a list of them, but it is text" },
-        .{ .extra = "\"num_nextn_predict_layers\":0,\"mtp_num_hidden_layers\":2", .why = "config.json: num_nextn_predict_layers is 0, but mtp_num_hidden_layers is 2" },
+        .{ .extra = "\"rms_norm_eps\":\"1e-5\"", .why = "rms_norm_eps is \"1e-5\", it must be a number in the range of a 32-bit float" },
+        .{ .extra = "\"rms_norm_eps\":{\"value\":1e-5}", .why = "rms_norm_eps is an object, it must be a number in the range of a 32-bit float" },
+        .{ .extra = "\"hc_count\":\"2\"", .why = "hc_count is \"2\", it must be " ++ U32 },
+        .{ .extra = "\"hc_count\":2.5", .why = "hc_count is 2.5, it must be " ++ U32 },
+        .{ .extra = "\"num_experts\":-1", .why = "num_experts is -1, it must be " ++ U32 },
+        .{ .extra = "\"num_experts\":4294967296", .why = "num_experts is 4294967296, it must be " ++ U32 },
+        .{ .extra = "\"ngram_vocab_size_base\":true", .why = "ngram_vocab_size_base is true, it must be a whole number from 0 to 18446744073709551615" },
+        .{ .extra = "\"rope_parameters\":{\"rope_theta\":\"10000\"}", .why = "rope_parameters.rope_theta is \"10000\", it must be a number in the range of a 32-bit float" },
+        .{ .extra = "\"rope_scaling\":\"yarn\"", .why = "rope_scaling is \"yarn\", it must be an object" },
+        .{ .extra = "\"layer_types\":\"full_attention\"", .why = "layer_types is \"full_attention\", it must be a list" },
+        .{ .extra = "\"ple_layer_ids\":2", .why = "ple_layer_ids is 2, it must be a list" },
+        .{ .extra = "\"eos_token_id\":\"7\"", .why = "eos_token_id is \"7\", it must be a whole number up to 4294967295, or a list of them" },
+        .{ .extra = "\"eos_token_id\":[7,\"8\"]", .why = "eos_token_id[1] is \"8\", it must be a whole number up to 4294967295, or a list of them" },
+        .{ .extra = "\"num_nextn_predict_layers\":0,\"mtp_num_hidden_layers\":2", .why = "num_nextn_predict_layers is 0, it must be the same as mtp_num_hidden_layers (2)" },
         // Published configs write `null` for a value that they do not set.
         .{ .extra = "\"bos_token_id\":null,\"hc_count\":null,\"rope_scaling\":null,\"eos_token_id\":null", .why = null },
         .{ .extra = "\"rms_norm_eps\":1e-6,\"rope_theta\":10000000,\"eos_token_id\":[7,-1,8]", .why = null },
@@ -1266,27 +1004,28 @@ test "config: a value of the wrong type is refused by name, not replaced by the 
         defer testing.allocator.free(at_root);
         const in_text = try std.mem.concat(testing.allocator, u8, &.{ "{\"model_type\":\"qwen4_moe\",\"text_config\":{", base, ",", c.extra, "}}" });
         defer testing.allocator.free(in_text);
-        for ([_][]const u8{ at_root, in_text }) |json| {
+        for ([_][]const u8{ at_root, in_text }, [_][]const u8{ "config.json: ", "config.json: text_config." }) |json, where| {
             errdefer std.debug.print("{s}\n", .{json});
             var refusal: ParseRefusal = .{};
             const result = parseConfigJsonWithRefusal(testing.allocator, json, &refusal);
             if (c.why) |why| {
-                try testing.expectError(error.InvalidConfigValue, result);
-                try testing.expectEqualStrings(why, refusal.slice());
+                try testing.expectError(error.ConfigRefused, result);
+                try testing.expect(std.mem.startsWith(u8, refusal.slice(), where));
+                try testing.expectEqualStrings(why, refusal.slice()[where.len..]);
             } else _ = try result;
         }
     }
     // A wrong value in `text_config` does not fall through to the root.
     var refusal: ParseRefusal = .{};
-    try testing.expectError(error.InvalidConfigValue, parseConfigJsonWithRefusal(
+    try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(
         testing.allocator,
         "{\"model_type\":\"qwen4_moe\",\"hidden_size\":2048,\"text_config\":{\"vocab_size\":512,\"hidden_size\":\"4096\"}}",
         &refusal,
     ));
-    try testing.expectError(error.MissingRequiredField, parseConfigJsonWithRefusal(testing.allocator, "{\"model_type\":\"qwen4_moe\"}", &refusal));
-    try testing.expectEqualStrings("config.json: vocab_size is missing", refusal.slice());
+    try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, "{\"model_type\":\"qwen4_moe\"}", &refusal));
+    try testing.expectEqualStrings("config.json: vocab_size is missing, it must be a whole number above 0", refusal.slice());
     // The same key twice would open with one of the two values.
-    try testing.expectError(error.InvalidJson, parseConfigJson(testing.allocator, "{\"model_type\":\"qwen4_moe\"," ++ base ++ ",\"hidden_size\":4096}"));
+    try testing.expectError(error.ConfigRefused, parseConfigJson(testing.allocator, "{\"model_type\":\"qwen4_moe\"," ++ base ++ ",\"hidden_size\":4096}"));
 }
 
 test "config (#44): values that would overflow, trap or run forever are refused" {
@@ -1327,7 +1066,7 @@ test "config (#44): values that would overflow, trap or run forever are refused"
         if (c.ok) {
             _ = (try parseConfigJson(testing.allocator, json)).rotaryDims();
         } else {
-            try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, json));
+            try testing.expectError(error.ConfigRefused, parseConfigJson(testing.allocator, json));
         }
     }
     const layer_cases = [_]struct { layers: u32, extra: []const u8, ok: bool }{
@@ -1347,7 +1086,7 @@ test "config (#44): values that would overflow, trap or run forever are refused"
         if (c.ok) {
             _ = try parseConfigJson(testing.allocator, json);
         } else {
-            try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, json));
+            try testing.expectError(error.ConfigRefused, parseConfigJson(testing.allocator, json));
         }
     }
 }
@@ -1393,10 +1132,10 @@ test "config: parses oQ4e MLX affine pack and detects PackFormat.oq4e" {
 
 test "config: rejects non-qwen4, invalid geometry, and ambiguous norm means" {
     const testing = std.testing;
-    try testing.expectError(error.UnsupportedModelType, parseConfigJson(testing.allocator, "{\"model_type\":\"llama\"}"));
-    try testing.expectError(error.InvalidJson, parseConfigJson(testing.allocator, "{bad"));
+    try testing.expectError(error.ConfigRefused, parseConfigJson(testing.allocator, "{\"model_type\":\"llama\"}"));
+    try testing.expectError(error.ConfigRefused, parseConfigJson(testing.allocator, "{bad"));
     try testing.expectError(
-        error.InvalidGeometry,
+        error.ConfigRefused,
         parseConfigJson(testing.allocator, "{\"model_type\":\"qwen4_moe\",\"vocab_size\":100,\"hidden_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":3,\"num_key_value_heads\":2,\"head_dim\":64}"),
     );
     try testing.expectEqual(NormConvention.delta, detectNormConventionFromMean(0.02));
@@ -1449,7 +1188,8 @@ test "config: mergeGenerationConfigJson adds <|im_end|> stop id without changing
     try testing.expect(!cfg.isEos(248046));
 
     const gen_json = "{\"eos_token_id\":[248046,248044]}";
-    try mergeGenerationConfigJson(testing.allocator, &cfg, gen_json, null);
+    var refusal: ParseRefusal = .{};
+    try mergeGenerationConfigJson(testing.allocator, &cfg, gen_json, &refusal);
 
     // Must stop on <|im_end|> (248046) AND 248044, while ngram_eos MUST stay 248044 for PLE hash!
     try testing.expect(cfg.isEos(248046));
@@ -1469,14 +1209,16 @@ test "config: a model has up to 32 end tokens, and one with more is refused" {
     for (101..100 + MAX_END_TOKENS) |id| try w.print(",{d}", .{id});
     const len = w.end;
     try w.writeAll(",100]}"); // the first one again takes no room
-    try mergeGenerationConfigJson(testing.allocator, &cfg, w.buffered(), null);
+    var refusal: ParseRefusal = .{};
+    try mergeGenerationConfigJson(testing.allocator, &cfg, w.buffered(), &refusal);
     try testing.expectEqual(MAX_END_TOKENS, cfg.endTokens().len);
     for (cfg.endTokens(), 100..) |t, id| try testing.expectEqual(@as(u32, @intCast(id)), t);
 
     w.end = len;
     try w.writeAll(",99]}");
     var more: Config = .{};
-    try testing.expectError(error.TooManyEndTokens, mergeGenerationConfigJson(testing.allocator, &more, w.buffered(), null));
+    try testing.expectError(error.ConfigRefused, mergeGenerationConfigJson(testing.allocator, &more, w.buffered(), &refusal));
+    try testing.expectEqualStrings("generation_config.json: eos_token_id is a list of 33 entries, it must be at most 32 different tokens, in config.json and generation_config.json together", refusal.slice());
 }
 
 test "config (#98): expert_format and GDN state precision come from stated fields, never section presence" {
@@ -1530,19 +1272,19 @@ test "config (#98): expert_format and GDN state precision come from stated field
 
     // 5. Missing, unsupported, non-string, or contradictory expert_format refused fail-closed.
     try testing.expectError(
-        error.InvalidExpertFormat,
+        error.ConfigRefused,
         parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"trunk_format\":\"hint8\"}}"),
     );
     try testing.expectError(
-        error.InvalidExpertFormat,
+        error.ConfigRefused,
         parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"expert_format\":\"hint4l-g32\"}}"),
     );
     try testing.expectError(
-        error.InvalidExpertFormat,
+        error.ConfigRefused,
         parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"expert_format\":4}}"),
     );
     try testing.expectError(
-        error.InvalidExpertFormat,
+        error.ConfigRefused,
         parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\"},\"hint8_quant\":{\"expert_format\":\"hint8\"}}"),
     );
 }
@@ -1575,14 +1317,14 @@ test "config: HINT4v2 s16d16 hint4_v2.table and ple_ngram_quant parsing + fail-c
         const json = "{" ++ base_text ++
             ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16\"}" ++
             ",\"hint4_v2\":{\"table\":\"halfbits-s384-o192-ns4-nd4-b3-d08-rel\"}}";
-        try testing.expectError(error.InvalidExpertFormat, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4v2-g16") != null);
     }
     {
         var r: ParseRefusal = .{};
         const json = "{" ++ base_text ++
             ",\"ple_ngram_quant\":{\"format\":\"L4G16-B128F-V2\",\"lut\":\"halfbits-s384-o192-ns4-nd4-b3-d08-rel\",\"row_bytes\":72}}";
-        try testing.expectError(error.InvalidPleNgramQuant, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "L4G16-B128F-V2") != null);
     }
 
@@ -1591,7 +1333,7 @@ test "config: HINT4v2 s16d16 hint4_v2.table and ple_ngram_quant parsing + fail-c
         var r: ParseRefusal = .{};
         const json = try std.fmt.allocPrint(testing.allocator, "{{{s},\"hint4l_quant\":{{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}},\"hint4_v2\":{{\"table\":\"{s}\"}}}}", .{ base_text, bad_tbl });
         defer testing.allocator.free(json);
-        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), bad_tbl) != null);
     }
 
@@ -1599,7 +1341,7 @@ test "config: HINT4v2 s16d16 hint4_v2.table and ple_ngram_quant parsing + fail-c
     {
         var r: ParseRefusal = .{};
         const json = "{" ++ base_text ++ ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}}";
-        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4_v2.table") != null);
     }
 
@@ -1610,15 +1352,15 @@ test "config: HINT4v2 s16d16 hint4_v2.table and ple_ngram_quant parsing + fail-c
             ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}" ++
             ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}" ++
             ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"bogus-ple-lut\",\"row_bytes\":76}}";
-        try testing.expectError(error.InvalidPleNgramQuant, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "bogus-ple-lut") != null);
     }
     {
         var r: ParseRefusal = .{};
         const json = "{" ++ base_text ++
             ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F-V2\",\"lut\":\"" ++ HINT4V2_S16D16_TABLE ++ "\",\"row_bytes\":72}}";
-        try testing.expectError(error.InvalidPleNgramQuant, parseConfigJsonWithRefusal(testing.allocator, json, &r));
-        try testing.expect(std.mem.indexOf(u8, r.slice(), "row_bytes=72") != null);
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "row_bytes is 72, it must be 76") != null);
     }
 
     // 6. HINT4v2 expert_format MUST refuse a mismatched legacy ple_ngram_quant.
@@ -1628,7 +1370,7 @@ test "config: HINT4v2 s16d16 hint4_v2.table and ple_ngram_quant parsing + fail-c
             ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}" ++
             ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}" ++
             ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F\",\"row_bytes\":76}}";
-        try testing.expectError(error.InvalidPleNgramQuant, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "L4G16M8-B128F") != null);
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4v2-g16-m8") != null);
     }
@@ -1639,22 +1381,22 @@ test "config: HINT4v2 s16d16 hint4_v2.table and ple_ngram_quant parsing + fail-c
         const json = "{" ++ base_text ++
             ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4v2-g16-m8\"}" ++
             ",\"hint4_v2\":42}";
-        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
-        try testing.expect(std.mem.indexOf(u8, r.slice(), "JSON object") != null);
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4_v2 is 42, it must be an object") != null);
     }
     {
         var r: ParseRefusal = .{};
         const json = "{" ++ base_text ++
             ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16\"}" ++
             ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}}";
-        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4l-g16") != null);
     }
     {
         var r: ParseRefusal = .{};
         const json = "{" ++ base_text ++
             ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}}";
-        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), HINT4V2_S16D16_TABLE) != null);
     }
 }
@@ -1685,26 +1427,26 @@ test "config (#349): trunk and experts of HINT v2 need the records that say the 
         try testing.expectEqual(c.expert, cfg.hint8.expert_format);
     }
 
-    for ([_]struct { json: []const u8, err: ParseError, names: []const u8 }{
+    for ([_]struct { json: []const u8, names: []const u8 }{
         // No record, and one that says something else.
-        .{ .json = base ++ E5 ++ "}", .err = error.InvalidHintV2Record, .names = "hint5v2-g16-m8" },
-        .{ .json = base ++ H6E4 ++ "," ++ T4 ++ "}", .err = error.InvalidHintV2Record, .names = "hint6v2-g16-m8" },
-        .{ .json = base ++ E5 ++ ",\"hint_v2\":{" ++ R4 ++ "}}", .err = error.InvalidHintV2Record, .names = "hint_v2.experts.format" },
-        .{ .json = base ++ E5 ++ ",\"hint_v2\":{\"experts\":{\"format\":\"hint5v2-g16-m8\",\"layout\":\"L5G16M8-H256-B256F-V2\"," ++ T6 ++ "}}}", .err = error.InvalidHintV2Record, .names = "hint_v2.experts.table" },
-        .{ .json = base ++ E5 ++ ",\"hint_v2\":{\"experts\":{\"format\":\"hint5v2-g16-m8\"," ++ T5 ++ "}}}", .err = error.InvalidHintV2Record, .names = "hint_v2.experts.layout" },
+        .{ .json = base ++ E5 ++ "}", .names = "hint5v2-g16-m8" },
+        .{ .json = base ++ H6E4 ++ "," ++ T4 ++ "}", .names = "hint6v2-g16-m8" },
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{" ++ R4 ++ "}}", .names = "hint_v2.experts.format" },
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{\"experts\":{\"format\":\"hint5v2-g16-m8\",\"layout\":\"L5G16M8-H256-B256F-V2\"," ++ T6 ++ "}}}", .names = "hint_v2.experts.table" },
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{\"experts\":{\"format\":\"hint5v2-g16-m8\"," ++ T5 ++ "}}}", .names = "hint_v2.experts.layout" },
         // The selectors of an older trunk are stored by block.
-        .{ .json = base ++ H6E4 ++ "," ++ T4 ++ ",\"hint_v2\":{\"trunk\":{\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-V2\"," ++ T6 ++ "}}}", .err = error.InvalidHintV2Record, .names = "hint_v2.trunk.layout" },
+        .{ .json = base ++ H6E4 ++ "," ++ T4 ++ ",\"hint_v2\":{\"trunk\":{\"format\":\"hint6v2-g16-m8\",\"layout\":\"L6G16M8-H256-B256F-V2\"," ++ T6 ++ "}}}", .names = "hint_v2.trunk.layout" },
         // A record without its format.
-        .{ .json = base ++ E4 ++ "," ++ T4 ++ ",\"hint_v2\":{" ++ TR6 ++ "}}", .err = error.InvalidHintV2Record, .names = "hint_v2.trunk" },
-        .{ .json = base ++ E5 ++ ",\"hint_v2\":{" ++ R5 ++ ",\"down_proj\":{}}}", .err = error.InvalidHintV2Record, .names = "hint_v2.down_proj" },
-        .{ .json = base ++ E5 ++ "," ++ T4 ++ ",\"hint_v2\":{" ++ R5 ++ "}}", .err = error.InvalidHint4v2Table, .names = "hint5v2-g16-m8" },
+        .{ .json = base ++ E4 ++ "," ++ T4 ++ ",\"hint_v2\":{" ++ TR6 ++ "}}", .names = "hint_v2.trunk" },
+        .{ .json = base ++ E5 ++ ",\"hint_v2\":{" ++ R5 ++ ",\"down_proj\":{}}}", .names = "hint_v2.down_proj" },
+        .{ .json = base ++ E5 ++ "," ++ T4 ++ ",\"hint_v2\":{" ++ R5 ++ "}}", .names = "hint5v2-g16-m8" },
         // No trunk is made of these.
-        .{ .json = base ++ "{\"trunk_format\":\"hint3v2-g16-m8\",\"expert_format\":\"hint8\"}}", .err = error.InvalidTrunkFormat, .names = "hint3v2-g16-m8" },
-        .{ .json = base ++ "{\"trunk_format\":\"hint4l-g16\",\"expert_format\":\"hint8\"}}", .err = error.InvalidTrunkFormat, .names = "hint4l-g16" },
+        .{ .json = base ++ "{\"trunk_format\":\"hint3v2-g16-m8\",\"expert_format\":\"hint8\"}}", .names = "hint3v2-g16-m8" },
+        .{ .json = base ++ "{\"trunk_format\":\"hint4l-g16\",\"expert_format\":\"hint8\"}}", .names = "hint4l-g16" },
     }) |c| {
         var r: ParseRefusal = .{};
         errdefer std.debug.print("{s}\nsaid: {s}\n", .{ c.json, r.slice() });
-        try testing.expectError(c.err, parseConfigJsonWithRefusal(testing.allocator, c.json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, c.json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), c.names) != null);
     }
 }
@@ -1717,7 +1459,7 @@ test "config (#327-polish): hint8_quant error names hint8_quant.expert_format an
     {
         var r: ParseRefusal = .{};
         const json = "{" ++ base_text ++ ",\"hint8_quant\":{\"expert_format\":\"bogus-fmt\"}}";
-        try testing.expectError(error.InvalidExpertFormat, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hint8_quant.expert_format") != null);
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hint4l_quant.expert_format") == null);
     }
@@ -1727,14 +1469,14 @@ test "config (#327-polish): hint8_quant error names hint8_quant.expert_format an
         const json = "{" ++ base_text ++
             ",\"hint8_quant\":{\"expert_format\":\"hint8\"}" ++
             ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}}";
-        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hint8_quant.expert_format") != null);
     }
     // 3. hint4_v2 without hint4l_quant or hint8_quant MUST say no expert_format is set (never "unspecified").
     {
         var r: ParseRefusal = .{};
         const json = "{" ++ base_text ++ ",\"hint4_v2\":{\"table\":\"" ++ HINT4V2_S16D16_TABLE ++ "\"}}";
-        try testing.expectError(error.InvalidHint4v2Table, parseConfigJsonWithRefusal(testing.allocator, json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "unspecified") == null);
         try testing.expect(std.mem.indexOf(u8, r.slice(), "no expert_format") != null);
     }
@@ -1752,7 +1494,7 @@ test "config (#327-polish): hint8_quant error names hint8_quant.expert_format an
         "{" ++ base_text ++ ",\"ple_ngram_table\":{\"dir\":\"NGRAM-HINT4\",\"sha256\":12345}}",
     }) |bad_json| {
         var r: ParseRefusal = .{};
-        try testing.expectError(error.InvalidPleTableSha256, parseConfigJsonWithRefusal(testing.allocator, bad_json, &r));
+        try testing.expectError(error.ConfigRefused, parseConfigJsonWithRefusal(testing.allocator, bad_json, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "ple_ngram_table.sha256") != null);
     }
 }
