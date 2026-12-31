@@ -5390,7 +5390,7 @@ pub const Qwen4EngineRuntime = struct {
 
         // The batched CUDA verify graphs draft in every slot. `Scheduler` plans drafts for one slot only,
         // so with more than one slot the CUDA executor keeps its own loop.
-        if (vtable_mod.supportsCudaBatchedServe(self.model_handle)) return self.runCudaBatchedWorker();
+        if (has_sched and vtable_mod.supportsCudaBatchedServe(self.model_handle)) return self.runCudaBatchedWorker();
 
         while (true) {
             if (self.stepOnce()) continue;
