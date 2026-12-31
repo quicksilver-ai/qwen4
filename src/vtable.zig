@@ -1564,7 +1564,6 @@ fn attachSeqInternal(
     }
     if (h.rdna_hint) |*rh| {
         rh.resetSlot(slot) catch |err| {
-            h.engine.freeSlot(slot) catch {};
             h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));
         };

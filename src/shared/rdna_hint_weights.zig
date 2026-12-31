@@ -1580,7 +1580,7 @@ test "rdna_hint_weights: PleResidentTable matches PleDiskTable 0-ULP on <=32 and
 
     // Build deterministic BF16 table tensor in a minimal safetensors file.
     const hdr = std.fmt.comptimePrint(
-        "{{\"model.language_model.layers.1.ple_ngram_table.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+        "{{\"model.language_model.layers.1.ple.ple_embedding.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
         .{ total_rows, head_dim, data_bytes },
     );
     var file_buf = try alloc.alloc(u8, 8 + hdr.len + data_bytes);
@@ -1604,24 +1604,24 @@ test "rdna_hint_weights: PleResidentTable matches PleDiskTable 0-ULP on <=32 and
     var cfg: config.Config = .{};
     cfg.has_ple = true;
     cfg.ple_layer_idx = 1;
-    cfg.ple_ngram_size = 3;
-    cfg.ple_ngram_heads = n_heads;
-    cfg.ple_ngram_dim = head_dim;
+    cfg.ple = .{
+        .ngram_size = 3,
+        .heads_per_ngram = 2,
+        .ngram_vocab_size_base = rows_per_head,
+        .divisible_by = 1,
+    };
 
     var nh: ple_hash.NgramHash = .{
         .ngram_size = 3,
+        .heads_per_ngram = 2,
         .n_heads = n_heads,
-        .head_dim = head_dim,
-        .vocab_size = 1024,
-        .table_sizes = @splat(0),
-        .table_offsets = @splat(0),
-        .multipliers = @splat(0),
-        .prime = 2_147_483_647,
+        .eos = 999,
+        .multipliers = .{ 1_000_003, 1_000_033, 1_000_037, 0, 0, 0, 0, 0 },
+        .total_rows = total_rows,
     };
     for (0..n_heads) |h| {
-        nh.table_sizes[h] = rows_per_head;
-        nh.table_offsets[h] = h * rows_per_head;
-        nh.multipliers[h] = 1_000_003 + h * 97;
+        nh.vocab[h] = @intCast(rows_per_head);
+        nh.offsets[h] = @intCast(h * rows_per_head);
     }
 
     const lbase = "model.language_model.layers.1";

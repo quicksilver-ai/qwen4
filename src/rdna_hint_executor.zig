@@ -822,23 +822,16 @@ pub const RdnaHintExecutor = struct {
         memory: memory_plan.MemoryPlan,
     };
 
+    extern "c" fn sysconf(name: c_int) c_long;
+
     fn probeHostRamBytes() u64 {
         if (@import("builtin").os.tag != .linux) return 0;
-        const fd = std.posix.openatZ(std.posix.AT.FDCWD, "/proc/meminfo", .{ .ACCMODE = .RDONLY }, 0) catch return 0;
-        defer std.posix.close(fd);
-        var buf: [512]u8 = undefined;
-        const n = std.posix.read(fd, &buf) catch return 0;
-        var it = std.mem.splitScalar(u8, buf[0..n], '\n');
-        while (it.next()) |line| {
-            if (std.mem.startsWith(u8, line, "MemTotal:")) {
-                const rest = std.mem.trim(u8, line["MemTotal:".len..], " \t");
-                var tok = std.mem.tokenizeScalar(u8, rest, ' ');
-                const kb_str = tok.next() orelse return 0;
-                const kb = std.fmt.parseInt(u64, kb_str, 10) catch return 0;
-                return kb * 1024;
-            }
-        }
-        return 0;
+        const _SC_PAGESIZE: c_int = 30;
+        const _SC_PHYS_PAGES: c_int = 85;
+        const page_size = sysconf(_SC_PAGESIZE);
+        const phys_pages = sysconf(_SC_PHYS_PAGES);
+        if (page_size <= 0 or phys_pages <= 0) return 0;
+        return @as(u64, @intCast(page_size)) * @as(u64, @intCast(phys_pages));
     }
 
     pub fn computeExecBytePlan(
@@ -1058,11 +1051,11 @@ pub const RdnaHintExecutor = struct {
             );
             return error.MemoryBudgetExceeded;
         }
-        if (eff_budget > 0 and !plan.memory.fits(eff_budget)) {
+        if (memory_budget > 0 and !plan.memory.fits(memory_budget)) {
             model_weights.Refusal.setOpt(
                 refusal,
                 "memory budget exceeded for chunk={d}: needed={d} ({f}) > budget={d}",
-                .{ plan.resolved_chunk, plan.memory.loadBytes(), plan.memory, eff_budget },
+                .{ plan.resolved_chunk, plan.memory.loadBytes(), plan.memory, memory_budget },
             );
             return error.MemoryBudgetExceeded;
         }
@@ -4557,15 +4550,15 @@ pub const RdnaHintExecutor = struct {
             exec: *RdnaHintExecutor,
             m: u32,
             materialized: bool = false,
-            fn readRow(ctx: *@This(), row_idx: usize) RdnaHintExecutorError![]const f32 {
+            fn readRow(ctx: *@This(), row_idx: usize) rdna_exec.RdnaExecutorError![]const f32 {
                 const vocab = ctx.exec.cfg.vocab_size;
                 if (!ctx.materialized) {
-                    const val = try validateHintContract(@max(ctx.exec.scratch_arena.buf.len, ctx.exec.state_arena.buf.len));
+                    const val = validateHintContract(@max(ctx.exec.scratch_arena.buf.len, ctx.exec.state_arena.buf.len)) catch return error.CommandBufferExecutionFailed;
                     const ticket = val.ticket();
                     var cb = try ctx.exec.ctx.beginCommandBuffer(true);
                     defer cb.release();
                     var dispatches: u32 = 0;
-                    try ctx.exec.encodeHintDenseExt(
+                    ctx.exec.encodeHintDenseExt(
                         &cb,
                         ticket,
                         ctx.m,
@@ -4577,7 +4570,7 @@ pub const RdnaHintExecutor = struct {
                         false,
                         false,
                         &dispatches,
-                    );
+                    ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.CommandBufferExecutionFailed;
                     _ = try cb.commitAndWait();
                     ctx.materialized = true;
                 }
@@ -4617,14 +4610,14 @@ pub const RdnaHintExecutor = struct {
             exec: *RdnaHintExecutor,
             draft_rows: u32,
             materialized: bool = false,
-            fn readRow(ctx: *@This(), _: usize) RdnaHintExecutorError![]const f32 {
+            fn readRow(ctx: *@This(), _: usize) rdna_exec.RdnaExecutorError![]const f32 {
                 if (!ctx.materialized) {
-                    const val = try validateHintContract(@max(ctx.exec.scratch_arena.buf.len, ctx.exec.state_arena.buf.len));
+                    const val = validateHintContract(@max(ctx.exec.scratch_arena.buf.len, ctx.exec.state_arena.buf.len)) catch return error.CommandBufferExecutionFailed;
                     const ticket = val.ticket();
                     var cb = try ctx.exec.ctx.beginCommandBuffer(true);
                     defer cb.release();
                     var dispatches: u32 = 0;
-                    try ctx.exec.encodeHintDenseExt(
+                    ctx.exec.encodeHintDenseExt(
                         &cb,
                         ticket,
                         1,
@@ -4636,7 +4629,7 @@ pub const RdnaHintExecutor = struct {
                         false,
                         false,
                         &dispatches,
-                    );
+                    ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.CommandBufferExecutionFailed;
                     _ = try cb.commitAndWait();
                     ctx.materialized = true;
                 }
