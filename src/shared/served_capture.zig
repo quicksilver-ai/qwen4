@@ -2404,10 +2404,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, 1);
             }
         }
-        // Capture all 8 native `HcL2Unified16Core` bundles (`M=9..16`, turbonax#384) across HINT8 + HINT4/5/6v2.
+        // Capture native `HcL2Unified16Core` bundles only for formats whose single-owner `l2MaxKernelRows` serves > 8 rows.
         for ([_]turbonax_hc.HcQuant{ .hint8, .hint4v2, .hint5v2, .hint6v2 }) |hq| {
-            for ([_]bool{ false, true }) |with_inj| {
-                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, 9);
+            if (turbonax_hc.hc_unified.l2MaxKernelRows(hq) > turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) {
+                for ([_]bool{ false, true }) |with_inj| {
+                    _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &ctx.pipelines, hq, with_inj, turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS + 1);
+                }
             }
         }
     }
@@ -3529,23 +3531,35 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
     try std.testing.expect(has_cast_f32_bf16);
 }
 
-test "served_capture: captures every unified HC kernel in turbonax's tables" {
+test "served_capture: captures every served unified HC kernel in turbonax's tables" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
     defer freeCaptured(alloc, &captured);
     const hc = turbonax_hc.hc_unified;
-    var want: [hc.L1_TABLE.len + hc.L2_TABLE.len][]const u8 = undefined;
-    for (hc.L1_TABLE, want[0..hc.L1_TABLE.len]) |row, *w| w.* = row.bundle.fn_name_z;
-    for (hc.L2_TABLE, want[hc.L1_TABLE.len..]) |row, *w| w.* = row.bundle.fn_name_z;
     var missing: usize = 0;
-    for (want) |name| {
+    for (hc.L1_TABLE) |row| {
         for (captured.items) |it| {
-            if (std.mem.eql(u8, it.fn_name, name)) break;
+            if (std.mem.eql(u8, it.fn_name, row.bundle.fn_name_z)) break;
         } else {
-            std.debug.print("served_capture: missing HC kernel {s}\n", .{name});
+            std.debug.print("served_capture: missing HC kernel {s}\n", .{row.bundle.fn_name_z});
             missing += 1;
         }
+    }
+    for (hc.L2_TABLE) |row| {
+        const is_served = !row.native16 or hc.l2MaxKernelRows(row.quant) > hc.MAX_KERNEL_M_ROWS;
+        var found = false;
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, row.bundle.fn_name_z)) {
+                found = true;
+                break;
+            }
+        }
+        if (is_served and !found) {
+            std.debug.print("served_capture: missing HC kernel {s}\n", .{row.bundle.fn_name_z});
+            missing += 1;
+        }
+        if (!is_served) try std.testing.expect(!found);
     }
     try std.testing.expectEqual(@as(usize, 0), missing);
 }
