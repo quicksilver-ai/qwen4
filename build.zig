@@ -818,6 +818,24 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_step_row_invariance.step);
     b.step("gpu-step-row-invariance-parity", "The logits of a verify step against plain decode of the same tokens").dependOn(&run_step_row_invariance.step);
 
+    const batched_decode_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-batched-decode-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_batched_decode_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+    });
+    const run_batched_decode = addGpuTestRun(batched_decode_test);
+    run_batched_decode.setCwd(b.path("."));
+    gpu_step.dependOn(&run_batched_decode.step);
+    b.step("gpu-batched-decode-parity", "Batched Metal decode B=2..16 bit-for-bit parity vs M=1 across all 7 HINT packs and oQ4e").dependOn(&run_batched_decode.step);
+
     // Issue #1: chunk-size invariance across 1, 12, 16, 32, 64, 82, 128 on full-geometry HINT4L/HINT8.
     const issue1_chunk_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-issue1-chunk-parity-test",
@@ -1408,6 +1426,8 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
     b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance-parity without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
+    b.step("gpu-batched-decode-compile", "Build gpu-batched-decode-parity without running it").dependOn(&b.addInstallArtifact(batched_decode_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(batched_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue80_prompt_reuse_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
