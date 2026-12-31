@@ -9898,10 +9898,10 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             var c_s: u32 = 0;
             const hint: qwen4.vtable.CacheHint = .{};
             const pspan = qwen4.vtable.Span(u32).of(prompt_buf[0..tc.past]);
-            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(100 + ci * 2), pspan, &hint, &sl_plain, &c_p).isOk());
-            defer vt.free_slot.?(handle, sl_plain, 0, 0);
-            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(101 + ci * 2), pspan, &hint, &sl_spec, &c_s).isOk());
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(100 + ci * 2), pspan, &hint, &sl_spec, &c_s).isOk());
             defer vt.free_slot.?(handle, sl_spec, 0, 0);
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(101 + ci * 2), pspan, &hint, &sl_plain, &c_p).isOk());
+            defer vt.free_slot.?(handle, sl_plain, 0, 0);
 
             // Prefill both slots identically.
             for ([_]u64{ sl_plain, sl_spec }) |sl| {

@@ -500,10 +500,10 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
             var cs: u32 = 0;
             const hint: qwen4.vtable.CacheHint = .{};
             const pspan = qwen4.vtable.Span(u32).of(prompt_buf[0..tc.kv]);
-            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1000 + ci * 2), pspan, &hint, &sl_plain, &cp).isOk());
-            defer vt.free_slot.?(h, sl_plain, 0, 0);
-            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1001 + ci * 2), pspan, &hint, &sl_spec, &cs).isOk());
+            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1000 + ci * 2), pspan, &hint, &sl_spec, &cs).isOk());
             defer vt.free_slot.?(h, sl_spec, 0, 0);
+            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1001 + ci * 2), pspan, &hint, &sl_plain, &cp).isOk());
+            defer vt.free_slot.?(h, sl_plain, 0, 0);
 
             try prefillExact(vt, h, sl_plain, prompt_buf[0..tc.kv]);
             try prefillExact(vt, h, sl_spec, prompt_buf[0..tc.kv]);
@@ -833,7 +833,7 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
         .model_type = qwen4.vtable.Str.of("qwen4_moe"),
         .config_json = qwen4.vtable.Str.of(cfg_json),
         .context = 3072,
-        .max_concurrent = 3,
+        .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
         .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
@@ -889,17 +889,29 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
     var new_prompt: [2060]u32 = undefined;
     for (&new_prompt, 0..) |*t, i| t.* = @intCast((i * 29 + 5) % VOCAB);
 
-    // One reused slot and, for each prompt length, a slot that no earlier step has touched.
-    var slots: [3]u64 = undefined;
+    // One reused slot on `h` and, for each prompt length, a fresh `max_concurrent=1` handle
+    // whose slot no earlier step has touched (independent shared-1x drafter ownership).
+    var reused: u64 = 0;
     const hint: qwen4.vtable.CacheHint = .{};
-    for (&slots, 0..) |*s, i| {
+    {
         var cached: u32 = 0;
-        try std.testing.expect(vt.alloc_slot.?(h, @intCast(1 + i), qwen4.vtable.Span(u32).of(&old_prompt), &hint, s, &cached).isOk());
+        try std.testing.expect(vt.alloc_slot.?(h, 1, qwen4.vtable.Span(u32).of(&old_prompt), &hint, &reused, &cached).isOk());
     }
-    defer for (slots) |s| vt.free_slot.?(h, s, 0, 0);
-    const reused = slots[0];
+    defer vt.free_slot.?(h, reused, 0, 0);
 
-    for ([_]usize{ 2060, 64 }, slots[1..]) |len, unused| {
+    for ([_]usize{ 2060, 64 }, 0..) |len, iter| {
+        var info_u: qwen4.vtable.QsModelInfo = .{};
+        var ov_u: qwen4.vtable.Verdict = .{};
+        const h_u = vt.open.?(&open_req, &info_u, &ov_u) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h_u);
+        const run_u: Run = .{ .vt = vt, .h = h_u };
+        var unused: u64 = 0;
+        {
+            var cached_u: u32 = 0;
+            try std.testing.expect(vt.alloc_slot.?(h_u, @intCast(10 + iter), qwen4.vtable.Span(u32).of(&old_prompt), &hint, &unused, &cached_u).isOk());
+        }
+        defer vt.free_slot.?(h_u, unused, 0, 0);
+
         // Fill the sparse attention pools, their tails and the draft overlay, and commit a round.
         try run.prefill(reused, &old_prompt);
         const old = try run.draft(reused);
@@ -908,18 +920,18 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
         try std.testing.expect(vt.rewind_slot.?(h, reused, 0).isOk());
 
         try run.prefill(reused, new_prompt[0..len]);
-        try run.prefill(unused, new_prompt[0..len]);
+        try run_u.prefill(unused, new_prompt[0..len]);
         const got = try run.draft(reused);
-        try std.testing.expectEqual(try run.draft(unused), got);
+        try std.testing.expectEqual(try run_u.draft(unused), got);
 
         // The check step of the reused slot against plain decode of the same tokens.
         const seq = [_]u32{Run.ROOT} ++ got.drafts;
         try std.testing.expect(qwen4.vtable.commitSpeculative(h, @intCast(reused), 4, &seq).isOk());
         for (seq, got.argmax) |token, want| {
-            const row = try run.decode(unused, token);
+            const row = try run_u.decode(unused, token);
             try std.testing.expectEqual(std.mem.findMax(f32, &row), want);
         }
-        const plain = try run.decode(unused, 211);
+        const plain = try run_u.decode(unused, 211);
         const after = try run.decode(reused, 211);
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&plain), std.mem.asBytes(&after));
         try std.testing.expect(vt.rewind_slot.?(h, reused, 0).isOk());
