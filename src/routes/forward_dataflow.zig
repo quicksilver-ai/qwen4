@@ -14089,27 +14089,33 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     return meta;
 }
 
+/// Advances a single slot's host cursors from `meta` at batch index `bi` (used for per-request
+/// NaN isolation so healthy slots commit while a non-finite row is dropped and reset).
+pub fn advanceBatchedSlotCursorOne(sl: *SlotDataflowState, meta: *const BatchedDecodeMeta, bi: usize) void {
+    sl.kv_pos += 1;
+    sl.dirty = true;
+    for (0..meta.gdn_count) |gi| {
+        if (meta.gdn_wrote_alt[bi][gi]) sl.gdn_buf_idx[gi] ^= 1;
+    }
+    if (meta.ple_conv_updated[bi]) {
+        if (meta.ple_conv_wrote_alt[bi]) sl.ple_conv_buf_idx ^= 1;
+        sl.ple_conv_valid = true;
+    }
+    if (meta.ple_prev_updated[bi]) {
+        sl.ple_prev_toks = meta.ple_next_prev_toks[bi];
+        sl.ple_prev_valid = true;
+    }
+    for (0..meta.full_count) |fi| {
+        if (fi < sl.qsa_nb_cached.len) sl.qsa_nb_cached[fi] = meta.pending_qsa_nb[bi][fi];
+        if (fi < sl.qsa_k_tail_lens.len) sl.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[bi][fi];
+        if (fi < sl.qsa_k_pool_q_len.len) sl.qsa_k_pool_q_len[fi] = meta.pending_qsa_q_len[bi][fi];
+    }
+}
+
 /// Advances all per-slot host cursors after a committed `encodeBatchedDecodeStepIntoEncoder`.
 pub fn advanceBatchedSlotCursors(slots: []const *SlotDataflowState, meta: *const BatchedDecodeMeta) void {
     for (slots, 0..) |sl, bi| {
-        sl.kv_pos += 1;
-        sl.dirty = true;
-        for (0..meta.gdn_count) |gi| {
-            if (meta.gdn_wrote_alt[bi][gi]) sl.gdn_buf_idx[gi] ^= 1;
-        }
-        if (meta.ple_conv_updated[bi]) {
-            if (meta.ple_conv_wrote_alt[bi]) sl.ple_conv_buf_idx ^= 1;
-            sl.ple_conv_valid = true;
-        }
-        if (meta.ple_prev_updated[bi]) {
-            sl.ple_prev_toks = meta.ple_next_prev_toks[bi];
-            sl.ple_prev_valid = true;
-        }
-        for (0..meta.full_count) |fi| {
-            if (fi < sl.qsa_nb_cached.len) sl.qsa_nb_cached[fi] = meta.pending_qsa_nb[bi][fi];
-            if (fi < sl.qsa_k_tail_lens.len) sl.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[bi][fi];
-            if (fi < sl.qsa_k_pool_q_len.len) sl.qsa_k_pool_q_len[fi] = meta.pending_qsa_q_len[bi][fi];
-        }
+        advanceBatchedSlotCursorOne(sl, meta, bi);
     }
 }
 

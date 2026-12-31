@@ -18,6 +18,7 @@ const config_mod = @import("config.zig");
 const routes_mod = @import("routes/root.zig");
 const memory_plan = @import("memory_plan.zig");
 const metal_exec = @import("metal_executor.zig");
+const pool_blocks = @import("pool_blocks.zig");
 const rdna_exec = @import("rdna_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
 const ple_storage = @import("shared/ple_storage.zig");
@@ -233,7 +234,10 @@ const Handle = struct {
         self.engine.ledger.complete(lease, .failed) catch {};
     }
 
-    fn pickFreeGpuSlotAvoiding(self: *const Handle, avoid: ?u32) ?u32 {
+    fn pickFreeGpuSlotAvoiding(self: *Handle, avoid: ?u32) ?u32 {
+        if (self.gpu) |*g| {
+            return g.acquireReadyPlace(avoid);
+        }
         var found: ?u32 = null;
         for (self.gpu_to_seq, 0..) |entry, idx| {
             if (entry != null) continue;
@@ -254,6 +258,7 @@ const Handle = struct {
         if (prompt.len <= self.turn.tokens.items.len + turn_state.MIN_NEW_ROWS) return null;
         const kept_slot = self.turn.keptSlot() orelse return null;
         if (kept_slot >= self.gpu_to_seq.len or self.gpu_to_seq[kept_slot] != null) return null;
+        if (g.slotStateConstPtr(kept_slot) == null) return null;
         const hit = self.turn.take(prompt, hint.key) orelse return null;
         const pos = hit.point.token_pos;
         // Move shared drafter ownership to `hit.slot` BEFORE `restoreTurn` so restoring `#80`
@@ -271,6 +276,7 @@ const Handle = struct {
             const items = [_]quickcache.BindItem{.{ .seq = seq, .append = pos, .tokens = toks_i32 }};
             if (self.engine.ledger.bind(LEDGER_QUEUE_ID, &items, .{})) |lease| {
                 if (self.engine.ledger.complete(lease, .ok)) |_| {
+                    if (g.pool_registry) |*reg| _ = reg.acquirePlace(hit.slot);
                     self.gpu_to_seq[hit.slot] = seq;
                     return .{ hit.slot, pos };
                 } else |_| {}
@@ -325,9 +331,13 @@ const Handle = struct {
     }
 
     fn publishSnapshots(self: *Handle) void {
-        // All memory is reserved at open. Only the kept turn can go, by `trim`, and come back with the next copy.
         const turn_held = if (self.gpu) |*g| g.turn != null else false;
-        const mem: memory_plan.Stats = if (self.memoryPlan()) |plan| plan.stats(turn_held) else .{ .active = 0, .cache = 0, .peak = 0 };
+        const mem: memory_plan.Stats = if (self.gpu) |*g|
+            g.liveMemoryStats(turn_held)
+        else if (self.rdna_gpu) |*r|
+            r.memory.stats(false)
+        else
+            .{ .active = 0, .cache = 0, .peak = 0 };
         self.mem_snap.publish(mem.active, mem.cache, mem.peak);
         const lstats = self.engine.ledger.statsAtomic();
         const active_slots: u64 = @as(u64, lstats.live_slots) + @as(u64, lstats.failed_slots) + @as(u64, lstats.ending_slots);
@@ -681,8 +691,9 @@ pub const SlotPositionSnapshot = struct {
 /// `gdn_buf_idx` so refusal & rewind-contract tests can assert zero GPU slot mutation.
 pub fn slotPositionSnapshotForTest(model: *anyopaque, slot: u32) SlotPositionSnapshot {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const gpu_kv: ?u32 = if (h.gpu) |*g| g.slot_states[slot].kv_pos else null;
-    const gpu_gdn: ?[128]u1 = if (h.gpu) |*g| g.slot_states[slot].gdn_buf_idx else null;
+    const gpu_sl = if (h.gpu) |*g| g.slotStateConstPtr(slot) else null;
+    const gpu_kv: ?u32 = if (gpu_sl) |sl| sl.kv_pos else null;
+    const gpu_gdn: ?[128]u1 = if (gpu_sl) |sl| sl.gdn_buf_idx else null;
     return .{
         .seq_len = h.slotSeqLen(slot),
         .usable = h.slotUsable(slot),
@@ -727,7 +738,7 @@ fn verdictFromLedgerError(err: quickcache.Error) Verdict {
 }
 
 fn executorSlotPos(h: *const Handle, slot: u32) ?u32 {
-    if (h.gpu) |*g| return if (slot < g.slot_states.len) g.slot_states[slot].kv_pos else null;
+    if (h.gpu) |*g| return if (g.slotStateConstPtr(slot)) |sl| sl.kv_pos else null;
     if (h.rdna_gpu) |*r| return if (slot < r.slots.len) r.slots[slot].pos else null;
     return null;
 }
@@ -976,7 +987,13 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 },
             };
             e.prefill_chunk = gpu.prefill_chunk;
-            return gpu;
+            var gpu_mut = gpu;
+            errdefer gpu_mut.deinit();
+            e.reconfigureLedger(gpu_mut.memory_contract.num_pages, gpu_mut.memory_contract.bytes_per_page) catch |err| {
+                self.out_verdict.* = verdictFromOpenError(err, self.refusal);
+                return err;
+            };
+            return gpu_mut;
         }
     };
 
@@ -1274,6 +1291,63 @@ fn cClose(model: *anyopaque) callconv(.c) void {
     alloc.destroy(h);
 }
 
+/// Single-owner `quickbatch` ABI 6 + Pool Block memory contract from `MetalExecutor`, or `null`
+/// in config-only / RDNA mode.
+pub fn memoryContract(model: *anyopaque) ?pool_blocks.QuickbatchMemoryContract {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.memory_contract else null;
+}
+
+/// Step-thread poll for a completed extra pool block; updates live `memory_stats` and returns
+/// the new total `ready_places` count if a block was published.
+pub fn pollPoolBlockReady(model: *anyopaque) ?u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*gpu| gpu else return null;
+    const res = g.pollPoolBlockReady();
+    h.publishSnapshots();
+    return res;
+}
+
+/// Requests off-step creation of the next unallocated extra pool block when needed.
+pub fn requestPoolBlockIfNeeded(
+    model: *anyopaque,
+    pending_count: usize,
+    wake_fn: ?*const fn (?*anyopaque) void,
+    wake_ctx: ?*anyopaque,
+) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*gpu| gpu else return false;
+    return g.requestPoolBlockIfNeeded(pending_count, wake_fn, wake_ctx);
+}
+
+pub fn readyPlacesCount(model: *anyopaque) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.readyPlacesCount() else h.engine.max_concurrent;
+}
+
+pub fn isPoolAllocBusy(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.isPoolAllocBusy() else false;
+}
+
+pub fn trimEmptyExtraBlocks(model: *anyopaque) metal_exec.MetalExecutor.TrimBlocksResult {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*gpu| gpu else return .{ .freed_bytes = 0, .ready_places = h.engine.max_concurrent };
+    const res = g.trimEmptyExtraBlocks();
+    if (res.freed_bytes > 0) h.publishSnapshots();
+    return res;
+}
+
+pub fn osAllocRefusals(model: *anyopaque) u64 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.osAllocRefusals() else 0;
+}
+
+pub fn lastBlockAllocMs(model: *anyopaque) f64 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.last_block_alloc_ms else 0.0;
+}
+
 /// Borrows the single-owner `quickcache.Ledger` owned by `Engine` for `quickbatch.Scheduler.initWithLedger`.
 pub fn ledgerPtr(model: *anyopaque) *quickcache.Ledger {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -1394,6 +1468,7 @@ fn detachSlotInternal(h: *Handle, slot: u32, keep: bool, usable_override: ?bool,
         } else {
             g.resetSlotState(slot);
         }
+        g.releaseReadyPlace(slot);
     }
     h.gpu_to_seq[slot] = null;
     if (slot < h.slot_poisoned.len) h.slot_poisoned[slot] = false;
@@ -1481,7 +1556,8 @@ fn cRewindSlot(model: *anyopaque, seq_u64: u64, new_len: u32) callconv(.c) Verdi
 
     // `new_len == cur_len`: no-op check against pending plain pipeline and executor position.
     if (h.gpu) |*g| {
-        if (g.pending_plain_len > 0 or (slot < g.slot_states.len and g.slot_states[slot].plain_pipe_discarded)) {
+        const sl_opt = g.slotStateConstPtr(slot);
+        if (g.pending_plain_len > 0 or (sl_opt != null and sl_opt.?.plain_pipe_discarded)) {
             h.poisonSlot(slot);
             h.publishSnapshots();
             return Verdict.refuse(.failed, "qwen4 slot plain pipeline discarded; rewind to 0 or free_slot");
@@ -1638,7 +1714,8 @@ fn cTrimModel(model: *anyopaque, _: u64) callconv(.c) u64 {
     const h: *Handle = @ptrCast(@alignCast(model));
     const st = h.engine.ledger.statsAtomic();
     if (st.live_slots > 0 or st.failed_slots > 0 or st.ending_slots > 0) return 0;
-    return trimLastTurn(model);
+    const freed_blocks = trimEmptyExtraBlocks(model).freed_bytes;
+    return freed_blocks + trimLastTurn(model);
 }
 
 pub const PrefillAllLogitsExecFn = *const fn (
@@ -1842,6 +1919,187 @@ pub fn decodeStepSlice(
     out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     h.publishSnapshots();
     return Verdict.ok;
+}
+
+/// Active async batched decode lease held between `submitBatchDecode*` and `finishBatchDecode*`
+/// so the host can stream step `t - 1`'s tokens to the server while step `t` runs on GPU.
+pub const BatchDecodeLease = struct {
+    lease: quickcache.LeaseToken,
+    slots: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(0),
+    count: usize = 0,
+    greedy: bool = false,
+};
+
+pub const BatchDecodeOutcome = metal_exec.MetalExecutor.BatchedDecodeOutcome;
+
+pub fn submitBatchDecodeGreedy(
+    model: *anyopaque,
+    slots: []const u32,
+    tokens: []const u32,
+    out_lease: *BatchDecodeLease,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slots.len < 2 or slots.len > metal_exec.MAX_BATCH_SLOTS or tokens.len != slots.len) {
+        return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+
+    var tok_i32_arr: [metal_exec.MAX_BATCH_SLOTS]i32 = undefined;
+    var items: [metal_exec.MAX_BATCH_SLOTS]quickcache.BindItem = undefined;
+    var slots_copy: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(0);
+    for (slots, tokens, 0..) |sl, tok, i| {
+        const chk = h.checkSlotStep(sl, null, 1);
+        if (!chk.isOk()) return chk;
+        for (slots[0..i]) |prev_sl| {
+            if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
+        }
+        if (executorSlotPos(h, sl)) |exec_pos| {
+            if (exec_pos != h.slotSeqLen(sl)) {
+                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+            }
+        }
+        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch_greedy token out of range");
+        tok_i32_arr[i] = @intCast(tok);
+        slots_copy[i] = sl;
+        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
+        items[i] = .{ .seq = seq, .append = 1, .tokens = tok_i32_arr[i .. i + 1] };
+    }
+
+    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
+    const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
+    gpu.submitBatchedDecodeGreedy(slots, tokens, ple_nh, &h.engine.telemetry) catch |err| {
+        h.engine.ledger.complete(lease, .failed) catch {};
+        std.log.err("qwen4 metal submitBatchedDecodeGreedy failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    out_lease.* = .{ .lease = lease, .slots = slots_copy, .count = slots.len, .greedy = true };
+    return Verdict.ok;
+}
+
+pub fn finishBatchDecodeGreedy(
+    model: *anyopaque,
+    batch: BatchDecodeLease,
+    out_outcome: *BatchDecodeOutcome,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    out_outcome.* = gpu.finishBatchedDecodeGreedy(&h.engine.telemetry) catch |err| {
+        h.engine.ledger.complete(batch.lease, .failed) catch {};
+        for (batch.slots[0..batch.count]) |sl| {
+            h.poisonSlot(sl);
+            gpu.resetSlotStateForce(sl);
+        }
+        std.log.err("qwen4 metal finishBatchedDecodeGreedy failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    h.engine.ledger.complete(batch.lease, .ok) catch |err| {
+        h.publishSnapshots();
+        return verdictFromLedgerError(err);
+    };
+    // Per-row NaN isolation: poison & force-reset ONLY non-finite rows; healthy rows stay live.
+    for (0..out_outcome.count) |bi| {
+        if (!out_outcome.row_finite[bi]) {
+            const bad_sl = batch.slots[bi];
+            h.poisonSlot(bad_sl);
+            gpu.resetSlotStateForce(bad_sl);
+        }
+    }
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+pub fn submitBatchDecode(
+    model: *anyopaque,
+    slots: []const u32,
+    tokens: []const u32,
+    out_lease: *BatchDecodeLease,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slots.len < 2 or slots.len > metal_exec.MAX_BATCH_SLOTS or tokens.len != slots.len) {
+        return Verdict.refuse(.failed, "metal submit_batch_decode invalid batch shape");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+
+    var tok_i32_arr: [metal_exec.MAX_BATCH_SLOTS]i32 = undefined;
+    var items: [metal_exec.MAX_BATCH_SLOTS]quickcache.BindItem = undefined;
+    var slots_copy: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(0);
+    for (slots, tokens, 0..) |sl, tok, i| {
+        const chk = h.checkSlotStep(sl, null, 1);
+        if (!chk.isOk()) return chk;
+        for (slots[0..i]) |prev_sl| {
+            if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
+        }
+        if (executorSlotPos(h, sl)) |exec_pos| {
+            if (exec_pos != h.slotSeqLen(sl)) {
+                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+            }
+        }
+        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch token out of range");
+        tok_i32_arr[i] = @intCast(tok);
+        slots_copy[i] = sl;
+        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
+        items[i] = .{ .seq = seq, .append = 1, .tokens = tok_i32_arr[i .. i + 1] };
+    }
+
+    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
+    const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
+    gpu.submitBatchedDecode(slots, tokens, ple_nh, &h.engine.telemetry) catch |err| {
+        h.engine.ledger.complete(lease, .failed) catch {};
+        std.log.err("qwen4 metal submitBatchedDecode failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    out_lease.* = .{ .lease = lease, .slots = slots_copy, .count = slots.len, .greedy = false };
+    return Verdict.ok;
+}
+
+pub fn finishBatchDecode(
+    model: *anyopaque,
+    batch: BatchDecodeLease,
+    out_logits: []f32,
+    out_outcome: *BatchDecodeOutcome,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const vocab: usize = h.engine.cfg.vocab_size;
+    const need = batch.count * vocab;
+    if (out_logits.len < need) return Verdict.refuse(.failed, "decode_batch out_logits buffer too small");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    out_outcome.* = gpu.finishBatchedDecode(&h.engine.telemetry, out_logits[0..need]) catch |err| {
+        h.engine.ledger.complete(batch.lease, .failed) catch {};
+        for (batch.slots[0..batch.count]) |sl| {
+            h.poisonSlot(sl);
+            gpu.resetSlotStateForce(sl);
+        }
+        std.log.err("qwen4 metal finishBatchedDecode failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    h.engine.ledger.complete(batch.lease, .ok) catch |err| {
+        h.publishSnapshots();
+        return verdictFromLedgerError(err);
+    };
+    for (0..out_outcome.count) |bi| {
+        if (!out_outcome.row_finite[bi]) {
+            const bad_sl = batch.slots[bi];
+            h.poisonSlot(bad_sl);
+            gpu.resetSlotStateForce(bad_sl);
+        }
+    }
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+pub fn discardPendingBatchDecode(model: *anyopaque, batch: BatchDecodeLease) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| g.discardPendingBatchedDecode();
+    h.engine.ledger.complete(batch.lease, .failed) catch {};
+    for (batch.slots[0..batch.count]) |sl| {
+        h.poisonSlot(sl);
+        if (h.gpu) |*g| g.resetSlotStateForce(sl);
+    }
+    h.publishSnapshots();
 }
 
 /// Internal Metal batched decode (`B in 2..16`) returning `[B * vocab]` F32 logits with atomic
@@ -3119,9 +3377,10 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
         },
         .metrics => blk_m: {
             const snap = h.metrics_snap.read();
+            const os_refusals = if (h.gpu) |*g| g.osAllocRefusals() else 0;
             break :blk_m std.fmt.bufPrint(
                 &tmp,
-                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d},\"ple_cache_bytes\":{d},\"ple_cache_hits\":{d},\"ple_cache_misses\":{d},\"ple_cache_evictions\":{d}}}",
+                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d},\"ple_cache_bytes\":{d},\"ple_cache_hits\":{d},\"ple_cache_misses\":{d},\"ple_cache_evictions\":{d},\"os_alloc_refusals\":{d}}}",
                 .{
                     @tagName(h.engine.active_route),
                     snap[0],
@@ -3132,6 +3391,7 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
                     ple_st.hits,
                     ple_st.misses,
                     ple_st.evictions,
+                    os_refusals,
                 },
             ) catch "";
         },

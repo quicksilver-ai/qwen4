@@ -192,6 +192,26 @@ pub const Engine = struct {
         };
     }
 
+    /// Reconfigures the single-owner `Ledger` from `MetalExecutor`'s `planQuickbatchMemoryContract`
+    /// right after `MetalExecutor.init` succeeds (before any slot is opened or Scheduler attaches).
+    pub fn reconfigureLedger(self: *Engine, num_pages: u32, bytes_per_page: u64) quickcache.Error!void {
+        const eff_pages: u32 = @max(num_pages, 1);
+        var next = try quickcache.Ledger.init(self.allocator, .{
+            .max_slots = eff_pages,
+            .num_pages = eff_pages,
+            .page_size = self.context_window,
+            .bytes_per_page = @max(bytes_per_page, 1),
+            .state_kinds = .hybrid,
+            .contiguous_mode = true,
+            .enforce_owner_thread = true,
+        });
+        errdefer next.deinit();
+        self.ledger.close() catch {};
+        self.ledger.deinit();
+        self.ledger = next;
+        self.max_concurrent = eff_pages;
+    }
+
     pub fn close(self: *Engine) void {
         if (self.suppress_mask) |sm| {
             self.allocator.free(sm);

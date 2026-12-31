@@ -52,6 +52,7 @@ const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const served_capture = @import("shared/served_capture.zig");
 const turn_state = @import("turn_state.zig");
 const TurnState = turn_state.TurnState;
+const pool_blocks = @import("pool_blocks.zig");
 pub const served_aot = @import("qwen4_served_metallib");
 
 fn runtimeCompileCount(dev: qs.Device) u64 {
@@ -1210,6 +1211,37 @@ pub const SlotStateSpec = struct {
     /// When true (all served opens), `verify_capture`, `mtp`, `mtp_lazy`, and `dflash2_slots`
     /// are allocated ONCE process-wide (on slot 0) rather than `max_concurrent` times.
     shared_drafter_once: bool = true,
+
+    pub fn toPoolPlaceSpec(self: SlotStateSpec) pool_blocks.PoolPlaceSpec {
+        return .{
+            .gdn_layers = self.gdn_layers,
+            .full_attn_layers = self.full_attn_layers,
+            .use_gdn_pingpong = self.use_gdn_pingpong,
+            .gdn_state_f32 = self.gdn_state_f32,
+            .gdn_hv = self.gdn_hv,
+            .gdn_dk = self.gdn_dk,
+            .conv_hist = self.conv_hist,
+            .gdn_qkv_dim = self.gdn_qkv_dim,
+            .num_key_value_heads = self.num_key_value_heads,
+            .kv_cap = self.kv_cap,
+            .head_dim = self.head_dim,
+            .qsa_pool_blocks = self.qsa_pool_blocks,
+            .qsa_hd = self.qsa_hd,
+            .qsa_blk_sz = self.qsa_blk_sz,
+            .has_ple_layer = self.has_ple_layer,
+            .ple_state_len = self.ple_state_len,
+            .ple_c_tot = self.ple_c_tot,
+            .vocab_size = self.vocab_size,
+            .has_dflash2 = self.has_dflash2,
+            .df2_layers = self.df2_layers,
+            .df2_hkv = self.df2_hkv,
+            .df2_head_dim = self.df2_head_dim,
+            .df2_ring_cap = self.df2_ring_cap,
+            .df2_sliding_window = self.df2_sliding_window,
+            .hc_lowrank = self.hc_lowrank,
+            .num_experts_per_tok = self.num_experts_per_tok,
+        };
+    }
 };
 
 pub const StateArenaSink = union(enum) {
@@ -1661,9 +1693,8 @@ pub fn buildDFlash2SlotsWithSink(
     return out;
 }
 
-/// Exact per-arena byte sizes for `state_arena` (slot 0 + shared 1x drafter/verify-capture)
-/// and `extra_state_arenas` (one arena per slot `1..max_concurrent-1` when `max_concurrent > 1`),
-/// keeping every single Metal buffer well below `maxBufferLength` even at `16x 256K` (`~85 GiB` total).
+/// Exact open-time byte size for Block 0 (`state_arena`, 1 place + shared 1x drafter/verify-capture).
+/// Extra places live in lazily allocated `pool_blocks.PoolBlock`s (`k >= 1`), never allocated at open.
 pub const StateArenaLayout = struct {
     slot0_bytes: u64,
     extra_slot_bytes: u64,
@@ -1671,7 +1702,7 @@ pub const StateArenaLayout = struct {
 };
 
 pub fn planStateArenaLayout(allocator: Allocator, spec: SlotStateSpec) ExecutorError!StateArenaLayout {
-    if (spec.max_concurrent == 0 or spec.max_concurrent > MAX_BATCH_SLOTS) return error.InvalidSlot;
+    if (spec.max_concurrent == 0 or spec.max_concurrent > pool_blocks.MAX_CONCURRENT_HARD_CAP) return error.InvalidSlot;
     var sink0: StateArenaSink = .{ .plan = 0 };
     var sl0 = try buildOneSlotStateWithSink(allocator, &sink0, spec, 0);
     defer freeSlotStateSlices(allocator, &sl0);
@@ -1680,18 +1711,10 @@ pub fn planStateArenaLayout(allocator: Allocator, spec: SlotStateSpec) ExecutorE
         for (df2_planned) |*s| s.deinitSlices(allocator);
         if (df2_planned.len > 0) allocator.free(df2_planned);
     }
-    const extra_count: u32 = spec.max_concurrent -| 1;
-    var extra_bytes: u64 = 0;
-    if (extra_count > 0) {
-        var sink_extra: StateArenaSink = .{ .plan = 0 };
-        var sl_extra = try buildOneSlotStateWithSink(allocator, &sink_extra, spec, 1);
-        defer freeSlotStateSlices(allocator, &sl_extra);
-        extra_bytes = sink_extra.plan;
-    }
     return .{
         .slot0_bytes = sink0.plan,
-        .extra_slot_bytes = extra_bytes,
-        .extra_slot_count = extra_count,
+        .extra_slot_bytes = 0,
+        .extra_slot_count = 0,
     };
 }
 
@@ -2064,7 +2087,6 @@ fn arenaPart(comptime field: []const u8) memory_plan.Part {
         .weights_arena = .weights,
         .ple_arena = .ple_table,
         .state_arena = .slot_state,
-        .extra_state_arenas = .slot_state,
         .scratch_arena = .scratch,
         .plain_scratch_arenas = .plain_scratch,
         .mtp_draft_arenas = .mtp_draft,
@@ -2126,7 +2148,6 @@ test "metal_executor: the plan check sees every arena of the executor, also a pl
     exec.weights_arena = arenaOf(1);
     exec.ple_arena = arenaOf(2);
     exec.state_arena = arenaOf(3);
-    exec.extra_state_arenas = @splat(null);
     exec.scratch_arena = arenaOf(4);
     exec.plain_scratch_arenas = .{ arenaOf(5), arenaOf(5) };
     exec.mtp_draft_arenas = .{ arenaOf(6), arenaOf(6) };
@@ -2183,9 +2204,30 @@ pub const MetalExecutor = struct {
     ple_emb_dim: u32 = 0,
     ple_table_bytes: u64 = 0,
     state_arena: qs.Arena,
-    /// Per-slot state arenas for slots `1..max_concurrent-1` when `max_concurrent > 1`
-    /// (slot 0 + shared 1x drafter/verify-capture live in `state_arena`).
-    extra_state_arenas: [MAX_BATCH_SLOTS - 1]?qs.Arena = @splat(null),
+    /// Single-owner `quickbatch` ABI 6 + Pool Block memory contract computed at `open()`.
+    memory_contract: pool_blocks.QuickbatchMemoryContract = .{
+        .bytes_per_page = 1,
+        .num_pages = 1,
+        .max_batch_size = 1,
+        .memory_budget_bytes = 1,
+        .effective_server_budget_bytes = 0,
+        .places_per_block = 0,
+        .num_full_blocks = 0,
+        .tail_places = 0,
+        .extra_block_count = 0,
+        .full_block_bytes = 0,
+        .tail_block_bytes = 0,
+    },
+    /// Pool-block readiness, explicit `gpu_slot <-> (block, place)` map, trim & OS-refusal latch.
+    pool_registry: ?pool_blocks.PoolRegistry = null,
+    /// Lazily allocated extra pool blocks (`k = 1..extra_block_count`, indexed `k - 1`).
+    extra_blocks: []?pool_blocks.PoolBlock = &.{},
+    /// Dedicated background thread that builds/wires/prefaults extra pool blocks off the step thread.
+    pool_worker: ?*pool_blocks.PoolAllocWorker = null,
+    /// Wall-clock allocation time (ms) of the most recently published extra pool block.
+    last_block_alloc_ms: f64 = 0.0,
+    /// Optional in-flight async batched decode step (submit-before-stream pipelining).
+    pending_batched: ?PendingBatchedDecode = null,
     scratch_arena: qs.Arena,
     /// Two dedicated `M = 1` decode scratch arenas alternated by `buf_idx` (`0`/`1`) for
     /// 1-token-ahead plain greedy pipelining (`qwen4#3`) so `submitPlainGreedyNext` resets
@@ -2252,6 +2294,31 @@ pub const MetalExecutor = struct {
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
+
+    pub const PendingBatchedDecode = struct {
+        pub const Mode = enum { bf16_greedy, f32_host };
+        mode: Mode,
+        slots: [MAX_BATCH_SLOTS]u32 = @splat(0),
+        count: usize = 0,
+        step: gpu_step.StepScope,
+        meta: forward_dataflow.BatchedDecodeMeta,
+        out_idx_gpu: ?qs.Tensor = null,
+        nonfinite_flag: ?qs.Tensor = null,
+        logits_bf16: ?[]const u16 = null,
+        t_start_ns: u64 = 0,
+        t_before_commit_ns: u64 = 0,
+        rt0: u64 = 0,
+    };
+
+    pub const BatchedDecodeOutcome = struct {
+        receipt: gpu_step.StepReceipt,
+        count: usize,
+        /// Per-row finiteness: `true` for every healthy request, `false` ONLY for row(s) with
+        /// non-finite logits so healthy requests commit normally while only bad row(s) fail+reset.
+        row_finite: [MAX_BATCH_SLOTS]bool = @splat(true),
+        /// Sampled greedy token IDs for `.bf16_greedy` (valid iff `row_finite[bi]`).
+        out_tokens: [MAX_BATCH_SLOTS]u32 = @splat(0),
+    };
 
     pub const PendingMtpLazy = struct {
         slot: u32,
@@ -2387,6 +2454,20 @@ pub const MetalExecutor = struct {
         verify_ready: bool,
         state_spec: SlotStateSpec,
         state_layout: StateArenaLayout,
+        /// Single-owner `quickbatch` + Pool Block memory contract computed from `memory.loadBytes()`.
+        memory_contract: pool_blocks.QuickbatchMemoryContract = .{
+            .bytes_per_page = 1,
+            .num_pages = 1,
+            .max_batch_size = 1,
+            .memory_budget_bytes = 1,
+            .effective_server_budget_bytes = 0,
+            .places_per_block = 0,
+            .num_full_blocks = 0,
+            .tail_places = 0,
+            .extra_block_count = 0,
+            .full_block_bytes = 0,
+            .tail_block_bytes = 0,
+        },
         /// The largest step, without the room that the arena has above it.
         scratch_need_bytes: u64,
         drafter_chained_scratch_bytes: u64,
@@ -2756,7 +2837,19 @@ pub const MetalExecutor = struct {
 
         // The budget check includes the drafter and the PLE cache, and comes before any allocation
         // or weight read (P09, P10, R3).
-        if (plan.memory.fits(memory_budget_bytes)) return plan;
+        if (plan.memory.fits(memory_budget_bytes)) {
+            plan.memory_contract = pool_blocks.planQuickbatchMemoryContract(
+                plan.state_spec.toPoolPlaceSpec(),
+                plan.memory.loadBytes(),
+                plan.memory.plan.page,
+                memory_budget_bytes,
+                device_memory_limit_bytes,
+                0,
+                max_concurrent,
+                0,
+            );
+            return plan;
+        }
 
         // Name the setting of the user that makes the load too large, with a value that fits.
         var advice_buf: [96]u8 = undefined;
@@ -2844,11 +2937,11 @@ pub const MetalExecutor = struct {
             model_weights.Refusal.setOpt(refusal_out, "config.json: {f}", .{unserved});
             return error.ModelValueNotServed;
         }
-        if (max_concurrent == 0 or max_concurrent > MAX_BATCH_SLOTS) {
+        if (max_concurrent == 0 or max_concurrent > pool_blocks.MAX_CONCURRENT_HARD_CAP) {
             model_weights.Refusal.setOpt(
                 refusal_out,
                 "max_concurrent={d} is outside the supported Metal range 1..{d}",
-                .{ max_concurrent, MAX_BATCH_SLOTS },
+                .{ max_concurrent, pool_blocks.MAX_CONCURRENT_HARD_CAP },
             );
             return error.InvalidSlot;
         }
@@ -3235,7 +3328,7 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = max_concurrent;
+        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.maxGroupRows(max_concurrent);
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -3523,19 +3616,6 @@ pub const MetalExecutor = struct {
         errdefer state_arena.deinit();
         _ = state_arena.buf.wire();
 
-        var extra_state_arenas: [MAX_BATCH_SLOTS - 1]?qs.Arena = @splat(null);
-        errdefer {
-            for (&extra_state_arenas) |*ea_opt| {
-                if (ea_opt.*) |*ea| ea.deinit();
-            }
-        }
-        for (0..state_layout.extra_slot_count) |ei| {
-            var ea = try memory_plan.createArena(&ctx, .slot_state, memory.arenaBytes(state_layout.extra_slot_bytes), refusal_out);
-            errdefer ea.deinit();
-            _ = ea.buf.wire();
-            extra_state_arenas[ei] = ea;
-        }
-
         var scratch_arena = try memory_plan.createArena(&ctx, .scratch, scratch_bytes, refusal_out);
         errdefer scratch_arena.deinit();
         _ = scratch_arena.buf.wire();
@@ -3651,31 +3731,30 @@ pub const MetalExecutor = struct {
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
 
-        const slot_states = try allocator.alloc(SlotGpuState, state_spec.max_concurrent);
-        var built_slots: usize = 0;
-        errdefer {
-            for (slot_states[0..built_slots]) |*sl| freeSlotStateSlices(allocator, sl);
-            allocator.free(slot_states);
-        }
+        // Block 0 (`slot_states[0]`, 1 place) is allocated at open; extra places live in lazily
+        // created `pool_blocks.PoolBlock`s (`k >= 1`) tracked by `pool_registry`.
+        const slot_states = try allocator.alloc(SlotGpuState, 1);
+        errdefer allocator.free(slot_states);
         var state_sink0: StateArenaSink = .{ .load = &state_arena };
         slot_states[0] = try buildOneSlotStateWithSink(allocator, &state_sink0, state_spec, 0);
-        built_slots = 1;
+        errdefer freeSlotStateSlices(allocator, &slot_states[0]);
         const dflash2_slots = try buildDFlash2SlotsWithSink(allocator, &state_sink0, state_spec);
         errdefer {
             for (dflash2_slots) |*ds| ds.deinitSlices(allocator);
             if (dflash2_slots.len > 0) allocator.free(dflash2_slots);
         }
-        for (1..state_spec.max_concurrent) |si| {
-            var extra_sink: StateArenaSink = .{ .load = &extra_state_arenas[si - 1].? };
-            slot_states[si] = try buildOneSlotStateWithSink(allocator, &extra_sink, state_spec, si);
-            built_slots = si + 1;
+        slot_states[0].planned_gpu_cores = open_plan.planned_gpu_cores;
+        if (slot_states[0].mtp) |*mtp_st| {
+            mtp_st.observe_rows = open_plan.mtp_observe_rows;
         }
-        for (slot_states) |*sl| {
-            sl.planned_gpu_cores = open_plan.planned_gpu_cores;
-            if (sl.mtp) |*mtp_st| {
-                mtp_st.observe_rows = open_plan.mtp_observe_rows;
-            }
-        }
+        var pool_registry = try pool_blocks.PoolRegistry.init(allocator, open_plan.memory_contract);
+        errdefer pool_registry.deinit();
+        const extra_blocks: []?pool_blocks.PoolBlock = if (open_plan.memory_contract.extra_block_count > 0) blk_eb: {
+            const eb = try allocator.alloc(?pool_blocks.PoolBlock, open_plan.memory_contract.extra_block_count);
+            @memset(eb, null);
+            break :blk_eb eb;
+        } else &.{};
+        errdefer if (extra_blocks.len > 0) allocator.free(extra_blocks);
         const turn_bytes = memory.bytes(.kept_turn);
         var turn: ?TurnStateArena = if (turn_bytes > 0)
             try TurnStateArena.init(allocator, &ctx, state_spec, turn_bytes, refusal_out)
@@ -3708,11 +3787,6 @@ pub const MetalExecutor = struct {
                 }
             }
             try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &state_arena, &scratch_arena);
-            for (&extra_state_arenas) |*ea_opt| {
-                if (ea_opt.*) |*ea| {
-                    try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, ea, &scratch_arena);
-                }
-            }
             pf_enc.memoryBarrierBuffers();
             try writeTouchArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &scratch_arena);
             for (&plain_scratch_arenas) |*pa_opt| {
@@ -3770,7 +3844,7 @@ pub const MetalExecutor = struct {
             .active_route = active_route,
             .context_window = context_window,
             .prefill_chunk = resolved_chunk,
-            .max_concurrent = max_concurrent,
+            .max_concurrent = open_plan.memory_contract.num_pages,
             .ctx = ctx,
             .memory = memory,
             .weights_arena = weights_arena,
@@ -3781,7 +3855,9 @@ pub const MetalExecutor = struct {
             .ple_emb_dim = ple_emb_dim,
             .ple_table_bytes = open_plan.ple_table_bytes,
             .state_arena = state_arena,
-            .extra_state_arenas = extra_state_arenas,
+            .memory_contract = open_plan.memory_contract,
+            .pool_registry = pool_registry,
+            .extra_blocks = extra_blocks,
             .scratch_arena = scratch_arena,
             .plain_scratch_arenas = plain_scratch_arenas,
             .mtp_draft_arenas = mtp_draft_arenas,
@@ -3996,34 +4072,226 @@ pub const MetalExecutor = struct {
         return if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null;
     }
 
+    /// Resolves a logical `gpu_slot` (`0` = Block 0; `> 0` = place in an extra `PoolBlock`)
+    /// to its live `SlotGpuState`. Returns `null` if out of bounds or its block is not ready.
+    pub fn slotStatePtr(self: *MetalExecutor, slot: u32) ?*SlotGpuState {
+        if (slot < self.slot_states.len) return &self.slot_states[slot];
+        const reg = &(self.pool_registry orelse return null);
+        const c = reg.coordForHandle(slot) orelse return null;
+        if (c.block_idx == 0) return if (c.place_idx < self.slot_states.len) &self.slot_states[c.place_idx] else null;
+        const ei = c.block_idx - 1;
+        if (ei >= self.extra_blocks.len) return null;
+        const blk = &(self.extra_blocks[ei] orelse return null);
+        return if (c.place_idx < blk.places.len) &blk.places[c.place_idx] else null;
+    }
+
+    pub fn slotStateConstPtr(self: *const MetalExecutor, slot: u32) ?*const SlotGpuState {
+        if (slot < self.slot_states.len) return &self.slot_states[slot];
+        const reg = &(self.pool_registry orelse return null);
+        const c = reg.coordForHandle(slot) orelse return null;
+        if (c.block_idx == 0) return if (c.place_idx < self.slot_states.len) &self.slot_states[c.place_idx] else null;
+        const ei = c.block_idx - 1;
+        if (ei >= self.extra_blocks.len) return null;
+        const blk = &(self.extra_blocks[ei] orelse return null);
+        return if (c.place_idx < blk.places.len) &blk.places[c.place_idx] else null;
+    }
+
+    /// Live memory stats including dynamically published / trimmed extra pool blocks (`conc-full` §1.2).
+    pub fn liveMemoryStats(self: *const MetalExecutor, kept_turn_held: bool) memory_plan.Stats {
+        var st = self.memory.stats(kept_turn_held);
+        if (self.pool_registry) |*reg| {
+            st.active += reg.live_extra_bytes;
+            const peak_with_extra = self.memory.stats(kept_turn_held).active + reg.peak_extra_bytes + st.cache;
+            if (peak_with_extra > st.peak) st.peak = peak_with_extra;
+        }
+        return st;
+    }
+
+    pub fn osAllocRefusals(self: *const MetalExecutor) u64 {
+        return if (self.pool_registry) |*reg| reg.os_alloc_refusals else 0;
+    }
+
+    pub fn readyPlacesCount(self: *const MetalExecutor) u32 {
+        return if (self.pool_registry) |*reg| reg.ready_places else @intCast(self.slot_states.len);
+    }
+
+    pub fn isPoolAllocBusy(self: *const MetalExecutor) bool {
+        return if (self.pool_worker) |w| w.isBusy() else false;
+    }
+
+    /// Step-thread publication of any block completed by `pool_alloc_worker`.
+    /// Returns the new total `ready_places` count if a block was published, or `null` otherwise.
+    pub fn pollPoolBlockReady(self: *MetalExecutor) ?u32 {
+        const w = self.pool_worker orelse return null;
+        const done = w.takeCompleted() orelse return null;
+        const reg = &(self.pool_registry orelse return null);
+        switch (done) {
+            .ready => |r| {
+                if (r.extra_idx >= self.extra_blocks.len or self.extra_blocks[r.extra_idx] != null) {
+                    var b = r.block;
+                    b.deinit();
+                    return null;
+                }
+                const bytes = r.block.total_bytes;
+                self.last_block_alloc_ms = r.block.alloc_ms;
+                self.extra_blocks[r.extra_idx] = r.block;
+                const new_ready = reg.publishReadyBlock(r.extra_idx, bytes);
+                std.debug.print(
+                    "qwen4[pool_block]: published block={d} places={d} bytes={d} ({d:.2} GiB) alloc_ms={d:.1} ready_places={d}\n",
+                    .{ r.extra_idx + 1, self.extra_blocks[r.extra_idx].?.places_cap, bytes, @as(f64, @floatFromInt(bytes)) / (1 << 30), self.last_block_alloc_ms, new_ready },
+                );
+                return new_ready;
+            },
+            .refused => |rf| {
+                reg.recordOsRefusal();
+                std.log.warn(
+                    "qwen4[pool_block]: OS refused block={d} ({s}); refusals={d}, staying on ready_places={d}",
+                    .{ rf.extra_idx + 1, rf.err_name, reg.os_alloc_refusals, reg.ready_places },
+                );
+                return null;
+            },
+        }
+    }
+
+    /// Requests off-step creation of the next unallocated extra pool block when `pending_count > 0`
+    /// or ready free places `<= 1` (never retries per step after an OS refusal).
+    pub fn requestPoolBlockIfNeeded(
+        self: *MetalExecutor,
+        pending_count: usize,
+        wake_fn: ?*const fn (?*anyopaque) void,
+        wake_ctx: ?*anyopaque,
+    ) bool {
+        if (self.extra_blocks.len == 0) return false;
+        const reg = &(self.pool_registry orelse return false);
+        const next_ei = reg.nextBlockToAllocate(pending_count) orelse return false;
+        if (self.pool_worker == null) {
+            const spec = (self.state_spec orelse return false).toPoolPlaceSpec();
+            self.pool_worker = pool_blocks.PoolAllocWorker.start(
+                self.allocator,
+                &self.ctx,
+                spec,
+                self.memory.plan.page,
+                self.slot_states[0].planned_gpu_cores orelse 0,
+            ) catch {
+                reg.recordOsRefusal();
+                return false;
+            };
+        }
+        const w = self.pool_worker.?;
+        w.setWake(wake_fn, wake_ctx);
+        const places = reg.contract.placesInExtraBlock(next_ei);
+        return w.requestBlock(next_ei, places);
+    }
+
+    /// Synchronously materializes all planned extra pool blocks (for direct `MetalExecutor` GPU
+    /// tests that bypass `engine_entry` and `PoolAllocWorker`).
+    pub fn materializeExtraBlocksSync(self: *MetalExecutor) ExecutorError!void {
+        if (self.extra_blocks.len == 0) return;
+        const reg = &(self.pool_registry orelse return);
+        const spec = (self.state_spec orelse return error.InvalidSlot).toPoolPlaceSpec();
+        for (self.extra_blocks, 0..) |*slot_opt, ei| {
+            if (slot_opt.* != null) continue;
+            const places = reg.contract.placesInExtraBlock(@intCast(ei));
+            if (places == 0) continue;
+            var blk = try pool_blocks.PoolBlock.createAndPrefault(
+                self.allocator,
+                &self.ctx,
+                spec,
+                places,
+                self.memory.plan.page,
+                self.slot_states[0].planned_gpu_cores orelse 0,
+                null,
+            );
+            errdefer blk.deinit();
+            const bytes = blk.total_bytes;
+            self.last_block_alloc_ms = blk.alloc_ms;
+            slot_opt.* = blk;
+            _ = reg.publishReadyBlock(@intCast(ei), bytes);
+        }
+    }
+
+    pub const TrimBlocksResult = struct {
+        freed_bytes: u64 = 0,
+        ready_places: u32 = 1,
+    };
+
+    /// Frees every extra pool block (`k >= 1`) with `active_places == 0 && in_flight == 0`.
+    /// Must be called on the step thread after any in-flight GPU work completes.
+    pub fn trimEmptyExtraBlocks(self: *MetalExecutor) TrimBlocksResult {
+        self.discardPendingBatchedDecode();
+        const reg = &(self.pool_registry orelse return .{ .freed_bytes = 0, .ready_places = @intCast(self.slot_states.len) });
+        var freed_total: u64 = 0;
+        for (self.extra_blocks, 0..) |*blk_opt, ei| {
+            if (blk_opt.* == null) continue;
+            const freed = reg.trimExtraBlock(@intCast(ei));
+            if (freed > 0) {
+                blk_opt.*.?.deinit();
+                blk_opt.* = null;
+                freed_total += freed;
+            }
+        }
+        return .{ .freed_bytes = freed_total, .ready_places = reg.ready_places };
+    }
+
+    pub fn acquireReadyPlace(self: *MetalExecutor, avoid_slot: ?u32) ?u32 {
+        const reg = &(self.pool_registry orelse return null);
+        const h = reg.pickFreeReadyPlace(avoid_slot) orelse return null;
+        if (!reg.acquirePlace(h)) return null;
+        return h;
+    }
+
+    pub fn releaseReadyPlace(self: *MetalExecutor, gpu_slot: u32) void {
+        if (self.pool_registry) |*reg| reg.releasePlace(gpu_slot);
+    }
+
+    pub fn resetPoolPlace(self: *MetalExecutor, block_idx: u32, place_idx: u32, force: bool) void {
+        if (block_idx == 0) {
+            if (place_idx == 0) self.resetSlotStateImpl(0, force);
+            return;
+        }
+        const ei = block_idx - 1;
+        if (ei >= self.extra_blocks.len) return;
+        if (self.extra_blocks[ei]) |*blk| blk.resetPoolPlace(place_idx, force);
+    }
+
+    fn adjustBlocksInFlight(self: *MetalExecutor, slots: []const u32, delta: i32) void {
+        const reg = &(self.pool_registry orelse return);
+        for (slots) |s| {
+            const c = reg.coordForHandle(s) orelse continue;
+            if (c.block_idx == 0) continue;
+            const eb = &reg.extra_blocks[c.block_idx - 1];
+            if (delta > 0) eb.in_flight += 1 else eb.in_flight -|= 1;
+        }
+    }
+
     /// Transfers ownership of the single process-wide drafter (`dflash2_slots[0]`, `verify_capture`,
     /// `mtp`, `mtp_lazy`) to `new_owner` (or detaches from any non-0 slot when `null`).
     pub fn setDrafterOwner(self: *MetalExecutor, new_owner: ?u32) void {
         if (self.dflash2_slots.len > 1) return;
         if (new_owner) |o| {
-            if (o >= self.slot_states.len) return;
+            if (self.slotStateConstPtr(o) == null) return;
         }
         self.discardPendingMtpLazyAll();
         const prev_owner = self.df2_owner_slot orelse 0;
         const target = new_owner orelse 0;
         if (self.dflash2_slots.len == 1) self.dflash2_slots[0].reset();
-        if (prev_owner < self.slot_states.len) {
-            const prev_sl = &self.slot_states[prev_owner];
+        if (self.slotStatePtr(prev_owner)) |prev_sl| {
             if (prev_sl.verify_capture) |*vc| vc.clearActive();
             if (prev_sl.mtp) |*ms| ms.reset();
-            if (prev_owner != target and target < self.slot_states.len) {
-                const dst_sl = &self.slot_states[target];
-                if (dst_sl.verify_capture == null and prev_sl.verify_capture != null) {
-                    dst_sl.verify_capture = prev_sl.verify_capture;
-                    prev_sl.verify_capture = null;
-                }
-                if (dst_sl.mtp == null and prev_sl.mtp != null) {
-                    dst_sl.mtp = prev_sl.mtp;
-                    prev_sl.mtp = null;
-                }
-                if (dst_sl.mtp_lazy == null and prev_sl.mtp_lazy != null) {
-                    dst_sl.mtp_lazy = prev_sl.mtp_lazy;
-                    prev_sl.mtp_lazy = null;
+            if (prev_owner != target) {
+                if (self.slotStatePtr(target)) |dst_sl| {
+                    if (dst_sl.verify_capture == null and prev_sl.verify_capture != null) {
+                        dst_sl.verify_capture = prev_sl.verify_capture;
+                        prev_sl.verify_capture = null;
+                    }
+                    if (dst_sl.mtp == null and prev_sl.mtp != null) {
+                        dst_sl.mtp = prev_sl.mtp;
+                        prev_sl.mtp = null;
+                    }
+                    if (dst_sl.mtp_lazy == null and prev_sl.mtp_lazy != null) {
+                        dst_sl.mtp_lazy = prev_sl.mtp_lazy;
+                        prev_sl.mtp_lazy = null;
+                    }
                 }
             }
         }
@@ -4045,7 +4313,7 @@ pub const MetalExecutor = struct {
     /// also after an error.
     pub fn planTurn(self: *MetalExecutor, slot: u32, at: u32, prompt_len: u32, handle: u64) ExecutorError!void {
         self.turn_plan = null;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (self.slotStateConstPtr(slot) == null) return error.InvalidSlot;
         if (self.turn == null) {
             const spec = self.state_spec orelse return error.InvalidSlot;
             self.turn = try TurnStateArena.init(self.allocator, &self.ctx, spec, self.memory.bytes(.kept_turn), null);
@@ -4064,7 +4332,7 @@ pub const MetalExecutor = struct {
     /// A caller that cuts the prompt into other steps than planned can get no copy.
     fn openTurnTap(self: *MetalExecutor, slot: u32, rows: usize) ?u32 {
         const plan = self.turn_plan orelse return null;
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return null;
         if (plan.slot != slot or plan.at < sl.kv_pos or plan.at - sl.kv_pos >= rows) return null;
         const row = plan.at - sl.kv_pos;
         const turn = &self.turn.?.state;
@@ -4163,11 +4431,11 @@ pub const MetalExecutor = struct {
     /// Puts `slot` back to the copy `handle`. Returns the number of tokens before it. After an error
     /// the slot must be reset.
     pub fn restoreTurn(self: *MetalExecutor, slot: u32, handle: u64) ExecutorError!u32 {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
         const turn = if (self.turn) |*t| t else return error.InvalidSlot;
         if (handle == 0 or turn.state.handle != handle) return error.InvalidSlot;
-        try turn.state.restore(&self.slot_states[slot], self.dflash2Slot(slot));
+        try turn.state.restore(sl, self.dflash2Slot(slot));
         return turn.state.kv_pos;
     }
 
@@ -4192,6 +4460,11 @@ pub const MetalExecutor = struct {
     }
 
     pub fn deinit(self: *MetalExecutor) void {
+        if (self.pool_worker) |w| {
+            w.stopAndDestroy();
+            self.pool_worker = null;
+        }
+        self.discardPendingBatchedDecode();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
         self.discardPendingChunkPlePrefetch();
@@ -4226,11 +4499,19 @@ pub const MetalExecutor = struct {
             }
         }
         self.scratch_arena.deinit();
-        for (&self.extra_state_arenas) |*ea_opt| {
-            if (ea_opt.*) |*ea| {
-                ea.deinit();
-                ea_opt.* = null;
+        for (self.extra_blocks) |*blk_opt| {
+            if (blk_opt.*) |*blk| {
+                blk.deinit();
+                blk_opt.* = null;
             }
+        }
+        if (self.extra_blocks.len > 0) {
+            self.allocator.free(self.extra_blocks);
+            self.extra_blocks = &.{};
+        }
+        if (self.pool_registry) |*reg| {
+            reg.deinit();
+            self.pool_registry = null;
         }
         self.state_arena.deinit();
         if (self.ple_arena) |*pa| pa.deinit();
@@ -4254,8 +4535,18 @@ pub const MetalExecutor = struct {
         if (self.pending_chunk_ple_prefetch) |pf| {
             if (pf.slot == slot) self.discardPendingChunkPlePrefetch();
         }
-        if (slot >= self.slot_states.len) return;
-        const sl = &self.slot_states[slot];
+        if (slot > 0) {
+            if (self.pool_registry) |*reg| {
+                if (reg.coordForHandle(slot)) |c| {
+                    if (c.block_idx > 0) {
+                        self.dropTurnPlan(slot);
+                        self.resetPoolPlace(c.block_idx, c.place_idx, force);
+                        return;
+                    }
+                }
+            }
+        }
+        const sl = self.slotStatePtr(slot) orelse return;
         sl.dflash2_tap_enabled = true;
         if (!force and !sl.dirty and sl.kv_pos == 0 and !sl.plain_pipe_discarded) return;
         self.dropTurnPlan(slot);
@@ -4306,16 +4597,16 @@ pub const MetalExecutor = struct {
     /// Set to `false` on non-speculative requests (`no_drafts`, `temperature > 0`, `logprobs > 0`)
     /// or leading prefill chunks completely evicted by later chunks.
     pub fn setSlotDFlash2TapEnabled(self: *MetalExecutor, slot: u32, enabled: bool) void {
-        if (slot < self.slot_states.len) {
-            self.slot_states[slot].dflash2_tap_enabled = enabled;
+        if (self.slotStatePtr(slot)) |sl| {
+            sl.dflash2_tap_enabled = enabled;
         }
     }
 
     /// Enables/disables per-slot MTP trunk observation (`encodeObserveTrunk`).
     /// Set to `false` on non-speculative requests so plain decode pays zero observe overhead.
     pub fn setSlotMtpObserveEnabled(self: *MetalExecutor, slot: u32, enabled: bool) void {
-        if (slot < self.slot_states.len) {
-            self.slot_states[slot].mtp_observe_enabled = enabled;
+        if (self.slotStatePtr(slot)) |sl| {
+            sl.mtp_observe_enabled = enabled;
         }
     }
 
@@ -4329,12 +4620,11 @@ pub const MetalExecutor = struct {
     /// - `0 < new_len < sl.kv_pos`: refused (`error.UnsupportedPartialRewind`) with zero mutation.
     /// - `new_len > sl.kv_pos`: refused (`error.InvalidRewindLength`) with zero mutation.
     pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) ExecutorError!void {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         if (new_len == 0) {
             self.resetSlotStateForce(slot);
             return;
         }
-        const sl = &self.slot_states[slot];
         self.discardPendingMtpLazyForSlot(slot);
         if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
         if (sl.plain_pipe_discarded) return error.SlotDiscardedPlainPipe;
@@ -4621,7 +4911,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
         tap_policy: DFlash2TapPolicy,
     ) ExecutorError!gpu_step.StepReceipt {
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const kv0 = sl.kv_pos;
         const do_df2_tap = (regime != .tree_verify and
             sl.dflash2_tap_enabled and
@@ -4737,34 +5027,51 @@ pub const MetalExecutor = struct {
         return rcpt;
     }
 
-    /// Executes a `B = 2..16` batched Metal decode step in ONE `StepScope`:
-    /// shared weights run once at `M = B`, while per-slot `PLE`/`GDN`/`QSA` run concurrently with
-    /// zero inter-slot barriers and arbitrary per-slot `kv_pos`. Populates `out_logits_opt` (`[B, vocab]`)
-    /// if provided, and advances all `B` slot cursors only after finite-logits verification passes.
-    pub fn runBatchedDecodeStep(
+    /// Drains any in-flight async batched decode step (mandatory before `deinit`, `trim`, or
+    /// switching back to solo/prefill work on `scratch_arena`).
+    pub fn discardPendingBatchedDecode(self: *MetalExecutor) void {
+        if (self.pending_batched) |*pb| {
+            _ = pb.step.waitSubmitted() catch {};
+            self.adjustBlocksInFlight(pb.slots[0..pb.count], -1);
+            self.pending_batched = null;
+        }
+    }
+
+    pub fn hasPendingBatchedDecode(self: *const MetalExecutor) bool {
+        return self.pending_batched != null;
+    }
+
+    fn bf16RowAllFinite(row: []const u16) bool {
+        for (row) |bits| {
+            if ((bits & 0x7F80) == 0x7F80) return false;
+        }
+        return true;
+    }
+
+    /// Submits a `B = 2..16` batched Metal decode step asynchronously (`step.commitAsync()`)
+    /// so the host can stream the previous step's tokens to the HTTP server while the GPU runs.
+    pub fn submitBatchedDecode(
         self: *MetalExecutor,
         slots: []const u32,
         tokens: []const u32,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
-        out_logits_opt: ?[]f32,
-    ) ExecutorError!gpu_step.StepReceipt {
+    ) ExecutorError!void {
+        if (self.pending_batched != null) return error.PlainPipeInFlight;
         if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
-        const vocab: usize = @intCast(self.cfg.vocab_size);
-        if (out_logits_opt) |out| {
-            if (out.len < slots.len * vocab) return error.InvalidShape;
-        }
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
 
         var slot_ptrs: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
+        var slot_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
         for (slots, 0..) |sl_idx, bi| {
-            if (sl_idx >= self.slot_states.len) return error.InvalidSlot;
+            const sl = self.slotStatePtr(sl_idx) orelse return error.InvalidSlot;
             for (slots[0..bi]) |prev| {
                 if (prev == sl_idx) return error.InvalidShape;
             }
-            slot_ptrs[bi] = &self.slot_states[sl_idx];
+            slot_ptrs[bi] = sl;
+            slot_copy[bi] = sl_idx;
         }
         const active_slots = slot_ptrs[0..slots.len];
 
@@ -4805,35 +5112,101 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         const t_before_commit_ns = gpu_step.monotonicNowNs();
-        const tm = try step.commitAndWait();
-        const t_after_commit_ns = gpu_step.monotonicNowNs();
+        try step.commitAsyncFinal();
+        self.adjustBlocksInFlight(slots, 1);
+        self.pending_batched = .{
+            .mode = .f32_host,
+            .slots = slot_copy,
+            .count = slots.len,
+            .step = step,
+            .meta = meta,
+            .t_start_ns = t_start_ns,
+            .t_before_commit_ns = t_before_commit_ns,
+            .rt0 = rt0,
+        };
+    }
 
-        // Fail-closed finite check across all B rows BEFORE mutating slot cursors.
-        for (0..slots.len) |bi| {
-            const row = sliceRowF32(dst_logits, bi, vocab) orelse return error.InvalidShape;
-            for (row) |v| {
-                if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+    /// Awaits an in-flight `.f32_host` batched decode step, checks finiteness **per request**
+    /// (healthy requests advance cursors and populate `out_logits_opt`; non-finite row(s) are
+    /// flagged `row_finite[bi] = false` without advancing cursors), and fails closed on CB error.
+    pub fn finishBatchedDecode(
+        self: *MetalExecutor,
+        telemetry: *const telemetry_mod.CallTelemetry,
+        out_logits_opt: ?[]f32,
+    ) ExecutorError!BatchedDecodeOutcome {
+        var pb = self.pending_batched orelse return error.InvalidShape;
+        if (pb.mode != .f32_host) return error.InvalidShape;
+        self.pending_batched = null;
+        defer self.adjustBlocksInFlight(pb.slots[0..pb.count], -1);
+
+        const vocab: usize = @intCast(self.cfg.vocab_size);
+        if (out_logits_opt) |out| {
+            if (out.len < pb.count * vocab) {
+                _ = pb.step.waitSubmitted() catch {};
+                return error.InvalidShape;
             }
         }
-        forward_dataflow.advanceBatchedSlotCursors(active_slots, &meta);
+        const tm = try pb.step.waitSubmitted();
+        const t_after_commit_ns = gpu_step.monotonicNowNs();
 
-        // Copy outputs to caller buffer and keep each slot's row-0 logits in sync.
-        // Copy non-zero slots before touching slot 0 (if slot 0 is at bi > 0).
+        const dst_logits = self.slot_states[0].logits_f32;
+        var out_res: BatchedDecodeOutcome = .{
+            .receipt = .{
+                .active_route = self.active_route,
+                .command_buffers = pb.step.total_cbs,
+                .host_sync_drains = 0,
+                .gpu_elapsed_ms = tm.elapsedMs(),
+                .encode_elapsed_ms = gpu_step.elapsedMs(pb.t_start_ns, pb.t_before_commit_ns),
+                .wall_elapsed_ms = gpu_step.elapsedMs(pb.t_start_ns, t_after_commit_ns),
+                .total_kernel_calls = telemetry.total(),
+                .max_inflight = pb.step.max_inflight,
+                .cap_waits = pb.step.cap_waits,
+            },
+            .count = pb.count,
+        };
+
+        for (0..pb.count) |bi| {
+            const row = sliceRowF32(dst_logits, bi, vocab) orelse {
+                out_res.row_finite[bi] = false;
+                continue;
+            };
+            var ok = true;
+            for (row) |v| {
+                if (!std.math.isFinite(v)) {
+                    ok = false;
+                    break;
+                }
+            }
+            out_res.row_finite[bi] = ok;
+        }
+
+        // Advance cursors ONLY for healthy rows; leave non-finite rows unadvanced for isolation+reset.
+        for (0..pb.count) |bi| {
+            if (!out_res.row_finite[bi]) continue;
+            if (self.slotStatePtr(pb.slots[bi])) |sl| {
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+            }
+        }
+
         if (out_logits_opt) |out| {
-            for (0..slots.len) |bi| {
+            for (0..pb.count) |bi| {
+                if (!out_res.row_finite[bi]) continue;
                 const row = sliceRowF32(dst_logits, bi, vocab).?;
                 @memcpy(out[bi * vocab .. (bi + 1) * vocab], row);
             }
         }
         var slot0_bi: ?usize = null;
-        for (slots, 0..) |sl_idx, bi| {
+        for (pb.slots[0..pb.count], 0..) |sl_idx, bi| {
+            if (!out_res.row_finite[bi]) continue;
             if (sl_idx == 0) {
                 slot0_bi = bi;
                 continue;
             }
             const src_row = sliceRowF32(dst_logits, bi, vocab).?;
-            if (sliceRowF32(self.slot_states[sl_idx].logits_f32, 0, vocab)) |dst_row| {
-                @memcpy(dst_row, src_row);
+            if (self.slotStatePtr(sl_idx)) |sl| {
+                if (sliceRowF32(sl.logits_f32, 0, vocab)) |dst_row| {
+                    @memcpy(dst_row, src_row);
+                }
             }
         }
         if (slot0_bi) |bi| {
@@ -4844,46 +5217,59 @@ pub const MetalExecutor = struct {
             }
         }
 
-        const rcpt: gpu_step.StepReceipt = .{
-            .active_route = self.active_route,
-            .command_buffers = step.total_cbs,
-            .host_sync_drains = 0,
-            .gpu_elapsed_ms = tm.elapsedMs(),
-            .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
-            .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
-            .total_kernel_calls = telemetry.total(),
-            .max_inflight = step.max_inflight,
-            .cap_waits = step.cap_waits,
-        };
-        self.last_receipt = rcpt;
-        self.logStepTiming("batch_decode", @intCast(slots.len), active_slots[0].kv_pos -| 1, true, rcpt, rt0);
-        return rcpt;
+        self.last_receipt = out_res.receipt;
+        const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
+        self.logStepTiming("batch_decode", pb.count, kv0, true, out_res.receipt, pb.rt0);
+        return out_res;
     }
 
-    /// Executes a `B = 2..16` batched Metal greedy decode step using the exact solo plain-greedy
-    /// final step (`encodeServedLmHead(.bf16_only)` + `encodeTopKFiniteBf16(k_req = 1, suppress_mask)`).
-    pub fn runBatchedDecodeGreedyStep(
+    /// Executes a `B = 2..16` batched Metal decode step synchronously (wraps `submitBatchedDecode`
+    /// + `finishBatchedDecode`; returns `error.NonFiniteLogits` if any row is non-finite).
+    pub fn runBatchedDecodeStep(
         self: *MetalExecutor,
         slots: []const u32,
         tokens: []const u32,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
-        out_tokens: []u32,
+        out_logits_opt: ?[]f32,
     ) ExecutorError!gpu_step.StepReceipt {
-        if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len or out_tokens.len < slots.len) {
-            return error.InvalidShape;
+        const vocab: usize = @intCast(self.cfg.vocab_size);
+        if (out_logits_opt) |out| {
+            if (out.len < slots.len * vocab) return error.InvalidShape;
         }
+        try self.submitBatchedDecode(slots, tokens, ple_ngram, telemetry);
+        const res = try self.finishBatchedDecode(telemetry, out_logits_opt);
+        for (0..res.count) |bi| {
+            if (!res.row_finite[bi]) return error.NonFiniteLogits;
+        }
+        return res.receipt;
+    }
+
+    /// Submits a `B = 2..16` batched Metal greedy decode step asynchronously (`step.commitAsync()`),
+    /// using the exact solo plain-greedy final step (`encodeServedLmHead(.bf16_only)` +
+    /// `encodeTopKFiniteBf16(k_req = 1, suppress_mask)`).
+    pub fn submitBatchedDecodeGreedy(
+        self: *MetalExecutor,
+        slots: []const u32,
+        tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
+        if (self.pending_batched != null) return error.PlainPipeInFlight;
+        if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
 
         var slot_ptrs: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
+        var slot_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
         for (slots, 0..) |sl_idx, bi| {
-            if (sl_idx >= self.slot_states.len) return error.InvalidSlot;
+            const sl = self.slotStatePtr(sl_idx) orelse return error.InvalidSlot;
             for (slots[0..bi]) |prev| {
                 if (prev == sl_idx) return error.InvalidShape;
             }
-            slot_ptrs[bi] = &self.slot_states[sl_idx];
+            slot_ptrs[bi] = sl;
+            slot_copy[bi] = sl_idx;
         }
         const active_slots = slot_ptrs[0..slots.len];
         const b_i32: i32 = @intCast(slots.len);
@@ -4892,8 +5278,6 @@ pub const MetalExecutor = struct {
         const rt0 = self.last_runtime_compile_count;
         try self.scratch_arena.reset();
 
-        // Stage TopK(k=1) BF16 outputs + scratch at offset 0 BEFORE `prepareBatchedDecodeStep`
-        // so NO trunk or LM-head phase ever aliases them (`encodeTopKFiniteBf16`, identical to solo plain greedy).
         const out_idx_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 1 }, .int32);
         const out_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 1 }, .float32);
         const part_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, 64 }, .float32);
@@ -4940,29 +5324,105 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         const t_before_commit_ns = gpu_step.monotonicNowNs();
-        const tm = try step.commitAndWait();
-        const t_after_commit_ns = gpu_step.monotonicNowNs();
-
-        if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
-        self.last_bf16_logits_for_test = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null;
-        const ids_s = out_idx_gpu.hostSlice(i32) orelse return error.InvalidShape;
-        try gpu_token_ids.read(ids_s[0..slots.len], self.cfg.vocab_size, out_tokens[0..slots.len]);
-        forward_dataflow.advanceBatchedSlotCursors(active_slots, &meta);
-
-        const rcpt: gpu_step.StepReceipt = .{
-            .active_route = self.active_route,
-            .command_buffers = step.total_cbs,
-            .host_sync_drains = 0,
-            .gpu_elapsed_ms = tm.elapsedMs(),
-            .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
-            .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
-            .total_kernel_calls = telemetry.total(),
-            .max_inflight = step.max_inflight,
-            .cap_waits = step.cap_waits,
+        try step.commitAsyncFinal();
+        self.adjustBlocksInFlight(slots, 1);
+        self.pending_batched = .{
+            .mode = .bf16_greedy,
+            .slots = slot_copy,
+            .count = slots.len,
+            .step = step,
+            .meta = meta,
+            .out_idx_gpu = out_idx_gpu,
+            .nonfinite_flag = nonfinite_flag,
+            .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .t_start_ns = t_start_ns,
+            .t_before_commit_ns = t_before_commit_ns,
+            .rt0 = rt0,
         };
-        self.last_receipt = rcpt;
-        self.logStepTiming("batch_greedy", @intCast(slots.len), active_slots[0].kv_pos -| 1, true, rcpt, rt0);
-        return rcpt;
+    }
+
+    /// Awaits an in-flight `.bf16_greedy` batched decode step. On healthy steps (`nonfinite_flag == 0`),
+    /// pays zero per-row scan cost; if `nonfinite_flag != 0`, isolates exact non-finite row(s) so
+    /// healthy requests commit normally while only bad row(s) fail+reset. On CB error, returns error.
+    pub fn finishBatchedDecodeGreedy(
+        self: *MetalExecutor,
+        telemetry: *const telemetry_mod.CallTelemetry,
+    ) ExecutorError!BatchedDecodeOutcome {
+        var pb = self.pending_batched orelse return error.InvalidShape;
+        if (pb.mode != .bf16_greedy) return error.InvalidShape;
+        self.pending_batched = null;
+        defer self.adjustBlocksInFlight(pb.slots[0..pb.count], -1);
+
+        const tm = try pb.step.waitSubmitted();
+        const t_after_commit_ns = gpu_step.monotonicNowNs();
+        self.last_bf16_logits_for_test = pb.logits_bf16;
+
+        var out_res: BatchedDecodeOutcome = .{
+            .receipt = .{
+                .active_route = self.active_route,
+                .command_buffers = pb.step.total_cbs,
+                .host_sync_drains = 0,
+                .gpu_elapsed_ms = tm.elapsedMs(),
+                .encode_elapsed_ms = gpu_step.elapsedMs(pb.t_start_ns, pb.t_before_commit_ns),
+                .wall_elapsed_ms = gpu_step.elapsedMs(pb.t_start_ns, t_after_commit_ns),
+                .total_kernel_calls = telemetry.total(),
+                .max_inflight = pb.step.max_inflight,
+                .cap_waits = pb.step.cap_waits,
+            },
+            .count = pb.count,
+        };
+
+        const vocab: usize = @intCast(self.cfg.vocab_size);
+        const nf_val = pb.nonfinite_flag.?.hostSlice(u32).?[0];
+        if (nf_val != 0) {
+            if (pb.logits_bf16) |lb| {
+                for (0..pb.count) |bi| {
+                    const start = bi * vocab;
+                    out_res.row_finite[bi] = if (start + vocab <= lb.len) bf16RowAllFinite(lb[start .. start + vocab]) else false;
+                }
+            } else {
+                for (0..pb.count) |bi| out_res.row_finite[bi] = false;
+            }
+        }
+
+        const ids_s = pb.out_idx_gpu.?.hostSlice(i32) orelse return error.InvalidShape;
+        for (0..pb.count) |bi| {
+            if (!out_res.row_finite[bi]) continue;
+            var one_out: [1]u32 = undefined;
+            gpu_token_ids.read(ids_s[bi .. bi + 1], self.cfg.vocab_size, &one_out) catch {
+                out_res.row_finite[bi] = false;
+                continue;
+            };
+            out_res.out_tokens[bi] = one_out[0];
+            if (self.slotStatePtr(pb.slots[bi])) |sl| {
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+            }
+        }
+
+        self.last_receipt = out_res.receipt;
+        const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
+        self.logStepTiming("batch_greedy", pb.count, kv0, true, out_res.receipt, pb.rt0);
+        return out_res;
+    }
+
+    /// Executes a `B = 2..16` batched Metal greedy decode step synchronously (wraps
+    /// `submitBatchedDecodeGreedy` + `finishBatchedDecodeGreedy`).
+    pub fn runBatchedDecodeGreedyStep(
+        self: *MetalExecutor,
+        slots: []const u32,
+        tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        out_tokens: []u32,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (out_tokens.len < slots.len) return error.InvalidShape;
+        try self.submitBatchedDecodeGreedy(slots, tokens, ple_ngram, telemetry);
+        const res = try self.finishBatchedDecodeGreedy(telemetry);
+        for (0..res.count) |bi| {
+            if (!res.row_finite[bi]) return error.NonFiniteLogits;
+            out_tokens[bi] = res.out_tokens[bi];
+        }
+        return res.receipt;
     }
 
     /// Executes a single-CommandBuffer (`cmd_bufs == 1`, `drains == 0`) real mathematical
@@ -5027,7 +5487,8 @@ pub const MetalExecutor = struct {
         if (df2_win == 0) return .{};
         if (rem_after_chunk >= df2_win) return .{ .allow_tap = false };
         const ds = self.dflash2SlotConst(slot) orelse return .{};
-        const kv0 = self.slot_states[slot].kv_pos;
+        const sl_c = self.slotStateConstPtr(slot) orelse return .{};
+        const kv0 = sl_c.kv_pos;
         const win_u: u32 = df2_win;
         const rem_u: u32 = @intCast(rem_after_chunk);
         const keep_budget: u32 = win_u -| rem_u;
@@ -5095,24 +5556,25 @@ pub const MetalExecutor = struct {
         if (regime != .prefill or lookahead == null) {
             self.discardPendingChunkPlePrefetch();
         }
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        self.discardPendingBatchedDecode();
+        const sl_ptr = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
         if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
-        if (self.slot_states[slot].plain_pipe_discarded) return error.SlotDiscardedPlainPipe;
+        if (sl_ptr.plain_pipe_discarded) return error.SlotDiscardedPlainPipe;
         if (tokens.len == 0) return error.InvalidTokenSpan;
         if (regime != .prefill and tokens.len > MAX_STEP_TOKENS) return error.BatchTooLarge;
-        if (emit_logits and regime != .prefill and tokens.len > @as(usize, @intCast(self.slot_states[slot].logits_f32.shape[0]))) {
+        if (emit_logits and regime != .prefill and tokens.len > @as(usize, @intCast(sl_ptr.logits_f32.shape[0]))) {
             return error.BatchTooLarge;
         }
-        if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
+        if (@as(u64, sl_ptr.kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
             return error.ContextOverflow;
         }
-        if (regime == .tree_verify) try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len));
-        self.slot_states[slot].dirty = true;
+        if (regime == .tree_verify) try self.checkVerifyAt(sl_ptr.kv_pos, @intCast(tokens.len));
+        sl_ptr.dirty = true;
         errdefer self.discardPendingChunkPlePrefetch();
 
         if (regime != .prefill) {
-            const kv0 = self.slot_states[slot].kv_pos;
+            const kv0 = sl_ptr.kv_pos;
             const rt0 = self.last_runtime_compile_count;
             const rcpt = try self.executeForwardAndUpdateDFlash2(
                 slot,
@@ -5138,8 +5600,8 @@ pub const MetalExecutor = struct {
 
         var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
         const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
-        if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
-            for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
+        if (ple_ngram != null and sl_ptr.ple_prev_valid) {
+            for (0..ple_ctx_len) |k| cur_prev_ctx[k] = sl_ptr.ple_prev_toks[k];
         }
 
         const prefix = tokens[0..split.prefix_len];
@@ -5148,7 +5610,7 @@ pub const MetalExecutor = struct {
         var last_rcpt: gpu_step.StepReceipt = undefined;
         var pos: usize = 0;
         while (pos < prefix.len) {
-            const end = @min(pos + route.rowsInChunk(self.slot_states[slot].kv_pos, @intCast(exec_chunk)), prefix.len);
+            const end = @min(pos + route.rowsInChunk(sl_ptr.kv_pos, @intCast(exec_chunk)), prefix.len);
             const cur_chunk = prefix[pos..end];
             const is_last_sub = (end == prefix.len);
             const chunk_emit = emit_logits and !split.tail_decode_one and is_last_sub;
@@ -5158,7 +5620,7 @@ pub const MetalExecutor = struct {
 
             var pregathered: ?forward_dataflow.PreGatheredPle = null;
             if (pos == 0 and self.pending_chunk_ple_prefetch != null) {
-                pregathered = try self.takeMatchingChunkPlePrefetch(slot, self.slot_states[slot].kv_pos, cur_chunk, cur_prev_ctx, ple_ctx_len);
+                pregathered = try self.takeMatchingChunkPlePrefetch(slot, sl_ptr.kv_pos, cur_chunk, cur_prev_ctx, ple_ctx_len);
             } else if (pending_pf) |pf| {
                 try self.ple_disk.?.waitGatherAsync();
                 pregathered = pf;
@@ -5177,7 +5639,7 @@ pub const MetalExecutor = struct {
                 self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice)
             else
                 null;
-            const kv0 = self.slot_states[slot].kv_pos;
+            const kv0 = sl_ptr.kv_pos;
             const kv_after: u32 = kv0 + @as(u32, @intCast(cur_chunk.len));
             if (next_pf) |np| {
                 const pre: forward_dataflow.PreGatheredPle = .{
@@ -5198,7 +5660,7 @@ pub const MetalExecutor = struct {
 
             const rt0 = self.last_runtime_compile_count;
             const tap_row = self.openTurnTap(slot, cur_chunk.len);
-            defer self.slot_states[slot].state_tap = null;
+            defer sl_ptr.state_tap = null;
             last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
                 slot,
                 cur_chunk,
@@ -5216,7 +5678,7 @@ pub const MetalExecutor = struct {
                 if (row > 0) {
                     var prev_toks: [8]u32 = @splat(0);
                     if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk[0..row], prev_toks[0..ple_ctx_len]);
-                    turn.setLengthsInside(&self.slot_states[slot], plan.at, @max(self.cfg.qsa.compress_ratio, 1), prev_toks, self.slot_states[slot].state_tap.?.mtp_cursor);
+                    turn.setLengthsInside(sl_ptr, plan.at, @max(self.cfg.qsa.compress_ratio, 1), prev_toks, sl_ptr.state_tap.?.mtp_cursor);
                 }
                 turn.handle = plan.handle;
             }
@@ -5239,7 +5701,7 @@ pub const MetalExecutor = struct {
                 pending_pf = null;
             }
             const tail_policy = self.deferredChunkDFlash2Policy(slot, 1, rem_after_call);
-            const kv1 = self.slot_states[slot].kv_pos;
+            const kv1 = sl_ptr.kv_pos;
             const rt1 = self.last_runtime_compile_count;
             const rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
                 slot,
@@ -5274,17 +5736,17 @@ pub const MetalExecutor = struct {
         row_sink: forward_dataflow.PromptLogitsSink,
     ) ExecutorError!gpu_step.StepReceipt {
         self.discardPendingChunkPlePrefetch();
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        self.discardPendingBatchedDecode();
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
         if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
-        if (self.slot_states[slot].plain_pipe_discarded) return error.SlotDiscardedPlainPipe;
+        if (sl.plain_pipe_discarded) return error.SlotDiscardedPlainPipe;
         if (tokens.len == 0) return error.InvalidTokenSpan;
         if (tokens.len > self.prefill_chunk) return error.BatchTooLarge;
-        if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
+        if (@as(u64, sl.kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
             return error.ContextOverflow;
         }
-        self.slot_states[slot].dirty = true;
-        const sl = &self.slot_states[slot];
+        sl.dirty = true;
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
         const rcpt = try forward_dataflow.executePrefillAllLogits(
@@ -5319,18 +5781,19 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
         self.discardPendingChunkPlePrefetch();
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        self.discardPendingBatchedDecode();
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
         if (self.pending_plain_len > 0) return error.PlainPipeInFlight;
-        if (self.slot_states[slot].plain_pipe_discarded) return error.SlotDiscardedPlainPipe;
+        if (sl.plain_pipe_discarded) return error.SlotDiscardedPlainPipe;
         if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
         if (out_vals.len < k_req or out_ids.len < k_req) return error.InvalidShape;
-        if (@as(u64, self.slot_states[slot].kv_pos) + 1 > @as(u64, self.context_window)) {
+        if (@as(u64, sl.kv_pos) + 1 > @as(u64, self.context_window)) {
             return error.ContextOverflow;
         }
-        self.slot_states[slot].dirty = true;
+        sl.dirty = true;
         const one = [_]u32{token};
-        const kv0 = self.slot_states[slot].kv_pos;
+        const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
         const rcpt = try self.executeForwardAndUpdateDFlash2WithTopK(
             slot,
@@ -5349,9 +5812,8 @@ pub const MetalExecutor = struct {
 
     /// Single-owner eligibility predicate for 1-token-ahead plain greedy decode (`qwen4#3`, R1/R3/R4/R6/R7).
     pub fn canPipelinePlainGreedy(self: *const MetalExecutor, slot: u32, host_has_model_mask: bool) bool {
-        if (slot >= self.slot_states.len) return false;
+        const sl = self.slotStateConstPtr(slot) orelse return false;
         if (self.plain_scratch_arenas[0] == null or self.plain_scratch_arenas[1] == null) return false;
-        const sl = &self.slot_states[slot];
         if (sl.plain_pipe == null or sl.plain_pipe_discarded) return false;
         if (sl.dflash2_tap_enabled or sl.dflash2_tap != null) return false;
         if (self.dflash2SlotConst(slot)) |ds| {
@@ -5394,7 +5856,8 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!PendingPlainStep {
-        const pp = &self.slot_states[slot].plain_pipe.?;
+        const sl_pp = self.slotStatePtr(slot) orelse return error.InvalidSlot;
+        const pp = &sl_pp.plain_pipe.?;
         const plain_scratch = &(self.plain_scratch_arenas[buf_idx] orelse return error.InvalidSlot);
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
@@ -5487,10 +5950,11 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         self.discardPendingChunkPlePrefetch();
+        self.discardPendingBatchedDecode();
         self.discardPendingMtpLazyAll();
         if (self.pending_plain_len != 0) return error.PlainPipeInFlight;
         if (!self.canPipelinePlainGreedy(slot, host_has_model_mask)) return error.InvalidSlot;
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const pp = &sl.plain_pipe.?;
         forward_dataflow.populatePlainPipePleParams(pp, &self.weights, self.cfg, ple_ngram);
         sl.dirty = true;
@@ -5528,7 +5992,7 @@ pub const MetalExecutor = struct {
         const prev = &self.pending_plain[0].?;
         if (prev.slot != slot) return error.InvalidSlot;
         const prev_fed = prev.fed_token orelse return error.InvalidShape;
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         if (@as(u64, sl.kv_pos) + 2 > @as(u64, self.context_window)) return error.ContextOverflow;
 
         // Predict post-step-`t` cursors on a stack-local copy via the single-owner `applyForwardStepMeta`
@@ -5590,7 +6054,7 @@ pub const MetalExecutor = struct {
             self.discardPendingPlainGreedyForSlot(slot);
             return err;
         };
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const pp = &sl.plain_pipe.?;
         if (pp.nonfinite[cur.buf_idx].hostSlice(u32).?[0] != 0) {
             self.discardPendingPlainGreedyForSlot(slot);
@@ -5657,9 +6121,9 @@ pub const MetalExecutor = struct {
                 self.pending_plain[i] = null;
             }
             self.pending_plain_len = 0;
-            if (slot < self.slot_states.len) {
-                self.slot_states[slot].plain_pipe_discarded = true;
-                self.slot_states[slot].dirty = true;
+            if (self.slotStatePtr(slot)) |sl| {
+                sl.plain_pipe_discarded = true;
+                sl.dirty = true;
             }
         }
     }
@@ -5669,9 +6133,9 @@ pub const MetalExecutor = struct {
         for (0..self.pending_plain_len) |i| {
             if (self.pending_plain[i]) |*p| {
                 _ = p.step.waitSubmitted() catch {};
-                if (p.slot < self.slot_states.len) {
-                    self.slot_states[p.slot].plain_pipe_discarded = true;
-                    self.slot_states[p.slot].dirty = true;
+                if (self.slotStatePtr(p.slot)) |sl| {
+                    sl.plain_pipe_discarded = true;
+                    sl.dirty = true;
                 }
             }
             self.pending_plain[i] = null;
@@ -5713,8 +6177,8 @@ pub const MetalExecutor = struct {
     }
 
     pub fn logitsRowPtr(self: *const MetalExecutor, slot: u32, row: usize) ?*const anyopaque {
-        if (slot >= self.slot_states.len) return null;
-        const sl = sliceRowF32(self.slot_states[slot].logits_f32, row, self.cfg.vocab_size) orelse return null;
+        const st = self.slotStateConstPtr(slot) orelse return null;
+        const sl = sliceRowF32(st.logits_f32, row, self.cfg.vocab_size) orelse return null;
         return @ptrCast(sl.ptr);
     }
 
@@ -5724,10 +6188,10 @@ pub const MetalExecutor = struct {
     /// Shared with `vtable.verifyLinearSlice` so clean `.unsupported` refusals happen BEFORE `beginStep`.
     pub fn validateVerifyLinear(self: *const MetalExecutor, slot: u32, draft_len: usize) ExecutorError!void {
         if (!self.verify_ready) return error.VerifyUnsupported;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
         if (draft_len == 0 or draft_len > spec_decode.MAX_DRAFT_TOKENS) return error.VerifyUnsupported;
-        if (self.slot_states[slot].verify_capture == null) return error.VerifyUnsupported;
-        try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len));
+        if (sl.verify_capture == null) return error.VerifyUnsupported;
+        try self.checkVerifyAt(sl.kv_pos, @intCast(1 + draft_len));
     }
 
     /// Captures no DFlash2 taps: DFlash2 drafts are checked by `verifySpeculativeTree` or inside `runGreedySpeculativeRound`.
@@ -5833,7 +6297,8 @@ pub const MetalExecutor = struct {
             }
         }
         // Only an idle slot: the timing runs before the first prefill, so no request state is touched.
-        if (slot >= self.slot_states.len or self.slot_states[slot].kv_pos != 0) return;
+        const sl0 = self.slotStateConstPtr(slot) orelse return;
+        if (sl0.kv_pos != 0) return;
         const lad = self.timeMtpRounds(slot, ple_ngram) catch |err| {
             std.debug.print("qwen4[round_ladder]: timing failed ({s}), requests run without drafts\n", .{@errorName(err)});
             return;
@@ -5976,9 +6441,8 @@ pub const MetalExecutor = struct {
         max_draft: u32,
         out_draft_tokens: []u32,
     ) ExecutorError!u32 {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
-        const sl = &self.slot_states[slot];
         if (self.weights.mtp == null) return 0;
         if (sl.mtp == null) {
             self.drafts_skipped_not_owner += 1;
@@ -6038,8 +6502,7 @@ pub const MetalExecutor = struct {
             // verify (`verifySpeculativeTree*`) so draft tokens are already on host.
             return error.VerifyUnsupported;
         }
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
         // Check per-slot drafter ownership: under shared 1x drafter (`max_concurrent > 1`),
         // non-owner slots have no drafter and return `n_draft = 0` cleanly in `runGreedySpeculativeRound`.
         const slot_has_drafter = (self.dflash2 != null and self.dflash2SlotConst(slot) != null) or
@@ -6073,7 +6536,7 @@ pub const MetalExecutor = struct {
     ) ExecutorError!GreedySpecRoundResult {
         try self.validateGreedySpeculativeRound(slot, max_draft, out_draft_tokens.len, out_verify_argmax.len);
         self.discardPendingMtpLazyForSlot(slot);
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const drafter_kind: spec_decode.DrafterKind = self.activeDrafterKind() orelse blk_dk: {
             if (self.dflash2 != null and self.dflash2Slot(slot) != null) break :blk_dk .dflash2;
             if (self.weights.mtp != null and sl.mtp != null) break :blk_dk .mtp;
@@ -6425,7 +6888,7 @@ pub const MetalExecutor = struct {
     ) ExecutorError!spec_tree.SpecTree {
         self.discardPendingMtpLazyForSlot(slot);
         try self.validateDraftSpeculativeTree(slot);
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const dw = &self.dflash2.?;
         const ds = self.dflash2Slot(slot).?;
 
@@ -6621,8 +7084,7 @@ pub const MetalExecutor = struct {
         topk_len: ?usize,
     ) ExecutorError!void {
         if (!self.verify_ready) return error.VerifyUnsupported;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
         const m_verify: u32 = tree.len;
         if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
         const shape: step_kernels.Shape = if (tree.isLinearChain()) .line else .tree;
@@ -6659,7 +7121,7 @@ pub const MetalExecutor = struct {
             if (out_verify_topk) |tk| tk.k_req else null,
             if (out_verify_topk) |tk| @min(tk.out_vals.len, tk.out_ids.len) else null,
         );
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
 
         sl.dirty = true;
         const t_start_ns = gpu_step.monotonicNowNs();
@@ -6945,8 +7407,7 @@ pub const MetalExecutor = struct {
         verified_tokens: []const u32,
         accepted_path_opt: ?[]const u32,
     ) ExecutorError!void {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
         const vc = if (sl.verify_capture) |*v| v else return error.NoActiveVerifyCapture;
         const k_commit: u32 = accepted + 1;
         if (vc.active_len == 0 or k_commit > vc.active_len or verified_tokens.len != k_commit) {
@@ -7127,8 +7588,8 @@ pub const MetalExecutor = struct {
         if (eos_len > 64) return false;
         const dw = if (self.dflash2) |*d| d else return false;
         if (dw.config.num_target_layers == 0 or dw.config.sliding_window < tree.len) return false;
-        if (slot >= self.slot_states.len or self.dflash2SlotConst(slot) == null) return false;
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStateConstPtr(slot) orelse return false;
+        if (self.dflash2SlotConst(slot) == null) return false;
         if (sl.plain_pipe_discarded or !sl.dflash2_tap_enabled) return false;
         if (sl.gdn_states_alt == null or sl.gdn_conv_states_alt == null) return false;
         if (sl.activePleConvState() != null and !sl.ple_conv_valid) return false;
@@ -7191,7 +7652,7 @@ pub const MetalExecutor = struct {
             try self.flushPendingDFlash2AppendSync(slot);
         }
 
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const vc = &sl.verify_capture.?;
         const dw = &self.dflash2.?;
         const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
@@ -7811,7 +8272,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
         try self.validateDraftSpeculativeTree(slot);
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const vc = if (sl.verify_capture) |*v| v else return error.NoActiveVerifyCapture;
         if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
 
@@ -7926,7 +8387,7 @@ pub const MetalExecutor = struct {
         if (self.cfg.has_ple and self.weights.ple_table == null and self.ple_disk != null) {
             return error.VerifyUnsupported;
         }
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
         if (sl.mtp == null or self.weights.mtp == null) return;
         const vc = &sl.verify_capture.?;
         if (!vc.has_verify_h_stream) return;
@@ -8188,7 +8649,7 @@ pub const MetalExecutor = struct {
             self.discardPendingMtpLazyAll();
             return null;
         }
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         if (sl.mtp == null or sl.mtp_lazy == null or self.mtp_draft_arenas[0] == null or self.mtp_draft_arenas[1] == null) {
             self.discardPendingMtpLazyAll();
             return null;
@@ -8702,7 +9163,7 @@ pub const MetalExecutor = struct {
             }
         }
 
-        const sl = &self.slot_states[sub.slot];
+        const sl = self.slotStatePtr(sub.slot) orelse return error.InvalidSlot;
         const vc = &sl.verify_capture.?;
         const lazy_bufs = &sl.mtp_lazy.?;
         const src_bank = &lazy_bufs.banks[sub.src_bank_idx];
@@ -8986,7 +9447,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!FusedCommitResult {
         self.discardPendingMtpLazyForSlot(slot);
-        const sl = &self.slot_states[slot];
+        const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const vc = &sl.verify_capture.?;
         const k_commit: u32 = accepted + 1;
         const base_pos: u32 = vc.active_kv_pos;

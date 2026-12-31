@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const quickbatch = @import("quickbatch");
 const ple_storage = @import("shared/ple_storage.zig");
 const step_kernels = @import("shared/step_kernels.zig");
 pub const options_schema = @import("quickengine_abi").options_schema;
@@ -200,8 +201,8 @@ pub const ActiveRoute = enum {
     /// Single owner of per-route serving settings (concurrency ceiling, KV format, GDN state dtype).
     pub fn settings(self: ActiveRoute) RouteSettings {
         return switch (self) {
-            .hint8 => .{ .max_concurrent = step_kernels.MAX_BATCH_SLOTS, .kv_cache = .bf16, .gdn_state_f32 = false },
-            .oq4e => .{ .max_concurrent = step_kernels.MAX_BATCH_SLOTS, .kv_cache = .bf16, .gdn_state_f32 = true },
+            .hint8 => .{ .max_concurrent = quickbatch.MAX_BATCH_SIZE, .kv_cache = .bf16, .gdn_state_f32 = false },
+            .oq4e => .{ .max_concurrent = quickbatch.MAX_BATCH_SIZE, .kv_cache = .bf16, .gdn_state_f32 = true },
             .rdna_gguf => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
         };
     }
@@ -821,10 +822,10 @@ test "route: resolveRoute enforces auto selection, backend matrix, per-route set
     }
 
     // Per-route settings owned by ActiveRoute.
-    try testing.expectEqual(step_kernels.MAX_BATCH_SLOTS, ActiveRoute.hint8.maxConcurrent());
+    try testing.expectEqual(quickbatch.MAX_BATCH_SIZE, ActiveRoute.hint8.maxConcurrent());
     try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.hint8.settings().kv_cache);
     try testing.expect(!ActiveRoute.hint8.settings().gdn_state_f32);
-    try testing.expectEqual(step_kernels.MAX_BATCH_SLOTS, ActiveRoute.oq4e.maxConcurrent());
+    try testing.expectEqual(quickbatch.MAX_BATCH_SIZE, ActiveRoute.oq4e.maxConcurrent());
     try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.oq4e.settings().kv_cache);
     try testing.expect(ActiveRoute.oq4e.settings().gdn_state_f32);
     try testing.expectEqual(@as(u32, 1), ActiveRoute.rdna_gguf.maxConcurrent());
