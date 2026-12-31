@@ -776,7 +776,7 @@ pub const Qwen4EngineRuntime = struct {
         unfiltered: struct {
             logits: []const f32,
             max_v: f32,
-            inv_t: f32,
+            temp: f64,
             total_w: f64,
             best_i: u32,
             masks: suppress.SuppressMaskPair = .{},
@@ -797,7 +797,7 @@ pub const Qwen4EngineRuntime = struct {
                     if (uf.masks.isSuppressed(tok)) return 0.0;
                     const v = uf.logits[tok];
                     if (std.math.isNan(v) or !std.math.isFinite(v)) return 0.0;
-                    const scaled = @as(f64, (v - uf.max_v) * uf.inv_t);
+                    const scaled = (@as(f64, v) - @as(f64, uf.max_v)) / uf.temp;
                     if (scaled <= -80.0) return 0.0;
                     return @exp(scaled) / uf.total_w;
                 },
@@ -839,7 +839,7 @@ pub const Qwen4EngineRuntime = struct {
                         if (uf.masks.isSuppressed(ti)) continue;
                         if (sliceContainsU32(rejected, ti)) continue;
                         if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-                        const scaled = @as(f64, (v - uf.max_v) * uf.inv_t);
+                        const scaled = (@as(f64, v) - @as(f64, uf.max_v)) / uf.temp;
                         if (scaled > -80.0) {
                             last_valid = ti;
                             acc += @exp(scaled);
@@ -895,7 +895,7 @@ pub const Qwen4EngineRuntime = struct {
             return .{ .greedy = best_i };
         }
 
-        const inv_t: f32 = 1.0 / sampling.temperature;
+        const temp: f64 = @as(f64, sampling.temperature);
         const has_top_k = sampling.top_k > 0 and sampling.top_k < n;
         const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
         const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
@@ -906,14 +906,14 @@ pub const Qwen4EngineRuntime = struct {
             for (raw_logits, 0..) |v, i| {
                 if (masks.isSuppressed(@intCast(i))) continue;
                 if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-                const scaled = @as(f64, (v - max_v) * inv_t);
+                const scaled = (@as(f64, v) - @as(f64, max_v)) / temp;
                 if (scaled > -80.0) sum += @exp(scaled);
             }
             if (sum <= 0.0) return .{ .greedy = best_i };
             return .{ .unfiltered = .{
                 .logits = raw_logits,
                 .max_v = max_v,
-                .inv_t = inv_t,
+                .temp = temp,
                 .total_w = sum,
                 .best_i = best_i,
                 .masks = masks,
@@ -922,14 +922,17 @@ pub const Qwen4EngineRuntime = struct {
 
         // Filtered sampling (`top_k`, then `top_p`, then `min_p` via `quickengine.sampler.keepCount`)
         // reusing `scratch.cands` and `scratch.weights` (zero per-token heap allocation after warmup).
-        // When both `top_k` and `top_p` are active, collect all candidates down to `-40.0` so the
-        // `top_k` slice holds the full weight denominator for `top_p` before `min_p` trims it.
-        // Otherwise, tokens strictly below `@log(min_p) - 1e-9` can be omitted from `cands` while
-        // still counting toward `full_total_w` for `top_p`.
+        // Mirrors `quickengine/src/sampler.zig:buildDistribution`:
+        // - `tail_cut` skips underflowed tails `< -80.0` only when `!has_top_k`.
+        // - When both `top_k` and `top_p` are active, nothing above `tail_cut` is dropped before
+        //   top-K selection so `top_p` sees the full top-K weight denominator.
+        // - Otherwise, tokens strictly below `@log(min_p) - 1e-9` can be omitted from `cands` while
+        //   still counting toward `full_total_w` for `top_p`.
+        const tail_cut: f64 = if (has_top_k) -std.math.inf(f64) else -80.0;
         const collect_cut: f64 = if (has_min_p and !(has_top_k and has_top_p))
-            @max(-40.0, @log(@as(f64, sampling.min_p)) - 1e-9)
+            @max(tail_cut, @log(@as(f64, sampling.min_p)) - 1e-9)
         else
-            -40.0;
+            tail_cut;
         const fast_cut: f64 = @max(collect_cut, -10.0);
 
         scratch.cands.clearRetainingCapacity();
@@ -941,9 +944,9 @@ pub const Qwen4EngineRuntime = struct {
             const ti: u32 = @intCast(i);
             if (masks.isSuppressed(ti)) continue;
             if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            const scaled = @as(f64, (v - max_v) * inv_t);
+            const scaled = (@as(f64, v) - @as(f64, max_v)) / temp;
             const is_best = ti == best_i;
-            if (scaled < -40.0 and !is_best) continue;
+            if (scaled < tail_cut and !is_best) continue;
             const w = @exp(scaled);
             full_total_w += w;
             if (scaled >= fast_cut or is_best) {
@@ -967,7 +970,7 @@ pub const Qwen4EngineRuntime = struct {
                 const ti: u32 = @intCast(i);
                 if (masks.isSuppressed(ti)) continue;
                 if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-                const scaled = @as(f64, (v - max_v) * inv_t);
+                const scaled = (@as(f64, v) - @as(f64, max_v)) / temp;
                 const is_best = ti == best_i;
                 if (scaled < collect_cut and !is_best) continue;
                 scratch.cands.appendAssumeCapacity(.{
@@ -1093,7 +1096,7 @@ pub const Qwen4EngineRuntime = struct {
             return .{ .greedy = best_i };
         }
 
-        const inv_t: f32 = 1.0 / sampling.temperature;
+        const temp: f64 = @as(f64, sampling.temperature);
         const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
         const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
 
@@ -1105,9 +1108,7 @@ pub const Qwen4EngineRuntime = struct {
             if (masks.isSuppressed(tok)) continue;
             const v = vals[idx];
             if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            const scaled = @as(f64, (v - max_v) * inv_t);
-            const is_best = (tok == best_i);
-            if (scaled < -40.0 and !is_best) continue;
+            const scaled = (@as(f64, v) - @as(f64, max_v)) / temp;
             scratch.cands.append(allocator, .{
                 .tok = tok,
                 .logit = v,
@@ -3937,12 +3938,13 @@ test "engine_entry: sampleNextToken enforces top_k, min_p, top_p, and NaN safety
                 max_v = v;
                 best_i = @intCast(i);
             };
-            const inv_t = 1.0 / s.temperature;
+            const temp = @as(f64, s.temperature);
+            const tail_cut: f64 = if (s.top_k > 0 and s.top_k < raw.len) -std.math.inf(f64) else -80.0;
             var cs: std.ArrayList(Qwen4EngineRuntime.SamplerCand) = .empty;
             defer cs.deinit(alloc);
             for (raw, 0..) |v, i| {
-                const sc = @as(f64, (v - max_v) * inv_t);
-                if (sc < -40.0 and @as(u32, @intCast(i)) != best_i) continue;
+                const sc = (@as(f64, v) - @as(f64, max_v)) / temp;
+                if (sc < tail_cut and @as(u32, @intCast(i)) != best_i) continue;
                 try cs.append(alloc, .{ .tok = @intCast(i), .logit = v, .weight = @exp(sc) });
             }
             std.mem.sort(Qwen4EngineRuntime.SamplerCand, cs.items, {}, Qwen4EngineRuntime.candBetter);
@@ -4121,6 +4123,220 @@ test "engine_entry (quicksilver#2237): top_p counts tokens that min_p drops, pla
         } else {
             try testing.expectEqual(@as(usize, 0), accepted_full);
             try testing.expectEqual(@as(usize, 0), accepted_topk);
+        }
+    }
+}
+
+test "engine_entry (quicksilver#2237): full-vocab and GPU Top-K filters match quickengine sampler across randomized + border grid" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var q4_scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer q4_scratch.deinit(alloc);
+    var topk_scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer topk_scratch.deinit(alloc);
+    var qe_scratch: qe_abi.sampler.SamplerScratch = .{};
+    defer qe_scratch.deinit(alloc);
+
+    const N = 96;
+    const Fixture = struct {
+        name: []const u8,
+        logits: [N]f32,
+    };
+
+    var fixtures: [6]Fixture = undefined;
+
+    // 1. Randomized peaked + heavy sub-fast-cut tail (<-10, <-20, <-50).
+    {
+        var prng = std.Random.DefaultPrng.init(0x2237_a001);
+        fixtures[0].name = "rand_peaked_heavy_tail";
+        for (&fixtures[0].logits, 0..) |*v, i| {
+            v.* = if (i < 6)
+                8.0 + prng.random().float(f32) * 3.0
+            else if (i < 24)
+                -2.0 + prng.random().float(f32) * 6.0
+            else if (i < 64)
+                -10.5 - prng.random().float(f32) * 8.0
+            else
+                -25.0 - prng.random().float(f32) * 45.0;
+        }
+    }
+
+    // 2. Randomized spread distribution.
+    {
+        var prng = std.Random.DefaultPrng.init(0x2237_a002);
+        fixtures[1].name = "rand_spread";
+        for (&fixtures[1].logits) |*v| {
+            v.* = -3.0 + prng.random().float(f32) * 6.0;
+        }
+    }
+
+    // 3. Exact ties across top_k, top_p, and min_p borders + tail below cut.
+    {
+        fixtures[2].name = "ties_and_tail";
+        for (&fixtures[2].logits, 0..) |*v, i| {
+            v.* = if (i < 3)
+                5.0
+            else if (i < 8)
+                5.0 + @log(@as(f32, 0.2))
+            else if (i < 16)
+                5.0 + @log(@as(f32, 0.05))
+            else if (i < 48)
+                -6.0
+            else
+                -60.0;
+        }
+    }
+
+    // 4. Cumulative sum right at top_p = 0.5 and 0.82, plus tail below collect_cut.
+    {
+        fixtures[3].name = "exact_top_p_borders";
+        // Top 4 weights sum to 2.0 (probs 0.5, 0.3, 0.15, 0.05) -> cum(1)=0.5, cum(2)=0.8, cum(3)=0.95;
+        // remaining 92 tokens sit deep in the tail below -10 and -40.
+        fixtures[3].logits[0] = @log(@as(f32, 0.5));
+        fixtures[3].logits[1] = @log(@as(f32, 0.3));
+        fixtures[3].logits[2] = @log(@as(f32, 0.15));
+        fixtures[3].logits[3] = @log(@as(f32, 0.05));
+        for (4..N) |i| {
+            fixtures[3].logits[i] = if (i < 40) -11.5 else -50.0;
+        }
+    }
+
+    // 5. Weights right at min_p = 0.2 and 0.05 (exact and +/- 1 ULP neighbors) + tail below -10.
+    {
+        fixtures[4].name = "exact_min_p_borders";
+        const l02: f32 = @log(@as(f32, 0.2));
+        const l005: f32 = @log(@as(f32, 0.05));
+        fixtures[4].logits[0] = 0.0;
+        fixtures[4].logits[1] = std.math.nextAfter(f32, l02, std.math.inf(f32));
+        fixtures[4].logits[2] = l02;
+        fixtures[4].logits[3] = std.math.nextAfter(f32, l02, -std.math.inf(f32));
+        fixtures[4].logits[4] = std.math.nextAfter(f32, l005, std.math.inf(f32));
+        fixtures[4].logits[5] = l005;
+        fixtures[4].logits[6] = std.math.nextAfter(f32, l005, -std.math.inf(f32));
+        for (7..N) |i| {
+            fixtures[4].logits[i] = -10.01 - @as(f32, @floatFromInt(i - 7)) * 0.5;
+        }
+    }
+
+    // 6. Mass right around the fast_cut (-10.0) early-exit boundary (forces fast_tier fallback vs hit).
+    {
+        fixtures[5].name = "fast_cut_tail_mass";
+        fixtures[5].logits[0] = 0.0;
+        fixtures[5].logits[1] = -9.99;
+        for (2..N) |i| {
+            fixtures[5].logits[i] = -10.01;
+        }
+    }
+
+    const top_ks = [_]u32{ 0, 1, 4, 64 };
+    const top_ps = [_]f32{ 1.0, 0.82, 0.5 };
+    const min_ps = [_]f32{ 0.0, 0.05, 0.2 };
+    const temps = [_]f32{ 1.0, 0.7 };
+
+    for (fixtures) |fx| {
+        // Pre-sort all N tokens descending with lowest-ID tie break (identical to GPU Top-K output).
+        var sorted_all: [N]Qwen4EngineRuntime.SamplerCand = undefined;
+        for (fx.logits, 0..) |v, i| {
+            sorted_all[i] = .{ .tok = @intCast(i), .logit = v, .weight = 0.0 };
+        }
+        std.mem.sort(Qwen4EngineRuntime.SamplerCand, &sorted_all, {}, Qwen4EngineRuntime.candBetter);
+        var topk_vals: [N]f32 = undefined;
+        var topk_ids: [N]i32 = undefined;
+        for (sorted_all, 0..) |c, i| {
+            topk_vals[i] = c.logit;
+            topk_ids[i] = @intCast(c.tok);
+        }
+
+        for (temps) |temp| {
+            for (top_ks) |tk| {
+                for (top_ps) |tp| {
+                    for (min_ps) |mp| {
+                        const cfg: Sampling = .{
+                            .temperature = temp,
+                            .top_k = tk,
+                            .top_p = tp,
+                            .min_p = mp,
+                        };
+                        errdefer std.debug.print(
+                            "mismatch fixture={s} T={d} top_k={d} top_p={d} min_p={d}\n",
+                            .{ fx.name, temp, tk, tp, mp },
+                        );
+
+                        const q4_full = Qwen4EngineRuntime.buildFilteredRowDist(alloc, &q4_scratch, &fx.logits, cfg);
+
+                        // Unfiltered cell (top_k=0, top_p=1.0, min_p=0.0): compare against exact f64 softmax.
+                        if (tk == 0 and tp >= 1.0 and mp <= 0.0) {
+                            try testing.expect(q4_full == .unfiltered);
+                            const max_v = sorted_all[0].logit;
+                            var sum: f64 = 0.0;
+                            for (fx.logits) |v| {
+                                const sd = (@as(f64, v) - @as(f64, max_v)) / @as(f64, temp);
+                                if (sd > -80.0) sum += @exp(sd);
+                            }
+                            for (fx.logits, 0..) |v, i| {
+                                const sd = (@as(f64, v) - @as(f64, max_v)) / @as(f64, temp);
+                                const want_p = if (sd > -80.0) @exp(sd) / sum else 0.0;
+                                try testing.expectApproxEqAbs(want_p, q4_full.probOf(@intCast(i)), 1e-12);
+                            }
+                            continue;
+                        }
+
+                        // All filtered cells: invoke quickengine's own sampler to populate qe_scratch.
+                        var qe_rng = qe_abi.sampler.Philox4x32.init(0x2237);
+                        _ = try qe_abi.sampler.sample(alloc, &fx.logits, cfg, &qe_rng, &qe_scratch);
+                        const qe_cands = qe_scratch.candidates.items;
+                        const qe_probs = qe_scratch.probs.items;
+                        try testing.expectEqual(qe_cands.len, qe_probs.len);
+                        try testing.expect(qe_cands.len >= 1);
+
+                        // Verify full-vocab path matches quickengine's kept set & probabilities.
+                        switch (q4_full) {
+                            .greedy => |best| {
+                                try testing.expectEqual(@as(usize, 1), qe_cands.len);
+                                try testing.expectEqual(qe_cands[0].token, best);
+                                try testing.expectApproxEqAbs(@as(f64, 1.0), qe_probs[0], 1e-12);
+                            },
+                            .sparse => |sp| {
+                                try testing.expectEqual(qe_cands.len, sp.items.len);
+                                for (qe_cands, qe_probs, sp.items) |qc, qp, sc| {
+                                    try testing.expectEqual(qc.token, sc.tok);
+                                    try testing.expectApproxEqAbs(qp, sc.weight / sp.total_w, 1e-12);
+                                }
+                            },
+                            .unfiltered => return error.TestUnexpectedResult,
+                        }
+
+                        // Verify GPU Top-K path matches quickengine AND full-vocab for every top_k > 0.
+                        if (tk > 0) {
+                            const k_slice: usize = @intCast(tk);
+                            const q4_topk = Qwen4EngineRuntime.buildFilteredRowDistFromTopK(
+                                alloc,
+                                &topk_scratch,
+                                topk_vals[0..k_slice],
+                                topk_ids[0..k_slice],
+                                cfg,
+                            );
+                            switch (q4_topk) {
+                                .greedy => |best| {
+                                    try testing.expectEqual(@as(usize, 1), qe_cands.len);
+                                    try testing.expectEqual(qe_cands[0].token, best);
+                                },
+                                .sparse => |sp| {
+                                    try testing.expectEqual(qe_cands.len, sp.items.len);
+                                    for (qe_cands, qe_probs, sp.items) |qc, qp, sc| {
+                                        try testing.expectEqual(qc.token, sc.tok);
+                                        try testing.expectApproxEqAbs(qp, sc.weight / sp.total_w, 1e-12);
+                                    }
+                                },
+                                .unfiltered => return error.TestUnexpectedResult,
+                            }
+                            for (0..N) |tok| {
+                                try testing.expectApproxEqAbs(q4_full.probOf(@intCast(tok)), q4_topk.probOf(@intCast(tok)), 1e-15);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
