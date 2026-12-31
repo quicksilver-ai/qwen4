@@ -977,7 +977,7 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         cond: std.Io.Condition = .init,
         done: bool = false,
         reason: entry.Reason = .failed,
-        toks: [64]u32 = @splat(0),
+        toks: [128]u32 = @splat(0),
         len: usize = 0,
         cancel_after: ?usize = null,
 
@@ -1095,10 +1095,11 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         }
         const ct_before = entry.concurrencyTelemetryForTest(eh);
         var eq: [4]Collector = .{ .{}, .{}, .{}, .{} };
+        const EQ_GEN: u32 = 100;
         for (0..4) |idx| {
             const sv = eng.submit.?(eh, @intCast(15 + idx), &.{
                 .prompt = Span.of(&eq_prompts[idx]),
-                .max_tokens = 24,
+                .max_tokens = EQ_GEN,
                 .no_drafts = true,
                 .cache = .{ .keep = false, .cold = true },
                 .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
@@ -1108,7 +1109,7 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         for (0..4) |idx| {
             eq[idx].waitDone(io);
             try std.testing.expectEqual(entry.Reason.length, eq[idx].reason);
-            try std.testing.expectEqual(@as(usize, 24), eq[idx].len);
+            try std.testing.expectEqual(@as(usize, EQ_GEN), eq[idx].len);
         }
         const ct_after = entry.concurrencyTelemetryForTest(eh);
         var tot_steps: u64 = 0;
