@@ -1438,6 +1438,11 @@ pub const DFlash2HostStage = struct {
 ///
 /// Caller MUST stage `host_pos_arr[0..2] = { first_pos + drop_in, keep_in }` BEFORE opening `enc`,
 /// and call `slot.commitAppendPlan(plan)` only after the enclosing CommandBuffer succeeds.
+///
+/// **Barrier contract:** Whenever `plan.first_len + plan.wrap_len > 0`, `encodeAppendContext`
+/// ends with `enc.memoryBarrierBuffers()` (in both parallel and serial branches), so callers
+/// that immediately chain `encodeDraftSelector*` on the same encoder do not need a duplicate
+/// barrier. When `plan.first_len + plan.wrap_len == 0`, no dispatches or barriers are emitted.
 pub fn encodeAppendContext(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -2107,6 +2112,19 @@ pub fn encodeDraftSelectorHead(
     );
 }
 
+/// Optional barrier-free overlap callbacks invoked across the 3 selector-head waves
+/// (Pass-1 Q2 LM-head, Pass-2 7-TG rerank, and `edges_probs`) so independent commit work
+/// (`10x QSA pool+tail`, `30x GDN replay`) runs concurrently without stalling `DFlash2` start.
+pub const SelectorOverlapHooks = struct {
+    ctx: ?*anyopaque = null,
+    /// Runs after `quant_hint8_rot_f16` barrier, BEFORE `q2_g64_nax_smallm_lse1` (zero barrier).
+    during_pass1: ?*const fn (ctx: *anyopaque, enc: *qs.Encoder) forward_dataflow.DataflowError!void = null,
+    /// Runs concurrently with `q2_top32_rerank_blk_lse` + `argmax_finite_f32_stage1` (zero barrier).
+    during_pass2: ?*const fn (ctx: *anyopaque, enc: *qs.Encoder) forward_dataflow.DataflowError!void = null,
+    /// Runs concurrently with `edges_probs` (zero barrier).
+    during_edges: ?*const fn (ctx: *anyopaque, enc: *qs.Encoder) forward_dataflow.DataflowError!void = null,
+};
+
 pub fn encodeDraftSelectorHeadWithConfig(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -2122,6 +2140,42 @@ pub fn encodeDraftSelectorHeadWithConfig(
     out_probs_f32: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
     selector_cfg: SelectorConfig,
+) DFlash2Error!void {
+    return encodeDraftSelectorHeadWithOverlap(
+        dev,
+        pcache,
+        enc,
+        sc,
+        weights,
+        w,
+        trunk_cfg,
+        draft_ids_gpu,
+        h_draft,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        selector_cfg,
+        .{},
+    );
+}
+
+pub fn encodeDraftSelectorHeadWithOverlap(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    draft_ids_gpu: qs.Tensor,
+    h_draft: qs.Tensor,
+    q_len: u32,
+    out_cands_i32: qs.Tensor,
+    out_probs_f32: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
+    hooks: SelectorOverlapHooks,
 ) DFlash2Error!void {
     const sel = w.selector orelse return error.UnsupportedDFlash2Geometry;
     if ((weights.lm_head != .hint8 and weights.lm_head != .hint_v2) or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
@@ -2146,13 +2200,48 @@ pub fn encodeDraftSelectorHeadWithConfig(
     const anchor_1d = try viewAs(draft_ids_gpu, &.{1}, .int32);
     const probs_1d = try viewAs(out_probs_f32, &.{rkk_i32}, .float32);
 
-    // Concurrent wave: both `hidden_projection` and 248K Q2-G64 Top-K LM-Head read `h_draft`
-    // read-only with non-overlapping outputs; no barrier between them lets Metal 4.0 overlap
-    // `hidden_projection` behind the LM-Head!
-    var hp_cache: linear_dispatch.ActCache = .{};
-    try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, sel.hidden_projection, hp, &hp_cache, s.hp_lin);
+    // Real RadixArk DFlash2 checkpoints keep `hidden_projection` in BF16 (1 barrier-free launch,
+    // `s.hp_lin.affine_splitk_scratch == null`). Deferring it into `before_pass1` (AFTER
+    // `quant_hint8_rot_f16`'s barrier, BEFORE `q2_g64_nax_smallm_lse1`) lets `hidden_projection`
+    // truly overlap the ~210 us Q2 LM-head instead of blocking `BAR D_H1`.
+    const hp_is_single_launch = sel.hidden_projection == .bf16 and s.hp_lin.affine_splitk_scratch == null;
+    if (!hp_is_single_launch) {
+        var hp_cache: linear_dispatch.ActCache = .{};
+        try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, sel.hidden_projection, hp, &hp_cache, s.hp_lin);
+    }
 
-    try forward_dataflow.encodeQ2LmHeadTopK(
+    const Pass1Ctx = struct {
+        dev: qs.Device,
+        pcache: fc_dispatch.FcCache,
+        h_draft: qs.Tensor,
+        hp_weight: model_weights.LinearTensor,
+        hp_out: qs.Tensor,
+        hp_lin: linear_dispatch.LinearScratch,
+        run_hp: bool,
+        hooks: SelectorOverlapHooks,
+
+        fn onBeforePass1(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            if (self.hooks.during_pass1) |f| try f(self.hooks.ctx.?, e);
+            if (self.run_hp) {
+                var hp_cache: linear_dispatch.ActCache = .{};
+                try linear_dispatch.encodeLinear(self.dev, self.pcache, e, self.h_draft, self.hp_weight, self.hp_out, &hp_cache, self.hp_lin);
+            }
+        }
+    };
+    var p1_ctx: Pass1Ctx = .{
+        .dev = dev,
+        .pcache = pcache,
+        .h_draft = h_draft,
+        .hp_weight = sel.hidden_projection,
+        .hp_out = hp,
+        .hp_lin = s.hp_lin,
+        .run_hp = hp_is_single_launch,
+        .hooks = hooks,
+    };
+    const need_p1_hook = hp_is_single_launch or hooks.during_pass1 != null;
+
+    try forward_dataflow.encodeQ2LmHeadTopKWithOverlap(
         dev,
         pcache,
         enc,
@@ -2164,6 +2253,16 @@ pub fn encodeDraftSelectorHeadWithConfig(
         unary_2d,
         nonfinite_flag,
         s.q2,
+        .{
+            .ctx = @ptrCast(&p1_ctx),
+            .before_pass1 = if (need_p1_hook) Pass1Ctx.onBeforePass1 else null,
+            .during_pass2 = if (hooks.during_pass2 != null) struct {
+                fn call(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+                    const self: *Pass1Ctx = @ptrCast(@alignCast(raw_ctx));
+                    try self.hooks.during_pass2.?(self.hooks.ctx.?, e);
+                }
+            }.call else null,
+        },
     );
     enc.memoryBarrierBuffers();
 
@@ -2185,6 +2284,7 @@ pub fn encodeDraftSelectorHeadWithConfig(
         anchor_1d,
         probs_1d,
     );
+    if (hooks.during_edges) |f| try f(hooks.ctx.?, enc);
 }
 
 pub fn encodeDraftSelector(
@@ -2245,6 +2345,48 @@ pub fn encodeDraftSelectorWithConfig(
     nonfinite_flag: ?qs.Tensor,
     selector_cfg: SelectorConfig,
 ) DFlash2Error!void {
+    return encodeDraftSelectorWithOverlap(
+        dev,
+        pcache,
+        enc,
+        sc,
+        host_q_pos,
+        host_attn_meta,
+        attn_plan,
+        weights,
+        w,
+        trunk_cfg,
+        slot,
+        draft_ids_gpu,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+        selector_cfg,
+        .{},
+    );
+}
+
+pub fn encodeDraftSelectorWithOverlap(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    host_q_pos: qs.Tensor,
+    host_attn_meta: qs.Tensor,
+    attn_plan: DraftAttnPlan,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    slot: *const DFlash2SlotState,
+    draft_ids_gpu: qs.Tensor, // [q_len] i32: row 0 = anchor, rows 1..q_len-1 = mask_token_id
+    q_len: u32,
+    out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
+    out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
+    nonfinite_flag: ?qs.Tensor,
+    selector_cfg: SelectorConfig,
+    hooks: SelectorOverlapHooks,
+) DFlash2Error!void {
     if (w.selector == null) return error.UnsupportedDFlash2Geometry;
     if ((weights.lm_head != .hint8 and weights.lm_head != .hint_v2) or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
     if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
@@ -2277,7 +2419,7 @@ pub fn encodeDraftSelectorWithConfig(
         normed_out,
     );
 
-    try encodeDraftSelectorHeadWithConfig(
+    try encodeDraftSelectorHeadWithOverlap(
         dev,
         pcache,
         enc,
@@ -2292,6 +2434,7 @@ pub fn encodeDraftSelectorWithConfig(
         out_probs_f32,
         nonfinite_flag,
         selector_cfg,
+        hooks,
     );
 }
 

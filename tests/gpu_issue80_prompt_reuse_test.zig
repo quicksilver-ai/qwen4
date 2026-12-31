@@ -13,6 +13,8 @@ const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 const oq4e_synth_pack = @import("oq4e_synth_pack.zig");
 const synth_pack = @import("synth_pack.zig");
+const layout = @import("hint_pack_layout.zig");
+const hint_pack_write = @import("hint_pack_write.zig");
 
 const testing = std.testing;
 const abi = qwen4.engine_entry;
@@ -158,10 +160,17 @@ const Pack = enum {
     hint8_dflash2,
     hint4l_dflash2,
     hint4l_dflash2_ple_cached,
+    // The packs with a packed trunk.
+    hint6_e4,
+    hint5_e3,
+    hint4_e2,
+    hint6_e4_dflash2,
+    hint5_e3_dflash2,
+    hint4_e2_dflash2,
 
     fn hasDFlash2(self: Pack) bool {
         return switch (self) {
-            .hint8_dflash2, .hint4l_dflash2, .hint4l_dflash2_ple_cached => true,
+            .hint8_dflash2, .hint4l_dflash2, .hint4l_dflash2_ple_cached, .hint6_e4_dflash2, .hint5_e3_dflash2, .hint4_e2_dflash2 => true,
             else => false,
         };
     }
@@ -179,6 +188,9 @@ const Pack = enum {
             .hint8 => .hint8,
             .hint8_dflash2 => .hint8_ple,
             .hint4l, .hint4l_ple_cached, .hint4l_dflash2, .hint4l_dflash2_ple_cached => .hint4l,
+            .hint6_e4, .hint6_e4_dflash2 => .hint6_e4,
+            .hint5_e3, .hint5_e3_dflash2 => .hint5_e3,
+            .hint4_e2, .hint4_e2_dflash2 => .hint4_e2,
         });
     }
 
@@ -186,9 +198,9 @@ const Pack = enum {
         return switch (self) {
             .oq4e => "{\"route\":\"oq4e\",\"prefill_chunk\":512}",
             .oq4e_ple_cached => "{\"route\":\"oq4e\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
-            .hint8, .hint4l => "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512}",
+            .hint8, .hint4l, .hint6_e4, .hint5_e3, .hint4_e2 => "{\"route\":\"hint8\",\"draft_model\":\"\",\"prefill_chunk\":512}",
             .hint4l_ple_cached => "{\"route\":\"hint8\",\"draft_model\":\"\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
-            .hint8_dflash2, .hint4l_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"../drafter\",\"prefill_chunk\":512}",
+            .hint8_dflash2, .hint4l_dflash2, .hint6_e4_dflash2, .hint5_e3_dflash2, .hint4_e2_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"../drafter\",\"prefill_chunk\":512}",
             .hint4l_dflash2_ple_cached => "{\"route\":\"hint8\",\"draft_model\":\"../drafter\",\"ple_mode\":\"cached\",\"prefill_chunk\":512}",
         };
     }
@@ -201,7 +213,7 @@ const PackFiles = struct {
     failed: ?anyerror = null,
 
     /// `drafter` is the DFlash2 drafter of the HINT packs.
-    const Kind = enum { oq4e, hint8, hint8_ple, hint4l, drafter };
+    const Kind = enum { oq4e, hint8, hint8_ple, hint4l, hint6_e4, hint5_e3, hint4_e2, drafter };
     const N = std.enums.values(Kind).len;
     var all: ?[N]PackFiles = null;
     var root_buf: [64]u8 = undefined;
@@ -233,6 +245,26 @@ const PackFiles = struct {
         };
     }
 
+    /// Three linear layers and one with full attention, as in the other packs.
+    fn packedTrunk(kind: Kind) ?layout.Model {
+        const experts: layout.ExpertKind, const trunk: layout.TrunkKind, const section = switch (kind) {
+            .hint6_e4 => .{ .hint4v2_s16d16, .hint6v2_s16d16, layout.HINT6_E4_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION },
+            .hint5_e3 => .{ .hint3v2_s16d16, .hint5v2_s16d16, layout.HINT5_E3_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION },
+            .hint4_e2 => .{ .hint2v2_s4d8, .hint4v2_s16d16, layout.HINT4_E2_P4_SECTION ++ "," ++ layout.HINT4V2_PLE_SECTION },
+            else => return null,
+        };
+        return .{
+            .vocab = VOCAB,
+            .experts = 256,
+            .kind = experts,
+            .trunk_kind = trunk,
+            .quant_section = section,
+            .norms = .folded,
+            .ple_rows = layout.PLE_ROWS,
+            .ple_format = .hint4v2_s16d16,
+        };
+    }
+
     fn tryWrite(self: *PackFiles, kind: Kind) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const cwd = std.Io.Dir.cwd();
@@ -247,6 +279,12 @@ const PackFiles = struct {
             var dir = try cwd.openDir(io, relative, .{});
             defer dir.close(io);
             break :blk try oq4e_synth_pack.write(a, io, dir);
+        } else if (packedTrunk(kind)) |spec| blk: {
+            var dir = try cwd.openDir(io, relative, .{});
+            defer dir.close(io);
+            const pack = try layout.model(a, spec);
+            try hint_pack_write.writePack(io, dir, a, pack, 0x4100_0000);
+            break :blk pack.config_json;
         } else blk: {
             const ngram_base = 4000;
             const table = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, ngram_base, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
@@ -293,6 +331,8 @@ const Clock = struct {
 
 /// The packs that all tests run on. "every pack resumes a turn" has one short run of each other one.
 const FULL = [_]Pack{ .oq4e, .hint4l_dflash2 };
+const PACKED_DFLASH2 = [_]Pack{ .hint6_e4_dflash2, .hint5_e3_dflash2, .hint4_e2_dflash2 };
+const PACKED = [_]Pack{ .hint6_e4, .hint5_e3, .hint4_e2 } ++ PACKED_DFLASH2;
 
 fn withPacks(packs: []const Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
     var failed: ?anyerror = null;
@@ -450,17 +490,20 @@ test "#80: prompt reuse takes no slow path that the same request without it does
 /// tokens: with 2030 and 2050 that happens in the new part, then before it. With 33 nothing can be kept. With 600
 /// to 603, 1150 and 2130 the copy is at a chunk border, with the others inside a step.
 const HISTORIES = [_]u32{ 33, 570, 600, 601, 602, 603, 1150, 2030, 2050, 2051, 2052, 2130, 2500 };
+/// For the packed trunks. The copy is at least 64 tokens before the end of the history. With 576 and 2112 that is
+/// exactly a chunk border. With one token less the copy is one block of 64 earlier, inside a step.
+const BORDERS = [_]u32{ 575, 576, 577, 2111, 2112, 2113 };
 
 /// Where turn 1 of `Conversation` keeps its state, with chunks of 512.
 fn keptAt(history: u32) u32 {
     return switch (history) {
         33 => 0,
-        570 => 448,
-        600...603 => 512,
+        570, 575 => 448,
+        576, 577, 600...603 => 512,
         1150 => 1024,
         2030 => 1920,
-        2050, 2051, 2052 => 1984,
-        2130 => 2048,
+        2050, 2051, 2052, 2111 => 1984,
+        2112, 2113, 2130 => 2048,
         2500 => 2432,
         2650 => 2560,
         else => unreachable,
@@ -470,13 +513,14 @@ fn keptAt(history: u32) u32 {
 test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
     Clock.start(@src());
     defer Clock.stop();
-    try withPacks(&FULL, struct {
+    try withPacks(&(FULL ++ PACKED), struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             const no_copy: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+            const is_packed = std.mem.indexOfScalar(Pack, &PACKED, model.pack) != null;
             var wrong: usize = 0;
             var hidden: usize = 0;
             var other_steps: usize = 0;
-            for (HISTORIES) |history| {
+            for (if (is_packed) @as([]const u32, &BORDERS) else &HISTORIES) |history| {
                 // One new token: with more, the effect of a wrong state on the answer can fade.
                 const talk = try Conversation.init(a, history, 1);
                 _ = try model.ask(talk.turn1, .{ .cold = true, .keep = true, .history_len = history });
@@ -674,6 +718,8 @@ const DrafterState = struct {
         /// The largest relative error of a part, and its name.
         model_error: f64 = 0,
         model_worst: []const u8 = "none",
+        /// Of the KV rows of the main model.
+        kv_error: f64 = 0,
         drafter_error: f64 = 0,
     };
 
@@ -693,6 +739,7 @@ const DrafterState = struct {
                 sum += v * v;
             }
             const relative = @sqrt(err / @max(sum, 1e-30));
+            if (std.mem.startsWith(u8, x.name, "kv ")) out.kv_error = @max(out.kv_error, relative);
             if (x.drafter) {
                 out.drafter += 1;
                 out.drafter_error = @max(out.drafter_error, relative);
@@ -851,8 +898,8 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
                 const d = try states[0].differences(&states[1]);
                 const control = try states[2].differences(&states[1]);
                 const same = std.mem.eql(u32, &warm.tokens, &cold.tokens);
-                std.debug.print("[#80 second turn] {s} chunk {d} history {d} opener {d}, {s}: starts at {d}; {d} model parts differ, at most {s} {d:.6}, {d} drafter parts {d:.6}; without a copy but with these steps {d} parts, {s} {d:.6}, drafter {d:.6}; control {s} {d:.6}; 32 tokens equal {}; drafts {d}/{d} against {d}/{d}\n", .{
-                    @tagName(model.pack), chunk, c.history, c.opener, if (no_drafts) "plain" else "drafts", warm.cached, d.model, d.model_worst, d.model_error, d.drafter, d.drafter_error, cut.model, cut.model_worst, cut.model_error, cut.drafter_error, control.model_worst, control.model_error, same, warm.accepted, warm.drafted, cold.accepted, cold.drafted,
+                std.debug.print("[#80 second turn] {s} chunk {d} history {d} opener {d}, {s}: starts at {d}; {d} model parts differ, at most {s} {d:.6}, {d} drafter parts {d:.6}; without a copy but with these steps {d} parts, {s} {d:.6}, drafter {d:.6}; control {s} {d:.6}, KV rows {d:.6} against {d:.6}; 32 tokens equal {}; drafts {d}/{d} against {d}/{d}\n", .{
+                    @tagName(model.pack), chunk, c.history, c.opener, if (no_drafts) "plain" else "drafts", warm.cached, d.model, d.model_worst, d.model_error, d.drafter, d.drafter_error, cut.model, cut.model_worst, cut.model_error, cut.drafter_error, control.model_worst, control.model_error, control.kv_error, d.kv_error, same, warm.accepted, warm.drafted, cold.accepted, cold.drafted,
                 });
                 try testing.expectEqual(c.history > 33, warm.cached > 0);
                 try testing.expectEqual(states[1].cursor, states[0].cursor);
@@ -874,7 +921,11 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
                         try testing.expect(is_oq4e and by_pass);
                     };
                     try testing.expect(d.model_error <= 2 * cut.model_error and d.drafter_error <= 2 * cut.drafter_error);
-                    try testing.expect(control.model_error > d.model_error);
+                    // The checks above are the guard. This one shows only that another token moves the state further. It
+                    // compares the KV rows, which average over all tokens: a random model can move the logits of one
+                    // token as far by other step lengths. A step below 512 rows can also have other expert kernels than
+                    // a longer one (#412), so do not expect this of every place to resume from.
+                    try testing.expect(control.kv_error > d.kv_error);
                 }
             };
             // A step that makes a copy, and a resumed one, find every kernel ready.
@@ -888,6 +939,7 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
         .{ .pack = .oq4e, .chunk = 512, .cases = small },
         .{ .pack = .oq4e, .chunk = 18432, .cases = Reads.LARGE[2..] },
         // A step that ends inside an attention block of 4: the copy is at its end, with the block open.
+        .{ .pack = .hint4_e2_dflash2, .chunk = 1001, .cases = &.{.{ .history = 1100, .opener = 3 }} },
         .{ .pack = .oq4e, .chunk = 1001, .cases = &.{ .{ .history = 1100, .opener = 3 }, .{ .history = 1200, .opener = 3 } } },
         .{ .pack = .hint4l_dflash2, .chunk = 512, .cases = small },
         .{ .pack = .hint4l_dflash2, .chunk = 18432, .cases = &Reads.LARGE },
@@ -895,6 +947,9 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
         // PLE rows from disk: a copy inside a step, bit for bit against a prompt that is cut there.
         .{ .pack = .oq4e_ple_cached, .chunk = 18432, .cases = Reads.LARGE[0..1] },
         .{ .pack = .hint4l_dflash2_ple_cached, .chunk = 18432, .cases = Reads.LARGE[0..1] },
+        .{ .pack = .hint6_e4_dflash2, .chunk = 18432, .cases = Reads.LARGE[0..1] },
+        .{ .pack = .hint5_e3_dflash2, .chunk = 18432, .cases = Reads.LARGE[0..1] },
+        .{ .pack = .hint4_e2_dflash2, .chunk = 18432, .cases = Reads.LARGE[0..1] },
     }) |r| {
         errdefer std.debug.print("pack {s}, chunk {d}\n", .{ @tagName(r.pack), r.chunk });
         Reads.cases = r.cases;
@@ -1782,7 +1837,7 @@ test "#80: turns resume after rounds that accepted drafts" {
     defer _ = unsetenv(min_w);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    for (FULL) |pack| {
+    for (FULL ++ PACKED_DFLASH2) |pack| {
         var few = try FewTokens.make(arena.allocator(), pack);
         defer few.undo();
         for ([_]u32{ 512, 18432 }) |chunk| try withPackContext(pack, try Reads.options(arena.allocator(), pack, chunk, true), 2 * CONTEXT, struct {

@@ -291,7 +291,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidHint4v2Table => withDetail(.unsupported, "config.json: unsupported or mismatched hint4_v2.table", detail),
         error.InvalidPleNgramQuant => withDetail(.unsupported, "config.json: unsupported or mismatched ple_ngram_quant", detail),
         error.ExpertFormatMismatch => withDetail(.unsupported, "config.json: expert_format contradicts loaded expert tensors", detail),
-        error.InvalidLayerGeometry => withDetail(.unsupported, "the model sizes are not supported on this qwen4 route", detail),
+        error.ModelValueNotServed, error.InvalidLayerGeometry => withDetail(.unsupported, "the model sizes are not supported on this qwen4 route", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
@@ -462,14 +462,16 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
     const req_conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
     const conc: u32 = if (clamp_to_route_max) @min(req_conc, active.maxConcurrent()) else req_conc;
 
+    // Before every branch below, as in `open`: both refuse the same packs.
+    _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
+        var why: [160]u8 = undefined;
+        refusal.setFmt("{s}", .{routes_mod.refusedValue(active, cfg, &why)});
+        return if (active == .rdna_gguf) verdictFromRdnaError(err, &refusal) else verdictFromOpenError(err, &refusal);
+    };
+
     // Single-owner RDNA GGUF byte plan (#69): validate config + GGUF weights and compute exact
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
     if (active == .rdna_gguf) {
-        _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
-            var why: [160]u8 = undefined;
-            refusal.setFmt("{s}", .{routes_mod.rdna.unsupportedValue(cfg, &why)});
-            return verdictFromRdnaError(err, &refusal);
-        };
         _ = rdna_exec.validateConcurrency(conc) catch |err| {
             return verdictFromRdnaError(err, &refusal);
         };
@@ -535,10 +537,6 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         return Verdict.ok;
     }
 
-    // A folder without weights. Refuse what `open` refuses, for its own reason.
-    _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
-        return verdictFromOpenError(err, &refusal);
-    };
     if (model_dir.len == 0) return sizeUnknown();
     refusal.setFmt(checkpoint_loader.NO_WEIGHTS, .{model_dir});
     return verdictFromOpenError(error.ModelHasNoWeights, &refusal);
@@ -2762,7 +2760,8 @@ test "vtable: [review-fix] failed cOpen cleans up engine without leaks on OOM or
     const cfg_json =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
-        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
@@ -2896,7 +2895,8 @@ test "vtable: [verify-ready] V07 verify_step refuses 0/8/63 drafts, no drafter, 
     const cfg_json =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
-        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
@@ -3110,11 +3110,13 @@ test "vtable (#21): prefill_router validation and startup line reporting across 
     const hint8_cfg =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
-        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
     const oq4e_cfg =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044},
         \\"quantization":{"bits":4,"group_size":64}}
     ;
