@@ -613,11 +613,17 @@ pub const Qwen4EngineRuntime = struct {
         self.cancel_id_scratch = .empty;
     }
 
+    /// Single wake owner for every `self.mu`-protected state transition that `workerMain`,
+    /// `cTrim`, or `runIdleHookForTest` may wait on. Caller MUST hold `self.mu`.
+    fn wakeWorkerLocked(self: *Qwen4EngineRuntime) void {
+        self.cond.broadcast(io);
+    }
+
     fn wakeWorkerFromPool(raw: ?*anyopaque) void {
         const ptr = raw orelse return;
         const self: *Qwen4EngineRuntime = @ptrCast(@alignCast(ptr));
         self.mu.lockUncancelable(io);
-        self.cond.broadcast(io);
+        self.wakeWorkerLocked();
         self.mu.unlock(io);
     }
 
@@ -868,7 +874,7 @@ pub const Qwen4EngineRuntime = struct {
         defer self.mu.unlock(io);
         self.closing = true;
         for (self.live_reqs.items) |req| req.cancelled.store(true, .release);
-        self.cond.broadcast(io);
+        self.wakeWorkerLocked();
     }
 
     pub fn onWorker(self: *const Qwen4EngineRuntime) bool {
@@ -1026,7 +1032,7 @@ pub const Qwen4EngineRuntime = struct {
                     self.live_reqs.appendAssumeCapacity(req);
                     self.next_sched_id = sid +% 1;
                     if (self.next_sched_id == 0) self.next_sched_id = 1;
-                    self.cond.broadcast(io);
+                    self.wakeWorkerLocked();
                 }
             }
         }
@@ -1055,7 +1061,7 @@ pub const Qwen4EngineRuntime = struct {
             }
         }
         if (matched_live and removed == null) self.cancel_epoch +%= 1;
-        self.cond.broadcast(io);
+        self.wakeWorkerLocked();
         self.mu.unlock(io);
 
         if (removed) |req| {
@@ -4964,19 +4970,27 @@ pub const Qwen4EngineRuntime = struct {
                 self.trim_pending = false;
                 self.trim_done = true;
                 self.trim_freed_bytes = 0;
-                self.cond.broadcast(io);
             }
+            if (self.test_idle_hook != null) {
+                self.test_idle_hook = null;
+                self.test_idle_hook_ctx = null;
+                self.test_idle_hook_done = true;
+                self.test_idle_hook_ran = false;
+            }
+            self.wakeWorkerLocked();
             self.mu.unlock(io);
         }
 
         while (true) {
             if (self.stepOnce()) continue;
             self.mu.lockUncancelable(io);
+            // `stepOnce()` just returned `false` (scheduler idle); sleep until any new submit,
+            // cancel, pool-block publish, trim, idle hook, or close arrives. `done` below still
+            // requires `pendingCount() == 0` so closing always drains Scheduler-pending requests.
             while (self.inbox_submit.items.len == 0 and
                 self.active_lane_count == 0 and
                 self.cancel_epoch == self.seen_cancel_epoch and
                 self.test_idle_hook == null and
-                (self.scheduler_faulted or (if (self.scheduler) |*s| s.pendingCount() == 0 else true)) and
                 !self.closing and
                 !self.trim_pending)
             {
@@ -5004,7 +5018,7 @@ pub const Qwen4EngineRuntime = struct {
                 self.trim_pending = false;
                 self.trim_freed_bytes = freed;
                 self.trim_done = true;
-                self.cond.broadcast(io);
+                self.wakeWorkerLocked();
                 self.mu.unlock(io);
                 continue;
             }
@@ -5025,7 +5039,7 @@ pub const Qwen4EngineRuntime = struct {
                     self.test_idle_hook_ran = false;
                 }
                 self.test_idle_hook_done = true;
-                self.cond.broadcast(io);
+                self.wakeWorkerLocked();
                 self.mu.unlock(io);
                 continue;
             }
@@ -5249,7 +5263,7 @@ pub fn runIdleHookForTest(handle: *anyopaque, hook: TestIdleHook, ctx: *anyopaqu
     rt.test_idle_hook_ctx = ctx;
     rt.test_idle_hook_done = false;
     rt.test_idle_hook_ran = false;
-    rt.cond.broadcast(io);
+    rt.wakeWorkerLocked();
     while (!rt.test_idle_hook_done and !rt.closing) {
         rt.cond.waitUncancelable(io, &rt.mu);
     }
@@ -5320,7 +5334,7 @@ fn cTrim(e: *anyopaque, _: u64) callconv(.c) u64 {
     rt.trim_pending = true;
     rt.trim_done = false;
     rt.trim_freed_bytes = 0;
-    rt.cond.broadcast(io);
+    rt.wakeWorkerLocked();
     while (!rt.trim_done and !rt.closing) {
         rt.cond.waitUncancelable(io, &rt.mu);
     }
@@ -9004,5 +9018,145 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
         try testing.expectEqual(Reason.stop, s_inf.reason);
         try testing.expectEqual(@as(u32, 1), s_inf.tok_count);
         try testing.expectEqual(@as(u32, 0), rt.active_lane_count);
+    }
+}
+
+test "engine_entry (#434 hang guard): bounded open-queue-cancel-close loop never stalls" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io_t = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":32,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"eos_token_id":30},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io_t, .{ .sub_path = "config.json", .data = cfg_json });
+    const dir_path = try tmp.dir.realPathFileAlloc(io_t, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const CountSink = struct {
+        finish_count: std.atomic.Value(u32) = .init(0),
+        reason: std.atomic.Value(u32) = .init(0),
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (ev.kind == .finished) {
+                self.reason.store(@intFromEnum(ev.reason), .release);
+                _ = self.finish_count.fetchAdd(1, .acq_rel);
+            }
+            return .go;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":64}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var mv: Verdict = .{};
+    const mh = vtable_mod.openForServe(&open_req, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+    try testing.expect(mv.isOk());
+
+    const prompt = [_]u32{ 1, 3, 5, 7 };
+
+    // 16 iterations of: start single-stream worker -> fill queue with 20 requests (>16) while
+    // ready_places=0 (sleeping worker) or 1 -> cancel half -> refuseNewWork() -> join() under a
+    // strict 2,000 ms wall-clock bound per iteration (never hangs, zero lost wake-ups).
+    for (0..16) |iter| {
+        const t0 = nowNs();
+        var rt: Qwen4EngineRuntime = .{
+            .allocator = alloc,
+            .model_handle = mh,
+            .model_info = minfo,
+            .host = host,
+            .caps = .{ .logprobs = true },
+        };
+        try rt.initScheduler();
+        // Alternate sleeping-worker pending queue (ready_places=0) and active single-stream (1).
+        if (iter % 2 == 0) {
+            rt.setSchedulerReadyPlaces(0, "test.hang_guard");
+            try testing.expect(!rt.scheduler_faulted);
+        }
+        try vtable_mod.ledgerPtr(mh).releaseOwnerForHandoff();
+        const worker = try std.Thread.spawn(.{}, Qwen4EngineRuntime.workerMain, .{&rt});
+        defer {
+            rt.refuseNewWork();
+            worker.join();
+            vtable_mod.ledgerPtr(mh).claimOwnerThread() catch {};
+            rt.inbox_submit.deinit(alloc);
+            rt.live_reqs.deinit(alloc);
+        }
+
+        const N_Q: usize = 20;
+        var sinks: [N_Q]CountSink = @splat(.{});
+        for (0..N_Q) |qi| {
+            const rid: u64 = @intCast(iter * 100 + qi + 1);
+            const sv = rt.submit(rid, &.{
+                .prompt = Span(u32).of(&prompt),
+                .max_tokens = 2,
+                .no_drafts = true,
+            }, .{ .ctx = @ptrCast(&sinks[qi]), .event = CountSink.onEvent });
+            try testing.expect(sv.isOk());
+        }
+        if (iter % 2 == 0) {
+            // Wait until worker drains inbox into Scheduler pending queue and sleeps on `cond`.
+            var drained = false;
+            for (0..200) |_| {
+                rt.mu.lockUncancelable(io_t);
+                const empty = (rt.inbox_submit.items.len == 0);
+                rt.mu.unlock(io_t);
+                if (empty) {
+                    drained = true;
+                    break;
+                }
+                std.Io.sleep(io_t, .fromMilliseconds(1), .awake) catch {};
+            }
+            try testing.expect(drained);
+            std.Io.sleep(io_t, .fromMilliseconds(2), .awake) catch {};
+        }
+        // Cancel every even-indexed request explicitly; odd-indexed ones must drain on close.
+        for (0..N_Q) |qi| {
+            if (qi % 2 == 0) rt.cancel(@intCast(iter * 100 + qi + 1));
+        }
+
+        // Bounded close: refuseNewWork() MUST wake worker and drain every pending/queued request.
+        rt.refuseNewWork();
+        var done_all = false;
+        for (0..400) |_| {
+            var finished_n: usize = 0;
+            for (&sinks) |*sk| {
+                if (sk.finish_count.load(.acquire) >= 1) finished_n += 1;
+            }
+            if (finished_n == N_Q) {
+                done_all = true;
+                break;
+            }
+            std.Io.sleep(io_t, .fromMilliseconds(5), .awake) catch {};
+        }
+        try testing.expect(done_all);
+        for (&sinks) |*sk| {
+            try testing.expectEqual(@as(u32, 1), sk.finish_count.load(.acquire));
+        }
+        const elapsed_ms = (nowNs() -| t0) / std.time.ns_per_ms;
+        try testing.expect(elapsed_ms < 2000);
     }
 }
