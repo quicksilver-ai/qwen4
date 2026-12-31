@@ -127,19 +127,19 @@ Drafts make the output faster. The engine checks each drafted token and keeps on
 By default the server answers one request after the other. To answer several at the same time, add `--max-concurrent 16`, or another number:
 
 ```sh
-qsrv --variant hint4l --model ~/models/Qwen4-35B-A3B-HINT4L --served-model-name qwen4 --max-concurrent 16
+qsrv --variant hint8 --model ~/models/Qwen4-35B-A3B-HINT8-E4-P4 --served-model-name qwen4 --max-concurrent 16
 ```
 
-This takes more memory. Peak memory with the HINT8-E4-P4 pack, a context of 32,768 tokens and prompts of 16K tokens, on an M5 Ultra:
+This takes more memory. Measured peaks with the HINT8-E4-P4 pack on an M5 Ultra, with a context of 32,768 tokens, prompts of 16K tokens, and as many requests as the number allows:
 
-| Requests at the same time | Peak memory (GiB) |
+| `--max-concurrent` | Peak memory (GiB) |
 | ---: | ---: |
 | 3 | 38.8 |
 | 9 | 43.2 |
 | 16 | 48.4 |
 | 32 | 60.3 |
 
-If the number does not fit into the memory, the engine lowers it and says so. The engine takes the memory for up to 16 requests together when the first request runs, also if no other request comes.
+If the number does not fit into the memory, the engine lowers it and says so. By its plan, the engine takes this memory in blocks of up to 16 requests, and the first block already when one request runs. So a large number costs memory also if only one request comes.
 
 ### Several requests at once
 
