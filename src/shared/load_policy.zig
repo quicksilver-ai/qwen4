@@ -192,7 +192,7 @@ pub const CASES = blk: {
         .{ .name = "32 GiB GPU, 64 GiB host, HINT8-E4-P4", .request = .{ .table_bytes = table, .chunks = &.{
             .{ .chunk = 12288, .in_memory = .{ .gpu = bytes(21.6), .host = bytes(12.4) }, .on_disk = .{ .gpu = bytes(21.6), .host = bytes(1.3) } },
         }, .gpu_limit = device(32), .host_limit = host(64) }, .mode = .resident, .chunk = 12288, .says = "within" },
-        .{ .name = "32 GiB GPU, 16 GiB host",.request = .{ .table_bytes = table, .chunks = &separate(25.8, 12.5), .gpu_limit = device(32), .host_limit = host(16) }, .mode = .cached, .chunk = 20480, .says = "too much for the host memory of 16.00 GiB (4 GiB of it stay free)" },
+        .{ .name = "32 GiB GPU, 16 GiB host", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 12.5), .gpu_limit = device(32), .host_limit = host(16) }, .mode = .cached, .chunk = 20480, .says = "too much for the host memory of 16.00 GiB (4 GiB of it stay free)" },
         .{ .name = "32 GiB GPU, 16 GiB host: the host has room only for chunk 512", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 11.99), .gpu_limit = device(32), .host_limit = host(16) }, .mode = .cached, .chunk = 20480, .says = "the host memory of 16.00 GiB (4 GiB of it stay free) has room only for chunk 512" },
         .{ .name = "32 GiB GPU, 16 GiB host, a load that just fits", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 11.8), .gpu_limit = device(32), .host_limit = host(16) }, .mode = .resident, .chunk = 20480, .says = "within" },
         .{ .name = "a small GPU limits the chunk in both modes", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 12.5), .gpu_limit = device(26.85), .host_limit = host(64) }, .mode = .resident, .chunk = 512, .says = "within" },

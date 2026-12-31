@@ -665,7 +665,7 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
     // The kernels, the buffers or the checks against the model read these fields.
     const used = [_][]const u8{
         "vocab_size",         "num_hidden_layers", "sliding_window", "block_size", "mask_token_id", "target_layer_ids",
-        "num_target_layers", "rms_norm_eps",      "rope_theta",
+        "num_target_layers", "rms_norm_eps",      "rope_theta",     "target_layers_section",
     };
     // The kernels have one value of these fields. The refusal names the field.
     const refused = [_]struct { field: []const u8, json: []const u8, says: []const u8 }{
@@ -693,11 +693,12 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
         try testing.expectEqual(@as(u32, 1), in_used + in_refused);
     }
 
-    try qwen4.drafter_dflash2.validateGeometry(try Config.parseFromJson(a, "{\"rope_is_neox_style\":true,\"output_multiplier\":1.0,\"final_logit_softcapping\":null,\"selector_top_k\":16}"), null);
+    var r: mw.Refusal = .{};
+    try qwen4.drafter_dflash2.validateGeometry(try Config.parseFromJson(a, "{\"rope_is_neox_style\":true,\"output_multiplier\":1.0,\"final_logit_softcapping\":null,\"selector_top_k\":16}", &r), null);
     var opened: u32 = 0;
     for (refused) |c| {
-        const cfg = try Config.parseFromJson(a, try std.fmt.allocPrint(a, "{{{s}}}", .{c.json}));
-        var r: mw.Refusal = .{};
+        const cfg = try Config.parseFromJson(a, try std.fmt.allocPrint(a, "{{{s}}}", .{c.json}), &r);
+        r = .{};
         if (qwen4.drafter_dflash2.validateGeometry(cfg, &r)) |_| {
             std.debug.print("opens with {s}\n", .{c.json});
             opened += 1;
@@ -708,16 +709,16 @@ test "DFlash2: every setting of config.json is used, or refused at open when no 
         }
     }
     for ([_][]const u8{ "{\"rope_is_neox_style\":\"false\"}", "{\"is_causal\":0}" }) |json| {
-        if (Config.parseFromJson(a, json)) |_| {
+        if (Config.parseFromJson(a, json, &r)) |_| {
             std.debug.print("opens with {s}\n", .{json});
             opened += 1;
-        } else |err| try testing.expectEqual(error.InvalidDFlash2Config, err);
+        } else |err| try testing.expectEqual(error.ConfigRefused, err);
     }
 
     // A drafter that does not know every token of the model.
     var built = try buildDFlash2Index(a, 1, null);
     built.cfg.vocab_size = 513;
-    var r: mw.Refusal = .{};
+    r = .{};
     if (qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r)) |_| {
         std.debug.print("opens with a codebook of 512 rows for 513 tokens\n", .{});
         opened += 1;
@@ -823,6 +824,7 @@ test "DFlash2 (#44): a tensor whose shape does not match config.json is refused 
     try testing.expectEqual(@as(u32, 0), opened);
 
     const base = "{\"hidden_size\":2048,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":128";
+    var unused: mw.Refusal = .{};
     for ([_][]const u8{
         ",\"num_hidden_layers\":4294967295",
         ",\"selector_rank\":4294967295",
@@ -836,9 +838,9 @@ test "DFlash2 (#44): a tensor whose shape does not match config.json is refused 
     }) |extra| {
         const json = try std.mem.concat(a, u8, &.{ base, extra, "}" });
         errdefer std.debug.print("{s}\n", .{json});
-        try testing.expectError(error.InvalidDFlash2Config, qwen4.drafter_dflash2.DFlash2Config.parseFromJson(a, json));
+        try testing.expectError(error.ConfigRefused, qwen4.drafter_dflash2.DFlash2Config.parseFromJson(a, json, &unused));
     }
-    _ = try qwen4.drafter_dflash2.DFlash2Config.parseFromJson(a, base ++ "}");
+    _ = try qwen4.drafter_dflash2.DFlash2Config.parseFromJson(a, base ++ "}", &unused);
 }
 
 const HdrEntry = hint_layout.Entry;
@@ -2100,7 +2102,7 @@ test "planOpen (#40): caller-owned stack Refusal isolates sequential and concurr
     open_bad_json.config_json = qwen4.vtable.Str.of("{invalid json");
     const v_json = vt.load_bytes.?(&open_bad_json, &out_bytes);
     try testing.expect(v_json.code != .ok);
-    try testing.expect(std.mem.indexOf(u8, v_json.whySlice(), "malformed json") != null);
+    try testing.expect(std.mem.startsWith(u8, v_json.whySlice(), "config.json: the file is not valid JSON ("));
     try testing.expect(std.mem.indexOf(u8, v_json.whySlice(), "ngram_heads_offsets") == null);
 
     // 3. Cross-thread isolation: two threads hitting different load failures concurrently never
@@ -4632,8 +4634,8 @@ const UNSERVED = .{
     .{ "mtp_num_hidden_layers", "num_nextn_predict_layers", 2 },
     .{ "block_size", "hint8.block_size", 128 },
     .{ "hadamard", "hint8.hadamard", 64 },
-    .{ "quantization.bits", "affine.bits", 3 },
-    .{ "quantization.group_size", "affine.group_size", 16 },
+    .{ "bits", "affine.bits", 3 },
+    .{ "group_size", "affine.group_size", 16 },
 };
 
 fn openWith(a: std.mem.Allocator, dir: std.Io.Dir, cfg: qwen4.config.Config, r: *mw.Refusal) !void {
@@ -4680,10 +4682,12 @@ test "planOpen (#312): every config value outside the table is refused by name, 
             } else @field(c, case[1]) = case[2];
         }
         try testing.expectError(error.InvalidLayerGeometry, rdna.validateAndSummarize(amd));
-        try testing.expect(std.mem.startsWith(u8, rdna.unsupportedValue(amd, &why), row.name ++ " is "));
+        const path = try std.mem.concat(a, u8, &.{ if (row.section) |section| section(&base) else "", if (row.section != null) "." else "", row.name, " is " });
+        try testing.expect(std.mem.startsWith(u8, rdna.unsupportedValue(amd, &why), path));
         var r: mw.Refusal = .{};
         try testing.expectError(error.ModelValueNotServed, openWith(a, tmp.dir, cfg, &r));
-        try testing.expect(std.mem.startsWith(u8, r.slice(), "config.json: " ++ row.name ++ " is "));
+        try testing.expect(std.mem.startsWith(u8, r.slice(), "config.json: "));
+        try testing.expect(std.mem.startsWith(u8, r.slice()["config.json: ".len..], path));
     }
 
     const rope = "\"rope_parameters\":{";
@@ -4718,8 +4722,8 @@ test "vtable (#404): load_bytes and open refuse the same config with the same wo
 
     const Pack = enum { hint8, oq4e };
     for ([_]struct { pack: Pack, from: []const u8, to: []const u8, why: []const u8 }{
-        .{ .pack = .hint8, .from = "\"block_size\":256", .to = "\"block_size\":128", .why = "config.json: block_size is 128, this engine serves 256" },
-        .{ .pack = .hint8, .from = "\"hadamard\":256", .to = "\"hadamard\":64", .why = "config.json: hadamard is 64, this engine serves 256" },
+        .{ .pack = .hint8, .from = "\"block_size\":256", .to = "\"block_size\":128", .why = "config.json: hint4l_quant.block_size is 128, this engine serves 256" },
+        .{ .pack = .hint8, .from = "\"hadamard\":256", .to = "\"hadamard\":64", .why = "config.json: hint4l_quant.hadamard is 64, this engine serves 256" },
         .{ .pack = .hint8, .from = "\"head_dim\":256", .to = "\"head_dim\":128", .why = "config.json: head_dim is 128, this engine serves 256" },
         .{ .pack = .hint8, .from = "\"num_hidden_layers\":4", .to = "\"num_hidden_layers\":200", .why = "qwen4 checkpoint exceeds maximum supported GDN layers (128)" },
         .{ .pack = .oq4e, .from = "\"group_size\":64,\"bits\":4,", .to = "\"group_size\":64,\"bits\":3,", .why = "config.json: quantization.bits is 3, this engine serves 2, 4, 6 or 8" },
@@ -5667,4 +5671,102 @@ test "planOpen (drafter_window): smaller window shrinks load_bytes and ring, lar
     var lb_8: u64 = 0;
     try testing.expect(vt.load_bytes.?(&o_8, &lb_8).isOk());
     try testing.expectEqual(plan_8.memory.loadBytes(), lb_8);
+}
+
+test "config refusal (#411): the list of tensors in config.json and the config of the draft model" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Host = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = Host.log, .wake = Host.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    var root = testing.tmpDir(.{});
+    defer root.cleanup();
+    var dirs: [3]std.Io.Dir = undefined;
+    for ([_][]const u8{ "hint8", "oq4e", "draft" }, &dirs) |name, *d| {
+        try root.dir.createDirPath(io, name);
+        d.* = try root.dir.openDir(io, name, .{});
+    }
+    defer for (&dirs) |*d| d.close(io);
+    const hint8_json = try writeVerifyReadyHint4lHeaderDir(a, dirs[0], io);
+    const oq4e_json = try writeOq4eHeaderDir(a, dirs[1], io, .{});
+    const draft_dir = try dirs[2].realPathFileAlloc(io, ".", a);
+
+    const U32 = "it must be a whole number from 0 to 4294967295";
+    const F32 = "it must be a number in the range of a 32-bit float";
+    const tensor = "\"model.layers.0.mlp.gate\":";
+    const from = "\"group_size\":64,\"bits\":4,";
+    // The engine reads the output of the layer after the one that the draft model names, so layer 3 of 4 is too late.
+    const Row = struct { draft: bool = false, json: []const u8, why: []const u8 };
+    const rows = [_]Row{
+        // One entry in the list of tensors.
+        .{ .json = tensor ++ "{\"bits\":\"8\"},", .why = "quantization.model.layers.0.mlp.gate.bits is \"8\", " ++ U32 },
+        .{ .json = tensor ++ "{\"group_size\":-1},", .why = "quantization.model.layers.0.mlp.gate.group_size is -1, " ++ U32 },
+        .{ .json = tensor ++ "{\"mode\":\"mxfp4\"},", .why = "quantization.model.layers.0.mlp.gate.mode is \"mxfp4\", it must be \"affine\"" },
+        // The draft model.
+        .{ .draft = true, .json = "{bad", .why = "the file is not valid JSON (SyntaxError), it must be one JSON object, without a key that is there twice" },
+        .{ .draft = true, .json = "[]", .why = "the file is a list of 0 entries, it must be one JSON object" },
+        .{ .draft = true, .json = "{\"dflash_config\":null}", .why = "dflash_config is null, it must be an object" },
+        .{ .draft = true, .json = "{\"hidden_size\":\"2048\"}", .why = "hidden_size is \"2048\", " ++ U32 },
+        .{ .draft = true, .json = "{\"block_size\":-1}", .why = "block_size is -1, " ++ U32 },
+        .{ .draft = true, .json = "{\"dflash_config\":{\"block_size\":\"8\"}}", .why = "dflash_config.block_size is \"8\", " ++ U32 },
+        .{ .draft = true, .json = "{\"rope_parameters\":{\"rope_theta\":\"1e7\"}}", .why = "rope_parameters.rope_theta is \"1e7\", " ++ F32 },
+        .{ .draft = true, .json = "{\"output_multiplier\":1e300}", .why = "output_multiplier is 1e300, " ++ F32 },
+        .{ .draft = true, .json = "{\"is_causal\":0}", .why = "is_causal is 0, it must be true or false" },
+        .{ .draft = true, .json = "{\"target_layer_ids\":5}", .why = std.fmt.comptimePrint("target_layer_ids is 5, it must be a list of 1 to {d} layers", .{qwen4.drafter_dflash2.MAX_TARGET_LAYERS}) },
+        .{ .draft = true, .json = "{\"dflash_config\":{\"target_layer_ids\":[1,\"2\"]}}", .why = "dflash_config.target_layer_ids[1] is \"2\", it must be the number of a layer, from 0" },
+        .{ .draft = true, .json = "{\"block_size\":1}", .why = "block_size is 1, it must be from 2 to 1024" },
+        .{ .draft = true, .json = "{\"sliding_window\":4294967295}", .why = "sliding_window is 4294967295, it must be from 1 to 1048576" },
+        .{ .draft = true, .json = "{\"rms_norm_eps\":0}", .why = "rms_norm_eps is 0, it must be above 0" },
+        .{ .draft = true, .json = "{\"rope_parameters\":{\"rope_theta\":-1}}", .why = "rope_parameters.rope_theta is -1, it must be above 0" },
+        .{ .draft = true, .json = "{\"dflash_config\":{\"final_logit_softcapping\":-1}}", .why = "dflash_config.final_logit_softcapping is -1, it must be 0 or more" },
+        .{ .draft = true, .json = "{\"dflash_config\":{\"target_layer_ids\":[1,50]}}", .why = "dflash_config.target_layer_ids[1] is 50, it must be from 0 to 2 for a model of 4 layers" },
+    };
+    var wrong: u32 = 0;
+    for (rows) |row| {
+        var json = hint8_json;
+        if (row.draft) {
+            try dirs[2].writeFile(io, .{ .sub_path = "config.json", .data = row.json });
+        } else {
+            const at = std.mem.indexOf(u8, oq4e_json, from) orelse return error.TestUnexpectedResult;
+            json = try std.mem.concat(a, u8, &.{ oq4e_json[0 .. at + from.len], row.json, oq4e_json[at + from.len ..] });
+            try dirs[1].writeFile(io, .{ .sub_path = "config.json", .data = json });
+        }
+        const model_dir = try dirs[if (row.draft) 0 else 1].realPathFileAlloc(io, ".", a);
+        const draft: ?[]const u8 = if (row.draft) draft_dir else null;
+        const want = if (row.draft)
+            try std.fmt.allocPrint(a, "qwen4 draft_model '{s}': config.json: {s}", .{ draft_dir, row.why })
+        else
+            try std.fmt.allocPrint(a, "config.json: {s}", .{row.why});
+        const args: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = if (row.draft) vt_mod.Str.of(try std.fmt.allocPrint(a, "{{\"draft_model\":\"{s}\"}}", .{draft_dir})) else .{},
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        const loaded = vt.load_bytes.?(&args, &bytes);
+        // `open` goes through `planOpen`; its log lines would fail this test.
+        var r: mw.Refusal = .{};
+        const cfg = try qwen4.config.parseConfigJson(a, json);
+        try testing.expectError(error.ConfigRefused, exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, if (row.draft) .hint8 else .oq4e, 8192, 512, 1, 0, null, null, true, draft, &r));
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, loaded.code);
+        for ([_][]const u8{ loaded.whySlice(), r.slice() }) |got| {
+            if (std.mem.eql(u8, got, want)) continue;
+            std.debug.print("{s}\nwant: {s}\ngot:  {s}\n", .{ row.json, want, got });
+            wrong += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), wrong);
 }

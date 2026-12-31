@@ -37,6 +37,7 @@ const fallback_guard = @import("shared/fallback_guard.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const gguf = @import("shared/gguf_weights.zig");
+const model_weights = @import("shared/model_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_hash = @import("shared/ple_hash.zig");
@@ -1455,20 +1456,18 @@ const DlInfo = extern struct {
 
 extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
 
-var rdna_refusal_buf: [256]u8 = @splat(0);
-var rdna_refusal_len: usize = 0;
+var rdna_refusal: config.ParseRefusal = .{};
 
 pub fn lastRefusal() []const u8 {
-    return rdna_refusal_buf[0..rdna_refusal_len];
+    return rdna_refusal.slice();
 }
 
 fn setRefusal(comptime fmt: []const u8, args: anytype) void {
-    const s = std.fmt.bufPrint(&rdna_refusal_buf, fmt, args) catch rdna_refusal_buf[0..0];
-    rdna_refusal_len = s.len;
+    rdna_refusal.setFmt(fmt, args);
 }
 
 fn clearRefusal() void {
-    rdna_refusal_len = 0;
+    rdna_refusal.len = 0;
 }
 
 /// Resolves the precompiled AOT HSACO bundle path strictly beside the engine shared library
@@ -1927,7 +1926,11 @@ pub const RdnaExecutor = struct {
         var dflash2_state: ?rdna_dflash2.RdnaDFlash2State = null;
         errdefer if (dflash2_state) |*df| df.deinit();
         if (df_path_opt) |df_path| {
-            dflash2_state = try rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx, drafter_window);
+            var why: model_weights.Refusal = .{};
+            dflash2_state = rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx, drafter_window, &why) catch |err| {
+                if (why.len > 0) setRefusal("qwen4 draft_model '{s}': {s}", .{ df_path, why.slice() });
+                return err;
+            };
         }
 
         // Every arena exists now. The model must not hold other memory than `load_bytes` promised.
