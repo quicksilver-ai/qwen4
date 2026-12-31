@@ -338,7 +338,21 @@ fn countWrong(what: []const u8, step: usize, i: usize, want: []const []const u8,
     return wrong;
 }
 
-test "group drafts: one step for several requests gives each the tokens and the state of its own step" {
+/// Fills all verify captures with garbage, so that a step cannot pass with what an earlier one left there.
+fn spoilCaptures(m: *Model) void {
+    if (m.exec.group_captures) |gc| @memset(gc.arena.buf.ptr.?[0..gc.arena.capacity()], 0x7F);
+    const vc = &m.exec.slotStatePtr(0).?.verify_capture.?;
+    for ([_][]const qs.Tensor{ vc.gdn_pk, vc.gdn_pv, vc.gdn_pg, vc.gdn_conv_in, vc.attn_cand_k, vc.attn_cand_v, vc.attn_cand_kraw, vc.dflash2_taps[0..vc.dflash2_num_taps] }) |list| {
+        for (list) |t| @memset(t.hostSlice(u8).?, 0x7F);
+    }
+    @memset(vc.ple_conv_cat.?.hostSlice(u8).?, 0x7F);
+}
+
+fn roundLogits(row: []const f32, out: []u16) void {
+    for (row, out) |x, *y| y.* = qs.f32ToBf16(x);
+}
+
+test "group drafts: one step for several requests gives each the logits, tokens and state of its own step" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
@@ -371,6 +385,7 @@ test "group drafts: one step for several requests gives each the tokens and the 
         var slots: [8]u32 = undefined;
         var want_tokens: [16]u32 = undefined;
         var want_state: [8][]const []const u8 = undefined;
+        const want_logits = try a.alloc(u16, 16 * VOCAB);
         var total: usize = 0;
         for (rows, 0..) |n, i| {
             // The groups start at another prompt each time, and the places are in another order than the requests.
@@ -382,9 +397,14 @@ test "group drafts: one step for several requests gives each the tokens and the 
             try m.read(slot, prompt, prompt.len);
             if (n == 1) {
                 want_tokens[total] = try m.step(slot, own[0]);
+                roundLogits(@as([*]const f32, @ptrCast(@alignCast(m.exec.logitsRowPtr(slot, 0).?)))[0..VOCAB], want_logits[total * VOCAB ..][0..VOCAB]);
             } else {
                 const chain = try SpecTree.fromLinearChain(own[0], own[1..]);
                 try m.exec.lendVerifyCapture(slot);
+                // A check only reads, so it can run twice: for the logits and for the tokens.
+                var logits: [8]?[]const f32 = undefined;
+                _ = try m.exec.verifySpeculativeTreeLogits(slot, &chain, logits[0..n], &m.hash, &m.tel);
+                for (logits[0..n], total..) |row, at| roundLogits(row.?, want_logits[at * VOCAB ..][0..VOCAB]);
                 _ = try m.exec.verifySpeculativeTree(slot, &chain, want_tokens[total..][0..n], &m.hash, &m.tel);
                 const accepted: u32 = @intCast((i + gi) % n);
                 try m.exec.commitSpeculativeRound(slot, accepted, own[0 .. accepted + 1], &m.hash, &m.tel);
@@ -400,9 +420,17 @@ test "group drafts: one step for several requests gives each the tokens and the 
             try m.read(slots[i], prompt, prompt.len);
             if (n > 1) try m.exec.lendVerifyCapture(slots[i]);
         }
+        spoilCaptures(&m);
         try m.exec.submitGroupGreedy(slots[0..rows.len], tokens[0..total], rows, &m.hash, &m.tel);
         const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
         try testing.expectEqual(@as(usize, 1), out.receipt.command_buffers);
+        for (0..total) |at| {
+            const want = want_logits[at * VOCAB ..][0..VOCAB];
+            const got = m.exec.last_bf16_logits_for_test.?[at * VOCAB ..][0..VOCAB];
+            if (std.mem.eql(u16, want, got)) continue;
+            wrong += 1;
+            std.debug.print("[group drafts] group {d}: the logits of row {d} differ from token {d} on\n", .{ gi, at, std.mem.indexOfDiff(u16, want, got).? });
+        }
         if (std.mem.indexOfDiff(u32, want_tokens[0..total], out.out_tokens[0..total])) |at| {
             wrong += 1;
             std.debug.print("[group drafts] group {d}: row {d} gives token {d}, alone {d}\n", .{ gi, at, out.out_tokens[at], want_tokens[at] });
