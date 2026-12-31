@@ -130,7 +130,7 @@ Drafts make the output faster. The engine checks each drafted token and keeps on
 
 - On a Mac (routes `hint8` and `oq4e`), there is no fixed request cap: the engine fits `max_concurrent` to available memory (or `--memory-budget-mb`) and prints `requested max_concurrent=<n>: fitted to <k> by memory` if reduced. Extra places are allocated lazily in pool blocks off the step thread, and decode steps run in balanced groups of up to 16 rows. On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
 - Each place for a request keeps its own cache for the whole context, so the engine needs more memory for each one.
-- While two or more requests run, the engine makes no drafts for them.
+- On a Mac with the `hint8` route and the DFlash2 draft model, two requests that start close together can both use drafts. Both must be greedy (`temperature` 0), without `logprobs` or penalties. While three or more requests run, the engine makes no drafts for them, and a request that was left without drafts gets none until its end. `MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS=1` switches drafts off while two requests run.
 - Additional requests wait in `quickbatch`'s queue until a place is free (no fixed 16-request queue limit; bounded by `qsrv`'s `--max-connections`).
 
 ### Memory and speed
