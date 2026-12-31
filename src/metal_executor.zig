@@ -2649,6 +2649,16 @@ pub const MetalExecutor = struct {
             self.drafter_chained_scratch_bytes = sizes.drafter_chained_scratch_bytes;
         }
 
+        /// Groups do not draft: plans the steps again without the rows for it.
+        fn dropGroupDrafts(self: *OpenPlan, max_concurrent: u32) ExecutorError!void {
+            std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
+            self.state_spec.draft_requests = 0;
+            var base = self.scratch_peak.base;
+            base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, 0);
+            self.scratch_peak = .init(base, MAX_STEP_TOKENS, self.scratch_peak.extras);
+            self.setChunk(try self.sizesFor(self.resolved_chunk));
+        }
+
         /// The chunk of the plan, and the larger sizes of `route.PREFILL_CHUNKS` that the pack can run.
         pub fn servedChunks(self: *const OpenPlan, buf: *[route.PREFILL_CHUNKS.len]u32) []const u32 {
             buf[0] = self.resolved_chunk;
@@ -2940,6 +2950,7 @@ pub const MetalExecutor = struct {
 
         // The budget check includes the drafter and the PLE cache, and comes before any allocation
         // or weight read (P09, P10, R3).
+        if (!plan.memory.fits(memory_budget_bytes) and plan.state_spec.draft_requests > 0) try plan.dropGroupDrafts(max_concurrent);
         if (plan.memory.fits(memory_budget_bytes)) {
             // The captures of the requests that draft together come with the first extra block. If there is no room for
             // both, a second request is worth more than its drafts.
@@ -2957,8 +2968,7 @@ pub const MetalExecutor = struct {
                     if (spec.draft_requests > 0) try GroupCaptures.planBytes(allocator, spec.*) else 0,
                 );
                 if (spec.draft_requests == 0 or plan.memory_contract.extra_block_count > 0) return plan;
-                std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
-                spec.draft_requests = 0;
+                try plan.dropGroupDrafts(max_concurrent);
             }
         }
 
