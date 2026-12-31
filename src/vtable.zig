@@ -3210,6 +3210,16 @@ test "vtable: verdictFromOpenError maps UnsupportedPackFormat to .unsupported (#
     try testing.expect(std.mem.indexOf(u8, v.whySlice(), "pack format") != null);
 }
 
+test "vtable: an arena without memory is too large, in the words of the refusal, on both routes (#411)" {
+    const testing = std.testing;
+    var refusal: model_weights.Refusal = .{};
+    refusal.setFmt("its part weights needs 7 bytes", .{});
+    for ([_]Verdict{ verdictFromOpenError(error.ArenaOutOfMemory, &refusal), verdictFromRdnaError(error.ArenaOutOfMemory, &refusal) }) |v| {
+        try testing.expectEqual(Verdict.Code.too_large, v.code);
+        try testing.expectEqualStrings("its part weights needs 7 bytes", v.whySlice());
+    }
+}
+
 test "vtable (#111): supportsGpuTopK returns false on rdna_gguf and config-only handles" {
     const testing = std.testing;
     const alloc = testing.allocator;

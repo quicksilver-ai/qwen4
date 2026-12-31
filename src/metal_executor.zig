@@ -3311,7 +3311,7 @@ pub const MetalExecutor = struct {
         const idx = &open_plan.idx;
 
         const memory = open_plan.memory;
-        var weights_arena = try ctx.createArena(@intCast(memory.bytes(.weights)));
+        var weights_arena = try memory_plan.createArena(&ctx, .weights, memory.bytes(.weights), refusal_out);
         errdefer weights_arena.deinit();
         // Wire weights_arena into MTLResidencySet under MemoryLedger's wired_limit BEFORE the
         // first GPU command buffer (`prep_cb`); if the limit refuses, continue unwired and
@@ -3345,7 +3345,7 @@ pub const MetalExecutor = struct {
         if (open_plan.ext_ple_index) |*ext_idx| {
             const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
             ple_from = .{ .idx = ext_idx, .layer_base = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable };
-            if (ple_resident) ple_arena_opt = try ctx.createArena(@intCast(memory.bytes(.ple_table)));
+            if (ple_resident) ple_arena_opt = try memory_plan.createArena(&ctx, .ple_table, memory.bytes(.ple_table), refusal_out);
             const found = if (ple_resident)
                 try mw.loadWrappedPleTableAnyForConfig(&ple_arena_opt.?, ext_idx, ple_from.layer_base, resolved_cfg, refusal_out)
             else
@@ -3371,17 +3371,11 @@ pub const MetalExecutor = struct {
         const state_spec = open_plan.state_spec;
         const scratch_bytes = memory.bytes(.scratch);
 
-        var state_arena = try ctx.createArena(@intCast(memory.bytes(.slot_state)));
+        var state_arena = try memory_plan.createArena(&ctx, .slot_state, memory.bytes(.slot_state), refusal_out);
         errdefer state_arena.deinit();
         _ = state_arena.buf.wire();
 
-        var scratch_arena = ctx.createArena(@intCast(scratch_bytes)) catch |err| {
-            std.log.err(
-                "qwen4: scratch arena alloc failed for ctx={d} chunk={d}: requested={d} bytes ({s})",
-                .{ context_window, resolved_chunk, scratch_bytes, @errorName(err) },
-            );
-            return err;
-        };
+        var scratch_arena = try memory_plan.createArena(&ctx, .scratch, scratch_bytes, refusal_out);
         errdefer scratch_arena.deinit();
         _ = scratch_arena.buf.wire();
 
@@ -3395,7 +3389,7 @@ pub const MetalExecutor = struct {
         }
         if (memory.bytes(.plain_scratch) > 0) {
             for (&plain_scratch_arenas) |*pa_opt| {
-                var pa = try ctx.createArena(@intCast(memory.bytes(.plain_scratch) / PLAIN_SCRATCH_ARENAS));
+                var pa = try memory_plan.createArena(&ctx, .plain_scratch, memory.bytes(.plain_scratch) / PLAIN_SCRATCH_ARENAS, refusal_out);
                 errdefer pa.deinit();
                 _ = pa.buf.wire();
                 pa_opt.* = pa;
@@ -3410,7 +3404,7 @@ pub const MetalExecutor = struct {
         if (memory.bytes(.mtp_draft) > 0) {
             const mtp_draft_one_bytes = memory.bytes(.mtp_draft) / MTP_DRAFT_ARENAS;
             for (&mtp_draft_arenas) |*ma_opt| {
-                var ma = try ctx.createArena(@intCast(mtp_draft_one_bytes));
+                var ma = try memory_plan.createArena(&ctx, .mtp_draft, mtp_draft_one_bytes, refusal_out);
                 errdefer ma.deinit();
                 _ = ma.buf.wire();
                 ma_opt.* = ma;
@@ -3475,7 +3469,7 @@ pub const MetalExecutor = struct {
         const t_after_lm_q2 = gpu_step.monotonicNowNs();
 
         var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_index) |*df2_idx|
-            try drafter_dflash2.loadWithPlan(allocator, &ctx, &scratch_arena, df2_idx, active_route, open_plan.df2_q4, open_plan.df2_plan.?)
+            try drafter_dflash2.loadWithPlan(allocator, &ctx, &scratch_arena, df2_idx, active_route, open_plan.df2_q4, open_plan.df2_plan.?, refusal_out)
         else
             null;
         errdefer if (dflash2_opt) |*dw| dw.deinit();

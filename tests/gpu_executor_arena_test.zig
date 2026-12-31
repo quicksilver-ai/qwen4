@@ -350,6 +350,59 @@ fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
     for (tables.items) |t| try file.writePositionalAll(io, std.mem.sliceAsBytes(t.values), data_start + t.offset);
 }
 
+test "metal_executor: an arena that cannot be allocated refuses the load with its name and its size (#411)" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const memory_plan = qwen4.memory_plan;
+    {
+        var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
+        defer ctx.deinit();
+        if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+
+    var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = model_dir,
+        .options_json = "{\"prefill_chunk\":2048,\"ple_mode\":\"resident\"}",
+        .context_window = 8192,
+    });
+    defer eng.close();
+    const init = struct {
+        fn run(dir: []const u8, e: *qwen4.engine.Engine, refusal: *qwen4.model_weights.Refusal) !metal_executor.MetalExecutor {
+            return metal_executor.MetalExecutor.initWithOptions(testing.allocator, dir, e.cfg, e.active_route, e.ple_mode, e.ple_cache_mb, e.context_window, e.prefill_chunk, e.prefill_router, e.prompt_reuse, 1, 0, &e.ple_ngram.?, e.suppress_mask, e.draft_model, refusal);
+        }
+    }.run;
+
+    // The load opens if the memory is there, and says how large each arena is.
+    var refusal: qwen4.model_weights.Refusal = .{};
+    const planned = blk: {
+        var exec = try init(model_dir, &eng, &refusal);
+        defer exec.deinit();
+        break :blk exec.memory;
+    };
+    defer memory_plan.fail_part_for_test = null;
+    for ([_]struct { part: memory_plan.Part, arenas: u64 = 1 }{
+        .{ .part = .weights },
+        .{ .part = .slot_state },
+        .{ .part = .scratch },
+        .{ .part = .plain_scratch, .arenas = metal_executor.PLAIN_SCRATCH_ARENAS },
+        .{ .part = .mtp_draft, .arenas = metal_executor.MTP_DRAFT_ARENAS },
+    }) |c| {
+        errdefer std.debug.print("part {t}: {s}\n", .{ c.part, refusal.slice() });
+        memory_plan.fail_part_for_test = c.part;
+        refusal = .{};
+        try testing.expectError(error.ArenaOutOfMemory, init(model_dir, &eng, &refusal));
+        var want: [96]u8 = undefined;
+        const text = try std.fmt.bufPrint(&want, "its part {t} needs {d} bytes (", .{ c.part, planned.bytes(c.part) / c.arenas });
+        try testing.expect(std.mem.indexOf(u8, refusal.slice(), text) != null);
+    }
+}
+
 test "metal_executor: the host memory that stays after open is in the memory plan (#176)" {
     const testing = std.testing;
     const io = std.Io.Threaded.global_single_threaded.io();
