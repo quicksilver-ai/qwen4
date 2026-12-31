@@ -252,7 +252,7 @@ pub const DENSE_GEMV_MAX_ROWS: u32 = 12;
 pub const DENSE_LAUNCH_ROWS: u32 = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
 
 /// Single-owner step classification for dense-trunk and full-LM-head chunked GEMV dispatch.
-/// Only `.batched_decode` widens `<= 12`-row BF16-act GEMV chunking across `B = 13..16`;
+/// Only `.batched_decode` runs the BF16-act GEMV above `DENSE_GEMV_MAX_ROWS` rows (`B = 13..16`);
 /// `.prompt_or_verify` leaves all existing `13..16`-row prompt-piece INT8 borders untouched.
 pub const StepDispatchKind = enum { prompt_or_verify, batched_decode };
 
