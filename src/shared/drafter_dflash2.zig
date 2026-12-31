@@ -44,8 +44,6 @@ pub const DEFAULT_TARGET_LAYERS = [_]u32{ 19, 23, 27, 31, 35 };
 pub const ScratchCursor = drafter_mtp.ScratchCursor;
 
 pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || forward_dataflow.DataflowError || turbonax_dflash2.Error || config_refusal.Error || error{
-    /// The drafter does not know every token of the model.
-    InvalidDFlash2Config,
     InvalidDFlash2Codebook,
     DFlash2DirNotFound,
     DFlash2ConfigNotFound,
@@ -192,14 +190,12 @@ pub const DFlash2Config = struct {
 
     /// The drafter works on tokens of the trunk, so it must know all of them. The mask token is a row of the
     /// trunk's embedding table, and the kernels take it as an i32.
-    pub fn validateVocab(self: *const DFlash2Config, trunk_vocab: u32, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
-        if (self.vocab_size < trunk_vocab) {
-            model_weights.Refusal.setOpt(refusal_out, "dflash2 vocab_size={d} is smaller than the model's ({d})", .{ self.vocab_size, trunk_vocab });
-            return error.InvalidDFlash2Config;
-        }
-        if (self.mask_token_id < trunk_vocab and self.mask_token_id <= std.math.maxInt(i32)) return;
-        model_weights.Refusal.setOpt(refusal_out, "dflash2 mask_token_id={d} is not a token of the model (vocab_size={d})", .{ self.mask_token_id, trunk_vocab });
-        return error.InvalidDFlash2Config;
+    pub fn validateVocab(self: *const DFlash2Config, trunk_vocab: u32, refusal: *model_weights.Refusal) error{ConfigRefused}!void {
+        if (self.vocab_size < trunk_vocab)
+            return config_refusal.refuse(refusal, self.placeOf("vocab_size"), .{ .int = self.vocab_size }, "at least {d}, the vocabulary of the model", .{trunk_vocab});
+        const last = @min(trunk_vocab -| 1, std.math.maxInt(i32));
+        if (self.mask_token_id > last)
+            return config_refusal.refuse(refusal, self.placeOf("mask_token_id"), .{ .int = self.mask_token_id }, "from 0 to {d}, a token of the model", .{last});
     }
 
     pub fn toTapSpec(
@@ -854,7 +850,7 @@ pub fn planFromDir(
         const parsed = try readDrafterConfig(allocator, &pack, refusal_out);
         var unused: model_weights.Refusal = .{};
         try parsed.validateTrunkLayers(trunk_layers, layer_shift, refusal_out orelse &unused);
-        try parsed.validateVocab(trunk_vocab, refusal_out);
+        try parsed.validateVocab(trunk_vocab, refusal_out orelse &unused);
         try validateGeometry(parsed, refusal_out);
         break :blk parsed;
     };
@@ -2624,6 +2620,28 @@ test "drafter_dflash2: planFromDir accepts trunk_layers and layer_shift instead 
         error.DFlash2DirNotFound,
         planFromDir(testing.allocator, "/nonexistent-dflash2-dir", .hint8, false, 40, 248320, 0, null),
     );
+}
+
+test "drafter_dflash2 (#411): a vocabulary or a mask token that does not fit the model is refused with its key" {
+    const max_i32 = std.math.maxInt(i32);
+    for ([_]struct { json: []const u8, trunk_vocab: u32, why: ?[]const u8 }{
+        .{ .json = "{\"dflash_config\":{\"mask_token_id\":512}}", .trunk_vocab = 513, .why = null },
+        .{ .json = "{\"dflash_config\":{\"mask_token_id\":512}}", .trunk_vocab = 512, .why = "dflash_config.mask_token_id is 512, it must be from 0 to 511, a token of the model" },
+        .{ .json = "{\"vocab_size\":513,\"mask_token_id\":0}", .trunk_vocab = 513, .why = null },
+        .{ .json = "{\"vocab_size\":512,\"mask_token_id\":0}", .trunk_vocab = 513, .why = "vocab_size is 512, it must be at least 513, the vocabulary of the model" },
+        .{ .json = "{\"vocab_size\":4000000000,\"mask_token_id\":2147483647}", .trunk_vocab = 4_000_000_000, .why = null },
+        .{ .json = "{\"vocab_size\":4000000000,\"mask_token_id\":2147483648}", .trunk_vocab = 4_000_000_000, .why = std.fmt.comptimePrint("mask_token_id is 2147483648, it must be from 0 to {d}, a token of the model", .{max_i32}) },
+    }) |c| {
+        var refusal: model_weights.Refusal = .{};
+        const cfg = try DFlash2Config.parseFromJson(std.testing.allocator, c.json, &refusal);
+        const result = cfg.validateVocab(c.trunk_vocab, &refusal);
+        const why = c.why orelse {
+            try result;
+            continue;
+        };
+        try std.testing.expectError(error.ConfigRefused, result);
+        try std.testing.expectEqualStrings(why, refusal.slice()["config.json: ".len..]);
+    }
 }
 
 test "drafter_dflash2: device attn_meta formula matches planAppend + planDraftAttn across k_commit and ring states (#274 B2)" {
