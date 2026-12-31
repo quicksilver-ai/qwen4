@@ -392,6 +392,7 @@ test "metal_executor: an arena that cannot be allocated refuses the load with it
         .{ .part = .scratch },
         .{ .part = .plain_scratch, .arenas = metal_executor.PLAIN_SCRATCH_ARENAS },
         .{ .part = .mtp_draft, .arenas = metal_executor.MTP_DRAFT_ARENAS },
+        .{ .part = .kept_turn },
     }) |c| {
         errdefer std.debug.print("part {t}: {s}\n", .{ c.part, refusal.slice() });
         memory_plan.fail_part_for_test = c.part;

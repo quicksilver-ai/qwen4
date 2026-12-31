@@ -3556,7 +3556,7 @@ pub const MetalExecutor = struct {
         }
         const turn_bytes = memory.bytes(.kept_turn);
         var turn: ?TurnStateArena = if (turn_bytes > 0)
-            try TurnStateArena.init(allocator, &ctx, state_spec, turn_bytes)
+            try TurnStateArena.init(allocator, &ctx, state_spec, turn_bytes, refusal_out)
         else
             null;
         errdefer if (turn) |*t| t.deinit(allocator);
@@ -3835,8 +3835,8 @@ pub const MetalExecutor = struct {
         arena: qs.Arena,
         state: TurnState,
 
-        fn init(allocator: Allocator, ctx: *qs.Context, spec: SlotStateSpec, bytes: u64) ExecutorError!TurnStateArena {
-            var arena = try ctx.createArena(@intCast(bytes));
+        fn init(allocator: Allocator, ctx: *qs.Context, spec: SlotStateSpec, bytes: u64, refusal_out: ?*model_weights.Refusal) ExecutorError!TurnStateArena {
+            var arena = try memory_plan.createArena(ctx, .kept_turn, bytes, refusal_out);
             errdefer arena.deinit();
             var sink: StateArenaSink = .{ .load = &arena };
             const state = try TurnState.init(allocator, &sink, spec);
@@ -3872,7 +3872,7 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (self.turn == null) {
             const spec = self.state_spec orelse return error.InvalidSlot;
-            self.turn = try TurnStateArena.init(self.allocator, &self.ctx, spec, self.memory.bytes(.kept_turn));
+            self.turn = try TurnStateArena.init(self.allocator, &self.ctx, spec, self.memory.bytes(.kept_turn), null);
         }
         self.turn.?.state.handle = 0;
         self.turn.?.state.df2 = null;
