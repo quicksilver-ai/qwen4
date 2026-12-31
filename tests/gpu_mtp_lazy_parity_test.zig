@@ -1334,6 +1334,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                     null,
                 );
                 defer exec2.deinit();
+                try exec2.materializeExtraBlocksSync();
                 const rt_before2 = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec2.ctx.dev.runtimeCompileCount() else 0;
 
                 // Seed a live pending lazy draft on Slot 0 (owner 0).
@@ -1351,35 +1352,42 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 try testing.expect(exec2.pending_mtp_lazy != null);
                 try testing.expectEqual(@as(u32, 0), exec2.pending_mtp_lazy.?.slot);
 
-                // Transfer drafter ownership to Slot 1: MUST drain Slot 0's pending lazy draft cleanly (no leak!).
+                // M2: Requesting drafter ownership on Block-1 place 1 clears ownership (`null`) and
+                // drains Slot 0's pending lazy draft cleanly (solo drafter never leaves Block 0).
                 try exec2.setDrafterOwner(1);
                 try testing.expect(exec2.pending_mtp_lazy == null);
+                try testing.expectEqual(@as(?u32, null), exec2.df2_owner_slot);
                 exec2.resetSlotStateForce(1);
                 _ = try exec2.runForwardStep(1, p_hw, .prefill, true, &ple_nh, &tel);
                 const r_s1 = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec2.logitsRowPtr(1, 0).?)))[0..VOCAB]);
                 var d_s1: [4]u32 = @splat(0);
                 var a_s1: [5]u32 = @splat(0);
-                try testing.expectEqual(@as(u32, 4), (try exec2.runGreedySpeculativeRound(1, r_s1, 4, &d_s1, &a_s1, &ple_nh, &tel)).n_draft);
-                var act_s1: [5]u32 = .{ r_s1, d_s1[0], d_s1[1], d_s1[2], d_s1[3] };
-                const v_s1 = try greedyVerify(&act_s1, &a_s1, &eos_ids);
-                var nd_s1: [4]u32 = @splat(0);
-                var na_s1: [5]u32 = @splat(0);
-                _ = try exec2.commitAndDraftVerifyNextMtpLazy(1, v_s1.accepted, act_s1[0 .. v_s1.accepted + 1], null, v_s1.bonus, 4, &eos_ids, true, &nd_s1, &na_s1, &ple_nh, &tel);
-                try testing.expect(exec2.pending_mtp_lazy != null);
-                try testing.expectEqual(@as(u32, 1), exec2.pending_mtp_lazy.?.slot);
+                try testing.expectEqual(@as(u32, 0), (try exec2.runGreedySpeculativeRound(1, r_s1, 4, &d_s1, &a_s1, &ple_nh, &tel)).n_draft);
 
-                // While a plain-greedy step is in flight on Slot 0, `submitPlainGreedyFirst` drains Slot 1's
-                // pending lazy draft, and `submitMtpLazyCommitAndNext` MUST return null (`pending_plain_len > 0`).
+                // Restoring ownership to Slot 0 resumes lazy drafting; while a plain-greedy step is
+                // in flight on Slot 1, `submitPlainGreedyFirst` drains Slot 0's pending lazy draft
+                // and `submitMtpLazyCommitAndNext` MUST return null (`pending_plain_len > 0`).
+                try exec2.setDrafterOwner(0);
                 exec2.resetSlotStateForce(0);
-                exec2.setSlotDFlash2TapEnabled(0, false);
-                exec2.setSlotMtpObserveEnabled(0, false);
-                _ = try exec2.runForwardStep(0, p_hw[0..8], .prefill, true, &ple_nh, &tel);
-                try exec2.submitPlainGreedyFirst(0, 1, false, &ple_nh, &tel);
+                _ = try exec2.runForwardStep(0, p_hw, .prefill, true, &ple_nh, &tel);
+                const r_s0b = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec2.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+                try testing.expectEqual(@as(u32, 4), (try exec2.runGreedySpeculativeRound(0, r_s0b, 4, &d_s0, &a_s0, &ple_nh, &tel)).n_draft);
+                var act_s0b: [5]u32 = .{ r_s0b, d_s0[0], d_s0[1], d_s0[2], d_s0[3] };
+                const v_s0b = try greedyVerify(&act_s0b, &a_s0, &eos_ids);
+                _ = try exec2.commitAndDraftVerifyNextMtpLazy(0, v_s0b.accepted, act_s0b[0 .. v_s0b.accepted + 1], null, v_s0b.bonus, 4, &eos_ids, true, &nd_s0, &na_s0, &ple_nh, &tel);
+                try testing.expect(exec2.pending_mtp_lazy != null);
+                try testing.expectEqual(@as(u32, 0), exec2.pending_mtp_lazy.?.slot);
+
+                exec2.resetSlotStateForce(1);
+                exec2.setSlotDFlash2TapEnabled(1, false);
+                exec2.setSlotMtpObserveEnabled(1, false);
+                _ = try exec2.runForwardStep(1, p_hw[0..8], .prefill, true, &ple_nh, &tel);
+                try exec2.submitPlainGreedyFirst(1, 1, false, &ple_nh, &tel);
                 try testing.expect(exec2.pending_mtp_lazy == null);
                 try testing.expect(exec2.pending_plain_len > 0);
-                var act_s1b: [5]u32 = .{ v_s1.bonus, nd_s1[0], nd_s1[1], nd_s1[2], nd_s1[3] };
-                const v_s1b = try greedyVerify(&act_s1b, &na_s1, &eos_ids);
-                const sub_plain_busy = try exec2.submitMtpLazyCommitAndNext(1, v_s1b.accepted, act_s1b[0 .. v_s1b.accepted + 1], null, v_s1b.bonus, 4, &eos_ids, true, 4, 5, &ple_nh, &tel);
+                var act_s0c: [5]u32 = .{ v_s0b.bonus, nd_s0[0], nd_s0[1], nd_s0[2], nd_s0[3] };
+                const v_s0c = try greedyVerify(&act_s0c, &na_s0, &eos_ids);
+                const sub_plain_busy = try exec2.submitMtpLazyCommitAndNext(0, v_s0c.accepted, act_s0c[0 .. v_s0c.accepted + 1], null, v_s0c.bonus, 4, &eos_ids, true, 4, 5, &ple_nh, &tel);
                 try testing.expect(sub_plain_busy == null);
                 try testing.expect(exec2.pending_mtp_lazy == null);
                 exec2.discardPendingPlainGreedyAll();
@@ -1653,14 +1661,15 @@ test "shared 1x drafter ownership: non-owner slot returns 0 and increments draft
         else => return err,
     };
     defer exec.deinit();
+    try exec.materializeExtraBlocksSync();
 
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
     var prompt: [16]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 5) % VOCAB);
 
-    // Slot 0 initially owns the shared 1x MTP drafter; slot 1 does not.
-    try testing.expect(exec.slot_states[0].mtp != null);
-    try testing.expect(exec.slot_states[1].mtp == null);
+    // Block 0 (slot 0) owns the shared 1x MTP drafter; Block 1 (slot 1) does not.
+    try testing.expect(exec.slotStateConstPtr(0).?.mtp != null);
+    try testing.expect(exec.slotStateConstPtr(1).?.mtp == null);
     try testing.expectEqual(@as(u64, 0), exec.drafts_skipped_not_owner);
 
     _ = try exec.runForwardStep(1, &prompt, .prefill, true, &ple_nh, &tel);
@@ -1671,17 +1680,23 @@ test "shared 1x drafter ownership: non-owner slot returns 0 and increments draft
     try testing.expectEqual(@as(u32, 0), (try exec.runGreedySpeculativeRound(1, 11, 4, &d1, &a1, &ple_nh, &tel)).n_draft);
     try testing.expectEqual(@as(u64, 2), exec.drafts_skipped_not_owner);
 
-    // Transfer drafter ownership to slot 1 and run a fresh prefill on slot 1: now slot 1 drafts
-    // and `drafts_skipped_not_owner` does not advance; slot 0 now skips and increments.
-    // Compare slot 1's 4 drafts against a fresh `max_concurrent=1` executor to prove zero state leak.
+    // M2: Solo drafter stays pinned to Block 0; requesting Block-1 place 1 clears ownership (`null`)
+    // without moving `mtp` off Block 0, so both slots skip drafting while `df2_owner_slot == null`.
     try exec.setDrafterOwner(1);
-    try testing.expect(exec.slot_states[1].mtp != null);
-    try testing.expect(exec.slot_states[0].mtp == null);
-    exec.resetSlotStateForce(1);
-    _ = try exec.runForwardStep(1, &prompt, .prefill, true, &ple_nh, &tel);
-    const root1 = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(1, 0).?)))[0..VOCAB]);
-    try testing.expectEqual(@as(u32, 4), try exec.draftStep(1, root1, 4, &d1));
-    try testing.expectEqual(@as(u64, 2), exec.drafts_skipped_not_owner);
+    try testing.expectEqual(@as(?u32, null), exec.df2_owner_slot);
+    try testing.expect(exec.slotStateConstPtr(0).?.mtp != null);
+    try testing.expect(exec.slotStateConstPtr(1).?.mtp == null);
+    try testing.expectEqual(@as(u32, 0), try exec.draftStep(1, 11, 4, &d1));
+    try testing.expectEqual(@as(u64, 3), exec.drafts_skipped_not_owner);
+
+    // Restoring ownership to Block 0 (slot 0) drafts bit-identically to a fresh `max_concurrent=1` executor.
+    try exec.setDrafterOwner(0);
+    exec.resetSlotStateForce(0);
+    _ = try exec.runForwardStep(0, &prompt, .prefill, true, &ple_nh, &tel);
+    const root0 = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+    var d0: [4]u32 = @splat(0);
+    try testing.expectEqual(@as(u32, 4), try exec.draftStep(0, root0, 4, &d0));
+    try testing.expectEqual(@as(u64, 3), exec.drafts_skipped_not_owner);
 
     var exec_fresh = try qwen4.metal_executor.MetalExecutor.init(
         alloc,
@@ -1698,12 +1713,8 @@ test "shared 1x drafter ownership: non-owner slot returns 0 and increments draft
     defer exec_fresh.deinit();
     _ = try exec_fresh.runForwardStep(0, &prompt, .prefill, true, &ple_nh, &tel);
     const root_fresh = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec_fresh.logitsRowPtr(0, 0).?)))[0..VOCAB]);
-    try testing.expectEqual(root_fresh, root1);
+    try testing.expectEqual(root_fresh, root0);
     var d_fresh: [4]u32 = @splat(0);
     try testing.expectEqual(@as(u32, 4), try exec_fresh.draftStep(0, root_fresh, 4, &d_fresh));
-    try testing.expectEqualSlices(u32, &d_fresh, &d1);
-
-    var d0: [4]u32 = @splat(0);
-    try testing.expectEqual(@as(u32, 0), try exec.draftStep(0, root1, 4, &d0));
-    try testing.expectEqual(@as(u64, 3), exec.drafts_skipped_not_owner);
+    try testing.expectEqualSlices(u32, &d_fresh, &d0);
 }

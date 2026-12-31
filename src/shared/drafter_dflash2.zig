@@ -827,7 +827,7 @@ pub fn readDrafterConfig(allocator: Allocator, pack: *const pack_fs.ModelPack, r
 }
 
 /// Takes `pack`, also if it fails.
-fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack, refusal_out: ?*model_weights.Refusal) DFlash2Error!ckpt.CheckpointIndex {
+pub fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack, refusal_out: ?*model_weights.Refusal) DFlash2Error!ckpt.CheckpointIndex {
     return ckpt.indexCheckpointPack(allocator, pack, refusal_out) catch |err| switch (err) {
         error.NoSafetensorsFound => error.DFlash2WeightsNotFound,
         else => |e| e,

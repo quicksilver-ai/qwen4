@@ -4292,16 +4292,17 @@ test "qwen4 live GPU: unified GdnStepSplit4Decode2Disp (TL=1 & TL=8, joined QKVZ
     }
 }
 
-test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-bit (0-ULP)" {
-    const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+test "qwen4 GPU parity: encodeHcReadFused at M=2..64 matches M=1 row by row bit-for-bit (0-ULP)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    for ([_]i32{ 2, 8, 9, 15, 16, 17, 24, 25, 32, 33, 62, 64 }) |m| try expectHcReadMatchesSingleRows(&ctx, m);
+}
 
+fn expectHcReadMatchesSingleRows(ctx: *qs.Context, m: i32) !void {
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    const m: i32 = 62;
     const h_in = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
     const prev_out = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
     const prev_inj = try arena.allocTensor(&.{ m, 4 }, .bfloat16);
@@ -4345,9 +4346,10 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     };
 
     const dummy_t = try arena.allocTensor(&.{1}, .bfloat16);
-    const n4_sc = try arena.allocTensor(&.{ 8, 4, 2048 }, .bfloat16);
-    const dp_sc = try arena.allocTensor(&.{ 8, 4, 256 }, .float32);
-    const ip_sc = try arena.allocTensor(&.{ 8, 4, 4 }, .float32);
+    const round_rows = qwen4.routes.forward_dataflow.HC_DEC_ROUND_ROWS;
+    const n4_sc = try arena.allocTensor(&.{ round_rows, 4, 2048 }, .bfloat16);
+    const dp_sc = try arena.allocTensor(&.{ round_rows, 4, 256 }, .float32);
+    const ip_sc = try arena.allocTensor(&.{ round_rows, 4, 4 }, .float32);
     const hc_sc: qwen4.routes.forward_dataflow.HcScratch = .{
         .n4_unit = dummy_t,
         .n4 = n4_sc,
@@ -4367,7 +4369,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
         .inj_part_f32 = ip_sc,
     };
 
-    var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+    var s = try qwen4.routes.gpu_step.StepScope.begin(ctx, null);
     errdefer s.abort();
     const enc = &s.enc;
     try qwen4.routes.forward_dataflow.encodeHcReadFused(
@@ -4410,7 +4412,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     for (inj_tiled.hostSlice(u16).?, inj_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_inj += 1; };
     var bad_hn: usize = 0;
     for (h_next_tiled.hostSlice(u16).?, h_next_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_hn += 1; };
-    std.debug.print("[qwen4 HC tiled M=62 vs 62x M=1] PASS bad_mix={d} bad_inj={d} bad_hn={d}\n", .{ bad_mix, bad_inj, bad_hn });
+    std.debug.print("[qwen4 HC M={d} vs M=1] bad_mix={d} bad_inj={d} bad_hn={d}\n", .{ m, bad_mix, bad_inj, bad_hn });
     try std.testing.expectEqual(@as(usize, 0), bad_mix);
     try std.testing.expectEqual(@as(usize, 0), bad_inj);
     try std.testing.expectEqual(@as(usize, 0), bad_hn);
@@ -4646,6 +4648,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             null,
         );
         defer exec.deinit();
+        _ = try exec.ensureTestSlotState(1);
         try std.testing.expect(exec.weights.mtp != null);
         // The depth is the one of the plan, also if the variable changes after the open.
         try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "1", 1));
@@ -12034,14 +12037,14 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     defer alloc.free(cfg_json);
 
     const LogCapture = struct {
-        saw_single_stream_warn: bool = false,
+        saw_fit_warn: bool = false,
         fn onLog(ctx_ptr: *anyopaque, msg: *const qwen4.vtable.LogMsg) callconv(.c) void {
             const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
             const s = msg.textSlice();
-            if (std.mem.indexOf(u8, s, "1 request at a time") != null and
-                std.mem.indexOf(u8, s, "queues up to 16") != null)
+            if (std.mem.indexOf(u8, s, "max_concurrent=500") != null and
+                std.mem.indexOf(u8, s, "fitted to") != null)
             {
-                st.saw_single_stream_warn = true;
+                st.saw_fit_warn = true;
             }
         }
     };
@@ -12059,32 +12062,63 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
         .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
         .host = &host,
     };
-    var open_req_4 = open_req_1;
-    open_req_4.max_concurrent = 4;
+    var open_req_16 = open_req_1;
+    open_req_16.max_concurrent = 16;
+    var open_req_20 = open_req_1;
+    open_req_20.max_concurrent = 20;
 
     const eng = qwen4.engine_entry.loadEngineV2();
 
-    // 1. load_bytes clamps max_concurrent to 1 (no 4x slot arena budget).
+    // 1. load_bytes stays constant across max_concurrent >= 2 (Block 0 + batched scratch) and >= N=1.
     var bytes_1: u64 = 0;
-    var bytes_4: u64 = 0;
+    var bytes_16: u64 = 0;
+    var bytes_20: u64 = 0;
     try std.testing.expect(eng.load_bytes.?(&open_req_1, &bytes_1).isOk());
-    try std.testing.expect(eng.load_bytes.?(&open_req_4, &bytes_4).isOk());
-    try std.testing.expectEqual(bytes_1, bytes_4);
+    try std.testing.expect(eng.load_bytes.?(&open_req_16, &bytes_16).isOk());
+    try std.testing.expect(eng.load_bytes.?(&open_req_20, &bytes_20).isOk());
+    try std.testing.expect(bytes_16 >= bytes_1);
+    try std.testing.expectEqual(bytes_16, bytes_20);
 
-    // 2. open with max_concurrent=4 forces max_concurrent=1, caps.batches=false, and reports it clearly.
+    // 2. open with max_concurrent=20 accepts 20 when memory fits (no fixed 16 cap), and a request
+    // exceeding the memory budget fits below requested and logs the fitted count clearly.
+    {
+        var open_info: qwen4.engine_entry.Info = .{};
+        var open_v: qwen4.engine_entry.Verdict = .{};
+        const open_eh = eng.open.?(&open_req_20, &open_info, &open_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(open_eh);
+        try std.testing.expect(open_v.isOk());
+        try std.testing.expectEqual(@as(u32, 20), open_info.max_concurrent);
+        try std.testing.expect(open_info.caps.batches);
+        try std.testing.expect(open_info.caps.drafts);
+    }
+    {
+        var fit_req = open_req_1;
+        fit_req.max_concurrent = 500;
+        fit_req.memory_budget = bytes_20 + 128 * 1024 * 1024;
+        var fit_info: qwen4.engine_entry.Info = .{};
+        var fit_v: qwen4.engine_entry.Verdict = .{};
+        const fit_eh = eng.open.?(&fit_req, &fit_info, &fit_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(fit_eh);
+        try std.testing.expect(fit_v.isOk());
+        try std.testing.expect(fit_info.max_concurrent >= 2 and fit_info.max_concurrent < 500);
+        try std.testing.expect(fit_info.caps.batches);
+        try std.testing.expect(fit_info.caps.drafts);
+        try std.testing.expect(log_cap.saw_fit_warn);
+        const startup_s = fit_info.startupSlice();
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=500") != null);
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "fitted to") != null);
+    }
+
+    // Open single-stream (max_concurrent=1) to verify 16-queue busy cap, immediate queued cancel,
+    // and mid-verify-commit cancel replay without changing any queue or cancel invariant.
     var e_info: qwen4.engine_entry.Info = .{};
     var e_v: qwen4.engine_entry.Verdict = .{};
-    const eh = eng.open.?(&open_req_4, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    const eh = eng.open.?(&open_req_1, &e_info, &e_v) orelse return error.TestUnexpectedResult;
     defer eng.close.?(eh);
     try std.testing.expect(e_v.isOk());
     try std.testing.expectEqual(@as(u32, 1), e_info.max_concurrent);
     try std.testing.expect(!e_info.caps.batches);
     try std.testing.expect(e_info.caps.drafts);
-    try std.testing.expect(log_cap.saw_single_stream_warn);
-    const startup_s = e_info.startupSlice();
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "1 request at a time") != null);
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "queues up to 16") != null);
 
     const SyncCol = struct {
         mu: std.Io.Mutex = .init,

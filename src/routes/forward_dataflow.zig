@@ -1090,6 +1090,10 @@ pub const DeferredHcWrite = struct {
 
 pub const HC_DEC_MAX_M: u32 = 64;
 
+/// Rows of one round of the decode kernels. turbonax cuts a round into pieces of 8 rows and launches them side by
+/// side, so the scratch holds every row of the round.
+pub const HC_DEC_ROUND_ROWS: u32 = turbonax_hc.hc_unified.MAX_M_ROWS;
+
 /// Transient HINT4L / HINT4v2 gate_up unpack descriptor (`[E, N, K]` int8) co-scheduled with
 /// compute-bound prefill GEMMs (`o_proj`, `router|shared_s1`, `shared_down|moe_s1`).
 pub const OverlapHint4lUnpack = struct {
@@ -1603,7 +1607,7 @@ pub fn encodeOq4eLmHeadDecode(
 
 /// Fused Hyper-Connection read with optional deferred `hcWrite` using `turbonax_hc` (`#47`, `#208`):
 /// - Decode/verify & small prefill (`1 <= M <= 64`, matching plugin `MLX_SERVE_QWEN4_HC_DEC_MAX_M=64`):
-///   `encodeHcL1Unified` -> `encodeHcL2Unified` tiled in `<= 8`-row slices (0-ULP bit-equal to plugin)
+///   `encodeHcL1Unified` -> `encodeHcL2Unified` in rounds of `HC_DEC_ROUND_ROWS` (0-ULP bit-equal to plugin)
 /// - Large prefill (`M > 64`): `encodeHcPrefillDown` -> `encodeHcSiluQuantRfPart` -> `encodeHcUpMixPrefillFromH` (3 launches)
 /// - Falls back to generic `encodeHcWrite` + `encodeHcRead` for weights or scratch that no fused path takes.
 pub fn encodeHcReadFused(
@@ -1743,7 +1747,7 @@ pub fn encodeHcReadFused(
         const up_s = if (hq == .hint8) hc.up_jhs_s.? else hc.up.hint_v2.w_s;
         var row_off: u32 = 0;
         while (row_off < m_u32) {
-            const bm_u32: u32 = @min(turbonax_hc.graphs.SUPPORTED_L2_MAX_BM, m_u32 - row_off);
+            const bm_u32: u32 = @min(HC_DEC_ROUND_ROWS, m_u32 - row_off);
             const bm_i: i32 = @intCast(bm_u32);
             const h_off_b: usize = @as(usize, row_off) * 4 * 2048 * 2;
             const m_off_b: usize = @as(usize, row_off) * 2048 * 2;
@@ -2042,8 +2046,8 @@ fn alignUp4096(v: u64) u64 {
 /// Null for the row counts that have a GDN path of their own.
 fn gdnPieceFirstRows(rows: u32) ?u32 {
     const step_max = turbonax_gdn.gdn_unified.STEP_MAX_TL;
-    comptime std.debug.assert(turbonax_nax_int8.dispatch.MAX_COMPILED_BM <= 2 * step_max);
-    if (rows < 2 or rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM) return null;
+    comptime std.debug.assert(step_kernels.DENSE_GEMV_MAX_ROWS <= 2 * step_max);
+    if (rows < 2 or rows > step_kernels.DENSE_GEMV_MAX_ROWS) return null;
     if (turbonax_gdn.gdn_unified.isServedDecodeTl(rows)) return null;
     return if (rows <= step_max) rows else (rows + 1) / 2;
 }
@@ -2051,7 +2055,7 @@ fn gdnPieceFirstRows(rows: u32) ?u32 {
 test "forward_dataflow: every HINT prompt piece without its own GDN path splits into served verify launches" {
     for (1..65) |rows_usize| {
         const rows: u32 = @intCast(rows_usize);
-        const own_path = turbonax_gdn.gdn_unified.isServedDecodeTl(rows) or rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+        const own_path = turbonax_gdn.gdn_unified.isServedDecodeTl(rows) or rows > step_kernels.DENSE_GEMV_MAX_ROWS;
         const first = gdnPieceFirstRows(rows) orelse {
             try std.testing.expect(own_path);
             continue;
@@ -2060,6 +2064,42 @@ test "forward_dataflow: every HINT prompt piece without its own GDN path splits 
         try std.testing.expect(turbonax_gdn.gdn_unified.isServedVerifyTl(first));
         if (first < rows) try std.testing.expect(turbonax_gdn.gdn_unified.isServedVerifyTl(rows - first));
     }
+}
+
+test "forward_dataflow: prompt ends change from BF16 to INT8 activations after 12 rows, whatever one turbonax launch takes" {
+    const testing = std.testing;
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    const profile = decoder_profile.DecoderProfile.resolveFromConfig(.hint8, cfg);
+    for ([_]u32{ 12, 13, 16 }) |rows| {
+        const int8 = rows > 12;
+        try testing.expectEqual(int8, linear_dispatch.trunkLinearNeedsUnpack(rows));
+        try testing.expectEqual(int8, QsaServingPolicy.useMainAttnGateMulQuantPrefill(rows));
+        try testing.expectEqual(
+            if (int8) profile.prefill_act_epilogue else profile.decode_act_epilogue,
+            profile.actEpilogueForRows(rows),
+        );
+        try testing.expectEqual(int8, gdnPieceFirstRows(rows) == null);
+        const sp = buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = rows,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 6,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 5,
+            .emit_logits = true,
+            .fast_caps = FastWeightCaps.all_fast,
+        });
+        try testing.expectEqual(int8, sp.plan.slots[sp.gdn_ab].enabled);
+    }
+    try testing.expect(profile.prefill_act_epilogue != profile.decode_act_epilogue);
 }
 
 fn selectQsaPackedPolicy(m: u32, nb: u32) turbonax_qsa.SelectPackedPolicy {
@@ -2457,7 +2497,7 @@ pub const TrunkPart = enum { gdn, attn, ple, hyper_connection, shared_expert };
 pub fn trunkIsUnpacked(part: TrunkPart, rows: u32) bool {
     return switch (part) {
         .gdn, .attn, .ple => linear_dispatch.trunkLinearNeedsUnpack(rows),
-        // `encodeHcReadFused` runs the decode kernels in slices of 8 rows up to here.
+        // `encodeHcReadFused` runs the decode kernels up to here.
         .hyper_connection => rows > HC_DEC_MAX_M,
         // The unified MoE kernels compute the shared expert together with the experts.
         .shared_expert => rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M,
@@ -3271,10 +3311,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.tokens_in_step > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
     const hc_affine_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M) m else 1;
     const hc_m_dec: i32 = if (spec.tokens_in_step <= HC_DEC_MAX_M)
-        @intCast(@min(spec.tokens_in_step, turbonax_hc.graphs.SUPPORTED_L2_MAX_BM))
+        @intCast(@min(spec.tokens_in_step, HC_DEC_ROUND_ROWS))
     else
         1;
-    const need_lin_rot = spec.tokens_in_step <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM or
+    const need_lin_rot = spec.tokens_in_step <= step_kernels.DENSE_GEMV_MAX_ROWS or
         (spec.active_route == .hint8 and spec.tokens_in_step < HINT4L_UNPACK_MIN_M);
     const is_batched_decode = spec.regime == .decode_batch and spec.tokens_in_step >= 2 and spec.tokens_in_step <= MAX_BATCHED_DECODE_SLOTS;
     const has_tnx_gdn_dec_1disp = spec.active_route == .hint8 and
@@ -3284,7 +3324,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
                 (turbonax_gdn.gdn_unified.isServedVerifyTl(@intCast(spec.tokens_in_step)) or
                     turbonax_gdn.gdn_unified.isServedTreeTl(@intCast(spec.tokens_in_step)))));
     const has_tnx_gdn_small_pre = spec.active_route == .hint8 and
-        spec.tokens_in_step > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+        spec.tokens_in_step > step_kernels.DENSE_GEMV_MAX_ROWS and
         spec.tokens_in_step < turbonax_gdn.wy_prep.MIN_SEQ_LEN;
     const gdn_piece_rows: ?u32 = if (spec.active_route == .hint8 and spec.regime != .tree_verify)
         gdnPieceFirstRows(spec.tokens_in_step)
@@ -4758,7 +4798,7 @@ pub const QsaServingPolicy = struct {
     }
 
     pub fn hintGateEpilogue(rows: u32) HintGateEpilogue {
-        return if (rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM)
+        return if (rows > step_kernels.DENSE_GEMV_MAX_ROWS)
             .main_attn_gate_mul_quant_prefill
         else
             .unified_fwht256_rot;
@@ -9313,7 +9353,7 @@ fn encodeBlockGdn(
                     m_u32 <= OQ4E_FUSED_MAX_ROWS and
                     layerFitsOq4eGdn(&g);
                 const use_gdn_small_pre = profile.gdn_kind == .hint8_bf16_state and
-                    m_u32 > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+                    m_u32 > step_kernels.DENSE_GEMV_MAX_ROWS and
                     m_u32 < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
                     gdn_qkvz != null and gdn_ab != null and
                     g.in_proj_qkvz != null and g.in_proj_ab_t != null and
@@ -9463,7 +9503,7 @@ fn encodeBlockGdn(
                 const gdn_g_t = gdn_g.?;
                 const gdn_beta_t = gdn_beta.?;
                 const gdn_gated_t = gdn_gated.?;
-                if (m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and g.in_proj_ab_t != null and isHintTrunkLinear(g.in_proj_qkv)) {
+                if (m_u32 <= step_kernels.DENSE_GEMV_MAX_ROWS and g.in_proj_ab_t != null and isHintTrunkLinear(g.in_proj_qkv)) {
                     const x_rot = lin_sc_h.rot_bf16.?;
                     _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache.raw, enc, .{
                         .x = mixed,
@@ -9539,7 +9579,7 @@ fn encodeBlockGdn(
 
                 // GDN Norm + Gate + out_proj (fused INT8 epilogue on 35B HINT8, general BF16 norm_gate + encodeLinear otherwise)
                 const gdn_y_3d = try viewAs(gdn_y, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-                if (isHintTrunkLinear(g.out_proj) and m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+                if (isHintTrunkLinear(g.out_proj) and m_u32 <= step_kernels.DENSE_GEMV_MAX_ROWS and
                     linearOutDim(g.out_proj) <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
                     @mod(linearInDim(g.out_proj), 256) == 0)
                 {
@@ -10424,7 +10464,7 @@ fn encodeBlockFullAttn(
             const kv_v_act = sliceKvActive(kv_v_dst, total_kv);
             const has_gate_src = (use_joined_qkvi and sc.attn_qkvi != null) or (!use_joined_qkvi and attn_q_full != null);
             const hint_rot_epi_ok = profile.qsa_kind == .hint8_joined_qkvi and isHintTrunkLinear(f.o_proj) and has_gate_src and
-                m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+                m_u32 <= step_kernels.DENSE_GEMV_MAX_ROWS and
                 lin_sc_attn.rot_bf16 != null;
             var did_fused_sdpa_gate = false;
             var did_fused_merge_gate = false;
@@ -12127,7 +12167,7 @@ fn encodeBlockMoe(
 
 /// Dispatches the served final LM-head projection (`lm_rows` rows of `[vocab]` from `mix_final`).
 /// Single owner for the `.hint8`/`.hint_v2` BF16 vs direct-F32 selection (`linear_dispatch.hintV2UsesMainGemv`
-/// governs `.hint_v2` above `MAX_COMPILED_BM` so `M = 13..64` `decode_batch` stays on chunked F32 GEMV
+/// governs `.hint_v2` above `DENSE_GEMV_MAX_ROWS` so `M = 13..64` `decode_batch` stays on chunked F32 GEMV
 /// without a 485 MiB trunk unpack scratch). Returns `true` when the direct-F32 path ran.
 pub fn encodeServedLmHead(
     dev: qs.Device,
@@ -12161,7 +12201,7 @@ pub fn encodeServedLmHead(
     const hint8_f32_max_m: i32 = if (lin_final.force_hint8_gemv_chunked)
         @intCast(MAX_BATCHED_DECODE_SLOTS)
     else
-        @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM);
+        @intCast(step_kernels.DENSE_GEMV_MAX_ROWS);
     const hint8_f32_served = !hint8_bf16_served and
         lm_rows > 1 and
         isHintTrunkLinear(lm_head) and
@@ -16561,7 +16601,7 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
     // `qsa_attn_gate_epi_quant_i8`: `1..12` -> `.unified_fwht256_rot`, `13..65536` -> `.main_attn_gate_mul_quant_prefill`.
     var chunk_m: u32 = 1;
     while (chunk_m <= 65536) : (chunk_m += 1) {
-        if (chunk_m <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) {
+        if (chunk_m <= step_kernels.DENSE_GEMV_MAX_ROWS) {
             try testing.expectEqual(QsaServingPolicy.HintGateEpilogue.unified_fwht256_rot, QsaServingPolicy.hintGateEpilogue(chunk_m));
             try testing.expect(!QsaServingPolicy.useMainAttnGateMulQuantPrefill(chunk_m));
         } else {

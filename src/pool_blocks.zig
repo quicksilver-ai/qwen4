@@ -999,6 +999,32 @@ pub const PoolAllocWorker = struct {
         return out;
     }
 
+    /// Cancels any queued build, waits for an in-flight build to finish, and discards its result
+    /// without publishing it (N2: ensures a mid-build block never appears after `trim`).
+    pub fn waitAndDiscardInFlight(self: *PoolAllocWorker) void {
+        self.mu.lockUncancelable(io);
+        if (self.req_extra_idx != null) {
+            self.req_extra_idx = null;
+            self.req_places = 0;
+            self.in_flight = false;
+        }
+        while (self.in_flight) {
+            self.cond.waitUncancelable(io, &self.mu);
+        }
+        const dropped = self.completed;
+        self.completed = null;
+        self.mu.unlock(io);
+        if (dropped) |c| {
+            switch (c) {
+                .ready => |r| {
+                    var b = r.block;
+                    b.deinit();
+                },
+                .refused => {},
+            }
+        }
+    }
+
     fn workerMain(self: *PoolAllocWorker) void {
         while (true) {
             var extra_idx: u32 = 0;
@@ -1036,6 +1062,7 @@ pub const PoolAllocWorker = struct {
                 defer self.mu.unlock(io);
                 self.in_flight = false;
                 if (self.stop) {
+                    self.cond.broadcast(io);
                     if (built) |blk_val| {
                         var b = blk_val;
                         b.deinit();
@@ -1046,6 +1073,7 @@ pub const PoolAllocWorker = struct {
                     .{ .ready = .{ .extra_idx = extra_idx, .block = blk_val } }
                 else |err|
                     .{ .refused = .{ .extra_idx = extra_idx, .err_name = @errorName(err) } };
+                self.cond.broadcast(io);
                 wake_fn_opt = self.wake_fn;
                 wake_ctx_opt = self.wake_ctx;
             }
@@ -1233,7 +1261,8 @@ pub const PoolRegistry = struct {
     /// M5: single retry owner after OS refusal — retries once after a request ends OR after
     /// `os_refusal_retry_after_ns`, never on every step, and counts every retry.
     pub fn nextBlockToAllocate(self: *PoolRegistry, pending_count: usize) ?u32 {
-        return self.nextBlockToAllocateAt(pending_count, std.Io.Clock.awake.now(io).nanoseconds);
+        const now_ns: i128 = if (self.os_refused_latch) std.Io.Clock.awake.now(io).nanoseconds else 0;
+        return self.nextBlockToAllocateAt(pending_count, now_ns);
     }
 
     pub fn nextBlockToAllocateAt(self: *PoolRegistry, pending_count: usize, now_ns: i128) ?u32 {
@@ -1418,6 +1447,25 @@ test "pool_blocks: tail_places rounding boundary picks largest t with block_byte
     try testing.expectEqual(@as(u32, 1), c_under.num_full_blocks);
     try testing.expectEqual(@as(u32, 2), c_under.tail_places);
     try testing.expectEqual(b2, c_under.tail_block_bytes);
+
+    // `first_extra_block_fixed_bytes` boundary (`1798720454088-0`): adding 1 page of fixed cost
+    // pushes exactly one tail place (and one full block) out of the fit while keeping the invariant.
+    const budget_exact_b3 = open_bytes + full_b + b3;
+    const c_no_fixed = planQuickbatchMemoryContract(spec, open_bytes, page, budget_exact_b3, budget_exact_b3, 0, 100, p, 0);
+    try testing.expectEqual(@as(u32, 1), c_no_fixed.num_full_blocks);
+    try testing.expectEqual(@as(u32, 3), c_no_fixed.tail_places);
+    const c_fixed_pushes_tail = planQuickbatchMemoryContract(spec, open_bytes, page, budget_exact_b3, budget_exact_b3, 0, 100, p, page);
+    try testing.expectEqual(@as(u32, 1), c_fixed_pushes_tail.num_full_blocks);
+    try testing.expect(c_fixed_pushes_tail.tail_places < 3);
+    try testing.expect(open_bytes + c_fixed_pushes_tail.totalExtraBlockBytes() <= budget_exact_b3);
+
+    const budget_exact_2full = open_bytes + 2 * full_b;
+    const c_2full = planQuickbatchMemoryContract(spec, open_bytes, page, budget_exact_2full, budget_exact_2full, 0, 100, p, 0);
+    try testing.expectEqual(@as(u32, 2), c_2full.num_full_blocks);
+    try testing.expectEqual(@as(u32, 0), c_2full.tail_places);
+    const c_fixed_pushes_block = planQuickbatchMemoryContract(spec, open_bytes, page, budget_exact_2full, budget_exact_2full, 0, 100, p, page);
+    try testing.expectEqual(@as(u32, 1), c_fixed_pushes_block.num_full_blocks);
+    try testing.expect(open_bytes + c_fixed_pushes_block.totalExtraBlockBytes() <= budget_exact_2full);
     try testing.expect(open_bytes + c_under.totalExtraBlockBytes() <= budget_under);
 
     // Exact `block_bytes(3)` -> tail_places MUST be 3, and invariant holds.

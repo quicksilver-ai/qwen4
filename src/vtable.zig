@@ -292,12 +292,8 @@ const Handle = struct {
     }
 
     /// Plans the copy for the next turn. A request without it still runs.
-    /// Never overwrites an active `pending_capture` owned by another concurrent slot.
     fn planCapture(self: *Handle, slot: u32, cached: u32, prompt: []const u32, hint: *const CacheHint) void {
         if (!self.reusesTurns() or !hint.keep) return;
-        if (self.pending_capture) |p| {
-            if (p.slot != slot) return;
-        }
         const prompt_len = std.math.cast(u32, prompt.len) orelse return;
         const g = if (self.gpu) |*g| g else return;
         // Without a later place, the copy that this turn started from stays.
@@ -369,7 +365,7 @@ pub fn debugModelWeights(model: *anyopaque) ?*const model_weights.LoadedQwen4Wei
     return if (h.gpu) |*g| &g.weights else null;
 }
 
-fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Verdict {
+pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Verdict {
     const detail = refusal.slice();
     const withDetail = struct {
         fn make(code: Verdict.Code, fallback: []const u8, d: []const u8) Verdict {
@@ -416,12 +412,23 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.ModelValueNotServed, error.InvalidLayerGeometry => withDetail(.unsupported, "the model sizes are not supported on this qwen4 route", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
-        error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
+        error.TensorNotFound, error.MissingRequiredTensor => withDetail(.unsupported, "a tensor that this model needs is missing", detail),
+        error.MissingModelPrefix => withDetail(.unsupported, "layers.0.attn_hyper_connection.hc_norm.weight: the tensor is missing, so these are not the weights of a qwen4 model", detail),
+        error.RankTooHigh,
+        error.ByteLengthMismatch,
+        error.WeightDtypeMismatch,
+        error.WeightShapeMismatch,
+        error.ScaleDtypeMismatch,
+        error.ScaleShapeMismatch,
+        error.BiasDtypeMismatch,
+        error.BiasShapeMismatch,
+        => withDetail(.unsupported, "a tensor has another type or shape than this model needs", detail),
+        error.UnsupportedLinearLayout, error.UnsupportedAffineQuantFormat => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
         error.TooManyGdnLayers => withDetail(.unsupported, "qwen4 checkpoint exceeds maximum supported GDN layers (128)", detail),
         error.DFlash2DirNotFound => withDetail(.failed, "qwen4 draft_model directory is not readable", detail),
         error.DFlash2ConfigNotFound => withDetail(.failed, "qwen4 draft_model config.json not found", detail),
         error.DFlash2WeightsNotFound => withDetail(.failed, "qwen4 draft_model safetensors weights not found", detail),
-        error.InvalidDFlash2Codebook => withDetail(.failed, "qwen4 draft_model selector codebook is invalid", detail),
+        error.InvalidDFlash2Codebook => withDetail(.unsupported, "qwen4 draft_model selector codebook is invalid", detail),
         error.UnsupportedDFlash2Geometry => withDetail(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported", detail),
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
@@ -434,6 +441,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.MalformedRanks => withDetail(.failed, "malformed tiktoken.model: each line must be a base64 token and its rank, and the ranks must count up from 0", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
         error.InvalidOptionsJson => withDetail(.failed, "malformed json", detail),
+        error.InvalidConfig => withDetail(.unsupported, "qwen4 invalid context or max_concurrent setting for KV ledger", detail),
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions are invalid", detail),
         error.UnalignedBlockShape => withDetail(.unsupported, "qwen4 GGUF tensor block shape is unaligned", detail),
@@ -460,6 +468,14 @@ fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.BatchTooLarge => withDetail(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8", detail),
         else => verdictFromOpenError(err, refusal),
     };
+}
+
+/// For an error of `RdnaExecutor`, which keeps the reason itself.
+fn verdictFromRdnaPlan(err: anyerror) Verdict {
+    var refusal: model_weights.Refusal = .{};
+    const why = rdna_exec.lastRefusal();
+    if (why.len > 0) refusal.setFmt("{s}", .{why});
+    return verdictFromRdnaError(err, &refusal);
 }
 
 fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
@@ -577,12 +593,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         });
         if (has_gguf) {
             const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, eng.prefill_chunk_requested, conc, eng.draft_model, o.memory_budget) catch |err| {
-                return verdictFromRdnaError(err, &refusal);
+                return verdictFromRdnaPlan(err);
             };
             bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, chunk, conc, eng.draft_model, eng.drafter_window) catch |err| {
-                const detail = rdna_exec.lastRefusal();
-                if (detail.len > 0) refusal.setFmt("{s}", .{detail});
-                return verdictFromRdnaError(err, &refusal);
+                return verdictFromRdnaPlan(err);
             };
             return Verdict.ok;
         }
@@ -849,14 +863,14 @@ fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?me
 }
 
 fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque {
-    const handle = openHandleWithAllocator(std.heap.page_allocator, o, false, out_info, out_verdict) catch return null;
+    const handle = openHandleWithAllocator(std.heap.smp_allocator, o, false, out_info, out_verdict) catch return null;
     return @ptrCast(handle);
 }
 
 /// Served `engine_entry` entry point: resolves the route once through `route.resolveRoute` and
 /// clamps concurrency to `ActiveRoute.maxConcurrent()` without any pre-open route guessing.
 pub fn openForServe(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) ?*anyopaque {
-    const handle = openHandleWithAllocator(std.heap.page_allocator, o, true, out_info, out_verdict) catch return null;
+    const handle = openHandleWithAllocator(std.heap.smp_allocator, o, true, out_info, out_verdict) catch return null;
     return @ptrCast(handle);
 }
 
@@ -1002,8 +1016,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.draft_model,
             o.memory_budget,
         ) catch |err| {
-            const rdna_refusal: model_weights.Refusal = .{};
-            out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
+            out_verdict.* = verdictFromRdnaPlan(err);
             return err;
         };
         handle.engine.prefill_chunk = rdna_chunk;
@@ -1031,10 +1044,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     std.fmt.bufPrint(&msg_buf, "qwen4 RdnaExecutor.init failed (ctx={d} chunk={d}): {s}", .{ handle.engine.context_window, handle.engine.prefill_chunk, @errorName(err) }) catch "qwen4 RdnaExecutor.init failed";
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
-                std.log.err("{s}", .{msg});
-                var rdna_refusal: model_weights.Refusal = .{};
-                if (detail.len > 0) rdna_refusal.setFmt("{s}", .{detail});
-                out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
+                out_verdict.* = verdictFromRdnaPlan(err);
                 return err;
             },
         };
@@ -1308,24 +1318,6 @@ pub fn osAllocRefusals(model: *anyopaque) u64 {
     return if (h.gpu) |*g| g.osAllocRefusals() else 0;
 }
 
-pub const PoolMemoryStats = struct {
-    building_block_idx: u32 = 0,
-    building_bytes: u64 = 0,
-    os_alloc_refusals: u64 = 0,
-    os_refusal_retries: u64 = 0,
-};
-
-pub fn poolMemoryStats(model: *anyopaque) PoolMemoryStats {
-    const h: *const Handle = @ptrCast(@alignCast(model));
-    const g = if (h.gpu) |*gpu| gpu else return .{};
-    return .{
-        .building_block_idx = g.poolBuildingBlockIdx(),
-        .building_bytes = g.poolBuildingBytes(),
-        .os_alloc_refusals = g.osAllocRefusals(),
-        .os_refusal_retries = g.osRefusalRetries(),
-    };
-}
-
 /// Test-only snapshot sequence counter for S1 zero-overhead verification.
 pub fn debugMemSnapSeq(model: *anyopaque) u64 {
     const h: *const Handle = @ptrCast(@alignCast(model));
@@ -1351,16 +1343,20 @@ pub fn hasMetalGpu(model: *anyopaque) bool {
 
 /// Binds a `quickbatch.Scheduler`-opened `SeqHandle` to a physical GPU slot, handling `#80`
 /// `TurnSnapshot` restore/capture through the exact same single owner as `cAllocSlot`.
+/// When `prefer_slot0` is true (solo admit, N1), takes place 0 on a turn miss (evicting any
+/// mismatched kept turn on place 0) and only captures kept turns on place 0 so solo requests
+/// never lose drafting on Block 0.
 pub fn attachSchedulerSeq(
     model: *anyopaque,
     seq: quickcache.SeqHandle,
     prompt: []const u32,
     hint: *const CacheHint,
+    prefer_slot0: bool,
     out_slot: *u32,
     out_cached: *u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return attachSeqInternal(h, seq, prompt, hint, out_slot, out_cached);
+    return attachSeqInternal(h, seq, prompt, hint, prefer_slot0, true, out_slot, out_cached);
 }
 
 /// Detaches a physical GPU slot after `quickbatch.Scheduler` has ended or cancelled its sequence.
@@ -1457,19 +1453,37 @@ fn attachSeqInternal(
     seq: quickcache.SeqHandle,
     prompt: []const u32,
     hint: *const CacheHint,
+    prefer_slot0: bool,
+    slot0_only_capture: bool,
     out_slot: *u32,
     out_cached: *u32,
 ) Verdict {
     if (h.resumeTurnForSeq(seq, prompt, hint)) |hit| {
         const slot, const cached = hit;
         if (slot < h.slot_poisoned.len) h.slot_poisoned[slot] = false;
-        h.planCapture(slot, cached, prompt, hint);
+        if (!slot0_only_capture or slot == 0) h.planCapture(slot, cached, prompt, hint);
         h.publishSnapshots();
         out_slot.* = slot;
         out_cached.* = cached;
         return Verdict.ok;
     }
-    const slot = h.pickFreeGpuSlotAvoiding(h.turn.keptSlot()) orelse {
+    const avoid_slot: ?u32 = if (prefer_slot0) null else h.turn.keptSlot();
+    var slot_opt = h.pickFreeGpuSlotAvoiding(avoid_slot);
+    if (!slot0_only_capture) {
+        const hit_avoid = avoid_slot != null and slot_opt != null and slot_opt.? == avoid_slot.?;
+        if (slot_opt == null or hit_avoid) {
+            // Raw vtable callers (`cAllocSlot`) have no off-step worker loop; materialize planned
+            // extra pool blocks on demand if a second concurrent slot or non-kept slot is needed.
+            if (h.gpu) |*g| {
+                if (g.hasExtraPoolBlocks() and g.readyPlacesCount() < g.max_concurrent) {
+                    if (slot_opt) |s| g.releaseReadyPlace(s);
+                    g.materializeExtraBlocksSync() catch {};
+                    slot_opt = h.pickFreeGpuSlotAvoiding(avoid_slot);
+                }
+            }
+        }
+    }
+    const slot = slot_opt orelse {
         return Verdict.refuse(.busy, "no free qwen4 slots");
     };
     h.turn.evict(slot);
@@ -1482,7 +1496,7 @@ fn attachSeqInternal(
     if (h.gpu) |*g| g.resetSlotState(slot);
     h.gpu_to_seq[slot] = seq;
     if (slot < h.slot_poisoned.len) h.slot_poisoned[slot] = false;
-    h.planCapture(slot, 0, prompt, hint);
+    if (!slot0_only_capture or slot == 0) h.planCapture(slot, 0, prompt, hint);
     h.publishSnapshots();
     out_slot.* = slot;
     out_cached.* = 0;
@@ -1544,7 +1558,7 @@ fn cAllocSlot(
     const seq = h.engine.ledger.open() catch |err| return verdictFromLedgerError(err);
     var slot: u32 = 0;
     var cached: u32 = 0;
-    const v = attachSeqInternal(h, seq, prompt_span.slice(), hint, &slot, &cached);
+    const v = attachSeqInternal(h, seq, prompt_span.slice(), hint, false, false, &slot, &cached);
     if (!v.isOk()) {
         _ = h.engine.ledger.end(seq, 0, null) catch {};
         h.publishSnapshots();
@@ -4180,4 +4194,54 @@ test "vtable (#428): WrongThread maps to named opening-thread verdict and Active
     try testing.expectEqual(route_mod.ActiveRoute.hint8.maxConcurrent(), route_mod.ActiveRoute.hint8.effectiveMaxConcurrent(100_000, true));
     try testing.expectEqual(@as(u32, 64), route_mod.ActiveRoute.hint8.effectiveMaxConcurrent(64, false));
     try testing.expectEqual(@as(u32, 1), route_mod.ActiveRoute.rdna_gguf.effectiveMaxConcurrent(8, true));
+}
+
+test "vtable (quicksilver#2339): cOpen and openForServe bind a general-purpose allocator to Ledger (never page_allocator)" {
+    const testing = std.testing;
+    const io = testing.io;
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":256,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":4096,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[1],
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const oa: Open = .{
+        .model_dir = Str.of(dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+
+    var info: QsModelInfo = .{};
+    var verdict: Verdict = .{};
+    const mh_serve = openForServe(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer vtable.close.?(mh_serve);
+    try testing.expect(verdict.isOk());
+    try testing.expect(ledgerPtr(mh_serve).allocator.vtable != std.heap.page_allocator.vtable);
+    try testing.expectEqual(std.heap.smp_allocator.vtable, ledgerPtr(mh_serve).allocator.vtable);
+
+    var info_c: QsModelInfo = .{};
+    var verdict_c: Verdict = .{};
+    const mh_c = vtable.open.?(&oa, &info_c, &verdict_c) orelse return error.TestUnexpectedResult;
+    defer vtable.close.?(mh_c);
+    try testing.expect(verdict_c.isOk());
+    try testing.expect(ledgerPtr(mh_c).allocator.vtable != std.heap.page_allocator.vtable);
+    try testing.expectEqual(std.heap.smp_allocator.vtable, ledgerPtr(mh_c).allocator.vtable);
 }

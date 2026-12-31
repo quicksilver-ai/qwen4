@@ -789,22 +789,43 @@ const Reads = struct {
     }
 
     /// Reads `prompt` from its start, with a step that ends at each of `cuts`, and makes no copy. The engine is idle.
-    fn readCut(handle: *anyopaque, prompt: []const u32, cuts: []const u32, no_drafts: bool, state: *DrafterState) !void {
-        const vt = qwen4.vtable.loadVtableV3();
-        var slot: u64 = 0;
-        var cached: u32 = 0;
-        const hint: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
-        try testing.expect(vt.alloc_slot.?(handle, 1, qwen4.vtable.Span(u32).of(prompt), &hint, &slot, &cached).isOk());
-        defer vt.free_slot.?(handle, slot, 0, 0);
-        qwen4.vtable.setSlotMtpObserveEnabled(handle, @intCast(slot), !no_drafts and qwen4.vtable.executorForTest(handle).dflash2 == null);
-        var row: ?[]const f32 = null;
-        var from: u32 = 0;
-        for (cuts) |cut| {
-            if (cut > from) try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), prompt[from..cut], false, &row).isOk());
-            from = cut;
-        }
-        try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), prompt[from..], true, &row).isOk());
-        try state.read(handle);
+    /// Runs on the engine's worker thread (the `Ledger` owner thread) via `runIdleHookForTest`.
+    fn readCut(engine_handle: *anyopaque, prompt: []const u32, cuts: []const u32, no_drafts: bool, state: *DrafterState) !void {
+        const Ctx = struct {
+            prompt: []const u32,
+            cuts: []const u32,
+            no_drafts: bool,
+            state: *DrafterState,
+            err: ?anyerror = null,
+
+            fn run(ctx_ptr: *anyopaque, handle: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                self.runImpl(handle) catch |e| {
+                    self.err = e;
+                };
+            }
+
+            fn runImpl(self: *@This(), handle: *anyopaque) !void {
+                const vt = qwen4.vtable.loadVtableV3();
+                var slot: u64 = 0;
+                var cached: u32 = 0;
+                const hint: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+                try testing.expect(vt.alloc_slot.?(handle, 1, qwen4.vtable.Span(u32).of(self.prompt), &hint, &slot, &cached).isOk());
+                defer vt.free_slot.?(handle, slot, 0, 0);
+                qwen4.vtable.setSlotMtpObserveEnabled(handle, @intCast(slot), !self.no_drafts and qwen4.vtable.executorForTest(handle).dflash2 == null);
+                var row: ?[]const f32 = null;
+                var from: u32 = 0;
+                for (self.cuts) |cut| {
+                    if (cut > from) try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), self.prompt[from..cut], false, &row).isOk());
+                    from = cut;
+                }
+                try testing.expect(qwen4.vtable.prefillSlice(handle, @intCast(slot), self.prompt[from..], true, &row).isOk());
+                try self.state.read(handle);
+            }
+        };
+        var ctx: Ctx = .{ .prompt = prompt, .cuts = cuts, .no_drafts = no_drafts, .state = state };
+        if (!abi.runIdleHookForTest(engine_handle, Ctx.run, @ptrCast(&ctx))) return error.EngineBusy;
+        if (ctx.err) |e| return e;
     }
 
     /// Kernels that a request had to compile or specialize, because the load had not prepared them.
@@ -893,7 +914,7 @@ test "#80: the state of a resumed turn against a cold run of the same tokens" {
 
                 const handle = abi.modelForTest(model.handle).?;
                 const chunk = qwen4.vtable.executorForTest(handle).prefill_chunk;
-                try Reads.readCut(handle, all, &.{warm.cached}, no_drafts, &states[3]);
+                try Reads.readCut(model.handle, all, &.{warm.cached}, no_drafts, &states[3]);
                 const cut = try states[3].differences(&states[1]);
                 const d = try states[0].differences(&states[1]);
                 const control = try states[2].differences(&states[1]);
@@ -1316,11 +1337,14 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
             try testing.expectEqualSlices(u8, want, try on.prefill(a, fresh, talk.turn2));
             on.end(newer, false);
             on.end(fresh, false);
+            // Reclaim the idle extra pool block opened for the 2-slot sub-tests above before
+            // asserting kept-turn-only trim behavior on Block 0 below.
+            try testing.expect(on.vt.trim.?(on.handle, 0) > 0);
 
             // A kept slot is reset when its turn ends, so that the next first token does not wait for it.
             const last = try on.begin(talk.turn1, hint);
             _ = try on.prefill(a, last, talk.turn1);
-            const last_state = &qwen4.vtable.executorForTest(on.handle).slot_states[@intCast(last.slot)];
+            const last_state = qwen4.vtable.executorForTest(on.handle).slotStateConstPtr(@intCast(last.slot)).?;
             try testing.expect(last_state.dirty);
             // `trim` frees nothing while a turn runs, then the kept copy, once.
             const trim = on.vt.trim.?;
@@ -1887,8 +1911,8 @@ test "#80: turns resume after rounds that accepted drafts" {
                 const quiet3 = try model.run(all, .{ .history_len = history[1] }, .{ .max_tokens = 96, .state = &after[1] });
                 try testing.expectEqual(kept, [_]u32{ quiet2.cached, quiet3.cached });
                 // And with a run without a copy that has steps that end where turns 2 and 3 start.
-                try Reads.readCut(abi.modelForTest(model.handle).?, all, &kept, false, &after[2]);
-                try Reads.readCut(abi.modelForTest(model.handle).?, all, &.{}, false, &after[3]);
+                try Reads.readCut(model.handle, all, &kept, false, &after[2]);
+                try Reads.readCut(model.handle, all, &.{}, false, &after[3]);
                 for (&after) |*s| if (s.failed) |err| return err;
                 for (after[0].parts.items, after[1].parts.items) |x, y| {
                     if (x.drafter or std.mem.eql(u8, x.bytes, y.bytes)) continue;

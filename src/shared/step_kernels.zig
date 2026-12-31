@@ -266,6 +266,11 @@ pub const Q2LmHeadPolicy = struct {
     }
 };
 
+/// Most rows of a prompt piece or check step whose dense layers keep BF16 activations (the GEMV of plain decode).
+/// Longer pieces run the INT8 prompt kernels, which give other bits. So this is not the number of rows that one GEMV
+/// launch of turbonax takes: if that grows, prompt ends must keep their kernels.
+pub const DENSE_GEMV_MAX_ROWS: u32 = 12;
+
 /// Single-owner step classification for dense-trunk and full-LM-head chunked GEMV dispatch.
 /// Only `.batched_decode` widens `<= 12`-row BF16-act GEMV chunking across `B = 13..16`;
 /// `.prompt_or_verify` leaves all existing `13..16`-row prompt-piece INT8 borders untouched.
