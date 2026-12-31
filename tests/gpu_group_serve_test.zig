@@ -19,8 +19,9 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 const VOCAB = 1024;
 const TEXT = 96;
-/// Prompts of different lengths, so that the requests stand at different places. The last is longer than a prompt step.
-const LENGTHS = [_]usize{ 20, 61, 130, 700 };
+/// Prompts of different lengths, so that the requests stand at different places. The fourth is longer than a prompt
+/// step, the last also longer than the drafter's window.
+const LENGTHS = [_]usize{ 20, 61, 130, 700, 2300 };
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -136,7 +137,7 @@ const Pack = struct {
     dirs: [2]testing.TmpDir,
     model_dir: []const u8,
     options: []const u8,
-    prompt: [1024]u32,
+    prompt: [4096]u32,
 
     /// Null without a GPU that can run the packs.
     fn make(self: *Pack) !bool {
@@ -296,7 +297,7 @@ test "group serve: 2, 3 and 4 requests with drafts get the answers that they get
     for ([_]u32{ 2, 4 }) |places| {
         var s = try Server.open(&pack, places, "4");
         defer s.close();
-        var want: [LENGTHS.len]Answer = undefined;
+        var want: [4]Answer = undefined;
         for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
         const compiled = probe.dev.runtimeCompileCount();
         const late = qwen4.fc_dispatch.lateFcSpecializations();
@@ -486,7 +487,7 @@ test "group serve: above the limit nothing drafts, and a request more ends the d
     var s = try Server.open(&pack, 4, "2");
     defer s.close();
     entry.setGroupRowsForTest(s.eh, 4);
-    var want: [LENGTHS.len]Answer = undefined;
+    var want: [4]Answer = undefined;
     for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
 
     // Four at once. The first still reads its prompt when the others come, so it never drafts either.
@@ -622,6 +623,27 @@ test "group serve: a request that comes during the first token of another ends i
     try expectText("first, a second came during its first token", 0, first.text(), .length, &got[0]);
     try expectText("second, that came during the first token", 0, second.toks[0..10], .length, &got[1]);
     try testing.expectEqual(before, appends.load(.monotonic));
+}
+
+test "group serve: a prompt beside another request does not stop for the drafter's rings" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    // All three are below the limit, so each prompt gives its rows to the drafter.
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+
+    var got: [3]Answer = .{ .{ .wait_at = 1 }, .{}, .{} };
+    _ = try s.submit(.{ .prompt = 0, .max_tokens = 1 }, &got[0]);
+    got[0].waitThere();
+    const before = qwen4.drafter_dflash2.appends_for_test.load(.monotonic);
+    _ = try s.submit(.{ .prompt = 4, .max_tokens = 1 }, &got[1]);
+    _ = try s.submit(.{ .prompt = 4, .max_tokens = 1 }, &got[2]);
+    got[0].go();
+    for (&got) |*g| g.waitDone();
+    for (&got) |*g| try testing.expectEqual(entry.Reason.length, g.reason);
+    // No request drafts, so the rows of the prompts never have to go into rings.
+    try testing.expectEqual(before, qwen4.drafter_dflash2.appends_for_test.load(.monotonic));
 }
 
 test "group serve: without drafts no step does work for the drafter" {

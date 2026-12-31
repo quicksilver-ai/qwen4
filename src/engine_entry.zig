@@ -4592,11 +4592,12 @@ pub const Qwen4EngineRuntime = struct {
                 vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, lane.gpu_slot, rem_after_chunk < lane.df2_win);
             }
             const next_end = @min(end + chunk_sz, req.prompt.len);
-            const lookahead: ?vtable_mod.PrefillLookahead = if (is_solo) .{
-                .next_tokens = if (!is_last) req.prompt[end..next_end] else &.{},
+            // The step after this one can belong to another request, so only a request alone names its next tokens.
+            const lookahead: vtable_mod.PrefillLookahead = .{
+                .next_tokens = if (is_solo and !is_last) req.prompt[end..next_end] else &.{},
                 .rem_after_chunk = rem_after_chunk,
                 .next_emit_logits = !is_last and (next_end == req.prompt.len),
-            } else null;
+            };
             const pf_v = vtable_mod.prefillSliceAt(
                 self.model_handle,
                 lane.gpu_slot,
