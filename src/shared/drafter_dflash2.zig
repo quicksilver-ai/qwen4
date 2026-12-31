@@ -34,6 +34,7 @@ const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
+const step_kernels = @import("step_kernels.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
@@ -102,6 +103,13 @@ fn parseEnvF32Clamped(name: [*:0]const u8, default_val: f32, min_val: f32, max_v
     const parsed = std.fmt.parseFloat(f32, val) catch return def;
     if (!std.math.isFinite(parsed)) return def;
     return std.math.clamp(parsed, min_val, max_val);
+}
+
+/// How many requests may draft while they decode together: `GROUP_DRAFT_MAX_REQUESTS`, or for tests another number from
+/// the environment. With 1, groups do not draft.
+pub fn configuredGroupDrafts() u32 {
+    const Policy = step_kernels.BatchGroupPolicy;
+    return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", Policy.GROUP_DRAFT_MAX_REQUESTS, 1, Policy.A1_MAX_GROUP_ROWS);
 }
 
 /// Parses DFlash2 candidate-selector & best-first EV tree configuration from `MLX_SERVE_QWEN4_DFLASH2_*`

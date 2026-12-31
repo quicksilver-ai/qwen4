@@ -1208,6 +1208,8 @@ pub const SlotStateSpec = struct {
     /// Rows of `prefill_taps` after the window: the prompt tokens after the copy of the turn (#80).
     df2_tail_rows: u32 = 0,
     df2_num_taps: u32 = 0,
+    /// Requests that may draft while they decode together. 0: groups do not draft.
+    draft_requests: u32 = 0,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -1390,11 +1392,13 @@ pub fn buildVerifyCaptureWithSink(allocator: Allocator, sink: *StateArenaSink, s
 /// They belong to the engine and not to a pool block, so `trimEmptyExtraBlocks` cannot free them.
 pub const GroupCaptures = struct {
     /// A check step has at most 16 rows, and a request with a draft at least 2.
-    pub const COUNT: usize = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS / 2;
+    pub const MOST: usize = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS / 2;
 
     arena: qs.Arena,
-    captures: [COUNT]spec_decode.VerifyCaptureState,
-    lent_to: [COUNT]?u32 = @splat(null),
+    /// The first `len` exist, one for each request that may draft in a group.
+    captures: [MOST]spec_decode.VerifyCaptureState,
+    len: usize,
+    lent_to: [MOST]?u32 = @splat(null),
     /// The target layers of all rows of the last step for several requests, for the drafter.
     taps: Taps,
 
@@ -1408,11 +1412,15 @@ pub const GroupCaptures = struct {
         return taps;
     }
 
-    fn build(allocator: Allocator, sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError![COUNT]spec_decode.VerifyCaptureState {
-        var captures: [COUNT]spec_decode.VerifyCaptureState = undefined;
+    fn count(spec: SlotStateSpec) usize {
+        return @min(spec.draft_requests, MOST);
+    }
+
+    fn build(allocator: Allocator, sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError![MOST]spec_decode.VerifyCaptureState {
+        var captures: [MOST]spec_decode.VerifyCaptureState = undefined;
         var built: usize = 0;
         errdefer for (captures[0..built]) |*vc| vc.deinitSlices(allocator);
-        for (&captures) |*vc| {
+        for (captures[0..count(spec)]) |*vc| {
             vc.* = try buildVerifyCaptureWithSink(allocator, sink, spec);
             built += 1;
         }
@@ -1423,7 +1431,7 @@ pub const GroupCaptures = struct {
     pub fn planBytes(allocator: Allocator, spec: SlotStateSpec) ExecutorError!u64 {
         var sink: StateArenaSink = .{ .plan = 0 };
         var captures = try build(allocator, &sink, spec);
-        for (&captures) |*vc| vc.deinitSlices(allocator);
+        for (captures[0..count(spec)]) |*vc| vc.deinitSlices(allocator);
         _ = try buildTaps(&sink, spec);
         return sink.plan;
     }
@@ -1433,14 +1441,14 @@ pub const GroupCaptures = struct {
         errdefer arena.deinit();
         var sink: StateArenaSink = .{ .load = &arena };
         var captures = try build(allocator, &sink, spec);
-        errdefer for (&captures) |*vc| vc.deinitSlices(allocator);
+        errdefer for (captures[0..count(spec)]) |*vc| vc.deinitSlices(allocator);
         const taps = try buildTaps(&sink, spec);
         _ = arena.buf.wire();
-        return .{ .arena = arena, .captures = captures, .taps = taps };
+        return .{ .arena = arena, .captures = captures, .len = count(spec), .taps = taps };
     }
 
     fn deinit(self: *GroupCaptures, allocator: Allocator) void {
-        for (&self.captures) |*vc| vc.deinitSlices(allocator);
+        for (self.captures[0..self.len]) |*vc| vc.deinitSlices(allocator);
         self.arena.deinit();
     }
 };
@@ -2933,18 +2941,25 @@ pub const MetalExecutor = struct {
         // The budget check includes the drafter and the PLE cache, and comes before any allocation
         // or weight read (P09, P10, R3).
         if (plan.memory.fits(memory_budget_bytes)) {
-            plan.memory_contract = pool_blocks.planQuickbatchMemoryContract(
-                plan.state_spec.toPoolPlaceSpec(),
-                plan.memory.loadBytes(),
-                plan.memory.plan.page,
-                memory_budget_bytes,
-                device_memory_limit_bytes,
-                0,
-                max_concurrent,
-                0,
-                0,
-            );
-            return plan;
+            // The captures of the requests that draft together come with the first extra block. If there is no room for
+            // both, a second request is worth more than its drafts.
+            const spec = &plan.state_spec;
+            while (true) {
+                plan.memory_contract = pool_blocks.planQuickbatchMemoryContract(
+                    spec.toPoolPlaceSpec(),
+                    plan.memory.loadBytes(),
+                    plan.memory.plan.page,
+                    memory_budget_bytes,
+                    device_memory_limit_bytes,
+                    0,
+                    max_concurrent,
+                    0,
+                    if (spec.draft_requests > 0) try GroupCaptures.planBytes(allocator, spec.*) else 0,
+                );
+                if (spec.draft_requests == 0 or plan.memory_contract.extra_block_count > 0) return plan;
+                std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
+                spec.draft_requests = 0;
+            }
         }
 
         // Name the setting of the user that makes the load too large, with a value that fits.
@@ -3347,6 +3362,11 @@ pub const MetalExecutor = struct {
             .df2_sliding_window = if (df2_plan_opt) |dp| dp.config.sliding_window else 0,
             .df2_tail_rows = if (df2_plan_opt != null and prompt_reuse) TURN_TAP_ROWS else 0,
             .df2_num_taps = if (df2_plan_opt) |dp| @intCast(dp.config.num_target_layers) else 0,
+            .draft_requests = blk: {
+                if (df2_plan_opt == null or active_route != .hint8) break :blk 0;
+                const n = @min(drafter_dflash2.configuredGroupDrafts(), max_concurrent);
+                break :blk if (n < 2) 0 else n;
+            },
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -3433,11 +3453,7 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        // With drafts, two requests can already fill a step.
-        batched_prefill_spec.max_decode_batch = if (max_concurrent > 1 and has_dflash2_cfg)
-            step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS
-        else
-            step_kernels.BatchGroupPolicy.maxGroupRows(max_concurrent);
+        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, state_spec.draft_requests);
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -4198,6 +4214,8 @@ pub const MetalExecutor = struct {
     fn groupCaptures(self: *MetalExecutor) ExecutorError!*GroupCaptures {
         if (self.group_captures) |gc| return gc;
         const spec = self.state_spec orelse return error.InvalidSlot;
+        // Without drafts for groups they are not in the memory plan.
+        if (spec.draft_requests == 0) return error.VerifyUnsupported;
         const made = try self.allocator.create(GroupCaptures);
         errdefer self.allocator.destroy(made);
         made.* = try GroupCaptures.init(self.allocator, &self.ctx, spec);
@@ -4222,6 +4240,15 @@ pub const MetalExecutor = struct {
         pb.gone[bi] = true;
     }
 
+    /// Whether `slot` can draft in a group: drafting is on for it, and the rings of the drafter miss no token that a draft
+    /// can look at. After a gap it is false until the request ends.
+    pub fn mayDraft(self: *const MetalExecutor, slot: u32) bool {
+        const spec = self.state_spec orelse return false;
+        const sl = self.slotStateConstPtr(slot) orelse return false;
+        const ds = self.dflash2SlotConst(slot) orelse return false;
+        return spec.draft_requests > 0 and self.verify_ready and sl.dflash2_tap_enabled and ds.completeAt(sl.kv_pos);
+    }
+
     /// Whether a request still needs its rows of the last group step: it has neither committed nor given them up.
     fn holdsGroupTaps(self: *MetalExecutor) bool {
         const gc = self.group_captures orelse return false;
@@ -4239,7 +4266,7 @@ pub const MetalExecutor = struct {
         const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         if (sl.verify_capture != null) return;
         const gc = try self.groupCaptures();
-        for (&gc.lent_to, &gc.captures) |*lent, *vc| {
+        for (gc.lent_to[0..gc.len], gc.captures[0..gc.len]) |*lent, *vc| {
             if (lent.* != null) continue;
             vc.clearActive();
             lent.* = slot;
@@ -5517,7 +5544,12 @@ pub const MetalExecutor = struct {
         if (self.pending_batched != null) return error.PlainPipeInFlight;
         const group = try forward_dataflow.GroupRows.init(rows);
         if (slots.len != group.count or tokens.len != group.total) return error.InvalidShape;
-        if (group.anyChecks() and !self.verify_ready) return error.VerifyUnsupported;
+        if (group.anyChecks()) {
+            const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
+            if (!self.verify_ready or draft_requests == 0) return error.VerifyUnsupported;
+            // Scratch and kernels are only there for so many rows.
+            if (group.total > step_kernels.BatchGroupPolicy.stepRows(self.max_concurrent, draft_requests)) return error.InvalidShape;
+        }
 
         var slot_ptrs: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
         var slot_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
@@ -5549,12 +5581,8 @@ pub const MetalExecutor = struct {
                 if (!sl.dflash2_tap_enabled) continue;
                 const ds = self.dflash2Slot(sl_idx) orelse continue;
                 try self.flushPendingDFlash2AppendSync(sl_idx);
-                // Tokens are missing in the rings: they start again here.
-                if (ds.absLen() != sl.kv_pos) {
-                    ds.reset();
-                    ds.base_pos = sl.kv_pos;
-                }
-                ring.* = ds;
+                // Rings that miss tokens stay as they are. So `mayDraft` stays false until the request ends.
+                if (ds.completeAt(sl.kv_pos)) ring.* = ds;
             }
         }
 

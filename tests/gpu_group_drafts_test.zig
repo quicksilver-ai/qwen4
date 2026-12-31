@@ -31,6 +31,14 @@ const Model = struct {
 
     /// Null without a GPU that can run the packs.
     fn open(a: std.mem.Allocator, dirs: *[2]testing.TmpDir) !?Model {
+        return openWith(a, dirs, "16");
+    }
+
+    /// `draft_requests`: how many requests may draft together. Null as the engine has it.
+    fn openWith(a: std.mem.Allocator, dirs: *[2]testing.TmpDir, draft_requests: ?[*:0]const u8) !?Model {
+        const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+        if (draft_requests) |n| _ = setenv(option, n, 1) else _ = unsetenv(option);
+        defer _ = unsetenv(option);
         {
             var ctx = qs.Context.init(alloc) catch return null;
             defer ctx.deinit();
@@ -753,6 +761,66 @@ test "group drafts: the next step waits for the commits, and without drafts it i
     for (m.exec.pending_batched.?.ring_plans) |plan| try testing.expect(plan == null);
     _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
     try testing.expectEqual(before, m.exec.dflash2Slot(1).?.absLen());
+
+    // On again: the token of the last step is missing in the rings, so they are not filled any more.
+    for ([_]u32{ 0, 1, 2 }) |slot| m.exec.setSlotDFlash2TapEnabled(slot, true);
+    for (0..3) |_| {
+        for ([_]u32{ 1, 2 }) |slot| try testing.expect(!m.exec.mayDraft(slot));
+        try next(&m);
+        for (m.exec.pending_batched.?.ring_plans) |plan| try testing.expect(plan == null);
+        _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    }
+    try testing.expectEqual(before, m.exec.dflash2Slot(1).?.absLen());
+    // Place 0 was in none of these steps, and a new request in place 1 starts with full rings.
+    try testing.expect(m.exec.mayDraft(0));
+    m.exec.resetSlotStateForce(1);
+    try m.read(1, &prompt, prompt.len);
+    try testing.expect(m.exec.mayDraft(1));
+}
+
+test "group drafts: the limit gives the rows, the captures and their place in the memory plan" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Policy = qwen4.step_kernels.BatchGroupPolicy;
+    // As the engine opens, then with drafts for groups off.
+    for ([_]?[*:0]const u8{ null, "1" }) |option| {
+        var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        defer for (&dirs) |*d| d.cleanup();
+        var m = try Model.openWith(a, &dirs, option) orelse return error.SkipZigTest;
+        defer m.exec.deinit();
+        const spec = m.exec.state_spec.?;
+        const fixed = m.exec.memory_contract.first_extra_block_fixed_bytes;
+        var prompt: [30]u32 = undefined;
+        makePrompt(&prompt, 0x117);
+        for ([_]u32{ 1, 2, 3 }) |slot| try m.read(slot, &prompt, prompt.len);
+        var tokens: [16]u32 = undefined;
+        makePrompt(&tokens, 0x118);
+
+        if (option != null) {
+            try testing.expectEqual(@as(u32, 0), spec.draft_requests);
+            try testing.expectEqual(@as(u64, 0), fixed);
+            try testing.expect(!m.exec.mayDraft(1));
+            try testing.expectError(error.VerifyUnsupported, m.exec.lendVerifyCapture(1));
+            try testing.expectError(error.VerifyUnsupported, m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0..3], &.{ 2, 1 }, &m.hash, &m.tel));
+            try testing.expect(m.exec.group_captures == null);
+            continue;
+        }
+        const n = Policy.GROUP_DRAFT_MAX_REQUESTS;
+        try testing.expectEqual(n, spec.draft_requests);
+        try testing.expect(m.exec.mayDraft(1));
+        for (1..n + 1) |slot| try m.exec.lendVerifyCapture(@intCast(slot));
+        try testing.expectError(error.NoActiveVerifyCapture, m.exec.lendVerifyCapture(n + 1));
+        try testing.expectEqual(fixed, m.exec.group_captures.?.arena.capacity());
+
+        // 10 places, so a step has at most 10 rows.
+        const most = Policy.stepRows(PLACES, n);
+        try testing.expectEqual(@as(u32, PLACES), most);
+        try testing.expectError(error.InvalidShape, m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0 .. most + 1], &.{ 8, most - 7 }, &m.hash, &m.tel));
+        try m.exec.submitGroupGreedy(&.{ 1, 2 }, tokens[0..most], &.{ 8, most - 8 }, &m.hash, &m.tel);
+        const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        try testing.expect(out.row_finite[0] and out.row_finite[1]);
+    }
 }
 
 test "group drafts: a step that is not possible is refused before the GPU" {
@@ -821,7 +889,7 @@ test "group drafts: a verify capture is lent to one request at a time and comes 
     try testing.expect(m.exec.group_captures == null);
 
     const before = m.exec.liveMemoryStats(false).active;
-    const count = metal_executor.GroupCaptures.COUNT;
+    const count = metal_executor.GroupCaptures.MOST;
     try testing.expectEqual(@as(usize, PLACES - 2), count);
     for (1..count + 1) |slot| try m.exec.lendVerifyCapture(@intCast(slot));
     for (1..count + 1) |i| {
