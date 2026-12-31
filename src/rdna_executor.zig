@@ -2248,18 +2248,12 @@ pub fn checkMemoryBudget(
     }
 }
 
-/// Pure refusal formatter for GPU arena allocation failures (`331-B5`): names the arena and
-/// its requested byte size and returns `error.ArenaOutOfMemory` (never conflating host `OutOfMemory`).
-pub fn failNamedArena(name: []const u8, size_bytes: u64, err: anyerror) RdnaExecutorError {
-    setRefusal(
-        "qwen4[rdna]: {s} allocation failed ({d} B): {s}",
-        .{ name, size_bytes, @errorName(err) },
-    );
-    return error.ArenaOutOfMemory;
-}
-
-fn createNamedArena(ctx: *qs.Context, name: []const u8, size_bytes: u64) RdnaExecutorError!qs.Arena {
-    return ctx.createArena(@intCast(size_bytes)) catch |err| return failNamedArena(name, size_bytes, err);
+fn createArenaWithRefusal(ctx: *qs.Context, part: memory_plan.Part, size_bytes: u64) qs.Error!qs.Arena {
+    var arena_refusal: model_weights.Refusal = .{};
+    return memory_plan.createArena(ctx, part, size_bytes, &arena_refusal) catch |err| {
+        if (arena_refusal.slice().len > 0) setRefusal("{s}", .{arena_refusal.slice()});
+        return err;
+    };
 }
 
 var rdna_refusal: config.ParseRefusal = .{};
@@ -2760,11 +2754,11 @@ pub const RdnaExecutor = struct {
             }
         }
 
-        var weights_arena = try createNamedArena(&ctx, "weights_arena", memory.bytes(.weights));
+        var weights_arena = try createArenaWithRefusal(&ctx, .weights, memory.bytes(.weights));
         errdefer weights_arena.deinit();
-        var state_arena = try createNamedArena(&ctx, "state_arena", memory.bytes(.slot_state));
+        var state_arena = try createArenaWithRefusal(&ctx, .slot_state, memory.bytes(.slot_state));
         errdefer state_arena.deinit();
-        var scratch_arena = try createNamedArena(&ctx, "scratch_arena", memory.bytes(.scratch));
+        var scratch_arena = try createArenaWithRefusal(&ctx, .scratch, memory.bytes(.scratch));
         errdefer scratch_arena.deinit();
 
         // Initialize the permanent 4 KiB zero row (and optional LMH sync slot) at the tail of `state_arena`.
@@ -11108,8 +11102,11 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "exceeds device limit") != null);
         try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "36507222016") != null);
         clearRefusal();
-        try std.testing.expectEqual(error.ArenaOutOfMemory, failNamedArena("weights_arena", 21474836480, error.BufferAllocFailed));
-        try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "weights_arena") != null);
+        var dummy_ctx: qs.Context = undefined;
+        memory_plan.fail_part_for_test = .weights;
+        defer memory_plan.fail_part_for_test = null;
+        try std.testing.expectError(error.ArenaOutOfMemory, createArenaWithRefusal(&dummy_ctx, .weights, 21474836480));
+        try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "weights") != null);
         try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "21474836480") != null);
         clearRefusal();
 
