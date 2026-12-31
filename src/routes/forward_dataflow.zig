@@ -73,6 +73,7 @@ pub const DataflowError = qs.Error ||
         UnsupportedLinearLayout,
         InsufficientHotPathCalls,
         ContextOverflow,
+        NoActiveVerifyCapture,
         NonFiniteLogits,
         MtpWeightsMissing,
         MissingJoinedM1Scratch,
@@ -12778,6 +12779,29 @@ pub fn prepareBatchedDecodeStep(
 
 /// The same with `rows[i]` tokens for `slots[i]`, one request after the other in `tokens`: its next token and the
 /// drafts that follow it. The caller checks that no request goes over the change to sparse attention.
+/// Refuses a group step that is not possible. It changes nothing, so a caller asks before its first change.
+pub fn checkGroupStep(
+    cfg: *const config.Config,
+    active_route: route.ActiveRoute,
+    tokens: usize,
+    group: *const GroupRows,
+    slots: []const *SlotDataflowState,
+) DataflowError!void {
+    if (served_model.firstUnserved(cfg) != null) return error.ModelValueNotServed;
+    if (tokens != group.total or slots.len != group.count) return error.InvalidShape;
+    // DFlash2 is off on oQ4e, and MTP drafts only for one request alone.
+    if (group.anyChecks() and active_route != .hint8) return error.VerifyUnsupported;
+    for (slots, 0..) |sl, bi| {
+        // The same place twice would write its KV and GDN state twice.
+        for (slots[bi + 1 ..]) |other| if (sl == other) return error.InvalidShape;
+        if (sl.kv_k_caches.len > 0) {
+            const cap: u32 = @intCast(sl.kv_k_caches[0].shape[2]);
+            if (sl.kv_pos + group.rows[bi] > cap) return error.ContextOverflow;
+        }
+        if (group.checks(bi) and sl.verify_capture == null) return error.NoActiveVerifyCapture;
+    }
+}
+
 pub fn prepareGroupStep(
     dev: qs.Device,
     scratch: *qs.Arena,
@@ -12791,17 +12815,8 @@ pub fn prepareGroupStep(
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedBatchedDecodeStep {
-    if (served_model.firstUnserved(&cfg) != null) return error.ModelValueNotServed;
     const group = try GroupRows.init(rows);
-    if (tokens.len != group.total or slots.len != group.count) return error.InvalidShape;
-    // DFlash2 is off on oQ4e, and MTP drafts only for one request alone.
-    if (group.anyChecks() and active_route != .hint8) return error.VerifyUnsupported;
-    // Fail closed if caller passes duplicate slot pointers (would alias stateful KV/GDN writes).
-    for (slots, 0..) |sa, ai| {
-        for (slots[ai + 1 ..]) |sb| {
-            if (sa == sb) return error.InvalidShape;
-        }
-    }
+    try checkGroupStep(&cfg, active_route, tokens.len, &group, slots);
 
     const m_u32: u32 = @intCast(tokens.len);
     const m: i32 = @intCast(m_u32);
@@ -12843,12 +12858,7 @@ pub fn prepareGroupStep(
     var qsa_nb: i32 = 16;
     var has_persistent_qsa_pool_q = true;
     var any_ple_cold = false;
-    for (slots, 0..) |sl, bi| {
-        if (sl.kv_k_caches.len > 0) {
-            const cap: u32 = @intCast(sl.kv_k_caches[0].shape[2]);
-            if (sl.kv_pos + group.rows[bi] > cap) return error.ContextOverflow;
-        }
-        if (group.checks(bi) and sl.verify_capture == null) return error.VerifyUnsupported;
+    for (slots) |sl| {
         if (sl.qsa_k_pools.len > 0) {
             qsa_nb = @max(qsa_nb, sl.qsa_k_pools[0].shape[0]);
         }

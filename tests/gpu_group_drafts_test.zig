@@ -487,7 +487,10 @@ test "group drafts: the text of requests that draft in one step is the text with
         }
         var accepted: usize = 0;
         var round: usize = 0;
-        while (text[0].items.len < TEXT or text[1].items.len < TEXT) : (round += 1) {
+        while (true) : (round += 1) {
+            var shortest: usize = TEXT;
+            for (text[0..n_req]) |*t| shortest = @min(shortest, t.items.len);
+            if (shortest == TEXT) break;
             const slots = [_]u32{ 0, 1, 2, 3 };
             var rows: [4]u32 = undefined;
             var step_tokens: [16]u32 = undefined;
@@ -534,8 +537,7 @@ test "group drafts: the text of requests that draft in one step is the text with
         std.debug.print("[group drafts] {d} requests in one step: {d} rounds, {d} drafts accepted\n", .{ n_req, round, accepted });
         try testing.expect(accepted > 10);
         for (0..n_req) |i| {
-            const n = @min(TEXT, text[i].items.len);
-            if (std.mem.indexOfDiff(u32, plain[i][0..n], text[i].items[0..n])) |at| {
+            if (std.mem.indexOfDiff(u32, &plain[i], text[i].items[0..TEXT])) |at| {
                 wrong += 1;
                 std.debug.print("[group drafts] {d} requests, request {d}: the text differs from token {d} on\n", .{ n_req, i, at });
             }
@@ -582,11 +584,116 @@ test "group drafts: a request with a bad state does not change the others in the
                 if (n > 1) try m.exec.commitSpeculativeRound(slot, 2, tokens[first..][0..3], &m.hash, &m.tel);
                 const state = try liveState(a, &m, slot);
                 if (bad == null) want[i] = state else try testing.expectEqual(@as(usize, 0), try countWrong("bad request", bad.?, i, want[i], state));
+            } else {
+                // Nothing of the bad request counts, so it cannot commit.
+                try testing.expectEqual(@as(u32, @intCast(200 + 700 * i)), m.exec.slotStateConstPtr(slot).?.kv_pos);
+                if (n > 1) try testing.expectError(error.InvalidAcceptedCount, m.exec.commitSpeculativeRound(slot, 0, tokens[first..][0..1], &m.hash, &m.tel));
+                m.exec.resetSlotStateForce(slot);
             }
-            m.exec.returnVerifyCapture(slot);
             first += n;
         }
+        // After the commits and the reset, no capture is out.
+        for (m.exec.group_captures.?.lent_to) |lent| try testing.expect(lent == null);
     }
+}
+
+test "group drafts: a request can end while its step runs, and the others keep their result" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const slots = [_]u32{ 0, 3, 5 };
+    const rows = [_]u32{ 3, 4, 1 };
+    var tokens: [8]u32 = undefined;
+    makePrompt(&tokens, 0xE4D);
+    var want_tokens: [8]u32 = undefined;
+    var want: [3][]const []const u8 = undefined;
+    // Nobody ends, then each of them, the first in place 0.
+    for ([_]?usize{ null, 0, 1, 2 }) |ends| {
+        for (slots, rows, 0..) |slot, n, i| {
+            m.exec.resetSlotStateForce(slot);
+            const prompt = try a.alloc(u32, 90 + 400 * i);
+            makePrompt(prompt, 0xE4D0 + i);
+            try m.read(slot, prompt, prompt.len);
+            if (n > 1) try m.exec.lendVerifyCapture(slot);
+        }
+        try m.exec.submitGroupGreedy(&slots, &tokens, &rows, &m.hash, &m.tel);
+        if (ends) |i| {
+            m.exec.resetSlotStateForce(slots[i]);
+            // Its place and a capture can go to a new request at once.
+            try m.exec.lendVerifyCapture(slots[i]);
+            m.exec.returnVerifyCapture(slots[i]);
+        }
+        const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+        var first: usize = 0;
+        for (slots, rows, 0..) |slot, n, i| {
+            defer first += n;
+            try testing.expectEqual(ends == i, out.gone[i]);
+            try testing.expectEqual(ends != i, out.row_finite[i]);
+            if (ends == i) {
+                try testing.expectEqual(@as(u32, 0), m.exec.slotStateConstPtr(slot).?.kv_pos);
+                continue;
+            }
+            if (n > 1) try m.exec.commitSpeculativeRound(slot, 1, tokens[first..][0..2], &m.hash, &m.tel);
+            const state = try liveState(a, &m, slot);
+            if (ends == null) {
+                @memcpy(want_tokens[first..][0..n], out.out_tokens[first..][0..n]);
+                want[i] = state;
+                continue;
+            }
+            try testing.expectEqualSlices(u32, want_tokens[first..][0..n], out.out_tokens[first..][0..n]);
+            try testing.expectEqual(@as(usize, 0), try countWrong("ended request", ends.?, i, want[i], state));
+        }
+        for (m.exec.group_captures.?.lent_to) |lent| try testing.expect(lent == null);
+    }
+}
+
+test "group drafts: the next step waits for the commits, and without drafts it is the plain step" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    var prompt: [40]u32 = undefined;
+    makePrompt(&prompt, 0x4E7);
+    for ([_]u32{ 0, 1, 2 }) |slot| try m.read(slot, &prompt, prompt.len);
+    const tokens = [_]u32{ 5, 6, 7, 8, 9 };
+    for ([_]u32{ 0, 1 }) |slot| try m.exec.lendVerifyCapture(slot);
+    try m.exec.submitGroupGreedy(&.{ 0, 1 }, tokens[0..4], &.{ 2, 2 }, &m.hash, &m.tel);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+
+    const next = struct {
+        fn of(model: *Model) !void {
+            try model.exec.submitGroupGreedy(&.{ 1, 2 }, &.{ 9, 9 }, &.{ 1, 1 }, &model.hash, &model.tel);
+        }
+    }.of;
+    try testing.expectError(error.GroupStepNotCommitted, next(&m));
+    try m.exec.commitSpeculativeRound(1, 1, tokens[2..4], &m.hash, &m.tel);
+    // Place 0 is not in the next step, but its rows would be lost too.
+    try testing.expectError(error.GroupStepNotCommitted, next(&m));
+    try m.exec.commitSpeculativeRound(0, 0, tokens[0..1], &m.hash, &m.tel);
+
+    // The drafter is still on: the row of each request goes into its rings.
+    try next(&m);
+    try testing.expect(m.exec.pending_batched.?.has_taps);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    const before = m.exec.dflash2Slot(1).?.absLen();
+    try testing.expectEqual(m.exec.slotStateConstPtr(1).?.kv_pos, before);
+
+    // Off for all of them, as above the limit: no taps, and the rings stay.
+    for ([_]u32{ 0, 1, 2 }) |slot| m.exec.setSlotDFlash2TapEnabled(slot, false);
+    try next(&m);
+    try testing.expect(!m.exec.pending_batched.?.has_taps);
+    for (m.exec.pending_batched.?.ring_plans) |plan| try testing.expect(plan == null);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    try testing.expectEqual(before, m.exec.dflash2Slot(1).?.absLen());
 }
 
 test "group drafts: a step that is not possible is refused before the GPU" {
@@ -608,18 +715,38 @@ test "group drafts: a step that is not possible is refused before the GPU" {
             return model.exec.submitGroupGreedy(slots, all, rows, &model.hash, &model.tel);
         }
     }.of;
+    // The last rows of a prompt wait for the rings. A step that puts them in has started to change things.
+    const Rings = struct {
+        fn of(model: *Model) [2][3]u64 {
+            var out: [2][3]u64 = undefined;
+            for ([_]u32{ 1, 2 }, &out) |slot, *o| {
+                const ds = model.exec.dflash2Slot(slot).?;
+                o.* = .{ ds.ctx_len, @intCast(ds.base_pos), ds.pending_append_rows };
+            }
+            return out;
+        }
+    };
+    const rings = Rings.of(&m);
+    try testing.expect(rings[1][2] > 0);
     // More than 16 rows, more than 8 for one request, none for one, and too few tokens.
     try testing.expectError(error.InvalidShape, submit(&m, &.{ 1, 2, 3 }, &tokens, &.{ 8, 8, 2 }));
     try testing.expectError(error.InvalidShape, submit(&m, &.{ 1, 2 }, tokens[0..10], &.{ 9, 1 }));
     try testing.expectError(error.InvalidShape, submit(&m, &.{ 1, 2 }, tokens[0..1], &.{ 1, 0 }));
     try testing.expectError(error.InvalidShape, submit(&m, &.{ 1, 2 }, tokens[0..4], &.{ 4, 1 }));
+    // The same place twice.
+    try testing.expectError(error.InvalidShape, submit(&m, &.{ 2, 2 }, tokens[0..2], &.{ 1, 1 }));
     // Without a verify capture.
-    try testing.expectError(error.VerifyUnsupported, submit(&m, &.{ 2, 1 }, tokens[0..5], &.{ 4, 1 }));
+    try testing.expectError(error.NoActiveVerifyCapture, submit(&m, &.{ 2, 1 }, tokens[0..5], &.{ 4, 1 }));
+    try testing.expect(m.exec.group_captures == null);
     // Over the change to sparse attention.
     try m.exec.lendVerifyCapture(1);
     try testing.expectError(error.VerifyUnsupported, submit(&m, &.{ 1, 2 }, tokens[0..5], &.{ 4, 1 }));
+
     try testing.expectEqual(@as(u32, 2050), m.exec.slotStateConstPtr(1).?.kv_pos);
+    try testing.expectEqual(@as(u32, 50), m.exec.slotStateConstPtr(2).?.kv_pos);
     try testing.expect(!m.exec.hasPendingBatchedDecode());
+    try testing.expectEqual(rings, Rings.of(&m));
+    try testing.expect(m.exec.slotStateConstPtr(2).?.verify_capture == null);
 }
 
 test "group drafts: a verify capture is lent to one request at a time and comes back" {
@@ -662,5 +789,7 @@ test "group drafts: a verify capture is lent to one request at a time and comes 
     _ = m.exec.trimEmptyExtraBlocks();
     try testing.expect(m.exec.slotStateConstPtr(1) == null);
     try m.exec.materializeExtraBlocksSync();
-    for (1..count + 1) |slot| try m.exec.lendVerifyCapture(@intCast(slot));
+    // To other places than before: the loans of the old blocks do not count for the new ones.
+    for (2..count + 2) |slot| try m.exec.lendVerifyCapture(@intCast(slot));
+    try testing.expect(m.exec.slotStateConstPtr(1).?.verify_capture == null);
 }

@@ -1141,6 +1141,8 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     BatchTooLarge,
     MemoryBudgetExceeded,
     NoActiveVerifyCapture,
+    /// A request has drafts from the last group step that it has neither committed nor given up.
+    GroupStepNotCommitted,
     InvalidAcceptedCount,
     UnsupportedPartialRewind,
     InvalidRewindLength,
@@ -2380,6 +2382,10 @@ pub const MetalExecutor = struct {
         tokens: [MAX_BATCH_SLOTS]u32 = @splat(0),
         /// The ring positions of a request with one row after this step.
         ring_plans: [MAX_BATCH_SLOTS]?drafter_dflash2.DFlash2SlotState.RingWritePlan = @splat(null),
+        /// Requests that left the running step (`leaveGroupStep`).
+        gone: [MAX_BATCH_SLOTS]bool = @splat(false),
+        /// Set if somebody waited for the GPU before `finish...`.
+        waited: ?(qs.Error!qs.GpuTiming) = null,
         has_taps: bool = false,
         step: gpu_step.StepScope,
         meta: forward_dataflow.BatchedDecodeMeta,
@@ -2397,6 +2403,8 @@ pub const MetalExecutor = struct {
         /// Per-row finiteness: `true` for every healthy request, `false` ONLY for row(s) with
         /// non-finite logits so healthy requests commit normally while only bad row(s) fail+reset.
         row_finite: [MAX_BATCH_SLOTS]bool = @splat(true),
+        /// The request left the step while it ran. It has no result, and `row_finite` is false.
+        gone: [MAX_BATCH_SLOTS]bool = @splat(false),
         /// Sampled greedy token IDs for `.bf16_greedy` (valid iff `row_finite[bi]`). One for each row of the step: request
         /// `bi` has `rows[bi]` of them, after those of the requests before it.
         out_tokens: [MAX_BATCH_SLOTS]u32 = @splat(0),
@@ -4195,15 +4203,34 @@ pub const MetalExecutor = struct {
         return made;
     }
 
-    /// Gives `slot` a verify capture for its next check step, if its place has none. `returnVerifyCapture` takes it
-    /// back after the commit.
+    /// Before a change of the state or the capture of `slot`: if a step for several requests runs with it, waits until
+    /// the GPU has finished, and the step then has no result for it. The other requests do not notice.
+    fn leaveGroupStep(self: *MetalExecutor, slot: u32) void {
+        const pb = if (self.pending_batched) |*p| p else return;
+        const bi = std.mem.indexOfScalar(u32, pb.slots[0..pb.count], slot) orelse return;
+        if (pb.waited == null) pb.waited = pb.step.waitSubmitted();
+        pb.gone[bi] = true;
+    }
+
+    /// Whether a request still needs its rows of the last group step: it has neither committed nor given them up.
+    fn holdsGroupTaps(self: *MetalExecutor) bool {
+        const gc = self.group_captures orelse return false;
+        if (self.slot_states[0].verify_capture) |*vc| if (vc.dflash2_group_taps != null) return true;
+        for (gc.lent_to) |lent| {
+            const sl = self.slotStatePtr(lent orelse continue) orelse continue;
+            if (sl.verify_capture) |*vc| if (vc.dflash2_group_taps != null) return true;
+        }
+        return false;
+    }
+
+    /// Gives `slot` a verify capture for its next check step, if its place has none. The loan ends with the commit,
+    /// a reset, or `returnVerifyCapture`.
     pub fn lendVerifyCapture(self: *MetalExecutor, slot: u32) ExecutorError!void {
         const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         if (sl.verify_capture != null) return;
         const gc = try self.groupCaptures();
         for (&gc.lent_to, &gc.captures) |*lent, *vc| {
-            // The block of a borrower can be gone.
-            if (lent.*) |other| if (other != slot and self.slotStatePtr(other) != null) continue;
+            if (lent.* != null) continue;
             vc.clearActive();
             lent.* = slot;
             sl.verify_capture = vc.*;
@@ -4213,11 +4240,24 @@ pub const MetalExecutor = struct {
     }
 
     pub fn returnVerifyCapture(self: *MetalExecutor, slot: u32) void {
+        self.leaveGroupStep(slot);
         const gc = self.group_captures orelse return;
+        // Place 0 keeps its own capture, but not its rows of a group step.
+        if (slot == 0) if (self.slot_states[0].verify_capture) |*vc| if (vc.dflash2_group_taps != null) vc.clearActive();
         for (&gc.lent_to) |*lent| {
             if (lent.* != slot) continue;
             lent.* = null;
             if (self.slotStatePtr(slot)) |sl| sl.verify_capture = null;
+        }
+    }
+
+    /// Takes back the captures of places whose block is gone, so that a block made again there starts without loans.
+    fn returnCapturesOfFreedBlocks(self: *MetalExecutor) void {
+        const gc = self.group_captures orelse return;
+        for (&gc.lent_to) |*lent| {
+            if (lent.*) |slot| if (self.slotStatePtr(slot) == null) {
+                lent.* = null;
+            };
         }
     }
 
@@ -4441,6 +4481,7 @@ pub const MetalExecutor = struct {
                 freed_total += freed;
             }
         }
+        self.returnCapturesOfFreedBlocks();
         return .{ .freed_bytes = freed_total, .ready_places = reg.ready_places };
     }
 
@@ -4488,6 +4529,8 @@ pub const MetalExecutor = struct {
         self.discardPendingMtpLazyAll();
         const prev_owner = self.df2_owner_slot orelse 0;
         const target = effective_owner orelse 0;
+        self.leaveGroupStep(prev_owner);
+        self.leaveGroupStep(target);
         if (self.dflash2_slots.len == 1) self.dflash2_slots[0].reset();
         if (self.slotStatePtr(prev_owner)) |prev_sl| {
             if (prev_sl.verify_capture) |*vc| vc.clearActive();
@@ -4749,6 +4792,7 @@ pub const MetalExecutor = struct {
     }
 
     fn resetSlotStateImpl(self: *MetalExecutor, slot: u32, force: bool) void {
+        self.leaveGroupStep(slot);
         self.discardPendingMtpLazyForSlot(slot);
         self.discardPendingPlainGreedyForSlot(slot);
         if (self.pending_chunk_ple_prefetch) |pf| {
@@ -5329,7 +5373,7 @@ pub const MetalExecutor = struct {
                 return error.InvalidShape;
             }
         }
-        const tm = try pb.step.waitSubmitted();
+        const tm = try (pb.waited orelse pb.step.waitSubmitted());
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         const dst_logits = self.slot_states[0].logits_f32;
@@ -5346,9 +5390,14 @@ pub const MetalExecutor = struct {
                 .cap_waits = pb.step.cap_waits,
             },
             .count = pb.count,
+            .gone = pb.gone,
         };
 
         for (0..pb.count) |bi| {
+            if (pb.gone[bi]) {
+                out_res.row_finite[bi] = false;
+                continue;
+            }
             const row = sliceRowF32(dst_logits, bi, vocab) orelse {
                 out_res.row_finite[bi] = false;
                 continue;
@@ -5459,27 +5508,31 @@ pub const MetalExecutor = struct {
         const group = try forward_dataflow.GroupRows.init(rows);
         if (slots.len != group.count or tokens.len != group.total) return error.InvalidShape;
         if (group.anyChecks() and !self.verify_ready) return error.VerifyUnsupported;
-        self.discardPendingChunkPlePrefetch();
-        self.discardPendingMtpLazyAll();
-        self.discardPendingPlainGreedyAll();
 
         var slot_ptrs: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
         var slot_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
         for (slots, 0..) |sl_idx, bi| {
             const sl = self.slotStatePtr(sl_idx) orelse return error.InvalidSlot;
-            for (slots[0..bi]) |prev| {
-                if (prev == sl_idx) return error.InvalidShape;
-            }
             if (group.checks(bi)) try self.checkVerifyAt(sl.kv_pos, group.rows[bi]);
             slot_ptrs[bi] = sl;
             slot_copy[bi] = sl_idx;
         }
         const active_slots = slot_ptrs[0..slots.len];
+        try forward_dataflow.checkGroupStep(&self.cfg, self.active_route, tokens.len, &group, active_slots);
+        // This step writes over the taps of the last one.
+        if (self.holdsGroupTaps()) return error.GroupStepNotCommitted;
+
+        // Everything that can be refused is refused above. From here on, state changes.
+        self.discardPendingChunkPlePrefetch();
+        self.discardPendingMtpLazyAll();
+        self.discardPendingPlainGreedyAll();
         const b_i32: i32 = @intCast(group.total);
 
-        // The group captures are there once requests draft in groups. Then every row feeds the drafter.
+        // Only a step with a request that drafts feeds the drafter. Without one it is the plain step.
+        var feeds = group.anyChecks();
+        for (active_slots) |sl| feeds = feeds or sl.dflash2_tap_enabled;
         if (group.anyChecks() and self.dflash2 != null) _ = try self.groupCaptures();
-        const taps: ?[]const qs.Tensor = if (self.group_captures) |gc| (if (self.dflash2) |*dw| gc.taps[0..dw.config.num_target_layers] else null) else null;
+        const taps: ?[]const qs.Tensor = if (self.group_captures) |gc| (if (self.dflash2) |*dw| (if (feeds) gc.taps[0..dw.config.num_target_layers] else null) else null) else null;
         var rings: [MAX_BATCH_SLOTS]?*drafter_dflash2.DFlash2SlotState = @splat(null);
         if (taps != null) {
             for (slots, active_slots, rings[0..slots.len]) |sl_idx, sl, *ring| {
@@ -5608,7 +5661,7 @@ pub const MetalExecutor = struct {
         self.pending_batched = null;
         defer self.adjustBlocksInFlight(pb.slots[0..pb.count], -1);
 
-        const tm = try pb.step.waitSubmitted();
+        const tm = try (pb.waited orelse pb.step.waitSubmitted());
         const t_after_commit_ns = gpu_step.monotonicNowNs();
         self.last_bf16_logits_for_test = pb.logits_bf16;
 
@@ -5625,6 +5678,7 @@ pub const MetalExecutor = struct {
                 .cap_waits = pb.step.cap_waits,
             },
             .count = pb.count,
+            .gone = pb.gone,
         };
 
         const vocab: usize = @intCast(self.cfg.vocab_size);
@@ -5643,6 +5697,7 @@ pub const MetalExecutor = struct {
 
         const ids_s = pb.out_idx_gpu.?.hostSlice(i32) orelse return error.InvalidShape;
         for (0..pb.count) |bi| {
+            if (pb.gone[bi]) out_res.row_finite[bi] = false;
             if (!out_res.row_finite[bi]) continue;
             const first = pb.group.first[bi];
             const n = pb.group.rows[bi];
@@ -5656,7 +5711,10 @@ pub const MetalExecutor = struct {
                 if (pb.ring_plans[bi]) |plan| self.dflash2Slot(pb.slots[bi]).?.commitAppendPlan(plan);
                 continue;
             }
-            const vc = &sl.verify_capture.?;
+            const vc = if (sl.verify_capture) |*v| v else {
+                out_res.row_finite[bi] = false;
+                continue;
+            };
             vc.clearActive();
             vc.active_len = n;
             vc.active_kv_pos = sl.kv_pos;
@@ -7717,6 +7775,7 @@ pub const MetalExecutor = struct {
         for (0..k_commit) |pi| default_path[pi] = @intCast(pi);
         const path: []const u32 = accepted_path_opt orelse default_path[0..k_commit];
 
+        defer self.returnVerifyCapture(slot);
         _ = try self.executeCommitFastPath(slot, accepted, verified_tokens, path, null, ple_ngram, telemetry);
     }
 
@@ -8573,6 +8632,7 @@ pub const MetalExecutor = struct {
             break :blk_ap ap;
         } else default_path[0..k_commit];
 
+        defer self.returnVerifyCapture(slot);
         return (try self.executeCommitFastPath(
             slot,
             accepted,
