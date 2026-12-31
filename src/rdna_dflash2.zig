@@ -27,6 +27,7 @@ const ckpt = @import("shared/checkpoint_loader.zig");
 const config_refusal = @import("shared/config_refusal.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const gguf = @import("shared/gguf_weights.zig");
+const memory_plan = @import("memory_plan.zig");
 const model_weights = @import("shared/model_weights.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const rdna_contracts = @import("rdna_contracts.zig");
@@ -436,9 +437,9 @@ pub const RdnaDFlash2State = struct {
         const w_layout = computeWeightLayout();
         const s_plan = computeScratchPlan();
 
-        var weights_arena = try ctx.createArena(@intCast(w_layout.total_bytes));
+        var weights_arena = try memory_plan.createArena(ctx, .drafter, w_layout.total_bytes, refusal);
         errdefer weights_arena.deinit();
-        var scratch_arena = try ctx.createArena(@intCast(s_plan.total_bytes));
+        var scratch_arena = try memory_plan.createArena(ctx, .drafter, s_plan.total_bytes, refusal);
         errdefer scratch_arena.deinit();
 
         // Stream and upload every tensor (Q8_0 for 2D projections, F32 for 1D/conv weights).

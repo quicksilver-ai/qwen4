@@ -4528,14 +4528,15 @@ test "vtable (#331-B5): device limit exceeded and failing arena both map to too_
     try testing.expect(std.mem.indexOf(u8, v_budget.whySlice(), "36507222016") != null);
     try testing.expect(std.mem.indexOf(u8, v_budget.whySlice(), "34359738368") != null);
 
-    // 2. Failing GPU arena returns ArenaOutOfMemory -> too_large with arena name and byte size.
-    const arena_err = rdna_exec.failNamedArena("state_arena", 123456789, error.BufferAllocFailed);
-    try testing.expectEqual(error.ArenaOutOfMemory, arena_err);
+    // 2. Failing GPU arena via shared memory_plan.createArena returns ArenaOutOfMemory -> too_large with part and byte size.
+    var dummy_ctx: qs.Context = undefined;
+    memory_plan.fail_part_for_test = .slot_state;
+    defer memory_plan.fail_part_for_test = null;
     var ref_arena: model_weights.Refusal = .{};
-    ref_arena.setFmt("{s}", .{rdna_exec.lastRefusal()});
-    const v_arena = verdictFromRdnaError(arena_err, &ref_arena);
+    try testing.expectError(error.ArenaOutOfMemory, memory_plan.createArena(&dummy_ctx, .slot_state, 123456789, &ref_arena));
+    const v_arena = verdictFromRdnaError(error.ArenaOutOfMemory, &ref_arena);
     try testing.expectEqual(Verdict.Code.too_large, v_arena.code);
-    try testing.expect(std.mem.indexOf(u8, v_arena.whySlice(), "state_arena") != null);
+    try testing.expect(std.mem.indexOf(u8, v_arena.whySlice(), "slot_state") != null);
     try testing.expect(std.mem.indexOf(u8, v_arena.whySlice(), "123456789") != null);
 }
 
