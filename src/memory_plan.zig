@@ -79,6 +79,12 @@ pub const MemoryPlan = struct {
         return self.plan.slice()[@intFromEnum(part)].bytes;
     }
 
+    /// Page-rounded bytes reserved by one arena of `size` bytes under this plan's page size
+    /// (matches `MemoryPlan.add`, so `createArena` and refusal messages report the planned size).
+    pub fn arenaBytes(self: *const MemoryPlan, size: u64) u64 {
+        return quickplan.arenaBytes(size, self.plan.page) orelse size;
+    }
+
     pub fn loadBytes(self: *const MemoryPlan) u64 {
         return self.plan.loadBytes();
     }

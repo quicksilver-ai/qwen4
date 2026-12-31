@@ -366,9 +366,13 @@ fn verifyExecutorBatchedParity(
     // 1. Compute single-slot `M = 1` reference outputs for all 16 heterogeneous slots on slot 0:
     //    - F32 logits + slot state via `runForwardStep` (reference for `runBatchedDecodeStep`)
     //    - Served solo plain-greedy token + raw BF16 logits via `submitPlainGreedyFirst` +
-    //      `finishPlainGreedyStep` with `suppress_mask` (reference for `runBatchedDecodeGreedyStep`).
+    //      `finishPlainGreedyStep` with `suppress_mask` (reference for `runBatchedDecodeGreedyStep`
+    //      on all 15 post-prefill slots `kv_pos > 0`; cold `kv_pos == 0` has `ple_conv_valid == false`
+    //      so `canPipelinePlainGreedy` intentionally refuses it and its BF16 reference comes from `refs[0]`).
     const has_mask = exec.weights.suppressMaskGpuOpt() != null;
-    try std.testing.expect(exec.canPipelinePlainGreedy(0, has_mask));
+    try std.testing.expect(has_mask);
+    exec.setSlotDFlash2TapEnabled(0, false);
+    exec.setSlotMtpObserveEnabled(0, false);
     var toks16: [16]u32 = undefined;
     var refs: [16]SlotSnap = undefined;
     var solo_greedy_toks: [16]u32 = undefined;
@@ -382,12 +386,28 @@ fn verifyExecutorBatchedParity(
         refs[si] = try SlotSnap.capture(sa, &exec.slot_states[0], @as([*]const f32, @ptrCast(@alignCast(r0)))[0..vocab]);
 
         seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[si], 0x5107_0000 + si);
-        var tel_sg: qwen4.call_telemetry.CallTelemetry = .{};
-        try exec.submitPlainGreedyFirst(0, toks16[si], has_mask, nh, &tel_sg);
-        solo_greedy_toks[si] = try exec.finishPlainGreedyStep(0, nh, &tel_sg);
-        const s_bf16 = exec.last_bf16_logits_for_test.?;
-        try std.testing.expectEqual(vocab, s_bf16.len);
-        solo_bf16_logits[si] = try sa.dupe(u16, s_bf16);
+        if (SLOT_POSITIONS[si] > 0) {
+            try std.testing.expect(exec.canPipelinePlainGreedy(0, has_mask));
+            var tel_sg: qwen4.call_telemetry.CallTelemetry = .{};
+            try exec.submitPlainGreedyFirst(0, toks16[si], has_mask, nh, &tel_sg);
+            solo_greedy_toks[si] = try exec.finishPlainGreedyStep(0, nh, &tel_sg);
+            const s_bf16 = exec.last_bf16_logits_for_test.?;
+            try std.testing.expectEqual(vocab, s_bf16.len);
+            solo_bf16_logits[si] = try sa.dupe(u16, s_bf16);
+        } else {
+            try std.testing.expect(!exec.canPipelinePlainGreedy(0, has_mask));
+            solo_bf16_logits[si] = refs[si].logits_bf16;
+            var best_tok: u32 = 1;
+            var best_val: f32 = qs.bf16ToF32(refs[si].logits_bf16[1]);
+            for (2..vocab) |vi| {
+                const v = qs.bf16ToF32(refs[si].logits_bf16[vi]);
+                if (v > best_val) {
+                    best_val = v;
+                    best_tok = @intCast(vi);
+                }
+            }
+            solo_greedy_toks[si] = best_tok;
+        }
     }
 
     // 2. Test EVERY batch size `B in {2, 4, 8, 9, 12, 13, 16}` with ZERO late FC and ZERO rt_jit!
@@ -863,7 +883,10 @@ test "gpu-batched-decode: planted BF16 tie (distinct F32) and suppressed top tok
             );
             defer exec0.deinit();
             exec0.step_log_count = 1000;
-            seedSlotState(&exec0.slot_states[0], SLOT_POSITIONS[0], 0x5107_0000);
+            exec0.setSlotDFlash2TapEnabled(0, false);
+            exec0.setSlotMtpObserveEnabled(0, false);
+            seedSlotState(&exec0.slot_states[0], SLOT_POSITIONS[4], 0x5107_0000);
+            try std.testing.expect(exec0.canPipelinePlainGreedy(0, false));
             var tel: qwen4.call_telemetry.CallTelemetry = .{};
             try exec0.submitPlainGreedyFirst(0, 19, false, &nh, &tel);
             unmasked_top = try exec0.finishPlainGreedyStep(0, &nh, &tel);
@@ -892,8 +915,11 @@ test "gpu-batched-decode: planted BF16 tie (distinct F32) and suppressed top tok
         );
         defer exec.deinit();
         exec.step_log_count = 1000;
+        exec.setSlotDFlash2TapEnabled(0, false);
+        exec.setSlotMtpObserveEnabled(0, false);
 
-        seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[0], 0x5107_0000);
+        seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[4], 0x5107_0000);
+        try std.testing.expect(exec.canPipelinePlainGreedy(0, true));
         var tel_s: qwen4.call_telemetry.CallTelemetry = .{};
         try exec.submitPlainGreedyFirst(0, 19, true, &nh, &tel_s);
         const solo_masked = try exec.finishPlainGreedyStep(0, &nh, &tel_s);
@@ -901,7 +927,7 @@ test "gpu-batched-decode: planted BF16 tie (distinct F32) and suppressed top tok
 
         var slot_ids = [_]u32{ 0, 1, 2, 3 };
         var toks = [_]u32{ 19, 19, 19, 19 };
-        for (0..4) |bi| seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[0], 0x5107_0000);
+        for (0..4) |bi| seedSlotState(&exec.slot_states[bi], SLOT_POSITIONS[4], 0x5107_0000);
         var got_toks: [4]u32 = @splat(0);
         var tel_b: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeGreedyStep(&slot_ids, &toks, &nh, &tel_b, &got_toks);

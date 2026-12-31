@@ -1237,7 +1237,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         .oq4e,
         3072,
         2048,
-        2,
+        1,
         0,
         null,
         null,
@@ -1245,8 +1245,24 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         &refusal,
     );
     defer exec.deinit();
+    var exec_ref = try qwen4.metal_executor.MetalExecutor.initWithSuppressMask(
+        alloc,
+        dir_path,
+        cfg,
+        .oq4e,
+        3072,
+        2048,
+        1,
+        0,
+        null,
+        null,
+        null,
+        &refusal,
+    );
+    defer exec_ref.deinit();
 
     const mtp_w = &exec.weights.mtp.?;
+    const mtp_w_ref = &exec_ref.weights.mtp.?;
     try std.testing.expect(mtp_w.idx_k != null);
     try std.testing.expect(exec.weights.layers[0].attn == .linear);
     try std.testing.expectEqual(@as(i32, 128), switch (mtp_w.idx_k.?) {
@@ -1276,20 +1292,21 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         const s_len: usize = 5; // 4 observe pairs = 1 full QSA block (ratio=4)
         const h_in = try exec.scratch_arena.allocTensor(&.{ @intCast(s_len), @intCast(kh) }, .bfloat16);
         fillDeterministicBf16(h_in.hostSlice(u16).?, 0x67040001, 0.25);
+        const h_in_ref = try exec_ref.scratch_arena.allocTensor(&.{ @intCast(s_len), @intCast(kh) }, .bfloat16);
+        @memcpy(h_in_ref.hostSlice(u16).?, h_in.hostSlice(u16).?);
         const obs_toks = [_]u32{ 11, 22, 33, 44, 55 };
 
-        var mtp_w_full = mtp_w.*;
+        var mtp_w_full = mtp_w_ref.*;
         mtp_w_full.idx_k = null;
 
         const runObs = struct {
             fn go(
                 ex: *qwen4.metal_executor.MetalExecutor,
                 mw_ptr: *const qwen4.model_weights.MtpTensorBlock,
-                sl_idx: usize,
                 h_stream: qs.Tensor,
                 toks: []const u32,
             ) !qwen4.spec_decode.MtpCursorState {
-                var st = &ex.slot_states[sl_idx].mtp.?;
+                var st = &ex.slot_states[0].mtp.?;
                 st.reset();
                 const before = st.cursorState();
 
@@ -1328,15 +1345,15 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
             }
         }.go;
 
-        const cur_sliced = try runObs(&exec, mtp_w, 0, h_in, &obs_toks);
-        const cur_full = try runObs(&exec, &mtp_w_full, 1, h_in, &obs_toks);
+        const cur_sliced = try runObs(&exec, mtp_w, h_in, &obs_toks);
+        const cur_full = try runObs(&exec_ref, &mtp_w_full, h_in_ref, &obs_toks);
         try std.testing.expectEqual(cur_full, cur_sliced);
         try std.testing.expectEqual(@as(u32, 4), cur_sliced.head_seq_offset);
         try std.testing.expectEqual(@as(u32, 1), cur_sliced.qsa_nb_cached);
         try std.testing.expectEqual(@as(u32, 0), cur_sliced.qsa_tail_len);
 
         const st0 = &exec.slot_states[0].mtp.?;
-        const st1 = &exec.slot_states[1].mtp.?;
+        const st1 = &exec_ref.slot_states[0].mtp.?;
         // 0-ULP bit-exact parity across live MTP K/V caches, QSA pool, and last_stream!
         const kv_row_elems: usize = 4 * 256;
         const k_stride: usize = @intCast(st0.k_cache.shape[2] * 256);
@@ -1356,7 +1373,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         const nb_init: u32 = live_len / 4; // 512
         const tail_init: u32 = live_len % 4; // 3
         const st0 = &exec.slot_states[0].mtp.?;
-        const st1 = &exec.slot_states[1].mtp.?;
+        const st1 = &exec_ref.slot_states[0].mtp.?;
         st0.reset();
         st1.reset();
 
@@ -1367,7 +1384,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         fillDeterministicBf16(st0.qsa_k_raw_tail.hostSlice(u16).?[0 .. tail_init * 128], 0x67020004, 0.25);
         fillDeterministicBf16(st0.last_stream.hostSlice(u16).?[0..kh], 0x67020005, 0.25);
 
-        // Clone exact initial state to slot 1 (reference sequential path).
+        // Clone exact initial state to `exec_ref` slot 0 (reference sequential path).
         @memcpy(st1.k_cache.hostSlice(u16).?, st0.k_cache.hostSlice(u16).?);
         @memcpy(st1.v_cache.hostSlice(u16).?, st0.v_cache.hostSlice(u16).?);
         @memcpy(st1.qsa_k_pool.hostSlice(u16).?[0 .. nb_init * 128], st0.qsa_k_pool.hostSlice(u16).?[0 .. nb_init * 128]);
@@ -1416,19 +1433,19 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         // live `st1` KV + QSA via `encodeMtpCommit(..., accepted=0)` after each step!
         var seq_toks: [5]u32 = @splat(0);
         var cur_tok: u32 = root_tok;
-        var cm_arena = try exec.ctx.createArena(32 * 1024 * 1024);
+        var cm_arena = try exec_ref.ctx.createArena(32 * 1024 * 1024);
         defer cm_arena.deinit();
         for (0..5) |di| {
             var one: [1]u32 = @splat(0);
             const n1 = try qwen4.drafter_mtp.runMtpDraftStep(
-                exec.fcCtx(),
-                &exec.scratch_arena,
-                &exec.weights,
-                mtp_w,
-                exec.cfg,
-                exec.active_route,
+                exec_ref.fcCtx(),
+                &exec_ref.scratch_arena,
+                &exec_ref.weights,
+                mtp_w_ref,
+                exec_ref.cfg,
+                exec_ref.active_route,
                 st1,
-                exec.slot_states[1].logits_f32,
+                exec_ref.slot_states[0].logits_f32,
                 cur_tok,
                 1,
                 &one,
@@ -1441,20 +1458,20 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                     .tok_ids = try cm_arena.allocTensor(&.{2}, .int32),
                 };
                 var cm_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&cm_arena);
-                var cb = try exec.ctx.beginCommandBuffer(false);
+                var cb = try exec_ref.ctx.beginCommandBuffer(false);
                 errdefer cb.release();
                 var enc = try cb.beginComputeConcurrent();
                 errdefer enc.end();
                 const base_pos = st1.draft_pos0;
                 const next_c = try qwen4.drafter_mtp.encodeMtpCommit(
-                    exec.ctx.dev,
-                    exec.fcCache(),
+                    exec_ref.ctx.dev,
+                    exec_ref.fcCache(),
                     &enc,
                     &cm_cur,
                     cm_host,
-                    &exec.weights,
-                    mtp_w,
-                    exec.cfg,
+                    &exec_ref.weights,
+                    mtp_w_ref,
+                    exec_ref.cfg,
                     st1,
                     0,
                     &.{cur_tok},

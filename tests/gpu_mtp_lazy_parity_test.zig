@@ -453,7 +453,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
         .oq4e,
         CTX_WIN,
         512,
-        2,
+        1,
         0,
         &ple_nh,
         null,
@@ -474,7 +474,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
         .oq4e,
         CTX_WIN,
         512,
-        2,
+        1,
         4 * 1024 * 1024 * 1024,
         &ple_nh,
         null,
@@ -483,6 +483,19 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
         else => return err,
     };
     defer exec.deinit();
+    var exec_ref = try qwen4.metal_executor.MetalExecutor.init(
+        alloc,
+        model_dir,
+        cfg,
+        .oq4e,
+        CTX_WIN,
+        512,
+        1,
+        4 * 1024 * 1024 * 1024,
+        &ple_nh,
+        null,
+    );
+    defer exec_ref.deinit();
 
     try testing.expectEqual(open_plan.memory.loadBytes(), exec.allocatedLoadBytes());
     try testing.expectEqual(plain_one_bytes, exec.plain_scratch_arenas[0].?.capacity());
@@ -499,18 +512,18 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
         var prompt_short: [20]u32 = undefined;
         for (&prompt_short, 0..) |*t, i| t.* = @intCast((i * 19 + 5) % VOCAB);
         exec.resetSlotStateForce(0);
-        exec.resetSlotStateForce(1);
+        exec_ref.resetSlotStateForce(0);
         _ = try exec.runForwardStep(0, &prompt_short, .prefill, true, &ple_nh, &tel);
-        _ = try exec.runForwardStep(1, &prompt_short, .prefill, true, &ple_nh, &tel);
+        _ = try exec_ref.runForwardStep(0, &prompt_short, .prefill, true, &ple_nh, &tel);
         const root0 = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
 
         var d_full: [7]u32 = @splat(0);
         var a_full: [8]u32 = @splat(0);
         try testing.expectEqual(@as(u32, 7), (try exec.runGreedySpeculativeRound(0, root0, 7, &d_full, &a_full, &ple_nh, &tel)).n_draft);
-        try testing.expectEqual(@as(u32, 7), (try exec.runGreedySpeculativeRound(1, root0, 7, &d_full, &a_full, &ple_nh, &tel)).n_draft);
+        try testing.expectEqual(@as(u32, 7), (try exec_ref.runGreedySpeculativeRound(0, root0, 7, &d_full, &a_full, &ple_nh, &tel)).n_draft);
 
         const sl0 = &exec.slot_states[0];
-        const sl1 = &exec.slot_states[1];
+        const sl1 = &exec_ref.slot_states[0];
         const bank0 = &sl0.mtp_lazy.?.banks[0];
         const vc0 = &sl0.verify_capture.?;
         const hd: usize = cfg.head_dim;
@@ -575,21 +588,21 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 committed[0] = root0;
                 for (0..k_commit - 1) |k| committed[1 + k] = d_full[k];
 
-                try exec.scratch_arena.reset();
+                try exec_ref.scratch_arena.reset();
                 const mh: qwen4.drafter_mtp.MtpHostScratch = .{
-                    .tok_ids = try exec.scratch_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
+                    .tok_ids = try exec_ref.scratch_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
                 };
-                var sc_ref = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec.scratch_arena);
-                var cb_r = try exec.ctx.beginCommandBuffer(false);
+                var sc_ref = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec_ref.scratch_arena);
+                var cb_r = try exec_ref.ctx.beginCommandBuffer(false);
                 var enc_r = try cb_r.beginComputeConcurrent();
                 _ = try qwen4.drafter_mtp.encodeMtpCommit(
-                    exec.ctx.dev,
-                    exec.fcCache(),
+                    exec_ref.ctx.dev,
+                    exec_ref.fcCache(),
                     &enc_r,
                     &sc_ref,
                     mh,
-                    &exec.weights,
-                    &exec.weights.mtp.?,
+                    &exec_ref.weights,
+                    &exec_ref.weights.mtp.?,
                     cfg,
                     &sl1.mtp.?,
                     k_commit - 1,
@@ -673,9 +686,9 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
         for (sp_prompt, 0..) |*t, i| t.* = @intCast((i * 29 + 7) % VOCAB);
 
         exec.resetSlotStateForce(0);
-        exec.resetSlotStateForce(1);
+        exec_ref.resetSlotStateForce(0);
         _ = try exec.runForwardStep(0, sp_prompt, .prefill, true, &ple_nh, &tel);
-        _ = try exec.runForwardStep(1, sp_prompt, .prefill, true, &ple_nh, &tel);
+        _ = try exec_ref.runForwardStep(0, sp_prompt, .prefill, true, &ple_nh, &tel);
         try testing.expectEqual(@as(u32, 2055), exec.slot_states[0].mtp.?.head_seq_offset);
         try testing.expectEqual(@as(u32, 3), exec.slot_states[0].mtp.?.qsa_tail_len);
 
@@ -695,16 +708,16 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 const forced_acc: u32 = @intCast(forced_acc_us);
                 const k_c: u32 = forced_acc + 1;
                 exec.resetSlotStateForce(0);
-                exec.resetSlotStateForce(1);
+                exec_ref.resetSlotStateForce(0);
                 _ = try exec.runForwardStep(0, sp_prompt, .prefill, true, &ple_nh, &tel);
-                _ = try exec.runForwardStep(1, sp_prompt, .prefill, true, &ple_nh, &tel);
+                _ = try exec_ref.runForwardStep(0, sp_prompt, .prefill, true, &ple_nh, &tel);
                 const f_root = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
                 var fd0: [4]u32 = @splat(0);
                 var fa0: [5]u32 = @splat(0);
                 var fd1: [4]u32 = @splat(0);
                 var fa1: [5]u32 = @splat(0);
                 try testing.expectEqual(@as(u32, 4), (try exec.runGreedySpeculativeRound(0, f_root, 4, &fd0, &fa0, &ple_nh, &tel)).n_draft);
-                try testing.expectEqual(@as(u32, 4), (try exec.runGreedySpeculativeRound(1, f_root, 4, &fd1, &fa1, &ple_nh, &tel)).n_draft);
+                try testing.expectEqual(@as(u32, 4), (try exec_ref.runGreedySpeculativeRound(0, f_root, 4, &fd1, &fa1, &ple_nh, &tel)).n_draft);
 
                 // Synthesize `verify_argmax` that accepts exactly `forced_acc` drafts and emits `bonus_f`.
                 var synth_va: [5]u32 = .{ 5, 6, 7, 8, 9 };
@@ -781,38 +794,38 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 var nd1_f: [4]u32 = @splat(0);
                 var na1_f: [5]u32 = @splat(0);
                 const r0_f = try exec.commitAndDraftVerifyNextMtpLazy(0, forced_acc, act_f[0..k_c], null, bonus_f, 4, &eos_f, true, &nd0_f, &na0_f, &ple_nh, &tel);
-                const r1_f = try exec.commitAndDraftVerifyNextMtp(1, forced_acc, act_f[0..k_c], null, bonus_f, 4, &nd1_f, &na1_f, &ple_nh, &tel);
+                const r1_f = try exec_ref.commitAndDraftVerifyNextMtp(0, forced_acc, act_f[0..k_c], null, bonus_f, 4, &nd1_f, &na1_f, &ple_nh, &tel);
                 try testing.expectEqual(@as(u32, 4), r0_f.n_draft);
                 try testing.expectEqual(@as(u32, 4), r1_f.n_draft);
                 try testing.expectEqual(kept_before_f + 1, exec.mtpLazyStats().kept);
                 try testing.expectEqualSlices(u32, &nd1_f, &nd0_f);
                 try testing.expectEqualSlices(u32, &na1_f, &na0_f);
                 const l0_f = exec.slot_states[0].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
-                const l1_f = exec.slot_states[1].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
+                const l1_f = exec_ref.slot_states[0].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
                 try testing.expectEqualSlices(u32, l1_f, l0_f);
-                try testing.expectEqual(exec.slot_states[1].mtp.?.head_seq_offset, exec.slot_states[0].mtp.?.head_seq_offset);
-                try testing.expectEqual(exec.slot_states[1].mtp.?.qsa_nb_cached, exec.slot_states[0].mtp.?.qsa_nb_cached);
-                try testing.expectEqual(exec.slot_states[1].mtp.?.qsa_tail_len, exec.slot_states[0].mtp.?.qsa_tail_len);
+                try testing.expectEqual(exec_ref.slot_states[0].mtp.?.head_seq_offset, exec.slot_states[0].mtp.?.head_seq_offset);
+                try testing.expectEqual(exec_ref.slot_states[0].mtp.?.qsa_nb_cached, exec.slot_states[0].mtp.?.qsa_nb_cached);
+                try testing.expectEqual(exec_ref.slot_states[0].mtp.?.qsa_tail_len, exec.slot_states[0].mtp.?.qsa_tail_len);
                 exec.discardPendingMtpLazyAll();
             }
 
-            // Re-prefill both slots cleanly at `p0 = 2055` for the natural multi-round + overlap checks below.
+            // Re-prefill both executors cleanly at `p0 = 2055` for the natural multi-round + overlap checks below.
             exec.resetSlotStateForce(0);
-            exec.resetSlotStateForce(1);
+            exec_ref.resetSlotStateForce(0);
             _ = try exec.runForwardStep(0, sp_prompt, .prefill, true, &ple_nh, &tel);
-            _ = try exec.runForwardStep(1, sp_prompt, .prefill, true, &ple_nh, &tel);
+            _ = try exec_ref.runForwardStep(0, sp_prompt, .prefill, true, &ple_nh, &tel);
         }
 
         const first_tok = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
         const eos_ids = [_]i32{ 999, 1000 };
 
-        // Round 0: both slots run identical chained draft+verify (`d = 4`, `active_len = 5`).
+        // Round 0: both executors run identical chained draft+verify (`d = 4`, `active_len = 5`).
         var d0: [4]u32 = @splat(0);
         var d1: [4]u32 = @splat(0);
         var a0: [5]u32 = @splat(0);
         var a1: [5]u32 = @splat(0);
         try testing.expectEqual(@as(u32, 4), (try exec.runGreedySpeculativeRound(0, first_tok, 4, &d0, &a0, &ple_nh, &tel)).n_draft);
-        try testing.expectEqual(@as(u32, 4), (try exec.runGreedySpeculativeRound(1, first_tok, 4, &d1, &a1, &ple_nh, &tel)).n_draft);
+        try testing.expectEqual(@as(u32, 4), (try exec_ref.runGreedySpeculativeRound(0, first_tok, 4, &d1, &a1, &ple_nh, &tel)).n_draft);
         try testing.expectEqualSlices(u32, &d1, &d0);
         try testing.expectEqualSlices(u32, &a1, &a0);
 
@@ -871,11 +884,11 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 try testing.expectEqual(@as(u32, 4), res.n_draft);
             }
 
-            // Slot 1: non-lazy `#237` `commitAndDraftVerifyNextMtp` reference!
+            // Reference executor: non-lazy `#237` `commitAndDraftVerifyNextMtp` reference!
             var next_d1: [4]u32 = @splat(0);
             var next_a1: [5]u32 = @splat(0);
-            const res_ref = try exec.commitAndDraftVerifyNextMtp(
-                1,
+            const res_ref = try exec_ref.commitAndDraftVerifyNextMtp(
+                0,
                 verd.accepted,
                 active_toks[0..k_commit],
                 null,
@@ -892,15 +905,15 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             try testing.expectEqualSlices(u32, &next_d1, &next_d0);
             try testing.expectEqualSlices(u32, &next_a1, &next_a0);
             const log0_bits = exec.slot_states[0].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
-            const log1_bits = exec.slot_states[1].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
+            const log1_bits = exec_ref.slot_states[0].logits_f32.hostSlice(u32).?[0 .. 5 * VOCAB];
             try testing.expectEqualSlices(u32, log1_bits, log0_bits);
-            try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
-            try testing.expectEqual(exec.slot_states[1].gdn_buf_idx, exec.slot_states[0].gdn_buf_idx);
-            try testing.expectEqualSlices(u32, exec.slot_states[1].qsa_nb_cached, exec.slot_states[0].qsa_nb_cached);
-            try testing.expectEqualSlices(u32, exec.slot_states[1].qsa_k_tail_lens, exec.slot_states[0].qsa_k_tail_lens);
-            try testing.expectEqual(exec.slot_states[1].mtp.?.head_seq_offset, exec.slot_states[0].mtp.?.head_seq_offset);
-            try testing.expectEqual(exec.slot_states[1].mtp.?.qsa_nb_cached, exec.slot_states[0].mtp.?.qsa_nb_cached);
-            try testing.expectEqual(exec.slot_states[1].mtp.?.qsa_tail_len, exec.slot_states[0].mtp.?.qsa_tail_len);
+            try testing.expectEqual(exec_ref.slot_states[0].kv_pos, exec.slot_states[0].kv_pos);
+            try testing.expectEqual(exec_ref.slot_states[0].gdn_buf_idx, exec.slot_states[0].gdn_buf_idx);
+            try testing.expectEqualSlices(u32, exec_ref.slot_states[0].qsa_nb_cached, exec.slot_states[0].qsa_nb_cached);
+            try testing.expectEqualSlices(u32, exec_ref.slot_states[0].qsa_k_tail_lens, exec.slot_states[0].qsa_k_tail_lens);
+            try testing.expectEqual(exec_ref.slot_states[0].mtp.?.head_seq_offset, exec.slot_states[0].mtp.?.head_seq_offset);
+            try testing.expectEqual(exec_ref.slot_states[0].mtp.?.qsa_nb_cached, exec.slot_states[0].mtp.?.qsa_nb_cached);
+            try testing.expectEqual(exec_ref.slot_states[0].mtp.?.qsa_tail_len, exec.slot_states[0].mtp.?.qsa_tail_len);
 
             d0 = next_d0;
             d1 = next_d1;
@@ -1013,14 +1026,16 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             var d_gated = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, draft_arena0);
             errdefer d_gated.abort();
             var d_sc = qwen4.drafter_mtp.ScratchCursor.fromArena(draft_arena0);
-            // Seed `bank1.{nk,nv,kraw}[5]`? We only need `row0` from `sl0.mtp.?.draft_{k,v,kraw}[0]`?
-            // Note: on the previous round `src_bank` was bank `prev`, so let's copy `row0` cleanly from
-            // `sl1.mtp.?.draft_{k,v,kraw}[0]` (which holds exact row 0 for this round on non-lazy Slot 1!).
-            var r0k = exec.slot_states[1].mtp.?.draft_k;
+            // Copy exact row-0 overlay bytes from non-lazy `exec_ref` into `sl0.mtp` so `d_gated`
+            // reads buffers belonging to `exec.ctx`.
+            @memcpy(sl0.mtp.?.draft_k.hostSlice(u16).?, exec_ref.slot_states[0].mtp.?.draft_k.hostSlice(u16).?);
+            @memcpy(sl0.mtp.?.draft_v.hostSlice(u16).?, exec_ref.slot_states[0].mtp.?.draft_v.hostSlice(u16).?);
+            @memcpy(sl0.mtp.?.draft_kraw.hostSlice(u16).?, exec_ref.slot_states[0].mtp.?.draft_kraw.hostSlice(u16).?);
+            var r0k = sl0.mtp.?.draft_k;
             r0k.shape[2] = 1;
-            var r0v = exec.slot_states[1].mtp.?.draft_v;
+            var r0v = sl0.mtp.?.draft_v;
             r0v.shape[2] = 1;
-            const r0kr = try qwen4.routes.forward_dataflow.viewAs(exec.slot_states[1].mtp.?.draft_kraw, &.{ 1, 128 }, .bfloat16);
+            const r0kr = try qwen4.routes.forward_dataflow.viewAs(sl0.mtp.?.draft_kraw, &.{ 1, 128 }, .bfloat16);
             const logits_r0 = try qwen4.routes.forward_dataflow.viewAs(sl0.logits_f32, &.{ 1, @intCast(VOCAB) }, .float32);
             try qwen4.drafter_mtp.encodeMtpLazyPreDraftSparse(
                 exec.ctx.dev,
@@ -1123,7 +1138,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
 
             var next_d1: [4]u32 = @splat(0);
             var next_a1: [5]u32 = @splat(0);
-            const res_ref = try exec.commitAndDraftVerifyNextMtp(1, verd.accepted, active_toks[0..k_commit], null, next_root, 4, &next_d1, &next_a1, &ple_nh, &tel);
+            const res_ref = try exec_ref.commitAndDraftVerifyNextMtp(0, verd.accepted, active_toks[0..k_commit], null, next_root, 4, &next_d1, &next_a1, &ple_nh, &tel);
             try testing.expectEqual(@as(u32, 4), res_ref.n_draft);
             try testing.expectEqualSlices(u32, &next_d1, &next_d0);
             try testing.expectEqualSlices(u32, &next_a1, &next_a0);
@@ -1147,7 +1162,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             var d1_2: [2]u32 = @splat(0);
             var a1_2: [3]u32 = @splat(0);
             const r0 = try exec.commitAndDraftVerifyNextMtpLazy(0, verd.accepted, active_toks[0..k_commit], null, next_root, 2, &eos_ids, true, &d0_2, &a0_2, &ple_nh, &tel);
-            const r1 = try exec.commitAndDraftVerifyNextMtp(1, verd.accepted, active_toks[0..k_commit], null, next_root, 2, &d1_2, &a1_2, &ple_nh, &tel);
+            const r1 = try exec_ref.commitAndDraftVerifyNextMtp(0, verd.accepted, active_toks[0..k_commit], null, next_root, 2, &d1_2, &a1_2, &ple_nh, &tel);
             try testing.expectEqual(@as(u32, 2), r0.n_draft);
             try testing.expectEqual(@as(u32, 2), r1.n_draft);
             try testing.expectEqualSlices(u32, &d1_2, &d0_2);
@@ -1161,7 +1176,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             const kc2 = v2.accepted + 1;
             const pbuf = [_]u32{ 0, 1, 2 };
             try exec.commitSpeculativeTree(0, v2.accepted, act2[0..kc2], pbuf[0..kc2], &ple_nh, &tel);
-            try exec.commitSpeculativeTree(1, v2.accepted, act2[0..kc2], pbuf[0..kc2], &ple_nh, &tel);
+            try exec_ref.commitSpeculativeTree(0, v2.accepted, act2[0..kc2], pbuf[0..kc2], &ple_nh, &tel);
             try testing.expect(exec.pending_mtp_lazy == null);
 
             var tv0: [1]f32 = undefined;
@@ -1169,9 +1184,9 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
             var tv1: [1]f32 = undefined;
             var ti1: [1]i32 = undefined;
             _ = try exec.runDecodeStepTopK(0, v2.bonus, 1, &tv0, &ti0, &ple_nh, &tel);
-            _ = try exec.runDecodeStepTopK(1, v2.bonus, 1, &tv1, &ti1, &ple_nh, &tel);
+            _ = try exec_ref.runDecodeStepTopK(0, v2.bonus, 1, &tv1, &ti1, &ple_nh, &tel);
             try testing.expectEqual(ti1[0], ti0[0]);
-            try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
+            try testing.expectEqual(exec_ref.slot_states[0].kv_pos, exec.slot_states[0].kv_pos);
         }
 
         // ── 3c. `#237` B1 rule: nonfinite `D_N` MUST finalize Round `N`'s cursors & return `n_draft = 0` ──
@@ -1572,4 +1587,69 @@ test "GPU E2E: sparse oQ4e lazy MTP pre-draft parity vs plain decode, EOS, cance
     try testing.expectEqual(@as(usize, 8), c_samp.len);
     const lazy_post_samp = qwen4.engine_entry.mtpLazyStatsForTest(eh);
     try testing.expectEqual(lazy_pre_samp.built, lazy_post_samp.built);
+}
+
+test "shared 1x drafter ownership: non-owner slot returns 0 and increments drafts_skipped_not_owner; setDrafterOwner transfers drafting (#420)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const VOCAB: usize = 1024;
+    const PLE_BASE = 61;
+    var ple_nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const cfg_json = try buildOq4eMtpPack1024(alloc, io, tmp.dir);
+    defer alloc.free(cfg_json);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(model_dir);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+
+    var exec = qwen4.metal_executor.MetalExecutor.init(
+        alloc,
+        model_dir,
+        cfg,
+        .oq4e,
+        512,
+        256,
+        2,
+        4 * 1024 * 1024 * 1024,
+        &ple_nh,
+        null,
+    ) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable, error.MetalNaxUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer exec.deinit();
+
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    var prompt: [16]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 5) % VOCAB);
+
+    // Slot 0 initially owns the shared 1x MTP drafter; slot 1 does not.
+    try testing.expect(exec.slot_states[0].mtp != null);
+    try testing.expect(exec.slot_states[1].mtp == null);
+    try testing.expectEqual(@as(u64, 0), exec.drafts_skipped_not_owner);
+
+    _ = try exec.runForwardStep(1, &prompt, .prefill, true, &ple_nh, &tel);
+    var d1: [4]u32 = @splat(0);
+    var a1: [5]u32 = @splat(0);
+    try testing.expectEqual(@as(u32, 0), try exec.draftStep(1, 11, 4, &d1));
+    try testing.expectEqual(@as(u64, 1), exec.drafts_skipped_not_owner);
+    try testing.expectEqual(@as(u32, 0), (try exec.runGreedySpeculativeRound(1, 11, 4, &d1, &a1, &ple_nh, &tel)).n_draft);
+    try testing.expectEqual(@as(u64, 2), exec.drafts_skipped_not_owner);
+
+    // Transfer drafter ownership to slot 1 and run a fresh prefill on slot 1: now slot 1 drafts
+    // and `drafts_skipped_not_owner` does not advance; slot 0 now skips and increments.
+    exec.setDrafterOwner(1);
+    try testing.expect(exec.slot_states[1].mtp != null);
+    try testing.expect(exec.slot_states[0].mtp == null);
+    exec.resetSlotStateForce(1);
+    _ = try exec.runForwardStep(1, &prompt, .prefill, true, &ple_nh, &tel);
+    const root1 = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(1, 0).?)))[0..VOCAB]);
+    try testing.expectEqual(@as(u32, 4), try exec.draftStep(1, root1, 4, &d1));
+    try testing.expectEqual(@as(u64, 2), exec.drafts_skipped_not_owner);
+
+    var d0: [4]u32 = @splat(0);
+    try testing.expectEqual(@as(u32, 0), try exec.draftStep(0, root1, 4, &d0));
+    try testing.expectEqual(@as(u64, 3), exec.drafts_skipped_not_owner);
 }

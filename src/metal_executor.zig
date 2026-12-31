@@ -2241,8 +2241,13 @@ pub const MetalExecutor = struct {
     mtp_lazy_built: u64 = 0,
     mtp_lazy_kept: u64 = 0,
     mtp_lazy_boundary_refused: u64 = 0,
-    /// Host-visible BF16 logits slice from the most recent solo plain-greedy or batched greedy step
-    /// (zero-copy view into the step's scratch arena for bit-exact BF16 parity tests).
+    /// Count of `draftStep` / `runGreedySpeculativeRound` calls on a slot that does not own the
+    /// shared 1x drafter while a drafter is loaded (intended `0`-draft plain path beside a
+    /// drafting slot; exposed in telemetry so lost drafter ownership never goes silent).
+    drafts_skipped_not_owner: u64 = 0,
+    /// Host-visible BF16 logits slice from the most recent solo plain-greedy or batched greedy step.
+    /// Zero-copy view into the step's scratch arena — valid only until the next step, tests only
+    /// (never expose on `engine` or `vtable`).
     last_bf16_logits_for_test: ?[]const u16 = null,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
@@ -3514,7 +3519,7 @@ pub const MetalExecutor = struct {
         const state_layout = open_plan.state_layout;
         const scratch_bytes = memory.bytes(.scratch);
 
-        var state_arena = try memory_plan.createArena(&ctx, .slot_state, state_layout.slot0_bytes, refusal_out);
+        var state_arena = try memory_plan.createArena(&ctx, .slot_state, memory.arenaBytes(state_layout.slot0_bytes), refusal_out);
         errdefer state_arena.deinit();
         _ = state_arena.buf.wire();
 
@@ -3525,7 +3530,7 @@ pub const MetalExecutor = struct {
             }
         }
         for (0..state_layout.extra_slot_count) |ei| {
-            var ea = try memory_plan.createArena(&ctx, .slot_state, state_layout.extra_slot_bytes, refusal_out);
+            var ea = try memory_plan.createArena(&ctx, .slot_state, memory.arenaBytes(state_layout.extra_slot_bytes), refusal_out);
             errdefer ea.deinit();
             _ = ea.buf.wire();
             extra_state_arenas[ei] = ea;
@@ -3624,10 +3629,11 @@ pub const MetalExecutor = struct {
         try executeLmHeadQ2Quant(&ctx, &weights);
         const t_after_lm_q2 = gpu_step.monotonicNowNs();
 
-        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_index) |*df2_idx|
-            try drafter_dflash2.loadWithPlan(allocator, &ctx, &scratch_arena, df2_idx, active_route, open_plan.df2_q4, open_plan.df2_plan.?, refusal_out)
-        else
-            null;
+        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_index) |*df2_idx| blk_df2: {
+            var df2_plan_rounded = open_plan.df2_plan.?;
+            df2_plan_rounded.arena_bytes = memory.bytes(.drafter);
+            break :blk_df2 try drafter_dflash2.loadWithPlan(allocator, &ctx, &scratch_arena, df2_idx, active_route, open_plan.df2_q4, df2_plan_rounded, refusal_out);
+        } else null;
         errdefer if (dflash2_opt) |*dw| dw.deinit();
         if (dflash2_opt) |*dw| {
             if (dw.arena) |*da| {
@@ -5959,6 +5965,10 @@ pub const MetalExecutor = struct {
     /// Drafts up to `max_draft` (`1..MAX_DRAFT_TOKENS`) candidate tokens greedily behind the
     /// active drafter interface (MTP first, DFlash2 next); target trunk KV/GDN/QSA/PLE state stays
     /// read-only (Round-0 DFlash2 flushes any deferred prefill append into its own context ring first).
+    /// Generates up to `max_draft` MTP draft tokens for `slot`.
+    /// Under the shared 1x drafter layout (`max_concurrent > 1`), calling this on a slot that does
+    /// not own the drafter intentionally returns `0` (plain slot beside a drafting slot) and
+    /// increments `drafts_skipped_not_owner` so lost ownership is visible in telemetry.
     pub fn draftStep(
         self: *MetalExecutor,
         slot: u32,
@@ -5969,7 +5979,11 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         self.discardPendingMtpLazyForSlot(slot);
         const sl = &self.slot_states[slot];
-        if (self.weights.mtp == null or sl.mtp == null) return 0;
+        if (self.weights.mtp == null) return 0;
+        if (sl.mtp == null) {
+            self.drafts_skipped_not_owner += 1;
+            return 0;
+        }
         const cap = @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, self.maxDraftAt(sl.kv_pos)));
         if (cap == 0 or out_draft_tokens.len == 0) return 0;
         if (@as(u64, sl.kv_pos) + 1 + @as(u64, cap) > @as(u64, self.context_window)) {
@@ -6043,6 +6057,10 @@ pub const MetalExecutor = struct {
         if (out_verify_argmax_len < m_verify) return error.BatchTooLarge;
     }
 
+    /// Runs one greedy draft+verify round on `slot`.
+    /// Under the shared 1x drafter layout (`max_concurrent > 1`), calling this on a slot that does
+    /// not own the drafter intentionally returns `n_draft = 0` (plain slot beside a drafting slot)
+    /// and increments `drafts_skipped_not_owner` so lost ownership is visible in telemetry.
     pub fn runGreedySpeculativeRound(
         self: *MetalExecutor,
         slot: u32,
@@ -6059,13 +6077,25 @@ pub const MetalExecutor = struct {
         const drafter_kind: spec_decode.DrafterKind = self.activeDrafterKind() orelse blk_dk: {
             if (self.dflash2 != null and self.dflash2Slot(slot) != null) break :blk_dk .dflash2;
             if (self.weights.mtp != null and sl.mtp != null) break :blk_dk .mtp;
+            if (self.dflash2 != null or self.weights.mtp != null) {
+                self.drafts_skipped_not_owner += 1;
+            }
             return .{ .n_draft = 0, .receipt = null };
         };
-        if (drafter_kind == .mtp and (self.weights.mtp == null or sl.mtp == null or !sl.mtp.?.has_last_stream)) {
-            return .{ .n_draft = 0, .receipt = null };
+        if (drafter_kind == .mtp) {
+            if (self.weights.mtp == null) return .{ .n_draft = 0, .receipt = null };
+            if (sl.mtp == null) {
+                self.drafts_skipped_not_owner += 1;
+                return .{ .n_draft = 0, .receipt = null };
+            }
+            if (!sl.mtp.?.has_last_stream) return .{ .n_draft = 0, .receipt = null };
         }
-        if (drafter_kind == .dflash2 and (self.dflash2 == null or self.dflash2Slot(slot) == null)) {
-            return .{ .n_draft = 0, .receipt = null };
+        if (drafter_kind == .dflash2) {
+            if (self.dflash2 == null) return .{ .n_draft = 0, .receipt = null };
+            if (self.dflash2Slot(slot) == null) {
+                self.drafts_skipped_not_owner += 1;
+                return .{ .n_draft = 0, .receipt = null };
+            }
         }
         const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
         const cap: u32 = @min(
