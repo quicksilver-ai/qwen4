@@ -1007,22 +1007,39 @@ pub const Qwen4EngineRuntime = struct {
             sampling.logit_bias.len == 0;
     }
 
+    /// Pure route/mode gate for stochastic speculative verification (`temperature >= 0.01`, no penalties):
+    /// - Requires a Metal GPU route (`supports_gpu_topk_tree == true`; keeps `rdna_gguf` greedy-only so
+    ///   AMD requests never enter Metal-only `verifySpeculativeTreeLogits`).
+    /// - DFlash2 (`has_df2_tree == true`) supports both GPU Top-K and full-vocab stochastic verify.
+    /// - Linear MTP (`has_df2_tree == false`) drafts stochastically only when GPU Top-K is active
+    ///   (`1 <= top_k <= 64`, e.g. card `top_k = 20`), keeping unmeasured full-vocab requests plain.
+    pub fn supportsStochasticSpec(
+        supports_gpu_topk_tree: bool,
+        has_df2_tree: bool,
+        sampling: Sampling,
+        vocab_size: u32,
+    ) bool {
+        if (!supports_gpu_topk_tree) return false;
+        if (has_df2_tree) return true;
+        return usesGpuTopK(sampling, vocab_size);
+    }
+
     pub fn shouldUseSpec(
         no_drafts: bool,
         prompt_logprobs: bool,
         caps_drafts: bool,
         internal_max_draft_tokens: u32,
-        has_df2_tree: bool,
+        supports_stochastic_spec: bool,
         sampling: Sampling,
         logprobs: u32,
     ) bool {
-        _ = has_df2_tree;
         return !no_drafts and
             !prompt_logprobs and
             caps_drafts and
             internal_max_draft_tokens > 0 and
             noSamplingPenalties(sampling) and
             std.math.isFinite(sampling.temperature) and
+            (lifecycle.isGreedyTemperature(sampling.temperature) or supports_stochastic_spec) and
             logprobs == 0;
     }
 
@@ -3261,12 +3278,18 @@ pub const Qwen4EngineRuntime = struct {
 
     fn canReqUseSpec(self: *const Qwen4EngineRuntime, req: *const QueuedReq) bool {
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
+        const supports_stoch = supportsStochasticSpec(
+            vtable_mod.supportsGpuTopKTree(self.model_handle),
+            has_df2_tree,
+            req.sampling,
+            self.model_info.vocab_size,
+        );
         return shouldUseSpec(
             req.no_drafts,
             req.prompt_logprobs,
             self.caps.drafts,
             self.internal_max_draft_tokens,
-            has_df2_tree,
+            supports_stoch,
             req.sampling,
             req.logprobs,
         );
@@ -5845,13 +5868,34 @@ test "engine_entry (#2252): greedy temperature floor matches qslifecycle.isGreed
     try testing.expect(!Qwen4EngineRuntime.usesGpuTopK(.{ .temperature = 0.005, .top_k = 4 }, 1024));
     try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.005, .top_k = 4 }, 0, 1024));
     try testing.expectEqual(@as(?u32, 4), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.01, .top_k = 4 }, 0, 1024));
+    const card_k20: Sampling = .{ .temperature = 0.7, .top_k = 20, .top_p = 0.8, .min_p = 0.05 };
+    const full_vocab_k0: Sampling = .{ .temperature = 0.7, .top_k = 0, .top_p = 0.9 };
+    const wide_k65: Sampling = .{ .temperature = 0.7, .top_k = 65, .top_p = 0.9 };
+    const metal_mtp_card = Qwen4EngineRuntime.supportsStochasticSpec(true, false, card_k20, 248320);
+    const metal_mtp_full = Qwen4EngineRuntime.supportsStochasticSpec(true, false, full_vocab_k0, 248320);
+    const metal_mtp_wide = Qwen4EngineRuntime.supportsStochasticSpec(true, false, wide_k65, 248320);
+    const metal_df2_full = Qwen4EngineRuntime.supportsStochasticSpec(true, true, full_vocab_k0, 248320);
+    const rdna_mtp_card = Qwen4EngineRuntime.supportsStochasticSpec(false, false, card_k20, 248320);
+
+    try testing.expect(metal_mtp_card);
+    try testing.expect(!metal_mtp_full);
+    try testing.expect(!metal_mtp_wide);
+    try testing.expect(metal_df2_full);
+    try testing.expect(!rdna_mtp_card);
+
+    // Greedy works on both Metal and AMD (`rdna_gguf`); card MTP works only on Metal GPU Top-K;
+    // AMD (`rdna_gguf`) card and unmeasured full-vocab linear MTP stay plain.
     try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_below, 0));
-    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_at, 0));
-    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, .{ .temperature = 0.7, .top_k = 20, .top_p = 0.8, .min_p = 0.05 }, 0));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, .{ .temperature = std.math.nan(f32) }, 0));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, .{ .temperature = 0.7, .repeat_penalty = 1.1 }, 0));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, .{ .temperature = 0.7, .top_k = 20 }, 1));
-    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(true, false, true, 4, false, .{ .temperature = 0.7, .top_k = 20 }, 0));
+    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_card, card_k20, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, rdna_mtp_card, card_k20, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_full, full_vocab_k0, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_mtp_wide, wide_k65, 0));
+    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, metal_df2_full, full_vocab_k0, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_at, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, .{ .temperature = std.math.nan(f32) }, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, .{ .temperature = 0.7, .top_k = 20, .repeat_penalty = 1.1 }, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, true, card_k20, 1));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(true, false, true, 4, true, card_k20, 0));
 }
 
 test "engine_entry: verifyTreeStochasticLazy is unbiased across T=0.7/top_p=0.9/top_k=4, T=1.0 unfiltered, and flat dist; biased mutant fails" {
