@@ -244,16 +244,30 @@ pub const Q2LmHeadPolicy = struct {
 
 /// Most rows of a prompt piece or check step whose dense layers keep BF16 activations (the GEMV of plain decode).
 /// Longer pieces run the INT8 prompt kernels, which give other bits. So this is not the number of rows that one GEMV
-/// launch of turbonax takes: if that grows, prompt ends must keep their kernels.
+/// launch of turbonax takes: if that grows, prompt ends must keep their kernels. A batch of more rows cuts its dense
+/// layers here too: wider launches of these layers are not measured.
 pub const DENSE_GEMV_MAX_ROWS: u32 = 12;
 
 /// Single-owner step classification for dense-trunk and full-LM-head chunked GEMV dispatch.
-/// Only `.batched_decode` widens `<= 12`-row BF16-act GEMV chunking across `B = 13..16`;
+/// Only `.batched_decode` runs the BF16-act GEMV above `DENSE_GEMV_MAX_ROWS` rows (`B = 13..16`);
 /// `.prompt_or_verify` leaves all existing `13..16`-row prompt-piece INT8 borders untouched.
 pub const StepDispatchKind = enum { prompt_or_verify, batched_decode };
 
 pub fn forceChunkedDenseGemv(kind: StepDispatchKind) bool {
     return kind == .batched_decode;
+}
+
+/// Most rows of a BF16 LM head, which is always one launch. More rows run the FP32 head in launches of up to 8.
+pub fn bf16HeadMaxRows(kind: StepDispatchKind) u32 {
+    return switch (kind) {
+        .batched_decode => turbonax_nax_int8.dispatch.MAX_COMPILED_BM,
+        .prompt_or_verify => turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM,
+    };
+}
+
+test "step_kernels: only a batch runs a BF16 head of more than 8 rows" {
+    try std.testing.expectEqual(@as(u32, 8), bf16HeadMaxRows(.prompt_or_verify));
+    try std.testing.expectEqual(@as(u32, 16), bf16HeadMaxRows(.batched_decode));
 }
 
 /// The drafted tokens that a check step at `kv_pos` may hold. A step has one kind of attention, but plain decode
