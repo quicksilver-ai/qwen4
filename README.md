@@ -124,6 +124,15 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 Drafts make the output faster. The engine checks each drafted token and keeps only the correct ones. The `hint4l` and `hint8` variants use the DFlash2 draft model if you download it into the pack folder. See [Faster output with a draft model](#faster-output-with-a-draft-model). Without it, the server starts and works without drafts.
 
+### Several requests at once
+
+`max_concurrent` is the number of requests that the engine runs at the same time. The default is 1, and every recipe sets 1. To change it, pass `--max-concurrent <n>` to `qsrv`, or set `max_concurrent` under `serve:` in a recipe.
+
+- On a Mac (routes `hint8` and `oq4e`), the engine runs up to 16 requests. A larger value runs 16, and the startup line says `requested max_concurrent=<n>: clamped to 16`. On an AMD GPU (route `rdna_gguf`), the engine runs one request, whatever the value.
+- Each place for a request keeps its own cache for the whole context, so the engine needs more memory for each one.
+- While two or more requests run, the engine makes no drafts for them.
+- Up to 16 more requests wait for a free place. If more arrive, the engine refuses them with `the engine's queue is full`, and `qsrv` answers `429`.
+
 ### Memory and speed
 
 Measured with the public files of the table in [Get a model pack](#get-a-model-pack) and the draft model at revision `162f0a55`, on commit `b371d9e7`: M5 Ultra with 512 GB, prefill chunk 18,432 tokens (set by its recipe), prompts of 16K tokens, 1,024 output tokens, greedy sampling (`temperature` 0), mean of three prompts. Decode shows the lowest and highest prompt in parentheses. On all three prompts, the text was the same with and without drafts, for both packs.
