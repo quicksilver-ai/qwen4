@@ -12,6 +12,10 @@ const spec_decode = @import("spec_decode.zig");
 
 pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
 
+/// Single-owner maximum concurrent Metal batch slots (`1..16`), shared across planner,
+/// executor arenas, scratch sizing, and batched decode dispatch.
+pub const MAX_BATCH_SLOTS: u32 = 16;
+
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///
 /// Measured on an 80-core GPU (another chip may want different limits):
@@ -188,6 +192,31 @@ pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
     };
 }
 
+/// Single-owner Pass-1 row cap for Q2 top-32/top-16 LM-head kernels (`q2_lm_head.zig:407`):
+///   - `.hint` with LSE (`k=32`, default): `8` rows (`q2_nax_smallm_lse1`)
+///   - `.hint` without LSE (`k=16`, `MLX_SERVE_QWEN4_Q2_RERANK_K=16`): `12` rows (`q2_nax_smallm_lse0`)
+///   - `.oq4e`: `12` rows (`q2_nax_smallm_lse0`)
+/// Used by Pass-1 chunking, entry validation, comments, and batched scratch sizing.
+pub const Q2LmHeadKind = enum { hint, oq4e };
+
+pub const Q2LmHeadPolicy = struct {
+    pub fn maxPass1Rows(kind: Q2LmHeadKind, need_lse: bool) u32 {
+        return switch (kind) {
+            .hint => if (need_lse) 8 else 12,
+            .oq4e => 12,
+        };
+    }
+};
+
+/// Single-owner step classification for dense-trunk and full-LM-head chunked GEMV dispatch.
+/// Only `.batched_decode` widens `<= 12`-row BF16-act GEMV chunking across `B = 13..16`;
+/// `.prompt_or_verify` leaves all existing `13..16`-row prompt-piece INT8 borders untouched.
+pub const StepDispatchKind = enum { prompt_or_verify, batched_decode };
+
+pub fn forceChunkedDenseGemv(kind: StepDispatchKind) bool {
+    return kind == .batched_decode;
+}
+
 /// The drafted tokens that a check step at `kv_pos` may hold. A step has one kind of attention, but plain decode
 /// changes from dense to sparse after `dense_tokens` tokens, so a draft ends there. 0: plain decode runs this token.
 pub fn maxDraft(dense_tokens: u32, kv_pos: u32) u32 {
@@ -228,4 +257,13 @@ test "step_kernels: steps that do not exist are refused" {
     try std.testing.expect(choose(.hint8, .line, 1) == null);
     try std.testing.expect(choose(.hint8, .line, 0) == null);
     try std.testing.expect(choose(.hint8, .line, spec_decode.MAX_VERIFY_TOKENS + 1) == null);
+}
+
+test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
+    try std.testing.expectEqual(@as(u32, 8), Q2LmHeadPolicy.maxPass1Rows(.hint, true));
+    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.hint, false));
+    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.oq4e, false));
+    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
+    try std.testing.expect(!forceChunkedDenseGemv(.prompt_or_verify));
+    try std.testing.expect(forceChunkedDenseGemv(.batched_decode));
 }
