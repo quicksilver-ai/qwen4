@@ -1337,11 +1337,14 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
             try testing.expectEqualSlices(u8, want, try on.prefill(a, fresh, talk.turn2));
             on.end(newer, false);
             on.end(fresh, false);
+            // Reclaim the idle extra pool block opened for the 2-slot sub-tests above before
+            // asserting kept-turn-only trim behavior on Block 0 below.
+            try testing.expect(on.vt.trim.?(on.handle, 0) > 0);
 
             // A kept slot is reset when its turn ends, so that the next first token does not wait for it.
             const last = try on.begin(talk.turn1, hint);
             _ = try on.prefill(a, last, talk.turn1);
-            const last_state = &qwen4.vtable.executorForTest(on.handle).slot_states[@intCast(last.slot)];
+            const last_state = qwen4.vtable.executorForTest(on.handle).slotStateConstPtr(@intCast(last.slot)).?;
             try testing.expect(last_state.dirty);
             // `trim` frees nothing while a turn runs, then the kept copy, once.
             const trim = on.vt.trim.?;

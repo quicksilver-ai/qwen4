@@ -12,9 +12,43 @@ const spec_decode = @import("spec_decode.zig");
 
 pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
 
-/// Single-owner maximum concurrent Metal batch slots (`1..16`), shared across planner,
-/// executor arenas, scratch sizing, and batched decode dispatch.
-pub const MAX_BATCH_SLOTS: u32 = 16;
+/// Single-owner maximum active step rows in one GPU batched dispatch group (`conc-full`).
+/// Counted in total step rows (`sum_i (1 + d_i)`), shared by Track A (plain batched decode)
+/// and Track B (batched speculative verify). Drives micro-batch splitting, `O(G)` scratch
+/// arena sizing, and load-time FC prewarm (`rt_jit == 0`, `late_fc == 0`).
+pub const BatchGroupPolicy = struct {
+    /// PR A1 group ceiling: `1..16` rows stay 0-ULP bit-identical to solo `M = 1` across
+    /// every served pack (HINT8, HINT4L, HINT2..6v2, oQ4e).
+    pub const A1_MAX_GROUP_ROWS: u32 = 16;
+
+    pub fn maxGroupRows(max_concurrent: u32) u32 {
+        return @min(@max(max_concurrent, 1), A1_MAX_GROUP_ROWS);
+    }
+
+    pub fn groupCount(total_rows: u32, group_cap: u32) u32 {
+        if (total_rows == 0) return 0;
+        const cap = @max(group_cap, 1);
+        return (total_rows + cap - 1) / cap;
+    }
+
+    pub const Range = struct { start: u32, end: u32 };
+
+    /// Balanced slice `[start, end)` for group `group_idx` of `groupCount(total_rows, group_cap)`.
+    /// Keeps group widths within 1 row (e.g. 17 @ cap 16 -> 9 + 8, avoiding a 16 + 1 straggler).
+    pub fn groupRange(total_rows: u32, group_cap: u32, group_idx: u32) Range {
+        const g_cnt = groupCount(total_rows, group_cap);
+        std.debug.assert(group_idx < g_cnt);
+        const base = total_rows / g_cnt;
+        const rem = total_rows % g_cnt;
+        const start = group_idx * base + @min(group_idx, rem);
+        const len = base + @as(u32, if (group_idx < rem) 1 else 0);
+        return .{ .start = start, .end = start + len };
+    }
+};
+
+/// Single-owner maximum active rows per batched decode group (`1..16`), shared across planner,
+/// scratch sizing, prewarm, and batched decode dispatch.
+pub const MAX_BATCH_SLOTS: u32 = BatchGroupPolicy.A1_MAX_GROUP_ROWS;
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///
@@ -271,4 +305,32 @@ test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
     try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
     try std.testing.expect(!forceChunkedDenseGemv(.prompt_or_verify));
     try std.testing.expect(forceChunkedDenseGemv(.batched_decode));
+}
+
+test "step_kernels: BatchGroupPolicy borders and balanced micro-batch splitting" {
+    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.maxGroupRows(0));
+    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.maxGroupRows(1));
+    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(16));
+    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(17));
+    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(1024));
+
+    try std.testing.expectEqual(@as(u32, 0), BatchGroupPolicy.groupCount(0, 16));
+    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.groupCount(16, 16));
+    try std.testing.expectEqual(@as(u32, 2), BatchGroupPolicy.groupCount(17, 16));
+    try std.testing.expectEqual(@as(u32, 3), BatchGroupPolicy.groupCount(33, 16));
+
+    // 17 rows @ cap 16 -> [0, 9) and [9, 17), never a 16 + 1 straggler.
+    const r0 = BatchGroupPolicy.groupRange(17, 16, 0);
+    const r1 = BatchGroupPolicy.groupRange(17, 16, 1);
+    try std.testing.expectEqual(@as(u32, 0), r0.start);
+    try std.testing.expectEqual(@as(u32, 9), r0.end);
+    try std.testing.expectEqual(@as(u32, 9), r1.start);
+    try std.testing.expectEqual(@as(u32, 17), r1.end);
+
+    // 48 rows @ cap 16 -> 3 groups of 16.
+    try std.testing.expectEqual(@as(u32, 3), BatchGroupPolicy.groupCount(48, 16));
+    for (0..3) |gi| {
+        const rg = BatchGroupPolicy.groupRange(48, 16, @intCast(gi));
+        try std.testing.expectEqual(@as(u32, 16), rg.end - rg.start);
+    }
 }

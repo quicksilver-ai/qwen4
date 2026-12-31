@@ -313,6 +313,7 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
     var prompt: [24]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % VOCAB);
 
+    const sl1 = try exec.ensureTestSlotState(1);
     exec.resetSlotStateForce(0);
     exec.resetSlotStateForce(1);
     exec.setSlotDFlash2TapEnabled(0, false);
@@ -361,13 +362,13 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
     }
 
     try testing.expectEqualSlices(u32, &sync_toks, &pipe_toks);
-    try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
-    try testing.expectEqualSlices(u1, &exec.slot_states[1].gdn_buf_idx, &exec.slot_states[0].gdn_buf_idx);
-    try testing.expectEqual(exec.slot_states[1].ple_conv_buf_idx, exec.slot_states[0].ple_conv_buf_idx);
-    try testing.expectEqualSlices(u32, exec.slot_states[1].qsa_nb_cached, exec.slot_states[0].qsa_nb_cached);
-    try testing.expectEqualSlices(u32, exec.slot_states[1].qsa_k_tail_lens, exec.slot_states[0].qsa_k_tail_lens);
-    try testing.expectEqualSlices(u32, exec.slot_states[1].qsa_k_pool_q_len, exec.slot_states[0].qsa_k_pool_q_len);
-    try testing.expectEqualSlices(u32, &exec.slot_states[1].ple_prev_toks, &exec.slot_states[0].ple_prev_toks);
+    try testing.expectEqual(sl1.kv_pos, exec.slot_states[0].kv_pos);
+    try testing.expectEqualSlices(u1, &sl1.gdn_buf_idx, &exec.slot_states[0].gdn_buf_idx);
+    try testing.expectEqual(sl1.ple_conv_buf_idx, exec.slot_states[0].ple_conv_buf_idx);
+    try testing.expectEqualSlices(u32, sl1.qsa_nb_cached, exec.slot_states[0].qsa_nb_cached);
+    try testing.expectEqualSlices(u32, sl1.qsa_k_tail_lens, exec.slot_states[0].qsa_k_tail_lens);
+    try testing.expectEqualSlices(u32, sl1.qsa_k_pool_q_len, exec.slot_states[0].qsa_k_pool_q_len);
+    try testing.expectEqualSlices(u32, &sl1.ple_prev_toks, &exec.slot_states[0].ple_prev_toks);
     try testing.expectEqual(@as(usize, 0), exec.pending_plain_len);
     try testing.expect(!exec.slot_states[0].plain_pipe_discarded);
 
@@ -515,8 +516,8 @@ test "GPU parity: plain greedy 1-token-ahead executor dense+sparse 0-ULP, R3/R4/
     }
     try runSyncGreedy(&exec, 1, first_tok, sp_sync.len, &ple_nh, &sp_sync, &tel);
     try testing.expectEqualSlices(u32, &sp_sync, &sp_pipe);
-    try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
-    try testing.expectEqualSlices(u32, &exec.slot_states[1].ple_prev_toks, &exec.slot_states[0].ple_prev_toks);
+    try testing.expectEqual(sl1.kv_pos, exec.slot_states[0].kv_pos);
+    try testing.expectEqualSlices(u32, &sl1.ple_prev_toks, &exec.slot_states[0].ple_prev_toks);
     try testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
     if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
         try testing.expectEqual(rt_before, exec.ctx.dev.runtimeCompileCount());

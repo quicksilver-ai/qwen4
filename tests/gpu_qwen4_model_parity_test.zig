@@ -4648,6 +4648,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             null,
         );
         defer exec.deinit();
+        _ = try exec.ensureTestSlotState(1);
         try std.testing.expect(exec.weights.mtp != null);
         // The depth is the one of the plan, also if the variable changes after the open.
         try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "1", 1));
@@ -12036,14 +12037,14 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     defer alloc.free(cfg_json);
 
     const LogCapture = struct {
-        saw_clamp_warn: bool = false,
+        saw_fit_warn: bool = false,
         fn onLog(ctx_ptr: *anyopaque, msg: *const qwen4.vtable.LogMsg) callconv(.c) void {
             const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
             const s = msg.textSlice();
-            if (std.mem.indexOf(u8, s, "max_concurrent=20") != null and
-                std.mem.indexOf(u8, s, "clamped to 16") != null)
+            if (std.mem.indexOf(u8, s, "max_concurrent=500") != null and
+                std.mem.indexOf(u8, s, "fitted to") != null)
             {
-                st.saw_clamp_warn = true;
+                st.saw_fit_warn = true;
             }
         }
     };
@@ -12068,30 +12069,44 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
 
     const eng = qwen4.engine_entry.loadEngineV2();
 
-    // 1. load_bytes clamps max_concurrent > 16 to 16 (and grows from 1 -> 16).
+    // 1. load_bytes stays constant across max_concurrent >= 2 (Block 0 + batched scratch) and >= N=1.
     var bytes_1: u64 = 0;
     var bytes_16: u64 = 0;
     var bytes_20: u64 = 0;
     try std.testing.expect(eng.load_bytes.?(&open_req_1, &bytes_1).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_16, &bytes_16).isOk());
     try std.testing.expect(eng.load_bytes.?(&open_req_20, &bytes_20).isOk());
-    try std.testing.expect(bytes_16 > bytes_1);
+    try std.testing.expect(bytes_16 >= bytes_1);
     try std.testing.expectEqual(bytes_16, bytes_20);
 
-    // 2. open with max_concurrent=20 clamps to 16, sets caps.batches=true, and logs the clamp clearly.
+    // 2. open with max_concurrent=20 accepts 20 when memory fits (no fixed 16 cap), and a request
+    // exceeding the memory budget fits below requested and logs the fitted count clearly.
     {
-        var clamp_info: qwen4.engine_entry.Info = .{};
-        var clamp_v: qwen4.engine_entry.Verdict = .{};
-        const clamp_eh = eng.open.?(&open_req_20, &clamp_info, &clamp_v) orelse return error.TestUnexpectedResult;
-        defer eng.close.?(clamp_eh);
-        try std.testing.expect(clamp_v.isOk());
-        try std.testing.expectEqual(@as(u32, 16), clamp_info.max_concurrent);
-        try std.testing.expect(clamp_info.caps.batches);
-        try std.testing.expect(clamp_info.caps.drafts);
-        try std.testing.expect(log_cap.saw_clamp_warn);
-        const startup_s = clamp_info.startupSlice();
-        try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=20") != null);
-        try std.testing.expect(std.mem.indexOf(u8, startup_s, "clamped to 16") != null);
+        var open_info: qwen4.engine_entry.Info = .{};
+        var open_v: qwen4.engine_entry.Verdict = .{};
+        const open_eh = eng.open.?(&open_req_20, &open_info, &open_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(open_eh);
+        try std.testing.expect(open_v.isOk());
+        try std.testing.expectEqual(@as(u32, 20), open_info.max_concurrent);
+        try std.testing.expect(open_info.caps.batches);
+        try std.testing.expect(open_info.caps.drafts);
+    }
+    {
+        var fit_req = open_req_1;
+        fit_req.max_concurrent = 500;
+        fit_req.memory_budget = bytes_20 + 128 * 1024 * 1024;
+        var fit_info: qwen4.engine_entry.Info = .{};
+        var fit_v: qwen4.engine_entry.Verdict = .{};
+        const fit_eh = eng.open.?(&fit_req, &fit_info, &fit_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(fit_eh);
+        try std.testing.expect(fit_v.isOk());
+        try std.testing.expect(fit_info.max_concurrent >= 2 and fit_info.max_concurrent < 500);
+        try std.testing.expect(fit_info.caps.batches);
+        try std.testing.expect(fit_info.caps.drafts);
+        try std.testing.expect(log_cap.saw_fit_warn);
+        const startup_s = fit_info.startupSlice();
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=500") != null);
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "fitted to") != null);
     }
 
     // Open single-stream (max_concurrent=1) to verify 16-queue busy cap, immediate queued cancel,

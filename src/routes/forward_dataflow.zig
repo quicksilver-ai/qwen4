@@ -7065,7 +7065,7 @@ fn fillPleParamsI64(
     ps[4] = @intCast(nh.eos);
     ps[5] = @intCast(ple_head_dim);
     ps[6] = @intCast(row_bytes);
-    ps[7] = @intFromEnum(ple_fmt);
+    ps[7] = @backingInt(ple_fmt);
     for (0..@as(usize, @intCast(nsz))) |k| ps[8 + k] = nh.multipliers[k];
     for (0..@as(usize, @intCast(n_heads))) |hi| {
         ps[16 + hi] = nh.vocab[hi];
@@ -7107,7 +7107,7 @@ pub fn populatePlainPipePleParams(
     const emb_u32: u32 = @intCast(ple_emb_dim_i32);
     const ple_head_dim: u32 = @max(emb_u32 / nh.n_heads, 1);
     const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
-    const ple_fmt: qwen4_model.dispatch.PleRowFormat = @enumFromInt(@intFromEnum(weights.ple_format));
+    const ple_fmt: qwen4_model.dispatch.PleRowFormat = @fromBackingInt(@intCast(@backingInt(weights.ple_format)));
     fillPleParamsI64(ple_params.hostSlice(i64).?, 1, nh, ple_head_dim, row_bytes, ple_fmt);
     pp.ple_params_ready = true;
 }
@@ -7430,7 +7430,7 @@ fn prepareForwardStepImpl(
                 }
             }
 
-            const ple_fmt: qwen4_model.dispatch.PleRowFormat = @enumFromInt(@intFromEnum(weights.ple_format));
+            const ple_fmt: qwen4_model.dispatch.PleRowFormat = @fromBackingInt(@intCast(@backingInt(weights.ple_format)));
             if (use_cached_ple) {
                 if (device_ids_opt != null) return error.VerifyUnsupported;
                 const ple_out_s = ple_out.hostSlice(u16) orelse return error.InvalidShape;
@@ -12947,7 +12947,7 @@ pub fn prepareBatchedDecodeStep(
                 ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], &one_tok, ple_next_prev_toks[bi][0..ctx_len]);
                 ple_prev_updated[bi] = true;
             }
-            const ple_fmt: qwen4_model.dispatch.PleRowFormat = @enumFromInt(@intFromEnum(weights.ple_format));
+            const ple_fmt: qwen4_model.dispatch.PleRowFormat = @fromBackingInt(@intCast(@backingInt(weights.ple_format)));
             if (use_cached_ple) {
                 const ple_out_s = ple_out.hostSlice(u16) orelse return error.InvalidShape;
                 const need_u16: usize = @as(usize, m_u32) * @as(usize, n_heads) * @as(usize, ple_head_dim);
@@ -14132,27 +14132,29 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     return meta;
 }
 
+/// Advances a single slot's host cursors from `meta` at batch index `bi` (used for per-request
+/// NaN isolation so healthy slots commit while a non-finite row is dropped and reset).
+/// Delegates directly to `SlotDataflowState.applyStepCursors` (single cursor owner, `hunt-1231ms`).
+pub fn advanceBatchedSlotCursorOne(sl: *SlotDataflowState, meta: *const BatchedDecodeMeta, bi: usize) void {
+    sl.dirty = true;
+    sl.applyStepCursors(.{
+        .next_kv_pos = sl.kv_pos + 1,
+        .gdn_wrote_alt = meta.gdn_wrote_alt[bi][0..meta.gdn_count],
+        .qsa = .{
+            .nb_cached = meta.pending_qsa_nb[bi][0..meta.full_count],
+            .tail_lens = meta.pending_qsa_rem[bi][0..meta.full_count],
+            .pool_q_len = meta.pending_qsa_q_len[bi][0..meta.full_count],
+        },
+        .ple_conv_updated = meta.ple_conv_updated[bi],
+        .ple_conv_wrote_alt = meta.ple_conv_updated[bi] and meta.ple_conv_wrote_alt[bi],
+        .ple_prev_toks = if (meta.ple_prev_updated[bi]) meta.ple_next_prev_toks[bi] else null,
+    });
+}
+
 /// Advances all per-slot host cursors after a committed `encodeBatchedDecodeStepIntoEncoder`.
 pub fn advanceBatchedSlotCursors(slots: []const *SlotDataflowState, meta: *const BatchedDecodeMeta) void {
     for (slots, 0..) |sl, bi| {
-        sl.kv_pos += 1;
-        sl.dirty = true;
-        for (0..meta.gdn_count) |gi| {
-            if (meta.gdn_wrote_alt[bi][gi]) sl.gdn_buf_idx[gi] ^= 1;
-        }
-        if (meta.ple_conv_updated[bi]) {
-            if (meta.ple_conv_wrote_alt[bi]) sl.ple_conv_buf_idx ^= 1;
-            sl.ple_conv_valid = true;
-        }
-        if (meta.ple_prev_updated[bi]) {
-            sl.ple_prev_toks = meta.ple_next_prev_toks[bi];
-            sl.ple_prev_valid = true;
-        }
-        for (0..meta.full_count) |fi| {
-            if (fi < sl.qsa_nb_cached.len) sl.qsa_nb_cached[fi] = meta.pending_qsa_nb[bi][fi];
-            if (fi < sl.qsa_k_tail_lens.len) sl.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[bi][fi];
-            if (fi < sl.qsa_k_pool_q_len.len) sl.qsa_k_pool_q_len[fi] = meta.pending_qsa_q_len[bi][fi];
-        }
+        advanceBatchedSlotCursorOne(sl, meta, bi);
     }
 }
 
