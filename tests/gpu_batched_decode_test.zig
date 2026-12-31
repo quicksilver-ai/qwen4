@@ -2509,6 +2509,14 @@ test "gpu-batched-decode (N1 + N2 + S1): alternating solo keeps draft & resume, 
         defer eng.close.?(eh1);
 
         const mh = entry.modelForTest(eh1).?;
+        // Direct GPU-bound S1 check: pool-block poll/request helpers MUST NOT advance `mem_snap.seq`
+        // when `max_concurrent == 1` (`hasExtraPoolBlocks() == false`).
+        try std.testing.expect(!vt.hasExtraPoolBlocks(mh));
+        const seq_before_poll = vt.debugMemSnapSeq(mh);
+        try std.testing.expectEqual(@as(?u32, null), vt.pollPoolBlockReady(mh));
+        try std.testing.expect(!vt.requestPoolBlockIfNeeded(mh, 0, null, null));
+        try std.testing.expectEqual(seq_before_poll, vt.debugMemSnapSeq(mh));
+
         var p_s1: [16]u32 = undefined;
         for (&p_s1, 0..) |*t, i| t.* = @intCast((i * 11 + 3) % VOCAB);
 
@@ -2559,9 +2567,11 @@ test "gpu-batched-decode (N1 + N2 + S1): alternating solo keeps draft & resume, 
         probe.waitDone(io);
         try std.testing.expectEqual(entry.Reason.length, probe.reason);
         try std.testing.expect(probe.tok_events >= 2);
-        try std.testing.expectEqual(probe.first_tok_seq, probe.last_tok_seq);
-        std.debug.print("[pool-blocks] S1 GPU-bound max_concurrent=1 mem_snap.seq steady across {d} token events (seq={d}): PASS\n", .{
-            probe.tok_events, probe.last_tok_seq,
+        // Each `publishSnapshots()` bumps the seqlock by +2; a solo N=1 decode step publishes once
+        // for the step itself and ZERO extra times for pool-block polling (`S1`).
+        try std.testing.expectEqual(@as(u64, 2 * (probe.tok_events - 1)), probe.last_tok_seq - probe.first_tok_seq);
+        std.debug.print("[pool-blocks] S1 GPU-bound max_concurrent=1 zero extra pool publishes across {d} token events (seq {d}->{d}): PASS\n", .{
+            probe.tok_events, probe.first_tok_seq, probe.last_tok_seq,
         });
     }
 }
