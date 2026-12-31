@@ -716,8 +716,26 @@ pub const Qwen4EngineRuntime = struct {
             sampling.logit_bias.len == 0;
     }
 
+    pub fn shouldUseSpec(
+        no_drafts: bool,
+        prompt_logprobs: bool,
+        caps_drafts: bool,
+        internal_max_draft_tokens: u32,
+        has_df2_tree: bool,
+        sampling: Sampling,
+        logprobs: u32,
+    ) bool {
+        return !no_drafts and
+            !prompt_logprobs and
+            caps_drafts and
+            internal_max_draft_tokens > 0 and
+            noSamplingPenalties(sampling) and
+            (lifecycle.isGreedyTemperature(sampling.temperature) or has_df2_tree) and
+            logprobs == 0;
+    }
+
     fn isPureGreedy(sampling: Sampling) bool {
-        return sampling.temperature <= 0.0 and noSamplingPenalties(sampling);
+        return lifecycle.isGreedyTemperature(sampling.temperature) and noSamplingPenalties(sampling);
     }
 
     /// Exact Salmon et al. (2011) Philox-4x32-10 counter-based PRNG (matches quickdraft ABI v3).
@@ -1019,16 +1037,15 @@ pub const Qwen4EngineRuntime = struct {
     const MAX_GPU_TOPK: u32 = 64;
 
     fn isGreedySampling(sampling: Sampling) bool {
-        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0) return true;
+        if (lifecycle.isGreedyTemperature(sampling.temperature) or sampling.top_k == 1 or sampling.min_p >= 1.0) return true;
         return !std.math.isFinite(1.0 / sampling.temperature);
     }
 
     fn usesGpuTopK(sampling: Sampling, vocab_size: u32) bool {
-        return sampling.temperature > 0.0 and
+        return !isGreedySampling(sampling) and
             sampling.top_k >= 1 and
             sampling.top_k <= MAX_GPU_TOPK and
             sampling.top_k < vocab_size and
-            sampling.min_p < 1.0 and
             noSamplingPenalties(sampling);
     }
 
@@ -1684,13 +1701,15 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        const use_spec = !req.no_drafts and
-            !req.prompt_logprobs and
-            self.caps.drafts and
-            self.internal_max_draft_tokens > 0 and
-            noSamplingPenalties(req.sampling) and
-            (req.sampling.temperature <= 0.0 or has_df2_tree) and
-            req.logprobs == 0;
+        const use_spec = shouldUseSpec(
+            req.no_drafts,
+            req.prompt_logprobs,
+            self.caps.drafts,
+            self.internal_max_draft_tokens,
+            has_df2_tree,
+            req.sampling,
+            req.logprobs,
+        );
         const spec_drafter_kind = if (use_spec) (vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp) else .mtp;
         // Always take the ladder measured at engine open (for both cold and prefix-cached requests);
         // never calibrate on the request path. Without a ladder, `RoundSession` runs plain only.
@@ -3271,7 +3290,7 @@ pub const Qwen4EngineRuntime = struct {
                     }
                 }
             }
-            if (plain_steps > 0 and req.sampling.temperature > 0.0) {
+            if (plain_steps > 0 and !isGreedySampling(req.sampling)) {
                 const d_s: f64 = @floatFromInt(plain_steps);
                 const ag = @as(f64, @floatFromInt(plain_dec_gpu_ns)) / 1.0e6 / d_s;
                 const ac = @as(f64, @floatFromInt(plain_sample_cpu_ns)) / 1.0e6 / d_s;
@@ -4339,6 +4358,52 @@ test "engine_entry (quicksilver#2237): full-vocab and GPU Top-K filters match qu
             }
         }
     }
+}
+
+test "engine_entry (#2252): greedy temperature floor matches qslifecycle.isGreedyTemperature across sampler and MTP use_spec" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const logits = [_]f32{ 1.0, 0.999 };
+    const topk_vals = [_]f32{ 1.0, 0.999 };
+    const topk_ids = [_]i32{ 0, 1 };
+
+    // 1. T = 0.005 (< 0.01) is greedy: argmax (token 0) for every seed on full-vocab and Top-K paths.
+    const cfg_below: Sampling = .{ .temperature = 0.005 };
+    const cfg_below_topk: Sampling = .{ .temperature = 0.005, .top_k = 2 };
+    var topk_scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer topk_scratch.deinit(alloc);
+    for (0..64) |seed| {
+        var rng = std.Random.DefaultPrng.init(@intCast(seed + 1));
+        const tok_full = Qwen4EngineRuntime.sampleNextTokenSlice(alloc, &logits, cfg_below, &rng);
+        try testing.expectEqual(@as(u32, 0), tok_full);
+        const dist_topk = Qwen4EngineRuntime.buildFilteredRowDistFromTopK(alloc, &topk_scratch, &topk_vals, &topk_ids, cfg_below_topk);
+        switch (dist_topk) {
+            .greedy => |best| try testing.expectEqual(@as(u32, 0), best),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // 2. T = 0.01 is at/above the floor: still samples stochastically (both tokens drawn across seeds).
+    const cfg_at: Sampling = .{ .temperature = 0.01 };
+    var seen0 = false;
+    var seen1 = false;
+    for (0..64) |seed| {
+        var rng = std.Random.DefaultPrng.init(@intCast(seed + 1));
+        const tok = Qwen4EngineRuntime.sampleNextTokenSlice(alloc, &logits, cfg_at, &rng);
+        if (tok == 0) seen0 = true else if (tok == 1) seen1 = true;
+    }
+    try testing.expect(seen0 and seen1);
+
+    // 3. Predicates and MTP-capable request drafting gate (`use_spec` with `has_df2_tree == false`).
+    try testing.expect(Qwen4EngineRuntime.isPureGreedy(cfg_below));
+    try testing.expect(!Qwen4EngineRuntime.isPureGreedy(cfg_at));
+    try testing.expect(Qwen4EngineRuntime.isGreedySampling(cfg_below));
+    try testing.expect(!Qwen4EngineRuntime.isGreedySampling(cfg_at));
+    try testing.expect(!Qwen4EngineRuntime.usesGpuTopK(.{ .temperature = 0.005, .top_k = 4 }, 1024));
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.005, .top_k = 4 }, 0, 1024));
+    try testing.expectEqual(@as(?u32, 4), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.01, .top_k = 4 }, 0, 1024));
+    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_below, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_at, 0));
 }
 
 test "engine_entry: verifyTreeStochasticLazy is unbiased across T=0.7/top_p=0.9/top_k=4, T=1.0 unfiltered, and flat dist; biased mutant fails" {
