@@ -121,7 +121,7 @@ test "pack_fs: a name that is not one plain name is refused everywhere" {
         if (name.len == 0) {
             _ = try qwen4.config.parseConfigJson(a, cfg);
         } else {
-            try testing.expectError(error.InvalidPleTableDir, qwen4.config.parseConfigJson(a, cfg));
+            try testing.expectError(error.ConfigRefused, qwen4.config.parseConfigJson(a, cfg));
         }
     }
 
@@ -171,7 +171,7 @@ test "pack_fs: ple_ngram_table.repo requires a safe owner/repo id" {
         , .{std.json.fmt(bad_repo, .{})});
         defer a.free(cfg_json);
         var pr: qwen4.config.ParseRefusal = .{};
-        try testing.expectError(error.InvalidPleTableDir, qwen4.config.parseConfigJsonWithRefusal(a, cfg_json, &pr));
+        try testing.expectError(error.ConfigRefused, qwen4.config.parseConfigJsonWithRefusal(a, cfg_json, &pr));
         try testing.expect(std.mem.indexOf(u8, pr.slice(), "ple_ngram_table.repo") != null);
     }
 
@@ -180,7 +180,7 @@ test "pack_fs: ple_ngram_table.repo requires a safe owner/repo id" {
         \\"ple_ngram_table":{"dir":"NGRAM-TABLE","repo":123}}
     ;
     var pr_non_str: qwen4.config.ParseRefusal = .{};
-    try testing.expectError(error.InvalidPleTableDir, qwen4.config.parseConfigJsonWithRefusal(a, non_str, &pr_non_str));
+    try testing.expectError(error.ConfigRefused, qwen4.config.parseConfigJsonWithRefusal(a, non_str, &pr_non_str));
     try testing.expect(std.mem.indexOf(u8, pr_non_str.slice(), "ple_ngram_table.repo") != null);
 }
 
@@ -369,7 +369,8 @@ test "#403: the refusal of an incomplete folder names the folder, the missing fi
 test "#45: a folder in place of an optional file is refused, not treated as missing" {
     const readMask = struct {
         fn run(dir: []const u8) !void {
-            var mask = try qwen4.suppress.buildSuppressMaskFromModelDir(a, dir, "{}", &.{}, 8, false);
+            var why: qwen4.config.ParseRefusal = .{};
+            var mask = try qwen4.suppress.buildSuppressMaskFromModelDir(a, dir, "{}", &.{}, 8, false, &why);
             if (mask) |*m| m.deinit(a);
         }
     }.run;

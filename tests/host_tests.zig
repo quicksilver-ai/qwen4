@@ -5,6 +5,7 @@
 
 comptime {
     _ = @import("checkpoint_loader_test.zig");
+    _ = @import("config_refusal_test.zig");
     _ = @import("config_route_test.zig");
     _ = @import("engine_options_doc_test.zig");
     _ = @import("forward_plan_test.zig");

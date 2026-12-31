@@ -89,6 +89,8 @@ pub const GDN_QKV_DIM: u32 = (2 * GDN_KEY_HEADS + GDN_VALUE_HEADS) * GDN_HEAD_DI
 pub const Row = struct {
     /// The key in `config.json`.
     name: []const u8,
+    /// The path of the object with the key, if that is not the model config itself.
+    section: ?*const fn (cfg: *const config.Config) []const u8 = null,
     served: f64,
     /// `served` is the largest value, and `least` the smallest. Null: `served` is the only one.
     least: ?f64 = null,
@@ -152,7 +154,15 @@ fn affineField(comptime name: []const u8) *const fn (*const config.Config) ?f64 
     }.get;
 }
 
-pub const CONFIG_ROWS = [_]Row{
+fn hintSection(cfg: *const config.Config) []const u8 {
+    return cfg.hint8.section;
+}
+
+fn affineSection(cfg: *const config.Config) []const u8 {
+    return cfg.affine.section;
+}
+
+pub const CONFIG_ROWS =[_]Row{
     .{ .name = "hidden_size", .served = HIDDEN, .get = field("hidden_size") },
     .{ .name = "num_attention_heads", .served = HEADS, .get = field("num_attention_heads") },
     .{ .name = "num_key_value_heads", .served = KV_HEADS, .get = field("num_key_value_heads") },
@@ -172,21 +182,22 @@ pub const CONFIG_ROWS = [_]Row{
     .{ .name = "moe_intermediate_size", .served = EXPERT_INNER, .get = field("moe_intermediate_size") },
     .{ .name = "shared_expert_intermediate_size", .served = EXPERT_INNER, .get = field("shared_expert_intermediate_size") },
     .{ .name = "mtp_num_hidden_layers", .served = MAX_MTP_LAYERS, .least = 0, .get = field("num_nextn_predict_layers") },
-    .{ .name = "block_size", .served = HINT_BLOCK, .get = hintField("block_size") },
-    .{ .name = "hadamard", .served = HINT_BLOCK, .get = hintField("hadamard") },
-    .{ .name = "quantization.bits", .served = 8, .others = &.{ 2, 4, 6 }, .get = affineField("bits") },
-    .{ .name = "quantization.group_size", .served = 128, .others = &.{ 32, 64 }, .get = affineField("group_size") },
+    .{ .name = "block_size", .section = hintSection, .served = HINT_BLOCK, .get = hintField("block_size") },
+    .{ .name = "hadamard", .section = hintSection, .served = HINT_BLOCK, .get = hintField("hadamard") },
+    .{ .name = "bits", .section = affineSection, .served = 8, .others = &.{ 2, 4, 6 }, .get = affineField("bits") },
+    .{ .name = "group_size", .section = affineSection, .served = 128, .others = &.{ 32, 64 }, .get = affineField("group_size") },
 };
 
 /// A value of `config.json` that no kernel serves.
 pub const Unserved = union(enum) {
-    value: struct { row: *const Row, got: f64 },
+    value: struct { row: *const Row, section: []const u8, got: f64 },
     /// Every kernel has plain RoPE.
     rope_type,
 
     pub fn format(self: Unserved, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .value => |v| {
+                if (v.section.len > 0) try w.print("{s}.", .{v.section});
                 try w.print("{s} is ", .{v.row.name});
                 try printNumber(w, v.got);
                 try w.writeAll(", this engine serves ");
@@ -214,7 +225,7 @@ pub const Unserved = union(enum) {
 pub fn firstUnserved(cfg: *const config.Config) ?Unserved {
     for (&CONFIG_ROWS) |*row| {
         const got = row.get(cfg) orelse continue;
-        if (!row.serves(got)) return .{ .value = .{ .row = row, .got = got } };
+        if (!row.serves(got)) return .{ .value = .{ .row = row, .section = if (row.section) |section| section(cfg) else "", .got = got } };
     }
     return if (cfg.rope_type_served) null else .rope_type;
 }
