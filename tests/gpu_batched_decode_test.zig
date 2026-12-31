@@ -1479,6 +1479,7 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         try std.testing.expect(vtb.alloc_slot.?(mh, 1, Span.of(&p0), &ch, &slot_u64, &cached).isOk());
         defer vtb.free_slot.?(mh, slot_u64, 0, 0);
         const sl: u32 = @intCast(slot_u64);
+        vt.setSlotMtpObserveEnabled(mh, sl, false);
 
         var pf_logits: [VOCAB]f32 = undefined;
         var pf_len: usize = 0;
@@ -1489,6 +1490,73 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         }
 
         // Run 5 pipelined steps (`submitPlainGreedyFirst` + 4x `submitPlainGreedyNext`).
+        var emitted: [6]u32 = undefined;
+        emitted[0] = first_tok;
+        try std.testing.expect(vt.submitPlainGreedyFirst(mh, sl, first_tok, false).isOk());
+        for (0..5) |step_i| {
+            if (step_i < 4) try std.testing.expect(vt.submitPlainGreedyNext(mh, sl, false).isOk());
+            var out_t: u32 = 0;
+            try std.testing.expect(vt.finishPlainGreedyStep(mh, sl, &out_t).isOk());
+            emitted[step_i + 1] = out_t;
+        }
+        const ledger = vt.ledgerPtr(mh);
+        const seq_h = vt.seqHandleForSlotForTest(mh, sl) orelse return error.TestUnexpectedResult;
+        const seq_toks = try ledger.seqTokens(seq_h);
+        try std.testing.expectEqual(p0.len + 5, seq_toks.len);
+        for (p0, 0..) |pt, i| try std.testing.expectEqual(@as(i32, @intCast(pt)), seq_toks[i]);
+        for (emitted[0..5], 0..) |et, i| try std.testing.expectEqual(@as(i32, @intCast(et)), seq_toks[p0.len + i]);
+    }
+
+    // Part C (Review #4 + #428 group 40): same direct vtable pipelining + `Ledger.seqTokens`
+    // check on an `oQ4e` MTP pack (where `mtp_observe_enabled` defaults true at slot reset).
+    {
+        var oq_tmp = std.testing.tmpDir(.{});
+        defer oq_tmp.cleanup();
+        const OQ_PLE_BASE: u32 = 61;
+        var oq_nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, OQ_PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+        const oq_pack = try oq4e_layout.build(a, .{
+            .layers = 4,
+            .vocab = VOCAB,
+            .experts = 16,
+            .ple_shards = 2,
+            .ple_shard_rows = @divExact(oq_nh.total_rows, 2),
+            .ple_base = OQ_PLE_BASE,
+        });
+        try writeOq4ePack(io, oq_tmp.dir, a, oq_pack, &oq_nh);
+        const oq_dir = try oq_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        const vtb = vt.loadVtableV3();
+        var minfo: vt.QsModelInfo = .{};
+        var mv: vt.Verdict = .{};
+        const mh = vtb.open.?(&.{
+            .model_dir = vt.Str.of(oq_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":256}"),
+            .host = &host,
+        }, &minfo, &mv) orelse return error.TestUnexpectedResult;
+        defer vtb.close.?(mh);
+
+        var slot_u64: u64 = 0;
+        var cached: u32 = 0;
+        const ch: vt.CacheHint = .{ .keep = false, .cold = true };
+        try std.testing.expect(vtb.alloc_slot.?(mh, 1, Span.of(&p0), &ch, &slot_u64, &cached).isOk());
+        defer vtb.free_slot.?(mh, slot_u64, 0, 0);
+        const sl: u32 = @intCast(slot_u64);
+        vt.setSlotMtpObserveEnabled(mh, sl, false);
+
+        var pf_logits: [VOCAB]f32 = undefined;
+        var pf_len: usize = 0;
+        try std.testing.expect(vtb.prefill.?(mh, slot_u64, Span.of(&p0), 0, true, &pf_logits, VOCAB, &pf_len).isOk());
+        var first_tok: u32 = 0;
+        for (1..VOCAB) |vi| {
+            if (pf_logits[vi] > pf_logits[first_tok]) first_tok = @intCast(vi);
+        }
+
         var emitted: [6]u32 = undefined;
         emitted[0] = first_tok;
         try std.testing.expect(vt.submitPlainGreedyFirst(mh, sl, first_tok, false).isOk());

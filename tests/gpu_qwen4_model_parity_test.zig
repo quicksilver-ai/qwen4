@@ -12034,14 +12034,14 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     defer alloc.free(cfg_json);
 
     const LogCapture = struct {
-        saw_single_stream_warn: bool = false,
+        saw_clamp_warn: bool = false,
         fn onLog(ctx_ptr: *anyopaque, msg: *const qwen4.vtable.LogMsg) callconv(.c) void {
             const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
             const s = msg.textSlice();
-            if (std.mem.indexOf(u8, s, "1 request at a time") != null and
-                std.mem.indexOf(u8, s, "queues up to 16") != null)
+            if (std.mem.indexOf(u8, s, "max_concurrent=20") != null and
+                std.mem.indexOf(u8, s, "clamped to 16") != null)
             {
-                st.saw_single_stream_warn = true;
+                st.saw_clamp_warn = true;
             }
         }
     };
@@ -12059,32 +12059,49 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
         .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
         .host = &host,
     };
-    var open_req_4 = open_req_1;
-    open_req_4.max_concurrent = 4;
+    var open_req_16 = open_req_1;
+    open_req_16.max_concurrent = 16;
+    var open_req_20 = open_req_1;
+    open_req_20.max_concurrent = 20;
 
     const eng = qwen4.engine_entry.loadEngineV2();
 
-    // 1. load_bytes clamps max_concurrent to 1 (no 4x slot arena budget).
+    // 1. load_bytes clamps max_concurrent > 16 to 16 (and grows from 1 -> 16).
     var bytes_1: u64 = 0;
-    var bytes_4: u64 = 0;
+    var bytes_16: u64 = 0;
+    var bytes_20: u64 = 0;
     try std.testing.expect(eng.load_bytes.?(&open_req_1, &bytes_1).isOk());
-    try std.testing.expect(eng.load_bytes.?(&open_req_4, &bytes_4).isOk());
-    try std.testing.expectEqual(bytes_1, bytes_4);
+    try std.testing.expect(eng.load_bytes.?(&open_req_16, &bytes_16).isOk());
+    try std.testing.expect(eng.load_bytes.?(&open_req_20, &bytes_20).isOk());
+    try std.testing.expect(bytes_16 > bytes_1);
+    try std.testing.expectEqual(bytes_16, bytes_20);
 
-    // 2. open with max_concurrent=4 forces max_concurrent=1, caps.batches=false, and reports it clearly.
+    // 2. open with max_concurrent=20 clamps to 16, sets caps.batches=true, and logs the clamp clearly.
+    {
+        var clamp_info: qwen4.engine_entry.Info = .{};
+        var clamp_v: qwen4.engine_entry.Verdict = .{};
+        const clamp_eh = eng.open.?(&open_req_20, &clamp_info, &clamp_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(clamp_eh);
+        try std.testing.expect(clamp_v.isOk());
+        try std.testing.expectEqual(@as(u32, 16), clamp_info.max_concurrent);
+        try std.testing.expect(clamp_info.caps.batches);
+        try std.testing.expect(clamp_info.caps.drafts);
+        try std.testing.expect(log_cap.saw_clamp_warn);
+        const startup_s = clamp_info.startupSlice();
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=20") != null);
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "clamped to 16") != null);
+    }
+
+    // Open single-stream (max_concurrent=1) to verify 16-queue busy cap, immediate queued cancel,
+    // and mid-verify-commit cancel replay without changing any queue or cancel invariant.
     var e_info: qwen4.engine_entry.Info = .{};
     var e_v: qwen4.engine_entry.Verdict = .{};
-    const eh = eng.open.?(&open_req_4, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    const eh = eng.open.?(&open_req_1, &e_info, &e_v) orelse return error.TestUnexpectedResult;
     defer eng.close.?(eh);
     try std.testing.expect(e_v.isOk());
     try std.testing.expectEqual(@as(u32, 1), e_info.max_concurrent);
     try std.testing.expect(!e_info.caps.batches);
     try std.testing.expect(e_info.caps.drafts);
-    try std.testing.expect(log_cap.saw_single_stream_warn);
-    const startup_s = e_info.startupSlice();
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "1 request at a time") != null);
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "queues up to 16") != null);
 
     const SyncCol = struct {
         mu: std.Io.Mutex = .init,

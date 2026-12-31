@@ -385,6 +385,10 @@ pub const Qwen4EngineRuntime = struct {
     test_before_commit_ctx: ?*anyopaque = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
     test_prefill_all_logits_ctx: ?*anyopaque = null,
+    test_idle_hook: ?TestIdleHook = null,
+    test_idle_hook_ctx: ?*anyopaque = null,
+    test_idle_hook_done: bool = false,
+    test_idle_hook_ran: bool = false,
 
     pub const TestBeforeCommitHook = *const fn (ctx: ?*anyopaque, req_id: u64) void;
     pub const TestPrefillAllLogitsHook = *const fn (
@@ -4605,10 +4609,32 @@ pub const Qwen4EngineRuntime = struct {
             self.mu.lockUncancelable(io);
             while (self.inbox_submit.items.len == 0 and
                 self.active_lane_count == 0 and
+                self.test_idle_hook == null and
                 (self.scheduler_faulted or (if (self.scheduler) |*s| s.pendingCount() == 0 else true)) and
                 !self.closing)
             {
                 self.cond.waitUncancelable(io, &self.mu);
+            }
+            if (self.test_idle_hook) |idle_hook| {
+                const idle_ctx = self.test_idle_hook_ctx.?;
+                self.test_idle_hook = null;
+                self.test_idle_hook_ctx = null;
+                const is_idle = self.inbox_submit.items.len == 0 and
+                    self.active_lane_count == 0 and
+                    self.live_reqs.items.len == 0 and
+                    (self.scheduler_faulted or (if (self.scheduler) |*s| s.pendingCount() == 0 else true));
+                if (is_idle and !self.closing) {
+                    self.mu.unlock(io);
+                    idle_hook(idle_ctx, self.model_handle);
+                    self.mu.lockUncancelable(io);
+                    self.test_idle_hook_ran = true;
+                } else {
+                    self.test_idle_hook_ran = false;
+                }
+                self.test_idle_hook_done = true;
+                self.cond.broadcast(io);
+                self.mu.unlock(io);
+                continue;
             }
             const done = self.closing and
                 self.inbox_submit.items.len == 0 and
@@ -4800,6 +4826,41 @@ fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
+}
+
+/// Test-only hook invoked on the engine's worker thread when the engine is idle.
+pub const TestIdleHook = *const fn (ctx: *anyopaque, model_handle: *anyopaque) void;
+
+/// Runs `hook(ctx, model_handle)` synchronously on the engine's worker thread (the `Ledger` owner
+/// thread) ONLY when no lane is active and no request is live/pending; refuses (returns `false`)
+/// otherwise, without weakening `Ledger.enforce_owner_thread`.
+pub fn runIdleHookForTest(handle: *anyopaque, hook: TestIdleHook, ctx: *anyopaque) bool {
+    const rt = EngineHandles.acquireLive(handle) orelse return false;
+    defer EngineHandles.releaseLive(rt);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    if (rt.closing or rt.test_idle_hook != null) return false;
+    if (rt.inbox_submit.items.len != 0 or rt.active_lane_count != 0 or rt.live_reqs.items.len != 0) return false;
+    if (rt.onWorker()) {
+        if (!rt.scheduler_faulted) {
+            if (rt.scheduler) |*s| {
+                if (s.pendingCount() != 0) return false;
+            }
+        }
+        rt.mu.unlock(io);
+        defer rt.mu.lockUncancelable(io);
+        hook(ctx, rt.model_handle);
+        return true;
+    }
+    rt.test_idle_hook = hook;
+    rt.test_idle_hook_ctx = ctx;
+    rt.test_idle_hook_done = false;
+    rt.test_idle_hook_ran = false;
+    rt.cond.broadcast(io);
+    while (!rt.test_idle_hook_done and !rt.closing) {
+        rt.cond.waitUncancelable(io, &rt.mu);
+    }
+    return rt.test_idle_hook_ran;
 }
 
 /// The model of an open engine, for a test that reads its state in an event of a running request.
@@ -7819,5 +7880,39 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
         try testing.expectEqual(Reason.failed, s2.reason);
         // Subsequent stepOnce() stays false (no worker spin).
         try testing.expect(!rt.stepOnce());
+    }
+
+    // Part C (#428 group 40): runIdleHookForTest runs on the worker (Ledger owner) when idle and refuses when busy.
+    {
+        var open_req = open_args;
+        var einfo: Info = undefined;
+        var ev: Verdict = .{};
+        const rt = Qwen4EngineRuntime.open(&open_req, &einfo, &ev) orelse return error.TestUnexpectedResult;
+        const handle = try EngineHandles.register(rt);
+        defer EngineHandles.closeHandle(handle);
+
+        const Hook = struct {
+            ran_on_worker: bool = false,
+            fn run(ctx_ptr: *anyopaque, model_h: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                const seq = vtable_mod.ledgerPtr(model_h).open() catch return;
+                _ = vtable_mod.ledgerPtr(model_h).end(seq, 0, null) catch {};
+                self.ran_on_worker = true;
+            }
+        };
+        var h: Hook = .{};
+        try testing.expect(runIdleHookForTest(handle, Hook.run, @ptrCast(&h)));
+        try testing.expect(h.ran_on_worker);
+
+        // When a lane is active, runIdleHookForTest refuses immediately.
+        h.ran_on_worker = false;
+        rt.mu.lockUncancelable(io);
+        rt.active_lane_count = 1;
+        rt.mu.unlock(io);
+        try testing.expect(!runIdleHookForTest(handle, Hook.run, @ptrCast(&h)));
+        try testing.expect(!h.ran_on_worker);
+        rt.mu.lockUncancelable(io);
+        rt.active_lane_count = 0;
+        rt.mu.unlock(io);
     }
 }

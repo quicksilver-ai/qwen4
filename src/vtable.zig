@@ -286,12 +286,8 @@ const Handle = struct {
     }
 
     /// Plans the copy for the next turn. A request without it still runs.
-    /// Never overwrites an active `pending_capture` owned by another concurrent slot.
     fn planCapture(self: *Handle, slot: u32, cached: u32, prompt: []const u32, hint: *const CacheHint) void {
         if (!self.reusesTurns() or !hint.keep) return;
-        if (self.pending_capture) |p| {
-            if (p.slot != slot) return;
-        }
         const prompt_len = std.math.cast(u32, prompt.len) orelse return;
         const g = if (self.gpu) |*g| g else return;
         // Without a later place, the copy that this turn started from stays.
