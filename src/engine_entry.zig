@@ -6467,6 +6467,9 @@ test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 par
         try testing.expectEqual(@as(u32, 10), loaded_kept.rows);
     }
 
+    // Release `rt`'s scheduler before `s_rt` attaches a fresh scheduler to the same `Ledger` (#2311).
+    rt.deinitSchedulerOwned();
+
     // 2e. Multi-row striped emission (8 + 8 + 3 matching RDNA MAX_DECODE_BATCH=8 on 19-token prompt):
     //     dumps exact 18 MSLGT001 rows bit-for-bit and captures final row 18 for sampling.
     {

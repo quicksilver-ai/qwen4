@@ -938,3 +938,193 @@ test "gpu-batched-decode: planted BF16 tie (distinct F32) and suppressed top tok
         std.debug.print("[batched-decode] planted BF16-tie + suppressed-top (suppressed={d} -> picked={d}): PASS\n", .{ unmasked_top, solo_masked });
     }
 }
+
+test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent greedy, sampling, and cancel parity vs solo N=1 (#415 PR 2)" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0xB47C_E2E4);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const entry = qwen4.engine_entry;
+    const vt = qwen4.vtable;
+    const Span = vt.Span(u32);
+
+    const Collector = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: entry.Reason = .failed,
+        toks: [64]u32 = @splat(0),
+        len: usize = 0,
+        cancel_after: ?usize = null,
+
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ev_io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(ev_io);
+            defer self.mu.unlock(ev_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |tk| {
+                        if (self.len < self.toks.len) self.toks[self.len] = tk;
+                        self.len += 1;
+                    }
+                    if (self.cancel_after) |ca| {
+                        if (self.len >= ca) return .stop;
+                    }
+                },
+                .finished => {
+                    self.done = true;
+                    self.reason = ev.reason;
+                    self.cond.broadcast(ev_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+
+        fn waitDone(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            defer self.mu.unlock(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+        }
+    };
+
+    var host_ctx: u8 = 0;
+    const HostFn = struct {
+        fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const host: vt.Host = .{ .ctx = @ptrCast(&host_ctx), .log = HostFn.log, .wake = HostFn.wake };
+
+    const eng = entry.loadEngineV2();
+    var info: entry.Info = .{};
+    var open_v: entry.Verdict = .{};
+    const eh = eng.open.?(&.{
+        .model_dir = vt.Str.of(model_dir),
+        .model_type = vt.Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 512,
+        .max_concurrent = 16,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":64}"),
+        .host = &host,
+    }, &info, &open_v) orelse {
+        std.debug.print("[batched-e2e] open refused: {s}\n", .{open_v.whySlice()});
+        return error.TestUnexpectedResult;
+    };
+    defer eng.close.?(eh);
+    try std.testing.expectEqual(@as(u32, 16), info.max_concurrent);
+
+    var p0: [12]u32 = undefined;
+    var p1: [20]u32 = undefined;
+    var p2: [28]u32 = undefined;
+    var p3: [36]u32 = undefined;
+    for (&p0, 0..) |*t, i| t.* = @intCast((i * 31 + 11) % VOCAB);
+    for (&p1, 0..) |*t, i| t.* = @intCast((i * 37 + 23) % VOCAB);
+    for (&p2, 0..) |*t, i| t.* = @intCast((i * 43 + 41) % VOCAB);
+    for (&p3, 0..) |*t, i| t.* = @intCast((i * 53 + 59) % VOCAB);
+    const prompts = [_][]const u32{ &p0, &p1, &p2, &p3 };
+    const GEN: u32 = 16;
+
+    // 1. Solo `N = 1` greedy reference for each prompt.
+    var solo: [4]Collector = .{ .{}, .{}, .{}, .{} };
+    for (prompts, 0..) |pr, idx| {
+        const sv = eng.submit.?(eh, @intCast(1 + idx), &.{
+            .prompt = Span.of(pr),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+        }, .{ .ctx = @ptrCast(&solo[idx]), .event = Collector.onEvent });
+        try std.testing.expect(sv.isOk());
+        solo[idx].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, solo[idx].reason);
+        try std.testing.expectEqual(@as(usize, GEN), solo[idx].len);
+    }
+
+    // 2. Concurrent `N = 4` greedy requests submitted together: every stream must match solo bit-for-bit!
+    var conc: [4]Collector = .{ .{}, .{}, .{}, .{} };
+    for (prompts, 0..) |pr, idx| {
+        const sv = eng.submit.?(eh, @intCast(10 + idx), &.{
+            .prompt = Span.of(pr),
+            .max_tokens = GEN,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+        }, .{ .ctx = @ptrCast(&conc[idx]), .event = Collector.onEvent });
+        try std.testing.expect(sv.isOk());
+    }
+    for (0..4) |idx| {
+        conc[idx].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, conc[idx].reason);
+        try std.testing.expectEqual(@as(usize, GEN), conc[idx].len);
+        try std.testing.expectEqualSlices(u32, solo[idx].toks[0..GEN], conc[idx].toks[0..GEN]);
+    }
+
+    // 3. Concurrent `N = 2` stochastic sampling requests (`decodeBatchSlice` path) complete cleanly.
+    var samp: [2]Collector = .{ .{}, .{} };
+    for (0..2) |idx| {
+        const sv = eng.submit.?(eh, @intCast(20 + idx), &.{
+            .prompt = Span.of(prompts[idx]),
+            .max_tokens = 8,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 20, .seed = 42 + idx, .seeded = true },
+        }, .{ .ctx = @ptrCast(&samp[idx]), .event = Collector.onEvent });
+        try std.testing.expect(sv.isOk());
+    }
+    for (0..2) |idx| {
+        samp[idx].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, samp[idx].reason);
+        try std.testing.expectEqual(@as(usize, 8), samp[idx].len);
+    }
+
+    // 4. Mid-stream cancel of 1 of 2 concurrent requests leaves the survivor bit-identical to solo.
+    var c_keep: Collector = .{};
+    var c_drop: Collector = .{ .cancel_after = 4 };
+    try std.testing.expect(eng.submit.?(eh, 30, &.{
+        .prompt = Span.of(&p0),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_keep), .event = Collector.onEvent }).isOk());
+    try std.testing.expect(eng.submit.?(eh, 31, &.{
+        .prompt = Span.of(&p1),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .keep = false, .cold = true },
+        .sampling = .{ .temperature = 0.0, .seed = 1234, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_drop), .event = Collector.onEvent }).isOk());
+    c_drop.waitDone(io);
+    c_keep.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.cancelled, c_drop.reason);
+    try std.testing.expectEqual(entry.Reason.length, c_keep.reason);
+    try std.testing.expectEqualSlices(u32, solo[0].toks[0..GEN], c_keep.toks[0..GEN]);
+    std.debug.print("[batched-e2e] engine_entry quickbatch max_concurrent=16 (N=4 greedy bit-exact, N=2 sampling, mid-stream cancel): PASS\n", .{});
+}
