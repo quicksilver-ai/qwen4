@@ -6065,16 +6065,20 @@ test "planOpen: a pack with an MTP head that cannot check drafts opens without d
         // Without drafts, there is no memory for them.
         if (bf16) try testing.expectEqual(off.memory.loadBytes(), default.memory.loadBytes());
 
-        _ = c_env.setenv(DEPTH, "2", 1);
-        if (plan(dir, cfg, &r)) |opened| {
-            var asked = opened;
-            defer asked.deinit();
-            try testing.expect(!bf16);
-            try testing.expectEqual(@as(u32, 2), asked.mtp_depth);
-        } else |err| {
-            try testing.expect(bf16);
-            try testing.expectEqual(error.VerifyUnsupported, err);
-            try testing.expect(std.mem.startsWith(u8, r.slice(), DEPTH ++ "=2 asks for drafts, but this model cannot check them ("));
+        // The refusal gives the value that the user set, not the limit of 7.
+        inline for (.{ .{ "2", 2 }, .{ "9", 7 } }) |c| {
+            const value, const depth = c;
+            _ = c_env.setenv(DEPTH, value, 1);
+            if (plan(dir, cfg, &r)) |opened| {
+                var asked = opened;
+                defer asked.deinit();
+                try testing.expect(!bf16);
+                try testing.expectEqual(@as(u32, depth), asked.mtp_depth);
+            } else |err| {
+                try testing.expect(bf16);
+                try testing.expectEqual(error.VerifyUnsupported, err);
+                try testing.expect(std.mem.startsWith(u8, r.slice(), DEPTH ++ "=" ++ value ++ " asks for drafts, but this model cannot check them ("));
+            }
         }
     }
 }

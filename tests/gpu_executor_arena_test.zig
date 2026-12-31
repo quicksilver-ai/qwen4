@@ -447,6 +447,7 @@ test "vtable: a BF16 pack with an MTP head opens with the default settings, and 
     errdefer std.debug.print("startup: {s}\n", .{info.startupSlice()});
     try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none (mtp: ") != null);
     try testing.expect(abi.activeDrafterKind(model) == null);
+    try testing.expectEqual(@as(u32, 0), abi.internalMaxDraftTokens(model));
 }
 
 test "metal_executor: the host memory that stays after open is in the memory plan (#176)" {

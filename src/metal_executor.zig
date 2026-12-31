@@ -2199,6 +2199,8 @@ pub const MetalExecutor = struct {
     dflash2_missing_path: ?[]u8 = null,
     dflash2_unsupported_reason: ?[]u8 = null,
     mtp_unsupported_reason: ?[]u8 = null,
+    /// The most tokens that the MTP head drafts in one round, from the open plan.
+    mtp_depth: u32 = 0,
     dflash2_slots: []drafter_dflash2.DFlash2SlotState = &.{},
     /// Slot that currently owns the shared 1x drafter (`dflash2_slots[0]`, `verify_capture`, `mtp`).
     /// `null` defaults to slot 0 when `dflash2_slots.len == 1`.
@@ -2861,8 +2863,8 @@ pub const MetalExecutor = struct {
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
         const mtp_q4_enabled = model_weights.mtpQ4Enabled();
-        var mtp_depth = configuredMtpDepthForRoute(active_route);
-        const mtp_requested = requestedMtpDepth() != null;
+        const mtp_requested = requestedMtpDepth();
+        var mtp_depth = mtpDepth(active_route, mtp_requested);
         const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
         const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
         const df2_q4 = drafter_dflash2.configuredQ4();
@@ -3121,8 +3123,8 @@ pub const MetalExecutor = struct {
         if (weights.mtp != null and mtp_depth > 0 and !is_verify_ready) {
             var rbuf: [256]u8 = undefined;
             const reason = vr.unsupported.formatMessage(&rbuf);
-            if (mtp_requested) {
-                model_weights.Refusal.setOpt(refusal_out, "MLX_SERVE_QWEN4_MTP_DEPTH={d} asks for drafts, but this model cannot check them ({s}); unset it or set it to 0", .{ mtp_depth, reason });
+            if (mtp_requested) |requested| {
+                model_weights.Refusal.setOpt(refusal_out, "MLX_SERVE_QWEN4_MTP_DEPTH={d} asks for drafts, but this model cannot check them ({s}); unset it or set it to 0", .{ requested, reason });
                 return error.VerifyUnsupported;
             }
             mtp_unsupported_reason_owned = try allocator.dupe(u8, reason);
@@ -3807,6 +3809,7 @@ pub const MetalExecutor = struct {
             .dflash2_missing_path = dflash2_missing_owned,
             .dflash2_unsupported_reason = dflash2_unsupported_owned,
             .mtp_unsupported_reason = mtp_unsupported_owned,
+            .mtp_depth = open_plan.mtp_depth,
             .dflash2_slots = dflash2_slots,
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
@@ -5766,21 +5769,21 @@ pub const MetalExecutor = struct {
     /// When unset, defaults to `OQ4E_MAX_DRAFTS` on `routes/oq4e` (dynamically chosen by
     /// `quickdraft.RoundSession` on measured round times) and `0` on `routes/hint8`.
     pub fn configuredMtpDepth() u32 {
-        return configuredMtpDepthForRoute(.hint8);
+        return mtpDepth(.hint8, requestedMtpDepth());
     }
 
     pub const OQ4E_MAX_DRAFTS: u32 = 4;
 
-    pub fn configuredMtpDepthForRoute(active_route: route.ActiveRoute) u32 {
-        return requestedMtpDepth() orelse if (active_route == .oq4e) OQ4E_MAX_DRAFTS else 0;
+    fn mtpDepth(active_route: route.ActiveRoute, requested: ?u32) u32 {
+        const depth = requested orelse return if (active_route == .oq4e) OQ4E_MAX_DRAFTS else 0;
+        return @min(depth, spec_decode.MAX_DRAFT_TOKENS);
     }
 
-    /// The depth that the user set. Null: the user did not set one, or not a number.
+    /// The depth as the user set it, before the limit. Null: the user did not set one, or not a number.
     fn requestedMtpDepth() ?u32 {
         const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH") orelse return null;
         const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-        const d = std.fmt.parseInt(u32, s, 10) catch return null;
-        return @min(d, spec_decode.MAX_DRAFT_TOKENS);
+        return std.fmt.parseInt(u32, s, 10) catch null;
     }
 
     /// Configured speculative draft depth (`0` = OFF by default on non-oQ4e routes; opt-in via
@@ -5794,7 +5797,7 @@ pub const MetalExecutor = struct {
         if (!self.verify_ready) return 0;
         if (self.dflash2) |dw| return self.dflash2_max_draft orelse drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
         if (self.weights.mtp == null) return 0;
-        return configuredMtpDepthForRoute(self.active_route);
+        return self.mtp_depth;
     }
 
     /// Maximum copied drafts supported by verify for `.copy` prompt-lookup rounds
