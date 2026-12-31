@@ -919,8 +919,12 @@ pub const PoolAllocWorker = struct {
     in_flight: bool = false,
     req_extra_idx: ?u32 = null,
     req_places: u32 = 0,
+    /// Runs once on the worker's thread, before the next block. What it makes is there when the block is.
+    before_block: ?BeforeBlock = null,
     completed: ?CompletedBlock = null,
     thread: ?std.Thread = null,
+
+    pub const BeforeBlock = struct { ctx: *anyopaque, run: *const fn (*anyopaque) void };
 
     pub fn start(
         allocator: Allocator,
@@ -973,10 +977,11 @@ pub const PoolAllocWorker = struct {
 
     /// Requests off-step creation of extra block `extra_idx`. Returns `true` if queued,
     /// `false` if a build is already in flight or awaiting publish.
-    pub fn requestBlock(self: *PoolAllocWorker, extra_idx: u32, places: u32) bool {
+    pub fn requestBlock(self: *PoolAllocWorker, extra_idx: u32, places: u32, before_block: ?BeforeBlock) bool {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         if (self.stop or self.in_flight or self.req_extra_idx != null or self.completed != null) return false;
+        self.before_block = before_block;
         self.req_extra_idx = extra_idx;
         self.req_places = places;
         self.in_flight = true;
@@ -1029,6 +1034,7 @@ pub const PoolAllocWorker = struct {
         while (true) {
             var extra_idx: u32 = 0;
             var places: u32 = 0;
+            var before_block: ?BeforeBlock = null;
             {
                 self.mu.lockUncancelable(io);
                 while (!self.stop and self.req_extra_idx == null) {
@@ -1040,9 +1046,12 @@ pub const PoolAllocWorker = struct {
                 }
                 extra_idx = self.req_extra_idx.?;
                 places = self.req_places;
+                before_block = self.before_block;
                 self.req_extra_idx = null;
+                self.before_block = null;
                 self.mu.unlock(io);
             }
+            if (before_block) |b| b.run(b.ctx);
 
             var refusal: model_weights.Refusal = .{};
             const built = PoolBlock.createAndPrefault(

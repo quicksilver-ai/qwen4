@@ -1428,11 +1428,29 @@ pub fn drafterOwner(model: *anyopaque) ?u32 {
     return if (h.gpu) |*g| g.df2_owner_slot else null;
 }
 
+/// How many requests may draft while they decode together. 0: none.
+pub fn groupDraftRequests(model: *anyopaque) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupDraftRequests() else 0;
+}
+
+/// Whether the memory for the drafts of several requests is there (`MetalExecutor.groupDraftsReady`).
+pub fn groupDraftsReady(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupDraftsReady() else false;
+}
+
+/// Whether the request in `slot` can draft in a group now (`MetalExecutor.mayDraft`).
+pub fn mayDraft(model: *anyopaque, slot: u32) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.mayDraft(slot) else false;
+}
+
 /// Transfers ownership of the single shared drafter (`dflash2` / `mtp`) to `new_owner` (or `null` when
 /// switching to `N >= 2` batched decode).
-pub fn setDrafterOwner(model: *anyopaque, new_owner: ?u32) void {
+pub fn setDrafterOwner(model: *anyopaque, new_owner: ?u32) metal_exec.MetalExecutor.DrafterOwnerError!void {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (h.gpu) |*g| g.setDrafterOwner(new_owner);
+    if (h.gpu) |*g| try g.setDrafterOwner(new_owner);
 }
 
 /// Drains and discards any pending lazy MTP pre-drafts across all slots.
@@ -1586,6 +1604,8 @@ fn cRewindSlot(model: *anyopaque, seq_u64: u64, new_len: u32) callconv(.c) Verdi
     const cur_len = h.engine.ledger.seqLen(seq) catch |err| return verdictFromLedgerError(err);
 
     if (new_len == 0) {
+        // The step still counts on the tokens of the sequence.
+        if (h.gpu) |*g| if (g.inGroupStep(slot)) return Verdict.named(.failed, "GroupStepRunning");
         if (h.rdna_gpu) |*r| {
             r.resetSlot(slot) catch |err| {
                 return Verdict.named(.failed, @errorName(err));
@@ -2004,8 +2024,33 @@ pub fn submitBatchDecodeGreedy(
     tokens: []const u32,
     out_lease: *BatchDecodeLease,
 ) Verdict {
+    if (slots.len > metal_exec.MAX_BATCH_SLOTS or tokens.len != slots.len) {
+        return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
+    }
+    const one_each: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(1);
+    return submitGroupGreedy(model, slots, tokens, one_each[0..slots.len], out_lease);
+}
+
+/// One greedy step for several requests, `rows[i]` rows for `slots[i]`: its next token, then its drafts in a line.
+/// A request with one row is a token further after `finishBatchDecodeGreedy`. One with drafts is not: it moves with its
+/// own commit (`commitSpeculative`, `commitAndDraftNextTree`), or it ends. The next group step waits for that.
+pub fn submitGroupGreedy(
+    model: *anyopaque,
+    slots: []const u32,
+    tokens: []const u32,
+    rows: []const u32,
+    out_lease: *BatchDecodeLease,
+) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len < 2 or slots.len > metal_exec.MAX_BATCH_SLOTS or tokens.len != slots.len) {
+    if (slots.len < 2 or slots.len > metal_exec.MAX_BATCH_SLOTS or rows.len != slots.len) {
+        return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
+    }
+    var total: usize = 0;
+    for (rows) |n| {
+        if (n == 0) return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
+        total += n;
+    }
+    if (total != tokens.len or total > metal_exec.MAX_BATCH_SLOTS) {
         return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
@@ -2013,8 +2058,12 @@ pub fn submitBatchDecodeGreedy(
     var tok_i32_arr: [metal_exec.MAX_BATCH_SLOTS]i32 = undefined;
     var items: [metal_exec.MAX_BATCH_SLOTS]quickcache.BindItem = undefined;
     var slots_copy: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(0);
-    for (slots, tokens, 0..) |sl, tok, i| {
-        const chk = h.checkSlotStep(sl, null, 1);
+    for (tokens) |tok| {
+        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch_greedy token out of range");
+    }
+    var first: usize = 0;
+    for (slots, rows, 0..) |sl, n, i| {
+        const chk = h.checkSlotStep(sl, null, n);
         if (!chk.isOk()) return chk;
         for (slots[0..i]) |prev_sl| {
             if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
@@ -2024,18 +2073,41 @@ pub fn submitBatchDecodeGreedy(
                 return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
             }
         }
-        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch_greedy token out of range");
-        tok_i32_arr[i] = @intCast(tok);
         slots_copy[i] = sl;
         const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
-        items[i] = .{ .seq = seq, .append = 1, .tokens = tok_i32_arr[i .. i + 1] };
+        // Drafts are not part of the sequence before they are accepted.
+        if (n > 1) {
+            items[i] = .{ .seq = seq, .append = 0 };
+        } else {
+            tok_i32_arr[i] = @intCast(tokens[first]);
+            items[i] = .{ .seq = seq, .append = 1, .tokens = tok_i32_arr[i .. i + 1] };
+        }
+        first += n;
     }
 
-    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
+    // If the step is refused, only the loans made here end. A request can hold one from a step that it has not committed.
+    var lent: [metal_exec.MAX_BATCH_SLOTS]u32 = undefined;
+    var n_lent: usize = 0;
+    for (slots, rows) |sl, n| {
+        if (n == 1) continue;
+        const had = if (gpu.slotStateConstPtr(sl)) |st| st.verify_capture != null else false;
+        gpu.lendVerifyCapture(sl) catch |err| {
+            for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
+            return verdictFromPreGpuError(err);
+        };
+        if (had) continue;
+        lent[n_lent] = sl;
+        n_lent += 1;
+    }
+    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| {
+        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
+        return verdictFromLedgerError(err);
+    };
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
-    gpu.submitBatchedDecodeGreedy(slots, tokens, ple_nh, &h.engine.telemetry) catch |err| {
+    gpu.submitGroupGreedy(slots, tokens, rows, ple_nh, &h.engine.telemetry) catch |err| {
+        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
         h.engine.ledger.complete(lease, .failed) catch {};
-        std.log.err("qwen4 metal submitBatchedDecodeGreedy failed: {s}", .{@errorName(err)});
+        std.log.err("qwen4 metal submitGroupGreedy failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
@@ -2066,7 +2138,7 @@ pub fn finishBatchDecodeGreedy(
     };
     // Per-row NaN isolation: poison & force-reset ONLY non-finite rows; healthy rows stay live.
     for (0..out_outcome.count) |bi| {
-        if (!out_outcome.row_finite[bi]) {
+        if (!out_outcome.row_finite[bi] and !out_outcome.gone[bi]) {
             const bad_sl = batch.slots[bi];
             h.poisonSlot(bad_sl);
             gpu.resetSlotStateForce(bad_sl);
@@ -2147,7 +2219,7 @@ pub fn finishBatchDecode(
         return verdictFromLedgerError(err);
     };
     for (0..out_outcome.count) |bi| {
-        if (!out_outcome.row_finite[bi]) {
+        if (!out_outcome.row_finite[bi] and !out_outcome.gone[bi]) {
             const bad_sl = batch.slots[bi];
             h.poisonSlot(bad_sl);
             gpu.resetSlotStateForce(bad_sl);
