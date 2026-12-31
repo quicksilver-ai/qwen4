@@ -1550,6 +1550,7 @@ pub fn computeLoadSizingForArch(
         try memory.add(.drafter, rdna_dflash2.computeWeightLayout().total_bytes);
         try memory.add(.drafter, rdna_dflash2.computeScratchPlan().total_bytes);
         try memory.add(.staging, rdna_dflash2.codebookValues(cfg.vocab_size) * @sizeOf(u16));
+        try memory.add(.staging, rdna_dflash2.HOST_BYTES);
     }
     try memory.add(.staging, plan.logits_host_bytes);
     try memory.add(.staging, embStageBufElems(resolved_chunk, cfg.hidden_size) * @sizeOf(f32));
@@ -2030,6 +2031,8 @@ pub const RdnaExecutor = struct {
             .df_weights_cap = if (self.dflash2) |df| df.weights_arena.capacity() else 0,
             .df_scratch_id = if (self.dflash2) |df| @intFromPtr(df.scratch_arena.buf.raw) else 0,
             .df_scratch_cap = if (self.dflash2) |df| df.scratch_arena.capacity() else 0,
+            .df_host_id = if (self.dflash2) |df| @intFromPtr(df.host_out.raw) else 0,
+            .df_host_cap = if (self.dflash2) |df| df.host_out.len else 0,
         };
     }
 
@@ -2149,14 +2152,19 @@ pub const RdnaExecutor = struct {
             /// so no dispatch path can ever bypass `rdna_contracts.validateDispatch` (#199).
             fn bindBuffer(self: *Enc, kind: BufKind, off: usize, region_len: u64, slot: u32) RdnaExecutorError!void {
                 if (slot >= rdna_contracts.MAX_SLOTS) return error.InvalidShape;
+                self.slots[slot] = rdna_contracts.BoundSlot.buffer(kind, @intCast(off), region_len);
                 const arena_ptr = switch (kind) {
                     .weights => &self.sink.exec.weights_arena,
                     .state => &self.sink.exec.state_arena,
                     .scratch => &self.sink.exec.scratch_arena,
                     .df_weights => &(self.sink.exec.dflash2 orelse return error.RdnaHsaUnavailable).weights_arena,
                     .df_scratch => &(self.sink.exec.dflash2 orelse return error.RdnaHsaUnavailable).scratch_arena,
+                    .df_host => {
+                        const buf = (self.sink.exec.dflash2 orelse return error.RdnaHsaUnavailable).host_out;
+                        if (buf.ownerHold()) |hold| return self.sink.active_enc.?.setBufferHeld(buf.raw, hold, off, slot);
+                        return self.sink.active_enc.?.setBuffer(buf.raw, off, slot);
+                    },
                 };
-                self.slots[slot] = rdna_contracts.BoundSlot.buffer(kind, @intCast(off), region_len);
                 if (arena_ptr.ownerHold()) |hold| {
                     try self.sink.active_enc.?.setBufferHeld(arena_ptr.buf.raw, hold, off, slot);
                 } else {
@@ -2168,7 +2176,7 @@ pub const RdnaExecutor = struct {
                 const region_len: u64 = switch (kind) {
                     .state => self.sink.dctx.stateRegionRemaining(@intCast(off)),
                     .scratch => self.sink.dctx.mem_plan.scratchRegionRemaining(@intCast(off)),
-                    .weights, .df_weights, .df_scratch => return error.InvalidShape,
+                    .weights, .df_weights, .df_scratch, .df_host => return error.InvalidShape,
                 };
                 try self.bindBuffer(kind, off, region_len, slot);
             }
@@ -2181,12 +2189,14 @@ pub const RdnaExecutor = struct {
                 const mapped: BufKind = switch (kind) {
                     .df_weights => .df_weights,
                     .df_scratch => .df_scratch,
+                    .df_host => .df_host,
                     .target_state => .state,
                     .target_scratch => .scratch,
                 };
                 const region_len: u64 = switch (kind) {
                     .df_weights => (self.sink.dctx.df_info orelse return error.RdnaHsaUnavailable).wl.weightRegionRemaining(@intCast(off)),
                     .df_scratch => (self.sink.dctx.df_info orelse return error.RdnaHsaUnavailable).sp.scratchRegionRemaining(@intCast(off)),
+                    .df_host => rdna_dflash2.hostRegionRemaining(@intCast(off)),
                     .target_state => self.sink.dctx.stateRegionRemaining(@intCast(off)),
                     .target_scratch => self.sink.dctx.mem_plan.scratchRegionRemaining(@intCast(off)),
                 };
@@ -2637,7 +2647,6 @@ pub const RdnaExecutor = struct {
             sl.dflash2_ring_offset,
             lmhead_w,
             self.mem_plan.scratch_lmhead_off,
-            self.mem_plan.scratch_samp_topk_off,
             self.final_binding.dec_lm_head,
             self.cfg.vocab_size,
             sl.df_ring_begin,
@@ -2668,9 +2677,9 @@ pub const RdnaExecutor = struct {
         const top_k: usize = @min(df.config.selector_top_k, vocab);
 
         var best: [rows][2 * SAMP_TOPK]u32 = undefined;
-        try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(best[0..out.len]), @intCast(self.mem_plan.scratch_samp_topk_off));
+        try df.host_out.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(best[0..out.len]), rdna_dflash2.HOST_TOPK_OFF);
         var hidden: [rows * rdna_dflash2.DF_SELECTOR_RANK]f32 = undefined;
-        try df.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(hidden[0 .. out.len * rdna_dflash2.DF_SELECTOR_RANK]), @intCast(df.scratch_plan.selector_hidden_off));
+        try df.host_out.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(hidden[0 .. out.len * rdna_dflash2.DF_SELECTOR_RANK]), rdna_dflash2.HOST_HIDDEN_OFF);
         const copied = nowNs();
 
         var ids: [rows * max_top_k]i32 = undefined;
@@ -5767,7 +5776,7 @@ const RecordingSink = struct {
             const region_len: u64 = switch (kind) {
                 .state => self.sink.dctx.stateRegionRemaining(@intCast(off)),
                 .scratch => self.sink.dctx.mem_plan.scratchRegionRemaining(@intCast(off)),
-                .weights, .df_weights, .df_scratch => return error.InvalidShape,
+                .weights, .df_weights, .df_scratch, .df_host => return error.InvalidShape,
             };
             try self.bindBuffer(kind, off, region_len, slot);
         }
@@ -5780,12 +5789,14 @@ const RecordingSink = struct {
             const mapped: BufKind = switch (kind) {
                 .df_weights => .df_weights,
                 .df_scratch => .df_scratch,
+                .df_host => .df_host,
                 .target_state => .state,
                 .target_scratch => .scratch,
             };
             const region_len: u64 = switch (kind) {
                 .df_weights => (self.sink.dctx.df_info orelse return error.RdnaHsaUnavailable).wl.weightRegionRemaining(@intCast(off)),
                 .df_scratch => (self.sink.dctx.df_info orelse return error.RdnaHsaUnavailable).sp.scratchRegionRemaining(@intCast(off)),
+                .df_host => rdna_dflash2.hostRegionRemaining(@intCast(off)),
                 .target_state => self.sink.dctx.stateRegionRemaining(@intCast(off)),
                 .target_scratch => self.sink.dctx.mem_plan.scratchRegionRemaining(@intCast(off)),
             };
@@ -6721,6 +6732,8 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
     df_arenas.df_weights_cap = wl.total_bytes;
     df_arenas.df_scratch_id = 0x5000;
     df_arenas.df_scratch_cap = sp.total_bytes;
+    df_arenas.df_host_id = 0x6000;
+    df_arenas.df_host_cap = rdna_dflash2.HOST_BYTES;
 
     // 1. State sub-region isolation for DFlash-2 K ring, V ring, and verify taps.
     const df_base = fx.slots[0].dflash2_ring_offset;
@@ -6778,7 +6791,6 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
             df_base,
             lmhead_w,
             fx.mp.scratch_lmhead_off,
-            fx.mp.scratch_samp_topk_off,
             fx.final_binding.dec_lm_head,
             fx.cfg.vocab_size,
             0,
@@ -6789,6 +6801,9 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
         try std.testing.expectEqual(@as(usize, 99), sink.records.items.len);
         try std.testing.expectEqualStrings("qs_fusion_gemv_bf16_f32", sink.records.items[97].kernel);
         try std.testing.expectEqualStrings("k_qsa_samp_topk", sink.records.items[98].kernel);
+        // The CPU reads both outputs, so they are in host memory.
+        try std.testing.expectEqual(BufKind.df_host, sink.records.items[97].buf_slots[0].?.kind);
+        try std.testing.expectEqual(BufKind.df_host, sink.records.items[98].buf_slots[1].?.kind);
     }
 
     // 4. Verify chain (b=8) with tap capture into target_state + greedy argmax into df_scratch.
@@ -6835,13 +6850,32 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
     }
     {
         var bad_sc = df_arenas;
-        bad_sc.df_scratch_cap = sp.argmax_val_off + 31; // 1 byte short of argmax_val region
+        bad_sc.df_scratch_cap = sp.argmax_val_off + 31; // 1 byte short of argmax_val region, which only verify writes
+        var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = bad_sc };
+        defer sink.deinit();
+        try std.testing.expectError(error.InvalidShape, encodeVerifyChainWith(&dctx, &sink, 0, 8, true));
+    }
+    {
+        var bad_sc = df_arenas;
+        bad_sc.df_scratch_cap = sp.down_off + @as(u64, rdna_dflash2.DF_BLOCK_SIZE) * rdna_dflash2.DF_HIDDEN * @sizeOf(f32) - 1; // 1 byte short of down region
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = bad_sc };
         defer sink.deinit();
         const lmhead_w = try dctx.tensorRegion("output.weight", .{});
         try std.testing.expectError(
             error.InvalidShape,
-            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.mp.scratch_samp_topk_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
+            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
+        );
+    }
+    {
+        // The host buffer has room for only 6 of the 7 rows of the projection.
+        var bad_host = df_arenas;
+        bad_host.df_host_cap = rdna_dflash2.HOST_HIDDEN_OFF + 6 * 1024;
+        var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = bad_host };
+        defer sink.deinit();
+        const lmhead_w = try dctx.tensorRegion("output.weight", .{});
+        try std.testing.expectError(
+            error.InvalidShape,
+            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
         );
     }
     {
@@ -6852,7 +6886,7 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
         const lmhead_w = try dctx.tensorRegion("output.weight", .{});
         try std.testing.expectError(
             error.InvalidShape,
-            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.mp.scratch_samp_topk_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
+            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
         );
     }
 }

@@ -351,7 +351,7 @@ const SelectorTensors = struct {
         defer alloc.free(x);
         try df.scratch_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(x), @intCast(df.scratch_plan.x_f32_off));
         var hidden: [ROWS * RANK]f32 = undefined;
-        try df.scratch_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(&hidden), @intCast(df.scratch_plan.selector_hidden_off));
+        try df.host_out.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(&hidden), qwen4.rdna_dflash2.HOST_HIDDEN_OFF);
 
         const TOLERANCE = 1e-5;
         const err = try self.projectionError(x, &hidden, ROWS);
@@ -361,7 +361,8 @@ const SelectorTensors = struct {
         try std.testing.expect(err <= TOLERANCE);
         try std.testing.expect(planted > 10 * TOLERANCE);
 
-        try self.expectChoice(alloc, exec, anchor, x, drafts);
+        // With the projection of the GPU, which is checked now. The last bits of the one from the CPU can round to another BF16 value.
+        try self.expectChoice(alloc, exec, anchor, &hidden, drafts);
         const row = try alloc.alloc(f32, vocab);
         defer alloc.free(row);
         var changed: u32 = 0;
@@ -372,9 +373,7 @@ const SelectorTensors = struct {
         return changed;
     }
 
-    fn expectChoice(self: *const SelectorTensors, alloc: std.mem.Allocator, exec: *rdna_exec.RdnaExecutor, anchor: u32, x: []const f32, drafts: []const u32) !void {
-        var hidden: [ROWS * RANK]f32 = undefined;
-        try aux.gemvBf16Ref(&hidden, self.projection, x, .{ .B = ROWS, .M = RANK, .K = HIDDEN, .y_stride_elems = RANK, .x_stride_elems = HIDDEN });
+    fn expectChoice(self: *const SelectorTensors, alloc: std.mem.Allocator, exec: *rdna_exec.RdnaExecutor, anchor: u32, hidden: []const f32, drafts: []const u32) !void {
         const top_k: usize = exec.dflash2.?.config.selector_top_k;
         const ids = try alloc.alloc(i32, drafts.len * top_k);
         defer alloc.free(ids);
@@ -387,7 +386,7 @@ const SelectorTensors = struct {
             _ = try rdna_exec.selectTopKFromFullLogits(row, top_k, exec.suppress_mask, logits[r * top_k ..][0..top_k], ids[r * top_k ..][0..top_k]);
         }
         var want: [ROWS]u32 = undefined;
-        try qwen4.selector_chain.pick(.{ .predecessor = self.predecessor, .successor = self.successor }, anchor, ids, logits, &hidden, top_k, want[0..drafts.len]);
+        try qwen4.selector_chain.pick(.{ .predecessor = self.predecessor, .successor = self.successor }, anchor, ids, logits, hidden, top_k, want[0..drafts.len]);
         try std.testing.expectEqualSlices(u32, want[0..drafts.len], drafts);
     }
 

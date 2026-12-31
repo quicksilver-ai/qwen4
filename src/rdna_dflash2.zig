@@ -58,6 +58,17 @@ pub const DF_MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
 pub const DF_SELECTOR_RANK: u32 = selector_chain.RANK;
 const SELECTOR_PROJ_BYTES: u64 = @as(u64, DF_SELECTOR_RANK) * DF_HIDDEN * @sizeOf(u16);
 
+/// What the CPU reads after each draft: the best tokens of each row, then the selector's projection of each row. The GPU writes it to
+/// host memory, because the CPU reads the memory of a separate card at only a few MB/s.
+pub const HOST_TOPK_OFF: u64 = 0;
+pub const HOST_HIDDEN_OFF: u64 = @as(u64, DF_BLOCK_SIZE) * rdna_contracts.SAMP_TOPK_ROW_BYTES;
+pub const HOST_BYTES: u64 = HOST_HIDDEN_OFF + @as(u64, DF_BLOCK_SIZE) * DF_SELECTOR_RANK * @sizeOf(f32);
+
+/// The bytes from `off` to the end of its part of the host buffer.
+pub fn hostRegionRemaining(off: u64) u64 {
+    return if (off < HOST_HIDDEN_OFF) HOST_HIDDEN_OFF - off else HOST_BYTES -| off;
+}
+
 /// Per-slot DFlash-2 offsets inside `state_arena` starting at `sl.dflash2_base_offset`:
 ///   - `k_ring`: `[5, 2048, 2, 128]` F32 = 10 MiB (2 MiB / layer)
 ///   - `v_ring`: `[5, 2048, 2, 128]` F32 = 10 MiB (2 MiB / layer)
@@ -226,7 +237,6 @@ pub const ScratchPlan = struct {
     down_off: u64, // [8, 2048] f32
     argmax_idx_off: u64, // [8] u32
     argmax_val_off: u64, // [8] f32
-    selector_hidden_off: u64, // [8, 256] f32
     total_bytes: u64,
 
     /// Exact remaining byte length inside the single drafter scratch sub-region containing `off`,
@@ -272,7 +282,6 @@ pub const ScratchPlan = struct {
             .{ self.down_off, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32) },
             .{ self.argmax_idx_off, @as(u64, DF_BLOCK_SIZE) * @sizeOf(u32) },
             .{ self.argmax_val_off, @as(u64, DF_BLOCK_SIZE) * @sizeOf(f32) },
-            .{ self.selector_hidden_off, @as(u64, DF_BLOCK_SIZE) * DF_SELECTOR_RANK * @sizeOf(f32) },
         };
         for (regions) |reg| {
             if (check(off, reg[0], reg[1])) |r| return r;
@@ -317,7 +326,6 @@ pub fn computeScratchPlan() ScratchPlan {
     const down = alloc(&cur, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32));
     const argmax_idx = alloc(&cur, @as(u64, DF_BLOCK_SIZE) * @sizeOf(u32));
     const argmax_val = alloc(&cur, @as(u64, DF_BLOCK_SIZE) * @sizeOf(f32));
-    const selector_hidden = alloc(&cur, @as(u64, DF_BLOCK_SIZE) * DF_SELECTOR_RANK * @sizeOf(f32));
 
     return .{
         .taps_pf_off = taps_pf,
@@ -346,7 +354,6 @@ pub fn computeScratchPlan() ScratchPlan {
         .down_off = down,
         .argmax_idx_off = argmax_idx,
         .argmax_val_off = argmax_val,
-        .selector_hidden_off = selector_hidden,
         .total_bytes = alignUp(cur, 4096),
     };
 }
@@ -389,6 +396,8 @@ pub const RdnaDFlash2State = struct {
     scratch_plan: ScratchPlan,
     weights_arena: qs.Arena,
     scratch_arena: qs.Arena,
+    /// `HOST_BYTES` of host memory that the GPU writes.
+    host_out: qs.Buffer,
     mask_emb_f32: [DF_HIDDEN]f32,
     emb_block_stage: [DF_BLOCK_SIZE * DF_HIDDEN]f32,
     max_draft_tokens: u32,
@@ -409,6 +418,7 @@ pub const RdnaDFlash2State = struct {
 
     pub fn deinit(self: *RdnaDFlash2State) void {
         self.allocator.free(self.codebook_values);
+        self.host_out.deinit();
         self.scratch_arena.deinit();
         self.weights_arena.deinit();
     }
@@ -434,6 +444,8 @@ pub const RdnaDFlash2State = struct {
         errdefer weights_arena.deinit();
         var scratch_arena = try ctx.createArena(@intCast(s_plan.total_bytes));
         errdefer scratch_arena.deinit();
+        var host_out = try ctx.allocBufferDomain(HOST_BYTES, .host_pinned);
+        errdefer host_out.deinit();
 
         // Stream and upload every tensor (Q8_0 for 2D projections, F32 for 1D/conv weights).
         const max_bf16_chunk_rows: usize = 512;
@@ -476,6 +488,7 @@ pub const RdnaDFlash2State = struct {
             .scratch_plan = s_plan,
             .weights_arena = weights_arena,
             .scratch_arena = scratch_arena,
+            .host_out = host_out,
             .mask_emb_f32 = mask_emb,
             .emb_block_stage = emb_stage,
             .max_draft_tokens = max_draft,
@@ -760,6 +773,7 @@ const GemvBf16Params = fusion.rdna_qwen4_aux_ref.GemvBf16Params;
 pub const DfBufKind = enum {
     df_weights,
     df_scratch,
+    df_host,
     target_state,
     target_scratch,
 };
@@ -901,7 +915,6 @@ pub fn encodeDraftBlockWith(
     slot_df_base_off: u64,
     target_lmhead: rdna_contracts.TensorRegion,
     target_lmhead_scratch_off: u64,
-    target_topk_scratch_off: u64,
     lm_head_kernel: [:0]const u8,
     vocab_size: u32,
     ring_begin: u32,
@@ -1236,7 +1249,7 @@ pub fn encodeDraftBlockWith(
     {
         var enc = try sink.beginNoBarrier();
         const p_hp: GemvBf16Params = .{ .B = DF_DRAFT_TOKENS, .M = DF_SELECTOR_RANK, .K = DF_HIDDEN, .y_stride_elems = DF_SELECTOR_RANK, .x_stride_elems = DF_HIDDEN };
-        try enc.setDfBuf(.df_scratch, @intCast(sp.selector_hidden_off), 0);
+        try enc.setDfBuf(.df_host, HOST_HIDDEN_OFF, 0);
         try enc.setDfBuf(.df_weights, @intCast(wl.selector_proj), 1);
         try enc.setDfBuf(.df_scratch, @intCast(sp.x_f32_off), 2);
         try enc.setVal(GemvBf16Params, &p_hp, 3);
@@ -1248,7 +1261,7 @@ pub fn encodeDraftBlockWith(
         var enc = try sink.begin();
         const rows: u32 = DF_DRAFT_TOKENS;
         try enc.setDfBuf(.target_scratch, @intCast(target_lmhead_scratch_off), 0);
-        try enc.setDfBuf(.target_scratch, @intCast(target_topk_scratch_off), 1);
+        try enc.setDfBuf(.df_host, HOST_TOPK_OFF, 1);
         try enc.setVal(u32, &vocab_size, 2);
         try enc.setVal(u32, &rows, 3);
         try enc.setVal(u32, &zero_u32, 4);
@@ -1386,7 +1399,7 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
 
     var dr_sink: MockSink = .{};
     const fake_lmhead: rdna_contracts.TensorRegion = .{ .off = 0, .len = q8_0MatrixBytes(248320, DF_HIDDEN) };
-    try encodeDraftBlockWith(&dr_sink, wl, sp, 0, fake_lmhead, 0, 0, "k_gemv_q8_b8_exact", 248320, 0, 64, 10_000_000.0, 1e-6);
+    try encodeDraftBlockWith(&dr_sink, wl, sp, 0, fake_lmhead, 0, "k_gemv_q8_b8_exact", 248320, 0, 64, 10_000_000.0, 1e-6);
     // Per layer: 19 launches (3 concurrent QKV + 2 concurrent gate/up => 3 no-barrier/layer), 5 layers = 95.
     // Then final_norm + lmhead + hidden_projection (no barrier) + top-k = 99.
     try std.testing.expectEqual(@as(u32, 99), dr_sink.launches);
@@ -1396,6 +1409,6 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
     try std.testing.expectEqual(@as(u32, 1024), dr_sink.last_wg);
 
     var dr_sink_fast: MockSink = .{};
-    try encodeDraftBlockWith(&dr_sink_fast, wl, sp, 0, fake_lmhead, 0, 0, "k_gemv_q8_b8_fast", 248320, 0, 64, 10_000_000.0, 1e-6);
+    try encodeDraftBlockWith(&dr_sink_fast, wl, sp, 0, fake_lmhead, 0, "k_gemv_q8_b8_fast", 248320, 0, 64, 10_000_000.0, 1e-6);
     try std.testing.expectEqual(@as(u32, 99), dr_sink_fast.launches);
 }
