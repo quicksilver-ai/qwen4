@@ -538,7 +538,7 @@ test "packed HINTv2 248K lm_head decode_batch at 9..16 rows and M=64 matches M=1
         @memcpy(ref_bf16, logits_bf16.hostSlice(u16).?);
     }
 
-    // A batch of 9 to 16 rows runs one BF16 launch. 13 rows outside a batch and 64 rows run FP32 launches of up to 8.
+    // A batch of 9 to 16 rows runs one BF16 launch. Outside a batch, more than 8 rows run FP32 launches of up to 8.
     var nonzero: usize = 0;
     for ([_]struct { rows: i32, batch: bool, f32_launches: bool }{
         .{ .rows = 9, .batch = true, .f32_launches = false },
@@ -549,7 +549,9 @@ test "packed HINTv2 248K lm_head decode_batch at 9..16 rows and M=64 matches M=1
         .{ .rows = 14, .batch = true, .f32_launches = false },
         .{ .rows = 15, .batch = true, .f32_launches = false },
         .{ .rows = 16, .batch = true, .f32_launches = false },
-        .{ .rows = 12, .batch = false, .f32_launches = false },
+        .{ .rows = 8, .batch = false, .f32_launches = false },
+        .{ .rows = 9, .batch = false, .f32_launches = true },
+        .{ .rows = 12, .batch = false, .f32_launches = true },
         .{ .rows = 13, .batch = false, .f32_launches = true },
         .{ .rows = 64, .batch = false, .f32_launches = true },
     }) |case| {

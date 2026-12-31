@@ -598,13 +598,13 @@ pub fn warmModelFixedFcPipelines(
     // Tier-1 Rank 1: NaxInt8GemvCore for every row count that one dense launch takes, and the served HINT8 LM head.
     for (st.h8_shapes.items) |s| {
         var bm: u32 = 1;
-        while (bm <= step_kernels.DENSE_LAUNCH_ROWS) : (bm += 1) {
+        while (bm <= step_kernels.denseLaunchRows(.batched_decode)) : (bm += 1) {
             try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
         }
     }
     for (st.hv2_shapes.items) |s| {
         var bm: u32 = 1;
-        while (bm <= step_kernels.DENSE_LAUNCH_ROWS) : (bm += 1) {
+        while (bm <= step_kernels.denseLaunchRows(.batched_decode)) : (bm += 1) {
             try pushTask(alloc, &tasks, .{ .hint_gemv = .{ .fmt = s.fmt, .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
         }
     }

@@ -173,9 +173,10 @@ fn encodeHintOutProjGemv(
     x_rot: qs.Tensor,
     weight: model_weights.LinearTensor,
     y_out: qs.Tensor,
+    kind: step_kernels.StepDispatchKind,
 ) DataflowError!void {
     const m_u32: u32 = @intCast(x_rot.shape[0]);
-    const max_bm: u32 = step_kernels.DENSE_LAUNCH_ROWS;
+    const max_bm: u32 = step_kernels.denseLaunchRows(kind);
     if (m_u32 <= max_bm) {
         switch (weight) {
             .hint8 => |h8| {
@@ -2394,7 +2395,7 @@ fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: con
 /// Shared shape predicate for the 5-wave small-M (`1 <= M <= ROUTER_MAX_M`) HINT8 trunk MoE path.
 /// Matches the served HINT8 plugin's activation precision 1:1 across `1 <= M <= 16`: W8A16 routed
 /// experts (`qwen4_hint8_moe_decode_s1/s2`) and W8A16 shared expert (`encodeGemv` chunked in
-/// slices of up to `step_kernels.DENSE_LAUNCH_ROWS` rows); `M >= 17` routes to `hasCoopB256Moe`.
+/// slices of up to `step_kernels.denseLaunchRows` rows); `M >= 17` routes to `hasCoopB256Moe`.
 pub fn isHint8SmallMMoeShape(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step >= 1 and
@@ -5474,7 +5475,7 @@ pub const Hint8SmallMMoeScratch = struct {
 };
 
 /// Encodes W8A16 `turbonax_nax_int8.encodeGemv` across any `1 <= M <= ROUTER_MAX_M`, splitting
-/// rows `> step_kernels.DENSE_LAUNCH_ROWS` into consecutive row slices. Every row keeps the exact 0-ULP W8A16
+/// rows `> step_kernels.denseLaunchRows(kind)` into consecutive row slices. Every row keeps the exact 0-ULP W8A16
 /// math of the served HINT8 plugin (`max_m = 16`).
 fn encodeGemvChunked(
     dev: qs.Device,
@@ -5484,8 +5485,9 @@ fn encodeGemvChunked(
     w_q: qs.Tensor,
     w_s: qs.Tensor,
     y_out: qs.Tensor,
+    kind: step_kernels.StepDispatchKind,
 ) DataflowError!void {
-    const max_bm: usize = step_kernels.DENSE_LAUNCH_ROWS;
+    const max_bm: usize = step_kernels.denseLaunchRows(kind);
     const m_total: usize = @intCast(x_in.shape[0]);
     const k_dim: i32 = x_in.shape[1];
     const n_dim: i32 = y_out.shape[1];
@@ -5558,7 +5560,7 @@ pub fn encodeHint8SmallMMoe(
     });
     if (use_sh_gemv) {
         const sgu = moe.shared_gate_up.?.hint8;
-        try encodeGemvChunked(dev, pcache, enc, sc.x_rot_m, sgu.w_q, sgu.w_s, sc.sh_gu.?);
+        try encodeGemvChunked(dev, pcache, enc, sc.x_rot_m, sgu.w_q, sgu.w_s, sc.sh_gu.?, sc.lin_sc_sh.stepKind());
     } else {
         try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, moe.shared_gate, sc.sh_g, moe_cache, sc.lin_sc_h);
         try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, moe.shared_up, sc.sh_u, moe_cache, sc.lin_sc_h);
@@ -5590,7 +5592,7 @@ pub fn encodeHint8SmallMMoe(
         .act_rot = sc.moe_mid,
     });
     if (use_sh_gemv) {
-        try encodeGemvChunked(dev, pcache, enc, sc.sh_act, sdn.w_q, sdn.w_s, sc.sh_down);
+        try encodeGemvChunked(dev, pcache, enc, sc.sh_act, sdn.w_q, sdn.w_s, sc.sh_down, sc.lin_sc_sh.stepKind());
     } else {
         var sh_cache: linear_dispatch.ActCache = .{};
         try linear_dispatch.encodeLinear(dev, pcache, enc, sc.sh_act, moe.shared_down, sc.sh_down, &sh_cache, sc.lin_sc_sh);
@@ -9102,7 +9104,7 @@ fn encodeBlockGdn(
                 }
                 telemetry.record(.gdn_step);
                 enc.memoryBarrierBuffers();
-                try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out);
+                try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out, .prompt_or_verify);
                 enc.memoryBarrierBuffers();
             } else if (!is_readonly_verify and has_tnx_gdn and g.in_proj_qkvz != null and g.in_proj_ab != null and
                 weights.gdn_q_scale_bf16 != null and weights.gdn_k_scale_bf16 != null)
@@ -9305,7 +9307,7 @@ fn encodeBlockGdn(
                     enc.memoryBarrierBuffers();
                 }
 
-                try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out);
+                try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out, .prompt_or_verify);
                 enc.memoryBarrierBuffers();
             } else if (use_gdn_piece) {
                 // The rows get the bits of decode. Two launches end in the live buffers, one ends in the other pair.
@@ -9340,7 +9342,7 @@ fn encodeBlockGdn(
                     markGdnWroteAlt(&st.gdn_wrote_alt, gdn_idx);
                 }
                 telemetry.record(.gdn_step);
-                try encodeHintOutProjGemv(dev, pcache, enc, lin_sc_gdn.rot_bf16.?, g.out_proj, br_out);
+                try encodeHintOutProjGemv(dev, pcache, enc, lin_sc_gdn.rot_bf16.?, g.out_proj, br_out, .prompt_or_verify);
                 enc.memoryBarrierBuffers();
             } else {
                 const fits_oq4e_gdn_dec = profile.gdn_kind == .oq4e_f32_state and
@@ -9587,7 +9589,7 @@ fn encodeBlockGdn(
                         .eps = cfg.rms_norm_eps,
                     });
                     enc.memoryBarrierBuffers();
-                    try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out);
+                    try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out, .prompt_or_verify);
                 } else {
                     const gdn_z_3d = try viewAs(gdn_z_t, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
                     const gdn_gated_3d = try viewAs(gdn_gated_t, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
@@ -10841,7 +10843,7 @@ fn encodeBlockFullAttn(
                 telemetry.record(.affine_small_m);
             } else if (did_fused_sdpa_gate) {
                 const x_rot_o = lin_sc_attn.rot_bf16.?;
-                try encodeHintOutProjGemv(dev, pcache, enc, x_rot_o, f.o_proj, br_out);
+                try encodeHintOutProjGemv(dev, pcache, enc, x_rot_o, f.o_proj, br_out, .prompt_or_verify);
             } else if (did_oq4e_prep_qk) {
                 // Sparse QSA on oQ4e decode: `attn_q_gate` already holds `sigmoid(gate)` from
                 // `encodeOq4ePrepQk`; either `encodeQsaDecodeMergeGate` already produced `attn_gated`,
@@ -10881,7 +10883,7 @@ fn encodeBlockFullAttn(
                     });
                     enc.memoryBarrierBuffers();
                 }
-                try encodeHintOutProjGemv(dev, pcache, enc, x_rot_o, f.o_proj, br_out);
+                try encodeHintOutProjGemv(dev, pcache, enc, x_rot_o, f.o_proj, br_out, .prompt_or_verify);
             } else if (has_gate_src and use_prefill_gate_quant_epi) {
                 const q_proj_gate_src: qs.Tensor = if (use_joined_qkvi) sc.attn_qkvi.? else attn_q_full.?;
                 const xq_o = lin_sc_attn.quant_i8.?;
@@ -12185,21 +12187,21 @@ pub fn encodeServedLmHead(
     const oq4e_q6_direct = lm_head_kind == .oq4e_q6_g64 and
         lm_rows >= 1 and lm_rows <= 16 and
         model_weights.isAffineQ6G64(lm_head);
-    const hint8_gemv_max_m: i32 = if (lin_final.force_hint8_gemv_chunked)
+    const hint8_f32_max_m: i32 = if (lin_final.force_hint8_gemv_chunked)
         @intCast(MAX_BATCHED_DECODE_SLOTS)
     else
         @intCast(step_kernels.DENSE_GEMV_MAX_ROWS);
-    // `isServedLmHeadPair(..., .bfloat16)` of turbonax decides which row counts run the direct BF16 head. That is
-    // always one launch, because each launch reads the whole head. Other row counts run FP32 in chunks.
+    // The direct BF16 head is always one launch, because each launch reads the whole head. A step of one request uses
+    // it for up to 8 rows, a batch for up to 16; `isServedLmHeadPair` refuses 2 and 3. Other row counts run FP32.
     const hint8_bf16_served = isHintTrunkLinear(lm_head) and
         lm_rows >= 1 and
-        lm_rows <= hint8_gemv_max_m and
+        lm_rows_u32 <= step_kernels.bf16HeadMaxRows(lin_final.stepKind()) and
         turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
     const hint8_f32_served = !hint8_bf16_served and
         lm_rows > 1 and
         isHintTrunkLinear(lm_head) and
         ((lm_head != .hint_v2 and
-            lm_rows <= hint8_gemv_max_m and
+            lm_rows <= hint8_f32_max_m and
             turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_chunk_m, n_lm, h_u32, .float32)) or
             (lm_head == .hint_v2 and lin_final.rot_bf16 != null and
                 linear_dispatch.hintV2UsesMainGemv(lm_rows_u32, n_lm, h_u32, .float32)));
@@ -13280,8 +13282,8 @@ fn encodeBlockGdnBatched(
         telemetry.record(.gdn_step);
         enc.memoryBarrierBuffers();
 
-        // Shared output projection ONCE at M = B (chunked <= 12).
-        try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out);
+        // Shared output projection ONCE at M = B.
+        try encodeHintOutProjGemv(dev, pcache, enc, y_rot, g.out_proj, br_out, .batched_decode);
         enc.memoryBarrierBuffers();
     } else if (profile.gdn_kind == .oq4e_f32_state and
         g.a_log_bf16 != null and
@@ -13791,7 +13793,7 @@ fn encodeBlockFullAttnBatched(
 
     // 5. Shared `o_proj` ONCE at M = B.
     if (is_hint_attn) {
-        try encodeHintOutProjGemv(dev, pcache, enc, out_act_buf, f.o_proj, br_out);
+        try encodeHintOutProjGemv(dev, pcache, enc, out_act_buf, f.o_proj, br_out, .batched_decode);
     } else {
         telemetry.record(.sigtab_gate);
         _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, .{

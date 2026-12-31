@@ -81,7 +81,7 @@ const LM_HEAD_BATCH_PIPELINES = 8;
 /// Dense layers in one launch for a batch of 13 to 16 rows. The base counts below hold them for 1 to 12 rows. Each HINT
 /// model of the test has the same 12 layer shapes `N x K`: 8192x256 (HC), 12288, 8192 and 4096x2048 and 2048x4096
 /// (GDN), 9856 and 640x2048 (attention), 10240 and 2048x2048 (PLE), 1024 and 512x2048 and 2048x512 (shared expert).
-const DENSE_BATCH_PIPELINES = 12 * (qwen4.step_kernels.DENSE_LAUNCH_ROWS - 12);
+const DENSE_BATCH_PIPELINES = 12 * (qwen4.step_kernels.denseLaunchRows(.batched_decode) - 12);
 
 test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with rt_jit == 0" {
     const builtin = @import("builtin");

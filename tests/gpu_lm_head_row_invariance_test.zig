@@ -1631,7 +1631,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
                     weights.lm_head,
                     bf16_new,
                     &ac_new,
-                    .{ .rot_bf16 = rot_buf, .force_hint8_gemv_chunked = m > 12 },
+                    .{ .rot_bf16 = rot_buf, .force_hint8_gemv_chunked = m > 8 },
                 );
                 enc.memoryBarrierBuffers();
                 try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, bf16_new, f32_new);
