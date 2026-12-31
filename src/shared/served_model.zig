@@ -74,6 +74,8 @@ pub const EXPERTS_PER_TOKEN = same(&.{
 pub const EXPERT_INNER = same(&.{ coop.INTER_DIM, shared_expert.INTER_DIM, hybrid.S2_K, model_kernels.HINT8_DEC_INTER });
 /// Only the first one is read.
 pub const MAX_MTP_LAYERS: u32 = 1;
+/// The inputs that one scale covers in a HINT pack, and the size of its rotation.
+pub const HINT_BLOCK: u32 = 256;
 
 // Recurrent layers. `config.json` does not give these sizes to the engine; the tensors do.
 pub const GDN_KEY_HEADS = same(&.{ gdn.SUPPORTED_HK, gdn_step.SUPPORTED_HK, gdn_prompt.SUPPORTED_HK });
@@ -87,13 +89,18 @@ pub const GDN_QKV_DIM: u32 = (2 * GDN_KEY_HEADS + GDN_VALUE_HEADS) * GDN_HEAD_DI
 pub const Row = struct {
     /// The key in `config.json`.
     name: []const u8,
+    /// The path of the object with the key, if that is not the model config itself.
+    section: ?*const fn (cfg: *const config.Config) []const u8 = null,
     served: f64,
     /// `served` is the largest value, and `least` the smallest. Null: `served` is the only one.
     least: ?f64 = null,
+    /// Other single values that are served, in front of `served` in the message.
+    others: []const f64 = &.{},
     /// Null if the model does not use the value.
     get: *const fn (cfg: *const config.Config) ?f64,
 
     fn serves(self: Row, value: f64) bool {
+        if (std.mem.indexOfScalar(f64, self.others, value) != null) return true;
         return if (self.least) |least| value >= least and value <= self.served else value == self.served;
     }
 };
@@ -130,6 +137,31 @@ fn pleNgramSize(cfg: *const config.Config) ?f64 {
     return if (cfg.has_ple) number(cfg.ple.ngram_size) else null;
 }
 
+fn hintField(comptime name: []const u8) *const fn (*const config.Config) ?f64 {
+    return struct {
+        fn get(cfg: *const config.Config) ?f64 {
+            return if (cfg.hint8.enabled) number(@field(cfg.hint8, name)) else null;
+        }
+    }.get;
+}
+
+/// The default of the pack. The formats of single tensors are checked with the tensors.
+fn affineField(comptime name: []const u8) *const fn (*const config.Config) ?f64 {
+    return struct {
+        fn get(cfg: *const config.Config) ?f64 {
+            return if (cfg.affine.enabled) number(@field(cfg.affine, name)) else null;
+        }
+    }.get;
+}
+
+fn hintSection(cfg: *const config.Config) []const u8 {
+    return cfg.hint8.section;
+}
+
+fn affineSection(cfg: *const config.Config) []const u8 {
+    return cfg.affine.section;
+}
+
 pub const CONFIG_ROWS = [_]Row{
     .{ .name = "hidden_size", .served = HIDDEN, .get = field("hidden_size") },
     .{ .name = "num_attention_heads", .served = HEADS, .get = field("num_attention_heads") },
@@ -150,27 +182,37 @@ pub const CONFIG_ROWS = [_]Row{
     .{ .name = "moe_intermediate_size", .served = EXPERT_INNER, .get = field("moe_intermediate_size") },
     .{ .name = "shared_expert_intermediate_size", .served = EXPERT_INNER, .get = field("shared_expert_intermediate_size") },
     .{ .name = "mtp_num_hidden_layers", .served = MAX_MTP_LAYERS, .least = 0, .get = field("num_nextn_predict_layers") },
+    .{ .name = "block_size", .section = hintSection, .served = HINT_BLOCK, .get = hintField("block_size") },
+    .{ .name = "hadamard", .section = hintSection, .served = HINT_BLOCK, .get = hintField("hadamard") },
+    .{ .name = "bits", .section = affineSection, .served = 8, .others = &.{ 2, 4, 6 }, .get = affineField("bits") },
+    .{ .name = "group_size", .section = affineSection, .served = 128, .others = &.{ 32, 64 }, .get = affineField("group_size") },
 };
 
 /// A value of `config.json` that no kernel serves.
 pub const Unserved = union(enum) {
-    value: struct { row: *const Row, got: f64 },
+    /// `name` is the key in the file that the config comes from.
+    value: struct { row: *const Row, section: []const u8, name: []const u8, got: f64 },
     /// Every kernel has plain RoPE.
     rope_type,
 
     pub fn format(self: Unserved, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .value => |v| {
-                try w.print("{s} is ", .{v.row.name});
+                if (v.section.len > 0) try w.print("{s}.", .{v.section});
+                try w.print("{s} is ", .{v.name});
                 try printNumber(w, v.got);
                 try w.writeAll(", this engine serves ");
                 if (v.row.least) |least| {
                     try printNumber(w, least);
                     try w.writeAll(" to ");
                 }
+                for (v.row.others, 1..) |other, i| {
+                    try printNumber(w, other);
+                    try w.writeAll(if (i < v.row.others.len) ", " else " or ");
+                }
                 try printNumber(w, v.row.served);
             },
-            .rope_type => try w.writeAll("the RoPE type is not plain RoPE (\"default\"; \"none\" in a GGUF), this engine serves no other"),
+            .rope_type => try w.writeAll("the RoPE type is not plain RoPE (\"default\"), this engine serves no other"),
         }
     }
 
@@ -184,7 +226,8 @@ pub const Unserved = union(enum) {
 pub fn firstUnserved(cfg: *const config.Config) ?Unserved {
     for (&CONFIG_ROWS) |*row| {
         const got = row.get(cfg) orelse continue;
-        if (!row.serves(got)) return .{ .value = .{ .row = row, .got = got } };
+        if (row.serves(got)) continue;
+        return .{ .value = .{ .row = row, .section = if (row.section) |section| section(cfg) else "", .name = cfg.keyName(row.name), .got = got } };
     }
     return if (cfg.rope_type_served) null else .rope_type;
 }
@@ -228,8 +271,24 @@ test "the message names the key, the value and what is served" {
     cfg.num_experts = 512;
     try std.testing.expectEqualStrings("num_experts is 512, this engine serves 1 to 256", try message(&buf, &cfg));
     cfg = testConfig();
+    cfg.affine = .{ .enabled = true, .bits = 3 };
+    try std.testing.expectEqualStrings("quantization.bits is 3, this engine serves 2, 4, 6 or 8", try message(&buf, &cfg));
+    cfg = testConfig();
     cfg.rope_type_served = false;
     try std.testing.expect(std.mem.startsWith(u8, try message(&buf, &cfg), "the RoPE type"));
+}
+
+test "a config from a GGUF is refused with the key of the GGUF (#411)" {
+    var cfg = testConfig();
+    cfg.from_gguf = true;
+    for (CONFIG_ROWS) |row| {
+        errdefer std.debug.print("{s} has no GGUF key\n", .{row.name});
+        // A GGUF has no HINT and no affine section.
+        if (row.section == null) try std.testing.expect(std.mem.startsWith(u8, cfg.keyName(row.name), "qwen4exp."));
+    }
+    cfg.num_key_value_heads = 4;
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("qwen4exp.attention.head_count_kv is 4, this engine serves 2", try std.fmt.bufPrint(&buf, "{f}", .{firstUnserved(&cfg).?}));
 }
 
 test "values of a PLE count only if the model has one" {

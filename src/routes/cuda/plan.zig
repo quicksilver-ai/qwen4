@@ -5,7 +5,7 @@
 //! Single-owner serving policy for:
 //! - Supported Qwen4 35B-A3B geometry validation (`isSupportedGeometry`),
 //! - Single-owner `PrefillOffsets` scratch layout shared verbatim with `cuda_prefill.zig`,
-//! - Auto prefill chunk ladder (`PREFILL_CHUNKS`: 512..16384 via `route.selectAutoPrefillChunk`),
+//! - Auto prefill chunk ladder (`PREFILL_CHUNKS`: 512..16384 via `load_policy.choose`),
 //! - Drafter ring KV window resolution (`DEFAULT_DRAFTER_WINDOW = 32768`, `resolveDrafterWindow`),
 //! - Upfront discrete-GPU memory planning (`computeCudaMemoryBreakdown` -> `memory_plan.MemoryPlan`),
 //! - Per-layer SM120 fusion-graph binding (`layerPlan` -> `groups/qwen4_cuda/src/graphs.zig`),
@@ -16,6 +16,7 @@ const config = @import("../../config.zig");
 const memory_plan = @import("../../memory_plan.zig");
 const route = @import("../../route.zig");
 const basalt_pack = @import("../../shared/basalt_pack.zig");
+const load_policy = @import("../../shared/load_policy.zig");
 const types = @import("../types.zig");
 const qwen4_cuda = @import("qwen4_cuda");
 
@@ -962,36 +963,18 @@ pub fn chooseAutoPrefillChunkExact(
 ) memory_plan.Error!u32 {
     const base = @min(route.resolvePrefillChunk(requested, context_window), MAX_PREFILL_CHUNK);
     if (requested != null) return base;
-    const Probe = struct {
-        cfg: config.Config,
-        sections: ?basalt_pack.SectionBytes,
-        ctx: u32,
-        conc: u32,
-        mtp: bool,
-        win: u32,
-        shared: bool,
-        fn loadBytes(p: @This(), chunk: u32) memory_plan.Error!u64 {
-            const plan = try buildMemoryPlanExact(p.cfg, p.sections, p.ctx, p.conc, p.mtp, chunk, p.win, p.shared);
-            return plan.loadBytes();
-        }
-    };
-    return route.selectAutoPrefillChunk(
-        &PREFILL_CHUNKS,
-        base,
-        context_window,
-        MAX_PREFILL_CHUNK,
-        memory_limit_bytes,
-        Probe{
-            .cfg = cfg,
-            .sections = sections_opt,
-            .ctx = context_window,
-            .conc = max_concurrent,
-            .mtp = include_mtp,
-            .win = drafter_window,
-            .shared = shared_memory,
-        },
-        Probe.loadBytes,
-    );
+    var costs: [PREFILL_CHUNKS.len]load_policy.ChunkCost = undefined;
+    var n: usize = 0;
+    for (PREFILL_CHUNKS) |size| {
+        const chunk = route.resolvePrefillChunk(size, context_window);
+        if (n > 0 and chunk <= costs[n - 1].chunk) continue;
+        const plan = try buildMemoryPlanExact(cfg, sections_opt, context_window, max_concurrent, include_mtp, chunk, drafter_window, shared_memory);
+        const need: load_policy.Need = .{ .gpu = plan.loadBytes() };
+        costs[n] = .{ .chunk = chunk, .in_memory = need, .on_disk = need };
+        n += 1;
+    }
+    // This route always keeps the PLE table in host memory, so there is only the chunk to choose.
+    return load_policy.choose(.{ .ple_mode = .resident, .table_bytes = 0, .chunks = costs[0..n], .gpu_limit = .of(memory_limit_bytes, 0) }).chunk;
 }
 
 pub fn chooseAutoPrefillChunk(
@@ -1023,7 +1006,7 @@ pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.Rout
     if (!isSupportedGeometry(cfg)) {
         return error.InvalidLayerGeometry;
     }
-    const counts = try types.checkLayerCounts(cfg);
+    const counts = try types.checkSizes(cfg);
     return .{
         .active_route = .cuda,
         .pack_format = .cuda,

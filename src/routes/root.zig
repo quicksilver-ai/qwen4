@@ -12,8 +12,10 @@ pub const oq4e = @import("oq4e/plan.zig");
 pub const rdna = @import("rdna/plan.zig");
 pub const cuda = @import("cuda/plan.zig");
 
+const std = @import("std");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
+const served_model = @import("../shared/served_model.zig");
 
 pub fn validateAndSummarizeRoute(
     active: route.ActiveRoute,
@@ -25,6 +27,13 @@ pub fn validateAndSummarizeRoute(
         .rdna_gguf => rdna.validateAndSummarize(cfg),
         .cuda => cuda.validateAndSummarize(cfg),
     };
+}
+
+/// The value that `validateAndSummarizeRoute` refused, as text in `buf`. Empty if it was none of the served values.
+pub fn refusedValue(active: route.ActiveRoute, cfg: config.Config, buf: []u8) []const u8 {
+    if (active == .rdna_gguf) return rdna.unsupportedValue(cfg, buf);
+    const value = served_model.firstUnserved(&cfg) orelse return "";
+    return std.fmt.bufPrint(buf, "config.json: {f}", .{value}) catch "";
 }
 
 pub fn layerPlanForRoute(

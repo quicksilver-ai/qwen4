@@ -16,6 +16,9 @@ const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_quant = @import("turbonax_quant");
+const hint_layout = @import("hint_pack_layout.zig");
+const hint_write = @import("hint_pack_write.zig");
+const oq4e_synth_pack = @import("oq4e_synth_pack.zig");
 
 const fd = qwen4.routes.forward_dataflow;
 const mw = qwen4.model_weights;
@@ -1385,4 +1388,642 @@ test "edges: DFlash2 rounds with trees from the selector over 800 and 2048 token
 
 test "edges: DFlash2 rounds with trees from the selector over 800 and 2048 tokens, HINT4L experts" {
     try runSelectorTrees(.hint4l);
+}
+
+const pack_layout = @import("hint_pack_layout.zig");
+
+fn fillPackedTestEntry(e: pack_layout.Entry, bytes: []u8, r: std.Random) void {
+    const has = struct {
+        fn f(name: []const u8, part: []const u8) bool {
+            return std.mem.indexOf(u8, name, part) != null;
+        }
+    }.f;
+    if (std.mem.eql(u8, e.dtype, "F32")) {
+        const v: []align(1) f32 = std.mem.bytesAsSlice(f32, bytes);
+        if (has(e.name, "A_log")) {
+            for (v) |*x| x.* = -2.0 + (r.float(f32) - 0.5) * 2.0;
+        } else {
+            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
+            for (v) |*x| x.* = scale;
+        }
+        return;
+    }
+    if (!std.mem.eql(u8, e.dtype, "BF16")) {
+        r.bytes(bytes);
+        return;
+    }
+    const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
+    const amp: f32 = if (has(e.name, "norm")) 0.2 else if (has(e.name, "embed_tokens") or has(e.name, "dt_bias")) 0.25 else if (has(e.name, "block_inject_weight")) 0.02 else if (has(e.name, "conv1d")) 0.15 else if (has(e.name, "ple_embedding")) 0.3 else if (has(e.name, "mlp.gate.weight")) 0.15 else 0.04;
+    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
+    for (v) |*x| x.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
+}
+
+fn runPackedPackRowInvariance(
+    label: []const u8,
+    trunk_kind: pack_layout.TrunkKind,
+    expert_kind: pack_layout.ExpertKind,
+    quant_section: []const u8,
+) !void {
+    const alloc = std.testing.allocator;
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var spec: pack_layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = expert_kind,
+        .trunk_kind = trunk_kind,
+        .quant_section = quant_section,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try pack_layout.model(a, spec)).config_json);
+    var nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    const pack = try pack_layout.model(a, spec);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+    var prng = std.Random.DefaultPrng.init(0x84_5500);
+    var f = try tmp.dir.createFile(io, "model.safetensors", .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, try pack_layout.header(a, pack.entries));
+    var largest: u64 = 0;
+    for (pack.entries) |e| largest = @max(largest, pack_layout.byteLen(e));
+    const buf = try a.alloc(u8, @intCast(largest));
+    for (pack.entries) |e| {
+        const n: usize = @intCast(pack_layout.byteLen(e));
+        fillPackedTestEntry(e, buf[0..n], prng.random());
+        try f.writeStreamingAll(io, buf[0..n]);
+    }
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const test_ctx: u32 = 4096;
+    var exec = try qwen4.metal_executor.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        test_ctx,
+        64,
+        .bf16,
+        false,
+        2,
+        0,
+        &nh,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    exec.step_log_count = 1000;
+
+    // Attach read-only verify capture buffers on slot 0 (no MTP weights in synthetic pack).
+    var vc_arena = try exec.ctx.createArena(64 * 1024 * 1024);
+    defer vc_arena.deinit();
+    var vc_pk: [2]qs.Tensor = undefined;
+    var vc_pv: [2]qs.Tensor = undefined;
+    var vc_pg: [2]qs.Tensor = undefined;
+    var vc_ci: [2]qs.Tensor = undefined;
+    for (0..2) |gi| {
+        vc_pk[gi] = try vc_arena.allocTensor(&.{ 8, 16, 128 }, .float32);
+        vc_pv[gi] = try vc_arena.allocTensor(&.{ 8, 32, 128 }, .float32);
+        vc_pg[gi] = try vc_arena.allocTensor(&.{ 8, 32, 2 }, .float32);
+        vc_ci[gi] = try vc_arena.allocTensor(&.{ 11, 8192 }, .bfloat16);
+    }
+    var vc_ck = [_]qs.Tensor{try vc_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+    var vc_cv = [_]qs.Tensor{try vc_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+    var vc_ckr = [_]qs.Tensor{try vc_arena.allocTensor(&.{ 8, 128 }, .bfloat16)};
+    const vc_ple_cat = try vc_arena.allocTensor(&.{ 1, 17, 8192 }, .bfloat16);
+    const vc_stream = try vc_arena.allocTensor(&.{ 8, 8192 }, .bfloat16);
+    exec.slot_states[0].verify_capture = .{
+        .gdn_pk = &vc_pk,
+        .gdn_pv = &vc_pv,
+        .gdn_pg = &vc_pg,
+        .gdn_conv_in = &vc_ci,
+        .attn_cand_k = &vc_ck,
+        .attn_cand_v = &vc_cv,
+        .attn_cand_kraw = &vc_ckr,
+        .ple_conv_cat = vc_ple_cat,
+        .verify_h_stream = vc_stream,
+        .has_verify_h_stream = true,
+    };
+    defer exec.slot_states[0].verify_capture = null;
+
+    // Seed slot 0 and slot 1 identically at dense (`pos=100`) and sparse (`pos=2055`) positions.
+    const seedPair = struct {
+        fn init(sl0: *fd.SlotDataflowState, sl1: *fd.SlotDataflowState, pos: u32, seed: u64) void {
+            var rng = std.Random.DefaultPrng.init(seed);
+            const r = rng.random();
+            for ([_]*fd.SlotDataflowState{ sl0, sl1 }) |sl| {
+                sl.kv_pos = pos;
+                sl.dirty = true;
+                sl.gdn_buf_idx = @splat(0);
+            }
+            for (sl0.gdn_states, sl1.gdn_states) |s0, s1| {
+                fillBf16(s0.raw, r, 0, 0.25);
+                @memcpy(s1.raw.hostSlice(u16).?, s0.raw.hostSlice(u16).?);
+            }
+            for (sl0.gdn_conv_states, sl1.gdn_conv_states) |c0, c1| {
+                fillBf16(c0, r, 0, 0.25);
+                @memcpy(c1.hostSlice(u16).?, c0.hostSlice(u16).?);
+            }
+            const kv_stride: usize = @intCast(sl0.kv_k_caches[0].shape[2] * 256);
+            const pos_u: usize = @intCast(pos);
+            for (sl0.kv_k_caches, sl1.kv_k_caches, sl0.kv_v_caches, sl1.kv_v_caches, 0..) |k0, k1, v0, v1, fi| {
+                for (0..2) |hi| {
+                    for (k0.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256]) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                    for (v0.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256]) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                    @memcpy(k1.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256], k0.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256]);
+                    @memcpy(v1.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256], v0.hostSlice(u16).?[hi * kv_stride ..][0 .. pos_u * 256]);
+                }
+                const nb: u32 = pos / 4;
+                const tl: u32 = pos % 4;
+                sl0.qsa_nb_cached[fi] = nb;
+                sl1.qsa_nb_cached[fi] = nb;
+                sl0.qsa_k_tail_lens[fi] = tl;
+                sl1.qsa_k_tail_lens[fi] = tl;
+                sl0.qsa_k_pool_q_len[fi] = 0;
+                sl1.qsa_k_pool_q_len[fi] = 0;
+                for (sl0.qsa_k_pools[fi].hostSlice(u16).?[0 .. @as(usize, nb) * 128]) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                @memcpy(sl1.qsa_k_pools[fi].hostSlice(u16).?[0 .. @as(usize, nb) * 128], sl0.qsa_k_pools[fi].hostSlice(u16).?[0 .. @as(usize, nb) * 128]);
+                for (sl0.qsa_k_raw_tails[fi].hostSlice(u16).?[0 .. @as(usize, tl) * 128]) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+                @memcpy(sl1.qsa_k_raw_tails[fi].hostSlice(u16).?[0 .. @as(usize, tl) * 128], sl0.qsa_k_raw_tails[fi].hostSlice(u16).?[0 .. @as(usize, tl) * 128]);
+            }
+            if (sl0.ple_conv_state) |p0| {
+                fillBf16(p0, r, 0, 0.25);
+                @memcpy(sl1.ple_conv_state.?.hostSlice(u16).?, p0.hostSlice(u16).?);
+                sl0.ple_conv_buf_idx = 0;
+                sl1.ple_conv_buf_idx = 0;
+                sl0.ple_conv_valid = true;
+                sl1.ple_conv_valid = true;
+            }
+            sl0.ple_prev_toks = .{ 33, 44, 0, 0, 0, 0, 0, 0 };
+            sl1.ple_prev_toks = sl0.ple_prev_toks;
+            sl0.ple_prev_valid = true;
+            sl1.ple_prev_valid = true;
+        }
+    }.init;
+
+    const line_path = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var total_bad: usize = 0;
+    for ([_]u32{ 100, 2055 }) |pos| {
+        for ([_]step_kernels.Shape{ .line, .tree }) |shape| {
+            const path: []const usize = if (shape == .line) &line_path else &branch_path;
+            seedPair(&exec.slot_states[0], &exec.slot_states[1], pos, 0x9900 + pos);
+            var alone: [8][VOCAB]u16 = undefined;
+            for (path, alone[0..path.len]) |node, *o| {
+                var tel: qwen4.call_telemetry.CallTelemetry = .{};
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tokens[node .. node + 1], &exec.slot_states[1], true, null, &nh, &tel);
+                for (o, exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB]) |*dst, l| dst.* = qs.f32ToBf16(l);
+            }
+            for (if (shape == .line) 2 else 3..tokens.len + 1) |n| {
+                const parents: []const i16 = if (shape == .line) &chain else &branching;
+                const tree = try qwen4.spec_tree.SpecTree.fromNodes(tokens[0..n], parents[0..n]);
+                var tel: qwen4.call_telemetry.CallTelemetry = .{};
+                // Slot 0 holds `verify_capture` (shared 1x) and runs read-only verify (never mutating live state).
+                _ = try fd.executeForwardStepTree(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &exec.slot_states[0], true, null, &nh, &tel);
+                const got = exec.slot_states[0].logits_f32.hostSlice(f32).?[0 .. n * VOCAB];
+                var c: Count = .{};
+                for (path, 0..) |node, i| {
+                    if (node < n) try c.add(&alone[i], got[node * VOCAB ..][0..VOCAB]);
+                }
+                if (c.bad > 0) {
+                    total_bad += c.bad;
+                    std.debug.print("[step row invariance] {s} pos={d} {s} m={d}: {d}/{d} differ (max_abs={e:.3})\n", .{
+                        label, pos, @tagName(shape), n, c.bad, c.total, c.max_abs,
+                    });
+                }
+            }
+        }
+    }
+    std.debug.print("[step row invariance] {s}: packed trunk+experts B=2..8 diff={d}\n", .{ label, total_bad });
+    try std.testing.expectEqual(@as(usize, 0), total_bad);
+}
+
+test "step row invariance: packed trunk + HINT2v2 experts (HINT4-E2-P4, B=2..8)" {
+    try runPackedPackRowInvariance("HINT4-E2-P4", .hint4v2_s16d16, .hint2v2_s4d8, pack_layout.HINT4_E2_P4_SECTION);
+}
+
+test "step row invariance: packed trunk + HINT3v2 experts (HINT5-E3-P4, B=2..8)" {
+    try runPackedPackRowInvariance("HINT5-E3-P4", .hint5v2_s16d16, .hint3v2_s16d16, pack_layout.HINT5_E3_P4_SECTION);
+}
+
+test "step row invariance: packed trunk + HINT4v2 experts (HINT6-E4-P4, B=2..8)" {
+    try runPackedPackRowInvariance("HINT6-E4-P4", .hint6v2_s16d16, .hint4v2_s16d16, pack_layout.HINT6_E4_P4_SECTION);
+}
+
+test "step row invariance: HINT8 trunk + HINT5v2 experts (B=2..8)" {
+    try runPackedPackRowInvariance("HINT8-E5", .hint8, .hint5v2_s16d16, pack_layout.HINT5V2_S16D16_SECTION);
+}
+
+test "step row invariance: HINT8 trunk + HINT6v2 experts (B=2..8)" {
+    try runPackedPackRowInvariance("HINT8-E6", .hint8, .hint6v2_s16d16, pack_layout.HINT6V2_S16D16_SECTION);
+}
+
+// ── Issue #412: prompt steps on both sides of the expert & GDN row borders ──
+
+const BorderBounds = struct {
+    max_gdn0_m64_ge512: f64,
+    max_gdn0_ge512: f64,
+    max_gdn0_lt512: f64,
+    max_state_ge512: ?f64,
+    max_logits_ge512: ?f64,
+};
+
+const BorderPack = enum {
+    hint8,
+    hint4l,
+    hint2v2,
+    hint3v2,
+    hint4v2,
+    hint5v2,
+    hint6v2,
+    oq4e,
+
+    fn route(self: BorderPack) qwen4.route.ActiveRoute {
+        return if (self == .oq4e) .oq4e else .hint8;
+    }
+
+    /// The 0-ULP checks (`dec_6p5` and Layer-0 `conv[0]`) are the state-handoff proof. The
+    /// relative-L2 bounds below are a record of the `#412` border limits and a blow-up guard
+    /// (Layer-0 GDN and oQ4e `>=512`); later-layer HINT state/logits are printed without wide
+    /// bounds because Layer-1 continuation PLE (`can_ple_v2 = !has_prev`), Layer-0 router split-K
+    /// (`<=1023`), and `<512` BF16/INT8 expert switches amplify through 4 random layers.
+    fn bounds(self: BorderPack) BorderBounds {
+        return switch (self) {
+            .oq4e => .{
+                .max_gdn0_m64_ge512 = 0.001,
+                .max_gdn0_ge512 = 0.003,
+                .max_gdn0_lt512 = 0.015,
+                .max_state_ge512 = 0.06,
+                .max_logits_ge512 = 0.05,
+            },
+            else => .{
+                .max_gdn0_m64_ge512 = 0.001,
+                .max_gdn0_ge512 = 0.006,
+                .max_gdn0_lt512 = 0.025,
+                .max_state_ge512 = null,
+                .max_logits_ge512 = null,
+            },
+        };
+    }
+
+    fn hintSpec(self: BorderPack) ?hint_layout.Model {
+        return switch (self) {
+            .oq4e => null,
+            .hint8 => .{
+                .vocab = VOCAB,
+                .layers = 4,
+                .attention_every = 4,
+                .experts = 256,
+                .kind = .hint8,
+                .trunk_kind = .hint8,
+                .quant_section = hint_layout.HINT8_SECTION,
+                .ple_rows = hint_layout.PLE_ROWS,
+                .ple_format = .bf16,
+            },
+            .hint4l => .{
+                .vocab = VOCAB,
+                .layers = 4,
+                .attention_every = 4,
+                .experts = 256,
+                .kind = .hint4l,
+                .trunk_kind = .hint8,
+                .quant_section = hint_layout.HINT4L_SECTION,
+                .ple_rows = hint_layout.PLE_ROWS,
+                .ple_format = .bf16,
+            },
+            .hint2v2 => .{
+                .vocab = VOCAB,
+                .layers = 4,
+                .attention_every = 4,
+                .experts = 256,
+                .kind = .hint2v2_s4d8,
+                .trunk_kind = .hint4v2_s16d16,
+                .quant_section = hint_layout.HINT4_E2_P4_SECTION ++ "," ++ hint_layout.HINT4V2_PLE_SECTION,
+                .ple_rows = hint_layout.PLE_ROWS,
+                .ple_format = .hint4v2_s16d16,
+            },
+            .hint3v2 => .{
+                .vocab = VOCAB,
+                .layers = 4,
+                .attention_every = 4,
+                .experts = 256,
+                .kind = .hint3v2_s16d16,
+                .trunk_kind = .hint5v2_s16d16,
+                .quant_section = hint_layout.HINT5_E3_P4_SECTION ++ "," ++ hint_layout.HINT4V2_PLE_SECTION,
+                .ple_rows = hint_layout.PLE_ROWS,
+                .ple_format = .hint4v2_s16d16,
+            },
+            .hint4v2 => .{
+                .vocab = VOCAB,
+                .layers = 4,
+                .attention_every = 4,
+                .experts = 256,
+                .kind = .hint4v2_s16d16,
+                .trunk_kind = .hint8,
+                .quant_section = hint_layout.HINT4V2_S16D16_SECTION,
+                .ple_rows = hint_layout.PLE_ROWS,
+                .ple_format = .bf16,
+            },
+            .hint5v2 => .{
+                .vocab = VOCAB,
+                .layers = 4,
+                .attention_every = 4,
+                .experts = 256,
+                .kind = .hint5v2_s16d16,
+                .trunk_kind = .hint8,
+                .quant_section = hint_layout.HINT5V2_S16D16_SECTION,
+                .ple_rows = hint_layout.PLE_ROWS,
+                .ple_format = .bf16,
+            },
+            .hint6v2 => .{
+                .vocab = VOCAB,
+                .layers = 4,
+                .attention_every = 4,
+                .experts = 256,
+                .kind = .hint6v2_s16d16,
+                .trunk_kind = .hint8,
+                .quant_section = hint_layout.HINT6V2_S16D16_SECTION,
+                .ple_rows = hint_layout.PLE_ROWS,
+                .ple_format = .bf16,
+            },
+        };
+    }
+};
+
+const BorderCut = struct {
+    name: []const u8,
+    cut: u32,
+};
+
+/// 2,562-token prefill prefix (> 2048 so the 1-step reference sits above every border) plus a
+/// 1-token final decode step (`2,563 % 4 == 3`, so `index_tail` has 3 live rows after the step).
+/// Running the prefix with `emit_logits = false` prevents `planPrefillSplit` from subtracting 1
+/// from the second part, so every cut lands on the exact row count on either side of its border.
+const BORDER_PREFIX_LEN: u32 = 2562;
+const BORDER_TOTAL_LEN: u32 = BORDER_PREFIX_LEN + 1;
+const BORDER_CUTS = [_]BorderCut{
+    // GDN 12/13 (decode <=12 vs sequential 13..63)
+    .{ .name = "gdn12", .cut = BORDER_PREFIX_LEN - 12 }, // 2550 (non-64) + 12
+    .{ .name = "gdn13", .cut = BORDER_PREFIX_LEN - 13 }, // 2549 (non-64) + 13
+    // GDN 63/64 (sequential <=63 vs WY chunk-64 >=64) & HC 64/65; non-64 and mult-64 cuts
+    .{ .name = "gdn63", .cut = BORDER_PREFIX_LEN - 63 }, // 2499 (non-64) + 63
+    .{ .name = "gdn64", .cut = BORDER_PREFIX_LEN - 64 }, // 2498 (non-64) + 64
+    .{ .name = "hc65", .cut = BORDER_PREFIX_LEN - 65 }, // 2497 (non-64) + 65
+    .{ .name = "m64_66", .cut = 2496 }, // 39*64 (mult-64) + 66
+    // MoE 511/512 (hybrid BF16 <=511 vs coop INT8 >=512) & mult-64 cuts
+    .{ .name = "moe511", .cut = BORDER_PREFIX_LEN - 511 }, // 2051 (non-64) + 511
+    .{ .name = "moe512", .cut = BORDER_PREFIX_LEN - 512 }, // 2050 (non-64) + 512
+    .{ .name = "m64_514", .cut = 2048 }, // 32*64 (mult-64) + 514 (router split-K <=1023)
+    .{ .name = "m64_1282", .cut = 1280 }, // 20*64 (mult-64) + 1282 (both >=1024: router fused)
+    // MoE Stage 2 1004/1005 (bm32 <=1004 vs bm64 >=1005)
+    .{ .name = "s2_1004", .cut = BORDER_PREFIX_LEN - 1004 }, // 1558 (non-64) + 1004
+    .{ .name = "s2_1005", .cut = BORDER_PREFIX_LEN - 1005 }, // 1557 (non-64) + 1005
+    // MoE Stage 1 2048/2049 (ko32_f2 <=2048 vs ko64_f1 >=2049)
+    .{ .name = "s1_2048", .cut = BORDER_PREFIX_LEN - 2048 }, // 514 (non-64) + 2048
+    .{ .name = "s1_2049", .cut = BORDER_PREFIX_LEN - 2049 }, // 513 (non-64) + 2049
+};
+
+const BorderSnapshot = struct {
+    gdn: [3][]u8,
+    gdn_dt: [3]qs.DType,
+    conv: [3][]u8,
+    conv_dt: [3]qs.DType,
+    kv_k: []u8,
+    kv_v: []u8,
+    idx_tail: []u8,
+    logits: []f32,
+
+    fn capture(a: std.mem.Allocator, sl: *const fd.SlotDataflowState, want_pos: u32) !BorderSnapshot {
+        try std.testing.expectEqual(@as(usize, 3), sl.gdn_states.len);
+        try std.testing.expectEqual(@as(usize, 1), sl.kv_k_caches.len);
+        try std.testing.expectEqual(want_pos, sl.kv_pos);
+        try std.testing.expectEqual(@as(u32, want_pos % 4), sl.qsa_k_tail_lens[0]);
+
+        var snap: BorderSnapshot = undefined;
+        for (0..3) |gi| {
+            const alt = sl.gdnBufIdx(gi) == 1;
+            const st_t = if (alt) sl.gdn_states_alt.?[gi].raw else sl.gdn_states[gi].raw;
+            const cv_t = if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi];
+            snap.gdn[gi] = try a.dupe(u8, st_t.hostSlice(u8).?);
+            snap.gdn_dt[gi] = st_t.dtype;
+            snap.conv[gi] = try a.dupe(u8, cv_t.hostSlice(u8).?);
+            snap.conv_dt[gi] = cv_t.dtype;
+        }
+        snap.kv_k = try dupeKvPrefix(a, sl.kv_k_caches[0], want_pos);
+        snap.kv_v = try dupeKvPrefix(a, sl.kv_v_caches[0], want_pos);
+        const tail_t = sl.qsa_k_raw_tails[0];
+        const tail_row_bytes = tail_t.nbytes() / @as(usize, @intCast(tail_t.shape[0]));
+        snap.idx_tail = try a.dupe(u8, tail_t.hostSlice(u8).?[0 .. @as(usize, want_pos % 4) * tail_row_bytes]);
+        snap.logits = try a.dupe(f32, sl.logits_f32.hostSlice(f32).?[0..VOCAB]);
+        return snap;
+    }
+
+    fn dupeKvPrefix(a: std.mem.Allocator, t: qs.Tensor, pos: u32) ![]u8 {
+        const raw = t.hostSlice(u8).?;
+        const heads: usize = @intCast(t.shape[1]);
+        const cap: usize = @intCast(t.shape[2]);
+        const head_bytes = raw.len / heads;
+        const row_bytes = head_bytes / cap;
+        const want_per_head = @as(usize, pos) * row_bytes;
+        const out = try a.alloc(u8, heads * want_per_head);
+        for (0..heads) |h| {
+            @memcpy(out[h * want_per_head ..][0..want_per_head], raw[h * head_bytes ..][0..want_per_head]);
+        }
+        return out;
+    }
+};
+
+fn relL2Bytes(ref: []const u8, got: []const u8, dt: qs.DType) !f64 {
+    try std.testing.expectEqual(ref.len, got.len);
+    const width: usize = if (dt == .bfloat16) 2 else 4;
+    var err_sq: f64 = 0;
+    var ref_sq: f64 = 0;
+    for (0..ref.len / width) |i| {
+        const a: f64 = if (dt == .bfloat16)
+            qs.bf16ToF32(std.mem.bytesAsSlice(u16, ref)[i])
+        else
+            std.mem.bytesAsSlice(f32, ref)[i];
+        const b: f64 = if (dt == .bfloat16)
+            qs.bf16ToF32(std.mem.bytesAsSlice(u16, got)[i])
+        else
+            std.mem.bytesAsSlice(f32, got)[i];
+        try std.testing.expect(std.math.isFinite(a) and std.math.isFinite(b));
+        const d = a - b;
+        err_sq += d * d;
+        ref_sq += a * a;
+    }
+    return @sqrt(err_sq / @max(ref_sq, 1e-30));
+}
+
+fn relL2F32(ref: []const f32, got: []const f32) !f64 {
+    return relL2Bytes(std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(got), .float32);
+}
+
+test "prompt-row-borders: #412 cuts across MoE (511/512, 1004/1005, 2048/2049) and GDN (12/13, 63/64) borders for all packs" {
+    const gpa = std.testing.allocator;
+    {
+        var probe = qs.Context.init(gpa) catch |err| switch (err) {
+            error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
+        defer probe.deinit();
+        if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+    }
+
+    var prompt: [BORDER_TOTAL_LEN]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 17 + 11) % VOCAB);
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for (std.enums.values(BorderPack)) |pack| {
+        var pack_arena = std.heap.ArenaAllocator.init(gpa);
+        defer pack_arena.deinit();
+        const a = pack_arena.allocator();
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = if (pack.hintSpec()) |spec| blk: {
+            const p = try hint_layout.model(a, spec);
+            try hint_write.writePack(io, tmp.dir, a, p, 0x4120_0000 + @as(u64, @backingInt(pack)));
+            break :blk p.config_json;
+        } else try oq4e_synth_pack.write(a, io, tmp.dir);
+        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+        var nh = try qwen4.ple_hash.NgramHash.init(
+            cfg.vocab_size,
+            cfg.ple.ngram_size,
+            cfg.ple.heads_per_ngram,
+            cfg.ple.ngram_vocab_size_base,
+            512,
+            (qwen4.ple_hash.PleConfig{}).seed,
+            0,
+            cfg.ngram_eos,
+        );
+        var exec = try qwen4.metal_executor.MetalExecutor.initWithOptions(
+            gpa,
+            model_dir,
+            cfg,
+            pack.route(),
+            .resident,
+            null,
+            4096,
+            4096,
+            .bf16,
+            false,
+            1,
+            0,
+            &nh,
+            null,
+            null,
+            null,
+        );
+        defer exec.deinit();
+        exec.step_log_count = 1000;
+
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+
+        // 1. Same-regime decode cut (<= 12 rows: 6 + 5 vs 11, emit_logits=false, 11 % 4 == 3):
+        //    both sides run the decode regime (<= 12 rows), so every state tensor must be bit-equal.
+        exec.resetSlotState(0);
+        _ = try exec.runForwardStep(0, prompt[0..11], .prefill, false, &nh, &tel);
+        const dec_ref = try BorderSnapshot.capture(a, &exec.slot_states[0], 11);
+        exec.resetSlotState(0);
+        _ = try exec.runForwardStep(0, prompt[0..6], .prefill, false, &nh, &tel);
+        _ = try exec.runForwardStep(0, prompt[6..11], .prefill, false, &nh, &tel);
+        const dec_got = try BorderSnapshot.capture(a, &exec.slot_states[0], 11);
+        for (0..3) |gi| {
+            try std.testing.expectEqualSlices(u8, dec_ref.gdn[gi], dec_got.gdn[gi]);
+            try std.testing.expectEqualSlices(u8, dec_ref.conv[gi], dec_got.conv[gi]);
+        }
+        try std.testing.expectEqualSlices(u8, dec_ref.kv_k, dec_got.kv_k);
+        try std.testing.expectEqualSlices(u8, dec_ref.kv_v, dec_got.kv_v);
+        try std.testing.expectEqualSlices(u8, dec_ref.idx_tail, dec_got.idx_tail);
+
+        // 2. Full-prefix reference (1 step of 2,562 rows + 1-token decode step for logits).
+        exec.resetSlotState(0);
+        _ = try exec.runForwardStep(0, prompt[0..BORDER_PREFIX_LEN], .prefill, false, &nh, &tel);
+        _ = try exec.runForwardStep(0, prompt[BORDER_PREFIX_LEN..BORDER_TOTAL_LEN], .decode_batch, true, &nh, &tel);
+        const ref = try BorderSnapshot.capture(a, &exec.slot_states[0], BORDER_TOTAL_LEN);
+
+        const lim = pack.bounds();
+        var ge512_gdn0: f64 = 0;
+        var ge512_state: f64 = 0;
+        var ge512_logits: f64 = 0;
+        var lt512_gdn0: f64 = 0;
+        var lt512_state: f64 = 0;
+        var lt512_logits: f64 = 0;
+        for (BORDER_CUTS) |c| {
+            var cut_arena = std.heap.ArenaAllocator.init(gpa);
+            defer cut_arena.deinit();
+            const ca = cut_arena.allocator();
+
+            exec.resetSlotState(0);
+            _ = try exec.runForwardStep(0, prompt[0..c.cut], .prefill, false, &nh, &tel);
+            _ = try exec.runForwardStep(0, prompt[c.cut..BORDER_PREFIX_LEN], .prefill, false, &nh, &tel);
+            _ = try exec.runForwardStep(0, prompt[BORDER_PREFIX_LEN..BORDER_TOTAL_LEN], .decode_batch, true, &nh, &tel);
+            const got = try BorderSnapshot.capture(ca, &exec.slot_states[0], BORDER_TOTAL_LEN);
+
+            // Both sides > 64 rows keep layer-0 HC + in_proj_qkvz + conv in one regime: conv[0] stays bit-equal.
+            const rem: u32 = BORDER_PREFIX_LEN - c.cut;
+            const both_ge512 = c.cut >= 512 and rem >= 512;
+            if (c.cut > 64 and rem > 64) {
+                try std.testing.expectEqualSlices(u8, ref.conv[0], got.conv[0]);
+            }
+
+            var gdn_err: [3]f64 = undefined;
+            var conv_err: [3]f64 = undefined;
+            var cut_state: f64 = 0;
+            for (0..3) |gi| {
+                gdn_err[gi] = try relL2Bytes(ref.gdn[gi], got.gdn[gi], ref.gdn_dt[gi]);
+                conv_err[gi] = try relL2Bytes(ref.conv[gi], got.conv[gi], ref.conv_dt[gi]);
+                cut_state = @max(cut_state, @max(gdn_err[gi], conv_err[gi]));
+            }
+            const k_err = try relL2Bytes(ref.kv_k, got.kv_k, .bfloat16);
+            const v_err = try relL2Bytes(ref.kv_v, got.kv_v, .bfloat16);
+            const tail_err = try relL2Bytes(ref.idx_tail, got.idx_tail, .bfloat16);
+            const log_err = try relL2F32(ref.logits, got.logits);
+            cut_state = @max(cut_state, @max(k_err, @max(v_err, tail_err)));
+
+            if (both_ge512) {
+                ge512_gdn0 = @max(ge512_gdn0, gdn_err[0]);
+                ge512_state = @max(ge512_state, cut_state);
+                ge512_logits = @max(ge512_logits, log_err);
+            } else {
+                lt512_gdn0 = @max(lt512_gdn0, gdn_err[0]);
+                lt512_state = @max(lt512_state, cut_state);
+                lt512_logits = @max(lt512_logits, log_err);
+            }
+
+            std.debug.print(
+                "[#412] pack={s:<7} grp={s} cut={s:<8} ({d}+{d}) gdn=[{d:.4},{d:.4},{d:.4}] conv=[{d:.4},{d:.4},{d:.4}] K={d:.4} V={d:.4} tail={d:.4} logits={d:.4}\n",
+                .{ @tagName(pack), if (both_ge512) "ge512" else "lt512", c.name, c.cut, rem, gdn_err[0], gdn_err[1], gdn_err[2], conv_err[0], conv_err[1], conv_err[2], k_err, v_err, tail_err, log_err },
+            );
+
+            if (both_ge512) {
+                const gdn0_lim = if ((c.cut % 64) == 0) lim.max_gdn0_m64_ge512 else lim.max_gdn0_ge512;
+                try std.testing.expect(gdn_err[0] <= gdn0_lim);
+                if (lim.max_state_ge512) |ms| try std.testing.expect(cut_state <= ms);
+                if (lim.max_logits_ge512) |ml| try std.testing.expect(log_err <= ml);
+            } else {
+                try std.testing.expect(gdn_err[0] <= lim.max_gdn0_lt512);
+            }
+        }
+        std.debug.print(
+            "[#412-SUMMARY] pack={s:<7} gdn_dt={s} dec_6p5=bit-equal ge512=(gdn0={d:.4}/{d:.3} state={d:.4} logits={d:.4}) lt512=(gdn0={d:.4}/{d:.3} state={d:.4} logits={d:.4})\n",
+            .{ @tagName(pack), @tagName(ref.gdn_dt[0]), ge512_gdn0, lim.max_gdn0_ge512, ge512_state, ge512_logits, lt512_gdn0, lim.max_gdn0_lt512, lt512_state, lt512_logits },
+        );
+    }
 }

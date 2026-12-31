@@ -28,26 +28,13 @@ pub const QWEN4_MODEL_GRAPHS = [_][]const u8{
 };
 
 /// Validates that `cfg` is a legal BF16 affine (`oQ4e`/`oQ8e`/BF16) Qwen4 pack and produces
-/// its route summary. Refuses HINT8/HINT4L packs (`error.RoutePackMismatch`), unsupported
-/// bit-widths (only 2, 4, 8 for affine), and unsupported group sizes (only 64).
+/// its route summary. Refuses HINT8/HINT4L packs (`error.RoutePackMismatch`) and every value that `served_model`
+/// does not serve (`error.ModelValueNotServed`), the default bits and group size among them.
 pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
     if (cfg.pack_format != .oq4e or cfg.hint8.enabled) {
         return error.RoutePackMismatch;
     }
-    if (cfg.affine.enabled) {
-        if (cfg.affine.bits != 4 and cfg.affine.bits != 6 and cfg.affine.bits != 8 and cfg.affine.bits != 2) {
-            return error.UnsupportedQuantBits;
-        }
-        if (cfg.affine.group_size != 32 and cfg.affine.group_size != 64 and cfg.affine.group_size != 128) {
-            return error.UnsupportedGroupSize;
-        }
-        if (cfg.hidden_size == 0 or (cfg.hidden_size % cfg.affine.group_size) != 0) {
-            return error.InvalidLayerGeometry;
-        }
-    } else {
-        if (cfg.hidden_size == 0) return error.InvalidLayerGeometry;
-    }
-    const counts = try types.checkLayerCounts(cfg);
+    const counts = try types.checkSizes(cfg);
     return .{
         .active_route = .oq4e,
         .pack_format = cfg.pack_format,

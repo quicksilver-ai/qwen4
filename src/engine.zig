@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const quickcache = @import("quickcache");
 const config = @import("config.zig");
 const route = @import("route.zig");
 const memory_plan = @import("memory_plan.zig");
@@ -15,7 +16,6 @@ const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const pack_config = @import("shared/pack_config.zig");
-const served_model = @import("shared/served_model.zig");
 const suppress = @import("shared/suppress.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
@@ -28,20 +28,8 @@ pub const OpenParams = struct {
     max_concurrent: u32 = 1,
     /// Active hardware backend from `gpu_device.probeBackendKind()` (`.cpu` for host-only unit tests).
     backend: route.BackendKind = .cpu,
-    /// When true (the served `engine_entry` path), clamps `slots.len` to `active_route.maxConcurrent()`.
+    /// When true (the served `engine_entry` path), clamps `max_concurrent` to `active_route.maxConcurrent()`.
     clamp_to_route_max_concurrent: bool = false,
-};
-
-pub const SlotState = struct {
-    in_use: bool = false,
-    usable: bool = false,
-    req_id: u64 = 0,
-    seq_len: u32 = 0,
-};
-
-pub const RewindAction = enum {
-    noop,
-    full_reset,
 };
 
 pub const ProbeResult = struct {
@@ -50,7 +38,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || error{
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || quickcache.Error || error{
     ContextTooLong,
     InvalidConcurrency,
     InvalidQwen4NgramSize,
@@ -58,14 +46,10 @@ pub const OpenError = pack_config.LoadError || route.ParseError || route.Resolve
     InvalidQwen4NgramVocab,
 };
 
-pub const SlotError = error{
-    NoFreeSlots,
-    InvalidSlot,
-    InvalidRewindLength,
-    SlotUnusable,
-    PositionMismatch,
-    ContextOverflow,
-};
+fn estimatePerSlotKvBytes(cfg: config.Config, summary: routes.types.RouteManifestSummary, context_window: u32) u64 {
+    const kv_elems = @as(u64, summary.full_attn_layers) * 2 * @as(u64, cfg.num_key_value_heads) * @as(u64, context_window) * @as(u64, cfg.head_dim);
+    return @max(@as(u64, 1), kv_elems * 2);
+}
 
 pub const Engine = struct {
     allocator: Allocator,
@@ -76,6 +60,7 @@ pub const Engine = struct {
     ple_cache_mb: ?u32 = null,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
+    max_concurrent: u32,
     /// The chunk that the options ask for. If it is null, the Metal load plan picks the chunk.
     prefill_chunk_requested: ?u32,
     /// The chunk in use. `open` replaces it with the chunk of the Metal load plan.
@@ -88,7 +73,8 @@ pub const Engine = struct {
     prefill_router_requested: ?route.PrefillRouter = null,
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     prompt_reuse: bool = true,
-    slots: []SlotState,
+    /// Single-owner slot and KV-sequence state shared by `vtable` and `quickbatch.Scheduler`.
+    ledger: quickcache.Ledger,
     ple_ngram: ?ple_hash.NgramHash,
     basalt_sections: ?@import("shared/basalt_pack.zig").SectionBytes = null,
     suppress_mask: ?[]bool = null,
@@ -155,11 +141,7 @@ pub const Engine = struct {
 
         const summary = routes.validateAndSummarizeRoute(active_route, cfg) catch |err| {
             var why: [160]u8 = undefined;
-            if (active_route == .rdna_gguf) {
-                diag.setRefusalFmt("{s}", .{routes.rdna.unsupportedValue(cfg, &why)});
-            } else if (err == error.InvalidLayerGeometry) {
-                if (served_model.firstUnserved(&cfg)) |unserved| diag.setRefusalFmt("config.json: {f}", .{unserved});
-            }
+            diag.setRefusalFmt("{s}", .{routes.refusedValue(active_route, cfg, &why)});
             return err;
         };
 
@@ -170,15 +152,25 @@ pub const Engine = struct {
             cfg.eos_token_ids[0..cfg.num_eos_tokens],
             cfg.vocab_size,
             false,
+            diag.emit_logs,
+            &diag.refusal_text,
         );
         errdefer if (suppress_built) |*sb| sb.deinit(allocator);
 
-        const effective_conc: u32 = if (params.clamp_to_route_max_concurrent)
-            @min(params.max_concurrent, active_route.maxConcurrent())
-        else
-            params.max_concurrent;
-        const slots = try allocator.alloc(SlotState, effective_conc);
-        @memset(slots, .{});
+        const effective_conc: u32 = active_route.effectiveMaxConcurrent(
+            params.max_concurrent,
+            params.clamp_to_route_max_concurrent,
+        );
+        var ledger = try quickcache.Ledger.init(allocator, .{
+            .max_slots = effective_conc,
+            .num_pages = effective_conc,
+            .page_size = resolved_context,
+            .bytes_per_page = estimatePerSlotKvBytes(cfg, summary, resolved_context),
+            .state_kinds = .hybrid,
+            .contiguous_mode = true,
+            .enforce_owner_thread = true,
+        });
+        errdefer ledger.deinit();
 
         const draft_model = opts.draft_model;
         opts.draft_model = null;
@@ -191,6 +183,7 @@ pub const Engine = struct {
             .ple_cache_mb = opts.ple_cache_mb,
             .summary = summary,
             .context_window = resolved_context,
+            .max_concurrent = effective_conc,
             .prefill_chunk_requested = opts.prefill_chunk,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
@@ -198,7 +191,7 @@ pub const Engine = struct {
             .prefill_router_requested = opts.prefill_router,
             .prefill_router = opts.effectivePrefillRouter(),
             .prompt_reuse = opts.prompt_reuse,
-            .slots = slots,
+            .ledger = ledger,
             .ple_ngram = loaded.ple_ngram,
             .basalt_sections = loaded.basalt_sections,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
@@ -214,107 +207,8 @@ pub const Engine = struct {
             self.allocator.free(p);
             self.draft_model = null;
         }
-        self.allocator.free(self.slots);
-        self.slots = &.{};
-    }
-
-    pub fn allocSlot(self: *Engine, req_id: u64) SlotError!u32 {
-        return self.allocSlotAvoiding(req_id, null);
-    }
-
-    /// Takes the slot `avoid` only if no other one is free.
-    pub fn allocSlotAvoiding(self: *Engine, req_id: u64, avoid: ?u32) SlotError!u32 {
-        var found: ?u32 = null;
-        for (self.slots, 0..) |sl, idx| {
-            if (sl.in_use) continue;
-            found = @intCast(idx);
-            if (avoid != found) break;
-        }
-        const slot = found orelse return error.NoFreeSlots;
-        try self.allocSlotAt(req_id, slot, 0);
-        return slot;
-    }
-
-    /// Takes a free slot that already holds the state after `seq_len` tokens.
-    pub fn allocSlotAt(self: *Engine, req_id: u64, slot: u32, seq_len: u32) SlotError!void {
-        if (slot >= self.slots.len or self.slots[slot].in_use) return error.InvalidSlot;
-        if (seq_len > self.context_window) return error.ContextOverflow;
-        self.slots[slot] = .{ .in_use = true, .usable = true, .req_id = req_id, .seq_len = seq_len };
-    }
-
-    /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
-    /// room for `delta_tokens` WITHOUT mutating `usable` or `seq_len`.
-    /// Called by pre-GPU refusal guards and by `beginStep` so clean refusals never poison a slot.
-    pub fn checkStep(self: *const Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        const sl = self.slots[slot];
-        if (!sl.usable) return error.SlotUnusable;
-        if (expected_pos) |exp| {
-            if (exp != sl.seq_len) return error.PositionMismatch;
-        }
-        if (@as(u64, sl.seq_len) + @as(u64, delta_tokens) > @as(u64, self.context_window)) {
-            return error.ContextOverflow;
-        }
-    }
-
-    /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
-    /// room for `delta_tokens`, then marks `usable = false` until `commitStep` or a full reset.
-    /// Validation errors return BEFORE mutating `usable` or `seq_len`.
-    pub fn beginStep(self: *Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
-        try self.checkStep(slot, expected_pos, delta_tokens);
-        self.slots[slot].usable = false;
-    }
-
-    /// Completes a step started by `beginStep`, advancing `seq_len` by `delta_tokens` and
-    /// restoring `usable = true`.
-    pub fn commitStep(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        const sl = &self.slots[slot];
-        if (sl.usable) return error.SlotUnusable;
-        const next_u64 = @as(u64, sl.seq_len) + @as(u64, delta_tokens);
-        if (next_u64 > @as(u64, self.context_window)) return error.ContextOverflow;
-        sl.seq_len = @intCast(next_u64);
-        sl.usable = true;
-        return sl.seq_len;
-    }
-
-    /// Validates a rewind request against the single-owner slot contract (qwen4#14):
-    /// - `new_len == 0`: full reset (always accepted on an allocated slot, even when `!usable`).
-    /// - `!usable` with `new_len != 0`: refused (`error.SlotUnusable`).
-    /// - `new_len == seq_len`: no-op (`.noop`).
-    /// - Anything else (`0 < new_len < seq_len` or `new_len > seq_len`): refused
-    ///   (`error.InvalidRewindLength`) with zero state mutation.
-    pub fn planRewind(self: *const Engine, slot: u32, new_len: u32) SlotError!RewindAction {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        const sl = self.slots[slot];
-        if (new_len == 0) return .full_reset;
-        if (!sl.usable) return error.SlotUnusable;
-        if (new_len == sl.seq_len) return .noop;
-        return error.InvalidRewindLength;
-    }
-
-    /// Completes a full reset to position 0, restoring `usable = true`.
-    pub fn finishFullReset(self: *Engine, slot: u32) SlotError!void {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        self.slots[slot].seq_len = 0;
-        self.slots[slot].usable = true;
-    }
-
-    pub fn advanceSlot(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
-        try self.beginStep(slot, null, delta_tokens);
-        return self.commitStep(slot, delta_tokens);
-    }
-
-    pub fn rewindSlot(self: *Engine, slot: u32, new_len: u32) SlotError!void {
-        switch (try self.planRewind(slot, new_len)) {
-            .noop => {},
-            .full_reset => try self.finishFullReset(slot),
-        }
-    }
-
-    pub fn freeSlot(self: *Engine, slot: u32) SlotError!void {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        self.slots[slot] = .{};
+        self.ledger.close() catch {};
+        self.ledger.deinit();
     }
 
     pub fn layerPlan(self: *const Engine, layer_idx: u32, is_prefill: bool) routes.types.LayerGraphBinding {
@@ -334,7 +228,8 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     const cfg_json =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
-        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
     const gen_json = "{\"eos_token_id\":[248046,248044]}";
@@ -367,6 +262,7 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     // #111 review (g): openFromDir clamps requested context_window to max_position_embeddings.
     const cfg_short =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":8192,"eos_token_id":248044},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;

@@ -14,6 +14,10 @@ const config = @import("../config.zig");
 const route = @import("../route.zig");
 const weights = @import("../routes/weights.zig");
 const pack_fs = @import("pack_fs.zig");
+const Refusal = @import("metal_weights.zig").Refusal;
+
+/// The refusal of a folder for which `probeSafetensorsWeights` is false. The argument is the folder.
+pub const NO_WEIGHTS = "'{s}' has no weights: neither model.safetensors.index.json nor model.safetensors is there; run the download again";
 
 pub const OpenShardError = error{
     ShardOpenFailed,
@@ -99,6 +103,9 @@ pub const CheckpointIndex = struct {
 pub const LoadIndexError = st.ParseError || weights.ValidationError || error{
     NoSafetensorsFound,
     IndexFileReadFailed,
+    /// `model.safetensors.index.json` lists a file that is not in the folder, for example after an
+    /// interrupted download.
+    WeightFileMissing,
     ShardReadFailed,
     DuplicateTensorName,
     MissingRequiredTensor,
@@ -130,18 +137,39 @@ pub fn probeSafetensorsWeights(allocator: Allocator, model_dir: []const u8) erro
     return false;
 }
 
-fn readSafetensorsHeader(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8, id_out: *pack_fs.FileId) LoadIndexError!st.HeaderManifest {
-    var shard = pack.openShard(name) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.ShardReadFailed,
+fn readSafetensorsHeader(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8, id_out: *pack_fs.FileId, refusal_out: ?*Refusal) LoadIndexError!st.HeaderManifest {
+    var shard = pack.openShard(name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound => return error.WeightFileMissing,
+        else => {
+            Refusal.setOpt(refusal_out, "'{s}/{s}' cannot be read: {s}", .{ pack.path, name, @errorName(err) });
+            return error.ShardReadFailed;
+        },
     };
     defer shard.close();
     // Before the header, so that a write during the read also counts as a change.
     id_out.* = shard.id() catch return error.ShardReadFailed;
     return parseShardHeader(allocator, &shard) catch |err| {
-        if (err != error.OutOfMemory) std.log.warn("qwen4: '{s}/{s}' is not a valid SafeTensors file: {s}", .{ pack.path, name, @errorName(err) });
+        if (err != error.OutOfMemory) {
+            std.log.warn("qwen4: '{s}/{s}' is not a valid SafeTensors file: {s}", .{ pack.path, name, @errorName(err) });
+            Refusal.setOpt(refusal_out, "'{s}/{s}' is not a valid SafeTensors file: {s}", .{ pack.path, name, @errorName(err) });
+        }
         return err;
     };
+}
+
+fn refuseIncomplete(pack: *const pack_fs.ModelPack, shard_names: []const []u8, missing: []const u8, refusal_out: ?*Refusal) error{OutOfMemory}!void {
+    var present: usize = 0;
+    for (shard_names) |name| {
+        // A file that cannot be read is there.
+        const there = pack.exists(name) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else true;
+        present += @intFromBool(there);
+    }
+    Refusal.setOpt(
+        refusal_out,
+        "'{s}' is incomplete: {s} is missing ({d} of {d} weight files are there); run the download again",
+        .{ pack.path, missing, present, shard_names.len },
+    );
 }
 
 fn parseShardHeader(allocator: Allocator, shard: *const pack_fs.Shard) LoadIndexError!st.HeaderManifest {
@@ -165,7 +193,7 @@ fn parseShardHeader(allocator: Allocator, shard: *const pack_fs.Shard) LoadIndex
     return manifest;
 }
 
-fn collectShardNames(allocator: Allocator, pack: *const pack_fs.ModelPack) LoadIndexError![][]u8 {
+fn collectShardNames(allocator: Allocator, pack: *const pack_fs.ModelPack, refusal_out: ?*Refusal) LoadIndexError![][]u8 {
     const idx_bytes_opt = pack.readOptional(allocator, "model.safetensors.index.json", 32 * 1024 * 1024) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.IndexFileReadFailed,
@@ -211,7 +239,10 @@ fn collectShardNames(allocator: Allocator, pack: *const pack_fs.ModelPack) LoadI
         error.OutOfMemory => error.OutOfMemory,
         else => error.ShardReadFailed,
     };
-    if (!has_single) return error.NoSafetensorsFound;
+    if (!has_single) {
+        Refusal.setOpt(refusal_out, NO_WEIGHTS, .{pack.path});
+        return error.NoSafetensorsFound;
+    }
     const out = try allocator.alloc([]u8, 1);
     errdefer allocator.free(out);
     out[0] = try allocator.dupe(u8, "model.safetensors");
@@ -220,19 +251,25 @@ fn collectShardNames(allocator: Allocator, pack: *const pack_fs.ModelPack) LoadI
 
 /// Indexes all SafeTensors shards in `model_dir` (header-only reads, zero tensor data I/O).
 pub fn indexCheckpointDir(allocator: Allocator, model_dir: []const u8) LoadIndexError!CheckpointIndex {
+    return indexCheckpointDirWithRefusal(allocator, model_dir, null);
+}
+
+/// `refusal_out` gets a text if a weight file is missing or cannot be used, or the folder has none.
+/// Every other error leaves it as it is.
+pub fn indexCheckpointDirWithRefusal(allocator: Allocator, model_dir: []const u8, refusal_out: ?*Refusal) LoadIndexError!CheckpointIndex {
     const pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
         error.NotFound => error.NoSafetensorsFound,
         error.OutOfMemory => error.OutOfMemory,
         else => error.WeightsUnreadable,
     };
-    return indexCheckpointPack(allocator, pack);
+    return indexCheckpointPack(allocator, pack, refusal_out);
 }
 
-/// Like `indexCheckpointDir`, for an open folder. Takes `pack`, also if it fails.
-pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack) LoadIndexError!CheckpointIndex {
+/// Like `indexCheckpointDirWithRefusal`, for an open folder. Takes `pack`, also if it fails.
+pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack, refusal_out: ?*Refusal) LoadIndexError!CheckpointIndex {
     var pack = pack_in;
     errdefer pack.deinit();
-    const shard_names = try collectShardNames(allocator, &pack);
+    const shard_names = try collectShardNames(allocator, &pack, refusal_out);
     errdefer pack_fs.freeNames(allocator, shard_names);
 
     const shard_ids = try allocator.alloc(pack_fs.FileId, shard_names.len);
@@ -253,7 +290,10 @@ pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack) Loa
     var has_dflash2 = false;
 
     for (shard_names, 0..) |name, si| {
-        manifests[si] = try readSafetensorsHeader(allocator, &pack, name, &shard_ids[si]);
+        manifests[si] = readSafetensorsHeader(allocator, &pack, name, &shard_ids[si], refusal_out) catch |err| {
+            if (err == error.WeightFileMissing) try refuseIncomplete(&pack, shard_names, name, refusal_out);
+            return err;
+        };
         loaded_cnt = si + 1;
         for (manifests[si].entries) |ent| {
             if (st.parsePleShardName(ent.name) != null) {

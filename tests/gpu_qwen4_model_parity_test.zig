@@ -4292,16 +4292,17 @@ test "qwen4 live GPU: unified GdnStepSplit4Decode2Disp (TL=1 & TL=8, joined QKVZ
     }
 }
 
-test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-bit (0-ULP)" {
-    const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+test "qwen4 GPU parity: encodeHcReadFused at M=2..64 matches M=1 row by row bit-for-bit (0-ULP)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    for ([_]i32{ 2, 8, 9, 15, 16, 17, 24, 25, 32, 33, 62, 64 }) |m| try expectHcReadMatchesSingleRows(&ctx, m);
+}
 
+fn expectHcReadMatchesSingleRows(ctx: *qs.Context, m: i32) !void {
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    const m: i32 = 62;
     const h_in = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
     const prev_out = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
     const prev_inj = try arena.allocTensor(&.{ m, 4 }, .bfloat16);
@@ -4345,9 +4346,10 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     };
 
     const dummy_t = try arena.allocTensor(&.{1}, .bfloat16);
-    const n4_sc = try arena.allocTensor(&.{ 8, 4, 2048 }, .bfloat16);
-    const dp_sc = try arena.allocTensor(&.{ 8, 4, 256 }, .float32);
-    const ip_sc = try arena.allocTensor(&.{ 8, 4, 4 }, .float32);
+    const round_rows = qwen4.routes.forward_dataflow.HC_DEC_ROUND_ROWS;
+    const n4_sc = try arena.allocTensor(&.{ round_rows, 4, 2048 }, .bfloat16);
+    const dp_sc = try arena.allocTensor(&.{ round_rows, 4, 256 }, .float32);
+    const ip_sc = try arena.allocTensor(&.{ round_rows, 4, 4 }, .float32);
     const hc_sc: qwen4.routes.forward_dataflow.HcScratch = .{
         .n4_unit = dummy_t,
         .n4 = n4_sc,
@@ -4367,7 +4369,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
         .inj_part_f32 = ip_sc,
     };
 
-    var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+    var s = try qwen4.routes.gpu_step.StepScope.begin(ctx, null);
     errdefer s.abort();
     const enc = &s.enc;
     try qwen4.routes.forward_dataflow.encodeHcReadFused(
@@ -4410,7 +4412,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     for (inj_tiled.hostSlice(u16).?, inj_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_inj += 1; };
     var bad_hn: usize = 0;
     for (h_next_tiled.hostSlice(u16).?, h_next_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_hn += 1; };
-    std.debug.print("[qwen4 HC tiled M=62 vs 62x M=1] PASS bad_mix={d} bad_inj={d} bad_hn={d}\n", .{ bad_mix, bad_inj, bad_hn });
+    std.debug.print("[qwen4 HC M={d} vs M=1] bad_mix={d} bad_inj={d} bad_hn={d}\n", .{ m, bad_mix, bad_inj, bad_hn });
     try std.testing.expectEqual(@as(usize, 0), bad_mix);
     try std.testing.expectEqual(@as(usize, 0), bad_inj);
     try std.testing.expectEqual(@as(usize, 0), bad_hn);
@@ -4647,7 +4649,10 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
         );
         defer exec.deinit();
         try std.testing.expect(exec.weights.mtp != null);
+        // The depth is the one of the plan, also if the variable changes after the open.
+        try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "1", 1));
         try std.testing.expectEqual(@as(u32, 2), exec.maxDraftTokens());
+        try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1));
 
         // Reference plain decode on slot 1: prefill + 12 plain 1-token steps.
         var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
@@ -9898,10 +9903,10 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             var c_s: u32 = 0;
             const hint: qwen4.vtable.CacheHint = .{};
             const pspan = qwen4.vtable.Span(u32).of(prompt_buf[0..tc.past]);
-            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(100 + ci * 2), pspan, &hint, &sl_plain, &c_p).isOk());
-            defer vt.free_slot.?(handle, sl_plain, 0, 0);
-            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(101 + ci * 2), pspan, &hint, &sl_spec, &c_s).isOk());
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(100 + ci * 2), pspan, &hint, &sl_spec, &c_s).isOk());
             defer vt.free_slot.?(handle, sl_spec, 0, 0);
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(101 + ci * 2), pspan, &hint, &sl_plain, &c_p).isOk());
+            defer vt.free_slot.?(handle, sl_plain, 0, 0);
 
             // Prefill both slots identically.
             for ([_]u64{ sl_plain, sl_spec }) |sl| {
@@ -11006,6 +11011,112 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
     std.debug.print("[qsa-1m-tiled-loops] PASS (M=192 & M=150, 64-row forced tiling 0-ULP bit-exact vs untiled on NAX INT8 and BF16 fallback)\n", .{});
 }
 
+test "qwen4-1m: tiled QSA NAX score+select bit-exact across tile heights 64, 128, 192 at nb > 131072" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+
+    const testing = std.testing;
+    const fd = qwen4.routes.forward_dataflow;
+    const qsa_nh: u32 = 4;
+    const qsa_hd: u32 = 128;
+    const qsa_blk_sz: u32 = 4;
+    const block_topk: u32 = 512;
+    const nb_after: u32 = 131_080;
+    const m_u32: u32 = 256;
+    const m_i: i32 = @intCast(m_u32);
+    const kv_pos: u32 = nb_after * qsa_blk_sz - m_u32;
+
+    var arena = try ctx.createArena(96 * 1024 * 1024);
+    defer arena.deinit();
+
+    const q_q = try arena.allocTensor(&.{ 1, @intCast(qsa_nh), m_i, @intCast(qsa_hd) }, .int8);
+    const q_s = try arena.allocTensor(&.{@intCast(qsa_nh * m_u32)}, .float32);
+    const pool_q = try arena.allocTensor(&.{ 1, @intCast(nb_after), @intCast(qsa_hd) }, .int8);
+    const pool_s = try arena.allocTensor(&.{@intCast(nb_after)}, .float32);
+    const scores_buf = try arena.allocTensor(&.{ 192, @intCast(nb_after) }, .float16);
+    const ids_ref = try arena.allocTensor(&.{ m_i, @intCast(block_topk) }, .int32);
+    const ids_cur = try arena.allocTensor(&.{ m_i, @intCast(block_topk) }, .int32);
+    var ids_ref_3d = try qs.Tensor.initContiguous(ids_ref.mtlBuf(), ids_ref.byteOffset(), ids_ref.hostPtr(), &.{ 1, m_i, @intCast(block_topk) }, .int32);
+    ids_ref_3d.owner = ids_ref.owner;
+    var ids_cur_3d = try qs.Tensor.initContiguous(ids_cur.mtlBuf(), ids_cur.byteOffset(), ids_cur.hostPtr(), &.{ 1, m_i, @intCast(block_topk) }, .int32);
+    ids_cur_3d.owner = ids_cur.owner;
+
+    var rng = std.Random.DefaultPrng.init(0x5120_1310_8064);
+    const rgen = rng.random();
+    for (q_q.hostSlice(i8).?) |*v| v.* = rgen.intRangeAtMost(i8, -127, 127);
+    for (q_s.hostSlice(f32).?) |*v| v.* = 0.005 + 0.02 * rgen.float(f32);
+    for (pool_q.hostSlice(i8).?, 0..) |*v, idx| {
+        const s: u32 = @truncate((idx *% 2654435761) ^ (idx >> 7));
+        v.* = @as(i8, @intCast(@as(i32, @intCast(s & 0xFF)) - 128));
+    }
+    for (pool_s.hostSlice(f32).?, 0..) |*v, idx| {
+        v.* = 0.004 + 0.015 * @as(f32, @floatFromInt(idx & 63)) / 63.0;
+    }
+
+    const tile_heights = [_]u32{ 64, 128, 192 };
+    for (tile_heights, 0..) |th, ti| {
+        const scores_view = try qs.Tensor.initContiguous(
+            scores_buf.mtlBuf(),
+            scores_buf.byteOffset(),
+            scores_buf.hostPtr(),
+            &.{ @intCast(th), @intCast(nb_after) },
+            .float16,
+        );
+        var sv = scores_view;
+        sv.owner = scores_buf.owner;
+        try testing.expectEqual(th, fd.computeQsaScoreRuntimeTileRows(m_u32, nb_after, sv.elemCount()));
+
+        const dst = if (ti == 0) ids_ref else ids_cur;
+        const dst_3d = if (ti == 0) ids_ref_3d else ids_cur_3d;
+        @memset(dst.hostSlice(i32).?, -999);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try fd.encodeQsaScoreSelectTiledNax(
+            ctx.dev,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
+            &enc,
+            q_q,
+            q_s,
+            pool_q,
+            pool_s,
+            sv,
+            dst,
+            dst_3d,
+            m_u32,
+            nb_after,
+            block_topk,
+            kv_pos,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const out_ids = dst.hostSlice(i32).?;
+        for (0..m_u32) |r| {
+            const max_valid_blk: i32 = @intCast((kv_pos + @as(u32, @intCast(r)) + 1) / qsa_blk_sz);
+            var valid_cnt: usize = 0;
+            for (0..block_topk) |k| {
+                const bid = out_ids[r * block_topk + k];
+                if (bid != 0x7fffffff) {
+                    try testing.expect(bid >= 0 and bid < max_valid_blk);
+                    valid_cnt += 1;
+                }
+            }
+            try testing.expectEqual(@as(usize, block_topk), valid_cnt);
+        }
+        if (ti > 0) {
+            try testing.expectEqualSlices(i32, ids_ref.hostSlice(i32).?, out_ids);
+        }
+    }
+    std.debug.print("[qsa-1m-tile-heights] PASS (nb=131080 > 131072, M=256: tile heights 64 == 128 == 192 0-ULP bit-exact)\n", .{});
+}
+
 test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Argmax/TopK, padding tail TGs, and host mask union" {
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch |err| switch (err) {
@@ -11925,14 +12036,14 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     defer alloc.free(cfg_json);
 
     const LogCapture = struct {
-        saw_single_stream_warn: bool = false,
+        saw_clamp_warn: bool = false,
         fn onLog(ctx_ptr: *anyopaque, msg: *const qwen4.vtable.LogMsg) callconv(.c) void {
             const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
             const s = msg.textSlice();
-            if (std.mem.indexOf(u8, s, "1 request at a time") != null and
-                std.mem.indexOf(u8, s, "queues up to 16") != null)
+            if (std.mem.indexOf(u8, s, "max_concurrent=20") != null and
+                std.mem.indexOf(u8, s, "clamped to 16") != null)
             {
-                st.saw_single_stream_warn = true;
+                st.saw_clamp_warn = true;
             }
         }
     };
@@ -11950,32 +12061,49 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
         .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
         .host = &host,
     };
-    var open_req_4 = open_req_1;
-    open_req_4.max_concurrent = 4;
+    var open_req_16 = open_req_1;
+    open_req_16.max_concurrent = 16;
+    var open_req_20 = open_req_1;
+    open_req_20.max_concurrent = 20;
 
     const eng = qwen4.engine_entry.loadEngineV2();
 
-    // 1. load_bytes clamps max_concurrent to 1 (no 4x slot arena budget).
+    // 1. load_bytes clamps max_concurrent > 16 to 16 (and grows from 1 -> 16).
     var bytes_1: u64 = 0;
-    var bytes_4: u64 = 0;
+    var bytes_16: u64 = 0;
+    var bytes_20: u64 = 0;
     try std.testing.expect(eng.load_bytes.?(&open_req_1, &bytes_1).isOk());
-    try std.testing.expect(eng.load_bytes.?(&open_req_4, &bytes_4).isOk());
-    try std.testing.expectEqual(bytes_1, bytes_4);
+    try std.testing.expect(eng.load_bytes.?(&open_req_16, &bytes_16).isOk());
+    try std.testing.expect(eng.load_bytes.?(&open_req_20, &bytes_20).isOk());
+    try std.testing.expect(bytes_16 > bytes_1);
+    try std.testing.expectEqual(bytes_16, bytes_20);
 
-    // 2. open with max_concurrent=4 forces max_concurrent=1, caps.batches=false, and reports it clearly.
+    // 2. open with max_concurrent=20 clamps to 16, sets caps.batches=true, and logs the clamp clearly.
+    {
+        var clamp_info: qwen4.engine_entry.Info = .{};
+        var clamp_v: qwen4.engine_entry.Verdict = .{};
+        const clamp_eh = eng.open.?(&open_req_20, &clamp_info, &clamp_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(clamp_eh);
+        try std.testing.expect(clamp_v.isOk());
+        try std.testing.expectEqual(@as(u32, 16), clamp_info.max_concurrent);
+        try std.testing.expect(clamp_info.caps.batches);
+        try std.testing.expect(clamp_info.caps.drafts);
+        try std.testing.expect(log_cap.saw_clamp_warn);
+        const startup_s = clamp_info.startupSlice();
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=20") != null);
+        try std.testing.expect(std.mem.indexOf(u8, startup_s, "clamped to 16") != null);
+    }
+
+    // Open single-stream (max_concurrent=1) to verify 16-queue busy cap, immediate queued cancel,
+    // and mid-verify-commit cancel replay without changing any queue or cancel invariant.
     var e_info: qwen4.engine_entry.Info = .{};
     var e_v: qwen4.engine_entry.Verdict = .{};
-    const eh = eng.open.?(&open_req_4, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    const eh = eng.open.?(&open_req_1, &e_info, &e_v) orelse return error.TestUnexpectedResult;
     defer eng.close.?(eh);
     try std.testing.expect(e_v.isOk());
     try std.testing.expectEqual(@as(u32, 1), e_info.max_concurrent);
     try std.testing.expect(!e_info.caps.batches);
     try std.testing.expect(e_info.caps.drafts);
-    try std.testing.expect(log_cap.saw_single_stream_warn);
-    const startup_s = e_info.startupSlice();
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "1 request at a time") != null);
-    try std.testing.expect(std.mem.indexOf(u8, startup_s, "queues up to 16") != null);
 
     const SyncCol = struct {
         mu: std.Io.Mutex = .init,
@@ -15016,19 +15144,34 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             .hint8,
             1024,
             512,
-            2,
+            1,
             16 * 1024 * 1024 * 1024,
             null,
             null,
         );
         defer exec.deinit();
+        var exec_ref = try qwen4.metal_executor.MetalExecutor.init(
+            alloc,
+            dir,
+            cfg,
+            .hint8,
+            1024,
+            512,
+            1,
+            16 * 1024 * 1024 * 1024,
+            null,
+            null,
+        );
+        defer exec_ref.deinit();
+        const rt_before_139_ref = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec_ref.ctx.dev.runtimeCompileCount() else 0;
 
         const S: i32 = 512;
         const kh: i32 = @intCast(cfg.hc_count * cfg.hidden_size);
         const lr: i32 = @intCast(cfg.hc_lowrank);
         const mtp_w = &exec.weights.mtp.?;
+        const mtp_w_ref = &exec_ref.weights.mtp.?;
         const s0 = &exec.slot_states[0].mtp.?;
-        const s1 = &exec.slot_states[1].mtp.?;
+        const s1 = &exec_ref.slot_states[0].mtp.?;
         s0.reset();
         s1.reset();
         @memset(s0.k_cache.hostSlice(u8).?, 0);
@@ -15049,6 +15192,18 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         const two_s = try obs_arena.allocTensor(&.{1}, .bfloat16);
         two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
         const sc_base = obs_arena.offset;
+
+        var obs_arena_ref = try exec_ref.ctx.createArena(160 * 1024 * 1024);
+        defer obs_arena_ref.deinit();
+        const h_all_ref = try obs_arena_ref.allocTensor(&.{ S, kh }, .bfloat16);
+        @memcpy(h_all_ref.hostSlice(u16).?, h_all.hostSlice(u16).?);
+        const tok_all_ref = try obs_arena_ref.allocTensor(&.{S}, .int32);
+        @memcpy(tok_all_ref.hostSlice(i32).?, tok_all.hostSlice(i32).?);
+        const ones_all_ref = try obs_arena_ref.allocTensor(&.{ S, lr }, .bfloat16);
+        @memcpy(ones_all_ref.hostSlice(u16).?, ones_all.hostSlice(u16).?);
+        const two_s_ref = try obs_arena_ref.allocTensor(&.{1}, .bfloat16);
+        two_s_ref.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+        const sc_base_ref = obs_arena_ref.offset;
 
         const viewT = struct {
             fn make(t: qs.Tensor, byte_off: usize, shape: []const i32, dt: qs.DType) !qs.Tensor {
@@ -15083,22 +15238,27 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 two_s,
                 null,
             );
-            enc.memoryBarrierBuffers();
-            sc.rewind(sc_base);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            var cb_ref = try exec_ref.ctx.beginCommandBuffer(true);
+            var enc_ref = try cb_ref.beginComputeConcurrent();
+            var sc_ref = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&obs_arena_ref, sc_base_ref);
             // Candidate: two 256-row passes
             const half: usize = 256;
-            const h_lo = try viewT(h_all, 0, &.{ 256, kh }, .bfloat16);
-            const h_hi = try viewT(h_all, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
-            const t_lo = try viewT(tok_all, 0, &.{256}, .int32);
-            const t_hi = try viewT(tok_all, half * 4, &.{256}, .int32);
-            const ones_256 = try viewT(ones_all, 0, &.{ 256, lr }, .bfloat16);
+            const h_lo = try viewT(h_all_ref, 0, &.{ 256, kh }, .bfloat16);
+            const h_hi = try viewT(h_all_ref, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
+            const t_lo = try viewT(tok_all_ref, 0, &.{256}, .int32);
+            const t_hi = try viewT(tok_all_ref, half * 4, &.{256}, .int32);
+            const ones_256 = try viewT(ones_all_ref, 0, &.{ 256, lr }, .bfloat16);
             try qwen4.drafter_mtp.encodeMtpObservePairs(
-                exec.ctx.dev,
-                exec.fcCache(),
-                &enc,
-                &sc,
-                &exec.weights,
-                mtp_w,
+                exec_ref.ctx.dev,
+                exec_ref.fcCache(),
+                &enc_ref,
+                &sc_ref,
+                &exec_ref.weights,
+                mtp_w_ref,
                 cfg,
                 s1,
                 &cur1,
@@ -15106,18 +15266,18 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 t_lo,
                 1,
                 ones_256,
-                two_s,
+                two_s_ref,
                 null,
             );
-            enc.memoryBarrierBuffers();
-            sc.rewind(sc_base);
+            enc_ref.memoryBarrierBuffers();
+            sc_ref.rewind(sc_base_ref);
             try qwen4.drafter_mtp.encodeMtpObservePairs(
-                exec.ctx.dev,
-                exec.fcCache(),
-                &enc,
-                &sc,
-                &exec.weights,
-                mtp_w,
+                exec_ref.ctx.dev,
+                exec_ref.fcCache(),
+                &enc_ref,
+                &sc_ref,
+                &exec_ref.weights,
+                mtp_w_ref,
                 cfg,
                 s1,
                 &cur1,
@@ -15125,11 +15285,11 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
                 t_hi,
                 257,
                 ones_256,
-                two_s,
+                two_s_ref,
                 null,
             );
-            enc.end();
-            _ = try cb.commitAndWait();
+            enc_ref.end();
+            _ = try cb_ref.commitAndWait();
         }
         try std.testing.expectEqual(cur0, cur1);
         try std.testing.expectEqualSlices(u8, s0.k_cache.hostSlice(u8).?, s1.k_cache.hostSlice(u8).?);
@@ -15138,6 +15298,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         try std.testing.expectEqual(late_before_139, qwen4.fc_dispatch.lateFcSpecializations());
         if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
             try std.testing.expectEqual(rt_before_139, exec.ctx.dev.runtimeCompileCount());
+            try std.testing.expectEqual(rt_before_139_ref, exec_ref.ctx.dev.runtimeCompileCount());
         }
         std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool, late_fc=0, rt_jit=0)\n", .{});
     }
