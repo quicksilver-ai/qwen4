@@ -3032,11 +3032,13 @@ pub const MetalExecutor = struct {
             // A commit keeps what it gathers until the accepted rows are in the context.
             const commit = planDFlash2CommitBytes(resolved_cfg, active_route, counts.gdn_layers, counts.full_attn_layers, dp.config) +
                 drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, spec_decode.MAX_VERIFY_TOKENS);
-            // The context rows go first and give their buffers back to the draft.
+            // The context rows go first and give their buffers back to the draft, except the
+            // tiny gathered `kraw_list` kept live until QSA pool+tail runs during Selector Head.
+            const kraw_keep = planDFlash2CommitKrawBytes(resolved_cfg, counts.full_attn_layers);
             drafter_chained_scratch = @max(
                 commit,
                 drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
-                drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size),
+                kraw_keep + drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size),
             );
             scratch_extras = .{
                 .alone = stage + drafter_chained_scratch,
@@ -6542,6 +6544,69 @@ pub const MetalExecutor = struct {
         return cur.high_water;
     }
 
+    /// Bytes held by `kraw_list` across a DFlash2 draft when QSA pool+tail is deferred into
+    /// Selector Head's Pass-1 wave (`verifyCommitAndDraftNextTree` and `executeCommitFastPath`).
+    pub fn planDFlash2CommitKrawBytes(cfg: config.Config, full_layers: u32) u64 {
+        var cur = drafter_dflash2.ScratchCursor.initPlan();
+        const rows: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
+        const hd: i32 = @intCast(@max(cfg.qsa.head_dim, 128));
+        for (0..full_layers) |_| {
+            _ = cur.allocTensor(&.{ rows, hd }, .bfloat16) catch unreachable;
+        }
+        return cur.high_water;
+    }
+
+    /// Splits `n_gdn` deferred `gdn_decode_replay` dispatches across the 3 Selector Head waves:
+    ///   - Wave 3b (`during_pass1`, Q2 LM-head Pass-1): `[0 .. s1)` (40%, e.g. 12 of 30)
+    ///   - Wave 3c (`during_pass2`, 7-TG rerank):       `[s1 .. s2)` (40%, e.g. 12 of 30)
+    ///   - Wave 3d (`during_edges`, 7-TG edges_probs):  `[s2 .. n_gdn)` (20%, e.g. 6 of 30)
+    pub fn gdnReplayWaveSplits(n_gdn: usize) struct { s1: usize, s2: usize } {
+        return .{
+            .s1 = (n_gdn * 2) / 5,
+            .s2 = (n_gdn * 4) / 5,
+        };
+    }
+
+    fn encodeGdnDecodeReplayRange(
+        dev: qs.Device,
+        pcache: *qs.PipelineCache,
+        enc: *qs.Encoder,
+        sl: *const forward_dataflow.SlotDataflowState,
+        vc: *const spec_decode.VerifyCaptureState,
+        gdn_alt: []const quickweights.GdnStateDvDk,
+        conv_alt: []const qs.Tensor,
+        active_i: i32,
+        path_t: qs.Tensor,
+        n_path_t: qs.Tensor,
+        conv_rows_t: qs.Tensor,
+        start_gi: usize,
+        end_gi: usize,
+    ) forward_dataflow.DataflowError!void {
+        for (start_gi..end_gi) |gi| {
+            const gi_idx = sl.gdnBufIdx(gi);
+            const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+            const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+            const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
+            const pk_v = try forward_dataflow.viewAs(vc.gdn_pk[gi], &.{ active_i, 16, 128 }, .float32);
+            const pv_v = try forward_dataflow.viewAs(vc.gdn_pv[gi], &.{ active_i, 32, 128 }, .float32);
+            const pg_v = try forward_dataflow.viewAs(vc.gdn_pg[gi], &.{ active_i, 32, 2 }, .float32);
+            const ci_v = try forward_dataflow.viewAs(vc.gdn_conv_in[gi], &.{ 1, active_i + 3, 8192 }, .bfloat16);
+            const co_v = try forward_dataflow.viewAs(co_raw, &.{ 1, 3, 8192 }, .bfloat16);
+            _ = try turbonax_gdn.encodeDecodeReplay(dev, pcache, enc, .{
+                .state_in = st_in,
+                .pk = pk_v,
+                .pv = pv_v,
+                .pg = pg_v,
+                .path = path_t,
+                .n_path = n_path_t,
+                .conv_in = ci_v,
+                .conv_rows = conv_rows_t,
+                .state_out = st_out,
+                .conv_out = co_v,
+            });
+        }
+    }
+
     /// What a DFlash2 commit holds in the scratch arena when it appends the accepted rows, in `verifyCommitAndDraftNextTree`
     /// and in `executeCommitFastPath`: the replay on oQ4e, the gathered index keys and taps, and the pooling of the keys.
     pub fn planDFlash2CommitBytes(cfg: config.Config, active_route: route.ActiveRoute, gdn_layers: u32, full_layers: u32, df2_cfg: drafter_dflash2.DFlash2Config) u64 {
@@ -6842,33 +6907,32 @@ pub const MetalExecutor = struct {
         enc.memoryBarrierBuffers();
         var sc_cur = drafter_dflash2.ScratchCursor.fromArenaAt(scratch, post_stage_off);
 
-        // ── Wave 1: All 4 commit subsystems concurrently (device-driven `out_n_path`/`out_path`) ──
-        // 1. GDN recurrent state + conv1d replay into ping-pong alt buffers (30 layers).
-        for (0..sl.gdn_states.len) |gi| {
-            const gi_idx = sl.gdnBufIdx(gi);
-            const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-            const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-            const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
-            const pk_v = try forward_dataflow.viewAs(vc.gdn_pk[gi], &.{ active_i, 16, 128 }, .float32);
-            const pv_v = try forward_dataflow.viewAs(vc.gdn_pv[gi], &.{ active_i, 32, 128 }, .float32);
-            const pg_v = try forward_dataflow.viewAs(vc.gdn_pg[gi], &.{ active_i, 32, 2 }, .float32);
-            const ci_v = try forward_dataflow.viewAs(vc.gdn_conv_in[gi], &.{ 1, active_i + 3, 8192 }, .bfloat16);
-            const co_v = try forward_dataflow.viewAs(co_raw, &.{ 1, 3, 8192 }, .bfloat16);
-            _ = try turbonax_gdn.encodeDecodeReplay(dev, pcache, enc, .{
-                .state_in = st_in,
-                .pk = pk_v,
-                .pv = pv_v,
-                .pg = pg_v,
-                .path = out_path,
-                .n_path = out_n_path,
-                .conv_in = ci_v,
-                .conv_rows = out_conv_rows,
-                .state_out = st_out,
-                .conv_out = co_v,
-            });
+        // ── Wave 1: Commit gathers (plus inline GDN replay only when no Round N+1 draft follows) ──
+        // When `fuse_next_draft == true`, DFlash2 only depends on `5x df2_taps_gathered` (not on
+        // GDN state or QSA pools). Deferring `30x gdn_decode_replay` and `10x qsa_pool_k_prep_with_tail_dyn`
+        // into Selector Head's 3 waves overlaps them with Q2 LM-head / 7-TG rerank / 7-TG edges_probs
+        // with zero kernel changes and 0-ULP bit-exact outputs.
+        if (!fuse_next_draft) {
+            try encodeGdnDecodeReplayRange(
+                dev,
+                pcache,
+                enc,
+                sl,
+                vc,
+                gdn_alt,
+                conv_alt,
+                active_i,
+                out_path,
+                out_n_path,
+                out_conv_rows,
+                0,
+                sl.gdn_states.len,
+            );
         }
 
         // 2. Full-Attention KV + kraw dynamic path gather (10 layers).
+        //    Allocated FIRST at `post_stage_off` so `post_kraw_off` keeps `kraw_list` live across
+        //    Wave 3's `sc_cur.rewind(post_kraw_off)` when QSA pool+tail is deferred into Wave 3b.
         var full_layers: [128]*const model_weights.FullAttnTensorBlock = undefined;
         var kraw_list: [128]qs.Tensor = undefined;
         const hkv: i32 = @intCast(self.cfg.num_key_value_heads);
@@ -6901,6 +6965,7 @@ pub const MetalExecutor = struct {
             kraw_list[n_full] = kraw_contig;
             n_full += 1;
         }
+        const post_kraw_off = sc_cur.offset;
 
         // 3. PLE rolling conv state gather (Layer 1).
         var ple_conv_committed = false;
@@ -6943,26 +7008,28 @@ pub const MetalExecutor = struct {
 
         enc.memoryBarrierBuffers();
 
-        // ── Wave 2: Device-driven QSA pool+tail commit + DFlash2 circular ring append concurrently ──
-        for (0..n_full) |idx_f| {
-            _ = try fc_dispatch.encodeQsaPoolKPrepWithTailDyn(dev, fc_cache, enc, .{
-                .raw_tail = sl.qsa_k_raw_tails[idx_f],
-                .k_raw = kraw_list[idx_f],
-                .norm_w = full_layers[idx_f].idx_k_norm,
-                .n_path = out_n_path,
-                .k_pool = sl.qsa_k_pools[idx_f],
-                .t_len = sl.qsa_k_tail_lens[idx_f],
-                .active_len = m_verify,
-                .ratio = ratio,
-                .nb_cached = sl.qsa_nb_cached[idx_f],
-                .pool_cap = @intCast(sl.qsa_k_pools[idx_f].shape[0]),
-                .rope_dims = qsa_rope_dim,
-                .pos_base = 0,
-                .eps = self.cfg.rms_norm_eps,
-                .rope_theta = self.cfg.rope_theta,
-            });
+        // ── Wave 2: DFlash2 circular ring append (+ inline QSA pool+tail only when !fuse_next_draft) ──
+        if (!fuse_next_draft) {
+            for (0..n_full) |idx_f| {
+                _ = try fc_dispatch.encodeQsaPoolKPrepWithTailDyn(dev, fc_cache, enc, .{
+                    .raw_tail = sl.qsa_k_raw_tails[idx_f],
+                    .k_raw = kraw_list[idx_f],
+                    .norm_w = full_layers[idx_f].idx_k_norm,
+                    .n_path = out_n_path,
+                    .k_pool = sl.qsa_k_pools[idx_f],
+                    .t_len = sl.qsa_k_tail_lens[idx_f],
+                    .active_len = m_verify,
+                    .ratio = ratio,
+                    .nb_cached = sl.qsa_nb_cached[idx_f],
+                    .pool_cap = @intCast(sl.qsa_k_pools[idx_f].shape[0]),
+                    .rope_dims = qsa_rope_dim,
+                    .pos_base = 0,
+                    .eps = self.cfg.rms_norm_eps,
+                    .rope_theta = self.cfg.rope_theta,
+                });
+            }
         }
-        _ = try drafter_dflash2.encodeAppendContext(
+        const df2_append_plan = try drafter_dflash2.encodeAppendContext(
             dev,
             fc_cache,
             enc,
@@ -6977,14 +7044,96 @@ pub const MetalExecutor = struct {
         // ── Wave 3: Optional fused Round `N+1` DFlash2 selector draft (100% read-only on slot) ──
         const sel_cfg = self.dflash2SelectorConfig();
         if (fuse_next_draft) {
-            enc.memoryBarrierBuffers();
-            sc_cur.rewind(post_stage_off);
+            // `encodeAppendContext` already ends with `enc.memoryBarrierBuffers()` whenever it
+            // appends >= 1 row; avoid emitting a duplicate back-to-back barrier.
+            if (df2_append_plan.first_len + df2_append_plan.wrap_len == 0) {
+                enc.memoryBarrierBuffers();
+            }
+            sc_cur.rewind(post_kraw_off);
             const draft_attn_plan: drafter_dflash2.DraftAttnPlan = .{
                 .meta = .{ 0, 0, @intCast(@max(ds.ring_cap, 1)), 32, @intCast(dw.config.sliding_window) },
                 .splits = max_splits,
                 .eff_ctx_len = 1,
             };
-            try drafter_dflash2.encodeDraftSelectorWithConfig(
+            const gdn_splits = gdnReplayWaveSplits(sl.gdn_states.len);
+            const Deferred1SyncCommitCtx = struct {
+                dev: qs.Device,
+                pcache: *qs.PipelineCache,
+                fc_cache: fc_dispatch.FcCache,
+                sl: *const forward_dataflow.SlotDataflowState,
+                vc: *const spec_decode.VerifyCaptureState,
+                gdn_alt: []const quickweights.GdnStateDvDk,
+                conv_alt: []const qs.Tensor,
+                full_layers: []const *const model_weights.FullAttnTensorBlock,
+                kraw_list: []const qs.Tensor,
+                active_i: i32,
+                m_verify: u32,
+                ratio: u32,
+                qsa_rope_dim: u32,
+                eps: f32,
+                rope_theta: f32,
+                out_path: qs.Tensor,
+                out_n_path: qs.Tensor,
+                out_conv_rows: qs.Tensor,
+                s1: usize,
+                s2: usize,
+
+                fn onPass1(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+                    const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                    for (0..c.full_layers.len) |idx_f| {
+                        _ = try fc_dispatch.encodeQsaPoolKPrepWithTailDyn(c.dev, c.fc_cache, e, .{
+                            .raw_tail = c.sl.qsa_k_raw_tails[idx_f],
+                            .k_raw = c.kraw_list[idx_f],
+                            .norm_w = c.full_layers[idx_f].idx_k_norm,
+                            .n_path = c.out_n_path,
+                            .k_pool = c.sl.qsa_k_pools[idx_f],
+                            .t_len = c.sl.qsa_k_tail_lens[idx_f],
+                            .active_len = c.m_verify,
+                            .ratio = c.ratio,
+                            .nb_cached = c.sl.qsa_nb_cached[idx_f],
+                            .pool_cap = @intCast(c.sl.qsa_k_pools[idx_f].shape[0]),
+                            .rope_dims = c.qsa_rope_dim,
+                            .pos_base = 0,
+                            .eps = c.eps,
+                            .rope_theta = c.rope_theta,
+                        });
+                    }
+                    try encodeGdnDecodeReplayRange(c.dev, c.pcache, e, c.sl, c.vc, c.gdn_alt, c.conv_alt, c.active_i, c.out_path, c.out_n_path, c.out_conv_rows, 0, c.s1);
+                }
+
+                fn onPass2(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+                    const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                    try encodeGdnDecodeReplayRange(c.dev, c.pcache, e, c.sl, c.vc, c.gdn_alt, c.conv_alt, c.active_i, c.out_path, c.out_n_path, c.out_conv_rows, c.s1, c.s2);
+                }
+
+                fn onEdges(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+                    const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                    try encodeGdnDecodeReplayRange(c.dev, c.pcache, e, c.sl, c.vc, c.gdn_alt, c.conv_alt, c.active_i, c.out_path, c.out_n_path, c.out_conv_rows, c.s2, c.sl.gdn_states.len);
+                }
+            };
+            var defer_ctx: Deferred1SyncCommitCtx = .{
+                .dev = dev,
+                .pcache = pcache,
+                .fc_cache = fc_cache,
+                .sl = sl,
+                .vc = vc,
+                .gdn_alt = gdn_alt,
+                .conv_alt = conv_alt,
+                .full_layers = full_layers[0..n_full],
+                .kraw_list = kraw_list[0..n_full],
+                .active_i = active_i,
+                .m_verify = m_verify,
+                .ratio = ratio,
+                .qsa_rope_dim = qsa_rope_dim,
+                .eps = self.cfg.rms_norm_eps,
+                .rope_theta = self.cfg.rope_theta,
+                .out_path = out_path,
+                .out_n_path = out_n_path,
+                .out_conv_rows = out_conv_rows,
+                .s1 = gdn_splits.s1,
+                .s2 = gdn_splits.s2,
+            };
+            try drafter_dflash2.encodeDraftSelectorWithOverlap(
                 dev,
                 fc_cache,
                 enc,
@@ -7002,6 +7151,12 @@ pub const MetalExecutor = struct {
                 out_probs_f32_opt.?,
                 draft_nonfinite_opt.?,
                 sel_cfg,
+                .{
+                    .ctx = @ptrCast(&defer_ctx),
+                    .during_pass1 = Deferred1SyncCommitCtx.onPass1,
+                    .during_pass2 = Deferred1SyncCommitCtx.onPass2,
+                    .during_edges = Deferred1SyncCommitCtx.onEdges,
+                },
             );
         }
 
@@ -7470,7 +7625,7 @@ pub const MetalExecutor = struct {
         qsa_hd: u32,
         ratio: u32,
         qsa_rope_dim: u32,
-    ) ExecutorError!void {
+    ) forward_dataflow.DataflowError!void {
         for (0..n_full) |idx_f| {
             const t_len = qsa_tlen_list[idx_f];
             if (forward_dataflow.QsaServingPolicy.usePoolKWithTail(qsa_nnew_list[idx_f])) {
@@ -8711,52 +8866,52 @@ pub const MetalExecutor = struct {
         var pt_df2_sel: PhaseSplitTiming = .{};
         var t_phase0_ns = gpu_step.monotonicNowNs();
 
+        // Unified single-wave QSA pool prep + in-place tail update across all Full-Attn layers.
+        const use_unified_qsa_pool_tail = canUseUnifiedQsaPoolTail(
+            sl,
+            qsa_tlen_list[0..n_full],
+            qsa_nnew_list[0..n_full],
+            n_full,
+            k_commit,
+            ratio,
+        );
+        // When a non-oQ4e DFlash2 selector draft is chained onto this commit (and phase profiling is
+        // off), defer independent GDN replay + unified QSA pool+tail into Selector Head's 3 waves
+        // so Commit CB 0 finishes right after `encodeAppendContext` and GDN/QSA overlap Q2 LM-head,
+        // 7-TG rerank, and 7-TG edges_probs in CB 1.
+        const defer_commit_into_df2 = staged_next_opt != null and
+            prof_mode != .phases and
+            self.active_route != .oq4e and
+            use_unified_qsa_pool_tail;
+
         // ── Wave 1 (ALL INDEPENDENT — ONE SINGLE CONCURRENT WAVE, ZERO INTERMEDIATE BARRIERS) ──
         // Runs concurrently:
-        //   1) 30 GDN `encodeDecodeReplay` dispatches (writes only `gdn_states_alt`/`gdn_conv_states_alt`)
+        //   1) 30 GDN `encodeDecodeReplay` dispatches (or deferred to Selector Head when `defer_commit_into_df2`)
         //   2) 10 Full-Attn `encodeKvPathGatherAppend` (writes K+V directly into `kv_caches` at
         //      `base_pos+pi` AND gathers contiguous `kraw_dst` in 1 dispatch/layer; or direct
         //      `kvAppendPairBf16` when `is_seq_prefix and k_commit == active_len`)
         //   3) 1 PLE rolling conv state `encodeRowGatherBf16` (or contiguous `copyStrided`)
         //   4) 1 `verify_h_stream` / 5 DFlash2 tap `encodeRowGatherBf16` dispatches (when `!is_seq_prefix`)
-        if (need_gdn_replay) {
+        if (need_gdn_replay and !defer_commit_into_df2) {
             if (self.active_route == .oq4e) {
                 if (!is_seq_prefix) return error.VerifyUnsupported;
                 try self.encodeCommitOq4eGdnReplayWave(dev, pcache, enc, &sc_cur, sl, vc, gdn_alt, conv_alt, k_commit);
             } else {
-                const path_t = path_t_opt.?;
-                const n_path_t = n_path_t_opt.?;
-                const conv_rows_t = conv_rows_t_opt.?;
-                const t_i32: i32 = @intCast(active_len);
-                for (0..sl.gdn_states.len) |gi| {
-                    const gi_idx = sl.gdnBufIdx(gi);
-                    const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
-                    var pk_v = try qs.Tensor.initContiguous(vc.gdn_pk[gi].mtlBuf(), vc.gdn_pk[gi].byteOffset(), vc.gdn_pk[gi].hostPtr(), &.{ t_i32, 16, 128 }, .float32);
-                    pk_v.owner = vc.gdn_pk[gi].owner;
-                    var pv_v = try qs.Tensor.initContiguous(vc.gdn_pv[gi].mtlBuf(), vc.gdn_pv[gi].byteOffset(), vc.gdn_pv[gi].hostPtr(), &.{ t_i32, 32, 128 }, .float32);
-                    pv_v.owner = vc.gdn_pv[gi].owner;
-                    var pg_v = try qs.Tensor.initContiguous(vc.gdn_pg[gi].mtlBuf(), vc.gdn_pg[gi].byteOffset(), vc.gdn_pg[gi].hostPtr(), &.{ t_i32, 32, 2 }, .float32);
-                    pg_v.owner = vc.gdn_pg[gi].owner;
-                    var ci_v = try qs.Tensor.initContiguous(vc.gdn_conv_in[gi].mtlBuf(), vc.gdn_conv_in[gi].byteOffset(), vc.gdn_conv_in[gi].hostPtr(), &.{ 1, t_i32 + 3, 8192 }, .bfloat16);
-                    ci_v.owner = vc.gdn_conv_in[gi].owner;
-                    var co_v = try qs.Tensor.initContiguous(co_raw.mtlBuf(), co_raw.byteOffset(), co_raw.hostPtr(), &.{ 1, 3, 8192 }, .bfloat16);
-                    co_v.owner = co_raw.owner;
-
-                    _ = try turbonax_gdn.encodeDecodeReplay(dev, pcache, enc, .{
-                        .state_in = st_in,
-                        .pk = pk_v,
-                        .pv = pv_v,
-                        .pg = pg_v,
-                        .path = path_t,
-                        .n_path = n_path_t,
-                        .conv_in = ci_v,
-                        .conv_rows = conv_rows_t,
-                        .state_out = st_out,
-                        .conv_out = co_v,
-                    });
-                }
+                try encodeGdnDecodeReplayRange(
+                    dev,
+                    pcache,
+                    enc,
+                    sl,
+                    vc,
+                    gdn_alt,
+                    conv_alt,
+                    @intCast(active_len),
+                    path_t_opt.?,
+                    n_path_t_opt.?,
+                    conv_rows_t_opt.?,
+                    0,
+                    sl.gdn_states.len,
+                );
             }
         }
         if (prof_mode == .phases) {
@@ -8817,6 +8972,7 @@ pub const MetalExecutor = struct {
             }
             fi += 1;
         }
+        const post_kraw_off = sc_cur.offset;
 
         // 3. PLE rolling conv state (Layer 1) concurrently in Wave 1 (1 dispatch for both linear & branching!).
         var ple_conv_committed = false;
@@ -8889,38 +9045,29 @@ pub const MetalExecutor = struct {
         if (prof_mode == .phases) {
             try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_kv_ple, true);
             enc = &step.enc;
-        } else if ((wave1_wrote_kraw and (any_qsa_concat or any_qsa_new or any_qsa_rem)) or wave1_wrote_drafter) {
+        } else if ((!defer_commit_into_df2 and wave1_wrote_kraw and (any_qsa_concat or any_qsa_new or any_qsa_rem)) or wave1_wrote_drafter) {
             enc.memoryBarrierBuffers();
         }
 
-        // Unified single-wave QSA pool prep + in-place tail update across all Full-Attn layers
-        // (eliminates Wave 2a concat + barrier + Wave D tail copy -> 1 concurrent wave of 10 dispatches).
-        const use_unified_qsa_pool_tail = canUseUnifiedQsaPoolTail(
-            sl,
-            qsa_tlen_list[0..n_full],
-            qsa_nnew_list[0..n_full],
-            n_full,
-            k_commit,
-            ratio,
-        );
-
         const fc_cache = self.fcCache();
         if (use_unified_qsa_pool_tail) {
-            try self.encodeCommitQsaUnifiedPoolTailWave(
-                dev,
-                fc_cache,
-                enc,
-                sl,
-                kraw_list[0..n_full],
-                full_layers[0..n_full],
-                qsa_tlen_list[0..n_full],
-                qsa_nnew_list[0..n_full],
-                n_full,
-                k_commit,
-                qsa_hd,
-                ratio,
-                qsa_rope_dim,
-            );
+            if (!defer_commit_into_df2) {
+                try self.encodeCommitQsaUnifiedPoolTailWave(
+                    dev,
+                    fc_cache,
+                    enc,
+                    sl,
+                    kraw_list[0..n_full],
+                    full_layers[0..n_full],
+                    qsa_tlen_list[0..n_full],
+                    qsa_nnew_list[0..n_full],
+                    n_full,
+                    k_commit,
+                    qsa_hd,
+                    ratio,
+                    qsa_rope_dim,
+                );
+            }
         } else {
         // Wave 2a (concurrent): QSA tail concat (only when `t_len > 0`).
         for (0..n_full) |idx_f| {
@@ -9035,14 +9182,15 @@ pub const MetalExecutor = struct {
         }
         if (staged_next_opt) |sn| {
             if (prof_mode != .phases) {
-                // Flush commit+append asynchronously so the GPU starts Wave 1 + QSA + append while
-                // CPU encodes the 5-layer DFlash2 selector draft; CB boundary orders ring writes (qwen4#70).
+                // Flush commit+append asynchronously so the GPU starts Wave 1 + append while
+                // CPU encodes the 5-layer DFlash2 selector draft; CB boundary orders ring writes
+                // and `kraw_list` visibility (qwen4#70).
                 const cbs_before = step.total_cbs;
                 try step.flushAsync(&self.ctx);
                 if (step.total_cbs == cbs_before) enc.memoryBarrierBuffers();
                 enc = &step.enc;
             }
-            sc_cur.rewind(post_stage_off);
+            sc_cur.rewind(if (defer_commit_into_df2) post_kraw_off else post_stage_off);
             const dw = &self.dflash2.?;
             const sel_cfg = self.dflash2SelectorConfig();
             if (prof_mode == .phases) {
@@ -9080,6 +9228,119 @@ pub const MetalExecutor = struct {
                     sn.out_probs_f32,
                     sn.nonfinite_flag,
                     sel_cfg,
+                );
+            } else if (defer_commit_into_df2) {
+                const gdn_splits = gdnReplayWaveSplits(sl.gdn_states.len);
+                const Deferred2SyncCommitCtx = struct {
+                    exec: *const MetalExecutor,
+                    dev: qs.Device,
+                    pcache: *qs.PipelineCache,
+                    fc_cache: fc_dispatch.FcCache,
+                    sl: *const forward_dataflow.SlotDataflowState,
+                    vc: *const spec_decode.VerifyCaptureState,
+                    gdn_alt: []const quickweights.GdnStateDvDk,
+                    conv_alt: []const qs.Tensor,
+                    full_layers: []const *const model_weights.FullAttnTensorBlock,
+                    kraw_list: []const qs.Tensor,
+                    qsa_tlen_list: []const u32,
+                    qsa_nnew_list: []const u32,
+                    need_gdn_replay: bool,
+                    active_i: i32,
+                    k_commit: u32,
+                    qsa_hd: u32,
+                    ratio: u32,
+                    qsa_rope_dim: u32,
+                    path_t_opt: ?qs.Tensor,
+                    n_path_t_opt: ?qs.Tensor,
+                    conv_rows_t_opt: ?qs.Tensor,
+                    s1: usize,
+                    s2: usize,
+
+                    fn onPass1(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+                        const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                        try c.exec.encodeCommitQsaUnifiedPoolTailWave(
+                            c.dev,
+                            c.fc_cache,
+                            e,
+                            c.sl,
+                            c.kraw_list,
+                            c.full_layers,
+                            c.qsa_tlen_list,
+                            c.qsa_nnew_list,
+                            c.full_layers.len,
+                            c.k_commit,
+                            c.qsa_hd,
+                            c.ratio,
+                            c.qsa_rope_dim,
+                        );
+                        if (c.need_gdn_replay) {
+                            try encodeGdnDecodeReplayRange(c.dev, c.pcache, e, c.sl, c.vc, c.gdn_alt, c.conv_alt, c.active_i, c.path_t_opt.?, c.n_path_t_opt.?, c.conv_rows_t_opt.?, 0, c.s1);
+                        }
+                    }
+
+                    fn onPass2(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+                        const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                        if (c.need_gdn_replay) {
+                            try encodeGdnDecodeReplayRange(c.dev, c.pcache, e, c.sl, c.vc, c.gdn_alt, c.conv_alt, c.active_i, c.path_t_opt.?, c.n_path_t_opt.?, c.conv_rows_t_opt.?, c.s1, c.s2);
+                        }
+                    }
+
+                    fn onEdges(raw_ctx: *anyopaque, e: *qs.Encoder) forward_dataflow.DataflowError!void {
+                        const c: *@This() = @ptrCast(@alignCast(raw_ctx));
+                        if (c.need_gdn_replay) {
+                            try encodeGdnDecodeReplayRange(c.dev, c.pcache, e, c.sl, c.vc, c.gdn_alt, c.conv_alt, c.active_i, c.path_t_opt.?, c.n_path_t_opt.?, c.conv_rows_t_opt.?, c.s2, c.sl.gdn_states.len);
+                        }
+                    }
+                };
+                var defer_ctx: Deferred2SyncCommitCtx = .{
+                    .exec = self,
+                    .dev = dev,
+                    .pcache = pcache,
+                    .fc_cache = fc_cache,
+                    .sl = sl,
+                    .vc = vc,
+                    .gdn_alt = gdn_alt,
+                    .conv_alt = conv_alt,
+                    .full_layers = full_layers[0..n_full],
+                    .kraw_list = kraw_list[0..n_full],
+                    .qsa_tlen_list = qsa_tlen_list[0..n_full],
+                    .qsa_nnew_list = qsa_nnew_list[0..n_full],
+                    .need_gdn_replay = need_gdn_replay,
+                    .active_i = @intCast(active_len),
+                    .k_commit = k_commit,
+                    .qsa_hd = qsa_hd,
+                    .ratio = ratio,
+                    .qsa_rope_dim = qsa_rope_dim,
+                    .path_t_opt = path_t_opt,
+                    .n_path_t_opt = n_path_t_opt,
+                    .conv_rows_t_opt = conv_rows_t_opt,
+                    .s1 = gdn_splits.s1,
+                    .s2 = gdn_splits.s2,
+                };
+                try drafter_dflash2.encodeDraftSelectorWithOverlap(
+                    dev,
+                    fc_cache,
+                    enc,
+                    &sc_cur,
+                    sn.q_pos,
+                    sn.attn_meta,
+                    sn.attn_plan,
+                    &self.weights,
+                    dw,
+                    self.cfg,
+                    &sn.ds_next,
+                    sn.draft_ids_gpu,
+                    sn.q_len,
+                    sn.out_cands_i32,
+                    sn.out_probs_f32,
+                    sn.nonfinite_flag,
+                    sel_cfg,
+                    .{
+                        .ctx = @ptrCast(&defer_ctx),
+                        .during_pass1 = Deferred2SyncCommitCtx.onPass1,
+                        .during_pass2 = Deferred2SyncCommitCtx.onPass2,
+                        .during_edges = Deferred2SyncCommitCtx.onEdges,
+                    },
                 );
             } else {
                 try drafter_dflash2.encodeDraftSelectorWithConfig(
@@ -10660,4 +10921,40 @@ test "metal_executor: warmModelFixedFcPipelines prewarms Q8-G64 PLE key_proj and
         }
         try testing.expectEqual(count_after, pcache.count());
     }
+}
+
+test "gdnReplayWaveSplits and planDFlash2CommitKrawBytes invariants" {
+    const testing = std.testing;
+    const z = MetalExecutor.gdnReplayWaveSplits(0);
+    try testing.expectEqual(@as(usize, 0), z.s1);
+    try testing.expectEqual(@as(usize, 0), z.s2);
+
+    const one = MetalExecutor.gdnReplayWaveSplits(1);
+    try testing.expectEqual(@as(usize, 0), one.s1);
+    try testing.expectEqual(@as(usize, 0), one.s2);
+
+    const two = MetalExecutor.gdnReplayWaveSplits(2);
+    try testing.expectEqual(@as(usize, 0), two.s1);
+    try testing.expectEqual(@as(usize, 1), two.s2);
+
+    const three = MetalExecutor.gdnReplayWaveSplits(3);
+    try testing.expectEqual(@as(usize, 1), three.s1);
+    try testing.expectEqual(@as(usize, 2), three.s2);
+
+    const full = MetalExecutor.gdnReplayWaveSplits(30);
+    try testing.expectEqual(@as(usize, 12), full.s1);
+    try testing.expectEqual(@as(usize, 24), full.s2);
+
+    // Pin `planDFlash2CommitKrawBytes` to the exact ScratchCursor layout of Wave 1's `kraw_list`
+    // upper bound (`full_layers` x `[MAX_VERIFY_TOKENS, max(head_dim, 128)] bf16`).
+    const cfg = served_model.withServedSizes(.{});
+    try testing.expectEqual(@as(u64, 0), MetalExecutor.planDFlash2CommitKrawBytes(cfg, 0));
+    var expected_cur = drafter_dflash2.ScratchCursor.initPlan();
+    const hd: i32 = @intCast(@max(cfg.qsa.head_dim, 128));
+    for (0..10) |_| {
+        _ = expected_cur.allocTensor(&.{ @intCast(spec_decode.MAX_VERIFY_TOKENS), hd }, .bfloat16) catch unreachable;
+    }
+    const kraw_10 = MetalExecutor.planDFlash2CommitKrawBytes(cfg, 10);
+    try testing.expectEqual(@as(u64, expected_cur.high_water), kraw_10);
+    try testing.expect(kraw_10 >= 10 * spec_decode.MAX_VERIFY_TOKENS * @as(u64, @intCast(hd)) * 2);
 }
