@@ -29,7 +29,8 @@ const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const step_kernels = @import("shared/step_kernels.zig");
-const GroupDrafts = @import("shared/group_drafts.zig").GroupDrafts;
+const group_drafts_mod = @import("shared/group_drafts.zig");
+const GroupDrafts = group_drafts_mod.GroupDrafts;
 
 pub const engine_abi_version = engine_abi.version;
 pub const no_token = engine_abi.no_token;
@@ -677,7 +678,10 @@ pub const Qwen4EngineRuntime = struct {
         );
         self.scheduler = try quickbatch.Scheduler.initWithLedger(self.allocator, cfg, ledger);
         self.has_pool_blocks = vtable_mod.hasExtraPoolBlocks(self.model_handle);
-        self.group_drafts = .{ .max_requests = vtable_mod.groupDraftRequests(self.model_handle) };
+        self.group_drafts = .{
+            .max_requests = vtable_mod.groupDraftRequests(self.model_handle),
+            .use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled(),
+        };
         if (self.has_pool_blocks) {
             self.setSchedulerReadyPlaces(vtable_mod.readyPlacesCount(self.model_handle), "initScheduler");
         }
@@ -3956,6 +3960,7 @@ pub const Qwen4EngineRuntime = struct {
     fn ensureConcurrencyState(self: *Qwen4EngineRuntime) void {
         // 0 also when the block worker found no memory for the captures.
         self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
+        self.group_drafts.use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled();
         if (self.concurrentDemand() < 2) {
             // What is left of a group decodes without drafts, so its steps do no work for the drafter.
             for (self.lanes) |*lane| {
@@ -4577,11 +4582,11 @@ pub const Qwen4EngineRuntime = struct {
                 vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, lane.gpu_slot, rem_after_chunk < lane.df2_win);
             }
             const next_end = @min(end + chunk_sz, req.prompt.len);
-            const lookahead: ?vtable_mod.PrefillLookahead = if (is_solo) .{
-                .next_tokens = if (!is_last) req.prompt[end..next_end] else &.{},
+            const lookahead: ?vtable_mod.PrefillLookahead = .{
+                .next_tokens = if (is_solo and !is_last) req.prompt[end..next_end] else &.{},
                 .rem_after_chunk = rem_after_chunk,
-                .next_emit_logits = !is_last and (next_end == req.prompt.len),
-            } else null;
+                .next_emit_logits = is_solo and !is_last and (next_end == req.prompt.len),
+            };
             const pf_v = vtable_mod.prefillSliceAt(
                 self.model_handle,
                 lane.gpu_slot,
@@ -4937,8 +4942,56 @@ pub const Qwen4EngineRuntime = struct {
         };
     }
 
-    /// Makes the drafts that `lanes` do not have yet.
-    fn draftForGroup(self: *Qwen4EngineRuntime, lanes: []const u32) void {
+    /// Makes the drafts that `lanes` do not have yet. When `>= 2` active lanes need drafts on
+    /// Metal (and no test draft hook is active), batches them into ONE `draftGroupGreedy` CB (`turbonax #380`).
+    fn draftForGroup(self: *Qwen4EngineRuntime, lanes: []const u32, target_w: u32) void {
+        const use_batch_draft = vtable_mod.hasMetalGpu(self.model_handle) and self.test_drafts_hook == null;
+        if (use_batch_draft and target_w >= 2) {
+            var b_sidx: [MAX_BATCH_SLOTS]u32 = undefined;
+            var b_slots: [MAX_BATCH_SLOTS]u32 = undefined;
+            var b_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
+            var b_cnt: usize = 0;
+            for (lanes) |sidx| {
+                const lane = &self.lanes[sidx];
+                if (!lane.active or readyDrafts(lane).len > 0) continue;
+                const room = self.draftRoom(lane);
+                if (room == 0) continue;
+                if (b_cnt < MAX_BATCH_SLOTS and (b_cnt + 1) * @as(usize, target_w) <= MAX_BATCH_SLOTS) {
+                    b_sidx[b_cnt] = sidx;
+                    b_slots[b_cnt] = lane.gpu_slot;
+                    b_anchors[b_cnt] = lane.next_tok;
+                    b_cnt += 1;
+                }
+            }
+            if (b_cnt >= 2) {
+                var out_drafts: [MAX_BATCH_SLOTS][spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+                var out_lens: [MAX_BATCH_SLOTS]u32 = @splat(0);
+                const bv = vtable_mod.draftGroupGreedy(
+                    self.model_handle,
+                    b_slots[0..b_cnt],
+                    b_anchors[0..b_cnt],
+                    target_w,
+                    out_drafts[0..b_cnt],
+                    out_lens[0..b_cnt],
+                );
+                if (bv.isOk()) {
+                    for (0..b_cnt) |bi| {
+                        const lane = &self.lanes[b_sidx[bi]];
+                        const room = self.draftRoom(lane);
+                        const take = @min(@min(out_lens[bi], room), @as(u32, @intCast(lane.drafts.len)));
+                        var produced: u32 = 0;
+                        for (0..take) |tj| {
+                            const tok = out_drafts[bi][tj];
+                            lane.drafts[produced] = tok;
+                            produced += 1;
+                            if (self.shouldStopBeforeEmit(lane.req, tok)) break;
+                        }
+                        lane.draft_count = produced;
+                        lane.drafts_at = lane.kv_pos;
+                    }
+                }
+            }
+        }
         for (lanes) |sidx| {
             const lane = &self.lanes[sidx];
             if (!lane.active or readyDrafts(lane).len > 0) continue;
@@ -4969,7 +5022,7 @@ pub const Qwen4EngineRuntime = struct {
         var round: DraftRound = if (chosen) |c| (if (c.requests == n) c else .{ .requests = n, .rows = self.group_drafts.rows(n) }) else .{ .requests = n, .rows = self.group_drafts.rows(n) };
         if (round.rows > 1) {
             const t0 = nowNs();
-            self.draftForGroup(lanes);
+            self.draftForGroup(lanes, round.rows);
             round.lead_ns += nowNs() -| t0;
         }
         return round;
@@ -5165,10 +5218,16 @@ pub const Qwen4EngineRuntime = struct {
             }
 
             // The next token of each request, and its drafts after it.
+            // Ragged chains right-pad with dummy token 0 (`rightPadRaggedTrees`, `e5746bb3:mtp.zig:27333`)
+            // while `orig_w[bi]` clamps acceptance via `effectiveAcceptCap` so padded rows are never accepted.
             var rows: [MAX_BATCH_SLOTS]u32 = undefined;
+            var orig_w: [MAX_BATCH_SLOTS]u32 = undefined;
             var first: [MAX_BATCH_SLOTS]u32 = undefined;
             var row_toks: [MAX_BATCH_SLOTS]u32 = undefined;
-            var total: u32 = 0;
+            var pad_trees: [MAX_BATCH_SLOTS]spec_tree.SpecTree = undefined;
+            var max_orig_w: u32 = 1;
+            var can_ragged_pad = batch_mode == .greedy and ask > 1 and g_len >= 2 and
+                group_drafts_mod.PluginGroupDepths.raggedPadEnabled();
             for (g_sidx, g_tok, 0..) |sidx, tok, bi| {
                 const lane = &self.lanes[sidx];
                 var drafts: []const u32 = &.{};
@@ -5178,11 +5237,35 @@ pub const Qwen4EngineRuntime = struct {
                     drafts = readyDrafts(lane);
                     drafts = drafts[0..@min(drafts.len, ask - 1, room)];
                 }
+                const w: u32 = @intCast(1 + drafts.len);
+                orig_w[bi] = w;
+                if (w > max_orig_w) max_orig_w = w;
+                pad_trees[bi] = spec_tree.SpecTree.fromLinearChain(tok, drafts) catch unreachable;
+            }
+            if (can_ragged_pad) {
+                if (max_orig_w <= 1 or max_orig_w > group_drafts_mod.PluginGroupDepths.MAX_RAGGED_PAD_WIDTH or
+                    @as(u32, @intCast(g_len)) * max_orig_w > step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS)
+                {
+                    can_ragged_pad = false;
+                } else {
+                    for (g_sidx) |sidx| {
+                        if (self.lanes[sidx].kv_pos + max_orig_w > ctx_win) {
+                            can_ragged_pad = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (can_ragged_pad) {
+                _ = group_drafts_mod.rightPadRaggedTrees(pad_trees[0..g_len], orig_w[0..g_len], true);
+            }
+            var total: u32 = 0;
+            for (0..g_len) |bi| {
+                const w: u32 = pad_trees[bi].len;
                 first[bi] = total;
-                rows[bi] = @intCast(1 + drafts.len);
-                row_toks[total] = tok;
-                @memcpy(row_toks[total + 1 ..][0..drafts.len], drafts);
-                total += rows[bi];
+                rows[bi] = w;
+                @memcpy(row_toks[total..][0..w], pad_trees[bi].tokens[0..w]);
+                total += w;
             }
 
             // 1. Submit group `gi` asynchronously to Metal BEFORE flushing prior tokens.
@@ -5275,18 +5358,25 @@ pub const Qwen4EngineRuntime = struct {
                         self.finishLane(sidx, .cancelled, Verdict.ok, false, false);
                         continue;
                     }
-                    const n_draft = rows[bi] - 1;
+                    const n_draft = group_drafts_mod.effectiveAcceptCap(orig_w[bi], rows[bi] - 1);
                     const left = req.max_tokens - lane.emitted;
-                    var verdict = spec_decode.verifyLinearGreedyUpTo(
-                        in_tok,
-                        row_toks[first[bi] + 1 ..][0..n_draft],
-                        outcome.out_tokens[first[bi]..][0..rows[bi]],
-                        req.end_tokens,
-                        left,
-                    ) catch |err| {
-                        cut_short = true;
-                        self.finishLane(sidx, .failed, Verdict.named(.failed, @errorName(err)), false, false);
-                        continue;
+                    var verdict: spec_decode.VerifiedRound = if (n_draft > 0)
+                        spec_decode.verifyLinearGreedyUpTo(
+                            in_tok,
+                            row_toks[first[bi] + 1 ..][0..n_draft],
+                            outcome.out_tokens[first[bi]..][0 .. 1 + n_draft],
+                            req.end_tokens,
+                            left,
+                        ) catch |err| {
+                            cut_short = true;
+                            self.finishLane(sidx, .failed, Verdict.named(.failed, @errorName(err)), false, false);
+                            continue;
+                        }
+                    else blk_zero_draft: {
+                        // Right-padded 1-row lane (`orig_w == 1`): never inspect dummy pad tokens.
+                        const tok0 = outcome.out_tokens[first[bi]];
+                        const is_eos = self.shouldStopBeforeEmit(req, tok0);
+                        break :blk_zero_draft spec_decode.VerifiedRound.initZeroDraft(in_tok, tok0, is_eos);
                     };
                     // The end token is not for the client.
                     const before_gate = @min(verdict.emitted_len - @intFromBool(verdict.stopped_on_eos), left);
@@ -5403,9 +5493,97 @@ pub const Qwen4EngineRuntime = struct {
             };
             const t_commit0 = nowNs();
             const drafts_next = if (next) |nx| nx.rows > 1 else false;
-            // Every request commits before the next group step: that step writes over what they need.
-            for (checked[0..n_checked]) |*c| self.commitDrafts(c.sidx, &c.verdict, c.emit_cnt, c.finish, drafts_next);
-            if (drafts_next) self.draftForGroup(slot_indices[0..batch_n]);
+            const next_w: u32 = if (next) |nx| nx.rows else 1;
+            // Every request commits before the next group step: batch all checked slots + next-round
+            // drafts into ONE CB (`commitAndDraftGroupGreedy`) when `n_checked >= 2` on Metal.
+            var did_batch_commit = false;
+            if (n_checked >= 2 and has_gpu and self.test_drafts_hook == null) {
+                var c_specs: [MAX_BATCH_SLOTS]vtable_mod.GroupCommitSpec = undefined;
+                var d_sidx: [MAX_BATCH_SLOTS]u32 = undefined;
+                var d_slots: [MAX_BATCH_SLOTS]u32 = undefined;
+                var d_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
+                var d_cnt: usize = 0;
+                for (checked[0..n_checked], 0..) |*c, ci| {
+                    const lane = &self.lanes[c.sidx];
+                    c_specs[ci] = .{
+                        .slot = lane.gpu_slot,
+                        .accepted = c.verdict.accepted,
+                        .verified_tokens = c.verdict.committed_tokens[0..c.verdict.k_commit],
+                        .accepted_path = c.verdict.acceptedPathSlice(),
+                    };
+                    if (drafts_next and c.finish == null) {
+                        const next_kv = lane.kv_pos + c.verdict.k_commit;
+                        const next_em = lane.emitted + c.emit_cnt;
+                        const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
+                        if (room > 0 and (d_cnt + 1) * @as(usize, next_w) <= MAX_BATCH_SLOTS) {
+                            d_sidx[d_cnt] = c.sidx;
+                            d_slots[d_cnt] = lane.gpu_slot;
+                            d_anchors[d_cnt] = c.verdict.bonus_token;
+                            d_cnt += 1;
+                        }
+                    }
+                }
+                const run_batch_draft = drafts_next and d_cnt >= 2 and next_w >= 2;
+                var out_drafts: [MAX_BATCH_SLOTS][spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+                var out_lens: [MAX_BATCH_SLOTS]u32 = @splat(0);
+                const cv = vtable_mod.commitAndDraftGroupGreedy(
+                    self.model_handle,
+                    c_specs[0..n_checked],
+                    if (run_batch_draft) d_slots[0..d_cnt] else &.{},
+                    if (run_batch_draft) d_anchors[0..d_cnt] else &.{},
+                    if (run_batch_draft) next_w else 1,
+                    out_drafts[0..d_cnt],
+                    out_lens[0..d_cnt],
+                );
+                if (cv.isOk()) {
+                    did_batch_commit = true;
+                    for (checked[0..n_checked]) |*c| {
+                        const lane = &self.lanes[c.sidx];
+                        const committed = c.verdict.committed_tokens[0..c.verdict.k_commit];
+                        lane.kv_pos += c.verdict.k_commit;
+                        lane.emitted += c.emit_cnt;
+                        lane.next_tok = c.verdict.bonus_token;
+                        var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
+                        for (committed, tokens_i32[0..committed.len]) |t, *o| o.* = @intCast(t);
+                        _ = sched.commitDecode(lane.slot_handle, tokens_i32[0..committed.len], c.finish != null, 0) catch |err| {
+                            self.finishLane(c.sidx, .failed, verdictFromSchedError(err), false, false);
+                            continue;
+                        };
+                        var pe: PendingEmit = .{
+                            .lane_idx = c.sidx,
+                            .req = lane.req,
+                            .n_toks = c.emit_cnt,
+                            .finish_reason = c.finish,
+                            .keep_turn = c.finish != null,
+                            .already_ended_in_sched = c.finish != null,
+                        };
+                        @memcpy(pe.toks[0..c.emit_cnt], c.verdict.emitted[0..c.emit_cnt]);
+                        self.pending_emits[self.pending_emit_count] = pe;
+                        self.pending_emit_count += 1;
+                    }
+                    if (run_batch_draft) {
+                        for (0..d_cnt) |di| {
+                            const lane = &self.lanes[d_sidx[di]];
+                            if (!lane.active) continue;
+                            const room = self.draftRoom(lane);
+                            const take = @min(@min(out_lens[di], room), @as(u32, @intCast(lane.drafts.len)));
+                            var produced: u32 = 0;
+                            for (0..take) |tj| {
+                                const tok = out_drafts[di][tj];
+                                lane.drafts[produced] = tok;
+                                produced += 1;
+                                if (self.shouldStopBeforeEmit(lane.req, tok)) break;
+                            }
+                            lane.draft_count = produced;
+                            lane.drafts_at = lane.kv_pos;
+                        }
+                    }
+                }
+            }
+            if (!did_batch_commit) {
+                for (checked[0..n_checked]) |*c| self.commitDrafts(c.sidx, &c.verdict, c.emit_cnt, c.finish, drafts_next);
+            }
+            if (drafts_next) self.draftForGroup(slot_indices[0..batch_n], next_w);
             if (next) |*nx| nx.lead_ns = nowNs() -| t_commit0;
             if (round != null and gi + 1 < g_cnt) round_ns += nowNs() -| t_commit0;
             self.next_round = next;

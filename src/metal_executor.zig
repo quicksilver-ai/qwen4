@@ -18,6 +18,7 @@ const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_qsa = @import("turbonax_qsa");
+const turbonax_dflash2 = @import("turbonax_dflash2");
 const turbonax_quant = @import("turbonax_quant");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4_model = @import("qwen4_model");
@@ -3449,6 +3450,13 @@ pub const MetalExecutor = struct {
                 drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
                 kraw_keep + drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size),
             );
+            if (state_spec.draft_requests >= 2) {
+                const grp_rows = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, state_spec.draft_requests);
+                const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size, grp_rows);
+                const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
+                const grp_commit_scratch = @as(u64, state_spec.draft_requests) * planDFlash2CommitBytes(resolved_cfg, active_route, counts.gdn_layers, counts.full_attn_layers, dp.config);
+                drafter_chained_scratch = @max(drafter_chained_scratch, grp_commit_scratch + @max(grp_append_scratch, grp_draft_scratch));
+            }
             scratch_extras = .{
                 .alone = stage + drafter_chained_scratch,
                 .before_verify = stage,
@@ -8975,6 +8983,714 @@ pub const MetalExecutor = struct {
         self.last_receipt = rcpt;
         self.logStepTiming("df2_1sync", m_verify, base_pos, true, rcpt, rt0);
         return res;
+    }
+
+    /// Fused 1-CommandBuffer 4-subsystem atomic commit PLUS Round `N+1` DFlash2 selector draft
+    /// (`encodeDraftSelector`), eliminating the Commit->Draft CB boundary & GPU idle bubble on every
+    /// continuing round (cutting 3 CBs/round -> 2 CBs/round on the 35B selector-tree hot path).
+    pub const GroupCommitItem = struct {
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+        accepted_path: []const u32,
+    };
+
+    const ResolvedDf2Block = struct {
+        block_id: usize,
+        place: u32,
+        places: u32,
+        ring_cap: u32,
+        ds: *drafter_dflash2.DFlash2SlotState,
+        k_rings_pool: []const qs.Tensor,
+        v_rings_pool: []const qs.Tensor,
+        is_block0: bool,
+    };
+
+    fn resolveDFlash2PoolBlock(self: *MetalExecutor, slot: u32) ?ResolvedDf2Block {
+        if (self.dflash2_slots.len == 0) return null;
+        if (self.dflash2_slots.len > 1) {
+            if (slot >= self.dflash2_slots.len) return null;
+            const ds = &self.dflash2_slots[slot];
+            return .{
+                .block_id = slot,
+                .place = 0,
+                .places = 1,
+                .ring_cap = ds.ring_cap,
+                .ds = ds,
+                .k_rings_pool = ds.k_rings,
+                .v_rings_pool = ds.v_rings,
+                .is_block0 = true,
+            };
+        }
+        if (slot == (self.df2_owner_slot orelse 0)) {
+            const ds = &self.dflash2_slots[0];
+            return .{
+                .block_id = 0,
+                .place = 0,
+                .places = 1,
+                .ring_cap = ds.ring_cap,
+                .ds = ds,
+                .k_rings_pool = ds.k_rings,
+                .v_rings_pool = ds.v_rings,
+                .is_block0 = true,
+            };
+        }
+        const reg = &(self.pool_registry orelse return null);
+        const c = reg.coordForHandle(slot) orelse return null;
+        if (c.block_idx == 0 or c.block_idx > self.extra_blocks.len) return null;
+        const blk = &(self.extra_blocks[c.block_idx - 1] orelse return null);
+        if (c.place_idx >= blk.df2_slots.len) return null;
+        return .{
+            .block_id = c.block_idx,
+            .place = c.place_idx,
+            .places = blk.places_cap,
+            .ring_cap = blk.df2_slots[c.place_idx].ring_cap,
+            .ds = &blk.df2_slots[c.place_idx],
+            .k_rings_pool = blk.df2_k_ring_pools,
+            .v_rings_pool = blk.df2_v_ring_pools,
+            .is_block0 = false,
+        };
+    }
+
+    const MAX_DF2_LAYERS_STACK = 16;
+
+    const StagedBatchDraft = struct {
+        b_cnt: usize,
+        uniform_w: u32,
+        n_groups: usize,
+        all_requests: [MAX_BATCH_SLOTS]drafter_dflash2.PoolRequest,
+        grp_requests: [MAX_BATCH_SLOTS][MAX_BATCH_SLOTS]drafter_dflash2.PoolRequest,
+        grp_metas: [MAX_BATCH_SLOTS][MAX_BATCH_SLOTS]turbonax_dflash2.AttnPoolReqMeta,
+        grp_single_k: [MAX_BATCH_SLOTS][MAX_DF2_LAYERS_STACK]qs.Tensor,
+        grp_single_v: [MAX_BATCH_SLOTS][MAX_DF2_LAYERS_STACK]qs.Tensor,
+        groups: [MAX_BATCH_SLOTS]drafter_dflash2.AttnPoolBlockGroup,
+        plan: drafter_dflash2.DraftBatchPlan,
+        draft_ids_gpu: qs.Tensor,
+        pos_arr_gpu: qs.Tensor,
+        row_pos_gpu: qs.Tensor,
+        attn_ml_preinit: ?qs.Tensor,
+        nonfinite_flag: qs.Tensor,
+    };
+
+    fn stageBatchDraftIntoScratch(
+        self: *MetalExecutor,
+        scratch: *qs.Arena,
+        slots: []const u32,
+        anchors: []const u32,
+        ds_snapshots: []const drafter_dflash2.DFlash2SlotState,
+        uniform_w: u32,
+        out_staged: *StagedBatchDraft,
+    ) ExecutorError!void {
+        const dw = if (self.dflash2) |*d| d else return error.VerifyUnsupported;
+        const cfg = &dw.config;
+        const b_cnt = slots.len;
+        if (b_cnt < 2 or b_cnt > MAX_BATCH_SLOTS or anchors.len != b_cnt or ds_snapshots.len != b_cnt) return error.InvalidShape;
+        if (uniform_w < 2 or uniform_w > drafter_dflash2.MAX_BLOCK_SIZE) return error.InvalidShape;
+        const total_rows: u32 = @intCast(b_cnt * @as(usize, uniform_w));
+        if (total_rows > MAX_BATCH_SLOTS) return error.InvalidShape;
+        if (cfg.num_hidden_layers > MAX_DF2_LAYERS_STACK) return error.InvalidShape;
+
+        out_staged.b_cnt = b_cnt;
+        out_staged.uniform_w = uniform_w;
+        out_staged.n_groups = 0;
+
+        var grp_block_ids: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var grp_counts: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var grp_places: [MAX_BATCH_SLOTS]u32 = @splat(0);
+        var grp_ring_cap: [MAX_BATCH_SLOTS]u32 = @splat(0);
+        var grp_is_b0: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var grp_k_pools: [MAX_BATCH_SLOTS][]const qs.Tensor = undefined;
+        var grp_v_pools: [MAX_BATCH_SLOTS][]const qs.Tensor = undefined;
+
+        for (slots, ds_snapshots, 0..) |sl_idx, ds_snap, bi| {
+            const rb = self.resolveDFlash2PoolBlock(sl_idx) orelse return error.InvalidSlot;
+            const anchor_pos: u32 = ds_snap.absLen();
+            const row0: u32 = @intCast(bi * @as(usize, uniform_w));
+            out_staged.all_requests[bi] = .{
+                .place = @intCast(bi),
+                .row0 = row0,
+                .rows = uniform_w,
+                .pos = anchor_pos,
+            };
+            const meta = drafter_dflash2.planAttnPoolReqMeta(&ds_snap, anchor_pos, cfg.sliding_window);
+
+            var found: ?usize = null;
+            for (0..out_staged.n_groups) |gi| {
+                if (grp_block_ids[gi] == rb.block_id) {
+                    found = gi;
+                    break;
+                }
+            }
+            const gi = found orelse blk_g: {
+                const idx = out_staged.n_groups;
+                out_staged.n_groups += 1;
+                grp_block_ids[idx] = rb.block_id;
+                grp_counts[idx] = 0;
+                grp_places[idx] = rb.places;
+                grp_ring_cap[idx] = rb.ring_cap;
+                grp_is_b0[idx] = rb.is_block0;
+                grp_k_pools[idx] = rb.k_rings_pool;
+                grp_v_pools[idx] = rb.v_rings_pool;
+                if (rb.is_block0) {
+                    const hkv_i: i32 = @intCast(cfg.num_key_value_heads);
+                    const rc_i: i32 = @intCast(rb.ring_cap);
+                    const hd_i: i32 = @intCast(cfg.head_dim);
+                    for (0..cfg.num_hidden_layers) |li| {
+                        out_staged.grp_single_k[idx][li] = try forward_dataflow.viewAs(rb.k_rings_pool[li], &.{ 1, hkv_i, rc_i, hd_i }, .bfloat16);
+                        out_staged.grp_single_v[idx][li] = try forward_dataflow.viewAs(rb.v_rings_pool[li], &.{ 1, hkv_i, rc_i, hd_i }, .bfloat16);
+                    }
+                }
+                break :blk_g idx;
+            };
+            const m_idx = grp_counts[gi];
+            out_staged.grp_requests[gi][m_idx] = .{
+                .place = rb.place,
+                .row0 = row0,
+                .rows = uniform_w,
+                .pos = anchor_pos,
+            };
+            out_staged.grp_metas[gi][m_idx] = meta;
+            grp_counts[gi] = m_idx + 1;
+        }
+
+        const req_words: i32 = 4;
+        const meta_words: i32 = @intCast(turbonax_dflash2.pool_dispatch.ATTN_META_WORDS);
+        for (0..out_staged.n_groups) |gi| {
+            const cnt = grp_counts[gi];
+            const k_sl = if (grp_is_b0[gi]) out_staged.grp_single_k[gi][0..cfg.num_hidden_layers] else grp_k_pools[gi][0..cfg.num_hidden_layers];
+            const v_sl = if (grp_is_b0[gi]) out_staged.grp_single_v[gi][0..cfg.num_hidden_layers] else grp_v_pools[gi][0..cfg.num_hidden_layers];
+            out_staged.groups[gi] = .{
+                .places = grp_places[gi],
+                .ring_cap = grp_ring_cap[gi],
+                .k_rings = k_sl,
+                .v_rings = v_sl,
+                .requests = out_staged.grp_requests[gi][0..cnt],
+                .attn_reqs = out_staged.grp_metas[gi][0..cnt],
+                .req_table_gpu = try scratch.allocTensor(&.{ @intCast(cnt), req_words }, .uint32),
+                .attn_meta_gpu = try scratch.allocTensor(&.{ @intCast(cnt), meta_words }, .int32),
+            };
+        }
+
+        const plan = try drafter_dflash2.planDraftBatch(out_staged.groups[0..out_staged.n_groups], total_rows, uniform_w);
+        out_staged.plan = plan;
+
+        out_staged.draft_ids_gpu = try scratch.allocTensor(&.{@intCast(total_rows)}, .int32);
+        const dids = out_staged.draft_ids_gpu.hostSlice(i32).?;
+        for (anchors, 0..) |anch, bi| {
+            const base = bi * @as(usize, uniform_w);
+            dids[base] = @intCast(anch);
+            for (1..uniform_w) |di| dids[base + di] = @intCast(cfg.mask_token_id);
+        }
+        out_staged.pos_arr_gpu = try scratch.allocTensor(&.{@intCast(total_rows)}, .int32);
+        out_staged.row_pos_gpu = try scratch.allocTensor(&.{@intCast(total_rows)}, .uint32);
+        out_staged.nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32);
+        out_staged.nonfinite_flag.hostSlice(u32).?[0] = 0;
+
+        if (plan.mixed_block_splits) {
+            const ml = try scratch.allocTensor(&.{ @intCast(plan.max_splits), @intCast(total_rows * cfg.num_attention_heads), 2 }, .float32);
+            try drafter_dflash2.initMixedBlockAttnMlHost(ml);
+            out_staged.attn_ml_preinit = ml;
+        } else {
+            out_staged.attn_ml_preinit = null;
+        }
+    }
+
+    /// Batched DFlash2 greedy draft across `B >= 2` slots in ONE CommandBuffer (`turbonax #380`),
+    /// reading 5-layer DFlash2 + Q2/HINT8 LM-head weights ONCE instead of `B` times.
+    pub fn draftGroupGreedy(
+        self: *MetalExecutor,
+        slots: []const u32,
+        anchors: []const u32,
+        uniform_w: u32,
+        out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
+        out_lens: []u32,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
+        _ = telemetry;
+        const dw = if (self.dflash2) |*d| d else return error.VerifyUnsupported;
+        const b_cnt = slots.len;
+        if (b_cnt < 2 or b_cnt > MAX_BATCH_SLOTS or anchors.len != b_cnt or out_drafts.len < b_cnt or out_lens.len < b_cnt) {
+            return error.InvalidShape;
+        }
+        if (uniform_w < 2 or uniform_w > drafter_dflash2.MAX_BLOCK_SIZE or b_cnt * @as(usize, uniform_w) > MAX_BATCH_SLOTS) {
+            return error.InvalidShape;
+        }
+        for (slots, 0..) |sl_idx, bi| {
+            for (slots[0..bi]) |prev| if (prev == sl_idx) return error.InvalidShape;
+            try self.validateDraftSpeculativeTree(sl_idx);
+        }
+        self.discardPendingChunkPlePrefetch();
+        self.discardPendingBatchedDecode();
+        self.discardPendingMtpLazyAll();
+        self.discardPendingPlainGreedyAll();
+
+        var ds_snaps: [MAX_BATCH_SLOTS]drafter_dflash2.DFlash2SlotState = undefined;
+        for (slots, 0..) |sl_idx, bi| {
+            try self.flushPendingDFlash2AppendSync(sl_idx);
+            const ds = self.dflash2Slot(sl_idx) orelse return error.InvalidSlot;
+            ds_snaps[bi] = ds.*;
+        }
+
+        const scratch = &self.scratch_arena;
+        try scratch.reset();
+        var staged: StagedBatchDraft = undefined;
+        try self.stageBatchDraftIntoScratch(scratch, slots, anchors, ds_snaps[0..b_cnt], uniform_w, &staged);
+
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
+        errdefer step.abort();
+        try drafter_dflash2.encodeDraftBlockBatch(
+            self.ctx.dev,
+            self.fcCache(),
+            &step.enc,
+            &sc_cur,
+            staged.all_requests[0..b_cnt],
+            staged.groups[0..staged.n_groups],
+            staged.plan,
+            staged.pos_arr_gpu,
+            staged.row_pos_gpu,
+            staged.attn_ml_preinit,
+            &self.weights,
+            dw,
+            self.cfg,
+            staged.draft_ids_gpu,
+            staged.nonfinite_flag,
+        );
+        _ = try step.commitAndWait();
+
+        const nf = staged.nonfinite_flag.hostSlice(u32).?[0];
+        if (nf != 0) return error.NonFiniteLogits;
+        const dids = staged.draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        const n_draft: usize = @intCast(uniform_w - 1);
+        for (0..b_cnt) |bi| {
+            const base = bi * @as(usize, uniform_w);
+            try gpu_token_ids.read(dids[base + 1 .. base + 1 + n_draft], self.cfg.vocab_size, out_drafts[bi][0..n_draft]);
+            out_lens[bi] = @intCast(n_draft);
+        }
+    }
+
+    /// Batched single-CB commit of `B >= 2` checked group slots PLUS optional batched Round `N+1`
+    /// DFlash2 greedy draft in ONE `StepScope` (1 CB, 1 `commitAndWait()`, 1x DFlash2+LM-head read).
+    pub fn commitAndDraftGroupGreedy(
+        self: *MetalExecutor,
+        commits: []const GroupCommitItem,
+        draft_slots: []const u32,
+        draft_anchors: []const u32,
+        draft_uniform_w: u32,
+        out_drafts: [][spec_decode.MAX_DRAFT_TOKENS]u32,
+        out_lens: []u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
+        _ = telemetry;
+        if (commits.len == 0 or commits.len > MAX_BATCH_SLOTS) return error.InvalidShape;
+        if (self.active_route != .hint8) return error.VerifyUnsupported;
+        const do_draft = draft_slots.len >= 2 and draft_uniform_w >= 2;
+        if (do_draft) {
+            if (draft_slots.len > MAX_BATCH_SLOTS or draft_anchors.len != draft_slots.len or
+                out_drafts.len < draft_slots.len or out_lens.len < draft_slots.len or
+                draft_uniform_w > drafter_dflash2.MAX_BLOCK_SIZE or
+                draft_slots.len * @as(usize, draft_uniform_w) > MAX_BATCH_SLOTS)
+            {
+                return error.InvalidShape;
+            }
+        }
+
+        // Validate every commit item fail-closed BEFORE GPU work or state mutation.
+        for (commits, 0..) |cm, ci| {
+            for (commits[0..ci]) |prev| if (prev.slot == cm.slot) return error.InvalidShape;
+            try self.validateCommitSpeculative(cm.slot, cm.accepted, cm.verified_tokens, cm.accepted_path);
+        }
+        if (do_draft) {
+            if (self.dflash2 == null) return error.VerifyUnsupported;
+            for (draft_slots, 0..) |sl_idx, bi| {
+                for (draft_slots[0..bi]) |prev| if (prev == sl_idx) return error.InvalidShape;
+                try self.validateDraftSpeculativeTree(sl_idx);
+            }
+        }
+
+        for (commits) |cm| self.discardPendingMtpLazyForSlot(cm.slot);
+        if (self.dflash2 != null) {
+            for (commits) |cm| try self.flushPendingDFlash2AppendSync(cm.slot);
+            if (do_draft) {
+                for (draft_slots) |sl_idx| try self.flushPendingDFlash2AppendSync(sl_idx);
+            }
+        }
+
+        const dev = self.ctx.dev;
+        const pcache = &self.ctx.pipelines;
+        const fc_cache = self.fcCache();
+        const scratch = &self.scratch_arena;
+        try scratch.reset();
+
+        const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+        const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
+        const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
+        const hkv: i32 = @intCast(self.cfg.num_key_value_heads);
+        const hd: i32 = @intCast(self.cfg.head_dim);
+
+        var full_layers: [128]*const model_weights.FullAttnTensorBlock = undefined;
+        var n_full: usize = 0;
+        for (self.weights.layers) |*lw| {
+            if (lw.attn != .full) continue;
+            full_layers[n_full] = &lw.attn.full;
+            n_full += 1;
+        }
+
+        const PerCommitStage = struct {
+            sl: *forward_dataflow.SlotDataflowState,
+            vc: *spec_decode.VerifyCaptureState,
+            gdn_alt: []const quickweights.GdnStateDvDk,
+            conv_alt: []const qs.Tensor,
+            k_commit: u32,
+            base_pos: u32,
+            active_len: u32,
+            is_seq_prefix: bool,
+            need_gdn_replay: bool,
+            need_path_gather: bool,
+            path_t_opt: ?qs.Tensor = null,
+            n_path_t_opt: ?qs.Tensor = null,
+            conv_rows_t_opt: ?qs.Tensor = null,
+            df2_pos_opt: ?qs.Tensor = null,
+            df2_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan = null,
+            pending_nb: [128]u32 = @splat(0),
+            pending_tl: [128]u32 = @splat(0),
+            qsa_tlen: [128]u32 = @splat(0),
+            qsa_nnew: [128]u32 = @splat(0),
+            qsa_rem: [128]u32 = @splat(0),
+            kraw_list: [128]qs.Tensor = undefined,
+            ple_conv_committed: bool = false,
+            any_qsa_new: bool = false,
+            any_qsa_rem: bool = false,
+        };
+
+        var stages: [MAX_BATCH_SLOTS]PerCommitStage = undefined;
+        var any_wave1_kraw = false;
+        for (commits, 0..) |cm, ci| {
+            const sl = self.slotStatePtr(cm.slot) orelse return error.InvalidSlot;
+            const vc = &sl.verify_capture.?;
+            const k_commit: u32 = cm.accepted + 1;
+            const base_pos: u32 = vc.active_kv_pos;
+            const active_len: u32 = vc.active_len;
+            const is_seq_prefix = spec_decode.isSequentialPrefix(cm.accepted_path);
+            if (!is_seq_prefix) return error.VerifyUnsupported;
+            const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
+            const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
+            const need_gdn_replay = !vc.gdn_full_accept_valid or k_commit < active_len;
+            const need_path_gather = k_commit < active_len;
+
+            var st: PerCommitStage = .{
+                .sl = sl,
+                .vc = vc,
+                .gdn_alt = gdn_alt,
+                .conv_alt = conv_alt,
+                .k_commit = k_commit,
+                .base_pos = base_pos,
+                .active_len = active_len,
+                .is_seq_prefix = is_seq_prefix,
+                .need_gdn_replay = need_gdn_replay,
+                .need_path_gather = need_path_gather,
+            };
+            if (need_gdn_replay or need_path_gather) {
+                const path_t = try scratch.allocTensor(&.{@intCast(k_commit)}, .int32);
+                const ps = path_t.hostSlice(i32).?;
+                for (0..k_commit) |pi| ps[pi] = @intCast(cm.accepted_path[pi]);
+                st.path_t_opt = path_t;
+            }
+            if (need_gdn_replay) {
+                const n_path_t = try scratch.allocTensor(&.{1}, .int32);
+                n_path_t.hostSlice(i32).?[0] = @intCast(k_commit);
+                const conv_rows_t = try scratch.allocTensor(&.{3}, .int32);
+                const crs = conv_rows_t.hostSlice(i32).?;
+                for (0..3) |ri| {
+                    const idx = k_commit + @as(u32, @intCast(ri));
+                    crs[ri] = if (idx < 3) @intCast(idx) else @intCast(3 + cm.accepted_path[idx - 3]);
+                }
+                st.n_path_t_opt = n_path_t;
+                st.conv_rows_t_opt = conv_rows_t;
+            }
+            if (self.dflash2 != null and self.dflash2Slot(cm.slot) != null and vc.dflash2_num_taps > 0) {
+                const ds = self.dflash2Slot(cm.slot).?;
+                const plan = try ds.planAppend(k_commit);
+                st.df2_plan_opt = plan;
+                const keep_in: u32 = plan.first_len + plan.wrap_len;
+                const drop_in: u32 = k_commit - keep_in;
+                const p = try scratch.allocTensor(&.{2}, .int32);
+                const ps = p.hostSlice(i32).?;
+                ps[0] = @intCast(base_pos + drop_in);
+                ps[1] = @intCast(keep_in);
+                st.df2_pos_opt = p;
+            }
+            for (0..n_full) |fi| {
+                const t_len = sl.qsa_k_tail_lens[fi];
+                const cat_len = t_len + k_commit;
+                const n_new = cat_len / ratio;
+                const rem = cat_len % ratio;
+                const pool_cap: u32 = @intCast(sl.qsa_k_pools[fi].shape[0]);
+                const n_new_clamped: u32 = if (sl.qsa_nb_cached[fi] < pool_cap) @min(n_new, pool_cap - sl.qsa_nb_cached[fi]) else 0;
+                st.qsa_tlen[fi] = t_len;
+                st.qsa_nnew[fi] = n_new_clamped;
+                st.qsa_rem[fi] = rem;
+                st.pending_nb[fi] = sl.qsa_nb_cached[fi] + n_new_clamped;
+                st.pending_tl[fi] = rem;
+                if (n_new_clamped > 0) st.any_qsa_new = true;
+                if (rem > 0) st.any_qsa_rem = true;
+            }
+            stages[ci] = st;
+        }
+
+        // Pre-stage next-round batched draft against post-commit preview `DFlash2SlotState`s.
+        var staged_draft: StagedBatchDraft = undefined;
+        if (do_draft) {
+            var ds_previews: [MAX_BATCH_SLOTS]drafter_dflash2.DFlash2SlotState = undefined;
+            for (draft_slots, 0..) |sl_idx, bi| {
+                const ds = self.dflash2Slot(sl_idx) orelse return error.InvalidSlot;
+                var snap = ds.*;
+                for (commits, 0..) |cm, ci| {
+                    if (cm.slot == sl_idx) {
+                        if (stages[ci].df2_plan_opt) |pl| snap.commitAppendPlan(pl);
+                        break;
+                    }
+                }
+                ds_previews[bi] = snap;
+            }
+            try self.stageBatchDraftIntoScratch(scratch, draft_slots, draft_anchors, ds_previews[0..draft_slots.len], draft_uniform_w, &staged_draft);
+        }
+
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
+        var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
+        errdefer step.abort();
+        const enc = &step.enc;
+
+        // ── Wave 1: Concurrent GDN replay + KV/kraw gather + PLE conv across ALL checked slots ──
+        for (stages[0..commits.len]) |*st| {
+            if (st.need_gdn_replay) {
+                try encodeGdnDecodeReplayRange(
+                    dev,
+                    pcache,
+                    enc,
+                    st.sl,
+                    st.vc,
+                    st.gdn_alt,
+                    st.conv_alt,
+                    @intCast(st.active_len),
+                    st.path_t_opt.?,
+                    st.n_path_t_opt.?,
+                    st.conv_rows_t_opt.?,
+                    0,
+                    st.sl.gdn_states.len,
+                );
+            }
+            const active_i: i32 = @intCast(st.active_len);
+            const k_i: i32 = @intCast(st.k_commit);
+            for (0..n_full) |fi| {
+                var ck = try qs.Tensor.initContiguous(st.vc.attn_cand_k[fi].mtlBuf(), st.vc.attn_cand_k[fi].byteOffset(), st.vc.attn_cand_k[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
+                ck.owner = st.vc.attn_cand_k[fi].owner;
+                var cv = try qs.Tensor.initContiguous(st.vc.attn_cand_v[fi].mtlBuf(), st.vc.attn_cand_v[fi].byteOffset(), st.vc.attn_cand_v[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
+                cv.owner = st.vc.attn_cand_v[fi].owner;
+                if (st.need_path_gather) {
+                    var kraw_all = try qs.Tensor.initContiguous(st.vc.attn_cand_kraw[fi].mtlBuf(), st.vc.attn_cand_kraw[fi].byteOffset(), st.vc.attn_cand_kraw[fi].hostPtr(), &.{ active_i, @intCast(qsa_hd) }, .bfloat16);
+                    kraw_all.owner = st.vc.attn_cand_kraw[fi].owner;
+                    const kraw_contig = try sc_cur.allocTensor(&.{ k_i, @intCast(qsa_hd) }, .bfloat16);
+                    _ = try qwen4_model.dispatch.encodeKvPathGatherAppend(dev, pcache, enc, .{
+                        .cand_k = ck,
+                        .cand_v = cv,
+                        .cand_kraw = kraw_all,
+                        .path = st.path_t_opt.?,
+                        .kv_k_dst = st.sl.kv_k_caches[fi],
+                        .kv_v_dst = st.sl.kv_v_caches[fi],
+                        .kraw_dst = kraw_contig,
+                        .k_commit = st.k_commit,
+                        .hkv = @intCast(hkv),
+                        .hd = @intCast(hd),
+                        .qsa_hd = qsa_hd,
+                        .active_len = st.active_len,
+                        .ctx_win = @intCast(st.sl.kv_k_caches[fi].shape[2]),
+                        .base_pos = st.base_pos,
+                    });
+                    st.kraw_list[fi] = kraw_contig;
+                    any_wave1_kraw = true;
+                } else {
+                    try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, ck, cv, st.sl.kv_k_caches[fi], st.sl.kv_v_caches[fi], st.base_pos);
+                    var kraw_v = try qs.Tensor.initContiguous(st.vc.attn_cand_kraw[fi].mtlBuf(), st.vc.attn_cand_kraw[fi].byteOffset(), st.vc.attn_cand_kraw[fi].hostPtr(), &.{ k_i, @intCast(qsa_hd) }, .bfloat16);
+                    kraw_v.owner = st.vc.attn_cand_kraw[fi].owner;
+                    st.kraw_list[fi] = kraw_v;
+                }
+            }
+            st.ple_conv_committed = try encodeCommitPleConvSeq(dev, pcache, enc, st.sl, st.vc, st.k_commit);
+        }
+
+        // ── Wave 2: Concurrent QSA pool+tail across ALL slots + 1x batched DFlash2 append ──
+        if (any_wave1_kraw) enc.memoryBarrierBuffers();
+        for (stages[0..commits.len]) |*st| {
+            if (!st.any_qsa_new and !st.any_qsa_rem) continue;
+            if (canUseUnifiedQsaPoolTail(st.sl, st.qsa_tlen[0..n_full], st.qsa_nnew[0..n_full], n_full, st.k_commit, ratio)) {
+                try self.encodeCommitQsaUnifiedPoolTailWave(
+                    dev,
+                    fc_cache,
+                    enc,
+                    st.sl,
+                    st.kraw_list[0..n_full],
+                    full_layers[0..n_full],
+                    st.qsa_tlen[0..n_full],
+                    st.qsa_nnew[0..n_full],
+                    n_full,
+                    st.k_commit,
+                    qsa_hd,
+                    ratio,
+                    qsa_rope_dim,
+                );
+            } else {
+                for (0..n_full) |fi| {
+                    const t_len = st.qsa_tlen[fi];
+                    const rem = st.qsa_rem[fi];
+                    const cat_len = t_len + st.k_commit;
+                    var qsa_cat = st.kraw_list[fi];
+                    if (t_len > 0) {
+                        var tail_src = try qs.Tensor.initContiguous(st.sl.qsa_k_raw_tails[fi].mtlBuf(), st.sl.qsa_k_raw_tails[fi].byteOffset(), st.sl.qsa_k_raw_tails[fi].hostPtr(), &.{ @intCast(t_len), @intCast(qsa_hd) }, .bfloat16);
+                        tail_src.owner = st.sl.qsa_k_raw_tails[fi].owner;
+                        const cat_buf = try sc_cur.allocTensor(&.{ @intCast(cat_len), @intCast(qsa_hd) }, .bfloat16);
+                        try qs_ops.ops.concatAxis2(dev, pcache, enc, tail_src, st.kraw_list[fi], cat_buf, 1, t_len, st.k_commit, qsa_hd);
+                        enc.memoryBarrierBuffers();
+                        qsa_cat = cat_buf;
+                    }
+                    if (st.qsa_nnew[fi] > 0) {
+                        _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
+                            .k_cat = qsa_cat,
+                            .norm_w = full_layers[fi].idx_k_norm,
+                            .k_pool = st.sl.qsa_k_pools[fi],
+                            .n_blocks = st.qsa_nnew[fi],
+                            .ratio = ratio,
+                            .nb_cached = st.sl.qsa_nb_cached[fi],
+                            .rope_dims = qsa_rope_dim,
+                            .pos_base = 0,
+                            .eps = self.cfg.rms_norm_eps,
+                            .rope_theta = self.cfg.rope_theta,
+                        });
+                    }
+                    if (rem > 0) {
+                        const rem_off_b: usize = @as(usize, (cat_len / ratio) * ratio) * @as(usize, qsa_hd) * 2;
+                        const rem_src_raw = try qsa_cat.advanceBytes(rem_off_b);
+                        var rem_src = try qs.Tensor.initContiguous(rem_src_raw.mtlBuf(), rem_src_raw.byteOffset(), rem_src_raw.hostPtr(), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
+                        rem_src.owner = rem_src_raw.owner;
+                        var rem_dst = try qs.Tensor.initContiguous(st.sl.qsa_k_raw_tails[fi].mtlBuf(), st.sl.qsa_k_raw_tails[fi].byteOffset(), st.sl.qsa_k_raw_tails[fi].hostPtr(), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
+                        rem_dst.owner = st.sl.qsa_k_raw_tails[fi].owner;
+                        try qs_ops.ops.copyStrided(dev, pcache, enc, rem_src, rem_dst);
+                    }
+                }
+            }
+        }
+
+        // Batched DFlash2 context append across ALL checked slots (1x fc + 5x kv_proj).
+        if (self.dflash2) |*dw| {
+            var app_items: [MAX_BATCH_SLOTS]drafter_dflash2.AppendBatchItem = undefined;
+            var app_commit_idx: [MAX_BATCH_SLOTS]usize = undefined;
+            var app_plans: [MAX_BATCH_SLOTS]drafter_dflash2.DFlash2SlotState.RingWritePlan = undefined;
+            var n_app: usize = 0;
+            for (commits, 0..) |cm, ci| {
+                const st = &stages[ci];
+                const pos_t = st.df2_pos_opt orelse continue;
+                const ds = self.dflash2Slot(cm.slot) orelse continue;
+                const n_taps = st.vc.dflash2_num_taps;
+                const src_taps: []const qs.Tensor = if (st.vc.dflash2_group_taps) |*gt| gt[0..n_taps] else st.vc.dflash2_taps[0..n_taps];
+                app_items[n_app] = .{
+                    .slot = ds,
+                    .taps = src_taps,
+                    .n_rows = st.k_commit,
+                    .pos_arr = pos_t,
+                };
+                app_commit_idx[n_app] = ci;
+                n_app += 1;
+            }
+            if (n_app > 0) {
+                try drafter_dflash2.encodeAppendContextBatch(
+                    dev,
+                    fc_cache,
+                    enc,
+                    &sc_cur,
+                    dw,
+                    app_items[0..n_app],
+                    app_plans[0..n_app],
+                );
+                for (0..n_app) |ai| stages[app_commit_idx[ai]].df2_plan_opt = app_plans[ai];
+            }
+        }
+
+        // ── Wave 3: Batched next-round DFlash2 greedy draft in the SAME CB ──
+        if (do_draft) {
+            const dw = &self.dflash2.?;
+            try drafter_dflash2.encodeDraftBlockBatch(
+                dev,
+                fc_cache,
+                enc,
+                &sc_cur,
+                staged_draft.all_requests[0..draft_slots.len],
+                staged_draft.groups[0..staged_draft.n_groups],
+                staged_draft.plan,
+                staged_draft.pos_arr_gpu,
+                staged_draft.row_pos_gpu,
+                staged_draft.attn_ml_preinit,
+                &self.weights,
+                dw,
+                self.cfg,
+                staged_draft.draft_ids_gpu,
+                staged_draft.nonfinite_flag,
+            );
+        }
+
+        _ = try step.commitAndWait();
+
+        // Finalize every committed slot's host cursors & return verify captures.
+        // Round N+1 draft non-finiteness NEVER fails Round N's commit (`#237 B1`): clear `out_lens` instead.
+        for (commits, 0..) |cm, ci| {
+            const st = &stages[ci];
+            try finalizeCommitSlotCursors(
+                st.sl,
+                st.vc,
+                null,
+                self.dflash2Slot(cm.slot),
+                st.df2_plan_opt,
+                st.base_pos,
+                st.k_commit,
+                n_full,
+                st.pending_nb[0..n_full],
+                st.pending_tl[0..n_full],
+                st.ple_conv_committed,
+                ple_ngram,
+                cm.verified_tokens,
+                false,
+            );
+            self.returnVerifyCapture(cm.slot);
+        }
+
+        if (do_draft) {
+            @memset(out_lens[0..draft_slots.len], 0);
+            const nf = staged_draft.nonfinite_flag.hostSlice(u32).?[0];
+            if (nf == 0) {
+                if (staged_draft.draft_ids_gpu.hostSlice(i32)) |dids| {
+                    const n_draft: usize = @intCast(draft_uniform_w - 1);
+                    var all_ok = true;
+                    for (0..draft_slots.len) |bi| {
+                        const base = bi * @as(usize, draft_uniform_w);
+                        gpu_token_ids.check(dids[base + 1 .. base + 1 + n_draft], self.cfg.vocab_size) catch {
+                            all_ok = false;
+                            break;
+                        };
+                    }
+                    if (all_ok) {
+                        for (0..draft_slots.len) |bi| {
+                            const base = bi * @as(usize, draft_uniform_w);
+                            gpu_token_ids.read(dids[base + 1 .. base + 1 + n_draft], self.cfg.vocab_size, out_drafts[bi][0..n_draft]) catch {
+                                out_lens[bi] = 0;
+                                continue;
+                            };
+                            out_lens[bi] = @intCast(n_draft);
+                        }
+                        self.fused_commit_draft_rounds += 1;
+                    }
+                }
+            }
+        }
     }
 
     /// Fused 1-CommandBuffer 4-subsystem atomic commit PLUS Round `N+1` DFlash2 selector draft

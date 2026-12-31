@@ -2045,6 +2045,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             for (df2_bundles) |b| {
                 _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
             }
+            for (turbonax_dflash2.allServedPoolBundles()) |b| {
+                _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
+            }
 
             // Drive REAL `drafter_dflash2.encodeAppendContext` + `drafter_dflash2.encodeDraftBlock`
             // across BOTH Q4-G64 (default `MLX_SERVE_QWEN4_DFLASH2_BITS=4`) and BF16 (`BITS=16`),

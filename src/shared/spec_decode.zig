@@ -381,6 +381,21 @@ pub const VerifiedRound = struct {
     emitted: [MAX_VERIFY_TOKENS]u32 = @splat(0),
     emitted_len: usize = 0,
 
+    pub fn initZeroDraft(root_tok: u32, bonus_tok: u32, stopped_on_eos: bool) VerifiedRound {
+        var vr: VerifiedRound = .{
+            .raw = std.mem.zeroes(quickdraft.VerifyResult),
+            .accepted = 0,
+            .k_commit = 1,
+            .bonus_token = bonus_tok,
+            .stopped_on_eos = stopped_on_eos,
+            .emitted_len = 1,
+        };
+        vr.committed_tokens[0] = root_tok;
+        vr.accepted_path[0] = 0;
+        vr.emitted[0] = bonus_tok;
+        return vr;
+    }
+
     pub fn acceptedPathSlice(self: *const VerifiedRound) []const u32 {
         return self.accepted_path[0..self.k_commit];
     }
