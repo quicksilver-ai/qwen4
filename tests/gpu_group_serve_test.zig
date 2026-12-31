@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Several requests served together with DFlash2 drafts. Each answer must be the answer that the request gets alone
+//! without drafts: tokens, length and reason, however the others come, end or are cancelled.
+//!
+//! The pack is small and random (`hint_pack_write.zig`). Only eight tokens can come out, so that random drafts hit.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qwen4 = @import("qwen4");
+const layout = @import("hint_pack_layout.zig");
+const writePack = @import("hint_pack_write.zig").writePack;
+
+const testing = std.testing;
+const alloc = testing.allocator;
+const vt = qwen4.vtable;
+const entry = qwen4.engine_entry;
+const Span = vt.Span(u32);
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const VOCAB = 1024;
+const TEXT = 96;
+/// Prompts of different lengths, so that the requests stand at different places. The last is longer than a prompt step.
+const LENGTHS = [_]usize{ 20, 61, 130, 700 };
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+const Answer = struct {
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done: bool = false,
+    reason: entry.Reason = .failed,
+    drafted: u64 = 0,
+    toks: [TEXT]u32 = @splat(0),
+    len: usize = 0,
+    accepted: u64 = 0,
+    /// The most tokens that came at once.
+    longest: usize = 0,
+    /// The engine waits at this token until `go`, so that the test can do something at a known place in the answer.
+    wait_at: usize = std.math.maxInt(usize),
+    waiting: bool = false,
+    go_on: bool = false,
+    /// The client says stop at this token.
+    stop_at: usize = std.math.maxInt(usize),
+
+    fn onEvent(ctx: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+        const self: *Answer = @ptrCast(@alignCast(ctx));
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        switch (ev.kind) {
+            .tokens => {
+                self.longest = @max(self.longest, ev.tokensSlice().len);
+                for (ev.tokensSlice()) |t| {
+                    if (self.len < self.toks.len) self.toks[self.len] = t;
+                    self.len += 1;
+                }
+                if (self.len >= self.wait_at and !self.go_on) {
+                    self.waiting = true;
+                    self.cond.broadcast(io);
+                    while (!self.go_on) self.cond.waitUncancelable(io, &self.mu);
+                }
+                if (self.len >= self.stop_at) return .stop;
+            },
+            .finished => {
+                self.done = true;
+                self.reason = ev.reason;
+                if (ev.has_stats != 0) {
+                    self.drafted = ev.stats.drafted;
+                    self.accepted = ev.stats.accepted;
+                }
+                self.cond.broadcast(io);
+            },
+            else => {},
+        }
+        return .go;
+    }
+
+    fn text(self: *const Answer) []const u32 {
+        return self.toks[0..@min(self.len, self.toks.len)];
+    }
+
+    fn waitDone(self: *Answer) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (!self.done) self.cond.waitUncancelable(io, &self.mu);
+    }
+
+    fn waitThere(self: *Answer) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (!self.waiting) self.cond.waitUncancelable(io, &self.mu);
+    }
+
+    fn go(self: *Answer) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.go_on = true;
+        self.cond.broadcast(io);
+    }
+};
+
+const Ask = struct {
+    prompt: usize,
+    max_tokens: u32 = TEXT,
+    end: []const u32 = &.{},
+    drafts: bool = true,
+    temperature: f32 = 0,
+    gate: ?*const entry.ToolGate = null,
+};
+
+/// Drafts that are known to be right. A random model accepts almost none of the drafter's own.
+const Script = struct {
+    /// The request with this id gets the drafts from `texts[0]`, the next one from `texts[1]`.
+    base: u64 = 0,
+    texts: [2][]const u32,
+    /// One token of each round is wrong, each time at another place, or behind the last.
+    wrong: bool = false,
+
+    fn hook(ctx: *anyopaque, id: u64, emitted: u32, drafts: []u32) void {
+        const self: *const Script = @ptrCast(@alignCast(ctx));
+        const text = self.texts[@intCast(id - self.base)];
+        for (drafts, emitted..) |*d, at| d.* = if (at < text.len) text[at] else 0;
+        const place = emitted % 4;
+        if (self.wrong and place < drafts.len) drafts[place] = (drafts[place] + 1) % VOCAB;
+    }
+};
+
+const Pack = struct {
+    arena: std.heap.ArenaAllocator,
+    dirs: [2]testing.TmpDir,
+    model_dir: []const u8,
+    options: []const u8,
+    prompt: [1024]u32,
+
+    /// Null without a GPU that can run the packs.
+    fn make(self: *Pack) !bool {
+        {
+            var ctx = qs.Context.init(alloc) catch return false;
+            defer ctx.deinit();
+            if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return false;
+        }
+        // Trees as large as allowed: the selector otherwise stops early, because no draft of a random model looks good.
+        _ = setenv("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W", "8", 1);
+        self.arena = .init(alloc);
+        self.dirs = .{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+        const a = self.arena.allocator();
+        var spec: layout.Model = .{
+            .vocab = VOCAB,
+            .layers = 3,
+            .attention_every = 3,
+            .experts = 256,
+            .kind = .hint8,
+            .trunk_kind = .hint8,
+            .quant_section = layout.HINT8_SECTION,
+            .norms = .folded,
+            .ple_rows = 1,
+        };
+        const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+        const hash = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+        spec.ple_rows = hash.total_rows;
+        try writePack(io, self.dirs[0].dir, a, try layout.model(a, spec), 0xDF2_0001);
+        try writePack(io, self.dirs[1].dir, a, try layout.drafter(a, .{ .vocab = VOCAB, .layers = 1, .target_layers = &.{ 0, 1 }, .conv = true }), 0xDF2_0002);
+        self.model_dir = try self.dirs[0].dir.realPathFileAlloc(io, ".", a);
+        const drafter_dir = try self.dirs[1].dir.realPathFileAlloc(io, ".", a);
+        self.options = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"prefill_chunk\":512,\"draft_model\":\"{s}\"}}", .{drafter_dir});
+        var prng = std.Random.DefaultPrng.init(0xDF2_0003);
+        for (&self.prompt) |*t| t.* = prng.random().uintLessThan(u32, VOCAB);
+        return true;
+    }
+
+    fn drop(self: *Pack) void {
+        _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_EV_MIN_W");
+        for (&self.dirs) |*d| d.cleanup();
+        self.arena.deinit();
+    }
+};
+
+const Server = struct {
+    pack: *const Pack,
+    eng: entry.Engine,
+    eh: *anyopaque,
+    next_id: u64 = 1,
+
+    var ctx: u8 = 0;
+    const host: vt.Host = .{ .ctx = @ptrCast(&ctx), .log = noopLog, .wake = noopWake };
+    fn noopLog(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+    fn noopWake(_: *anyopaque) callconv(.c) void {}
+
+    /// `limit`: how many requests may draft together.
+    fn open(pack: *const Pack, max_concurrent: u32, limit: [*:0]const u8) !Server {
+        const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+        _ = setenv(option, limit, 1);
+        defer _ = unsetenv(option);
+        const eng = entry.loadEngineV2();
+        var info: entry.Info = .{};
+        var v: entry.Verdict = .{};
+        const eh = eng.open.?(&.{
+            .model_dir = vt.Str.of(pack.model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 4096,
+            .max_concurrent = max_concurrent,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of(pack.options),
+            .host = &host,
+        }, &info, &v) orelse {
+            std.debug.print("[group serve] open refused: {s}\n", .{v.whySlice()});
+            return error.OpenRefused;
+        };
+        return .{ .pack = pack, .eng = eng, .eh = eh };
+    }
+
+    fn close(self: *Server) void {
+        self.eng.close.?(self.eh);
+    }
+
+    fn submit(self: *Server, ask: Ask, a: *Answer) !u64 {
+        const id = self.next_id;
+        self.next_id += 1;
+        const v = self.eng.submit.?(self.eh, id, &.{
+            .prompt = Span.of(self.pack.prompt[ask.prompt..][0..LENGTHS[ask.prompt]]),
+            .max_tokens = ask.max_tokens,
+            .no_drafts = !ask.drafts,
+            .eos = Span.of(ask.end),
+            .tool_gate = ask.gate,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = ask.temperature, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(a), .event = Answer.onEvent });
+        try testing.expect(v.isOk());
+        return id;
+    }
+
+    /// The answer alone and without drafts.
+    fn alone(self: *Server, ask: Ask) !Answer {
+        var plain = ask;
+        plain.drafts = false;
+        var a: Answer = .{};
+        _ = try self.submit(plain, &a);
+        a.waitDone();
+        return a;
+    }
+
+    /// Submits all of them while the first waits at its first token, so that they decode together.
+    fn together(self: *Server, asks: []const Ask, answers: []Answer, ids: []u64) !void {
+        answers[0].wait_at = 1;
+        for (asks, answers, ids, 0..) |ask, *a, *id, i| {
+            id.* = try self.submit(ask, a);
+            if (i == 0) a.waitThere();
+        }
+        answers[0].go();
+        for (answers[0..asks.len]) |*a| a.waitDone();
+    }
+
+    fn record(self: *Server, id: u64) entry.FinishedReqRecord {
+        return entry.finishedReqRecordForTest(self.eh, id).?;
+    }
+
+    /// Rounds in which the request was asked for drafts.
+    fn draftRounds(self: *Server, id: u64) u32 {
+        var n: u32 = 0;
+        for (self.record(id).group_rounds[2..]) |r| n += r;
+        return n;
+    }
+};
+
+fn expectText(what: []const u8, n: usize, want: []const u32, reason: entry.Reason, got: *const Answer) !void {
+    if (got.reason == reason and got.len == want.len and std.mem.eql(u32, got.text(), want)) return;
+    std.debug.print("[group serve] {s} {d}: WRONG from token {?d} on: {d} tokens, ended with {s}, expected {d} and {s}\n", .{
+        what, n, std.mem.indexOfDiff(u32, got.text(), want), got.len, @tagName(got.reason), want.len, @tagName(reason),
+    });
+    return error.WrongAnswer;
+}
+
+test "group serve: 2, 3 and 4 requests with drafts get the answers that they get alone" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+
+    for ([_]u32{ 2, 4 }) |places| {
+        var s = try Server.open(&pack, places, "4");
+        defer s.close();
+        var want: [LENGTHS.len]Answer = undefined;
+        for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+        const compiled = probe.dev.runtimeCompileCount();
+        const late = qwen4.fc_dispatch.lateFcSpecializations();
+        for (2..places + 1) |n| {
+            var asks: [4]Ask = undefined;
+            for (&asks, 0..) |*q, i| q.* = .{ .prompt = i };
+            var got: [4]Answer = @splat(.{});
+            var ids: [4]u64 = undefined;
+            try s.together(asks[0..n], got[0..n], ids[0..n]);
+            for (got[0..n], want[0..n], ids[0..n], 0..) |*g, *w, id, i| {
+                try expectText("answer of request", i, w.text(), .length, g);
+                try testing.expect(s.draftRounds(id) > 0);
+                try testing.expect(g.drafted > 0);
+                try testing.expect(!s.record(id).spec_disabled_conc);
+            }
+        }
+        // No kernel is made while requests run.
+        try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
+        try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+    }
+}
+
+test "group serve: an answer that ends inside a draft ends at the same token, and the partner goes on" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 2, "2");
+    defer s.close();
+    const first = try s.alone(.{ .prompt = 0 });
+    const second = try s.alone(.{ .prompt = 1 });
+    var script: Script = .{ .texts = .{ first.text(), second.text() } };
+    entry.setDraftsHookForTest(s.eh, Script.hook, &script);
+    entry.setGroupRowsForTest(s.eh, 4);
+
+    for ([_]bool{ false, true }) |wrong| {
+        script.wrong = wrong;
+        for (1..21) |n| {
+            var got: [2]Answer = @splat(.{});
+            var ids: [2]u64 = undefined;
+            script.base = s.next_id;
+            try s.together(&.{ .{ .prompt = 0 }, .{ .prompt = 1, .max_tokens = @intCast(n) } }, &got, &ids);
+            try expectText("partner of a request with max_tokens", n, first.text(), .length, &got[0]);
+            try expectText("max_tokens", n, second.toks[0..n], .length, &got[1]);
+            if (n < 8) continue;
+            try testing.expect(got[1].accepted > 0);
+            if (!wrong) try testing.expectEqual(@as(usize, 4), got[1].longest);
+        }
+    }
+}
+
+test "group serve: an end token or the end of the thinking inside a draft" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 2, "2");
+    defer s.close();
+    const first = try s.alone(.{ .prompt = 0 });
+    const second = try s.alone(.{ .prompt = 1 });
+    var script: Script = .{ .texts = .{ first.text(), second.text() } };
+    entry.setDraftsHookForTest(s.eh, Script.hook, &script);
+
+    var places: usize = 0;
+    var gated_inside: usize = 0;
+    // With other numbers of rows the tokens fall on other places of a round.
+    for ([_]u32{ 4, 3, 4 }, [_]bool{ false, false, true }) |rows, wrong| {
+        entry.setGroupRowsForTest(s.eh, rows);
+        script.wrong = wrong;
+        for (second.text(), 0..) |t, at| {
+            if (std.mem.indexOfScalar(u32, second.toks[0..at], t) != null) continue;
+            {
+                var got: [2]Answer = @splat(.{});
+                var ids: [2]u64 = undefined;
+                script.base = s.next_id;
+                try s.together(&.{ .{ .prompt = 0 }, .{ .prompt = 1, .end = &.{t} } }, &got, &ids);
+                try expectText("partner of a request with an end token at", at, first.text(), .length, &got[0]);
+                try expectText("end token at", at, second.toks[0..at], .stop, &got[1]);
+                places += 1;
+            }
+            // The same token closes the thinking, and two forced tokens come after it.
+            const opener = [_]u32{ 5, 6 };
+            const gate: entry.ToolGate = .{ .opener = Span.of(&opener), .names = .{}, .think_end = t };
+            const want = try s.alone(.{ .prompt = 1, .gate = &gate });
+            try testing.expectEqualSlices(u32, &opener, want.toks[at + 1 ..][0..2]);
+            var got: [2]Answer = @splat(.{});
+            var ids: [2]u64 = undefined;
+            script.base = s.next_id;
+            try s.together(&.{ .{ .prompt = 0 }, .{ .prompt = 1, .gate = &gate } }, &got, &ids);
+            try expectText("partner of a request whose thinking ends at", at, first.text(), .length, &got[0]);
+            try expectText("thinking ends at", at, want.text(), .length, &got[1]);
+            if (at > 0) gated_inside += 1;
+        }
+    }
+    try testing.expect(places > 2);
+    try testing.expect(gated_inside > 0);
+}
+
+test "group serve: rounds with accepted drafts give the same text, and a stop inside one leaves the partner as it is" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    for ([_]bool{ false, true }) |wrong| {
+        var s = try Server.open(&pack, 2, "2");
+        defer s.close();
+        entry.setGroupRowsForTest(s.eh, 4);
+        const first = try s.alone(.{ .prompt = 0 });
+        const second = try s.alone(.{ .prompt = 1 });
+        var script: Script = .{ .texts = .{ first.text(), second.text() }, .wrong = wrong };
+        entry.setDraftsHookForTest(s.eh, Script.hook, &script);
+        {
+            var got: [2]Answer = @splat(.{});
+            var ids: [2]u64 = undefined;
+            script.base = s.next_id;
+            try s.together(&.{ .{ .prompt = 0 }, .{ .prompt = 1 } }, &got, &ids);
+            for (&got, [_]*const Answer{ &first, &second }, 0..) |*g, w, i| {
+                try expectText("accepted drafts, request", i, w.text(), .length, g);
+                try testing.expect(g.accepted > 10);
+                if (wrong) try testing.expect(g.accepted < g.drafted) else try testing.expectEqual(g.drafted, g.accepted);
+            }
+        }
+        for ([_]usize{ 6, 7, 8, 9, 23 }) |at| {
+            for ([_]bool{ false, true }) |cancel| {
+                var got: [2]Answer = @splat(.{});
+                script.base = s.next_id;
+                got[0].wait_at = 1;
+                _ = try s.submit(.{ .prompt = 0 }, &got[0]);
+                got[0].waitThere();
+                if (cancel) got[1].wait_at = at else got[1].stop_at = at;
+                const id = try s.submit(.{ .prompt = 1 }, &got[1]);
+                got[0].go();
+                if (cancel) {
+                    got[1].waitThere();
+                    s.eng.cancel.?(s.eh, id);
+                    got[1].go();
+                }
+                for (&got) |*g| g.waitDone();
+                try testing.expectEqual(if (cancel) entry.Reason.cancelled else entry.Reason.stop, got[1].reason);
+                // The tokens of the round come at once, and none after them.
+                try testing.expect(got[1].len >= at and got[1].len < at + 4);
+                try testing.expectEqualSlices(u32, second.toks[0..got[1].len], got[1].text());
+                try expectText("partner of one that stops inside a round at", at, first.text(), .length, &got[0]);
+            }
+        }
+    }
+}
+
+test "group serve: a cancel or a stop of one request leaves the other as it is" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 3, "3");
+    defer s.close();
+    entry.setGroupRowsForTest(s.eh, 4);
+    var want: [3]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+
+    for ([_]usize{ 5, 18, 31, 44 }) |at| {
+        for ([_]bool{ false, true }) |cancel| {
+            var got: [3]Answer = @splat(.{});
+            var ids: [3]u64 = undefined;
+            got[0].wait_at = 1;
+            ids[0] = try s.submit(.{ .prompt = 0 }, &got[0]);
+            got[0].waitThere();
+            // The tokens of a round go out while the next step runs, so both come during a step.
+            if (cancel) got[1].wait_at = at else got[1].stop_at = at;
+            for (1..3) |i| ids[i] = try s.submit(.{ .prompt = i }, &got[i]);
+            got[0].go();
+            if (cancel) {
+                got[1].waitThere();
+                s.eng.cancel.?(s.eh, ids[1]);
+                got[1].go();
+            }
+            for (&got) |*g| g.waitDone();
+            try testing.expectEqual(if (cancel) entry.Reason.cancelled else entry.Reason.stop, got[1].reason);
+            try testing.expectEqualSlices(u32, want[1].toks[0..got[1].len], got[1].text());
+            try expectText("first beside one that stops at", at, want[0].text(), .length, &got[0]);
+            try expectText("third beside one that stops at", at, want[2].text(), .length, &got[2]);
+            // The two others go on with drafts.
+            for ([_]u64{ ids[0], ids[2] }) |id| try testing.expect(!s.record(id).spec_disabled_conc);
+        }
+    }
+}
+
+test "group serve: above the limit nothing drafts, and a request more ends the drafts for good" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 4, "2");
+    defer s.close();
+    entry.setGroupRowsForTest(s.eh, 4);
+    var want: [LENGTHS.len]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+
+    // Four at once. The first still reads its prompt when the others come, so it never drafts either.
+    {
+        var asks: [4]Ask = undefined;
+        for (&asks, 0..) |*q, i| q.* = .{ .prompt = i };
+        var got: [4]Answer = @splat(.{});
+        var ids: [4]u64 = undefined;
+        try s.together(&asks, &got, &ids);
+        for (&got, &want, ids, 0..) |*g, *w, id, i| {
+            try expectText("above the limit, request", i, w.text(), .length, g);
+            try testing.expectEqual(@as(u64, 0), g.drafted);
+            for (s.record(id).group_rounds) |r| try testing.expectEqual(@as(u32, 0), r);
+        }
+    }
+
+    // Two draft. A third comes at token `at` of the first, and ends or is cancelled before them.
+    for ([_]usize{ 9, 26, 40 }) |at| {
+        for ([_]bool{ false, true }) |cancel| {
+            var got: [3]Answer = @splat(.{});
+            var ids: [3]u64 = undefined;
+            got[0].wait_at = 1;
+            ids[0] = try s.submit(.{ .prompt = 0 }, &got[0]);
+            got[0].waitThere();
+            ids[1] = try s.submit(.{ .prompt = 1 }, &got[1]);
+            got[1].wait_at = at;
+            got[0].go();
+            got[1].waitThere();
+            if (cancel) got[2].wait_at = 4;
+            ids[2] = try s.submit(.{ .prompt = 2, .max_tokens = 12 }, &got[2]);
+            got[1].go();
+            if (cancel) {
+                got[2].waitThere();
+                s.eng.cancel.?(s.eh, ids[2]);
+                got[2].go();
+            }
+            for (&got) |*g| g.waitDone();
+            for (0..2) |i| {
+                try expectText("two that drafted before a third, at", at, want[i].text(), .length, &got[i]);
+                try testing.expect(s.record(ids[i]).spec_disabled_conc);
+                try testing.expect(s.draftRounds(ids[i]) > 0);
+                // All rounds with drafts came before the third.
+                try testing.expect(s.draftRounds(ids[i]) <= at);
+            }
+            if (!cancel) try expectText("the third, at", at, want[2].toks[0..12], .length, &got[2]);
+            try testing.expectEqual(@as(u64, 0), got[2].drafted);
+        }
+    }
+
+    // Two more come while the first is alone in its tree rounds.
+    {
+        var got: [3]Answer = @splat(.{});
+        var ids: [3]u64 = undefined;
+        got[0].wait_at = 20;
+        ids[0] = try s.submit(.{ .prompt = 0 }, &got[0]);
+        got[0].waitThere();
+        for (1..3) |i| ids[i] = try s.submit(.{ .prompt = i, .max_tokens = 20 }, &got[i]);
+        got[0].go();
+        for (&got) |*g| g.waitDone();
+        try testing.expect(got[0].drafted > 0);
+        try expectText("tree rounds before two more, request", 0, want[0].text(), .length, &got[0]);
+        for (1..3) |i| try expectText("tree rounds before two more, request", i, want[i].toks[0..20], .length, &got[i]);
+        for (ids) |id| try testing.expectEqual(@as(u32, 0), s.draftRounds(id));
+    }
+}
+
+test "group serve: a partner that comes during tree rounds drafts too, and one that cannot draft ends the drafts" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 2, "2");
+    defer s.close();
+    const first = try s.alone(.{ .prompt = 0 });
+    const second = try s.alone(.{ .prompt = 1 });
+    entry.setGroupRowsForTest(s.eh, 4);
+
+    for ([_]Ask{ .{ .prompt = 1 }, .{ .prompt = 1, .drafts = false }, .{ .prompt = 1, .temperature = 0.8 } }) |partner| {
+        for ([_]usize{ 2, 17, 30 }) |at| {
+            var got: [2]Answer = @splat(.{});
+            var ids: [2]u64 = undefined;
+            got[0].wait_at = at;
+            ids[0] = try s.submit(.{ .prompt = 0 }, &got[0]);
+            got[0].waitThere();
+            ids[1] = try s.submit(partner, &got[1]);
+            got[0].go();
+            for (&got) |*g| g.waitDone();
+            try expectText("first, partner came at", at, first.text(), .length, &got[0]);
+            if (partner.temperature == 0) try expectText("partner that came at", at, second.text(), .length, &got[1]);
+            const drafts = partner.drafts and partner.temperature == 0;
+            for (ids) |id| try testing.expectEqual(drafts, s.draftRounds(id) > 0);
+            try testing.expectEqual(!drafts, s.record(ids[0]).spec_disabled_conc);
+        }
+    }
+}

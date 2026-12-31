@@ -1428,6 +1428,24 @@ pub fn drafterOwner(model: *anyopaque) ?u32 {
     return if (h.gpu) |*g| g.df2_owner_slot else null;
 }
 
+/// How many requests may draft while they decode together. 0: none.
+pub fn groupDraftRequests(model: *anyopaque) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupDraftRequests() else 0;
+}
+
+/// Whether the memory for the drafts of several requests is there (`MetalExecutor.groupDraftsReady`).
+pub fn groupDraftsReady(model: *anyopaque) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupDraftsReady() else false;
+}
+
+/// Whether the request in `slot` can draft in a group now (`MetalExecutor.mayDraft`).
+pub fn mayDraft(model: *anyopaque, slot: u32) bool {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.mayDraft(slot) else false;
+}
+
 /// Transfers ownership of the single shared drafter (`dflash2` / `mtp`) to `new_owner` (or `null` when
 /// switching to `N >= 2` batched decode).
 pub fn setDrafterOwner(model: *anyopaque, new_owner: ?u32) error{GroupStepRunning}!void {

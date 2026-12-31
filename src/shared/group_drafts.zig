@@ -17,12 +17,15 @@ pub const GroupDrafts = struct {
     max_requests: u32 = 0,
     /// The rows of the last round, for each number of requests.
     last: [Policy.A1_MAX_GROUP_ROWS + 1]u8 = @splat(0),
+    /// For tests: always so many rows, where the limit allows it. Measured times change from run to run.
+    fixed: u32 = 0,
 
     /// The rows that each of `requests` requests asks for in the next round. 1 is a plain step.
     pub fn rows(self: *GroupDrafts, requests: u32) u32 {
         const most = Policy.draftRows(requests, self.max_requests);
         // Above the limit there is nothing to try, and nothing to remember.
         if (requests < 2 or most < 2) return 1;
+        if (self.fixed > 0) return @min(self.fixed, most);
         const w = self.planner.chooseWidthInRange(@intCast(requests), self.last[requests], 1, @intCast(most));
         self.last[requests] = w;
         return w;

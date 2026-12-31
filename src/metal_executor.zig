@@ -2327,9 +2327,11 @@ pub const MetalExecutor = struct {
     df2_owner_slot: ?u32 = null,
     /// The slot whose prompt rows are in the prompt taps. There is one set of taps for all places.
     df2_taps_slot: u32 = 0,
-    /// Null until a request outside place 0 needs one (`lendVerifyCapture`). Not in the plan of the open, as the extra
-    /// blocks: `liveMemoryStats` adds both.
+    /// Made with the first extra block, off the step thread, or in a test by the first `lendVerifyCapture`. Not in the
+    /// plan of the open, as the extra blocks: `liveMemoryStats` adds both.
     group_captures: ?*GroupCaptures = null,
+    /// What the block worker made, until the step thread takes it (`takeBuiltCaptures`).
+    built_captures: ?*GroupCaptures = null,
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
     /// Per-executor env snapshots populated ONCE in `MetalExecutor.init()` (null on struct-literal
@@ -4226,14 +4228,49 @@ pub const MetalExecutor = struct {
 
     fn groupCaptures(self: *MetalExecutor) ExecutorError!*GroupCaptures {
         if (self.group_captures) |gc| return gc;
+        self.group_captures = try self.makeGroupCaptures();
+        return self.group_captures.?;
+    }
+
+    fn makeGroupCaptures(self: *MetalExecutor) ExecutorError!*GroupCaptures {
         const spec = self.state_spec orelse return error.InvalidSlot;
         // Without drafts for groups they are not in the memory plan.
         if (spec.draft_requests == 0) return error.VerifyUnsupported;
         const made = try self.allocator.create(GroupCaptures);
         errdefer self.allocator.destroy(made);
         made.* = try GroupCaptures.init(self.allocator, &self.ctx, spec);
-        self.group_captures = made;
         return made;
+    }
+
+    /// On the thread of the block worker.
+    fn buildCaptures(ctx: *anyopaque) void {
+        const self: *MetalExecutor = @ptrCast(@alignCast(ctx));
+        self.built_captures = self.makeGroupCaptures() catch |err| {
+            std.log.warn("qwen4: no memory for the drafts of several requests ({s}), they decode without", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// On the step thread, when the block worker is idle.
+    fn takeBuiltCaptures(self: *MetalExecutor) void {
+        const built = self.built_captures orelse return;
+        self.built_captures = null;
+        if (self.group_captures == null) {
+            self.group_captures = built;
+            return;
+        }
+        built.deinit(self.allocator);
+        self.allocator.destroy(built);
+    }
+
+    /// How many requests may draft while they decode together. 0: none.
+    pub fn groupDraftRequests(self: *const MetalExecutor) u32 {
+        return if (self.state_spec) |spec| spec.draft_requests else 0;
+    }
+
+    /// Whether the captures for the drafts of several requests are there. Without them a group has no drafts.
+    pub fn groupDraftsReady(self: *const MetalExecutor) bool {
+        return self.group_captures != null;
     }
 
     /// Whether a step for several requests runs with `slot`. Then only the end of the request may change its state or its
@@ -4395,6 +4432,7 @@ pub const MetalExecutor = struct {
     pub fn pollPoolBlockReadyDetailed(self: *MetalExecutor) PollPoolResult {
         const w = self.pool_worker orelse return .{};
         const done = w.takeCompleted() orelse return .{};
+        self.takeBuiltCaptures();
         const reg = &(self.pool_registry orelse return .{});
         switch (done) {
             .ready => |r| {
@@ -4464,7 +4502,11 @@ pub const MetalExecutor = struct {
         const w = self.pool_worker.?;
         w.setWake(wake_fn, wake_ctx);
         const places = reg.contract.placesInExtraBlock(next_ei);
-        if (w.requestBlock(next_ei, places)) {
+        const first: ?pool_blocks.PoolAllocWorker.BeforeBlock = if (self.groupDraftRequests() > 0 and self.group_captures == null)
+            .{ .ctx = self, .run = buildCaptures }
+        else
+            null;
+        if (w.requestBlock(next_ei, places, first)) {
             reg.setBuilding(next_ei, reg.contract.bytesInExtraBlock(next_ei));
             _ = self.liveMemoryStats(self.turn != null);
             return .{ .started = true, .changed = true };
@@ -4532,6 +4574,7 @@ pub const MetalExecutor = struct {
         _ = self.liveMemoryStats(self.turn != null);
         if (self.pool_worker) |w| {
             w.waitAndDiscardInFlight();
+            self.takeBuiltCaptures();
         }
         const reg = &(self.pool_registry orelse return .{ .freed_bytes = 0, .ready_places = @intCast(self.slot_states.len) });
         reg.clearBuilding();
@@ -4788,6 +4831,7 @@ pub const MetalExecutor = struct {
         if (self.pool_worker) |w| {
             w.stopAndDestroy();
             self.pool_worker = null;
+            self.takeBuiltCaptures();
         }
         self.discardPendingBatchedDecode();
         self.discardPendingMtpLazyAll();
