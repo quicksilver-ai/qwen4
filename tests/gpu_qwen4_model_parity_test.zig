@@ -4292,16 +4292,17 @@ test "qwen4 live GPU: unified GdnStepSplit4Decode2Disp (TL=1 & TL=8, joined QKVZ
     }
 }
 
-test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-bit (0-ULP)" {
-    const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+test "qwen4 GPU parity: encodeHcReadFused at M=2..64 matches M=1 row by row bit-for-bit (0-ULP)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    for ([_]i32{ 2, 8, 9, 15, 16, 17, 24, 25, 32, 33, 62, 64 }) |m| try expectHcReadMatchesSingleRows(&ctx, m);
+}
 
+fn expectHcReadMatchesSingleRows(ctx: *qs.Context, m: i32) !void {
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    const m: i32 = 62;
     const h_in = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
     const prev_out = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
     const prev_inj = try arena.allocTensor(&.{ m, 4 }, .bfloat16);
@@ -4345,9 +4346,10 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     };
 
     const dummy_t = try arena.allocTensor(&.{1}, .bfloat16);
-    const n4_sc = try arena.allocTensor(&.{ 8, 4, 2048 }, .bfloat16);
-    const dp_sc = try arena.allocTensor(&.{ 8, 4, 256 }, .float32);
-    const ip_sc = try arena.allocTensor(&.{ 8, 4, 4 }, .float32);
+    const round_rows = qwen4.routes.forward_dataflow.HC_DEC_ROUND_ROWS;
+    const n4_sc = try arena.allocTensor(&.{ round_rows, 4, 2048 }, .bfloat16);
+    const dp_sc = try arena.allocTensor(&.{ round_rows, 4, 256 }, .float32);
+    const ip_sc = try arena.allocTensor(&.{ round_rows, 4, 4 }, .float32);
     const hc_sc: qwen4.routes.forward_dataflow.HcScratch = .{
         .n4_unit = dummy_t,
         .n4 = n4_sc,
@@ -4367,7 +4369,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
         .inj_part_f32 = ip_sc,
     };
 
-    var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+    var s = try qwen4.routes.gpu_step.StepScope.begin(ctx, null);
     errdefer s.abort();
     const enc = &s.enc;
     try qwen4.routes.forward_dataflow.encodeHcReadFused(
@@ -4410,7 +4412,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     for (inj_tiled.hostSlice(u16).?, inj_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_inj += 1; };
     var bad_hn: usize = 0;
     for (h_next_tiled.hostSlice(u16).?, h_next_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_hn += 1; };
-    std.debug.print("[qwen4 HC tiled M=62 vs 62x M=1] PASS bad_mix={d} bad_inj={d} bad_hn={d}\n", .{ bad_mix, bad_inj, bad_hn });
+    std.debug.print("[qwen4 HC M={d} vs M=1] bad_mix={d} bad_inj={d} bad_hn={d}\n", .{ m, bad_mix, bad_inj, bad_hn });
     try std.testing.expectEqual(@as(usize, 0), bad_mix);
     try std.testing.expectEqual(@as(usize, 0), bad_inj);
     try std.testing.expectEqual(@as(usize, 0), bad_hn);

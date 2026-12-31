@@ -981,10 +981,11 @@ fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
         .act_q_i8 = try arena.allocTensor(&.{ m_tot, 256 }, .int8),
         .act_s_f32 = try arena.allocTensor(&.{m_tot}, .float32),
     };
+    const round_rows = qwen4.routes.forward_dataflow.HC_DEC_ROUND_ROWS;
     const sc_ref: qwen4.routes.forward_dataflow.HcScratch = .{
-        .n4 = try arena.allocTensor(&.{ 8, 4, 2048 }, .bfloat16),
-        .down_part_f32 = try arena.allocTensor(&.{ 8, 4, 256 }, .float32),
-        .inj_part_f32 = try arena.allocTensor(&.{ 8, 4, 4 }, .float32),
+        .n4 = try arena.allocTensor(&.{ round_rows, 4, 2048 }, .bfloat16),
+        .down_part_f32 = try arena.allocTensor(&.{ round_rows, 4, 256 }, .float32),
+        .inj_part_f32 = try arena.allocTensor(&.{ round_rows, 4, 4 }, .float32),
     };
 
     var cb = try ctx.beginCommandBuffer(false);
