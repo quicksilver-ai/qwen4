@@ -105,12 +105,11 @@ fn parseEnvF32Clamped(name: [*:0]const u8, default_val: f32, min_val: f32, max_v
     return std.math.clamp(parsed, min_val, max_val);
 }
 
-/// How many requests may draft while they decode together, from the environment. The default is 1: groups do not draft.
-/// It becomes `GROUP_DRAFT_MAX_REQUESTS` when a server test shows that text with bad drafts stays within 1 % of plain
-/// steps.
+/// How many requests may draft while they decode together: `GROUP_DRAFT_MAX_REQUESTS`, or another number from the
+/// environment. With 1, groups do not draft.
 pub fn configuredGroupDrafts() u32 {
     const Policy = step_kernels.BatchGroupPolicy;
-    return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", 1, 1, Policy.A1_MAX_GROUP_ROWS);
+    return parseEnvU32Clamped("MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS", Policy.GROUP_DRAFT_MAX_REQUESTS, 1, Policy.A1_MAX_GROUP_ROWS);
 }
 
 /// Parses DFlash2 candidate-selector & best-first EV tree configuration from `MLX_SERVE_QWEN4_DFLASH2_*`
