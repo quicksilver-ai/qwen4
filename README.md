@@ -187,13 +187,13 @@ Recipes are purely declarative serving manifests (`target:` predicates + `serve:
 
 ```
 recipes/metal/default.yaml                      (Apple Silicon base: context=16384, max_concurrent=1; no route, so the engine default auto)
- └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768)
+ └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768, sets draft_model)
       ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432)
       ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8, sets draft_model)
       │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
       ├── recipes/metal/apple10@hint4l.yaml               (extends: apple10 — --variant hint4l, pins route: hint8, sets draft_model)
       │    └── recipes/metal/apple10-m5-ultra-512@hint4l.yaml (extends: apple10@hint4l — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
-      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e)
+      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e, no draft_model)
            └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
 ```
 
@@ -201,7 +201,7 @@ recipes/metal/default.yaml                      (Apple Silicon base: context=163
 
 A draft model is a small model that guesses the next tokens. Qwen4 checks each guess and keeps only the correct ones. In our tests with prompts of 16K tokens and greedy sampling (`temperature` 0), the text was the same with and without the draft model. With sampling (`temperature` above 0), a seed repeats the text only with the same draft setting and the same `logprobs` setting.
 
-The recipes `hint8` and `hint4l` for Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. Download it into the model folder, with exactly this folder name. Then start the server in the folder `qwen4-serve`:
+The recipes for M5 Macs use the draft model [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (0.79 GB, Apache-2.0). It is not part of the model. Download it into the model folder, with exactly this folder name. Then start the server in the folder `qwen4-serve`:
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
@@ -218,7 +218,7 @@ The start line that contains `qwen4 route=` shows the result:
 
 If the folder exists but its files are damaged, the server does not start, and the message names the folder. If you keep the draft model in another place, pass its full path: `--engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'`. To turn drafts off, pass `--engine-options '{"draft_model":""}'`.
 
-Without `--variant`, the recipes set no draft model. The `oq4e` recipe sets none either, because that route does not use DFlash2.
+On an M5 Mac it works in the same way without `--variant`. An oQ4e pack does not use this model: it drafts with the MTP head that is in the pack. Without `--variant`, its start line then also says that the folder is missing, or that the route does not use it.
 
 In a recipe, do not start `draft_model` with `./` or `../`. `qsrv` resolves such a value against the recipe file and does not start if the path is missing.
 

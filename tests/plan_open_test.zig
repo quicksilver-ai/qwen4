@@ -3176,6 +3176,16 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         try testing.expectEqual(@as(u64, 0), oq_plan.memory.bytes(.drafter));
         try testing.expectEqualStrings(expected_missing_df2, oq_plan.df2_missing_path.?);
 
+        // With the plain Apple recipe an oQ4e pack gets the option too. With the folder or without it, the pack drafts
+        // with its own MTP head, and the plan is the one without the option.
+        for ([_][]const u8{ "", "../does-not-exist-df2", "../sib-df2" }) |folder| {
+            var p = try exec_mod.MetalExecutor.planOpen(testing.allocator, oq_model_dir, oq_cfg, .oq4e, 8192, 512, 1, 0, null, null, true, folder, null);
+            defer p.deinit();
+            try testing.expect(p.state_spec.has_mtp);
+            try testing.expect(p.mtp_depth > 0);
+            try testing.expectEqual(oq_plan.memory.loadBytes(), p.memory.loadBytes());
+        }
+
         // Config-only vtable.open reports the exact required startup line with resolved path.
         const open_req: vt_mod.Open = .{
             .model_dir = vt_mod.Str.of(cfg_only_dir),
