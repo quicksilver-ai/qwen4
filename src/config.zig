@@ -365,6 +365,11 @@ pub const Config = struct {
     /// The values come from the metadata of a GGUF, not from `config.json`.
     from_gguf: bool = false,
 
+    /// Where the values come from, for a refusal that does not know the shard.
+    pub fn fileName(self: *const Config) []const u8 {
+        return if (self.from_gguf) "the GGUF metadata" else "config.json";
+    }
+
     /// The name of the `config.json` key `key` in the file that this config comes from, for a refusal.
     pub fn keyName(self: *const Config, key: []const u8) []const u8 {
         if (self.from_gguf) for (GGUF_KEYS) |k| if (std.mem.eql(u8, k[0], key)) return k[1];
