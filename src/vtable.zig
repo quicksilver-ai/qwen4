@@ -393,52 +393,54 @@ fn resolveRdnaPrefillChunk(
     return load_policy.choose(.{ .ple_mode = .resident, .table_bytes = 0, .chunks = costs[0..n], .gpu_limit = .of(memory_budget, 0) }).chunk;
 }
 
+/// Everything that `open` checks and reads before it needs a GPU device: the options, the config files, the route and the
+/// tokenizer files. `load_bytes` runs it too, so both refuse the same calls and the same packs with the same text (#418).
+fn openHostPart(alloc: std.mem.Allocator, o: *const Open, clamp_to_route_max: bool, cfg_diag: *pack_config.PackConfigDiag, out_verdict: *Verdict) !engine_mod.Engine {
+    var refusal: model_weights.Refusal = .{};
+    if (std.mem.trim(u8, o.settings_json.slice(), " \t\r\n").len > 0) {
+        out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
+        return error.UnsupportedSettings;
+    }
+    // `Engine.openFromDirWithDiag` parses the options again. Only this call says which option is wrong.
+    var opt_diag: route_mod.options_schema.OptionsDiagnostic = .{};
+    var opts = route_mod.parseOptionsJsonWithDiag(alloc, o.options_json.slice(), &opt_diag) catch |err| {
+        if (opt_diag.message().len > 0) refusal.setFmt("{s}", .{opt_diag.message()});
+        out_verdict.* = verdictFromOpenError(err, &refusal);
+        return err;
+    };
+    opts.deinit(alloc);
+    const backend = gpu_device.probeBackendKind(&refusal) catch |err| {
+        out_verdict.* = verdictFromOpenError(err, &refusal);
+        return err;
+    };
+    return engine_mod.Engine.openFromDirWithDiag(alloc, .{
+        .model_dir = o.model_dir.slice(),
+        .host_config_json = o.config_json.slice(),
+        .options_json = o.options_json.slice(),
+        .context_window = o.context,
+        .max_concurrent = @max(o.max_concurrent, 1),
+        .backend = backend,
+        .clamp_to_route_max_concurrent = clamp_to_route_max,
+    }, cfg_diag) catch |err| {
+        if (cfg_diag.refusal().len > 0) refusal.setFmt("{s}", .{cfg_diag.refusal()});
+        out_verdict.* = verdictFromOpenError(err, &refusal);
+        return err;
+    };
+}
+
 fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict {
     var refusal: model_weights.Refusal = .{};
     const alloc = std.heap.page_allocator;
     const model_dir = o.model_dir.slice();
-    var cfg_diag: pack_config.PackConfigDiag = .{};
-    var loaded = pack_config.loadPackConfig(alloc, model_dir, o.config_json.slice(), &cfg_diag) catch |err| {
-        if (cfg_diag.refusal().len > 0) refusal.setFmt("{s}", .{cfg_diag.refusal()});
-        return verdictFromOpenError(err, &refusal);
-    };
-    defer loaded.deinit(alloc);
-    var cfg = loaded.cfg;
-    var opt_diag: route_mod.options_schema.OptionsDiagnostic = .{};
-    var opts = route_mod.parseOptionsJsonWithDiag(alloc, o.options_json.slice(), &opt_diag) catch |err| {
-        if (opt_diag.message().len > 0) refusal.setFmt("{s}", .{opt_diag.message()});
-        return verdictFromOpenError(err, &refusal);
-    };
-    defer opts.deinit(alloc);
-    const backend = gpu_device.probeBackendKind(&refusal) catch |err| {
-        return verdictFromOpenError(err, &refusal);
-    };
-    const active = route_mod.resolveRoute(opts.route, cfg.pack_format, backend) catch |err| {
-        refusal.setFmt("{s}", .{route_mod.refusalReason(opts.route, cfg.pack_format, backend)});
-        return verdictFromOpenError(err, &refusal);
-    };
-    cfg.gdn_state_f32 = active.settings().gdn_state_f32;
-    var prec_diag: [256]u8 = @splat(0);
-    _ = routes_mod.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active, cfg, opts, &prec_diag) catch |err| {
-        const msg = std.mem.sliceTo(&prec_diag, 0);
-        if (msg.len > 0) refusal.setFmt("{s}", .{msg});
-        return verdictFromOpenError(err, &refusal);
-    };
-    const ple_mode = ple_storage.pleModeForRoute(opts.ple_mode, active) catch |err| {
-        return verdictFromOpenError(err, &refusal);
-    };
-    const ctx_win = memory_plan.contextLength(cfg, o.context) catch |err| {
-        return verdictFromOpenError(err, &refusal);
-    };
-    const req_conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
-    const conc: u32 = if (clamp_to_route_max) @min(req_conc, active.maxConcurrent()) else req_conc;
-
-    // Before every branch below, as in `open`: both refuse the same packs.
-    _ = routes_mod.validateAndSummarizeRoute(active, cfg) catch |err| {
-        var why: [160]u8 = undefined;
-        refusal.setFmt("{s}", .{routes_mod.refusedValue(active, cfg, &why)});
-        return if (active == .rdna_gguf) verdictFromRdnaError(err, &refusal) else verdictFromOpenError(err, &refusal);
-    };
+    // `open` comes after it and logs the same lines.
+    var cfg_diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
+    var verdict: Verdict = Verdict.ok;
+    var eng = openHostPart(alloc, o, clamp_to_route_max, &cfg_diag, &verdict) catch return verdict;
+    defer eng.close();
+    const cfg = eng.cfg;
+    const active = eng.active_route;
+    const ctx_win = eng.context_window;
+    const conc: u32 = @intCast(eng.slots.len);
 
     // Single-owner RDNA GGUF byte plan (#69): validate config + GGUF weights and compute exact
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
@@ -450,10 +452,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             return verdictFromOpenError(err, &refusal);
         });
         if (has_gguf) {
-            const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, opts.prefill_chunk, conc, opts.draft_model, o.memory_budget) catch |err| {
+            const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, eng.prefill_chunk_requested, conc, eng.draft_model, o.memory_budget) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(alloc, model_dir, cfg, loaded.ple_ngram, ctx_win, chunk, conc, opts.draft_model, opts.drafter_window) catch |err| {
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, chunk, conc, eng.draft_model, eng.drafter_window) catch |err| {
                 const detail = rdna_exec.lastRefusal();
                 if (detail.len > 0) refusal.setFmt("{s}", .{detail});
                 return verdictFromRdnaError(err, &refusal);
@@ -485,20 +487,20 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             model_dir,
             cfg,
             active,
-            ple_mode,
-            opts.ple_cache_mb,
+            eng.ple_mode,
+            eng.ple_cache_mb,
             ctx_win,
-            opts.prefill_chunk,
-            opts.effectivePrefillRouter(),
-            opts.prompt_reuse,
+            eng.prefill_chunk_requested,
+            eng.prefill_router,
+            eng.prompt_reuse,
             conc,
             0,
             auto_limit.bytes,
-            if (loaded.ple_ngram) |*nh| nh else null,
+            if (eng.ple_ngram) |*nh| nh else null,
             dev_profile,
             true, // openDefaultDevice refuses a GPU without neural accelerators
-            opts.draft_model,
-            opts.drafter_window,
+            eng.draft_model,
+            eng.drafter_window,
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -725,48 +727,11 @@ pub fn openForServe(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdic
 
 fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_route_max: bool, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
     var refusal: model_weights.Refusal = .{};
-    if (std.mem.trim(u8, o.settings_json.slice(), " \t\r\n").len > 0) {
-        out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
-        return error.UnsupportedSettings;
-    }
-    const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
-
-    var opt_diag: route_mod.options_schema.OptionsDiagnostic = .{};
-    var parsed_opts = route_mod.parseOptionsJsonWithDiag(alloc, o.options_json.slice(), &opt_diag) catch |err| {
-        if (opt_diag.message().len > 0) refusal.setFmt("{s}", .{opt_diag.message()});
-        var msg_buf: [256]u8 = undefined;
-        const msg = if (opt_diag.message().len > 0)
-            std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{opt_diag.message()}) catch "qwen4 invalid options_json"
-        else
-            std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{@errorName(err)}) catch "qwen4 invalid options_json";
-        const log_msg = LogMsg.from(2, msg);
-        o.host.log(o.host.ctx, &log_msg);
-        out_verdict.* = verdictFromOpenError(err, &refusal);
-        return err;
-    };
-    parsed_opts.deinit(alloc);
-
-    const backend = gpu_device.probeBackendKind(&refusal) catch |err| {
-        out_verdict.* = verdictFromOpenError(err, &refusal);
-        return err;
-    };
     var cfg_diag: pack_config.PackConfigDiag = .{};
-    const eng = engine_mod.Engine.openFromDirWithDiag(alloc, .{
-        .model_dir = o.model_dir.slice(),
-        .host_config_json = o.config_json.slice(),
-        .options_json = o.options_json.slice(),
-        .context_window = o.context,
-        .max_concurrent = conc,
-        .backend = backend,
-        .clamp_to_route_max_concurrent = clamp_to_route_max,
-    }, &cfg_diag) catch |err| {
-        if (cfg_diag.refusal().len > 0) refusal.setFmt("{s}", .{cfg_diag.refusal()});
+    const eng = openHostPart(alloc, o, clamp_to_route_max, &cfg_diag, out_verdict) catch |err| {
         var msg_buf: [512]u8 = undefined;
-        const why = if (cfg_diag.refusal().len > 0) cfg_diag.refusal() else @errorName(err);
-        const msg = config_refusal.printCut(&msg_buf, "qwen4 openFromDir failed: {s}", .{why});
-        const log_msg = LogMsg.from(2, msg);
+        const log_msg = LogMsg.from(2, config_refusal.printCut(&msg_buf, "qwen4 open failed: {s}", .{out_verdict.whySlice()}));
         o.host.log(o.host.ctx, &log_msg);
-        out_verdict.* = verdictFromOpenError(err, &refusal);
         return err;
     };
     if (cfg_diag.ignoredLine().len > 0) {
