@@ -72,6 +72,7 @@ pub const Engine = struct {
     drafter_window: ?u32 = null,
     prefill_router_requested: ?route.PrefillRouter = null,
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
+    prefill_interleave: route.PrefillInterleave = route.DEFAULT_PREFILL_INTERLEAVE,
     prompt_reuse: bool = true,
     /// Single-owner slot and KV-sequence state shared by `vtable` and `quickbatch.Scheduler`.
     ledger: quickcache.Ledger,
@@ -187,6 +188,7 @@ pub const Engine = struct {
             .drafter_window = opts.drafter_window,
             .prefill_router_requested = opts.prefill_router,
             .prefill_router = opts.effectivePrefillRouter(),
+            .prefill_interleave = opts.prefill_interleave,
             .prompt_reuse = opts.prompt_reuse,
             .ledger = ledger,
             .ple_ngram = loaded.ple_ngram,
