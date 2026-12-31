@@ -29,6 +29,10 @@ pub const MAX_BATCH_SLOTS: u32 = 16;
 pub const MoeServingPolicy = struct {
     pub const HINT8_UNIFIED_MAX_M: u32 = 4;
 
+    /// Most rows for which the packed HINT experts choose their experts inside stage 1. Each launch of stage 1 repeats
+    /// that work, so it costs more with every row; the separate router costs one launch and one barrier for any rows.
+    pub const HINT_FUSED_ROUTER_MAX_M: u32 = 4;
+
     pub fn useUnifiedMoe(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         if (rows < 1 or rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return false;
         return switch (pack) {
@@ -42,14 +46,14 @@ pub const MoeServingPolicy = struct {
     /// `encodeMoeUnifiedVerify` with `.r_logits` at `M >= 2`). Untimed row counts keep the
     /// standalone router until measured:
     ///   - `.hint8`: `M in {1, 2, 4}` (`M = 3` keeps standalone router)
-    ///   - `.hint4l` / `.hint4v2_s16d16`: `M = 1..8` (`M = 9..16` keep standalone router)
+    ///   - packed HINT experts: `M = 1..HINT_FUSED_ROUTER_MAX_M`
     ///   - `.oq4e`: `M = 1` ONLY (`M = 2..16` runs verbatim `nax_bf16.moe_decode` Form 1, which
     ///     has no inline router prologue and fails closed if `.r_logits != null`).
     pub fn useFusedRouterInS1(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         if (!useUnifiedMoe(pack, rows)) return false;
         return switch (pack) {
             .hint8 => rows == 1 or rows == 2 or rows == 4,
-            .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => rows >= 1 and rows <= 8,
+            .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => rows <= HINT_FUSED_ROUTER_MAX_M,
             .oq4e => rows == 1,
         };
     }

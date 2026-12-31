@@ -3955,7 +3955,8 @@ test "served_capture: the launches and waits of one decode step, per layer" {
                 } },
                 .{ .rows = 5, .want = &.{
                     "nax_int8_moe_rot_router_gate_ek_e256_k2048_bf16",
-                    "nax_int8_moe_unified_decode_s1_router_hint4v2_s16d16_bf16",
+                    "nax_int8_moe_router_softmax_e256_k8_bf16",
+                    "nax_int8_moe_unified_decode_s1_hint4v2_s16d16_bf16",
                     "nax_int8_moe_unified_mid_fwht256_bf16",
                     "nax_int8_moe_unified_decode_s2_hint4v2_s16d16_bf16",
                 } },
@@ -4127,8 +4128,8 @@ test "served_capture: the launches and waits of one decode step, per layer" {
             wrong = true;
         };
 
-        // A step that checks drafted tokens: the MoE block, at the last row count with the rotation inside stage 2 and at
-        // the first one without.
+        // A step that checks drafted tokens: the MoE block, at the last row count with the rotation inside stage 2 and
+        // the router inside stage 1, and at the first one without.
         for (pack.verify_moe) |verify| {
             var pk: [3]qs.Tensor = undefined;
             var pv: [3]qs.Tensor = undefined;
