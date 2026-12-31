@@ -2300,15 +2300,19 @@ pub const MetalExecutor = struct {
     peak_total_bytes: std.atomic.Value(u64) = .init(0),
 
     pub const PendingBatchedDecode = struct {
-        pub const Mode = enum { bf16_greedy, f32_host };
+        pub const Mode = enum { bf16_greedy, bf16_topk, f32_host };
         mode: Mode,
         slots: [MAX_BATCH_SLOTS]u32 = @splat(0),
         count: usize = 0,
+        k_req: u32 = 0,
+        lm_out_mode: forward_dataflow.LmHeadOutputMode = .bf16_only,
         step: gpu_step.StepScope,
         meta: forward_dataflow.BatchedDecodeMeta,
         out_idx_gpu: ?qs.Tensor = null,
+        out_val_gpu: ?qs.Tensor = null,
         nonfinite_flag: ?qs.Tensor = null,
         logits_bf16: ?[]const u16 = null,
+        logits_f32: ?[]const f32 = null,
         t_start_ns: u64 = 0,
         t_before_commit_ns: u64 = 0,
         rt0: u64 = 0,
@@ -5114,6 +5118,13 @@ pub const MetalExecutor = struct {
         return true;
     }
 
+    fn f32RowAllFinite(row: []const f32) bool {
+        for (row) |v| {
+            if (!std.math.isFinite(v)) return false;
+        }
+        return true;
+    }
+
     /// Submits a `B = 2..16` batched Metal decode step asynchronously (`step.commitAsync()`)
     /// so the host can stream the previous step's tokens to the HTTP server while the GPU runs.
     pub fn submitBatchedDecode(
@@ -5379,7 +5390,8 @@ pub const MetalExecutor = struct {
             self.cfg,
             self.active_route,
             active_slots,
-            .{ .bf16_greedy = .{
+            .{ .topk = .{
+                .k_req = 1,
                 .out_idx = out_idx_gpu,
                 .out_val = out_val_gpu,
                 .part_val = part_val_gpu,
@@ -5487,6 +5499,229 @@ pub const MetalExecutor = struct {
         for (0..res.count) |bi| {
             if (!res.row_finite[bi]) return error.NonFiniteLogits;
             out_tokens[bi] = res.out_tokens[bi];
+        }
+        return res.receipt;
+    }
+
+    /// Submits a `B = 2..16` batched Metal GPU Top-K decode step (`k_req in 1..64`) asynchronously
+    /// (`step.commitAsyncFinal()`), eliminating `[B, vocab]` F32 host copies and O(V) CPU sampling
+    /// for card-sampling batches while supporting pool blocks and per-row NaN isolation.
+    pub fn submitBatchedDecodeTopK(
+        self: *MetalExecutor,
+        slots: []const u32,
+        tokens: []const u32,
+        k_req: u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
+        if (self.pending_batched != null) return error.PlainPipeInFlight;
+        if (slots.len < 2 or slots.len > MAX_BATCH_SLOTS or tokens.len != slots.len) return error.InvalidShape;
+        if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK or k_req > self.cfg.vocab_size) return error.InvalidShape;
+        self.discardPendingChunkPlePrefetch();
+        self.discardPendingMtpLazyAll();
+        self.discardPendingPlainGreedyAll();
+
+        var slot_ptrs: [MAX_BATCH_SLOTS]*forward_dataflow.SlotDataflowState = undefined;
+        var slot_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
+        for (slots, 0..) |sl_idx, bi| {
+            const sl = self.slotStatePtr(sl_idx) orelse return error.InvalidSlot;
+            for (slots[0..bi]) |prev| {
+                if (prev == sl_idx) return error.InvalidShape;
+            }
+            slot_ptrs[bi] = sl;
+            slot_copy[bi] = sl_idx;
+        }
+        const active_slots = slot_ptrs[0..slots.len];
+        const b_i32: i32 = @intCast(slots.len);
+        const k_i32: i32 = @intCast(k_req);
+
+        const t_start_ns = gpu_step.monotonicNowNs();
+        const rt0 = self.last_runtime_compile_count;
+        try self.scratch_arena.reset();
+
+        const out_idx_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, k_i32 }, .int32);
+        const out_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, k_i32 }, .float32);
+        const part_cols: i32 = @intCast(64 * @as(usize, k_req));
+        const part_val_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, part_cols }, .float32);
+        const part_idx_gpu = try self.scratch_arena.allocTensor(&.{ b_i32, part_cols }, .int32);
+        const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
+        nonfinite_flag.hostSlice(u32).?[0] = 0;
+
+        const prep = try forward_dataflow.prepareBatchedDecodeStep(
+            self.ctx.dev,
+            &self.scratch_arena,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            tokens,
+            active_slots,
+            self.ple_disk,
+            ple_ngram,
+            self.hint4l_thresholds,
+        );
+
+        const lm_out_mode = forward_dataflow.selectLmHeadOutputMode(
+            self.weights.lm_head,
+            @intCast(slots.len),
+            false,
+            k_req,
+        );
+
+        var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        step.track_inflight = self.willLogStepTiming(slots.len);
+        errdefer step.abort();
+        const meta = try forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
+            self.ctx.dev,
+            self.fcCache(),
+            &step.enc,
+            &self.ctx,
+            &step,
+            &self.scratch_arena,
+            &prep,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            active_slots,
+            .{ .topk = .{
+                .k_req = k_req,
+                .out_idx = out_idx_gpu,
+                .out_val = out_val_gpu,
+                .part_val = part_val_gpu,
+                .part_idx = part_idx_gpu,
+                .nonfinite_flag = nonfinite_flag,
+                .scratch_logits_f32 = self.slot_states[0].logits_f32,
+            } },
+            telemetry,
+        );
+        const t_before_commit_ns = gpu_step.monotonicNowNs();
+        try step.commitAsyncFinal();
+        self.adjustBlocksInFlight(slots, 1);
+        self.pending_batched = .{
+            .mode = .bf16_topk,
+            .slots = slot_copy,
+            .count = slots.len,
+            .k_req = k_req,
+            .lm_out_mode = lm_out_mode,
+            .step = step,
+            .meta = meta,
+            .out_idx_gpu = out_idx_gpu,
+            .out_val_gpu = out_val_gpu,
+            .nonfinite_flag = nonfinite_flag,
+            .logits_bf16 = if (prep.sc.logits_bf16) |lb| lb.hostSlice(u16) else null,
+            .logits_f32 = self.slot_states[0].logits_f32.hostSlice(f32),
+            .t_start_ns = t_start_ns,
+            .t_before_commit_ns = t_before_commit_ns,
+            .rt0 = rt0,
+        };
+    }
+
+    /// Awaits an in-flight `.bf16_topk` batched decode step. On healthy steps (`nonfinite_flag == 0`),
+    /// pays zero per-row scan cost; if `nonfinite_flag != 0`, isolates exact non-finite row(s) so
+    /// healthy requests copy their Top-K values/IDs and advance cursors while only bad row(s)
+    /// return `row_finite[bi] == false`. On CB error, returns error.
+    pub fn finishBatchedDecodeTopK(
+        self: *MetalExecutor,
+        telemetry: *const telemetry_mod.CallTelemetry,
+        out_vals: []f32,
+        out_ids: []i32,
+    ) ExecutorError!BatchedDecodeOutcome {
+        var pb = self.pending_batched orelse return error.InvalidShape;
+        if (pb.mode != .bf16_topk) return error.InvalidShape;
+        self.pending_batched = null;
+        defer self.adjustBlocksInFlight(pb.slots[0..pb.count], -1);
+
+        const tm = try pb.step.waitSubmitted();
+        const k_us: usize = @intCast(pb.k_req);
+        const need = pb.count * k_us;
+        if (out_vals.len < need or out_ids.len < need) return error.InvalidShape;
+        const t_after_commit_ns = gpu_step.monotonicNowNs();
+        self.last_bf16_logits_for_test = pb.logits_bf16;
+
+        var out_res: BatchedDecodeOutcome = .{
+            .receipt = .{
+                .active_route = self.active_route,
+                .command_buffers = pb.step.total_cbs,
+                .host_sync_drains = 0,
+                .gpu_elapsed_ms = tm.elapsedMs(),
+                .encode_elapsed_ms = gpu_step.elapsedMs(pb.t_start_ns, pb.t_before_commit_ns),
+                .wall_elapsed_ms = gpu_step.elapsedMs(pb.t_start_ns, t_after_commit_ns),
+                .total_kernel_calls = telemetry.total(),
+                .max_inflight = pb.step.max_inflight,
+                .cap_waits = pb.step.cap_waits,
+            },
+            .count = pb.count,
+        };
+
+        const vocab: usize = @intCast(self.cfg.vocab_size);
+        const nf_val = pb.nonfinite_flag.?.hostSlice(u32).?[0];
+        if (nf_val != 0) {
+            if (pb.lm_out_mode == .bf16_only) {
+                if (pb.logits_bf16) |lb| {
+                    for (0..pb.count) |bi| {
+                        const start = bi * vocab;
+                        out_res.row_finite[bi] = if (start + vocab <= lb.len) bf16RowAllFinite(lb[start .. start + vocab]) else false;
+                    }
+                } else {
+                    for (0..pb.count) |bi| out_res.row_finite[bi] = false;
+                }
+            } else {
+                if (pb.logits_f32) |lf| {
+                    for (0..pb.count) |bi| {
+                        const start = bi * vocab;
+                        out_res.row_finite[bi] = if (start + vocab <= lf.len) f32RowAllFinite(lf[start .. start + vocab]) else false;
+                    }
+                } else {
+                    for (0..pb.count) |bi| out_res.row_finite[bi] = false;
+                }
+            }
+        }
+
+        const vals_s = pb.out_val_gpu.?.hostSlice(f32) orelse return error.InvalidShape;
+        const ids_s = pb.out_idx_gpu.?.hostSlice(i32) orelse return error.InvalidShape;
+        const vocab_i32: i32 = @intCast(self.cfg.vocab_size);
+        for (0..pb.count) |bi| {
+            if (!out_res.row_finite[bi]) continue;
+            const base = bi * k_us;
+            var row_ok = true;
+            for (ids_s[base .. base + k_us]) |tid| {
+                if (tid < 0 or tid >= vocab_i32) {
+                    row_ok = false;
+                    break;
+                }
+            }
+            if (!row_ok) {
+                out_res.row_finite[bi] = false;
+                continue;
+            }
+            @memcpy(out_vals[base .. base + k_us], vals_s[base .. base + k_us]);
+            @memcpy(out_ids[base .. base + k_us], ids_s[base .. base + k_us]);
+            if (self.slotStatePtr(pb.slots[bi])) |sl| {
+                forward_dataflow.advanceBatchedSlotCursorOne(sl, &pb.meta, bi);
+            }
+        }
+
+        self.last_receipt = out_res.receipt;
+        const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
+        self.logStepTiming("batch_topk", pb.count, kv0, true, out_res.receipt, pb.rt0);
+        return out_res;
+    }
+
+    /// Executes a `B = 2..16` batched Metal GPU Top-K decode step synchronously (wraps
+    /// `submitBatchedDecodeTopK` + `finishBatchedDecodeTopK`).
+    pub fn runBatchedDecodeTopKStep(
+        self: *MetalExecutor,
+        slots: []const u32,
+        tokens: []const u32,
+        k_req: u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        out_vals: []f32,
+        out_ids: []i32,
+    ) ExecutorError!gpu_step.StepReceipt {
+        try self.submitBatchedDecodeTopK(slots, tokens, k_req, ple_ngram, telemetry);
+        const res = try self.finishBatchedDecodeTopK(telemetry, out_vals, out_ids);
+        for (0..res.count) |bi| {
+            if (!res.row_finite[bi]) return error.NonFiniteLogits;
         }
         return res.receipt;
     }

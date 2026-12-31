@@ -1994,6 +1994,7 @@ pub const BatchDecodeLease = struct {
     slots: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(0),
     count: usize = 0,
     greedy: bool = false,
+    k_req: u32 = 0,
 };
 
 pub const BatchDecodeOutcome = metal_exec.MetalExecutor.BatchedDecodeOutcome;
@@ -2057,6 +2058,87 @@ pub fn finishBatchDecodeGreedy(
             gpu.resetSlotStateForce(sl);
         }
         std.log.err("qwen4 metal finishBatchedDecodeGreedy failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    h.engine.ledger.complete(batch.lease, .ok) catch |err| {
+        h.publishSnapshots();
+        return verdictFromLedgerError(err);
+    };
+    // Per-row NaN isolation: poison & force-reset ONLY non-finite rows; healthy rows stay live.
+    for (0..out_outcome.count) |bi| {
+        if (!out_outcome.row_finite[bi]) {
+            const bad_sl = batch.slots[bi];
+            h.poisonSlot(bad_sl);
+            gpu.resetSlotStateForce(bad_sl);
+        }
+    }
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+pub fn submitBatchDecodeTopK(
+    model: *anyopaque,
+    slots: []const u32,
+    tokens: []const u32,
+    k_req: u32,
+    out_lease: *BatchDecodeLease,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slots.len < 2 or slots.len > metal_exec.MAX_BATCH_SLOTS or tokens.len != slots.len) {
+        return Verdict.refuse(.failed, "metal submit_batch_topk invalid batch shape");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+
+    var tok_i32_arr: [metal_exec.MAX_BATCH_SLOTS]i32 = undefined;
+    var items: [metal_exec.MAX_BATCH_SLOTS]quickcache.BindItem = undefined;
+    var slots_copy: [metal_exec.MAX_BATCH_SLOTS]u32 = @splat(0);
+    for (slots, tokens, 0..) |sl, tok, i| {
+        const chk = h.checkSlotStep(sl, null, 1);
+        if (!chk.isOk()) return chk;
+        for (slots[0..i]) |prev_sl| {
+            if (prev_sl == sl) return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
+        }
+        if (executorSlotPos(h, sl)) |exec_pos| {
+            if (exec_pos != h.slotSeqLen(sl)) {
+                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+            }
+        }
+        if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_batch_topk token out of range");
+        tok_i32_arr[i] = @intCast(tok);
+        slots_copy[i] = sl;
+        const seq = h.resolveSeq(sl) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
+        items[i] = .{ .seq = seq, .append = 1, .tokens = tok_i32_arr[i .. i + 1] };
+    }
+
+    const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| return verdictFromLedgerError(err);
+    const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
+    gpu.submitBatchedDecodeTopK(slots, tokens, k_req, ple_nh, &h.engine.telemetry) catch |err| {
+        h.engine.ledger.complete(lease, .failed) catch {};
+        std.log.err("qwen4 metal submitBatchedDecodeTopK failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    out_lease.* = .{ .lease = lease, .slots = slots_copy, .count = slots.len, .greedy = false, .k_req = k_req };
+    return Verdict.ok;
+}
+
+pub fn finishBatchDecodeTopK(
+    model: *anyopaque,
+    batch: BatchDecodeLease,
+    out_vals: []f32,
+    out_ids: []i32,
+    out_outcome: *BatchDecodeOutcome,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    out_outcome.* = gpu.finishBatchedDecodeTopK(&h.engine.telemetry, out_vals, out_ids) catch |err| {
+        h.engine.ledger.complete(batch.lease, .failed) catch {};
+        for (batch.slots[0..batch.count]) |sl| {
+            h.poisonSlot(sl);
+            gpu.resetSlotStateForce(sl);
+        }
+        std.log.err("qwen4 metal finishBatchedDecodeTopK failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };

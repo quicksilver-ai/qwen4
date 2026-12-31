@@ -1540,6 +1540,25 @@ pub const Qwen4EngineRuntime = struct {
         return null;
     }
 
+    /// True when a single batched-decode lane can use the `k = 1` GPU greedy fast path.
+    pub fn isBatchedGreedyEligible(sampling: Sampling, logprobs: u32) bool {
+        return logprobs == 0 and isGreedySampling(sampling) and noSamplingPenalties(sampling);
+    }
+
+    /// Single-owner batched GPU Top-K width (`submitBatchDecodeTopK`, `k_req in 1..64`):
+    /// returns `max(gpuTopKRequest(lane))` when every lane in the group is GPU Top-K eligible,
+    /// or `null` if any lane requires full-vocab CPU logits (`logprobs > 0`, penalties, `top_k == 0`,
+    /// or `top_k > 64`).
+    pub fn batchedGpuTopKWidth(samplings: []const Sampling, logprobs: []const u32, vocab_size: u32) ?u32 {
+        if (samplings.len == 0 or samplings.len != logprobs.len) return null;
+        var max_k: u32 = 0;
+        for (samplings, logprobs) |s, lp| {
+            const lane_k = gpuTopKRequest(s, lp, vocab_size) orelse return null;
+            if (lane_k > max_k) max_k = lane_k;
+        }
+        return if (max_k > 0 and max_k <= MAX_GPU_TOPK) max_k else null;
+    }
+
     /// True when request sampling/logprob parameters allow 1-token-ahead plain greedy pipelining
     /// (`qwen4#3`): greedy only, zero logprobs, zero penalties/logit_bias. Non-greedy sampling,
     /// penalties, logit bias, and logprobs fall back to today's synchronous path.
@@ -4885,16 +4904,32 @@ pub const Qwen4EngineRuntime = struct {
                 continue;
             }
 
-            var all_pure_greedy = true;
-            for (g_sidx) |sidx| {
+            const BatchMode = union(enum) {
+                greedy,
+                topk: u32,
+                full_logits,
+            };
+            var all_greedy = true;
+            var group_samplings: [MAX_BATCH_SLOTS]Sampling = undefined;
+            var group_logprobs: [MAX_BATCH_SLOTS]u32 = undefined;
+            for (g_sidx, 0..) |sidx, bi| {
                 const req = self.lanes[sidx].req;
-                if (!isPureGreedy(req.sampling) or req.logprobs != 0) {
-                    all_pure_greedy = false;
-                    break;
+                group_samplings[bi] = req.sampling;
+                group_logprobs[bi] = req.logprobs;
+                if (all_greedy and !isBatchedGreedyEligible(req.sampling, req.logprobs)) {
+                    all_greedy = false;
                 }
             }
+            const batch_mode: BatchMode = if (all_greedy)
+                .greedy
+            else if (vtable_mod.supportsGpuTopK(self.model_handle)) blk_tk: {
+                if (batchedGpuTopKWidth(group_samplings[0..g_len], group_logprobs[0..g_len], self.model_info.vocab_size)) |k_req| {
+                    break :blk_tk .{ .topk = k_req };
+                }
+                break :blk_tk .full_logits;
+            } else .full_logits;
 
-            if (!all_pure_greedy) {
+            if (batch_mode == .full_logits) {
                 const need = g_len * vocab;
                 if (self.batch_logits_flat.len < need) {
                     self.flushAndSweep();
@@ -4908,10 +4943,11 @@ pub const Qwen4EngineRuntime = struct {
 
             // 1. Submit group `gi` asynchronously to Metal BEFORE flushing prior tokens.
             var lease: vtable_mod.BatchDecodeLease = undefined;
-            const sub_v = if (all_pure_greedy)
-                vtable_mod.submitBatchDecodeGreedy(self.model_handle, g_gpu, g_tok, &lease)
-            else
-                vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease);
+            const sub_v = switch (batch_mode) {
+                .greedy => vtable_mod.submitBatchDecodeGreedy(self.model_handle, g_gpu, g_tok, &lease),
+                .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, &lease),
+                .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease),
+            };
             if (!sub_v.isOk()) {
                 self.flushAndSweep();
                 for (g_sidx) |sidx| {
@@ -4927,11 +4963,20 @@ pub const Qwen4EngineRuntime = struct {
             self.flushPendingEmits();
 
             // 3. Await group `gi` completion on GPU, clear `in_flight_batch`, then sweep.
+            var tk_vals: [MAX_BATCH_SLOTS * MAX_GPU_TOPK]f32 = undefined;
+            var tk_ids: [MAX_BATCH_SLOTS * MAX_GPU_TOPK]i32 = undefined;
             var outcome: vtable_mod.BatchDecodeOutcome = undefined;
-            const fin_v = if (all_pure_greedy)
-                vtable_mod.finishBatchDecodeGreedy(self.model_handle, lease, &outcome)
-            else
-                vtable_mod.finishBatchDecode(self.model_handle, lease, self.batch_logits_flat[0 .. g_len * vocab], &outcome);
+            const fin_v = switch (batch_mode) {
+                .greedy => vtable_mod.finishBatchDecodeGreedy(self.model_handle, lease, &outcome),
+                .topk => |k_req| vtable_mod.finishBatchDecodeTopK(
+                    self.model_handle,
+                    lease,
+                    tk_vals[0 .. g_len * @as(usize, k_req)],
+                    tk_ids[0 .. g_len * @as(usize, k_req)],
+                    &outcome,
+                ),
+                .full_logits => vtable_mod.finishBatchDecode(self.model_handle, lease, self.batch_logits_flat[0 .. g_len * vocab], &outcome),
+            };
             for (g_sidx) |sidx| self.lanes[sidx].in_flight_batch = false;
             self.sweepFinishedLanes();
 
@@ -4951,7 +4996,7 @@ pub const Qwen4EngineRuntime = struct {
             _ = self.batched_decode_steps.fetchAdd(1, .monotonic);
             _ = self.decode_steps_by_batch[hist_bucket].fetchAdd(1, .monotonic);
             _ = self.max_observed_batch_size.fetchMax(g_len_u32, .monotonic);
-            if (!all_pure_greedy) _ = self.batched_cpu_sample_steps.fetchAdd(1, .monotonic);
+            if (batch_mode == .full_logits) _ = self.batched_cpu_sample_steps.fetchAdd(1, .monotonic);
 
             var any_finish_staged = false;
             for (g_sidx, g_tok, 0..) |sidx, in_tok, bi| {
@@ -4977,18 +5022,32 @@ pub const Qwen4EngineRuntime = struct {
                 var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
                 var has_lp = false;
                 var lp_val: Logprob = undefined;
-                const new_tok: u32 = if (all_pure_greedy)
-                    lane.tg_state.apply(outcome.out_tokens[bi])
-                else blk_samp: {
-                    lane.cpu_sample_steps += 1;
-                    const row: []const f32 = self.batch_logits_flat[bi * vocab .. (bi + 1) * vocab];
-                    const sampled = lane.tg_state.apply(self.sampleNextTokenAtPos(row, req.sampling, lane.req_seed, lane.emitted));
-                    if (req.logprobs > 0) {
-                        const top_k = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
-                        lp_val = computeLogprobFromRow(row, sampled, top_buf[0..top_k]);
-                        has_lp = true;
-                    }
-                    break :blk_samp sampled;
+                const new_tok: u32 = switch (batch_mode) {
+                    .greedy => lane.tg_state.apply(outcome.out_tokens[bi]),
+                    .topk => |k_req| blk_tk_samp: {
+                        const k_us: usize = @intCast(k_req);
+                        const base = bi * k_us;
+                        break :blk_tk_samp lane.tg_state.apply(sampleNextTokenTopKWithUniform(
+                            self.allocator,
+                            &self.sampler_scratch,
+                            tk_vals[base .. base + k_us],
+                            tk_ids[base .. base + k_us],
+                            req.sampling,
+                            .{ .model = self.model_suppress_mask },
+                            targetDrawUniform(lane.req_seed, lane.emitted),
+                        ));
+                    },
+                    .full_logits => blk_samp: {
+                        lane.cpu_sample_steps += 1;
+                        const row: []const f32 = self.batch_logits_flat[bi * vocab .. (bi + 1) * vocab];
+                        const sampled = lane.tg_state.apply(self.sampleNextTokenAtPos(row, req.sampling, lane.req_seed, lane.emitted));
+                        if (req.logprobs > 0) {
+                            const top_k = @min(@as(usize, req.logprobs), MAX_TOP_LOGPROBS);
+                            lp_val = computeLogprobFromRow(row, sampled, top_buf[0..top_k]);
+                            has_lp = true;
+                        }
+                        break :blk_samp sampled;
+                    },
                 };
                 lane.next_tok = new_tok;
 
@@ -7715,6 +7774,23 @@ test "engine_entry: #18 gpuTopKRequest routes plain greedy to k=1 and keeps logp
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 0 }, 0, vocab));
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 65 }, 0, vocab));
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0 }, 0, 0));
+
+    // 6. Batched GPU Top-K selector (`batchedGpuTopKWidth` + `isBatchedGreedyEligible`, #449).
+    try testing.expect(Qwen4EngineRuntime.isBatchedGreedyEligible(.{ .temperature = 0.0 }, 0));
+    try testing.expect(Qwen4EngineRuntime.isBatchedGreedyEligible(.{ .temperature = 0.7, .top_k = 1 }, 0));
+    try testing.expect(Qwen4EngineRuntime.isBatchedGreedyEligible(.{ .temperature = 0.7, .top_k = 20, .min_p = 1.0 }, 0));
+    try testing.expect(!Qwen4EngineRuntime.isBatchedGreedyEligible(.{ .temperature = 0.7, .top_k = 20, .min_p = 0.05 }, 0));
+    try testing.expect(!Qwen4EngineRuntime.isBatchedGreedyEligible(.{ .temperature = 0.0 }, 1));
+    const card20: Sampling = .{ .temperature = 0.7, .top_k = 20, .top_p = 0.8, .min_p = 0.05 };
+    const card8: Sampling = .{ .temperature = 0.7, .top_k = 8, .top_p = 0.9 };
+    const greedy: Sampling = .{ .temperature = 0.0 };
+    try testing.expectEqual(@as(?u32, 20), Qwen4EngineRuntime.batchedGpuTopKWidth(&.{ card20, card8 }, &.{ 0, 0 }, vocab));
+    try testing.expectEqual(@as(?u32, 20), Qwen4EngineRuntime.batchedGpuTopKWidth(&.{ greedy, card20 }, &.{ 0, 0 }, vocab));
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.batchedGpuTopKWidth(&.{ greedy, greedy }, &.{ 0, 0 }, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.batchedGpuTopKWidth(&.{ card20, .{ .temperature = 0.7, .top_k = 0 } }, &.{ 0, 0 }, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.batchedGpuTopKWidth(&.{ card20, .{ .temperature = 0.7, .top_k = 65 } }, &.{ 0, 0 }, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.batchedGpuTopKWidth(&.{ card20, card20 }, &.{ 0, 1 }, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.batchedGpuTopKWidth(&.{ card20, .{ .temperature = 0.7, .top_k = 20, .repeat_penalty = 1.1 } }, &.{ 0, 0 }, vocab));
 }
 
 test "engine_entry: #3 shouldPipelinePlainGreedy accepts greedy only and falls back on sampled/logprobs/penalties" {

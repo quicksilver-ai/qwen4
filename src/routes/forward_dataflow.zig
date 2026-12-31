@@ -12721,16 +12721,18 @@ pub const MAX_BATCHED_DECODE_SLOTS: usize = step_kernels.MAX_BATCH_SLOTS;
 pub const BatchedDecodeLmMode = union(enum) {
     /// Writes full `[B, vocab]` F32 logits into `dst_logits`.
     f32_host: qs.Tensor,
-    /// Runs the exact solo plain-greedy final step on every row of the batch:
-    /// full-vocab BF16 logits (`encodeServedLmHead(..., .bf16_only)`) followed by
-    /// `encodeTopKFiniteBf16(k_req = 1, suppress_mask)` into `out_idx [B, 1] i32`.
-    bf16_greedy: struct {
+    /// Runs `encodeServedLmHead` + in-CB GPU Top-K (`k_req in 1..64`, with `suppress_mask`)
+    /// into `[B, k_req]` outputs. Uses `selectLmHeadOutputMode` so HINT8/HINT4L/HINTv2 and
+    /// `k_req == 1` stay on `.bf16_only` + `encodeTopKFiniteBf16` (identical to solo plain
+    /// decode), while oQ4e Q6-G64 multi-row `k_req > 1` uses `.f32_host` + `encodeTopKFiniteF32`.
+    topk: struct {
+        k_req: u32,
         out_idx: qs.Tensor,
         out_val: qs.Tensor,
         part_val: qs.Tensor,
         part_idx: qs.Tensor,
         nonfinite_flag: qs.Tensor,
-        /// `[B, vocab] f32` scratch used when `encodeServedLmHead(..., .bf16_only)` takes `hint8_f32_served`.
+        /// `[B, vocab] f32` scratch used when `encodeServedLmHead` runs `.f32_host` or `hint8_f32_served`.
         scratch_logits_f32: qs.Tensor,
     },
 };
@@ -14094,8 +14096,10 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
                 .f32_host,
             );
         },
-        .bf16_greedy => |g| {
+        .topk => |g| {
+            if (g.k_req == 0 or g.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
             const logits_bf16_t = sc.logits_bf16 orelse return error.InvalidShape;
+            const out_mode = selectLmHeadOutputMode(weights.lm_head, m_u32, false, g.k_req);
             _ = try encodeServedLmHead(
                 dev,
                 pcache,
@@ -14109,19 +14113,33 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
                 m,
                 vocab,
                 h_u32,
-                .bf16_only,
+                out_mode,
             );
             enc.memoryBarrierBuffers();
-            _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(dev, pcache.raw, enc, .{
-                .logits = logits_bf16_t,
-                .part_val = g.part_val,
-                .part_idx = g.part_idx,
-                .out_val = g.out_val,
-                .out_idx = g.out_idx,
-                .nonfinite_flag = g.nonfinite_flag,
-                .k_req = 1,
-                .suppress_mask = weights.suppressMaskGpuOpt(),
-            });
+            if (out_mode == .bf16_only) {
+                _ = try qwen4_model.dispatch.encodeTopKFiniteBf16(dev, pcache.raw, enc, .{
+                    .logits = logits_bf16_t,
+                    .part_val = g.part_val,
+                    .part_idx = g.part_idx,
+                    .out_val = g.out_val,
+                    .out_idx = g.out_idx,
+                    .nonfinite_flag = g.nonfinite_flag,
+                    .k_req = g.k_req,
+                    .suppress_mask = weights.suppressMaskGpuOpt(),
+                });
+            } else {
+                const logits_m = try viewAs(g.scratch_logits_f32, &.{ m, vocab }, .float32);
+                _ = try qwen4_model.dispatch.encodeTopKFiniteF32(dev, pcache.raw, enc, .{
+                    .logits = logits_m,
+                    .part_val = g.part_val,
+                    .part_idx = g.part_idx,
+                    .out_val = g.out_val,
+                    .out_idx = g.out_idx,
+                    .nonfinite_flag = g.nonfinite_flag,
+                    .k_req = g.k_req,
+                    .suppress_mask = weights.suppressMaskGpuOpt(),
+                });
+            }
         },
     }
     telemetry.record(.lm_head);
