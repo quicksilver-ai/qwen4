@@ -60,7 +60,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleModeOption.auto)}),
         .choices = enumChoiceNames(ple_storage.PleModeOption),
         .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is resident if the model with the table fits the memory budget (or the device's limit without a budget) and leaves room for a prefill chunk above 512, otherwise cached.",
+        .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is cached if the model with the table does not fit the memory budget (or the device's limit without a budget), or if beside the table there is room only for a prefill chunk below 2048 and without it for a larger one; otherwise resident.",
     },
     .{
         .name = "ple_cache_mb",

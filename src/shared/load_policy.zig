@@ -4,6 +4,7 @@
 //! `choose` says. No backend code, no file access and no error in here.
 
 const std = @import("std");
+const quickplan = @import("quicksilver").quickplan;
 const route = @import("../route.zig");
 const ple_storage = @import("ple_storage.zig");
 
@@ -34,6 +35,7 @@ pub const MemoryLimit = struct {
             .device => "device memory limit",
             .host => "host memory",
         }, gib(self.bytes) });
+        if (self.source == .host) try w.print(" ({d:.0} GiB of it stay free)", .{gib(HOST_RESERVE_BYTES)});
     }
 };
 
@@ -88,10 +90,7 @@ pub const Choice = struct {
             .option => try w.print("ple_mode is set, the PLE table has {d:.2} GiB", .{table}),
             .no_limit => try w.print("the PLE table ({d:.2} GiB) is in memory, because no memory limit is known", .{table}),
             .fits => |f| try w.print("with the PLE table ({d:.2} GiB) in memory the load needs {d:.2} GiB, within the {f}", .{ table, gib(f.need), f.limit }),
-            .too_large => |t| {
-                try w.print("with the PLE table ({d:.2} GiB) in memory the load needs {d:.2} GiB even at chunk {d}, too much for the {f}", .{ table, gib(t.need), t.chunk, t.limit });
-                if (t.limit.source == .host) try w.print(", of which {d:.0} GiB stay free", .{gib(HOST_RESERVE_BYTES)});
-            },
+            .too_large => |t| try w.print("with the PLE table ({d:.2} GiB) in memory the load needs {d:.2} GiB even at chunk {d}, too much for the {f}", .{ table, gib(t.need), t.chunk, t.limit }),
             .small_chunk => |s| try w.print(
                 "with the PLE table ({d:.2} GiB) in memory the {f} has room only for chunk {d}, which reads long prompts slowly; for short prompts or long answers set ple_mode=resident",
                 .{ table, s.limit, s.chunk },
@@ -105,7 +104,7 @@ pub fn choose(r: Request) Choice {
     std.debug.assert(r.chunks.len > 0);
     const made = struct {
         fn choice(req: Request, mode: ple_storage.PleMode, why: @FieldType(Choice, "why")) Choice {
-            return .{ .mode = mode, .chunk = bestChunk(req, mode).chunk, .table_bytes = req.table_bytes, .why = why };
+            return .{ .mode = mode, .chunk = bestChunk(req, mode).cost.chunk, .table_bytes = req.table_bytes, .why = why };
         }
     }.choice;
     switch (r.ple_mode) {
@@ -122,31 +121,35 @@ pub fn choose(r: Request) Choice {
         .limit = limit,
     } });
 
-    const in_memory = bestChunk(r, .resident);
-    if (in_memory.chunk < SMALLEST_GOOD_CHUNK and bestChunk(r, .cached).chunk > in_memory.chunk)
-        return made(r, .cached, .{ .small_chunk = .{ .chunk = in_memory.chunk, .limit = r.gpu_limit } });
+    const best = bestChunk(r, .resident);
+    const in_memory = best.cost;
+    if (in_memory.chunk < SMALLEST_GOOD_CHUNK and bestChunk(r, .cached).cost.chunk > in_memory.chunk)
+        // Only a limit can stop the chunk earlier than on disk.
+        return made(r, .cached, .{ .small_chunk = .{ .chunk = in_memory.chunk, .limit = best.stopped_by.? } });
     if (r.gpu_limit.bytes == 0) return made(r, .resident, .no_limit);
     return made(r, .resident, .{ .fits = .{ .need = in_memory.in_memory.gpu, .limit = r.gpu_limit } });
 }
 
 /// The largest chunk that leaves `route.PREFILL_CHUNK_RESERVE_BYTES` of the limit free, or else the smallest one.
-fn bestChunk(r: Request, mode: ple_storage.PleMode) ChunkCost {
+/// `stopped_by` is the limit that the next chunk is too large for.
+fn bestChunk(r: Request, mode: ple_storage.PleMode) struct { cost: ChunkCost, stopped_by: ?MemoryLimit } {
     var best = r.chunks[0];
     for (r.chunks[1..]) |c| {
         std.debug.assert(c.chunk > best.chunk);
         if (r.gpu_limit.bytes == 0 and c.chunk > route.PREFILL_CHUNK_WITHOUT_LIMIT) break;
         const need = c.need(mode);
-        if (tooSmall(r, .{ .gpu = need.gpu +| route.PREFILL_CHUNK_RESERVE_BYTES, .host = need.host }) != null) break;
+        if (tooSmall(r, .{ .gpu = need.gpu +| route.PREFILL_CHUNK_RESERVE_BYTES, .host = need.host })) |limit|
+            return .{ .cost = best, .stopped_by = limit };
         best = c;
     }
-    return best;
+    return .{ .cost = best, .stopped_by = null };
 }
 
-/// The limit that is too small for `need`, or null if it fits.
+/// The limit that is too small for `need`, or null if it fits. A limit of 0 is not known, and everything fits.
 fn tooSmall(r: Request, need: Need) ?MemoryLimit {
-    if (r.gpu_limit.bytes > 0 and need.gpu > r.gpu_limit.bytes) return r.gpu_limit;
+    if (!quickplan.fits(need.gpu, quickplan.budgetFromOpen(r.gpu_limit.bytes))) return r.gpu_limit;
     const limit = r.host_limit orelse return null;
-    return if (limit.bytes > 0 and need.host +| HOST_RESERVE_BYTES > limit.bytes) limit else null;
+    return if (quickplan.fits(need.host +| HOST_RESERVE_BYTES, quickplan.budgetFromOpen(limit.bytes))) null else limit;
 }
 
 fn gib(n: u64) f64 {
@@ -174,6 +177,10 @@ pub const CASES = blk: {
         .{ .name = "nothing fits: the smallest load", .request = .{ .table_bytes = table, .chunks = &hint4_e2, .gpu_limit = device(10) }, .mode = .cached, .chunk = 512, .says = "too much" },
         .{ .name = "no known limit", .request = .{ .table_bytes = table, .chunks = &hint4_e2, .gpu_limit = device(0) }, .mode = .resident, .chunk = 2048, .says = "no memory limit is known" },
         .{ .name = "no table", .request = .{ .table_bytes = 0, .chunks = &shared(16.48, 16.48), .gpu_limit = device(28) }, .mode = .resident, .chunk = 18432, .says = "no PLE table" },
+        .{ .name = "128 GiB, a load for an NVIDIA GPU that shares the memory", .request = .{ .table_bytes = table, .chunks = &.{
+            .{ .chunk = 512, .in_memory = .{ .gpu = bytes(37.6) }, .on_disk = .{ .gpu = bytes(27.1) } },
+            .{ .chunk = 20480, .in_memory = .{ .gpu = bytes(39.1) }, .on_disk = .{ .gpu = bytes(28.6) } },
+        }, .gpu_limit = device(128) }, .mode = .resident, .chunk = 20480, .says = "within" },
         // One chunk: only the size decides.
         .{ .name = "one chunk that fits", .request = .{ .table_bytes = table, .chunks = hint4_e2[0..1], .gpu_limit = device(28) }, .mode = .resident, .chunk = 512, .says = "within" },
         .{ .name = "one chunk that does not fit", .request = .{ .table_bytes = table, .chunks = hint4_e2[3..4], .gpu_limit = device(28) }, .mode = .cached, .chunk = 8192, .says = "even at chunk 8192" },
@@ -182,7 +189,11 @@ pub const CASES = blk: {
         .{ .name = "ple_mode=cached", .request = .{ .ple_mode = .cached, .table_bytes = table, .chunks = &hint4_e2, .gpu_limit = device(112) }, .mode = .cached, .chunk = 18432, .says = "ple_mode is set" },
         // GPU memory of its own. The table and the staging buffer of a chunk are in host memory.
         .{ .name = "32 GiB GPU, 64 GiB host", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 12.5), .gpu_limit = device(32), .host_limit = host(64) }, .mode = .resident, .chunk = 20480, .says = "within" },
-        .{ .name = "32 GiB GPU, 16 GiB host", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 12.5), .gpu_limit = device(32), .host_limit = host(16) }, .mode = .cached, .chunk = 20480, .says = "too much for the host memory of 16.00 GiB, of which 4 GiB stay free" },
+        .{ .name = "32 GiB GPU, 64 GiB host, HINT8-E4-P4", .request = .{ .table_bytes = table, .chunks = &.{
+            .{ .chunk = 12288, .in_memory = .{ .gpu = bytes(21.6), .host = bytes(12.4) }, .on_disk = .{ .gpu = bytes(21.6), .host = bytes(1.3) } },
+        }, .gpu_limit = device(32), .host_limit = host(64) }, .mode = .resident, .chunk = 12288, .says = "within" },
+        .{ .name = "32 GiB GPU, 16 GiB host",.request = .{ .table_bytes = table, .chunks = &separate(25.8, 12.5), .gpu_limit = device(32), .host_limit = host(16) }, .mode = .cached, .chunk = 20480, .says = "too much for the host memory of 16.00 GiB (4 GiB of it stay free)" },
+        .{ .name = "32 GiB GPU, 16 GiB host: the host has room only for chunk 512", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 11.99), .gpu_limit = device(32), .host_limit = host(16) }, .mode = .cached, .chunk = 20480, .says = "the host memory of 16.00 GiB (4 GiB of it stay free) has room only for chunk 512" },
         .{ .name = "32 GiB GPU, 16 GiB host, a load that just fits", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 11.8), .gpu_limit = device(32), .host_limit = host(16) }, .mode = .resident, .chunk = 20480, .says = "within" },
         .{ .name = "a small GPU limits the chunk in both modes", .request = .{ .table_bytes = table, .chunks = &separate(25.8, 12.5), .gpu_limit = device(26.85), .host_limit = host(64) }, .mode = .resident, .chunk = 512, .says = "within" },
     };
