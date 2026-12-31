@@ -24,6 +24,7 @@ const qwen4_model = @import("qwen4_model");
 
 const config = @import("../config.zig");
 const route = @import("../route.zig");
+const memory_plan = @import("../memory_plan.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
 const pack_fs = @import("pack_fs.zig");
@@ -1226,6 +1227,7 @@ pub fn loadWithPlan(
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
     plan: DFlash2OpenPlan,
+    refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2Weights {
     const cfg = plan.config;
 
@@ -1235,8 +1237,7 @@ pub fn loadWithPlan(
     var q4_len: u32 = 0;
     const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = q4_jobs, .len = &q4_len } else null;
 
-    const arena_cap: usize = @intCast(plan.arena_bytes);
-    const arena = try ctx.createArena(arena_cap);
+    const arena = try memory_plan.createArena(ctx, .drafter, plan.arena_bytes, refusal_out);
 
     const LoadCtx = struct {
         allocator: Allocator,
