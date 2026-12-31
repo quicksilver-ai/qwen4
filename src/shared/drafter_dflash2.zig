@@ -1340,6 +1340,17 @@ pub const DFlash2SlotState = struct {
         return self.absLen();
     }
 
+    /// Whether the rings and the waiting rows hold every token that a draft at `kv_pos` can look at: the whole window,
+    /// or the whole text if it is shorter. The end alone does not say it: rings that start again after a gap end at the
+    /// right token too.
+    pub fn completeAt(self: *const DFlash2SlotState, kv_pos: u32) bool {
+        if (self.effectiveAbsLen() != kv_pos) return false;
+        const waiting = self.pending_append_rows;
+        const joins = waiting == 0 or self.pending_append_first_pos == self.absLen();
+        const held = waiting + (if (joins) self.ctx_len else 0);
+        return held >= @min(kv_pos, self.sliding_window);
+    }
+
     pub const RingWritePlan = struct {
         write_start: u32,
         first_len: u32,
@@ -2462,6 +2473,44 @@ test "drafter_dflash2: DFlash2Config.parseFromJson parses Qwen4-35B-A3B-Dflash2 
     try testing.expectEqual(@as(u16, 8), qd_cfg.block_size);
     try testing.expectEqual(@as(i32, 248077), qd_cfg.mask_token_id);
     try testing.expect(qd_cfg.is_causal);
+}
+
+test "drafter_dflash2: rings with a gap are not complete, also if they end at the right token" {
+    const testing = std.testing;
+    var st: DFlash2SlotState = .{ .ring_cap = 16, .sliding_window = 16 };
+    const fill = struct {
+        fn rows(s: *DFlash2SlotState, n: u32) !void {
+            s.commitAppendPlan(try s.planAppend(n));
+        }
+    }.rows;
+
+    try testing.expect(st.completeAt(0));
+    try fill(&st, 10);
+    try testing.expect(st.completeAt(10));
+    try testing.expect(!st.completeAt(11));
+    // The rows of a prompt that still wait count, if they join the rings.
+    st.pending_append_first_pos = 10;
+    st.pending_append_rows = 5;
+    try testing.expect(st.completeAt(15));
+    st.pending_append_first_pos = 12;
+    try testing.expect(!st.completeAt(17));
+    // Alone they are enough if they fill the window.
+    st.pending_append_rows = 16;
+    try testing.expect(st.completeAt(28));
+    st.pending_append_rows = 0;
+    st.pending_append_first_pos = 0;
+
+    // The token at 10 is missing, and the rings start again after it.
+    st.reset();
+    st.base_pos = 11;
+    for (12..27) |kv_pos| {
+        try fill(&st, 1);
+        try testing.expectEqual(@as(u32, @intCast(kv_pos)), st.absLen());
+        try testing.expect(!st.completeAt(@intCast(kv_pos)));
+    }
+    // Now the window does not reach back to the gap.
+    try fill(&st, 1);
+    try testing.expect(st.completeAt(27));
 }
 
 test "drafter_dflash2: DFlash2SlotState circular ring write + sliding-window eviction + planDraftAttn" {
