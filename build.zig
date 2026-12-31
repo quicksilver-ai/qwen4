@@ -103,6 +103,7 @@ pub fn build(b: *std.Build) void {
     const quickformats_mod = qs_mod.import_table.get("quickformats").?;
     const quickgroup_llm_mod = qs_dep.module("quickgroup_llm");
     const quickcache_mod = qs_dep.module("quickcache");
+    const quickbatch_mod = qs_dep.module("quickbatch");
     const quickgroup_rdna_attn_mod = qs_dep.module("quickgroup_rdna_attn");
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
@@ -341,6 +342,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_rdna_attn", .module = quickgroup_rdna_attn_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickcache", .module = quickcache_mod },
+            .{ .name = "quickbatch", .module = quickbatch_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
