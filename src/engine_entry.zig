@@ -8779,7 +8779,7 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
             const self: *@This() = @ptrCast(@alignCast(raw));
             switch (ev.kind) {
                 .tokens => {
-                    self.tok_count += @intCast(ev.tokens.len);
+                    self.tok_count += @intCast(ev.tokensSlice().len);
                     if (self.tok_count >= self.stop_after_toks) return .stop;
                 },
                 .finished => {
@@ -8848,7 +8848,12 @@ test "R1 lane-finish-owner: 1-lane fallback UAF, last-token sink stop, solo path
             }
             for (r.lanes, 0..) |*l, idx| {
                 if (l.active and l.req.id == req_id) {
-                    _ = try sched.commitPrefill(l.slot_handle, p.len, true);
+                    const p_i32 = [_]i32{ 1, 2, 3, 4 };
+                    const ledger = vtable_mod.ledgerPtr(r.model_handle);
+                    const bind_items = [_]quickcache.BindItem{.{ .seq = l.seq, .append = p.len, .tokens = &p_i32 }};
+                    const lease = try ledger.bind(1, &bind_items, .{});
+                    _ = try ledger.complete(lease, .ok);
+                    try sched.commitPrefill(l.slot_handle, p.len, 0);
                     l.kv_pos = p.len;
                     l.prefill_done = true;
                     l.emitted = 1;
