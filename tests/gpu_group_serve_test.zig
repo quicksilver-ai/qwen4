@@ -57,7 +57,11 @@ const Answer = struct {
                 if (self.len >= self.wait_at and !self.go_on) {
                     self.waiting = true;
                     self.cond.broadcast(io);
-                    while (!self.go_on) self.cond.waitUncancelable(io, &self.mu);
+                    while (!self.go_on and !Server.closing.load(.acquire)) {
+                        self.mu.unlock(io);
+                        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+                        self.mu.lockUncancelable(io);
+                    }
                 }
                 if (self.len >= self.stop_at) return .stop;
             },
@@ -88,7 +92,8 @@ const Answer = struct {
     fn waitThere(self: *Answer) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        while (!self.waiting) self.cond.waitUncancelable(io, &self.mu);
+        // A request that failed never comes there.
+        while (!self.waiting and !self.done) self.cond.waitUncancelable(io, &self.mu);
     }
 
     fn go(self: *Answer) void {
@@ -120,7 +125,8 @@ const Script = struct {
         const self: *const Script = @ptrCast(@alignCast(ctx));
         const text = self.texts[@intCast(id - self.base)];
         for (drafts, emitted..) |*d, at| d.* = if (at < text.len) text[at] else 0;
-        const place = emitted % 4;
+        // Also after a round of 4 right tokens it is another place.
+        const place = (emitted + emitted / 4) % 4;
         if (self.wrong and place < drafts.len) drafts[place] = (drafts[place] + 1) % VOCAB;
     }
 };
@@ -211,7 +217,13 @@ const Server = struct {
         return .{ .pack = pack, .eng = eng, .eh = eh };
     }
 
+    /// `close` waits for the engine's thread. After a failed check that thread can still wait in `onEvent`, so this lets
+    /// it go on, and the test fails instead of hanging.
+    var closing: std.atomic.Value(bool) = .init(false);
+
     fn close(self: *Server) void {
+        closing.store(true, .release);
+        defer closing.store(false, .release);
         self.eng.close.?(self.eh);
     }
 

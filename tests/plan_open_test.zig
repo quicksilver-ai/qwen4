@@ -6070,7 +6070,8 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         cfg: qwen4.config.Config,
 
         fn plan(self: @This(), requests: u32, budget: u64, drafts: bool) !Plan {
-            if (drafts) _ = c_env.unsetenv(option) else _ = c_env.setenv(option, "1", 1);
+            // Off is how the engine opens.
+            if (drafts) _ = c_env.setenv(option, "2", 1) else _ = c_env.unsetenv(option);
             defer _ = c_env.unsetenv(option);
             return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, self.dir, self.cfg, .hint8, .resident, null, 32768, 512, .bf16, true, requests, budget, budget, null, null, true, self.drafter, null);
         }
