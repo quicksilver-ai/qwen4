@@ -59,40 +59,39 @@ fn openMockVtable(
     return .{ .vt = vt, .handle = handle, .info = info };
 }
 
-test "issue14 P1: engine.rewindSlot refuses 0 < new_len < seq_len without moving seq_len" {
-    const io = std.Io.Threaded.global_single_threaded.io();
+test "issue14 P1: vtable.rewind_slot via Ledger refuses 0 < new_len < seq_len without moving seq_len" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const opened = try openMockVtable(&tmp, 512, 2);
+    defer opened.vt.close.?(opened.handle);
 
-    var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
-        .model_dir = path_buf[0..dir_len],
-        .context_window = 512,
-        .max_concurrent = 2,
-    });
-    defer eng.close();
-
-    const s0 = try eng.allocSlot(1);
-    try testing.expect(eng.slots[s0].usable);
-    try testing.expectEqual(@as(u32, 64), try eng.advanceSlot(s0, 64));
+    var sl: u64 = 99;
+    var cached: u32 = 99;
+    const prompt = [_]u32{ 1, 2, 3 };
+    const hint: qwen4.vtable.CacheHint = .{};
+    try testing.expect(opened.vt.alloc_slot.?(opened.handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &sl, &cached).isOk());
+    defer opened.vt.free_slot.?(opened.handle, sl, 0, 0);
+    const s0: u32 = @intCast(sl);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0).usable);
+    try testing.expectEqual(@as(u32, 64), try qwen4.vtable.advanceSlotForTest(opened.handle, s0, 64));
 
     // Partial rewinds strictly between 0 and seq_len are refused fail-closed.
     for ([_]u32{ 1, 16, 32, 63 }) |mid| {
-        try testing.expectError(error.InvalidRewindLength, eng.rewindSlot(s0, mid));
-        try testing.expectEqual(@as(u32, 64), eng.slots[s0].seq_len);
-        try testing.expect(eng.slots[s0].usable);
+        try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, opened.vt.rewind_slot.?(opened.handle, sl, mid).code);
+        const snap = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0);
+        try testing.expectEqual(@as(u32, 64), snap.seq_len);
+        try testing.expect(snap.usable);
     }
     // Past seq_len is refused.
-    try testing.expectError(error.InvalidRewindLength, eng.rewindSlot(s0, 65));
-    try testing.expectEqual(@as(u32, 64), eng.slots[s0].seq_len);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, opened.vt.rewind_slot.?(opened.handle, sl, 65).code);
+    try testing.expectEqual(@as(u32, 64), qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0).seq_len);
     // Current position is a no-op; 0 performs a full reset.
-    try eng.rewindSlot(s0, 64);
-    try testing.expectEqual(@as(u32, 64), eng.slots[s0].seq_len);
-    try eng.rewindSlot(s0, 0);
-    try testing.expectEqual(@as(u32, 0), eng.slots[s0].seq_len);
-    try testing.expect(eng.slots[s0].usable);
+    try testing.expect(opened.vt.rewind_slot.?(opened.handle, sl, 64).isOk());
+    try testing.expectEqual(@as(u32, 64), qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0).seq_len);
+    try testing.expect(opened.vt.rewind_slot.?(opened.handle, sl, 0).isOk());
+    const snap0 = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0);
+    try testing.expectEqual(@as(u32, 0), snap0.seq_len);
+    try testing.expect(snap0.usable);
 }
 
 test "issue14 P2: vtable.rewind_slot refuses partial rewind at non-zero seq_len and leaves slot intact" {
@@ -341,19 +340,24 @@ test "issue14 P7: upfront context overflow refusal leaves slot healthy; batch de
     });
     defer eng.close();
 
-    const s0 = try eng.allocSlot(1);
-    _ = try eng.advanceSlot(s0, 60);
+    const s0 = try eng.ledger.open();
+    defer _ = eng.ledger.end(s0, 0, null) catch {};
+    var toks60: [60]i32 = @splat(1);
+    const l60 = try eng.ledger.bind(1, &.{.{ .seq = s0, .append = 60, .tokens = &toks60 }}, .{});
+    try eng.ledger.complete(l60, .ok);
 
-    // Overflowing delta MUST refuse BEFORE marking slot unusable!
-    try testing.expectError(error.ContextOverflow, eng.beginStep(s0, 60, 5));
-    try testing.expect(eng.slots[s0].usable);
-    try testing.expectEqual(@as(u32, 60), eng.slots[s0].seq_len);
+    // Overflowing delta MUST refuse BEFORE mutating or poisoning the Ledger sequence!
+    var toks5: [5]i32 = @splat(1);
+    try testing.expectError(error.SequenceTooLong, eng.ledger.bind(1, &.{.{ .seq = s0, .append = 5, .tokens = &toks5 }}, .{}));
+    try testing.expectEqual(@as(u32, 60), try eng.ledger.seqLen(s0));
+    try testing.expect((try eng.ledger.seqState(s0)) == .live);
 
     // Exact fit (60 + 4 == 64) still succeeds.
-    try eng.beginStep(s0, 60, 4);
-    try testing.expect(!eng.slots[s0].usable);
-    try testing.expectEqual(@as(u32, 64), try eng.commitStep(s0, 4));
-    try testing.expect(eng.slots[s0].usable);
+    var toks4: [4]i32 = @splat(1);
+    const l4 = try eng.ledger.bind(1, &.{.{ .seq = s0, .append = 4, .tokens = &toks4 }}, .{});
+    try eng.ledger.complete(l4, .ok);
+    try testing.expectEqual(@as(u32, 64), try eng.ledger.seqLen(s0));
+    try testing.expect((try eng.ledger.seqState(s0)) == .live);
 
     // Multi-slot cDecodeStep batch: if slot 1 is poisoned, the batch refuses BEFORE touching slot 0!
     var tmp_vt = testing.tmpDir(.{});
@@ -430,44 +434,42 @@ test "issue14 P8: SlotDataflowState.applyGdnPingPongFlip tracks heterogeneous pi
     try testing.expectEqual(@as(u1, 0), slot_state.gdnBufIdx(2));
 }
 
-test "issue14 P9: single-owner state machine refuses rewind(pos) when slot is unusable after failed step" {
-    const io = std.Io.Threaded.global_single_threaded.io();
+test "issue14 P9: single-owner Ledger + vtable refuses rewind(pos) when slot is unusable after failed step" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const opened = try openMockVtable(&tmp, 512, 1);
+    defer opened.vt.close.?(opened.handle);
 
-    var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
-        .model_dir = path_buf[0..dir_len],
-        .context_window = 512,
-        .max_concurrent = 1,
-    });
-    defer eng.close();
+    var sl: u64 = 99;
+    var cached: u32 = 99;
+    const prompt = [_]u32{ 1, 2, 3 };
+    const hint: qwen4.vtable.CacheHint = .{};
+    try testing.expect(opened.vt.alloc_slot.?(opened.handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &sl, &cached).isOk());
+    defer opened.vt.free_slot.?(opened.handle, sl, 0, 0);
+    const s0: u32 = @intCast(sl);
 
-    const s0 = try eng.allocSlot(1);
-    _ = try eng.advanceSlot(s0, 40);
+    try testing.expectEqual(@as(u32, 40), try qwen4.vtable.advanceSlotForTest(opened.handle, s0, 40));
 
-    // Start a step of 10 tokens and abort (never commit).
-    try eng.beginStep(s0, 40, 10);
-    try testing.expect(!eng.slots[s0].usable);
-    try testing.expectEqual(@as(u32, 40), eng.slots[s0].seq_len);
+    // Poison slot via failed step -> unusable at seq_len == 40.
+    try qwen4.vtable.poisonSlotForTest(opened.handle, s0);
+    const snap_bad = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0);
+    try testing.expect(!snap_bad.usable);
+    try testing.expectEqual(@as(u32, 40), snap_bad.seq_len);
 
     // Even a no-op rewind to current pos (40) or a new step MUST be refused while unusable!
-    try testing.expectError(error.SlotUnusable, eng.planRewind(s0, 40));
-    try testing.expectError(error.SlotUnusable, eng.rewindSlot(s0, 40));
-    try testing.expectError(error.SlotUnusable, eng.beginStep(s0, 40, 1));
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, opened.vt.rewind_slot.?(opened.handle, sl, 40).code);
+    var out_row: ?[]const f32 = null;
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, qwen4.vtable.decodeStepSlice(opened.handle, s0, 1, &out_row).code);
 
-    // Only rewind(0) (or freeSlot) is accepted and restores usability at position 0.
-    try testing.expectEqual(qwen4.engine.RewindAction.full_reset, try eng.planRewind(s0, 0));
-    try eng.rewindSlot(s0, 0);
-    try testing.expect(eng.slots[s0].usable);
-    try testing.expectEqual(@as(u32, 0), eng.slots[s0].seq_len);
+    // Only rewind(0) (or free_slot) is accepted and restores usability at position 0.
+    try testing.expect(opened.vt.rewind_slot.?(opened.handle, sl, 0).isOk());
+    const snap_ok = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0);
+    try testing.expect(snap_ok.usable);
+    try testing.expectEqual(@as(u32, 0), snap_ok.seq_len);
 
     // After full reset, normal steps work again.
-    try eng.beginStep(s0, 0, 12);
-    try testing.expectEqual(@as(u32, 12), try eng.commitStep(s0, 12));
-    try testing.expect(eng.slots[s0].usable);
+    try testing.expectEqual(@as(u32, 12), try qwen4.vtable.advanceSlotForTest(opened.handle, s0, 12));
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0).usable);
 }
 
 test "issue14 N3: >128 GDN layers refused fail-closed at engine open, vtable open, and MetalExecutor state planning" {
@@ -629,47 +631,52 @@ test "issue14 N5: poisoned slot recovered via free_slot -> alloc_slot is usable 
     try testing.expectEqual(@as(u32, 0), snap_re.seq_len);
 }
 
-test "issue14 P10: Engine.checkStep validates every refusal reason without mutating usable or seq_len" {
-    const io = std.Io.Threaded.global_single_threaded.io();
+test "issue14 P10: Ledger + vtable validates every refusal reason without mutating usable or seq_len" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const opened = try openMockVtable(&tmp, 32, 1);
+    defer opened.vt.close.?(opened.handle);
 
-    var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
-        .model_dir = path_buf[0..dir_len],
-        .context_window = 32,
-        .max_concurrent = 1,
-    });
-    defer eng.close();
+    const p1 = [_]u32{1};
+    var out_row: ?[]const f32 = null;
+    // Unallocated slot -> failed.
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, qwen4.vtable.prefillSliceAt(opened.handle, 0, &p1, null, false, null, &out_row).code);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, qwen4.vtable.prefillSliceAt(opened.handle, 9, &p1, null, false, null, &out_row).code);
 
-    // Unallocated slot -> InvalidSlot.
-    try testing.expectError(error.InvalidSlot, eng.checkStep(0, null, 1));
-    try testing.expectError(error.InvalidSlot, eng.checkStep(9, null, 1));
-
-    const s0 = try eng.allocSlot(1);
-    _ = try eng.advanceSlot(s0, 20);
+    var sl: u64 = 99;
+    var cached: u32 = 99;
+    const prompt = [_]u32{ 1, 2, 3 };
+    const hint: qwen4.vtable.CacheHint = .{};
+    try testing.expect(opened.vt.alloc_slot.?(opened.handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &sl, &cached).isOk());
+    defer opened.vt.free_slot.?(opened.handle, sl, 0, 0);
+    const s0: u32 = @intCast(sl);
+    _ = try qwen4.vtable.advanceSlotForTest(opened.handle, s0, 20);
 
     // PositionMismatch -> leaves usable == true, seq_len == 20.
-    try testing.expectError(error.PositionMismatch, eng.checkStep(s0, 19, 1));
-    try testing.expect(eng.slots[s0].usable);
-    try testing.expectEqual(@as(u32, 20), eng.slots[s0].seq_len);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, qwen4.vtable.prefillSliceAt(opened.handle, s0, &p1, 19, false, null, &out_row).code);
+    var snap = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0);
+    try testing.expect(snap.usable);
+    try testing.expectEqual(@as(u32, 20), snap.seq_len);
 
-    // ContextOverflow -> leaves usable == true, seq_len == 20.
-    try testing.expectError(error.ContextOverflow, eng.checkStep(s0, 20, 13));
-    try testing.expect(eng.slots[s0].usable);
-    try testing.expectEqual(@as(u32, 20), eng.slots[s0].seq_len);
+    // ContextOverflow (20 + 13 > 32) -> leaves usable == true, seq_len == 20.
+    const p13: [13]u32 = @splat(1);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, qwen4.vtable.prefillSliceAt(opened.handle, s0, &p13, 20, false, null, &out_row).code);
+    snap = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0);
+    try testing.expect(snap.usable);
+    try testing.expectEqual(@as(u32, 20), snap.seq_len);
 
-    // Valid checkStep -> STILL leaves usable == true, seq_len == 20!
-    try eng.checkStep(s0, 20, 12);
-    try testing.expect(eng.slots[s0].usable);
-    try testing.expectEqual(@as(u32, 20), eng.slots[s0].seq_len);
+    // Valid pre-GPU config-only refusal (.unsupported) -> STILL leaves usable == true, seq_len == 20!
+    const p12: [12]u32 = @splat(1);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.prefillSliceAt(opened.handle, s0, &p12, 20, false, null, &out_row).code);
+    snap = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0);
+    try testing.expect(snap.usable);
+    try testing.expectEqual(@as(u32, 20), snap.seq_len);
 
-    // beginStep flips usable -> false; subsequent checkStep reports SlotUnusable.
-    try eng.beginStep(s0, 20, 4);
-    try testing.expect(!eng.slots[s0].usable);
-    try testing.expectError(error.SlotUnusable, eng.checkStep(s0, 20, 1));
+    // Poisoning the slot flips usable -> false; subsequent prefill fails closed.
+    try qwen4.vtable.poisonSlotForTest(opened.handle, s0);
+    snap = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, s0);
+    try testing.expect(!snap.usable);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, qwen4.vtable.prefillSliceAt(opened.handle, s0, &p1, 20, false, null, &out_row).code);
 }
 
 test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators never poison a healthy slot" {

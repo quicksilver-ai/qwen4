@@ -93,27 +93,26 @@ test "engine: opens hint8 and oq4e model dirs, enforces fail-closed pins/budgets
         .options_json = "{\"route\":\"hint8\"}",
     }));
 
-    // 4. Slot lifecycle (alloc up to max_concurrent=2, reject 3rd, advance, refuse partial rewind, reset to 0, free & reuse)
-    const s0 = try eng_h8.allocSlot(101);
-    const s1 = try eng_h8.allocSlot(102);
-    try testing.expect(s0 != s1);
-    try testing.expectError(error.NoFreeSlots, eng_h8.allocSlot(103));
-    try testing.expectEqual(@as(u32, 64), try eng_h8.advanceSlot(s0, 64));
-    // Partial rewind (0 < new_len < seq_len) is refused fail-closed without moving seq_len (qwen4#14).
-    try testing.expectError(error.InvalidRewindLength, eng_h8.rewindSlot(s0, 32));
-    try testing.expectEqual(@as(u32, 64), eng_h8.slots[s0].seq_len);
-    // Rewind to current position is a no-op; rewind past seq_len is refused; rewind to 0 resets.
-    try eng_h8.rewindSlot(s0, 64);
-    try testing.expectEqual(@as(u32, 64), eng_h8.slots[s0].seq_len);
-    try testing.expectError(error.InvalidRewindLength, eng_h8.rewindSlot(s0, 80));
-    try eng_h8.rewindSlot(s0, 0);
-    try testing.expectEqual(@as(u32, 0), eng_h8.slots[s0].seq_len);
-    try testing.expect(eng_h8.slots[s0].usable);
-    try eng_h8.freeSlot(s0);
-    const s2 = try eng_h8.allocSlot(104);
-    try testing.expectEqual(s0, s2);
-    try eng_h8.freeSlot(s1);
-    try eng_h8.freeSlot(s2);
+    // 4. Single-owner Ledger slot lifecycle (open up to max_concurrent=2, reject 3rd, bind+complete,
+    //    refuse rewind past seq_len, rewind to 0 resets cleanly, end & reuse).
+    const s0 = try eng_h8.ledger.open();
+    const s1 = try eng_h8.ledger.open();
+    try testing.expect(s0.slot != s1.slot);
+    try testing.expectError(error.PoolExhausted, eng_h8.ledger.open());
+    var toks64: [64]i32 = @splat(1);
+    const l0 = try eng_h8.ledger.bind(1, &.{.{ .seq = s0, .append = 64, .tokens = &toks64 }}, .{});
+    try eng_h8.ledger.complete(l0, .ok);
+    try testing.expectEqual(@as(u32, 64), try eng_h8.ledger.seqLen(s0));
+    // Rewind past seq_len is refused; rewind to 0 resets cleanly.
+    try testing.expectError(error.InvalidRewind, eng_h8.ledger.rewind(s0, 80));
+    const rw = try eng_h8.ledger.rewind(s0, 0);
+    try testing.expectEqual(@as(u32, 0), rw.new_len);
+    try testing.expectEqual(@as(u32, 0), try eng_h8.ledger.seqLen(s0));
+    _ = try eng_h8.ledger.end(s0, 0, null);
+    const s2 = try eng_h8.ledger.open();
+    try testing.expectEqual(s0.slot, s2.slot);
+    _ = try eng_h8.ledger.end(s1, 0, null);
+    _ = try eng_h8.ledger.end(s2, 0, null);
 }
 
 test "engine: fails closed on malformed generation_config.json while allowing missing file" {
