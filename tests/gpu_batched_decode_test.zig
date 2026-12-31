@@ -1176,7 +1176,9 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         try std.testing.expect(b4_steps * 10 >= tot_steps * 9);
     }
 
-    // 3. Concurrent `N = 2` stochastic sampling requests (`decodeBatchSlice` path) complete cleanly.
+    // 3a. Concurrent `N = 2` GPU Top-K stochastic sampling (`top_k = 20`, #449 `.topk` path):
+    //     must take batched decode at B = 2 with zero CPU `.full_logits` steps.
+    const ct_before_tk = entry.concurrencyTelemetryForTest(eh);
     var samp: [2]Collector = .{ .{}, .{} };
     for (0..2) |idx| {
         const sv = eng.submit.?(eh, @intCast(20 + idx), &.{
@@ -1193,9 +1195,32 @@ test "gpu-batched-decode: engine_entry quickbatch multi-stream N=4 concurrent gr
         try std.testing.expectEqual(entry.Reason.length, samp[idx].reason);
         try std.testing.expectEqual(@as(usize, 8), samp[idx].len);
     }
+    const ct_after_tk = entry.concurrencyTelemetryForTest(eh);
+    try std.testing.expect(ct_after_tk.batched_decode_steps > ct_before_tk.batched_decode_steps);
+    try std.testing.expect(ct_after_tk.decode_steps_by_batch[2] > ct_before_tk.decode_steps_by_batch[2]);
+    try std.testing.expect(ct_after_tk.max_observed_batch_size >= 2);
+    try std.testing.expectEqual(@as(u64, 0), ct_after_tk.batched_cpu_sample_steps);
+
+    // 3b. Concurrent `N = 2` full-logits stochastic sampling (`top_k = 0`, `.full_logits` path):
+    //     keeps CPU full-vocab sampling covered in `engine_entry` after #449.
+    var samp_cpu: [2]Collector = .{ .{}, .{} };
+    for (0..2) |idx| {
+        const sv = eng.submit.?(eh, @intCast(22 + idx), &.{
+            .prompt = Span.of(prompts[idx]),
+            .max_tokens = 8,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 0, .seed = 52 + idx, .seeded = true },
+        }, .{ .ctx = @ptrCast(&samp_cpu[idx]), .event = Collector.onEvent });
+        try std.testing.expect(sv.isOk());
+    }
+    for (0..2) |idx| {
+        samp_cpu[idx].waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, samp_cpu[idx].reason);
+        try std.testing.expectEqual(@as(usize, 8), samp_cpu[idx].len);
+    }
     const ct = entry.concurrencyTelemetryForTest(eh);
-    try std.testing.expect(ct.batched_decode_steps > 0);
-    try std.testing.expect(ct.max_observed_batch_size >= 2);
+    try std.testing.expect(ct.batched_decode_steps > ct_after_tk.batched_decode_steps);
     try std.testing.expect(ct.batched_cpu_sample_steps > 0);
 
     // 4. Mid-stream sink-stop (`.stop`) and explicit `cancel()` (`.cancelled`) of 1 of 2 concurrent
