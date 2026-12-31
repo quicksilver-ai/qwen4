@@ -2748,3 +2748,393 @@ test "gpu-batched-decode (#374 split select): B=2 long requests at 65,536 blocks
         exec.last_qsa_commit_requests_launches, exec.last_qsa_score_select_requests_launches,
     });
 }
+
+test "gpu-batched-decode: #449 GPU Top-K batched decode 0-ULP parity vs full logits (B=2..16, mixed k, late_fc=0, rt_jit=0)" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x4490_0001);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        256,
+        64,
+        .bf16,
+        false,
+        16,
+        0,
+        null,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    try exec.materializeExtraBlocksSync();
+
+    const vocab_us: usize = @intCast(VOCAB);
+    const full_logits = try alloc.alloc(f32, 16 * vocab_us);
+    defer alloc.free(full_logits);
+    const MAX_K: usize = 64;
+    var tk_vals: [16 * MAX_K]f32 = undefined;
+    var tk_ids: [16 * MAX_K]i32 = undefined;
+
+    const test_cases = [_]struct { b: usize, k: u32 }{
+        .{ .b = 2, .k = 1 },
+        .{ .b = 4, .k = 8 },
+        .{ .b = 8, .k = 20 },
+        .{ .b = 16, .k = 64 },
+    };
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(exec.ctx.dev);
+
+    for (test_cases) |tc| {
+        var slots: [16]u32 = undefined;
+        var next_toks: [16]u32 = undefined;
+        for (0..tc.b) |bi| {
+            slots[bi] = @intCast(bi);
+            next_toks[bi] = @intCast((bi * 17 + 5) % VOCAB);
+            exec.resetSlotStateForce(@intCast(bi));
+            const pr = [_]u32{ @intCast((bi * 7 + 1) % VOCAB), @intCast((bi * 11 + 3) % VOCAB), @intCast((bi * 13 + 7) % VOCAB), @intCast((bi * 19 + 9) % VOCAB) };
+            _ = try exec.runForwardStep(@intCast(bi), &pr, .prefill, false, &nh, &tel);
+        }
+        _ = try exec.runBatchedDecodeStep(slots[0..tc.b], next_toks[0..tc.b], &nh, &tel, full_logits[0 .. tc.b * vocab_us]);
+
+        for (0..tc.b) |bi| {
+            exec.resetSlotStateForce(@intCast(bi));
+            const pr = [_]u32{ @intCast((bi * 7 + 1) % VOCAB), @intCast((bi * 11 + 3) % VOCAB), @intCast((bi * 13 + 7) % VOCAB), @intCast((bi * 19 + 9) % VOCAB) };
+            _ = try exec.runForwardStep(@intCast(bi), &pr, .prefill, false, &nh, &tel);
+        }
+        const k_us: usize = @intCast(tc.k);
+        _ = try exec.runBatchedDecodeTopKStep(slots[0..tc.b], next_toks[0..tc.b], tc.k, &nh, &tel, tk_vals[0 .. tc.b * k_us], tk_ids[0 .. tc.b * k_us]);
+
+        for (0..tc.b) |bi| {
+            const row = full_logits[bi * vocab_us .. (bi + 1) * vocab_us];
+            var ord: [VOCAB]u32 = undefined;
+            for (0..vocab_us) |vi| ord[vi] = @intCast(vi);
+            for (0..k_us) |ki| {
+                var best = ki;
+                for (ki + 1..vocab_us) |cand| {
+                    const vb = row[ord[best]];
+                    const vc = row[ord[cand]];
+                    if (vc > vb or (vc == vb and ord[cand] < ord[best])) best = cand;
+                }
+                const tmp = ord[ki];
+                ord[ki] = ord[best];
+                ord[best] = tmp;
+                try std.testing.expectEqual(@as(i32, @intCast(ord[ki])), tk_ids[bi * k_us + ki]);
+                try std.testing.expectEqual(@as(u32, @bitCast(row[ord[ki]])), @as(u32, @bitCast(tk_vals[bi * k_us + ki])));
+            }
+        }
+    }
+    try std.testing.expectEqual(late0, fc_dispatch.lateFcSpecializations());
+    try std.testing.expectEqual(rt0, runtimeCompileCount(exec.ctx.dev));
+    std.debug.print("[#449] GPU Top-K batched decode 0-ULP parity (B=2,4,8,16 k=1,8,20,64, late_fc=0, rt_jit=0): PASS\n", .{});
+}
+
+test "gpu-batched-decode: #449 engine_entry card B=2 across Block 0 + Block 1 matches solo plain decode with 0 batched_cpu_sample_steps" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x4490_0002);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const vt = qwen4.vtable;
+    const entry = qwen4.engine_entry;
+    const Span = vt.Span(u32);
+    const eng = entry.loadEngineV2();
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: vt.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+
+    var info: entry.Info = .{};
+    var open_v: entry.Verdict = .{};
+    const eh = eng.open.?(&.{
+        .model_dir = vt.Str.of(model_dir),
+        .model_type = vt.Str.of("qwen4_moe"),
+        .config_json = .{},
+        .context = 256,
+        .max_concurrent = 4,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\",\"prefill_chunk\":64,\"prompt_reuse\":false}"),
+        .host = &host,
+    }, &info, &open_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(open_v.isOk());
+
+    const Rec = struct {
+        toks: [32]u32 = @splat(0),
+        len: usize = 0,
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: entry.Reason = .failed,
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ev_io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(ev_io);
+            defer self.mu.unlock(ev_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |t| {
+                        if (self.len < self.toks.len) {
+                            self.toks[self.len] = t;
+                            self.len += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    self.done = true;
+                    self.reason = ev.reason;
+                    self.cond.broadcast(ev_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+        fn waitDone(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            defer self.mu.unlock(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+        }
+    };
+
+    const GEN: usize = 16;
+    const p0 = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88 };
+    const p1 = [_]u32{ 101, 102, 103, 104, 105, 106, 107, 108 };
+    const card0: entry.Sampling = .{ .temperature = 0.7, .top_k = 20, .top_p = 0.8, .min_p = 0.05, .seed = 1234, .seeded = true };
+    const card1: entry.Sampling = .{ .temperature = 0.7, .top_k = 8, .top_p = 0.9, .min_p = 0.05, .seed = 4321, .seeded = true };
+
+    // Solo baselines (place 0 only).
+    var solo0: Rec = .{};
+    try std.testing.expect(eng.submit.?(eh, 1, &.{
+        .prompt = Span.of(&p0),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+        .sampling = card0,
+    }, .{ .ctx = @ptrCast(&solo0), .event = Rec.onEvent }).isOk());
+    solo0.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.length, solo0.reason);
+    try std.testing.expectEqual(GEN, solo0.len);
+
+    var solo1: Rec = .{};
+    try std.testing.expect(eng.submit.?(eh, 2, &.{
+        .prompt = Span.of(&p1),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+        .sampling = card1,
+    }, .{ .ctx = @ptrCast(&solo1), .event = Rec.onEvent }).isOk());
+    solo1.waitDone(io);
+    try std.testing.expectEqual(entry.Reason.length, solo1.reason);
+    try std.testing.expectEqual(GEN, solo1.len);
+
+    // Concurrent B=2 card batch (place 0 in Block 0 + place 1 in Pool Block 1, mixed top_k=20 & top_k=8).
+    const cs_before = entry.concurrencyTelemetryForTest(eh);
+    var conc0: Rec = .{};
+    var conc1: Rec = .{};
+    try std.testing.expect(eng.submit.?(eh, 10, &.{
+        .prompt = Span.of(&p0),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+        .sampling = card0,
+    }, .{ .ctx = @ptrCast(&conc0), .event = Rec.onEvent }).isOk());
+    try std.testing.expect(eng.submit.?(eh, 11, &.{
+        .prompt = Span.of(&p1),
+        .max_tokens = GEN,
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+        .sampling = card1,
+    }, .{ .ctx = @ptrCast(&conc1), .event = Rec.onEvent }).isOk());
+    conc0.waitDone(io);
+    conc1.waitDone(io);
+    const cs_after = entry.concurrencyTelemetryForTest(eh);
+
+    try std.testing.expectEqual(entry.Reason.length, conc0.reason);
+    try std.testing.expectEqual(entry.Reason.length, conc1.reason);
+    try std.testing.expectEqual(GEN, conc0.len);
+    try std.testing.expectEqual(GEN, conc1.len);
+    try std.testing.expectEqualSlices(u32, solo0.toks[0..GEN], conc0.toks[0..GEN]);
+    try std.testing.expectEqualSlices(u32, solo1.toks[0..GEN], conc1.toks[0..GEN]);
+    try std.testing.expect(cs_after.batched_decode_steps > cs_before.batched_decode_steps);
+    try std.testing.expectEqual(cs_before.batched_cpu_sample_steps, cs_after.batched_cpu_sample_steps);
+    std.debug.print("[#449] engine_entry card B=2 Block0+Block1 (batched_steps={d}, cpu_sample_steps=0): PASS\n", .{
+        cs_after.batched_decode_steps - cs_before.batched_decode_steps,
+    });
+}
+
+test "gpu-batched-decode: #449 NaN in 1-of-4 batched card Top-K isolates ONLY the poisoned row while healthy 3 keep exact tokens" {
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+    if (probe.dev.vt.kind != .metal or !probe.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model_tmp = std.testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    var spec: layout.Model = .{
+        .vocab = VOCAB,
+        .layers = 3,
+        .attention_every = 3,
+        .experts = 256,
+        .kind = .hint4v2_s16d16,
+        .trunk_kind = .hint8,
+        .quant_section = layout.HINT4V2_S16D16_SECTION,
+        .norms = .folded,
+        .ple_rows = 1,
+    };
+    const cfg = try qwen4.config.parseConfigJson(a, (try layout.model(a, spec)).config_json);
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, cfg.ple.ngram_size, cfg.ple.heads_per_ngram, cfg.ple.ngram_vocab_size_base, cfg.ple.divisible_by, cfg.ple.seed, 0, cfg.ngram_eos);
+    spec.ple_rows = nh.total_rows;
+    try writeHintPack(io, model_tmp.dir, a, try layout.model(a, spec), 0x4490_0003);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var exec = try metal_exec.MetalExecutor.initWithOptions(
+        alloc,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        null,
+        256,
+        64,
+        .bf16,
+        false,
+        4,
+        0,
+        null,
+        null,
+        null,
+        null,
+    );
+    defer exec.deinit();
+    try exec.materializeExtraBlocksSync();
+
+    const prompts = [_][4]u32{
+        .{ 11, 22, 33, 44 },
+        .{ 55, 66, 77, 88 },
+        .{ 99, 101, 102, 103 },
+        .{ 104, 105, 106, 107 },
+    };
+    const slots = [_]u32{ 0, 1, 2, 3 };
+    const next_toks = [_]u32{ 12, 56, 100, 108 };
+    const K: usize = 20;
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+
+    // 1. Clean baseline across all 4 places (Block 0 + Block 1).
+    for (0..4) |si| {
+        _ = try exec.runForwardStep(@intCast(si), &prompts[si], .prefill, false, &nh, &tel);
+    }
+    var ref_vals: [4 * K]f32 = undefined;
+    var ref_ids: [4 * K]i32 = undefined;
+    try exec.submitBatchedDecodeTopK(&slots, &next_toks, K, &nh, &tel);
+    const ref_out = try exec.finishBatchedDecodeTopK(&tel, &ref_vals, &ref_ids);
+    for (0..4) |bi| try std.testing.expect(ref_out.row_finite[bi]);
+
+    // 2. Reset & re-prefill identically, then poison ONLY place 2's GDN state with BF16 NaN (0x7FC0).
+    for (0..4) |si| {
+        exec.resetSlotStateForce(@intCast(si));
+        _ = try exec.runForwardStep(@intCast(si), &prompts[si], .prefill, false, &nh, &tel);
+    }
+    const bad_sl = exec.slotStatePtr(2).?;
+    for (bad_sl.gdn_states) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+    if (bad_sl.gdn_states_alt) |alts| {
+        for (alts) |st| @memset(st.raw.hostSlice(u16).?, 0x7FC0);
+    }
+    const kv_before = [_]u32{
+        exec.slotStateConstPtr(0).?.kv_pos,
+        exec.slotStateConstPtr(1).?.kv_pos,
+        exec.slotStateConstPtr(2).?.kv_pos,
+        exec.slotStateConstPtr(3).?.kv_pos,
+    };
+
+    var got_vals: [4 * K]f32 = @splat(0.0);
+    var got_ids: [4 * K]i32 = @splat(-1);
+    try exec.submitBatchedDecodeTopK(&slots, &next_toks, K, &nh, &tel);
+    const out = try exec.finishBatchedDecodeTopK(&tel, &got_vals, &got_ids);
+    try std.testing.expectEqual(@as(usize, 4), out.count);
+    try std.testing.expect(out.row_finite[0]);
+    try std.testing.expect(out.row_finite[1]);
+    try std.testing.expect(!out.row_finite[2]);
+    try std.testing.expect(out.row_finite[3]);
+    try std.testing.expectEqual(kv_before[0] + 1, exec.slotStateConstPtr(0).?.kv_pos);
+    try std.testing.expectEqual(kv_before[1] + 1, exec.slotStateConstPtr(1).?.kv_pos);
+    try std.testing.expectEqual(kv_before[2], exec.slotStateConstPtr(2).?.kv_pos);
+    try std.testing.expectEqual(kv_before[3] + 1, exec.slotStateConstPtr(3).?.kv_pos);
+
+    // Healthy places 0, 1, 3 MUST preserve bit-identical Top-20 logits/IDs AND identical card tokens.
+    const card_samp: qwen4.engine_entry.Sampling = .{ .temperature = 0.7, .top_k = K, .top_p = 0.8, .min_p = 0.05, .seed = 1234, .seeded = true };
+    var scratch: qwen4.engine_entry.Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+    for ([_]usize{ 0, 1, 3 }) |bi| {
+        const base = bi * K;
+        try std.testing.expectEqualSlices(i32, ref_ids[base .. base + K], got_ids[base .. base + K]);
+        for (0..K) |ki| {
+            try std.testing.expectEqual(@as(u32, @bitCast(ref_vals[base + ki])), @as(u32, @bitCast(got_vals[base + ki])));
+        }
+        const u = qwen4.engine_entry.Qwen4EngineRuntime.targetDrawUniform(1234 + bi, 1);
+        const ref_tok = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenTopKWithUniform(alloc, &scratch, ref_vals[base .. base + K], ref_ids[base .. base + K], card_samp, .{}, u);
+        const got_tok = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenTopKWithUniform(alloc, &scratch, got_vals[base .. base + K], got_ids[base .. base + K], card_samp, .{}, u);
+        try std.testing.expectEqual(ref_tok, got_tok);
+    }
+    std.debug.print("[#449] NaN-in-1-of-4 batched card Top-K isolation (0,1,3 bit-identical, 2 isolated): PASS\n", .{});
+}
