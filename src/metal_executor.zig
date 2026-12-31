@@ -124,6 +124,7 @@ pub fn warmModelFixedFcPipelines(
         hc_hintv2_seen: std.EnumArray(turbonax_hc.HcQuant, bool) = .initFill(false),
         has_gdn_d1d_joined: bool = false,
         has_gdn_in_inline_rot: bool = false,
+        gdn_in_rot_first_seen: std.EnumArray(turbonax_nax_int8.HintPromptFormat, bool) = .initFill(false),
         has_gdn_norm_gate_rot: bool = false,
         has_hc_l2_u2v: bool = false,
         has_hc_hint8: bool = false,
@@ -429,7 +430,11 @@ pub fn warmModelFixedFcPipelines(
                             g.norm_w.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_DV)))
                         {
                             st.has_gdn_d1d_joined = true;
-                            if (try forward_dataflow.gdnInRoute(&g, 1) == .inline_rot_m1) st.has_gdn_in_inline_rot = true;
+                            switch (try forward_dataflow.gdnInRoute(&g, 1)) {
+                                .inline_rot_m1 => st.has_gdn_in_inline_rot = true,
+                                .rot_first_m1 => if (forward_dataflow.hintPromptFormatFor(qkvz.hint_v2.format)) |fmt| st.gdn_in_rot_first_seen.set(fmt, true),
+                                .rot_and_ab_gemv => {},
+                            }
                         }
                     }
                 }
@@ -565,6 +570,7 @@ pub fn warmModelFixedFcPipelines(
         gdn_norm_gate_u_rot: turbonax_gdn.NormGateUnifiedRotFcKey,
         gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
         gdn_in_inline_rot: void,
+        gdn_in_rot_first: turbonax_nax_int8.HintPromptFormat,
         gdn_decode_1disp: turbonax_gdn.Decode1DispTl1FcKey,
         gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
         gdn_step_split4_ver_lin: u32,
@@ -831,6 +837,9 @@ pub fn warmModelFixedFcPipelines(
     }
     if (st.has_gdn_d1d_joined and !cfg.gdn_state_f32) {
         if (st.has_gdn_in_inline_rot) try pushTask(alloc, &tasks, .{ .gdn_in_inline_rot = {} });
+        for (std.enums.values(turbonax_nax_int8.HintPromptFormat)) |fmt| {
+            if (st.gdn_in_rot_first_seen.get(fmt)) try pushTask(alloc, &tasks, .{ .gdn_in_rot_first = fmt });
+        }
         for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
             switch ((try turbonax_gdn.selectDecodeRoute(tl, .fwht256_rot)).route) {
                 .decode_1disp_tl1_fwht256_rot => try pushTask(alloc, &tasks, .{ .gdn_decode_1disp = .{
@@ -1001,6 +1010,7 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
                 .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
                 .gdn_in_inline_rot => try turbonax_gdn.prewarmGdnInInlineRotM1Fc(d, pc, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
+                .gdn_in_rot_first => |fmt| try turbonax_gdn.prewarmGdnInRotFirstM1Fc(d, pc, fmt, turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE, turbonax_gdn.graphs.SUPPORTED_ROT_K),
                 .gdn_decode_1disp => |dk| _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(d, pc, dk),
                 .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
                 .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),
@@ -2468,8 +2478,8 @@ pub const MetalExecutor = struct {
     }
 
     /// Opens the PLE table folder from `MLX_SERVE_QWEN4_NGRAM_TABLE`, or else from `config.json`.
-    /// Returns null if none is configured, or the configured one is absent or holds no weights.
-    /// A folder that the operator named must exist.
+    /// Returns null if none is configured, the one from `config.json` is absent, or the one from the
+    /// environment holds no weights. A folder that the operator named must exist.
     fn openExternalPleIndex(
         allocator: Allocator,
         model_dir: []const u8,
@@ -2520,13 +2530,14 @@ pub const MetalExecutor = struct {
                 return error.PleTableDigestMismatch;
             }
         }
-        return ckpt.indexCheckpointPack(allocator, pack) catch |err| switch (err) {
-            error.NoSafetensorsFound => null,
-            error.OutOfMemory => error.OutOfMemory,
-            else => |e| {
-                model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be read: {s}", .{ shown, @errorName(e) });
-                return error.PleTableUnreadable;
-            },
+        var why: model_weights.Refusal = .{};
+        return ckpt.indexCheckpointPack(allocator, pack, &why) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const no_weights = err == error.NoSafetensorsFound;
+            // The caller has a text for a folder from the environment: it may be the wrong folder.
+            if (no_weights and env_dir != null) return null;
+            model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be used: {s}", .{ shown, if (why.len > 0) why.slice() else @errorName(err) });
+            return if (no_weights) error.MissingPleTable else error.PleTableUnreadable;
         };
     }
 
@@ -2719,7 +2730,7 @@ pub const MetalExecutor = struct {
         var df2_unsupported_reason_owned: ?[]u8 = null;
         errdefer if (df2_unsupported_reason_owned) |r| allocator.free(r);
 
-        var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
+        var idx = try ckpt.indexCheckpointDirWithRefusal(allocator, model_dir, refusal_out);
         errdefer idx.deinit();
 
         // 2. Resolve norm convention ONCE with a single 4 KiB read when `.unknown` (P21).

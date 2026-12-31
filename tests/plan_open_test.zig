@@ -1180,7 +1180,19 @@ test "planOpen (#44): the PLE table that config.json names is loaded from the fo
         }
     }.run;
     var r: mw.Refusal = .{};
+    const table_dir = try table.realPathFileAlloc(io, ".", a);
+    const refused = "PLE table folder 'NGRAM-TABLE' cannot be used: ";
     try testing.expectError(error.MissingPleTable, planOpen(model_dir, cfg, &r)); // the folder is still empty
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, refused ++ ckpt.NO_WEIGHTS, .{table_dir}), r.slice());
+
+    // Half a download (#403).
+    try table.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"x\":\"table-1.safetensors\"}}" });
+    try testing.expectError(error.PleTableUnreadable, planOpen(model_dir, cfg, &r));
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, refused ++ "'{s}' is incomplete: table-1.safetensors is missing (0 of 1 weight files are there); run the download again", .{table_dir}),
+        r.slice(),
+    );
+    try table.deleteFile(io, "model.safetensors.index.json");
 
     try writeHeaderOnlySafetensors(a, table, io, "model.safetensors", &.{
         .{ .name = "model.layers.1.ple.ple_embedding.weight", .dtype = "U8", .shape = &.{ 1000, 76 } },
@@ -1416,8 +1428,23 @@ test "vtable: a GPU without neural accelerators, and a folder without weights, a
     const h = vt.open.?(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;
     vt.close.?(h);
 
+    // Half a download (#403).
     try tmp.dir.deleteFile(io, "model.safetensors");
-    try Case.refused(vt, &open_args, .failed, "the model folder has no weights");
+    const no_weights = try std.fmt.allocPrint(a, ckpt.NO_WEIGHTS, .{model_dir});
+    try Case.refused(vt, &open_args, .failed, no_weights);
+    var bytes: u64 = 0;
+    var loaded = vt.load_bytes.?(&open_args, &bytes);
+    try testing.expectEqual(vt_mod.Verdict.Code.failed, loaded.code);
+    try testing.expectEqualStrings(no_weights, loaded.whySlice());
+
+    // Without a GPU, only `load_bytes` gets as far as the index. `open` uses the same plan.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"x\":\"model-1.safetensors\"}}" });
+    loaded = vt.load_bytes.?(&open_args, &bytes);
+    try testing.expectEqual(vt_mod.Verdict.Code.failed, loaded.code);
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "'{s}' is incomplete: model-1.safetensors is missing (0 of 1 weight files are there); run the download again", .{model_dir}),
+        loaded.whySlice(),
+    );
 }
 
 test "planOpen (#44): GDN projections of another size are refused, by name" {

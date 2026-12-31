@@ -537,7 +537,9 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         return Verdict.ok;
     }
 
-    return sizeUnknown();
+    if (model_dir.len == 0) return sizeUnknown();
+    refusal.setFmt(checkpoint_loader.NO_WEIGHTS, .{model_dir});
+    return verdictFromOpenError(error.ModelHasNoWeights, &refusal);
 }
 
 /// `load_bytes` for a folder without weights: only the weights say how large the model is.
@@ -824,6 +826,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             };
             if (!has_weights) {
                 if (gpu_device.isHostTestWithoutGpu()) return null;
+                self.refusal.setFmt(checkpoint_loader.NO_WEIGHTS, .{self.o.model_dir.slice()});
                 self.out_verdict.* = verdictFromOpenError(error.ModelHasNoWeights, self.refusal);
                 return error.ModelHasNoWeights;
             }
