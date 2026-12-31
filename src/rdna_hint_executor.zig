@@ -1175,15 +1175,9 @@ pub const RdnaHintExecutor = struct {
         );
         errdefer weights.deinit();
 
-        var state_arena = ctx.createArena(@intCast(state_total)) catch |err| {
-            model_weights.Refusal.setOpt(refusal, "qwen4[rdna_hint]: state_arena allocation failed ({d} B): {s}", .{ state_total, @errorName(err) });
-            return error.ArenaOutOfMemory;
-        };
+        var state_arena = try memory_plan.createArena(&ctx, .slot_state, state_total, refusal);
         errdefer state_arena.deinit();
-        var scratch_arena = ctx.createArena(@intCast(scratch.total_bytes)) catch |err| {
-            model_weights.Refusal.setOpt(refusal, "qwen4[rdna_hint]: scratch_arena allocation failed ({d} B): {s}", .{ scratch.total_bytes, @errorName(err) });
-            return error.ArenaOutOfMemory;
-        };
+        var scratch_arena = try memory_plan.createArena(&ctx, .scratch, scratch.total_bytes, refusal);
         errdefer scratch_arena.deinit();
 
         // Optional 256 MiB GPU 64K BF16 embed cache for 1-CB chained 3-step MTP drafting!

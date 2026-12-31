@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const hint_v2 = @import("hint_v2");
 const config = @import("../config.zig");
+const memory_plan = @import("../memory_plan.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const st = @import("safetensors_manifest.zig");
 const pack_fs = @import("pack_fs.zig");
@@ -1104,10 +1105,7 @@ pub fn loadWeights(
     const embed_bf16_bytes = emb_map_bytes[@intCast(emb.file_offset) .. @intCast(emb.file_offset + emb_byte_len)];
 
     // 2. Allocate single GPU weights arena and stream tensors cleanly.
-    var arena = ctx.createArena(@intCast(plan.gpu_weight_bytes)) catch |err| {
-        model_weights.Refusal.setOpt(refusal, "qwen4[rdna_hint]: weights_arena allocation failed ({d} B): {s}", .{ plan.gpu_weight_bytes, @errorName(err) });
-        return error.ArenaOutOfMemory;
-    };
+    var arena = try memory_plan.createArena(ctx, .weights, plan.gpu_weight_bytes, refusal);
     errdefer arena.deinit();
 
     const stage = try allocator.alloc(u8, STREAM_CHUNK_BYTES);
