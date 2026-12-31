@@ -1353,44 +1353,61 @@ test "gpu-batched-decode: PoolBlock resetPoolPlace neighbor-canary zeroes ONLY t
         for (blk.df2_slots[pi].v_rings) |t| @memset(t.hostPtr().?[0..t.nbytes()], pat);
         sl.kv_pos = @intCast(10 + pi);
         sl.dirty = true;
+        blk.df2_slots[pi].head = @intCast(2 + pi);
+        blk.df2_slots[pi].ctx_len = @intCast(5 + pi);
+        blk.df2_slots[pi].base_pos = @intCast(7 + pi);
+        blk.df2_slots[pi].pending_append_rows = @intCast(1 + pi);
     }
 
     // Reset ONLY place 1.
     blk.resetPoolPlace(1, true);
 
-    // Verify place 1 is 100% zeroed & cursors reset, while places 0 and 2 keep every canary byte intact!
+    // M3 unified Block-0 reset rules:
+    // - Place 1: primary GDN state/conv + PLE conv ARE zeroed; cursors (`kv_pos`, `dirty`,
+    //   `df2_slots[1]` ring positions) reset; write-before-read alt buffers, `logits_f32`, and
+    //   DFlash2 ring bytes keep their canary bytes (proving zero ~90 MiB memset stall).
+    // - Places 0 & 2: EVERY buffer and cursor stays 100% untouched.
     for (0..3) |pi| {
         const sl = &blk.places[pi];
-        const want: u8 = if (pi == 1) 0 else pats[pi];
+        const primary_want: u8 = if (pi == 1) 0 else pats[pi];
+        const skipped_want: u8 = pats[pi];
         if (pi == 1) {
             try std.testing.expectEqual(@as(u32, 0), sl.kv_pos);
             try std.testing.expect(!sl.dirty);
+            try std.testing.expectEqual(@as(u32, 0), blk.df2_slots[pi].head);
+            try std.testing.expectEqual(@as(u32, 0), blk.df2_slots[pi].ctx_len);
+            try std.testing.expectEqual(@as(u32, 0), blk.df2_slots[pi].base_pos);
+            try std.testing.expectEqual(@as(u32, 0), blk.df2_slots[pi].pending_append_rows);
         } else {
             try std.testing.expectEqual(@as(u32, @intCast(10 + pi)), sl.kv_pos);
+            try std.testing.expectEqual(@as(u32, @intCast(2 + pi)), blk.df2_slots[pi].head);
+            try std.testing.expectEqual(@as(u32, @intCast(5 + pi)), blk.df2_slots[pi].ctx_len);
+            try std.testing.expectEqual(@as(u32, @intCast(7 + pi)), blk.df2_slots[pi].base_pos);
+            try std.testing.expectEqual(@as(u32, @intCast(1 + pi)), blk.df2_slots[pi].pending_append_rows);
         }
         for (sl.gdn_states) |st| {
-            for (st.raw.hostPtr().?[0..st.raw.nbytes()]) |b| try std.testing.expectEqual(want, b);
+            for (st.raw.hostPtr().?[0..st.raw.nbytes()]) |b| try std.testing.expectEqual(primary_want, b);
         }
         for (sl.gdn_conv_states) |cs| {
-            for (cs.hostPtr().?[0..cs.nbytes()]) |b| try std.testing.expectEqual(want, b);
+            for (cs.hostPtr().?[0..cs.nbytes()]) |b| try std.testing.expectEqual(primary_want, b);
         }
         for (sl.gdn_states_alt.?) |st| {
-            for (st.raw.hostPtr().?[0..st.raw.nbytes()]) |b| try std.testing.expectEqual(want, b);
+            for (st.raw.hostPtr().?[0..st.raw.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
         }
         for (sl.gdn_conv_states_alt.?) |cs| {
-            for (cs.hostPtr().?[0..cs.nbytes()]) |b| try std.testing.expectEqual(want, b);
+            for (cs.hostPtr().?[0..cs.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
         }
-        for (sl.ple_conv_state.?.hostPtr().?[0..sl.ple_conv_state.?.nbytes()]) |b| try std.testing.expectEqual(want, b);
-        for (sl.ple_conv_state_alt.?.hostPtr().?[0..sl.ple_conv_state_alt.?.nbytes()]) |b| try std.testing.expectEqual(want, b);
-        for (sl.logits_f32.hostPtr().?[0..sl.logits_f32.nbytes()]) |b| try std.testing.expectEqual(want, b);
+        for (sl.ple_conv_state.?.hostPtr().?[0..sl.ple_conv_state.?.nbytes()]) |b| try std.testing.expectEqual(primary_want, b);
+        for (sl.ple_conv_state_alt.?.hostPtr().?[0..sl.ple_conv_state_alt.?.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
+        for (sl.logits_f32.hostPtr().?[0..sl.logits_f32.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
         for (blk.df2_slots[pi].k_rings) |t| {
-            for (t.hostPtr().?[0..t.nbytes()]) |b| try std.testing.expectEqual(want, b);
+            for (t.hostPtr().?[0..t.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
         }
         for (blk.df2_slots[pi].v_rings) |t| {
-            for (t.hostPtr().?[0..t.nbytes()]) |b| try std.testing.expectEqual(want, b);
+            for (t.hostPtr().?[0..t.nbytes()]) |b| try std.testing.expectEqual(skipped_want, b);
         }
     }
-    std.debug.print("[pool-blocks] resetPoolPlace neighbor-canary (place 1 zeroed, places 0 & 2 intact): PASS\n", .{});
+    std.debug.print("[pool-blocks] resetPoolPlace neighbor-canary (M3 unified Block-0 rules, place 1 primary zeroed & ring cursors reset, alt/logits/ring bytes skipped, places 0 & 2 intact): PASS\n", .{});
 }
 
 test "gpu-batched-decode: NaN in 1-of-4 batched decode isolates ONLY the poisoned place while healthy 3 match solo" {
@@ -1629,11 +1646,12 @@ test "gpu-batched-decode: engine_entry N=20 (>16) pool blocks, micro-batching, l
     }
     for (0..N) |i| conc[i].waitDone(io);
 
-    // Every non-cancelled stream completes with `.length`, and all checked streams match solo bit-for-bit!
+    // Every non-cancelled stream completes with `.length`, stopped streams emit exact 3 tokens (T2),
+    // and all checked streams match solo bit-for-bit!
     for (0..N) |i| {
         if (i == 5 or i == 17) {
             try std.testing.expect(conc[i].reason == .stop or conc[i].reason == .cancelled);
-            try std.testing.expect(conc[i].len >= 3 and conc[i].len < GEN);
+            try std.testing.expectEqual(@as(usize, 3), conc[i].len);
         } else {
             try std.testing.expectEqual(entry.Reason.length, conc[i].reason);
             try std.testing.expectEqual(@as(usize, GEN), conc[i].len);
@@ -1792,7 +1810,35 @@ test "gpu-batched-decode: 4 decoding + 1 off-step Pool Block allocation runs con
     const p33 = [_]u32{ 51, 52, 53, 54 };
     _ = try exec.runForwardStep(33, &p33, .prefill, false, &nh, &tel);
     try std.testing.expectEqual(@as(u32, 4), exec.slotStateConstPtr(33).?.kv_pos);
-    std.debug.print("[pool-blocks] 4-decoding + 1 off-step Block 2 build (last_block_alloc_ms={d:.2}): PASS\n", .{exec.last_block_alloc_ms});
+
+    // M2 + M6: setDrafterOwner(block-1 place) keeps drafter on Block 0 so trim never leaks/loses
+    // verify_capture; liveMemoryStats includes buildingBytes() while a block is being built.
+    const vc_before_m2 = exec.slot_states[0].verify_capture != null;
+    exec.setDrafterOwner(1);
+    try std.testing.expectEqual(@as(?u32, null), exec.df2_owner_slot);
+    try std.testing.expectEqual(vc_before_m2, exec.slot_states[0].verify_capture != null);
+    try std.testing.expect(exec.slotStateConstPtr(1).?.verify_capture == null);
+    const trimmed = exec.trimEmptyExtraBlocks();
+    try std.testing.expect(trimmed.freed_bytes > 0);
+    try std.testing.expectEqual(@as(u32, 1), trimmed.ready_places);
+    exec.setDrafterOwner(0);
+    try std.testing.expectEqual(@as(?u32, 0), exec.df2_owner_slot);
+    try std.testing.expectEqual(vc_before_m2, exec.slot_states[0].verify_capture != null);
+
+    // M6: liveMemoryStats reflects building_bytes while a block is marked building.
+    const mem_idle = exec.liveMemoryStats(false);
+    const b1_bytes = exec.pool_registry.?.contract.bytesInExtraBlock(0);
+    exec.pool_registry.?.setBuilding(0, b1_bytes);
+    const mem_building = exec.liveMemoryStats(false);
+    try std.testing.expectEqual(mem_idle.active + b1_bytes, mem_building.active);
+    try std.testing.expectEqual(@as(u32, 1), exec.poolBuildingBlockIdx());
+    exec.pool_registry.?.clearBuilding();
+    try std.testing.expectEqual(mem_idle.active, exec.liveMemoryStats(false).active);
+
+    // M1: idle after trim (0 active, 0 pending) MUST NOT rebuild Block 1.
+    try std.testing.expect(!exec.requestPoolBlockIfNeeded(0, null, null));
+
+    std.debug.print("[pool-blocks] 4-decoding + 1 off-step Block 2 build + M1/M2/M6 checks (last_block_alloc_ms={d:.2}): PASS\n", .{exec.last_block_alloc_ms});
 }
 
 test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.seqTokens matches emitted tokens (#428 review #1 & #4)" {
@@ -1967,6 +2013,8 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         try std.testing.expect(vtb.alloc_slot.?(mh, 1, Span.of(&p0), &ch, &slot_u64, &cached).isOk());
         defer vtb.free_slot.?(mh, slot_u64, 0, 0);
         const sl: u32 = @intCast(slot_u64);
+        vt.setSlotDFlash2TapEnabled(mh, sl, false);
+        vt.setSlotMtpObserveEnabled(mh, sl, false);
 
         var pf_logits: [VOCAB]f32 = undefined;
         var pf_len: usize = 0;
@@ -1992,5 +2040,187 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         try std.testing.expectEqual(p0.len + 5, seq_toks.len);
         for (p0, 0..) |pt, i| try std.testing.expectEqual(@as(i32, @intCast(pt)), seq_toks[i]);
         for (emitted[0..5], 0..) |et, i| try std.testing.expectEqual(@as(i32, @intCast(et)), seq_toks[p0.len + i]);
+    }
+}
+
+test "gpu-batched-decode (M2): kept turn in Block 1 + trim preserves solo Block 0 MTP drafter" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const is_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!is_nax) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const OQ_PLE_BASE: u32 = 61;
+    var nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, OQ_PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const pack = try oq4e_layout.build(a, .{
+        .layers = 4,
+        .vocab = VOCAB,
+        .experts = 16,
+        .ple_shards = 2,
+        .ple_shard_rows = @divExact(nh.total_rows, 2),
+        .ple_base = OQ_PLE_BASE,
+    });
+    try writeOq4ePack(io, tmp.dir, a, pack, &nh);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
+
+    // Part 1: Direct MetalExecutor invariant — setDrafterOwner(block-1 place) keeps verify_capture & mtp on Block 0.
+    {
+        var exec = try metal_exec.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .oq4e,
+            .resident,
+            null,
+            256,
+            64,
+            .bf16,
+            false,
+            4,
+            0,
+            &nh,
+            null,
+            null,
+            null,
+        );
+        defer exec.deinit();
+        try exec.materializeExtraBlocksSync();
+        try std.testing.expect(exec.slot_states[0].verify_capture != null);
+        try std.testing.expect(exec.slot_states[0].mtp != null);
+
+        exec.setDrafterOwner(1);
+        try std.testing.expectEqual(@as(?u32, null), exec.df2_owner_slot);
+        try std.testing.expect(exec.slot_states[0].verify_capture != null);
+        try std.testing.expect(exec.slot_states[0].mtp != null);
+        try std.testing.expect(exec.slotStateConstPtr(1).?.verify_capture == null);
+        try std.testing.expect(exec.slotStateConstPtr(1).?.mtp == null);
+
+        const trimmed = exec.trimEmptyExtraBlocks();
+        try std.testing.expect(trimmed.freed_bytes > 0);
+        try std.testing.expectEqual(@as(u32, 1), trimmed.ready_places);
+        exec.setDrafterOwner(0);
+        try std.testing.expectEqual(@as(?u32, 0), exec.df2_owner_slot);
+        try std.testing.expect(exec.slot_states[0].verify_capture != null);
+        try std.testing.expect(exec.slot_states[0].mtp != null);
+    }
+
+    // Part 2: End-to-end engine_entry — 2 concurrent kept-turn requests (second in Block 1), trim(),
+    // then a solo request MUST still draft (`drafted > 0`) on Block 0!
+    {
+        const entry = qwen4.engine_entry;
+        const vt = qwen4.vtable;
+        const Span = vt.Span(u32);
+
+        const Collector = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: entry.Reason = .failed,
+            len: usize = 0,
+            drafted: u64 = 0,
+            fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const ev_io = std.Io.Threaded.global_single_threaded.io();
+                self.mu.lockUncancelable(ev_io);
+                defer self.mu.unlock(ev_io);
+                switch (ev.kind) {
+                    .tokens => self.len += ev.tokensSlice().len,
+                    .finished => {
+                        self.done = true;
+                        self.reason = ev.reason;
+                        self.drafted = ev.stats.drafted;
+                        self.cond.broadcast(ev_io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+            fn waitDone(self: *@This(), wait_io: std.Io) void {
+                self.mu.lockUncancelable(wait_io);
+                defer self.mu.unlock(wait_io);
+                while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+            }
+        };
+
+        var host_ctx: u8 = 0;
+        const HostFn = struct {
+            fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        const host: vt.Host = .{ .ctx = @ptrCast(&host_ctx), .log = HostFn.log, .wake = HostFn.wake };
+        const eng = entry.loadEngineV2();
+        var info: entry.Info = .{};
+        var open_v: entry.Verdict = .{};
+        const eh = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 256,
+            .max_concurrent = 4,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":64,\"prompt_reuse\":true}"),
+            .host = &host,
+        }, &info, &open_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh);
+
+        var p0: [24]u32 = undefined;
+        var p1: [24]u32 = undefined;
+        for (&p0, 0..) |*t, i| t.* = @intCast((i * 17 + 5) % VOCAB);
+        for (&p1, 0..) |*t, i| t.* = @intCast((i * 23 + 13) % VOCAB);
+        var c0: Collector = .{};
+        var c1: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 1, &.{
+            .prompt = Span.of(&p0),
+            .max_tokens = 8,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 10, .history_len = 16 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c0), .event = Collector.onEvent }).isOk());
+        try std.testing.expect(eng.submit.?(eh, 2, &.{
+            .prompt = Span.of(&p1),
+            .max_tokens = 8,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 20, .history_len = 16 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c1), .event = Collector.onEvent }).isOk());
+        c0.waitDone(io);
+        c1.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, c0.reason);
+        try std.testing.expectEqual(entry.Reason.length, c1.reason);
+
+        // Wait until worker is idle, then trim Block 1 (and any kept turn in Block 1).
+        var st: entry.Status = .{};
+        for (0..200) |_| {
+            eng.status.?(eh, &st);
+            if (st.running == 0 and st.waiting == 0) break;
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        }
+        _ = eng.trim.?(eh, 0);
+
+        // Solo request after trim MUST still draft on Block 0!
+        var c_solo: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 3, &.{
+            .prompt = Span.of(&p0),
+            .max_tokens = 12,
+            .no_drafts = false,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c_solo), .event = Collector.onEvent }).isOk());
+        c_solo.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, c_solo.reason);
+        try std.testing.expectEqual(@as(usize, 12), c_solo.len);
+        try std.testing.expect(c_solo.drafted > 0);
+        std.debug.print("[pool-blocks] M2 kept-turn-in-block1 + trim -> solo drafts (drafted={d}): PASS\n", .{c_solo.drafted});
     }
 }

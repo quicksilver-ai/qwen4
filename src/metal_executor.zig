@@ -2847,6 +2847,7 @@ pub const MetalExecutor = struct {
                 0,
                 max_concurrent,
                 0,
+                0,
             );
             return plan;
         }
@@ -4097,19 +4098,41 @@ pub const MetalExecutor = struct {
         return if (c.place_idx < blk.places.len) &blk.places[c.place_idx] else null;
     }
 
-    /// Live memory stats including dynamically published / trimmed extra pool blocks (`conc-full` §1.2).
+    /// Live memory stats including dynamically published, currently building, and trimmed extra
+    /// pool blocks (`conc-full` §1.2, M6). `peak` is monotonically non-decreasing across `trim()`.
     pub fn liveMemoryStats(self: *const MetalExecutor, kept_turn_held: bool) memory_plan.Stats {
         var st = self.memory.stats(kept_turn_held);
         if (self.pool_registry) |*reg| {
-            st.active += reg.live_extra_bytes;
-            const peak_with_extra = self.memory.stats(kept_turn_held).active + reg.peak_extra_bytes + st.cache;
-            if (peak_with_extra > st.peak) st.peak = peak_with_extra;
+            const extra_now = reg.live_extra_bytes + reg.buildingBytes();
+            st.active += extra_now;
+            const peak_extra = @max(reg.peak_extra_bytes, extra_now);
+            st.peak += peak_extra;
         }
         return st;
     }
 
+    pub fn hasExtraPoolBlocks(self: *const MetalExecutor) bool {
+        return self.extra_blocks.len > 0;
+    }
+
     pub fn osAllocRefusals(self: *const MetalExecutor) u64 {
-        return if (self.pool_registry) |*reg| reg.os_alloc_refusals else 0;
+        return if (self.pool_registry) |*reg| reg.osAllocRefusals() else 0;
+    }
+
+    pub fn osRefusalRetries(self: *const MetalExecutor) u64 {
+        return if (self.pool_registry) |*reg| reg.osRefusalRetries() else 0;
+    }
+
+    pub fn poolBuildingBlockIdx(self: *const MetalExecutor) u32 {
+        return if (self.pool_registry) |*reg| reg.buildingBlockIdx() else 0;
+    }
+
+    pub fn poolBuildingBytes(self: *const MetalExecutor) u64 {
+        return if (self.pool_registry) |*reg| reg.buildingBytes() else 0;
+    }
+
+    pub fn onRequestEnded(self: *MetalExecutor) void {
+        if (self.pool_registry) |*reg| reg.onRequestEnded();
     }
 
     pub fn readyPlacesCount(self: *const MetalExecutor) u32 {
@@ -4120,18 +4143,25 @@ pub const MetalExecutor = struct {
         return if (self.pool_worker) |w| w.isBusy() else false;
     }
 
+    pub const PollPoolResult = struct {
+        ready_places: ?u32 = null,
+        changed: bool = false,
+    };
+
     /// Step-thread publication of any block completed by `pool_alloc_worker`.
-    /// Returns the new total `ready_places` count if a block was published, or `null` otherwise.
-    pub fn pollPoolBlockReady(self: *MetalExecutor) ?u32 {
-        const w = self.pool_worker orelse return null;
-        const done = w.takeCompleted() orelse return null;
-        const reg = &(self.pool_registry orelse return null);
+    /// Reports `changed = true` ONLY when a block was published or refused so `vtable` never
+    /// republishes snapshots on idle/N=1 steps (S1).
+    pub fn pollPoolBlockReadyDetailed(self: *MetalExecutor) PollPoolResult {
+        const w = self.pool_worker orelse return .{};
+        const done = w.takeCompleted() orelse return .{};
+        const reg = &(self.pool_registry orelse return .{});
         switch (done) {
             .ready => |r| {
                 if (r.extra_idx >= self.extra_blocks.len or self.extra_blocks[r.extra_idx] != null) {
+                    reg.clearBuilding();
                     var b = r.block;
                     b.deinit();
-                    return null;
+                    return .{ .changed = true };
                 }
                 const bytes = r.block.total_bytes;
                 self.last_block_alloc_ms = r.block.alloc_ms;
@@ -4141,32 +4171,41 @@ pub const MetalExecutor = struct {
                     "qwen4[pool_block]: published block={d} places={d} bytes={d} ({d:.2} GiB) alloc_ms={d:.1} ready_places={d}\n",
                     .{ r.extra_idx + 1, self.extra_blocks[r.extra_idx].?.places_cap, bytes, @as(f64, @floatFromInt(bytes)) / (1 << 30), self.last_block_alloc_ms, new_ready },
                 );
-                return new_ready;
+                return .{ .ready_places = new_ready, .changed = true };
             },
             .refused => |rf| {
                 reg.recordOsRefusal();
                 std.log.warn(
                     "qwen4[pool_block]: OS refused block={d} ({s}); refusals={d}, staying on ready_places={d}",
-                    .{ rf.extra_idx + 1, rf.err_name, reg.os_alloc_refusals, reg.ready_places },
+                    .{ rf.extra_idx + 1, rf.err_name, reg.osAllocRefusals(), reg.ready_places },
                 );
-                return null;
+                return .{ .changed = true };
             },
         }
     }
 
+    pub fn pollPoolBlockReady(self: *MetalExecutor) ?u32 {
+        return self.pollPoolBlockReadyDetailed().ready_places;
+    }
+
+    pub const RequestPoolResult = struct {
+        started: bool = false,
+        changed: bool = false,
+    };
+
     /// Requests off-step creation of the next unallocated extra pool block when `pending_count > 0`
-    /// or ready free places `<= 1` (never retries per step after an OS refusal).
-    pub fn requestPoolBlockIfNeeded(
+    /// or (`activePlaces() > 0 && freeReadyPlaces() <= 1`), never retrying per step after refusal.
+    pub fn requestPoolBlockIfNeededDetailed(
         self: *MetalExecutor,
         pending_count: usize,
         wake_fn: ?*const fn (?*anyopaque) void,
         wake_ctx: ?*anyopaque,
-    ) bool {
-        if (self.extra_blocks.len == 0) return false;
-        const reg = &(self.pool_registry orelse return false);
-        const next_ei = reg.nextBlockToAllocate(pending_count) orelse return false;
+    ) RequestPoolResult {
+        if (self.extra_blocks.len == 0) return .{};
+        const reg = &(self.pool_registry orelse return .{});
+        const next_ei = reg.nextBlockToAllocate(pending_count) orelse return .{};
         if (self.pool_worker == null) {
-            const spec = (self.state_spec orelse return false).toPoolPlaceSpec();
+            const spec = (self.state_spec orelse return .{}).toPoolPlaceSpec();
             self.pool_worker = pool_blocks.PoolAllocWorker.start(
                 self.allocator,
                 &self.ctx,
@@ -4175,13 +4214,26 @@ pub const MetalExecutor = struct {
                 self.slot_states[0].planned_gpu_cores orelse 0,
             ) catch {
                 reg.recordOsRefusal();
-                return false;
+                return .{ .changed = true };
             };
         }
         const w = self.pool_worker.?;
         w.setWake(wake_fn, wake_ctx);
         const places = reg.contract.placesInExtraBlock(next_ei);
-        return w.requestBlock(next_ei, places);
+        if (w.requestBlock(next_ei, places)) {
+            reg.setBuilding(next_ei, reg.contract.bytesInExtraBlock(next_ei));
+            return .{ .started = true, .changed = true };
+        }
+        return .{};
+    }
+
+    pub fn requestPoolBlockIfNeeded(
+        self: *MetalExecutor,
+        pending_count: usize,
+        wake_fn: ?*const fn (?*anyopaque) void,
+        wake_ctx: ?*anyopaque,
+    ) bool {
+        return self.requestPoolBlockIfNeededDetailed(pending_count, wake_fn, wake_ctx).started;
     }
 
     /// Synchronously materializes all planned extra pool blocks (for direct `MetalExecutor` GPU
@@ -4217,13 +4269,19 @@ pub const MetalExecutor = struct {
     };
 
     /// Frees every extra pool block (`k >= 1`) with `active_places == 0 && in_flight == 0`.
+    /// Never trims a block that holds `df2_owner_slot` (M2 invariant: solo drafter lives on Block 0).
     /// Must be called on the step thread after any in-flight GPU work completes.
     pub fn trimEmptyExtraBlocks(self: *MetalExecutor) TrimBlocksResult {
         self.discardPendingBatchedDecode();
         const reg = &(self.pool_registry orelse return .{ .freed_bytes = 0, .ready_places = @intCast(self.slot_states.len) });
+        const owner_block: u32 = if (self.df2_owner_slot) |o|
+            (if (reg.coordForHandle(o)) |c| c.block_idx else 0)
+        else
+            0;
         var freed_total: u64 = 0;
         for (self.extra_blocks, 0..) |*blk_opt, ei| {
             if (blk_opt.* == null) continue;
+            if (owner_block == @as(u32, @intCast(ei)) + 1) continue;
             const freed = reg.trimExtraBlock(@intCast(ei));
             if (freed > 0) {
                 blk_opt.*.?.deinit();
@@ -4266,15 +4324,18 @@ pub const MetalExecutor = struct {
     }
 
     /// Transfers ownership of the single process-wide drafter (`dflash2_slots[0]`, `verify_capture`,
-    /// `mtp`, `mtp_lazy`) to `new_owner` (or detaches from any non-0 slot when `null`).
+    /// `mtp`, `mtp_lazy`) within Block 0 (`slot 0`) or detaches (`null`).
+    /// M2 invariant: solo drafter ownership NEVER moves into an extra Pool Block (`slot >= slot_states.len`),
+    /// so `trimEmptyExtraBlocks` can never free or leak `verify_capture`/`mtp`/`mtp_lazy`.
     pub fn setDrafterOwner(self: *MetalExecutor, new_owner: ?u32) void {
         if (self.dflash2_slots.len > 1) return;
-        if (new_owner) |o| {
-            if (self.slotStateConstPtr(o) == null) return;
-        }
+        const effective_owner: ?u32 = if (new_owner) |o|
+            (if (o < self.slot_states.len) o else null)
+        else
+            null;
         self.discardPendingMtpLazyAll();
         const prev_owner = self.df2_owner_slot orelse 0;
-        const target = new_owner orelse 0;
+        const target = effective_owner orelse 0;
         if (self.dflash2_slots.len == 1) self.dflash2_slots[0].reset();
         if (self.slotStatePtr(prev_owner)) |prev_sl| {
             if (prev_sl.verify_capture) |*vc| vc.clearActive();
@@ -4296,7 +4357,7 @@ pub const MetalExecutor = struct {
                 }
             }
         }
-        self.df2_owner_slot = new_owner;
+        self.df2_owner_slot = effective_owner;
     }
 
     /// `handle` is the one of `TurnSnapshot`. The copy has it once the step is done.
@@ -4548,50 +4609,11 @@ pub const MetalExecutor = struct {
             }
         }
         const sl = self.slotStatePtr(slot) orelse return;
-        sl.dflash2_tap_enabled = true;
-        if (!force and !sl.dirty and sl.kv_pos == 0 and !sl.plain_pipe_discarded) return;
+        if (force or sl.dirty or sl.kv_pos != 0 or sl.plain_pipe_discarded) {
         self.dropTurnPlan(slot);
-        for (sl.gdn_states) |st| {
-            if (st.raw.dtype == .bfloat16) {
-                @memset(st.raw.hostSlice(u16).?, 0);
-            } else {
-                @memset(st.raw.hostSlice(f32).?, 0.0);
-            }
         }
-        for (sl.gdn_conv_states) |cs| @memset(cs.hostSlice(u16).?, 0);
-        // `gdn_states_alt` / `gdn_conv_states_alt` (30–60 MiB) are write-only on the first step
-        // after `gdn_buf_idx = @splat(0)`, and `logits_f32` (63.6 MiB) is overwritten before any
-        // read on `emit_logits = true`; skip their synchronous CPU memsets (qwen4#70).
-        sl.gdn_buf_idx = @splat(0);
-        // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
-        // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
-        // zero-fill avoids multi-millisecond host memset stalls on every request.
-        sl.resetQsaCursors();
-        if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
-        sl.ple_conv_buf_idx = 0;
-        sl.ple_conv_valid = false;
-        sl.ple_prev_toks = @splat(0);
-        sl.ple_prev_valid = false;
-        if (sl.verify_capture) |*vc| vc.clearActive();
-        if (sl.mtp) |*ms| {
-            ms.reset();
-            @memset(ms.last_stream.hostSlice(u16).?, 0);
-            @memset(ms.draft_stream.hostSlice(u16).?, 0);
-            @memset(ms.draft_k.hostSlice(u16).?, 0);
-            @memset(ms.draft_v.hostSlice(u16).?, 0);
-            @memset(ms.draft_kraw.hostSlice(u16).?, 0);
-            @memset(ms.qsa_k_raw_tail.hostSlice(u16).?, 0);
-        }
-        if (self.dflash2Slot(slot)) |ds| {
-            ds.reset();
-        }
-        sl.dflash2_tap = null;
-        sl.dflash2_tap_captured_rows = 0;
-        sl.dflash2_tap_enabled = true;
-        sl.mtp_observe_enabled = true;
-        sl.plain_pipe_discarded = false;
-        sl.kv_pos = 0;
-        sl.dirty = false;
+        // Single shared reset function for Block 0 and extra Pool Block places (M3).
+        pool_blocks.resetSlotDataflowState(sl, self.dflash2Slot(slot), force);
     }
 
     /// Gates per-request DFlash2 target-layer tap capture & append work on `slot`.
@@ -9008,7 +9030,7 @@ pub const MetalExecutor = struct {
         try prep.plan.expected_calls.verify(&verify_tel);
         for (0..telemetry_mod.NUM_OPS) |oi| {
             const c = verify_tel.counts[oi].load(.monotonic);
-            if (c > 0) telemetry.recordN(@enumFromInt(oi), c);
+            if (c > 0) telemetry.recordN(@fromBackingInt(@intCast(oi)), c);
         }
         enc.memoryBarrierBuffers();
         const logits_bf16 = verify_meta.logits_bf16 orelse return error.InvalidShape;
