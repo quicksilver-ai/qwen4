@@ -3075,6 +3075,7 @@ pub const MetalExecutor = struct {
             .emit_logits = true,
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
+            .gpu_cores = profile.gpu_cores,
         };
         // A queued plain step is one decode row.
         const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
