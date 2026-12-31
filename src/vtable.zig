@@ -455,6 +455,10 @@ fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions do not match config (Engram PLE tables unsupported on rdna_gguf)", detail),
         error.BatchTooLarge => withDetail(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8", detail),
+        error.MissingDFlash2Tensor,
+        error.InvalidDFlash2TensorShape,
+        error.InvalidDFlash2TensorDType,
+        => withDetail(.unsupported, "a tensor of the qwen4 draft_model is missing, or has another type or shape than this GPU needs", detail),
         else => verdictFromOpenError(err, refusal),
     };
 }

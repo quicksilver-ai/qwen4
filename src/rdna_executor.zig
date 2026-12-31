@@ -36,6 +36,7 @@ const served_model = @import("shared/served_model.zig");
 const route = @import("route.zig");
 const fallback_guard = @import("shared/fallback_guard.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
+const selector_chain = @import("shared/selector_chain.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
@@ -1548,6 +1549,7 @@ pub fn computeLoadSizingForArch(
     if (include_dflash2) {
         try memory.add(.drafter, rdna_dflash2.computeWeightLayout().total_bytes);
         try memory.add(.drafter, rdna_dflash2.computeScratchPlan().total_bytes);
+        try memory.add(.staging, rdna_dflash2.codebookValues(cfg.vocab_size) * @sizeOf(u16));
     }
     try memory.add(.staging, plan.logits_host_bytes);
     try memory.add(.staging, embStageBufElems(resolved_chunk, cfg.hidden_size) * @sizeOf(f32));
@@ -2629,6 +2631,7 @@ pub const RdnaExecutor = struct {
             sl.dflash2_ring_offset,
             lmhead_w,
             self.mem_plan.scratch_lmhead_off,
+            self.mem_plan.scratch_samp_topk_off,
             self.final_binding.dec_lm_head,
             self.cfg.vocab_size,
             sl.df_ring_begin,
@@ -2638,21 +2641,71 @@ pub const RdnaExecutor = struct {
         );
         _ = try cb.commitAndWait();
 
-        var ids: [rdna_dflash2.DF_DRAFT_TOKENS]i32 = undefined;
-        try df.scratch_arena.buf.copyToHost(
-            self.ctx.queue,
-            std.mem.sliceAsBytes(&ids),
-            @intCast(df.scratch_plan.argmax_idx_off),
-        );
-        self.last_draft_suppressed_rows = try self.resolveGpuArgmaxWithSuppress(ids[0..cap], out_draft_tokens[0..cap]);
+        const n_draft = try self.pickDrafts(df, last_token, out_draft_tokens[0..cap]);
         self.last_receipt = .{
             .cmd_bufs = 1,
             .host_sync_drains = 0,
             .rt_jit = 0,
             .dispatches = dispatches,
-            .tokens_processed = cap,
+            .tokens_processed = n_draft,
         };
-        return cap;
+        return n_draft;
+    }
+
+    /// Picks the drafts from what `encodeDraftBlockWith` left on the GPU: the best tokens of each row that may be sent, and of those
+    /// the one that also follows the token before it best (#447). It can be fewer than `out` has room for.
+    fn pickDrafts(self: *RdnaExecutor, df: *const rdna_dflash2.RdnaDFlash2State, anchor: u32, out: []u32) RdnaExecutorError!u32 {
+        const rows = rdna_dflash2.DF_DRAFT_TOKENS;
+        const max_top_k = drafter_dflash2.MAX_SELECTOR_TOP_K;
+        const vocab = self.cfg.vocab_size;
+        const top_k: usize = @min(df.config.selector_top_k, vocab);
+
+        var best: [rows][2 * SAMP_TOPK]u32 = undefined;
+        try self.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(best[0..out.len]), @intCast(self.mem_plan.scratch_samp_topk_off));
+        var hidden: [rows * rdna_dflash2.DF_SELECTOR_RANK]f32 = undefined;
+        try df.scratch_arena.buf.copyToHost(self.ctx.queue, std.mem.sliceAsBytes(hidden[0 .. out.len * rdna_dflash2.DF_SELECTOR_RANK]), @intCast(df.scratch_plan.selector_hidden_off));
+
+        var ids: [rows * max_top_k]i32 = undefined;
+        var logits: [rows * max_top_k]f32 = undefined;
+        self.last_draft_suppressed_rows = 0;
+        for (best[0..out.len], 0..) |*row, r| {
+            const n: usize = @min(vocab, SAMP_TOPK);
+            const row_ids: *const [SAMP_TOPK]i32 = @ptrCast(row[0..SAMP_TOPK]);
+            const row_logits: *const [SAMP_TOPK]f32 = @ptrCast(row[SAMP_TOPK..]);
+            var checked: [SAMP_TOPK]u32 = undefined;
+            try gpu_token_ids.read(row_ids[0..n], vocab, checked[0..n]);
+
+            var top_logit: [1]f32 = undefined;
+            var top_id: [1]i32 = undefined;
+            if (try selectTopKFromSamp512(checked[0..n], row_logits[0..n], vocab, 1, null, &top_logit, &top_id) == 1 and
+                suppress_mod.isSuppressedOutputToken(@intCast(top_id[0]), vocab, self.suppress_mask))
+            {
+                self.last_draft_suppressed_rows |= @as(u32, 1) << @intCast(r);
+            }
+
+            const row_out = ids[r * top_k ..][0..top_k];
+            const logits_out = logits[r * top_k ..][0..top_k];
+            var filled = try selectTopKFromSamp512(checked[0..n], row_logits[0..n], vocab, top_k, self.suppress_mask, logits_out, row_out);
+            // Most of the 512 best tokens are suppressed, so the row needs tokens from outside of them.
+            if (filled < top_k and vocab > SAMP_TOPK) {
+                filled = try selectTopKFromFullLogits(try self.readLmHeadRow(r), top_k, self.suppress_mask, logits_out, row_out);
+            }
+            if (filled == 0) return error.NonFiniteLogits;
+        }
+        const n_draft = selector_chain.pick(df.codebooks(), anchor, &ids, &logits, &hidden, top_k, out) catch return error.InvalidTokenCount;
+        return @intCast(n_draft);
+    }
+
+    /// Copies the logits of one LM head row to the host. The next call overwrites them.
+    fn readLmHeadRow(self: *RdnaExecutor, row: usize) RdnaExecutorError![]const f32 {
+        const vocab: usize = @intCast(self.cfg.vocab_size);
+        const dst = self.logits_buf[0..vocab];
+        try self.scratch_arena.buf.copyToHost(
+            self.ctx.queue,
+            std.mem.sliceAsBytes(dst),
+            @intCast(self.mem_plan.scratch_lmhead_off + @as(u64, row) * vocab * @sizeOf(f32)),
+        );
+        return dst;
     }
 
     fn resolveGpuArgmaxWithSuppress(
@@ -2663,16 +2716,7 @@ pub const RdnaExecutor = struct {
         const Reader = struct {
             exec: *RdnaExecutor,
             fn readRow(ctx: *@This(), row_idx: usize) RdnaExecutorError![]const f32 {
-                const vocab: usize = @intCast(ctx.exec.cfg.vocab_size);
-                const row_off: usize = @intCast(ctx.exec.mem_plan.scratch_lmhead_off +
-                    @as(u64, row_idx) * @as(u64, vocab) * @sizeOf(f32));
-                const dst = ctx.exec.logits_buf[0..vocab];
-                try ctx.exec.scratch_arena.buf.copyToHost(
-                    ctx.exec.ctx.queue,
-                    std.mem.sliceAsBytes(dst),
-                    row_off,
-                );
-                return dst;
+                return ctx.exec.readLmHeadRow(row_idx);
             }
         };
         var reader: Reader = .{ .exec = self };
@@ -6711,7 +6755,7 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
         try std.testing.expectEqual(@as(u32, 10), saw_df_rope); // 2 chunks x 5 layers
     }
 
-    // 3. 5-layer Draft block + final norm + target LM head + GPU argmax (all 98 launches contracted).
+    // 3. 5-layer Draft block + final norm + target LM head + the two launches of the selector (all 99 launches contracted).
     {
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = df_arenas };
         defer sink.deinit();
@@ -6723,6 +6767,7 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
             df_base,
             lmhead_w,
             fx.mp.scratch_lmhead_off,
+            fx.mp.scratch_samp_topk_off,
             fx.final_binding.dec_lm_head,
             fx.cfg.vocab_size,
             0,
@@ -6730,8 +6775,9 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
             10_000_000.0,
             1e-6,
         );
-        try std.testing.expectEqual(@as(usize, 98), sink.records.items.len);
-        try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_f32", sink.records.items[97].kernel);
+        try std.testing.expectEqual(@as(usize, 99), sink.records.items.len);
+        try std.testing.expectEqualStrings("qs_fusion_gemv_bf16_f32", sink.records.items[97].kernel);
+        try std.testing.expectEqualStrings("k_qsa_samp_topk", sink.records.items[98].kernel);
     }
 
     // 4. Verify chain (b=8) with tap capture into target_state + greedy argmax into df_scratch.
@@ -6784,7 +6830,7 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
         const lmhead_w = try dctx.tensorRegion("output.weight", .{});
         try std.testing.expectError(
             error.InvalidShape,
-            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
+            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.mp.scratch_samp_topk_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
         );
     }
     {
@@ -6795,7 +6841,7 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
         const lmhead_w = try dctx.tensorRegion("output.weight", .{});
         try std.testing.expectError(
             error.InvalidShape,
-            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
+            rdna_dflash2.encodeDraftBlockWith(&sink, wl, sp, df_base, lmhead_w, fx.mp.scratch_lmhead_off, fx.mp.scratch_samp_topk_off, fx.final_binding.dec_lm_head, fx.cfg.vocab_size, 0, 10, 10_000_000.0, 1e-6),
         );
     }
 }

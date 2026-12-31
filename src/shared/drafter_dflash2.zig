@@ -722,7 +722,7 @@ pub fn withServedSizes(cfg: DFlash2Config) DFlash2Config {
 }
 
 /// The candidates per draft position that the draft and verify buffers have room for.
-const MAX_SELECTOR_TOP_K: u32 = 16;
+pub const MAX_SELECTOR_TOP_K: u32 = 16;
 
 /// Refuses `name` if its header shape is not `dims`. An absent tensor is left to the loader, which
 /// knows the alternative names. The columns of an affine weight are packed, so only its rows count.

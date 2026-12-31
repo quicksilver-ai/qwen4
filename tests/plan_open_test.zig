@@ -2949,6 +2949,9 @@ test "AMD (#418): load_bytes and open refuse the same draft model, before they r
     const small_vocab: hint_layout.Drafter = .{ .layers = 5, .vocab = 3, .target_layers = &.{ 0, 1, 2, 2, 2 }, .conv = true };
     const late_tap: hint_layout.Drafter = .{ .layers = 5, .target_layers = &.{ 0, 1, 2, 3, 9 }, .conv = true };
     const up = "layers.4.mlp.up_proj.weight";
+    const projection = "candidate_selector.hidden_projection.weight";
+    const predecessor = "candidate_selector.predecessor_codebook.weight";
+    const successor = "candidate_selector.successor_codebook.weight";
 
     const DummyHost = struct {
         fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
@@ -2962,8 +2965,8 @@ test "AMD (#418): load_bytes and open refuse the same draft model, before they r
     for ([_]struct {
         drafter: ?hint_layout.Drafter = good,
         weights: bool = true,
-        /// Takes the place of `up`. Without a shape, `up` is left out.
-        entry: ?struct { dtype: []const u8 = "BF16", shape: []const u64 = &.{} } = null,
+        /// Takes the place of the tensor `name`. Without a shape, that tensor is left out.
+        entry: ?struct { name: []const u8 = up, dtype: []const u8 = "BF16", shape: []const u64 = &.{} } = null,
         window: []const u8 = "",
         about_draft: bool = true,
         why: []const u8,
@@ -2978,6 +2981,13 @@ test "AMD (#418): load_bytes and open refuse the same draft model, before they r
         .{ .entry = .{}, .why = "the weights have no tensor '" ++ up ++ "'" },
         .{ .entry = .{ .shape = &.{ 2048, 2048 } }, .why = "tensor '" ++ up ++ "' has shape { 2048, 2048 }, it must be { 6144, 2048 }" },
         .{ .entry = .{ .dtype = "F32", .shape = &.{ 6144, 2048 } }, .why = "tensor '" ++ up ++ "' has the type F32, it must be BF16" },
+        // A drafter without its selector is refused, as on Metal (#447).
+        .{ .entry = .{ .name = projection }, .why = "the weights have no tensor '" ++ projection ++ "'" },
+        .{ .entry = .{ .name = predecessor }, .why = "the weights have no tensor '" ++ predecessor ++ "'" },
+        .{ .entry = .{ .name = successor }, .why = "the weights have no tensor '" ++ successor ++ "'" },
+        .{ .entry = .{ .name = projection, .shape = &.{ 128, 2048 } }, .why = "tensor '" ++ projection ++ "' has shape { 128, 2048 }, it must be { 256, 2048 }" },
+        .{ .entry = .{ .name = successor, .shape = &.{ 3, 256 } }, .why = "tensor '" ++ successor ++ "' has shape { 3, 256 }, it must be { 4, 256 } or more rows" },
+        .{ .entry = .{ .name = successor, .dtype = "F32", .shape = &.{ 4, 256 } }, .why = "tensor '" ++ successor ++ "' has the type F32, it must be BF16" },
         .{ .window = ",\"drafter_window\":4", .why = "drafter_window" },
     }) |c| {
         var tmp = testing.tmpDir(.{});
@@ -2994,10 +3004,13 @@ test "AMD (#418): load_bytes and open refuse the same draft model, before they r
             const pack = try hint_layout.drafter(a, d);
             var entries: std.ArrayList(HdrEntry) = .empty;
             for (pack.entries) |e| {
-                const other = if (std.mem.eql(u8, e.name, up)) c.entry else null;
-                if (other) |o| {
-                    if (o.shape.len > 0) try entries.append(a, .{ .name = e.name, .dtype = o.dtype, .shape = o.shape });
-                } else try entries.append(a, e);
+                const o = c.entry orelse {
+                    try entries.append(a, e);
+                    continue;
+                };
+                if (!std.mem.eql(u8, e.name, o.name)) {
+                    try entries.append(a, e);
+                } else if (o.shape.len > 0) try entries.append(a, .{ .name = e.name, .dtype = o.dtype, .shape = o.shape });
             }
             try tmp.dir.createDirPath(io, "draft");
             var dir = try tmp.dir.openDir(io, "draft", .{});
@@ -3025,7 +3038,7 @@ test "AMD (#418): load_bytes and open refuse the same draft model, before they r
             // Without a GPU `open` does not come to the weights of the model.
             if (!c.about_draft) opened = loaded;
             for ([_]*const vt_mod.Verdict{ &loaded, &opened }) |v| {
-                if (!v.isOk() and v.code == loaded.code and (c.about_draft or v.code == .unsupported) and std.mem.eql(u8, v.whySlice(), loaded.whySlice()) and
+                if (!v.isOk() and v.code == loaded.code and ((c.about_draft and c.entry == null) or v.code == .unsupported) and std.mem.eql(u8, v.whySlice(), loaded.whySlice()) and
                     (std.mem.indexOf(u8, v.whySlice(), "draft") != null) == c.about_draft and std.mem.indexOf(u8, v.whySlice(), c.why) != null) continue;
                 std.debug.print("want: {s}\nload_bytes: {s}: {s}\nopen: {s}: {s}\n", .{ c.why, @tagName(loaded.code), loaded.whySlice(), @tagName(opened.code), opened.whySlice() });
                 wrong += 1;
