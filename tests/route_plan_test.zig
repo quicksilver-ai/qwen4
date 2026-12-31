@@ -69,10 +69,10 @@ test "routes/hint8: validates HINT8/HINT4L pack, binds 100% KGDAG graphs, and re
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.hint8.validateAndSummarize(makeOq4eConfig()));
     var bad_bs = cfg;
     bad_bs.hint8.block_size = 128;
-    try testing.expectError(error.UnsupportedBlockSize, qwen4.routes.hint8.validateAndSummarize(bad_bs));
+    try testing.expectError(error.ModelValueNotServed,qwen4.routes.hint8.validateAndSummarize(bad_bs));
     var bad_h = cfg;
     bad_h.hint8.hadamard = 128;
-    try testing.expectError(error.UnsupportedHadamard, qwen4.routes.hint8.validateAndSummarize(bad_h));
+    try testing.expectError(error.ModelValueNotServed,qwen4.routes.hint8.validateAndSummarize(bad_h));
 }
 
 test "routes/oq4e: validates oQ4e BF16 affine pack, binds BF16/sigtab/row-inv KGDAG graphs, and refuses HINT8" {
@@ -117,10 +117,10 @@ test "routes/oq4e: validates oQ4e BF16 affine pack, binds BF16/sigtab/row-inv KG
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.oq4e.validateAndSummarize(makeHint8Config()));
     var bad_bits = cfg;
     bad_bits.affine.bits = 3;
-    try testing.expectError(error.UnsupportedQuantBits, qwen4.routes.oq4e.validateAndSummarize(bad_bits));
+    try testing.expectError(error.ModelValueNotServed,qwen4.routes.oq4e.validateAndSummarize(bad_bits));
     var bad_gs = cfg;
     bad_gs.affine.group_size = 16;
-    try testing.expectError(error.UnsupportedGroupSize, qwen4.routes.oq4e.validateAndSummarize(bad_gs));
+    try testing.expectError(error.ModelValueNotServed,qwen4.routes.oq4e.validateAndSummarize(bad_gs));
 }
 
 test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and refuses Metal packs" {

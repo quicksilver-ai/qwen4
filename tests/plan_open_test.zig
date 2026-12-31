@@ -4502,6 +4502,10 @@ const UNSERVED = .{
     .{ "moe_intermediate_size", "moe_intermediate_size", 768 },
     .{ "shared_expert_intermediate_size", "shared_expert_intermediate_size", 1024 },
     .{ "mtp_num_hidden_layers", "num_nextn_predict_layers", 2 },
+    .{ "block_size", "hint8.block_size", 128 },
+    .{ "hadamard", "hint8.hadamard", 64 },
+    .{ "quantization.bits", "affine.bits", 3 },
+    .{ "quantization.group_size", "affine.group_size", 16 },
 };
 
 fn openWith(a: std.mem.Allocator, dir: std.Io.Dir, cfg: qwen4.config.Config, r: *mw.Refusal) !void {
@@ -4544,6 +4548,7 @@ test "planOpen (#312): every config value outside the table is refused by name, 
         for ([_]*qwen4.config.Config{ &cfg, &amd }) |c| {
             if (dot) |d| {
                 @field(@field(c, case[1][0..d]), case[1][d + 1 ..]) = case[2];
+                if (comptime std.mem.startsWith(u8, case[1], "affine.")) c.affine.enabled = true;
             } else @field(c, case[1]) = case[2];
         }
         try testing.expectError(error.InvalidLayerGeometry, rdna.validateAndSummarize(amd));
@@ -4568,6 +4573,61 @@ test "planOpen (#312): every config value outside the table is refused by name, 
         var r: mw.Refusal = .{};
         try testing.expectError(error.ModelValueNotServed, openWith(a, tmp.dir, cfg, &r));
         try testing.expect(std.mem.indexOf(u8, r.slice(), "RoPE type") != null);
+    }
+}
+
+test "vtable (#404): load_bytes and open refuse the same config with the same words" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Host = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = Host.log, .wake = Host.wake };
+
+    const Pack = enum { hint8, oq4e };
+    for ([_]struct { pack: Pack, from: []const u8, to: []const u8, why: []const u8 }{
+        .{ .pack = .hint8, .from = "\"block_size\":256", .to = "\"block_size\":128", .why = "config.json: block_size is 128, this engine serves 256" },
+        .{ .pack = .hint8, .from = "\"hadamard\":256", .to = "\"hadamard\":64", .why = "config.json: hadamard is 64, this engine serves 256" },
+        .{ .pack = .hint8, .from = "\"head_dim\":256", .to = "\"head_dim\":128", .why = "config.json: head_dim is 128, this engine serves 256" },
+        .{ .pack = .hint8, .from = "\"num_hidden_layers\":4", .to = "\"num_hidden_layers\":200", .why = "qwen4 checkpoint exceeds maximum supported GDN layers (128)" },
+        .{ .pack = .oq4e, .from = "\"group_size\":64,\"bits\":4,", .to = "\"group_size\":64,\"bits\":3,", .why = "config.json: quantization.bits is 3, this engine serves 2, 4, 6 or 8" },
+        .{ .pack = .oq4e, .from = "\"group_size\":64,\"bits\":4,", .to = "\"group_size\":16,\"bits\":4,", .why = "config.json: quantization.group_size is 16, this engine serves 32, 64 or 128" },
+    }) |c| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ c.from, c.to });
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const json = switch (c.pack) {
+            .hint8 => try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{}, true),
+            .oq4e => try writeOq4eHeaderDir(a, tmp.dir, io, .{}),
+        };
+        const at = std.mem.indexOf(u8, json, c.from) orelse return error.TestUnexpectedResult;
+        const bad = try std.mem.concat(a, u8, &.{ json[0..at], c.to, json[at + c.from.len ..] });
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = bad });
+        const args: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(try tmp.dir.realPathFileAlloc(io, ".", a)),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(bad),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = .{},
+            .host = &host,
+        };
+        const vt = vt_mod.loadVtableV3();
+        var bytes: u64 = 0;
+        const loaded = vt.load_bytes.?(&args, &bytes);
+        try testing.expectEqualStrings(c.why, loaded.whySlice());
+        var info: vt_mod.QsModelInfo = .{};
+        var verdict: vt_mod.Verdict = .{};
+        try testing.expect(vt.open.?(&args, &info, &verdict) == null);
+        try testing.expectEqualStrings(c.why, verdict.whySlice());
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, loaded.code);
+        try testing.expectEqual(loaded.code, verdict.code);
     }
 }
 
