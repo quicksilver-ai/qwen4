@@ -21,6 +21,7 @@ const metal_exec = @import("metal_executor.zig");
 const rdna_exec = @import("rdna_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
 const ple_storage = @import("shared/ple_storage.zig");
+const load_policy = @import("shared/load_policy.zig");
 const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 const gguf_weights = @import("shared/gguf_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
@@ -376,8 +377,9 @@ pub fn loadBytesForServe(o: *const Open, bytes: *u64) Verdict {
     return loadBytesImpl(o, true, bytes);
 }
 
-/// Single-owner RDNA prefill chunk resolver shared by `load_bytes` and `open`: delegates
-/// `prefill_chunk == null` (auto `0`) to `route.selectAutoPrefillChunk` with RDNA's ladder.
+/// Single-owner RDNA prefill chunk resolver shared by `load_bytes` and `open`: with `prefill_chunk == null` (auto `0`)
+/// `load_policy.choose` picks one of RDNA's chunks. The table is always in memory, because this route cannot read it
+/// from disk yet. All memory of the GPU counts as one pool.
 fn resolveRdnaPrefillChunk(
     alloc: std.mem.Allocator,
     model_dir: []const u8,
@@ -391,35 +393,21 @@ fn resolveRdnaPrefillChunk(
 ) !u32 {
     const base = @min(route_mod.resolvePrefillChunk(requested, ctx_win), routes_mod.rdna.MAX_PREFILL_CHUNK);
     if (requested != null) return base;
-    const Probe = struct {
-        alloc: std.mem.Allocator,
-        model_dir: []const u8,
-        cfg: config_mod.Config,
-        ple_ngram: ?@import("shared/ple_hash.zig").NgramHash,
-        ctx_win: u32,
-        conc: u32,
-        draft_model: ?[]const u8,
-        fn loadBytes(p: @This(), chunk: u32) !u64 {
-            return rdna_exec.RdnaExecutor.planLoadBytes(p.alloc, p.model_dir, p.cfg, p.ple_ngram, p.ctx_win, chunk, p.conc, p.draft_model);
-        }
-    };
-    return route_mod.selectAutoPrefillChunk(
-        &routes_mod.rdna.PREFILL_CHUNKS,
-        base,
-        ctx_win,
-        routes_mod.rdna.MAX_PREFILL_CHUNK,
-        memory_budget,
-        Probe{
-            .alloc = alloc,
-            .model_dir = model_dir,
-            .cfg = cfg,
-            .ple_ngram = ple_ngram,
-            .ctx_win = ctx_win,
-            .conc = conc,
-            .draft_model = draft_model,
-        },
-        Probe.loadBytes,
-    );
+    var costs: [routes_mod.rdna.PREFILL_CHUNKS.len]load_policy.ChunkCost = undefined;
+    var n: usize = 0;
+    for (routes_mod.rdna.PREFILL_CHUNKS) |size| {
+        const chunk = route_mod.resolvePrefillChunk(size, ctx_win);
+        if (n > 0 and chunk <= costs[n - 1].chunk) continue;
+        costs[n].chunk = chunk;
+        n += 1;
+    }
+    if (n == 1) return costs[0].chunk; // Nothing to choose, so the pack is not read here.
+    for (costs[0..n]) |*c| {
+        const need: load_policy.Need = .{ .gpu = try rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, ple_ngram, ctx_win, c.chunk, conc, draft_model) };
+        c.in_memory = need;
+        c.on_disk = need;
+    }
+    return load_policy.choose(.{ .ple_mode = .resident, .table_bytes = 0, .chunks = costs[0..n], .gpu_limit = .of(memory_budget, 0) }).chunk;
 }
 
 fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict {
@@ -508,7 +496,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         }
         // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
         // and the prefill chunk here, as in `open`; it does not refuse the plan.
-        const auto_limit: ple_storage.MemoryLimit = .of(o.memory_budget, device_limit);
+        const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
         var plan = metal_exec.MetalExecutor.planOpenWithDrafterWindow(
             alloc,
             model_dir,

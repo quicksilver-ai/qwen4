@@ -2193,11 +2193,11 @@ test "planOpen (#61): ple_mode auto is resident if the whole load plan fits the 
     const cases = [_]struct { budget: u64, device: u64, mode: Mode, text: []const u8 }{
         .{ .budget = 0, .device = 0, .mode = .resident, .text = "no memory limit is known" },
         .{ .budget = full, .device = 1, .mode = .resident, .text = "within the memory budget of" },
-        .{ .budget = full - 1, .device = full, .mode = .cached, .text = "more than the memory budget of" },
+        .{ .budget = full - 1, .device = full, .mode = .cached, .text = "too much for the memory budget of" },
         .{ .budget = 0, .device = full, .mode = .resident, .text = "within the device memory limit of" },
-        .{ .budget = 0, .device = full - 1, .mode = .cached, .text = "more than the device memory limit of" },
+        .{ .budget = 0, .device = full - 1, .mode = .cached, .text = "too much for the device memory limit of" },
         // Without a budget no plan is refused, even if the cached one is above the device's limit.
-        .{ .budget = 0, .device = 1, .mode = .cached, .text = "more than the device memory limit of" },
+        .{ .budget = 0, .device = 1, .mode = .cached, .text = "too much for the device memory limit of" },
     };
     for (cases) |c| {
         var plan = try planFor(model_dir, cfg, .auto, c.budget, c.device);
@@ -2261,7 +2261,8 @@ test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the
         fn run(dir: []const u8, c: qwen4.config.Config, mode: qwen4.ple_storage.PleModeOption, ctx: u32, chunk: ?u32, budget: u64, device_limit: u64) !Planned {
             var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, dir, c, .hint8, mode, 1, ctx, chunk, .bf16, true, 1, budget, device_limit, null, null, true, null, null);
             defer plan.deinit();
-            try testing.expectEqual(plan.memory.loadBytes(), plan.ple_choice.?.plan_bytes);
+            try testing.expectEqual(plan.resolved_ple_mode, plan.ple_choice.?.mode);
+            try testing.expectEqual(plan.resolved_chunk, plan.ple_choice.?.chunk);
             // A larger chunk that was tried and did not fit leaves nothing behind.
             try testing.expectEqual(plan.resolved_chunk, plan.scratch_peak.prefill_rows);
             try testing.expectEqual(plan.scratch_need_bytes, plan.scratch_peak.needBytes());
@@ -2338,17 +2339,144 @@ test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the
         defer plan.deinit();
         try testing.expectEqual(smallest, plan.largest_served_chunk);
         plan.largest_served_chunk = 4096;
-        try plan.growChunk(.of(plenty, 0));
-        try testing.expectEqual(@as(u32, 4096), plan.resolved_chunk);
-        try testing.expectEqual((try planFor(model_dir, cfg, .resident, context, 4096, 0, 0)).bytes, plan.memory.loadBytes());
+        var buf: [route.PREFILL_CHUNKS.len]u32 = undefined;
+        try testing.expectEqualSlices(u32, &.{ 512, 2048, 4096 }, plan.servedChunks(&buf));
     }
 
-    // `ple_mode` auto: the table goes first. At the limit of the resident plan with the smallest chunk
-    // the table stays in memory; one byte less makes it cached, and the chunk may use the free memory.
-    const small = try planFor(model_dir, cfg, .resident, context, route.DEFAULT_PREFILL_CHUNK, 0, 0);
-    try testing.expectEqual(small, try planFor(model_dir, cfg, .auto, context, null, small.bytes, 0));
-    const cached = try planFor(model_dir, cfg, .auto, context, null, small.bytes - 1, 0);
-    try testing.expectEqual(Mode.cached, cached.mode);
+    // `ple_mode` auto (#399): the table stays in memory if there is room for a chunk of 2048 beside it. One byte less,
+    // and it goes to disk for a larger chunk.
+    const good = try planFor(model_dir, cfg, .resident, context, 2048, 0, 0);
+    const room = good.bytes + route.PREFILL_CHUNK_RESERVE_BYTES;
+    try testing.expectEqual(good, try planFor(model_dir, cfg, .auto, context, null, room, 0));
+    const larger = try planFor(model_dir, cfg, .auto, context, null, room - 1, 0);
+    try testing.expectEqual(Mode.cached, larger.mode);
+    try testing.expect(larger.chunk >= 2048);
+    try testing.expectEqual(larger, try planFor(model_dir, cfg, .cached, context, null, room - 1, 0));
+    o.options_json = vt_mod.Str.of("{\"ple_cache_mb\":1}");
+    for ([_]Planned{ good, larger }, [_]u64{ room, room - 1 }) |opened, budget| {
+        var bytes: u64 = 0;
+        o.memory_budget = budget;
+        try testing.expect(load_bytes(&o, &bytes).isOk());
+        try testing.expectEqual(opened.bytes, bytes);
+    }
+    // The user's options win.
+    const kept = try planFor(model_dir, cfg, .resident, context, null, room - 1, 0);
+    try testing.expectEqual(Planned{ .chunk = 512, .bytes = kept.bytes, .mode = .resident }, kept);
+    const set = try planFor(model_dir, cfg, .auto, context, 512, room - 1, 0);
+    try testing.expectEqual(kept, set);
+
+    // If the user's option makes the load too large, the refusal names it with a value that fits.
+    const disk = try planFor(model_dir, cfg, .cached, context, 512, 0, 0);
+    const large = try planFor(model_dir, cfg, .resident, context, 18432, 0, 0);
+    const large_disk = try planFor(model_dir, cfg, .cached, context, 18432, 0, 0);
+    for ([_]struct { mode: qwen4.ple_storage.PleModeOption, chunk: ?u32, budget: u64, says: []const u8 }{
+        .{ .mode = .resident, .chunk = null, .budget = kept.bytes - 1, .says = "chunk=512 (ple_mode=cached fits): " },
+        .{ .mode = .resident, .chunk = 18432, .budget = large.bytes - 1, .says = "chunk=18432 (ple_mode=cached fits): " },
+        .{ .mode = .cached, .chunk = 18432, .budget = large_disk.bytes - 1, .says = "chunk=18432 (prefill_chunk=" },
+        .{ .mode = .auto, .chunk = 18432, .budget = disk.bytes, .says = "chunk=18432 (prefill_chunk=512 fits): " },
+        .{ .mode = .resident, .chunk = 18432, .budget = disk.bytes, .says = "chunk=18432 (ple_mode=cached with prefill_chunk=512 fits): " },
+        .{ .mode = .resident, .chunk = 18432, .budget = disk.bytes - 1, .says = "chunk=18432: " },
+        .{ .mode = .auto, .chunk = null, .budget = disk.bytes - 1, .says = "chunk=512: " },
+    }) |c| {
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.MemoryBudgetExceeded, exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, c.mode, 1, context, c.chunk, .bf16, true, 1, c.budget, 0, null, null, true, null, &r));
+        errdefer std.debug.print("{s}\n", .{r.slice()});
+        try testing.expect(std.mem.indexOf(u8, r.slice(), c.says) != null);
+    }
+}
+
+test "planOpen: 1M context load_bytes agrees with open and core-floor tile height leaves <=64-core Macs and <=512K untouched" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDirOpts(a, tmp.dir, io, true, 8);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    cfg.max_position_embeddings = 1_048_576;
+
+    const cfg_json_1m = try std.mem.replaceOwned(u8, a, cfg_json, "\"max_position_embeddings\":32768", "\"max_position_embeddings\":1048576");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json_1m });
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&host_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    var o: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(cfg_json_1m),
+        .context = 1_048_576,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = vt_mod.Str.of("{\"prefill_chunk\":18432,\"ple_mode\":\"resident\"}"),
+        .host = &host,
+    };
+    const load_bytes = vt_mod.loadVtableV3().load_bytes.?;
+    var reported_1m: u64 = 0;
+    try testing.expect(load_bytes(&o, &reported_1m).isOk());
+
+    // Match `vtable.load_bytes` device profile lookup so this comparison is host-independent
+    // across Linux (no Metal device), Paravirtual CI Macs, <=64-core laptops, and 80-core M5 Ultra.
+    var dev_profile: ?@TypeOf(M5_ULTRA.profile) = null;
+    if (qwen4.gpu_device.openDefaultDevice(null) catch null) |dev_val| {
+        var dev = dev_val;
+        defer dev.deinit();
+        dev_profile = .fromDevice(&dev);
+    }
+    var plan_1m = try exec_mod.MetalExecutor.planOpenWithOptions(
+        testing.allocator,
+        model_dir,
+        cfg,
+        .hint8,
+        .resident,
+        1,
+        1_048_576,
+        18_432,
+        .bf16,
+        true,
+        1,
+        0,
+        0,
+        null,
+        dev_profile,
+        true,
+        null,
+        null,
+    );
+    defer plan_1m.deinit();
+    try testing.expectEqual(plan_1m.memory.loadBytes(), reported_1m);
+    if (dev_profile) |dp| try testing.expectEqual(dp.gpu_cores, plan_1m.planned_gpu_cores);
+
+    // Per-device core floor via DeviceProfile: identical at <=512K for 40c vs 80c; +32 MiB at 1M on 80c only.
+    var p512_40 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 524_288, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'c', .gpu_cores = 40 }, true, null, null);
+    defer p512_40.deinit();
+    var p512_80 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 524_288, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'd', .gpu_cores = 80 }, true, null, null);
+    defer p512_80.deinit();
+    try testing.expectEqual(p512_40.memory.loadBytes(), p512_80.memory.loadBytes());
+    try testing.expectEqual(@as(u32, 40), p512_40.planned_gpu_cores);
+    try testing.expectEqual(@as(u32, 80), p512_80.planned_gpu_cores);
+
+    var p1m_40 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 1_048_576, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'c', .gpu_cores = 40 }, true, null, null);
+    defer p1m_40.deinit();
+    var p1m_80 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 1_048_576, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'd', .gpu_cores = 80 }, true, null, null);
+    defer p1m_80.deinit();
+    try testing.expectEqual(p1m_40.memory.loadBytes() + 32 * 1024 * 1024, p1m_80.memory.loadBytes());
+    try testing.expectEqual(@as(u32, 40), p1m_40.planned_gpu_cores);
+    try testing.expectEqual(@as(u32, 80), p1m_80.planned_gpu_cores);
+
+    // Non-NAX (f32 scores): core floor does not apply, so 40c and 80c stay identical at 512K and 1M.
+    var p1m_80_nonax = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 1_048_576, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'd', .gpu_cores = 80 }, false, null, null);
+    defer p1m_80_nonax.deinit();
+    var p1m_40_nonax = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 1, 1_048_576, 18_432, .bf16, true, 1, 0, 0, null, .{ .arch_size = 'c', .gpu_cores = 40 }, false, null, null);
+    defer p1m_40_nonax.deinit();
+    try testing.expectEqual(p1m_40_nonax.memory.loadBytes(), p1m_80_nonax.memory.loadBytes());
 }
 
 test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, without more scratch" {
@@ -2394,7 +2522,7 @@ test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, wi
         // A plan that grows to this chunk chooses the same passes: the chunks tried before and after it do not count.
         if (tc.chunk < qwen4.route.DEFAULT_PREFILL_CHUNK) continue;
         const limit = p.memory.loadBytes() + qwen4.route.PREFILL_CHUNK_RESERVE_BYTES;
-        var grown = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, null, .bf16, true, 1, limit, 0, null, null, true, null, null);
+        var grown = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .resident, null, context, null, .bf16, true, 1, limit, 0, null, null, true, null, null);
         defer grown.deinit();
         try testing.expectEqual(tc.chunk, grown.resolved_chunk);
         try testing.expectEqual(p.mtp_observe_rows, grown.mtp_observe_rows);
@@ -5225,7 +5353,7 @@ test "planOpen (#383): explicit prefill_chunk wins over auto default, and load_b
     const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
     const vt = vt_mod.loadVtableV3();
 
-    // 1. Omitted prefill_chunk (default auto=0) grows via selectAutoPrefillChunk and matches load_bytes.
+    // 1. Omitted prefill_chunk (default auto=0) is picked by load_policy.choose and matches load_bytes.
     const big_budget: u64 = 64 << 30;
     var plan_auto = try exec_mod.MetalExecutor.planOpenWithOptions(
         testing.allocator,
