@@ -1619,7 +1619,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
                     f32_ref,
                     bf16_ref,
                     &ac_ref,
-                    .{ .rot_bf16 = rot_buf },
+                    .{ .rot_bf16 = rot_buf, .force_hint8_gemv_chunked = m > 8 },
                 );
                 enc.memoryBarrierBuffers();
                 var ac_new: qwen4.linear_dispatch.ActCache = .{};
