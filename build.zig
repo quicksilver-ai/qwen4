@@ -474,6 +474,45 @@ pub fn build(b: *std.Build) void {
             g11_cmd.addFileInput(qs_hint_dep.path(b.fmt("packages/groups/rdna_recurrent/kernels/gfx1151/{s}", .{name})));
             g12_cmd.addFileInput(qs_hint_dep.path(b.fmt("packages/groups/rdna_recurrent/kernels/gfx1201/{s}", .{name})));
         }
+        const hint_gfx1151_wave_asm_paths = [_][]const u8{
+            "packages/groups/rdna_recurrent/kernels/gfx1151/pf_gdn_scan_h_hf_f32.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b2_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b3_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b4_i8_n256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b5_i8_n256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b6_i8_n256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_gemm_wmma_b8_i8_n256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b4_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b5_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b6_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/qs_rdna_hint_hc_up_mix_rn_b8_i8_w256.s",
+            "packages/groups/rdna_matmul/kernels/gfx1151/pf_gemm_bf16_ba_c2048.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b2_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b3_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b4_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b5_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b6_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_gu_wmma_b8_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b5_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b6_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b8_i8_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b2_y16_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b3_y16_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b4_y16_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b5_y16_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b6_y16_w256.s",
+            "packages/groups/rdna_moe/kernels/gfx1151/qs_rdna_hint_moe_dn_wmma_b8_y16_w256.s",
+        };
+        for (hint_gfx1151_wave_asm_paths) |rel| {
+            g11_cmd.addFileInput(qs_hint_dep.path(rel));
+        }
         const rdna_asm_groups = [_][]const u8{
             "rdna_sampling",
             "rdna_attn",

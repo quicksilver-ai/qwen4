@@ -26,6 +26,8 @@ pub const HintRegime = enum {
 pub const HintDenseWmmaVariant = enum {
     tile_64x64, // *_i8              (bm=64,  bn=64,  tg_x=128)
     tile_128x128, // *_i8_t128       (bm=128, bn=128, tg_x=512)
+    tile_128x128_w256, // *_i8_w256  (bm=128, bn=128, tg_x=256; gfx1151 hand-written .s)
+    tile_32x256_n256, // *_i8_n256   (bm=32,  bn=256, tg_x=256; gfx1151 small-N hand-written .s)
     tile_128x64_k256, // *_b4_i8_m128_k256 (bm=128, bn=64, tg_x=256)
 };
 
@@ -42,6 +44,7 @@ pub const HintMoeWmmaVariant = enum {
     tile_32_k256, // *_i8_t32_k256        (bm=32,  bn=64,  tg_x=128)
     tile_64_n128_k128, // *_i8_t64_n128_k128  (bm=64,  bn=128, tg_x=256)
     tile_128_n128_k64, // *_i8_t128_n128_k64  (bm=128, bn=128, tg_x=512)
+    tile_128_n128_w256, // *_w256             (bm=128, bn=128, tg_x=256; gfx1151 hand-written .s)
 };
 
 pub const HintMoeWmmaSpec = struct {
@@ -78,7 +81,7 @@ pub fn selectHintRegime(chip: rdna_plan.TargetChip, kind: HintOpKind, width: u8,
 pub fn selectDenseWmma(chip: rdna_plan.TargetChip, width: u8, m: u32) error{UnsupportedHintWidth}!HintDenseWmmaSpec {
     const variant: HintDenseWmmaVariant = switch (chip) {
         .gfx1151 => switch (width) {
-            4, 5, 6, 8 => .tile_128x128,
+            4, 5, 6, 8 => .tile_128x128_w256,
             else => return error.UnsupportedHintWidth,
         },
         .gfx1201 => switch (width) {
@@ -88,6 +91,13 @@ pub fn selectDenseWmma(chip: rdna_plan.TargetChip, width: u8, m: u32) error{Unsu
         },
     };
     return denseWmmaSpecForVariant(width, variant);
+}
+
+pub fn selectDenseWmmaForShape(chip: rdna_plan.TargetChip, width: u8, m: u32, n: u32) error{UnsupportedHintWidth}!HintDenseWmmaSpec {
+    if (chip == .gfx1151 and n <= 512 and m >= 64) {
+        return denseWmmaSpecForVariant(width, .tile_32x256_n256);
+    }
+    return selectDenseWmma(chip, width, m);
 }
 
 pub fn denseWmmaSpecForVariant(width: u8, variant: HintDenseWmmaVariant) error{UnsupportedHintWidth}!HintDenseWmmaSpec {
@@ -105,6 +115,20 @@ pub fn denseWmmaSpecForVariant(width: u8, variant: HintDenseWmmaVariant) error{U
             .bm = 128,
             .bn = 128,
             .tg_x = 512,
+        },
+        .tile_128x128_w256 => .{
+            .variant = .tile_128x128_w256,
+            .kernel_name = try denseWmma128W256KernelName(width),
+            .bm = 128,
+            .bn = 128,
+            .tg_x = 256,
+        },
+        .tile_32x256_n256 => .{
+            .variant = .tile_32x256_n256,
+            .kernel_name = try denseWmmaN256KernelName(width),
+            .bm = 32,
+            .bn = 256,
+            .tg_x = 256,
         },
         .tile_128x64_k256 => if (width == 4) .{
             .variant = .tile_128x64_k256,
@@ -149,31 +173,30 @@ pub fn selectMoeWmma(
     const variant: HintMoeWmmaVariant = switch (chip) {
         .gfx1151 => switch (op) {
             .gate_up => switch (width) {
-                2, 3 => if (n_slots > 16 * n_experts) .tile_64_n128_k128 else .tile_16_k256,
-                4 => if (n_slots > 32 * n_experts)
+                2, 3, 5, 6 => if (n_slots > 32 * n_experts)
+                    .tile_128_n128_w256
+                else if (n_slots > 16 * n_experts)
                     .tile_64_n128_k128
+                else
+                    .tile_16_k256,
+                4 => if (n_slots > 32 * n_experts)
+                    .tile_128_n128_w256
                 else if (n_slots > 16 * n_experts)
                     .tile_32_k256
                 else
                     .tile_16_k256,
-                5, 6 => if (n_slots > 64 * n_experts)
-                    .tile_128_n128_k64
-                else if (n_slots > 16 * n_experts)
-                    .tile_64_n128_k128
-                else
-                    .tile_16_k256,
-                8 => if (n_slots > 32 * n_experts) .tile_64_n128_k128 else .tile_128_n128_k64,
+                8 => .tile_128_n128_w256,
                 else => return error.UnsupportedHintWidth,
             },
             .down => switch (width) {
-                2, 3, 5, 6 => if (n_slots > 48 * n_experts)
-                    .tile_128_n128_k64
+                2, 3, 5, 6 => if (n_slots > 32 * n_experts)
+                    .tile_128_n128_w256
                 else if (n_slots > 16 * n_experts)
                     .tile_64_n128_k128
                 else
                     .tile_16_k256,
-                4 => if (n_slots > 8 * n_experts) .tile_128_n128_k64 else .tile_16_k256,
-                8 => .tile_128_n128_k64,
+                4 => if (n_slots > 8 * n_experts) .tile_128_n128_w256 else .tile_16_k256,
+                8 => .tile_128_n128_w256,
                 else => return error.UnsupportedHintWidth,
             },
         },
@@ -229,6 +252,14 @@ pub fn moeWmmaSpecForVariant(width: u8, variant: HintMoeWmmaVariant) error{Unsup
             .bm = 128,
             .bn = 128,
             .tg_x = 512,
+        },
+        .tile_128_n128_w256 => .{
+            .variant = .tile_128_n128_w256,
+            .gu_kernel_name = try moeWmmaGu128W256KernelName(width),
+            .dn_kernel_name = try moeWmmaDn128W256KernelName(width),
+            .bm = 128,
+            .bn = 128,
+            .tg_x = 256,
         },
     };
 }
@@ -291,6 +322,26 @@ pub fn denseWmmaN256K128KernelName(width: u8) error{UnsupportedHintWidth}![:0]co
         5 => "qs_rdna_hint_gemm_wmma_b5_i8_n256_k128",
         6 => "qs_rdna_hint_gemm_wmma_b6_i8_n256_k128",
         8 => "qs_rdna_hint_gemm_wmma_b8_i8_n256_k128",
+        else => error.UnsupportedHintWidth,
+    };
+}
+
+pub fn denseWmmaN256KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
+    return switch (width) {
+        4 => "qs_rdna_hint_gemm_wmma_b4_i8_n256",
+        5 => "qs_rdna_hint_gemm_wmma_b5_i8_n256",
+        6 => "qs_rdna_hint_gemm_wmma_b6_i8_n256",
+        8 => "qs_rdna_hint_gemm_wmma_b8_i8_n256",
+        else => error.UnsupportedHintWidth,
+    };
+}
+
+pub fn hcUpMixRnW256KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
+    return switch (width) {
+        4 => "qs_rdna_hint_hc_up_mix_rn_b4_i8_w256",
+        5 => "qs_rdna_hint_hc_up_mix_rn_b5_i8_w256",
+        6 => "qs_rdna_hint_hc_up_mix_rn_b6_i8_w256",
+        8 => "qs_rdna_hint_hc_up_mix_rn_b8_i8_w256",
         else => error.UnsupportedHintWidth,
     };
 }
@@ -455,6 +506,18 @@ pub fn denseWmma128KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u
     };
 }
 
+pub fn denseWmma128W256KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
+    return switch (width) {
+        2 => "qs_rdna_hint_gemm_wmma_b2_i8_w256",
+        3 => "qs_rdna_hint_gemm_wmma_b3_i8_w256",
+        4 => "qs_rdna_hint_gemm_wmma_b4_i8_w256",
+        5 => "qs_rdna_hint_gemm_wmma_b5_i8_w256",
+        6 => "qs_rdna_hint_gemm_wmma_b6_i8_w256",
+        8 => "qs_rdna_hint_gemm_wmma_b8_i8_w256",
+        else => error.UnsupportedHintWidth,
+    };
+}
+
 pub fn moeWmmaGu16KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
     return switch (width) {
         2 => "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",
@@ -575,6 +638,42 @@ pub fn moeWmmaDn128N128Y16KernelName(width: u8) error{UnsupportedHintWidth}![:0]
     };
 }
 
+pub fn moeWmmaGu128W256KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
+    return switch (width) {
+        2 => "qs_rdna_hint_moe_gu_wmma_b2_i8_w256",
+        3 => "qs_rdna_hint_moe_gu_wmma_b3_i8_w256",
+        4 => "qs_rdna_hint_moe_gu_wmma_b4_i8_w256",
+        5 => "qs_rdna_hint_moe_gu_wmma_b5_i8_w256",
+        6 => "qs_rdna_hint_moe_gu_wmma_b6_i8_w256",
+        8 => "qs_rdna_hint_moe_gu_wmma_b8_i8_w256",
+        else => error.UnsupportedHintWidth,
+    };
+}
+
+pub fn moeWmmaDn128W256KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
+    return switch (width) {
+        2 => "qs_rdna_hint_moe_dn_wmma_b2_i8_w256",
+        3 => "qs_rdna_hint_moe_dn_wmma_b3_i8_w256",
+        4 => "qs_rdna_hint_moe_dn_wmma_b4_i8_w256",
+        5 => "qs_rdna_hint_moe_dn_wmma_b5_i8_w256",
+        6 => "qs_rdna_hint_moe_dn_wmma_b6_i8_w256",
+        8 => "qs_rdna_hint_moe_dn_wmma_b8_i8_w256",
+        else => error.UnsupportedHintWidth,
+    };
+}
+
+pub fn moeWmmaDn128Y16W256KernelName(width: u8) error{UnsupportedHintWidth}![:0]const u8 {
+    return switch (width) {
+        2 => "qs_rdna_hint_moe_dn_wmma_b2_y16_w256",
+        3 => "qs_rdna_hint_moe_dn_wmma_b3_y16_w256",
+        4 => "qs_rdna_hint_moe_dn_wmma_b4_y16_w256",
+        5 => "qs_rdna_hint_moe_dn_wmma_b5_y16_w256",
+        6 => "qs_rdna_hint_moe_dn_wmma_b6_y16_w256",
+        8 => "qs_rdna_hint_moe_dn_wmma_b8_y16_w256",
+        else => error.UnsupportedHintWidth,
+    };
+}
+
 test "hint_policy: single-owner regime, dense tile, MoE border & fail-closed widths" {
     const t = std.testing;
     // 1. Regime borders (M <= 8 ALWAYS gemv_q8 for 0-ULP verify row invariance; M >= 9 ALWAYS wmma_inline_i8).
@@ -589,15 +688,25 @@ test "hint_policy: single-owner regime, dense tile, MoE border & fail-closed wid
         }
     }
 
-    // 2. Halo (gfx1151) dense tile borders: _i8_t128 wins ALL widths HINT4/5/6/8 across all M >= 9.
+    // 2. Halo (gfx1151) dense tile borders: hand-written `.s` `_i8_w256` (128x128, tg=256) wins ALL widths HINT4/5/6/8 across all M >= 9.
     for ([_]u8{ 4, 5, 6, 8 }) |w| {
         const s9 = try selectDenseWmma(.gfx1151, w, 9);
-        try t.expectEqual(HintDenseWmmaVariant.tile_128x128, s9.variant);
+        try t.expectEqual(HintDenseWmmaVariant.tile_128x128_w256, s9.variant);
         try t.expectEqual(@as(u32, 128), s9.bm);
         try t.expectEqual(@as(u32, 128), s9.bn);
-        try t.expectEqual(@as(u32, 512), s9.tg_x);
-        try t.expectEqual(HintDenseWmmaVariant.tile_128x128, (try selectDenseWmma(.gfx1151, w, 128)).variant);
-        try t.expectEqual(HintDenseWmmaVariant.tile_128x128, (try selectDenseWmma(.gfx1151, w, 2048)).variant);
+        try t.expectEqual(@as(u32, 256), s9.tg_x);
+        try t.expectEqual(HintDenseWmmaVariant.tile_128x128_w256, (try selectDenseWmma(.gfx1151, w, 128)).variant);
+        try t.expectEqual(HintDenseWmmaVariant.tile_128x128_w256, (try selectDenseWmma(.gfx1151, w, 2048)).variant);
+        // Small-N shape selector: N <= 512 and M >= 64 uses tile_32x256_n256 on gfx1151 only.
+        const sn = try selectDenseWmmaForShape(.gfx1151, w, 64, 256);
+        try t.expectEqual(HintDenseWmmaVariant.tile_32x256_n256, sn.variant);
+        try t.expectEqual(@as(u32, 32), sn.bm);
+        try t.expectEqual(@as(u32, 256), sn.bn);
+        try t.expectEqual(@as(u32, 256), sn.tg_x);
+        try t.expectEqual(HintDenseWmmaVariant.tile_32x256_n256, (try selectDenseWmmaForShape(.gfx1151, w, 8192, 512)).variant);
+        try t.expectEqual(HintDenseWmmaVariant.tile_128x128_w256, (try selectDenseWmmaForShape(.gfx1151, w, 63, 256)).variant);
+        try t.expectEqual(HintDenseWmmaVariant.tile_128x128_w256, (try selectDenseWmmaForShape(.gfx1151, w, 8192, 513)).variant);
+        try t.expectEqual(HintDenseWmmaVariant.tile_128x128, (try selectDenseWmmaForShape(.gfx1201, w, 2048, 256)).variant);
     }
 
     // 3. R9700 (gfx1201) dense tile borders: HINT4/5 64x64 for M<=64, 128x128 for M>64; HINT6/8 64x64 for M<64, 128x128 for M>=64.
@@ -613,35 +722,32 @@ test "hint_policy: single-owner regime, dense tile, MoE border & fail-closed wid
         try t.expectEqual(HintDenseWmmaVariant.tile_128x128, (try selectDenseWmma(.gfx1201, w, 2048)).variant);
     }
 
-    // 4. MoE borders pinned per (chip, op, width) against bench_gfx1151_t128.log & bench_gfx1201_t128.log (E=256).
+    // 4. MoE borders pinned per (chip, op, width) (E=256).
     const E: u32 = 256;
     // gfx1151 gate_up
-    for ([_]u8{ 2, 3 }) |w| {
+    for ([_]u8{ 2, 3, 5, 6 }) |w| {
         try t.expectEqual(HintMoeWmmaVariant.tile_16_k256, (try selectMoeWmma(.gfx1151, .gate_up, w, 16 * E, E)).variant);
         try t.expectEqual(HintMoeWmmaVariant.tile_64_n128_k128, (try selectMoeWmma(.gfx1151, .gate_up, w, 16 * E + 1, E)).variant);
+        try t.expectEqual(HintMoeWmmaVariant.tile_64_n128_k128, (try selectMoeWmma(.gfx1151, .gate_up, w, 32 * E, E)).variant);
+        try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_w256, (try selectMoeWmma(.gfx1151, .gate_up, w, 32 * E + 1, E)).variant);
     }
     try t.expectEqual(HintMoeWmmaVariant.tile_16_k256, (try selectMoeWmma(.gfx1151, .gate_up, 4, 16 * E, E)).variant);
     try t.expectEqual(HintMoeWmmaVariant.tile_32_k256, (try selectMoeWmma(.gfx1151, .gate_up, 4, 16 * E + 1, E)).variant);
     try t.expectEqual(HintMoeWmmaVariant.tile_32_k256, (try selectMoeWmma(.gfx1151, .gate_up, 4, 32 * E, E)).variant);
-    try t.expectEqual(HintMoeWmmaVariant.tile_64_n128_k128, (try selectMoeWmma(.gfx1151, .gate_up, 4, 32 * E + 1, E)).variant);
-    for ([_]u8{ 5, 6 }) |w| {
-        try t.expectEqual(HintMoeWmmaVariant.tile_16_k256, (try selectMoeWmma(.gfx1151, .gate_up, w, 16 * E, E)).variant);
-        try t.expectEqual(HintMoeWmmaVariant.tile_64_n128_k128, (try selectMoeWmma(.gfx1151, .gate_up, w, 64 * E, E)).variant);
-        try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_k64, (try selectMoeWmma(.gfx1151, .gate_up, w, 64 * E + 1, E)).variant);
-    }
-    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_k64, (try selectMoeWmma(.gfx1151, .gate_up, 8, 32 * E, E)).variant);
-    try t.expectEqual(HintMoeWmmaVariant.tile_64_n128_k128, (try selectMoeWmma(.gfx1151, .gate_up, 8, 32 * E + 1, E)).variant);
+    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_w256, (try selectMoeWmma(.gfx1151, .gate_up, 4, 32 * E + 1, E)).variant);
+    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_w256, (try selectMoeWmma(.gfx1151, .gate_up, 8, 32 * E, E)).variant);
+    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_w256, (try selectMoeWmma(.gfx1151, .gate_up, 8, 64 * E + 1, E)).variant);
 
     // gfx1151 down
     for ([_]u8{ 2, 3, 5, 6 }) |w| {
         try t.expectEqual(HintMoeWmmaVariant.tile_16_k256, (try selectMoeWmma(.gfx1151, .down, w, 16 * E, E)).variant);
-        try t.expectEqual(HintMoeWmmaVariant.tile_64_n128_k128, (try selectMoeWmma(.gfx1151, .down, w, 48 * E, E)).variant);
-        try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_k64, (try selectMoeWmma(.gfx1151, .down, w, 48 * E + 1, E)).variant);
+        try t.expectEqual(HintMoeWmmaVariant.tile_64_n128_k128, (try selectMoeWmma(.gfx1151, .down, w, 32 * E, E)).variant);
+        try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_w256, (try selectMoeWmma(.gfx1151, .down, w, 32 * E + 1, E)).variant);
     }
     try t.expectEqual(HintMoeWmmaVariant.tile_16_k256, (try selectMoeWmma(.gfx1151, .down, 4, 8 * E, E)).variant);
-    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_k64, (try selectMoeWmma(.gfx1151, .down, 4, 8 * E + 1, E)).variant);
-    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_k64, (try selectMoeWmma(.gfx1151, .down, 8, 128, E)).variant);
-    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_k64, (try selectMoeWmma(.gfx1151, .down, 8, 256 * E, E)).variant);
+    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_w256, (try selectMoeWmma(.gfx1151, .down, 4, 8 * E + 1, E)).variant);
+    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_w256, (try selectMoeWmma(.gfx1151, .down, 8, 128, E)).variant);
+    try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_w256, (try selectMoeWmma(.gfx1151, .down, 8, 256 * E, E)).variant);
 
     // gfx1201 gate_up
     for ([_]u8{ 2, 3 }) |w| {
@@ -669,7 +775,7 @@ test "hint_policy: single-owner regime, dense tile, MoE border & fail-closed wid
     try t.expectEqual(HintMoeWmmaVariant.tile_64_n128_k128, (try selectMoeWmma(.gfx1201, .down, 6, 40 * E, E)).variant);
     try t.expectEqual(HintMoeWmmaVariant.tile_128_n128_k64, (try selectMoeWmma(.gfx1201, .down, 6, 40 * E + 1, E)).variant);
 
-    // Geometry metadata check on tile_64_n128_k128 and tile_128_n128_k64
+    // Geometry metadata check on tile_64_n128_k128 and tile_128_n128_w256
     const s64 = try selectMoeWmma(.gfx1201, .down, 4, 32 * E, E);
     try t.expectEqual(@as(u32, 64), s64.bm);
     try t.expectEqual(@as(u32, 128), s64.bn);
@@ -677,7 +783,7 @@ test "hint_policy: single-owner regime, dense tile, MoE border & fail-closed wid
     const s128 = try selectMoeWmma(.gfx1151, .down, 4, 64 * E, E);
     try t.expectEqual(@as(u32, 128), s128.bm);
     try t.expectEqual(@as(u32, 128), s128.bn);
-    try t.expectEqual(@as(u32, 512), s128.tg_x);
+    try t.expectEqual(@as(u32, 256), s128.tg_x);
 
     // 5. Unsupported widths fail closed.
     try t.expectError(error.UnsupportedHintWidth, denseGemvQ8KernelName(2));
