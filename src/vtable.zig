@@ -846,14 +846,14 @@ fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?me
 }
 
 fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque {
-    const handle = openHandleWithAllocator(std.heap.page_allocator, o, false, out_info, out_verdict) catch return null;
+    const handle = openHandleWithAllocator(std.heap.smp_allocator, o, false, out_info, out_verdict) catch return null;
     return @ptrCast(handle);
 }
 
 /// Served `engine_entry` entry point: resolves the route once through `route.resolveRoute` and
 /// clamps concurrency to `ActiveRoute.maxConcurrent()` without any pre-open route guessing.
 pub fn openForServe(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) ?*anyopaque {
-    const handle = openHandleWithAllocator(std.heap.page_allocator, o, true, out_info, out_verdict) catch return null;
+    const handle = openHandleWithAllocator(std.heap.smp_allocator, o, true, out_info, out_verdict) catch return null;
     return @ptrCast(handle);
 }
 
@@ -4127,4 +4127,54 @@ test "vtable (#428): WrongThread maps to named opening-thread verdict and Active
     try testing.expectEqual(route_mod.ActiveRoute.hint8.maxConcurrent(), route_mod.ActiveRoute.hint8.effectiveMaxConcurrent(100_000, true));
     try testing.expectEqual(@as(u32, 64), route_mod.ActiveRoute.hint8.effectiveMaxConcurrent(64, false));
     try testing.expectEqual(@as(u32, 1), route_mod.ActiveRoute.rdna_gguf.effectiveMaxConcurrent(8, true));
+}
+
+test "vtable (quicksilver#2339): cOpen and openForServe bind a general-purpose allocator to Ledger (never page_allocator)" {
+    const testing = std.testing;
+    const io = testing.io;
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":256,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":4096,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[1],
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const oa: Open = .{
+        .model_dir = Str.of(dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+
+    var info: QsModelInfo = .{};
+    var verdict: Verdict = .{};
+    const mh_serve = openForServe(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer vtable.close.?(mh_serve);
+    try testing.expect(verdict.isOk());
+    try testing.expect(ledgerPtr(mh_serve).allocator.vtable != std.heap.page_allocator.vtable);
+    try testing.expectEqual(std.heap.smp_allocator.vtable, ledgerPtr(mh_serve).allocator.vtable);
+
+    var info_c: QsModelInfo = .{};
+    var verdict_c: Verdict = .{};
+    const mh_c = vtable.open.?(&oa, &info_c, &verdict_c) orelse return error.TestUnexpectedResult;
+    defer vtable.close.?(mh_c);
+    try testing.expect(verdict_c.isOk());
+    try testing.expect(ledgerPtr(mh_c).allocator.vtable != std.heap.page_allocator.vtable);
+    try testing.expectEqual(std.heap.smp_allocator.vtable, ledgerPtr(mh_c).allocator.vtable);
 }
