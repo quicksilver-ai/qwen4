@@ -577,6 +577,8 @@ pub const SlotDataflowState = struct {
     /// True after a speculative plain-greedy `t+1` step was drained and discarded on this slot;
     /// fails closed on any further decode/verify/noop-rewind until `resetSlotState` clears it.
     plain_pipe_discarded: bool = false,
+    /// GPU core count used by `OpenPlan` when sizing `scratch_arena` (single owner between plan and step).
+    planned_gpu_cores: ?u32 = null,
 
     pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
         return if (gdn_layer_idx < self.gdn_buf_idx.len) self.gdn_buf_idx[gdn_layer_idx] else 0;
@@ -2046,8 +2048,10 @@ pub fn qsaScoreCoreFloorRows(gpu_cores: u32) u32 {
 }
 
 /// Computes the query sub-chunk row count `tile_rows <= m` for `qsa_scores` allocation so that
-/// `tile_rows * qsa_nb * elem_bytes <= QSA_SCORE_MAX_BYTES` (or at least `qsaScoreCoreFloorRows(gpu_cores)`
-/// when `m` is large enough so every GPU core gets work) and `tile_rows * qsa_nb <= maxInt(i32)`.
+/// `tile_rows * qsa_nb * elem_bytes <= QSA_SCORE_MAX_BYTES` (or, on the measured NAX `.float16`
+/// score path, at least `qsaScoreCoreFloorRows(gpu_cores)` when `m` is large enough so every GPU
+/// core gets work) and `tile_rows * qsa_nb <= maxInt(i32)`.
+/// Non-NAX `.float32` score paths keep the `64`-row floor so M2/M3 Ultra stay identical to trunk.
 /// Whenever tiling is required (`tile_rows < m`), aligns `tile_rows` down to a multiple of 64
 /// matching `QsaScoreI8NaxCore`'s 64-row threadgroup boundaries for 0-ULP bit-exact equivalence.
 pub fn computeQsaScoreTileRows(m: u32, qsa_nb: u32, dtype: qs.DType, gpu_cores: u32) u32 {
@@ -2058,7 +2062,8 @@ pub fn computeQsaScoreTileRows(m: u32, qsa_nb: u32, dtype: qs.DType, gpu_cores: 
     if (@as(u64, m) * @as(u64, qsa_nb) <= max_elems) return m;
     const raw_rows: u64 = max_elems / @as(u64, qsa_nb);
     const aligned: u64 = (raw_rows / 64) * 64;
-    const floor_rows: u64 = @min(@as(u64, m), @as(u64, qsaScoreCoreFloorRows(gpu_cores)));
+    const core_floor: u64 = if (dtype == .float16) @as(u64, qsaScoreCoreFloorRows(gpu_cores)) else 64;
+    const floor_rows: u64 = @min(@as(u64, m), core_floor);
     const max_rows_i32: u64 = @max(max_elems_i32 / @as(u64, qsa_nb), 1);
     return @intCast(@min(@max(aligned, floor_rows), max_rows_i32));
 }
@@ -7104,7 +7109,7 @@ fn prepareForwardStepImpl(
         .prefill_router = weights.prefill_router,
         .has_persistent_qsa_pool_q = slot_state.qsa_k_pool_q.len > 0 and slot_state.qsa_k_pool_s.len > 0 and slot_state.qsa_k_pool_q_len.len > 0,
         .hint4l_thresholds = hint4l_thresholds,
-        .gpu_cores = dev.info.gpu_core_count,
+        .gpu_cores = slot_state.planned_gpu_cores orelse dev.info.gpu_core_count,
     });
     var sc = try step_scratch_plan.allocTensors(scratch);
     if (plain_pipe_opt) |pp| {
@@ -13768,6 +13773,12 @@ test "forward_dataflow: QSA score sub-chunk tiling keeps 48 MiB cap with GPU cor
     try testing.expectEqual(@as(u32, 128), computeQsaScoreTileRows(18432, 131073, .float16, 80));
     try testing.expectEqual(@as(u32, 128), computeQsaScoreTileRows(18432, 196608, .float16, 80));
     try testing.expect(@as(u64, tile_1m_80c) * 262144 <= @as(u64, std.math.maxInt(i32)));
+
+    // Non-NAX float32 score path (e.g. M2/M3 Ultra 76-80 cores): stays identical to trunk (64 rows).
+    try testing.expectEqual(@as(u32, 64), computeQsaScoreTileRows(18432, 131072, .float32, 80));
+    try testing.expectEqual(@as(u32, 64), computeQsaScoreTileRows(18432, 262144, .float32, 80));
+    try testing.expectEqual(@as(u32, 64), computeQsaScoreTileRows(18432, 131072, .float32, 76));
+    try testing.expectEqual(@as(u32, 64), computeQsaScoreTileRows(18432, 262144, .float32, 76));
 
     // Runtime tiling inside 1M buffers: 40c (32 MiB) -> 512/64; 80c (64 MiB) -> 1024/192/128.
     const buf_elems_40c: usize = @as(usize, tile_1m_40c) * 262144;
