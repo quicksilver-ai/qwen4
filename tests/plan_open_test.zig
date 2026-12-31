@@ -250,7 +250,7 @@ test "planOpen #170: a tensor whose shape or type config.json does not allow is 
     }
 }
 
-test "planOpen: each tensor in turn missing or with another type or shape: a refusal names its matrix or expert group" {
+test "planOpen: each tensor in turn missing or with another type or shape: it is unsupported, and the text names its matrix or expert group" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -301,7 +301,8 @@ test "planOpen: each tensor in turn missing or with another type or shape: a ref
                 const result = if (p.cfg) |cfg|
                     mw.planServableWeights(testing.allocator, &p.idx, cfg, if (p.qm != null) .oq4e else .hint8, p.qm, M5_ULTRA, &r)
                 else if (qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &p.idx, drafter.cfg, .hint8, true, &r)) |meta| meta.arena_bytes else |err| err;
-                if (result) |_| continue else |_| refused += 1;
+                const err = if (result) |_| continue else |e| e;
+                refused += 1;
                 const experts = ".mlp.experts";
                 const want = if (std.mem.indexOf(u8, name, experts)) |at|
                     name[0 .. at + experts.len]
@@ -313,9 +314,10 @@ test "planOpen: each tensor in turn missing or with another type or shape: a ref
                     "lm_head.weight"
                 else
                     name[0 .. std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len];
-                if (std.mem.indexOf(u8, r.slice(), want) != null) continue;
+                const verdict = vt_mod.verdictFromOpenError(err, &r);
+                if (std.mem.indexOf(u8, verdict.whySlice(), want) != null and verdict.code == .unsupported) continue;
                 bad += 1;
-                std.debug.print("UNNAMED {s} {s} {s}: {any} '{s}'\n", .{ p.name, @tagName(fault), name, result, r.slice() });
+                std.debug.print("{s} {s} {s}: {s} {s} '{s}'\n", .{ p.name, @tagName(fault), name, @errorName(err), @tagName(verdict.code), verdict.whySlice() });
             }
         }
         try testing.expect(refused > 100);
@@ -2966,7 +2968,7 @@ test "AMD (#418): load_bytes and open refuse the same draft model, before they r
         about_draft: bool = true,
         why: []const u8,
     }{
-        .{ .about_draft = false, .why = "MissingRequiredTensor" },
+        .{ .about_draft = false, .why = "output_hc_norm.weight: the tensor is missing" },
         .{ .drafter = null, .why = "drafter folder" },
         .{ .drafter = four_layers, .why = "config.json: num_hidden_layers is 4, it must be 5 on this GPU" },
         .{ .drafter = no_conv, .why = "config.json: conv_kernel_size is 0, it must be 2 on this GPU" },
@@ -3023,7 +3025,7 @@ test "AMD (#418): load_bytes and open refuse the same draft model, before they r
             // Without a GPU `open` does not come to the weights of the model.
             if (!c.about_draft) opened = loaded;
             for ([_]*const vt_mod.Verdict{ &loaded, &opened }) |v| {
-                if (!v.isOk() and v.code == loaded.code and std.mem.eql(u8, v.whySlice(), loaded.whySlice()) and
+                if (!v.isOk() and v.code == loaded.code and (c.about_draft or v.code == .unsupported) and std.mem.eql(u8, v.whySlice(), loaded.whySlice()) and
                     (std.mem.indexOf(u8, v.whySlice(), "draft") != null) == c.about_draft and std.mem.indexOf(u8, v.whySlice(), c.why) != null) continue;
                 std.debug.print("want: {s}\nload_bytes: {s}: {s}\nopen: {s}: {s}\n", .{ c.why, @tagName(loaded.code), loaded.whySlice(), @tagName(opened.code), opened.whySlice() });
                 wrong += 1;

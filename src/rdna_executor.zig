@@ -1537,7 +1537,7 @@ pub fn computeLoadSizingForArch(
     if (arch.usesWave1Prefill()) try checkWave1RopeTheta(&cfg, &rdna_refusal);
     const resolved_chunk = @min(route.resolvePrefillChunk(prefill_chunk, context_window), MAX_PREFILL_CHUNK);
     const conc = try validateConcurrency(max_concurrent);
-    try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram);
+    try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram, &rdna_refusal);
     const plan = computeRdnaMemoryPlanForArch(arch, cfg, context_window, resolved_chunk, conc);
     // No part of this route is `host_budget`, so it does not matter here whether the GPU uses the memory of the host.
     var memory: memory_plan.MemoryPlan = try .init(page, false);

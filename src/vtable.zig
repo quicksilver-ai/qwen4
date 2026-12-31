@@ -355,7 +355,7 @@ pub fn debugModelWeights(model: *anyopaque) ?*const model_weights.LoadedQwen4Wei
     return if (h.gpu) |*g| &g.weights else null;
 }
 
-fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Verdict {
+pub fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Verdict {
     const detail = refusal.slice();
     const withDetail = struct {
         fn make(code: Verdict.Code, fallback: []const u8, d: []const u8) Verdict {
@@ -402,12 +402,23 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.ModelValueNotServed, error.InvalidLayerGeometry => withDetail(.unsupported, "the model sizes are not supported on this qwen4 route", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
-        error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
+        error.TensorNotFound, error.MissingRequiredTensor => withDetail(.unsupported, "a tensor that this model needs is missing", detail),
+        error.MissingModelPrefix => withDetail(.unsupported, "layers.0.attn_hyper_connection.hc_norm.weight: the tensor is missing, so these are not the weights of a qwen4 model", detail),
+        error.RankTooHigh,
+        error.ByteLengthMismatch,
+        error.WeightDtypeMismatch,
+        error.WeightShapeMismatch,
+        error.ScaleDtypeMismatch,
+        error.ScaleShapeMismatch,
+        error.BiasDtypeMismatch,
+        error.BiasShapeMismatch,
+        => withDetail(.unsupported, "a tensor has another type or shape than this model needs", detail),
+        error.UnsupportedLinearLayout, error.UnsupportedAffineQuantFormat => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
         error.TooManyGdnLayers => withDetail(.unsupported, "qwen4 checkpoint exceeds maximum supported GDN layers (128)", detail),
         error.DFlash2DirNotFound => withDetail(.failed, "qwen4 draft_model directory is not readable", detail),
         error.DFlash2ConfigNotFound => withDetail(.failed, "qwen4 draft_model config.json not found", detail),
         error.DFlash2WeightsNotFound => withDetail(.failed, "qwen4 draft_model safetensors weights not found", detail),
-        error.InvalidDFlash2Codebook => withDetail(.failed, "qwen4 draft_model selector codebook is invalid", detail),
+        error.InvalidDFlash2Codebook => withDetail(.unsupported, "qwen4 draft_model selector codebook is invalid", detail),
         error.UnsupportedDFlash2Geometry => withDetail(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported", detail),
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
