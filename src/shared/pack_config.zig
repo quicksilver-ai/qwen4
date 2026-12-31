@@ -1545,7 +1545,8 @@ const TestGgufBuilder = struct {
     }
 };
 
-fn buildBaselineQwen4Gguf(allocator: Allocator, skip_key: ?[]const u8) ![]u8 {
+/// For tests: a GGUF whose metadata opens. It has only the tensors that the config needs.
+pub fn buildBaselineQwen4Gguf(allocator: Allocator, skip_key: ?[]const u8) ![]u8 {
     var b: TestGgufBuilder = .{ .allocator = allocator };
     defer b.deinit();
     if (skip_key) |k| try b.replaced.append(allocator, k);
