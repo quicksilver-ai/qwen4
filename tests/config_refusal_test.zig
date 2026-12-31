@@ -131,7 +131,6 @@ const GENERATION = [_]Row{
     .{ .json = "{\"eos_token_id\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33]}", .why = "eos_token_id is a list of 33 entries, it must be at most 32 different tokens, in config.json and generation_config.json together" },
 };
 
-/// `load_bytes` does not read the tokenizer files.
 const TOKENIZER_CONFIG = [_]Row{
     .{ .json = "{bad", .why = "the file is not valid JSON (SyntaxError), " ++ JSON_OBJECT },
     .{ .json = "[]", .why = "the file is a list of 0 entries, it must be one JSON object" },
@@ -147,7 +146,15 @@ const TOKENIZER = [_]Row{
     .{ .json = "[]", .why = "the file is a list of 0 entries, it must be one JSON object" },
 };
 
-test "config refusal (#411): load_bytes and open name the file, the key, the value and what is allowed" {
+/// `tokenizer_config.json` beside a `tiktoken.model`, which needs more of it.
+const TIKTOKEN = [_]Row{
+    .{ .json = "{}", .why = "pretokenize_regex is missing, it must be a text, the regex that splits the input for tiktoken.model" },
+    .{ .json = "{\"pretokenize_regex\":5}", .why = "pretokenize_regex is 5, it must be a text, the regex that splits the input for tiktoken.model" },
+    .{ .json = "{\"pretokenize_regex\":\"x\"}", .why = "added_tokens_decoder is missing, it must be an object with the special tokens for tiktoken.model" },
+    .{ .json = "{\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":{\"x\":{}}}", .why = "added_tokens_decoder.x is an object, it must be under the id of a token, a whole number" },
+};
+
+test "config refusal (#411, #418): load_bytes and open name the file, the key, the value and what is allowed" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -161,15 +168,17 @@ test "config refusal (#411): load_bytes and open name the file, the key, the val
     const served = HINT ++ "{\"expert_format\":\"hint8\"},\"num_experts\":8,\"num_experts_per_tok\":8,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512}";
 
     var wrong: u32 = 0;
-    for ([_]struct { file: []const u8, rows: []const Row, load_bytes: bool }{
-        .{ .file = "config.json", .rows = &CONFIG, .load_bytes = true },
-        .{ .file = "generation_config.json", .rows = &GENERATION, .load_bytes = true },
-        .{ .file = "tokenizer_config.json", .rows = &TOKENIZER_CONFIG, .load_bytes = false },
-        .{ .file = "tokenizer.json", .rows = &TOKENIZER, .load_bytes = false },
+    for ([_]struct { file: []const u8, rows: []const Row, ranks: bool = false }{
+        .{ .file = "config.json", .rows = &CONFIG },
+        .{ .file = "generation_config.json", .rows = &GENERATION },
+        .{ .file = "tokenizer_config.json", .rows = &TOKENIZER_CONFIG },
+        .{ .file = "tokenizer_config.json", .rows = &TIKTOKEN, .ranks = true },
+        .{ .file = "tokenizer.json", .rows = &TOKENIZER },
     }) |f| for (f.rows) |row| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = served });
+        if (f.ranks) try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "YQ== 0\nYg== 1\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = f.file, .data = row.json });
         const args: abi.Open = .{
             .model_dir = abi.Str.of(try tmp.dir.realPathFileAlloc(io, ".", a)),
@@ -187,7 +196,7 @@ test "config refusal (#411): load_bytes and open name the file, the key, the val
         var info: abi.QsModelInfo = .{};
         var opened: abi.Verdict = .{};
         if (vt.open.?(&args, &info, &opened)) |h| vt.close.?(h);
-        const loaded = if (f.load_bytes) vt.load_bytes.?(&args, &bytes) else opened;
+        const loaded = vt.load_bytes.?(&args, &bytes);
         for ([_]*const abi.Verdict{ &loaded, &opened }, [_][]const u8{ "load_bytes", "open" }) |verdict, call| {
             if (verdict.code == .unsupported and std.mem.eql(u8, verdict.whySlice(), want)) continue;
             std.debug.print("{s} of {s}\nwant: {s}\ngot:  {s}: {s}\n", .{ call, row.json, want, @tagName(verdict.code), verdict.whySlice() });
@@ -195,6 +204,42 @@ test "config refusal (#411): load_bytes and open name the file, the key, the val
         }
     };
     try testing.expectEqual(@as(u32, 0), wrong);
+
+    // What is wrong with the call, or with a file that is not JSON, is the same for both, too.
+    for ([_]struct { settings: []const u8 = "", options: []const u8 = "", ranks: []const u8 = "", why: []const u8 }{
+        .{ .settings = "{}", .why = "settings_json" },
+        .{ .options = "{\"route\":5}", .why = "route" },
+        .{ .options = "{\"ple_mode\":\"disk\"}", .why = "ple_mode" },
+        .{ .ranks = "no ranks", .why = "malformed tiktoken.model" },
+    }) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        // Both name the call before they read the folder.
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = if (c.ranks.len > 0) served else "{bad" });
+        if (c.ranks.len > 0) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = c.ranks });
+            try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"pretokenize_regex\":\"x\",\"added_tokens_decoder\":{\"5\":{\"content\":\"a\"}}}" });
+        }
+        const args: abi.Open = .{
+            .model_dir = abi.Str.of(try tmp.dir.realPathFileAlloc(io, ".", a)),
+            .model_type = abi.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = abi.Str.of(c.settings),
+            .options_json = abi.Str.of(c.options),
+            .host = &host,
+        };
+        var bytes: u64 = 0;
+        var info: abi.QsModelInfo = .{};
+        var opened: abi.Verdict = .{};
+        try testing.expect(vt.open.?(&args, &info, &opened) == null);
+        const loaded = vt.load_bytes.?(&args, &bytes);
+        try testing.expect(std.mem.indexOf(u8, opened.whySlice(), c.why) != null);
+        try testing.expectEqualStrings(opened.whySlice(), loaded.whySlice());
+        try testing.expectEqual(opened.code, loaded.code);
+    }
 }
 
 test "config refusal (#411): one function returns the error" {

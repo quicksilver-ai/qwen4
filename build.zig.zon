@@ -21,15 +21,15 @@
         "README.md",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: batch/90 (c150bcf2, quickbatch ABI 7; re-pinned to merge commit before merge).
+        // One quicksilver for this package and turbonax: batch/91 767920a5 (quickbatch ABI 7 / quickdraft ABI 5).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#c150bcf2ec1a0eb6669cd287796576df43590fe8",
-            .hash = "quicksilver-0.1.0-v3PSM8C5UAP__Y_TOfNnm-AXoycLgIaJ57B1g7cVU4ZV",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/767920a5ffb3be210ce866f9346adbbb38cd627d.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSMyDfUAM_h5s1Ozh1BjcQQUk-26w9TtkU2ZXCSlCC",
         },
-        // turbonax main + quicksilver batch/90 pin 42899061 (re-pinned before merge).
+        // turbonax main (2c4c8962) + quicksilver batch/91 pin 332e64ad (#367 / batch 48).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#42899061dde3e556273b486642159456894f40e2",
-            .hash = "turbonax-0.1.0-1X9VxABYdwJIZXTfpxbTjZex2wHT3Z95iZKBYX0U6koh",
+            .url = "https://github.com/davidtai/turbonax/archive/332e64ad2e9f87d24c3e0d10a8a11255af30071c.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxOqNewL9WJWJKhOOle9dOoG3zD95N9-U1JBk-VQ3",
         },
     },
 }

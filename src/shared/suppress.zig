@@ -341,6 +341,7 @@ pub fn buildSuppressMaskFromModelDir(
     base_eos: []const u32,
     vocab_size: usize,
     require_tokenizer: bool,
+    emit_logs: bool,
     refusal: *config_refusal.Text,
 ) SuppressMaskError!?ModelSuppressMask {
     if (model_dir.len == 0 or vocab_size == 0) return null;
@@ -473,6 +474,7 @@ pub fn buildSuppressMaskFromModelDir(
         0;
     const pad_rows: usize = if (defined_vocab > 0 and defined_vocab < vocab_size) vocab_size - defined_vocab else 0;
     if (ids.len == 0 and pad_rows == 0) {
+        if (!emit_logs) return null;
         if (has_tokenizer) {
             std.debug.print(
                 "[qwen4/suppress] 0 of {d} flagged specials masked from sampling; 0 padding rows of {d}\n",
@@ -489,7 +491,7 @@ pub fn buildSuppressMaskFromModelDir(
 
     const mask = try allocator.alloc(bool, vocab_size);
     fillSuppressMask(mask, ids, defined_vocab);
-    std.debug.print(
+    if (emit_logs) std.debug.print(
         "[qwen4/suppress] {d} of {d} flagged specials masked from sampling (template + eos exempt); {d} padding rows past id {d} of {d}\n",
         .{ ids.len, vocab.flagged.items.len, pad_rows, defined_vocab, vocab_size },
     );
@@ -592,7 +594,7 @@ test "suppress: buildSuppressMaskFromModelDir, fail-closed on malformed tokenize
 
     const base_eos = [_]u32{10};
     var refusal: config_refusal.Text = .{};
-    var built = (try buildSuppressMaskFromModelDir(testing.allocator, dir_path, cfg_json, &base_eos, 24, true, &refusal)).?;
+    var built = (try buildSuppressMaskFromModelDir(testing.allocator, dir_path, cfg_json, &base_eos, 24, true, true, &refusal)).?;
     defer built.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 20), built.defined_vocab);
@@ -648,7 +650,7 @@ test "suppress: buildSuppressMaskFromModelDir, fail-closed on malformed tokenize
     const bad_len = try bad_tmp.dir.realPathFile(io, ".", &path_buf);
     try testing.expectError(
         error.ConfigRefused,
-        buildSuppressMaskFromModelDir(testing.allocator, path_buf[0..bad_len], cfg_json, &base_eos, 24, false, &refusal),
+        buildSuppressMaskFromModelDir(testing.allocator, path_buf[0..bad_len], cfg_json, &base_eos, 24, false, true, &refusal),
     );
     try testing.expect(std.mem.startsWith(u8, refusal.slice(), "tokenizer.json: the file is not valid JSON ("));
 }
@@ -672,7 +674,7 @@ fn testMaskOrWhy(files: []const TestFile, refusal: *config_refusal.Text) !?Model
     }
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
-    return buildSuppressMaskFromModelDir(testing.allocator, dir, "{\"image_token_id\":7}", &.{4}, 16, false, refusal);
+    return buildSuppressMaskFromModelDir(testing.allocator, dir, "{\"image_token_id\":7}", &.{4}, 16, false, true, refusal);
 }
 
 // One vocabulary in both forms: ranks 0 to 3, added tokens 4 to 11, and the rows 12 to 15 without a token.

@@ -266,6 +266,8 @@ MLX_SERVE_QWEN4_MTP_DEPTH=2 \
   qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen4-35B-A3B-HINT4L
 ```
 
+On `routes/oq4e`, a pack with an MTP head makes drafts by default. If the engine cannot check drafts for the pack (for example a BF16 pack), it starts without drafts, and the startup line gives the reason: `drafter=none (mtp: ...)`. If you set `MLX_SERVE_QWEN4_MTP_DEPTH` above 0 for such a pack, the engine refuses it.
+
 In a `qpk` project folder that holds the engine, for example `qwen4-serve` from [Install](#install), `--engine qwen4` resolves the installed dylib and its bundled `recipes/metal/` directory:
 
 ```bash
