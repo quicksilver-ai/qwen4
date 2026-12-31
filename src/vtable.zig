@@ -292,12 +292,8 @@ const Handle = struct {
     }
 
     /// Plans the copy for the next turn. A request without it still runs.
-    /// Never overwrites an active `pending_capture` owned by another concurrent slot.
     fn planCapture(self: *Handle, slot: u32, cached: u32, prompt: []const u32, hint: *const CacheHint) void {
         if (!self.reusesTurns() or !hint.keep) return;
-        if (self.pending_capture) |p| {
-            if (p.slot != slot) return;
-        }
         const prompt_len = std.math.cast(u32, prompt.len) orelse return;
         const g = if (self.gpu) |*g| g else return;
         // Without a later place, the copy that this turn started from stays.
@@ -434,6 +430,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.MalformedRanks => withDetail(.failed, "malformed tiktoken.model: each line must be a base64 token and its rank, and the ranks must count up from 0", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
         error.InvalidOptionsJson => withDetail(.failed, "malformed json", detail),
+        error.InvalidConfig => withDetail(.unsupported, "qwen4 invalid context or max_concurrent setting for KV ledger", detail),
         error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
         error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions are invalid", detail),
         error.UnalignedBlockShape => withDetail(.unsupported, "qwen4 GGUF tensor block shape is unaligned", detail),
@@ -1308,24 +1305,6 @@ pub fn osAllocRefusals(model: *anyopaque) u64 {
     return if (h.gpu) |*g| g.osAllocRefusals() else 0;
 }
 
-pub const PoolMemoryStats = struct {
-    building_block_idx: u32 = 0,
-    building_bytes: u64 = 0,
-    os_alloc_refusals: u64 = 0,
-    os_refusal_retries: u64 = 0,
-};
-
-pub fn poolMemoryStats(model: *anyopaque) PoolMemoryStats {
-    const h: *const Handle = @ptrCast(@alignCast(model));
-    const g = if (h.gpu) |*gpu| gpu else return .{};
-    return .{
-        .building_block_idx = g.poolBuildingBlockIdx(),
-        .building_bytes = g.poolBuildingBytes(),
-        .os_alloc_refusals = g.osAllocRefusals(),
-        .os_refusal_retries = g.osRefusalRetries(),
-    };
-}
-
 /// Test-only snapshot sequence counter for S1 zero-overhead verification.
 pub fn debugMemSnapSeq(model: *anyopaque) u64 {
     const h: *const Handle = @ptrCast(@alignCast(model));
@@ -1351,16 +1330,20 @@ pub fn hasMetalGpu(model: *anyopaque) bool {
 
 /// Binds a `quickbatch.Scheduler`-opened `SeqHandle` to a physical GPU slot, handling `#80`
 /// `TurnSnapshot` restore/capture through the exact same single owner as `cAllocSlot`.
+/// When `prefer_slot0` is true (solo admit, N1), takes place 0 on a turn miss (evicting any
+/// mismatched kept turn on place 0) and only captures kept turns on place 0 so solo requests
+/// never lose drafting on Block 0.
 pub fn attachSchedulerSeq(
     model: *anyopaque,
     seq: quickcache.SeqHandle,
     prompt: []const u32,
     hint: *const CacheHint,
+    prefer_slot0: bool,
     out_slot: *u32,
     out_cached: *u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return attachSeqInternal(h, seq, prompt, hint, out_slot, out_cached);
+    return attachSeqInternal(h, seq, prompt, hint, prefer_slot0, true, out_slot, out_cached);
 }
 
 /// Detaches a physical GPU slot after `quickbatch.Scheduler` has ended or cancelled its sequence.
@@ -1457,19 +1440,33 @@ fn attachSeqInternal(
     seq: quickcache.SeqHandle,
     prompt: []const u32,
     hint: *const CacheHint,
+    prefer_slot0: bool,
+    slot0_only_capture: bool,
     out_slot: *u32,
     out_cached: *u32,
 ) Verdict {
     if (h.resumeTurnForSeq(seq, prompt, hint)) |hit| {
         const slot, const cached = hit;
         if (slot < h.slot_poisoned.len) h.slot_poisoned[slot] = false;
-        h.planCapture(slot, cached, prompt, hint);
+        if (!slot0_only_capture or slot == 0) h.planCapture(slot, cached, prompt, hint);
         h.publishSnapshots();
         out_slot.* = slot;
         out_cached.* = cached;
         return Verdict.ok;
     }
-    const slot = h.pickFreeGpuSlotAvoiding(h.turn.keptSlot()) orelse {
+    const avoid_slot: ?u32 = if (prefer_slot0) null else h.turn.keptSlot();
+    var slot_opt = h.pickFreeGpuSlotAvoiding(avoid_slot);
+    if (slot_opt == null and !slot0_only_capture) {
+        // Raw vtable callers (`cAllocSlot`) have no off-step worker loop; materialize planned
+        // extra pool blocks on demand if a second concurrent slot is requested.
+        if (h.gpu) |*g| {
+            if (g.hasExtraPoolBlocks()) {
+                g.materializeExtraBlocksSync() catch {};
+                slot_opt = h.pickFreeGpuSlotAvoiding(avoid_slot);
+            }
+        }
+    }
+    const slot = slot_opt orelse {
         return Verdict.refuse(.busy, "no free qwen4 slots");
     };
     h.turn.evict(slot);
@@ -1482,7 +1479,7 @@ fn attachSeqInternal(
     if (h.gpu) |*g| g.resetSlotState(slot);
     h.gpu_to_seq[slot] = seq;
     if (slot < h.slot_poisoned.len) h.slot_poisoned[slot] = false;
-    h.planCapture(slot, 0, prompt, hint);
+    if (!slot0_only_capture or slot == 0) h.planCapture(slot, 0, prompt, hint);
     h.publishSnapshots();
     out_slot.* = slot;
     out_cached.* = 0;
@@ -1544,7 +1541,7 @@ fn cAllocSlot(
     const seq = h.engine.ledger.open() catch |err| return verdictFromLedgerError(err);
     var slot: u32 = 0;
     var cached: u32 = 0;
-    const v = attachSeqInternal(h, seq, prompt_span.slice(), hint, &slot, &cached);
+    const v = attachSeqInternal(h, seq, prompt_span.slice(), hint, false, false, &slot, &cached);
     if (!v.isOk()) {
         _ = h.engine.ledger.end(seq, 0, null) catch {};
         h.publishSnapshots();

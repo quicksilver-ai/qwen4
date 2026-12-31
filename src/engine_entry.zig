@@ -436,6 +436,10 @@ pub const Qwen4EngineRuntime = struct {
     test_before_commit_ctx: ?*anyopaque = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
     test_prefill_all_logits_ctx: ?*anyopaque = null,
+    test_idle_hook: ?TestIdleHook = null,
+    test_idle_hook_ctx: ?*anyopaque = null,
+    test_idle_hook_done: bool = false,
+    test_idle_hook_ran: bool = false,
 
     pub const TestBeforeCommitHook = *const fn (ctx: ?*anyopaque, req_id: u64) void;
     pub const TestPrefillAllLogitsHook = *const fn (
@@ -1149,8 +1153,26 @@ pub const Qwen4EngineRuntime = struct {
             sampling.logit_bias.len == 0;
     }
 
+    pub fn shouldUseSpec(
+        no_drafts: bool,
+        prompt_logprobs: bool,
+        caps_drafts: bool,
+        internal_max_draft_tokens: u32,
+        has_df2_tree: bool,
+        sampling: Sampling,
+        logprobs: u32,
+    ) bool {
+        return !no_drafts and
+            !prompt_logprobs and
+            caps_drafts and
+            internal_max_draft_tokens > 0 and
+            noSamplingPenalties(sampling) and
+            (lifecycle.isGreedyTemperature(sampling.temperature) or has_df2_tree) and
+            logprobs == 0;
+    }
+
     fn isPureGreedy(sampling: Sampling) bool {
-        return sampling.temperature <= 0.0 and noSamplingPenalties(sampling);
+        return lifecycle.isGreedyTemperature(sampling.temperature) and noSamplingPenalties(sampling);
     }
 
     /// Exact Salmon et al. (2011) Philox-4x32-10 counter-based PRNG (matches quickdraft ABI v3).
@@ -1452,16 +1474,15 @@ pub const Qwen4EngineRuntime = struct {
     const MAX_GPU_TOPK: u32 = 64;
 
     fn isGreedySampling(sampling: Sampling) bool {
-        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0) return true;
+        if (lifecycle.isGreedyTemperature(sampling.temperature) or sampling.top_k == 1 or sampling.min_p >= 1.0) return true;
         return !std.math.isFinite(1.0 / sampling.temperature);
     }
 
     fn usesGpuTopK(sampling: Sampling, vocab_size: u32) bool {
-        return sampling.temperature > 0.0 and
+        return !isGreedySampling(sampling) and
             sampling.top_k >= 1 and
             sampling.top_k <= MAX_GPU_TOPK and
             sampling.top_k < vocab_size and
-            sampling.min_p < 1.0 and
             noSamplingPenalties(sampling);
     }
 
@@ -3329,13 +3350,15 @@ pub const Qwen4EngineRuntime = struct {
 
     fn canReqUseSpec(self: *const Qwen4EngineRuntime, req: *const QueuedReq) bool {
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        return !req.no_drafts and
-            !req.prompt_logprobs and
-            self.caps.drafts and
-            self.internal_max_draft_tokens > 0 and
-            noSamplingPenalties(req.sampling) and
-            (req.sampling.temperature <= 0.0 or has_df2_tree) and
-            req.logprobs == 0;
+        return shouldUseSpec(
+            req.no_drafts,
+            req.prompt_logprobs,
+            self.caps.drafts,
+            self.internal_max_draft_tokens,
+            has_df2_tree,
+            req.sampling,
+            req.logprobs,
+        );
     }
 
     /// Pop queued submissions from the thread-safe inbox and register them with `quickbatch.Scheduler`.
@@ -3652,6 +3675,7 @@ pub const Qwen4EngineRuntime = struct {
             seq,
             req.prompt,
             &eff_cache,
+            is_solo_admit,
             &gpu_slot,
             &cached,
         );
@@ -3809,7 +3833,7 @@ pub const Qwen4EngineRuntime = struct {
             lane.solo_spec.?.deinit(self.allocator);
             lane.solo_spec = null;
         }
-        if (lane.plain_steps > 0 and req.sampling.temperature > 0.0) {
+        if (lane.plain_steps > 0 and !isGreedySampling(req.sampling)) {
             const d_s: f64 = @floatFromInt(lane.plain_steps);
             const ag = @as(f64, @floatFromInt(lane.plain_dec_gpu_ns)) / 1.0e6 / d_s;
             const ac = @as(f64, @floatFromInt(lane.plain_sample_cpu_ns)) / 1.0e6 / d_s;
@@ -4935,6 +4959,8 @@ pub const Qwen4EngineRuntime = struct {
             while (self.inbox_submit.items.len == 0 and
                 self.active_lane_count == 0 and
                 self.cancel_epoch == self.seen_cancel_epoch and
+                self.test_idle_hook == null and
+                (self.scheduler_faulted or (if (self.scheduler) |*s| s.pendingCount() == 0 else true)) and
                 !self.closing and
                 !self.trim_pending)
             {
@@ -4962,6 +4988,27 @@ pub const Qwen4EngineRuntime = struct {
                 self.trim_pending = false;
                 self.trim_freed_bytes = freed;
                 self.trim_done = true;
+                self.cond.broadcast(io);
+                self.mu.unlock(io);
+                continue;
+            }
+            if (self.test_idle_hook) |idle_hook| {
+                const idle_ctx = self.test_idle_hook_ctx.?;
+                self.test_idle_hook = null;
+                self.test_idle_hook_ctx = null;
+                const is_idle = self.inbox_submit.items.len == 0 and
+                    self.active_lane_count == 0 and
+                    self.live_reqs.items.len == 0 and
+                    (self.scheduler_faulted or (if (self.scheduler) |*s| s.pendingCount() == 0 else true));
+                if (is_idle and !self.closing) {
+                    self.mu.unlock(io);
+                    idle_hook(idle_ctx, self.model_handle);
+                    self.mu.lockUncancelable(io);
+                    self.test_idle_hook_ran = true;
+                } else {
+                    self.test_idle_hook_ran = false;
+                }
+                self.test_idle_hook_done = true;
                 self.cond.broadcast(io);
                 self.mu.unlock(io);
                 continue;
@@ -5156,6 +5203,41 @@ fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
+}
+
+/// Test-only hook invoked on the engine's worker thread when the engine is idle.
+pub const TestIdleHook = *const fn (ctx: *anyopaque, model_handle: *anyopaque) void;
+
+/// Runs `hook(ctx, model_handle)` synchronously on the engine's worker thread (the `Ledger` owner
+/// thread) ONLY when no lane is active and no request is live/pending; refuses (returns `false`)
+/// otherwise, without weakening `Ledger.enforce_owner_thread`.
+pub fn runIdleHookForTest(handle: *anyopaque, hook: TestIdleHook, ctx: *anyopaque) bool {
+    const rt = EngineHandles.acquireLive(handle) orelse return false;
+    defer EngineHandles.releaseLive(rt);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    if (rt.closing or rt.test_idle_hook != null) return false;
+    if (rt.inbox_submit.items.len != 0 or rt.active_lane_count != 0 or rt.live_reqs.items.len != 0) return false;
+    if (rt.onWorker()) {
+        if (!rt.scheduler_faulted) {
+            if (rt.scheduler) |*s| {
+                if (s.pendingCount() != 0) return false;
+            }
+        }
+        rt.mu.unlock(io);
+        defer rt.mu.lockUncancelable(io);
+        hook(ctx, rt.model_handle);
+        return true;
+    }
+    rt.test_idle_hook = hook;
+    rt.test_idle_hook_ctx = ctx;
+    rt.test_idle_hook_done = false;
+    rt.test_idle_hook_ran = false;
+    rt.cond.broadcast(io);
+    while (!rt.test_idle_hook_done and !rt.closing) {
+        rt.cond.waitUncancelable(io, &rt.mu);
+    }
+    return rt.test_idle_hook_ran;
 }
 
 /// The model of an open engine, for a test that reads its state in an event of a running request.
@@ -6026,6 +6108,52 @@ test "engine_entry (quicksilver#2237): full-vocab and GPU Top-K filters match qu
             }
         }
     }
+}
+
+test "engine_entry (#2252): greedy temperature floor matches qslifecycle.isGreedyTemperature across sampler and MTP use_spec" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const logits = [_]f32{ 1.0, 0.999 };
+    const topk_vals = [_]f32{ 1.0, 0.999 };
+    const topk_ids = [_]i32{ 0, 1 };
+
+    // 1. T = 0.005 (< 0.01) is greedy: argmax (token 0) for every seed on full-vocab and Top-K paths.
+    const cfg_below: Sampling = .{ .temperature = 0.005 };
+    const cfg_below_topk: Sampling = .{ .temperature = 0.005, .top_k = 2 };
+    var topk_scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer topk_scratch.deinit(alloc);
+    for (0..64) |seed| {
+        var rng = std.Random.DefaultPrng.init(@intCast(seed + 1));
+        const tok_full = Qwen4EngineRuntime.sampleNextTokenSlice(alloc, &logits, cfg_below, &rng);
+        try testing.expectEqual(@as(u32, 0), tok_full);
+        const dist_topk = Qwen4EngineRuntime.buildFilteredRowDistFromTopK(alloc, &topk_scratch, &topk_vals, &topk_ids, cfg_below_topk);
+        switch (dist_topk) {
+            .greedy => |best| try testing.expectEqual(@as(u32, 0), best),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // 2. T = 0.01 is at/above the floor: still samples stochastically (both tokens drawn across seeds).
+    const cfg_at: Sampling = .{ .temperature = 0.01 };
+    var seen0 = false;
+    var seen1 = false;
+    for (0..64) |seed| {
+        var rng = std.Random.DefaultPrng.init(@intCast(seed + 1));
+        const tok = Qwen4EngineRuntime.sampleNextTokenSlice(alloc, &logits, cfg_at, &rng);
+        if (tok == 0) seen0 = true else if (tok == 1) seen1 = true;
+    }
+    try testing.expect(seen0 and seen1);
+
+    // 3. Predicates and MTP-capable request drafting gate (`use_spec` with `has_df2_tree == false`).
+    try testing.expect(Qwen4EngineRuntime.isPureGreedy(cfg_below));
+    try testing.expect(!Qwen4EngineRuntime.isPureGreedy(cfg_at));
+    try testing.expect(Qwen4EngineRuntime.isGreedySampling(cfg_below));
+    try testing.expect(!Qwen4EngineRuntime.isGreedySampling(cfg_at));
+    try testing.expect(!Qwen4EngineRuntime.usesGpuTopK(.{ .temperature = 0.005, .top_k = 4 }, 1024));
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.005, .top_k = 4 }, 0, 1024));
+    try testing.expectEqual(@as(?u32, 4), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.01, .top_k = 4 }, 0, 1024));
+    try testing.expect(Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_below, 0));
+    try testing.expect(!Qwen4EngineRuntime.shouldUseSpec(false, false, true, 4, false, cfg_at, 0));
 }
 
 test "engine_entry: verifyTreeStochasticLazy is unbiased across T=0.7/top_p=0.9/top_k=4, T=1.0 unfiltered, and flat dist; biased mutant fails" {
@@ -8265,6 +8393,40 @@ test "engine_entry (#428 review #1 & #3): N=1 queued demand preserves solo mode 
         try testing.expectEqual(Reason.failed, s2.reason);
         // Subsequent stepOnce() stays false (no worker spin).
         try testing.expect(!rt.stepOnce());
+    }
+
+    // Part C (#428 group 40): runIdleHookForTest runs on the worker (Ledger owner) when idle and refuses when busy.
+    {
+        var open_req = open_args;
+        var einfo: Info = undefined;
+        var ev: Verdict = .{};
+        const rt = Qwen4EngineRuntime.open(&open_req, &einfo, &ev) orelse return error.TestUnexpectedResult;
+        const handle = try EngineHandles.register(rt);
+        defer EngineHandles.closeHandle(handle);
+
+        const Hook = struct {
+            ran_on_worker: bool = false,
+            fn run(ctx_ptr: *anyopaque, model_h: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                const seq = vtable_mod.ledgerPtr(model_h).open() catch return;
+                _ = vtable_mod.ledgerPtr(model_h).end(seq, 0, null) catch {};
+                self.ran_on_worker = true;
+            }
+        };
+        var h: Hook = .{};
+        try testing.expect(runIdleHookForTest(handle, Hook.run, @ptrCast(&h)));
+        try testing.expect(h.ran_on_worker);
+
+        // When a lane is active, runIdleHookForTest refuses immediately.
+        h.ran_on_worker = false;
+        rt.mu.lockUncancelable(io);
+        rt.active_lane_count = 1;
+        rt.mu.unlock(io);
+        try testing.expect(!runIdleHookForTest(handle, Hook.run, @ptrCast(&h)));
+        try testing.expect(!h.ran_on_worker);
+        rt.mu.lockUncancelable(io);
+        rt.active_lane_count = 0;
+        rt.mu.unlock(io);
     }
 }
 

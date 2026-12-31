@@ -2048,6 +2048,74 @@ test "gpu-batched-decode: N=1 queued request keeps solo pipelining and Ledger.se
         for (p0, 0..) |pt, i| try std.testing.expectEqual(@as(i32, @intCast(pt)), seq_toks[i]);
         for (emitted[0..5], 0..) |et, i| try std.testing.expectEqual(@as(i32, @intCast(et)), seq_toks[p0.len + i]);
     }
+
+    // Part C (Review #4 + #428 group 40): same direct vtable pipelining + `Ledger.seqTokens`
+    // check on an `oQ4e` MTP pack (where `mtp_observe_enabled` defaults true at slot reset).
+    {
+        var oq_tmp = std.testing.tmpDir(.{});
+        defer oq_tmp.cleanup();
+        const OQ_PLE_BASE: u32 = 61;
+        var oq_nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, OQ_PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+        const oq_pack = try oq4e_layout.build(a, .{
+            .layers = 4,
+            .vocab = VOCAB,
+            .experts = 16,
+            .ple_shards = 2,
+            .ple_shard_rows = @divExact(oq_nh.total_rows, 2),
+            .ple_base = OQ_PLE_BASE,
+        });
+        try writeOq4ePack(io, oq_tmp.dir, a, oq_pack, &oq_nh);
+        const oq_dir = try oq_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        const vtb = vt.loadVtableV3();
+        var minfo: vt.QsModelInfo = .{};
+        var mv: vt.Verdict = .{};
+        const mh = vtb.open.?(&.{
+            .model_dir = vt.Str.of(oq_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":256}"),
+            .host = &host,
+        }, &minfo, &mv) orelse return error.TestUnexpectedResult;
+        defer vtb.close.?(mh);
+
+        var slot_u64: u64 = 0;
+        var cached: u32 = 0;
+        const ch: vt.CacheHint = .{ .keep = false, .cold = true };
+        try std.testing.expect(vtb.alloc_slot.?(mh, 1, Span.of(&p0), &ch, &slot_u64, &cached).isOk());
+        defer vtb.free_slot.?(mh, slot_u64, 0, 0);
+        const sl: u32 = @intCast(slot_u64);
+        vt.setSlotDFlash2TapEnabled(mh, sl, false);
+        vt.setSlotMtpObserveEnabled(mh, sl, false);
+
+        var pf_logits: [VOCAB]f32 = undefined;
+        var pf_len: usize = 0;
+        try std.testing.expect(vtb.prefill.?(mh, slot_u64, Span.of(&p0), 0, true, &pf_logits, VOCAB, &pf_len).isOk());
+        var first_tok: u32 = 0;
+        for (1..VOCAB) |vi| {
+            if (pf_logits[vi] > pf_logits[first_tok]) first_tok = @intCast(vi);
+        }
+
+        var emitted: [6]u32 = undefined;
+        emitted[0] = first_tok;
+        try std.testing.expect(vt.submitPlainGreedyFirst(mh, sl, first_tok, false).isOk());
+        for (0..5) |step_i| {
+            if (step_i < 4) try std.testing.expect(vt.submitPlainGreedyNext(mh, sl, false).isOk());
+            var out_t: u32 = 0;
+            try std.testing.expect(vt.finishPlainGreedyStep(mh, sl, &out_t).isOk());
+            emitted[step_i + 1] = out_t;
+        }
+        const ledger = vt.ledgerPtr(mh);
+        const seq_h = vt.seqHandleForSlotForTest(mh, sl) orelse return error.TestUnexpectedResult;
+        const seq_toks = try ledger.seqTokens(seq_h);
+        try std.testing.expectEqual(p0.len + 5, seq_toks.len);
+        for (p0, 0..) |pt, i| try std.testing.expectEqual(@as(i32, @intCast(pt)), seq_toks[i]);
+        for (emitted[0..5], 0..) |et, i| try std.testing.expectEqual(@as(i32, @intCast(et)), seq_toks[p0.len + i]);
+    }
 }
 
 test "gpu-batched-decode (M2): kept turn in Block 1 + trim preserves solo Block 0 MTP drafter" {
@@ -2229,5 +2297,271 @@ test "gpu-batched-decode (M2): kept turn in Block 1 + trim preserves solo Block 
         try std.testing.expectEqual(@as(usize, 12), c_solo.len);
         try std.testing.expect(c_solo.drafted > 0);
         std.debug.print("[pool-blocks] M2 kept-turn-in-block1 + trim -> solo drafts (drafted={d}): PASS\n", .{c_solo.drafted});
+    }
+}
+
+test "gpu-batched-decode (N1 + N2 + S1): alternating solo keeps draft & resume, trim discards mid-build block, and GPU N=1 keeps mem_snap quiet" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const is_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!is_nax) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const OQ_PLE_BASE: u32 = 61;
+    var nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, OQ_PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const pack = try oq4e_layout.build(a, .{
+        .layers = 4,
+        .vocab = VOCAB,
+        .experts = 16,
+        .ple_shards = 2,
+        .ple_shard_rows = @divExact(nh.total_rows, 2),
+        .ple_base = OQ_PLE_BASE,
+    });
+    try writeOq4ePack(io, tmp.dir, a, pack, &nh);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
+
+    // Part 1 (N2 + monotonic peak): trim during an in-flight PoolBlock build discards the build
+    // cleanly so no block publishes after trim, and liveMemoryStats.peak stays monotonic across
+    // building, refusal, and trim.
+    {
+        var exec = try metal_exec.MetalExecutor.initWithOptions(
+            alloc,
+            model_dir,
+            cfg,
+            .oq4e,
+            .resident,
+            null,
+            512,
+            64,
+            .bf16,
+            false,
+            8,
+            0,
+            &nh,
+            null,
+            null,
+            null,
+        );
+        defer exec.deinit();
+        const peak0 = exec.liveMemoryStats(false).peak;
+        try std.testing.expect(exec.requestPoolBlockIfNeeded(1, null, null));
+        try std.testing.expectEqual(@as(u32, 1), exec.poolBuildingBlockIdx());
+        const peak_building = exec.liveMemoryStats(false).peak;
+        try std.testing.expect(peak_building > peak0);
+
+        // Trim while Block 1 is building: MUST wait/discard it so nothing publishes afterward.
+        const tb = exec.trimEmptyExtraBlocks();
+        try std.testing.expectEqual(@as(u32, 1), tb.ready_places);
+        try std.testing.expect(!exec.isPoolAllocBusy());
+        try std.testing.expectEqual(@as(u32, 0), exec.poolBuildingBlockIdx());
+        try std.testing.expectEqual(@as(?u32, null), exec.pollPoolBlockReady());
+        try std.testing.expectEqual(@as(u32, 1), exec.readyPlacesCount());
+        try std.testing.expect(exec.extra_blocks[0] == null);
+        // Peak stays monotonic after discarding/trimming the building block.
+        const peak_after_trim = exec.liveMemoryStats(false).peak;
+        try std.testing.expect(peak_after_trim >= peak_building);
+        std.debug.print("[pool-blocks] N2 trim-during-build discard + monotonic peak ({d} -> {d}): PASS\n", .{ peak0, peak_after_trim });
+    }
+
+    const entry = qwen4.engine_entry;
+    const vt = qwen4.vtable;
+    const Span = vt.Span(u32);
+    const Collector = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: entry.Reason = .failed,
+        len: usize = 0,
+        drafted: u64 = 0,
+        cached: u32 = 0,
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ev_io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(ev_io);
+            defer self.mu.unlock(ev_io);
+            switch (ev.kind) {
+                .tokens => self.len += ev.tokensSlice().len,
+                .finished => {
+                    self.done = true;
+                    self.reason = ev.reason;
+                    self.drafted = ev.stats.drafted;
+                    if (ev.cached > 0) self.cached = ev.cached;
+                    self.cond.broadcast(ev_io);
+                },
+                else => {
+                    if (ev.cached > 0) self.cached = ev.cached;
+                },
+            }
+            return .go;
+        }
+        fn waitDone(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            defer self.mu.unlock(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+        }
+    };
+    var host_ctx: u8 = 0;
+    const HostFn = struct {
+        fn log(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const host: vt.Host = .{ .ctx = @ptrCast(&host_ctx), .log = HostFn.log, .wake = HostFn.wake };
+    const eng = entry.loadEngineV2();
+
+    // Part 2 (N1): Two alternating solo conversations with `keep = true` on `max_concurrent = 4`
+    // (where Block 1 builds during req 1 and is ready before req 2). Every solo request MUST take
+    // place 0 and draft (`drafted > 0`), and a continuing turn MUST hit (`cached > 0`) AND draft!
+    {
+        var info: entry.Info = .{};
+        var open_v: entry.Verdict = .{};
+        const eh = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 1024,
+            .max_concurrent = 4,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":64,\"prompt_reuse\":true}"),
+            .host = &host,
+        }, &info, &open_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh);
+
+        var conv_a1: [540]u32 = undefined;
+        var conv_b1: [540]u32 = undefined;
+        var conv_b2: [560]u32 = undefined;
+        for (&conv_a1, 0..) |*t, i| t.* = @intCast((i * 17 + 5) % VOCAB);
+        for (&conv_b1, 0..) |*t, i| t.* = @intCast((i * 23 + 13) % VOCAB);
+        @memcpy(conv_b2[0..540], &conv_b1);
+        for (conv_b2[540..], 0..) |*t, i| t.* = @intCast((i * 31 + 9) % VOCAB);
+
+        // Solo 1: Conv A (keep=true, triggers Block 1 build).
+        var ca1: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 1, &.{
+            .prompt = Span.of(&conv_a1),
+            .max_tokens = 12,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 101, .history_len = 520 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&ca1), .event = Collector.onEvent }).isOk());
+        ca1.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, ca1.reason);
+        try std.testing.expect(ca1.drafted > 0);
+
+        // Solo 2: Conv B (different conversation, while Block 1 is ready + Conv A kept on slot 0):
+        // MUST evict Conv A on slot 0 and draft (`drafted > 0`), NOT land in Block 1!
+        var cb1: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 2, &.{
+            .prompt = Span.of(&conv_b1),
+            .max_tokens = 12,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 202, .history_len = 520 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&cb1), .event = Collector.onEvent }).isOk());
+        cb1.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, cb1.reason);
+        try std.testing.expect(cb1.drafted > 0);
+
+        // Solo 3: Conv B turn 2 (resumes Conv B on slot 0): MUST hit (`cached > 0`) AND draft!
+        var cb2: Collector = .{};
+        try std.testing.expect(eng.submit.?(eh, 3, &.{
+            .prompt = Span.of(&conv_b2),
+            .max_tokens = 12,
+            .no_drafts = false,
+            .cache = .{ .keep = true, .key = 202, .history_len = 520 },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&cb2), .event = Collector.onEvent }).isOk());
+        cb2.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, cb2.reason);
+        try std.testing.expect(cb2.cached > 0);
+        try std.testing.expect(cb2.drafted > 0);
+        std.debug.print("[pool-blocks] N1 alternating solo keep drafts + resumes (a1_draft={d}, b1_draft={d}, b2_cached={d}, b2_draft={d}): PASS\n", .{
+            ca1.drafted, cb1.drafted, cb2.cached, cb2.drafted,
+        });
+    }
+
+    // Part 3 (S1 GPU-bound): max_concurrent=1 on a real GPU engine MUST NOT advance `mem_snap.seq`
+    // across decode steps (zero snapshot publication on the N=1 decode hot path).
+    {
+        var info1: entry.Info = .{};
+        var open_v1: entry.Verdict = .{};
+        const eh1 = eng.open.?(&.{
+            .model_dir = vt.Str.of(model_dir),
+            .model_type = vt.Str.of("qwen4_moe"),
+            .config_json = .{},
+            .context = 256,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"resident\",\"prefill_chunk\":64,\"prompt_reuse\":false}"),
+            .host = &host,
+        }, &info1, &open_v1) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh1);
+
+        const mh = entry.modelForTest(eh1).?;
+        var p_s1: [16]u32 = undefined;
+        for (&p_s1, 0..) |*t, i| t.* = @intCast((i * 11 + 3) % VOCAB);
+
+        const StepSeqProbe = struct {
+            mh: *anyopaque,
+            first_tok_seq: u64 = 0,
+            last_tok_seq: u64 = 0,
+            tok_events: usize = 0,
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: entry.Reason = .failed,
+            fn onEvent(raw: *anyopaque, _: u64, ev: *const entry.Event) callconv(.c) entry.Action {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const ev_io = std.Io.Threaded.global_single_threaded.io();
+                self.mu.lockUncancelable(ev_io);
+                defer self.mu.unlock(ev_io);
+                switch (ev.kind) {
+                    .tokens => {
+                        const seq_now = vt.debugMemSnapSeq(self.mh);
+                        if (self.tok_events == 0) self.first_tok_seq = seq_now;
+                        self.last_tok_seq = seq_now;
+                        self.tok_events += 1;
+                    },
+                    .finished => {
+                        self.done = true;
+                        self.reason = ev.reason;
+                        self.cond.broadcast(ev_io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+            fn waitDone(self: *@This(), wait_io: std.Io) void {
+                self.mu.lockUncancelable(wait_io);
+                defer self.mu.unlock(wait_io);
+                while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+            }
+        };
+        var probe: StepSeqProbe = .{ .mh = mh };
+        try std.testing.expect(eng.submit.?(eh1, 1, &.{
+            .prompt = Span.of(&p_s1),
+            .max_tokens = 12,
+            .no_drafts = true,
+            .cache = .{ .keep = false, .cold = true },
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        }, .{ .ctx = @ptrCast(&probe), .event = StepSeqProbe.onEvent }).isOk());
+        probe.waitDone(io);
+        try std.testing.expectEqual(entry.Reason.length, probe.reason);
+        try std.testing.expect(probe.tok_events >= 2);
+        try std.testing.expectEqual(probe.first_tok_seq, probe.last_tok_seq);
+        std.debug.print("[pool-blocks] S1 GPU-bound max_concurrent=1 mem_snap.seq steady across {d} token events (seq={d}): PASS\n", .{
+            probe.tok_events, probe.last_tok_seq,
+        });
     }
 }

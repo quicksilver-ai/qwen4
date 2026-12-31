@@ -2297,6 +2297,9 @@ pub const MetalExecutor = struct {
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
+    /// Running monotonic high-water mark of total live GPU bytes (Block 0 + kept turn + building +
+    /// published extra blocks), updated on every allocation, refusal, turn, and trim (`1798720454088-0`).
+    peak_total_bytes: std.atomic.Value(u64) = .init(0),
 
     pub const PendingBatchedDecode = struct {
         pub const Mode = enum { bf16_greedy, f32_host };
@@ -4118,15 +4121,16 @@ pub const MetalExecutor = struct {
     }
 
     /// Live memory stats including dynamically published, currently building, and trimmed extra
-    /// pool blocks (`conc-full` §1.2, M6). `peak` is monotonically non-decreasing across `trim()`.
+    /// pool blocks (`conc-full` §1.2, M6). `peak` is a single running max of total active bytes,
+    /// strictly monotonic across builds, OS refusals, kept turns, and `trim()`.
     pub fn liveMemoryStats(self: *const MetalExecutor, kept_turn_held: bool) memory_plan.Stats {
         var st = self.memory.stats(kept_turn_held);
         if (self.pool_registry) |*reg| {
-            const extra_now = reg.live_extra_bytes + reg.buildingBytes();
-            st.active += extra_now;
-            const peak_extra = @max(reg.peak_extra_bytes, extra_now);
-            st.peak += peak_extra;
+            st.active += reg.live_extra_bytes + reg.buildingBytes();
         }
+        const cand = @max(st.active, st.peak);
+        const prev = @constCast(&self.peak_total_bytes).fetchMax(cand, .acq_rel);
+        st.peak = @max(prev, cand);
         return st;
     }
 
@@ -4186,6 +4190,7 @@ pub const MetalExecutor = struct {
                 self.last_block_alloc_ms = r.block.alloc_ms;
                 self.extra_blocks[r.extra_idx] = r.block;
                 const new_ready = reg.publishReadyBlock(r.extra_idx, bytes);
+                _ = self.liveMemoryStats(self.turn != null);
                 std.debug.print(
                     "qwen4[pool_block]: published block={d} places={d} bytes={d} ({d:.2} GiB) alloc_ms={d:.1} ready_places={d}\n",
                     .{ r.extra_idx + 1, self.extra_blocks[r.extra_idx].?.places_cap, bytes, @as(f64, @floatFromInt(bytes)) / (1 << 30), self.last_block_alloc_ms, new_ready },
@@ -4193,6 +4198,8 @@ pub const MetalExecutor = struct {
                 return .{ .ready_places = new_ready, .changed = true };
             },
             .refused => |rf| {
+                // Record peak before clearing `buildingBytes` so a refused build never lowers peak.
+                _ = self.liveMemoryStats(self.turn != null);
                 reg.recordOsRefusal();
                 std.log.warn(
                     "qwen4[pool_block]: OS refused block={d} ({s}); refusals={d}, staying on ready_places={d}",
@@ -4241,6 +4248,7 @@ pub const MetalExecutor = struct {
         const places = reg.contract.placesInExtraBlock(next_ei);
         if (w.requestBlock(next_ei, places)) {
             reg.setBuilding(next_ei, reg.contract.bytesInExtraBlock(next_ei));
+            _ = self.liveMemoryStats(self.turn != null);
             return .{ .started = true, .changed = true };
         }
         return .{};
@@ -4279,6 +4287,7 @@ pub const MetalExecutor = struct {
             self.last_block_alloc_ms = blk.alloc_ms;
             slot_opt.* = blk;
             _ = reg.publishReadyBlock(@intCast(ei), bytes);
+            _ = self.liveMemoryStats(self.turn != null);
         }
     }
 
@@ -4287,20 +4296,26 @@ pub const MetalExecutor = struct {
         ready_places: u32 = 1,
     };
 
-    /// Frees every extra pool block (`k >= 1`) with `active_places == 0 && in_flight == 0`.
-    /// Never trims a block that holds `df2_owner_slot` (M2 invariant: solo drafter lives on Block 0).
+    /// Frees every extra pool block (`k >= 1`) with `active_places == 0 && in_flight == 0`,
+    /// waiting for and discarding any in-flight build so no block is published after `trim` (N2).
+    /// M2 invariant: solo drafter stays on Block 0 (`owner_block == 0`).
     /// Must be called on the step thread after any in-flight GPU work completes.
     pub fn trimEmptyExtraBlocks(self: *MetalExecutor) TrimBlocksResult {
         self.discardPendingBatchedDecode();
+        _ = self.liveMemoryStats(self.turn != null);
+        if (self.pool_worker) |w| {
+            w.waitAndDiscardInFlight();
+        }
         const reg = &(self.pool_registry orelse return .{ .freed_bytes = 0, .ready_places = @intCast(self.slot_states.len) });
+        reg.clearBuilding();
         const owner_block: u32 = if (self.df2_owner_slot) |o|
             (if (reg.coordForHandle(o)) |c| c.block_idx else 0)
         else
             0;
+        std.debug.assert(owner_block == 0);
         var freed_total: u64 = 0;
         for (self.extra_blocks, 0..) |*blk_opt, ei| {
             if (blk_opt.* == null) continue;
-            if (owner_block == @as(u32, @intCast(ei)) + 1) continue;
             const freed = reg.trimExtraBlock(@intCast(ei));
             if (freed > 0) {
                 blk_opt.*.?.deinit();
