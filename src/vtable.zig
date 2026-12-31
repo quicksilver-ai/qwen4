@@ -1583,7 +1583,8 @@ pub fn prefillSliceAt(
     }
 
     if (h.rdna_hint) |*rh| {
-        const logits = rh.prefill(slot, tokens, pos_offset, is_last_chunk) catch |err| {
+        const next_chunk_tokens: []const u32 = if (lookahead) |la| la.next_tokens else &.{};
+        const logits = rh.prefillWithLookahead(slot, tokens, next_chunk_tokens, pos_offset, is_last_chunk) catch |err| {
             std.log.err("qwen4 rdna-hint prefill failed: {s}", .{@errorName(err)});
             h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));

@@ -2442,8 +2442,13 @@ pub const RdnaExecutor = struct {
         return try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
     }
 
-    /// Probes the active AMD RDNA chip when ROCr HSA is available, falling back to `gfx1201` on hosts without an AMD GPU.
+    /// Probes the active AMD RDNA chip via KFD sysfs (zero HSA init/shutdown cycle) or ROCr HSA fallback,
+    /// falling back to `gfx1201` on hosts without an AMD GPU.
     pub fn probeHostChip(allocator: Allocator) rdna_plan.TargetChip {
+        if (gpu_device.probeKfdRdnaDevice()) |kfd| {
+            if (kfd.gfx_target_version == 110501) return .gfx1151;
+            if (kfd.gfx_target_version == 120001) return .gfx1201;
+        }
         if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
             var ctx = ctx_val;
             defer ctx.deinit();

@@ -31,6 +31,7 @@ const model_weights = @import("shared/model_weights.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const spec_decode = @import("shared/spec_decode.zig");
+const gpu_device = @import("shared/gpu_device.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const forward_dataflow = @import("routes/forward_dataflow.zig");
 
@@ -207,26 +208,21 @@ const HintArg = enum { out };
 const HintRoute = enum { rdna4 };
 
 const HINT_SERVED_KERNELS = [_][:0]const u8{
-    // Served FWHT-256 rot/quant/aux kernels (16)
+    // Served FWHT-256 rot/quant/aux kernels (13)
     "qs_fmt_hint_fwht256_quant_i8_w4",
     "qs_fmt_hint_swiglu_fwht256_quant_i8_w4",
     "qs_fmt_hint_swiglu_fwht256_quant_i8_w1",
     "qs_fmt_hint_scale_silu_fwht256_quant_i8",
     "qs_fmt_hint_gdn_norm_gate_fwht256_q8",
-    "qs_fmt_hint_hc_comb_norm_f32",
     "qs_fmt_hint_hc_comb_norm_inj_f32",
-    "qs_fmt_hint_hc_comb_norm_fwht256_q8",
     "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8",
     "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8",
     "qs_fmt_hint_hc_comb_moe16_norm_inj_f32",
-    "qs_fmt_hint_gemm_f32_f32",
     "qs_fmt_hint_mtp_eh_add_f32",
     "qs_fmt_hint_embed_bf16_idx_f32",
     "qs_fmt_hint_inject_f32",
-    "qs_fmt_hint_gemm_f32_tall",
     "qs_fmt_hint_gemm_bf16_tall",
-    "qs_fmt_hint_router_bf16_m4",
-    // Served W8A8 dense GEMV, HC up-mix, fused LM-head argmax, and S4 draft LM-head kernels (35)
+    // Served W8A8 dense GEMV, HC up-mix, fused LM-head argmax, and S4 draft LM-head kernels (38)
     "qs_rdna_hint_gemv_q8_b4_m1",
     "qs_rdna_hint_gemv_q8_b5_m1",
     "qs_rdna_hint_gemv_q8_b6_m1",
@@ -239,10 +235,6 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_gemv_q8_b5_k64",
     "qs_rdna_hint_gemv_q8_b6_k64",
     "qs_rdna_hint_gemv_q8_b8_k64",
-    "qs_rdna_hint_gemv_q8_b4_r4",
-    "qs_rdna_hint_gemv_q8_b5_r4",
-    "qs_rdna_hint_gemv_q8_b6_r4",
-    "qs_rdna_hint_gemv_q8_b8_r4",
     "qs_rdna_hint_hc_up_mix_q8_b4_m1",
     "qs_rdna_hint_hc_up_mix_q8_b5_m1",
     "qs_rdna_hint_hc_up_mix_q8_b6_m1",
@@ -259,14 +251,13 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_pack_lmh_s4_b4",
     "qs_rdna_hint_pack_lmh_s4_b5",
     "qs_rdna_hint_pack_lmh_s4_b6",
-    "qs_rdna_hint_lmh_draft_s4_m1",
     "qs_rdna_hint_lmh_draft_s4_argmax_m1",
     "qs_rdna_hint_lmhead_argmax_b4",
     "qs_rdna_hint_lmhead_argmax_b5",
     "qs_rdna_hint_lmhead_argmax_b6",
     "qs_rdna_hint_lmhead_argmax_b8",
     "qs_rdna_hint_lmhead_argmax_reduce",
-    // Served dense INT8 WMMA + fused HC up-mix kernels (13)
+    // Served dense INT8 WMMA + fused HC up-mix kernels (16)
     "qs_rdna_hint_gemm_wmma_b4_i8",
     "qs_rdna_hint_gemm_wmma_b5_i8",
     "qs_rdna_hint_gemm_wmma_b6_i8",
@@ -275,11 +266,6 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_gemm_wmma_b5_i8_t128",
     "qs_rdna_hint_gemm_wmma_b6_i8_t128",
     "qs_rdna_hint_gemm_wmma_b8_i8_t128",
-    "qs_rdna_hint_gemm_wmma_b4_i8_m128_k256",
-    "qs_rdna_hint_gemm_wmma_b4_i8_n256_k128",
-    "qs_rdna_hint_gemm_wmma_b5_i8_n256_k128",
-    "qs_rdna_hint_gemm_wmma_b6_i8_n256_k128",
-    "qs_rdna_hint_gemm_wmma_b8_i8_n256_k128",
     "qs_rdna_hint_hc_up_mix_b4_i8",
     "qs_rdna_hint_hc_up_mix_b5_i8",
     "qs_rdna_hint_hc_up_mix_b6_i8",
@@ -288,19 +274,13 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_hc_up_mix_rn_b5_i8",
     "qs_rdna_hint_hc_up_mix_rn_b6_i8",
     "qs_rdna_hint_hc_up_mix_rn_b8_i8",
-    // Served W8A8 MoE decode/verify kernels (30)
+    // Served W8A8 MoE decode/verify kernels (24)
     "qs_rdna_hint_moe_gu_q8_b2_k64",
     "qs_rdna_hint_moe_gu_q8_b3_k64",
     "qs_rdna_hint_moe_gu_q8_b4_k64",
     "qs_rdna_hint_moe_gu_q8_b5_k64",
     "qs_rdna_hint_moe_gu_q8_b6_k64",
     "qs_rdna_hint_moe_gu_q8_b8_k64",
-    "qs_rdna_hint_moe_gu_dedup_q8_b2_k32",
-    "qs_rdna_hint_moe_gu_dedup_q8_b3_k32",
-    "qs_rdna_hint_moe_gu_dedup_q8_b4_k32",
-    "qs_rdna_hint_moe_gu_dedup_q8_b5_k32",
-    "qs_rdna_hint_moe_gu_dedup_q8_b6_k32",
-    "qs_rdna_hint_moe_gu_dedup_q8_b8_k32",
     "qs_rdna_hint_moe_gu_dedup_q8_b2_r4",
     "qs_rdna_hint_moe_gu_dedup_q8_b3_r4",
     "qs_rdna_hint_moe_gu_dedup_q8_b4_r4",
@@ -319,10 +299,9 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_dn_dedup_q8_b5_k32",
     "qs_rdna_hint_moe_dn_dedup_q8_b6_k32",
     "qs_rdna_hint_moe_dn_dedup_q8_b8_k32",
-    // Served grouped MoE INT8 WMMA + FP16 combine kernels (45)
+    // Served grouped MoE INT8 WMMA kernels (50)
     "qs_rdna_hint_moe_tiles",
     "qs_rdna_hint_moe_group_any",
-    "qs_rdna_hint_moe_combine_f16",
     "qs_rdna_hint_moe_gu_wmma_b2_i8_k256",
     "qs_rdna_hint_moe_gu_wmma_b3_i8_k256",
     "qs_rdna_hint_moe_gu_wmma_b4_i8_k256",
@@ -353,18 +332,24 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_rdna_hint_moe_gu_wmma_b5_i8_t64_n128_k128",
     "qs_rdna_hint_moe_gu_wmma_b6_i8_t64_n128_k128",
     "qs_rdna_hint_moe_gu_wmma_b8_i8_t64_n128_k128",
-    "qs_rdna_hint_moe_dn_wmma_b2_i8_t64_n128_k128",
-    "qs_rdna_hint_moe_dn_wmma_b3_i8_t64_n128_k128",
-    "qs_rdna_hint_moe_dn_wmma_b4_i8_t64_n128_k128",
-    "qs_rdna_hint_moe_dn_wmma_b5_i8_t64_n128_k128",
-    "qs_rdna_hint_moe_dn_wmma_b6_i8_t64_n128_k128",
-    "qs_rdna_hint_moe_dn_wmma_b8_i8_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b2_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b3_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b4_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b5_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b6_y16_t64_n128_k128",
     "qs_rdna_hint_moe_dn_wmma_b8_y16_t64_n128_k128",
+    "qs_rdna_hint_moe_gu_wmma_b2_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_gu_wmma_b3_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_gu_wmma_b4_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_gu_wmma_b5_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_gu_wmma_b6_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_gu_wmma_b8_i8_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b2_y16_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b3_y16_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b4_y16_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b5_y16_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b6_y16_t128_n128_k64",
+    "qs_rdna_hint_moe_dn_wmma_b8_y16_t128_n128_k64",
     // Lifted Form A & Form B kernels
     "qs_fusion_init_hc_f32",
     "qs_fusion_hc_norm_q8_f32",
@@ -377,11 +362,9 @@ const HINT_SERVED_KERNELS = [_][:0]const u8{
     "qs_fusion_qsa_iprep_f32",
     "qs_fusion_qsa_pool_f16",
     "qs_fusion_moe_router_f32",
-    "qs_fusion_moe_dedup_u32",
     "qs_fusion_pf_gemm_moe_group_u32",
     "pf_moe_group",
     "qs_fusion_rowdot_f32",
-    "qs_fusion_gemv_bf16_f32",
     "k_gemv_bf16_b4_fast",
     "k_gemv_bf16_b8_fast",
     "k_router_dedup_b8",
@@ -669,15 +652,13 @@ pub const RdnaHintExecutor = struct {
     suppress_mask: ?[]const bool,
     memory: memory_plan.MemoryPlan,
 
-    // Compiled pipelines (strictly launched kernels only)
+    // Compiled pipelines (strictly launched kernels only; zero dead pipelines)
     p_fwht_q8: qs.Pipeline,
     p_swiglu_fwht_q8: qs.Pipeline,
     p_swiglu_fwht_q8_w1: qs.Pipeline,
     p_scalesilu_fwht_q8: qs.Pipeline,
     p_gdn_norm_fwht_q8: qs.Pipeline,
-    p_hc_comb_f32: qs.Pipeline,
     p_hc_comb_inj_f32: qs.Pipeline,
-    p_hc_comb_fwht_q8: qs.Pipeline,
     p_hc_comb_fwht_inj_q8: qs.Pipeline,
     p_hc_comb_moe16_fwht_inj_q8: qs.Pipeline,
     p_hc_comb_moe16_inj_f32: qs.Pipeline,
@@ -689,39 +670,30 @@ pub const RdnaHintExecutor = struct {
     p_dense_gemv_q8: qs.Pipeline,
     p_dense_gemv_q8_m1: qs.Pipeline,
     p_dense_gemv_q8_k64: qs.Pipeline,
-    p_dense_gemv_q8_r4: qs.Pipeline,
     p_dense_wmma_64: qs.Pipeline,
     p_dense_wmma_128: qs.Pipeline,
-    p_dense_wmma_n256_k128: qs.Pipeline,
-    p_dense_wmma_b4_m128_k256: ?qs.Pipeline,
     p_lmhead_argmax: qs.Pipeline,
     p_lmhead_argmax_reduce: qs.Pipeline,
     p_moe_dec_gu_q8_k64: qs.Pipeline,
-    p_moe_dec_gu_dedup_q8_k32: qs.Pipeline,
     p_moe_dec_gu_dedup_q8_r4: qs.Pipeline,
     p_moe_dec_dn_q8_w1: qs.Pipeline,
     p_moe_dec_dn_dedup_q8_k32: qs.Pipeline,
-    p_pack_lmh_s4: qs.Pipeline,
-    p_lmh_draft_s4_m1: qs.Pipeline,
     p_lmh_draft_s4_argmax_m1: qs.Pipeline,
-    p_moe_dedup: qs.Pipeline,
     p_moe_tiles: qs.Pipeline,
     p_moe_wmma_gu_16: qs.Pipeline,
     p_moe_wmma_dn_16: qs.Pipeline,
     p_moe_wmma_gu_32: qs.Pipeline,
     p_moe_wmma_dn_32: qs.Pipeline,
     p_moe_wmma_gu_64_n128: qs.Pipeline,
-    p_moe_wmma_dn_64_n128: qs.Pipeline,
     p_moe_wmma_dn_64_n128_y16: qs.Pipeline,
-    p_moe_combine_f16: qs.Pipeline,
+    p_moe_wmma_gu_128_n128: qs.Pipeline,
+    p_moe_wmma_dn_128_n128_y16: qs.Pipeline,
     p_pf_moe_group_c2048: ?qs.Pipeline,
     p_moe_group_any: qs.Pipeline,
     p_mtp_eh_add: qs.Pipeline,
     p_embed_bf16_idx: qs.Pipeline,
     p_inject_f32: qs.Pipeline,
-    p_gemm_f32_tall: qs.Pipeline,
     p_gemm_bf16_tall: qs.Pipeline,
-    p_router_bf16_m4: qs.Pipeline,
     p_gemv_bf16_fast: qs.Pipeline,
     p_gemv_bf16_b8_fast: qs.Pipeline,
     p_router_dedup_b8: qs.Pipeline,
@@ -729,10 +701,8 @@ pub const RdnaHintExecutor = struct {
     p_mtp_dense_gemv_q8: qs.Pipeline,
     p_mtp_dense_gemv_q8_m1: qs.Pipeline,
     p_mtp_dense_gemv_q8_k64: qs.Pipeline,
-    p_mtp_dense_gemv_q8_r4: qs.Pipeline,
     p_mtp_dense_wmma_64: qs.Pipeline,
     p_mtp_dense_wmma_128: qs.Pipeline,
-    p_mtp_dense_wmma_n256_k128: qs.Pipeline,
     p_mtp_hc_up_mix_wmma: qs.Pipeline,
     p_mtp_hc_up_mix_rn_wmma: qs.Pipeline,
     p_mtp_hc_up_mix_q8_m1: qs.Pipeline,
@@ -764,17 +734,18 @@ pub const RdnaHintExecutor = struct {
     p_moe_group: qs.Pipeline,
     p_moe_combine: qs.Pipeline,
     p_pf_router: qs.Pipeline,
-    p_gemv_bf16: qs.Pipeline,
-    p_gemv_f32: qs.Pipeline,
     p_rowdot: qs.Pipeline,
     p_copy_strided: qs.Pipeline,
     p_samp_topk: qs.Pipeline,
     p_argmax: qs.Pipeline,
 
-    // Host staging buffers
+    // Host staging buffers + lookahead overlap state
     emb_stage_buf: []f32,
     ple_bf16_buf: []u16,
     ple_f32_buf: []f32,
+    staged_next_slot: ?u32 = null,
+    staged_next_pos: u32 = 0,
+    staged_next_len: usize = 0,
     logits_buf: []f32,
     samp_host_buf: []u32,
     round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
@@ -981,6 +952,10 @@ pub const RdnaHintExecutor = struct {
     ) RdnaHintExecutorError!u64 {
         if (!rdna_plan.isSupportedGeometry(cfg)) return error.InvalidGeometry;
         const dev_info: struct { chip: rdna_plan.TargetChip, vram: u64 } = blk: {
+            if (gpu_device.probeKfdRdnaDevice()) |kfd| {
+                if (kfd.gfx_target_version == 110501) break :blk .{ .chip = .gfx1151, .vram = kfd.vram_bytes };
+                if (kfd.gfx_target_version == 120001) break :blk .{ .chip = .gfx1201, .vram = kfd.vram_bytes };
+            }
             var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch break :blk .{ .chip = .gfx1201, .vram = 0 };
             defer ctx.deinit();
             var arch_buf: [64]u8 = @splat(0);
@@ -1107,7 +1082,6 @@ pub const RdnaHintExecutor = struct {
         const p_dense_gemv_q8 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8KernelName(tb));
         const p_dense_gemv_q8_m1 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8M1KernelName(tb));
         const p_dense_gemv_q8_k64 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8K64KernelName(tb));
-        const p_dense_gemv_q8_r4 = try c(ctx.dev, hsaco, try hint_policy.denseGemvQ8R4KernelName(tb));
         const p_hc_up_mix_wmma = try c(ctx.dev, hsaco, try hint_policy.hcUpMixWmmaKernelName(tb));
         const p_hc_up_mix_rn_wmma = try c(ctx.dev, hsaco, try hint_policy.hcUpMixRnWmmaKernelName(tb));
         const p_hc_up_mix_q8_m1 = try c(ctx.dev, hsaco, try hint_policy.hcUpMixQ8M1KernelName(tb));
@@ -1115,31 +1089,22 @@ pub const RdnaHintExecutor = struct {
         const p_hc_up_mix_q8 = try c(ctx.dev, hsaco, try hint_policy.hcUpMixQ8KernelName(tb));
         const p_dense_wmma_64 = try c(ctx.dev, hsaco, try hint_policy.denseWmma64KernelName(tb));
         const p_dense_wmma_128 = try c(ctx.dev, hsaco, try hint_policy.denseWmma128KernelName(tb));
-        const p_dense_wmma_n256_k128 = try c(ctx.dev, hsaco, try hint_policy.denseWmmaN256K128KernelName(tb));
-        const p_dense_wmma_b4_m128_k256: ?qs.Pipeline = if (tb == 4)
-            try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b4_i8_m128_k256")
-        else
-            null;
         const p_lmhead_argmax = try c(ctx.dev, hsaco, try hint_policy.lmheadArgmaxKernelName(tb));
         const p_lmhead_argmax_reduce = try c(ctx.dev, hsaco, "qs_rdna_hint_lmhead_argmax_reduce");
         const p_moe_dec_gu_q8_k64 = try c(ctx.dev, hsaco, try hint_policy.moeDecGuQ8K64KernelName(eb));
-        const p_moe_dec_gu_dedup_q8_k32 = try c(ctx.dev, hsaco, try hint_policy.moeDecGuDedupQ8K32KernelName(eb));
         const p_moe_dec_gu_dedup_q8_r4 = try c(ctx.dev, hsaco, try hint_policy.moeDecGuDedupQ8R4KernelName(eb));
         const p_moe_dec_dn_q8_w1 = try c(ctx.dev, hsaco, try hint_policy.moeDecDnQ8W1KernelName(eb));
         const p_moe_dec_dn_dedup_q8_k32 = try c(ctx.dev, hsaco, try hint_policy.moeDecDnDedupQ8K32KernelName(eb));
-        const p_pack_lmh_s4 = try c(ctx.dev, hsaco, try hint_policy.packLmhS4KernelName(tb));
-        const p_lmh_draft_s4_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_lmh_draft_s4_m1");
         const p_lmh_draft_s4_argmax_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_lmh_draft_s4_argmax_m1");
-        const p_moe_dedup = try c(ctx.dev, hsaco, "qs_fusion_moe_dedup_u32");
         const p_moe_tiles = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_tiles");
         const p_moe_wmma_gu_16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu16KernelName(eb));
         const p_moe_wmma_dn_16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn16KernelName(eb));
         const p_moe_wmma_gu_32 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu32KernelName(eb));
         const p_moe_wmma_dn_32 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn32KernelName(eb));
         const p_moe_wmma_gu_64_n128 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu64N128KernelName(eb));
-        const p_moe_wmma_dn_64_n128 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn64N128KernelName(eb));
         const p_moe_wmma_dn_64_n128_y16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn64N128Y16KernelName(eb));
-        const p_moe_combine_f16 = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_combine_f16");
+        const p_moe_wmma_gu_128_n128 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaGu128N128KernelName(eb));
+        const p_moe_wmma_dn_128_n128_y16 = try c(ctx.dev, hsaco, try hint_policy.moeWmmaDn128N128Y16KernelName(eb));
         const p_pf_moe_group_c2048: ?qs.Pipeline = if (arch == .gfx1151)
             try c(ctx.dev, hsaco, "pf_moe_group")
         else
@@ -1202,6 +1167,8 @@ pub const RdnaHintExecutor = struct {
             if (ctx.createArena(@intCast(s4_total))) |a_ok| {
                 var a = a_ok;
                 errdefer a.deinit();
+                var p_pack_lmh_s4 = try c(ctx.dev, hsaco, try hint_policy.packLmhS4KernelName(tb));
+                defer p_pack_lmh_s4.deinit();
                 const val_pack = try validateHintContract(@max(weights.arena.buf.len, s4_total));
                 const pack_ticket = val_pack.ticket();
                 var cb = try ctx.beginCommandBuffer(false);
@@ -1284,9 +1251,7 @@ pub const RdnaHintExecutor = struct {
             .p_swiglu_fwht_q8_w1 = try c(ctx.dev, hsaco, "qs_fmt_hint_swiglu_fwht256_quant_i8_w1"),
             .p_scalesilu_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_scale_silu_fwht256_quant_i8"),
             .p_gdn_norm_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_gdn_norm_gate_fwht256_q8"),
-            .p_hc_comb_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_f32"),
             .p_hc_comb_inj_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_inj_f32"),
-            .p_hc_comb_fwht_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_fwht256_q8"),
             .p_hc_comb_fwht_inj_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_norm_fwht256_inj_q8"),
             .p_hc_comb_moe16_fwht_inj_q8 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_moe16_norm_fwht256_inj_q8"),
             .p_hc_comb_moe16_inj_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_hc_comb_moe16_norm_inj_f32"),
@@ -1298,49 +1263,38 @@ pub const RdnaHintExecutor = struct {
             .p_dense_gemv_q8 = p_dense_gemv_q8,
             .p_dense_gemv_q8_m1 = p_dense_gemv_q8_m1,
             .p_dense_gemv_q8_k64 = p_dense_gemv_q8_k64,
-            .p_dense_gemv_q8_r4 = p_dense_gemv_q8_r4,
             .p_dense_wmma_64 = p_dense_wmma_64,
             .p_dense_wmma_128 = p_dense_wmma_128,
-            .p_dense_wmma_n256_k128 = p_dense_wmma_n256_k128,
-            .p_dense_wmma_b4_m128_k256 = p_dense_wmma_b4_m128_k256,
             .p_lmhead_argmax = p_lmhead_argmax,
             .p_lmhead_argmax_reduce = p_lmhead_argmax_reduce,
             .p_moe_dec_gu_q8_k64 = p_moe_dec_gu_q8_k64,
-            .p_moe_dec_gu_dedup_q8_k32 = p_moe_dec_gu_dedup_q8_k32,
             .p_moe_dec_gu_dedup_q8_r4 = p_moe_dec_gu_dedup_q8_r4,
             .p_moe_dec_dn_q8_w1 = p_moe_dec_dn_q8_w1,
             .p_moe_dec_dn_dedup_q8_k32 = p_moe_dec_dn_dedup_q8_k32,
-            .p_pack_lmh_s4 = p_pack_lmh_s4,
-            .p_lmh_draft_s4_m1 = p_lmh_draft_s4_m1,
             .p_lmh_draft_s4_argmax_m1 = p_lmh_draft_s4_argmax_m1,
-            .p_moe_dedup = p_moe_dedup,
             .p_moe_tiles = p_moe_tiles,
             .p_moe_wmma_gu_16 = p_moe_wmma_gu_16,
             .p_moe_wmma_dn_16 = p_moe_wmma_dn_16,
             .p_moe_wmma_gu_32 = p_moe_wmma_gu_32,
             .p_moe_wmma_dn_32 = p_moe_wmma_dn_32,
             .p_moe_wmma_gu_64_n128 = p_moe_wmma_gu_64_n128,
-            .p_moe_wmma_dn_64_n128 = p_moe_wmma_dn_64_n128,
             .p_moe_wmma_dn_64_n128_y16 = p_moe_wmma_dn_64_n128_y16,
-            .p_moe_combine_f16 = p_moe_combine_f16,
+            .p_moe_wmma_gu_128_n128 = p_moe_wmma_gu_128_n128,
+            .p_moe_wmma_dn_128_n128_y16 = p_moe_wmma_dn_128_n128_y16,
             .p_pf_moe_group_c2048 = p_pf_moe_group_c2048,
             .p_moe_group_any = try c(ctx.dev, hsaco, "qs_rdna_hint_moe_group_any"),
             .p_mtp_eh_add = try c(ctx.dev, hsaco, "qs_fmt_hint_mtp_eh_add_f32"),
             .p_embed_bf16_idx = try c(ctx.dev, hsaco, "qs_fmt_hint_embed_bf16_idx_f32"),
             .p_inject_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_inject_f32"),
-            .p_gemm_f32_tall = try c(ctx.dev, hsaco, "qs_fmt_hint_gemm_f32_tall"),
             .p_gemm_bf16_tall = try c(ctx.dev, hsaco, "qs_fmt_hint_gemm_bf16_tall"),
-            .p_router_bf16_m4 = try c(ctx.dev, hsaco, "qs_fmt_hint_router_bf16_m4"),
             .p_gemv_bf16_fast = p_gemv_bf16_fast,
             .p_gemv_bf16_b8_fast = p_gemv_bf16_b8_fast,
             .p_router_dedup_b8 = p_router_dedup_b8,
             .p_mtp_dense_gemv_q8 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_f32"),
             .p_mtp_dense_gemv_q8_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_m1"),
             .p_mtp_dense_gemv_q8_k64 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_k64"),
-            .p_mtp_dense_gemv_q8_r4 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemv_q8_b8_r4"),
             .p_mtp_dense_wmma_64 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8"),
             .p_mtp_dense_wmma_128 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_t128"),
-            .p_mtp_dense_wmma_n256_k128 = try c(ctx.dev, hsaco, "qs_rdna_hint_gemm_wmma_b8_i8_n256_k128"),
             .p_mtp_hc_up_mix_wmma = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_b8_i8"),
             .p_mtp_hc_up_mix_rn_wmma = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_rn_b8_i8"),
             .p_mtp_hc_up_mix_q8_m1 = try c(ctx.dev, hsaco, "qs_rdna_hint_hc_up_mix_q8_b8_m1"),
@@ -1371,8 +1325,6 @@ pub const RdnaHintExecutor = struct {
             .p_moe_group = try c(ctx.dev, hsaco, "qs_fusion_pf_gemm_moe_group_u32"),
             .p_moe_combine = try c(ctx.dev, hsaco, "pf_gemm_moe_combine"),
             .p_pf_router = try c(ctx.dev, hsaco, if (arch == .gfx1151) "pf_gemm_bf16_router_c2048" else "pf_gemm_bf16_router_c512"),
-            .p_gemv_bf16 = try c(ctx.dev, hsaco, "qs_fusion_gemv_bf16_f32"),
-            .p_gemv_f32 = try c(ctx.dev, hsaco, "qs_fmt_hint_gemm_f32_f32"),
             .p_rowdot = try c(ctx.dev, hsaco, "qs_fusion_rowdot_f32"),
             .p_copy_strided = try c(ctx.dev, hsaco, "qs_fusion_copy_strided_f32"),
             .p_samp_topk = try c(ctx.dev, hsaco, "k_qsa_samp_topk"),
@@ -1397,9 +1349,7 @@ pub const RdnaHintExecutor = struct {
         self.p_swiglu_fwht_q8_w1.deinit();
         self.p_scalesilu_fwht_q8.deinit();
         self.p_gdn_norm_fwht_q8.deinit();
-        self.p_hc_comb_f32.deinit();
         self.p_hc_comb_inj_f32.deinit();
-        self.p_hc_comb_fwht_q8.deinit();
         self.p_hc_comb_fwht_inj_q8.deinit();
         self.p_hc_comb_moe16_fwht_inj_q8.deinit();
         self.p_hc_comb_moe16_inj_f32.deinit();
@@ -1411,49 +1361,38 @@ pub const RdnaHintExecutor = struct {
         self.p_dense_gemv_q8.deinit();
         self.p_dense_gemv_q8_m1.deinit();
         self.p_dense_gemv_q8_k64.deinit();
-        self.p_dense_gemv_q8_r4.deinit();
         self.p_dense_wmma_64.deinit();
         self.p_dense_wmma_128.deinit();
-        self.p_dense_wmma_n256_k128.deinit();
-        if (self.p_dense_wmma_b4_m128_k256) |*p| p.deinit();
         self.p_lmhead_argmax.deinit();
         self.p_lmhead_argmax_reduce.deinit();
         self.p_moe_dec_gu_q8_k64.deinit();
-        self.p_moe_dec_gu_dedup_q8_k32.deinit();
         self.p_moe_dec_gu_dedup_q8_r4.deinit();
         self.p_moe_dec_dn_q8_w1.deinit();
         self.p_moe_dec_dn_dedup_q8_k32.deinit();
-        self.p_pack_lmh_s4.deinit();
-        self.p_lmh_draft_s4_m1.deinit();
         self.p_lmh_draft_s4_argmax_m1.deinit();
-        self.p_moe_dedup.deinit();
         self.p_moe_tiles.deinit();
         self.p_moe_wmma_gu_16.deinit();
         self.p_moe_wmma_dn_16.deinit();
         self.p_moe_wmma_gu_32.deinit();
         self.p_moe_wmma_dn_32.deinit();
         self.p_moe_wmma_gu_64_n128.deinit();
-        self.p_moe_wmma_dn_64_n128.deinit();
         self.p_moe_wmma_dn_64_n128_y16.deinit();
-        self.p_moe_combine_f16.deinit();
+        self.p_moe_wmma_gu_128_n128.deinit();
+        self.p_moe_wmma_dn_128_n128_y16.deinit();
         if (self.p_pf_moe_group_c2048) |*p| p.deinit();
         self.p_moe_group_any.deinit();
         self.p_mtp_eh_add.deinit();
         self.p_embed_bf16_idx.deinit();
         self.p_inject_f32.deinit();
-        self.p_gemm_f32_tall.deinit();
         self.p_gemm_bf16_tall.deinit();
-        self.p_router_bf16_m4.deinit();
         self.p_gemv_bf16_fast.deinit();
         self.p_gemv_bf16_b8_fast.deinit();
         self.p_router_dedup_b8.deinit();
         self.p_mtp_dense_gemv_q8.deinit();
         self.p_mtp_dense_gemv_q8_m1.deinit();
         self.p_mtp_dense_gemv_q8_k64.deinit();
-        self.p_mtp_dense_gemv_q8_r4.deinit();
         self.p_mtp_dense_wmma_64.deinit();
         self.p_mtp_dense_wmma_128.deinit();
-        self.p_mtp_dense_wmma_n256_k128.deinit();
         self.p_mtp_hc_up_mix_wmma.deinit();
         self.p_mtp_hc_up_mix_rn_wmma.deinit();
         self.p_mtp_hc_up_mix_q8_m1.deinit();
@@ -1484,8 +1423,6 @@ pub const RdnaHintExecutor = struct {
         self.p_moe_group.deinit();
         self.p_moe_combine.deinit();
         self.p_pf_router.deinit();
-        self.p_gemv_bf16.deinit();
-        self.p_gemv_f32.deinit();
         self.p_rowdot.deinit();
         self.p_copy_strided.deinit();
         self.p_samp_topk.deinit();
@@ -1546,6 +1483,7 @@ pub const RdnaHintExecutor = struct {
 
     pub fn resetSlot(self: *RdnaHintExecutor, slot: u32) RdnaHintExecutorError!void {
         if (slot >= self.slots.len) return error.InvalidSlot;
+        self.staged_next_slot = null;
         const sl = &self.slots[slot];
         sl.pos = 0;
         sl.active = false;
@@ -1584,51 +1522,70 @@ pub const RdnaHintExecutor = struct {
 
     pub fn rewindSlot(self: *RdnaHintExecutor, slot: u32, new_len: u32) RdnaHintExecutorError!void {
         if (slot >= self.slots.len) return error.InvalidSlot;
+        self.staged_next_slot = null;
         const sl = &self.slots[slot];
         if (new_len == sl.pos) return;
         if (new_len == 0) return self.resetSlot(slot);
         return error.RewindOutOfVerifyWindow;
     }
 
-    fn uploadEmbeddings(self: *RdnaHintExecutor, slot: u32, tokens: []const u32) RdnaHintExecutorError!void {
+    /// Pure-CPU embedding + PLE gather into host staging buffers (zero GPU calls, safe to run
+    /// concurrently behind an async GPU command buffer during lookahead prefill!).
+    fn decodeEmbeddingsToStage(self: *RdnaHintExecutor, prev_tokens: [2]u32, tokens: []const u32) RdnaHintExecutorError!void {
         const m = tokens.len;
+        self.staged_next_slot = null;
         for (tokens, 0..) |tok, i| {
             self.weights.gatherEmbedRowF32(tok, self.emb_stage_buf[i * H ..][0..H]);
         }
-        try self.scratch_arena.buf.copyFromHost(
-            self.ctx.queue,
-            self.scratch.emb_off,
-            std.mem.sliceAsBytes(self.emb_stage_buf[0 .. m * H]),
-        );
-
         if (self.cfg.has_ple) {
             if (self.weights.ple_resident) |*pr| {
                 const nh = &(self.ple_ngram orelse return error.MissingPleTable);
                 var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(self.cfg.ngram_eos);
-                prev_ctx[0] = self.slots[slot].ple_prev_tokens[0];
-                prev_ctx[1] = self.slots[slot].ple_prev_tokens[1];
+                prev_ctx[0] = prev_tokens[0];
+                prev_ctx[1] = prev_tokens[1];
                 try pr.gatherLinearF32(nh, prev_ctx, tokens, self.ple_f32_buf[0 .. m * H]);
-                try self.scratch_arena.buf.copyFromHost(
-                    self.ctx.queue,
-                    self.scratch.ple_emb_off,
-                    std.mem.sliceAsBytes(self.ple_f32_buf[0 .. m * H]),
-                );
             } else if (self.weights.ple_disk) |pd| {
                 const nh = &(self.ple_ngram orelse return error.MissingPleTable);
                 var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(self.cfg.ngram_eos);
-                prev_ctx[0] = self.slots[slot].ple_prev_tokens[0];
-                prev_ctx[1] = self.slots[slot].ple_prev_tokens[1];
+                prev_ctx[0] = prev_tokens[0];
+                prev_ctx[1] = prev_tokens[1];
                 try pd.gatherLinear(nh, prev_ctx, tokens, 128, self.ple_bf16_buf[0 .. m * H]);
                 for (self.ple_bf16_buf[0 .. m * H], self.ple_f32_buf[0 .. m * H]) |b16, *dst| {
                     dst.* = @bitCast(@as(u32, b16) << 16);
                 }
-                try self.scratch_arena.buf.copyFromHost(
-                    self.ctx.queue,
-                    self.scratch.ple_emb_off,
-                    std.mem.sliceAsBytes(self.ple_f32_buf[0 .. m * H]),
-                );
             }
         }
+    }
+
+    fn copyStagedEmbeddingsToScratch(self: *RdnaHintExecutor, m: usize) RdnaHintExecutorError!void {
+        const total = m * H;
+        const has_ple = self.cfg.has_ple and (self.weights.ple_resident != null or self.weights.ple_disk != null);
+        if (self.scratch_arena.buf.ptr) |base_ptr| {
+            const emb_dst: [*]f32 = @ptrCast(@alignCast(base_ptr + @as(usize, @intCast(self.scratch.emb_off))));
+            @memcpy(emb_dst[0..total], self.emb_stage_buf[0..total]);
+            if (has_ple) {
+                const ple_dst: [*]f32 = @ptrCast(@alignCast(base_ptr + @as(usize, @intCast(self.scratch.ple_emb_off))));
+                @memcpy(ple_dst[0..total], self.ple_f32_buf[0..total]);
+            }
+            return;
+        }
+        try self.scratch_arena.buf.copyFromHost(
+            self.ctx.queue,
+            self.scratch.emb_off,
+            std.mem.sliceAsBytes(self.emb_stage_buf[0..total]),
+        );
+        if (has_ple) {
+            try self.scratch_arena.buf.copyFromHost(
+                self.ctx.queue,
+                self.scratch.ple_emb_off,
+                std.mem.sliceAsBytes(self.ple_f32_buf[0..total]),
+            );
+        }
+    }
+
+    fn uploadEmbeddings(self: *RdnaHintExecutor, slot: u32, tokens: []const u32) RdnaHintExecutorError!void {
+        try self.decodeEmbeddingsToStage(self.slots[slot].ple_prev_tokens, tokens);
+        try self.copyStagedEmbeddingsToScratch(tokens.len);
     }
 
     fn encodeHintDenseExt(
@@ -1653,7 +1610,7 @@ pub const RdnaHintExecutor = struct {
             const pipe = switch (spec.variant) {
                 .tile_64x64 => if (is_mtp_b8) self.p_mtp_dense_wmma_64 else self.p_dense_wmma_64,
                 .tile_128x128 => if (is_mtp_b8) self.p_mtp_dense_wmma_128 else self.p_dense_wmma_128,
-                .tile_128x64_k256 => self.p_dense_wmma_b4_m128_k256 orelse return error.UnsupportedHintWidth,
+                .tile_128x64_k256 => return error.UnsupportedHintWidth,
             };
             try enc.bindPipeline(ticket, pipe);
             try enc.setBuffer(self.scratch_arena.buf.raw, self.scratch.rot_q_off, 0);
@@ -2489,8 +2446,10 @@ pub const RdnaHintExecutor = struct {
     }
 
 
-    fn runForwardChunk(
+    fn encodeForwardChunk(
         self: *RdnaHintExecutor,
+        cb: *qs.CommandBuffer,
+        ticket: anytype,
         slot: u32,
         m: u32,
         pos0: u32,
@@ -2498,8 +2457,8 @@ pub const RdnaHintExecutor = struct {
         run_samp_topk: bool,
         is_verify: bool,
         run_argmax: bool,
-        logits_dst_row: usize,
         defer_mtp_prefill: bool,
+        dispatches_out: *u32,
     ) RdnaHintExecutorError!void {
         const s = self.scratch;
         const sl = &self.slots[slot];
@@ -2507,10 +2466,6 @@ pub const RdnaHintExecutor = struct {
         const use_dense_wmma = hint_policy.selectHintRegime(chip, .dense, self.weights.trunk_bits, m) == .wmma_inline_i8;
         const use_moe_wmma = hint_policy.selectHintRegime(chip, .moe, self.weights.expert_bits, m) == .wmma_inline_i8;
 
-        const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
-        const ticket = val.ticket();
-        var cb = try self.ctx.beginCommandBuffer(true);
-        defer cb.release();
         var dispatches: u32 = 0;
 
         // 0a. MTP boundary carry (`pos0 > 0`, pair `(sl.mtp_h_off [pos0-1], emb[0] [pos0])`)
@@ -2518,7 +2473,7 @@ pub const RdnaHintExecutor = struct {
         if (!is_verify and self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0 and
             sl.mtp_observe_enabled and pos0 > 0 and sl.mtp_h_valid and sl.mtp_h_pos == pos0 - 1)
         {
-            try self.encodeMtpPrefillPiece(&cb, ticket, slot, 1, pos0 - 1, s.emb_off, true, sl.mtp_h_off, &dispatches);
+            try self.encodeMtpPrefillPiece(cb, ticket, slot, 1, pos0 - 1, s.emb_off, true, sl.mtp_h_off, &dispatches);
         }
 
         // 0b. Broadcast emb [m, 2048] -> res_hc [m, 4, 2048]
@@ -2554,9 +2509,9 @@ pub const RdnaHintExecutor = struct {
         for (self.weights.layers, 0..) |layer, li| {
             // Optional PLE injection BEFORE layer attn_hc
             if (layer.has_ple and self.cfg.has_ple) {
-                try self.encodeFwht(&cb, ticket, m, H, s.ple_emb_off, H, use_dense_wmma, false, &dispatches);
-                try self.encodeHintDense(&cb, ticket, m, layer.ple_key, s.ple_key_off, HC_DIM, 0, use_dense_wmma, false, &dispatches);
-                try self.encodeHintDense(&cb, ticket, m, layer.ple_val, s.ple_val_off, H, 0, use_dense_wmma, true, &dispatches);
+                try self.encodeFwht(cb, ticket, m, H, s.ple_emb_off, H, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.ple_key, s.ple_key_off, HC_DIM, 0, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.ple_val, s.ple_val_off, H, 0, use_dense_wmma, true, &dispatches);
 
                 // Norm key & query
                 {
@@ -2673,7 +2628,7 @@ pub const RdnaHintExecutor = struct {
 
             // A. Attention / GDN Hyper-Connection Pre-Mix
             const attn_inj_off = if (inj_ping == 0) s.inject_off else s.inject_off_b;
-            try self.encodeHcPreMix(&cb, ticket, m, layer.attn_hc, attn_inj_off, !hc_norm_ready, xn_rot_ready, hc_rstd_ready, !inj_ready, use_dense_wmma, &dispatches);
+            try self.encodeHcPreMix(cb, ticket, m, layer.attn_hc, attn_inj_off, !hc_norm_ready, xn_rot_ready, hc_rstd_ready, !inj_ready, use_dense_wmma, &dispatches);
             if (!inj_ready) inj_stride = 4;
 
             // B. Sequence Mixer (QSA or GDN)
@@ -2683,10 +2638,10 @@ pub const RdnaHintExecutor = struct {
                 const ip_off = sl.qsa_idx_base_off + @as(u64, qsa_idx) * one_qsa_ip;
 
                 // Q, K, V, Indexer QK all read current rotated `cur` and write disjoint buffers -> overlap!
-                try self.encodeHintDense(&cb, ticket, m, layer.q_proj, s.qkvz_off, 8192, 0, use_dense_wmma, false, &dispatches);
-                try self.encodeHintDense(&cb, ticket, m, layer.k_proj, s.qsa_k_off, 512, 0, use_dense_wmma, true, &dispatches);
-                try self.encodeHintDense(&cb, ticket, m, layer.v_proj, s.qsa_v_off, 512, 0, use_dense_wmma, true, &dispatches);
-                try self.encodeHintDense(&cb, ticket, m, layer.index_qk, s.qsa_iqk_off, 640, 0, use_dense_wmma, true, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.q_proj, s.qkvz_off, 8192, 0, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.k_proj, s.qsa_k_off, 512, 0, use_dense_wmma, true, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.v_proj, s.qsa_v_off, 512, 0, use_dense_wmma, true, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.index_qk, s.qsa_iqk_off, 640, 0, use_dense_wmma, true, &dispatches);
 
                 // QK-norm + RoPE + F16 KV write
                 {
@@ -2833,8 +2788,8 @@ pub const RdnaHintExecutor = struct {
                 }
 
                 // O-proj: attn_out [m, 4096] -> FWHT -> o_proj [2048, 4096] -> block_out [m, 2048]
-                try self.encodeFwht(&cb, ticket, m, 4096, s.qkv_conv_off, 4096, use_dense_wmma, false, &dispatches);
-                try self.encodeHintDense(&cb, ticket, m, layer.o_proj, s.block_out_off, H, 0, use_dense_wmma, false, &dispatches);
+                try self.encodeFwht(cb, ticket, m, 4096, s.qkv_conv_off, 4096, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.o_proj, s.block_out_off, H, 0, use_dense_wmma, false, &dispatches);
                 qsa_idx += 1;
             } else {
                 const gdn_st_off = self.gdnRingSlotOff(sl.*, gdn_idx, sl.gdn_ring_idx);
@@ -2843,9 +2798,9 @@ pub const RdnaHintExecutor = struct {
                 // GDN in_proj_qkv + in_proj_ba write disjoint outputs -> overlap!
                 // For prefill (`m > 8`), defer `in_proj_z` to overlap concurrently with `pf_gdn_scan_hf`
                 // (`pf_gdn_scan_hf` does NOT read `z` or write `rot_q`/`rot_s` — 100% disjoint -> hides ~380ms!).
-                try self.encodeHintDense(&cb, ticket, m, layer.in_proj_qkv, s.qkvz_off, GDN_QKVZ_ELEMS, 0, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.in_proj_qkv, s.qkvz_off, GDN_QKVZ_ELEMS, 0, use_dense_wmma, false, &dispatches);
                 if (m <= 8) {
-                    try self.encodeHintDense(&cb, ticket, m, layer.in_proj_z, s.qkvz_off, GDN_QKVZ_ELEMS, 8192, use_dense_wmma, true, &dispatches);
+                    try self.encodeHintDense(cb, ticket, m, layer.in_proj_z, s.qkvz_off, GDN_QKVZ_ELEMS, 8192, use_dense_wmma, true, &dispatches);
                 }
 
                 // GDN in_proj_ba ([64, 2048] native BF16!) on unrotated cur_f32 [m, 2048] (overlaps with qkv & z!)
@@ -2862,7 +2817,7 @@ pub const RdnaHintExecutor = struct {
                     enc.end();
                     dispatches += 1;
                 } else {
-                    try self.encodeGemvBf16Fast(&cb, ticket, m, 64, H, s.ba_off, layer.in_proj_ba_bf16_off, s.cur_f32_off, 64, H, true, &dispatches);
+                    try self.encodeGemvBf16Fast(cb, ticket, m, 64, H, s.ba_off, layer.in_proj_ba_bf16_off, s.cur_f32_off, 64, H, true, &dispatches);
                 }
 
                 // Causal conv1d (k=4, hist=3) + SiLU: lifted `pf_conv_c` for prefill (m > 8, ~10x faster!)
@@ -2977,7 +2932,7 @@ pub const RdnaHintExecutor = struct {
                     // Overlap `in_proj_z` (`rot_{q,s} -> qkvz_off[8192..12288]`) concurrently with `pf_gdn_scan_hf`!
                     // Both fit in CU LDS simultaneously (`20.7 KiB + 17.4 KiB = 38.1 KiB < 64 KiB`) and touch disjoint buffers.
                     if (m > 8) {
-                        try self.encodeHintDense(&cb, ticket, m, layer.in_proj_z, s.qkvz_off, GDN_QKVZ_ELEMS, 8192, use_dense_wmma, true, &dispatches);
+                        try self.encodeHintDense(cb, ticket, m, layer.in_proj_z, s.qkvz_off, GDN_QKVZ_ELEMS, 8192, use_dense_wmma, true, &dispatches);
                     }
                 }
 
@@ -3008,7 +2963,7 @@ pub const RdnaHintExecutor = struct {
                 }
 
                 // GDN out_proj: rot -> out_proj [2048, 4096] -> block_out [m, 2048]
-                try self.encodeHintDense(&cb, ticket, m, layer.gdn_out, s.block_out_off, H, 0, use_dense_wmma, false, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.gdn_out, s.block_out_off, H, 0, use_dense_wmma, false, &dispatches);
                 gdn_idx += 1;
             }
 
@@ -3051,11 +3006,11 @@ pub const RdnaHintExecutor = struct {
 
             // D. MLP Hyper-Connection Pre-Mix (xn/rstd, rot_q/rot_s, AND inject partials already ready!)
             const mlp_inj_off = if (inj_ping == 0) s.inject_off else s.inject_off_b;
-            try self.encodeHcPreMix(&cb, ticket, m, layer.mlp_hc, mlp_inj_off, false, true, use_dense_wmma, false, use_dense_wmma, &dispatches);
+            try self.encodeHcPreMix(cb, ticket, m, layer.mlp_hc, mlp_inj_off, false, true, use_dense_wmma, false, use_dense_wmma, &dispatches);
 
             // E1. MoE Router (lifted `k_gemv_bf16_b{4,8}_fast` for M <= 8; striped for prefill) + Shared Expert!
             if (m <= 8) {
-                try self.encodeGemvBf16Fast(&cb, ticket, m, MOE_E, H, s.moe_logits_off, layer.router_bf16_off, s.cur_f32_off, MOE_E, H, false, &dispatches);
+                try self.encodeGemvBf16Fast(cb, ticket, m, MOE_E, H, s.moe_logits_off, layer.router_bf16_off, s.cur_f32_off, MOE_E, H, false, &dispatches);
             } else {
                 const router_stripe: u32 = if (self.arch == .gfx1151) 2048 else 512;
                 const router_grid: u32 = if (self.arch == .gfx1151) 256 else 64;
@@ -3074,8 +3029,8 @@ pub const RdnaHintExecutor = struct {
                 }
             }
             // E2. Shared Expert projections + gate dot overlap concurrently with router!
-            try self.encodeHintDense(&cb, ticket, m, layer.shexp_gate_proj, s.shexp_gu_off, 1024, 0, use_dense_wmma, true, &dispatches);
-            try self.encodeHintDense(&cb, ticket, m, layer.shexp_up_proj, s.shexp_gu_off, 1024, 512, use_dense_wmma, true, &dispatches);
+            try self.encodeHintDense(cb, ticket, m, layer.shexp_gate_proj, s.shexp_gu_off, 1024, 0, use_dense_wmma, true, &dispatches);
+            try self.encodeHintDense(cb, ticket, m, layer.shexp_up_proj, s.shexp_gu_off, 1024, 512, use_dense_wmma, true, &dispatches);
             {
                 var enc = try cb.beginComputeConcurrent();
                 try enc.bindPipeline(ticket, self.p_rowdot);
@@ -3135,8 +3090,8 @@ pub const RdnaHintExecutor = struct {
                     }
                     // Adaptive 1-wave/WG SwiGLU + FWHT-256 + i8 quant -> moe_mid_rot (i8) + moe_mid_s (f32)
                     // Overlap Shared Expert SwiGLU+FWHT (`s.shexp_gu_off -> s.rot_q/s`) concurrently!
-                    try self.encodeSwigluFwht(&cb, ticket, m * MOE_TOPK, MOE_INTER, s.moe_gu_off, 1024, s.moe_mid_rot_off, s.moe_mid_s_off, false, &dispatches);
-                    try self.encodeSwigluFwht(&cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
+                    try self.encodeSwigluFwht(cb, ticket, m * MOE_TOPK, MOE_INTER, s.moe_gu_off, 1024, s.moe_mid_rot_off, s.moe_mid_s_off, false, &dispatches);
+                    try self.encodeSwigluFwht(cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
                     // Zero-LDS deduplicated Down + weighted combine (`2048` WGs) + concurrent Shared Expert Down!
                     {
                         var enc = try cb.beginCompute();
@@ -3158,7 +3113,7 @@ pub const RdnaHintExecutor = struct {
                         enc.end();
                         dispatches += 1;
                     }
-                    try self.encodeHintDense(&cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
+                    try self.encodeHintDense(cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
                 } else {
                     {
                         var enc = try cb.beginCompute();
@@ -3188,8 +3143,8 @@ pub const RdnaHintExecutor = struct {
                         enc.end();
                         dispatches += 1;
                     }
-                    try self.encodeSwigluFwht(&cb, ticket, m * MOE_TOPK, MOE_INTER, s.moe_gu_off, 1024, s.moe_mid_rot_off, s.moe_mid_s_off, false, &dispatches);
-                    try self.encodeSwigluFwht(&cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
+                    try self.encodeSwigluFwht(cb, ticket, m * MOE_TOPK, MOE_INTER, s.moe_gu_off, 1024, s.moe_mid_rot_off, s.moe_mid_s_off, false, &dispatches);
+                    try self.encodeSwigluFwht(cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
                     // Down + weighted combine -> block_out [m, 2048] + concurrent Shared Expert Down!
                     {
                         var enc = try cb.beginCompute();
@@ -3208,7 +3163,7 @@ pub const RdnaHintExecutor = struct {
                         enc.end();
                         dispatches += 1;
                     }
-                    try self.encodeHintDense(&cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
+                    try self.encodeHintDense(cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
                 }
             } else {
                 // Top-8 Softmax for prefill (barrier waits on router + shexp_gate/up/rowdot)
@@ -3293,12 +3248,14 @@ pub const RdnaHintExecutor = struct {
                     .tile_16_k256 => self.p_moe_wmma_gu_16,
                     .tile_32_k256 => self.p_moe_wmma_gu_32,
                     .tile_64_n128_k128 => self.p_moe_wmma_gu_64_n128,
+                    .tile_128_n128_k64 => self.p_moe_wmma_gu_128_n128,
                 };
-                const use_y16 = (moe_dn_spec.variant == .tile_64_n128_k128);
+                const use_y16 = (moe_dn_spec.variant == .tile_64_n128_k128 or moe_dn_spec.variant == .tile_128_n128_k64);
                 const p_dn = switch (moe_dn_spec.variant) {
                     .tile_16_k256 => self.p_moe_wmma_dn_16,
                     .tile_32_k256 => self.p_moe_wmma_dn_32,
                     .tile_64_n128_k128 => self.p_moe_wmma_dn_64_n128_y16,
+                    .tile_128_n128_k64 => self.p_moe_wmma_dn_128_n128_y16,
                 };
 
                 // Grouped WMMA Gate+Up -> moe_gu [m*8, 1024]
@@ -3335,7 +3292,7 @@ pub const RdnaHintExecutor = struct {
                     enc.end();
                     dispatches += 1;
                 }
-                try self.encodeSwigluFwht(&cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
+                try self.encodeSwigluFwht(cb, ticket, m, MOE_INTER, s.shexp_gu_off, 1024, s.rot_q_off, s.rot_s_off, true, &dispatches);
                 // Rebuild worklist if `down` uses a different BM tile than `gate_up`.
                 if (moe_dn_spec.bm != moe_gu_spec.bm) {
                     var enc = try cb.beginCompute();
@@ -3368,7 +3325,7 @@ pub const RdnaHintExecutor = struct {
                     enc.end();
                     dispatches += 1;
                 }
-                try self.encodeHintDense(&cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
+                try self.encodeHintDense(cb, ticket, m, layer.shexp_down_proj, s.shexp_out_off, H, 0, use_dense_wmma, true, &dispatches);
                 // When `use_y16`, fuse FP16 `moe_ypair` combine directly into Step E4 (eliminates `moe_combine_f16` + `block_out`!)
                 if (use_y16) {
                     fuse_moe16 = true;
@@ -3526,7 +3483,7 @@ pub const RdnaHintExecutor = struct {
                 .inject_bf16_off = 0,
             };
             // Always use GEMV for lm_rows <= 8 (0-ULP row-invariant!)
-            try self.encodeHcPreMix(&cb, ticket, lm_rows, final_hc, s.inject_off, false, false, false, false, false, &dispatches);
+            try self.encodeHcPreMix(cb, ticket, lm_rows, final_hc, s.inject_off, false, false, false, false, false, &dispatches);
 
             if (run_argmax and lm_rows <= 4) {
                 // 2-stage fused Target LM-Head + Partial Argmax (eliminates 4 MB F32 logits write/read + p_argmax!)
@@ -3561,7 +3518,7 @@ pub const RdnaHintExecutor = struct {
                     dispatches += 1;
                 }
             } else {
-                try self.encodeHintDense(&cb, ticket, lm_rows, self.weights.lm_head, s.lmhead_off, self.cfg.vocab_size, 0, false, false, &dispatches);
+                try self.encodeHintDense(cb, ticket, lm_rows, self.weights.lm_head, s.lmhead_off, self.cfg.vocab_size, 0, false, false, &dispatches);
 
                 if (run_argmax) {
                     var enc = try cb.beginCompute();
@@ -3594,11 +3551,25 @@ pub const RdnaHintExecutor = struct {
 
         // G. Populate MTP layer KV/QSA caches for `(res_hc[0..m-2], emb[1..m-1])` during prefill!
         if (!defer_mtp_prefill and !is_verify and m >= 2 and self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0 and sl.mtp_observe_enabled) {
-            try self.encodeMtpPrefillPiece(&cb, ticket, slot, m - 1, pos0, s.emb_off + @as(u64, H) * 4, false, s.res_hc_off, &dispatches);
+            try self.encodeMtpPrefillPiece(cb, ticket, slot, m - 1, pos0, s.emb_off + @as(u64, H) * 4, false, s.res_hc_off, &dispatches);
         }
+        dispatches_out.* = dispatches;
+    }
 
-        _ = try cb.commitAndWait();
-
+    fn finishForwardChunkAfterWait(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        m: u32,
+        pos0: u32,
+        lm_rows: u32,
+        run_samp_topk: bool,
+        is_verify: bool,
+        run_argmax: bool,
+        logits_dst_row: usize,
+        dispatches: u32,
+    ) RdnaHintExecutorError!void {
+        const s = self.scratch;
+        const sl = &self.slots[slot];
         if (!is_verify and self.weights.mtp != null and self.slot_layout.mtp_attn_layers > 0) {
             sl.mtp_h_valid = true;
             sl.mtp_h_pos = pos0 + m - 1;
@@ -3630,12 +3601,91 @@ pub const RdnaHintExecutor = struct {
         };
     }
 
+    fn runForwardChunk(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        m: u32,
+        pos0: u32,
+        lm_rows: u32,
+        run_samp_topk: bool,
+        is_verify: bool,
+        run_argmax: bool,
+        logits_dst_row: usize,
+        defer_mtp_prefill: bool,
+    ) RdnaHintExecutorError!void {
+        const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
+        const ticket = val.ticket();
+        var cb = try self.ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var dispatches: u32 = 0;
+        try self.encodeForwardChunk(&cb, ticket, slot, m, pos0, lm_rows, run_samp_topk, is_verify, run_argmax, defer_mtp_prefill, &dispatches);
+        _ = try cb.commitAndWait();
+        try self.finishForwardChunkAfterWait(slot, m, pos0, lm_rows, run_samp_topk, is_verify, run_argmax, logits_dst_row, dispatches);
+    }
+
+    fn nextPlePrev(prev: [2]u32, tokens: []const u32) [2]u32 {
+        if (tokens.len >= 2) return .{ tokens[tokens.len - 2], tokens[tokens.len - 1] };
+        if (tokens.len == 1) return .{ prev[1], tokens[0] };
+        return prev;
+    }
+
     fn advancePlePrev(self: *RdnaHintExecutor, slot: u32, tokens: []const u32) void {
-        if (tokens.len >= 2) {
-            self.slots[slot].ple_prev_tokens = .{ tokens[tokens.len - 2], tokens[tokens.len - 1] };
-        } else if (tokens.len == 1) {
-            self.slots[slot].ple_prev_tokens = .{ self.slots[slot].ple_prev_tokens[1], tokens[0] };
+        self.slots[slot].ple_prev_tokens = nextPlePrev(self.slots[slot].ple_prev_tokens, tokens);
+    }
+
+    /// Lookahead prefill matching `RdnaExecutor.prefillWithLookahead`: overlaps CPU `embed_tokens` +
+    /// PLE gather + BF16->F32 for `next_chunk_tokens` behind GPU execution of `tokens` via `commitAsync()` + `wait()`.
+    pub fn prefillWithLookahead(
+        self: *RdnaHintExecutor,
+        slot: u32,
+        tokens: []const u32,
+        next_chunk_tokens: []const u32,
+        pos_offset: u32,
+        is_last_chunk: bool,
+    ) RdnaHintExecutorError![]const f32 {
+        if (tokens.len == 0) return error.InvalidTokenCount;
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        const max_chunk: usize = @max(@as(usize, self.prefill_chunk), 1);
+        if (tokens.len > max_chunk) {
+            self.staged_next_slot = null;
+            return self.prefill(slot, tokens, pos_offset, is_last_chunk);
         }
+        if (@as(u64, pos_offset) + tokens.len > self.context_window) return error.InvalidTokenCount;
+
+        if (self.staged_next_slot != null and self.staged_next_slot.? == slot and
+            self.staged_next_pos == pos_offset and self.staged_next_len == tokens.len)
+        {
+            self.staged_next_slot = null;
+            try self.copyStagedEmbeddingsToScratch(tokens.len);
+        } else {
+            self.staged_next_slot = null;
+            try self.uploadEmbeddings(slot, tokens);
+        }
+
+        const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
+        const ticket = val.ticket();
+        var cb = try self.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var dispatches: u32 = 0;
+        const lm_rows: u32 = if (is_last_chunk) 1 else 0;
+        try self.encodeForwardChunk(&cb, ticket, slot, @intCast(tokens.len), pos_offset, lm_rows, false, false, false, false, &dispatches);
+        try cb.commitAsync();
+        errdefer _ = cb.wait() catch {};
+
+        if (!is_last_chunk and next_chunk_tokens.len > 0 and next_chunk_tokens.len <= max_chunk) {
+            const next_prev = nextPlePrev(self.slots[slot].ple_prev_tokens, tokens);
+            try self.decodeEmbeddingsToStage(next_prev, next_chunk_tokens);
+            self.staged_next_slot = slot;
+            self.staged_next_pos = pos_offset + @as(u32, @intCast(tokens.len));
+            self.staged_next_len = next_chunk_tokens.len;
+        }
+
+        _ = try cb.wait();
+        try self.finishForwardChunkAfterWait(slot, @intCast(tokens.len), pos_offset, lm_rows, false, false, false, 0, dispatches);
+        self.advancePlePrev(slot, tokens);
+        self.slots[slot].pos = pos_offset + @as(u32, @intCast(tokens.len));
+        self.slots[slot].active = true;
+        return self.logitsRow(0) orelse return error.InvalidTokenCount;
     }
 
     pub fn prefill(
@@ -3648,21 +3698,53 @@ pub const RdnaHintExecutor = struct {
         if (tokens.len == 0) return error.InvalidTokenCount;
         if (slot >= self.slots.len) return error.InvalidSlot;
         const max_chunk: usize = @max(@as(usize, self.prefill_chunk), 1);
+        if (tokens.len <= max_chunk) {
+            if (@as(u64, pos_offset) + tokens.len > self.context_window) return error.InvalidTokenCount;
+            try self.uploadEmbeddings(slot, tokens);
+            try self.runForwardChunk(slot, @intCast(tokens.len), pos_offset, if (is_last_chunk) 1 else 0, false, false, false, 0, false);
+            self.advancePlePrev(slot, tokens);
+            self.slots[slot].pos = pos_offset + @as(u32, @intCast(tokens.len));
+            self.slots[slot].active = true;
+            return self.logitsRow(0) orelse return error.InvalidTokenCount;
+        }
 
         var done: usize = 0;
+        var cur_prev = self.slots[slot].ple_prev_tokens;
+        const first_n = @min(max_chunk, tokens.len);
+        try self.uploadEmbeddings(slot, tokens[0..first_n]);
         while (done < tokens.len) {
             const sub_n = @min(max_chunk, tokens.len - done);
             const sub_toks = tokens[done .. done + sub_n];
             const sub_pos = pos_offset + @as(u32, @intCast(done));
             if (@as(u64, sub_pos) + sub_n > self.context_window) return error.InvalidTokenCount;
             const sub_is_last = is_last_chunk and (done + sub_n == tokens.len);
+            const lm_rows: u32 = if (sub_is_last) 1 else 0;
 
-            try self.uploadEmbeddings(slot, sub_toks);
-            try self.runForwardChunk(slot, @intCast(sub_n), sub_pos, if (sub_is_last) 1 else 0, false, false, false, 0, false);
+            const val = try validateHintContract(@max(self.scratch_arena.buf.len, self.state_arena.buf.len));
+            const ticket = val.ticket();
+            var cb = try self.ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var dispatches: u32 = 0;
+            try self.encodeForwardChunk(&cb, ticket, slot, @intCast(sub_n), sub_pos, lm_rows, false, false, false, false, &dispatches);
+            try cb.commitAsync();
+            errdefer _ = cb.wait() catch {};
+
+            cur_prev = nextPlePrev(cur_prev, sub_toks);
+            const next_done = done + sub_n;
+            const next_n = if (next_done < tokens.len) @min(max_chunk, tokens.len - next_done) else 0;
+            if (next_n > 0) {
+                try self.decodeEmbeddingsToStage(cur_prev, tokens[next_done .. next_done + next_n]);
+            }
+
+            _ = try cb.wait();
+            try self.finishForwardChunkAfterWait(slot, @intCast(sub_n), sub_pos, lm_rows, false, false, false, 0, dispatches);
             self.advancePlePrev(slot, sub_toks);
             self.slots[slot].pos = sub_pos + @as(u32, @intCast(sub_n));
             self.slots[slot].active = true;
-            done += sub_n;
+            if (next_n > 0) {
+                try self.copyStagedEmbeddingsToScratch(next_n);
+            }
+            done = next_done;
         }
         return self.logitsRow(0) orelse return error.InvalidTokenCount;
     }
@@ -3886,6 +3968,7 @@ pub const RdnaHintExecutor = struct {
         out_draft_tokens: []u32,
     ) RdnaHintExecutorError!u32 {
         if (slot >= self.slots.len) return error.InvalidSlot;
+        self.staged_next_slot = null;
         const sl = &self.slots[slot];
         const cap = @min(@min(max_draft, self.maxDraftTokens()), @as(u32, @intCast(out_draft_tokens.len)));
         if (cap == 0 or !sl.mtp_h_valid or sl.pos == 0) return 0;
@@ -4038,6 +4121,7 @@ pub const RdnaHintExecutor = struct {
         verified_tokens: []const u32,
     ) RdnaHintExecutorError!void {
         if (slot >= self.slots.len) return error.InvalidSlot;
+        self.staged_next_slot = null;
         const sl = &self.slots[slot];
         const k: u32 = accepted + 1;
         if (sl.verify_len == 0 or k > sl.verify_len) return error.RewindOutOfVerifyWindow;
@@ -4110,6 +4194,7 @@ pub const RdnaHintExecutor = struct {
         out_next_draft: []u32,
     ) RdnaHintExecutorError!u32 {
         if (slot >= self.slots.len) return error.InvalidSlot;
+        self.staged_next_slot = null;
         const cap = @min(@min(next_max_draft, self.maxDraftTokens()), @as(u32, @intCast(out_next_draft.len)));
         if (cap == 0) {
             try self.commitSpeculativeRound(slot, accepted, verified_tokens);
