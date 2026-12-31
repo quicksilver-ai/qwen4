@@ -1434,9 +1434,9 @@ pub fn drafterOwner(model: *anyopaque) ?u32 {
 
 /// Transfers ownership of the single shared drafter (`dflash2` / `mtp`) to `new_owner` (or `null` when
 /// switching to `N >= 2` batched decode).
-pub fn setDrafterOwner(model: *anyopaque, new_owner: ?u32) void {
+pub fn setDrafterOwner(model: *anyopaque, new_owner: ?u32) error{GroupStepRunning}!void {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (h.gpu) |*g| g.setDrafterOwner(new_owner);
+    if (h.gpu) |*g| try g.setDrafterOwner(new_owner);
 }
 
 /// Drains and discards any pending lazy MTP pre-drafts across all slots.
@@ -1572,6 +1572,8 @@ fn cRewindSlot(model: *anyopaque, seq_u64: u64, new_len: u32) callconv(.c) Verdi
     const cur_len = h.engine.ledger.seqLen(seq) catch |err| return verdictFromLedgerError(err);
 
     if (new_len == 0) {
+        // The step still counts on the tokens of the sequence.
+        if (h.gpu) |*g| if (g.inGroupStep(slot)) return Verdict.named(.failed, "GroupStepRunning");
         if (h.rdna_gpu) |*r| {
             r.resetSlot(slot) catch |err| {
                 return Verdict.named(.failed, @errorName(err));
@@ -2051,20 +2053,27 @@ pub fn submitGroupGreedy(
         first += n;
     }
 
-    for (slots, rows, 0..) |sl, n, i| {
+    // If the step is refused, only the loans made here end. A request can hold one from a step that it has not committed.
+    var lent: [metal_exec.MAX_BATCH_SLOTS]u32 = undefined;
+    var n_lent: usize = 0;
+    for (slots, rows) |sl, n| {
         if (n == 1) continue;
+        const had = if (gpu.slotStateConstPtr(sl)) |st| st.verify_capture != null else false;
         gpu.lendVerifyCapture(sl) catch |err| {
-            for (slots[0..i]) |lent| gpu.returnVerifyCapture(lent);
+            for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
             return verdictFromPreGpuError(err);
         };
+        if (had) continue;
+        lent[n_lent] = sl;
+        n_lent += 1;
     }
     const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..slots.len], .{}) catch |err| {
-        for (slots) |sl| gpu.returnVerifyCapture(sl);
+        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
         return verdictFromLedgerError(err);
     };
     const ple_nh = if (h.engine.ple_ngram) |*nh| nh else null;
     gpu.submitGroupGreedy(slots, tokens, rows, ple_nh, &h.engine.telemetry) catch |err| {
-        for (slots) |sl| gpu.returnVerifyCapture(sl);
+        for (lent[0..n_lent]) |l| gpu.returnVerifyCapture(l);
         h.engine.ledger.complete(lease, .failed) catch {};
         std.log.err("qwen4 metal submitGroupGreedy failed: {s}", .{@errorName(err)});
         h.publishSnapshots();

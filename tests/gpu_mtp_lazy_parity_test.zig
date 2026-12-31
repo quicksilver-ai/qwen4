@@ -1352,7 +1352,7 @@ test "mtp lazy parity: observe M=1..8 invariance, QSA boundary crossing, SharedE
                 try testing.expectEqual(@as(u32, 0), exec2.pending_mtp_lazy.?.slot);
 
                 // Transfer drafter ownership to Slot 1: MUST drain Slot 0's pending lazy draft cleanly (no leak!).
-                exec2.setDrafterOwner(1);
+                try exec2.setDrafterOwner(1);
                 try testing.expect(exec2.pending_mtp_lazy == null);
                 exec2.resetSlotStateForce(1);
                 _ = try exec2.runForwardStep(1, p_hw, .prefill, true, &ple_nh, &tel);
@@ -1674,7 +1674,7 @@ test "shared 1x drafter ownership: non-owner slot returns 0 and increments draft
     // Transfer drafter ownership to slot 1 and run a fresh prefill on slot 1: now slot 1 drafts
     // and `drafts_skipped_not_owner` does not advance; slot 0 now skips and increments.
     // Compare slot 1's 4 drafts against a fresh `max_concurrent=1` executor to prove zero state leak.
-    exec.setDrafterOwner(1);
+    try exec.setDrafterOwner(1);
     try testing.expect(exec.slot_states[1].mtp != null);
     try testing.expect(exec.slot_states[0].mtp == null);
     exec.resetSlotStateForce(1);

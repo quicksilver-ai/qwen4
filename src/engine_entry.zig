@@ -3570,7 +3570,11 @@ pub const Qwen4EngineRuntime = struct {
     /// Single owner for shared 1x drafter ownership transfers across the entire engine.
     fn syncDrafterOwner(self: *Qwen4EngineRuntime, desired_owner: ?u32) void {
         if (vtable_mod.drafterOwner(self.model_handle) != desired_owner) {
-            vtable_mod.setDrafterOwner(self.model_handle, desired_owner);
+            vtable_mod.setDrafterOwner(self.model_handle, desired_owner) catch |err| {
+                // The owner only changes between steps, so this is a fault of the engine.
+                std.log.err("qwen4 setDrafterOwner failed: {s}", .{@errorName(err)});
+                self.scheduler_faulted = true;
+            };
         }
     }
 

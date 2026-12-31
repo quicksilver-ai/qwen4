@@ -1814,14 +1814,14 @@ test "gpu-batched-decode: 4 decoding + 1 off-step Pool Block allocation runs con
     // M2 + M6: setDrafterOwner(block-1 place) keeps drafter on Block 0 so trim never leaks/loses
     // verify_capture; liveMemoryStats includes buildingBytes() while a block is being built.
     const vc_before_m2 = exec.slot_states[0].verify_capture != null;
-    exec.setDrafterOwner(1);
+    try exec.setDrafterOwner(1);
     try std.testing.expectEqual(@as(?u32, null), exec.df2_owner_slot);
     try std.testing.expectEqual(vc_before_m2, exec.slot_states[0].verify_capture != null);
     try std.testing.expect(exec.slotStateConstPtr(1).?.verify_capture == null);
     const trimmed = exec.trimEmptyExtraBlocks();
     try std.testing.expect(trimmed.freed_bytes > 0);
     try std.testing.expectEqual(@as(u32, 1), trimmed.ready_places);
-    exec.setDrafterOwner(0);
+    try exec.setDrafterOwner(0);
     try std.testing.expectEqual(@as(?u32, 0), exec.df2_owner_slot);
     try std.testing.expectEqual(vc_before_m2, exec.slot_states[0].verify_capture != null);
 
@@ -2105,7 +2105,7 @@ test "gpu-batched-decode (M2): kept turn in Block 1 + trim preserves solo Block 
         try std.testing.expect(exec.slot_states[0].verify_capture != null);
         try std.testing.expect(exec.slot_states[0].mtp != null);
 
-        exec.setDrafterOwner(1);
+        try exec.setDrafterOwner(1);
         try std.testing.expectEqual(@as(?u32, null), exec.df2_owner_slot);
         try std.testing.expect(exec.slot_states[0].verify_capture != null);
         try std.testing.expect(exec.slot_states[0].mtp != null);
@@ -2115,7 +2115,7 @@ test "gpu-batched-decode (M2): kept turn in Block 1 + trim preserves solo Block 
         const trimmed = exec.trimEmptyExtraBlocks();
         try std.testing.expect(trimmed.freed_bytes > 0);
         try std.testing.expectEqual(@as(u32, 1), trimmed.ready_places);
-        exec.setDrafterOwner(0);
+        try exec.setDrafterOwner(0);
         try std.testing.expectEqual(@as(?u32, 0), exec.df2_owner_slot);
         try std.testing.expect(exec.slot_states[0].verify_capture != null);
         try std.testing.expect(exec.slot_states[0].mtp != null);

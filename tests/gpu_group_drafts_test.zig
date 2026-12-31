@@ -652,6 +652,65 @@ test "group drafts: a request can end while its step runs, and the others keep t
     }
 }
 
+test "group drafts: only the end of a request changes it while its step runs" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    // Place 0 decodes in the first step and drafts in the second.
+    const slots = [_]u32{ 0, 1 };
+    const tokens = [_]u32{ 21, 22, 23, 24, 25, 26 };
+    for ([_][2]u32{ .{ 1, 3 }, .{ 3, 3 } }) |rows| {
+        const all = tokens[0 .. rows[0] + rows[1]];
+        var want_tokens: [6]u32 = undefined;
+        var want: [2][]const []const u8 = undefined;
+        for ([_]bool{ false, true }) |disturb| {
+            for (slots, rows, 0..) |slot, n, i| {
+                m.exec.resetSlotStateForce(slot);
+                const prompt = try a.alloc(u32, 60 + 50 * i);
+                makePrompt(prompt, 0x0E4 + i);
+                try m.read(slot, prompt, prompt.len);
+                if (n > 1) try m.exec.lendVerifyCapture(slot);
+            }
+            try m.exec.submitGroupGreedy(&slots, all, &rows, &m.hash, &m.tel);
+            if (disturb) {
+                const owner = m.exec.df2_owner_slot;
+                try testing.expectError(error.GroupStepRunning, m.exec.setDrafterOwner(null));
+                try testing.expectError(error.GroupStepRunning, m.exec.setDrafterOwner(0));
+                try testing.expectEqual(owner, m.exec.df2_owner_slot);
+                for (slots) |slot| {
+                    try testing.expectError(error.GroupStepRunning, m.exec.commitSpeculativeRound(slot, 0, all[0..1], &m.hash, &m.tel));
+                    try testing.expectError(error.GroupStepRunning, m.exec.draftSpeculativeTree(slot, 5, 3, &.{}, &m.tel));
+                    // The step keeps the capture.
+                    m.exec.returnVerifyCapture(slot);
+                    try testing.expect(m.exec.slotStateConstPtr(slot).?.verify_capture != null);
+                }
+            }
+            const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            if (disturb) {
+                try testing.expectEqualSlices(u32, want_tokens[0..all.len], out.out_tokens[0..all.len]);
+            } else {
+                @memcpy(want_tokens[0..all.len], out.out_tokens[0..all.len]);
+            }
+            var first: usize = 0;
+            for (slots, rows, 0..) |slot, n, i| {
+                try testing.expect(out.row_finite[i] and !out.gone[i]);
+                if (n > 1) try m.exec.commitSpeculativeRound(slot, 1, all[first..][0..2], &m.hash, &m.tel);
+                const state = try liveState(a, &m, slot);
+                if (!disturb) want[i] = state else try testing.expectEqual(@as(usize, 0), try countWrong("disturbed step", 0, i, want[i], state));
+                first += n;
+            }
+        }
+    }
+    // After the step the owner can change.
+    try m.exec.setDrafterOwner(null);
+    try testing.expectEqual(@as(?u32, null), m.exec.df2_owner_slot);
+}
+
 test "group drafts: the next step waits for the commits, and without drafts it is the plain step" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();

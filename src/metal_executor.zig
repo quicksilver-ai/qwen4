@@ -1143,6 +1143,8 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     NoActiveVerifyCapture,
     /// A request has drafts from the last group step that it has neither committed nor given up.
     GroupStepNotCommitted,
+    /// The request is in a step for several requests that still runs.
+    GroupStepRunning,
     InvalidAcceptedCount,
     UnsupportedPartialRewind,
     InvalidRewindLength,
@@ -4203,8 +4205,16 @@ pub const MetalExecutor = struct {
         return made;
     }
 
-    /// Before a change of the state or the capture of `slot`: if a step for several requests runs with it, waits until
-    /// the GPU has finished, and the step then has no result for it. The other requests do not notice.
+    /// Whether a step for several requests runs with `slot`. Then only the end of the request may change its state or its
+    /// capture (`leaveGroupStep`). Everything else refuses with `GroupStepRunning`: the request goes on after the step.
+    pub fn inGroupStep(self: *const MetalExecutor, slot: u32) bool {
+        const pb = if (self.pending_batched) |*p| p else return false;
+        const bi = std.mem.indexOfScalar(u32, pb.slots[0..pb.count], slot) orelse return false;
+        return !pb.gone[bi];
+    }
+
+    /// For the end of a request, before its state goes: if a step for several requests runs with it, waits until the GPU
+    /// has finished, and the step then has no result for it. The other requests do not notice.
     fn leaveGroupStep(self: *MetalExecutor, slot: u32) void {
         const pb = if (self.pending_batched) |*p| p else return;
         const bi = std.mem.indexOfScalar(u32, pb.slots[0..pb.count], slot) orelse return;
@@ -4239,8 +4249,9 @@ pub const MetalExecutor = struct {
         return error.NoActiveVerifyCapture;
     }
 
+    /// Ends the loan, and the request gives up its drafts of the last check step. A step that runs keeps the capture.
     pub fn returnVerifyCapture(self: *MetalExecutor, slot: u32) void {
-        self.leaveGroupStep(slot);
+        if (self.inGroupStep(slot)) return;
         const gc = self.group_captures orelse return;
         // Place 0 keeps its own capture, but not its rows of a group step.
         if (slot == 0) if (self.slot_states[0].verify_capture) |*vc| if (vc.dflash2_group_taps != null) vc.clearActive();
@@ -4520,17 +4531,16 @@ pub const MetalExecutor = struct {
     /// `mtp`, `mtp_lazy`) within Block 0 (`slot 0`) or detaches (`null`).
     /// M2 invariant: solo drafter ownership NEVER moves into an extra Pool Block (`slot >= slot_states.len`),
     /// so `trimEmptyExtraBlocks` can never free or leak `verify_capture`/`mtp`/`mtp_lazy`.
-    pub fn setDrafterOwner(self: *MetalExecutor, new_owner: ?u32) void {
+    pub fn setDrafterOwner(self: *MetalExecutor, new_owner: ?u32) error{GroupStepRunning}!void {
         if (self.dflash2_slots.len > 1) return;
         const effective_owner: ?u32 = if (new_owner) |o|
             (if (o < self.slot_states.len) o else null)
         else
             null;
-        self.discardPendingMtpLazyAll();
         const prev_owner = self.df2_owner_slot orelse 0;
         const target = effective_owner orelse 0;
-        self.leaveGroupStep(prev_owner);
-        self.leaveGroupStep(target);
+        if (self.inGroupStep(prev_owner) or self.inGroupStep(target)) return error.GroupStepRunning;
+        self.discardPendingMtpLazyAll();
         if (self.dflash2_slots.len == 1) self.dflash2_slots[0].reset();
         if (self.slotStatePtr(prev_owner)) |prev_sl| {
             if (prev_sl.verify_capture) |*vc| vc.clearActive();
@@ -7207,6 +7217,7 @@ pub const MetalExecutor = struct {
     /// Pre-GPU validation for `draftSpeculativeTree` (zero GPU or slot state mutation).
     pub fn validateDraftSpeculativeTree(self: *const MetalExecutor, slot: u32) ExecutorError!void {
         if (self.slotStateConstPtr(slot) == null) return error.InvalidSlot;
+        if (self.inGroupStep(slot)) return error.GroupStepRunning;
         if (!self.usesDFlash2SelectorTree() or self.dflash2 == null or self.dflash2SlotConst(slot) == null) {
             return error.UnsupportedDFlash2Geometry;
         }
@@ -7742,6 +7753,7 @@ pub const MetalExecutor = struct {
         accepted_path_opt: ?[]const u32,
     ) ExecutorError!void {
         const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
+        if (self.inGroupStep(slot)) return error.GroupStepRunning;
         const vc = if (sl.verify_capture) |*v| v else return error.NoActiveVerifyCapture;
         const k_commit: u32 = accepted + 1;
         if (vc.active_len == 0 or k_commit > vc.active_len or verified_tokens.len != k_commit) {
@@ -7918,7 +7930,7 @@ pub const MetalExecutor = struct {
         host_has_model_mask: bool,
     ) bool {
         if (self.active_route == .oq4e) return false;
-        if (self.pending_plain_len != 0) return false;
+        if (self.pending_plain_len != 0 or self.inGroupStep(slot)) return false;
         if (host_has_model_mask and !self.weights.has_suppress_mask) return false;
         if (eos_len > 64) return false;
         const dw = if (self.dflash2) |*d| d else return false;
