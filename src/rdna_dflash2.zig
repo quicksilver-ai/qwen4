@@ -89,6 +89,12 @@ fn checkFixedSizes(cfg: *const drafter_dflash2.DFlash2Config, refusal: *model_we
     if (cfg.num_target_layers != DF_TAPS) return config_refusal.refuse(refusal, cfg.placeOf("target_layer_ids"), .{ .list = cfg.num_target_layers }, "a list of {d} layers on this GPU", .{DF_TAPS});
 }
 
+/// The mask token is a row of the embedding table of the model.
+fn checkMaskToken(cfg: *const drafter_dflash2.DFlash2Config, trunk_vocab: u32, refusal: *model_weights.Refusal) error{ConfigRefused}!void {
+    if (cfg.mask_token_id < trunk_vocab) return;
+    return config_refusal.refuse(refusal, cfg.placeOf("mask_token_id"), .{ .int = cfg.mask_token_id }, "a token of the model, which has {d}", .{trunk_vocab});
+}
+
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
@@ -402,6 +408,7 @@ pub const RdnaDFlash2State = struct {
         ctx: *qs.Context,
         dir_path: []const u8,
         trunk_layers: u32,
+        trunk_vocab: u32,
         gguf_index: *const gguf.GgufIndex,
         drafter_window: ?u32,
         refusal: *model_weights.Refusal,
@@ -414,6 +421,7 @@ pub const RdnaDFlash2State = struct {
         var cfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cfg_bytes, refusal);
         try drafter_dflash2.validateGeometry(cfg, refusal);
         try checkFixedSizes(&cfg, refusal);
+        try checkMaskToken(&cfg, trunk_vocab, refusal);
         // Physical RDNA HSACO ring stride is fixed at DF_WINDOW (2048); drafter_window caps
         // the live attention window read by `k_df_causal_gqa` via `ring_begin..ring_end`,
         // refusing positive values strictly smaller than `cfg.block_size`.
@@ -1101,6 +1109,14 @@ test "rdna_dflash2 (#411): a size that the AMD kernels do not have is refused wi
         try std.testing.expectError(error.ConfigRefused, result);
         try std.testing.expectEqualStrings(why, refusal.slice()["config.json: ".len..]);
     }
+}
+
+test "rdna_dflash2 (#411): a mask token that the model does not have is refused with its key" {
+    var refusal: model_weights.Refusal = .{};
+    const cfg = try drafter_dflash2.DFlash2Config.parseFromJson(std.testing.allocator, "{\"dflash_config\":{\"mask_token_id\":512}}", &refusal);
+    try checkMaskToken(&cfg, 513, &refusal);
+    try std.testing.expectError(error.ConfigRefused, checkMaskToken(&cfg, 512, &refusal));
+    try std.testing.expectEqualStrings("config.json: dflash_config.mask_token_id is 512, it must be a token of the model, which has 512", refusal.slice());
 }
 
 test "rdna_dflash2: weight layout and scratch plan are 4096-aligned and compact" {
