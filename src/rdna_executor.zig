@@ -1717,9 +1717,10 @@ pub const RdnaExecutor = struct {
         drafter_window: ?u32,
         suppress_mask: ?[]const bool,
     ) RdnaExecutorError!RdnaExecutor {
+        clearRefusal();
+        if (active_route != .rdna_gguf) return error.InvalidRoute;
         var drafter = try checkBeforeGpu(allocator, model_dir, cfg, draft_model_path, drafter_window);
         defer if (drafter) |*d| d.deinit();
-        if (active_route != .rdna_gguf) return error.InvalidRoute;
 
         var ctx = try gpu_device.openRdnaContext(allocator);
         errdefer ctx.deinit();
