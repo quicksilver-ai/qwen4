@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Names, formats and shapes of a small HINT8 or HINT4L pack and of a DFlash2 drafter for it, as the loader reads them.
-//! `plan_open_test.zig` writes only the headers; `gpu_dflash2_engine_test.zig` fills the tensors and runs the pack.
+//! `plan_open_test.zig` writes only the headers; `hint_pack_write.zig` fills the tensors, for the GPU tests.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

@@ -10,7 +10,8 @@ const qs = @import("quicksilver");
 const HINT8_CONFIG_JSON =
     \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
     \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
-    \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+    \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+    \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
     \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
 ;
 
@@ -475,6 +476,7 @@ test "issue14 N3: >128 GDN layers refused fail-closed at engine open, vtable ope
     const OVER_GDN_CONFIG_JSON =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":172,
         \\"full_attention_interval":4,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
         \\"eos_token_id":248044},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
@@ -482,6 +484,7 @@ test "issue14 N3: >128 GDN layers refused fail-closed at engine open, vtable ope
     const EXACT_128_GDN_CONFIG_JSON =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":170,
         \\"full_attention_interval":4,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
         \\"eos_token_id":248044},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;

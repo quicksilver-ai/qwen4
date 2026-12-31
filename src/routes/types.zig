@@ -9,6 +9,7 @@ const std = @import("std");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const kv_cache = @import("../kv_cache.zig");
+const served_model = @import("../shared/served_model.zig");
 
 pub const LayerKind = enum {
     gdn_moe,
@@ -46,16 +47,15 @@ pub const MAX_GDN_LAYERS: u32 = 128;
 
 pub const ValidationError = error{
     RoutePackMismatch,
-    UnsupportedQuantBits,
-    UnsupportedGroupSize,
-    UnsupportedBlockSize,
-    UnsupportedHadamard,
+    ModelValueNotServed,
     InvalidLayerGeometry,
     TooManyGdnLayers,
 };
 
-/// Counts the layers. Refuses more GDN layers than the fixed per-layer ping-pong tracking holds (`MAX_GDN_LAYERS`).
-pub fn checkLayerCounts(cfg: config.Config) ValidationError!kv_cache.LayerCounts {
+/// Counts the layers. Refuses a value that `served_model` does not serve, and more GDN layers than the fixed per-layer
+/// ping-pong tracking holds (`MAX_GDN_LAYERS`).
+pub fn checkSizes(cfg: config.Config) ValidationError!kv_cache.LayerCounts {
+    if (served_model.firstUnserved(&cfg) != null) return error.ModelValueNotServed;
     const counts = kv_cache.countLayers(cfg);
     if (counts.gdn_layers > MAX_GDN_LAYERS) return error.TooManyGdnLayers;
     return counts;

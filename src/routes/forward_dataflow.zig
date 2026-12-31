@@ -6343,6 +6343,20 @@ pub fn encodeOq4eQ2LmHeadGreedyArgmax(
     }
 }
 
+/// Optional barrier-free overlap callbacks invoked inside `encodeQ2LmHeadTopKWithOverlap` so
+/// independent dispatches (e.g. DFlash2 `hidden_projection`, deferred `QSA` pool+tail, and
+/// `GDN` replay waves) share the ~210 us Pass-1 Q2 LM-head and ~29 us 7-TG Pass-2 rerank waves
+/// without adding a single barrier or changing any kernel text.
+pub const Q2TopKOverlapHooks = struct {
+    ctx: ?*anyopaque = null,
+    /// Emitted AFTER `quant_hint8_rot_f16` + barrier, BEFORE `q2_g64_nax_smallm_lse1` (zero barrier
+    /// between hook launches and Pass-1 Q2 LM-head; tiny launches go first).
+    before_pass1: ?*const fn (ctx: *anyopaque, enc: *qs.Encoder) DataflowError!void = null,
+    /// Emitted AFTER Pass-2 `q2_top32_rerank_blk_lse` + `argmax_finite_f32_stage1` (still inside
+    /// Wave 2 before the caller's barrier ahead of `edges_probs`).
+    during_pass2: ?*const fn (ctx: *anyopaque, enc: *qs.Encoder) DataflowError!void = null,
+};
+
 /// Shared zero-drain Q2-G64 LM-Head + Exact HINT8 Top-K (`top_k in 1..32`, `need_lse=true`)
 /// returning exact top-K token IDs (`dst_top_ids [m, top_k] i32`) and exact logprobs
 /// (`dst_top_lps [m, top_k] f32`) for DFlash2 `candidate_selector`.
@@ -6358,6 +6372,36 @@ pub fn encodeQ2LmHeadTopK(
     dst_top_lps: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
     sc: Q2LmHeadScratch,
+) DataflowError!void {
+    return encodeQ2LmHeadTopKWithOverlap(
+        dev,
+        pcache,
+        enc,
+        x_bf16,
+        lm_head_in,
+        q2,
+        top_k,
+        dst_top_ids,
+        dst_top_lps,
+        nonfinite_flag,
+        sc,
+        .{},
+    );
+}
+
+pub fn encodeQ2LmHeadTopKWithOverlap(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    x_bf16: qs.Tensor,
+    lm_head_in: anytype,
+    q2: model_weights.LmHeadQ2,
+    top_k: u32,
+    dst_top_ids: qs.Tensor,
+    dst_top_lps: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    sc: Q2LmHeadScratch,
+    hooks: Q2TopKOverlapHooks,
 ) DataflowError!void {
     const lm_lin: model_weights.LinearTensor = if (@TypeOf(lm_head_in) == model_weights.LinearTensor)
         lm_head_in
@@ -6381,6 +6425,7 @@ pub fn encodeQ2LmHeadTopK(
     };
     _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, q2_tk_rot_spec);
     enc.memoryBarrierBuffers();
+    if (hooks.before_pass1) |f| try f(hooks.ctx.?, enc);
 
     const use_gemv = m_u32 == 1 and k_u32 <= 2048;
     const bn: u32 = if (use_gemv) 128 else 64;
@@ -6470,6 +6515,7 @@ pub fn encodeQ2LmHeadTopK(
         },
         else => return error.UnsupportedLinearLayout,
     }
+    if (hooks.during_pass2) |f| try f(hooks.ctx.?, enc);
 
     if (nonfinite_flag) |nf| {
         const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)

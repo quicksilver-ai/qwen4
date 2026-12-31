@@ -15,7 +15,6 @@ const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const pack_config = @import("shared/pack_config.zig");
-const served_model = @import("shared/served_model.zig");
 const suppress = @import("shared/suppress.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
@@ -152,11 +151,7 @@ pub const Engine = struct {
 
         const summary = routes.validateAndSummarizeRoute(active_route, cfg) catch |err| {
             var why: [160]u8 = undefined;
-            if (active_route == .rdna_gguf) {
-                diag.setRefusalFmt("{s}", .{routes.rdna.unsupportedValue(cfg, &why)});
-            } else if (err == error.InvalidLayerGeometry) {
-                if (served_model.firstUnserved(&cfg)) |unserved| diag.setRefusalFmt("config.json: {f}", .{unserved});
-            }
+            diag.setRefusalFmt("{s}", .{routes.refusedValue(active_route, cfg, &why)});
             return err;
         };
 
@@ -330,7 +325,8 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     const cfg_json =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
-        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;
     const gen_json = "{\"eos_token_id\":[248046,248044]}";
@@ -363,6 +359,7 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     // #111 review (g): openFromDir clamps requested context_window to max_position_embeddings.
     const cfg_short =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":8192,"eos_token_id":248044},
         \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
     ;

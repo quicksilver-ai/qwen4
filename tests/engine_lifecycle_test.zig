@@ -22,7 +22,8 @@ const OQ4E_CONFIG_JSON =
     \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
     \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
     \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,
-    \\"num_experts":256,"num_experts_per_tok":8,"num_nextn_predict_layers":1},
+    \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+    \\"num_nextn_predict_layers":1},
     \\"quantization":{"group_size":64,"bits":4}}
 ;
 
