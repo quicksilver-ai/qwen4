@@ -337,6 +337,14 @@ fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Ve
     };
 }
 
+/// For an error of `RdnaExecutor`, which keeps the reason itself.
+fn verdictFromRdnaPlan(err: anyerror) Verdict {
+    var refusal: model_weights.Refusal = .{};
+    const why = rdna_exec.lastRefusal();
+    if (why.len > 0) refusal.setFmt("{s}", .{why});
+    return verdictFromRdnaError(err, &refusal);
+}
+
 fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
     var cfg_diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
     const res = engine_mod.Engine.probePack(std.heap.page_allocator, model_dir.slice(), config_json.slice(), &cfg_diag);
@@ -452,12 +460,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         });
         if (has_gguf) {
             const chunk = resolveRdnaPrefillChunk(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, eng.prefill_chunk_requested, conc, eng.draft_model, o.memory_budget) catch |err| {
-                return verdictFromRdnaError(err, &refusal);
+                return verdictFromRdnaPlan(err);
             };
             bytes.* = rdna_exec.RdnaExecutor.planLoadBytesWithDrafterWindow(alloc, model_dir, cfg, eng.ple_ngram, ctx_win, chunk, conc, eng.draft_model, eng.drafter_window) catch |err| {
-                const detail = rdna_exec.lastRefusal();
-                if (detail.len > 0) refusal.setFmt("{s}", .{detail});
-                return verdictFromRdnaError(err, &refusal);
+                return verdictFromRdnaPlan(err);
             };
             return Verdict.ok;
         }
@@ -846,8 +852,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.draft_model,
             o.memory_budget,
         ) catch |err| {
-            const rdna_refusal: model_weights.Refusal = .{};
-            out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
+            out_verdict.* = verdictFromRdnaPlan(err);
             return err;
         };
         handle.engine.prefill_chunk = rdna_chunk;
@@ -875,10 +880,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     std.fmt.bufPrint(&msg_buf, "qwen4 RdnaExecutor.init failed (ctx={d} chunk={d}): {s}", .{ handle.engine.context_window, handle.engine.prefill_chunk, @errorName(err) }) catch "qwen4 RdnaExecutor.init failed";
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
-                std.log.err("{s}", .{msg});
-                var rdna_refusal: model_weights.Refusal = .{};
-                if (detail.len > 0) rdna_refusal.setFmt("{s}", .{detail});
-                out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
+                out_verdict.* = verdictFromRdnaPlan(err);
                 return err;
             },
         };
