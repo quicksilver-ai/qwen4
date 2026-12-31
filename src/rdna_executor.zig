@@ -41,6 +41,7 @@ const spec_decode = @import("shared/spec_decode.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
+const load_policy = @import("shared/load_policy.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const suppress_mod = @import("shared/suppress.zig");
@@ -136,6 +137,7 @@ pub const RdnaExecutorError = qs.Error || gguf.ParseError || rdna_dflash2.RdnaDF
     BatchTooLarge,
     RewindOutOfVerifyWindow,
     MemoryBudgetExceeded,
+    ArenaOutOfMemory,
     HsacoBundleMissing,
     HsacoBundleReadFailed,
     InvalidHsacoFormat,
@@ -2227,10 +2229,37 @@ const DlInfo = extern struct {
 
 extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
 
-/// The prompt kernel has the frequencies of one `rope_theta` built in.
-fn checkWave1RopeTheta(cfg: *const config.Config, refusal: *config.ParseRefusal) error{ConfigRefused}!void {
-    if (rdna_plan.isWave1RopeThetaSupported(cfg.rope_theta)) return;
-    return config_refusal.refuse(refusal, .{ .file = cfg.fileName(), .key = cfg.keyName("rope_theta") }, .{ .float32 = cfg.rope_theta }, "{d} on this GPU", .{rdna_plan.WAVE1_QK_ROPE_THETA});
+/// Pure budget gate shared by `initWithDrafterWindow` and unit tests (`331-B5`):
+/// compares planned device bytes against `load_policy.MemoryLimit.of(memory_budget_bytes, device_limit_bytes)`
+/// and records an actionable refusal with the planned size and effective limit before any arena allocation.
+pub fn checkMemoryBudget(
+    memory: memory_plan.MemoryPlan,
+    memory_budget_bytes: u64,
+    device_limit_bytes: u64,
+) RdnaExecutorError!void {
+    const eff = load_policy.MemoryLimit.of(memory_budget_bytes, device_limit_bytes);
+    if (!memory.fits(eff.bytes)) {
+        const limit_kind = if (memory_budget_bytes > 0) "memory_budget" else "device";
+        setRefusal(
+            "qwen4[rdna]: planned memory {d} B exceeds {s} limit {d} B",
+            .{ memory.loadBytes(), limit_kind, eff.bytes },
+        );
+        return error.MemoryBudgetExceeded;
+    }
+}
+
+/// Pure refusal formatter for GPU arena allocation failures (`331-B5`): names the arena and
+/// its requested byte size and returns `error.ArenaOutOfMemory` (never conflating host `OutOfMemory`).
+pub fn failNamedArena(name: []const u8, size_bytes: u64, err: anyerror) RdnaExecutorError {
+    setRefusal(
+        "qwen4[rdna]: {s} allocation failed ({d} B): {s}",
+        .{ name, size_bytes, @errorName(err) },
+    );
+    return error.ArenaOutOfMemory;
+}
+
+fn createNamedArena(ctx: *qs.Context, name: []const u8, size_bytes: u64) RdnaExecutorError!qs.Arena {
+    return ctx.createArena(@intCast(size_bytes)) catch |err| return failNamedArena(name, size_bytes, err);
 }
 
 var rdna_refusal: config.ParseRefusal = .{};
@@ -2532,7 +2561,11 @@ pub const RdnaExecutor = struct {
         repack_dense_q4: bool,
     ) RdnaExecutorError!u64 {
         clearRefusal();
-        _ = try rdna_plan.validateAndSummarize(cfg);
+        _ = rdna_plan.validateAndSummarize(cfg) catch |err| {
+            var why: [160]u8 = undefined;
+            setRefusal("{s}", .{rdna_plan.unsupportedValue(cfg, &why)});
+            return err;
+        };
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         defer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
@@ -2618,7 +2651,6 @@ pub const RdnaExecutor = struct {
         const arch_str = ctx.dev.archName(&arch_buf);
         const arch = RdnaArch.fromArchName(arch_str) orelse return error.UnsupportedTargetChip;
         const repack_dense_q4 = repack_dense_q4_opt;
-        if (arch.usesWave1Prefill()) try checkWave1RopeTheta(&cfg, &rdna_refusal);
 
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         errdefer idx.deinit();
@@ -2630,7 +2662,7 @@ pub const RdnaExecutor = struct {
         const conc = sizing.conc;
         const plan = sizing.plan;
         const memory = sizing.memory;
-        if (!memory.fits(memory_budget_bytes)) return error.MemoryBudgetExceeded;
+        try checkMemoryBudget(memory, memory_budget_bytes, gpu_device.memoryLimitBytes(ctx.dev));
 
         // Load precompiled AOT HSACO bundle (fail-closed, rt_jit == 0) in strict precedence (`B7`):
         // 1. Sibling to `libqwen4.so` (explicit operator / dev override)
@@ -2731,11 +2763,11 @@ pub const RdnaExecutor = struct {
             }
         }
 
-        var weights_arena = try ctx.createArena(@intCast(memory.bytes(.weights)));
+        var weights_arena = try createNamedArena(&ctx, "weights_arena", memory.bytes(.weights));
         errdefer weights_arena.deinit();
-        var state_arena = try ctx.createArena(@intCast(memory.bytes(.slot_state)));
+        var state_arena = try createNamedArena(&ctx, "state_arena", memory.bytes(.slot_state));
         errdefer state_arena.deinit();
-        var scratch_arena = try ctx.createArena(@intCast(memory.bytes(.scratch)));
+        var scratch_arena = try createNamedArena(&ctx, "scratch_arena", memory.bytes(.scratch));
         errdefer scratch_arena.deinit();
 
         // Initialize the permanent 4 KiB zero row (and optional LMH sync slot) at the tail of `state_arena`.
@@ -3798,7 +3830,7 @@ pub const RdnaExecutor = struct {
                         } else {
                             try enc.setBuffer(self.scratch_arena.buf.raw, @intCast(mp.scratch_lmhead_off), 1);
                         }
-                        try enc.setBytes(@ptrCast(&cp), @sizeOf(CopyStridedParams), 2);
+                        try enc.setValue(CopyStridedParams, &cp, 2);
                         try enc.bindPipeline(ticket, p_copy);
                         try enc.launchThreadgroups(ticket, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
                         enc.end();
@@ -11058,12 +11090,31 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(9_999_999.0));
         try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(10_000_001.0));
         try std.testing.expect(rdna_plan.isWave1RopeThetaSupported(10_000_000.0));
-        var refusal: config.ParseRefusal = .{};
-        var theta_cfg: config.Config = .{ .from_gguf = true };
-        try checkWave1RopeTheta(&theta_cfg, &refusal);
-        theta_cfg.rope_theta = 1_000_000.0;
-        try std.testing.expectError(error.ConfigRefused, checkWave1RopeTheta(&theta_cfg, &refusal));
-        try std.testing.expectEqualStrings("the GGUF metadata: qwen4exp.rope.freq_base is 1000000, it must be 10000000 on this GPU", refusal.slice());
+        var why_buf: [192]u8 = undefined;
+        var theta_cfg = fx.cfg;
+        theta_cfg.from_gguf = true;
+        try std.testing.expect(rdna_plan.isSupportedGeometry(theta_cfg));
+        theta_cfg.rope_theta = 500_000.0;
+        try std.testing.expect(!rdna_plan.isSupportedGeometry(theta_cfg));
+        try std.testing.expectError(error.InvalidLayerGeometry, rdna_plan.validateAndSummarize(theta_cfg));
+        const why = rdna_plan.unsupportedValue(theta_cfg, &why_buf);
+        try std.testing.expect(std.mem.indexOf(u8, why, "qwen4exp.rope.freq_base") != null);
+        try std.testing.expect(std.mem.indexOf(u8, why, "500000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, why, "10000000") != null);
+
+        // 331-B5: budget exceeded against device_limit when memory_budget=0, and arena allocation failure.
+        var mem_over = try memory_plan.MemoryPlan.init(4096, false);
+        try mem_over.add(.weights, 28 * (@as(u64, 1) << 30));
+        try mem_over.add(.slot_state, 6 * (@as(u64, 1) << 30));
+        clearRefusal();
+        try std.testing.expectError(error.MemoryBudgetExceeded, checkMemoryBudget(mem_over, 0, 32 * (@as(u64, 1) << 30)));
+        try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "exceeds device limit") != null);
+        try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "36507222016") != null);
+        clearRefusal();
+        try std.testing.expectEqual(error.ArenaOutOfMemory, failNamedArena("weights_arena", 21474836480, error.BufferAllocFailed));
+        try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "weights_arena") != null);
+        try std.testing.expect(std.mem.indexOf(u8, lastRefusal(), "21474836480") != null);
+        clearRefusal();
 
         const dctx = fx.dctx();
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
