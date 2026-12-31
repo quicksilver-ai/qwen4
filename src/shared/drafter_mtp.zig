@@ -532,7 +532,7 @@ fn allocHcScratch(
     const m_u32: u32 = @intCast(m);
     const use_dec_fused = m_u32 <= forward_dataflow.HC_DEC_MAX_M;
     const use_pf_fused = !use_dec_fused;
-    const dec_m: i32 = @intCast(@min(m_u32, turbonax_hc.graphs.SUPPORTED_L2_MAX_BM));
+    const dec_m: i32 = @intCast(@min(m_u32, forward_dataflow.HC_DEC_ROUND_ROWS));
     return .{
         .n4_unit = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
         .n4 = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),

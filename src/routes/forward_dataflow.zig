@@ -1090,6 +1090,10 @@ pub const DeferredHcWrite = struct {
 
 pub const HC_DEC_MAX_M: u32 = 64;
 
+/// Rows of one round of the decode kernels. turbonax cuts a round into pieces of 8 rows and launches them side by
+/// side, so the scratch holds every row of the round.
+pub const HC_DEC_ROUND_ROWS: u32 = turbonax_hc.hc_unified.MAX_M_ROWS;
+
 /// Transient HINT4L / HINT4v2 gate_up unpack descriptor (`[E, N, K]` int8) co-scheduled with
 /// compute-bound prefill GEMMs (`o_proj`, `router|shared_s1`, `shared_down|moe_s1`).
 pub const OverlapHint4lUnpack = struct {
@@ -1603,7 +1607,7 @@ pub fn encodeOq4eLmHeadDecode(
 
 /// Fused Hyper-Connection read with optional deferred `hcWrite` using `turbonax_hc` (`#47`, `#208`):
 /// - Decode/verify & small prefill (`1 <= M <= 64`, matching plugin `MLX_SERVE_QWEN4_HC_DEC_MAX_M=64`):
-///   `encodeHcL1Unified` -> `encodeHcL2Unified` tiled in `<= 8`-row slices (0-ULP bit-equal to plugin)
+///   `encodeHcL1Unified` -> `encodeHcL2Unified` in rounds of `HC_DEC_ROUND_ROWS` (0-ULP bit-equal to plugin)
 /// - Large prefill (`M > 64`): `encodeHcPrefillDown` -> `encodeHcSiluQuantRfPart` -> `encodeHcUpMixPrefillFromH` (3 launches)
 /// - Falls back to generic `encodeHcWrite` + `encodeHcRead` for weights or scratch that no fused path takes.
 pub fn encodeHcReadFused(
@@ -1743,7 +1747,7 @@ pub fn encodeHcReadFused(
         const up_s = if (hq == .hint8) hc.up_jhs_s.? else hc.up.hint_v2.w_s;
         var row_off: u32 = 0;
         while (row_off < m_u32) {
-            const bm_u32: u32 = @min(turbonax_hc.graphs.SUPPORTED_L2_MAX_BM, m_u32 - row_off);
+            const bm_u32: u32 = @min(HC_DEC_ROUND_ROWS, m_u32 - row_off);
             const bm_i: i32 = @intCast(bm_u32);
             const h_off_b: usize = @as(usize, row_off) * 4 * 2048 * 2;
             const m_off_b: usize = @as(usize, row_off) * 2048 * 2;
@@ -2493,7 +2497,7 @@ pub const TrunkPart = enum { gdn, attn, ple, hyper_connection, shared_expert };
 pub fn trunkIsUnpacked(part: TrunkPart, rows: u32) bool {
     return switch (part) {
         .gdn, .attn, .ple => linear_dispatch.trunkLinearNeedsUnpack(rows),
-        // `encodeHcReadFused` runs the decode kernels in slices of 8 rows up to here.
+        // `encodeHcReadFused` runs the decode kernels up to here.
         .hyper_connection => rows > HC_DEC_MAX_M,
         // The unified MoE kernels compute the shared expert together with the experts.
         .shared_expert => rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M,
@@ -3307,7 +3311,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.tokens_in_step > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
     const hc_affine_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M) m else 1;
     const hc_m_dec: i32 = if (spec.tokens_in_step <= HC_DEC_MAX_M)
-        @intCast(@min(spec.tokens_in_step, turbonax_hc.graphs.SUPPORTED_L2_MAX_BM))
+        @intCast(@min(spec.tokens_in_step, HC_DEC_ROUND_ROWS))
     else
         1;
     const need_lin_rot = spec.tokens_in_step <= step_kernels.DENSE_GEMV_MAX_ROWS or
