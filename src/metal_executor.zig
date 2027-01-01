@@ -9408,12 +9408,69 @@ pub const MetalExecutor = struct {
             any_qsa_rem: bool = false,
         };
 
+        const QsaCommitBlockGroup = struct {
+            block_id: usize = 0,
+            first_sl: *forward_dataflow.SlotDataflowState = undefined,
+            reqs: [MAX_BATCH_SLOTS]turbonax_qsa.many_requests.Request = undefined,
+            acc_host: [MAX_BATCH_SLOTS]i32 = @splat(0),
+            count: usize = 0,
+            table_gpu: qs.Tensor = undefined,
+            acc_gpu: qs.Tensor = undefined,
+        };
+        var qsa_cgroups: [MAX_BATCH_SLOTS]QsaCommitBlockGroup = undefined;
+        var n_qsa_cgroups: usize = 0;
+        var qsa_shared_step_rows: u32 = 0;
+        var use_shared_qsa_commit = self.group_captures != null and n_full > 0 and
+            forward_dataflow.canUseManyRequestsQsa(ratio, qsa_rope_dim);
+        if (use_shared_qsa_commit) {
+            for (commits, 0..) |cm, ci| {
+                const sl = self.slotStatePtr(cm.slot) orelse return error.InvalidSlot;
+                const vc = &sl.verify_capture.?;
+                const gr = vc.qsa_group_rows orelse {
+                    use_shared_qsa_commit = false;
+                    break;
+                };
+                if (ci == 0) {
+                    qsa_shared_step_rows = gr.step_rows;
+                } else if (gr.step_rows != qsa_shared_step_rows) {
+                    use_shared_qsa_commit = false;
+                    break;
+                }
+                const k_commit: u32 = cm.accepted + 1;
+                const base_pos: u32 = vc.active_kv_pos;
+                if (gr.first + k_commit > qsa_shared_step_rows) {
+                    use_shared_qsa_commit = false;
+                    break;
+                }
+                for (0..n_full) |fi| {
+                    const kv_cap_u: u32 = @intCast(sl.kv_k_caches[fi].shape[2]);
+                    const pool_cap_u: u32 = @intCast(sl.qsa_k_pools[fi].shape[0]);
+                    const cap_eff = @min(kv_cap_u, pool_cap_u *| ratio +| (ratio - 1));
+                    if (sl.qsa_nb_cached[fi] != base_pos / ratio or
+                        sl.qsa_k_tail_lens[fi] != base_pos % ratio or
+                        base_pos + k_commit > cap_eff or
+                        sl.qsa_k_raw_tails[fi].shape[0] < @as(i32, @intCast(ratio)))
+                    {
+                        use_shared_qsa_commit = false;
+                        break;
+                    }
+                }
+                if (!use_shared_qsa_commit) break;
+            }
+        }
+
         var stages: [MAX_BATCH_SLOTS]PerCommitStage = undefined;
         var any_wave1_kraw = false;
+        var qsa_path_gpu: ?qs.Tensor = null;
+        if (use_shared_qsa_commit) {
+            const p = try scratch.allocTensor(&.{@intCast(qsa_shared_step_rows)}, .int32);
+            @memset(p.hostSlice(i32).?, 0);
+            qsa_path_gpu = p;
+        }
         for (commits, 0..) |cm, ci| {
             const sl = self.slotStatePtr(cm.slot) orelse return error.InvalidSlot;
             const vc = &sl.verify_capture.?;
-            try self.takeQsaRows(vc);
+            if (!use_shared_qsa_commit) try self.takeQsaRows(vc);
             const k_commit: u32 = cm.accepted + 1;
             const base_pos: u32 = vc.active_kv_pos;
             const active_len: u32 = vc.active_len;
@@ -9422,7 +9479,40 @@ pub const MetalExecutor = struct {
             const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
             const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
             const need_gdn_replay = !vc.gdn_full_accept_valid or k_commit < active_len;
-            const need_path_gather = k_commit < active_len;
+            const need_path_gather = !use_shared_qsa_commit and k_commit < active_len;
+
+            if (use_shared_qsa_commit) {
+                const gr = vc.qsa_group_rows.?;
+                const pools0 = try forward_dataflow.QsaLayerPools.of(sl, 0);
+                var found_cg: ?usize = null;
+                for (0..n_qsa_cgroups) |gi| {
+                    if (qsa_cgroups[gi].block_id == pools0.block) {
+                        found_cg = gi;
+                        break;
+                    }
+                }
+                const gi = found_cg orelse blk_qcg: {
+                    const idx = n_qsa_cgroups;
+                    n_qsa_cgroups += 1;
+                    qsa_cgroups[idx] = .{
+                        .block_id = pools0.block,
+                        .first_sl = sl,
+                        .count = 0,
+                    };
+                    break :blk_qcg idx;
+                };
+                const m_idx = qsa_cgroups[gi].count;
+                qsa_cgroups[gi].reqs[m_idx] = .{
+                    .place = pools0.place,
+                    .row0 = gr.first,
+                    .rows = k_commit,
+                    .pos = base_pos,
+                };
+                qsa_cgroups[gi].acc_host[m_idx] = @intCast(k_commit);
+                qsa_cgroups[gi].count = m_idx + 1;
+                const ps = qsa_path_gpu.?.hostSlice(i32).?;
+                for (0..k_commit) |pi| ps[gr.first + pi] = @intCast(cm.accepted_path[pi]);
+            }
 
             var st: PerCommitStage = .{
                 .sl = sl,
@@ -9483,6 +9573,13 @@ pub const MetalExecutor = struct {
             }
             stages[ci] = st;
         }
+        if (use_shared_qsa_commit) {
+            for (qsa_cgroups[0..n_qsa_cgroups]) |*cg| {
+                cg.table_gpu = try scratch.allocTensor(&.{ @intCast(cg.count), 4 }, .uint32);
+                cg.acc_gpu = try scratch.allocTensor(&.{@intCast(cg.count)}, .int32);
+                @memcpy(cg.acc_gpu.hostSlice(i32).?[0..cg.count], cg.acc_host[0..cg.count]);
+            }
+        }
 
         // Pre-stage next-round batched draft against post-commit preview `DFlash2SlotState`s.
         var staged_draft: StagedBatchDraft = undefined;
@@ -9507,7 +9604,32 @@ pub const MetalExecutor = struct {
         errdefer step.abort();
         const enc = &step.enc;
 
-        // ── Wave 1: Concurrent GDN replay + KV/kraw gather + PLE conv across ALL checked slots ──
+        // ── Wave 1: Concurrent GDN replay + KV/QSA commit + PLE conv across ALL checked slots ──
+        if (use_shared_qsa_commit) {
+            const gc = self.group_captures.?;
+            for (0..n_full) |fi| {
+                const layer_rows = try gc.qsa_rows.layer(fi, @intCast(qsa_shared_step_rows));
+                for (qsa_cgroups[0..n_qsa_cgroups]) |*cg| {
+                    const pools = try forward_dataflow.QsaLayerPools.of(cg.first_sl, fi);
+                    try fc_dispatch.encodeQsaCommitRequests(dev, fc_cache, enc, .{
+                        .requests = cg.reqs[0..cg.count],
+                        .table = cg.table_gpu,
+                        .acc_lens = cg.acc_gpu,
+                        .path = qsa_path_gpu.?,
+                        .k_new = layer_rows.k_new,
+                        .v_new = layer_rows.v_new,
+                        .k_raw = layer_rows.k_raw,
+                        .norm_w = full_layers[fi].idx_k_norm,
+                        .k_pool = pools.k,
+                        .v_pool = pools.v,
+                        .idx_pool = pools.idx,
+                        .raw_tail = pools.tail,
+                        .eps = self.cfg.rms_norm_eps,
+                        .rope_theta = self.cfg.rope_theta,
+                    });
+                }
+            }
+        }
         for (stages[0..commits.len]) |*st| {
             if (st.need_gdn_replay) {
                 try encodeGdnDecodeReplayRange(
@@ -9526,48 +9648,51 @@ pub const MetalExecutor = struct {
                     st.sl.gdn_states.len,
                 );
             }
-            const active_i: i32 = @intCast(st.active_len);
-            const k_i: i32 = @intCast(st.k_commit);
-            for (0..n_full) |fi| {
-                var ck = try qs.Tensor.initContiguous(st.vc.attn_cand_k[fi].mtlBuf(), st.vc.attn_cand_k[fi].byteOffset(), st.vc.attn_cand_k[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
-                ck.owner = st.vc.attn_cand_k[fi].owner;
-                var cv = try qs.Tensor.initContiguous(st.vc.attn_cand_v[fi].mtlBuf(), st.vc.attn_cand_v[fi].byteOffset(), st.vc.attn_cand_v[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
-                cv.owner = st.vc.attn_cand_v[fi].owner;
-                if (st.need_path_gather) {
-                    var kraw_all = try qs.Tensor.initContiguous(st.vc.attn_cand_kraw[fi].mtlBuf(), st.vc.attn_cand_kraw[fi].byteOffset(), st.vc.attn_cand_kraw[fi].hostPtr(), &.{ active_i, @intCast(qsa_hd) }, .bfloat16);
-                    kraw_all.owner = st.vc.attn_cand_kraw[fi].owner;
-                    const kraw_contig = try sc_cur.allocTensor(&.{ k_i, @intCast(qsa_hd) }, .bfloat16);
-                    _ = try qwen4_model.dispatch.encodeKvPathGatherAppend(dev, pcache, enc, .{
-                        .cand_k = ck,
-                        .cand_v = cv,
-                        .cand_kraw = kraw_all,
-                        .path = st.path_t_opt.?,
-                        .kv_k_dst = st.sl.kv_k_caches[fi],
-                        .kv_v_dst = st.sl.kv_v_caches[fi],
-                        .kraw_dst = kraw_contig,
-                        .k_commit = st.k_commit,
-                        .hkv = @intCast(hkv),
-                        .hd = @intCast(hd),
-                        .qsa_hd = qsa_hd,
-                        .active_len = st.active_len,
-                        .ctx_win = @intCast(st.sl.kv_k_caches[fi].shape[2]),
-                        .base_pos = st.base_pos,
-                    });
-                    st.kraw_list[fi] = kraw_contig;
-                    any_wave1_kraw = true;
-                } else {
-                    try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, ck, cv, st.sl.kv_k_caches[fi], st.sl.kv_v_caches[fi], st.base_pos);
-                    var kraw_v = try qs.Tensor.initContiguous(st.vc.attn_cand_kraw[fi].mtlBuf(), st.vc.attn_cand_kraw[fi].byteOffset(), st.vc.attn_cand_kraw[fi].hostPtr(), &.{ k_i, @intCast(qsa_hd) }, .bfloat16);
-                    kraw_v.owner = st.vc.attn_cand_kraw[fi].owner;
-                    st.kraw_list[fi] = kraw_v;
+            if (!use_shared_qsa_commit) {
+                const active_i: i32 = @intCast(st.active_len);
+                const k_i: i32 = @intCast(st.k_commit);
+                for (0..n_full) |fi| {
+                    var ck = try qs.Tensor.initContiguous(st.vc.attn_cand_k[fi].mtlBuf(), st.vc.attn_cand_k[fi].byteOffset(), st.vc.attn_cand_k[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
+                    ck.owner = st.vc.attn_cand_k[fi].owner;
+                    var cv = try qs.Tensor.initContiguous(st.vc.attn_cand_v[fi].mtlBuf(), st.vc.attn_cand_v[fi].byteOffset(), st.vc.attn_cand_v[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
+                    cv.owner = st.vc.attn_cand_v[fi].owner;
+                    if (st.need_path_gather) {
+                        var kraw_all = try qs.Tensor.initContiguous(st.vc.attn_cand_kraw[fi].mtlBuf(), st.vc.attn_cand_kraw[fi].byteOffset(), st.vc.attn_cand_kraw[fi].hostPtr(), &.{ active_i, @intCast(qsa_hd) }, .bfloat16);
+                        kraw_all.owner = st.vc.attn_cand_kraw[fi].owner;
+                        const kraw_contig = try sc_cur.allocTensor(&.{ k_i, @intCast(qsa_hd) }, .bfloat16);
+                        _ = try qwen4_model.dispatch.encodeKvPathGatherAppend(dev, pcache, enc, .{
+                            .cand_k = ck,
+                            .cand_v = cv,
+                            .cand_kraw = kraw_all,
+                            .path = st.path_t_opt.?,
+                            .kv_k_dst = st.sl.kv_k_caches[fi],
+                            .kv_v_dst = st.sl.kv_v_caches[fi],
+                            .kraw_dst = kraw_contig,
+                            .k_commit = st.k_commit,
+                            .hkv = @intCast(hkv),
+                            .hd = @intCast(hd),
+                            .qsa_hd = qsa_hd,
+                            .active_len = st.active_len,
+                            .ctx_win = @intCast(st.sl.kv_k_caches[fi].shape[2]),
+                            .base_pos = st.base_pos,
+                        });
+                        st.kraw_list[fi] = kraw_contig;
+                        any_wave1_kraw = true;
+                    } else {
+                        try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, ck, cv, st.sl.kv_k_caches[fi], st.sl.kv_v_caches[fi], st.base_pos);
+                        var kraw_v = try qs.Tensor.initContiguous(st.vc.attn_cand_kraw[fi].mtlBuf(), st.vc.attn_cand_kraw[fi].byteOffset(), st.vc.attn_cand_kraw[fi].hostPtr(), &.{ k_i, @intCast(qsa_hd) }, .bfloat16);
+                        kraw_v.owner = st.vc.attn_cand_kraw[fi].owner;
+                        st.kraw_list[fi] = kraw_v;
+                    }
                 }
             }
             st.ple_conv_committed = try encodeCommitPleConvSeq(dev, pcache, enc, st.sl, st.vc, st.k_commit);
         }
 
-        // ── Wave 2: Concurrent QSA pool+tail across ALL slots + 1x batched DFlash2 append ──
+        // ── Wave 2: Concurrent QSA pool+tail (when not shared) + 1x batched DFlash2 append ──
         if (any_wave1_kraw) enc.memoryBarrierBuffers();
-        for (stages[0..commits.len]) |*st| {
+        if (!use_shared_qsa_commit) {
+            for (stages[0..commits.len]) |*st| {
             if (!st.any_qsa_new and !st.any_qsa_rem) continue;
             if (canUseUnifiedQsaPoolTail(st.sl, st.qsa_tlen[0..n_full], st.qsa_nnew[0..n_full], n_full, st.k_commit, ratio)) {
                 try self.encodeCommitQsaUnifiedPoolTailWave(
@@ -9623,6 +9748,7 @@ pub const MetalExecutor = struct {
                         try qs_ops.ops.copyStrided(dev, pcache, enc, rem_src, rem_dst);
                     }
                 }
+            }
             }
         }
 
@@ -9684,6 +9810,7 @@ pub const MetalExecutor = struct {
         }
 
         _ = try step.commitAndWait();
+        self.last_qsa_commit_requests_launches = if (use_shared_qsa_commit) @intCast(n_full * n_qsa_cgroups) else 0;
 
         // Finalize every committed slot's host cursors & return verify captures.
         // Round N+1 draft non-finiteness NEVER fails Round N's commit (`#237 B1`): clear `out_lens` instead.

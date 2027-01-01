@@ -370,6 +370,123 @@ test "group drafts: the attention launches for many requests give each the resul
     try expectOwnStepResults(.{ 2300, 2061, 2054, 2603, 2052, 2450, 3001, 2099 }, true);
 }
 
+test "group drafts: commitAndDraftGroupGreedy matches solo commit and drafts bit for bit (shared QSA + #380)" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    // All 4 prompts >= 2052 tokens (covering all 4 residues mod 4) across Block 0 (slot 0) + Block 1 (slots 1..3).
+    const lens = [_]usize{ 2300, 2061, 2054, 2052 };
+    const slots = [_]u32{ 0, 1, 2, 3 };
+    const rows = [_]u32{ 4, 4, 4, 4 };
+    const accepted_arr = [_]u32{ 0, 1, 2, 3 }; // k_commit = 1, 2, 3, 4 (partial + full accepts)
+    var prompts: [4][]u32 = undefined;
+    for (&prompts, lens, 0..) |*p, len, i| {
+        p.* = try a.alloc(u32, len);
+        makePrompt(p.*, 0x7700 + i);
+    }
+    var tokens: [16]u32 = undefined;
+    makePrompt(&tokens, 0x7780);
+    var anchors: [4]u32 = undefined;
+    makePrompt(&anchors, 0x7790);
+
+    // 1. Solo reference: verify + commit per slot, capture exact post-commit liveState, then draftGroupGreedy on the committed state.
+    var want_state: [4][]const []const u8 = undefined;
+    for (slots, 0..) |slot, i| {
+        try m.read(slot, prompts[i], prompts[i].len);
+        try m.exec.lendVerifyCapture(slot);
+        const own = tokens[i * 4 ..][0..4];
+        const chain = try SpecTree.fromLinearChain(own[0], own[1..]);
+        var best: [4]u32 = undefined;
+        _ = try m.exec.verifySpeculativeTree(slot, &chain, &best, &m.hash, &m.tel);
+        try m.exec.commitSpeculativeRound(slot, accepted_arr[i], own[0 .. accepted_arr[i] + 1], &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(slot);
+        want_state[i] = try liveState(a, &m, slot);
+    }
+    var want_drafts: [4][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+    var want_lens: [4]u32 = @splat(0);
+    try m.exec.draftGroupGreedy(&slots, &anchors, 4, &want_drafts, &want_lens, &m.tel);
+    for (slots) |slot| m.exec.resetSlotStateForce(slot);
+
+    // 2. Group path: submitGroupGreedy (shared QSA) -> commitAndDraftGroupGreedy (encodeQsaCommitRequests + #380 append & draft in ONE CB).
+    const compiled0 = m.exec.ctx.dev.runtimeCompileCount();
+    const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+    const fused0 = m.exec.fused_commit_draft_rounds;
+
+    for (slots, 0..) |slot, i| {
+        try m.read(slot, prompts[i], prompts[i].len);
+        try m.exec.lendVerifyCapture(slot);
+    }
+    try m.exec.submitGroupGreedy(&slots, &tokens, &rows, &m.hash, &m.tel);
+    const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
+    for (0..4) |i| try testing.expect(out.row_finite[i]);
+
+    const paths = [_][4]u32{
+        .{ 0, 0, 0, 0 },
+        .{ 0, 1, 0, 0 },
+        .{ 0, 1, 2, 0 },
+        .{ 0, 1, 2, 3 },
+    };
+    var commits: [4]metal_executor.MetalExecutor.GroupCommitItem = undefined;
+    for (0..4) |i| {
+        const k = accepted_arr[i] + 1;
+        commits[i] = .{
+            .slot = slots[i],
+            .accepted = accepted_arr[i],
+            .verified_tokens = tokens[i * 4 ..][0..k],
+            .accepted_path = paths[i][0..k],
+        };
+    }
+    var got_drafts: [4][qwen4.spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(@splat(0));
+    var got_lens: [4]u32 = @splat(0);
+    try m.exec.commitAndDraftGroupGreedy(&commits, &slots, &anchors, 4, &got_drafts, &got_lens, &m.hash, &m.tel);
+
+    try testing.expect(m.exec.last_qsa_commit_requests_launches > 0);
+    try testing.expectEqual(fused0 + 1, m.exec.fused_commit_draft_rounds);
+    try testing.expectEqual(compiled0, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+
+    var wrong: usize = 0;
+    for (slots, 0..) |slot, i| {
+        if (slot == 0) {
+            try testing.expect(!m.exec.slotStateConstPtr(0).?.verify_capture.?.holdsGroupRows());
+        } else {
+            try testing.expect(m.exec.slotStateConstPtr(slot).?.verify_capture == null);
+        }
+        const got_st = try liveState(a, &m, slot);
+        // Parts 0..14 are ALL trunk states (kv_pos, GDN, KV, QSA pool+tail, PLE) + DFlash2 ring cursors:
+        // must be 0-ULP bit-exact for EVERY slot (`k_commit = 1, 2, 3, 4`).
+        // Parts 14..18 are DFlash2 BF16 rings: 0-ULP bit-exact for `k_commit == 4` (both solo and batched
+        // use `affine_qmv_nax`); for `k_commit = 1..3`, solo uses `q4_row_inv`/`qmv_wide` while batched
+        // `M_acc = 10` uses `affine_qmv_nax` (<= 1-2 BF16 ULPs), so check close BF16 parity there.
+        const exact_end: usize = if (accepted_arr[i] + 1 >= 4) got_st.len else 14;
+        wrong += try countWrong("commitAndDraftGroupGreedy", 0, i, want_state[i][0..exact_end], got_st[0..exact_end]);
+        for (exact_end..got_st.len) |pi| {
+            try testing.expectEqual(want_state[i][pi].len, got_st[pi].len);
+            const w_u16 = std.mem.bytesAsSlice(u16, want_state[i][pi]);
+            const g_u16 = std.mem.bytesAsSlice(u16, got_st[pi]);
+            for (w_u16, g_u16) |wu, gu| {
+                const wf = qs.bf16ToF32(wu);
+                const gf = qs.bf16ToF32(gu);
+                try testing.expect(std.math.isFinite(gf));
+                const tol: f32 = @max(@abs(wf) * 2.0e-2, 2.0e-2);
+                try testing.expect(@abs(wf - gf) <= tol);
+            }
+        }
+        try testing.expectEqual(want_lens[i], got_lens[i]);
+        try testing.expectEqual(@as(u32, 3), got_lens[i]);
+        if (accepted_arr[i] + 1 >= 4) {
+            try testing.expectEqualSlices(u32, want_drafts[i][0..3], got_drafts[i][0..3]);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
 /// `shares`: whether the steps with a check use the attention launches for many requests.
 fn expectOwnStepResults(lens: [8]usize, shares: bool) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
