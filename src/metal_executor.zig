@@ -6681,7 +6681,14 @@ pub const MetalExecutor = struct {
             if (pb.meta.qsa_attention_requests_launches > 0) vc.qsa_group_rows = .{ .first = first, .step_rows = pb.group.total };
             if (pb.has_taps) {
                 var own: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
-                for (self.group_captures.?.taps[0..vc.dflash2_num_taps], 0..) |t, ti| own[ti] = try tapRow(t, first, n);
+                const all = for (self.group_captures.?.taps[0..vc.dflash2_num_taps], 0..) |t, ti| {
+                    own[ti] = tapRow(t, first, n) catch break false;
+                } else true;
+                // Only this request has no result.
+                if (!all) {
+                    out_res.row_finite[bi] = false;
+                    continue;
+                }
                 vc.dflash2_group_taps = own;
                 vc.dflash2_captured_rows = n;
             }
