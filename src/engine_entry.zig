@@ -3993,6 +3993,7 @@ pub const Qwen4EngineRuntime = struct {
         self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
         self.group_drafts.use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled();
         if (self.concurrentDemand() < 2) {
+            self.flushPendingGroupCommit();
             // What is left of a group decodes without drafts, so its steps do no work for the drafter.
             for (self.lanes) |*lane| {
                 if (lane.active and !lane.spec_active) self.stopRings(lane);
@@ -4000,7 +4001,10 @@ pub const Qwen4EngineRuntime = struct {
             return;
         }
         const keep = self.requestsKeepDrafting();
-        if (!keep) self.next_round = null;
+        if (!keep) {
+            self.flushPendingGroupCommit();
+            self.next_round = null;
+        }
 
         vtable_mod.drainPendingPlePrefetch(self.model_handle);
         for (self.lanes, 0..) |*lane, idx| {
