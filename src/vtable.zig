@@ -913,6 +913,19 @@ fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?me
     };
 }
 
+const MISSING_DRAFT_STARTUP_NOTE = " (answers slower; hf download " ++ load_policy.PINNED_DFLASH2_REPO;
+
+fn logMissingDraftModel(o: *const Open, path: []const u8) void {
+    var dm_log_buf: [512]u8 = undefined;
+    const dm_log = config_refusal.printCut(
+        &dm_log_buf,
+        "qwen4: draft model not found ({s}); answers will be slower without it. Download with: hf download " ++ load_policy.PINNED_DFLASH2_REPO ++ " --revision " ++ load_policy.PINNED_DFLASH2_REV ++ " --local-dir {s}",
+        .{ path, path },
+    );
+    const log_msg = LogMsg.from(1, dm_log);
+    o.host.log(o.host.ctx, &log_msg);
+}
+
 fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque {
     const handle = openHandleWithAllocator(std.heap.smp_allocator, o, false, out_info, out_verdict) catch return null;
     return @ptrCast(handle);
@@ -1067,14 +1080,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             }
         }
         if (g.dflash2_missing_path) |mp| {
-            var dm_log_buf: [512]u8 = undefined;
-            const dm_log = config_refusal.printCut(
-                &dm_log_buf,
-                "qwen4: draft model not found ({s}); answers will be slower without it. Download with: hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir {s}",
-                .{ mp, mp },
-            );
-            const log_msg = LogMsg.from(1, dm_log);
-            o.host.log(o.host.ctx, &log_msg);
+            logMissingDraftModel(o, mp);
         }
     }
 
@@ -1246,9 +1252,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 break :blk_dr formatHeadCapped(rem_slice, lead, reason, ")");
             }
             if (g.dflash2_missing_path != null) {
-                var lead_buf: [32]u8 = undefined;
-                const lead = std.fmt.bufPrint(&lead_buf, "{s} (answers slower; ", .{active_name}) catch "none (answers slower; ";
-                break :blk_dr formatHeadCapped(rem_slice, lead, "hf download RadixArk/Qwen4-35B-A3B-Dflash2", ")");
+                break :blk_dr formatHeadCapped(rem_slice, active_name, MISSING_DRAFT_STARTUP_NOTE, ")");
             }
             if (g.mtp_unsupported_reason) |reason| break :blk_dr formatHeadCapped(rem_slice, "none (mtp: ", reason, ")");
             const n = @min(rem_slice.len, active_name.len);
@@ -1283,18 +1287,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     break :blk_dr rem_slice[0..n];
                 } else |err| switch (err) {
                     error.NotFound => {
-                        var dm_log_buf: [512]u8 = undefined;
-                        const dm_log = config_refusal.printCut(
-                            &dm_log_buf,
-                            "qwen4: draft model not found ({s}); answers will be slower without it. Download with: hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir {s}",
-                            .{ dm, dm },
-                        );
-                        const log_msg = LogMsg.from(1, dm_log);
-                        o.host.log(o.host.ctx, &log_msg);
-                        const msg = "none (answers slower; hf download RadixArk/Qwen4-35B-A3B-Dflash2)";
-                        const n = @min(rem_slice.len, msg.len);
-                        @memcpy(rem_slice[0..n], msg[0..n]);
-                        break :blk_dr rem_slice[0..n];
+                        logMissingDraftModel(o, dm);
+                        break :blk_dr formatHeadCapped(rem_slice, "none", MISSING_DRAFT_STARTUP_NOTE, ")");
                     },
                     else => break :blk_dr formatTailCapped(rem_slice, "none (draft_model unreadable: ", dm, ")"),
                 }
