@@ -944,6 +944,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const q2_mask = try q2_arena.allocTensor(&.{1}, .uint8);
         const q2_x_bf16 = try q2_arena.allocTensor(&.{ 16, @intCast(q2_k) }, .bfloat16);
         const q2_x_f16 = try q2_arena.allocTensor(&.{ 16, @intCast(q2_k) }, .float16);
+        const q2_x_rot_bf16 = try q2_arena.allocTensor(&.{ 16, @intCast(q2_k) }, .bfloat16);
         const q2_max_tgs: i32 = @intCast(@import("step_kernels.zig").Q2LmHeadPolicy.maxPass1Tgs(q2_vocab));
         const q2_ov = try q2_arena.allocTensor(&.{ 16, q2_max_tgs, 4 }, .float32);
         const q2_oi = try q2_arena.allocTensor(&.{ 16, q2_max_tgs, 4 }, .int32);
@@ -998,31 +999,36 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             xv.owner = q2_x_bf16.owner;
             var xf = try qs.Tensor.initContiguous(q2_x_f16.mtlBuf(), q2_x_f16.byteOffset(), q2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
             xf.owner = q2_x_f16.owner;
+            var xbf = try qs.Tensor.initContiguous(q2_x_rot_bf16.mtlBuf(), q2_x_rot_bf16.byteOffset(), q2_x_rot_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
+            xbf.owner = q2_x_rot_bf16.owner;
             var idv = try qs.Tensor.initContiguous(q2_ids.mtlBuf(), q2_ids.byteOffset(), q2_ids.hostPtr(), &.{cm}, .int32);
             idv.owner = q2_ids.owner;
             for ([_]bool{ true, false }) |use_k32| {
-                try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
-                    ctx.dev,
-                    fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
-                    &q2_enc,
-                    xv,
-                    model_weights.LinearTensor{ .hint8 = .{ .w_q = q2_wq, .w_s = q2_ws } },
-                    lm_q2,
-                    idv,
-                    q2_nf,
-                    .{
-                        .x_rot_f16 = xf,
-                        .out_v = q2_ov,
-                        .out_i = q2_oi,
-                        .out_max = q2_omax,
-                        .out_sum = q2_osum,
-                        .top_lps = q2_tlps,
-                        .part_val = q2_pv,
-                        .part_idx = q2_pi,
-                    },
-                    use_k32,
-                );
-                q2_enc.memoryBarrierBuffers();
+                for ([_]?qs.Tensor{ null, xbf }) |rerank_bf16| {
+                    try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
+                        ctx.dev,
+                        fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
+                        &q2_enc,
+                        xv,
+                        model_weights.LinearTensor{ .hint8 = .{ .w_q = q2_wq, .w_s = q2_ws } },
+                        lm_q2,
+                        idv,
+                        q2_nf,
+                        .{
+                            .x_rot_f16 = xf,
+                            .x_rot_bf16 = rerank_bf16,
+                            .out_v = q2_ov,
+                            .out_i = q2_oi,
+                            .out_max = q2_omax,
+                            .out_sum = q2_osum,
+                            .top_lps = q2_tlps,
+                            .part_val = q2_pv,
+                            .part_idx = q2_pi,
+                        },
+                        use_k32,
+                    );
+                    q2_enc.memoryBarrierBuffers();
+                }
             }
         }
         q2_enc.end();
@@ -3845,19 +3851,22 @@ test "served_capture: captures #119+#130 64K split QSA select kernels" {
     }
 }
 
-test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 Q2 rerank" {
+test "served_capture: captures #84 LM-head f32->bf16 cast and #515 BF16 Q2 rerank kernels" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
     defer freeCaptured(alloc, &captured);
     var has_cast_f32_bf16 = false;
+    var has_q2_rerank_lse_bf16 = false;
+    var has_q2_rerank_nolse_k16_bf16 = false;
     for (captured.items) |it| {
         if (std.mem.eql(u8, it.fn_name, "qs_cast_f32_to_bf16")) has_cast_f32_bf16 = true;
-        // BF16 Q2 rerank is unused now that target verify uses full HINT8 + BF16 rounding.
-        try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_lse_bf16"));
-        try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_nolse_k16_bf16"));
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_lse_bf16")) has_q2_rerank_lse_bf16 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_nolse_k16_bf16")) has_q2_rerank_nolse_k16_bf16 = true;
     }
     try std.testing.expect(has_cast_f32_bf16);
+    try std.testing.expect(has_q2_rerank_lse_bf16);
+    try std.testing.expect(has_q2_rerank_nolse_k16_bf16);
 }
 
 test "served_capture: captures every served unified HC kernel in turbonax's tables" {

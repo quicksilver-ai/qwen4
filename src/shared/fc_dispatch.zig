@@ -405,7 +405,8 @@ pub fn encodeQ2RerankBlkLse(
     top_lps: qs.Tensor,
 ) !void {
     if (!cache.is_prewarmed) {
-        const pso = try cache.raw.getOrCompileBundle(dev, turbonax_nax_int8.q2_lm_head.q2_rerank_blk_lse_bundle);
+        const bundle = try turbonax_nax_int8.q2_lm_head.q2RerankBlkBundleFor(true, x_rot.dtype);
+        const pso = try cache.raw.getOrCompileBundle(dev, bundle);
         return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkWithPso(enc, pso, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
     }
     return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache.raw, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps) catch |err| switch (err) {
@@ -418,7 +419,7 @@ pub fn encodeQ2RerankBlkLse(
                 .topk = spec.topk,
             };
             noteLateFc();
-            std.log.warn("qwen4[fc]: late specialization q2_rerank_lse vocab={d} num_tgs={d} k={d} topk={d}", .{ key.vocab, key.num_tgs, key.k_dim, key.topk });
+            std.log.warn("qwen4[fc]: late specialization q2_rerank_lse dtype={s} vocab={d} num_tgs={d} k={d} topk={d}", .{ @tagName(x_rot.dtype), key.vocab, key.num_tgs, key.k_dim, key.topk });
             _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(dev, cache.raw, x_rot.dtype, key);
             return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache.raw, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
         },

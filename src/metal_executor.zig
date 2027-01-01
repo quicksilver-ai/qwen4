@@ -559,8 +559,8 @@ pub fn warmModelFixedFcPipelines(
         q8_single: struct { m_rep: u32, n: u32, k: u32 },
         q8_group4_m1: Group4Key,
         q4_row_inv: ShapeNk,
-        q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
-        q2_rerank_hintv2_lse: struct { fmt: turbonax_nax_int8.HintPromptFormat, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
+        q2_rerank_lse: struct { x_dtype: qs.DType, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
+        q2_rerank_hintv2_lse: struct { fmt: turbonax_nax_int8.HintPromptFormat, x_dtype: qs.DType, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
         q2_wide_pass1: bool, // true = hint (lse0 + lse1), false = oq4e (lse0 only)
         hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
         quant_b256_generic: u32,
@@ -702,34 +702,37 @@ pub fn warmModelFixedFcPipelines(
                     a: Allocator,
                     list: *std.ArrayListUnmanaged(FcTask),
                     hv2_fmt: ?turbonax_nax_int8.HintPromptFormat,
+                    x_dtype: qs.DType,
                     key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
                 ) ExecutorError!void {
                     if (hv2_fmt) |pfmt| {
-                        try pushTask(a, list, .{ .q2_rerank_hintv2_lse = .{ .fmt = pfmt, .key = key } });
+                        try pushTask(a, list, .{ .q2_rerank_hintv2_lse = .{ .fmt = pfmt, .x_dtype = x_dtype, .key = key } });
                     } else {
-                        try pushTask(a, list, .{ .q2_rerank_lse = key });
+                        try pushTask(a, list, .{ .q2_rerank_lse = .{ .x_dtype = x_dtype, .key = key } });
                     }
                 }
             }.add;
             if (forward_dataflow.q2RerankK32Enabled()) {
-                try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
-                if (nt_nax != nt_gemv) {
-                    try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
-                }
-                if (nt_wide != nt_gemv and nt_wide != nt_nax) {
-                    try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_wide, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
+                for ([_]qs.DType{ .float16, .bfloat16 }) |rerank_dt| {
+                    try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, rerank_dt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
+                    if (nt_nax != nt_gemv) {
+                        try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, rerank_dt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
+                    }
+                    if (nt_wide != nt_gemv and nt_wide != nt_nax) {
+                        try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, rerank_dt, .{ .vocab = q2.vocab, .num_tgs = nt_wide, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
+                    }
                 }
             }
             if (dflash2_opt) |dw| {
                 if (dw.selector != null) {
                     const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
                     if (k_sel != 1 or !forward_dataflow.q2RerankK32Enabled()) {
-                        try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
+                        try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .float16, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                         if (nt_nax != nt_gemv) {
-                            try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
+                            try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .float16, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                         }
                         if (nt_wide != nt_gemv and nt_wide != nt_nax) {
-                            try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_wide, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
+                            try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .float16, .{ .vocab = q2.vocab, .num_tgs = nt_wide, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                         }
                     }
                 }
@@ -737,6 +740,7 @@ pub fn warmModelFixedFcPipelines(
         }
         if (!turbonax_quant.hint8_rot.Domain.acceptsK(q2.k_dim)) {
             try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .float16 } });
+            try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .bfloat16 } });
         }
     }
 
@@ -1043,8 +1047,8 @@ pub fn warmModelFixedFcPipelines(
                 .q8_single => |q| _ = try turbonax_nax_bf16.prewarmQ8G64Fc(d, pc, q.m_rep, q.n, q.k),
                 .q8_group4_m1 => |g4| _ = try turbonax_nax_bf16.prewarmGroup4Q8G64M1Fc(d, pc, g4.k, g4.n0, g4.n1, g4.n2, g4.n3),
                 .q4_row_inv => |q4| _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(d, pc, .bf16, q4.n, q4.k),
-                .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
-                .q2_rerank_hintv2_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(d, pc, rk.fmt, .float16, rk.key),
+                .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, rk.x_dtype, rk.key),
+                .q2_rerank_hintv2_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(d, pc, rk.fmt, rk.x_dtype, rk.key),
                 .q2_wide_pass1 => |is_hint_lm| {
                     const bundles = step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles();
                     if (is_hint_lm) {

@@ -6929,6 +6929,12 @@ fn encodeMoeM1Impl(
 pub const Q2LmHeadScratch = struct {
     /// `[m, k_dim]` float16, 16-byte aligned.
     x_rot_f16: qs.Tensor,
+    /// Optional `[m, k_dim]` bfloat16, 16-byte aligned. When set (`#515` group Q2 LM head),
+    /// `encodeQ2LmHeadGreedyArgmax*` rotates `x_bf16` directly to BF16 concurrently with Pass 1
+    /// and feeds `x_rot_bf16` into Pass-2 rerank so rescored logits match the full BF16 HINT8/HINTv2
+    /// LM head 0-ULP (no FP16-vs-BF16 input drift or double rounding). When `null`, Pass 2 reads
+    /// `x_rot_f16` (preserving solo drafter behavior).
+    x_rot_bf16: ?qs.Tensor = null,
     /// `[m, num_tgs, 4]` float32, 4-byte aligned.
     out_v: qs.Tensor,
     /// `[m, num_tgs, 4]` int32, 4-byte aligned.
@@ -7100,6 +7106,17 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
     const p1_bundle = q2m.q2Pass1BundleFor(kernel, need_lse);
     const pso = try pcache.raw.getOrCompileBundle(dev, p1_bundle);
     try q2m.encodeQ2Pass1WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
+    // When BF16 Pass-2 rerank is requested (`#515`), rotate `x_bf16 -> x_rot_bf16` directly
+    // (no FP16->BF16 double rounding) in the SAME concurrent wave as Pass 1 (disjoint buffers,
+    // zero extra barrier and zero critical-path latency).
+    const rerank_x: qs.Tensor = if (sc.x_rot_bf16) |x_rot_bf16_buf| blk: {
+        const x_rot_bf16 = try viewAs(x_rot_bf16_buf, &.{ m_i32, @intCast(k_u32) }, .bfloat16);
+        _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, .{
+            .x = x_bf16,
+            .x_rot = x_rot_bf16,
+        });
+        break :blk x_rot_bf16;
+    } else x_rot_f16;
     enc.memoryBarrierBuffers();
 
     // Pass 2: Top-32 (`lse`, default matching plugin) or Top-16 (`nolse_k16`) HINT8/HINTv2 rerank -> `dst_top_ids [m]`
@@ -7120,7 +7137,7 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
                     pcache,
                     enc,
                     rerank_spec,
-                    x_rot_f16,
+                    rerank_x,
                     lm_head_h8.w_q,
                     lm_head_h8.w_s,
                     out_v,
@@ -7131,12 +7148,13 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
                     top_lps_opt.?,
                 );
             } else {
-                const rerank_pso = try pcache.raw.getOrCompileBundle(dev, q2m.q2_rerank_blk_nolse_k16_bundle);
+                const bundle = try q2m.q2RerankBlkBundleFor(false, rerank_x.dtype);
+                const rerank_pso = try pcache.raw.getOrCompileBundle(dev, bundle);
                 try q2m.encodeQ2RerankBlkWithPso(
                     enc,
                     rerank_pso,
                     rerank_spec,
-                    x_rot_f16,
+                    rerank_x,
                     lm_head_h8.w_q,
                     lm_head_h8.w_s,
                     out_v,
@@ -7166,7 +7184,7 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
                     pcache,
                     enc,
                     rerank_spec,
-                    x_rot_f16,
+                    rerank_x,
                     hv2.w_q,
                     hv2.w_m,
                     hv2.w_s,
@@ -7178,13 +7196,13 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
                     top_lps_opt.?,
                 );
             } else {
-                const bundle = try q2m.q2RerankBlkHintV2BundleFor(pfmt, false, x_rot_f16.dtype);
+                const bundle = try q2m.q2RerankBlkHintV2BundleFor(pfmt, false, rerank_x.dtype);
                 const rerank_pso = try pcache.raw.getOrCompileBundle(dev, bundle);
                 try q2m.encodeQ2RerankBlkHintV2WithPso(
                     enc,
                     rerank_pso,
                     rerank_spec,
-                    x_rot_f16,
+                    rerank_x,
                     hv2.w_q,
                     hv2.w_m,
                     hv2.w_s,
@@ -16535,6 +16553,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
             if (use_group_q2_head) {
                 const q2 = weights.lm_head_q2.?;
                 const q2_x = sc.q2_lm_x_rot_f16 orelse return error.InvalidShape;
+                const q2_x_bf16 = sc.lin_sc_h.rot_bf16 orelse return error.InvalidShape;
                 const q2_ov = sc.q2_lm_out_v orelse return error.InvalidShape;
                 const q2_oi = sc.q2_lm_out_i orelse return error.InvalidShape;
                 const q2_omax = sc.q2_lm_out_max orelse return error.InvalidShape;
@@ -16553,6 +16572,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
                     g.nonfinite_flag,
                     .{
                         .x_rot_f16 = q2_x,
+                        .x_rot_bf16 = q2_x_bf16,
                         .out_v = q2_ov,
                         .out_i = q2_oi,
                         .out_max = q2_omax,
