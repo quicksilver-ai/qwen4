@@ -616,6 +616,79 @@ fn expectOwnStepResults(most_rows: u32, lens: [8]usize, shares: bool) !void {
     try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }
 
+test "group drafts: prompt_logits_group gives every row of a prompt in order, from steps for several requests" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.open(a, &dirs) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const pieces = PLACES;
+    const LEN = 127;
+    const piece_len = (LEN - 1) / pieces;
+    const head = LEN - pieces * piece_len;
+    var prompt: [LEN]u32 = undefined;
+    makePrompt(&prompt, 0x6E0);
+
+    // The rows as they must be: the head from the prompt step, and each piece as a request that decodes alone.
+    const Rows = struct {
+        rows: []f32,
+        next: usize = 0,
+        fn onRows(raw: *anyopaque, first: usize, n: usize, logits: []const f32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try testing.expectEqual(self.next, first);
+            self.next += n;
+            @memcpy(self.rows[first * VOCAB ..][0 .. n * VOCAB], logits);
+        }
+    };
+    var want: Rows = .{ .rows = try a.alloc(f32, LEN * VOCAB) };
+    const slot = 3;
+    _ = try m.exec.runPrefillAllLogits(slot, prompt[0..head], &m.hash, &m.tel, .{ .ctx = &want, .on_rows = Rows.onRows });
+    for (0..pieces) |i| {
+        const from = head + i * piece_len;
+        m.exec.resetSlotStateForce(slot);
+        _ = try m.exec.runForwardStep(slot, prompt[0..from], .prefill, false, &m.hash, &m.tel);
+        for (from..from + piece_len) |at| {
+            _ = try m.step(slot, prompt[at]);
+            @memcpy(want.rows[at * VOCAB ..][0..VOCAB], @as([*]const f32, @ptrCast(@alignCast(m.exec.logitsRowPtr(slot, 0).?)))[0..VOCAB]);
+        }
+    }
+    // The step after the prompt shows that the place ends as after the whole prompt.
+    const after = 77;
+    _ = try m.step(slot, after);
+    const want_after = try a.dupe(f32, @as([*]const f32, @ptrCast(@alignCast(m.exec.logitsRowPtr(slot, 0).?)))[0..VOCAB]);
+    m.exec.resetSlotStateForce(slot);
+
+    try testing.expectError(error.VerifyUnsupported, m.exec.setPromptLogitsGroup(1));
+    try testing.expectError(error.VerifyUnsupported, m.exec.setPromptLogitsGroup(PLACES + 1));
+    try m.exec.setPromptLogitsGroup(pieces);
+    var got: Rows = .{ .rows = try a.alloc(f32, LEN * VOCAB) };
+    const sink: qwen4.vtable.PromptLogitsSink = .{ .ctx = &got, .on_rows = Rows.onRows };
+    // Twice, so that the second run finds the places as the first one left them.
+    for (0..2) |_| {
+        got.next = 0;
+        _ = try m.exec.runPrefillAllLogits(slot, &prompt, &m.hash, &m.tel, sink);
+        try testing.expectEqual(@as(usize, LEN), got.next);
+        for (0..LEN) |row| {
+            testing.expectEqualSlices(f32, want.rows[row * VOCAB ..][0..VOCAB], got.rows[row * VOCAB ..][0..VOCAB]) catch |err| {
+                std.debug.print("[group drafts] prompt_logits_group: row {d} differs\n", .{row});
+                return err;
+            };
+        }
+        try testing.expectEqual(@as(u32, LEN), m.exec.slotStateConstPtr(slot).?.kv_pos);
+        for (0..PLACES) |place| {
+            if (place != slot) try testing.expectEqual(@as(u32, 0), m.exec.slotStateConstPtr(@intCast(place)).?.kv_pos);
+        }
+        // A prompt that comes in parts is refused.
+        try testing.expectError(error.InvalidTokenSpan, m.exec.runPrefillAllLogits(slot, &prompt, &m.hash, &m.tel, sink));
+        _ = try m.step(slot, after);
+        try testing.expectEqualSlices(f32, want_after, @as([*]const f32, @ptrCast(@alignCast(m.exec.logitsRowPtr(slot, 0).?)))[0..VOCAB]);
+        m.exec.resetSlotStateForce(slot);
+    }
+}
+
 /// While a step for several requests runs, every other step is refused, for `inside` and for a request that is not in it,
 /// and trim keeps the step.
 fn expectOnlyFinishEnds(m: *Model, inside: u32) !void {
