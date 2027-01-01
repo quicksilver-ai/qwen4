@@ -6065,7 +6065,7 @@ pub const Qwen4EngineRuntime = struct {
             var any_next_copy = false;
             if (drafts_next and self.test_drafts_hook == null) {
                 const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(next_w);
-                const max_copy_d: u32 = max_copy_w -| 1;
+                const next_max_copy_d: u32 = max_copy_w -| 1;
                 const base_rows: u32 = @as(u32, @intCast(n_checked)) * next_w;
                 var slack_rows: u32 = self.draftGroupMaxRows() -| base_rows;
                 for (checked[0..n_checked], 0..) |*c, ci| {
@@ -6077,7 +6077,7 @@ pub const Qwen4EngineRuntime = struct {
                     self.recordLaneCopyTokens(lane, committed, next_kv);
                     const next_em = lane.emitted + c.emit_cnt;
                     const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
-                    const lane_max_d: u32 = @min(max_copy_d, (next_w -| 1) + slack_rows);
+                    const lane_max_d: u32 = @min(next_max_copy_d, (next_w -| 1) + slack_rows);
                     const produced = self.tryFillCopyDraftForLane(lane, c.verdict.bonus_token, next_kv, room, lane_max_d);
                     if (produced > 0) {
                         if (1 + produced > next_w) slack_rows -|= (1 + produced) - next_w;

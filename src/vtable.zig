@@ -3481,7 +3481,7 @@ pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
     const left = gpu.leaveGdnRoundsDetailed(slots) catch |err| {
         std.log.err("qwen4 metal leaveGdnRounds failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
-        const code: engine_abi.ErrCode = if (err == error.GroupStepRunning) .busy else .failed;
+        const code: Verdict.Code = if (err == error.GroupStepRunning) .busy else .failed;
         return Verdict.named(code, @errorName(err));
     };
     if (left) h.publishSnapshots();
