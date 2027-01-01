@@ -122,6 +122,7 @@ const Ask = struct {
     top_p: f32 = 1,
     seed: u64 = 1,
     logprobs: u8 = 0,
+    keep: bool = false,
     gate: ?*const entry.ToolGate = null,
 };
 
@@ -250,7 +251,7 @@ const Server = struct {
             .logprobs = ask.logprobs,
             .eos = Span.of(ask.end),
             .tool_gate = ask.gate,
-            .cache = .{ .keep = false, .cold = true },
+            .cache = .{ .keep = ask.keep, .cold = true },
             .sampling = .{ .temperature = ask.temperature, .top_k = ask.top_k, .top_p = ask.top_p, .seed = ask.seed, .seeded = true },
         }, .{ .ctx = @ptrCast(a), .event = Answer.onEvent });
         try testing.expect(v.isOk());
@@ -884,6 +885,83 @@ test "group serve: one that cannot draft beside three that do takes one row, and
         }
     }
     try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
+test "group serve: turns that are kept during rounds with drafts leave the rows of the others as they are" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    // Four requests end one after the other. To keep its turn, the engine runs a step for each, between the group steps.
+    var s = try Server.open(&pack, 8, "8");
+    defer s.close();
+    entry.setGroupRowsForTest(s.eh, 4);
+    const plain: Ask = .{ .prompt = 1, .logprobs = 3 };
+    const want = try s.alone(plain);
+
+    var asks: [8]Ask = undefined;
+    for (&asks, 0..) |*q, i| q.* = if (i < 4)
+        .{ .prompt = i, .max_tokens = @intCast(9 + 8 * i), .keep = true }
+    else
+        .{ .prompt = i % 4, .temperature = if (i == 4) 0.9 else 0 };
+    asks[6] = plain;
+    asks[7] = plain;
+    var got: [8]Answer = @splat(.{});
+    var ids: [8]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    var drafted: usize = 0;
+    for (asks, &got, ids) |q, *g, id| {
+        try testing.expectEqual(entry.Reason.length, g.reason);
+        try testing.expectEqual(@as(usize, q.max_tokens), g.len);
+        drafted += s.draftRounds(id);
+    }
+    try testing.expect(drafted > 0);
+    for (got[6..]) |*g| {
+        try expectText("with logprobs beside kept turns", 0, want.text(), .length, g);
+        try testing.expectEqualSlices(f32, &want.logprobs, &g.logprobs);
+    }
+}
+
+test "group serve: a sampled request that goes on drafting alone beside one that cannot keeps its distribution" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 3, "3");
+    defer s.close();
+    entry.setGroupRowsForTest(s.eh, 4);
+
+    // The second request ends early. Until then the drafts of the first are drawn together with its, later they are the
+    // best line of a tree, and the old probabilities must not count for them.
+    const LEN = 10;
+    const ROUNDS = 400;
+    const counts = try alloc.create([2][LEN][VOCAB]f64);
+    defer alloc.destroy(counts);
+    counts.* = @splat(@splat(@splat(0)));
+    for ([_]bool{ false, true }, counts, 0..) |drafts, *own, pi| {
+        for (0..ROUNDS) |r| {
+            const seed = 700_000 + 2 * (r + pi * ROUNDS);
+            var got: [3]Answer = @splat(.{});
+            var ids: [3]u64 = undefined;
+            try s.together(&.{
+                .{ .prompt = 0, .max_tokens = LEN, .drafts = drafts, .temperature = 1.2, .top_k = 20, .seed = seed },
+                .{ .prompt = 1, .max_tokens = 4, .drafts = drafts, .temperature = 1.2, .top_k = 20, .seed = seed + 1 },
+                .{ .prompt = 2, .max_tokens = LEN, .drafts = false },
+            }, &got, &ids);
+            try testing.expectEqual(@as(usize, LEN), got[0].len);
+            try testing.expectEqual(drafts, got[0].drafted > 0);
+            for (got[0].text(), own) |t, *at| at[t] += 1;
+        }
+    }
+    for (0..LEN) |at| {
+        var chi2: f64 = 0;
+        var cells: f64 = 0;
+        for (counts[0][at], counts[1][at]) |x, y| {
+            if (x + y < 10) continue;
+            chi2 += (x - y) * (x - y) / (x + y);
+            cells += 1;
+        }
+        errdefer std.debug.print("[group serve] token {d}: chi2 {d:.1} with {d} cells\n", .{ at, chi2, cells });
+        try testing.expect(chi2 <= cells + 8 * @sqrt(2 * cells));
+    }
 }
 
 test "group serve: a partner that comes during tree rounds drafts too, and one that cannot draft leaves the first its drafts" {

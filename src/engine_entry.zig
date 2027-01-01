@@ -5275,8 +5275,23 @@ pub const Qwen4EngineRuntime = struct {
     /// Single finish owner for deferred, streamed, and cancelled lanes (`R1`).
     /// Never tears down a lane while `in_flight_batch == true`.
     fn sweepFinishedLanes(self: *Qwen4EngineRuntime) void {
+        self.sweepLanes(.all);
+    }
+
+    const Sweep = enum {
+        all,
+        /// Starts no GPU work. To keep its turn, a request can need a step of its own (`leaveGdnRounds`), and that writes
+        /// over what the last step left for the host.
+        without_turn,
+        /// Those that `without_turn` left.
+        kept_turns,
+    };
+
+    fn sweepLanes(self: *Qwen4EngineRuntime, which: Sweep) void {
         for (self.lanes, 0..) |*lane, idx| {
             if (!lane.active or lane.in_flight_batch) continue;
+            const keeps = if (lane.pending_finish) |pf| pf.keep_turn else false;
+            if (which == .without_turn and keeps or which == .kept_turns and !keeps) continue;
             if (lane.pending_finish) |pf| {
                 lane.pending_finish = null;
                 const rsn: Reason = if (pf.reason == .stop and lane.req.cancelled.load(.acquire)) .cancelled else pf.reason;
@@ -6044,7 +6059,10 @@ pub const Qwen4EngineRuntime = struct {
                 .full_logits => vtable_mod.finishBatchDecode(self.model_handle, lease, self.batch_logits_flat[0 .. g_len * vocab], &outcome),
             };
             for (g_sidx) |sidx| self.lanes[sidx].in_flight_batch = false;
-            self.sweepFinishedLanes();
+            // The loop below still reads the rows of this step. A request that keeps its turn can only be from an earlier
+            // group of the same round. Today a round whose rows the host reads has one group.
+            const reads_rows = group_step and fin_v.isOk() and !outcome.draft_aborted;
+            self.sweepLanes(if (reads_rows) .without_turn else .all);
 
             if (!fin_v.isOk()) {
                 // Fail-closed GPU CB error: end ALL remaining active requests in this group.
@@ -6078,8 +6096,8 @@ pub const Qwen4EngineRuntime = struct {
             var n_checked: usize = 0;
             for (g_sidx, g_tok, 0..) |sidx, in_tok, bi| {
                 const lane = &self.lanes[sidx];
-                // Already torn down by `sweepFinishedLanes()` if sink stopped or client cancelled during CB.
-                if (!lane.active) {
+                // Already torn down by `sweepLanes` if sink stopped or client cancelled during CB.
+                if (!lane.active or lane.pending_finish != null) {
                     cut_short = true;
                     continue;
                 }
@@ -6103,7 +6121,7 @@ pub const Qwen4EngineRuntime = struct {
                 const own_rows = first[bi] * @as(usize, k_group);
                 const whole_rows = group_step and
                     (gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size) orelse std.math.maxInt(u32)) > k_group;
-                if (whole_rows and outcome.logits.count(vocab) < first[bi] + rows[bi]) {
+                if (whole_rows and outcome.logits.count() < first[bi] + rows[bi]) {
                     cut_short = true;
                     self.finishLane(sidx, .failed, Verdict.refuse(.failed, "the group step kept no logits for a request that needs them"), false, false);
                     continue;
@@ -6262,6 +6280,7 @@ pub const Qwen4EngineRuntime = struct {
                 };
                 self.pending_emit_count += 1;
             }
+            self.sweepLanes(.kept_turns);
             round_ns += nowNs() -| t_group0;
 
             // 5. The planner gets the time and tokens of this round before it chooses the next one: it tries a number
@@ -8087,6 +8106,21 @@ test "engine_entry: verifyTreeStochasticLazy is unbiased across T=0.7/top_p=0.9/
     }
 }
 
+test "engine_entry: the rows of a group step end when a newer step begins" {
+    const testing = std.testing;
+    const gpu_step = @import("routes/gpu_step.zig");
+    const values = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const logits: vtable_mod.RowLogits = .ofNewestStep(.{ .f32 = &values }, 2, 2);
+    var buf: [2]f32 = undefined;
+    // Two rows of the step, in a buffer with room for three.
+    try testing.expectEqual(@as(usize, 2), logits.count());
+    try testing.expectEqualSlices(f32, &.{ 3, 4 }, logits.row(1, &buf).?);
+    try testing.expect(logits.row(2, &buf) == null);
+    gpu_step.begun += 1;
+    try testing.expectEqual(@as(usize, 0), logits.count());
+    try testing.expect(logits.row(0, &buf) == null);
+}
+
 test "engine_entry: drawn drafts of a group give each request the distribution of its own settings; biased mutant fails" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -8132,10 +8166,14 @@ test "engine_entry: drawn drafts of a group give each request the distribution o
         const source: E.RowLogitSource = if (sampling.top_k > 0)
             .{ .topk = .{ .k = K, .vals = &vals, .ids = &ids } }
         else
-            .{ .group = .{ .logits = if (ri % 2 == 0) .{ .bf16 = &bf16 } else .{ .f32 = &f32_rows }, .first = 1, .buf = &row_buf } };
+            .{ .group = .{ .logits = .ofNewestStep(if (ri % 2 == 0) .{ .bf16 = &bf16 } else .{ .f32 = &f32_rows }, 1 + ROWS, WIDTH), .first = 1, .buf = &row_buf } };
         var want: [ROWS][8]f64 = @splat(@splat(0));
         for (0..ROWS) |r| {
-            const dist = E.rowDist(alloc, &scratch, source, r, sampling, .{});
+            // From the numbers of this row, and not through `rowDist`, which is under test.
+            const dist = if (sampling.top_k > 0)
+                E.buildFilteredRowDistFromTopKWithMasks(alloc, &scratch, vals[r * K ..][0..K], ids[r * K ..][0..K], sampling, .{})
+            else
+                E.buildFilteredRowDistWithMasks(alloc, &scratch, f32_rows[(1 + r) * WIDTH ..][0..WIDTH], sampling, .{});
             var sum: f64 = 0;
             for (&want[r], 0..) |*p, t| {
                 p.* = dist.probOf(@intCast(t));

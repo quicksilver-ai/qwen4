@@ -2665,35 +2665,42 @@ pub const MetalExecutor = struct {
         /// `#237 B1`: Round `N` draft was non-finite; Round `N-1` commits succeeded cleanly and
         /// Round `N` verify captures were discarded without failing the requests.
         draft_aborted: bool = false,
-        /// All logits of each row, only after `finishGroupStep`. They stay in the memory of the step until the next
-        /// command buffer of this executor.
-        logits: RowLogits = .none,
+        /// All logits of each row, only after `finishGroupStep`.
+        logits: RowLogits = .{},
     };
 
-    /// The logits of the rows of a group step: BF16, or F32 rounded to BF16 (`LmHeadOutputMode`).
-    pub const RowLogits = union(enum) {
-        none,
-        bf16: []const u16,
-        f32: []const f32,
+    /// The logits of the rows of a group step. They are still in the memory of the step, and the next step writes over
+    /// them. So once a newer one has begun on this thread, there are no rows here.
+    pub const RowLogits = struct {
+        values: Values = .{ .bf16 = &.{} },
+        rows: usize = 0,
+        step: u64 = 0,
 
-        pub fn count(self: RowLogits, vocab: usize) usize {
-            return switch (self) {
-                .none => 0,
+        /// BF16, or F32 rounded to BF16 (`LmHeadOutputMode`).
+        pub const Values = union(enum) { bf16: []const u16, f32: []const f32 };
+
+        /// Of the newest step: its first `rows` rows.
+        pub fn ofNewestStep(values: Values, rows: usize, vocab: usize) RowLogits {
+            const room = switch (values) {
                 inline else => |all| all.len / vocab,
             };
+            return .{ .values = values, .rows = @min(rows, room), .step = gpu_step.begun };
+        }
+
+        pub fn count(self: RowLogits) usize {
+            return if (self.step == gpu_step.begun) self.rows else 0;
         }
 
         /// Row `at` for the host. `buf` has room for one row, and the next call can write over it.
         pub fn row(self: RowLogits, at: usize, buf: []f32) ?[]const f32 {
+            if (at >= self.count()) return null;
             const vocab = buf.len;
-            switch (self) {
-                .none => return null,
+            switch (self.values) {
                 .bf16 => |all| {
-                    if ((at + 1) * vocab > all.len) return null;
                     for (all[at * vocab ..][0..vocab], buf) |bits, *v| v.* = @bitCast(@as(u32, bits) << 16);
                     return buf;
                 },
-                .f32 => |all| return if ((at + 1) * vocab > all.len) null else all[at * vocab ..][0..vocab],
+                .f32 => |all| return all[at * vocab ..][0..vocab],
             }
         }
     };
@@ -6480,10 +6487,11 @@ pub const MetalExecutor = struct {
             .cap_waits = pb.step.cap_waits,
         });
 
-        out_res.logits = if (pb.lm_out_mode == .f32_host)
-            (if (pb.logits_f32) |lf| .{ .f32 = lf } else .none)
-        else
-            (if (pb.logits_bf16) |lb| .{ .bf16 = lb } else .none);
+        out_res.logits = .ofNewestStep(
+            if (pb.lm_out_mode == .f32_host) .{ .f32 = pb.logits_f32 orelse &.{} } else .{ .bf16 = pb.logits_bf16 orelse &.{} },
+            pb.group.total,
+            self.cfg.vocab_size,
+        );
 
         // Finalize any Round N-1 commits fused into this CB BEFORE `gdn_round.checked()` flips
         // the bank and resets `prev_acc` to 0 for Round N.
