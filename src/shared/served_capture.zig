@@ -456,7 +456,7 @@ fn trunkFormatForVariant(v: SyntheticVariant) config.TrunkFormat {
     return switch (v.active_route) {
         .hint8 => .hint8,
         .oq4e => if (v.expert_kind == .bf16) .bf16 else .oq4e,
-        .rdna_gguf => .rdna_gguf,
+        .rdna_gguf, .rdna_hint => .rdna_gguf,
     };
 }
 
@@ -480,7 +480,7 @@ fn buildSyntheticWeights(
             return switch (r) {
                 .hint8 => allocHint8Linear(a, n, k),
                 .oq4e => allocQ4G64Linear(a, n, k),
-                .rdna_gguf => error.UnsupportedRoute,
+                .rdna_gguf, .rdna_hint => error.UnsupportedRoute,
             };
         }
     }.f;

@@ -200,12 +200,14 @@ pub const ActiveRoute = enum {
     hint8,
     oq4e,
     rdna_gguf,
+    rdna_hint,
 
     pub fn name(self: ActiveRoute) []const u8 {
         return switch (self) {
             .hint8 => "hint8",
             .oq4e => "oq4e",
             .rdna_gguf => "rdna_gguf",
+            .rdna_hint => "rdna_hint",
         };
     }
 
@@ -215,6 +217,7 @@ pub const ActiveRoute = enum {
             .hint8 => .{ .max_concurrent = MAX_CONCURRENT_LIMIT, .kv_cache = .bf16, .gdn_state_f32 = false },
             .oq4e => .{ .max_concurrent = MAX_CONCURRENT_LIMIT, .kv_cache = .bf16, .gdn_state_f32 = true },
             .rdna_gguf => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+            .rdna_hint => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
         };
     }
 
@@ -433,7 +436,7 @@ pub const ParseError = error{
 pub fn formatRouterStartup(active: ActiveRoute, requested: ?PrefillRouter, buf: []u8) []const u8 {
     return switch (active) {
         .hint8 => (requested orelse DEFAULT_PREFILL_ROUTER).name(),
-        .oq4e, .rdna_gguf => if (requested == .int8)
+        .oq4e, .rdna_gguf, .rdna_hint => if (requested == .int8)
             std.fmt.bufPrint(buf, "bf16 (prefill_router=int8 does not apply to {s})", .{active.name()}) catch "bf16"
         else
             "bf16",
@@ -637,6 +640,8 @@ pub const RouteRow = struct {
 pub const ROUTE_MATRIX = [_]RouteRow{
     .{ .pack = .hint8, .backend = .metal, .requested = .auto, .active = .hint8 },
     .{ .pack = .hint8, .backend = .metal, .requested = .hint8, .active = .hint8 },
+    .{ .pack = .hint8, .backend = .rdna, .requested = .auto, .active = .rdna_hint },
+    .{ .pack = .hint8, .backend = .rdna, .requested = .hint8, .active = .rdna_hint },
     .{ .pack = .hint8, .backend = .cpu, .requested = .auto, .active = .hint8 },
     .{ .pack = .hint8, .backend = .cpu, .requested = .hint8, .active = .hint8 },
     .{ .pack = .oq4e, .backend = .metal, .requested = .auto, .active = .oq4e },
@@ -704,8 +709,7 @@ pub fn refusalReason(requested: RequestedRoute, pack: PackFormat, backend: Backe
     return switch (pack) {
         .hint8 => switch (backend) {
             .cuda => "qwen4: HINT8/HINT4v2 pack is not supported on backend cuda",
-            .rdna => "qwen4: HINT8/HINT4v2 pack is not supported on backend rdna (AMD GPUs need a GGUF pack)",
-            .metal, .cpu => "qwen4: unexpected route resolution error",
+            .metal, .rdna, .cpu => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (backend) {
             .cuda => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend cuda)",

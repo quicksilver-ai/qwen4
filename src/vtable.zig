@@ -21,6 +21,7 @@ const memory_plan = @import("memory_plan.zig");
 const metal_exec = @import("metal_executor.zig");
 const pool_blocks = @import("pool_blocks.zig");
 const rdna_exec = @import("rdna_executor.zig");
+const rdna_hint_exec = @import("rdna_hint_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
 const ple_storage = @import("shared/ple_storage.zig");
 const load_policy = @import("shared/load_policy.zig");
@@ -142,6 +143,7 @@ const Handle = struct {
     engine: engine_mod.Engine,
     gpu: ?metal_exec.MetalExecutor = null,
     rdna_gpu: ?rdna_exec.RdnaExecutor = null,
+    rdna_hint: ?rdna_hint_exec.RdnaHintExecutor = null,
     mem_snap: AtomicTriple = .{},
     metrics_snap: AtomicQuad = .{},
     /// Physical GPU slot (`0..engine.max_concurrent-1`) -> active `Ledger` sequence handle.
@@ -341,13 +343,16 @@ const Handle = struct {
 
     /// The PLE mode in use, or the option if no executor holds the weights.
     fn pleModeName(self: *const Handle) []const u8 {
-        return if (self.gpu) |*g| g.ple_mode.name() else self.engine.ple_mode.name();
+        if (self.gpu) |*g| return g.ple_mode.name();
+        if (self.rdna_hint) |*rh| return rh.ple_mode.name();
+        return self.engine.ple_mode.name();
     }
 
     /// The memory plan of the open executor. Null for a model without weights, which holds no memory of its own.
     fn memoryPlan(self: *const Handle) ?*const memory_plan.MemoryPlan {
         if (self.gpu) |*g| return &g.memory;
         if (self.rdna_gpu) |*r| return &r.memory;
+        if (self.rdna_hint) |*rh| return &rh.memory;
         return null;
     }
 
@@ -368,12 +373,16 @@ const Handle = struct {
             (if (g.last_receipt) |r| r.command_buffers else 0)
         else if (self.rdna_gpu) |*r|
             (if (r.last_receipt) |rc| rc.cmd_bufs else 0)
+        else if (self.rdna_hint) |*rh|
+            rh.last_receipt.cmd_bufs
         else
             0;
         const drains: u64 = if (self.gpu) |*g|
             (if (g.last_receipt) |r| r.host_sync_drains else 0)
         else if (self.rdna_gpu) |*r|
             (if (r.last_receipt) |rc| rc.host_sync_drains else 0)
+        else if (self.rdna_hint) |*rh|
+            rh.last_receipt.host_sync_drains
         else
             0;
         self.metrics_snap.publish(total_calls, cmd_bufs, drains, active_slots);
@@ -710,6 +719,29 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
         return sizeUnknown();
     }
 
+    // Single-owner RDNA HINT2–8 byte plan: matches `RdnaHintExecutor.init` byte-for-byte via `load_policy.choose`.
+    if (active == .rdna_hint) {
+        if (eng.draft_model) |dm| {
+            refusal.setFmt("qwen4[rdna_hint]: external draft_model '{s}' is unsupported on rdna_hint (built-in MTP=3 is used automatically)", .{dm});
+            return Verdict.named(.unsupported, refusal.slice());
+        }
+        if (eng.drafter_window) |w| if (w != 0) {
+            refusal.setFmt("qwen4[rdna_hint]: drafter_window={d} applies to DFlash-2 drafters only (unsupported with MTP)", .{w});
+            return Verdict.named(.unsupported, refusal.slice());
+        };
+        const has_st = model_dir.len > 0 and (checkpoint_loader.probeSafetensorsWeights(alloc, model_dir) catch |err| {
+            return verdictFromOpenError(err, &refusal);
+        });
+        if (has_st) {
+            const plan = rdna_hint_exec.RdnaHintExecutor.planLoadChoice(alloc, model_dir, cfg, eng.ple_mode, eng.ple_cache_mb, ctx_win, eng.prefill_chunk_requested, conc, o.memory_budget, &refusal) catch |err| {
+                return verdictFromOpenError(err, &refusal);
+            };
+            bytes.* = plan.load_bytes;
+            return Verdict.ok;
+        }
+        return sizeUnknown();
+    }
+
     // Single-owner `planOpen` for real checkpoints (P11): query the real device profile + NAX
     // capability (B1) so `load_bytes` and `open` never disagree on servability or arena bytes.
     const has_weights = model_dir.len > 0 and (checkpoint_loader.probeSafetensorsWeights(alloc, model_dir) catch |err| {
@@ -784,7 +816,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
             if (openHostPart(alloc, o, true, &host_diag, &host_verdict)) |eng_val| {
                 var eng = eng_val;
                 defer eng.close();
-                if (eng.active_route != .rdna_gguf) {
+                if (eng.active_route != .rdna_gguf and eng.active_route != .rdna_hint) {
                     var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
                     var device_limit: u64 = 0;
                     if (gpu_device.openDefaultDevice(&refusal) catch null) |dev_val| {
@@ -899,6 +931,7 @@ fn verdictFromLedgerError(err: quickcache.Error) Verdict {
 fn executorSlotPos(h: *const Handle, slot: u32) ?u32 {
     if (h.gpu) |*g| return if (g.slotStateConstPtr(slot)) |sl| sl.kv_pos else null;
     if (h.rdna_gpu) |*r| return if (slot < r.slots.len) r.slots[slot].pos else null;
+    if (h.rdna_hint) |*rh| return if (slot < rh.slots.len) rh.slots[slot].pos else null;
     return null;
 }
 
@@ -928,43 +961,48 @@ pub fn mtpChainedScratchStatsForTest(model: *anyopaque) ?MtpChainedScratchStats 
 
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return if (h.gpu) |*g| g.maxDraftTokens() else if (h.rdna_gpu) |*r| r.maxDraftTokens() else 0;
+    return if (h.gpu) |*g| g.maxDraftTokens() else if (h.rdna_gpu) |*r| r.maxDraftTokens() else if (h.rdna_hint) |*rh| rh.maxDraftTokens() else 0;
 }
 
 /// Pure route/backend predicate for fused in-CB GPU Top-K decode (`decodeStepTopK`).
 /// Supported on Metal (`hint8`, `oq4e`) when `has_metal_gpu` is bound AND on AMD RDNA
 /// (`rdna_gguf`, via `k_qsa_samp_topk`) when `has_rdna_gpu` is bound.
 pub fn supportsGpuTopKFor(has_metal_gpu: bool, has_rdna_gpu: bool, active_route: route_mod.ActiveRoute) bool {
-    return (has_metal_gpu and active_route != .rdna_gguf) or (has_rdna_gpu and active_route == .rdna_gguf);
+    const is_rdna = active_route == .rdna_gguf or active_route == .rdna_hint;
+    return (has_metal_gpu and !is_rdna) or (has_rdna_gpu and is_rdna);
 }
 
 /// True when the active route supports fused in-CB GPU Top-K decode (`decodeStepTopK`).
 pub fn supportsGpuTopK(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return supportsGpuTopKFor(h.gpu != null, h.rdna_gpu != null, h.engine.active_route);
+    return supportsGpuTopKFor(h.gpu != null, h.rdna_gpu != null or h.rdna_hint != null, h.engine.active_route);
 }
 
 /// Pure route/backend predicate for Metal stochastic speculative tree verify Top-K
-/// (`verifySpeculativeTreeTopK`). Never enabled for `.rdna_gguf` even when a GPU is bound.
+/// (`verifySpeculativeTreeTopK`). Never enabled for `.rdna_gguf` or `.rdna_hint` even when a GPU is bound.
 pub fn supportsGpuTopKTreeFor(has_metal_gpu: bool, has_rdna_gpu: bool, active_route: route_mod.ActiveRoute) bool {
     _ = has_rdna_gpu;
-    return has_metal_gpu and active_route != .rdna_gguf;
+    return has_metal_gpu and active_route != .rdna_gguf and active_route != .rdna_hint;
 }
 
 /// True when the active route supports Metal stochastic speculative tree verify Top-K (`verifySpeculativeTreeTopK`).
 pub fn supportsGpuTopKTree(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return supportsGpuTopKTreeFor(h.gpu != null, h.rdna_gpu != null, h.engine.active_route);
+    return supportsGpuTopKTreeFor(h.gpu != null, h.rdna_gpu != null or h.rdna_hint != null, h.engine.active_route);
 }
 
 pub fn usesCachedPle(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return if (h.gpu) |*g| g.usesCachedPle() else false;
+    if (h.gpu) |*g| return g.usesCachedPle();
+    if (h.rdna_hint) |*rh| return rh.weights.ple_disk != null;
+    return false;
 }
 
 pub fn pleCacheStats(model: *anyopaque) ple_storage.PleCacheStats {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return if (h.gpu) |*g| g.pleCacheStats() else .{};
+    if (h.gpu) |*g| return g.pleCacheStats();
+    if (h.rdna_hint) |*rh| return if (rh.weights.ple_disk) |pd| pd.cacheStats() else .{};
+    return .{};
 }
 
 /// The GPU time of the last step, for the round summary.
@@ -977,7 +1015,7 @@ pub fn lastStepGpuMs(model: *anyopaque) f64 {
 /// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits` / `prefillAllLogits`).
 pub fn supportsPromptLogprobs(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return h.gpu != null or h.rdna_gpu != null;
+    return h.gpu != null or h.rdna_gpu != null or h.rdna_hint != null;
 }
 
 /// Re-exported callback sink type for diagnostic all-rows prefill.
@@ -1073,7 +1111,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
         refusal: *model_weights.Refusal,
 
         fn init(self: @This(), e: *engine_mod.Engine) !?metal_exec.MetalExecutor {
-            if (e.active_route == .rdna_gguf) return null;
+            if (e.active_route == .rdna_gguf or e.active_route == .rdna_hint) return null;
             const has_weights = checkpoint_loader.probeSafetensorsWeights(self.alloc, self.o.model_dir.slice()) catch |err| {
                 self.out_verdict.* = verdictFromOpenError(err, self.refusal);
                 return err;
@@ -1148,6 +1186,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
         return err;
     };
     errdefer {
+        if (handle.rdna_hint) |*rh| rh.deinit();
         if (handle.rdna_gpu) |*r| r.deinit();
         if (handle.gpu) |*g| g.deinit();
         alloc.free(handle.last_plain_greedy_out);
@@ -1264,6 +1303,56 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             handle.engine.prefill_chunk = r.prefill_chunk;
         }
     }
+    const has_rdna_hint = handle.engine.active_route == .rdna_hint and
+        (checkpoint_loader.probeSafetensorsWeights(alloc, o.model_dir.slice()) catch |err| {
+            out_verdict.* = verdictFromOpenError(err, &refusal);
+            return err;
+        });
+    if (has_rdna_hint) {
+        var hint_refusal: model_weights.Refusal = .{};
+        if (handle.engine.draft_model) |dm| {
+            hint_refusal.setFmt("qwen4[rdna_hint]: external draft_model '{s}' is unsupported on rdna_hint (built-in MTP=3 is used automatically)", .{dm});
+            out_verdict.* = Verdict.named(.unsupported, hint_refusal.slice());
+            return error.InvalidDraftModelValue;
+        }
+        if (handle.engine.drafter_window) |w| if (w != 0) {
+            hint_refusal.setFmt("qwen4[rdna_hint]: drafter_window={d} applies to DFlash-2 drafters only (unsupported with MTP)", .{w});
+            out_verdict.* = Verdict.named(.unsupported, hint_refusal.slice());
+            return error.InvalidDrafterWindowValue;
+        };
+        handle.rdna_hint = rdna_hint_exec.RdnaHintExecutor.init(
+            alloc,
+            o.model_dir.slice(),
+            handle.engine.cfg,
+            handle.engine.ple_ngram,
+            handle.engine.ple_mode,
+            handle.engine.ple_cache_mb,
+            handle.engine.context_window,
+            handle.engine.prefill_chunk_requested,
+            handle.engine.max_concurrent,
+            o.memory_budget,
+            handle.engine.suppress_mask,
+            &hint_refusal,
+        ) catch |err| switch (err) {
+            error.RdnaHsaUnavailable => null,
+            else => {
+                const detail = hint_refusal.slice();
+                var msg_buf: [512]u8 = undefined;
+                const msg = if (detail.len > 0)
+                    detail
+                else
+                    std.fmt.bufPrint(&msg_buf, "qwen4 RdnaHintExecutor.init failed: {s}", .{@errorName(err)}) catch "qwen4 RdnaHintExecutor.init failed";
+                const log_msg = LogMsg.from(2, msg);
+                o.host.log(o.host.ctx, &log_msg);
+                std.log.err("{s}", .{msg});
+                out_verdict.* = verdictFromOpenError(err, &hint_refusal);
+                return err;
+            },
+        };
+        if (handle.rdna_hint) |*rh| {
+            handle.engine.prefill_chunk = rh.prefill_chunk;
+        }
+    }
     // `staging` is host memory and not part of `load_bytes`.
     if (handle.memoryPlan()) |plan| std.debug.print("qwen4[memory]: load_bytes={d} {f}\n", .{ plan.loadBytes(), plan.* });
 
@@ -1277,6 +1366,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     const max_startup_len: usize = MAX_INFO_STARTUP_BYTES - 1;
     const ple_cache_mb_disp: f64 = if (handle.gpu) |*g|
         @as(f64, @floatFromInt(g.pleCacheBytes())) / (1024.0 * 1024.0)
+    else if (handle.rdna_hint) |*rh|
+        if (rh.weights.ple_disk) |pd| @as(f64, @floatFromInt(pd.cacheBytes())) / (1024.0 * 1024.0) else 0
     else
         0;
     const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
@@ -1300,7 +1391,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             ctx_auto_tag,
             handle.engine.prefill_chunk,
             handle.engine.max_concurrent,
-            if (handle.gpu != null) "metal4-kgdag" else if (handle.rdna_gpu) |*r| r.startupTag() else "config-only",
+            if (handle.gpu != null) "metal4-kgdag" else if (handle.rdna_gpu) |*r| r.startupTag() else if (handle.rdna_hint) |*rh| rh.startupTag() else "config-only",
             router_tag,
         },
     ) catch "";
@@ -1400,12 +1491,18 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 @memcpy(rem_slice[0..n], msg[0..n]);
                 break :blk_dr rem_slice[0..n];
             }
-            const none_s = "none";
+            const none_s = if (r.activeDrafterKind() == .mtp) "mtp" else "none";
             const n = @min(rem_slice.len, none_s.len);
             @memcpy(rem_slice[0..n], none_s[0..n]);
             break :blk_dr rem_slice[0..n];
         }
-        if (handle.engine.active_route != .oq4e) {
+        if (handle.rdna_hint) |*rh| {
+            const dr_s = if (rh.activeDrafterKind() == .mtp) "mtp" else "none";
+            const n = @min(rem_slice.len, dr_s.len);
+            @memcpy(rem_slice[0..n], dr_s[0..n]);
+            break :blk_dr rem_slice[0..n];
+        }
+        if (handle.engine.active_route != .oq4e and handle.engine.active_route != .rdna_hint) {
             if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
                 defer alloc.free(dm);
                 if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
@@ -1457,6 +1554,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
 fn cClose(model: *anyopaque) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const alloc = h.allocator;
+    if (h.rdna_hint) |*rh| rh.deinit();
     if (h.rdna_gpu) |*r| r.deinit();
     if (h.gpu) |*g| g.deinit();
     alloc.free(h.last_plain_greedy_out);
@@ -1763,6 +1861,12 @@ fn attachSeqInternal(
             return Verdict.named(.failed, @errorName(err));
         };
     }
+    if (h.rdna_hint) |*rh| {
+        rh.resetSlot(slot) catch |err| {
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+    }
     if (h.gpu) |*g| g.resetSlotState(slot);
     h.gpu_to_seq[slot] = seq;
     if (slot < h.slot_poisoned.len) h.slot_poisoned[slot] = false;
@@ -1792,6 +1896,7 @@ fn detachSlotInternal(h: *Handle, slot: u32, keep: bool, usable_override: ?bool,
     // back the rest.
     _ = h.turn.release(slot, may_keep);
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
+    if (h.rdna_hint) |*rh| rh.resetSlot(slot) catch {};
     if (h.gpu) |*g| {
         if (!usable) {
             g.resetSlotStateForce(slot);
@@ -1860,6 +1965,11 @@ fn cRewindSlot(model: *anyopaque, seq_u64: u64, new_len: u32) callconv(.c) Verdi
         if (h.gpu) |*g| if (g.inGroupStep(slot)) return Verdict.named(.busy, "GroupStepRunning");
         if (h.rdna_gpu) |*r| {
             r.resetSlot(slot) catch |err| {
+                return Verdict.named(.failed, @errorName(err));
+            };
+        }
+        if (h.rdna_hint) |*rh| {
+            rh.resetSlot(slot) catch |err| {
                 return Verdict.named(.failed, @errorName(err));
             };
         }
@@ -1968,7 +2078,7 @@ pub fn prefillSliceAt(
         if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
         return chk;
     }
-    if (h.rdna_gpu == null and h.gpu == null) {
+    if (h.rdna_gpu == null and h.rdna_hint == null and h.gpu == null) {
         return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     }
 
@@ -1985,6 +2095,25 @@ pub fn prefillSliceAt(
         if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
         return verdictFromLedgerError(err);
     };
+
+    if (h.rdna_hint) |*rh| {
+        const next_chunk_tokens: []const u32 = if (lookahead) |la| la.next_tokens else &.{};
+        const logits = rh.prefillWithLookahead(slot, tokens, next_chunk_tokens, pos_offset, is_last_chunk) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            std.log.err("qwen4 rdna-hint prefill failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| {
+            h.publishSnapshots();
+            return verdictFromLedgerError(err);
+        };
+        if (is_last_chunk) {
+            out_row.* = logits[0..h.engine.cfg.vocab_size];
+        }
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
 
     if (h.rdna_gpu) |*r| {
         const next_chunk_tokens: []const u32 = if (lookahead) |la| la.next_tokens else &.{};
@@ -2133,6 +2262,29 @@ pub fn prefillAllLogitsSlice(
     // so clean pre-GPU refusals (`.unsupported`, `BatchTooLarge`, overflow) never poison!
     const chk = h.checkSlotStep(slot, null, delta);
     if (!chk.isOk()) return chk;
+    if (h.rdna_hint) |*rh| {
+        const pos_offset = h.slotSeqLen(slot);
+        if (executorSlotPos(h, slot)) |exec_pos| {
+            if (exec_pos != pos_offset) {
+                h.poisonSlot(slot);
+                h.publishSnapshots();
+                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+            }
+        }
+        const lease = h.bindTokensStep(slot, tokens) catch |err| return verdictFromLedgerError(err);
+        _ = rh.prefillAllLogits(slot, tokens, pos_offset, row_sink) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            std.log.err("qwen4 rdna-hint prefill_all_logits failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| {
+            h.publishSnapshots();
+            return verdictFromLedgerError(err);
+        };
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     if (h.rdna_gpu) |*r| {
         const pos_offset = h.slotSeqLen(slot);
         if (executorSlotPos(h, slot)) |exec_pos| {
@@ -2213,7 +2365,7 @@ pub fn decodeStepSlice(
     out_row.* = null;
     const chk = h.checkSlotStep(slot, null, 1);
     if (!chk.isOk()) return chk;
-    if (h.rdna_gpu == null and h.gpu == null) {
+    if (h.rdna_gpu == null and h.rdna_hint == null and h.gpu == null) {
         return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     }
     if (executorSlotPos(h, slot)) |exec_pos| {
@@ -2225,6 +2377,24 @@ pub fn decodeStepSlice(
     }
     const one = [_]u32{token};
     const lease = h.bindTokensStep(slot, &one) catch |err| return verdictFromLedgerError(err);
+    if (h.rdna_hint) |*rh| {
+        const sids = [_]u32{slot};
+        const toks = [_]u32{token};
+        rh.decodeStep(&sids, &toks) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            std.log.err("qwen4 rdna-hint decode_step failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| {
+            h.publishSnapshots();
+            return verdictFromLedgerError(err);
+        };
+        const row = rh.logitsRow(0) orelse return Verdict.refuse(.failed, "rdna-hint logits row out of bounds");
+        out_row.* = row[0..h.engine.cfg.vocab_size];
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     if (h.rdna_gpu) |*r| {
         const sids = [_]u32{slot};
         const toks = [_]u32{token};
@@ -2718,6 +2888,39 @@ fn cDecodeStep(
             }
         }
     }
+    if (h.rdna_hint) |*rh| {
+        if (seqs.len > rdna_exec.MAX_DECODE_BATCH) {
+            return Verdict.refuse(.failed, "rdna-hint decode_step batch exceeds B=8");
+        }
+        var slot_buf: [rdna_exec.MAX_DECODE_BATCH]u32 = undefined;
+        var tok_i32_arr: [rdna_exec.MAX_DECODE_BATCH]i32 = undefined;
+        var items: [rdna_exec.MAX_DECODE_BATCH]quickcache.BindItem = undefined;
+        for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
+            slot_buf[i] = slotFromSeq(sq).?;
+            if (tok > std.math.maxInt(i32)) return Verdict.refuse(.failed, "decode_step token out of range");
+            tok_i32_arr[i] = @intCast(tok);
+            const seq = h.resolveSeq(slot_buf[i]) catch return Verdict.refuse(.failed, "invalid qwen4 slot");
+            items[i] = .{ .seq = seq, .append = 1, .tokens = tok_i32_arr[i .. i + 1] };
+        }
+        const lease = h.engine.ledger.bind(LEDGER_QUEUE_ID, items[0..seqs.len], .{}) catch |err| return verdictFromLedgerError(err);
+        rh.decodeStep(slot_buf[0..seqs.len], tokens.slice()) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            std.log.err("qwen4 rdna-hint decode_step failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| {
+            h.publishSnapshots();
+            return verdictFromLedgerError(err);
+        };
+        for (0..seqs.len) |i| {
+            const row = rh.logitsRow(i) orelse return Verdict.refuse(.failed, "rdna-hint logits row out of bounds");
+            @memcpy(out_logits[i * vocab .. (i + 1) * vocab], row[0..vocab]);
+        }
+        out_logits_len.* = need;
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     if (h.rdna_gpu) |*r| {
         if (seqs.len > rdna_exec.MAX_DECODE_BATCH) {
             return Verdict.refuse(.failed, "rdna decode_step batch exceeds B=8");
@@ -2799,6 +3002,28 @@ fn cDraftStep(
             h.engine.ledger.complete(lease, .failed) catch {};
             h.poisonSlot(slot);
             std.log.err("qwen4 rdna draft_step failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| return verdictFromLedgerError(err);
+        if (out_draft_probs) |probs| {
+            for (0..n) |i| probs[i] = 1.0;
+        }
+        out_n_draft.* = n;
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
+    if (h.rdna_hint) |*rh| {
+        const cap = @min(max_draft, rh.maxDraftTokens());
+        if (cap == 0) {
+            out_n_draft.* = 0;
+            return Verdict.ok;
+        }
+        const lease = h.bindZeroStep(slot) catch |err| return verdictFromLedgerError(err);
+        const n = rh.draftStep(slot, last_token, cap, out_draft_tokens[0..cap]) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            h.poisonSlot(slot);
+            std.log.err("qwen4 rdna_hint draft_step failed: {s}", .{@errorName(err)});
             h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));
         };
@@ -2917,6 +3142,30 @@ pub fn verifyLinearSlice(
         h.publishSnapshots();
         return Verdict.ok;
     }
+    if (h.rdna_hint) |*rh| {
+        const max_d = rh.maxDraftTokens();
+        if (validateVerifyStepArgs(draft_tokens.len, max_d > 0, max_d, max_d)) |refusal| {
+            return refusal;
+        }
+        const total = 1 + draft_tokens.len;
+        if (out_rows.len < total) return Verdict.refuse(.failed, "out_rows buffer too small");
+        const lease = h.bindZeroStep(slot) catch |err| return verdictFromLedgerError(err);
+        rh.verifyLinearChain(slot, root_token, draft_tokens.slice()) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            h.poisonSlot(slot);
+            std.log.err("qwen4 rdna_hint verifyLinearSlice failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| return verdictFromLedgerError(err);
+        const vocab: usize = h.engine.cfg.vocab_size;
+        for (0..total) |i| {
+            const row = rh.logitsRow(i) orelse return Verdict.refuse(.failed, "rdna_hint verify logits row out of bounds");
+            out_rows[i] = row[0..vocab];
+        }
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     const max_d = @max(gpu.maxDraftTokens(), gpu.maxCopyDraftTokens());
     if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, max_d)) |refusal| {
@@ -2968,7 +3217,7 @@ fn cVerifyStep(
     const h: *Handle = @ptrCast(@alignCast(model));
     const chk = h.checkSlotStep(slot, null, 0);
     if (!chk.isOk()) return chk;
-    if (h.rdna_gpu != null) {
+    if (h.rdna_gpu != null or h.rdna_hint != null) {
         // Exported C ABI advertises max_draft_tokens=0 (V07 / N2); refuse fail-closed with zero slot mutation.
         return rdnaVerifyStepRefusal(draft_tokens.len);
     }
@@ -2997,6 +3246,7 @@ pub fn activeDrafterKind(model: *anyopaque) ?@import("shared/spec_decode.zig").D
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| return g.activeDrafterKind();
     if (h.rdna_gpu) |*r| return r.activeDrafterKind();
+    if (h.rdna_hint) |*rh| return rh.activeDrafterKind();
     return null;
 }
 
@@ -3005,6 +3255,10 @@ pub fn calibrateMtpRounds(model: *anyopaque, slot: u32) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.rdna_gpu) |*r| {
         _ = r.ensureMtpRoundLadder(slot);
+        return;
+    }
+    if (h.rdna_hint) |*rh| {
+        _ = rh.ensureMtpRoundLadder(slot);
         return;
     }
     const gpu = if (h.gpu) |*g| g else return;
@@ -3016,6 +3270,7 @@ pub fn calibrateMtpRounds(model: *anyopaque, slot: u32) void {
 pub fn mtpRoundLadderAt(model: *anyopaque, kv_pos: u32) ?spec_decode.quickdraft.RoundLadder {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.rdna_gpu) |*r| return r.getMtpRoundLadder();
+    if (h.rdna_hint) |*rh| return rh.getMtpRoundLadder();
     const gpu = if (h.gpu) |*g| g else return null;
     return gpu.mtpRoundLadderAt(kv_pos);
 }
@@ -3045,6 +3300,7 @@ pub fn internalMaxCopyDraftTokens(model: *anyopaque) u32 {
 pub fn maxDraftAt(model: *anyopaque, kv_pos: u32) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.rdna_gpu) |*r| return r.maxDraftAt(kv_pos);
+    if (h.rdna_hint) |*rh| return rh.maxDraftAt(kv_pos);
     const gpu = if (h.gpu) |*g| g else return std.math.maxInt(u32);
     return gpu.maxDraftAt(kv_pos);
 }
@@ -3054,6 +3310,10 @@ pub fn setSlotMtpObserveEnabled(model: *anyopaque, slot: u32, enabled: bool) voi
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.rdna_gpu) |*r| {
         r.setSlotMtpObserveEnabled(slot, enabled);
+        return;
+    }
+    if (h.rdna_hint) |*rh| {
+        rh.setSlotMtpObserveEnabled(slot, enabled);
         return;
     }
     const gpu = if (h.gpu) |*g| g else return;
@@ -3150,6 +3410,21 @@ pub fn verifySpeculativeTree(
         r.verifyLinearChainGreedy(slot, tree.tokens[0], tree.tokens[1..tree.len], out_verify_argmax[0..tree.len]) catch |err| {
             h.engine.ledger.complete(lease, .failed) catch {};
             std.log.err("qwen4 rdna verifySpeculativeTree failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| return verdictFromLedgerError(err);
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
+    if (h.rdna_hint) |*rh| {
+        if (!tree.isLinearChain() or tree.len == 0 or out_verify_argmax.len < tree.len) {
+            return Verdict.refuse(.unsupported, "rdna_hint verifySpeculativeTree requires linear chain");
+        }
+        const lease = h.bindZeroStep(slot) catch |err| return verdictFromLedgerError(err);
+        rh.verifyLinearChainGreedy(slot, tree.tokens[0], tree.tokens[1..tree.len], out_verify_argmax[0..tree.len]) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            std.log.err("qwen4 rdna_hint verifySpeculativeTree failed: {s}", .{@errorName(err)});
             h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));
         };
@@ -3259,7 +3534,7 @@ pub fn decodeStepTopK(
     const h: *Handle = @ptrCast(@alignCast(model));
     const chk = h.checkSlotStep(slot, null, 1);
     if (!chk.isOk()) return chk;
-    if (h.rdna_gpu == null and h.gpu == null) {
+    if (h.rdna_gpu == null and h.rdna_hint == null and h.gpu == null) {
         return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     }
     if (k_req == 0 or k_req > @import("qwen4_model").dispatch.MAX_GPU_TOPK or out_vals.len < k_req or out_ids.len < k_req) {
@@ -3274,6 +3549,20 @@ pub fn decodeStepTopK(
     }
     const one = [_]u32{token};
     const lease = h.bindTokensStep(slot, &one) catch |err| return verdictFromLedgerError(err);
+    if (h.rdna_hint) |*rh| {
+        rh.decodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req]) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            std.log.err("qwen4 rdna-hint decodeStepTopK failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| {
+            h.publishSnapshots();
+            return verdictFromLedgerError(err);
+        };
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     if (h.rdna_gpu) |*r| {
         r.decodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req]) catch |err| {
             h.engine.ledger.complete(lease, .failed) catch {};
@@ -3431,6 +3720,25 @@ pub fn runGreedySpeculativeRound(
         h.publishSnapshots();
         return Verdict.ok;
     }
+    if (h.rdna_hint) |*rh| {
+        const cap = @min(max_draft, rh.maxDraftTokens());
+        if (cap == 0) {
+            out_n_draft.* = 0;
+            return Verdict.ok;
+        }
+        const lease = h.bindZeroStep(slot) catch |err| return verdictFromLedgerError(err);
+        const n = rh.runGreedySpeculativeRound(slot, root_token, cap, out_draft_tokens, out_verify_argmax) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            h.poisonSlot(slot);
+            std.log.err("qwen4 rdna_hint runGreedySpeculativeRound failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| return verdictFromLedgerError(err);
+        out_n_draft.* = n;
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     const gpu = if (h.gpu) |*g| g else {
         out_n_draft.* = 0;
         return Verdict.ok;
@@ -3491,6 +3799,21 @@ pub fn commitSpeculative(
         h.publishSnapshots();
         return Verdict.ok;
     }
+    if (h.rdna_hint) |*rh| {
+        const lease = h.bindTokensStep(slot, verified_tokens[0..delta]) catch |err| return verdictFromLedgerError(err);
+        rh.commitSpeculativeRound(slot, accepted, verified_tokens) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            std.log.err("qwen4 rdna_hint commitSpeculativeRound failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| {
+            h.publishSnapshots();
+            return verdictFromLedgerError(err);
+        };
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "gpu executor not bound in config-only mode");
     gpu.validateCommitSpeculative(slot, accepted, verified_tokens, null) catch |err| return verdictFromPreGpuError(err);
     const lease = h.bindTokensStep(slot, verified_tokens[0..delta]) catch |err| return verdictFromLedgerError(err);
@@ -3522,7 +3845,7 @@ pub fn commitSpeculativeTree(
     const chk = h.checkSlotStep(slot, null, delta);
     if (!chk.isOk()) return chk;
     if (verified_tokens.len < delta) return Verdict.refuse(.failed, "commitSpeculativeTree verified_tokens too short");
-    if (h.rdna_gpu != null) {
+    if (h.rdna_gpu != null or h.rdna_hint != null) {
         if (accepted_path.len != accepted + 1) {
             return Verdict.refuse(.failed, "rdna commitSpeculativeTree path length mismatch");
         }
@@ -3938,6 +4261,37 @@ pub fn commitAndDraftNextMtp(
         h.publishSnapshots();
         return Verdict.ok;
     }
+    if (h.rdna_hint) |*rh| {
+        if (accepted_path.len != delta) {
+            return Verdict.refuse(.failed, "rdna_hint commitAndDraftNextMtp path length mismatch");
+        }
+        for (accepted_path, 0..) |node_idx, i| {
+            if (node_idx != @as(u32, @intCast(i))) {
+                return Verdict.refuse(.unsupported, "rdna_hint commitAndDraftNextMtp requires linear chain path");
+            }
+        }
+        const lease = h.bindTokensStep(slot, verified_tokens[0..delta]) catch |err| return verdictFromLedgerError(err);
+        const cap = @min(next_max_draft, rh.maxDraftTokens());
+        out_next_n_draft.* = rh.commitAndDraftNextMtp(
+            slot,
+            accepted,
+            verified_tokens,
+            next_root_token,
+            cap,
+            out_next_draft,
+        ) catch |err| {
+            h.engine.ledger.complete(lease, .failed) catch {};
+            std.log.err("qwen4 rdna_hint commitAndDraftNextMtp failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        h.engine.ledger.complete(lease, .ok) catch |err| {
+            h.publishSnapshots();
+            return verdictFromLedgerError(err);
+        };
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
     const lease = h.bindTokensStep(slot, verified_tokens[0..delta]) catch |err| return verdictFromLedgerError(err);
@@ -3969,7 +4323,7 @@ pub fn commitAndDraftNextMtp(
 
 fn rdnaCommitAndDraftVerifyNextMtp(
     h: *Handle,
-    r: *rdna_exec.RdnaExecutor,
+    r: anytype,
     slot: u32,
     accepted: u32,
     verified_tokens: []const u32,
@@ -4063,6 +4417,21 @@ pub fn commitAndDraftVerifyNextMtp(
             out_next_n_draft,
         );
     }
+    if (h.rdna_hint) |*rh| {
+        return rdnaCommitAndDraftVerifyNextMtp(
+            h,
+            rh,
+            slot,
+            accepted,
+            verified_tokens,
+            accepted_path,
+            next_root_token,
+            next_max_draft,
+            out_next_draft,
+            out_next_verify_argmax,
+            out_next_n_draft,
+        );
+    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const cap = @min(next_max_draft, gpu.maxDraftTokens());
     gpu.validateCommitAndDraftVerifyNextMtp(
@@ -4127,6 +4496,21 @@ pub fn commitAndDraftVerifyNextMtpLazy(
         return rdnaCommitAndDraftVerifyNextMtp(
             h,
             r,
+            slot,
+            accepted,
+            verified_tokens,
+            accepted_path,
+            next_root_token,
+            next_max_draft,
+            out_next_draft,
+            out_next_verify_argmax,
+            out_next_n_draft,
+        );
+    }
+    if (h.rdna_hint) |*rh| {
+        return rdnaCommitAndDraftVerifyNextMtp(
+            h,
+            rh,
             slot,
             accepted,
             verified_tokens,
@@ -4223,7 +4607,7 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
                     ple_st.allocated_bytes,
                     h.engine.cfg.num_hidden_layers,
                     h.engine.context_window,
-                    h.gpu != null or h.rdna_gpu != null,
+                    h.gpu != null or h.rdna_gpu != null or h.rdna_hint != null,
                 },
             ) catch "";
         },

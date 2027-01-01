@@ -81,8 +81,8 @@ fn openDefaultDeviceInfo() qs.Error!qs.DeviceInfo {
 ///    - If `host_test_machine` is set, maps `host_test_machine.gpu`.
 ///    - Otherwise returns `.cpu` without touching any hardware driver.
 /// 2. In production (including builds that include both CUDA and AMD runtimes):
-///    - Opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so the
-///      device that is opened decides, never a compile-time flag or operating system tag.
+///    - Opens `qs.Device.initDefault()` (honoring `quickdevice` / `QUICKSILVER_ENDPOINT`) so
+///      the device that is opened decides, never a compile-time flag or operating system tag.
 ///    - If no GPU device opens, fails closed with `error.NoGpuDevice` carrying
 ///      `qs.backend.lastDefaultError()` (never silently falls back to `.cpu`).
 pub fn probeBackendKind(refusal_out: ?*Refusal) error{NoGpuDevice}!route.BackendKind {

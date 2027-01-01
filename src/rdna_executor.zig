@@ -2455,14 +2455,13 @@ pub const RdnaExecutor = struct {
         return try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
     }
 
-    /// Probes the active AMD RDNA chip when ROCr HSA is available, falling back to `gfx1201` on hosts without an AMD GPU.
+    /// Probes the active AMD RDNA chip and device working-set memory limit via ROCr HSA,
+    /// falling back to `gfx1201` (limit 0) on hosts without an AMD GPU.
     pub const HostDeviceProbe = struct {
         chip: rdna_plan.TargetChip,
         device_limit: u64,
     };
 
-    /// Probes the host RDNA device once for both its chip architecture and its allocation
-    /// memory limit (0 when no ROCr HSA device is available).
     pub fn probeHostDevice(allocator: Allocator) HostDeviceProbe {
         if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
             var ctx = ctx_val;
@@ -4885,46 +4884,39 @@ pub const RdnaExecutor = struct {
 
         _ = try cb.commitAndWait();
 
-        var need_full_fallback = !use_gpu_samp;
-        if (use_gpu_samp) {
-            var samp_raw: [SAMP_TOPK * 2]u32 = undefined;
+        var samp_raw: [SAMP_TOPK * 2]u32 = undefined;
+        const samp_slice: ?[]const u32 = if (use_gpu_samp) blk: {
             try self.scratch_arena.buf.copyToHost(
                 self.ctx.queue,
                 std.mem.sliceAsBytes(&samp_raw),
                 @intCast(mp.scratch_samp_topk_off),
             );
-            const n_cand: usize = @min(@as(usize, vocab), SAMP_TOPK);
-            const samp_ids_raw: [*]const i32 = @ptrCast(samp_raw[0..n_cand].ptr);
-            var checked_ids: [SAMP_TOPK]u32 = undefined;
-            try gpu_token_ids.read(samp_ids_raw[0..n_cand], vocab, checked_ids[0..n_cand]);
-            const samp_vals_all: [*]const f32 = @ptrCast(samp_raw[SAMP_TOPK..].ptr);
-            const samp_vals: []const f32 = samp_vals_all[0..n_cand];
-            const filled = try selectTopKFromSamp512(
-                checked_ids[0..n_cand],
-                samp_vals,
-                vocab,
-                k_usize,
-                self.suppress_mask,
-                out_vals[0..k_usize],
-                out_ids[0..k_usize],
-            );
-            // Rare safety fallback: only if > (512 - k_req) top-512 entries were suppressed/invalid
-            // while more vocab entries exist outside top-512.
-            if (filled < k_usize and vocab > SAMP_TOPK) {
-                need_full_fallback = true;
-            }
-        }
+            break :blk samp_raw[0..];
+        } else null;
 
-        if (need_full_fallback) {
-            const vocab_usize: usize = @intCast(vocab);
-            const row = self.logits_buf[0..vocab_usize];
-            try self.scratch_arena.buf.copyToHost(
-                self.ctx.queue,
-                std.mem.sliceAsBytes(row),
-                @intCast(mp.scratch_lmhead_off),
-            );
-            _ = try selectTopKFromFullLogits(row, k_usize, self.suppress_mask, out_vals[0..k_usize], out_ids[0..k_usize]);
-        }
+        const FullCtx = struct { exec: *RdnaExecutor };
+        const loadFull = struct {
+            fn run(ctx_in: FullCtx) RdnaExecutorError![]const f32 {
+                const vocab_usize: usize = @intCast(ctx_in.exec.cfg.vocab_size);
+                const row = ctx_in.exec.logits_buf[0..vocab_usize];
+                try ctx_in.exec.scratch_arena.buf.copyToHost(
+                    ctx_in.exec.ctx.queue,
+                    std.mem.sliceAsBytes(row),
+                    @intCast(ctx_in.exec.mem_plan.scratch_lmhead_off),
+                );
+                return row;
+            }
+        }.run;
+        _ = try selectTopKFromSampOrFullLogits(
+            samp_slice,
+            vocab,
+            k_usize,
+            self.suppress_mask,
+            out_vals[0..k_usize],
+            out_ids[0..k_usize],
+            FullCtx{ .exec = self },
+            loadFull,
+        );
 
         self.slots[slot].pos += 1;
         self.slots[slot].active = true;
@@ -5048,6 +5040,121 @@ pub fn selectTopKFromSamp512(
         out_ids[i] = sentinel_id;
     }
     return filled;
+}
+
+/// Single-owner Top-K candidate extractor shared by `RdnaExecutor.decodeStepTopK` and
+/// `RdnaHintExecutor.decodeStepTopK`.
+/// Uses the GPU top-512 candidate row when `samp_raw` is provided and `vocab_size` fits within
+/// `rdna_contracts.SAMP_TOPK_MAX_VOCAB`, and falls back to full logits via `load_full_logits`
+/// when `vocab_size` exceeds that cap, `samp_raw` is omitted, or suppression leaves fewer than
+/// `k_req` allowed tokens inside the top-512 while valid tokens may exist outside it.
+pub fn selectTopKFromSampOrFullLogits(
+    samp_raw: ?[]const u32,
+    vocab_size: u32,
+    k_req: usize,
+    suppress_mask: ?[]const bool,
+    out_vals: []f32,
+    out_ids: []i32,
+    full_ctx: anytype,
+    load_full_logits: fn (@TypeOf(full_ctx)) RdnaExecutorError![]const f32,
+) RdnaExecutorError!usize {
+    if (k_req == 0 or k_req > SAMP_TOPK or out_vals.len < k_req or out_ids.len < k_req) return error.InvalidShape;
+    const use_gpu_samp = samp_raw != null and vocab_size > 0 and vocab_size <= rdna_contracts.SAMP_TOPK_MAX_VOCAB;
+    if (use_gpu_samp) {
+        const raw = samp_raw.?;
+        if (raw.len < SAMP_TOPK * 2) return error.InvalidShape;
+        const n_cand: usize = @min(@as(usize, vocab_size), SAMP_TOPK);
+        const samp_ids_raw: [*]const i32 = @ptrCast(raw[0..n_cand].ptr);
+        var checked_ids: [SAMP_TOPK]u32 = undefined;
+        try gpu_token_ids.read(samp_ids_raw[0..n_cand], vocab_size, checked_ids[0..n_cand]);
+        const samp_vals_all: [*]const f32 = @ptrCast(raw[SAMP_TOPK..].ptr);
+        const samp_vals: []const f32 = samp_vals_all[0..n_cand];
+        const filled = try selectTopKFromSamp512(
+            checked_ids[0..n_cand],
+            samp_vals,
+            vocab_size,
+            k_req,
+            suppress_mask,
+            out_vals[0..k_req],
+            out_ids[0..k_req],
+        );
+        if (filled >= k_req or vocab_size <= SAMP_TOPK) return filled;
+    }
+    const row = try load_full_logits(full_ctx);
+    return try selectTopKFromFullLogits(row, k_req, suppress_mask, out_vals[0..k_req], out_ids[0..k_req]);
+}
+
+test "selectTopKFromSampOrFullLogits: falls back to full logits when mask leaves <k in top-512 or vocab exceeds cap" {
+    const t = std.testing;
+    const vocab: u32 = 600;
+    var samp_raw: [SAMP_TOPK * 2]u32 = undefined;
+    var full_logits: [vocab]f32 = undefined;
+    var mask: [vocab]bool = @splat(false);
+
+    // Top-512 are tokens 0..511 with logits 100..611; mask suppresses 0..509, leaving only 510 and 511.
+    for (0..SAMP_TOPK) |i| {
+        const v: f32 = 100.0 + @as(f32, @floatFromInt(i));
+        samp_raw[i] = @intCast(i);
+        samp_raw[SAMP_TOPK + i] = @bitCast(v);
+        full_logits[i] = v;
+        if (i < 510) mask[i] = true;
+    }
+    for (SAMP_TOPK..vocab) |i| {
+        full_logits[i] = 1.0;
+    }
+    // Two unsuppressed tokens outside the top-512 have higher logits than the rest of 512..599.
+    full_logits[550] = 50.0;
+    full_logits[560] = 40.0;
+
+    const Ctx = struct {
+        logits: []const f32,
+        called: *usize,
+    };
+    const load = struct {
+        fn f(c: Ctx) RdnaExecutorError![]const f32 {
+            c.called.* += 1;
+            return c.logits;
+        }
+    }.f;
+
+    var called: usize = 0;
+    var out_vals: [4]f32 = undefined;
+    var out_ids: [4]i32 = undefined;
+    const filled = try selectTopKFromSampOrFullLogits(
+        samp_raw[0..],
+        vocab,
+        4,
+        mask[0..],
+        out_vals[0..],
+        out_ids[0..],
+        Ctx{ .logits = full_logits[0..], .called = &called },
+        load,
+    );
+    try t.expectEqual(@as(usize, 1), called);
+    try t.expectEqual(@as(usize, 4), filled);
+    try t.expectEqualSlices(i32, &.{ 511, 510, 550, 560 }, out_ids[0..]);
+    try t.expectEqual(@as(f32, 611.0), out_vals[0]);
+    try t.expectEqual(@as(f32, 610.0), out_vals[1]);
+    try t.expectEqual(@as(f32, 50.0), out_vals[2]);
+    try t.expectEqual(@as(f32, 40.0), out_vals[3]);
+
+    // When vocab exceeds SAMP_TOPK_MAX_VOCAB, GPU samp_raw is bypassed and full logits are used directly.
+    called = 0;
+    var out_v2: [2]f32 = undefined;
+    var out_i2: [2]i32 = undefined;
+    const filled2 = try selectTopKFromSampOrFullLogits(
+        samp_raw[0..],
+        rdna_contracts.SAMP_TOPK_MAX_VOCAB + 1,
+        2,
+        null,
+        out_v2[0..],
+        out_i2[0..],
+        Ctx{ .logits = full_logits[0..], .called = &called },
+        load,
+    );
+    try t.expectEqual(@as(usize, 1), called);
+    try t.expectEqual(@as(usize, 2), filled2);
+    try t.expectEqualSlices(i32, &.{ 511, 510 }, out_i2[0..]);
 }
 
 fn selectTopKFromFullLogits(

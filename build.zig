@@ -392,6 +392,8 @@ pub fn build(b: *std.Build) void {
     }
     const rdna_aot_enabled = if (precompile_rdna_opt) |req| req else host_has_rdna_llvm;
 
+    const quickgroup_formats_msl_mod = catalog_mod.import_table.get("metal_units").?.import_table.get("quickgroup_formats_msl").?;
+
     const rdna_aot_outputs: struct {
         zig_src: std.Build.LazyPath,
         identity_json: std.Build.LazyPath,
@@ -423,6 +425,16 @@ pub fn build(b: *std.Build) void {
             "packages/groups/common/include/qs_kernel.h",
             "packages/groups/formats/kernels/qs_formats_abi.h",
             "packages/groups/formats/kernels/qs_formats_quant.qk.hpp",
+            "packages/groups/formats/kernels/qs_hint_v2_params.h",
+            "packages/groups/formats/kernels/qs_hint_v2_decode.h",
+            "packages/groups/formats/kernels/qs_rdna_hint_wmma.h",
+            "packages/groups/formats/kernels/qs_rdna_hint_dec.h",
+            "packages/groups/formats/kernels/qs_formats_hint_v2_unpack.qk.hpp",
+            "packages/groups/formats/kernels/qs_formats_hint_rot.qk.hpp",
+            "packages/groups/rdna_matmul/kernels/qs_rdna_hint_gemv.qk.hpp",
+            "packages/groups/rdna_matmul/kernels/qs_rdna_hint_wmma_i8.qk.hpp",
+            "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_dec.qk.hpp",
+            "packages/groups/rdna_moe/kernels/qs_rdna_hint_moe_wmma_i8.qk.hpp",
             "packages/groups/llm/kernels/qs_llm_abi.h",
             "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp",
             "packages/groups/fusion/kernels/qs_routing_abi.h",
@@ -583,6 +595,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
             .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
             .{ .name = "qwen4_served_rdna_hsaco", .module = served_rdna_hsaco_mod },
+            .{ .name = "quickgroup_formats_msl", .module = quickgroup_formats_msl_mod },
         },
     });
 
@@ -1552,6 +1565,22 @@ pub fn build(b: *std.Build) void {
     run_rdna_row_invariance.setCwd(b.path("."));
     b.step("gpu-rdna-row-invariance", "Run AMD RDNA M=1 vs M=2..8 row-invariance GPU test (#204)").dependOn(&run_rdna_row_invariance.step);
 
+    const rdna_hint_suppress_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-rdna-hint-suppress-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_rdna_hint_suppress_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_rdna_hint_suppress = addGpuTestRun(rdna_hint_suppress_test);
+    run_rdna_hint_suppress.setCwd(b.path("."));
+    b.step("gpu-rdna-hint-suppress", "Run AMD RDNA HINT2-8 suppress-mask verify+draft GPU parity test (#243)").dependOn(&run_rdna_hint_suppress.step);
+
     // HINT8 and HINT4L packs with a DFlash2 drafter, opened and served by the engine.
     const dflash2_engine_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-dflash2-engine-test",
@@ -1655,8 +1684,10 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(df2_1sync_parity_test, .{}).step);
     b.step("gpu-rdna-producer-domain-compile", "Build gpu-rdna-producer-domain without running it").dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     b.step("gpu-rdna-row-invariance-compile", "Build gpu-rdna-row-invariance without running it").dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
+    b.step("gpu-rdna-hint-suppress-compile", "Build gpu-rdna-hint-suppress without running it").dependOn(&b.addInstallArtifact(rdna_hint_suppress_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_row_invariance_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_hint_suppress_test, .{}).step);
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     b.step("gpu-issue31-compile", "Build gpu-issue31-parity without running it").dependOn(&b.addInstallArtifact(issue31_fused_router_test, .{}).step);

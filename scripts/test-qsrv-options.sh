@@ -52,8 +52,8 @@ else
   LIB="$PKG/zig-out/lib/libqwen4.so"
   ENDPOINT="rdna4"
   RECIPE="rdna4/gfx1151-strix-halo"
-  EXPECT_CHUNK="8192"
-  EXPECT_ROUTE="rdna_gguf"
+  EXPECT_CHUNK="0"
+  EXPECT_ROUTE="auto"
   cat > "$TMP/device.yaml" <<'EOF'
 device_id: amd-strix-halo-gfx1151
 name: AMD Strix Halo (gfx1151)

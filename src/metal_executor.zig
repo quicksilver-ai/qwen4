@@ -3876,27 +3876,15 @@ pub const MetalExecutor = struct {
             return error.TooManyGdnLayers;
         }
 
-        // Single-owner PLE gather width check and cache plan (R1): derive table row width from
-        // `ple_storage.rowWidthForFormat`, fail closed if `ple_emb_dim / ple_n_heads` disagrees,
-        // and compute `ple_cache_plan` once for `OpenPlan` + `PleDiskTable.createWithPlan`.
+        // Single-owner PLE gather width check and cache plan (R1): the row width must fit
+        // `ple_emb_dim` across `ple_n_heads` and is checked at open.
         const effective_ple_cache_mb: u32 = if (ple_mode == .cached and resolved_cfg.has_ple and has_ple_table)
             (ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB)
         else
             0;
         var ple_cache_plan: ple_storage.PleRowCache.Plan = .{};
         if (resolved_cfg.has_ple and has_ple_table) {
-            const table_head_dim = ple_storage.rowWidthForFormat(ple_format, ple_row_bytes) catch {
-                model_weights.Refusal.setOpt(refusal_out, "PLE table format '{s}' has unsupported row_bytes={d}", .{ @tagName(ple_format), ple_row_bytes });
-                return error.PleRowWidthMismatch;
-            };
-            if (ple_n_heads == 0 or (ple_emb_dim % ple_n_heads) != 0 or (ple_emb_dim / ple_n_heads) != table_head_dim) {
-                model_weights.Refusal.setOpt(
-                    refusal_out,
-                    "PLE gather width ({d}/{d}) does not match PLE table row width ({d})",
-                    .{ ple_emb_dim, ple_n_heads, table_head_dim },
-                );
-                return error.PleRowWidthMismatch;
-            }
+            _ = try ple_storage.validatePleRowWidth(ple_format, ple_row_bytes, ple_emb_dim, ple_n_heads, refusal_out);
             ple_cache_plan = try ple_storage.PleRowCache.planForTable(
                 ple_format,
                 ple_row_bytes,
