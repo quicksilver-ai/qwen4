@@ -560,6 +560,7 @@ pub fn warmModelFixedFcPipelines(
         q4_row_inv: ShapeNk,
         q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
         q2_rerank_hintv2_lse: struct { fmt: turbonax_nax_int8.HintPromptFormat, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
+        q2_wide_pass1: void,
         hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
         quant_b256_generic: u32,
         hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
@@ -682,10 +683,12 @@ pub fn warmModelFixedFcPipelines(
         try pushTask(alloc, &tasks, .{ .q4_row_inv = s });
     }
 
-    // Tier-2: Q2Top32RerankBlkCore LSE only (both GEMV M<=3 and NAX M>=4 num_tgs; nolse_k16 stays runtime).
+    // Tier-2: Q2Top32RerankBlkCore LSE + wide-M Pass-1 bundles (GEMV, SmallM, WideNax num_tgs).
     if (weights.lm_head_q2) |q2| {
-        const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab);
-        const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab);
+        try pushTask(alloc, &tasks, .{ .q2_wide_pass1 = {} });
+        const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.gemv_bm1, q2.vocab);
+        const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.nax_smallm, q2.vocab);
+        const nt_wide = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.wide_nax, q2.vocab);
         const q2_hv2_fmt: ?turbonax_nax_int8.HintPromptFormat = if (weights.lm_head == .hint_v2)
             linear_dispatch.hintTrunkFormat(weights.lm_head.hint_v2.format)
         else
@@ -709,6 +712,9 @@ pub fn warmModelFixedFcPipelines(
             if (nt_nax != nt_gemv) {
                 try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
             }
+            if (nt_wide != nt_gemv and nt_wide != nt_nax) {
+                try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_wide, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 });
+            }
         }
         if (dflash2_opt) |dw| {
             if (dw.selector != null) {
@@ -717,6 +723,9 @@ pub fn warmModelFixedFcPipelines(
                     try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                     if (nt_nax != nt_gemv) {
                         try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
+                    }
+                    if (nt_wide != nt_gemv and nt_wide != nt_nax) {
+                        try pushQ2Rerank(alloc, &tasks, q2_hv2_fmt, .{ .vocab = q2.vocab, .num_tgs = nt_wide, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel });
                     }
                 }
             }
@@ -1027,6 +1036,11 @@ pub fn warmModelFixedFcPipelines(
                 .q4_row_inv => |q4| _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(d, pc, .bf16, q4.n, q4.k),
                 .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
                 .q2_rerank_hintv2_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(d, pc, rk.fmt, .float16, rk.key),
+                .q2_wide_pass1 => {
+                    for (step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles()) |b| {
+                        _ = try pc.getOrCompileBundle(d, b);
+                    }
+                },
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
                 .quant_b256_generic => |k| _ = try turbonax_quant.prewarmQuantB256GenericFc(d, pc, k),
                 .hc_silu_quant_rf_part => |hs| _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(d, pc, hs.with_inj, hs.sk_cnt),

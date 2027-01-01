@@ -273,19 +273,59 @@ pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
     };
 }
 
-/// Single-owner Pass-1 row cap for Q2 top-32/top-16 LM-head kernels (`q2_lm_head.zig:407`):
-///   - `.hint` with LSE (`k=32`, default): `8` rows (`q2_nax_smallm_lse1`)
-///   - `.hint` without LSE (`k=16`, `MLX_SERVE_QWEN4_Q2_RERANK_K=16`): `12` rows (`q2_nax_smallm_lse0`)
-///   - `.oq4e`: `12` rows (`q2_nax_smallm_lse0`)
-/// Used by Pass-1 chunking, entry validation, comments, and batched scratch sizing.
+/// Single-owner Pass-1 policy for Q2-G64 draft LM-head kernels (`turbonax_nax_int8.q2_lm_head`):
+///   - Delegates kernel selection directly to `q2_lm_head.selectQ2Pass1Kernel(m, k_dim, eff_lse)`
+///     so `qwen4` keeps zero duplicate SmallM threshold copies (`12 lse0 / 8 lse1`).
+///   - Caps served wide-M Pass-1 at `SERVED_WIDE_MAX_ROWS = 64` (never serves
+///     `wide_nax_m128_bn64` above 64 until hardware-timed).
+///   - Independent of `BatchGroupPolicy.A1_MAX_GROUP_ROWS`: batched drafting hits `m_draft = B*(W-1)`
+///     (e.g. `24` rows at `B=8, W=4`) even when trunk verify stays at 16 rows.
 pub const Q2LmHeadKind = enum { hint, oq4e };
 
 pub const Q2LmHeadPolicy = struct {
-    pub fn maxPass1Rows(kind: Q2LmHeadKind, need_lse: bool) u32 {
-        return switch (kind) {
-            .hint => if (need_lse) 8 else 12,
-            .oq4e => 12,
+    const q2m = turbonax_nax_int8.q2_lm_head;
+
+    pub const SERVED_WIDE_MAX_ROWS: u32 = 64;
+    pub const MAX_CHUNKED_BATCH_ROWS: u32 = 256;
+
+    pub fn selectPass1Kernel(kind: Q2LmHeadKind, m_rows: u32, k_dim: u32, need_lse: bool) ?q2m.Q2Pass1Kernel {
+        if (m_rows == 0 or m_rows > SERVED_WIDE_MAX_ROWS) return null;
+        const eff_lse = (kind == .hint) and need_lse;
+        const kernel = q2m.selectQ2Pass1Kernel(m_rows, k_dim, eff_lse) catch return null;
+        if (kernel == .wide_nax_m128_bn64) return null;
+        return kernel;
+    }
+
+    pub fn maxPass1Rows(_: Q2LmHeadKind, _: bool) u32 {
+        return SERVED_WIDE_MAX_ROWS;
+    }
+
+    pub fn bnForKernel(kernel: q2m.Q2Pass1Kernel) u32 {
+        return switch (kernel) {
+            .gemv_bm1, .wide_nax => 128,
+            .nax_smallm, .wide_nax_m128_bn64 => 64,
         };
+    }
+
+    pub fn maxPass1Tgs(vocab: u32) u32 {
+        return @max(
+            q2m.numTgsForPass1Kernel(.nax_smallm, vocab),
+            @max(
+                q2m.numTgsForPass1Kernel(.gemv_bm1, vocab),
+                q2m.numTgsForPass1Kernel(.wide_nax, vocab),
+            ),
+        );
+    }
+
+    /// Served wide-M Pass-1 bundles derived from `allWideNaxPass1Bundles()` and `selectPass1Kernel`,
+    /// excluding `.wide_nax_m128_bn64` while `SERVED_WIDE_MAX_ROWS == 64`.
+    pub fn servedWidePass1Bundles() [2]@TypeOf(q2m.q2_wide_nax_lse0_bundle) {
+        const all = q2m.allWideNaxPass1Bundles();
+        // Order in `allWideNaxPass1Bundles()` is `[wide_nax lse0, wide_nax lse1, m128_bn64 lse0, m128_bn64 lse1]`.
+        const k0 = selectPass1Kernel(.hint, SERVED_WIDE_MAX_ROWS, 2048, false).?;
+        const k1 = selectPass1Kernel(.hint, SERVED_WIDE_MAX_ROWS, 2048, true).?;
+        std.debug.assert(k0 == .wide_nax and k1 == .wide_nax);
+        return .{ all[0], all[1] };
     }
 };
 
@@ -361,10 +401,32 @@ test "step_kernels: steps that do not exist are refused" {
 }
 
 test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
-    try std.testing.expectEqual(@as(u32, 8), Q2LmHeadPolicy.maxPass1Rows(.hint, true));
-    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.hint, false));
-    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.oq4e, false));
-    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
+    const q2m = turbonax_nax_int8.q2_lm_head;
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.hint, true));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.hint, false));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.oq4e, false));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
+
+    // Single-owner selector boundaries match `turbonax_nax_int8.q2_lm_head.selectQ2Pass1Kernel`
+    // and fail closed above `SERVED_WIDE_MAX_ROWS = 64` (never serves `wide_nax_m128_bn64`).
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 0, 2048, false) == null);
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 65, 2048, false) == null);
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 65, 2048, true) == null);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.gemv_bm1, Q2LmHeadPolicy.selectPass1Kernel(.hint, 1, 2048, false).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.nax_smallm, Q2LmHeadPolicy.selectPass1Kernel(.hint, 8, 2048, true).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 9, 2048, true).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.nax_smallm, Q2LmHeadPolicy.selectPass1Kernel(.hint, 12, 2048, false).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 13, 2048, false).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 24, 2048, true).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 64, 2048, false).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.oq4e, 24, 2048, false).?);
+    try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.bnForKernel(.gemv_bm1));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.bnForKernel(.nax_smallm));
+    try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.bnForKernel(.wide_nax));
+    const wide_bundles = Q2LmHeadPolicy.servedWidePass1Bundles();
+    try std.testing.expectEqualStrings(q2m.q2Pass1BundleFor(.wide_nax, false).fn_name_z, wide_bundles[0].fn_name_z);
+    try std.testing.expectEqualStrings(q2m.q2Pass1BundleFor(.wide_nax, true).fn_name_z, wide_bundles[1].fn_name_z);
+
     try std.testing.expect(!forceChunkedDenseGemv(.prompt_or_verify));
     try std.testing.expect(forceChunkedDenseGemv(.batched_decode));
 }
