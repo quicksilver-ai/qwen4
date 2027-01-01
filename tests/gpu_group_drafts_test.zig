@@ -2491,18 +2491,28 @@ test "group drafts (64-row): 16x2/3/4 and 32x2 drafting, >16 sampled chunking, a
     }
 }
 
-test "group drafts (128-row): 32x3=96r and 32x4=128r switches OFF 0-ULP vs solo + wide switches ON 1-wait" {
+test "group drafts (128-row): 32x3=96r and 32x4=128r sparse QSA 3/4-chunk 0-ULP vs solo + wide switches ON 1-wait" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // 1. Switches OFF at 128 rows: 32x3=96r (3-chunk QSA prep) & 32x4=128r (4-chunk QSA prep) 0-ULP vs solo + draft invariance.
-    var solo0_tree3: SpecTree = undefined;
-    var solo0_ver3: [3]u32 = undefined;
+    // 32 sparse prompts >= 2052 tokens covering all 4 residues mod 4 so `slotsShareQsaPools` engages
+    // shared QSA and `encodeQsaAttnPrepJoinedDirectKvBatched` runs its 3-chunk (96r) and 4-chunk (128r) paths.
+    var prompts32: [32][]u32 = undefined;
+    var slots32: [32]u32 = undefined;
+    var anchors32: [32]u32 = undefined;
+    for (0..32) |i| {
+        slots32[i] = @intCast(i);
+        anchors32[i] = @intCast(19 + i * 7);
+        const len: usize = 2052 + (i % 7) * 5 + (i % 4);
+        prompts32[i] = try a.alloc(u32, len);
+        makePrompt(prompts32[i], 0x12800 + @as(u64, i));
+    }
+
+    // 1. Switches OFF at 128 rows: 32x3=96r (3-chunk QSA prep) and 32x4=128r (4-chunk QSA prep)
+    // match solo N=1 at 0-ULP across EVERY request's BF16 logits, verified tokens, and post-commit liveState.
     var solo0_tree4: SpecTree = undefined;
     var solo0_ver4: [4]u32 = undefined;
-    var solo31_tree4: SpecTree = undefined;
-    var solo31_ver4: [4]u32 = undefined;
     {
         var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
         defer for (&dirs) |*d| d.cleanup();
@@ -2511,29 +2521,6 @@ test "group drafts (128-row): 32x3=96r and 32x4=128r switches OFF 0-ULP vs solo 
         try testing.expectEqual(@as(u32, 128), m.exec.groupRows());
         try testing.expectEqual(@as(u32, 128), m.exec.draftGroupRows());
 
-        var slots32: [32]u32 = undefined;
-        var anchors32: [32]u32 = undefined;
-        for (0..32) |i| {
-            slots32[i] = @intCast(i);
-            anchors32[i] = @intCast(19 + i * 7);
-            const prompt = try a.alloc(u32, 32 + (i % 7) * 5);
-            makePrompt(prompt, 0x12800 + @as(u64, i));
-            try m.read(@intCast(i), prompt, prompt.len);
-        }
-
-        solo0_tree3 = try m.exec.draftSpeculativeTree(0, anchors32[0], 2, &.{}, &m.tel);
-        try m.exec.lendVerifyCapture(0);
-        _ = try m.exec.verifySpeculativeTree(0, &solo0_tree3, &solo0_ver3, &m.hash, &m.tel);
-        m.exec.returnVerifyCapture(0);
-        solo0_tree4 = try m.exec.draftSpeculativeTree(0, anchors32[0], 3, &.{}, &m.tel);
-        try m.exec.lendVerifyCapture(0);
-        _ = try m.exec.verifySpeculativeTree(0, &solo0_tree4, &solo0_ver4, &m.hash, &m.tel);
-        m.exec.returnVerifyCapture(0);
-        solo31_tree4 = try m.exec.draftSpeculativeTree(31, anchors32[31], 3, &.{}, &m.tel);
-        try m.exec.lendVerifyCapture(31);
-        _ = try m.exec.verifySpeculativeTree(31, &solo31_tree4, &solo31_ver4, &m.hash, &m.tel);
-        m.exec.returnVerifyCapture(31);
-
         var slots32_rev: [32]u32 = undefined;
         var anchors32_rev: [32]u32 = undefined;
         for (0..32) |i| {
@@ -2541,82 +2528,104 @@ test "group drafts (128-row): 32x3=96r and 32x4=128r switches OFF 0-ULP vs solo 
             anchors32_rev[i] = anchors32[31 - i];
         }
 
-        // 32x3 = 96 rows (3-chunk QSA prep ping-pong).
-        var drafts96: [32][MAX_DRAFT]u32 = @splat(@splat(0));
-        var lens96: [32]u32 = @splat(0);
-        var drafts96_rev: [32][MAX_DRAFT]u32 = @splat(@splat(0));
-        var lens96_rev: [32]u32 = @splat(0);
-        try m.exec.draftGroupGreedy(&slots32, &anchors32, 3, &drafts96, &lens96, &m.tel);
-        try m.exec.draftGroupGreedy(&slots32_rev, &anchors32_rev, 3, &drafts96_rev, &lens96_rev, &m.tel);
-        for (0..32) |i| {
-            try testing.expectEqual(@as(u32, 2), lens96[i]);
-            try testing.expectEqualSlices(u32, drafts96[i][0..2], drafts96_rev[31 - i][0..2]);
-        }
-        var toks96: [96]u32 = undefined;
-        const rows32_3: [32]u32 = @splat(3);
-        for (0..32) |i| {
-            toks96[i * 3] = anchors32[i];
-            if (i == 0) {
-                @memcpy(toks96[1..3], solo0_tree3.tokens[1..3]);
-            } else {
-                @memcpy(toks96[i * 3 + 1 ..][0..2], drafts96[i][0..2]);
-            }
-            try m.exec.lendVerifyCapture(slots32[i]);
-        }
-        try m.exec.submitGroupGreedy(&slots32, &toks96, &rows32_3, &m.hash, &m.tel);
-        const out96 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
-        try testing.expectEqualSlices(u32, &solo0_ver3, out96.out_tokens[0..3]);
-        for (&slots32) |s| m.exec.returnVerifyCapture(s);
+        // Prefill all 32 slots once to verify forward-vs-reversed `draftGroupGreedy` invariance at 96r & 128r.
+        for (0..32) |i| try m.read(@intCast(i), prompts32[i], prompts32[i].len);
+        solo0_tree4 = try m.exec.draftSpeculativeTree(0, anchors32[0], 3, &.{}, &m.tel);
+        try m.exec.lendVerifyCapture(0);
+        _ = try m.exec.verifySpeculativeTree(0, &solo0_tree4, &solo0_ver4, &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(0);
 
-        // 32x4 = 128 rows (4-chunk QSA prep ping-pong).
-        var drafts128: [32][MAX_DRAFT]u32 = @splat(@splat(0));
-        var lens128: [32]u32 = @splat(0);
-        var drafts128_rev: [32][MAX_DRAFT]u32 = @splat(@splat(0));
-        var lens128_rev: [32]u32 = @splat(0);
-        try m.exec.draftGroupGreedy(&slots32, &anchors32, 4, &drafts128, &lens128, &m.tel);
-        try m.exec.draftGroupGreedy(&slots32_rev, &anchors32_rev, 4, &drafts128_rev, &lens128_rev, &m.tel);
-        for (0..32) |i| {
-            try testing.expectEqual(@as(u32, 3), lens128[i]);
-            try testing.expectEqualSlices(u32, drafts128[i][0..3], drafts128_rev[31 - i][0..3]);
-        }
-        var toks128: [128]u32 = undefined;
-        const rows32_4: [32]u32 = @splat(4);
-        for (0..32) |i| {
-            toks128[i * 4] = anchors32[i];
-            if (i == 0) {
-                @memcpy(toks128[1..4], solo0_tree4.tokens[1..4]);
-            } else if (i == 31) {
-                @memcpy(toks128[125..128], solo31_tree4.tokens[1..4]);
-            } else {
-                @memcpy(toks128[i * 4 + 1 ..][0..3], drafts128[i][0..3]);
+        var drafts_by_w: [2][32][MAX_DRAFT]u32 = @splat(@splat(@splat(0)));
+        for ([_]u32{ 3, 4 }, 0..) |w, wi| {
+            var lens_fwd: [32]u32 = @splat(0);
+            var drafts_rev: [32][MAX_DRAFT]u32 = @splat(@splat(0));
+            var lens_rev: [32]u32 = @splat(0);
+            try m.exec.draftGroupGreedy(&slots32, &anchors32, w, &drafts_by_w[wi], &lens_fwd, &m.tel);
+            try m.exec.draftGroupGreedy(&slots32_rev, &anchors32_rev, w, &drafts_rev, &lens_rev, &m.tel);
+            for (0..32) |i| {
+                try testing.expectEqual(w - 1, lens_fwd[i]);
+                try testing.expectEqualSlices(u32, drafts_by_w[wi][i][0 .. w - 1], drafts_rev[31 - i][0 .. w - 1]);
             }
-            try m.exec.lendVerifyCapture(slots32[i]);
         }
-        try m.exec.submitGroupGreedy(&slots32, &toks128, &rows32_4, &m.hash, &m.tel);
-        const out128 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
-        try testing.expectEqualSlices(u32, &solo0_ver4, out128.out_tokens[0..4]);
-        try testing.expectEqualSlices(u32, &solo31_ver4, out128.out_tokens[124..128]);
-        for (&slots32) |s| m.exec.returnVerifyCapture(s);
+        for (0..32) |i| m.exec.resetSlotStateForce(@intCast(i));
+
+        // Full 32-request 0-ULP comparison vs solo for BOTH 32x3=96r (3 chunks) and 32x4=128r (4 chunks).
+        var wrong: usize = 0;
+        for ([_]u32{ 3, 4 }, 0..) |w, wi| {
+            var step_arena = std.heap.ArenaAllocator.init(alloc);
+            defer step_arena.deinit();
+            const sa = step_arena.allocator();
+
+            const total: usize = 32 * w;
+            const toks = try sa.alloc(u32, total);
+            const rows_arr: [32]u32 = @splat(w);
+            const want_tokens = try sa.alloc(u32, total);
+            const want_logits = try sa.alloc(u16, total * VOCAB);
+            var want_state: [32][]const []const u8 = undefined;
+
+            for (0..32) |i| {
+                const slot: u32 = @intCast(i);
+                const own = toks[i * w ..][0..w];
+                own[0] = anchors32[i];
+                @memcpy(own[1..w], drafts_by_w[wi][i][0 .. w - 1]);
+                try m.read(slot, prompts32[i], prompts32[i].len);
+                const chain = try SpecTree.fromLinearChain(own[0], own[1..]);
+                try m.exec.lendVerifyCapture(slot);
+                var logits: [4]?[]const f32 = undefined;
+                _ = try m.exec.verifySpeculativeTreeLogits(slot, &chain, logits[0..w], &m.hash, &m.tel);
+                for (logits[0..w], i * w..) |row, at| roundLogits(row.?, want_logits[at * VOCAB ..][0..VOCAB]);
+                _ = try m.exec.verifySpeculativeTree(slot, &chain, want_tokens[i * w ..][0..w], &m.hash, &m.tel);
+                const accepted: u32 = @intCast(i % w);
+                try m.exec.commitSpeculativeRound(slot, accepted, own[0 .. accepted + 1], &m.hash, &m.tel);
+                m.exec.returnVerifyCapture(slot);
+                want_state[i] = try liveState(sa, &m, slot);
+                m.exec.resetSlotStateForce(slot);
+            }
+
+            for (0..32) |i| {
+                try m.read(@intCast(i), prompts32[i], prompts32[i].len);
+                try m.exec.lendVerifyCapture(@intCast(i));
+            }
+            spoilCaptures(&m);
+            try m.exec.submitGroupGreedy(&slots32, toks, &rows_arr, &m.hash, &m.tel);
+            const out = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+            try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
+            try testing.expectEqual(w, m.exec.last_qsa_prep_chunks_max);
+
+            for (0..total) |at| {
+                const want = want_logits[at * VOCAB ..][0..VOCAB];
+                const got = m.exec.last_bf16_logits_for_test.?[at * VOCAB ..][0..VOCAB];
+                if (std.mem.eql(u16, want, got)) continue;
+                wrong += 1;
+                std.debug.print("[128-row w={d}] row {d}: logits differ at vocab {d}\n", .{ w, at, std.mem.indexOfDiff(u16, want, got).? });
+            }
+            if (std.mem.indexOfDiff(u32, want_tokens, out.out_tokens[0..total])) |at| {
+                wrong += 1;
+                std.debug.print("[128-row w={d}] row {d}: token {d} != solo {d}\n", .{ w, at, out.out_tokens[at], want_tokens[at] });
+            }
+            for (0..32) |i| {
+                try testing.expect(out.row_finite[i]);
+                const accepted: u32 = @intCast(i % w);
+                try m.exec.commitSpeculativeRound(@intCast(i), accepted, toks[i * w ..][0 .. accepted + 1], &m.hash, &m.tel);
+                m.exec.returnVerifyCapture(@intCast(i));
+                wrong += try countWrong("128-row", w, i, want_state[i], try liveState(sa, &m, @intCast(i)));
+                m.exec.resetSlotStateForce(@intCast(i));
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), wrong);
     }
 
-    // 2. All 4 wide switches ON at 128 rows: N=1 stays 0-ULP bit-identical; fused 1-wait 32x3=96r & 32x4=128r
-    // engage 2-pass RegDirect route sort (ParPass1+ParPass2Inv), Q2 wide_nax_m128_bn64, HC bm128_sk16,
-    // GROUP_DENSE=2, and GDN rounds with late_fc == 0.
+    // 2. All 4 wide switches ON at 128 rows (sparse positions >= 2052): N=1 stays 0-ULP bit-identical;
+    // fused 1-wait 32x3=96r (3-chunk QSA prep) & 32x4=128r (4-chunk QSA prep) engage 2-pass RegDirect
+    // route sort (ParPass1+ParPass2Inv), Q2 wide_nax_m128_bn64, HC bm128_sk16, GROUP_DENSE=2, shared QSA,
+    // and GDN rounds with late_fc == 0.
     {
         var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
         defer for (&dirs) |*d| d.cleanup();
         var m = try Model.openConfigured(a, &dirs, 32, "128", "128", "32", true) orelse return error.SkipZigTest;
         defer m.exec.deinit();
 
-        var slots32: [32]u32 = undefined;
-        var anchors32: [32]u32 = undefined;
-        for (0..32) |i| {
-            slots32[i] = @intCast(i);
-            anchors32[i] = @intCast(19 + i * 7);
-            const prompt = try a.alloc(u32, 32 + (i % 7) * 5);
-            makePrompt(prompt, 0x12800 + @as(u64, i));
-            try m.read(@intCast(i), prompt, prompt.len);
-        }
+        for (0..32) |i| try m.read(@intCast(i), prompts32[i], prompts32[i].len);
 
         // N=1 solo check must stay 0-ULP bit-identical even with 128-row + all 4 wide switches ON.
         const solo_on_tree = try m.exec.draftSpeculativeTree(0, anchors32[0], 3, &.{}, &m.tel);
@@ -2638,6 +2647,8 @@ test "group drafts (128-row): 32x3=96r and 32x4=128r switches OFF 0-ULP vs solo 
             try testing.expect(m.exec.last_group_hc_reads > 0);
             try testing.expect(m.exec.last_regdirect_moe_launches > 0);
             try testing.expect(m.exec.last_group_q2_head_used);
+            try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
+            try testing.expectEqual(w, m.exec.last_qsa_prep_chunks_max);
             for (0..32) |i| try testing.expect(r0.row_finite[i]);
 
             var commits: [32]metal_executor.MetalExecutor.GroupCommitItem = undefined;
@@ -2661,6 +2672,8 @@ test "group drafts (128-row): 32x3=96r and 32x4=128r switches OFF 0-ULP vs solo 
             try testing.expect(m.exec.last_group_hc_reads > 0);
             try testing.expect(m.exec.last_regdirect_moe_launches > 0);
             try testing.expect(m.exec.last_group_q2_head_used);
+            try testing.expect(m.exec.last_qsa_attention_requests_launches > 0);
+            try testing.expectEqual(w, m.exec.last_qsa_prep_chunks_max);
             for (0..32) |i| try testing.expect(r1.row_finite[i]);
 
             for (0..32) |i| {
@@ -2678,4 +2691,198 @@ test "group drafts (128-row): 32x3=96r and 32x4=128r switches OFF 0-ULP vs solo 
         }
         try testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
     }
+}
+
+test "group drafts (128-row): RegDirect 1-pass vs 2-pass route sort gives 0-ULP identical MoE output at 64 rows" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.openConfigured(a, &dirs, 1, "128", "128", "2", true) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const ctx = &m.exec.ctx;
+    const fc = qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines);
+    const e4 = m.exec.weights.layers[0].moe.experts.hint_v2;
+    const gu_s = e4.gu_s_enb.?;
+    const dn_s = e4.dn_s_enb.?;
+
+    const M: usize = 64;
+    const TOPK: usize = 8;
+    const P: usize = M * TOPK; // 512 pairs: exact border of 1-pass ParFastInv vs 2-pass ParPass1+ParPass2Inv
+    const H: usize = 2048;
+    const INTER: usize = 512;
+    const E: usize = 256;
+    const MAX_TILES: u32 = 256 + P / 32; // 272
+
+    var sc = try ctx.createArena(32 * 1024 * 1024);
+    defer sc.deinit();
+
+    const x_bf16 = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+    const xq = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .int8);
+    const xs = try sc.allocTensor(&.{ @intCast(H / 256), @intCast(M) }, .float32);
+    const r_inds = try sc.allocTensor(&.{@intCast(P)}, .uint32);
+    const r_scores = try sc.allocTensor(&.{@intCast(P)}, .bfloat16);
+    const sh_down = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+    const r_sg = try sc.allocTensor(&.{@intCast(M)}, .bfloat16);
+
+    const moe_mid = try sc.allocTensor(&.{ @intCast(P), @intCast(INTER) }, .bfloat16);
+    const mid_q = try sc.allocTensor(&.{ @intCast(P), @intCast(INTER) }, .int8);
+    const mid_s = try sc.allocTensor(&.{ @intCast(INTER / 256), @intCast(P) }, .float32);
+    const reg_y2 = try sc.allocTensor(&.{ @intCast(P), @intCast(H) }, .bfloat16);
+
+    // Separate route-sort & output buffers for 1-pass vs 2-pass comparison.
+    const sp1 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
+    const rm1 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
+    const ip1 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
+    const tiles1 = try sc.allocTensor(&.{ @intCast(MAX_TILES), 4 }, .uint32);
+    const meta1 = try sc.allocTensor(&.{4}, .uint32);
+    const out1 = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+
+    const sp2 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
+    const rm2 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
+    const ip2 = try sc.allocTensor(&.{@intCast(P)}, .uint32);
+    const tiles2 = try sc.allocTensor(&.{ @intCast(MAX_TILES), 4 }, .uint32);
+    const meta2 = try sc.allocTensor(&.{4}, .uint32);
+    const local_rank = try sc.allocTensor(&.{@intCast(P)}, .uint8);
+    const block_hist = try sc.allocTensor(&.{ 2, @intCast(E) }, .uint32);
+    const out2 = try sc.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+
+    var rng = std.Random.DefaultPrng.init(0x5120_4E6D);
+    const rand = rng.random();
+    for (x_bf16.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rand.float(f32) - 0.5) * 2.0);
+    for (sh_down.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rand.float(f32) - 0.5) * 1.0);
+    for (r_sg.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(rand.float(f32) - 0.5);
+    const inds_s = r_inds.hostSlice(u32).?;
+    const scores_s = r_scores.hostSlice(u16).?;
+    for (0..M) |row| {
+        // 8 distinct experts per row with heavy cross-block collisions (hot experts 0..15 + spread 0..255).
+        var used: [E]bool = @splat(false);
+        var k: usize = 0;
+        while (k < TOPK) {
+            const e: u32 = if (k < 3) rand.intRangeLessThan(u32, 0, 16) else rand.intRangeLessThan(u32, 0, E);
+            if (used[e]) continue;
+            used[e] = true;
+            inds_s[row * TOPK + k] = e;
+            scores_s[row * TOPK + k] = qs.f32ToBf16(0.05 + rand.float(f32) * 0.2);
+            k += 1;
+        }
+    }
+
+    // Shared input quant + 1-pass route sort + RegDirect S1/S2/Sum -> out1;
+    // then 2-pass route sort + RegDirect S1/S2/Sum -> out2.
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = x_bf16, .q = xq, .s = xs, .variant = .auto });
+    _ = try qwen4.fc_dispatch.encodeMoeRouteParFastInv(ctx.dev, fc, &enc, .{
+        .inds = r_inds,
+        .sorted_pair = sp1,
+        .rmap = rm1,
+        .tiles = tiles1,
+        .tile_meta = meta1,
+        .inv_pair = ip1,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeHint4v2MoeRegdirectS1(ctx.dev, fc, &enc, .{
+        .xq = xq,
+        .w_q = e4.gu_w,
+        .w_m = e4.gu_m,
+        .xs = xs,
+        .ws = gu_s,
+        .tiles = tiles1,
+        .tile_meta = meta1,
+        .rmap = rm1,
+        .act_sw = moe_mid,
+        .max_tiles = MAX_TILES,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = moe_mid, .q = mid_q, .s = mid_s, .variant = .auto });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeHint4v2MoeRegdirectS2(ctx.dev, fc, &enc, .{
+        .act_q = mid_q,
+        .w_dn_q = e4.dn_w,
+        .w_dn_m = e4.dn_m,
+        .act_s = mid_s,
+        .ws_dn = dn_s,
+        .tiles = tiles1,
+        .tile_meta = meta1,
+        .sorted_pair = sp1,
+        .scores = r_scores,
+        .y2_sorted = reg_y2,
+        .max_tiles = MAX_TILES,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeSumTopkSharedInvChecked(ctx.dev, fc, &enc, .{
+        .y_pairs = reg_y2,
+        .inv_pair = ip1,
+        .shared = sh_down,
+        .gate = r_sg,
+        .out = out1,
+    });
+    enc.memoryBarrierBuffers();
+
+    // 2-pass route sort on the identical 64-row (512-pair) input -> RegDirect S1/S2/Sum -> out2.
+    _ = try qwen4.fc_dispatch.encodeMoeRouteParPass1(ctx.dev, fc, &enc, .{
+        .inds = r_inds,
+        .local_rank = local_rank,
+        .block_hist = block_hist,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeMoeRouteParPass2Inv(ctx.dev, fc, &enc, .{
+        .inds = r_inds,
+        .local_rank = local_rank,
+        .block_hist = block_hist,
+        .sorted_pair = sp2,
+        .rmap = rm2,
+        .tiles = tiles2,
+        .tile_meta = meta2,
+        .inv_pair = ip2,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeHint4v2MoeRegdirectS1(ctx.dev, fc, &enc, .{
+        .xq = xq,
+        .w_q = e4.gu_w,
+        .w_m = e4.gu_m,
+        .xs = xs,
+        .ws = gu_s,
+        .tiles = tiles2,
+        .tile_meta = meta2,
+        .rmap = rm2,
+        .act_sw = moe_mid,
+        .max_tiles = MAX_TILES,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeQuantB256(ctx.dev, fc, &enc, .{ .x = moe_mid, .q = mid_q, .s = mid_s, .variant = .auto });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeHint4v2MoeRegdirectS2(ctx.dev, fc, &enc, .{
+        .act_q = mid_q,
+        .w_dn_q = e4.dn_w,
+        .w_dn_m = e4.dn_m,
+        .act_s = mid_s,
+        .ws_dn = dn_s,
+        .tiles = tiles2,
+        .tile_meta = meta2,
+        .sorted_pair = sp2,
+        .scores = r_scores,
+        .y2_sorted = reg_y2,
+        .max_tiles = MAX_TILES,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try qwen4.fc_dispatch.encodeSumTopkSharedInvChecked(ctx.dev, fc, &enc, .{
+        .y_pairs = reg_y2,
+        .inv_pair = ip2,
+        .shared = sh_down,
+        .gate = r_sg,
+        .out = out2,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try testing.expectEqualSlices(u32, meta1.hostSlice(u32).?, meta2.hostSlice(u32).?);
+    try testing.expectEqualSlices(u32, sp1.hostSlice(u32).?, sp2.hostSlice(u32).?);
+    try testing.expectEqualSlices(u32, rm1.hostSlice(u32).?, rm2.hostSlice(u32).?);
+    try testing.expectEqualSlices(u32, ip1.hostSlice(u32).?, ip2.hostSlice(u32).?);
+    try testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out2.hostSlice(u16).?);
 }

@@ -25,7 +25,7 @@ pub const BatchGroupPolicy = struct {
     /// or single-launch wide kernels (`GroupHcPolicy`, `GROUP_DENSE`, RegDirect MoE, `GROUP_Q2_HEAD`, all capped at `<= 128`).
     pub const SERVED_STEP_ROWS: u32 = 8 * A1_MAX_GROUP_ROWS;
     /// Default row ceiling for steps WITH drafts: keeps 5..8 requests at `<= 16` rows (1 MoE pass, `c1184b30`
-    /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 32`.
+    /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 128`.
     pub const DRAFT_GROUP_MAX_ROWS: u32 = A1_MAX_GROUP_ROWS;
     /// The most rows that the host memory of a step is made for: the next token and the drafts of each request.
     pub const MAX_STEP_ROWS: u32 = 512;
@@ -240,7 +240,7 @@ pub const MoeServingPolicy = struct {
     }
 
     /// Single-owner gate for wide batched-decode HINT4v2 RegDirect experts (`is_decode_batch`,
-    /// `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`, `.hint4v2_s16d16`, and `24 <= rows <= 64`). Solo decode (`N = 1`),
+    /// `MLX_SERVE_QWEN4_GROUP_EXPERTS=1`, `.hint4v2_s16d16`, and `24 <= rows <= 128`). Solo decode (`N = 1`),
     /// verify, prefill, non-HINT4v2 packs, and `< 24`-row groups keep their existing paths unchanged.
     pub fn useGroupHint4v2Regdirect(
         is_decode_batch: bool,
@@ -398,8 +398,8 @@ pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
 /// Single-owner Pass-1 policy for Q2-G64 draft LM-head kernels (`turbonax_nax_int8.q2_lm_head`):
 ///   - Delegates kernel selection directly to `q2_lm_head.selectQ2Pass1Kernel(m, k_dim, eff_lse)`
 ///     so `qwen4` keeps zero duplicate SmallM threshold copies (`12 lse0 / 8 lse1`).
-///   - Caps served wide-M Pass-1 at `SERVED_WIDE_MAX_ROWS = 64` (never serves
-///     `wide_nax_m128_bn64` above 64 until hardware-timed).
+///   - Caps served wide-M Pass-1 at `SERVED_WIDE_MAX_ROWS = 128` (`wide_nax_m128_bn64` for
+///     `65..128` rows; default `<= 64`-row loads prewarm only the `m64` bundles).
 ///   - Independent of `BatchGroupPolicy.A1_MAX_GROUP_ROWS`: batched drafting hits `m_draft = B*(W-1)`
 ///     (e.g. `24` rows at `B=8, W=4`) even when trunk verify stays at 16 rows.
 pub const Q2LmHeadKind = enum { hint, oq4e };
@@ -482,6 +482,13 @@ pub const Q2LmHeadPolicy = struct {
         std.debug.assert(k64_0 == .wide_nax and k64_1 == .wide_nax);
         std.debug.assert(k128_0 == .wide_nax_m128_bn64 and k128_1 == .wide_nax_m128_bn64);
         return .{ all[0], all[1], all[2], all[3] };
+    }
+
+    /// Served wide-M Pass-1 bundles needed up to `max_group_rows`: `<= 64` returns only the two `m64` bundles
+    /// so default opens compile zero `m128` PSOs; `> 64` returns all four (`m64` + `m128`).
+    pub fn servedWidePass1BundlesForRows(max_group_rows: u32) []const @TypeOf(q2m.q2_wide_nax_lse0_bundle) {
+        const all = comptime servedWidePass1Bundles();
+        return if (max_group_rows > 64) all[0..4] else all[0..2];
     }
 };
 

@@ -6890,7 +6890,7 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
     std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head GPU parity] PASS: V=2048 K=2048 M=1/2/3/8/16/24/32 (lse0 & lse1) 100% exact argmax + NaN guard (GEMV, SmallM, WideNax)\n", .{});
 }
 
-test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,24,64,65 + NaN guard)" {
+test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,24,64,65,128,129 + NaN guard)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -6900,8 +6900,8 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
     const K: u32 = 2048;
     const NG: u32 = K / 64;
     const Q6_WORDS: u32 = (K * 6) / 32;
-    const MAX_M: u32 = 65;
-    const CHUNK_M: u32 = qwen4.routes.forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M; // 64
+    const MAX_M: u32 = 129;
+    const CHUNK_M: u32 = qwen4.routes.forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M; // 128
     const max_tgs: u32 = qwen4.step_kernels.Q2LmHeadPolicy.maxPass1Tgs(VOCAB);
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -6958,7 +6958,7 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
         }
     }
 
-    // Plant 65 distinct clear winners across V=2048 so Q2 Pass-1 + Q6-G64 Pass-2 and full Q6-G64 agree on every row.
+    // Plant 129 distinct clear winners across V=2048 so Q2 Pass-1 + Q6-G64 Pass-2 and full Q6-G64 agree on every row.
     const x_s = x_bf16.hostSlice(u16).?;
     for (0..MAX_M) |m| {
         for (0..K) |k| {
@@ -7015,7 +7015,7 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
         .k_dim = K,
     };
 
-    // Compute exact full-Q6-G64 argmax reference across all 65 rows (in <= 8-row slices).
+    // Compute exact full-Q6-G64 argmax reference across all 129 rows (in <= 8-row slices).
     nf_flag.hostSlice(u32).?[0] = 0;
     {
         var cb = try ctx.beginCommandBuffer(false);
@@ -7052,8 +7052,8 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
     try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
     const ref_all = top_ids_ref.hostSlice(i32).?;
 
-    // Verify exact argmax parity at M = 17, 24, 64 (single wide-M chunk) and M = 65 (two chunks: 64 + 1).
-    for ([_]u32{ 17, 24, 64, 65 }) |m| {
+    // Verify exact argmax parity at M = 17, 24, 64, 65, 128 (single wide-M chunk) and M = 129 (two chunks: 128 + 1).
+    for ([_]u32{ 17, 24, 64, 65, 128, 129 }) |m| {
         const mi: i32 = @intCast(m);
         var xv = try qs.Tensor.initContiguous(x_bf16.mtlBuf(), x_bf16.byteOffset(), x_bf16.hostPtr(), &.{ mi, @intCast(K) }, .bfloat16);
         xv.owner = x_bf16.owner;
@@ -7089,8 +7089,8 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
         try std.testing.expectEqualSlices(i32, ref_all[0..m], top_ids_q2.hostSlice(i32).?[0..m]);
     }
 
-    // NaN injection guard check at M = 24 (single wide-M chunk) and M = 65 (second chunk row 64).
-    for ([_]u32{ 24, 65 }) |m| {
+    // NaN injection guard check at M = 24 (single wide-M chunk) and M = 129 (second chunk row 128).
+    for ([_]u32{ 24, 129 }) |m| {
         const mi: i32 = @intCast(m);
         const saved = x_s[(m - 1) * K + 7];
         x_s[(m - 1) * K + 7] = 0x7FC0; // BF16 qNaN
@@ -7126,7 +7126,7 @@ test "qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity (V=2048, K=2048, M=17,
         _ = try cb.commitAndWait();
         try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
     }
-    std.debug.print("[qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity] PASS: V=2048 K=2048 M=17/24/64/65 (2-chunk) exact argmax + NaN guard\n", .{});
+    std.debug.print("[qwen4 oQ4e wide-M Q2-G64 + Q6-G64 Pass-2 GPU parity] PASS: V=2048 K=2048 M=17/24/64/65/128/129 (2-chunk) exact argmax + NaN guard\n", .{});
 }
 
 test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=2048, cmd_bufs=1, rt_jit=0, 2x repeatable)" {

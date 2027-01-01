@@ -788,20 +788,25 @@ fn driveWideGroupSteps(
     first: *const forward_dataflow.SlotDataflowState,
     ple_nh: *const ple_hash.NgramHash,
     sizes: enum { all_sizes, ends },
+    max_group_rows: u32,
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
-    // `17..32` covers every balanced chunk width `8..16`; add `48`, `64`, `96`, `128` for multi-chunk steps,
-    // `dense_fold` (`> 32` rows with `GROUP_DENSE=2`), and `hc_smallm` `bm64_sk16` / `bm128_sk16`.
+    // `17..32` covers every balanced chunk width `8..16`; add `48`, `64`, and (when `max_group_rows > 64`)
+    // `96`, `128` for multi-chunk steps, `dense_fold` (`> 32` rows), and `hc_smallm` `bm64_sk16` / `bm128_sk16`.
     const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64, 96, 128 };
     for (sample_rows) |rows| {
-        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != 64 and rows != Policy.SERVED_STEP_ROWS) continue;
+        if (rows > max_group_rows) continue;
+        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != 64 and rows != max_group_rows) continue;
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, rows, .pieces);
     }
     if (sizes == .ends) return;
     for ([_]step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.A1_MAX_GROUP_ROWS, dense);
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 48, dense);
-        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.SERVED_STEP_ROWS, dense);
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 64, dense);
+        if (max_group_rows > 64) {
+            try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, max_group_rows, dense);
+        }
     }
 }
 
@@ -888,7 +893,7 @@ fn driveGroupStep(
     _ = try cb.commitAndWait();
 }
 
-fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute) !void {
+fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute, max_group_rows: u32) !void {
     const base_cfg = makeConfig();
 
     // 1. Load-time router prep + HINT4L->INT8 unpack (`MetalExecutor.init`).
@@ -990,7 +995,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
         // Capture served wide-M Q2 Pass-1 bundles directly from `Q2LmHeadPolicy.servedWidePass1Bundles()`
         // (`allWideNaxPass1Bundles()`) and exercise `cm = 16` through `encodeQ2LmHeadGreedyArgmaxWithK`.
-        for (@import("step_kernels.zig").Q2LmHeadPolicy.servedWidePass1Bundles()) |wb| {
+        for (@import("step_kernels.zig").Q2LmHeadPolicy.servedWidePass1BundlesForRows(max_group_rows)) |wb| {
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, wb);
         }
         q2_enc.memoryBarrierBuffers();
@@ -1529,7 +1534,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .cfg = cfg,
                 .active_route = v.active_route,
                 .regime = .decode_batch,
-                .tokens_in_step = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+                .tokens_in_step = max_group_rows,
                 .qsa_nb = @max((@max(ctx_win, max_m) + qsa_blk_sz - 1) / qsa_blk_sz, 16),
                 .gdn_hv = 32,
                 .gdn_hk = 16,
@@ -1543,8 +1548,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .emit_logits = true,
                 .fast_caps = fast_caps,
                 .prefill_router = v.prefill_router,
-                .max_decode_batch = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
-            }, step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS, .{});
+                .max_decode_batch = max_group_rows,
+            }, max_group_rows, .{});
             scratch_bytes = @max(scratch_bytes, group_peak.arenaBytes());
         }
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
@@ -1572,7 +1577,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         var qsa_nb = [_]u32{0};
         const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
         const ple_cs = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
-        const logits = try s_arena.allocTensor(&.{ @intCast(step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS), @intCast(cfg.vocab_size) }, .float32);
+        const logits = try s_arena.allocTensor(&.{ @intCast(max_group_rows), @intCast(cfg.vocab_size) }, .float32);
 
         var tap_gdn: [3]qs.Tensor = undefined;
         var tap_conv: [3]qs.Tensor = undefined;
@@ -1686,11 +1691,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             };
             qsa_nb[0] = 0;
             qsa_tl[0] = 1;
-            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh, .all_sizes);
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh, .all_sizes, max_group_rows);
             // The switches of a group step are off by default. Their kernels belong to the library all the same.
             var switched = weights;
             switched.group_hc = true;
-            try driveWideGroupSteps(allocator, ctx, &sc_arena, &switched, cfg, v.active_route, &first, &ple_nh, .ends);
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &switched, cfg, v.active_route, &first, &ple_nh, .ends, max_group_rows);
         }
 
         // Capture MTP drafter, read-only verify (`TL=2,3` GDN + dense/sparse QSA `W=2,3`),
@@ -2644,6 +2649,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         df2_w_q4.fc,
                     };
                     for ([_]i32{ 1, 2, 3, 4, 7, 8, 16, 32, 48, 64, 96, 128 }) |m_cap| {
+                        if (m_cap > @as(i32, @intCast(max_group_rows))) continue;
                         try sc_arena.reset();
                         var df2_q4_cb = try ctx.beginCommandBuffer(false);
                         errdefer df2_q4_cb.release();
@@ -2748,8 +2754,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             // both 1-pass `<= 64r` and 2-pass `65..128r` route sort) so wide server cells hit 100% AOT (`rt_jit == 0`).
             try turbonax_nax_int8.prewarmRegdirectHint4v2(ctx.dev, &ctx.pipelines);
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_FAST_INV_BUNDLE);
-            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS1_BUNDLE);
-            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS2_INV_BUNDLE);
+            if (max_group_rows > 64) {
+                _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS1_BUNDLE);
+                _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS2_INV_BUNDLE);
+            }
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.moe_dense_stage1.DENSE_STAGE1_BUNDLE);
         }
         if (filter_route == null or filter_route.? == .oq4e) {
@@ -3188,7 +3196,7 @@ pub fn collectServedKernels(allocator: Allocator) !std.ArrayList(CapturedKernel)
             allocator.destroy(of);
         }
     }
-    try driveAllServedRegimes(allocator, &mc.ctx, null);
+    try driveAllServedRegimes(allocator, &mc.ctx, null, step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS);
     return list;
 }
 
@@ -3232,7 +3240,11 @@ pub fn warmServedPipelines(
             allocator.destroy(of);
         }
     }
-    try driveAllServedRegimes(allocator, &mc.ctx, active_route);
+    const max_group_rows: u32 = if (step_kernels.BatchGroupPolicy.configuredGroupRows(active_route) > 64)
+        step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS
+    else
+        64;
+    try driveAllServedRegimes(allocator, &mc.ctx, active_route, max_group_rows);
     return state.warm_count;
 }
 
@@ -3371,6 +3383,17 @@ test "served_capture: warmServedPipelines does not mutate process-global fallbac
     try std.testing.expect(shared.checks.load(.monotonic) > 0);
     try std.testing.expectEqual(@as(usize, 0), shared.mode_violations.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), shared.guard_violations.load(.monotonic));
+
+    // R2: default load (`GROUP_ROWS <= 64`) skips 96/128-row drives, m128 Q2, and 2-pass route sort,
+    // while `GROUP_ROWS=128` warms strictly more pipelines.
+    const env_c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    _ = env_c.setenv("MLX_SERVE_QWEN4_GROUP_ROWS", "128", 1);
+    defer _ = env_c.unsetenv("MLX_SERVE_QWEN4_GROUP_ROWS");
+    const warmed_128 = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8);
+    try std.testing.expect(warmed_128 > warmed);
     // Process-global strict mode must also remain intact on the caller thread after warming returns.
     try std.testing.expectEqual(forward_dataflow.FallbackDebugMode.strict, forward_dataflow.fallbackDebugMode());
 }
@@ -4079,6 +4102,8 @@ test "served_capture: captures all HINT4v2 (s16d16) PLE, unified MoE, prompt, an
         "qs_fus__nax_int8_hint4v2_s16d16_moe_regdirect_s1_swiglu_bf16",
         "qs_fus__nax_int8_hint4v2_s16d16_moe_regdirect_s2_sorted_bf16",
         "qs_fus__nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17",
+        turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS1_BUNDLE.fn_name_z,
+        turbonax_nax_int8.prefill_route_sort.ROUTE_PAR_PASS2_INV_BUNDLE.fn_name_z,
         "qs_fus__dense_i8_fold_128x64_sg8_s3_k512_bf16",
         "qs_fus__nax_int8_moe_sum_topk_shared_inv_v4_bf16",
     };

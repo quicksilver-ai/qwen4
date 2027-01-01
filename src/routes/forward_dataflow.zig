@@ -13968,6 +13968,7 @@ pub const BatchedDecodeMeta = struct {
     qsa_commit_requests_launches: u32 = 0,
     qsa_score_select_requests_launches: u32 = 0,
     qsa_attention_requests_launches: u32 = 0,
+    qsa_prep_chunks_max: u32 = 0,
     gdn_round_launches: u32 = 0,
     gdn_decode_pool_launches: u32 = 0,
     /// Hyper connection reads that took all rows in one launch of each kernel.
@@ -15177,12 +15178,12 @@ fn encodeQsaAttnPrepJoinedDirectKvBatched(
     spec: turbonax_qsa.qsa_unified.AttnPrepJoinedDirectKvSpec,
     oq_stage: ?qs.Tensor,
     oq_idx_stage: ?qs.Tensor,
-) DataflowError!void {
+) DataflowError!u32 {
     const m_u32: u32 = @intCast(spec.j_all.shape[0]);
     const max_s = turbonax_qsa.qsa_unified.ATTN_PREP_JOINED_MAX_S;
     if (m_u32 <= max_s) {
         _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, spec);
-        return;
+        return 1;
     }
     if (m_u32 > 4 * max_s) return error.InvalidShape;
     const oq_stg = oq_stage orelse return error.MissingActScratch;
@@ -15235,7 +15236,7 @@ fn encodeQsaAttnPrepJoinedDirectKvBatched(
         enc.memoryBarrierBuffers();
         try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq0, oq1, spec.oq, hq, m0, m1, hd);
         try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx0, idx1, oq_idx, ih, m0, m1, id);
-        return;
+        return 2;
     }
 
     // 65..128 rows (3 or 4 chunks of `<= 32` rows): zero-extra-scratch ping-pong `spec.oq` -> `oq_stg` -> `spec.oq`.
@@ -15277,6 +15278,7 @@ fn encodeQsaAttnPrepJoinedDirectKvBatched(
     enc.memoryBarrierBuffers();
     try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, oq_stg_l, oq_stg_r, spec.oq, hq, m_left, m_right, hd);
     try qs_ops.ops.concatAxis2(dev, pcache.raw, enc, idx_stg_l, idx_stg_r, oq_idx, ih, m_left, m_right, id);
+    return if (m_right <= max_s) 3 else 4;
 }
 
 /// `encodeBlockFullAttnBatched` for a step in which `sharesQsaRows` (check step) or `sharesPlainQsaRows`
@@ -15308,7 +15310,7 @@ fn encodeBlockQsaShared(
     var attn_cache: linear_dispatch.ActCache = .{};
     try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, f.joined_qkvi.?, qkvi, &attn_cache, sc.lin_sc_h);
     enc.memoryBarrierBuffers();
-    try encodeQsaAttnPrepJoinedDirectKvBatched(dev, pcache, enc, .{
+    const prep_chunks = try encodeQsaAttnPrepJoinedDirectKvBatched(dev, pcache, enc, .{
         .j_all = qkvi,
         .qw = f.q_norm,
         .kw = f.k_norm,
@@ -15322,6 +15324,7 @@ fn encodeBlockQsaShared(
         .kv_write_off = 0,
         .eps = cfg.rms_norm_eps,
     }, sc.batched_attn_q_rot, sc.batched_qsa_q_rot);
+    meta.qsa_prep_chunks_max = @max(meta.qsa_prep_chunks_max, prep_chunks);
     enc.memoryBarrierBuffers();
 
     // The score and commit lists are parts of the attention lists. All lists keep the order of the rows.
@@ -15785,7 +15788,7 @@ fn encodeBlockFullAttnBatched(
     const gate_row_bytes: usize = @as(usize, @intCast(q_tot)) * @sizeOf(u16);
 
     if (use_commit_requests) {
-        try encodeQsaAttnPrepJoinedDirectKvBatched(dev, pcache, enc, .{
+        const prep_chunks = try encodeQsaAttnPrepJoinedDirectKvBatched(dev, pcache, enc, .{
             .j_all = sc.attn_qkvi.?,
             .qw = f.q_norm,
             .kw = f.k_norm,
@@ -15799,6 +15802,7 @@ fn encodeBlockFullAttnBatched(
             .kv_write_off = 0,
             .eps = cfg.rms_norm_eps,
         }, batched_q_rot, batched_qsa_q);
+        meta.qsa_prep_chunks_max = @max(meta.qsa_prep_chunks_max, prep_chunks);
     } else {
         for (slots, 0..) |sl, bi| {
             const info = infos[bi];

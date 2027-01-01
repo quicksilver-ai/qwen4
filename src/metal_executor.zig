@@ -94,6 +94,24 @@ pub fn warmModelFixedFcPipelines(
     weights: *const model_weights.LoadedQwen4Weights,
     dflash2_opt: ?*const drafter_dflash2.DFlash2Weights,
 ) ExecutorError!usize {
+    return warmModelFixedFcPipelinesForGroupRows(
+        dev,
+        pcache,
+        cfg,
+        weights,
+        dflash2_opt,
+        step_kernels.BatchGroupPolicy.configuredGroupRows(.hint8),
+    );
+}
+
+fn warmModelFixedFcPipelinesForGroupRows(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    cfg: config.Config,
+    weights: *const model_weights.LoadedQwen4Weights,
+    dflash2_opt: ?*const drafter_dflash2.DFlash2Weights,
+    max_group_rows: u32,
+) ExecutorError!usize {
     if (dev.vt.kind != .metal) return 0;
     const before = pcache.count();
 
@@ -562,7 +580,7 @@ pub fn warmModelFixedFcPipelines(
         q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
         q2_rerank_hintv2_lse: struct { fmt: turbonax_nax_int8.HintPromptFormat, key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey },
         dflash2_sampled_select: turbonax_dflash2.SampledSelectSpec,
-        q2_wide_pass1: bool, // true = hint (lse0 + lse1), false = oq4e (lse0 only)
+        q2_wide_pass1: struct { is_hint_lm: bool, max_group_rows: u32 },
         hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
         quant_b256_generic: u32,
         hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
@@ -689,7 +707,7 @@ pub fn warmModelFixedFcPipelines(
     // Tier-2: Q2Top32RerankBlkCore LSE + wide-M Pass-1 bundles (GEMV, SmallM, WideNax num_tgs).
     if (weights.lm_head_q2) |q2| {
         const is_oq4e_q6_lm = model_weights.isAffineQ6G64(weights.lm_head);
-        try pushTask(alloc, &tasks, .{ .q2_wide_pass1 = !is_oq4e_q6_lm });
+        try pushTask(alloc, &tasks, .{ .q2_wide_pass1 = .{ .is_hint_lm = !is_oq4e_q6_lm, .max_group_rows = max_group_rows } });
         if (!is_oq4e_q6_lm) {
             const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.gemv_bm1, q2.vocab);
             const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.nax_smallm, q2.vocab);
@@ -1051,13 +1069,13 @@ pub fn warmModelFixedFcPipelines(
                 .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
                 .q2_rerank_hintv2_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkHintV2LseFc(d, pc, rk.fmt, .float16, rk.key),
                 .dflash2_sampled_select => |spec| _ = try turbonax_dflash2.compileSampledSelectPipeline(d, pc, spec),
-                .q2_wide_pass1 => |is_hint_lm| {
-                    const bundles = step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles();
-                    if (is_hint_lm) {
+                .q2_wide_pass1 => |q2p| {
+                    const bundles = step_kernels.Q2LmHeadPolicy.servedWidePass1BundlesForRows(q2p.max_group_rows);
+                    if (q2p.is_hint_lm) {
                         for (bundles) |b| _ = try pc.getOrCompileBundle(d, b);
                     } else {
                         _ = try pc.getOrCompileBundle(d, bundles[0]);
-                        _ = try pc.getOrCompileBundle(d, bundles[2]);
+                        if (bundles.len > 2) _ = try pc.getOrCompileBundle(d, bundles[2]);
                     }
                 },
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
@@ -2612,6 +2630,7 @@ pub const MetalExecutor = struct {
     last_qsa_commit_requests_launches: u32 = 0,
     last_qsa_score_select_requests_launches: u32 = 0,
     last_qsa_attention_requests_launches: u32 = 0,
+    last_qsa_prep_chunks_max: u32 = 0,
     last_gdn_round_launches: u32 = 0,
     last_gdn_decode_pool_launches: u32 = 0,
     /// Hyper connection reads of the last batched step that took all rows in one launch (tests only).
@@ -4785,12 +4804,13 @@ pub const MetalExecutor = struct {
             }
         }
         const t_after_dflash2 = gpu_step.monotonicNowNs();
-        const fc_warmed_psos = try warmModelFixedFcPipelines(
+        const fc_warmed_psos = try warmModelFixedFcPipelinesForGroupRows(
             ctx.dev,
             &ctx.pipelines,
             resolved_cfg,
             &weights,
             if (dflash2_opt) |*dw| dw else null,
+            state_spec.group_rows,
         );
         const fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
         const t_after_fc_warm = gpu_step.monotonicNowNs();
@@ -7005,6 +7025,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_qsa_prep_chunks_max = pb.meta.qsa_prep_chunks_max;
         self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
         self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
@@ -7139,7 +7160,8 @@ pub const MetalExecutor = struct {
             self.groupQ2Head(),
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), t);
-        if (self.group_captures) |gc| if (group.total <= @as(u32, @intCast(gc.qsa_rows.max_rows)) and forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
+        if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
+            if (group.total > @as(u32, @intCast(gc.qsa_rows.max_rows))) return error.InvalidShape;
             prep.qsa_rows = gc.qsa_rows;
         };
         prep.gdn_rounds = gdn_rounds;
@@ -7351,6 +7373,7 @@ pub const MetalExecutor = struct {
                 self.last_qsa_commit_requests_launches = pb.fused_qsa_commit_launches + pb.meta.qsa_commit_requests_launches;
                 self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
                 self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+                self.last_qsa_prep_chunks_max = pb.meta.qsa_prep_chunks_max;
                 self.last_gdn_round_launches = pb.meta.gdn_round_launches;
                 self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
                 self.last_group_hc_reads = pb.meta.group_hc_reads;
@@ -7479,6 +7502,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.fused_qsa_commit_launches + pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_qsa_prep_chunks_max = pb.meta.qsa_prep_chunks_max;
         self.last_gdn_round_launches = pb.meta.gdn_round_launches;
         self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
         self.last_group_hc_reads = pb.meta.group_hc_reads;
@@ -7718,6 +7742,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_qsa_prep_chunks_max = pb.meta.qsa_prep_chunks_max;
         self.last_gdn_decode_pool_launches = pb.meta.gdn_decode_pool_launches;
         self.last_regdirect_moe_launches = pb.meta.regdirect_moe_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
@@ -11868,7 +11893,8 @@ pub const MetalExecutor = struct {
             self.groupQ2Head(),
         );
         prep.dflash2_tap = dw.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, self.groupRows(), taps);
-        if (group.total <= @as(u32, @intCast(gc.qsa_rows.max_rows)) and forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
+        if (forward_dataflow.sharesQsaRows(&self.cfg, &group, previews.ptrs)) {
+            if (group.total > @as(u32, @intCast(gc.qsa_rows.max_rows))) return error.InvalidShape;
             prep.qsa_rows = gc.qsa_rows;
         }
         prep.gdn_rounds = gdn_rounds;

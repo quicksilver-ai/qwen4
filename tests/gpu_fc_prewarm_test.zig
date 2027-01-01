@@ -188,12 +188,14 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.nax_smallm, vocab);
             const nt_wide = turbonax_nax_int8.q2_lm_head.numTgsForPass1Kernel(.wide_nax, vocab);
             const rerank_extra: usize = if (forward_dataflow.q2RerankK32Enabled() and nt_wide != nt_gemv and nt_wide != nt_nax) 1 else 0;
-            return step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles().len + rerank_extra;
+            const max_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(.hint8);
+            return step_kernels.Q2LmHeadPolicy.servedWidePass1BundlesForRows(max_group_rows).len + rerank_extra;
         }
     }.count;
     const assertQ2WideCached = struct {
         fn check(dev: qs.Device, cache: *qs.PipelineCache, hv2_fmt: ?turbonax_nax_int8.HintPromptFormat, vocab: u32, k_dim: u32) !void {
-            for (step_kernels.Q2LmHeadPolicy.servedWidePass1Bundles()) |b| {
+            const max_group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(.hint8);
+            for (step_kernels.Q2LmHeadPolicy.servedWidePass1BundlesForRows(max_group_rows)) |b| {
                 _ = try cache.getOrCompileBundle(dev, b);
             }
             if (forward_dataflow.q2RerankK32Enabled()) {

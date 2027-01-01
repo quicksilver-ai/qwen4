@@ -6308,6 +6308,43 @@ test "planOpen (drafts of several requests): without room for them the plan is t
     defer large.deinit();
     try testing.expect(large.memory_contract.first_extra_block_fixed_bytes > small.memory_contract.first_extra_block_fixed_bytes);
     try testing.expect(large.memory.loadBytes() >= small.memory.loadBytes());
+
+    // 128-row / 32-request drafting memory plan counts in `load_bytes` and `memory_contract`,
+    // while `max_concurrent = 1` stays +0 B identical to defaults.
+    {
+        const draft_rows_opt = "MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS";
+        const draft_reqs_opt = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+        defer {
+            _ = c_env.unsetenv(draft_rows_opt);
+            _ = c_env.unsetenv(draft_reqs_opt);
+            _ = c_env.setenv(rows_option, "32", 1);
+        }
+        _ = c_env.setenv(rows_option, "64", 1);
+        _ = c_env.setenv(draft_rows_opt, "64", 1);
+        _ = c_env.setenv(draft_reqs_opt, "32", 1);
+        var plan64 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, 512, .bf16, true, 32, LARGE, LARGE, null, null, true, df2_dir, null);
+        defer plan64.deinit();
+        try testing.expectEqual(@as(u32, 64), plan64.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(plan64.memory.loadBytes(), try loadBytesFor(model_dir, options, 32768, 32, LARGE));
+
+        _ = c_env.setenv(rows_option, "128", 1);
+        _ = c_env.setenv(draft_rows_opt, "128", 1);
+        _ = c_env.setenv(draft_reqs_opt, "32", 1);
+        var plan128 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, 512, .bf16, true, 32, LARGE, LARGE, null, null, true, df2_dir, null);
+        defer plan128.deinit();
+        try testing.expectEqual(@as(u32, 128), plan128.state_spec.group_rows);
+        try testing.expectEqual(@as(u32, 128), plan128.state_spec.draft_group_rows);
+        try testing.expectEqual(@as(u32, 32), plan128.state_spec.draft_requests);
+        try testing.expectEqual(@as(u32, 128), plan128.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(plan128.memory.loadBytes(), try loadBytesFor(model_dir, options, 32768, 32, LARGE));
+        try testing.expect(plan128.memory.loadBytes() > plan64.memory.loadBytes());
+        try testing.expect(plan128.memory_contract.first_extra_block_fixed_bytes > plan64.memory_contract.first_extra_block_fixed_bytes);
+
+        var alone128 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 32768, 512, .bf16, true, 1, LARGE, LARGE, null, null, true, df2_dir, null);
+        defer alone128.deinit();
+        try testing.expectEqual(alone.memory.loadBytes(), alone128.memory.loadBytes());
+        try testing.expectEqual(@as(u32, 1), alone128.scratch_peak.base.max_decode_batch);
+    }
     var exec: exec_mod.MetalExecutor = .forTest(&.{});
     exec.state_spec = large.state_spec;
     try testing.expectEqual(@as(u32, 32), exec.groupRows());
