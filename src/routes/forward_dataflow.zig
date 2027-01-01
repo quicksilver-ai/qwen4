@@ -2412,13 +2412,13 @@ pub fn selectInlineHint4lStage2Variant(m_u32: u32) turbonax_nax_int8.moe_coop_b2
     return if (m_u32 <= HINT4L_INLINE_S2_BM32_MAX_M) .bm32 else .bm64;
 }
 
-/// The row count that chooses the kernels of the router and the experts. A batch goes by the rows of one launch: from
-/// 17 rows on, the row count of the step would choose the prompt kernels, whose bits depend on the other rows.
-fn moeLaunchRows(regime: forward_plan.ExecRegime, rows: u32) u32 {
-    return if (regime == .decode_batch and rows <= step_kernels.MAX_BATCH_SLOTS) step_kernels.BatchGroupPolicy.launchRows(rows) else rows;
+/// The row count that chooses the kernels of the router and the experts. On this branch, which only measures, a batch
+/// of 17 rows or more runs the prompt kernels (the hybrid experts on packed packs).
+fn moeLaunchRows(_: forward_plan.ExecRegime, rows: u32) u32 {
+    return rows;
 }
 
-test "forward_dataflow: a batch of 17 to 32 rows plans the step kernels for all its rows, a prompt piece does not" {
+test "forward_dataflow: a batch of 17 to 32 rows plans the prompt kernels of the experts" {
     const testing = std.testing;
     const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
     for ([_]u32{ 16, 17, 24, 32 }) |rows| {
@@ -2442,14 +2442,11 @@ test "forward_dataflow: a batch of 17 to 32 rows plans the step kernels for all 
                 .fast_caps = FastWeightCaps.all_fast,
             });
             const slots = sp.plan.slots;
-            const steps = regime == .decode_batch or rows == 16;
+            const steps = rows == 16;
             try testing.expectEqual(steps, slots[sp.r_logits_bf16].enabled);
             try testing.expectEqual(steps, slots[sp.moe_u_act].enabled);
             try testing.expectEqual(!steps, slots[sp.hyb_y2].enabled);
             if (regime != .decode_batch) continue;
-            const per_row: u64 = 8 * 512 + 512;
-            try testing.expectEqual(rows * per_row * 2, slots[sp.moe_u_act].elemBytes());
-            try testing.expectEqual(rows * per_row * 4, slots[sp.moe_u_sw_f32].elemBytes());
             try testing.expectEqual(@as(u64, rows) * 4 * 256 * 4, slots[sp.hc_down_part_f32].elemBytes());
             try testing.expect(slots[sp.oq4e_sdpa_maxs].enabled);
         }
@@ -11226,6 +11223,11 @@ fn encodeBlockMoe(
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
     const moe_rows = moeLaunchRows(bctx.regime, m_u32);
+    if (moe_rows > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M) {
+        // The shared expert of these paths gets activations that are INT8 already, and the GEMV cannot read them.
+        lin_sc_h.force_hint8_gemv_chunked = false;
+        lin_sc_sh.force_hint8_gemv_chunked = false;
+    }
     const h_u32 = bctx.h_u32;
     const h = bctx.h;
     const topk = bctx.topk;
