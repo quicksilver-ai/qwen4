@@ -357,3 +357,16 @@ pub fn drafter(a: Allocator, o: Drafter) !Pack {
     try l.add("candidate_selector.successor_codebook", .{}, "BF16", &.{ o.vocab, 256 });
     return .{ .config_json = config_json, .entries = l.items.items };
 }
+
+/// True when the `.scales` tensor `name` has a sibling `.mscales` entry in `entries`
+/// (i.e. a packed non-I8 expert bank rather than an I8 HINT8 expert bank, including in MTP blocks).
+pub fn hasSiblingMscales(entries: []const Entry, name: []const u8) bool {
+    const stem = if (std.mem.endsWith(u8, name, ".scales")) name[0 .. name.len - ".scales".len] else return false;
+    for (entries) |e| {
+        if (std.mem.endsWith(u8, e.name, ".mscales") and
+            e.name.len == stem.len + ".mscales".len and
+            std.mem.startsWith(u8, e.name, stem))
+            return true;
+    }
+    return false;
+}

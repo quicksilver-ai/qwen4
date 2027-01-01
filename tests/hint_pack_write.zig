@@ -51,7 +51,7 @@ fn fillHeadHintV2Mscales(bytes: []u8, vocab: usize) void {
 }
 
 /// Fills one tensor. The sizes keep the outputs of every layer near 1.
-fn fill(e: layout.Entry, bytes: []u8, r: std.Random, nh: ?*const qwen4.ple_hash.NgramHash) void {
+fn fill(e: layout.Entry, bytes: []u8, r: std.Random, nh: ?*const qwen4.ple_hash.NgramHash, packed_expert: bool) void {
     const has = struct {
         fn f(name: []const u8, part: []const u8) bool {
             return std.mem.indexOf(u8, name, part) != null;
@@ -83,7 +83,7 @@ fn fill(e: layout.Entry, bytes: []u8, r: std.Random, nh: ?*const qwen4.ple_hash.
             const vocab: usize = @intCast(e.shape[1]);
             for (v, 0..) |*x, i| x.* = if (isLive(i % vocab, vocab)) 0.008 else 1e-6;
         } else {
-            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
+            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and packed_expert) 0.0015 else 0.0006;
             for (v) |*x| x.* = scale;
         }
         return;
@@ -155,7 +155,7 @@ pub fn writePack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout
     defer a.free(buf);
     for (pack.entries) |e| {
         const bytes = buf[0..@intCast(layout.byteLen(e))];
-        fill(e, bytes, prng.random(), if (nh_opt) |*h| h else null);
+        fill(e, bytes, prng.random(), if (nh_opt) |*h| h else null, layout.hasSiblingMscales(pack.entries, e.name));
         try f.writeStreamingAll(io, bytes);
     }
 }
