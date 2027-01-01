@@ -28,7 +28,7 @@ In a project, `qsrv` uses only the engine of that project, so start it in `qwen4
 
 ### Get a model pack
 
-A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs), the [oQ4e pack](#the-oq4e-pack), and BF16 packs (on M5 Macs with enough memory; a BF16 pack needs about 70 GB for the weights alone, calculated from the model size) work with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table. A BF16 pack opens with the default settings (without drafts, reporting why).
+A pack is a folder with the model weights, the tokenizer and the chat template. Six [P4 packs](#the-p4-packs) and the [oQ4e pack](#the-oq4e-pack) work with `qwen4 0.1.1` and `qsrv 0.1.2`. The P4 packs share one separate n-gram table download (`NGRAM-HINT4`). The oQ4e pack holds its own table.
 
 #### The P4 packs
 
@@ -268,7 +268,7 @@ MLX_SERVE_QWEN4_MTP_DEPTH=2 \
   qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen4-35B-A3B-HINT8-E4-P4
 ```
 
-On `routes/oq4e`, a pack with an MTP head makes drafts by default. If the engine cannot check drafts for the pack (for example a BF16 pack), it starts without drafts, and the startup line gives the reason: `drafter=none (mtp: ...)`. If you set `MLX_SERVE_QWEN4_MTP_DEPTH` above 0 for such a pack, the engine refuses it.
+On `routes/oq4e`, a pack with an MTP head makes drafts by default. If the engine cannot check drafts for the pack, it starts without drafts, and the startup line gives the reason: `drafter=none (mtp: ...)`. If you set `MLX_SERVE_QWEN4_MTP_DEPTH` above 0 for such a pack, the engine refuses it.
 
 In a `qpk` project folder that holds the engine, for example `qwen4-serve` from [Install](#install), `--engine qwen4` resolves the installed dylib and its bundled `recipes/metal/` directory:
 
@@ -326,6 +326,7 @@ The `rdna_gguf` route accepts only this model:
 
 - The GGUF metadata must give `general.architecture = "qwen4exp"`.
 - The model must be the Qwen4-35B-A3B MoE model. The engine compares the model shape with the fixed shapes of its kernels, and refuses all other shapes.
+- The GGUF value `qwen4exp.rope.freq_base` must be `10000000`, as in the original model. The engine refuses another value.
 - Each weight must have a GGUF tensor type that the table below lists for its role.
 
 | Weights | Accepted GGUF tensor types |
