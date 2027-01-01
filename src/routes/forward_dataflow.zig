@@ -377,6 +377,11 @@ fn unservedValue(cfg: config.Config) ?VerifyRefusal {
     } };
 }
 
+const context_window_refusal = std.fmt.comptimePrint(
+    "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
+    .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
+);
+
 /// oQ4e-specific verify readiness check (isolated from HINT8 `verifyReady`).
 /// Linear MTP verify is proved row-exact (`M = 2..8` vs `M = 1`); branching tree stays refused on oQ4e.
 pub fn verifyReadyOq4e(
@@ -398,7 +403,7 @@ pub fn verifyReadyOq4e(
         return .{ .unsupported = .{ .kind = .unsupported_route, .detail = "oQ4e verify requires Q6-G64 lm_head" } };
     }
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (65536 blocks / 262144 tokens)" } };
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = context_window_refusal } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
@@ -457,13 +462,7 @@ pub fn verifyReady(
     }
     if (unservedValue(cfg)) |refusal| return .{ .unsupported = refusal };
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{
-            .kind = .unsupported_context_window,
-            .detail = comptime std.fmt.comptimePrint(
-                "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
-                .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
-            ),
-        } };
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = context_window_refusal } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
