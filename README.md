@@ -326,6 +326,7 @@ The `rdna_gguf` route accepts only this model:
 
 - The GGUF metadata must give `general.architecture = "qwen4exp"`.
 - The model must be the Qwen4-35B-A3B MoE model. The engine compares the model shape with the fixed shapes of its kernels, and refuses all other shapes.
+- The GGUF value `qwen4exp.rope.freq_base` must be `10000000`, as in the original model. The engine refuses another value.
 - Each weight must have a GGUF tensor type that the table below lists for its role.
 
 | Weights | Accepted GGUF tensor types |
