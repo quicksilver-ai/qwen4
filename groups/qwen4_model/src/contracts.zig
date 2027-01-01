@@ -1701,7 +1701,7 @@ fn validateQ2Top32RerankQ6G64Dims(
 
     const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k_dim = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (m_rows > 16 or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
+    if (m_rows > 64 or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
     const vocab = try op_contract.checkedPosDimU32(sf.shape[0]);
     const n_g64 = @divExact(k_dim, 64);
     const q6_words = @divExact(k_dim * 6, 32);
@@ -3111,8 +3111,8 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
             .out_next_draft_ids = fakeFacts(&.{5}, .int32, 5),
             .out_ctrl = fakeFacts(&.{136}, .int32, 6),
             .out_ancb = fakeFacts(&.{4}, .uint32, 7),
-            .out_gids = fakeFacts(&.{ 4 * 64 }, .int32, 8),
-            .out_vflags = fakeFacts(&.{ 4 * 64 }, .int32, 9),
+            .out_gids = fakeFacts(&.{4 * 64}, .int32, 8),
+            .out_vflags = fakeFacts(&.{4 * 64}, .int32, 9),
         });
         const sc_ok: MtpLazyVerdictScalars = .{
             .active_len = 5,
@@ -3280,5 +3280,34 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .k1, &tk_unaligned, .{ .k_req = 1 }));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .general, &tk_unaligned, .{ .k_req = 32 }));
         }
+    }
+
+    // 28. Q2_TOP32_RERANK_Q6_G64_CONTRACT: oQ4e wide-M Pass-2 supports M=1..64 and refuses M=65 fail-closed
+    {
+        inline for ([_]i32{ 1, 16, 24, 64 }) |m_ok| {
+            const q6_ok: op_contract.Facts(Q2Top32RerankQ6G64Arg) = .init(.{
+                .x_bf16 = fakeFacts(&.{ m_ok, 2048 }, .bfloat16, 1),
+                .w_q = fakeFacts(&.{ 1024, 384 }, .uint32, 2),
+                .scales = fakeFacts(&.{ 1024, 32 }, .bfloat16, 3),
+                .biases = fakeFacts(&.{ 1024, 32 }, .bfloat16, 4),
+                .out_v = fakeFacts(&.{ m_ok, 8, 4 }, .float32, 5),
+                .out_i = fakeFacts(&.{ m_ok, 8, 4 }, .int32, 6),
+                .top_ids = fakeFacts(&.{m_ok}, .int32, 7),
+                .nonfinite_flag = fakeFacts(&.{1}, .uint32, 8),
+            });
+            const v_q6 = try op_contract.validate(&Q2_TOP32_RERANK_Q6_G64_CONTRACT, .metal, &q6_ok, {});
+            try std.testing.expectEqual(@as(u32, @intCast(m_ok)), v_q6.dims.m_rows);
+        }
+        const q6_too_wide: op_contract.Facts(Q2Top32RerankQ6G64Arg) = .init(.{
+            .x_bf16 = fakeFacts(&.{ 65, 2048 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 1024, 384 }, .uint32, 2),
+            .scales = fakeFacts(&.{ 1024, 32 }, .bfloat16, 3),
+            .biases = fakeFacts(&.{ 1024, 32 }, .bfloat16, 4),
+            .out_v = fakeFacts(&.{ 65, 8, 4 }, .float32, 5),
+            .out_i = fakeFacts(&.{ 65, 8, 4 }, .int32, 6),
+            .top_ids = fakeFacts(&.{65}, .int32, 7),
+            .nonfinite_flag = fakeFacts(&.{1}, .uint32, 8),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q2_TOP32_RERANK_Q6_G64_CONTRACT, .metal, &q6_too_wide, {}));
     }
 }

@@ -853,6 +853,7 @@ pub fn resetSlotDataflowState(
     force: bool,
 ) void {
     sl.dflash2_tap_enabled = true;
+    if (sl.gdn_round) |*r| r.reset();
     if (!force and !sl.dirty and sl.kv_pos == 0 and !sl.plain_pipe_discarded) return;
     for (sl.gdn_states) |st| {
         if (st.raw.hostPtr()) |hp| @memset(hp[0..st.raw.nbytes()], 0);
