@@ -13,6 +13,8 @@ Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (
 
 ### Install
 
+Needs `qsrv` `0.1.3` or newer: run `qpk install -g qsrv` first.
+
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh
 sh install-qpk.sh
@@ -21,7 +23,7 @@ qpk install -g qwen4
 qsrv qwen4
 ```
 
-The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.1.2` or newer) for your user.
+The first two commands install `qpk`, the package manager of Quicksilver (`qpk 0.7.3` or newer). The [quickpack README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install) explains them. `qpk install -g qsrv` installs `qsrv` (`0.1.3` or newer) and `qpk install -g qwen4` installs the signed, ready-built `qwen4` engine (`0.2.0` or newer) for your user.
 
 `qsrv qwen4` checks the memory of your Mac, offers the largest model pack that fits (`HINT8-E4-P4`, `HINT6-E4-P4`, `HINT5-E3-P4`, or `HINT4-E2-P4`), downloads the pack together with its shared n-gram table and DFlash2 draft model through `qpk` once you confirm, and starts serving. On every later start, `qsrv qwen4` opens the installed pack without downloading again.
 
