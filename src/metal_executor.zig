@@ -43,6 +43,7 @@ const load_policy = @import("shared/load_policy.zig");
 const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
+const group_drafts = @import("shared/group_drafts.zig");
 const step_kernels = @import("shared/step_kernels.zig");
 const round_costs = @import("shared/round_costs.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
@@ -2363,6 +2364,8 @@ pub const MetalExecutor = struct {
     last_block_alloc_ms: f64 = 0.0,
     /// Optional in-flight async batched decode step (submit-before-stream pipelining).
     pending_batched: ?PendingBatchedDecode = null,
+    /// Heap-owned staging for `PendingBatchedDecode` fused commits (keeps `MetalExecutor` stack frame lean).
+    fused_commit_buf: []FusedGroupCommitRecord = &.{},
     scratch_arena: qs.Arena,
     /// Two dedicated `M = 1` decode scratch arenas alternated by `buf_idx` (`0`/`1`) for
     /// 1-token-ahead plain greedy pipelining (`qwen4#3`) so `submitPlainGreedyNext` resets
@@ -2482,8 +2485,8 @@ pub const MetalExecutor = struct {
         /// Set if somebody waited for the GPU before `finish...`.
         waited: ?(qs.Error!qs.GpuTiming) = null,
         has_taps: bool = false,
-        /// Optional Round `N-1` commits fused into this CB (`submitCommitDraftAndVerifyGroupGreedy`).
-        fused_commits: [MAX_BATCH_SLOTS]FusedGroupCommitRecord = undefined,
+        /// Optional Round `N-1` commits fused into this CB (`submitCommitDraftAndVerifyGroupGreedy`),
+        /// backed by heap-owned `MetalExecutor.fused_commit_buf` so `PendingBatchedDecode` stays lean on stack.
         fused_commits_len: usize = 0,
         fused_ple_ngram: ?*const ple_hash.NgramHash = null,
         fused_qsa_commit_launches: u32 = 0,
@@ -4363,7 +4366,12 @@ pub const MetalExecutor = struct {
         if (!self.supportsGdnRounds()) return error.VerifyUnsupported;
         for (slots) |slot| if (self.inGroupStep(slot)) return error.GroupStepRunning;
         _ = try self.groupCaptures();
-        for (slots) |slot| try forward_dataflow.enterGdnRounds(self.slotStatePtr(slot) orelse return error.InvalidSlot);
+        // Fail-closed validation BEFORE mutating any slot so no group is ever left half-entered.
+        for (slots) |slot| {
+            const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
+            if (sl.gdn_round == null) return error.InvalidShape;
+        }
+        for (slots) |slot| try forward_dataflow.enterGdnRounds(self.slotStatePtr(slot).?);
     }
 
     /// Brings the states of those `slots` that are in the GDN rounds up to date, in a step of its own. After an error
@@ -4422,6 +4430,17 @@ pub const MetalExecutor = struct {
         }
         built.deinit(self.allocator);
         self.allocator.destroy(built);
+    }
+
+    /// Single-owner maximum active rows in one batched decode/verify step for this opened model.
+    pub fn groupRows(self: *const MetalExecutor) u32 {
+        _ = self;
+        return step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+    }
+
+    /// Pack family selecting `PluginGroupDepths` defaults (`qwen4_hint8.env` vs `qwen4_hint4l.env`).
+    pub fn groupPackFamily(self: *const MetalExecutor) group_drafts.PluginGroupDepths.PackFamily {
+        return group_drafts.PluginGroupDepths.packFamilyFor(forward_dataflow.kernelPack(self.active_route, &self.weights));
     }
 
     /// How many requests may draft while they decode together. 0: none.
@@ -4996,6 +5015,10 @@ pub const MetalExecutor = struct {
             self.takeBuiltCaptures();
         }
         self.discardPendingBatchedDecode();
+        if (self.fused_commit_buf.len > 0) {
+            self.allocator.free(self.fused_commit_buf);
+            self.fused_commit_buf = &.{};
+        }
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
         self.discardPendingChunkPlePrefetch();
@@ -5974,7 +5997,7 @@ pub const MetalExecutor = struct {
         // Finalize any Round N-1 commits fused into this CB BEFORE `gdn_round.checked()` flips
         // the bank and resets `prev_acc` to 0 for Round N.
         if (pb.fused_commits_len > 0) {
-            for (pb.fused_commits[0..pb.fused_commits_len]) |*fc| {
+            for (self.fused_commit_buf[0..pb.fused_commits_len]) |*fc| {
                 const sl = self.slotStatePtr(fc.slot) orelse continue;
                 const vc = if (sl.verify_capture) |*v| v else continue;
                 try finalizeCommitSlotCursors(
@@ -10421,6 +10444,14 @@ pub const MetalExecutor = struct {
         }
         prep.gdn_rounds = gdn_rounds;
 
+        // Ensure the heap-backed fused commit buffer is sized before opening the async Metal step,
+        // so an OOM can never occur after `step.commitAsyncFinal()`.
+        if (commits.len > self.fused_commit_buf.len) {
+            const new_buf = try self.allocator.alloc(FusedGroupCommitRecord, @max(commits.len, MAX_BATCH_SLOTS));
+            if (self.fused_commit_buf.len > 0) self.allocator.free(self.fused_commit_buf);
+            self.fused_commit_buf = new_buf;
+        }
+
         // Wave 1-3 temporary cursor starts AFTER `prep.sc` so zero host-staged Wave-4 tables alias.
         var sc_cur = drafter_dflash2.ScratchCursor.fromArena(scratch);
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
@@ -10638,7 +10669,6 @@ pub const MetalExecutor = struct {
 
         var slot_copy: [MAX_BATCH_SLOTS]u32 = @splat(0);
         @memcpy(slot_copy[0..b_cnt], slots);
-        var fused_recs: [MAX_BATCH_SLOTS]FusedGroupCommitRecord = undefined;
         for (commits, 0..) |cm, ci| {
             const st = &stages[ci];
             var rec: FusedGroupCommitRecord = .{
@@ -10652,7 +10682,7 @@ pub const MetalExecutor = struct {
             @memcpy(rec.pending_nb[0..n_full], st.pending_nb[0..n_full]);
             @memcpy(rec.pending_tl[0..n_full], st.pending_tl[0..n_full]);
             @memcpy(rec.verified_tokens[0..st.k_commit], cm.verified_tokens[0..st.k_commit]);
-            fused_recs[ci] = rec;
+            self.fused_commit_buf[ci] = rec;
         }
         self.pending_batched = .{
             .mode = .bf16_greedy,
@@ -10660,7 +10690,6 @@ pub const MetalExecutor = struct {
             .count = b_cnt,
             .group = group,
             .has_taps = true,
-            .fused_commits = fused_recs,
             .fused_commits_len = commits.len,
             .fused_ple_ngram = ple_ngram,
             .fused_qsa_commit_launches = if (use_shared_qsa_commit) @intCast(n_full * n_qsa_cgroups) else 0,

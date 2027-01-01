@@ -20,8 +20,8 @@ const io = std.Io.Threaded.global_single_threaded.io();
 const VOCAB = 1024;
 const TEXT = 96;
 /// Prompts of different lengths, so that the requests stand at different places. The fourth is longer than a prompt
-/// step, the last also longer than the drafter's window.
-const LENGTHS = [_]usize{ 20, 61, 130, 700, 2300 };
+/// step, the fifth longer than the drafter's window, and the sixth (`2045`) crosses the QSA dense/sparse boundary (`2048..2051`).
+const LENGTHS = [_]usize{ 20, 61, 130, 700, 2300, 2045 };
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -746,4 +746,27 @@ test "group serve: a partner that comes during tree rounds drafts too, and one t
             try testing.expectEqual(!drafts, s.record(ids[0]).spec_disabled_conc);
         }
     }
+}
+
+test "group serve (#hunt-1231qz): ragged pad obeys maxDraftAt when one request crosses 2048..2051 while peer drafts" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    const want_boundary = try s.alone(.{ .prompt = 5 }); // length 2045 -> crosses 2048..2051 during decode
+    const want_short = try s.alone(.{ .prompt = 1 }); // length 61 -> drafts full 4-row chain throughout
+
+    var asks = [_]Ask{ .{ .prompt = 5 }, .{ .prompt = 1 } };
+    var got: [2]Answer = @splat(.{});
+    var ids: [2]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    try expectText("boundary 2045 request", 0, want_boundary.text(), .length, &got[0]);
+    try expectText("short peer drafting beside 2045", 1, want_short.text(), .length, &got[1]);
+    try testing.expect(s.draftRounds(ids[0]) > 0);
+    try testing.expect(s.draftRounds(ids[1]) > 0);
+    try testing.expect(got[1].drafted > 0);
 }

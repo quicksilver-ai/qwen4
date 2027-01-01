@@ -711,6 +711,8 @@ pub const Qwen4EngineRuntime = struct {
         self.has_pool_blocks = vtable_mod.hasExtraPoolBlocks(self.model_handle);
         self.group_drafts = .{
             .max_requests = vtable_mod.groupDraftRequests(self.model_handle),
+            .max_group_rows = vtable_mod.groupRows(self.model_handle),
+            .pack_family = vtable_mod.groupPackFamily(self.model_handle),
             .use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled(),
         };
         if (self.has_pool_blocks) {
@@ -814,7 +816,7 @@ pub const Qwen4EngineRuntime = struct {
             .owns_template = minfo.ownsTemplate(),
             .prompt_logprobs = dump_path_opt != null,
         };
-        const group_cap: u32 = step_kernels.BatchGroupPolicy.maxGroupRows(effective_conc);
+        const group_cap: u32 = @min(@max(effective_conc, 1), vtable_mod.groupRows(mh));
         const batch_logits_flat: []f32 = if (effective_conc > 1 and minfo.vocab_size > 0 and vtable_mod.hasMetalGpu(mh))
             alloc.alloc(f32, @as(usize, group_cap) * @as(usize, minfo.vocab_size)) catch {
                 if (dump_path_opt) |dp| alloc.free(dp);
@@ -3991,6 +3993,8 @@ pub const Qwen4EngineRuntime = struct {
     fn ensureConcurrencyState(self: *Qwen4EngineRuntime) void {
         // 0 also when the block worker found no memory for the captures.
         self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
+        self.group_drafts.max_group_rows = vtable_mod.groupRows(self.model_handle);
+        self.group_drafts.pack_family = vtable_mod.groupPackFamily(self.model_handle);
         self.group_drafts.use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled();
         if (self.concurrentDemand() < 2) {
             self.flushPendingGroupCommit();
@@ -4244,7 +4248,6 @@ pub const Qwen4EngineRuntime = struct {
         self.pending_group_commit = null;
         if (pgc.len == 0) return;
         var specs: [MAX_BATCH_SLOTS]vtable_mod.GroupCommitSpec = undefined;
-        var sidxs: [MAX_BATCH_SLOTS]u32 = undefined;
         var cnt: usize = 0;
         for (pgc.items[0..pgc.len]) |*it| {
             if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
@@ -4254,19 +4257,35 @@ pub const Qwen4EngineRuntime = struct {
                 .verified_tokens = it.verified_tokens[0..it.k_commit],
                 .accepted_path = it.accepted_path[0..it.k_commit],
             };
-            sidxs[cnt] = it.sidx;
             cnt += 1;
         }
         if (cnt == 0) return;
         const cv = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[0..cnt], &.{}, &.{}, 1, &.{}, &.{});
-        if (!cv.isOk()) {
-            self.flushAndSweep();
-            for (sidxs[0..cnt]) |sidx| {
-                if (self.lanes[sidx].active) self.finishLane(sidx, .failed, cv, false, false);
-            }
+        if (cv.isOk()) {
+            self.commitDeferredSchedDecode(&pgc);
             return;
         }
-        self.commitDeferredSchedDecode(&pgc);
+        // Per-request fallback so one slot's refusal never fails healthy peers in the deferred group.
+        const sched = if (self.scheduler) |*s| s else null;
+        for (pgc.items[0..pgc.len]) |*it| {
+            if (it.sidx >= self.lanes.len or !self.lanes[it.sidx].active) continue;
+            const committed = it.verified_tokens[0..it.k_commit];
+            const sv = vtable_mod.commitSpeculative(self.model_handle, it.gpu_slot, it.accepted, committed);
+            if (!sv.isOk()) {
+                self.flushAndSweep();
+                if (self.lanes[it.sidx].active) self.finishLane(it.sidx, .failed, sv, false, false);
+                continue;
+            }
+            if (sched) |sc| {
+                var tokens_i32: [spec_decode.MAX_VERIFY_TOKENS]i32 = undefined;
+                for (committed, tokens_i32[0..committed.len]) |t, *o| o.* = @intCast(t);
+                _ = sc.commitDecode(self.lanes[it.sidx].slot_handle, tokens_i32[0..committed.len], false, 0) catch |err| {
+                    self.flushAndSweep();
+                    if (self.lanes[it.sidx].active) self.finishLane(it.sidx, .failed, verdictFromSchedError(err), false, false);
+                    continue;
+                };
+            }
+        }
     }
 
     fn finishLane(
@@ -5050,7 +5069,7 @@ pub const Qwen4EngineRuntime = struct {
                 if (!lane.active or readyDrafts(lane).len > 0) continue;
                 const room = self.draftRoom(lane);
                 if (room == 0) continue;
-                if (b_cnt < MAX_BATCH_SLOTS and (b_cnt + 1) * @as(usize, target_w) <= MAX_BATCH_SLOTS) {
+                if (b_cnt < MAX_BATCH_SLOTS and self.fitsInGroupStep(b_cnt + 1, target_w)) {
                     b_sidx[b_cnt] = sidx;
                     b_slots[b_cnt] = lane.gpu_slot;
                     b_anchors[b_cnt] = lane.next_tok;
@@ -5102,6 +5121,23 @@ pub const Qwen4EngineRuntime = struct {
         }
     }
 
+    /// Single-owner maximum rows in one batched decode/verify step (sourced from `MetalExecutor.groupRows()`).
+    fn groupMaxRows(self: *const Qwen4EngineRuntime) u32 {
+        return self.group_drafts.max_group_rows;
+    }
+
+    /// Requests that fit in one batched step when each request brings `ask` rows.
+    fn groupCapForStep(self: *const Qwen4EngineRuntime, ask: u32) u32 {
+        const max_rows = self.groupMaxRows();
+        if (ask > 1) return @max(max_rows / ask, 1);
+        return @min(@max(@as(u32, @intCast(self.lanes.len)), 1), max_rows);
+    }
+
+    /// True when `n_lanes` requests each carrying `rows_per_lane` rows fit inside `groupMaxRows()`.
+    fn fitsInGroupStep(self: *const Qwen4EngineRuntime, n_lanes: usize, rows_per_lane: u32) bool {
+        return @as(u64, n_lanes) * @as(u64, rows_per_lane) <= @as(u64, self.groupMaxRows());
+    }
+
     /// The round of `lanes`, with its drafts made (unless `defer_draft` is true for 1-wait fused
     /// Commit+Draft+Verify), or null if they take a plain step that the planner does not see.
     fn chooseDraftRound(self: *Qwen4EngineRuntime, lanes: []const u32) ?DraftRound {
@@ -5113,14 +5149,14 @@ pub const Qwen4EngineRuntime = struct {
             if (!lane.keeps_rings or !vtable_mod.mayDraft(self.model_handle, lane.gpu_slot)) return null;
         }
         const n: u32 = @intCast(lanes.len);
-        if (step_kernels.BatchGroupPolicy.draftRows(n, self.group_drafts.max_requests) < 2) return null;
+        if (self.group_drafts.maxRowsPerRequest(n) < 2) return null;
         return if (chosen) |c| (if (c.requests == n) c else .{ .requests = n, .rows = self.group_drafts.rows(n) }) else .{ .requests = n, .rows = self.group_drafts.rows(n) };
     }
 
     fn canUseFused1WaitGroup(self: *Qwen4EngineRuntime, lanes: []const u32, ask: u32) bool {
         if (ask < 2 or lanes.len < 2 or self.test_drafts_hook != null) return false;
         if (!vtable_mod.supportsFusedGroupDraftVerify(self.model_handle)) return false;
-        if (@as(u32, @intCast(lanes.len)) * ask > step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS) return false;
+        if (!self.fitsInGroupStep(lanes.len, ask)) return false;
         const ctx_win = self.model_info.context_window;
         for (lanes) |sidx| {
             const lane = &self.lanes[sidx];
@@ -5257,10 +5293,7 @@ pub const Qwen4EngineRuntime = struct {
         // If all of them can draft, each brings `ask` rows, and fewer of them fit in a group.
         var round = self.chooseDraftRound(slot_indices[0..batch_n]);
         const ask: u32 = if (round) |r| r.rows else 1;
-        const group_cap: u32 = if (ask > 1)
-            step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS / ask
-        else
-            step_kernels.BatchGroupPolicy.maxGroupRows(@intCast(self.lanes.len));
+        const group_cap: u32 = self.groupCapForStep(ask);
         const g_cnt: u32 = step_kernels.BatchGroupPolicy.groupCount(@intCast(batch_n), group_cap);
         const use_fused_1wait = g_cnt == 1 and self.canUseFused1WaitGroup(slot_indices[0..batch_n], ask);
         if (!use_fused_1wait) {
@@ -5375,12 +5408,13 @@ pub const Qwen4EngineRuntime = struct {
             }
             if (can_ragged_pad) {
                 if (max_orig_w <= 1 or max_orig_w > group_drafts_mod.PluginGroupDepths.MAX_RAGGED_PAD_WIDTH or
-                    @as(u32, @intCast(g_len)) * max_orig_w > step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS)
+                    !self.fitsInGroupStep(g_len, max_orig_w))
                 {
                     can_ragged_pad = false;
                 } else {
                     for (g_sidx) |sidx| {
-                        if (self.lanes[sidx].kv_pos + max_orig_w > ctx_win) {
+                        const kv_pos = self.lanes[sidx].kv_pos;
+                        if (kv_pos + max_orig_w > ctx_win or max_orig_w - 1 > self.maxDraftAt(kv_pos)) {
                             can_ragged_pad = false;
                             break;
                         }
@@ -5402,7 +5436,9 @@ pub const Qwen4EngineRuntime = struct {
             // Enter `#376` shared GDN rounds for drafting groups (`ask in 2..4`); leave before
             // non-drafting / top-k / wide steps so GDN state stays current.
             if (has_gpu and batch_mode == .greedy and ask >= 2 and ask <= 4 and vtable_mod.supportsGdnRounds(self.model_handle)) {
-                _ = vtable_mod.enterGdnRounds(self.model_handle, g_gpu);
+                if (!vtable_mod.enterGdnRounds(self.model_handle, g_gpu).isOk()) {
+                    self.ensureLeftGdnRounds(g_gpu);
+                }
             } else {
                 self.ensureLeftGdnRounds(g_gpu);
             }
@@ -5687,7 +5723,7 @@ pub const Qwen4EngineRuntime = struct {
             // BEFORE streaming Round N's tokens!).
             var can_defer_commit = fused_used and drafts_next and !any_finish_staged and !cut_short and
                 n_checked == g_len and g_len >= 2 and
-                @as(u32, @intCast(g_len)) * next_w <= step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+                self.fitsInGroupStep(g_len, next_w);
             if (can_defer_commit) {
                 for (checked[0..n_checked]) |*c| {
                     const lane = &self.lanes[c.sidx];
@@ -5761,7 +5797,7 @@ pub const Qwen4EngineRuntime = struct {
                         const next_kv = lane.kv_pos + c.verdict.k_commit;
                         const next_em = lane.emitted + c.emit_cnt;
                         const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
-                        if (room > 0 and (d_cnt + 1) * @as(usize, next_w) <= MAX_BATCH_SLOTS) {
+                        if (room > 0 and d_cnt < MAX_BATCH_SLOTS and self.fitsInGroupStep(d_cnt + 1, next_w)) {
                             d_sidx[d_cnt] = c.sidx;
                             d_slots[d_cnt] = lane.gpu_slot;
                             d_anchors[d_cnt] = c.verdict.bonus_token;
@@ -10639,4 +10675,46 @@ test "engine_entry (#434 hang guard): bounded open-queue-cancel-close loop never
         const elapsed_ms = (nowNs() -| t0) / std.time.ns_per_ms;
         try testing.expect(elapsed_ms < 2000);
     }
+}
+
+test "engine_entry (plugin-port): single-owner groupMaxRows governs planner and all round caps above 16" {
+    const testing = std.testing;
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    var dummy_lanes: [32]ActiveLane = undefined;
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = testing.allocator,
+        .model_handle = undefined,
+        .model_info = std.mem.zeroes(vtable_mod.QsModelInfo),
+        .host = .{ .ctx = @ptrCast(&dummy_ctx), .log = NoopHost.log, .wake = NoopHost.wake },
+        .caps = .{},
+        .lanes = &dummy_lanes,
+        .group_drafts = .{
+            .max_requests = 8,
+            .max_group_rows = 32,
+            .pack_family = .hint8,
+            .use_plugin_table = true,
+        },
+    };
+    // Every round cap follows the opened engine's `max_group_rows = 32`, never hardcoded 16.
+    try testing.expectEqual(@as(u32, 32), rt.groupMaxRows());
+    try testing.expectEqual(@as(u32, 4), rt.group_drafts.rows(6));
+    try testing.expectEqual(@as(u32, 4), rt.group_drafts.rows(8));
+    try testing.expectEqual(@as(u32, 8), rt.groupCapForStep(4));
+    try testing.expectEqual(@as(u32, 32), rt.groupCapForStep(1));
+    try testing.expect(rt.fitsInGroupStep(6, 4));
+    try testing.expect(rt.fitsInGroupStep(8, 4));
+    try testing.expect(!rt.fitsInGroupStep(9, 4));
+
+    // At 16-row ceiling, the exact same single owner clamps 6 and 8 down to 2 rows/request.
+    rt.group_drafts.max_group_rows = 16;
+    try testing.expectEqual(@as(u32, 2), rt.group_drafts.rows(6));
+    try testing.expectEqual(@as(u32, 2), rt.group_drafts.rows(8));
+    try testing.expectEqual(@as(u32, 4), rt.groupCapForStep(4));
+    try testing.expectEqual(@as(u32, 16), rt.groupCapForStep(1));
+    try testing.expect(!rt.fitsInGroupStep(6, 4));
+    try testing.expect(rt.fitsInGroupStep(8, 2));
 }

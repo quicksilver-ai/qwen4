@@ -31,6 +31,8 @@ const pack_config = @import("shared/pack_config.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const step_kernels = @import("shared/step_kernels.zig");
+const group_drafts = @import("shared/group_drafts.zig");
 const turn_state = @import("turn_state.zig");
 const quickcache = @import("quickcache");
 const TurnSnapshot = quickcache.TurnSnapshot;
@@ -1334,6 +1336,18 @@ pub fn lastBlockAllocMs(model: *anyopaque) f64 {
 pub fn ledgerPtr(model: *anyopaque) *quickcache.Ledger {
     const h: *Handle = @ptrCast(@alignCast(model));
     return &h.engine.ledger;
+}
+
+/// Single-owner maximum active rows in one batched decode/verify step for this opened engine.
+pub fn groupRows(model: *anyopaque) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupRows() else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+}
+
+/// Pack family for `PluginGroupDepths` (`qwen4_hint8.env` vs `qwen4_hint4l.env`).
+pub fn groupPackFamily(model: *anyopaque) group_drafts.PluginGroupDepths.PackFamily {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.groupPackFamily() else .hint8;
 }
 
 /// Returns the resolved concurrent prefill/decode interleaving policy from `options_json`.
