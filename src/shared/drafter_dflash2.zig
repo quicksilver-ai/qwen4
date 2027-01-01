@@ -984,12 +984,25 @@ fn allocAppendScratch(sc: *ScratchCursor, cfg: *const DFlash2Config, forms: Scra
     return s;
 }
 
-/// Scratch bytes of `encodeAppendContext` for `max_rows`.
+/// Scratch bytes of `encodeAppendContext` for `max_rows` (solo `N = 1`, unchanged).
 pub fn maxAppendScratchBytes(cfg: DFlash2Config, forms: ScratchForms, max_rows: u32) u64 {
     const rows = @min(max_rows, cfg.maxWaitingRows());
     if (rows == 0) return 0;
     var sc = ScratchCursor.initPlan();
     _ = allocAppendScratch(&sc, &cfg, forms, @intCast(rows)) catch unreachable;
+    return std.mem.alignForward(u64, sc.high_water, 4096);
+}
+
+/// Maximum total kept rows per pooled `encodeKvNormRopeRingPoolWithPso` call (`4 KiB` stack table).
+pub const MAX_RING_POOL_META_ROWS: u32 = 256;
+
+/// Scratch bytes of `encodeAppendContextBatch` for `max_rows` (adds `<= 4 KiB` `row_meta` for `turbonax #400`).
+pub fn maxAppendBatchScratchBytes(cfg: DFlash2Config, forms: ScratchForms, max_rows: u32) u64 {
+    const rows = @min(max_rows, cfg.maxWaitingRows());
+    if (rows == 0) return 0;
+    var sc = ScratchCursor.initPlan();
+    _ = allocAppendScratch(&sc, &cfg, forms, @intCast(rows)) catch unreachable;
+    _ = sc.allocTensor(&.{ @intCast(@min(rows, MAX_RING_POOL_META_ROWS)), 4 }, .uint32) catch unreachable;
     return std.mem.alignForward(u64, sc.high_water, 4096);
 }
 
@@ -2078,18 +2091,37 @@ pub fn encodeDraftBlock(
 pub const PoolRequest = std.meta.Elem(@FieldType(turbonax_dflash2.QkvNormRopeRaggedSpec, "requests"));
 pub const MAX_BATCH_REQUESTS: usize = turbonax_dflash2.pool_dispatch.MAX_REQUESTS;
 
+pub const RingPoolBlock = struct {
+    block_id: usize,
+    places: u32,
+    place: u32,
+    k_rings_pool: []const qs.Tensor,
+    v_rings_pool: []const qs.Tensor,
+};
+
 pub const AppendBatchItem = struct {
     slot: *const DFlash2SlotState,
     taps: []const qs.Tensor,
     n_rows: u32,
     /// `[2] i32` host-staged `{ rope_first_pos, keep_in }` for `encodeKvNormRopeRingWithPso`.
     pos_arr: qs.Tensor,
+    /// Optional shared extra `PoolBlock` ring backing (`turbonax #400`). When `>= 2` items share
+    /// the same `block_id`, their ring writes collapse into 1 pooled launch per DFlash2 layer.
+    pool_block: ?RingPoolBlock = null,
+};
+
+const RingPoolGroup = struct {
+    block: RingPoolBlock,
+    ring_cap: u32,
+    meta_start: u32,
+    meta_len: u32,
 };
 
 /// Batched context append across `B >= 1` requests (`e5746bb3:dflash2.zig:appendContextBatch`):
 /// fuses `fc`, `hidden_norm`, and all 5 `kv_proj` GEMMs across `M_acc = sum(keep_in_k)` rows
-/// (1x drafter weight read instead of `Bx`), then writes each request's ring concurrently via
-/// `encodeKvNormRopeRingWithPso`. Caller commits `plans_out[bi]` only after the CB succeeds.
+/// (1x drafter weight read instead of `Bx`), then writes pooled blocks in 1 launch/layer via
+/// `encodeKvNormRopeRingPoolWithPso` (`turbonax #400`) and solo items via `encodeKvNormRopeRingWithPso`.
+/// Caller commits `plans_out[bi]` only after the CB succeeds.
 pub fn encodeAppendContextBatch(
     dev: qs.Device,
     pcache: fc_dispatch.FcCache,
@@ -2109,11 +2141,16 @@ pub fn encodeAppendContextBatch(
             return plan.first_len + plan.wrap_len;
         }
     }.of;
+    var kv_row_offsets: [MAX_BATCH_REQUESTS]u32 = undefined;
+    var item_keep: [MAX_BATCH_REQUESTS]u32 = undefined;
     var m_acc: u32 = 0;
-    for (items, plans) |it, *plan| {
+    for (items, plans, 0..) |it, *plan, idx| {
         if (it.taps.len != cfg.num_target_layers) return error.InvalidShape;
         plan.* = try it.slot.planAppend(it.n_rows);
-        m_acc = std.math.add(u32, m_acc, keptRows(plan.*)) catch return error.InvalidShape;
+        const keep = keptRows(plan.*);
+        kv_row_offsets[idx] = m_acc;
+        item_keep[idx] = keep;
+        m_acc = std.math.add(u32, m_acc, keep) catch return error.InvalidShape;
     }
     if (m_acc == 0) return;
 
@@ -2128,11 +2165,83 @@ pub fn encodeAppendContextBatch(
     defer sc.rewind(base_off);
     const s = try allocAppendScratch(sc, cfg, .of(w), m_acc_i32);
 
+    // Group active items sharing an extra `PoolBlock` (`>= 2` items/block -> 1 `#400` launch/layer).
+    var in_pooled_group: [MAX_BATCH_REQUESTS]bool = @splat(false);
+    var pooled_groups: [MAX_BATCH_REQUESTS / 2]RingPoolGroup = undefined;
+    var n_pooled_groups: usize = 0;
+    var pool_rows_buf: [MAX_RING_POOL_META_ROWS]turbonax_dflash2.KvNormRopeRingPoolRow = undefined;
+    var total_meta_rows: u32 = 0;
+    var any_solo_item = false;
+
+    for (items, 0..) |it, i| {
+        if (item_keep[i] == 0 or in_pooled_group[i]) continue;
+        const own = it.pool_block orelse {
+            any_solo_item = true;
+            continue;
+        };
+        if (own.places == 0 or own.k_rings_pool.len < w.layers.len or own.v_rings_pool.len < w.layers.len) {
+            any_solo_item = true;
+            continue;
+        }
+        var grp_items: usize = 0;
+        var grp_rows: u32 = 0;
+        var compatible = true;
+        for (items[i..], i..) |other, j| {
+            if (item_keep[j] == 0 or in_pooled_group[j]) continue;
+            const pb = other.pool_block orelse continue;
+            if (pb.block_id != own.block_id) continue;
+            if (pb.places != own.places or other.slot.ring_cap != it.slot.ring_cap or
+                pb.k_rings_pool.len < w.layers.len or pb.v_rings_pool.len < w.layers.len)
+            {
+                compatible = false;
+                break;
+            }
+            grp_items += 1;
+            grp_rows +|= item_keep[j];
+        }
+        if (!compatible or grp_items < 2 or total_meta_rows +| grp_rows > MAX_RING_POOL_META_ROWS or n_pooled_groups >= pooled_groups.len) {
+            any_solo_item = true;
+            continue;
+        }
+        const meta_start = total_meta_rows;
+        for (items[i..], i..) |other, j| {
+            if (item_keep[j] == 0 or in_pooled_group[j]) continue;
+            const pb = other.pool_block orelse continue;
+            if (pb.block_id != own.block_id) continue;
+            const ps = other.pos_arr.hostSlice(i32) orelse return error.InvalidShape;
+            if (ps.len < 2 or ps[0] < 0) return error.InvalidShape;
+            const rope0: u32 = @intCast(ps[0]);
+            const ring_cap = other.slot.ring_cap;
+            const plan = plans[j];
+            for (0..item_keep[j]) |k_u| {
+                const k: u32 = @intCast(k_u);
+                pool_rows_buf[total_meta_rows] = .{
+                    .src_row = kv_row_offsets[j] + k,
+                    .place = pb.place,
+                    .dst_row = (plan.write_start + k) % ring_cap,
+                    .pos = rope0 + k,
+                };
+                total_meta_rows += 1;
+            }
+            in_pooled_group[j] = true;
+        }
+        pooled_groups[n_pooled_groups] = .{
+            .block = own,
+            .ring_cap = it.slot.ring_cap,
+            .meta_start = meta_start,
+            .meta_len = total_meta_rows - meta_start,
+        };
+        n_pooled_groups += 1;
+    }
+
+    const meta_buf_opt: ?qs.Tensor = if (n_pooled_groups > 0)
+        try sc.allocTensor(&.{ @intCast(total_meta_rows), 4 }, .uint32)
+    else
+        null;
+
     // 1. Pack each request's `[keep_in_k, n_taps * H]` tap slice concurrently into `s.cat`.
-    var cat_row: usize = 0;
-    for (items, plans) |it, plan| {
-        const keep_in = keptRows(plan);
-        defer cat_row += keep_in;
+    for (items, 0..) |it, idx| {
+        const keep_in = item_keep[idx];
         if (keep_in == 0) continue;
         const m_k: i32 = @intCast(keep_in);
         const src_row_off_b: usize = @as(usize, it.n_rows - keep_in) * @as(usize, h_u32) * 2;
@@ -2140,7 +2249,7 @@ pub fn encodeAppendContextBatch(
         for (0..n_taps) |ti| {
             src_taps[ti] = try viewAs(try it.taps[ti].advanceBytes(src_row_off_b), &.{ m_k, h }, .bfloat16);
         }
-        const dst_off_b: usize = cat_row * @as(usize, @intCast(cat_cols)) * 2;
+        const dst_off_b: usize = @as(usize, kv_row_offsets[idx]) * @as(usize, @intCast(cat_cols)) * 2;
         const cat_k = try viewAs(try s.cat.advanceBytes(dst_off_b), &.{ m_k, cat_cols }, .bfloat16);
         try qs_ops.ops.concatAxis(dev, pcache.raw, enc, src_taps[0..n_taps], cat_k, 1);
     }
@@ -2153,8 +2262,88 @@ pub fn encodeAppendContextBatch(
     try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, s.fc_out, w.hidden_norm, s.ctx_hid, cfg.rms_norm_eps, .mlx);
     enc.memoryBarrierBuffers();
 
-    // 3. Per-layer shared `kv_proj` ONCE across all `m_acc` rows, then concurrent per-request ring writes.
-    const kv_rope_ring_pso = try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle);
+    // 3. Per-layer shared `kv_proj` ONCE across all `m_acc` rows, then pooled (`#400`) + solo ring writes.
+    const kv_rope_ring_pso: ?qs.Pipeline = if (any_solo_item)
+        try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle)
+    else
+        null;
+    const kv_rope_ring_pool_pso: ?qs.Pipeline = if (n_pooled_groups > 0)
+        try pcache.raw.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_pool_bundle)
+    else
+        null;
+    const writeLayerRings = struct {
+        fn run(
+            enc_in: *qs.Encoder,
+            cfg_in: *const DFlash2Config,
+            li_in: usize,
+            k_norm_in: qs.Tensor,
+            kv_raw_in: qs.Tensor,
+            kv_dim_in: i32,
+            m_acc_in: u32,
+            items_in: []const AppendBatchItem,
+            plans_in: []const DFlash2SlotState.RingWritePlan,
+            kv_offs_in: []const u32,
+            keeps_in: []const u32,
+            in_pool_in: []const bool,
+            groups_in: []const RingPoolGroup,
+            pool_rows_in: []const turbonax_dflash2.KvNormRopeRingPoolRow,
+            meta_opt_in: ?qs.Tensor,
+            solo_pso_in: ?qs.Pipeline,
+            pool_pso_in: ?qs.Pipeline,
+        ) DFlash2Error!void {
+            if (pool_pso_in) |ppso| {
+                const meta_buf = meta_opt_in.?;
+                for (groups_in) |g| {
+                    const row_meta = try viewAs(
+                        try meta_buf.advanceBytes(@as(usize, g.meta_start) * 16),
+                        &.{ @intCast(g.meta_len), 4 },
+                        .uint32,
+                    );
+                    try turbonax_dflash2.encodeKvNormRopeRingPoolWithPso(
+                        enc_in,
+                        ppso,
+                        .{
+                            .rows = pool_rows_in[g.meta_start .. g.meta_start + g.meta_len],
+                            .total_kv_rows = m_acc_in,
+                            .places = g.block.places,
+                            .ring_cap = g.ring_cap,
+                            .eps = cfg_in.rms_norm_eps,
+                            .rope_theta = cfg_in.rope_theta,
+                        },
+                        kv_raw_in,
+                        k_norm_in,
+                        row_meta,
+                        g.block.k_rings_pool[li_in],
+                        g.block.v_rings_pool[li_in],
+                    );
+                }
+            }
+            if (solo_pso_in) |spso| {
+                for (items_in, plans_in, 0..) |it, plan, idx| {
+                    const keep_in = keeps_in[idx];
+                    if (keep_in == 0 or in_pool_in[idx]) continue;
+                    const kv_off_b: usize = @as(usize, kv_offs_in[idx]) * @as(usize, @intCast(kv_dim_in)) * 2;
+                    const kv_slice = try viewAs(try kv_raw_in.advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim_in }, .bfloat16);
+                    try turbonax_dflash2.encodeKvNormRopeRingWithPso(
+                        enc_in,
+                        spso,
+                        .{
+                            .b_len = keep_in,
+                            .write_start = plan.write_start,
+                            .ring_cap = it.slot.ring_cap,
+                            .eps = cfg_in.rms_norm_eps,
+                            .rope_theta = cfg_in.rope_theta,
+                        },
+                        kv_slice,
+                        k_norm_in,
+                        it.pos_arr,
+                        it.slot.k_rings[li_in],
+                        it.slot.v_rings[li_in],
+                    );
+                }
+            }
+        }
+    }.run;
     var ctx_cache: linear_dispatch.ActCache = .{};
 
     if (s.parallel) {
@@ -2163,60 +2352,50 @@ pub fn encodeAppendContextBatch(
         }
         enc.memoryBarrierBuffers();
         for (w.layers, 0..) |lw, li| {
-            var kv_row: usize = 0;
-            for (items, plans) |it, plan| {
-                const keep_in = keptRows(plan);
-                defer kv_row += keep_in;
-                if (keep_in == 0) continue;
-                const kv_off_b: usize = kv_row * @as(usize, @intCast(kv_dim)) * 2;
-                const kv_slice = try viewAs(try s.kv_raw[li].advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim }, .bfloat16);
-                try turbonax_dflash2.encodeKvNormRopeRingWithPso(
-                    enc,
-                    kv_rope_ring_pso,
-                    .{
-                        .b_len = keep_in,
-                        .write_start = plan.write_start,
-                        .ring_cap = it.slot.ring_cap,
-                        .eps = cfg.rms_norm_eps,
-                        .rope_theta = cfg.rope_theta,
-                    },
-                    kv_slice,
-                    lw.k_norm,
-                    it.pos_arr,
-                    it.slot.k_rings[li],
-                    it.slot.v_rings[li],
-                );
-            }
+            try writeLayerRings(
+                enc,
+                cfg,
+                li,
+                lw.k_norm,
+                s.kv_raw[li],
+                kv_dim,
+                m_acc,
+                items,
+                plans,
+                kv_row_offsets[0..items.len],
+                item_keep[0..items.len],
+                in_pooled_group[0..items.len],
+                pooled_groups[0..n_pooled_groups],
+                pool_rows_buf[0..total_meta_rows],
+                meta_buf_opt,
+                kv_rope_ring_pso,
+                kv_rope_ring_pool_pso,
+            );
         }
         enc.memoryBarrierBuffers();
     } else {
         for (w.layers, 0..) |lw, li| {
             try linear_dispatch.encodeLinear(dev, pcache, enc, s.ctx_hid, lw.kv_proj, s.kv_raw[0], &ctx_cache, s.kv_lin);
             enc.memoryBarrierBuffers();
-            var kv_row: usize = 0;
-            for (items, plans) |it, plan| {
-                const keep_in = keptRows(plan);
-                defer kv_row += keep_in;
-                if (keep_in == 0) continue;
-                const kv_off_b: usize = kv_row * @as(usize, @intCast(kv_dim)) * 2;
-                const kv_slice = try viewAs(try s.kv_raw[0].advanceBytes(kv_off_b), &.{ @intCast(keep_in), kv_dim }, .bfloat16);
-                try turbonax_dflash2.encodeKvNormRopeRingWithPso(
-                    enc,
-                    kv_rope_ring_pso,
-                    .{
-                        .b_len = keep_in,
-                        .write_start = plan.write_start,
-                        .ring_cap = it.slot.ring_cap,
-                        .eps = cfg.rms_norm_eps,
-                        .rope_theta = cfg.rope_theta,
-                    },
-                    kv_slice,
-                    lw.k_norm,
-                    it.pos_arr,
-                    it.slot.k_rings[li],
-                    it.slot.v_rings[li],
-                );
-            }
+            try writeLayerRings(
+                enc,
+                cfg,
+                li,
+                lw.k_norm,
+                s.kv_raw[0],
+                kv_dim,
+                m_acc,
+                items,
+                plans,
+                kv_row_offsets[0..items.len],
+                item_keep[0..items.len],
+                in_pooled_group[0..items.len],
+                pooled_groups[0..n_pooled_groups],
+                pool_rows_buf[0..total_meta_rows],
+                meta_buf_opt,
+                kv_rope_ring_pso,
+                kv_rope_ring_pool_pso,
+            );
             enc.memoryBarrierBuffers();
         }
     }
@@ -2823,14 +3002,23 @@ pub fn encodeDraftBlockBatch(
         normed_out,
     );
 
-    // Pack the `B * (W - 1)` draft rows (skipping anchor row 0 of each request) concurrently.
+    // Pack the `B * (W - 1)` draft rows (skipping anchor row 0 of each request). Requests that stay neighbours go in one 2D
+    // strided `vec16_2d` launch (`normed_out[bi, 1..W, 0..H]` -> `h_all[packed_at[bi], 0..W-1, 0..H]`): ONE launch if all
+    // or none of them draw their drafts.
     const h_all = try sc.allocTensor(&.{ m_all_i32, h }, .bfloat16);
-    for (0..b_cnt) |bi| {
-        const src_row0: usize = bi * @as(usize, w_u) + 1;
-        const dst_row0: usize = packed_at[bi] * @as(usize, n_draft_each);
-        const src_v = try viewAs(try normed_out.advanceBytes(src_row0 * h_u * 2), &.{ @intCast(n_draft_each), h }, .bfloat16);
-        const dst_v = try viewAs(try h_all.advanceBytes(dst_row0 * h_u * 2), &.{ @intCast(n_draft_each), h }, .bfloat16);
-        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, src_v, dst_v);
+    const each_i32: i32 = @intCast(n_draft_each * cfg.hidden_size);
+    var from: usize = 0;
+    while (from < b_cnt) {
+        var end = from + 1;
+        while (end < b_cnt and packed_at[end] == packed_at[end - 1] + 1) end += 1;
+        const run: i32 = @intCast(end - from);
+        var h_src = try normed_out.advanceBytes((from * @as(usize, w_u) + 1) * h_u * 2);
+        h_src.ndim = 2;
+        h_src.shape = .{ run, each_i32, 0, 0, 0, 0, 0, 0 };
+        h_src.strides = .{ @as(i64, w_u) * @as(i64, h), 1, 0, 0, 0, 0, 0, 0 };
+        const h_dst = try viewAs(try h_all.advanceBytes(packed_at[from] * @as(usize, n_draft_each) * h_u * 2), &.{ run, each_i32 }, .bfloat16);
+        try qs_ops.ops.copyStrided(dev, pcache.raw, enc, h_src, h_dst);
+        from = end;
     }
     enc.memoryBarrierBuffers();
 
@@ -3731,4 +3919,9 @@ test "drafter_dflash2: planAttnPoolReqMeta & planDraftBatch match solo planDraft
     const sb_full = maxDraftBatchScratchBytes(cfg, ScratchForms.all_hint8, 248320, 64, false);
     try testing.expect(sb_q2 > 0);
     try testing.expect(sb_q2 < sb_full);
+    try testing.expectEqual(@as(u64, 0), maxAppendBatchScratchBytes(cfg, ScratchForms.all_hint8, 0));
+    const app_solo = maxAppendScratchBytes(cfg, ScratchForms.all_hint8, 32);
+    const app_batch = maxAppendBatchScratchBytes(cfg, ScratchForms.all_hint8, 32);
+    try testing.expect(app_batch >= app_solo);
+    try testing.expect(app_batch <= app_solo + 4096);
 }
