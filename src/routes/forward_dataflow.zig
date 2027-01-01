@@ -4025,7 +4025,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_max_cat: u32 = qsa_blk_sz + spec.tokens_in_step;
     const qsa_k_sel: i32 = @intCast(@min(@max(spec.cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(qsa_nb))));
     const qsa_splits: u32 = @max(turbonax_qsa.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
-    const has_tnx_gdn = spec.tokens_in_step >= turbonax_gdn.wy_prep.MIN_SEQ_LEN;
+    const is_batched_decode = spec.regime == .decode_batch and spec.tokens_in_step >= 2 and spec.tokens_in_step <= step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS;
+    const has_tnx_gdn = !is_batched_decode and spec.tokens_in_step >= turbonax_gdn.wy_prep.MIN_SEQ_LEN;
     const has_tnx_qsa_pre = QsaServingPolicy.usesTnxQsaPrefillScratch(spec.regime, spec.tokens_in_step);
     const use_tnx_qsa_scores_f16 = m > 1 and spec.fast_caps.nax_qsa and
         qsa_nb >= @as(i32, @intCast(turbonax_qsa.graphs.PREFILL_TOPK_CAP));
@@ -4056,7 +4057,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const has_affine_hc_pre = has_affine_hc and
         spec.tokens_in_step > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
     const hc_affine_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M) m else 1;
-    const is_batched_decode = spec.regime == .decode_batch and spec.tokens_in_step >= 2 and spec.tokens_in_step <= step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS;
     const moe_rows = moeLaunchRows(spec.regime, spec.tokens_in_step);
     const hc_m_dec: i32 = if (is_batched_decode)
         m
