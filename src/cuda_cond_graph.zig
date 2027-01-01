@@ -203,7 +203,8 @@ pub const Recorder = struct {
         @memset(&self.cur_lens, 0);
     }
 
-    pub fn setBytes(self: *Recorder, raw_bytes: []const u8, slot: u32) Allocator.Error!void {
+    pub fn setArgValue(self: *Recorder, comptime T: type, val_ptr: *const T, slot: u32) Allocator.Error!void {
+        const raw_bytes = std.mem.asBytes(val_ptr);
         if (slot >= MAX_ARGS) return;
         const aligned_len = (self.bytes.items.len + 7) & ~@as(usize, 7);
         if (aligned_len > self.bytes.items.len) {

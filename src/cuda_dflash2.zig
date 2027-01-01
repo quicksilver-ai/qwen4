@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const cuda = qs.backend.cuda;
 const basalt_pack = @import("shared/basalt_pack.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 const ce_mod = @import("cuda_executor.zig");
 const cond_graph = @import("cuda_cond_graph.zig");
 
@@ -381,13 +382,7 @@ const WorkOffs = struct {
 };
 
 fn readExactAt(fd: c_int, off: u64, dst: []u8) !void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        const rc = std.c.pread(fd, dst.ptr + done, dst.len - done, @intCast(off + done));
-        if (rc < 0) return error.ReadFailed;
-        if (rc == 0) return error.UnexpectedEof;
-        done += @intCast(rc);
-    }
+    try pack_fs.readFdAt(fd, off, dst);
 }
 
 pub const DFlash2Drafter = struct {

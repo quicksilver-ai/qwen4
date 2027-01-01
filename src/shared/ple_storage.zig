@@ -87,28 +87,7 @@ pub fn pleModeForRoute(requested: PleModeOption, active_route: route.ActiveRoute
 /// Best-effort physical host RAM size in bytes (used by `autoPleMode` for host-resident PLE tables
 /// on discrete GPUs). Returns 0 when unavailable (which `autoPleMode` treats as "no known limit").
 pub fn hostRamBytes() u64 {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .linux) {
-        const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
-        if (fd < 0) return 0;
-        defer _ = std.c.close(fd);
-        var buf: [2048]u8 = undefined;
-        const n_raw = std.c.read(fd, &buf, buf.len);
-        if (n_raw <= 0) return 0;
-        const n: usize = @intCast(n_raw);
-        var it = std.mem.splitScalar(u8, buf[0..n], '\n');
-        while (it.next()) |line| {
-            if (std.mem.startsWith(u8, line, "MemTotal:")) {
-                const rest = std.mem.trim(u8, line["MemTotal:".len..], " \t");
-                var toks = std.mem.tokenizeAny(u8, rest, " \t");
-                const kb_str = toks.next() orelse return 0;
-                const kb = std.fmt.parseInt(u64, kb_str, 10) catch return 0;
-                return kb *| 1024;
-            }
-        }
-        return 0;
-    }
-    return 0;
+    return pack_fs.readLinuxMemTotalBytes();
 }
 
 /// The memory that `auto` may fill: the server's budget, or else the limit of the device.

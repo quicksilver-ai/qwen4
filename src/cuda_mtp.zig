@@ -3147,17 +3147,19 @@ test "cuda_mtp (#456): MtpDrafter.initWithWindow (B=2 + draft_vocab) host-alloc 
 
     // Sparse file large enough for `N_EXPERT * Q2_BLOB_BYTES` (~116 MiB) + small draft_vocab at offset 0.
     const dvocab_ids = [_]i32{ 10, 20, 30, 5, 15 };
-    try tmp.dir.writeFile(io, .{ .sub_path = "mtp.basalt", .data = std.mem.sliceAsBytes(&dvocab_ids) });
+    const file_len: i64 = @intCast(4096 + N_EXPERT * Q2_BLOB_BYTES);
+    {
+        var cf = try tmp.dir.createFile(io, "mtp.basalt", .{ .truncate = true });
+        defer cf.close(io);
+        try cf.writeStreamingAll(io, std.mem.sliceAsBytes(&dvocab_ids));
+        try std.testing.expectEqual(@as(c_int, 0), std.c.ftruncate(cf.handle, file_len));
+    }
     const model_path = try std.fs.path.join(gpa, &.{ fixture.dir_path, "mtp.basalt" });
     defer gpa.free(model_path);
-    const model_path_z = try gpa.dupeSentinel(u8, model_path, 0);
-    defer gpa.free(model_path_z);
-
-    const fd = std.c.open(model_path_z.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
-    try std.testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
-    const file_len: i64 = @intCast(4096 + N_EXPERT * Q2_BLOB_BYTES);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ftruncate(fd, file_len));
+    const pack_fs = @import("shared/pack_fs.zig");
+    var op_f = try pack_fs.openOperatorFile(gpa, model_path);
+    defer op_f.close();
+    const fd = op_f.fd();
 
     ce_mod.Kernels.CubinCache.test_override_manifest = fixture.manifest_text;
     defer ce_mod.Kernels.CubinCache.test_override_manifest = null;
