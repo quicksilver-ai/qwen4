@@ -98,7 +98,7 @@ This takes more memory. Measured peaks with the HINT8-E4-P4 pack on an M5 Ultra,
 | 16 | 48.4 |
 | 32 | 60.3 |
 
-If the number does not fit into the memory, the engine lowers it and says so. By its plan, the engine takes this memory in blocks of up to 16 requests, and the first block already when one request runs. So a large number costs memory also if only one request comes.
+If the number does not fit into the memory, the engine lowers it and says so. The engine takes this memory in blocks of up to 16 requests, and the first block only when a second request waits. So a large number costs no memory as long as requests come one after the other.
 
 ### Several requests at once
 

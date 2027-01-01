@@ -1630,15 +1630,15 @@ test "pool_blocks (M5 + M6): OS refusal on Block 1 retries after cooldown or req
     try testing.expectEqual(@as(u64, 0), reg.osRefusalRetries());
 
     // Cooldown elapsed -> retries once and increments retry counter.
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2,t0 + 30 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2, t0 + 30 * std.time.ns_per_s));
     try testing.expectEqual(@as(u64, 1), reg.osRefusalRetries());
 
     // Second refusal -> request completion arms one retry without waiting for cooldown.
     reg.recordOsRefusalAt(t0 + 31 * std.time.ns_per_s);
     try testing.expectEqual(@as(u64, 2), reg.osAllocRefusals());
-    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocateAt(2,t0 + 32 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocateAt(2, t0 + 32 * std.time.ns_per_s));
     reg.onRequestEnded();
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2,t0 + 32 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2, t0 + 32 * std.time.ns_per_s));
     try testing.expectEqual(@as(u64, 2), reg.osRefusalRetries());
 
     // Trim & budget change still clear the latch as well.
@@ -1648,8 +1648,8 @@ test "pool_blocks (M5 + M6): OS refusal on Block 1 retries after cooldown or req
     try testing.expectEqual(@as(u64, 0), reg.buildingBytes());
     reg.recordOsRefusalAt(t0 + 40 * std.time.ns_per_s);
     try testing.expectEqual(full_b, reg.trimExtraBlock(0));
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2,t0 + 41 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2, t0 + 41 * std.time.ns_per_s));
     reg.recordOsRefusalAt(t0 + 42 * std.time.ns_per_s);
     reg.onBudgetChanged();
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2,t0 + 43 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2, t0 + 43 * std.time.ns_per_s));
 }
