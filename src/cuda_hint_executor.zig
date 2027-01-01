@@ -2498,6 +2498,9 @@ pub fn validateHintStepContract(buf_raw: *anyopaque, buf_len: usize, required_by
 pub const HintEnc = cuda_exec.CudaEnc(HintStepRoute);
 
 pub const CudaHintExecutor = struct {
+    pub const DEFAULT_USE_TARGET_LMHEAD_1B: bool = false;
+    pub const DEFAULT_USE_DRAFT_LMHEAD_1B: bool = true;
+
     alloc: Allocator,
     dev: qs.Device,
     stream: qs.Stream,
@@ -2526,8 +2529,6 @@ pub const CudaHintExecutor = struct {
     layers: [N_LAYERS]LayerWeights = undefined,
     final_mixer: HcBlock = undefined,
     lm_head: DenseWeight = undefined,
-    pub const DEFAULT_USE_TARGET_LMHEAD_1B: bool = false;
-    pub const DEFAULT_USE_DRAFT_LMHEAD_1B: bool = true;
     lm_head_1b_bits: u64 = 0,
     lm_head_1b_alpha: u64 = 0,
     /// Target verify 1-bit `lm_head` screen: OFF by default (lossless full head; `QWEN4_LMHEAD_1B=1` opt-in).
