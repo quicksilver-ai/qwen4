@@ -112,6 +112,7 @@ const Ask = struct {
     end: []const u32 = &.{},
     drafts: bool = true,
     temperature: f32 = 0,
+    top_k: u32 = 0,
     gate: ?*const entry.ToolGate = null,
 };
 
@@ -240,7 +241,7 @@ const Server = struct {
             .eos = Span.of(ask.end),
             .tool_gate = ask.gate,
             .cache = .{ .keep = false, .cold = true },
-            .sampling = .{ .temperature = ask.temperature, .seed = 1, .seeded = true },
+            .sampling = .{ .temperature = ask.temperature, .top_k = ask.top_k, .seed = 1, .seeded = true },
         }, .{ .ctx = @ptrCast(a), .event = Answer.onEvent });
         try testing.expect(v.isOk());
         return id;
@@ -790,16 +791,22 @@ test "group serve: a request that cannot take part in a call for several ends al
     if (!try pack.make()) return error.SkipZigTest;
     defer pack.drop();
 
-    const Case = struct { call: Damage.Call, temperature: f32 = 0 };
+    const Case = struct { call: Damage.Call, temperature: f32 = 0, top_k: u32 = 0 };
     var wrong: usize = 0;
-    // With a temperature a step gives the best tokens of each request instead of one.
-    for ([_]Case{ .{ .call = .step }, .{ .call = .step, .temperature = 0.7 }, .{ .call = .commit_and_step }, .{ .call = .commit } }) |case| {
+    // With a temperature a step gives all logits of each request, and with a top-k also only the best of them.
+    for ([_]Case{
+        .{ .call = .step },
+        .{ .call = .step, .temperature = 0.7 },
+        .{ .call = .step, .temperature = 0.7, .top_k = 8 },
+        .{ .call = .commit_and_step },
+        .{ .call = .commit },
+    }) |case| {
         const call = case.call;
         var s = try Server.open(&pack, 3, "3");
         defer s.close();
         var asks: [3]Ask = undefined;
         // The second ends early, so that the three also commit in a call of their own.
-        for (&asks, 0..) |*q, i| q.* = .{ .prompt = i, .drafts = call != .step, .max_tokens = if (i == 1 and call == .commit) 24 else TEXT, .temperature = case.temperature };
+        for (&asks, 0..) |*q, i| q.* = .{ .prompt = i, .drafts = call != .step, .max_tokens = if (i == 1 and call == .commit) 24 else TEXT, .temperature = case.temperature, .top_k = case.top_k };
         var want: [3]Answer = undefined;
         for (&want, asks) |*w, q| w.* = try s.alone(q);
 
@@ -821,10 +828,95 @@ test "group serve: a request that cannot take part in a call for several ends al
                 try expectText("beside a request that fails", i, w.text(), .length, g);
             }
         }
-        std.debug.print("[group serve] {s}, temperature {d}: {d} of 3 requests failed\n", .{ @tagName(call), case.temperature, failed });
+        std.debug.print("[group serve] {s}, temperature {d}, top-k {d}: {d} of 3 requests failed\n", .{ @tagName(call), case.temperature, case.top_k, failed });
         if (failed != 1) wrong += 1;
     }
     try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+/// Makes one step with drafts impossible for the whole group. The next call finds all as before.
+const NotTogether = struct {
+    steps: u32 = 0,
+    off: bool = false,
+    done: bool = false,
+
+    fn hook(ctx: *anyopaque, call: Damage.Call, model: *anyopaque, _: []const u32) void {
+        const self: *NotTogether = @ptrCast(@alignCast(ctx));
+        const executor = vt.executorForTest(model);
+        if (self.off) {
+            executor.verify_ready = true;
+            self.off = false;
+            self.done = true;
+        }
+        if (self.done or call != .commit_and_step) return;
+        self.steps += 1;
+        if (self.steps < 4) return;
+        executor.verify_ready = false;
+        self.off = true;
+    }
+};
+
+test "group serve: when a step for several is not possible, each goes on alone" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 3, "3");
+    defer s.close();
+    var asks: [3]Ask = undefined;
+    for (&asks, 0..) |*q, i| q.* = .{ .prompt = i };
+    var want: [3]Answer = undefined;
+    for (&want, asks) |*w, q| w.* = try s.alone(q);
+
+    var state: NotTogether = .{};
+    entry.setGroupCallHookForTest(s.eh, NotTogether.hook, &state);
+    var got: [3]Answer = @splat(.{});
+    var ids: [3]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    try testing.expect(state.done);
+    for (&got, &want, 0..) |*g, *w, i| try expectText("after a step that was not possible", i, w.text(), .length, g);
+}
+
+/// What the check before a step for several costs. One request alone does not call it.
+const PlanTime = struct {
+    result: anyerror!void = error.DidNotRun,
+
+    fn hook(ctx: *anyopaque, model: *anyopaque) void {
+        const self: *PlanTime = @ptrCast(@alignCast(ctx));
+        self.result = run(model);
+    }
+
+    fn run(model: *anyopaque) !void {
+        const executor = vt.executorForTest(model);
+        try executor.materializeExtraBlocksSync();
+        var slots: [32]u32 = undefined;
+        for (&slots, 0..) |*slot, i| slot.* = @intCast(i);
+        const tokens: [32]u32 = @splat(7);
+        var refused: [32]?qwen4.metal_executor.ExecutorError = undefined;
+        for ([_]usize{ 2, 8, 16, 32 }) |n| {
+            const ROUNDS = 2000;
+            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+            for (0..ROUNDS) |_| {
+                const bad = try executor.planGroupStep(.{ .plain = .{ .slots = slots[0..n], .tokens = tokens[0..n] } }, refused[0..n]);
+                try testing.expectEqual(@as(usize, 0), bad);
+            }
+            const ns = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, ROUNDS);
+            std.debug.print("[group serve] plan of a step for {d} requests: {d} ns\n", .{ n, ns });
+        }
+    }
+};
+
+test "group serve: the time of the check before a step for several" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    const rows = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    _ = setenv(rows, "32", 1);
+    defer _ = unsetenv(rows);
+    var s = try Server.open(&pack, 32, "0");
+    defer s.close();
+    var time: PlanTime = .{};
+    try testing.expect(entry.runIdleHookWaitForTest(s.eh, PlanTime.hook, &time, 10 * std.time.ns_per_s));
+    try time.result;
 }
 
 /// Three sequences through the C ABI on the engine's thread. The state of the second is not finite.
@@ -880,7 +972,7 @@ const OneBadRow = struct {
     }
 };
 
-test "group serve: a bad row in a step through the C ABI ends alone" {
+test "group serve: a bad row in a step for several through the C ABI ends alone" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;
     defer pack.drop();

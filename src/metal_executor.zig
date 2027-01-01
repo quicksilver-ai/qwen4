@@ -1199,6 +1199,7 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     GroupStepNotCommitted,
     /// A step for several requests still runs. Nothing else runs before its `finish...`.
     GroupStepRunning,
+    TokenOutOfRange,
     InvalidAcceptedCount,
     UnsupportedPartialRewind,
     InvalidRewindLength,
@@ -2558,6 +2559,9 @@ pub const MetalExecutor = struct {
     step_log_count: u32 = 0,
     verify_profile_calls: u32 = 0,
     verify_ready: bool = false,
+    /// Set when a call for several requests gives its work to the GPU. The caller clears it before the call. If the call
+    /// fails without it, no request has changed.
+    group_call_sent: bool = false,
     /// MTP round times: measured at open (or pinned by the environment), then corrected by served rounds.
     mtp_round_costs: ?round_costs.RoundCosts = null,
     /// Single-owner in-flight plain greedy decode step queue (at most 1 step ahead: `[0]` = step `t`
@@ -4836,35 +4840,198 @@ pub const MetalExecutor = struct {
     }
 
     /// Whether a request still needs its rows of the last group step: it has neither committed nor given them up.
-    fn holdsGroupTaps(self: *MetalExecutor) bool {
+    fn holdsGroupRows(self: *const MetalExecutor, slot: u32) bool {
+        const sl = self.slotStateConstPtr(slot) orelse return false;
+        return if (sl.verify_capture) |*vc| vc.holdsGroupRows() else false;
+    }
+
+    /// Whether a request that is not in `slots` does.
+    fn othersHoldGroupRows(self: *const MetalExecutor, slots: []const u32) bool {
         const gc = self.group_captures orelse return false;
-        if (self.slot_states[0].verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
+        // Place 0 has a capture of its own.
+        if (std.mem.indexOfScalar(u32, slots, 0) == null and self.holdsGroupRows(0)) return true;
         for (gc.lent_to) |lent| {
-            const sl = self.slotStatePtr(lent orelse continue) orelse continue;
-            if (sl.verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
+            const slot = lent orelse continue;
+            if (std.mem.indexOfScalar(u32, slots, slot) == null and self.holdsGroupRows(slot)) return true;
         }
         return false;
     }
 
-    /// Whether any slot NOT committed by `commits` still holds shared group taps/QSA rows from a prior group step.
-    fn holdsGroupTapsOutside(self: *MetalExecutor, commits: []const GroupCommitItem) bool {
-        const gc = self.group_captures orelse return false;
-        const isCommitting = struct {
-            fn check(list: []const GroupCommitItem, slot: u32) bool {
-                for (list) |cm| if (cm.slot == slot) return true;
-                return false;
+    /// A call for several requests, with one entry for each in its lists.
+    pub const GroupCall = union(enum) {
+        /// `submitGroupGreedy`.
+        step: struct { slots: []const u32, tokens: []const u32, rows: []const u32 },
+        /// `submitBatchedDecode` and `submitBatchedDecodeTopK`: one row for each request.
+        plain: struct { slots: []const u32, tokens: []const u32 },
+        /// `submitCommitDraftAndVerifyGroupGreedy`. The commits are of requests in `slots`.
+        commit_and_step: struct { commits: []const GroupCommitItem, slots: []const u32, anchors: []const u32, rows: u32 },
+        /// `commitAndDraftGroupGreedy`. Its drafts are not in the plan: without them the commits are still good.
+        commit: []const GroupCommitItem,
+        /// `draftGroupGreedy`.
+        draft: struct { slots: []const u32, anchors: []const u32, rows: u32 },
+
+        pub fn requests(self: GroupCall) usize {
+            return switch (self) {
+                .commit => |commits| commits.len,
+                inline else => |c| c.slots.len,
+            };
+        }
+
+        pub fn slot(self: GroupCall, i: usize) u32 {
+            return switch (self) {
+                .commit => |commits| commits[i].slot,
+                inline else => |c| c.slots[i],
+            };
+        }
+
+        /// The rows that request `i` has in the step.
+        pub fn rowsOf(self: GroupCall, i: usize) u32 {
+            return switch (self) {
+                .step => |c| c.rows[i],
+                .plain => 1,
+                .commit_and_step => |c| c.rows,
+                .commit, .draft => 0,
+            };
+        }
+
+        pub fn commitOf(self: GroupCall, i: usize) ?*const GroupCommitItem {
+            switch (self) {
+                .commit => |commits| return &commits[i],
+                .commit_and_step => |c| for (c.commits) |*cm| if (cm.slot == c.slots[i]) return cm,
+                .step, .plain, .draft => {},
             }
-        }.check;
-        if (!isCommitting(commits, 0)) {
-            if (self.slot_states[0].verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
+            return null;
         }
-        for (gc.lent_to) |lent| {
-            const slot = lent orelse continue;
-            if (isCommitting(commits, slot)) continue;
-            const sl = self.slotStatePtr(slot) orelse continue;
-            if (sl.verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
+    };
+
+    /// The one place that says what a call for several requests needs. It changes nothing.
+    ///
+    /// An error refuses the call as a whole, and no request is to blame. Without one, `refused` has for each request why
+    /// it cannot take part, and the result is how many cannot. Only a call in which all can may run.
+    pub fn planGroupStep(self: *const MetalExecutor, call: GroupCall, refused: []?ExecutorError) ExecutorError!usize {
+        try self.refuseInGroupStep();
+        const memory = self.group_memory orelse return error.VerifyUnsupported;
+        const n = call.requests();
+        if (refused.len != n or n > memory.requests.slots.len or n < @as(usize, if (call == .commit) 1 else 2)) return error.InvalidShape;
+        // The same place twice would write its state twice.
+        for (0..n) |i| for (0..i) |j| if (call.slot(i) == call.slot(j)) return error.InvalidShape;
+
+        switch (call) {
+            .step => |c| {
+                if (c.rows.len != n) return error.InvalidShape;
+                var total: usize = 0;
+                for (c.rows) |rows| {
+                    if (rows == 0 or rows > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
+                    total += rows;
+                }
+                if (total != c.tokens.len or total > memory.rows.tokens.len) return error.InvalidShape;
+                if (total > n) {
+                    const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
+                    if (!self.verify_ready or draft_requests == 0) return error.VerifyUnsupported;
+                    // Scratch, captures and kernels for check steps are sized by it.
+                    if (total > self.draftStepRows()) return error.InvalidShape;
+                }
+                try forward_dataflow.checkGroupKernels(&self.cfg, self.active_route, total, n);
+                // The step writes over the rows of the last one.
+                if (self.othersHoldGroupRows(c.slots)) return error.GroupStepNotCommitted;
+            },
+            .plain => |c| {
+                if (c.tokens.len != n) return error.InvalidShape;
+                try forward_dataflow.checkGroupKernels(&self.cfg, self.active_route, n, n);
+            },
+            .commit_and_step => |c| {
+                if (!self.supportsFusedGroupDraftVerify()) return error.VerifyUnsupported;
+                if (c.anchors.len != n) return error.InvalidShape;
+                try self.checkDraftRows(n, c.rows);
+                for (c.commits, 0..) |cm, i| {
+                    if (std.mem.indexOfScalar(u32, c.slots, cm.slot) == null) return error.InvalidShape;
+                    for (c.commits[0..i]) |before| if (before.slot == cm.slot) return error.InvalidShape;
+                }
+                try forward_dataflow.checkGroupKernels(&self.cfg, self.active_route, n * c.rows, n);
+                if (self.othersHoldGroupRows(c.slots)) return error.GroupStepNotCommitted;
+            },
+            .commit => if (self.active_route != .hint8) return error.VerifyUnsupported,
+            .draft => |c| {
+                if (c.anchors.len != n) return error.InvalidShape;
+                try self.checkDraftRows(n, c.rows);
+            },
         }
-        return false;
+
+        var n_refused: usize = 0;
+        var first: usize = 0;
+        for (refused, 0..) |*why, i| {
+            const tokens: []const u32 = switch (call) {
+                .step => |c| c.tokens[first..][0..c.rows[i]],
+                .plain => |c| c.tokens[i..][0..1],
+                .commit_and_step => |c| c.anchors[i..][0..1],
+                .draft => |c| c.anchors[i..][0..1],
+                .commit => &.{},
+            };
+            first += tokens.len;
+            why.* = if (self.checkInGroup(call, i, tokens)) |_| null else |err| err;
+            n_refused += @intFromBool(why.* != null);
+        }
+        if (n_refused > 0) return n_refused;
+
+        // Either all requests of a step are in the GDN rounds or none is, and only steps that can check drafts run them.
+        var in_rounds: usize = 0;
+        for (0..n) |i| in_rounds += @intFromBool(forward_dataflow.inGdnRounds(self.slotStateConstPtr(call.slot(i)).?));
+        switch (call) {
+            .commit, .draft => {},
+            .plain => if (in_rounds > 0) return error.VerifyUnsupported,
+            .step, .commit_and_step => if (in_rounds > 0) {
+                if (in_rounds != n) return error.VerifyUnsupported;
+                for (0..n) |i| if (call.rowsOf(i) > forward_dataflow.GDN_ROUND_ROWS) return error.VerifyUnsupported;
+            },
+        }
+        // A commit from outside the rounds cannot go into a step of them: the request entered with its conv state from
+        // before the commit. The other way round its GDN state would be lost.
+        if (call == .commit_and_step) for (call.commit_and_step.commits) |cm| {
+            if (self.slotStateConstPtr(cm.slot).?.verify_capture.?.gdn_in_rounds != (in_rounds > 0)) return error.InvalidShape;
+        };
+        return 0;
+    }
+
+    /// The part of `planGroupStep` for request `i`. `tokens` are its tokens that the host knows before the step.
+    fn checkInGroup(self: *const MetalExecutor, call: GroupCall, i: usize, tokens: []const u32) ExecutorError!void {
+        const slot = call.slot(i);
+        const sl = self.slotStateConstPtr(slot) orelse return error.InvalidSlot;
+        for (tokens) |t| if (t >= self.cfg.vocab_size) return error.TokenOutOfRange;
+        if (call == .commit_and_step or call == .draft) {
+            try self.validateDraftSpeculativeTree(slot);
+            if (@constCast(self).resolveDFlash2PoolBlock(slot) == null) return error.InvalidSlot;
+        }
+        var kv_pos = sl.kv_pos;
+        if (call.commitOf(i)) |cm| {
+            for (cm.verified_tokens) |t| if (t >= self.cfg.vocab_size) return error.TokenOutOfRange;
+            try self.validateCommitSpeculative(slot, cm.accepted, cm.verified_tokens, cm.accepted_path);
+            if (!spec_decode.isSequentialPrefix(cm.accepted_path)) return error.VerifyUnsupported;
+            if (sl.gdn_states_alt == null or sl.gdn_conv_states_alt == null) return error.NoActiveVerifyCapture;
+            kv_pos += cm.accepted + 1;
+        } else if ((call == .step or call == .commit_and_step) and self.holdsGroupRows(slot)) {
+            return error.GroupStepNotCommitted;
+        }
+        const rows = call.rowsOf(i);
+        if (sl.kv_k_caches.len > 0 and kv_pos + rows > @as(u32, @intCast(sl.kv_k_caches[0].shape[2]))) return error.ContextOverflow;
+        if (rows > 1) {
+            try self.checkVerifyAt(kv_pos, rows);
+            if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+        }
+    }
+
+    /// `rows`: of each of `requests` requests, its next token and the drafts after it.
+    fn checkDraftRows(self: *const MetalExecutor, requests: usize, rows: u32) ExecutorError!void {
+        if (rows < 2 or rows > drafter_dflash2.MAX_BLOCK_SIZE or requests * @as(usize, rows) > self.draftStepRows()) return error.InvalidShape;
+    }
+
+    /// Before the first change of a call for several requests: refuses it if `planGroupStep` refuses it or one request.
+    fn requireGroupPlan(self: *const MetalExecutor, call: GroupCall) ExecutorError!void {
+        var refused: [step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS]?ExecutorError = undefined;
+        const n = call.requests();
+        if (n > refused.len) return error.InvalidShape;
+        if (try self.planGroupStep(call, refused[0..n]) == 0) return;
+        for (refused[0..n]) |why| if (why) |err| return err;
+        unreachable;
     }
 
     /// Brings the new keys and values of a request from the shared rows of its last check step into its own capture,
@@ -5957,16 +6124,11 @@ pub const MetalExecutor = struct {
 
     /// Refuses the step or takes its memory. It changes nothing in a request.
     fn takePlainRequests(self: *MetalExecutor, slots: []const u32, tokens: []const u32) ExecutorError!PlainRequests {
-        const memory = self.group_memory orelse return error.VerifyUnsupported;
-        if (slots.len < 2 or slots.len > memory.requests.slots.len or tokens.len != slots.len) return error.InvalidShape;
+        try self.requireGroupPlan(.{ .plain = .{ .slots = slots, .tokens = tokens } });
+        const memory = self.group_memory.?;
         const work = memory.startWork();
         const states = try work.alloc(*forward_dataflow.SlotDataflowState, slots.len);
-        for (slots, states, 0..) |slot, *state, bi| {
-            state.* = self.slotStatePtr(slot) orelse return error.InvalidSlot;
-            for (slots[0..bi]) |prev| if (prev == slot) return error.InvalidShape;
-            // Only `submitGroupGreedy` runs the GDN rounds.
-            if (forward_dataflow.inGdnRounds(state.*)) return error.VerifyUnsupported;
-        }
+        for (slots, states) |slot, *state| state.* = self.slotStatePtr(slot).?;
         return .{
             .group = try memory.takeRequests(slots, memory.requests.ones[0..slots.len]),
             .slots = states,
@@ -6005,7 +6167,6 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
-        if (self.pending_batched != null) return error.PlainPipeInFlight;
         const taken = try self.takePlainRequests(slots, tokens);
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
@@ -6051,6 +6212,7 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         const t_before_commit_ns = gpu_step.monotonicNowNs();
+        self.group_call_sent = true;
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
         self.pending_batched = .{
@@ -6215,33 +6377,19 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
-        if (self.pending_batched != null) return error.PlainPipeInFlight;
-        const memory = self.group_memory orelse return error.VerifyUnsupported;
+        try self.requireGroupPlan(.{ .step = .{ .slots = slots, .tokens = tokens, .rows = rows } });
+        const memory = self.group_memory.?;
         const group = try memory.takeRequests(slots, rows);
-        if (tokens.len != group.total) return error.InvalidShape;
-        if (group.anyChecks()) {
-            const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
-            if (!self.verify_ready or draft_requests == 0) return error.VerifyUnsupported;
-            // Scratch, captures and kernels for check steps are sized by `draftStepRows`.
-            if (group.total > self.draftStepRows()) return error.InvalidShape;
-        }
 
         const work = memory.startWork();
         const active_slots = try work.alloc(*forward_dataflow.SlotDataflowState, slots.len);
         const rings = try work.alloc(?*drafter_dflash2.DFlash2SlotState, slots.len);
         @memset(rings, null);
         const lists: forward_dataflow.GroupStepLists = try .init(work, slots.len);
-        for (slots, active_slots, 0..) |sl_idx, *active, bi| {
-            const sl = self.slotStatePtr(sl_idx) orelse return error.InvalidSlot;
-            if (group.checks(bi)) try self.checkVerifyAt(sl.kv_pos, group.rows[bi]);
-            active.* = sl;
-        }
-        try forward_dataflow.checkGroupStep(&self.cfg, self.active_route, tokens.len, &group, active_slots);
-        const gdn_rounds = try forward_dataflow.usesGdnRounds(&group, active_slots);
-        // This step writes over the taps of the last one.
-        if (self.holdsGroupTaps()) return error.GroupStepNotCommitted;
+        for (slots, active_slots) |slot, *active| active.* = self.slotStatePtr(slot).?;
+        const gdn_rounds = forward_dataflow.inGdnRounds(active_slots[0]);
 
-        // Everything that can be refused is refused above. From here on, state changes.
+        // From here on, state changes.
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
@@ -6342,6 +6490,7 @@ pub const MetalExecutor = struct {
             ring_plans[bi] = try drafter_dflash2.encodeAppendContext(self.ctx.dev, self.fcCache(), &step.enc, &ring_sc, pos, &self.dflash2.?, ds, row_taps[0..taps.?.len], 1);
         }
         const t_before_commit_ns = gpu_step.monotonicNowNs();
+        self.group_call_sent = true;
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
         @memcpy(memory.rows.tokens[0..tokens.len], tokens);
@@ -6402,8 +6551,8 @@ pub const MetalExecutor = struct {
         // the bank and resets `prev_acc` to 0 for Round N.
         if (pb.fused_commits.len > 0) {
             for (pb.fused_commits) |*fc| {
-                // Each commit is of a request in this step. One that has left has a new state.
-                const bi = std.mem.indexOfScalar(u32, pb.slots[0..pb.count], fc.slot) orelse continue;
+                // `planGroupStep` takes only commits of requests in the step. One that has left has a new state.
+                const bi = std.mem.indexOfScalar(u32, pb.slots[0..pb.count], fc.slot) orelse unreachable;
                 if (pb.gone[bi]) continue;
                 const sl = self.slotStatePtr(fc.slot) orelse continue;
                 const vc = if (sl.verify_capture) |*v| v else continue;
@@ -6557,7 +6706,6 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
-        if (self.pending_batched != null) return error.PlainPipeInFlight;
         if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK or k_req > self.cfg.vocab_size) return error.InvalidShape;
         const taken = try self.takePlainRequests(slots, tokens);
         self.discardPendingChunkPlePrefetch();
@@ -6628,6 +6776,7 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         const t_before_commit_ns = gpu_step.monotonicNowNs();
+        self.group_call_sent = true;
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
         self.pending_batched = .{
@@ -9915,19 +10064,10 @@ pub const MetalExecutor = struct {
     ) ExecutorError!void {
         _ = telemetry;
         const dw = if (self.dflash2) |*d| d else return error.VerifyUnsupported;
-        const memory = self.group_memory orelse return error.VerifyUnsupported;
         const b_cnt = slots.len;
-        if (b_cnt < 2 or anchors.len != b_cnt or out_drafts.len < b_cnt or out_lens.len < b_cnt) {
-            return error.InvalidShape;
-        }
-        if (uniform_w < 2 or uniform_w > drafter_dflash2.MAX_BLOCK_SIZE or b_cnt * @as(usize, uniform_w) > self.draftStepRows()) {
-            return error.InvalidShape;
-        }
-        for (slots, 0..) |sl_idx, bi| {
-            for (slots[0..bi]) |prev| if (prev == sl_idx) return error.InvalidShape;
-            try self.validateDraftSpeculativeTree(sl_idx);
-        }
-        const lists: DraftLists = try .init(memory.startWork(), b_cnt, dw.config.num_hidden_layers);
+        if (out_drafts.len < b_cnt or out_lens.len < b_cnt) return error.InvalidShape;
+        try self.requireGroupPlan(.{ .draft = .{ .slots = slots, .anchors = anchors, .rows = uniform_w } });
+        const lists: DraftLists = try .init(self.group_memory.?.startWork(), b_cnt, dw.config.num_hidden_layers);
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
@@ -9962,6 +10102,7 @@ pub const MetalExecutor = struct {
             staged.draft_ids_gpu,
             staged.nonfinite_flag,
         );
+        self.group_call_sent = true;
         _ = try step.commitAndWait();
 
         const nf = staged.nonfinite_flag.hostSlice(u32).?[0];
@@ -9989,33 +10130,18 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         _ = telemetry;
-        const memory = self.group_memory orelse return error.VerifyUnsupported;
-        if (commits.len == 0 or commits.len > memory.requests.slots.len) return error.InvalidShape;
-        if (self.active_route != .hint8) return error.VerifyUnsupported;
-        const do_draft = draft_slots.len >= 2 and draft_uniform_w >= 2;
+        try self.requireGroupPlan(.{ .commit = commits });
+        var do_draft = draft_slots.len >= 2 and draft_uniform_w >= 2;
         if (do_draft) {
-            if (draft_anchors.len != draft_slots.len or
-                out_drafts.len < draft_slots.len or out_lens.len < draft_slots.len or
-                draft_uniform_w > drafter_dflash2.MAX_BLOCK_SIZE or
-                draft_slots.len * @as(usize, draft_uniform_w) > self.draftStepRows())
-            {
-                return error.InvalidShape;
+            if (out_drafts.len < draft_slots.len or out_lens.len < draft_slots.len) return error.InvalidShape;
+            @memset(out_lens[0..draft_slots.len], 0);
+            // The drafts are for the next round. If they are not possible, the commits still are.
+            if (self.requireGroupPlan(.{ .draft = .{ .slots = draft_slots, .anchors = draft_anchors, .rows = draft_uniform_w } })) |_| {} else |err| {
+                std.log.warn("qwen4: {d} requests commit without drafts for their next round: {s}", .{ commits.len, @errorName(err) });
+                do_draft = false;
             }
         }
-
-        // Validate every commit item fail-closed BEFORE GPU work or state mutation.
-        for (commits, 0..) |cm, ci| {
-            for (commits[0..ci]) |prev| if (prev.slot == cm.slot) return error.InvalidShape;
-            try self.validateCommitSpeculative(cm.slot, cm.accepted, cm.verified_tokens, cm.accepted_path);
-        }
-        if (do_draft) {
-            if (self.dflash2 == null) return error.VerifyUnsupported;
-            for (draft_slots, 0..) |sl_idx, bi| {
-                for (draft_slots[0..bi]) |prev| if (prev == sl_idx) return error.InvalidShape;
-                try self.validateDraftSpeculativeTree(sl_idx);
-            }
-        }
-        const work = memory.startWork();
+        const work = self.group_memory.?.startWork();
         const lists = try step_lists.alloc(CommitLists, work, commits.len);
         const draft_lists: ?DraftLists = if (do_draft) try .init(work, draft_slots.len, self.dflash2.?.config.num_hidden_layers) else null;
 
@@ -10101,7 +10227,6 @@ pub const MetalExecutor = struct {
             const k_commit: u32 = cm.accepted + 1;
             const base_pos: u32 = vc.active_kv_pos;
             const active_len: u32 = vc.active_len;
-            if (!spec_decode.isSequentialPrefix(cm.accepted_path)) return error.VerifyUnsupported;
             const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
             const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
             const need_gdn_replay = !vc.gdn_in_rounds and (!vc.gdn_full_accept_valid or k_commit < active_len);
@@ -10362,6 +10487,7 @@ pub const MetalExecutor = struct {
             );
         }
 
+        self.group_call_sent = true;
         _ = try step.commitAndWait();
         self.last_qsa_commit_requests_launches = @intCast(n_full * qsa_groups.len);
 
@@ -10388,7 +10514,6 @@ pub const MetalExecutor = struct {
         }
 
         if (staged_draft_opt) |staged_draft| {
-            @memset(out_lens[0..draft_slots.len], 0);
             const nf = staged_draft.nonfinite_flag.hostSlice(u32).?[0];
             if (nf == 0) {
                 if (staged_draft.draft_ids_gpu.hostSlice(i32)) |dids| {
@@ -10461,13 +10586,9 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
-        if (self.pending_batched != null) return error.PlainPipeInFlight;
-        if (!self.supportsFusedGroupDraftVerify()) return error.VerifyUnsupported;
-        const memory = self.group_memory orelse return error.VerifyUnsupported;
+        try self.requireGroupPlan(.{ .commit_and_step = .{ .commits = commits, .slots = slots, .anchors = anchors, .rows = uniform_w } });
+        const memory = self.group_memory.?;
         const b_cnt = slots.len;
-        if (b_cnt < 2 or anchors.len != b_cnt or commits.len > b_cnt) return error.InvalidShape;
-        if (uniform_w < 2 or uniform_w > drafter_dflash2.MAX_BLOCK_SIZE) return error.InvalidShape;
-        if (b_cnt * @as(usize, uniform_w) > self.draftStepRows()) return error.InvalidShape;
         const total_rows: u32 = @intCast(b_cnt * @as(usize, uniform_w));
 
         const work = memory.startWork();
@@ -10478,30 +10599,6 @@ pub const MetalExecutor = struct {
         const previews = try step_lists.alloc(PreviewLists, work, b_cnt);
         const draft_lists: DraftLists = try .init(work, b_cnt, self.dflash2.?.config.num_hidden_layers);
         const lists = try step_lists.alloc(CommitLists, work, commits.len);
-
-        // Fail-closed validation BEFORE any state or buffer mutation.
-        for (slots, 0..) |sl_idx, bi| {
-            for (slots[0..bi]) |prev| if (prev == sl_idx) return error.InvalidShape;
-            try self.validateDraftSpeculativeTree(sl_idx);
-        }
-        for (commits, 0..) |cm, ci| {
-            for (commits[0..ci]) |prev| if (prev.slot == cm.slot) return error.InvalidShape;
-            try self.validateCommitSpeculative(cm.slot, cm.accepted, cm.verified_tokens, cm.accepted_path);
-            if (!spec_decode.isSequentialPrefix(cm.accepted_path)) return error.VerifyUnsupported;
-            var in_slots = false;
-            for (slots) |s2| if (s2 == cm.slot) {
-                in_slots = true;
-                break;
-            };
-            if (!in_slots) return error.InvalidShape;
-        }
-        // Refuse if ANY slot (in `slots` or outside `slots`) still holds uncommitted shared group
-        // taps/QSA rows from a prior step that are not being committed by `commits`.
-        if (self.holdsGroupTapsOutside(commits)) return error.GroupStepNotCommitted;
-        for (slots) |sl_idx| {
-            const sl = self.slotStatePtr(sl_idx) orelse return error.InvalidSlot;
-            if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
-        }
 
         const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
@@ -10517,8 +10614,7 @@ pub const MetalExecutor = struct {
             n_full += 1;
         }
 
-        // Build post-commit preview `SlotDataflowState`s so checkVerifyAt / checkGroupStep /
-        // usesGdnRounds / sharesQsaRows validate cleanly BEFORE mutating anything.
+        // The states that the step starts from: those after the commits.
         const commit_of_bi = previews.commit_of;
         @memset(commit_of_bi, null);
         for (slots, previews.states, previews.ptrs, previews.qsa_nb, previews.qsa_tail, 0..) |sl_idx, *preview, *ptr, *nb, *tail, bi| {
@@ -10560,20 +10656,11 @@ pub const MetalExecutor = struct {
                 }
                 break;
             }
-            try self.checkVerifyAt(preview.kv_pos, uniform_w);
             ptr.* = preview;
         }
-        try forward_dataflow.checkGroupStep(&self.cfg, self.active_route, total_rows, &group, previews.ptrs);
-        const gdn_rounds = try forward_dataflow.usesGdnRounds(&group, previews.ptrs);
-        // Fail closed if any deferred commit disagrees with Wave 4's GDN-rounds mode:
-        // - `vc.gdn_in_rounds && !gdn_rounds` would drop the uncommitted GDN state;
-        // - `!vc.gdn_in_rounds && gdn_rounds` means `enterGdnRounds` copied pre-commit conv state.
-        for (commits) |cm| {
-            const sl = self.slotStatePtr(cm.slot).?;
-            if (sl.verify_capture.?.gdn_in_rounds != gdn_rounds) return error.InvalidShape;
-        }
+        const gdn_rounds = forward_dataflow.inGdnRounds(previews.ptrs[0]);
 
-        // Everything that can be refused is validated above. State transitions start here.
+        // From here on, state changes.
         self.discardPendingChunkPlePrefetch();
         self.discardPendingMtpLazyAll();
         self.discardPendingPlainGreedyAll();
@@ -10949,6 +11036,7 @@ pub const MetalExecutor = struct {
             }
         }
         const t_before_commit_ns = gpu_step.monotonicNowNs();
+        self.group_call_sent = true;
         try step.commitAsyncFinal();
         self.adjustBlocksInFlight(slots, 1);
 

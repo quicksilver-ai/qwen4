@@ -731,17 +731,6 @@ const GdnLaunch = struct {
     }
 };
 
-/// Whether a group step uses the GDN check for many requests: all its requests are in the rounds. Refuses a step with
-/// only some of them, or with more rows than the check takes.
-pub fn usesGdnRounds(group: *const GroupRows, slots: []const *SlotDataflowState) error{VerifyUnsupported}!bool {
-    var entered: usize = 0;
-    for (slots) |sl| entered += @intFromBool(inGdnRounds(sl));
-    if (entered == 0) return false;
-    if (entered != slots.len) return error.VerifyUnsupported;
-    for (group.rows[0..slots.len]) |n| if (n > GDN_ROUND_ROWS) return error.VerifyUnsupported;
-    return true;
-}
-
 pub fn inGdnRounds(sl: *const SlotDataflowState) bool {
     return if (sl.gdn_round) |*r| r.entered else false;
 }
@@ -13213,7 +13202,7 @@ pub const PreparedBatchedDecodeStep = struct {
     dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
     /// Set by the caller if `sharesQsaRows` holds for this step.
     qsa_rows: ?GroupQsaRows = null,
-    /// Set by the caller: `usesGdnRounds`.
+    /// Set by the caller: all requests of the step are in the GDN rounds.
     gdn_rounds: bool = false,
     /// Set by `prepareGroupStepWithDeviceIds` for 1-wait fused Draft+Verify CBs.
     device_ids_opt: ?GroupDeviceIdsInput = null,
@@ -13310,36 +13299,21 @@ pub const GroupStepLists = struct {
     }
 };
 
-/// Refuses a group step that is not possible. It changes nothing, so a caller asks before its first change.
-pub fn checkGroupStep(
-    cfg: *const config.Config,
-    active_route: route.ActiveRoute,
-    tokens: usize,
-    group: *const GroupRows,
-    slots: []const *SlotDataflowState,
-) DataflowError!void {
+/// Refuses a group step for which this model has no kernels. What each request needs is checked before, in
+/// `MetalExecutor.planGroupStep`.
+pub fn checkGroupKernels(cfg: *const config.Config, active_route: route.ActiveRoute, rows: usize, requests: usize) DataflowError!void {
     if (served_model.firstUnserved(cfg) != null) return error.ModelValueNotServed;
-    if (tokens != group.total or slots.len != group.rows.len) return error.InvalidShape;
     // Only the HINT packs have kernels for the second launch.
     const Policy = step_kernels.BatchGroupPolicy;
-    if (tokens > @as(usize, if (active_route == .hint8) Policy.SERVED_STEP_ROWS else Policy.A1_MAX_GROUP_ROWS)) return error.InvalidShape;
+    if (rows > @as(usize, if (active_route == .hint8) Policy.SERVED_STEP_ROWS else Policy.A1_MAX_GROUP_ROWS)) return error.InvalidShape;
     // DFlash2 is off on oQ4e, and MTP drafts only for one request alone.
-    if (group.anyChecks() and active_route != .hint8) return error.VerifyUnsupported;
-    for (slots, 0..) |sl, bi| {
-        // The same place twice would write its KV and GDN state twice.
-        for (slots[bi + 1 ..]) |other| if (sl == other) return error.InvalidShape;
-        if (sl.kv_k_caches.len > 0) {
-            const cap: u32 = @intCast(sl.kv_k_caches[0].shape[2]);
-            if (sl.kv_pos + group.rows[bi] > cap) return error.ContextOverflow;
-        }
-        if (group.checks(bi) and sl.verify_capture == null) return error.NoActiveVerifyCapture;
-    }
+    if (rows > requests and active_route != .hint8) return error.VerifyUnsupported;
 }
 
 /// Prepares a batched Metal step inside an already-reset `scratch` arena BEFORE `beginCommandBuffer`. Zero new kernel
 /// text; every slot may sit at an independent `kv_pos`. Request `i` has `group.rows[i]` tokens, one request after the
-/// other in `tokens`: its next token and the drafts that follow it. The caller checks that no request goes over the
-/// change to sparse attention. `group`, `batched_meta` and `lists` must stay until the step is encoded, and
+/// other in `tokens`: its next token and the drafts that follow it. The caller has checked each request
+/// (`MetalExecutor.planGroupStep`). `group`, `batched_meta` and `lists` must stay until the step is encoded, and
 /// `batched_meta` until its cursors have moved.
 pub fn prepareGroupStep(
     dev: qs.Device,
@@ -13402,7 +13376,8 @@ fn prepareGroupStepImpl(
     hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedBatchedDecodeStep {
     const total_toks: usize = if (device_ids_i32_opt != null) @as(usize, group.total) else tokens.len;
-    try checkGroupStep(&cfg, active_route, total_toks, &group, slots);
+    if (total_toks != group.total or slots.len != group.rows.len) return error.InvalidShape;
+    try checkGroupKernels(&cfg, active_route, total_toks, slots.len);
     if (batched_meta.len != slots.len or lists.infos.len < slots.len) return error.InvalidShape;
 
     const m_u32: u32 = @intCast(total_toks);
@@ -13921,7 +13896,7 @@ fn encodeBlockPleBatched(
     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
 }
 
-/// `encodeBlockGdnBatched` for a step in which `usesGdnRounds` holds: one launch for each pool, side and bank. Rows
+/// `encodeBlockGdnBatched` for a step whose requests are all in the GDN rounds: one launch for each pool, side and bank. Rows
 /// without drafts are checks with one row.
 fn encodeBlockGdnRounds(
     bctx: *const BlockEncodeCtx,
