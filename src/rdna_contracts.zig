@@ -2897,7 +2897,9 @@ fn validateDfQkNormRope(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot,
     const bqn = try readBufSlot(slots, 5);
     const bkn = try readBufSlot(slots, 6);
     const p = try readValSlot(DfQkNormRopeParams, slots, 7);
-    if (p.B == 0 or p.B > MAX_DECODE_BATCH) return error.InvalidShape;
+    if (p.B == 0 or p.B > MAX_DECODE_BATCH or !rdna_plan.isWave1RopeThetaSupported(p.rope_theta) or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
+        return error.InvalidShape;
+    }
     const kv_b = try op_contract.checkedMulU64(p.B, DF_KV_DIM * 4);
     const norm_b: u64 = DF_HEAD_DIM * 4;
     if (p.mode == 0) {
@@ -4753,7 +4755,7 @@ test "rdna_contracts: rule 7 - u32 wrap checks on QSA positions and pool blocks 
         slots[3] = BoundSlot.value(QsaPoolF16Params, &bad_eps);
         try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
     }
-    // All 3 QSA rotary kernels refuse rope_theta != 1e7 (#389).
+    // All 4 AMD rotary kernels (3 QSA + DFlash2) refuse rope_theta != 1e7 (#389).
     {
         const bad_thetas = [_]f32{ 500_000.0, 9_999_999.0, 10_000_001.0, 0.0, std.math.nan(f32) };
         // 1. qs_fusion_qsa_qk_rope_f32
@@ -4806,6 +4808,39 @@ test "rdna_contracts: rule 7 - u32 wrap checks on QSA positions and pool blocks 
                 const bad_p: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = theta, .eps = 1.0e-6 };
                 slots[3] = BoundSlot.value(QsaPoolF16Params, &bad_p);
                 try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
+            }
+        }
+        // 4. qs_fusion_df_qk_norm_rope_f32 (mode 0 draft Q/K and mode 1 context K ring)
+        {
+            var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
+            const q_b: u64 = DF_Q_HEADS * DF_HEAD_DIM * 4;
+            const kv_b: u64 = DF_KV_DIM * 4;
+            const norm_b: u64 = DF_HEAD_DIM * 4;
+            slots[0] = BoundSlot.buffer(.scratch, 0, q_b);
+            slots[1] = BoundSlot.buffer(.scratch, 16384, kv_b);
+            slots[2] = BoundSlot.buffer(.scratch, 20480, kv_b);
+            slots[3] = BoundSlot.buffer(.state, 0, DF_RING_LAYER_BYTES);
+            slots[4] = BoundSlot.buffer(.state, DF_RING_LAYER_BYTES, DF_RING_LAYER_BYTES);
+            slots[5] = BoundSlot.buffer(.weights, 0, norm_b);
+            slots[6] = BoundSlot.buffer(.weights, 1024, norm_b);
+            const arenas = testArenas(4096, 2 * DF_RING_LAYER_BYTES, 32768);
+            for ([_]struct { mode: u32, grid: u32 }{
+                .{ .mode = 0, .grid = DF_Q_HEADS + DF_KV_HEADS },
+                .{ .mode = 1, .grid = DF_KV_HEADS },
+            }) |mc| {
+                const ok_p: DfQkNormRopeParams = .{ .B = 1, .pos0 = 0, .mode = mc.mode, .rope_theta = 10_000_000.0, .eps = 1.0e-6 };
+                slots[7] = BoundSlot.value(DfQkNormRopeParams, &ok_p);
+                _ = try validateDispatch("qs_fusion_df_qk_norm_rope_f32", arenas, &slots, mc.grid, 128);
+                for (bad_thetas) |theta| {
+                    const bad_p: DfQkNormRopeParams = .{ .B = 1, .pos0 = 0, .mode = mc.mode, .rope_theta = theta, .eps = 1.0e-6 };
+                    slots[7] = BoundSlot.value(DfQkNormRopeParams, &bad_p);
+                    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_df_qk_norm_rope_f32", arenas, &slots, mc.grid, 128));
+                }
+                for ([_]f32{ 0.0, -1.0e-6, std.math.nan(f32) }) |bad_eps| {
+                    const bad_p: DfQkNormRopeParams = .{ .B = 1, .pos0 = 0, .mode = mc.mode, .rope_theta = 10_000_000.0, .eps = bad_eps };
+                    slots[7] = BoundSlot.value(DfQkNormRopeParams, &bad_p);
+                    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_df_qk_norm_rope_f32", arenas, &slots, mc.grid, 128));
+                }
             }
         }
     }
