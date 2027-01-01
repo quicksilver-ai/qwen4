@@ -1339,9 +1339,12 @@ test "group drafts: drawn drafts follow the probabilities that come with them, a
 }
 
 test "group drafts: a step with drawn and greedy drafts gives each row the best tokens of its own check" {
-    const group_rows = "MLX_SERVE_QWEN4_GROUP_ROWS";
-    _ = setenv(group_rows, "32", 1);
-    defer _ = unsetenv(group_rows);
+    // Eight requests with 4 rows each. By default a step with drafts has at most 16 rows.
+    const limits = [_][*:0]const u8{ "MLX_SERVE_QWEN4_GROUP_ROWS", "MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS" };
+    for (limits) |limit| _ = setenv(limit, "32", 1);
+    defer for (limits) |limit| {
+        _ = unsetenv(limit);
+    };
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
