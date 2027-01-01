@@ -232,7 +232,7 @@ test "routes/cuda: validates SM120 .basalt NVFP4 route, kernel-group catalog, an
     try testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
     try testing.expectEqual(@as(u32, 30), sum.gdn_layers);
     try testing.expectEqual(@as(usize, 6), sum.turbonax_groups.len);
-    try testing.expectEqual(@as(usize, 13), sum.qwen4_model_graphs.len);
+    try testing.expectEqual(@as(usize, 16), sum.qwen4_model_graphs.len);
 
     const dec_gdn = qwen4.routes.layerPlanForRoute(.cuda, cfg, 1, false);
     try testing.expect(dec_gdn.has_ple);
@@ -243,7 +243,11 @@ test "routes/cuda: validates SM120 .basalt NVFP4 route, kernel-group catalog, an
     try testing.expectEqualStrings("cuda_qsa_chunked_prefill", pre_qsa.attn_or_gdn_graph);
     try testing.expectEqualStrings("cuda_moe_nvfp4_zero_drain_prefill", pre_qsa.mlp_or_moe_graph);
 
-    // Route cross-mismatch refusals.
-    try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(makeHint8Config()));
+    // CUDA route accepts both .cuda (.basalt NVFP4) and .hint8 (HINT2-8 SafeTensors),
+    // and refuses .oq4e cross-mismatches fail-closed.
+    const hint_sum = try qwen4.routes.cuda.validateAndSummarize(makeHint8Config());
+    try testing.expectEqual(qwen4.route.ActiveRoute.cuda, hint_sum.active_route);
+    try testing.expectEqual(qwen4.route.PackFormat.hint8, hint_sum.pack_format);
+    try testing.expect(hint_sum.uses_fwht256);
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.cuda.validateAndSummarize(makeOq4eConfig()));
 }

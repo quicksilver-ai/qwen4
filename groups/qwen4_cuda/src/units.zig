@@ -47,6 +47,7 @@ pub const Provenance = enum {
     infernix_apache2,
     ninfer_apache2,
     ingine_batch_apache2,
+    quicksilver_apache2,
 };
 
 /// Zero-default specification for one AOT-compiled CUDA `.cubin` translation unit.
@@ -67,7 +68,7 @@ pub const CubinUnitSpec = struct {
 
 pub const DEFAULT_ARCH: []const u8 = "sm_120a";
 
-/// Complete 36-unit catalog matching `scripts/build-cuda-cubins.sh` (13 fast_math + 23 strict_ieee).
+/// Complete 41-unit catalog matching `scripts/build-cuda-cubins.sh` (13 fast_math + 28 strict_ieee).
 pub const CUBIN_UNITS = [_]CubinUnitSpec{
     // ── cuda_matmul (dense projections, HC FP8, bit-plane INT8, W8A8, BF16, MMQ) ──
     .{
@@ -440,10 +441,62 @@ pub const CUBIN_UNITS = [_]CubinUnitSpec{
         .min_arch = DEFAULT_ARCH,
         .role_summary = "SM90/120 Cluster-8 greedy argmax sampler",
     },
+
+    // ── HINT2–HINT8 v2 universal SM75+ / Blackwell strict-IEEE units (quicksilver-ai/qwen4#358) ──
+    .{
+        .stem = "hint_fwht256_quant",
+        .group = .cuda_matmul,
+        .upstream_rel_path = "groups/qwen4_cuda/kernels/hint_fwht256_quant.cu",
+        .math_mode = .strict_ieee,
+        .launch_policy = .plain,
+        .provenance = .quicksilver_apache2,
+        .min_arch = "sm_75",
+        .role_summary = "Strict-IEEE H256 signed FWHT and I8-H256-B256F activation quantizer (F32/BF16)",
+    },
+    .{
+        .stem = "hint_dense",
+        .group = .cuda_matmul,
+        .upstream_rel_path = "groups/qwen4_cuda/kernels/hint_dense.cu",
+        .math_mode = .strict_ieee,
+        .launch_policy = .plain,
+        .provenance = .quicksilver_apache2,
+        .min_arch = "sm_75",
+        .role_summary = "Width-parameterized HINT4-HINT8 dense GEMV, universal SM75+ WMMA INT8, and SM80+ mma.sync GEMM",
+    },
+    .{
+        .stem = "hint_moe",
+        .group = .cuda_moe,
+        .upstream_rel_path = "groups/qwen4_cuda/kernels/hint_moe.cu",
+        .math_mode = .strict_ieee,
+        .launch_policy = .plain,
+        .provenance = .quicksilver_apache2,
+        .min_arch = "sm_75",
+        .role_summary = "Width-parameterized HINT2-HINT8 grouped MoE GEMV, universal SM75+ WMMA INT8, and SM80+ mma.sync GEMM",
+    },
+    .{
+        .stem = "hint_ple_v2",
+        .group = .cuda_recurrent,
+        .upstream_rel_path = "groups/qwen4_cuda/kernels/hint_ple_v2.cu",
+        .math_mode = .strict_ieee,
+        .launch_policy = .plain,
+        .provenance = .quicksilver_apache2,
+        .min_arch = "sm_75",
+        .role_summary = "Zero-LUT L4G16M8-B128F-V2 (76 B/row) PLE n-gram gather + F32/BF16 decode",
+    },
+    .{
+        .stem = "hint_ops",
+        .group = .cuda_recurrent,
+        .upstream_rel_path = "groups/qwen4_cuda/kernels/hint_ops.cu",
+        .math_mode = .strict_ieee,
+        .launch_policy = .plain,
+        .provenance = .quicksilver_apache2,
+        .min_arch = "sm_75",
+        .role_summary = "Strict-IEEE HINT2-8 model ops (HC, PLE gate/conv, GDN, QSA INT8-KV, MoE router/SwiGLU/combine, argmax)",
+    },
 };
 
 pub const FAST_MATH_UNIT_COUNT: usize = 13;
-pub const STRICT_IEEE_UNIT_COUNT: usize = 23;
+pub const STRICT_IEEE_UNIT_COUNT: usize = 28;
 
 pub fn findUnit(stem: []const u8) ?CubinUnitSpec {
     for (CUBIN_UNITS) |u| {

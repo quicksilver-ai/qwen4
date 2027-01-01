@@ -663,11 +663,15 @@ pub const ROUTE_MATRIX = [_]RouteRow{
     .{ .pack = .cuda, .backend = .cuda, .requested = .cuda, .active = .cuda },
     .{ .pack = .cuda, .backend = .cpu, .requested = .auto, .active = .cuda },
     .{ .pack = .cuda, .backend = .cpu, .requested = .cuda, .active = .cuda },
+    // CUDA HINT2-8 v2 SafeTensors execution route (#358).
+    .{ .pack = .hint8, .backend = .cuda, .requested = .auto, .active = .cuda },
+    .{ .pack = .hint8, .backend = .cuda, .requested = .hint8, .active = .cuda },
+    .{ .pack = .hint8, .backend = .cuda, .requested = .cuda, .active = .cuda },
 };
 
 fn isRequestedCompatibleWithPack(requested: RequestedRoute, pack: PackFormat) bool {
     return switch (pack) {
-        .hint8 => requested == .auto or requested == .hint8,
+        .hint8 => requested == .auto or requested == .hint8 or requested == .cuda,
         .oq4e => requested == .auto or requested == .oq4e,
         .rdna_gguf => requested == .auto or requested == .rdna_gguf,
         .cuda => requested == .auto or requested == .cuda,
@@ -695,19 +699,18 @@ pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
         .hint8 => switch (requested) {
             .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, or route=auto)",
             .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8)",
-            .cuda => "qwen4: route=cuda refused HINT8/HINT4L/HINT4v2 pack (NVIDIA CUDA needs a .basalt NVFP4 pack; on a Mac use --variant hint8)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
             .hint8 => "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)",
             .rdna_gguf => "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)",
-            .cuda => "qwen4: route=cuda refused oQ4e/BF16 pack (NVIDIA CUDA needs a .basalt NVFP4 pack; on a Mac use --variant oq4e)",
+            .cuda => "qwen4: route=cuda refused oQ4e/BF16 pack (NVIDIA CUDA needs a .basalt NVFP4 or HINT2-8 pack; on a Mac use --variant oq4e)",
             else => "qwen4: unexpected route resolution error",
         },
         .rdna_gguf => switch (requested) {
             .hint8 => "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8, HINT4L, or HINT4v2 pack)",
             .oq4e => "qwen4: route=oq4e refused GGUF pack (on an AMD GPU use route=auto; a Mac needs an oQ4e pack)",
-            .cuda => "qwen4: route=cuda refused GGUF pack (on an AMD GPU use route=auto; NVIDIA CUDA needs a .basalt NVFP4 pack)",
+            .cuda => "qwen4: route=cuda refused GGUF pack (on an AMD GPU use route=auto; NVIDIA CUDA needs a .basalt NVFP4 or HINT2-8 pack)",
             else => "qwen4: unexpected route resolution error",
         },
         .cuda => switch (requested) {
@@ -729,23 +732,28 @@ pub fn refusalReason(requested: RequestedRoute, pack: PackFormat, backend: Backe
     }
     return switch (pack) {
         .hint8 => switch (backend) {
-            .cuda => "qwen4: HINT8/HINT4v2 pack is not supported on backend cuda",
-            .metal, .rdna, .cpu => "qwen4: unexpected route resolution error",
+            .cuda => "qwen4: HINT8/HINT4v2 pack requires route=auto, route=hint8, or route=cuda on backend cuda",
+            .rdna => "qwen4: HINT8/HINT4v2 pack requires route=auto or route=hint8 on backend rdna",
+            .cpu => "qwen4: HINT8/HINT4v2 pack requires route=auto or route=hint8 on backend cpu",
+            .metal => "qwen4: HINT8/HINT4v2 pack requires route=auto or route=hint8 on backend metal",
         },
         .oq4e => switch (backend) {
             .cuda => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend cuda)",
             .rdna => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend rdna)",
-            .metal, .cpu => "qwen4: unexpected route resolution error",
+            .cpu => "qwen4: oQ4e/BF16 pack requires Apple Metal (not supported on backend cpu)",
+            .metal => "qwen4: unexpected route resolution error",
         },
         .rdna_gguf => switch (backend) {
             .metal => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend metal)",
             .cuda => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend cuda)",
-            .rdna, .cpu => "qwen4: unexpected route resolution error",
+            .cpu => "qwen4: GGUF pack requires an AMD RDNA GPU (not supported on backend cpu)",
+            .rdna => "qwen4: unexpected route resolution error",
         },
         .cuda => switch (backend) {
             .metal => "qwen4: CUDA NVFP4 pack requires an NVIDIA CUDA GPU (not supported on backend metal)",
             .rdna => "qwen4: CUDA NVFP4 pack requires an NVIDIA CUDA GPU (not supported on backend rdna)",
-            .cuda, .cpu => "qwen4: unexpected route resolution error",
+            .cpu => "qwen4: CUDA NVFP4 pack requires an NVIDIA CUDA GPU (not supported on backend cpu)",
+            .cuda => "qwen4: unexpected route resolution error",
         },
         .unknown => mismatchReason(requested, pack),
     };

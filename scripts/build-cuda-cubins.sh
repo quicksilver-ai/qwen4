@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Reproducible AOT `.cubin` builder for `quicksilver-ai/qwen4` CUDA Qwen4-35B-A3B NVFP4 executor.
+# Reproducible AOT `.cubin` builder for `quicksilver-ai/qwen4` CUDA executors (NVFP4 + HINT2-HINT8 v2).
 #
-# Compiles every CUDA translation unit required by `src/cuda_executor.zig`, `src/cuda_prefill.zig`,
-# and `src/cuda_mtp.zig` from a Basalt v0.11.0 (`14a54d72`, MIT — see `THIRD-PARTY-BASALT.txt`)
-# source tree with the exact per-file `--use_fast_math` flags specified in Basalt's
-# `cmake/core_libs.cmake` and `cmake/cpu_prefill_libs.cmake`, and writes a pinned SHA-256
-# `cubin.manifest` checked fail-closed by `basalt_cubin.Manifest`.
+# Compiles:
+#   1. All 36 Basalt v0.11.0 (`14a54d72`, MIT — see `THIRD-PARTY-BASALT.txt`) CUDA translation
+#      units with the exact per-file `--use_fast_math` flags specified in Basalt's
+#      `cmake/core_libs.cmake` and `cmake/cpu_prefill_libs.cmake` (skipped with `--hint-only`).
+#   2. All 5 in-repo HINT2–HINT8 v2 CUDA translation units (`groups/qwen4_cuda/kernels/hint_*.cu`)
+#      strictly with IEEE-754 arithmetic (NEVER `--use_fast_math`), supporting universal SM75+
+#      WMMA INT8 as well as Blackwell `sm_120a` (RTX 5090 / PRO 6000) and `sm_121a` (DGX Spark GB10).
 #
 # Usage:
 #   scripts/build-cuda-cubins.sh [--verified-tarball] [--with-kgdag <bundle.cu>] <basalt_src_dir> <output_cubin_dir> [sm_120a|sm_121a|auto|all]
+#   scripts/build-cuda-cubins.sh --hint-only <output_cubin_dir> [sm_120a|sm_121a|sm_75|auto|all]
 #
 # Targets:
 #   sm_120a  NVIDIA RTX 5090 / RTX PRO 6000 Blackwell (compute_cap 12.0)
@@ -70,6 +73,8 @@ if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     exit 2
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BASALT_SRC="$1"
 OUT_DIR="$2"
 ARCH_ARG="${3:-auto}"
@@ -77,6 +82,11 @@ NVCC="${NVCC:-$(command -v nvcc)}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 BASALT_COMMIT="14a54d72"
 EXPECTED_NVCC_VERSION="V13.2.78"
+
+HINT_ONLY=0
+if [ "$BASALT_SRC" = "--hint-only" ]; then
+    HINT_ONLY=1
+fi
 
 NVCC_VER_OUT="$("$NVCC" --version 2>&1 || true)"
 if [ "$VERIFIED_TARBALL" = "1" ]; then
@@ -102,31 +112,33 @@ if [ "$VERIFIED_TARBALL" = "1" ] && [ ! -f "$BASALT_SRC/cmake/core_libs.cmake" ]
     BASALT_SRC="$BASALT_SRC/basalt-$BASALT_COMMIT_FULL"
 fi
 
-if [ ! -f "$BASALT_SRC/cmake/core_libs.cmake" ]; then
-    echo "error: '$BASALT_SRC' does not look like a Basalt source tree" >&2
-    exit 1
-fi
-
-# Verify Basalt source provenance fail-closed: exact pinned commit and clean working tree
-# (skipped only when `--verified-tarball` is passed by `zig build` for the content-hashed
-# `.basalt` tarball in `build.zig.zon`).
-if [ "$VERIFIED_TARBALL" = "0" ]; then
-    if ! command -v git >/dev/null 2>&1; then
-        echo "error: git is required to verify Basalt commit $BASALT_COMMIT" >&2
+if [ "$HINT_ONLY" = "0" ]; then
+    if [ ! -f "$BASALT_SRC/cmake/core_libs.cmake" ]; then
+        echo "error: '$BASALT_SRC' does not look like a Basalt source tree (pass --hint-only for HINT2-8 cubins)" >&2
         exit 1
     fi
-    ACTUAL_COMMIT="$(git -C "$BASALT_SRC" rev-parse --verify HEAD 2>/dev/null || true)"
-    case "$ACTUAL_COMMIT" in
-        "$BASALT_COMMIT"*) ;;
-        *)
-            echo "error: '$BASALT_SRC' is at commit '${ACTUAL_COMMIT:-<not-a-git-repo>}', expected prefix '$BASALT_COMMIT'" >&2
+
+    # Verify Basalt source provenance fail-closed: exact pinned commit and clean working tree
+    # (skipped only when `--verified-tarball` is passed by `zig build` for the content-hashed
+    # `.basalt` tarball in `build.zig.zon`).
+    if [ "$VERIFIED_TARBALL" = "0" ]; then
+        if ! command -v git >/dev/null 2>&1; then
+            echo "error: git is required to verify Basalt commit $BASALT_COMMIT" >&2
             exit 1
-            ;;
-    esac
-    DIRTY_FILES="$(git -C "$BASALT_SRC" status --porcelain 2>/dev/null || true)"
-    if [ -n "$DIRTY_FILES" ]; then
-        echo "error: '$BASALT_SRC' has uncommitted changes; cubins must be built from a clean $BASALT_COMMIT tree" >&2
-        exit 1
+        fi
+        ACTUAL_COMMIT="$(git -C "$BASALT_SRC" rev-parse --verify HEAD 2>/dev/null || true)"
+        case "$ACTUAL_COMMIT" in
+            "$BASALT_COMMIT"*) ;;
+            *)
+                echo "error: '$BASALT_SRC' is at commit '${ACTUAL_COMMIT:-<not-a-git-repo>}', expected prefix '$BASALT_COMMIT'" >&2
+                exit 1
+                ;;
+        esac
+        DIRTY_FILES="$(git -C "$BASALT_SRC" status --porcelain 2>/dev/null || true)"
+        if [ -n "$DIRTY_FILES" ]; then
+            echo "error: '$BASALT_SRC' has uncommitted changes; cubins must be built from a clean $BASALT_COMMIT tree" >&2
+            exit 1
+        fi
     fi
 fi
 
@@ -152,15 +164,32 @@ else
 fi
 
 case "$ARCH" in
-    sm_120|sm_120a|sm_121|sm_121a) ;;
+    sm_75|sm_80|sm_86|sm_89|sm_90|sm_120|sm_120a|sm_121|sm_121a) ;;
     *)
-        echo "error: unsupported CUDA arch '$ARCH' (expected sm_120a or sm_121a)" >&2
+        echo "error: unsupported CUDA arch '$ARCH' (expected sm_120a, sm_121a, or sm_75+ for --hint-only)" >&2
         exit 2
         ;;
 esac
 
 mkdir -p "$OUT_DIR"
 OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd -P)"
+
+# Strict-IEEE in-repo HINT2–HINT8 v2 units (5 units, NEVER `--use_fast_math`; relative paths for determinism).
+HINT_STRICT_FLAGS=(
+    -std=c++20
+    -O3
+    --cubin
+    -arch="$ARCH"
+    -I.
+)
+
+HINT_STRICT_UNITS=(
+    "hint_fwht256_quant.cu"
+    "hint_dense.cu"
+    "hint_moe.cu"
+    "hint_ple_v2.cu"
+    "hint_ops.cu"
+)
 
 # Use strictly relative include and source paths from `$BASALT_SRC` so `nvcc` anonymous-namespace
 # hashes and embedded paths are 100% directory-independent and bit-for-bit reproducible.
@@ -240,6 +269,18 @@ compile_one() {
     fi
 }
 
+compile_hint_one() {
+    local name="$1"
+    local src_dir="$REPO_ROOT/groups/qwen4_cuda/kernels"
+    local stem="${name%.cu}"
+    local out="$OUT_DIR_ABS/${stem}.cubin"
+    if [ ! -f "$src_dir/$name" ]; then
+        echo "error: missing HINT2-8 CUDA source: $src_dir/$name" >&2
+        return 1
+    fi
+    (cd "$src_dir" && "$NVCC" "${HINT_STRICT_FLAGS[@]}" -o "$out" "$name")
+}
+
 pids=()
 run_unit() {
     local rel="$1"
@@ -252,19 +293,40 @@ run_unit() {
     fi
 }
 
-for u in "${FAST_MATH_UNITS[@]}"; do
-    run_unit "$u" 1
-done
-for u in "${STRICT_UNITS[@]}"; do
-    run_unit "$u" 0
+run_hint_unit() {
+    local name="$1"
+    compile_hint_one "$name" &
+    pids+=($!)
+    if [ "${#pids[@]}" -ge "$JOBS" ]; then
+        wait "${pids[0]}"
+        pids=("${pids[@]:1}")
+    fi
+}
+
+if [ "$HINT_ONLY" = "0" ]; then
+    for u in "${FAST_MATH_UNITS[@]}"; do
+        run_unit "$u" 1
+    done
+    for u in "${STRICT_UNITS[@]}"; do
+        run_unit "$u" 0
+    done
+fi
+for u in "${HINT_STRICT_UNITS[@]}"; do
+    run_hint_unit "$u"
 done
 
 for pid in "${pids[@]}"; do
     wait "$pid"
 done
 
+if [ "$HINT_ONLY" = "1" ]; then
+    echo "Built ${#HINT_STRICT_UNITS[@]} strict-IEEE HINT2-8 cubins in $OUT_DIR ($ARCH)"
+    exit 0
+fi
+
 # Optionally compile the quickgroup_fusion CUDA KGDAG bundle in the same output directory so
-# `cubin.manifest` hashes all cubins atomically (used by `zig build -Dprecompile-cuda=true`).
+# `cubin.manifest` hashes all cubins (36 Basalt + 5 strict-IEEE HINT2-8 + 1 KGDAG) atomically
+# (used by `zig build -Dprecompile-cuda=true`).
 if [ -n "$KGDAG_BUNDLE" ]; then
     if [ ! -f "$KGDAG_BUNDLE" ]; then
         echo "error: missing KGDAG bundle: $KGDAG_BUNDLE" >&2
@@ -287,7 +349,7 @@ if [ -n "$DFLASH2_SRC" ]; then
     (cd "$DF2_DIR" && "$NVCC" -std=c++20 -arch="$ARCH" --cubin -O3 --frandom-seed="$DF2_BASE" "$DF2_BASE" -o "$OUT_DIR_ABS/dflash2.cubin")
 fi
 
-# Write pinned SHA-256 manifest (includes any already-built KGDAG/DFlash2 cubins in $OUT_DIR).
+# Write pinned SHA-256 manifest (includes any already-built KGDAG/DFlash2/HINT2-8 cubins in $OUT_DIR).
 MANIFEST="$OUT_DIR/cubin.manifest"
 {
     echo "# qwen4-cuda-cubin-manifest v1"
@@ -305,5 +367,5 @@ MANIFEST="$OUT_DIR/cubin.manifest"
     )
 } > "$MANIFEST"
 
-TOTAL_CUBINS=$(( ${#FAST_MATH_UNITS[@]} + ${#STRICT_UNITS[@]} + $([ -n "$KGDAG_BUNDLE" ] && echo 1 || echo 0) + $([ -n "$DFLASH2_SRC" ] && echo 1 || echo 0) ))
+TOTAL_CUBINS=$(( ${#FAST_MATH_UNITS[@]} + ${#STRICT_UNITS[@]} + ${#HINT_STRICT_UNITS[@]} + $([ -n "$KGDAG_BUNDLE" ] && echo 1 || echo 0) + $([ -n "$DFLASH2_SRC" ] && echo 1 || echo 0) ))
 echo "Built $TOTAL_CUBINS cubins + $MANIFEST ($ARCH)"

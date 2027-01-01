@@ -54,9 +54,13 @@ const CUDA_RECIPE_SPECS = [_]struct {
     expected_prefill_chunk: ?u32,
 }{
     .{ .stem = "default", .path = "recipes/cuda/default.yaml", .parent = null, .expected_route = "cuda", .expected_prefill_chunk = null },
+    .{ .stem = "default@hint8", .path = "recipes/cuda/default@hint8.yaml", .parent = "default", .expected_route = "cuda", .expected_prefill_chunk = null },
     .{ .stem = "sm120-rtx5090", .path = "recipes/cuda/sm120-rtx5090.yaml", .parent = "default", .expected_route = "cuda", .expected_prefill_chunk = null },
+    .{ .stem = "sm120-rtx5090@hint8", .path = "recipes/cuda/sm120-rtx5090@hint8.yaml", .parent = "default@hint8", .expected_route = "cuda", .expected_prefill_chunk = null },
     .{ .stem = "sm120-rtx-pro-6000", .path = "recipes/cuda/sm120-rtx-pro-6000.yaml", .parent = "default", .expected_route = "cuda", .expected_prefill_chunk = null },
+    .{ .stem = "sm120-rtx-pro-6000@hint8", .path = "recipes/cuda/sm120-rtx-pro-6000@hint8.yaml", .parent = "default@hint8", .expected_route = "cuda", .expected_prefill_chunk = null },
     .{ .stem = "sm121-gb10", .path = "recipes/cuda/sm121-gb10.yaml", .parent = "default", .expected_route = "cuda", .expected_prefill_chunk = null },
+    .{ .stem = "sm121-gb10@hint8", .path = "recipes/cuda/sm121-gb10@hint8.yaml", .parent = "default@hint8", .expected_route = "cuda", .expected_prefill_chunk = null },
 };
 
 const FORBIDDEN_TOKENS = [_][]const u8{
@@ -100,10 +104,11 @@ fn validateRecipeBytes(
                 return error.ChildViolatesParent;
             }
         } else if (is_cuda) {
+            const is_chip_specific = std.mem.indexOf(u8, bytes, "device_id:") != null;
             const has_arch = std.mem.indexOf(u8, bytes, "arch: x86_64") != null or
                 std.mem.indexOf(u8, bytes, "arch: arm64") != null;
             if (std.mem.indexOf(u8, bytes, "os: linux") == null or
-                !has_arch or
+                (is_chip_specific and !has_arch) or
                 std.mem.indexOf(u8, bytes, "fp4") == null or
                 std.mem.indexOf(u8, bytes, "fp8") == null or
                 std.mem.indexOf(u8, bytes, "tma") == null or
@@ -301,8 +306,8 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
     defer set.deinit(testing.allocator);
 
-    // Exact 14 recipes (7 Metal + 3 RDNA4 + 4 CUDA) sealed with zero skipped entries and zero conflicts.
-    try testing.expectEqual(@as(usize, 14), set.recipes.len);
+    // Exact 18 recipes (7 Metal + 3 RDNA4 + 8 CUDA) sealed with zero skipped entries and zero conflicts.
+    try testing.expectEqual(@as(usize, 18), set.recipes.len);
     try testing.expectEqual(@as(usize, 0), set.skipped.len);
 
     // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
@@ -551,6 +556,15 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("cuda/sm120-rtx5090", set.recipes[sel.chain[1]].name);
     }
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &rtx5090, "cuda", null, "hint8", &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("cuda/default@hint8", set.recipes[sel.chain[1]].name);
+        try testing.expectEqualStrings("cuda/sm120-rtx5090@hint8", set.recipes[sel.chain[2]].name);
+    }
 
     // NVIDIA RTX PRO 6000 Blackwell (sm_120, 96 GiB discrete) selects `cuda/default` -> `cuda/sm120-rtx-pro-6000`.
     var rtx6000 = try qd.testProfile(testing.allocator, .{
@@ -575,6 +589,15 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("cuda/sm120-rtx-pro-6000", set.recipes[sel.chain[1]].name);
     }
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &rtx6000, "cuda", null, "hint8", &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("cuda/default@hint8", set.recipes[sel.chain[1]].name);
+        try testing.expectEqualStrings("cuda/sm120-rtx-pro-6000@hint8", set.recipes[sel.chain[2]].name);
+    }
 
     // NVIDIA GB10 DGX Spark (sm_121, 128 GiB unified) selects `cuda/default` -> `cuda/sm121-gb10`.
     var gb10_spark = try qd.testProfile(testing.allocator, .{
@@ -598,6 +621,15 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqual(@as(usize, 2), sel.chain.len);
         try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("cuda/sm121-gb10", set.recipes[sel.chain[1]].name);
+    }
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &gb10_spark, "cuda", null, "hint8", &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("cuda/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("cuda/default@hint8", set.recipes[sel.chain[1]].name);
+        try testing.expectEqualStrings("cuda/sm121-gb10@hint8", set.recipes[sel.chain[2]].name);
     }
 }
 
@@ -703,10 +735,11 @@ test "recipe_contract: #482 optional Metal weight packs, recipe serve.weight lis
 
     for (WEIGHT_SPECS) |spec| {
         const expected_size: u64 = spec.pack_bytes + if (spec.has_shared_companions) SHARED_P4_COMPANION_BYTES else 0;
+        const expected_endpoints: []const u8 = if (spec.has_shared_companions) "[metal, cuda]" else "[metal]";
         const header = try std.fmt.allocPrint(
             testing.allocator,
-            "  {s}:\n    source: hf://{s}@{s}\n    optional: true\n    size: {d}\n    endpoints: [metal]\n    files:\n",
-            .{ spec.name, spec.repo, spec.rev, expected_size },
+            "  {s}:\n    source: hf://{s}@{s}\n    optional: true\n    size: {d}\n    endpoints: {s}\n    files:\n",
+            .{ spec.name, spec.repo, spec.rev, expected_size, expected_endpoints },
         );
         defer testing.allocator.free(header);
         const start = std.mem.indexOf(u8, qpk_yaml, header) orelse return error.MissingOptionalWeightDecl;

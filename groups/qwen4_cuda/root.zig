@@ -2,7 +2,7 @@
 //! `qwen4_cuda` — Qwen4 NVIDIA CUDA SM120 kernel group catalog and fusion graph specs.
 //!
 //! Single-owner source of truth for:
-//! - Every AOT `.cubin` unit (`units.CUBIN_UNITS`, 36 units across 6 kernel groups) and its
+//! - Every AOT `.cubin` unit (`units.CUBIN_UNITS`, 41 units across 6 kernel groups) and its
 //!   exact `fast_math` vs `strict_ieee` compile flag contract matching `scripts/build-cuda-cubins.sh`.
 //! - Every SM120 fusion graph (`graphs.FUSION_GRAPHS`) and multi-stream CUDA Graph lane rule
 //!   (Shared Expert Lane 1 overlap, QSA 3-way overlap, PDL/plain launch policies).
@@ -23,8 +23,8 @@ test {
     _ = dispatch;
 }
 
-test "qwen4_cuda: 36 units are unique, cover all 6 groups, and match 13 fast_math + 23 strict_ieee" {
-    try std.testing.expectEqual(@as(usize, 36), units.CUBIN_UNITS.len);
+test "qwen4_cuda: 41 units are unique, cover all 6 groups, and match 13 fast_math + 28 strict_ieee" {
+    try std.testing.expectEqual(@as(usize, 41), units.CUBIN_UNITS.len);
     try std.testing.expectEqual(units.FAST_MATH_UNIT_COUNT, units.countByMathMode(.fast_math));
     try std.testing.expectEqual(units.STRICT_IEEE_UNIT_COUNT, units.countByMathMode(.strict_ieee));
 
