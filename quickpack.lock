@@ -10,7 +10,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "f9e02c2f7cfb0abe454f9ba77af7efff0360b15646895a1d02752eecc57c9769"
+    resolution: "459e0ef26334f8f1d04dd995e17f8dd1e6398bada11465a29d5e6f9ea561bb29"
     packages: {}
   cuda/linux/x86_64:
     backend: cuda
@@ -21,7 +21,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "d23cc7aecb954de3f20948e231acafb0fe619a0917fc7d83c0637d62edf7ca76"
+    resolution: "49b5350fb8f79a3dd96fe154374e4730e0066f6414a089b4f523e3f047bfccc7"
     packages: {}
   metal/macos/arm64:
     backend: metal
@@ -32,7 +32,7 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "30924124f843045c61af2aadad1b828959fb24874a8414075bed35993ffa5ed0"
+    resolution: "39dd7c9c16d68126de5f0bd670b91a6c0e6e01939201fcdbb09676b31937517d"
     packages: {}
   rdna4/linux/x86_64:
     backend: rdna4
@@ -43,5 +43,5 @@ sections:
       - metal
       - rdna4
     build_mode: no-build
-    resolution: "a231bc927aeddeee668e33a62eb88e3bb8b6fea258436628e45ec3fae9f1d3f9"
+    resolution: "30c4a0197b32781cfe5baff9441b65eeb20c4e535b49993eac6edaa2ca1b1fd7"
     packages: {}

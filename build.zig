@@ -1566,6 +1566,7 @@ pub fn build(b: *std.Build) void {
     run_group_serve.setCwd(b.path("."));
     gpu_step.dependOn(&run_group_serve.step);
     b.step("gpu-group-serve-parity", "Serve several requests with DFlash2 drafts: each answer is the one the request gets alone").dependOn(&run_group_serve.step);
+    b.step("gpu-group-serve-compile", "Build gpu-group-serve-parity without running it").dependOn(&b.addInstallArtifact(group_serve_test, .{}).step);
 
     // Issue #207 item 2: Single-wait greedy DFlash2 rounds with cached PLE (`ple_mode="cached"`).
     const df2_1sync_cached_ple_test = addStrictTest(b, runner, .{

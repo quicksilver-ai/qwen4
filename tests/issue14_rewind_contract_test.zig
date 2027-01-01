@@ -310,6 +310,8 @@ test "issue14 P6: rewindSlotState(0) forces full GPU reset even when kv_pos == 0
     exec.cfg = std.mem.zeroes(qwen4.config.Config);
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
+    exec.pending_batched = null;
+    exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &.{};
 

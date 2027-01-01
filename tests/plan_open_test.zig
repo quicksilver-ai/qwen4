@@ -6133,7 +6133,7 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         var without = try open.plan(requests, LARGE, false);
         defer without.deinit();
         try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with.state_spec.draft_requests);
-        try testing.expectEqual(Policy.stepRows(requests, 2), with.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(Policy.stepRows(with.state_spec.group_rows, with.state_spec.draft_group_rows, requests, 2), with.scratch_peak.base.max_decode_batch);
         try testing.expect(with.memory_contract.first_extra_block_fixed_bytes > 0);
         try testing.expectEqual(@as(u32, 0), without.state_spec.draft_requests);
         try testing.expectEqual(requests, without.scratch_peak.base.max_decode_batch);
@@ -6156,10 +6156,160 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         }
     }
 
+    // Only the option plans steps of more than 16 rows, and no more than the requests that may come.
+    const rows_option = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    defer _ = c_env.unsetenv(rows_option);
+    for ([_]struct { ?[*:0]const u8, u32, u32 }{ .{ null, 32, 16 }, .{ "32", 32, 32 }, .{ "32", 24, 24 }, .{ "32", 64, 32 } }) |c| {
+        if (c[0]) |v| _ = c_env.setenv(rows_option, v, 1) else _ = c_env.unsetenv(rows_option);
+        var wide = try open.plan(c[1], LARGE, false);
+        defer wide.deinit();
+        try testing.expectEqual(c[2], wide.scratch_peak.base.max_decode_batch);
+    }
+    _ = c_env.unsetenv(rows_option);
+
     var alone = try open.plan(1, LARGE, true);
     defer alone.deinit();
     try testing.expectEqual(@as(u32, 0), alone.state_spec.draft_requests);
     try testing.expectEqual(@as(u32, 1), alone.scratch_peak.base.max_decode_batch);
+
+    // B2: at max_concurrent=16, GDN round buffers live in GroupCaptures (draft_requests sets, NOT
+    // one per pool place), so extra pool blocks carry zero per-place GDN-round overhead.
+    {
+        var with16 = try open.plan(16, LARGE, true);
+        defer with16.deinit();
+        var without16 = try open.plan(16, LARGE, false);
+        defer without16.deinit();
+        try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with16.state_spec.draft_requests);
+        try testing.expectEqual(@as(u32, 0), without16.state_spec.draft_requests);
+        // Per-place extra pool block size is identical with vs without group drafts (0 B/place GDN-round tax).
+        try testing.expectEqual(without16.memory_contract.bytes_per_page, with16.memory_contract.bytes_per_page);
+        try testing.expectEqual(without16.memory_contract.extra_block_count, with16.memory_contract.extra_block_count);
+        const fixed_diff = with16.memory_contract.first_extra_block_fixed_bytes;
+        try testing.expect(fixed_diff > 0);
+        // GroupCaptures holds only `draft_requests = 2` sets (well below 16 places * ~9.4 MiB = ~150 MiB).
+        try testing.expect(fixed_diff < 64 * 1024 * 1024);
+    }
+
+    // B4: with MLX_SERVE_QWEN4_GROUP_ROWS=32 and default draft cap 16, plain steps plan for 32 rows
+    // while draft_group_rows stays 16 (single owner in BatchGroupPolicy / SlotStateSpec).
+    {
+        _ = c_env.setenv(rows_option, "32", 1);
+        defer _ = c_env.unsetenv(rows_option);
+        var wide32 = try open.plan(32, LARGE, true);
+        defer wide32.deinit();
+        try testing.expectEqual(@as(u32, 32), wide32.state_spec.group_rows);
+        try testing.expectEqual(@as(u32, 16), wide32.state_spec.draft_group_rows);
+        try testing.expectEqual(@as(u32, 32), wide32.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(@as(u32, 16), Policy.draftStepRows(wide32.state_spec.draft_group_rows, 32, wide32.state_spec.draft_requests));
+    }
+
+    // The rows of a step: the default is 16, and a smaller value or no number is the default.
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 8 }, .{ 8, 8 }, .{ 16, 16 }, .{ 64, 16 } }) |c| {
+        _ = c_env.unsetenv(rows_option);
+        var default = try open.plan(c[0], LARGE, true);
+        defer default.deinit();
+        try testing.expectEqual(@as(u32, 16), default.state_spec.group_rows);
+        try testing.expectEqual(c[1], default.scratch_peak.base.max_decode_batch);
+        for ([_][*:0]const u8{ "16", "4", "many" }) |value| {
+            _ = c_env.setenv(rows_option, value, 1);
+            var same = try open.plan(c[0], LARGE, true);
+            defer same.deinit();
+            try testing.expectEqual(default.memory.loadBytes(), same.memory.loadBytes());
+            try testing.expectEqual(default.memory_contract, same.memory_contract);
+            try testing.expectEqual(default.scratch_peak.base.max_decode_batch, same.scratch_peak.base.max_decode_batch);
+        }
+    }
+
+    // With 32 rows, the plan grows, and everybody who asks for the limit gets the same.
+    _ = c_env.unsetenv(rows_option);
+    var small = try open.plan(64, LARGE, true);
+    defer small.deinit();
+    _ = c_env.setenv(rows_option, "32", 1);
+    var large = try open.plan(64, LARGE, true);
+    defer large.deinit();
+    try testing.expect(large.memory_contract.first_extra_block_fixed_bytes > small.memory_contract.first_extra_block_fixed_bytes);
+    try testing.expect(large.memory.loadBytes() >= small.memory.loadBytes());
+    var exec: exec_mod.MetalExecutor = undefined;
+    exec.state_spec = large.state_spec;
+    try testing.expectEqual(@as(u32, 32), exec.groupRows());
+    try testing.expectEqual(@as(u32, 32), exec.groupRequests());
+    try testing.expectEqual(exec.groupRows(), Policy.configuredGroupRows(.hint8));
+    try testing.expectEqual(@as(u32, 16), Policy.configuredGroupRows(.oq4e));
+    try testing.expectEqual(exec.groupRows(), large.scratch_peak.base.max_decode_batch);
+    try testing.expectEqual(@as(usize, 2), exec_mod.GroupCaptures.count(large.state_spec));
+
+    const planCaptures = struct {
+        fn run(gpa: std.mem.Allocator, spec: exec_mod.SlotStateSpec) !void {
+            try testing.expect(try exec_mod.GroupCaptures.planBytes(gpa, spec) > 0);
+        }
+    }.run;
+    try testing.checkAllAllocationFailures(testing.allocator, planCaptures, .{large.state_spec});
+}
+
+test "planOpen (hunt-1231rg): dropGroupDrafts re-plans small-window drafter scratch to match unset plan" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Plan = exec_mod.MetalExecutor.OpenPlan;
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const option = "MLX_SERVE_QWEN4_GROUP_DRAFT_REQUESTS";
+    const Open = struct {
+        dir: []const u8,
+        drafter: []const u8,
+        cfg: qwen4.config.Config,
+
+        fn plan(self: @This(), requests: u32, budget: u64, group_draft_val: ?[*:0]const u8) !Plan {
+            if (group_draft_val) |v| _ = c_env.setenv(option, v, 1) else _ = c_env.unsetenv(option);
+            defer _ = c_env.unsetenv(option);
+            // Small drafter_window=8 and small context_window=64 so group commit+draft scratch
+            // exceeds both solo drafter base and prefill scratch (red proof for #hunt-1231rg).
+            return exec_mod.MetalExecutor.planOpenWithDrafterWindow(testing.allocator, self.dir, self.cfg, .hint8, .resident, null, 64, null, .bf16, true, requests, budget, budget, null, null, true, self.drafter, 8, null);
+        }
+    };
+    const open: Open = .{ .dir = model_dir, .drafter = df2_dir, .cfg = cfg };
+    const LARGE: u64 = 96 * 1024 * 1024 * 1024;
+
+    var plain_large = try open.plan(4, LARGE, "1");
+    defer plain_large.deinit();
+    var with_large = try open.plan(4, LARGE, "4");
+    defer with_large.deinit();
+    try testing.expectEqual(@as(u32, 4), with_large.state_spec.draft_requests);
+    try testing.expect(with_large.drafter_chained_scratch_bytes > plain_large.drafter_chained_scratch_bytes);
+    try testing.expect(with_large.memory.bytes(.scratch) > plain_large.memory.bytes(.scratch));
+
+    const no_drafts_load = plain_large.memory.loadBytes();
+    var plain_tight = try open.plan(4, no_drafts_load, "1");
+    defer plain_tight.deinit();
+    for ([_]?[*:0]const u8{ "4", null }) |env_val| {
+        var dropped = try open.plan(4, no_drafts_load, env_val);
+        defer dropped.deinit();
+
+        try testing.expectEqual(@as(u32, 0), dropped.state_spec.draft_requests);
+        try testing.expectEqual(plain_tight.drafter_chained_scratch_bytes, dropped.drafter_chained_scratch_bytes);
+        try testing.expectEqual(plain_tight.scratch_peak.extras, dropped.scratch_peak.extras);
+        try testing.expectEqual(plain_tight.memory.loadBytes(), dropped.memory.loadBytes());
+        for (std.enums.values(qwen4.memory_plan.Part)) |part| {
+            try testing.expectEqual(plain_tight.memory.bytes(part), dropped.memory.bytes(part));
+        }
+        try testing.expectEqual(plain_tight.memory_contract, dropped.memory_contract);
+    }
+
+    // With the default of 16 rows, up to 16 requests may draft.
+    for ([_]struct { [*:0]const u8, u32 }{ .{ "12", 12 }, .{ "16", 16 }, .{ "17", 16 } }) |c| {
+        var many = try open.plan(20, LARGE, c[0]);
+        defer many.deinit();
+        try testing.expectEqual(c[1], many.state_spec.draft_requests);
+    }
 }
 
 test "planOpen (#468): at open, the plan for 16 requests is the plan for one" {

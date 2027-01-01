@@ -1,6 +1,6 @@
 .{
     .name = .qwen4,
-    .version = "0.2.0",
+    .version = "0.2.1",
     .fingerprint = 0x60ae1d105ac94385,
     .minimum_zig_version = "0.17.1",
     .paths = .{
@@ -33,10 +33,11 @@
             .url = "https://github.com/davidtai/turbonax/archive/fb233b5906821adb2a92bc1a4a1949c7aa2ab90a.tar.gz",
             .hash = "turbonax-0.1.0-1X9VxDgYiwJGLfMRcBKwPwKM_nexI2DeBCVXaojWav-t",
         },
-        // Lazy MIT source tarball for `-Dprecompile-cuda=true` (Basalt v0.11.0 14a54d72; never fetched on Metal/AMD).
+        // Lazy MIT source pin for `-Dprecompile-cuda=true` (Basalt v0.11.0 14a54d72; never fetched on Metal/AMD).
+        // Uses `git+https://` so Zig's global package cache stores a single-prefix archive without double-wrapping.
         .basalt = .{
-            .url = "https://github.com/jesdga95/basalt/archive/14a54d72362ff3c92d15acc19fd3054cf20bc3b6.tar.gz",
-            .hash = "N-V-__8AALfkqwLsb3kWVWUO8FyALQr0bNZI_VFXCEyKEEfS",
+            .url = "git+https://github.com/jesdga95/basalt.git#14a54d72362ff3c92d15acc19fd3054cf20bc3b6",
+            .hash = "N-V-__8AALfkqwKb0bDHTx1YvB410LOvy4O8PUd1AliN4IEC",
             .lazy = true,
         },
     },

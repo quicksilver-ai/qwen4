@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const route = @import("../route.zig");
 const spec_decode = @import("spec_decode.zig");
 
 pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, oq4e };
@@ -17,12 +18,58 @@ pub const Pack = enum { hint8, hint4l, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16
 /// and Track B (batched speculative verify). Drives micro-batch splitting, `O(G)` scratch
 /// arena sizing, and load-time FC prewarm (`rt_jit == 0`, `late_fc == 0`).
 pub const BatchGroupPolicy = struct {
-    /// PR A1 group ceiling: `1..16` rows stay 0-ULP bit-identical to solo `M = 1` across
-    /// every served pack (HINT8, HINT4L, HINT2..6v2, oQ4e).
+    /// Most rows of one launch of the kernels that a step shares between its rows, and the default for a step. `1..16`
+    /// rows stay 0-ULP bit-identical to solo `M = 1` across every served pack (HINT8, HINT4L, HINT2..6v2, oQ4e).
     pub const A1_MAX_GROUP_ROWS: u32 = 16;
+    /// The most rows that the kernels of a step take today: two launches in the same wave (`launchRows`).
+    pub const SERVED_STEP_ROWS: u32 = 2 * A1_MAX_GROUP_ROWS;
+    /// Default row ceiling for steps WITH drafts: keeps 5..8 requests at `<= 16` rows (1 MoE pass, `c1184b30`
+    /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 32`.
+    pub const DRAFT_GROUP_MAX_ROWS: u32 = A1_MAX_GROUP_ROWS;
+    /// The most rows that the host memory of a step is made for: the next token and the drafts of each request.
+    pub const MAX_STEP_ROWS: u32 = 512;
+    /// The most requests of a step. The request tables of turbonax have no more places (`request_table.MAX_REQUESTS`).
+    pub const MAX_STEP_REQUESTS: u32 = 256;
 
-    pub fn maxGroupRows(max_concurrent: u32) u32 {
-        return @min(@max(max_concurrent, 1), A1_MAX_GROUP_ROWS);
+    /// The most rows of a step WITHOUT drafts on this route, from `MLX_SERVE_QWEN4_GROUP_ROWS`. Read once when the
+    /// model opens; from then on `MetalExecutor.groupRows` has it, and it is the `group_rows` of the functions below.
+    /// Default stays at `A1_MAX_GROUP_ROWS` until the 17..31-request cell of `41f1038a` clears raising it to 32.
+    pub fn configuredGroupRows(active_route: route.ActiveRoute) u32 {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_ROWS") orelse return A1_MAX_GROUP_ROWS;
+        return groupRowsFrom(active_route, std.mem.span(raw));
+    }
+
+    /// The most rows of a step WITH drafts, owned here alongside `configuredGroupRows`. Defaults to
+    /// `DRAFT_GROUP_MAX_ROWS = 16` (5..8 requests stay at `<= 16` rows, 9+ decode plain).
+    /// `MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS` is a test-only override up to `plain_group_rows` for
+    /// wide-kernel cells (`served_capture` only captures plain 17..32 steps by default).
+    pub fn configuredDraftGroupRows(plain_group_rows: u32) u32 {
+        const cap = @max(A1_MAX_GROUP_ROWS, plain_group_rows);
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS") orelse return @min(DRAFT_GROUP_MAX_ROWS, cap);
+        return draftGroupRowsFrom(cap, std.mem.span(raw));
+    }
+
+    fn draftGroupRowsFrom(plain_group_rows: u32, text: []const u8) u32 {
+        const cap = @max(A1_MAX_GROUP_ROWS, plain_group_rows);
+        const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return @min(DRAFT_GROUP_MAX_ROWS, cap);
+        return std.math.clamp(n, A1_MAX_GROUP_ROWS, cap);
+    }
+
+    fn groupRowsFrom(active_route: route.ActiveRoute, text: []const u8) u32 {
+        if (active_route != .hint8) return A1_MAX_GROUP_ROWS;
+        const n = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return A1_MAX_GROUP_ROWS;
+        return std.math.clamp(n, A1_MAX_GROUP_ROWS, SERVED_STEP_ROWS);
+    }
+
+    /// The most requests of a step in which each has one row.
+    pub fn maxGroupRows(group_rows: u32, max_concurrent: u32) u32 {
+        return @min(@max(max_concurrent, 1), group_rows, MAX_STEP_REQUESTS);
+    }
+
+    /// Rows of the first launch of a step of `rows` rows; the second takes the rest. Both take at least 8 rows,
+    /// because the BF16 LM head has no kernel for 2 and 3.
+    pub fn launchRows(rows: u32) u32 {
+        return if (rows <= A1_MAX_GROUP_ROWS) rows else (rows + 1) / 2;
     }
 
     /// The largest number of requests that may draft while they decode together. With more, a step has one row for
@@ -35,18 +82,26 @@ pub const BatchGroupPolicy = struct {
     pub const GROUP_DRAFT_MAX_ROWS: u32 = 4;
 
     /// The rows that a request may have in a step for `requests` requests: the next token and its drafts. 1 = no drafts.
-    /// `max_requests` is `GROUP_DRAFT_MAX_REQUESTS`, or more in a test. Above 8 requests, the rows need several steps.
-    pub fn draftRows(requests: u32, max_requests: u32) u32 {
+    /// `max_requests` is `GROUP_DRAFT_MAX_REQUESTS`, or more in a test. More than `group_rows / 2` requests need several
+    /// steps.
+    pub fn draftRows(group_rows: u32, requests: u32, max_requests: u32) u32 {
         if (requests == 0 or requests > max_requests) return 1;
-        return std.math.clamp(A1_MAX_GROUP_ROWS / requests, 2, GROUP_DRAFT_MAX_ROWS);
+        return std.math.clamp(group_rows / requests, 2, GROUP_DRAFT_MAX_ROWS);
     }
 
-    /// The most rows of a step for several requests: one for each, or those of the requests that draft. Dispatch, scratch
-    /// and the kernels made at load all ask here. `draft_requests` is 0 without a drafter for groups.
-    pub fn stepRows(max_concurrent: u32, draft_requests: u32) u32 {
+    /// Single-owner maximum rows of a step WITH drafts (check or draft). Bounded by `draft_group_rows`,
+    /// never by the wider plain `group_rows`. Returns 0 when fewer than 2 requests may draft.
+    pub fn draftStepRows(draft_group_rows: u32, max_concurrent: u32, draft_requests: u32) u32 {
         const drafting = @min(max_concurrent, draft_requests);
-        const with_drafts = if (drafting < 2) 0 else @min(drafting * GROUP_DRAFT_MAX_ROWS, A1_MAX_GROUP_ROWS);
-        return @max(maxGroupRows(max_concurrent), with_drafts);
+        if (drafting < 2) return 0;
+        const with_drafts = @min(drafting *| GROUP_DRAFT_MAX_ROWS, draft_group_rows);
+        return @max(maxGroupRows(draft_group_rows, max_concurrent), with_drafts);
+    }
+
+    /// The most rows of a step for several requests: plain steps up to `group_rows`, or drafting steps
+    /// up to `draft_group_rows`. Dispatch, scratch and load-time prewarm all ask here.
+    pub fn stepRows(group_rows: u32, draft_group_rows: u32, max_concurrent: u32, draft_requests: u32) u32 {
+        return @max(maxGroupRows(group_rows, max_concurrent), draftStepRows(draft_group_rows, max_concurrent, draft_requests));
     }
 
     pub fn groupCount(total_rows: u32, group_cap: u32) u32 {
@@ -70,9 +125,6 @@ pub const BatchGroupPolicy = struct {
     }
 };
 
-/// Single-owner maximum active rows per batched decode group (`1..16`), shared across planner,
-/// scratch sizing, prewarm, and batched decode dispatch.
-pub const MAX_BATCH_SLOTS: u32 = BatchGroupPolicy.A1_MAX_GROUP_ROWS;
 
 /// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
 ///
@@ -126,7 +178,31 @@ pub const MoeServingPolicy = struct {
         }
         return max_m;
     }
+
+    /// HINT4v2 RegDirect (turbonax#397) against `encodeMoeUnifiedVerify` in calls of up to 16 rows, on an M5 Ultra:
+    /// 16 rows +38 %, 18 rows +10 %, 24 rows -1.6 %, 32 rows -18.4 % time. So it is no candidate below 24 rows.
+    pub const HINT4V2_REGDIRECT_CANDIDATE_MIN_M: u32 = 24;
+    /// Nothing launches it yet. It needs the server test at 8, 16 and 32 requests, and a quality run.
+    pub const HINT4V2_REGDIRECT_SERVED: bool = false;
+
+    pub fn isHint4v2RegdirectCandidate(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+        return pack == .hint4v2_s16d16 and rows >= HINT4V2_REGDIRECT_CANDIDATE_MIN_M;
+    }
+
+    pub fn useServedHint4v2Regdirect(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+        return HINT4V2_REGDIRECT_SERVED and isHint4v2RegdirectCandidate(pack, rows);
+    }
 };
+
+test "step_kernels: RegDirect for HINT4v2 is a candidate from 24 rows on, and not served" {
+    const P = MoeServingPolicy;
+    for (std.enums.values(turbonax_nax_int8.MoeUnifiedPack)) |pack| {
+        for ([_]u32{ 0, 1, 16, 18, 23, 24, 32, 64, 512 }) |rows| {
+            try std.testing.expectEqual(pack == .hint4v2_s16d16 and rows >= 24, P.isHint4v2RegdirectCandidate(pack, rows));
+            try std.testing.expect(!P.useServedHint4v2Regdirect(pack, rows));
+        }
+    }
+}
 
 /// `line`: every drafted token follows the one before it. `tree`: the draft branches.
 pub const Shape = enum { decode, line, tree };
@@ -250,19 +326,59 @@ pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
     };
 }
 
-/// Single-owner Pass-1 row cap for Q2 top-32/top-16 LM-head kernels (`q2_lm_head.zig:407`):
-///   - `.hint` with LSE (`k=32`, default): `8` rows (`q2_nax_smallm_lse1`)
-///   - `.hint` without LSE (`k=16`, `MLX_SERVE_QWEN4_Q2_RERANK_K=16`): `12` rows (`q2_nax_smallm_lse0`)
-///   - `.oq4e`: `12` rows (`q2_nax_smallm_lse0`)
-/// Used by Pass-1 chunking, entry validation, comments, and batched scratch sizing.
+/// Single-owner Pass-1 policy for Q2-G64 draft LM-head kernels (`turbonax_nax_int8.q2_lm_head`):
+///   - Delegates kernel selection directly to `q2_lm_head.selectQ2Pass1Kernel(m, k_dim, eff_lse)`
+///     so `qwen4` keeps zero duplicate SmallM threshold copies (`12 lse0 / 8 lse1`).
+///   - Caps served wide-M Pass-1 at `SERVED_WIDE_MAX_ROWS = 64` (never serves
+///     `wide_nax_m128_bn64` above 64 until hardware-timed).
+///   - Independent of `BatchGroupPolicy.A1_MAX_GROUP_ROWS`: batched drafting hits `m_draft = B*(W-1)`
+///     (e.g. `24` rows at `B=8, W=4`) even when trunk verify stays at 16 rows.
 pub const Q2LmHeadKind = enum { hint, oq4e };
 
 pub const Q2LmHeadPolicy = struct {
-    pub fn maxPass1Rows(kind: Q2LmHeadKind, need_lse: bool) u32 {
-        return switch (kind) {
-            .hint => if (need_lse) 8 else 12,
-            .oq4e => 12,
+    const q2m = turbonax_nax_int8.q2_lm_head;
+
+    pub const SERVED_WIDE_MAX_ROWS: u32 = 64;
+    pub const MAX_CHUNKED_BATCH_ROWS: u32 = 512;
+
+    pub fn selectPass1Kernel(kind: Q2LmHeadKind, m_rows: u32, k_dim: u32, need_lse: bool) ?q2m.Q2Pass1Kernel {
+        if (m_rows == 0 or m_rows > SERVED_WIDE_MAX_ROWS) return null;
+        const eff_lse = (kind == .hint) and need_lse;
+        const kernel = q2m.selectQ2Pass1Kernel(m_rows, k_dim, eff_lse) catch return null;
+        if (kernel == .wide_nax_m128_bn64) return null;
+        return kernel;
+    }
+
+    pub fn maxPass1Rows(_: Q2LmHeadKind, _: bool) u32 {
+        return SERVED_WIDE_MAX_ROWS;
+    }
+
+    pub fn bnForKernel(kernel: q2m.Q2Pass1Kernel) u32 {
+        return switch (kernel) {
+            .gemv_bm1, .wide_nax => 128,
+            .nax_smallm, .wide_nax_m128_bn64 => 64,
         };
+    }
+
+    pub fn maxPass1Tgs(vocab: u32) u32 {
+        return @max(
+            q2m.numTgsForPass1Kernel(.nax_smallm, vocab),
+            @max(
+                q2m.numTgsForPass1Kernel(.gemv_bm1, vocab),
+                q2m.numTgsForPass1Kernel(.wide_nax, vocab),
+            ),
+        );
+    }
+
+    /// Served wide-M Pass-1 bundles derived from `allWideNaxPass1Bundles()` and `selectPass1Kernel`,
+    /// excluding `.wide_nax_m128_bn64` while `SERVED_WIDE_MAX_ROWS == 64`.
+    pub fn servedWidePass1Bundles() [2]@TypeOf(q2m.q2_wide_nax_lse0_bundle) {
+        const all = q2m.allWideNaxPass1Bundles();
+        // Order in `allWideNaxPass1Bundles()` is `[wide_nax lse0, wide_nax lse1, m128_bn64 lse0, m128_bn64 lse1]`.
+        const k0 = selectPass1Kernel(.hint, SERVED_WIDE_MAX_ROWS, 2048, false).?;
+        const k1 = selectPass1Kernel(.hint, SERVED_WIDE_MAX_ROWS, 2048, true).?;
+        std.debug.assert(k0 == .wide_nax and k1 == .wide_nax);
+        return .{ all[0], all[1] };
     }
 };
 
@@ -281,7 +397,8 @@ pub fn forceChunkedDenseGemv(kind: StepDispatchKind) bool {
     return kind == .batched_decode;
 }
 
-/// Most rows of a BF16 LM head, which is always one launch. More rows run the FP32 head in launches of up to 8.
+/// Most rows of one launch of the BF16 LM head. A batch of more rows takes two launches (`launchRows`), any other step
+/// runs the FP32 head in launches of up to 8.
 pub fn bf16HeadMaxRows(kind: StepDispatchKind) u32 {
     return switch (kind) {
         .batched_decode => turbonax_nax_int8.dispatch.MAX_COMPILED_BM,
@@ -337,10 +454,32 @@ test "step_kernels: steps that do not exist are refused" {
 }
 
 test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
-    try std.testing.expectEqual(@as(u32, 8), Q2LmHeadPolicy.maxPass1Rows(.hint, true));
-    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.hint, false));
-    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.oq4e, false));
-    try std.testing.expectEqual(@as(u32, 12), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
+    const q2m = turbonax_nax_int8.q2_lm_head;
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.hint, true));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.hint, false));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.oq4e, false));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.maxPass1Rows(.oq4e, true));
+
+    // Single-owner selector boundaries match `turbonax_nax_int8.q2_lm_head.selectQ2Pass1Kernel`
+    // and fail closed above `SERVED_WIDE_MAX_ROWS = 64` (never serves `wide_nax_m128_bn64`).
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 0, 2048, false) == null);
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 65, 2048, false) == null);
+    try std.testing.expect(Q2LmHeadPolicy.selectPass1Kernel(.hint, 65, 2048, true) == null);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.gemv_bm1, Q2LmHeadPolicy.selectPass1Kernel(.hint, 1, 2048, false).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.nax_smallm, Q2LmHeadPolicy.selectPass1Kernel(.hint, 8, 2048, true).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 9, 2048, true).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.nax_smallm, Q2LmHeadPolicy.selectPass1Kernel(.hint, 12, 2048, false).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 13, 2048, false).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 24, 2048, true).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.hint, 64, 2048, false).?);
+    try std.testing.expectEqual(q2m.Q2Pass1Kernel.wide_nax, Q2LmHeadPolicy.selectPass1Kernel(.oq4e, 24, 2048, false).?);
+    try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.bnForKernel(.gemv_bm1));
+    try std.testing.expectEqual(@as(u32, 64), Q2LmHeadPolicy.bnForKernel(.nax_smallm));
+    try std.testing.expectEqual(@as(u32, 128), Q2LmHeadPolicy.bnForKernel(.wide_nax));
+    const wide_bundles = Q2LmHeadPolicy.servedWidePass1Bundles();
+    try std.testing.expectEqualStrings(q2m.q2Pass1BundleFor(.wide_nax, false).fn_name_z, wide_bundles[0].fn_name_z);
+    try std.testing.expectEqualStrings(q2m.q2Pass1BundleFor(.wide_nax, true).fn_name_z, wide_bundles[1].fn_name_z);
+
     try std.testing.expect(!forceChunkedDenseGemv(.prompt_or_verify));
     try std.testing.expect(forceChunkedDenseGemv(.batched_decode));
 }
@@ -348,37 +487,84 @@ test "step_kernels: Q2LmHeadPolicy and StepDispatchKind single-owner caps" {
 test "step_kernels: only a few requests draft while they decode together" {
     const P = BatchGroupPolicy;
     const limit = P.GROUP_DRAFT_MAX_REQUESTS;
-    try std.testing.expectEqual(@as(u32, 1), P.draftRows(0, limit));
-    try std.testing.expectEqual(P.GROUP_DRAFT_MAX_ROWS, P.draftRows(limit, limit));
-    for ([_]u32{ limit + 1, 4, 9, 16, 1024 }) |n| try std.testing.expectEqual(@as(u32, 1), P.draftRows(n, limit));
+    const default = P.A1_MAX_GROUP_ROWS;
+    try std.testing.expectEqual(@as(u32, 1), P.draftRows(default, 0, limit));
+    try std.testing.expectEqual(P.GROUP_DRAFT_MAX_ROWS, P.draftRows(default, limit, limit));
+    for ([_]u32{ limit + 1, 4, 9, 16, 1024 }) |n| try std.testing.expectEqual(@as(u32, 1), P.draftRows(default, n, limit));
 
     // A test can raise the limit. Up to 8 requests fit in one step, more need several.
     for ([_][2]u32{ .{ 1, 4 }, .{ 2, 4 }, .{ 3, 4 }, .{ 4, 4 }, .{ 5, 3 }, .{ 8, 2 }, .{ 9, 2 }, .{ 16, 2 }, .{ 17, 1 } }) |c| {
-        const rows = P.draftRows(c[0], 16);
+        const rows = P.draftRows(default, c[0], 16);
         try std.testing.expectEqual(c[1], rows);
-        if (c[0] <= 8) try std.testing.expect(c[0] * rows <= P.A1_MAX_GROUP_ROWS);
+        if (c[0] <= 8) try std.testing.expect(c[0] * rows <= default);
     }
 
     // { max_concurrent, requests that may draft, rows }
     for ([_][3]u32{
-        .{ 1, limit, 1 }, .{ 2, limit, 8 },  .{ 4, limit, 8 }, .{ 9, limit, 9 },  .{ 16, limit, 16 }, .{ 64, limit, 16 },
-        .{ 2, 0, 2 },     .{ 4, 0, 4 },      .{ 2, 4, 8 },     .{ 3, 4, 12 },     .{ 4, 4, 16 },      .{ 64, 16, 16 },
+        .{ 1, limit, 1 }, .{ 2, limit, 8 }, .{ 4, limit, 8 }, .{ 9, limit, 9 }, .{ 16, limit, 16 }, .{ 64, limit, 16 },
+        .{ 2, 0, 2 },     .{ 4, 0, 4 },     .{ 2, 4, 8 },     .{ 3, 4, 12 },    .{ 4, 4, 16 },      .{ 64, 16, 16 },
     }) |c| {
-        try std.testing.expectEqual(c[2], P.stepRows(c[0], c[1]));
-        // No group that may form has more rows than the step was planned for.
-        for (2..@min(c[0], 8) + 1) |n| {
-            const requests: u32 = @intCast(n);
-            try std.testing.expect(requests * P.draftRows(requests, c[1]) <= P.stepRows(c[0], c[1]));
+        try std.testing.expectEqual(c[2], P.stepRows(default, default, c[0], c[1]));
+    }
+    // Plain option raises plain steps; draft limit keeps drafting steps bounded unless raised too.
+    for ([_][4]u32{
+        .{ 32, 24, limit, 24 }, .{ 32, 4, 4, 16 },      .{ 32, 64, 8, 32 },     .{ 32, 64, 16, 32 },
+        .{ 64, 64, 2, 64 },     .{ 512, 8, 0, 8 },      .{ 512, 128, 128, 512 }, .{ 512, 1024, 0, 256 },
+        .{ 512, 1024, 256, 512 },
+    }) |c| {
+        try std.testing.expectEqual(c[3], P.stepRows(c[0], c[0], c[1], c[2]));
+    }
+    // Two-limit check: plain=32, draft=16 -> drafting steps stay capped at 16 while plain steps take 32.
+    try std.testing.expectEqual(@as(u32, 16), P.draftStepRows(16, 32, 8));
+    try std.testing.expectEqual(@as(u32, 32), P.stepRows(32, 16, 32, 8));
+    try std.testing.expectEqual(@as(u32, 8), P.draftStepRows(16, 2, 2));
+    try std.testing.expectEqual(@as(u32, 10), P.draftStepRows(16, 10, 2));
+    try std.testing.expectEqual(@as(u32, 0), P.draftStepRows(16, 10, 0));
+    // No group that may form has more rows than the step was planned for.
+    for ([_]u32{ default, 24, 32, 64, 512 }) |group_rows| {
+        for ([_]u32{ 2, 3, 4, 9, 16, 64, 256, 1024 }) |max_concurrent| {
+            for ([_]u32{ 0, 2, 4, 8, 16, 256 }) |draft_requests| {
+                const most = P.stepRows(group_rows, group_rows, max_concurrent, draft_requests);
+                try std.testing.expect(most <= group_rows);
+                for (2..@min(max_concurrent, group_rows / 2, P.MAX_STEP_REQUESTS) + 1) |n| {
+                    const requests: u32 = @intCast(n);
+                    try std.testing.expect(requests * P.draftRows(group_rows, requests, draft_requests) <= most);
+                }
+            }
         }
     }
 }
 
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS raises the rows of a step, but not on oQ4e" {
+    const P = BatchGroupPolicy;
+    for ([_]struct { []const u8, u32 }{
+        .{ "", 16 },     .{ "x", 16 },   .{ "32x", 16 },  .{ "-1", 16 },   .{ "99999999999", 16 },
+        .{ "0", 16 },    .{ "8", 16 },   .{ "16", 16 },   .{ " 24\n", 24 }, .{ "32", 32 },
+        // No kernels for more rows yet.
+        .{ "33", 32 },   .{ "512", 32 }, .{ "4096", 32 },
+    }) |c| {
+        try std.testing.expectEqual(c[1], P.groupRowsFrom(.hint8, c[0]));
+        try std.testing.expectEqual(@as(u32, 16), P.groupRowsFrom(.oq4e, c[0]));
+    }
+    // Draft-step row cap defaults to 16 even when plain steps use 32 rows, and never exceeds plain_group_rows.
+    try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, ""));
+    try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, "8"));
+    try std.testing.expectEqual(@as(u32, 24), P.draftGroupRowsFrom(32, "24"));
+    try std.testing.expectEqual(@as(u32, 32), P.draftGroupRowsFrom(32, "64"));
+    try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(16, "32"));
+}
+
 test "step_kernels: BatchGroupPolicy borders and balanced micro-batch splitting" {
-    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.maxGroupRows(0));
-    try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.maxGroupRows(1));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(16));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(17));
-    try std.testing.expectEqual(@as(u32, 16), BatchGroupPolicy.maxGroupRows(1024));
+    for (1..BatchGroupPolicy.SERVED_STEP_ROWS + 1) |n| {
+        const rows: u32 = @intCast(n);
+        const first = BatchGroupPolicy.launchRows(rows);
+        try std.testing.expect(first <= 16);
+        if (rows <= 16) try std.testing.expectEqual(rows, first) else try std.testing.expect(rows - first >= 8 and rows - first <= first);
+    }
+    // { group_rows, max_concurrent, requests }
+    for ([_][3]u32{ .{ 16, 0, 1 }, .{ 16, 1, 1 }, .{ 16, 16, 16 }, .{ 16, 17, 16 }, .{ 16, 1024, 16 }, .{ 32, 17, 17 }, .{ 32, 33, 32 }, .{ 512, 1024, 256 } }) |c| {
+        try std.testing.expectEqual(c[2], BatchGroupPolicy.maxGroupRows(c[0], c[1]));
+    }
 
     try std.testing.expectEqual(@as(u32, 0), BatchGroupPolicy.groupCount(0, 16));
     try std.testing.expectEqual(@as(u32, 1), BatchGroupPolicy.groupCount(16, 16));
