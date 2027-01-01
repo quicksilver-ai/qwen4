@@ -880,7 +880,7 @@ pub const Qwen4EngineRuntime = struct {
         if (logits_group > 0 and (dump_path_opt == null or !vtable_mod.setPromptLogitsGroup(mh, logits_group))) {
             if (dump_path_opt) |dp| alloc.free(dp);
             vtable_mod.vtable.close.?(mh);
-            out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_group needs prompt_logits_dump, 2 requests or more, and max_concurrent and MLX_SERVE_QWEN4_GROUP_ROWS of at least its value");
+            out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_group needs route hint8, prompt_logits_dump, 2 requests or more, and max_concurrent and MLX_SERVE_QWEN4_GROUP_ROWS of at least its value");
             return null;
         }
 
