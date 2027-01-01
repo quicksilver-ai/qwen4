@@ -11,7 +11,7 @@ target:
   required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
 
 serve:
-  context: 32768
+  context: 0
   max_concurrent: 1
   engine_options:
     # A folder inside the model folder. If it is missing, the server starts without drafts and says so. An oQ4e pack

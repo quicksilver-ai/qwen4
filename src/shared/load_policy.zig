@@ -83,7 +83,11 @@ pub const Choice = struct {
 
     /// The sentence for the start line. It gives only advice that works.
     pub fn format(self: Choice, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("ple_mode={s}, prefill_chunk={d}: ", .{ self.mode.name(), self.chunk });
+        try w.print("ple_mode={s}{s}, prefill_chunk={d}: ", .{
+            self.mode.name(),
+            if (self.mode == .cached) " (reading PLE table from disk, slower)" else "",
+            self.chunk,
+        });
         const table = gib(self.table_bytes);
         switch (self.why) {
             .no_table => try w.writeAll("the pack has no PLE table"),
@@ -98,6 +102,77 @@ pub const Choice = struct {
         }
     }
 };
+
+pub const ContextChoice = struct {
+    context: u32 = 0,
+    auto: bool = false,
+    why: union(enum) {
+        explicit,
+        no_limit,
+        model_cap: u32,
+        auto_cap: struct { cap: u32, need: u64, limit: MemoryLimit, slots: u32 },
+        memory_fit: struct { need: u64, limit: MemoryLimit, slots: u32 },
+        concurrency_floor: struct { requested: u32, fitted: u32, limit: MemoryLimit },
+        step_down: struct { need: u64, limit: MemoryLimit },
+    } = .explicit,
+
+    pub fn format(self: ContextChoice, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("context={d}: ", .{self.context});
+        switch (self.why) {
+            .explicit => try w.writeAll("set explicitly"),
+            .no_limit => try w.writeAll("auto default (no memory limit is known)"),
+            .model_cap => |m| try w.print("auto capped by model max_position_embeddings={d}", .{m}),
+            .auto_cap => |a| try w.print("auto cap {d} fits ({d:.2} GiB for {d} slot(s) within {f}; pass --context up to 1048576 for longer)", .{ a.cap, gib(a.need), a.slots, a.limit }),
+            .memory_fit => |m| try w.print("auto largest that fits {f} ({d:.2} GiB for {d} slot(s), keeping ple_mode and prefill_chunk)", .{ m.limit, gib(m.need), m.slots }),
+            .concurrency_floor => |c| try w.print("auto kept at {d} because requested max_concurrent={d} was lowered to {d} for {f}", .{ self.context, c.requested, c.fitted, c.limit }),
+            .step_down => |s| try w.print("auto stepped down to fit {f} ({d:.2} GiB)", .{ s.limit, gib(s.need) }),
+        }
+    }
+};
+
+pub const RecommendedPack = struct {
+    name: []const u8,
+    /// Pack safetensors weight bytes (excluding the shared NGRAM-HINT4 table and DFlash2 drafter).
+    weight_bytes: u64,
+};
+
+/// Automatic offer order from largest to smallest (same order as #482).
+pub const RECOMMENDED_PACKS = [_]RecommendedPack{
+    .{ .name = "Qwen4-35B-A3B-HINT8-E4-P4", .weight_bytes = 23_807_473_527 },
+    .{ .name = "Qwen4-35B-A3B-HINT6-E4-P4", .weight_bytes = 23_378_693_535 },
+    .{ .name = "Qwen4-35B-A3B-HINT5-E3-P4", .weight_bytes = 19_066_096_100 },
+    .{ .name = "Qwen4-35B-A3B-HINT4-E2-P4", .weight_bytes = 15_256_856_230 },
+};
+
+/// Returns the first pack in `RECOMMENDED_PACKS` that is strictly smaller than the failed load's
+/// pack weights and estimated to fit within `budget_bytes`, or `null` if none fits.
+pub fn suggestSmallerPack(
+    current_weight_bytes: u64,
+    non_weight_bytes: u64,
+    ple_table_in_weights: bool,
+    ple_table_bytes: u64,
+    ple_mode_locked_resident: bool,
+    budget_bytes: u64,
+) ?RecommendedPack {
+    if (budget_bytes == 0) return null;
+    const current_pack_bytes = if (ple_table_in_weights)
+        current_weight_bytes -| ple_table_bytes
+    else
+        current_weight_bytes;
+    // When switching from a pack with an embedded PLE table (e.g. oQ4e) to a P4 pack, add the
+    // external PLE table cost (full table if ple_mode is locked resident, else cached row-cache + read-ahead).
+    const cached_ple_overhead: u64 = 1_300_000_000;
+    const effective_overhead: u64 = if (ple_table_in_weights)
+        non_weight_bytes +| (if (ple_mode_locked_resident) ple_table_bytes else cached_ple_overhead)
+    else
+        non_weight_bytes;
+    const same_pack_margin: u64 = 256 << 20;
+    for (RECOMMENDED_PACKS) |cand| {
+        if (!ple_table_in_weights and current_pack_bytes > 0 and cand.weight_bytes +| same_pack_margin >= current_pack_bytes) continue;
+        if (cand.weight_bytes +| effective_overhead <= budget_bytes) return cand;
+    }
+    return null;
+}
 
 /// Never refuses. If nothing fits, the choice is the smallest load, and the budget check of the backend refuses it.
 pub fn choose(r: Request) Choice {
@@ -274,4 +349,38 @@ test "load_policy: each limit holds to the byte" {
         try std.testing.expectEqual(c.mode, got.mode);
         try std.testing.expectEqual(c.chunk, got.chunk);
     }
+}
+
+test "load_policy: suggestSmallerPack follows #482 order and picks the first smaller pack that fits" {
+    const testing = std.testing;
+    const overhead_cached: u64 = 4_800_000_000; // drafter + state + scratch + cached PLE
+    const e6_weights: u64 = 31_860_426_204;
+    const e4_weights: u64 = 23_807_473_527;
+    const oq4e_weights: u64 = 35_221_032_981;
+    const ngram_bytes: u64 = 12_160_333_974;
+
+    // 32 GB Mac (28 GiB ceiling): E6 fails -> suggests HINT8-E4-P4.
+    const s32 = suggestSmallerPack(e6_weights, overhead_cached, false, ngram_bytes, false, bytes(28)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E4-P4", s32.name);
+
+    // 24 GiB budget: E6 fails -> E4/H6-E4 too large, suggests HINT5-E3-P4.
+    const s24 = suggestSmallerPack(e6_weights, overhead_cached, false, ngram_bytes, false, bytes(24)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Qwen4-35B-A3B-HINT5-E3-P4", s24.name);
+
+    // 20 GiB budget: E4 fails -> suggests HINT4-E2-P4 (never re-suggests E4).
+    const s20 = suggestSmallerPack(e4_weights, overhead_cached, false, ngram_bytes, false, bytes(20)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Qwen4-35B-A3B-HINT4-E2-P4", s20.name);
+
+    // oQ4e (embedded PLE table) failing on 32 GB Mac (28 GiB ceiling) -> suggests HINT8-E4-P4.
+    const soq = suggestSmallerPack(oq4e_weights, 3_400_000_000, true, ngram_bytes, false, bytes(28)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Qwen4-35B-A3B-HINT8-E4-P4", soq.name);
+
+    // 16 GB Mac (12 GiB ceiling): none fits.
+    try testing.expectEqual(@as(?RecommendedPack, null), suggestSmallerPack(e6_weights, overhead_cached, false, ngram_bytes, false, bytes(12)));
+
+    // Cached Choice.format explicitly says table is read from disk (slower).
+    var buf: [512]u8 = undefined;
+    const cached_choice = choose(CASES[0].request);
+    const text = try std.fmt.bufPrint(&buf, "{f}", .{cached_choice});
+    try testing.expect(std.mem.indexOf(u8, text, "reading PLE table from disk, slower") != null);
 }
