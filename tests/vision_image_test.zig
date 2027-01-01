@@ -4,7 +4,9 @@
 
 const std = @import("std");
 const testing = std.testing;
-const image = @import("qwen4").vision_image;
+const qwen4 = @import("qwen4");
+const image = qwen4.vision_image;
+const Refusal = qwen4.metal_weights.Refusal;
 
 const RULE: image.ImageRule = .{
     .patch_size = 16,
@@ -15,6 +17,80 @@ const RULE: image.ImageRule = .{
     .mean = @splat(0.5),
     .std_dev = @splat(0.5),
 };
+
+const ENCODER: qwen4.vision_weights.VisionConfig = .{
+    .depth = 27,
+    .hidden_size = 1152,
+    .num_heads = 16,
+    .intermediate_size = 4304,
+    .out_hidden_size = 2048,
+    .in_channels = 3,
+    .temporal_patch_size = 2,
+    .patch_size = 16,
+    .spatial_merge_size = 2,
+    .num_position_embeddings = 2304,
+};
+
+/// The file of the published packs, without the names of its classes.
+const PUBLISHED =
+    \\{"size":{"longest_edge":16777216,"shortest_edge":65536},"patch_size":16,"temporal_patch_size":2,"merge_size":2,
+    \\"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}
+;
+
+test "vision image: the rule of the published packs" {
+    var refusal: Refusal = .{};
+    const rule = try image.ImageRule.parseFromJson(testing.allocator, PUBLISHED, ENCODER, &refusal);
+    var want = RULE;
+    want.min_pixels = 65536;
+    want.max_pixels = 16777216;
+    try testing.expectEqual(want, rule);
+    // From 64 rows for a small image to 16,384 rows for the largest.
+    try testing.expectEqual(@as(usize, 64), rule.rowCount(rule.fit(.{ .width = 64, .height = 64 }).?));
+    try testing.expectEqual(@as(usize, 16384), rule.rowCount(rule.fit(.{ .width = 8000, .height = 8000 }).?));
+}
+
+test "vision image: a rule that the engine does not follow is refused by name" {
+    var refusal: Refusal = .{};
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "\"patch_size\":16", "\"patch_size\":14", "patch_size is 14, it must be 16, as in vision_config" },
+        .{ "\"merge_size\":2,", "", "merge_size is missing, it must be 2, as in vision_config" },
+        .{ "\"shortest_edge\":65536", "\"shortest_edge\":0", "size.shortest_edge is 0, it must be above 0" },
+        .{ "\"longest_edge\":16777216", "\"longest_edge\":1", "size.longest_edge is 1, it must be at least shortest_edge (65536)" },
+        .{ "\"image_mean\":[0.5,", "\"image_mean\":[", "image_mean is a list of 2 entries, it must be a list of 3 numbers" },
+        .{ "\"image_std\":[0.5,", "\"image_std\":[0,", "image_std[0] is 0, it must be a 32-bit float, above 0 for image_std" },
+        .{ "\"patch_size\":16", "\"do_resize\":false,\"patch_size\":16", "do_resize is false, it must be true" },
+        .{ "\"patch_size\":16", "\"resample\":2,\"patch_size\":16", "resample is 2, it must be 3, the bicubic filter" },
+    }) |row| {
+        const at = std.mem.indexOf(u8, PUBLISHED, row[0]).?;
+        const json = try std.mem.concat(testing.allocator, u8, &.{ PUBLISHED[0..at], row[1], PUBLISHED[at + row[0].len ..] });
+        defer testing.allocator.free(json);
+        try testing.expectError(error.ConfigRefused, image.ImageRule.parseFromJson(testing.allocator, json, ENCODER, &refusal));
+        const text = try std.fmt.allocPrint(testing.allocator, "preprocessor_config.json: {s}", .{row[2]});
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(text, refusal.slice());
+    }
+}
+
+test "vision image: positions of text, a wide image, text, a tall image and text, from every first row" {
+    const images = [_]image.Span{ .{ .at = 2, .rows_y = 2, .rows_x = 3 }, .{ .at = 9, .rows_y = 2, .rows_x = 1 } };
+    const want = [_]image.Position{
+        .{ 0, 0, 0 }, .{ 1, 1, 1 },
+        .{ 2, 2, 2 }, .{ 2, 2, 3 },
+        .{ 2, 2, 4 }, .{ 2, 3, 2 },
+        .{ 2, 3, 3 }, .{ 2, 3, 4 },
+        .{ 5, 5, 5 }, .{ 6, 6, 6 },
+        .{ 6, 7, 6 }, .{ 8, 8, 8 },
+        .{ 9, 9, 9 },
+    };
+    // A prompt is read in pieces, and a piece can start inside an image.
+    for (0..want.len) |first| {
+        var out: [want.len]image.Position = undefined;
+        image.fillPositions(&images, @intCast(first), out[first..]);
+        try testing.expectEqualSlices(image.Position, want[first..], out[first..]);
+    }
+    try testing.expectEqual(@as(u32, 12 - 9), image.positionsSaved(&images));
+    try testing.expectEqual(@as(u32, 0), image.positionsSaved(&.{}));
+}
 
 test "vision image: the size after the resize" {
     for ([_]struct { image.Size, ?image.Size }{

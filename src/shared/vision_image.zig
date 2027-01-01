@@ -5,6 +5,9 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const config_refusal = @import("config_refusal.zig");
+const Refusal = @import("metal_weights.zig").Refusal;
+const VisionConfig = @import("vision_weights.zig").VisionConfig;
 
 pub const Size = struct { width: u32, height: u32 };
 
@@ -19,6 +22,52 @@ pub const ImageRule = struct {
     std_dev: [3]f32,
 
     const MAX_ASPECT = 200;
+
+    /// Reads `preprocessor_config.json`. Its patches must be those of `encoder`.
+    pub fn parseFromJson(allocator: Allocator, json_bytes: []const u8, encoder: VisionConfig, refusal: *Refusal) config_refusal.Error!ImageRule {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const root = try config_refusal.parseFile(arena.allocator(), "preprocessor_config.json", json_bytes, refusal);
+
+        var rule: ImageRule = undefined;
+        inline for (.{ "patch_size", "temporal_patch_size", "merge_size" }, .{ "patch_size", "temporal_patch_size", "spatial_merge_size" }) |key, in_encoder| {
+            const want = @field(encoder, in_encoder);
+            const v = try root.number(u32, key) orelse return root.refuseKey(key, .missing, "{d}, as in vision_config", .{want});
+            if (v != want) return root.refuseKey(key, .{ .int = v }, "{d}, as in vision_config", .{want});
+            @field(rule, key) = v;
+        }
+
+        const size = try root.object("size") orelse return root.refuseKey("size", .missing, "an object with shortest_edge and longest_edge", .{});
+        // Despite their names, both are numbers of pixels.
+        const least = try size.number(u32, "shortest_edge") orelse return size.refuseKey("shortest_edge", .missing, "a number of pixels", .{});
+        const most = try size.number(u32, "longest_edge") orelse return size.refuseKey("longest_edge", .missing, "a number of pixels", .{});
+        if (least == 0) return size.refuseKey("shortest_edge", .{ .int = least }, "above 0", .{});
+        if (most < least) return size.refuseKey("longest_edge", .{ .int = most }, "at least shortest_edge ({d})", .{least});
+        rule.min_pixels = least;
+        rule.max_pixels = most;
+
+        inline for (.{ "image_mean", "image_std" }, .{ "mean", "std_dev" }) |key, field| {
+            const list = try root.list(key) orelse return root.refuseKey(key, .missing, "a list of 3 numbers", .{});
+            if (list.len != 3) return root.refuseKey(key, .{ .list = list.len }, "a list of 3 numbers", .{});
+            for (list, 0..) |item, i| {
+                const v: f32 = switch (item) {
+                    .float => |f| @floatCast(f),
+                    .integer => |n| @floatFromInt(n),
+                    else => return root.refuseEntry(key, i, .{ .json = item }, "a number", .{}),
+                };
+                if (!std.math.isFinite(v) or (comptime std.mem.eql(u8, key, "image_std")) and v <= 0)
+                    return root.refuseEntry(key, i, .{ .json = item }, "a 32-bit float, above 0 for image_std", .{});
+                @field(rule, field)[i] = v;
+            }
+        }
+
+        for ([_][]const u8{ "do_resize", "do_rescale", "do_normalize" }) |key| {
+            if (try root.boolean(key) == false) return root.refuseKey(key, .{ .json = .{ .bool = false } }, "true", .{});
+        }
+        if (try root.number(u32, "resample")) |filter| if (filter != 3)
+            return root.refuseKey("resample", .{ .int = filter }, "3, the bicubic filter", .{});
+        return rule;
+    }
 
     /// The size to which an image is resized, null if it has no pixels or one side is over 200 times the other.
     pub fn fit(self: ImageRule, image: Size) ?Size {
@@ -90,6 +139,50 @@ pub const ImageRule = struct {
     }
 };
 
+/// The rows of one image in a prompt. `rows_y` and `rows_x` count merged patches.
+pub const Span = struct {
+    at: u32,
+    rows_y: u32,
+    rows_x: u32,
+
+    fn len(self: Span) u32 {
+        return self.rows_y * self.rows_x;
+    }
+};
+
+/// Time, y and x of a row, for the angles of the text model. In text all three are the same.
+pub const Position = [3]u32;
+
+/// Port of `get_rope_index` of MLX-VLM (`models/qwen3_vl/language.py`, MIT) for images. Fills the positions of the rows
+/// from `first` on. An image takes as many positions as its longer side has rows, so the text after it has lower
+/// positions than its index. `images` are in the order of the prompt and do not overlap.
+pub fn fillPositions(images: []const Span, first: u32, out: []Position) void {
+    var row = first;
+    var saved: u32 = 0;
+    var next: usize = 0;
+    for (out) |*position| {
+        while (next < images.len and row >= images[next].at + images[next].len()) : (next += 1) saved += savedBy(images[next]);
+        position.* = if (next < images.len and row >= images[next].at) inside: {
+            const image = images[next];
+            const start = image.at - saved;
+            const n = row - image.at;
+            break :inside .{ start, start + n / image.rows_x, start + n % image.rows_x };
+        } else @splat(row - saved);
+        row += 1;
+    }
+}
+
+/// How far the position of the text after all `images` is below its index.
+pub fn positionsSaved(images: []const Span) u32 {
+    var saved: u32 = 0;
+    for (images) |image| saved += savedBy(image);
+    return saved;
+}
+
+fn savedBy(image: Span) u32 {
+    return image.len() - @max(image.rows_y, image.rows_x);
+}
+
 fn asFloat(n: u32) f64 {
     return @floatFromInt(n);
 }
@@ -127,10 +220,11 @@ pub fn resize(allocator: Allocator, rgb: []const u8, from: Size, to: Size) error
 
 /// The weights of one direction, in fixed point.
 const Filter = struct {
-    spans: []Span,
+    inputs: []Inputs,
     weights: []i32,
 
-    const Span = struct { first: usize, weights: []const i32 };
+    /// What one output pixel takes from the input.
+    const Inputs = struct { first: usize, weights: []const i32 };
     const BITS = 32 - 8 - 2;
 
     fn init(allocator: Allocator, from: u32, to: u32) error{OutOfMemory}!Filter {
@@ -139,14 +233,14 @@ const Filter = struct {
         const support = 2.0 * stretch;
         const most = @as(usize, units(@ceil(support))) * 2 + 1;
 
-        const spans = try allocator.alloc(Span, to);
-        errdefer allocator.free(spans);
+        const inputs = try allocator.alloc(Inputs, to);
+        errdefer allocator.free(inputs);
         const weights = try allocator.alloc(i32, most * to);
         errdefer allocator.free(weights);
         const exact = try allocator.alloc(f64, most);
         defer allocator.free(exact);
 
-        for (spans, 0..) |*span, i| {
+        for (inputs, 0..) |*input, i| {
             const centre = (@as(f64, @floatFromInt(i)) + 0.5) * scale;
             const first = units(@max(0.0, centre - support + 0.5));
             const end = @min(from, units(centre + support + 0.5));
@@ -161,22 +255,22 @@ const Filter = struct {
                 const scaled = w / sum * (1 << BITS);
                 f.* = @intFromFloat(if (scaled < 0) scaled - 0.5 else scaled + 0.5);
             }
-            span.* = .{ .first = first, .weights = fixed };
+            input.* = .{ .first = first, .weights = fixed };
         }
-        return .{ .spans = spans, .weights = weights };
+        return .{ .inputs = inputs, .weights = weights };
     }
 
     fn deinit(self: *Filter, allocator: Allocator) void {
         allocator.free(self.weights);
-        allocator.free(self.spans);
+        allocator.free(self.inputs);
     }
 
     /// Filters one line of pixels. The pixels of `src` and of `dst` are this many bytes apart.
     fn apply(self: *const Filter, src: []const u8, src_step: usize, dst: []u8, dst_step: usize) void {
-        for (self.spans, 0..) |span, i| {
+        for (self.inputs, 0..) |input, i| {
             for (0..3) |colour| {
                 var sum: i64 = 1 << (BITS - 1);
-                for (span.weights, span.first..) |w, k| sum += @as(i64, w) * src[k * src_step + colour];
+                for (input.weights, input.first..) |w, k| sum += @as(i64, w) * src[k * src_step + colour];
                 dst[i * dst_step + colour] = @intCast(std.math.clamp(sum >> BITS, 0, 255));
             }
         }
