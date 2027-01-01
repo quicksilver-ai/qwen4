@@ -4447,6 +4447,9 @@ pub const ScratchExtras = struct {
     after_verify: u64 = 0,
     /// Behind the kept buffers of a prompt step.
     after_prefill: u64 = 0,
+    /// Maximum rows of a fused 1-wait group round (`draftStepRows`, `0` when group drafts are off).
+    /// Only `.decode_batch` steps up to `fused_group_rows` allocate Wave 1-3 behind `exactBytes`.
+    fused_group_rows: u32 = 0,
 };
 
 /// The most scratch that one step takes. It sizes every row count that a step can have, because a kernel that starts
@@ -4472,11 +4475,17 @@ pub const ScratchPeak = struct {
         _ = self.add(.decode_batch, 1, 0);
         if (base.max_decode_batch > 1) {
             for (2..base.max_decode_batch + 1) |b| {
-                // Fused 1-wait group rounds (`submitCommitDraftAndVerifyGroupGreedy`) start their
-                // Wave 1-3 `ScratchCursor` after `prepareGroupStepWithDeviceIds` allocates the full
-                // batched-decode plan (`exactBytes`), not just `persistentBytes` (`qwen4#492` N6).
-                const end = self.addFull(.decode_batch, @intCast(b), extras.before_verify);
-                if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, end);
+                const b_u32: u32 = @intCast(b);
+                if (extras.after_verify > 0 and b_u32 <= extras.fused_group_rows) {
+                    // Fused 1-wait group rounds (`submitCommitDraftAndVerifyGroupGreedy`) start their
+                    // Wave 1-3 `ScratchCursor` after `prepareGroupStepWithDeviceIds` allocates the full
+                    // batched-decode plan (`exactBytes`), not just `persistentBytes` (`qwen4#492` N6).
+                    const end = self.addFull(.decode_batch, b_u32, extras.before_verify);
+                    self.verify_kept = @max(self.verify_kept, end);
+                } else {
+                    const kept = self.add(.decode_batch, b_u32, extras.before_verify);
+                    if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, kept);
+                }
             }
         }
         for (1..max_step_tokens + 1) |rows| {

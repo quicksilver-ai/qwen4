@@ -2922,8 +2922,10 @@ pub const MetalExecutor = struct {
                 drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
                 kraw_keep + drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size),
             );
+            var fused_group_rows: u32 = 0;
             if (draft_requests >= 2) {
                 const grp_rows = step_kernels.BatchGroupPolicy.draftStepRows(draft_group_rows, max_concurrent, draft_requests);
+                fused_group_rows = grp_rows;
                 const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows, has_lm_head_q2);
                 const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
                 const grp_commit_scratch = @as(u64, draft_requests) * planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config);
@@ -2937,6 +2939,7 @@ pub const MetalExecutor = struct {
                     .alone = stage + chained,
                     .before_verify = stage + grp_stage,
                     .after_verify = chained,
+                    .fused_group_rows = fused_group_rows,
                 },
             };
         }

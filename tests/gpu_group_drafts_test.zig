@@ -1453,10 +1453,11 @@ test "group drafts (#492): real enterGdnRounds groups Block 1 in 1 launch/layer,
 
     const gdn_layers: u32 = @intCast(m.exec.slotStateConstPtr(0).?.gdn_states.len);
     const slots = [_]u32{ 0, 1, 2, 3 };
+    var prompts: [slots.len][]u32 = undefined;
     for (slots, 0..) |slot, i| {
-        const prompt = try a.alloc(u32, 32 + 17 * i);
-        makePrompt(prompt, 0x4920 + @as(u64, i));
-        try m.read(slot, prompt, prompt.len);
+        prompts[i] = try a.alloc(u32, 32 + 17 * i);
+        makePrompt(prompts[i], 0x4920 + @as(u64, i));
+        try m.read(slot, prompts[i], prompts[i].len);
     }
 
     // 1. Rollback check: slot 2 has an uncommitted non-round capture -> entering `{1, 2}` refuses
@@ -1478,31 +1479,70 @@ test "group drafts (#492): real enterGdnRounds groups Block 1 in 1 launch/layer,
     try m.exec.submitGroupGreedy(&.{ 0, 1, 2 }, &toks3, &rows3, &m.hash, &m.tel);
     _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
     try testing.expectEqual(2 * gdn_layers, m.exec.last_gdn_round_launches);
-    for ([_]u32{ 0, 1, 2 }) |s| {
+    for ([_]u32{ 0, 1, 2 }, 0..) |s, i| {
         try testing.expectEqual(@as(u1, 1), m.exec.slotStateConstPtr(s).?.gdn_round.?.bank);
-        try m.exec.commitSpeculativeRound(s, 1, toks3[0..2], &m.hash, &m.tel);
+        try m.exec.commitSpeculativeRound(s, 1, toks3[i * 3 ..][0..2], &m.hash, &m.tel);
         m.exec.returnVerifyCapture(s);
     }
 
-    // 3. Late joiner (slot 3 in Block 1) while peers sit on bank 1: aligns immediately to bank 1
-    //    and all 4 slots `{0, 1, 2, 3}` still execute in 2 launches/layer (not 3 or 4).
+    // 3. Late joiner (slot 3 in Block 1) while peers sit on bank 1: aligns immediately to bank 1,
+    //    runs 2 consecutive rounds in 2 launches/layer (not 3 or 4), and matches slot 3 stepped alone 0-ULP!
     try m.exec.enterGdnRounds(&.{3});
     try testing.expectEqual(@as(u1, 1), m.exec.slotStateConstPtr(3).?.gdn_round.?.bank);
     const rows4 = [_]u32{ 3, 3, 3, 3 };
-    var toks4: [12]u32 = undefined;
-    makePrompt(&toks4, 0x4922);
+    var toks_r1: [12]u32 = undefined;
+    var toks_r2: [12]u32 = undefined;
+    makePrompt(&toks_r1, 0x4922);
+    makePrompt(&toks_r2, 0x4923);
+
+    var got_out3_r1: [3]u32 = undefined;
+    var got_out3_r2: [3]u32 = undefined;
     for (slots) |s| try m.exec.lendVerifyCapture(s);
-    try m.exec.submitGroupGreedy(&slots, &toks4, &rows4, &m.hash, &m.tel);
-    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    try m.exec.submitGroupGreedy(&slots, &toks_r1, &rows4, &m.hash, &m.tel);
+    const res1 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
     try testing.expectEqual(2 * gdn_layers, m.exec.last_gdn_round_launches);
-    for (slots) |s| {
-        try m.exec.commitSpeculativeRound(s, 1, toks4[0..2], &m.hash, &m.tel);
+    @memcpy(&got_out3_r1, res1.out_tokens[9..12]);
+    for (slots, 0..) |s, i| {
+        try m.exec.commitSpeculativeRound(s, 1, toks_r1[i * 3 ..][0..2], &m.hash, &m.tel);
+        m.exec.returnVerifyCapture(s);
+    }
+
+    for (slots) |s| try m.exec.lendVerifyCapture(s);
+    try m.exec.submitGroupGreedy(&slots, &toks_r2, &rows4, &m.hash, &m.tel);
+    const res2 = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    try testing.expectEqual(2 * gdn_layers, m.exec.last_gdn_round_launches);
+    @memcpy(&got_out3_r2, res2.out_tokens[9..12]);
+    for (slots, 0..) |s, i| {
+        try m.exec.commitSpeculativeRound(s, 2, toks_r2[i * 3 ..][0..3], &m.hash, &m.tel);
         m.exec.returnVerifyCapture(s);
     }
     try testing.expect(try m.exec.leaveGdnRoundsDetailed(&slots));
     for (m.exec.group_captures.?.gdn_lent_to) |lent| try testing.expect(lent == null);
     try testing.expectEqual(@as(usize, 0), m.exec.group_captures.?.gdn_shared_count);
     try testing.expect(m.exec.group_captures.?.gdn_shared_block == null);
+
+    // Bit-exact verification of late-joiner slot 3 (outputs + GDN/conv/KV/QSA/PLE state) vs solo.
+    const got_slot3 = try liveState(a, &m, 3);
+    m.exec.resetSlotStateForce(3);
+    try m.read(3, prompts[3], prompts[3].len);
+    const chain1 = try SpecTree.fromLinearChain(toks_r1[9], toks_r1[10..12]);
+    var want_out3_r1: [3]u32 = undefined;
+    try m.exec.lendVerifyCapture(3);
+    _ = try m.exec.verifySpeculativeTree(3, &chain1, &want_out3_r1, &m.hash, &m.tel);
+    try testing.expectEqualSlices(u32, &want_out3_r1, &got_out3_r1);
+    try m.exec.commitSpeculativeRound(3, 1, toks_r1[9..11], &m.hash, &m.tel);
+    m.exec.returnVerifyCapture(3);
+
+    const chain2 = try SpecTree.fromLinearChain(toks_r2[9], toks_r2[10..12]);
+    var want_out3_r2: [3]u32 = undefined;
+    try m.exec.lendVerifyCapture(3);
+    _ = try m.exec.verifySpeculativeTree(3, &chain2, &want_out3_r2, &m.hash, &m.tel);
+    try testing.expectEqualSlices(u32, &want_out3_r2, &got_out3_r2);
+    try m.exec.commitSpeculativeRound(3, 2, toks_r2[9..12], &m.hash, &m.tel);
+    m.exec.returnVerifyCapture(3);
+
+    const want_slot3 = try liveState(a, &m, 3);
+    try testing.expectEqual(@as(usize, 0), try countWrong("late_join_slot3", 0, 3, want_slot3, got_slot3));
 }
 
 test "group drafts (#492 N3): non-finite draft flag aborts fused round cleanly and per-lane fallback isolates only the bad lane" {
