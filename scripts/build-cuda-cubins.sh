@@ -29,8 +29,13 @@ VERIFIED_TARBALL=0
 KGDAG_BUNDLE=""
 DFLASH2_SRC=""
 EXTRA_FLAGS=()
+HINT_ONLY=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --hint-only)
+            HINT_ONLY=1
+            shift
+            ;;
         --verified-tarball)
             VERIFIED_TARBALL=1
             EXTRA_FLAGS+=("--verified-tarball")
@@ -68,16 +73,26 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-    echo "usage: $0 [--verified-tarball] [--with-kgdag <bundle.cu>] <basalt_src_dir> <output_cubin_dir> [arch=auto|sm_120a|sm_121a|all]" >&2
-    exit 2
+if [ "$HINT_ONLY" = "1" ]; then
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+        echo "usage: $0 --hint-only <output_cubin_dir> [arch=auto|sm_120a|sm_121a|all]" >&2
+        exit 2
+    fi
+    BASALT_SRC="--hint-only"
+    OUT_DIR="$1"
+    ARCH_ARG="${2:-auto}"
+else
+    if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+        echo "usage: $0 [--verified-tarball] [--with-kgdag <bundle.cu>] <basalt_src_dir> <output_cubin_dir> [arch=auto|sm_120a|sm_121a|all]" >&2
+        exit 2
+    fi
+    BASALT_SRC="$1"
+    OUT_DIR="$2"
+    ARCH_ARG="${3:-auto}"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BASALT_SRC="$1"
-OUT_DIR="$2"
-ARCH_ARG="${3:-auto}"
 if [ -z "${NVCC:-}" ]; then
     NVCC="$(command -v nvcc || true)"
 fi
@@ -88,11 +103,6 @@ fi
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 BASALT_COMMIT="14a54d72"
 EXPECTED_NVCC_VERSION="V13.2.78"
-
-HINT_ONLY=0
-if [ "$BASALT_SRC" = "--hint-only" ]; then
-    HINT_ONLY=1
-fi
 
 NVCC_VER_OUT="$("$NVCC" --version 2>&1 || true)"
 if [ "$VERIFIED_TARBALL" = "1" ]; then

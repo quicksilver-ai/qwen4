@@ -1361,7 +1361,7 @@ pub const HintMtpDrafter = struct {
         const d_logits = self.wptr(self.wo.logits);
         const d_oid = self.wptr(self.wo.out_id_dev);
         const d_oprob = self.wptr(self.wo.out_prob_dev);
-        if (self.exec.use_lmhead_1b and self.exec.lm_head_1b_bits != 0) {
+        if (self.exec.use_draft_lmhead_1b and self.exec.lm_head_1b_bits != 0) {
             try self.exec.encodeLmHead1bMtp(
                 ce,
                 d_xq,

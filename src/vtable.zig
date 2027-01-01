@@ -1505,6 +1505,18 @@ pub const FakeCudaTestEnv = if (@import("builtin").is_test and has_cuda_runtime)
 /// Every option that CUDA (`route=cuda`) does not serve fails closed here with a named refusal so
 /// `load_bytes` and `open` report identical verdicts.
 fn validateCudaOpenOptions(eng: *const engine_mod.Engine, refusal: *model_weights.Refusal) !u32 {
+    if (eng.cfg.pack_format == .hint8 and !routes_mod.cuda.isServedCudaHintPack(eng.cfg)) {
+        refusal.setFmt(
+            "qwen4[cuda]: unsupported HINT pack (trunk={s}, expert={s}, ple={s}, hint4l={}); CUDA only serves the six HINT2-8 P4 packs (HINT8-E6/E5/E4-P4, HINT6-E4-P4, HINT5-E3-P4, HINT4-E2-P4)",
+            .{
+                eng.cfg.hint8.trunk_format.jsonName(),
+                eng.cfg.hint8.expert_format.jsonName(),
+                eng.cfg.ple_ngram_quant.jsonName(),
+                eng.cfg.hint8.is_hint4l_experts,
+            },
+        );
+        return error.RoutePackMismatch;
+    }
     if (eng.max_concurrent > routes_mod.cuda.MAX_CONCURRENT_SLOTS) {
         refusal.setFmt("qwen4[cuda]: max_concurrent={d} exceeds {d}", .{ eng.max_concurrent, routes_mod.cuda.MAX_CONCURRENT_SLOTS });
         return error.InvalidConcurrency;

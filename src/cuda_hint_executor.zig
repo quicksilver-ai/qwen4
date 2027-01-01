@@ -2528,7 +2528,10 @@ pub const CudaHintExecutor = struct {
     lm_head: DenseWeight = undefined,
     lm_head_1b_bits: u64 = 0,
     lm_head_1b_alpha: u64 = 0,
-    use_lmhead_1b: bool = true,
+    /// Target verify 1-bit `lm_head` screen: OFF by default (lossless full head; `QWEN4_LMHEAD_1B=1` opt-in).
+    use_lmhead_1b: bool = false,
+    /// MTP draft 1-bit `lm_head` screen: ON by default (`QWEN4_MTP_LMHEAD_1B=0` opt-out; drafts are verified by the full target head).
+    use_draft_lmhead_1b: bool = true,
     lmhead_1b_planes: i32 = 2,
 
     // Host-pinned embeddings [248320, 2048] bf16 (0 VRAM!) + VRAM hot cache (8192 rows = 32 MiB)
@@ -3762,12 +3765,13 @@ pub const CudaHintExecutor = struct {
 
         self.final_mixer = try self.loadHcBlock(&idx, "model.language_model.hyper_connection_mixer", false, staging);
         self.lm_head = try self.loadDenseWeight(&idx, "lm_head", N_VOCAB, N_EMBD, staging);
-        self.use_lmhead_1b = if (std.c.getenv("QWEN4_LMHEAD_1B")) |v| (v[0] != 0 and v[0] != '0') else true;
+        self.use_lmhead_1b = if (std.c.getenv("QWEN4_LMHEAD_1B")) |v| (v[0] != 0 and v[0] != '0') else false;
+        self.use_draft_lmhead_1b = if (std.c.getenv("QWEN4_MTP_LMHEAD_1B")) |v| (v[0] != 0 and v[0] != '0') else true;
         self.lmhead_1b_planes = if (std.c.getenv("QWEN4_LMHEAD_1B_PLANES")) |v| blk: {
             if (v[0] == '3') break :blk 3;
             break :blk 2;
         } else 2;
-        if (self.use_lmhead_1b) {
+        if (self.use_lmhead_1b or self.use_draft_lmhead_1b) {
             try self.buildLmHead1b();
         }
 
@@ -8076,10 +8080,11 @@ pub const CudaHintExecutor = struct {
         const ce = HintEnc.init(&rec_enc, validated);
         try self.encodeVerifyWindow(ce, t, &g, &lanes, self.use_lmhead_1b);
         try g.bakeReplayBatch();
-        if (lanes.items.len > 0) {
+        const set_lanes = lanes.items.len > 0;
+        if (set_lanes) {
             try cuda.setNextReplayGraphLanes(self.stream, lanes.items);
-            errdefer cuda.setNextReplayGraphLanes(self.stream, &.{}) catch {};
         }
+        errdefer if (set_lanes) cuda.setNextReplayGraphLanes(self.stream, &.{}) catch {};
         try preuploadGraph(self.stream, self.hc, &g);
         self.verify_graphs[t - 1] = g;
     }
@@ -8110,10 +8115,11 @@ pub const CudaHintExecutor = struct {
         const ce = HintEnc.init(&rec_enc, validated);
         try self.encodeVerifyWindow(ce, t, &g, &lanes, false);
         try g.bakeReplayBatch();
-        if (lanes.items.len > 0) {
+        const set_lanes = lanes.items.len > 0;
+        if (set_lanes) {
             try cuda.setNextReplayGraphLanes(self.stream, lanes.items);
-            errdefer cuda.setNextReplayGraphLanes(self.stream, &.{}) catch {};
         }
+        errdefer if (set_lanes) cuda.setNextReplayGraphLanes(self.stream, &.{}) catch {};
         try preuploadGraph(self.stream, self.hc, &g);
         self.verify_graphs_full[t - 1] = g;
     }
@@ -8663,4 +8669,13 @@ test "cuda_hint_executor (#358 B7/B9/N3): malformed shapes refused, non-circular
         .counter = 0,
     };
     try testing.expectEqual(@as(u32, 180), sampleLogitsHost(&logits, sp_full));
+
+    // #517 B4: target verify 1-bit head defaults OFF (lossless full head); draft head defaults ON.
+    inline for (@typeInfo(CudaHintExecutor).@"struct".fields) |f| {
+        if (comptime std.mem.eql(u8, f.name, "use_lmhead_1b")) {
+            try testing.expectEqual(false, f.defaultValue().?);
+        } else if (comptime std.mem.eql(u8, f.name, "use_draft_lmhead_1b")) {
+            try testing.expectEqual(true, f.defaultValue().?);
+        }
+    }
 }

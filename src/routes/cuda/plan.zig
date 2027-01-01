@@ -1616,8 +1616,32 @@ pub fn chooseAutoPrefillChunk(
     );
 }
 
+/// Returns true iff `cfg` is one of the six served CUDA HINT2-8 P4 packs
+/// (HINT8-E6-P4, HINT8-E5-P4, HINT8-E4-P4, HINT6-E4-P4, HINT5-E3-P4, HINT4-E2-P4).
+/// Legacy HINT4L and non-v2/legacy b8 HINT8 packs are refused fail-closed (#517 B2).
+pub fn isServedCudaHintPack(cfg: config.Config) bool {
+    if (cfg.pack_format != .hint8) return false;
+    if (!cfg.hint8.enabled or cfg.hint8.is_hint4l_experts) return false;
+    if (cfg.hint8.block_size != 256 or cfg.hint8.hadamard != 256) return false;
+    if (cfg.has_ple and cfg.ple_ngram_quant != .hint4v2_s16d16) return false;
+    const spec = HintV2PackSpec.fromConfig(cfg);
+    for (std.enums.values(CanonicalHintV2Pack)) |pack| {
+        const expected = pack.spec();
+        if (spec.trunk_format == expected.trunk_format and
+            spec.expert_gate_up_format == expected.expert_gate_up_format and
+            spec.expert_down_format == expected.expert_down_format)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
     if (cfg.pack_format != .cuda and cfg.pack_format != .hint8) {
+        return error.RoutePackMismatch;
+    }
+    if (cfg.pack_format == .hint8 and !isServedCudaHintPack(cfg)) {
         return error.RoutePackMismatch;
     }
     if (!isSupportedGeometry(cfg)) {
