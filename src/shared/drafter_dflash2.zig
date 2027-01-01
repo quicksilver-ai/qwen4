@@ -1044,10 +1044,7 @@ fn allocHiddenScratch(sc: *ScratchCursor, cfg: *const DFlash2Config, forms: Scra
 }
 
 fn q2ThreadgroupCount(vocab: u32) i32 {
-    return @intCast(@max(
-        turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(vocab),
-        turbonax_nax_int8.q2_lm_head.numTgsForGemv(vocab),
-    ));
+    return @intCast(step_kernels.Q2LmHeadPolicy.maxPass1Tgs(vocab));
 }
 
 /// The buffers of the Q2 LM head for `n` rows. oQ4e needs no maxima and sums; the selector takes no `top_lps`.
