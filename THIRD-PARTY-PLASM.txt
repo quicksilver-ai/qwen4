@@ -2,12 +2,12 @@ Third-Party License Notice — ROCm/plasm AMDGPU Kernels (MIT)
 
 `libqwen4.so` (when built with embedded RDNA AOT HSACO bundles via `-Dprecompile-rdna`)
 embeds compiled AMDGPU code objects assembled from Quicksilver's RDNA kernel groups:
-  - `packages/groups/rdna_attn`
-  - `packages/groups/rdna_drafter`
-  - `packages/groups/rdna_matmul`
-  - `packages/groups/rdna_moe`
-  - `packages/groups/rdna_recurrent`
-  - `packages/groups/rdna_sampling`
+  - `quickgroup-rdna-attn`
+  - `quickgroup-rdna-drafter`
+  - `quickgroup-rdna-matmul`
+  - `quickgroup-rdna-moe`
+  - `quickgroup-rdna-recurrent`
+  - `quickgroup-rdna-sampling`
 
 Those kernel groups include AMDGPU assembly kernels ported and/or modified from
 ROCm/plasm (https://github.com/ROCm/plasm, commits 03a86340fd07f29eeaeb0d4f21139b60143998b2
