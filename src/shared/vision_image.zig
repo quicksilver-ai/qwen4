@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! From the pixels of an image to the patches of the vision encoder (#504). Port of `Qwen3VLImageProcessor` of MLX-VLM
 //! (`models/qwen3_vl/processing_qwen3_vl.py`, MIT) and of the 8-bit bicubic resize of Pillow (`Resample.c`, MIT-CMU),
-//! which it calls.
+//! which it calls. See THIRD-PARTY-VISION.txt.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

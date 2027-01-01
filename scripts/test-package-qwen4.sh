@@ -151,6 +151,7 @@ PY
   cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
   cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
   cp "$ROOT/THIRD-PARTY-PLASM.txt" "$SANDBOX/THIRD-PARTY-PLASM.txt"
+  cp "$ROOT/THIRD-PARTY-VISION.txt" "$SANDBOX/THIRD-PARTY-VISION.txt"
   cp "$ROOT/chat_template.jinja" "$SANDBOX/chat_template.jinja"
   cp -R "$ROOT/recipes" "$SANDBOX/recipes"
 
@@ -391,6 +392,7 @@ cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
 cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
 cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
 cp "$ROOT/THIRD-PARTY-PLASM.txt" "$SANDBOX/THIRD-PARTY-PLASM.txt"
+cp "$ROOT/THIRD-PARTY-VISION.txt" "$SANDBOX/THIRD-PARTY-VISION.txt"
 cp "$ROOT/chat_template.jinja" "$SANDBOX/chat_template.jinja"
 cp -R "$ROOT/recipes" "$SANDBOX/recipes"
 # quickserve also loads recipes that end in .yml.

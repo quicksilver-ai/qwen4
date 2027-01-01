@@ -131,7 +131,7 @@ if [[ "$target_kind" == "rdna4" ]]; then
   [[ -f recipes/rdna4/default.yaml ]] || { echo "package-qwen4: no recipes in recipes/rdna4" >&2; exit 1; }
 fi
 shopt -s nullglob
-repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt THIRD-PARTY-PLASM.txt "$manifest_path" chat_template.jinja recipes/*/*.yaml recipes/*/*.yml)
+repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt THIRD-PARTY-PLASM.txt THIRD-PARTY-VISION.txt "$manifest_path" chat_template.jinja recipes/*/*.yaml recipes/*/*.yml)
 shopt -u nullglob
 linked_files=(LICENSE-MIT THIRD-PARTY-TURBONAX-NOTICE.txt)
 archive_files="$(printf '%s\n' "${repo_files[@]}" "${linked_files[@]}" "$lib_rel" | LC_ALL=C sort)"
