@@ -27,6 +27,10 @@ pub const PluginGroupDepths = struct {
     pub const MAX_SUPPORTED_REQUESTS: u32 = 256;
     pub const MAX_RAGGED_PAD_WIDTH: u32 = 8;
 
+    comptime {
+        std.debug.assert(MAX_SUPPORTED_REQUESTS == Policy.MAX_STEP_REQUESTS);
+    }
+
     pub const PackFamily = enum {
         hint4l,
         hint8,

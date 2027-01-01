@@ -13,8 +13,8 @@ pub const dispatch = @import("dispatch.zig");
 pub const kernel_hook = @import("kernel_hook.zig");
 pub const fusion_generated = @import("qwen4_fusion_generated");
 
-test "qwen4_model: all 59 composable graphs validate comptime and emit Metal 4.0 MSL" {
-    try std.testing.expectEqual(@as(usize, 59), graphs.GRAPHS.len);
+test "qwen4_model: all 60 composable graphs validate comptime and emit Metal 4.0 MSL" {
+    try std.testing.expectEqual(@as(usize, 60), graphs.GRAPHS.len);
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         const is_single_buf = std.mem.eql(u8, entry.graph.single.map.id, "qwen4_rope_inv_freq_f32") or
@@ -38,6 +38,7 @@ test "qwen4_model: all 59 composable graphs validate comptime and emit Metal 4.0
         fusion_generated.qwen4_dflash2_dyn_conv_stage0_metal_msl,
         fusion_generated.qwen4_dflash2_dyn_conv_stage1_metal_msl,
         fusion_generated.qwen4_dflash2_dyn_conv_rmsnorm_metal_msl,
+        fusion_generated.qwen4_dflash2_dyn_conv_rmsnorm_ragged_metal_msl,
         fusion_generated.qwen4_dflash2_target_tap_mean_metal_msl,
         fusion_generated.qwen4_dflash2_target_tap_sum_metal_msl,
         fusion_generated.qwen4_dflash2_target_tap_stream0_metal_msl,
