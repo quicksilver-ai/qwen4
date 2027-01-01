@@ -2924,7 +2924,7 @@ pub const MetalExecutor = struct {
             if (draft_requests >= 2) {
                 const grp_rows = step_kernels.BatchGroupPolicy.draftStepRows(draft_group_rows, max_concurrent, draft_requests);
                 const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows, has_lm_head_q2);
-                const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
+                const grp_append_scratch = drafter_dflash2.maxAppendBatchScratchBytes(dp.config, dp.scratch_forms, grp_rows);
                 const grp_commit_scratch = @as(u64, draft_requests) * planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config);
                 chained = @max(chained, grp_commit_scratch + @max(grp_append_scratch, grp_draft_scratch));
             }
@@ -10433,7 +10433,23 @@ pub const MetalExecutor = struct {
             const ds = self.dflash2Slot(cm.slot) orelse continue;
             const n_taps = st.vc.dflash2_num_taps;
             const src_taps: []const qs.Tensor = if (st.vc.dflash2_group_taps) |*gt| gt[0..n_taps] else st.vc.dflash2_taps[0..n_taps];
-            lists.append_items[n] = .{ .slot = ds, .taps = src_taps, .n_rows = st.k_commit, .pos_arr = pos_t };
+            const pool_block: ?drafter_dflash2.RingPoolBlock = if (self.resolveDFlash2PoolBlock(cm.slot)) |blk|
+                (if (!blk.is_block0) .{
+                    .block_id = blk.block_id,
+                    .places = blk.places,
+                    .place = blk.place,
+                    .k_rings_pool = blk.k_rings_pool,
+                    .v_rings_pool = blk.v_rings_pool,
+                } else null)
+            else
+                null;
+            lists.append_items[n] = .{
+                .slot = ds,
+                .taps = src_taps,
+                .n_rows = st.k_commit,
+                .pos_arr = pos_t,
+                .pool_block = pool_block,
+            };
             lists.append_of[n] = ci;
             n += 1;
         }
