@@ -236,14 +236,51 @@ pub fn encodeHint8OneLaunch(
 ) DispatchError!void {
     // The kernel reads them as tensors of Metal Performance Primitives, and its contract checks only whole elements.
     for ([_]qs.Tensor{ x_rot, w_q, w_s, y_out }) |t| if (t.byteOffset() % 16 != 0) return error.InvalidShape;
-    _ = try fc_dispatch.encodeW8A16B256PreRotated(dev, cache, enc, .{
-        .x_rot = x_rot,
-        .wq = w_q,
-        .ws = w_s,
-        .y = y_out,
-        // The tiles of the CommunityServe plugin (`w8a16CfgForShape`).
-        .cfg = if (w_q.shape[0] <= 4096) .bn32_ks4 else .bn64_ks2,
-    });
+    // The tiles of the CommunityServe plugin (`w8a16CfgForShape`).
+    const cfg: turbonax_nax_int8.w8a16.W8A16Cfg = if (w_q.shape[0] <= 4096) .bn32_ks4 else .bn64_ks2;
+    const m_u32: u32 = @intCast(x_rot.shape[0]);
+    const max_m = turbonax_nax_int8.w8a16.B256_MAX_M;
+    if (m_u32 <= max_m) {
+        _ = try fc_dispatch.encodeW8A16B256PreRotated(dev, cache, enc, .{
+            .x_rot = x_rot,
+            .wq = w_q,
+            .ws = w_s,
+            .y = y_out,
+            .cfg = cfg,
+        });
+        return;
+    }
+    const k_u32: u32 = @intCast(x_rot.shape[1]);
+    const n_u32: u32 = @intCast(w_q.shape[0]);
+    const x_row_bytes: usize = @as(usize, k_u32) * x_rot.dtype.byteSize();
+    const y_row_bytes: usize = @as(usize, n_u32) * y_out.dtype.byteSize();
+    const launches: u32 = (m_u32 + max_m - 1) / max_m;
+    const chunk_max: u32 = (m_u32 + launches - 1) / launches;
+    var row: u32 = 0;
+    while (row < m_u32) {
+        const chunk: u32 = @min(chunk_max, m_u32 - row);
+        var x_sub = try x_rot.advanceBytes(@as(usize, row) * x_row_bytes);
+        x_sub.ndim = 2;
+        x_sub.shape[0] = @intCast(chunk);
+        x_sub.shape[1] = @intCast(k_u32);
+        x_sub.strides[0] = @intCast(k_u32);
+        x_sub.strides[1] = 1;
+        var y_sub = try y_out.advanceBytes(@as(usize, row) * y_row_bytes);
+        y_sub.ndim = 2;
+        y_sub.shape[0] = @intCast(chunk);
+        y_sub.shape[1] = @intCast(n_u32);
+        y_sub.strides[0] = @intCast(n_u32);
+        y_sub.strides[1] = 1;
+        if (x_sub.byteOffset() % 16 != 0 or y_sub.byteOffset() % 16 != 0) return error.InvalidShape;
+        _ = try fc_dispatch.encodeW8A16B256PreRotated(dev, cache, enc, .{
+            .x_rot = x_sub,
+            .wq = w_q,
+            .ws = w_s,
+            .y = y_sub,
+            .cfg = cfg,
+        });
+        row += chunk;
+    }
 }
 
 fn encodeHint8DenseMatmul(
@@ -290,14 +327,19 @@ fn encodeHint8DenseMatmul(
             _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache.raw, enc, narrow_spec);
         }
     } else if (use_v2_fold) {
-        _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, .{
+        const fold_spec: turbonax_dense_int8.DenseFoldSpec = .{
             .x = act.x_q,
             .w = w_q,
             .xs = act.x_scales,
             .ws = w_s,
             .y = y_out,
             .schedule = .auto,
-        });
+        };
+        if (scratch.group_dense == .one_launch_i8) {
+            _ = try fc_dispatch.encodeDenseFoldChecked(dev, cache, enc, fold_spec);
+        } else {
+            _ = try turbonax_dense_int8.encodeDenseFold(dev, cache.raw, enc, fold_spec);
+        }
     } else {
         try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
         _ = try turbonax_nax_int8.generic_dispatch.encodeDense(

@@ -674,13 +674,17 @@ fn driveWideGroupSteps(
     sizes: enum { all_sizes, ends },
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
-    for (Policy.A1_MAX_GROUP_ROWS + 1..Policy.SERVED_STEP_ROWS + 1) |rows| {
-        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != Policy.SERVED_STEP_ROWS) continue;
+    // `17..32` covers every balanced chunk width `8..16`; add `48` and `64` for 3/4-chunk steps,
+    // `dense_fold` (`> 32` rows with `GROUP_DENSE=2`), and `hc_smallm` `bm64_sk16` (`> 32` rows).
+    const sample_rows = [_]usize{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 48, 64 };
+    for (sample_rows) |rows| {
+        if (sizes == .ends and rows != Policy.A1_MAX_GROUP_ROWS + 1 and rows != 32 and rows != Policy.SERVED_STEP_ROWS) continue;
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, rows, .pieces);
     }
     if (sizes == .ends) return;
     for ([_]step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
         try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.A1_MAX_GROUP_ROWS, dense);
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, 48, dense);
     }
 }
 

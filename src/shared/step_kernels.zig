@@ -21,8 +21,9 @@ pub const BatchGroupPolicy = struct {
     /// Most rows of one launch of the kernels that a step shares between its rows, and the default for a step. `1..16`
     /// rows stay 0-ULP bit-identical to solo `M = 1` across every served pack (HINT8, HINT4L, HINT2..6v2, oQ4e).
     pub const A1_MAX_GROUP_ROWS: u32 = 16;
-    /// The most rows that the kernels of a step take today: two launches in the same wave (`launchRows`).
-    pub const SERVED_STEP_ROWS: u32 = 2 * A1_MAX_GROUP_ROWS;
+    /// The most rows that the kernels of a step take today: up to four balanced launches in the same wave (`launchRows`),
+    /// or single-launch wide kernels (`GroupHcPolicy`, `GROUP_DENSE`, RegDirect MoE, `GROUP_Q2_HEAD`, all capped at `<= 64`).
+    pub const SERVED_STEP_ROWS: u32 = 4 * A1_MAX_GROUP_ROWS;
     /// Default row ceiling for steps WITH drafts: keeps 5..8 requests at `<= 16` rows (1 MoE pass, `c1184b30`
     /// widths) and disables drafts at 9+ requests even when plain steps run up to `SERVED_STEP_ROWS = 32`.
     pub const DRAFT_GROUP_MAX_ROWS: u32 = A1_MAX_GROUP_ROWS;
@@ -66,10 +67,12 @@ pub const BatchGroupPolicy = struct {
         return @min(@max(max_concurrent, 1), group_rows, MAX_STEP_REQUESTS);
     }
 
-    /// Rows of the first launch of a step of `rows` rows; the second takes the rest. Both take at least 8 rows,
-    /// because the BF16 LM head has no kernel for 2 and 3.
+    /// Rows of each balanced launch of a step of `rows` rows (the last takes the remainder). For `rows > 16`,
+    /// every launch takes `8..16` rows so BF16 LM-head (`{1, 4..16}`), unified HC, and unified MoE stay in range.
     pub fn launchRows(rows: u32) u32 {
-        return if (rows <= A1_MAX_GROUP_ROWS) rows else (rows + 1) / 2;
+        if (rows <= A1_MAX_GROUP_ROWS) return rows;
+        const launches = (rows + A1_MAX_GROUP_ROWS - 1) / A1_MAX_GROUP_ROWS;
+        return (rows + launches - 1) / launches;
     }
 
     /// The largest number of requests that may draft while they decode together. With more, a step has one row for
@@ -145,11 +148,11 @@ pub const GroupHcPolicy = struct {
     }
 };
 
-test "step_kernels: one launch for all rows of the hyper connections only from 17 to 32 rows, and only when on" {
-    for (0..65) |n| {
+test "step_kernels: one launch for all rows of the hyper connections only from 17 to 64 rows, and only when on" {
+    for (0..66) |n| {
         const rows: u32 = @intCast(n);
         try std.testing.expect(!GroupHcPolicy.takes(false, rows));
-        try std.testing.expectEqual(rows >= 17 and rows <= 32, GroupHcPolicy.takes(true, rows));
+        try std.testing.expectEqual(rows >= 17 and rows <= 64, GroupHcPolicy.takes(true, rows));
     }
 }
 
@@ -700,17 +703,18 @@ test "step_kernels: MLX_SERVE_QWEN4_GROUP_ROWS raises the rows of a step, but no
     for ([_]struct { []const u8, u32 }{
         .{ "", 16 },     .{ "x", 16 },   .{ "32x", 16 },  .{ "-1", 16 },   .{ "99999999999", 16 },
         .{ "0", 16 },    .{ "8", 16 },   .{ "16", 16 },   .{ " 24\n", 24 }, .{ "32", 32 },
-        // No kernels for more rows yet.
-        .{ "33", 32 },   .{ "512", 32 }, .{ "4096", 32 },
+        .{ "48", 48 },   .{ "64", 64 },  .{ "65", 64 },   .{ "512", 64 },  .{ "4096", 64 },
     }) |c| {
         try std.testing.expectEqual(c[1], P.groupRowsFrom(.hint8, c[0]));
         try std.testing.expectEqual(@as(u32, 16), P.groupRowsFrom(.oq4e, c[0]));
     }
-    // Draft-step row cap defaults to 16 even when plain steps use 32 rows, and never exceeds plain_group_rows.
+    // Draft-step row cap defaults to 16 even when plain steps use 32..64 rows, and never exceeds plain_group_rows.
     try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, ""));
     try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(32, "8"));
     try std.testing.expectEqual(@as(u32, 24), P.draftGroupRowsFrom(32, "24"));
     try std.testing.expectEqual(@as(u32, 32), P.draftGroupRowsFrom(32, "64"));
+    try std.testing.expectEqual(@as(u32, 48), P.draftGroupRowsFrom(64, "48"));
+    try std.testing.expectEqual(@as(u32, 64), P.draftGroupRowsFrom(64, "64"));
     try std.testing.expectEqual(@as(u32, 16), P.draftGroupRowsFrom(16, "32"));
 }
 
@@ -719,7 +723,16 @@ test "step_kernels: BatchGroupPolicy borders and balanced micro-batch splitting"
         const rows: u32 = @intCast(n);
         const first = BatchGroupPolicy.launchRows(rows);
         try std.testing.expect(first <= 16);
-        if (rows <= 16) try std.testing.expectEqual(rows, first) else try std.testing.expect(rows - first >= 8 and rows - first <= first);
+        if (rows <= 16) {
+            try std.testing.expectEqual(rows, first);
+        } else {
+            var rem = rows;
+            while (rem > 0) {
+                const chunk = @min(first, rem);
+                try std.testing.expect(chunk >= 8 and chunk <= 16);
+                rem -= chunk;
+            }
+        }
     }
     // { group_rows, max_concurrent, requests }
     for ([_][3]u32{ .{ 16, 0, 1 }, .{ 16, 1, 1 }, .{ 16, 16, 16 }, .{ 16, 17, 16 }, .{ 16, 1024, 16 }, .{ 32, 17, 17 }, .{ 32, 33, 32 }, .{ 512, 1024, 256 } }) |c| {
