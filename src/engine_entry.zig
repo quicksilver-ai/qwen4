@@ -618,7 +618,7 @@ pub const Qwen4EngineRuntime = struct {
     /// The mark is in front, so that a long line cannot lose it.
     fn testOnlyStartup(base: []const u8, logits_group: u32) [MAX_INFO_STARTUP_BYTES]u8 {
         var mark: [64]u8 = undefined;
-        const text = std.fmt.bufPrint(&mark, "TEST ONLY prompt_logits_group={d}: ", .{logits_group}) catch unreachable;
+        const text = std.fmt.bufPrint(&mark, "TEST ONLY prompt_logits_group={d} ", .{logits_group}) catch unreachable;
         var line: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
         const kept = @min(base.len, line.len - text.len);
         @memcpy(line[0..text.len], text);
@@ -912,7 +912,7 @@ pub const Qwen4EngineRuntime = struct {
         if (logits_group > 0 and (dump_path_opt == null or !vtable_mod.setPromptLogitsGroup(mh, logits_group))) {
             if (dump_path_opt) |dp| alloc.free(dp);
             vtable_mod.vtable.close.?(mh);
-            out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_group needs route hint8, prompt_logits_dump, 2 requests or more, and max_concurrent and MLX_SERVE_QWEN4_GROUP_ROWS of at least its value");
+            out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_group needs route hint8, prompt_logits_dump, 2 requests or more, MLX_SERVE_QWEN4_GROUP_ROWS of at least its value, and memory for so many requests");
             return null;
         }
 
@@ -8680,7 +8680,7 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     // The mark of `prompt_logits_group` stays also on a line that is too long.
     for ([_][]const u8{ "qwen4 conc=32", &@as([2 * MAX_INFO_STARTUP_BYTES]u8, @splat('x')) }) |base| {
         const marked = Qwen4EngineRuntime.testOnlyStartup(base, 32);
-        try testing.expect(std.mem.startsWith(u8, std.mem.sliceTo(&marked, 0), "TEST ONLY prompt_logits_group=32: "));
+        try testing.expect(std.mem.startsWith(u8, std.mem.sliceTo(&marked, 0), "TEST ONLY prompt_logits_group=32 "));
     }
     // A line without room for the note keeps all its fields.
     const full: [MAX_INFO_STARTUP_BYTES - 1]u8 = @splat('x');
