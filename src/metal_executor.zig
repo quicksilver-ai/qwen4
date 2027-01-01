@@ -587,6 +587,7 @@ pub fn warmModelFixedFcPipelines(
         qsa_prep_direct_kv: void,
         qsa_commit_requests: void,
         qsa_score_select_requests: void,
+        qsa_attention_requests: void,
         hc_l1_unified: struct { quant: turbonax_hc.HcQuant, with_write: bool, with_inj: bool, m: u32 },
         hc_l2_unified: struct { quant: turbonax_hc.HcQuant, with_inj: bool, m: u32 },
     };
@@ -881,6 +882,7 @@ pub fn warmModelFixedFcPipelines(
         if (forward_dataflow.canUseManyRequestsQsa(qsa_ratio, qsa_rope_dim)) {
             try pushTask(alloc, &tasks, .{ .qsa_commit_requests = {} });
             try pushTask(alloc, &tasks, .{ .qsa_score_select_requests = {} });
+            try pushTask(alloc, &tasks, .{ .qsa_attention_requests = {} });
         }
         if (st.has_full_attn_oq4e) {
             for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
@@ -1047,6 +1049,7 @@ pub fn warmModelFixedFcPipelines(
                 .qsa_prep_direct_kv => _ = try pc.getOrCompileBundle(d, turbonax_qsa.qsa_unified.PREP_DIRECT_KV_KRAW_IDXQ_BUNDLE),
                 .qsa_commit_requests => _ = try turbonax_qsa.many_requests.prewarmCommitRequests(d, pc),
                 .qsa_score_select_requests => _ = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(d, pc),
+                .qsa_attention_requests => _ = try turbonax_qsa.many_requests.prewarmAttentionRequests(d, pc),
                 .hc_l1_unified => |h1| _ = try turbonax_hc.prewarmHcL1UnifiedFc(d, pc, h1.quant, h1.with_write, h1.with_inj, h1.m),
                 .hc_l2_unified => |h2| _ = try turbonax_hc.prewarmHcL2UnifiedFc(d, pc, h2.quant, h2.with_inj, h2.m),
             }
@@ -1424,8 +1427,21 @@ pub const GroupCaptures = struct {
     lent_to: [MOST]?u32 = @splat(null),
     /// The target layers of all rows of the last step for several requests, for the drafter.
     taps: Taps,
+    /// The new keys and values of all rows of the last check step, if `sharesQsaRows` held for it.
+    qsa_rows: forward_dataflow.GroupQsaRows,
 
     const Taps = [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor;
+
+    fn buildQsaRows(sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError!forward_dataflow.GroupQsaRows {
+        const layers: i32 = @intCast(@max(spec.full_attn_layers, 1));
+        const rows: i32 = @intCast(MAX_BATCH_SLOTS);
+        return .{
+            .k_new = try sink.allocTensor(&.{ layers, 2 * rows * 256 }, .bfloat16),
+            .v_new = try sink.allocTensor(&.{ layers, 2 * rows * 256 }, .bfloat16),
+            .k_raw = try sink.allocTensor(&.{ layers, rows * 128 }, .bfloat16),
+            .max_rows = rows,
+        };
+    }
 
     fn buildTaps(sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError!Taps {
         var taps: Taps = undefined;
@@ -1456,6 +1472,7 @@ pub const GroupCaptures = struct {
         var captures = try build(allocator, &sink, spec);
         for (captures[0..count(spec)]) |*vc| vc.deinitSlices(allocator);
         _ = try buildTaps(&sink, spec);
+        _ = try buildQsaRows(&sink, spec);
         return sink.plan;
     }
 
@@ -1466,8 +1483,9 @@ pub const GroupCaptures = struct {
         var captures = try build(allocator, &sink, spec);
         errdefer for (captures[0..count(spec)]) |*vc| vc.deinitSlices(allocator);
         const taps = try buildTaps(&sink, spec);
+        const qsa_rows = try buildQsaRows(&sink, spec);
         _ = arena.buf.wire();
-        return .{ .arena = arena, .captures = captures, .len = count(spec), .taps = taps };
+        return .{ .arena = arena, .captures = captures, .len = count(spec), .taps = taps, .qsa_rows = qsa_rows };
     }
 
     fn deinit(self: *GroupCaptures, allocator: Allocator) void {
@@ -2410,6 +2428,7 @@ pub const MetalExecutor = struct {
     /// recent batched decode step (tests only).
     last_qsa_commit_requests_launches: u32 = 0,
     last_qsa_score_select_requests_launches: u32 = 0,
+    last_qsa_attention_requests_launches: u32 = 0,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -4349,12 +4368,32 @@ pub const MetalExecutor = struct {
     /// Whether a request still needs its rows of the last group step: it has neither committed nor given them up.
     fn holdsGroupTaps(self: *MetalExecutor) bool {
         const gc = self.group_captures orelse return false;
-        if (self.slot_states[0].verify_capture) |*vc| if (vc.dflash2_group_taps != null) return true;
+        if (self.slot_states[0].verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
         for (gc.lent_to) |lent| {
             const sl = self.slotStatePtr(lent orelse continue) orelse continue;
-            if (sl.verify_capture) |*vc| if (vc.dflash2_group_taps != null) return true;
+            if (sl.verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
         }
         return false;
+    }
+
+    /// Brings the new keys and values of a request from the shared rows of its last check step into its own capture,
+    /// for a commit of this request alone. On the host: they are a few KiB, and the step has finished.
+    fn takeQsaRows(self: *const MetalExecutor, vc: *spec_decode.VerifyCaptureState) ExecutorError!void {
+        const own = vc.qsa_group_rows orelse return;
+        const shared = self.group_captures.?.qsa_rows;
+        const n: usize = vc.active_len;
+        for (vc.attn_cand_k, vc.attn_cand_v, vc.attn_cand_kraw, 0..) |k, v, k_raw, fi| {
+            const from = try shared.layer(fi, @intCast(own.step_rows));
+            for ([_]qs.Tensor{ k, v }, [_]qs.Tensor{ from.k_new, from.v_new }) |dst, src| {
+                const width: usize = 256;
+                for (0..2) |h| @memcpy(
+                    dst.hostSlice(u16).?[h * n * width ..][0 .. n * width],
+                    src.hostSlice(u16).?[(h * own.step_rows + own.first) * width ..][0 .. n * width],
+                );
+            }
+            @memcpy(k_raw.hostSlice(u16).?[0 .. n * 128], from.k_raw.hostSlice(u16).?[@as(usize, own.first) * 128 ..][0 .. n * 128]);
+        }
+        vc.qsa_group_rows = null;
     }
 
     /// Gives `slot` a verify capture for its next check step, if its place has none. The loan ends with the commit,
@@ -4378,7 +4417,7 @@ pub const MetalExecutor = struct {
         if (self.inGroupStep(slot)) return;
         const gc = self.group_captures orelse return;
         // Place 0 keeps its own capture, but not its rows of a group step.
-        if (slot == 0) if (self.slot_states[0].verify_capture) |*vc| if (vc.dflash2_group_taps != null) vc.clearActive();
+        if (slot == 0) if (self.slot_states[0].verify_capture) |*vc| if (vc.holdsGroupRows()) vc.clearActive();
         for (&gc.lent_to) |*lent| {
             if (lent.* != slot) continue;
             lent.* = null;
@@ -5724,6 +5763,9 @@ pub const MetalExecutor = struct {
             self.hint4l_thresholds,
         );
         if (taps) |t| prep.dflash2_tap = self.dflash2.?.config.toTapSpec(self.dflash2_tap_mode, self.dflash2_layer_shift, MAX_BATCH_SLOTS, t);
+        if (self.group_captures) |gc| if (forward_dataflow.sharesQsaRows(&self.cfg, &group, active_slots)) {
+            prep.qsa_rows = gc.qsa_rows;
+        };
         for (active_slots, rings[0..slots.len], 0..) |sl, ring, bi| {
             if (ring == null) continue;
             const pos = ring_pos.hostSlice(i32).?[2 * bi ..][0..2];
@@ -5874,6 +5916,7 @@ pub const MetalExecutor = struct {
             vc.gdn_full_accept_valid = true;
             vc.gdn_replay_valid = true;
             sl.dirty = true;
+            if (pb.meta.qsa_attention_requests_launches > 0) vc.qsa_group_rows = .{ .first = first, .step_rows = pb.group.total };
             if (pb.has_taps) {
                 var own: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
                 for (self.group_captures.?.taps[0..vc.dflash2_num_taps], 0..) |t, ti| own[ti] = try tapRow(t, first, n);
@@ -5885,6 +5928,7 @@ pub const MetalExecutor = struct {
         self.last_receipt = out_res.receipt;
         self.last_qsa_commit_requests_launches = pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
+        self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming(if (pb.group.anyChecks()) "group_check" else "batch_greedy", pb.group.total, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
@@ -9369,6 +9413,7 @@ pub const MetalExecutor = struct {
         for (commits, 0..) |cm, ci| {
             const sl = self.slotStatePtr(cm.slot) orelse return error.InvalidSlot;
             const vc = &sl.verify_capture.?;
+            try self.takeQsaRows(vc);
             const k_commit: u32 = cm.accepted + 1;
             const base_pos: u32 = vc.active_kv_pos;
             const active_len: u32 = vc.active_len;
@@ -10887,6 +10932,7 @@ pub const MetalExecutor = struct {
         self.discardPendingMtpLazyForSlot(slot);
         const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
         const vc = &sl.verify_capture.?;
+        try self.takeQsaRows(vc);
         const k_commit: u32 = accepted + 1;
         const base_pos: u32 = vc.active_kv_pos;
         const active_len: u32 = vc.active_len;
