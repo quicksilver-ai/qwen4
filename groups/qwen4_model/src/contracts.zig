@@ -307,6 +307,56 @@ pub const DFLASH2_DYN_CONV_RMSNORM_CONTRACT: op_contract.OpContract(DynConvRmsNo
     .dims = validateDynConvRmsNormDims,
 };
 
+pub const DynConvRmsNormRaggedArg = enum(u8) { x_in, base_w, dyn_flat, res, req_table, norm_w, res_out, norm_out };
+pub const DynConvRmsNormRaggedScalars = struct { b_dim: u32, total_rows: u32, max_rows: u32, h_dim: u32, ks_dim: u32, gs_dim: u32 };
+
+fn validateDynConvRmsNormRaggedDims(
+    _: *const op_contract.Facts(DynConvRmsNormRaggedArg),
+    s: DynConvRmsNormRaggedScalars,
+) op_contract.Error!op_contract.Need(DynConvRmsNormRaggedArg, void) {
+    if (s.b_dim == 0 or s.b_dim > 256 or s.total_rows == 0 or s.max_rows == 0 or s.max_rows > s.total_rows or
+        s.h_dim == 0 or s.h_dim > 4096 or s.ks_dim == 0 or s.gs_dim == 0)
+    {
+        return error.InvalidShape;
+    }
+    if ((s.h_dim % s.gs_dim) != 0) return error.InvalidShape;
+    const trh = try op_contract.checkedMulU64(s.total_rows, s.h_dim);
+    const two_ks = try op_contract.checkedMulU64(2, s.ks_dim);
+    const base_elems = try op_contract.checkedMulU64(two_ks, s.h_dim);
+    const groups: u64 = s.h_dim / s.gs_dim;
+    const dyn_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(s.total_rows, two_ks), groups);
+    const rt_elems = try op_contract.checkedMulU64(s.b_dim, 4);
+    return .{
+        .dims = {},
+        .elems = .init(.{
+            .x_in = trh,
+            .base_w = base_elems,
+            .dyn_flat = dyn_elems,
+            .res = trh,
+            .req_table = rt_elems,
+            .norm_w = s.h_dim,
+            .res_out = trh,
+            .norm_out = trh,
+        }),
+    };
+}
+
+pub const DFLASH2_DYN_CONV_RMSNORM_RAGGED_CONTRACT: op_contract.OpContract(DynConvRmsNormRaggedArg, MetalRoute, DynConvRmsNormRaggedScalars, void) = .{
+    .args = .init(.{
+        .x_in = roArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .base_w = roArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .dyn_flat = roArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .res = roArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .req_table = roArg(MetalRoute, Rank.range(1, 2), DT_U32, .at_least),
+        .norm_w = roArg(MetalRoute, Rank.range(1, 2), DT_BF16, .at_least),
+        .res_out = woArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+        .norm_out = woArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_dflash2_dyn_conv_rmsnorm_ragged_metal_fn} }),
+    .index = indexU32(MetalRoute),
+    .dims = validateDynConvRmsNormRaggedDims,
+};
+
 // ── 3. DFlash2 4-Stream HC Target Tap (3 graphs) ─────────────────────────────
 
 pub const TargetTapRoute = enum(u8) { mean, sum, stream0 };
@@ -1701,7 +1751,7 @@ fn validateQ2Top32RerankQ6G64Dims(
 
     const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k_dim = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (m_rows > 16 or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
+    if (m_rows > 64 or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
     const vocab = try op_contract.checkedPosDimU32(sf.shape[0]);
     const n_g64 = @divExact(k_dim, 64);
     const q6_words = @divExact(k_dim * 6, 32);
@@ -2380,6 +2430,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, PLE_GATHER_DEVICE_CONTRACT);
         addContract(&ids, &n, DFLASH2_DYN_CONV_CONTRACT);
         addContract(&ids, &n, DFLASH2_DYN_CONV_RMSNORM_CONTRACT);
+        addContract(&ids, &n, DFLASH2_DYN_CONV_RMSNORM_RAGGED_CONTRACT);
         addContract(&ids, &n, DFLASH2_TARGET_TAP_CONTRACT);
         addContract(&ids, &n, MOE_ROUTE_SORT_BF16_CONTRACT);
         addContract(&ids, &n, MOE_ROUTE_SORT_F32_CONTRACT);
@@ -2423,7 +2474,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 59), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 60), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
@@ -2480,6 +2531,20 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
             .norm_out = fakeFacts(&.{ 1, 1, 4160 }, .bfloat16, 7),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&DFLASH2_DYN_CONV_RMSNORM_CONTRACT, .metal, &facts_big, .{ .b_dim = 1, .lb_dim = 1, .h_dim = 4160, .ks_dim = 3, .gs_dim = 64 }));
+
+        const facts_rag_ok: op_contract.Facts(DynConvRmsNormRaggedArg) = .init(.{
+            .x_in = fakeFacts(&.{ 5, 64 }, .bfloat16, 1),
+            .base_w = fakeFacts(&.{ 6, 64 }, .bfloat16, 2),
+            .dyn_flat = fakeFacts(&.{ 5, 6, 4 }, .bfloat16, 3),
+            .res = fakeFacts(&.{ 5, 64 }, .bfloat16, 4),
+            .req_table = fakeFacts(&.{ 2, 4 }, .uint32, 8),
+            .norm_w = fakeFacts(&.{64}, .bfloat16, 5),
+            .res_out = fakeFacts(&.{ 5, 64 }, .bfloat16, 6),
+            .norm_out = fakeFacts(&.{ 5, 64 }, .bfloat16, 7),
+        });
+        _ = try op_contract.validate(&DFLASH2_DYN_CONV_RMSNORM_RAGGED_CONTRACT, .metal, &facts_rag_ok, .{ .b_dim = 2, .total_rows = 5, .max_rows = 3, .h_dim = 64, .ks_dim = 3, .gs_dim = 16 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DFLASH2_DYN_CONV_RMSNORM_RAGGED_CONTRACT, .metal, &facts_rag_ok, .{ .b_dim = 2, .total_rows = 5, .max_rows = 6, .h_dim = 64, .ks_dim = 3, .gs_dim = 16 }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DFLASH2_DYN_CONV_RMSNORM_RAGGED_CONTRACT, .metal, &facts_rag_ok, .{ .b_dim = 257, .total_rows = 5, .max_rows = 3, .h_dim = 64, .ks_dim = 3, .gs_dim = 16 }));
     }
 
     // 3. DFLASH2_TARGET_TAP_CONTRACT: red-first (#102 item 2) tap_out missing *num_taps + tap_idx >= num_taps
@@ -3111,8 +3176,8 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
             .out_next_draft_ids = fakeFacts(&.{5}, .int32, 5),
             .out_ctrl = fakeFacts(&.{136}, .int32, 6),
             .out_ancb = fakeFacts(&.{4}, .uint32, 7),
-            .out_gids = fakeFacts(&.{ 4 * 64 }, .int32, 8),
-            .out_vflags = fakeFacts(&.{ 4 * 64 }, .int32, 9),
+            .out_gids = fakeFacts(&.{4 * 64}, .int32, 8),
+            .out_vflags = fakeFacts(&.{4 * 64}, .int32, 9),
         });
         const sc_ok: MtpLazyVerdictScalars = .{
             .active_len = 5,
@@ -3280,5 +3345,34 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .k1, &tk_unaligned, .{ .k_req = 1 }));
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_BF16_STAGE1_CONTRACT, .general, &tk_unaligned, .{ .k_req = 32 }));
         }
+    }
+
+    // 28. Q2_TOP32_RERANK_Q6_G64_CONTRACT: oQ4e wide-M Pass-2 supports M=1..64 and refuses M=65 fail-closed
+    {
+        inline for ([_]i32{ 1, 16, 24, 64 }) |m_ok| {
+            const q6_ok: op_contract.Facts(Q2Top32RerankQ6G64Arg) = .init(.{
+                .x_bf16 = fakeFacts(&.{ m_ok, 2048 }, .bfloat16, 1),
+                .w_q = fakeFacts(&.{ 1024, 384 }, .uint32, 2),
+                .scales = fakeFacts(&.{ 1024, 32 }, .bfloat16, 3),
+                .biases = fakeFacts(&.{ 1024, 32 }, .bfloat16, 4),
+                .out_v = fakeFacts(&.{ m_ok, 8, 4 }, .float32, 5),
+                .out_i = fakeFacts(&.{ m_ok, 8, 4 }, .int32, 6),
+                .top_ids = fakeFacts(&.{m_ok}, .int32, 7),
+                .nonfinite_flag = fakeFacts(&.{1}, .uint32, 8),
+            });
+            const v_q6 = try op_contract.validate(&Q2_TOP32_RERANK_Q6_G64_CONTRACT, .metal, &q6_ok, {});
+            try std.testing.expectEqual(@as(u32, @intCast(m_ok)), v_q6.dims.m_rows);
+        }
+        const q6_too_wide: op_contract.Facts(Q2Top32RerankQ6G64Arg) = .init(.{
+            .x_bf16 = fakeFacts(&.{ 65, 2048 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 1024, 384 }, .uint32, 2),
+            .scales = fakeFacts(&.{ 1024, 32 }, .bfloat16, 3),
+            .biases = fakeFacts(&.{ 1024, 32 }, .bfloat16, 4),
+            .out_v = fakeFacts(&.{ 65, 8, 4 }, .float32, 5),
+            .out_i = fakeFacts(&.{ 65, 8, 4 }, .int32, 6),
+            .top_ids = fakeFacts(&.{65}, .int32, 7),
+            .nonfinite_flag = fakeFacts(&.{1}, .uint32, 8),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q2_TOP32_RERANK_Q6_G64_CONTRACT, .metal, &q6_too_wide, {}));
     }
 }

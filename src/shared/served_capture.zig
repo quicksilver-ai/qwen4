@@ -44,6 +44,7 @@ const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const drafter_dflash2 = @import("drafter_dflash2.zig");
+const step_kernels = @import("step_kernels.zig");
 
 pub const CapturedKernel = struct {
     source: []const u8,
@@ -363,6 +364,16 @@ fn allocHint8Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.
     return .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
 }
 
+fn allocHintV2Linear(arena: *qs.Arena, format: config.Hint8ExpertFormat, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
+    const v2 = format.hintV2() orelse return error.UnsupportedRoute;
+    const bits: i32 = @intCast(v2.bits);
+    const sel_b: i32 = @intCast(v2.selector_bytes);
+    const wq = try arena.allocTensor(&.{ out_dim, @divExact(in_dim * bits, 8) }, .uint8);
+    const wm = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 256) * sel_b }, .uint8);
+    const ws = try arena.allocTensor(&.{ @divExact(in_dim, 256), out_dim }, .float32);
+    return .{ .hint_v2 = .{ .format = format, .w_q = wq, .w_m = wm, .w_s = ws } };
+}
+
 fn allocBf16Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
     return .{ .bf16 = try arena.allocTensor(&.{ out_dim, in_dim }, .bfloat16) };
 }
@@ -437,11 +448,13 @@ fn makeConfig() config.Config {
     };
 }
 
-const SyntheticVariant = struct {
+pub const SyntheticVariant = struct {
     active_route: route.ActiveRoute,
-    expert_kind: enum { hint4l, hint8, q4_g64, bf16 },
+    expert_kind: enum { hint4l, hint8, hint2v2_s4d8, hint3v2_s16d16, hint4v2_s16d16, hint5v2_s16d16, hint6v2_s16d16, q4_g64, bf16 },
+    /// Trunk linear storage format for `routes/hint8` (`.hint8` or packed `.hint6v2_s16d16`/`.hint5v2_s16d16`/`.hint4v2_s16d16`).
+    trunk_format: config.Hint8ExpertFormat = .hint8,
     joined: bool,
-    /// Q8-G64 `shared_expert_gate` and a PLE `weight_scale`, as in the real oQ4e pack.
+    /// Real oQ4e pack layout: Q8-G64 embed/trunk/PLE/gate, Q8-G128 shared expert, Q6-G64 lm_head, and PLE `weight_scale`.
     quant_gate: bool = false,
     ple_format: mw.WrappedPleFormat,
     ple_emb_dim: i32 = 1024,
@@ -451,11 +464,79 @@ const SyntheticVariant = struct {
     kv_positions: []const u32,
 };
 
+/// Real published DFlash2 `layers.*.{attention_conv,mlp_conv}.kernel_projection.weight` shape:
+/// `[2 * conv_kernel_size(2) * (hidden_size(2048) / conv_group_size(16)), hidden_size(2048)] = [512, 2048]`.
+pub const CAPTURED_DFLASH2_CONV_PROJ_SHAPE: [2]i32 = .{ 512, 2048 };
+
+pub const MockSyntheticWeights = struct {
+    state: *CaptureState,
+    mock: MockContext,
+    arena: qs.Arena,
+    weights: model_weights.LoadedQwen4Weights,
+
+    pub fn deinit(self: *MockSyntheticWeights, allocator: Allocator) void {
+        self.weights.deinit();
+        self.arena.deinit();
+        self.mock.ctx.deinit();
+        if (self.mock.owned_facts) |of| {
+            of.ledger.deinit();
+            allocator.destroy(of);
+        }
+        g_state = null;
+        self.state.allocs.deinit(allocator);
+        allocator.destroy(self.state);
+        _ = std.c.pthread_mutex_unlock(&g_state_mu);
+    }
+};
+
+/// Builds a mock context + synthetic weights for host manifest parity tests (no GPU needed).
+pub fn buildSyntheticWeightsOnMock(
+    allocator: Allocator,
+    v: SyntheticVariant,
+) !MockSyntheticWeights {
+    _ = std.c.pthread_mutex_lock(&g_state_mu);
+    errdefer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+    const state = try allocator.create(CaptureState);
+    errdefer allocator.destroy(state);
+    state.* = .{ .allocator = allocator };
+    errdefer state.allocs.deinit(allocator);
+    g_state = state;
+    errdefer g_state = null;
+
+    var mock = try makeMockContext(allocator, null);
+    errdefer {
+        mock.ctx.deinit();
+        if (mock.owned_facts) |of| {
+            of.ledger.deinit();
+            allocator.destroy(of);
+        }
+    }
+    var cfg = makeConfig();
+    cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(trunkFormatForVariant(v));
+    cfg.hint8.trunk_format = v.trunk_format;
+    cfg.hint8.expert_format = switch (v.expert_kind) {
+        .hint4l => .hint4l_g16,
+        .hint8 => .hint8,
+        .hint2v2_s4d8 => .hint2v2_s4d8,
+        .hint3v2_s16d16 => .hint3v2_s16d16,
+        .hint4v2_s16d16 => .hint4v2_s16d16,
+        .hint5v2_s16d16 => .hint5v2_s16d16,
+        .hint6v2_s16d16 => .hint6v2_s16d16,
+        .q4_g64, .bf16 => .unspecified,
+    };
+    cfg.hint8.is_hint4l_experts = (v.expert_kind == .hint4l);
+    if (v.ple_emb_dim == 2048) cfg.ple.heads_per_ngram = 8;
+    var arena = try mock.ctx.createArena(4 * 1024 * 1024 * 1024);
+    errdefer arena.deinit();
+    const weights = try buildSyntheticWeights(allocator, &arena, cfg, v);
+    return .{ .state = state, .mock = mock, .arena = arena, .weights = weights };
+}
+
 fn trunkFormatForVariant(v: SyntheticVariant) config.TrunkFormat {
     return switch (v.active_route) {
         .hint8 => .hint8,
         .oq4e => if (v.expert_kind == .bf16) .bf16 else .oq4e,
-        .rdna_gguf => .rdna_gguf,
+        .rdna_gguf, .rdna_hint => .rdna_gguf,
     };
 }
 
@@ -475,17 +556,17 @@ fn buildSyntheticWeights(
     const VOCAB: i32 = @intCast(cfg.vocab_size);
 
     const makeLin = struct {
-        fn f(a: *qs.Arena, r: route.ActiveRoute, n: i32, k: i32) !model_weights.LinearTensor {
+        fn f(a: *qs.Arena, r: route.ActiveRoute, tf: config.Hint8ExpertFormat, n: i32, k: i32) !model_weights.LinearTensor {
             return switch (r) {
-                .hint8 => allocHint8Linear(a, n, k),
+                .hint8 => if (tf.isHintV2()) allocHintV2Linear(a, tf, n, k) else allocHint8Linear(a, n, k),
                 .oq4e => allocQ4G64Linear(a, n, k),
-                .rdna_gguf => error.UnsupportedRoute,
+                .rdna_gguf, .rdna_hint => error.UnsupportedRoute,
             };
         }
     }.f;
 
     const makeHc = struct {
-        fn f(a: *qs.Arena, r: route.ActiveRoute, joined: bool, with_inj: bool) !model_weights.HcTensorBlock {
+        fn f(a: *qs.Arena, r: route.ActiveRoute, tf: config.Hint8ExpertFormat, joined: bool, with_inj: bool) !model_weights.HcTensorBlock {
             const norm = try a.allocTensor(&.{ 4, 2048 }, .bfloat16);
             if (r == .oq4e) {
                 return .{
@@ -496,34 +577,35 @@ fn buildSyntheticWeights(
                     .inject = if (with_inj) try allocAffineQ8G64Linear(a, 4, 8192) else null,
                 };
             }
+            const is_h8_trunk = (r == .hint8 and !tf.isHintV2());
             return .{
                 .hc_norm = norm,
-                .down = try makeLin(a, r, 256, 8192),
-                .up = try makeLin(a, r, 8192, 256),
+                .down = try makeLin(a, r, tf, 256, 8192),
+                .up = try makeLin(a, r, tf, 8192, 256),
                 .inject = if (with_inj) try allocBf16Linear(a, 4, 8192) else null,
-                .up_jhs_q = if (r == .hint8 and joined) try a.allocTensor(&.{ 2048, 4, 256 }, .int8) else null,
-                .up_jhs_s = if (r == .hint8 and joined) try a.allocTensor(&.{ 2048, 4 }, .float32) else null,
+                .up_jhs_q = if (is_h8_trunk and joined) try a.allocTensor(&.{ 2048, 4, 256 }, .int8) else null,
+                .up_jhs_s = if (is_h8_trunk and joined) try a.allocTensor(&.{ 2048, 4 }, .float32) else null,
                 .inject_t = if (r == .hint8 and joined and with_inj) .{ .raw = try a.allocTensor(&.{ 8192, 4 }, .bfloat16) } else null,
             };
         }
     }.f;
 
     // Share weights across layers (pure metadata/shape capture — saves virtual address space too!).
-    const hc_attn = try makeHc(arena, v.active_route, v.joined, true);
-    const hc_mlp = try makeHc(arena, v.active_route, v.joined, true);
-    const final_mixer = try makeHc(arena, v.active_route, v.joined, false);
+    const hc_attn = try makeHc(arena, v.active_route, v.trunk_format, v.joined, true);
+    const hc_mlp = try makeHc(arena, v.active_route, v.trunk_format, v.joined, true);
+    const final_mixer = try makeHc(arena, v.active_route, v.trunk_format, v.joined, false);
 
     const oq4e_real_q8 = (v.active_route == .oq4e and v.quant_gate);
     const gdn_block: model_weights.GdnTensorBlock = .{
-        .in_proj_qkv = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 8192, H) else try makeLin(arena, v.active_route, 8192, H),
-        .in_proj_z = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 4096, H) else try makeLin(arena, v.active_route, 4096, H),
+        .in_proj_qkv = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 8192, H) else try makeLin(arena, v.active_route, v.trunk_format, 8192, H),
+        .in_proj_z = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 4096, H) else try makeLin(arena, v.active_route, v.trunk_format, 4096, H),
         .in_proj_a = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 32, H) else try allocBf16Linear(arena, 32, H),
         .in_proj_b = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 32, H) else try allocBf16Linear(arena, 32, H),
-        .in_proj_qkvz = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 12288, H) else try makeLin(arena, v.active_route, 12288, H)) else null,
+        .in_proj_qkvz = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 12288, H) else try makeLin(arena, v.active_route, v.trunk_format, 12288, H)) else null,
         .in_proj_ab = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 64, H) else try allocBf16Linear(arena, 64, H)) else null,
         .in_proj_qkvab = if (v.joined and oq4e_real_q8) try allocAffineQ8G64Linear(arena, 12352, H) else null,
         .in_proj_ab_t = if (v.joined and !oq4e_real_q8) .{ .raw = try arena.allocTensor(&.{ H, 64 }, .bfloat16) } else null,
-        .out_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, 4096) else try makeLin(arena, v.active_route, H, 4096),
+        .out_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, 4096) else try makeLin(arena, v.active_route, v.trunk_format, H, 4096),
         .conv1d_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16),
         .a_log = try arena.allocTensor(&.{32}, .float32),
         .a_log_bf16 = try arena.allocTensor(&.{32}, .bfloat16),
@@ -532,18 +614,18 @@ fn buildSyntheticWeights(
     };
 
     const full_block: model_weights.FullAttnTensorBlock = .{
-        .q_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 8192, H) else try makeLin(arena, v.active_route, 8192, H),
-        .k_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 512, H) else try makeLin(arena, v.active_route, 512, H),
-        .v_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 512, H) else try makeLin(arena, v.active_route, 512, H),
-        .o_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, 4096) else try makeLin(arena, v.active_route, H, 4096),
+        .q_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 8192, H) else try makeLin(arena, v.active_route, v.trunk_format, 8192, H),
+        .k_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 512, H) else try makeLin(arena, v.active_route, v.trunk_format, 512, H),
+        .v_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 512, H) else try makeLin(arena, v.active_route, v.trunk_format, 512, H),
+        .o_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, 4096) else try makeLin(arena, v.active_route, v.trunk_format, H, 4096),
         .q_norm = try arena.allocTensor(&.{256}, .bfloat16),
         .k_norm = try arena.allocTensor(&.{256}, .bfloat16),
         .q_norm_f32 = if (v.active_route == .oq4e) try arena.allocTensor(&.{256}, .float32) else null,
         .k_norm_f32 = if (v.active_route == .oq4e) try arena.allocTensor(&.{256}, .float32) else null,
-        .idx_qk = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 640, H) else try makeLin(arena, v.active_route, 640, H),
+        .idx_qk = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 640, H) else try makeLin(arena, v.active_route, v.trunk_format, 640, H),
         .idx_q_norm = try arena.allocTensor(&.{128}, .bfloat16),
         .idx_k_norm = try arena.allocTensor(&.{128}, .bfloat16),
-        .joined_qkvi = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, 9856, H) else null,
+        .joined_qkvi = if (v.active_route == .hint8 and v.joined) try makeLin(arena, v.active_route, v.trunk_format, 9856, H) else null,
         .joined_qkvi_q8 = if (v.joined and oq4e_real_q8) try allocAffineQ8G64Linear(arena, 9856, H) else null,
     };
 
@@ -568,6 +650,30 @@ fn buildSyntheticWeights(
             .dn_s = try arena.allocTensor(&.{ E, @divExact(IMOE, 256), H }, .float32),
             .dn_s_enb = if (v.joined) try arena.allocTensor(&.{ E, H, @divExact(IMOE, 256) }, .float32) else null,
         } },
+        .hint2v2_s4d8, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk: {
+            const fmt: config.Hint8ExpertFormat = switch (v.expert_kind) {
+                .hint2v2_s4d8 => .hint2v2_s4d8,
+                .hint3v2_s16d16 => .hint3v2_s16d16,
+                .hint4v2_s16d16 => .hint4v2_s16d16,
+                .hint5v2_s16d16 => .hint5v2_s16d16,
+                .hint6v2_s16d16 => .hint6v2_s16d16,
+                else => unreachable,
+            };
+            const v2 = fmt.hintV2().?;
+            const bits: i32 = @intCast(v2.bits);
+            const sel_b: i32 = @intCast(v2.selector_bytes);
+            break :blk .{ .hint_v2 = .{
+                .format = fmt,
+                .gu_w = try arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H * bits, 8) }, .uint8),
+                .gu_m = try arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 256) * sel_b }, .uint8),
+                .gu_s = try arena.allocTensor(&.{ E, @divExact(H, 256), 2 * IMOE }, .float32),
+                .gu_s_enb = if (v.joined) try arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 256) }, .float32) else null,
+                .dn_w = try arena.allocTensor(&.{ E, H, @divExact(IMOE * bits, 8) }, .uint8),
+                .dn_m = try arena.allocTensor(&.{ E, H, @divExact(IMOE, 256) * sel_b }, .uint8),
+                .dn_s = try arena.allocTensor(&.{ E, @divExact(IMOE, 256), H }, .float32),
+                .dn_s_enb = if (v.joined) try arena.allocTensor(&.{ E, H, @divExact(IMOE, 256) }, .float32) else null,
+            } };
+        },
         .q4_g64 => .{ .q4_g64 = .{
             .gu_w = try arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 8) }, .uint32),
             .gu_s = try arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 64) }, .bfloat16),
@@ -584,14 +690,19 @@ fn buildSyntheticWeights(
 
     const moe_block: model_weights.MoeTensorBlock = .{
         .router = try allocBf16Linear(arena, E, H),
-        .router_q = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{ E, H }, .int8) else null,
-        .router_s = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{ @divExact(H, 256), E }, .float32) else null,
-        .sg_rot_f32 = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{H}, .float32) else null,
+        .router_q = if (v.active_route == .hint8 and v.joined and v.prefill_router == .int8) try arena.allocTensor(&.{ E, H }, .int8) else null,
+        .router_s = if (v.active_route == .hint8 and v.joined and v.prefill_router == .int8) try arena.allocTensor(&.{ @divExact(H, 256), E }, .float32) else null,
+        .sg_rot_f32 = if (v.active_route == .hint8 and v.joined and v.prefill_router == .int8) try arena.allocTensor(&.{H}, .float32) else null,
         .experts = experts,
-        .shared_gate = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, SH, H) else try makeLin(arena, v.active_route, SH, H),
-        .shared_up = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, SH, H) else try makeLin(arena, v.active_route, SH, H),
-        .shared_gate_up = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, 2 * SH, H) else null,
-        .shared_down = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, H, SH) else try makeLin(arena, v.active_route, H, SH),
+        .shared_gate = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, SH, H) else try makeLin(arena, v.active_route, v.trunk_format, SH, H),
+        .shared_up = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, SH, H) else try makeLin(arena, v.active_route, v.trunk_format, SH, H),
+        .shared_gate_up = if (v.active_route == .hint8 and v.joined)
+            try makeLin(arena, v.active_route, v.trunk_format, 2 * SH, H)
+        else if (oq4e_real_q8 and v.joined)
+            try allocAffineQ8G128Linear(arena, 2 * SH, H)
+        else
+            null,
+        .shared_down = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, H, SH) else try makeLin(arena, v.active_route, v.trunk_format, H, SH),
         .shared_expert_gate = if (v.quant_gate) .{ .affine = .{
             .w_q = try arena.allocTensor(&.{ 1, @divExact(H, 4) }, .uint32),
             .scales = try arena.allocTensor(&.{ 1, @divExact(H, 64) }, .bfloat16),
@@ -604,9 +715,9 @@ fn buildSyntheticWeights(
     const ple_k_sz: i32 = @intCast(cfg.ple_conv_kernel);
     const ple_emb_d: i32 = v.ple_emb_dim;
     const ple_block: model_weights.PleLayerTensors = .{
-        .key_proj = try makeLin(arena, v.active_route, KH, ple_emb_d),
-        .value_proj = try makeLin(arena, v.active_route, H, ple_emb_d),
-        .joined_kv = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, KH + H, ple_emb_d) else null,
+        .key_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, KH, ple_emb_d) else try makeLin(arena, v.active_route, v.trunk_format, KH, ple_emb_d),
+        .value_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, ple_emb_d) else try makeLin(arena, v.active_route, v.trunk_format, H, ple_emb_d),
+        .joined_kv = if (v.active_route == .hint8 and v.joined) try makeLin(arena, v.active_route, v.trunk_format, KH + H, ple_emb_d) else null,
         .norm_key = try arena.allocTensor(&.{ HC, H }, .bfloat16),
         .norm_query = try arena.allocTensor(&.{ HC, H }, .bfloat16),
         .norm_conv = try arena.allocTensor(&.{ HC, H }, .bfloat16),
@@ -644,8 +755,14 @@ fn buildSyntheticWeights(
         .prefix = "model.language_model",
         .active_route = v.active_route,
         .prefill_router = v.prefill_router,
-        .embed_tokens = .{.bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
-        .lm_head = if (oq4e_real_q8) try allocAffineQ6G64Linear(arena, VOCAB, H) else try makeLin(arena, v.active_route, VOCAB, H),
+        .embed_tokens = if (oq4e_real_q8) .{ .affine = .{
+            .w_q = try arena.allocTensor(&.{ VOCAB, @divExact(H, 4) }, .uint32),
+            .scales = try arena.allocTensor(&.{ VOCAB, @divExact(H, 64) }, .bfloat16),
+            .biases = try arena.allocTensor(&.{ VOCAB, @divExact(H, 64) }, .bfloat16),
+            .bits = 8,
+            .group_size = 64,
+        } } else .{ .bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
+        .lm_head = if (oq4e_real_q8) try allocAffineQ6G64Linear(arena, VOCAB, H) else try makeLin(arena, v.active_route, v.trunk_format, VOCAB, H),
         .final_mixer = final_mixer,
         .layers = layers,
         .sigtab_bf16 = if (v.active_route == .oq4e) try arena.allocTensor(&.{65536}, .bfloat16) else null,
@@ -657,6 +774,72 @@ fn buildSyntheticWeights(
         .ple_scale = if (v.quant_gate) try arena.allocTensor(&.{ 1, 1 }, .bfloat16) else null,
         .ple_row_bytes = ple_row_bytes,
     };
+}
+
+/// Encodes one decode step for each group size that needs two launches of the shared layers, as `submitGroupGreedy` does.
+/// The requests share the tensors of `first`: nothing runs on the GPU here.
+fn driveWideGroupSteps(
+    allocator: Allocator,
+    ctx: *qs.Context,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    first: *const forward_dataflow.SlotDataflowState,
+    ple_nh: *const ple_hash.NgramHash,
+) !void {
+    const Policy = step_kernels.BatchGroupPolicy;
+    var work: std.heap.ArenaAllocator = .init(allocator);
+    defer work.deinit();
+    for (Policy.A1_MAX_GROUP_ROWS + 1..Policy.SERVED_STEP_ROWS + 1) |rows| {
+        _ = work.reset(.retain_capacity);
+        var states: [Policy.SERVED_STEP_ROWS]forward_dataflow.SlotDataflowState = @splat(first.*);
+        var slots: [Policy.SERVED_STEP_ROWS]*forward_dataflow.SlotDataflowState = undefined;
+        for (&slots, &states) |*slot, *state| slot.* = state;
+        const tokens: [Policy.SERVED_STEP_ROWS]u32 = @splat(3);
+        const ones: [Policy.SERVED_STEP_ROWS]u32 = @splat(1);
+        var first_rows: [Policy.SERVED_STEP_ROWS]u32 = undefined;
+        const group = try forward_dataflow.GroupRows.init(&first_rows, ones[0..rows], Policy.SERVED_STEP_ROWS);
+        var meta: [Policy.SERVED_STEP_ROWS]forward_dataflow.BatchedRequestMeta = undefined;
+        const lists = try forward_dataflow.GroupStepLists.init(work.allocator(), rows);
+        const n: i32 = @intCast(rows);
+
+        try scratch.reset();
+        const prep = try forward_dataflow.prepareGroupStep(ctx.dev, scratch, weights, cfg, active_route, tokens[0..rows], group, slots[0..rows], meta[0..rows], lists, null, ple_nh, null);
+        const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
+            .k_req = 1,
+            .out_idx = try scratch.allocTensor(&.{ n, 1 }, .int32),
+            .out_val = try scratch.allocTensor(&.{ n, 1 }, .float32),
+            .part_val = try scratch.allocTensor(&.{ n, 64 }, .float32),
+            .part_idx = try scratch.allocTensor(&.{ n, 64 }, .int32),
+            .nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32),
+            .scratch_logits_f32 = first.logits_f32,
+        } };
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        var tel: telemetry_mod.CallTelemetry = .{};
+        _ = forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
+            ctx.dev,
+            fc_dispatch.FcContext.runtimeOnly(ctx).cache(),
+            &enc,
+            null,
+            null,
+            scratch,
+            &prep,
+            weights,
+            cfg,
+            active_route,
+            slots[0..rows],
+            head,
+            &tel,
+        ) catch |err| {
+            std.debug.print("served_capture: the group step of {d} rows failed: {s}\n", .{ rows, @errorName(err) });
+            return err;
+        };
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
 }
 
 fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute) !void {
@@ -714,17 +897,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const q2_ws2 = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
         const q2_wb2 = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
         const q2_mask = try q2_arena.allocTensor(&.{1}, .uint8);
-        const q2_x_bf16 = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
-        const q2_x_f16 = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
-        const q2_max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
-        const q2_ov = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .float32);
-        const q2_oi = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .int32);
-        const q2_omax = try q2_arena.allocTensor(&.{ 8, q2_max_tgs }, .float32);
-        const q2_osum = try q2_arena.allocTensor(&.{ 8, q2_max_tgs }, .float32);
-        const q2_tlps = try q2_arena.allocTensor(&.{8}, .float32);
+        const q2_x_bf16 = try q2_arena.allocTensor(&.{ 16, @intCast(q2_k) }, .bfloat16);
+        const q2_x_f16 = try q2_arena.allocTensor(&.{ 16, @intCast(q2_k) }, .float16);
+        const q2_max_tgs: i32 = @intCast(@import("step_kernels.zig").Q2LmHeadPolicy.maxPass1Tgs(q2_vocab));
+        const q2_ov = try q2_arena.allocTensor(&.{ 16, q2_max_tgs, 4 }, .float32);
+        const q2_oi = try q2_arena.allocTensor(&.{ 16, q2_max_tgs, 4 }, .int32);
+        const q2_omax = try q2_arena.allocTensor(&.{ 16, q2_max_tgs }, .float32);
+        const q2_osum = try q2_arena.allocTensor(&.{ 16, q2_max_tgs }, .float32);
+        const q2_tlps = try q2_arena.allocTensor(&.{16}, .float32);
         const q2_pv = try q2_arena.allocTensor(&.{ 1, 64 }, .float32);
         const q2_pi = try q2_arena.allocTensor(&.{ 1, 64 }, .int32);
-        const q2_ids = try q2_arena.allocTensor(&.{8}, .int32);
+        const q2_ids = try q2_arena.allocTensor(&.{16}, .int32);
         const q2_nf = try q2_arena.allocTensor(&.{1}, .uint32);
         const lm_q2: model_weights.LmHeadQ2 = .{
             .wq_q2 = q2_wq2,
@@ -759,8 +942,13 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .x_rot = xf256,
             });
         }
+        // Capture served wide-M Q2 Pass-1 bundles directly from `Q2LmHeadPolicy.servedWidePass1Bundles()`
+        // (`allWideNaxPass1Bundles()`) and exercise `cm = 16` through `encodeQ2LmHeadGreedyArgmaxWithK`.
+        for (@import("step_kernels.zig").Q2LmHeadPolicy.servedWidePass1Bundles()) |wb| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, wb);
+        }
         q2_enc.memoryBarrierBuffers();
-        for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
+        for ([_]i32{ 1, 2, 3, 4, 8, 16 }) |cm| {
             var xv = try qs.Tensor.initContiguous(q2_x_bf16.mtlBuf(), q2_x_bf16.byteOffset(), q2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
             xv.owner = q2_x_bf16.owner;
             var xf = try qs.Tensor.initContiguous(q2_x_f16.mtlBuf(), q2_x_f16.byteOffset(), q2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
@@ -1022,6 +1210,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         // plus strided 3D BF16 transpose used to convert `[1, H, B, D]` <-> `[B, H, 1, D]`.
         _ = try turbonax_qsa.many_requests.prewarmCommitRequests(ctx.dev, &ctx.pipelines);
         _ = try turbonax_qsa.many_requests.prewarmScoreSelectRequests(ctx.dev, &ctx.pipelines);
+        _ = try turbonax_qsa.many_requests.prewarmAttentionRequests(ctx.dev, &ctx.pipelines);
+        // The GDN check for many requests and its replay.
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.lazyVerifyPoolRotBundle(.tl4));
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_gdn.pool_dispatch.decodeReplayPoolBf16Bundle());
         const oq_bhsd = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
         const oq_bh_dst = try pf_arena.allocTensor(&.{ 2, 16, 256 }, .bfloat16);
         var oq_bhsd_tr = oq_bhsd;
@@ -1136,6 +1328,39 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 5, 16, 64 },
             .kv_positions = &sparse_pair_kv_positions,
         },
+        // Real published HINT8-E4-P4 (`hint4v2_s16d16` experts + `hint8` trunk + `hint4v2_s16d16` PLE, emb=2048):
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint4v2_s16d16,
+            .trunk_format = .hint8,
+            .joined = true,
+            .ple_format = .hint4v2_s16d16,
+            .ple_emb_dim = 2048,
+            .ms = &.{ 1, 2, 4, 8, 12, 16, 64, 512 },
+            .kv_positions = &sparse_pair_kv_positions,
+        },
+        // Real published HINT6-E4-P4 (packed `hint6v2_s16d16` trunk + `hint4v2_s16d16` experts + `hint4v2_s16d16` PLE):
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint4v2_s16d16,
+            .trunk_format = .hint6v2_s16d16,
+            .joined = true,
+            .ple_format = .hint4v2_s16d16,
+            .ple_emb_dim = 2048,
+            .ms = &.{ 1, 4, 8, 12, 16, 64 },
+            .kv_positions = &.{0},
+        },
+        // Real published HINT4-E2-P4 (packed `hint4v2_s16d16` trunk + `hint2v2_s4d8` experts + `hint4v2_s16d16` PLE):
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint2v2_s4d8,
+            .trunk_format = .hint4v2_s16d16,
+            .joined = true,
+            .ple_format = .hint4v2_s16d16,
+            .ple_emb_dim = 2048,
+            .ms = &.{ 1, 4, 8, 12, 16, 64 },
+            .kv_positions = &.{0},
+        },
         // Secondary served `routes/oq4e` (BF16 / MLX affine Q4-G64 + sharded Q4-G32 PLE):
         .{
             .active_route = .oq4e,
@@ -1177,9 +1402,15 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
         var cfg = makeConfig();
         cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(trunkFormatForVariant(v));
+        cfg.hint8.trunk_format = v.trunk_format;
         cfg.hint8.expert_format = switch (v.expert_kind) {
             .hint4l => .hint4l_g16,
             .hint8 => .hint8,
+            .hint2v2_s4d8 => .hint2v2_s4d8,
+            .hint3v2_s16d16 => .hint3v2_s16d16,
+            .hint4v2_s16d16 => .hint4v2_s16d16,
+            .hint5v2_s16d16 => .hint5v2_s16d16,
+            .hint6v2_s16d16 => .hint6v2_s16d16,
             .q4_g64, .bf16 => .unspecified,
         };
         cfg.hint8.is_hint4l_experts = (v.expert_kind == .hint4l);
@@ -1358,6 +1589,32 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     return err;
                 };
             }
+        }
+
+        if (v.active_route == .hint8 and v.joined) {
+            const first: forward_dataflow.SlotDataflowState = .{
+                .gdn_states = &gdn_states,
+                .gdn_conv_states = &gdn_convs,
+                .gdn_states_alt = &gdn_states_alt,
+                .gdn_conv_states_alt = &gdn_convs_alt,
+                .gdn_buf_idx = @splat(0),
+                .kv_k_caches = &kvk,
+                .kv_v_caches = &kvv,
+                .qsa_k_pools = &qsa_kp,
+                .qsa_k_raw_tails = &qsa_kt,
+                .qsa_k_tail_lens = &qsa_tl,
+                .qsa_nb_cached = &qsa_nb,
+                .ple_conv_state = ple_cs,
+                .ple_conv_state_alt = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16),
+                .ple_conv_valid = true,
+                .ple_prev_toks = @splat(1),
+                .ple_prev_valid = true,
+                .kv_pos = 1,
+                .logits_f32 = logits,
+            };
+            qsa_nb[0] = 0;
+            qsa_tl[0] = 1;
+            try driveWideGroupSteps(allocator, ctx, &sc_arena, &weights, cfg, v.active_route, &first, &ple_nh);
         }
 
         // Capture MTP drafter, read-only verify (`TL=2,3` GDN + dense/sparse QSA `W=2,3`),
@@ -2045,12 +2302,15 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             for (df2_bundles) |b| {
                 _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
             }
+            for (turbonax_dflash2.allServedPoolBundles()) |b| {
+                _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
+            }
 
             // Drive REAL `drafter_dflash2.encodeAppendContext` + `drafter_dflash2.encodeDraftBlock`
             // across BOTH Q4-G64 (default `MLX_SERVE_QWEN4_DFLASH2_BITS=4`) and BF16 (`BITS=16`),
             // `n_rows = 1, 2, 4, 8, 64, 512, 2048` (with ring wrap-around), `q_len = 2..8`,
             // `splits == 1` & `splits >= 2`, DynConv on & off, and Q2 LM-head on & off so
-            // `qs.ops.concatAxis` (5-way axis=1), `fc` (`K=10240`), `kernel_projection` (`N=64`),
+            // `qs.ops.concatAxis` (5-way axis=1), `fc` (`K=10240`), `kernel_projection` (`N=512`),
             // `gate_up_proj` (`N=12288`), `mlp_down` (`K=6144`), and Q2 greedy (`M=1..7`) are ALL
             // AOT-captured into the single `.metallib` (`rt_jit == 0`!).
             {
@@ -2079,7 +2339,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     df2_taps[ti] = try df2_arena.allocTensor(&.{ 2048, 2048 }, .bfloat16);
                 }
                 const df2_conv_base = try df2_arena.allocTensor(&.{ 2, 2, 2048 }, .bfloat16);
-                const df2_conv_proj: model_weights.LinearTensor = .{ .bf16 = try df2_arena.allocTensor(&.{ 64, 2048 }, .bfloat16) };
+                const df2_conv_proj: model_weights.LinearTensor = .{ .bf16 = try df2_arena.allocTensor(&CAPTURED_DFLASH2_CONV_PROJ_SHAPE, .bfloat16) };
                 const df2_ln = try df2_arena.allocTensor(&.{2048}, .bfloat16);
                 const df2_qk_norm = try df2_arena.allocTensor(&.{128}, .bfloat16);
                 const df2_pos2 = try df2_arena.allocTensor(&.{2}, .int32);
@@ -2537,16 +2797,16 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             const oq2_ws2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
             const oq2_wb2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
             const oq2_mask = try oq2_arena.allocTensor(&.{@intCast(q2_vocab)}, .uint8);
-            const oq2_x_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
+            const oq2_x_bf16 = try oq2_arena.allocTensor(&.{ 24, @intCast(q2_k) }, .bfloat16);
             const oq2_y_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_vocab) }, .bfloat16);
-            const oq2_x_f16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
+            const oq2_x_f16 = try oq2_arena.allocTensor(&.{ 24, @intCast(q2_k) }, .float16);
             const max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
-            const oq2_ov = try oq2_arena.allocTensor(&.{ 8, max_tgs, 4 }, .float32);
-            const oq2_oi = try oq2_arena.allocTensor(&.{ 8, max_tgs, 4 }, .int32);
-            const oq2_ids = try oq2_arena.allocTensor(&.{8}, .int32);
+            const oq2_ov = try oq2_arena.allocTensor(&.{ 24, max_tgs, 4 }, .float32);
+            const oq2_oi = try oq2_arena.allocTensor(&.{ 24, max_tgs, 4 }, .int32);
+            const oq2_ids = try oq2_arena.allocTensor(&.{24}, .int32);
             const oq2_nf = try oq2_arena.allocTensor(&.{1}, .uint32);
-            const oq2_pv = try oq2_arena.allocTensor(&.{ 8, 64 }, .float32);
-            const oq2_pi = try oq2_arena.allocTensor(&.{ 8, 64 }, .int32);
+            const oq2_pv = try oq2_arena.allocTensor(&.{ 24, 64 }, .float32);
+            const oq2_pi = try oq2_arena.allocTensor(&.{ 24, 64 }, .int32);
             const lm_q2: model_weights.LmHeadQ2 = .{
                 .wq_q2 = oq2_wq2,
                 .ws_q2 = oq2_ws2,
@@ -2581,14 +2841,16 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .wb_q2 = oq2_wb2,
             });
             oq2_enc.memoryBarrierBuffers();
-            for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
+            for ([_]i32{ 1, 2, 3, 4, 8, 24 }) |cm| {
                 var xv = try qs.Tensor.initContiguous(oq2_x_bf16.mtlBuf(), oq2_x_bf16.byteOffset(), oq2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
                 xv.owner = oq2_x_bf16.owner;
-                var yv_bf16 = try qs.Tensor.initContiguous(oq2_y_bf16.mtlBuf(), oq2_y_bf16.byteOffset(), oq2_y_bf16.hostPtr(), &.{ cm, @intCast(q2_vocab) }, .bfloat16);
-                yv_bf16.owner = oq2_y_bf16.owner;
-                // Capture oQ4e `.bfloat16` `encodeQ6G64` LM-head kernels (`r1/r2/r3/r4_rps4_bf16`) so `.bf16_only` hits `rt_jit == 0`.
-                try forward_dataflow.encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &oq2_enc, xv, lm_q6, yv_bf16);
-                oq2_enc.memoryBarrierBuffers();
+                if (cm <= 8) {
+                    var yv_bf16 = try qs.Tensor.initContiguous(oq2_y_bf16.mtlBuf(), oq2_y_bf16.byteOffset(), oq2_y_bf16.hostPtr(), &.{ cm, @intCast(q2_vocab) }, .bfloat16);
+                    yv_bf16.owner = oq2_y_bf16.owner;
+                    // Capture oQ4e `.bfloat16` `encodeQ6G64` LM-head kernels (`r1/r2/r3/r4_rps4_bf16`) so `.bf16_only` hits `rt_jit == 0`.
+                    try forward_dataflow.encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &oq2_enc, xv, lm_q6, yv_bf16);
+                    oq2_enc.memoryBarrierBuffers();
+                }
                 var xf = try qs.Tensor.initContiguous(oq2_x_f16.mtlBuf(), oq2_x_f16.byteOffset(), oq2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
                 xf.owner = oq2_x_f16.owner;
                 var idv = try qs.Tensor.initContiguous(oq2_ids.mtlBuf(), oq2_ids.byteOffset(), oq2_ids.hostPtr(), &.{cm}, .int32);
@@ -2637,8 +2899,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             const mp_lv_out_ids = try oq2_arena.allocTensor(&.{5}, .int32);
             const mp_lv_ctrl = try oq2_arena.allocTensor(&.{136}, .int32);
             const mp_lv_ancb = try oq2_arena.allocTensor(&.{4}, .uint32);
-            const mp_lv_gids = try oq2_arena.allocTensor(&.{ 4 * 64 }, .int32);
-            const mp_lv_vflags = try oq2_arena.allocTensor(&.{ 4 * 64 }, .int32);
+            const mp_lv_gids = try oq2_arena.allocTensor(&.{4 * 64}, .int32);
+            const mp_lv_vflags = try oq2_arena.allocTensor(&.{4 * 64}, .int32);
             const mp_qsa_qin = try oq2_arena.allocTensor(&.{ 4, 128 }, .bfloat16);
             const mp_qsa_nw = try oq2_arena.allocTensor(&.{128}, .bfloat16);
             const mp_qsa_qout = try oq2_arena.allocTensor(&.{ 1, 4, 1, 128 }, .bfloat16);
@@ -2757,7 +3019,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         for (thin_shapes) |sh| {
             for ([_]i32{ 4096, 4097 }) |m_thin| {
                 try thin_arena.reset();
-                const thin_scratch = try thin_arena.allocTensor(&.{ 256 * 1024 }, .float32);
+                const thin_scratch = try thin_arena.allocTensor(&.{256 * 1024}, .float32);
                 const w_af = try allocAffineQ8G64Linear(&thin_arena, sh.n, sh.k);
                 const x_t = try thin_arena.allocTensor(&.{ m_thin, sh.k }, .bfloat16);
                 const y_t = try thin_arena.allocTensor(&.{ m_thin, sh.n }, .bfloat16);
@@ -3588,6 +3850,8 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
         "qs_fus__gdn_norm_gate_unified_fwht256_quant_rps4_bf16",
         "qs_fus__gdn_decode_1disp_tl1_fwht256_rot_bf16",
         "qs_fus__gdn_step_split4_dec_bf16_tl8",
+        "qs_fus__gdn_lazy_verify_pool_tl4_fwht256_rot_bf16",
+        "qs_fus__gdn_decode_replay_pool_bf16",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl2",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl3",
         "qs_fus__gdn_step_split4_ver_lin_bf16_tl4",
@@ -3626,6 +3890,7 @@ test "served_capture: captures #208/#250 unified dense tree SDPA and the unified
         "qs_fus__qsa_select_packed_requests_f32",
         "qs_fus__qsa_select_split_local_requests_f32",
         "qs_fus__qsa_select_split_merge_requests_f32",
+        "qs_fus__qsa_decode_parts_requests_bf16",
         // Batch 15 (#212) oQ4e wins + unified F32 GDN gate across M=1..16, M=17..63, M>=64
         "qs_fus__nax_bf16_row_exact_bf16_r1_rps1_bf16",
         "qs_fus__gdn_oq4e_decode_step_s1_f32",

@@ -76,6 +76,30 @@ pub const FileId = struct {
     }
 };
 
+/// A read-only shared memory mapping of a shard file (`MAP_SHARED`, 0 anonymous heap bytes).
+/// Clean file-backed pages remain reclaimable by the OS kernel under memory pressure.
+pub const MappedShard = struct {
+    mapping: []align(std.heap.page_size_min) const u8 = &.{},
+
+    pub fn bytes(self: MappedShard) []const u8 {
+        return self.mapping;
+    }
+
+    /// Advises the kernel that currently-mapped file pages are not needed in process page tables
+    /// (for example after a one-time prefix copy to GPU VRAM). Data stays safely readable on demand.
+    pub fn releaseResident(self: MappedShard) void {
+        if (self.mapping.len == 0) return;
+        std.posix.madvise(@constCast(self.mapping.ptr), self.mapping.len, std.posix.MADV.DONTNEED) catch {};
+    }
+
+    pub fn deinit(self: *MappedShard) void {
+        if (self.mapping.len > 0) {
+            std.posix.munmap(self.mapping);
+            self.mapping = &.{};
+        }
+    }
+};
+
 /// An open file of a pack. Borrows its names from the pack and the caller, for messages.
 pub const Shard = struct {
     file: fsopen.File,
@@ -98,6 +122,25 @@ pub const Shard = struct {
     pub fn disableReadahead(self: *const Shard) void {
         const F_RDAHEAD: c_int = 45; // <sys/fcntl.h>
         if (comptime builtin.os.tag == .macos) _ = std.c.fcntl(self.file.fd, F_RDAHEAD, @as(c_int, 0));
+    }
+
+    /// Maps the entire shard read-only (`PROT_READ`, `MAP_SHARED`). When `random_access` is true,
+    /// advises `MADV_RANDOM` so random row lookups do not trigger kernel readahead bloat.
+    pub fn mapReadOnly(self: *const Shard, random_access: bool) Error!MappedShard {
+        if (self.file.size == 0) return .{};
+        const len: usize = std.math.cast(usize, self.file.size) orelse return report(self.dir_path, self.name, error.Io);
+        const mapped = std.posix.mmap(
+            null,
+            len,
+            .{ .READ = true },
+            .{ .TYPE = .SHARED },
+            self.file.fd,
+            0,
+        ) catch return report(self.dir_path, self.name, error.Io);
+        if (random_access) {
+            std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.RANDOM) catch {};
+        }
+        return .{ .mapping = mapped };
     }
 
     /// Fills `dst` from `offset`. A file that ends earlier is an error.
@@ -331,6 +374,14 @@ fn parentPath(allocator: Allocator, model_dir: []const u8) Error![]u8 {
 pub fn readOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize) Error![]u8 {
     return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = max_bytes }) catch |err| {
         if (err == error.NotFound) std.log.warn("qwen4: '{s}' does not exist", .{path});
+        return report(path, "", err);
+    };
+}
+
+/// Reads an optional sibling override file without logging a warning when absent.
+pub fn readOptionalOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize) Error!?[]u8 {
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = max_bytes }) catch |err| {
+        if (err == error.NotFound) return null;
         return report(path, "", err);
     };
 }

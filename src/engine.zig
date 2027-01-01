@@ -74,6 +74,7 @@ pub const Engine = struct {
     drafter_window: ?u32 = null,
     prefill_router_requested: ?route.PrefillRouter = null,
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
+    decode_precision: route.DecodePrecision = .auto,
     prefill_interleave: route.PrefillInterleave = route.DEFAULT_PREFILL_INTERLEAVE,
     prompt_reuse: bool = true,
     /// Single-owner slot and KV-sequence state shared by `vtable` and `quickbatch.Scheduler`.
@@ -200,6 +201,7 @@ pub const Engine = struct {
             .draft_model = draft_model,
             .drafter_window = opts.drafter_window,
             .prefill_router_requested = opts.prefill_router,
+            .decode_precision = opts.decode_precision,
             .prefill_router = opts.effectivePrefillRouter(),
             .prefill_interleave = opts.prefill_interleave,
             .prompt_reuse = opts.prompt_reuse,

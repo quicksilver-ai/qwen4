@@ -1,6 +1,6 @@
 package:
   name: qwen4
-  version: 0.2.0
+  version: 0.2.1
   kind: model
   license: Apache-2.0
   language: zig
@@ -20,10 +20,66 @@ scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
 
-# Optional Metal model packs (#482). Each P4 pack carries a quickpack.yaml that pulls the shared
+# The same commits as in build.zig.zon.
+libs:
+  quicksilver:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: 419ec0636cc1bb13451fd7f7282abcb4f4252117
+    source_only: true
+  turbonax:
+    source: github
+    repo: davidtai/turbonax
+    version: "^3.0.0"
+    source_only: true
+
+# Optional Metal model packs (#482). Each HINT pack carries a quickpack.yaml that pulls the shared
 # OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4 table (12,160,333,974 B) and RadixArk/Qwen4-35B-A3B-Dflash2
 # draft model (790,343,913 B) once beside it; `size:` is the combined download/fit size.
 weights:
+  Qwen4-35B-A3B-HINT8:
+    source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8@33e1953eea1c03cbdd2507a8c7a9e7dcf354733e
+    optional: true
+    size: 50849920587
+    endpoints: [metal]
+    files:
+      LICENSE: "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+      chat_template.jinja: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+      config.json: "27f3f7e06b6e9282a0b555e08ac8733356e4f5a346d763163ac717f672dc4d87"
+      configuration.json: "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+      generation_config.json: "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+      hint4l_report.json: "7506811d31bdcba0754262fba3865b0819da6e41fe886d8caa34d1f759bc5b90"
+      model-00011-of-00033.safetensors: "3fcd880e7d7b5416c651e94fe8387b182d2df17414eb6eab2a62139687b1d056"
+      model-00012-of-00033.safetensors: "dbd34fd27fc0caff1e3896b89d4dd124c3fc4f221686314c1f4263c24e891841"
+      model-00013-of-00033.safetensors: "483e6adcb9abce215da705be36f1f2066b153ed30ecf61ba21868e195d13c81f"
+      model-00014-of-00033.safetensors: "da736a2ec31b304f44b23a1b39765db9176933f8c2cc1fe729110c99dcd0d652"
+      model-00015-of-00033.safetensors: "842d315d6340bdb08c450d2d3f90d1f7c1d9f85cf12f8214ee769b94c588f4b5"
+      model-00016-of-00033.safetensors: "68f04aa395e2f1dee122f14b9630936c1710e5826a69051f9e81b317a6d51f2b"
+      model-00017-of-00033.safetensors: "422e22a3ad43efd98ec3b2e5037890d308ad3094f8d9349b982eaa600427084c"
+      model-00018-of-00033.safetensors: "e535cfe9aee9751ba96b8dba5c33068229784b4c61d83a4a1f5ff10b4e585d70"
+      model-00019-of-00033.safetensors: "2be182afe775a84288b40a7b816b613c909fe4d34622a0f41435171631f545f5"
+      model-00020-of-00033.safetensors: "c97d7bfebf83fd644c863f628815792b9333d298b6e092f162f20087a2ffcfe3"
+      model-00021-of-00033.safetensors: "db0466e5bbf321eff24215f50e875be2ebbc4a435ab39a076ea20a4dd2d2db39"
+      model-00022-of-00033.safetensors: "00b4577342757cd35ad4c6aabf3ce98d4feedb9f55fbf0d6a5d3dd7c57286856"
+      model-00023-of-00033.safetensors: "704f7f4e5e87cbbd937bc36f8006d656c950edd1acb768c41137cf3ef3c42228"
+      model-00024-of-00033.safetensors: "7f1f553f766ab1da85058a6b3c7ae9cca989861d86c1997091626c3e272a1fa0"
+      model-00025-of-00033.safetensors: "79f790b5e981823444a81b2561ab80dcee657db1e6e5aa8d13eb1cda8834aff6"
+      model-00026-of-00033.safetensors: "2564414afc0fedda39ae9dcdd7a7499d9c14bf5ef8e5d905e20af86c903dce46"
+      model-00027-of-00033.safetensors: "c249fc499ee9859ee4a8dd95e6b9e9aa0e9743d612118c5eb1e9032a111f23cd"
+      model-00028-of-00033.safetensors: "6c67b226341450adc4c7cf6fc59a30a038ea35cc16a5a12a8946c973c71112bd"
+      model-00029-of-00033.safetensors: "eea36ed2ab0048c45b4c78bdbbcc874f73270ecec26e93e9179a25af05e4c179"
+      model-00030-of-00033.safetensors: "f8fe035c28458a66dab0f1660683d4f8f00e45f071cc35d9b5524c5c31c3b041"
+      model-00031-of-00033.safetensors: "f7d4f2a97c163832118c0546d596bafe17dcf25e0759db9ad4f1da83516e92ad"
+      model-00032-of-00033.safetensors: "37f1f28ade07b4e04f13bb3046bd4a1861e75173effafb3d5f8e384ed8b7ad0a"
+      model-00033-of-00033.safetensors: "241f4ede9f470eac8e5978e21aeea5d6894091193f7434cf14d74c07c7796f6d"
+      model.safetensors.index.json: "b4b90278f2ba84bc4ebbf0b630c290d727ba92ad77236b92e546f493634d8eaa"
+      preprocessor_config.json: "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+      processor_config.json: "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+      quickpack.yaml: "7116c96551afac5e2ae42401c3e6afe385649a393a343e679e4ed832bb4efea9"
+      tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      tokenizer.json: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+      tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+      video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
   Qwen4-35B-A3B-HINT8-E6-P4:
     source: hf://OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4@af1a230adad268b7dd09280396f1784ea4eeaa2a
     optional: true
@@ -298,6 +354,3 @@ weights:
       tiktoken.model: "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
       tokenizer_config.json: "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
       video_preprocessor_config.json: "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
-
-# Temporary: Quicksilver and turbonax commit pins stay in build.zig.zon until
-# qpk pin/publish resumes after major dev (https://github.com/quicksilver-ai/quicksilver/issues/1291).

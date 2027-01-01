@@ -19,8 +19,9 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 const VOCAB = 1024;
 const TEXT = 96;
-/// Prompts of different lengths, so that the requests stand at different places. The last is longer than a prompt step.
-const LENGTHS = [_]usize{ 20, 61, 130, 700 };
+/// Prompts of different lengths, so that the requests stand at different places. The fourth is longer than a prompt
+/// step, the fifth longer than the drafter's window, and the sixth (`2045`) crosses the QSA dense/sparse boundary (`2048..2051`).
+const LENGTHS = [_]usize{ 20, 61, 130, 700, 2300, 2045 };
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -105,11 +106,13 @@ const Answer = struct {
 };
 
 const Ask = struct {
-    prompt: usize,
+    prompt: usize = 0,
+    custom_prompt: ?[]const u32 = null,
     max_tokens: u32 = TEXT,
     end: []const u32 = &.{},
     drafts: bool = true,
     temperature: f32 = 0,
+    top_k: u32 = 0,
     gate: ?*const entry.ToolGate = null,
 };
 
@@ -136,7 +139,7 @@ const Pack = struct {
     dirs: [2]testing.TmpDir,
     model_dir: []const u8,
     options: []const u8,
-    prompt: [1024]u32,
+    prompt: [4096]u32,
 
     /// Null without a GPU that can run the packs.
     fn make(self: *Pack) !bool {
@@ -230,14 +233,15 @@ const Server = struct {
     fn submit(self: *Server, ask: Ask, a: *Answer) !u64 {
         const id = self.next_id;
         self.next_id += 1;
+        const prompt_toks = ask.custom_prompt orelse self.pack.prompt[ask.prompt..][0..LENGTHS[ask.prompt]];
         const v = self.eng.submit.?(self.eh, id, &.{
-            .prompt = Span.of(self.pack.prompt[ask.prompt..][0..LENGTHS[ask.prompt]]),
+            .prompt = Span.of(prompt_toks),
             .max_tokens = ask.max_tokens,
             .no_drafts = !ask.drafts,
             .eos = Span.of(ask.end),
             .tool_gate = ask.gate,
             .cache = .{ .keep = false, .cold = true },
-            .sampling = .{ .temperature = ask.temperature, .seed = 1, .seeded = true },
+            .sampling = .{ .temperature = ask.temperature, .top_k = ask.top_k, .seed = 1, .seeded = true },
         }, .{ .ctx = @ptrCast(a), .event = Answer.onEvent });
         try testing.expect(v.isOk());
         return id;
@@ -274,6 +278,11 @@ const Server = struct {
         for (self.record(id).group_rounds[2..]) |r| n += r;
         return n;
     }
+
+    /// Group rounds in which prompt/history copy drafts ran for this request.
+    fn copyRounds(self: *Server, id: u64) u64 {
+        return self.record(id).group_copy_rounds;
+    }
 };
 
 fn expectText(what: []const u8, n: usize, want: []const u32, reason: entry.Reason, got: *const Answer) !void {
@@ -296,7 +305,7 @@ test "group serve: 2, 3 and 4 requests with drafts get the answers that they get
     for ([_]u32{ 2, 4 }) |places| {
         var s = try Server.open(&pack, places, "4");
         defer s.close();
-        var want: [LENGTHS.len]Answer = undefined;
+        var want: [4]Answer = undefined;
         for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
         const compiled = probe.dev.runtimeCompileCount();
         const late = qwen4.fc_dispatch.lateFcSpecializations();
@@ -486,7 +495,7 @@ test "group serve: above the limit nothing drafts, and a request more ends the d
     var s = try Server.open(&pack, 4, "2");
     defer s.close();
     entry.setGroupRowsForTest(s.eh, 4);
-    var want: [LENGTHS.len]Answer = undefined;
+    var want: [4]Answer = undefined;
     for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
 
     // Four at once. The first still reads its prompt when the others come, so it never drafts either.
@@ -650,6 +659,27 @@ test "group serve: requests one after the other take no memory for more of them,
     try testing.expectEqual(opened + block_bytes, gpu.liveMemoryStats(false).active);
 }
 
+test "group serve: a prompt beside another request does not stop for the drafter's rings" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    // All three are below the limit, so each prompt gives its rows to the drafter.
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+
+    var got: [3]Answer = .{ .{ .wait_at = 1 }, .{}, .{} };
+    _ = try s.submit(.{ .prompt = 0, .max_tokens = 1 }, &got[0]);
+    got[0].waitThere();
+    const before = qwen4.drafter_dflash2.appends_for_test.load(.monotonic);
+    _ = try s.submit(.{ .prompt = 4, .max_tokens = 1 }, &got[1]);
+    _ = try s.submit(.{ .prompt = 4, .max_tokens = 1 }, &got[2]);
+    got[0].go();
+    for (&got) |*g| g.waitDone();
+    for (&got) |*g| try testing.expectEqual(entry.Reason.length, g.reason);
+    // No request drafts, so the rows of the prompts never have to go into rings.
+    try testing.expectEqual(before, qwen4.drafter_dflash2.appends_for_test.load(.monotonic));
+}
+
 test "group serve: without drafts no step does work for the drafter" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;
@@ -750,4 +780,341 @@ test "group serve: a partner that comes during tree rounds drafts too, and one t
             try testing.expectEqual(!drafts, s.record(ids[0]).spec_disabled_conc);
         }
     }
+}
+
+/// Damages one request just before a call for several, once.
+const Damage = struct {
+    const Call = entry.Qwen4EngineRuntime.GroupCall;
+    at: Call,
+    /// The calls of this kind that pass first.
+    after: u32 = 3,
+    seen: u32 = 0,
+    slot: ?u32 = null,
+    /// Instead of damage: from then on every call for several with this request fails, before or after it is sent.
+    fault: enum { none, before, sent } = .none,
+    pack: *const Pack,
+    /// The prompt of the request in `slot`.
+    prompt: ?usize = null,
+
+    fn hook(ctx: *anyopaque, call: Call, model: *anyopaque, slots: []const u32) void {
+        const self: *Damage = @ptrCast(@alignCast(ctx));
+        if (call != self.at or self.slot != null) return;
+        self.seen += 1;
+        if (self.seen <= self.after) return;
+        const victim = slots[slots.len / 2];
+        const executor = vt.executorForTest(model);
+        const state = executor.slotStatePtr(victim).?;
+        if (self.fault != .none) {
+            executor.group_fault_for_test = .{ .slot = victim, .sent = self.fault == .sent };
+        } else switch (call) {
+            // The executor and the ledger disagree about the length of this request.
+            .step => state.kv_pos += 1,
+            // What the last step kept for the commit of this request is not usable.
+            .commit_and_step, .commit => {
+                const capture = if (state.verify_capture) |*vc| vc else return;
+                if (capture.active_len == 0 or !capture.gdn_replay_valid) return;
+                capture.gdn_replay_valid = false;
+            },
+        }
+        self.slot = victim;
+        const text = vt.ledgerPtr(model).seqTokens(vt.seqHandleForSlotForTest(model, victim).?) catch return;
+        for (LENGTHS, 0..) |len, i| {
+            if (text.len < len) continue;
+            for (text[0..len], self.pack.prompt[i..][0..len]) |t, want| {
+                if (t != want) break;
+            } else self.prompt = i;
+        }
+    }
+};
+
+test "group serve: a request that cannot take part in a call for several ends alone" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+
+    const Case = struct { call: Damage.Call, temperature: f32 = 0, top_k: u32 = 0, fault: @FieldType(Damage, "fault") = .none, ends: usize = 1 };
+    var wrong: usize = 0;
+    // With a temperature a step gives all logits of each request, and with a top-k also only the best of them.
+    for ([_]Case{
+        .{ .call = .step },
+        .{ .call = .step, .temperature = 0.7 },
+        .{ .call = .step, .temperature = 0.7, .top_k = 8 },
+        .{ .call = .commit_and_step },
+        .{ .call = .commit },
+        // A call that fails before it is sent: each takes the step or the commit alone.
+        .{ .call = .step, .fault = .before, .ends = 0 },
+        .{ .call = .commit, .fault = .before, .ends = 0 },
+        // The commits that waited for this step then go together, and alone. One of them fails also alone.
+        .{ .call = .commit_and_step, .fault = .before, .ends = 1 },
+        // After it is sent nobody knows what the GPU has written.
+        .{ .call = .step, .fault = .sent, .ends = 3 },
+        .{ .call = .commit_and_step, .fault = .sent, .ends = 3 },
+    }) |case| {
+        const call = case.call;
+        var s = try Server.open(&pack, 3, "3");
+        defer s.close();
+        var asks: [3]Ask = undefined;
+        // The second ends early, so that the three also commit in a call of their own.
+        for (&asks, 0..) |*q, i| q.* = .{ .prompt = i, .drafts = call != .step, .max_tokens = if (i == 1 and call == .commit) 24 else TEXT, .temperature = case.temperature, .top_k = case.top_k };
+        var want: [3]Answer = undefined;
+        for (&want, asks) |*w, q| w.* = try s.alone(q);
+
+        var damage: Damage = .{ .at = call, .after = if (call == .commit) 0 else 3, .fault = case.fault, .pack = &pack };
+        entry.setGroupCallHookForTest(s.eh, Damage.hook, &damage);
+        var got: [3]Answer = @splat(.{});
+        var ids: [3]u64 = undefined;
+        try s.together(&asks, &got, &ids);
+        // Without it the case tests nothing.
+        try testing.expect(damage.slot != null);
+        try testing.expect(damage.prompt != null);
+
+        var failed: usize = 0;
+        for (&got, &want, 0..) |*g, *w, i| {
+            if (g.reason == .failed) {
+                failed += 1;
+                if (case.ends == 1 and i != damage.prompt.?) wrong += 1;
+                try testing.expect(g.len < w.len);
+                try testing.expectEqualSlices(u32, w.text()[0..g.len], g.text());
+            } else {
+                try expectText("beside a request that fails", i, w.text(), .length, g);
+            }
+        }
+        std.debug.print("[group serve] {s}, temperature {d}, top-k {d}, fault {s}: {d} of 3 requests failed, {d} should\n", .{ @tagName(call), case.temperature, case.top_k, @tagName(case.fault), failed, case.ends });
+        if (failed != case.ends) wrong += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+/// Makes one step with drafts impossible for the whole group. The next call finds all as before.
+const NotTogether = struct {
+    steps: u32 = 0,
+    off: bool = false,
+    done: bool = false,
+
+    fn hook(ctx: *anyopaque, call: Damage.Call, model: *anyopaque, _: []const u32) void {
+        const self: *NotTogether = @ptrCast(@alignCast(ctx));
+        const executor = vt.executorForTest(model);
+        if (self.off) {
+            executor.verify_ready = true;
+            self.off = false;
+            self.done = true;
+        }
+        if (self.done or call != .commit_and_step) return;
+        self.steps += 1;
+        if (self.steps < 4) return;
+        executor.verify_ready = false;
+        self.off = true;
+    }
+};
+
+test "group serve: when a step for several is not possible, each goes on alone" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 3, "3");
+    defer s.close();
+    var asks: [3]Ask = undefined;
+    for (&asks, 0..) |*q, i| q.* = .{ .prompt = i };
+    var want: [3]Answer = undefined;
+    for (&want, asks) |*w, q| w.* = try s.alone(q);
+
+    var state: NotTogether = .{};
+    entry.setGroupCallHookForTest(s.eh, NotTogether.hook, &state);
+    var got: [3]Answer = @splat(.{});
+    var ids: [3]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    try testing.expect(state.done);
+    for (&got, &want, 0..) |*g, *w, i| try expectText("after a step that was not possible", i, w.text(), .length, g);
+}
+
+/// What the check before a step for several costs. One request alone does not call it.
+const PlanTime = struct {
+    result: anyerror!void = error.DidNotRun,
+
+    fn hook(ctx: *anyopaque, model: *anyopaque) void {
+        const self: *PlanTime = @ptrCast(@alignCast(ctx));
+        self.result = run(model);
+    }
+
+    fn run(model: *anyopaque) !void {
+        const executor = vt.executorForTest(model);
+        try executor.materializeExtraBlocksSync();
+        var slots: [32]u32 = undefined;
+        for (&slots, 0..) |*slot, i| slot.* = @intCast(i);
+        const tokens: [32]u32 = @splat(7);
+        var refused: [32]?qwen4.metal_executor.ExecutorError = undefined;
+        for ([_]usize{ 2, 8, 16, 32 }) |n| {
+            const ROUNDS = 2000;
+            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+            for (0..ROUNDS) |_| {
+                const bad = try executor.planGroupStep(.{ .plain = .{ .slots = slots[0..n], .tokens = tokens[0..n] } }, refused[0..n]);
+                try testing.expectEqual(@as(usize, 0), bad);
+            }
+            const ns = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, ROUNDS);
+            std.debug.print("[group serve] plan of a step for {d} requests: {d} ns\n", .{ n, ns });
+        }
+    }
+};
+
+test "group serve: the time of the check before a step for several" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    const rows = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    _ = setenv(rows, "32", 1);
+    defer _ = unsetenv(rows);
+    var s = try Server.open(&pack, 32, "0");
+    defer s.close();
+    var time: PlanTime = .{};
+    try testing.expect(entry.runIdleHookWaitForTest(s.eh, PlanTime.hook, &time, 10 * std.time.ns_per_s));
+    try time.result;
+}
+
+/// Three sequences through the C ABI on the engine's thread. The state of the second is not finite.
+const OneBadRow = struct {
+    prompts: [3][]const u32,
+    result: anyerror!void = error.DidNotRun,
+
+    fn hook(ctx: *anyopaque, model: *anyopaque) void {
+        const self: *OneBadRow = @ptrCast(@alignCast(ctx));
+        self.result = self.run(model);
+    }
+
+    fn run(self: *const OneBadRow, model: *anyopaque) !void {
+        const table = vt.loadVtableV3();
+        const executor = vt.executorForTest(model);
+        try executor.materializeExtraBlocksSync();
+        var logits: [3 * VOCAB]f32 = undefined;
+        var written: usize = 0;
+        var seqs: [3]u64 = undefined;
+        var made: usize = 0;
+        defer for (seqs[0..made]) |s| table.free_slot.?(model, s, 0, 0);
+        for (self.prompts, &seqs, 0..) |prompt, *s, i| {
+            const hint: vt.CacheHint = .{ .cold = true };
+            var cached: u32 = 0;
+            try testing.expect(table.alloc_slot.?(model, 100 + i, Span.of(prompt), &hint, s, &cached).isOk());
+            made += 1;
+            try testing.expect(table.prefill.?(model, s.*, Span.of(prompt), 0, true, &logits, VOCAB, &written).isOk());
+        }
+
+        const bad: u32 = @intCast(seqs[1]);
+        const state = executor.slotStatePtr(bad).?;
+        for (state.gdn_states) |t| @memset(t.raw.hostSlice(u16).?, 0x7FC0);
+        if (state.gdn_states_alt) |alt| for (alt) |t| @memset(t.raw.hostSlice(u16).?, 0x7FC0);
+
+        const next = [_]u32{ 7, 135, 263 };
+        const step = table.decode_step.?(model, vt.Span(u64).of(&seqs), Span.of(&next), &logits, logits.len, &written);
+        // The host has to hear which row is bad. The others have moved, so it gets them.
+        try testing.expect(!step.isOk());
+        try testing.expect(std.mem.indexOf(u8, step.whySlice(), "row 1 ") != null);
+        try testing.expectEqual(@as(usize, 3 * VOCAB), written);
+        for (logits, 0..) |x, at| try testing.expectEqual(at / VOCAB != 1, std.math.isFinite(x));
+        try testing.expect(!vt.slotPositionSnapshotForTest(model, bad).usable);
+        var usable: usize = 0;
+        for ([_]usize{ 0, 2 }) |i| {
+            const place = vt.slotPositionSnapshotForTest(model, @intCast(seqs[i]));
+            std.debug.print("[group serve] C ABI, good sequence {d}: usable {}, {d} tokens in the ledger, {d} in the executor\n", .{ i, place.usable, place.seq_len, place.kv_pos.? });
+            if (place.usable and place.seq_len == place.kv_pos.?) usable += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), usable);
+
+        // They go on together.
+        const good = [_]u64{ seqs[0], seqs[2] };
+        try testing.expect(table.decode_step.?(model, vt.Span(u64).of(&good), Span.of(next[0..2]), &logits, 2 * VOCAB, &written).isOk());
+        try testing.expectEqual(@as(usize, 2 * VOCAB), written);
+        for (logits[0 .. 2 * VOCAB]) |x| try testing.expect(std.math.isFinite(x));
+    }
+};
+
+test "group serve: a bad row in a step for several through the C ABI ends alone" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 3, "0");
+    defer s.close();
+    var three: OneBadRow = .{ .prompts = undefined };
+    for (&three.prompts, 0..) |*p, i| p.* = pack.prompt[i..][0..LENGTHS[i]];
+    try testing.expect(entry.runIdleHookWaitForTest(s.eh, OneBadRow.hook, &three, 10 * std.time.ns_per_s));
+    try three.result;
+}
+
+test "group serve (#hunt-1231qz): ragged pad obeys maxDraftAt when one request crosses 2048..2051 while peer drafts" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    const want_boundary = try s.alone(.{ .prompt = 5 }); // length 2045 -> crosses 2048..2051 during decode
+    const want_short = try s.alone(.{ .prompt = 1 }); // length 61 -> drafts full 4-row chain throughout
+
+    var asks = [_]Ask{ .{ .prompt = 5 }, .{ .prompt = 1 } };
+    var got: [2]Answer = @splat(.{});
+    var ids: [2]u64 = undefined;
+    try s.together(&asks, &got, &ids);
+    try expectText("boundary 2045 request", 0, want_boundary.text(), .length, &got[0]);
+    try expectText("short peer drafting beside 2045", 1, want_short.text(), .length, &got[1]);
+    try testing.expect(s.draftRounds(ids[0]) > 0);
+    try testing.expect(s.draftRounds(ids[1]) > 0);
+    try testing.expect(got[1].drafted > 0);
+}
+
+test "group serve (plugin-port): copy drafts engage on repeated prompt span beside DFlash2 peer with bit-exact solo text" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    var probe = try qs.Context.init(alloc);
+    defer probe.deinit();
+
+    // Build a prompt that contains `Tail[0..20] ++ [live_tok, 7, 135, 263, 391, 519, 647]` for all
+    // 8 live tokens (`7 + 128*i` in `hint_pack_write.zig`), ending with `Tail[0..20]`. Regardless of
+    // which live token prefill emits, Round 0 has a 21-token (`>= STRONG_SUFFIX=16`) prompt copy match.
+    var copy_prompt: [8 * 27 + 20]u32 = undefined;
+    var tail: [20]u32 = undefined;
+    for (&tail, 0..) |*t, i| t.* = @intCast(200 + i);
+    var pos: usize = 0;
+    for (0..8) |li| {
+        @memcpy(copy_prompt[pos..][0..20], &tail);
+        pos += 20;
+        copy_prompt[pos] = @intCast(7 + 128 * li);
+        pos += 1;
+        const cont = [_]u32{ 7, 135, 263, 391, 519, 647 };
+        @memcpy(copy_prompt[pos..][0..6], &cont);
+        pos += 6;
+    }
+    @memcpy(copy_prompt[pos..][0..20], &tail);
+
+    const prev_copy_w = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(-1);
+    defer _ = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev_copy_w);
+
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    const copy_ask: Ask = .{ .custom_prompt = &copy_prompt };
+    const peer_ask: Ask = .{ .prompt = 1 };
+    const want_copy = try s.alone(copy_ask);
+    const want_peer = try s.alone(peer_ask);
+    const compiled = probe.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+
+    // Test both default cap (`target_w = 4`, keeping #376 4-row GDN rounds active) and uncapped (`0` -> <= 8 rows).
+    // Place `peer_ask` at index 0 so `together` holds it at token 1 while `copy_ask` prefills and enters
+    // Round 0 at token 0 (`kv_pos == copy_prompt.len`), guaranteeing the 21-token prompt copy match fires.
+    for ([_]i32{ -1, 0 }) |mode| {
+        _ = qwen4.group_drafts.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(mode);
+        var asks = [_]Ask{ peer_ask, copy_ask };
+        var got: [2]Answer = @splat(.{});
+        var ids: [2]u64 = undefined;
+        try s.together(&asks, &got, &ids);
+        try expectText("DFlash2 peer beside copy-draft", 0, want_peer.text(), .length, &got[0]);
+        try expectText("copy-draft request", 1, want_copy.text(), .length, &got[1]);
+        try testing.expect(s.copyRounds(ids[1]) > 0);
+        try testing.expect(s.draftRounds(ids[0]) > 0);
+        try testing.expect(s.draftRounds(ids[1]) > 0);
+    }
+    try testing.expectEqual(compiled, probe.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }

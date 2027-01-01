@@ -20,6 +20,7 @@ pub const kernel_hook = @import("qwen4_model").kernel_hook;
 pub const spec_tree = @import("shared/spec_tree.zig");
 pub const spec_decode = @import("shared/spec_decode.zig");
 pub const step_kernels = @import("shared/step_kernels.zig");
+pub const step_lists = @import("shared/step_lists.zig");
 pub const group_drafts = @import("shared/group_drafts.zig");
 pub const round_costs = @import("shared/round_costs.zig");
 pub const gpu_token_ids = @import("shared/gpu_token_ids.zig");
@@ -44,6 +45,9 @@ pub const pool_blocks = @import("pool_blocks.zig");
 pub const turn_state = @import("turn_state.zig");
 pub const rdna_dflash2 = @import("rdna_dflash2.zig");
 pub const rdna_executor = @import("rdna_executor.zig");
+pub const rdna_hint_executor = @import("rdna_hint_executor.zig");
+pub const rdna_hint_weights = @import("shared/rdna_hint_weights.zig");
+pub const rdna_hint_policy = @import("routes/rdna/hint_policy.zig");
 pub const rdna_contracts = @import("rdna_contracts.zig");
 pub const rdna_hsaco_abi = @import("rdna_hsaco_abi.zig");
 pub const served_capture = @import("shared/served_capture.zig");
@@ -73,6 +77,7 @@ test {
     _ = spec_tree;
     _ = spec_decode;
     _ = step_kernels;
+    _ = step_lists;
     _ = group_drafts;
     _ = round_costs;
     _ = gpu_token_ids;
@@ -94,5 +99,8 @@ test {
     _ = rdna_hsaco_abi;
     _ = rdna_dflash2;
     _ = rdna_executor;
+    _ = rdna_hint_executor;
+    _ = rdna_hint_weights;
+    _ = rdna_hint_policy;
     _ = rdna_contracts;
 }

@@ -41,9 +41,9 @@ const RDNA_RECIPE_SPECS = [_]struct {
     expected_route: ?[]const u8,
     expected_prefill_chunk: ?u32,
 }{
-    .{ .stem = "default", .path = "recipes/rdna4/default.yaml", .parent = null, .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
-    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
-    .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
+    .{ .stem = "default", .path = "recipes/rdna4/default.yaml", .parent = null, .expected_route = "auto", .expected_prefill_chunk = 512 },
+    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "auto", .expected_prefill_chunk = 0 },
+    .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "auto", .expected_prefill_chunk = 0 },
 };
 
 const FORBIDDEN_TOKENS = [_][]const u8{
@@ -123,7 +123,11 @@ fn validateRecipeBytes(
         var json_buf: [128]u8 = undefined;
         const json_str = std.fmt.bufPrint(&json_buf, "{{\"prefill_chunk\":{d}}}", .{chunk_sz}) catch unreachable;
         const parsed = try qwen4.route.parseOptionsJson(testing.allocator, json_str);
-        try testing.expectEqual(chunk_sz, parsed.prefill_chunk.?);
+        if (chunk_sz == 0) {
+            try testing.expectEqual(@as(?u32, null), parsed.prefill_chunk);
+        } else {
+            try testing.expectEqual(chunk_sz, parsed.prefill_chunk.?);
+        }
     } else {
         if (std.mem.indexOf(u8, bytes, "prefill_chunk:") != null) return error.UnexpectedPrefillChunk;
     }
@@ -564,6 +568,7 @@ test "recipe_contract: #482 optional Metal weight packs, recipe serve.weight lis
         pack_bytes: u64,
         has_shared_companions: bool,
     }{
+        .{ .name = "Qwen4-35B-A3B-HINT8", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8", .rev = "33e1953eea1c03cbdd2507a8c7a9e7dcf354733e", .pack_bytes = 37_899_242_700, .has_shared_companions = true },
         .{ .name = "Qwen4-35B-A3B-HINT8-E6-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E6-P4", .rev = "af1a230adad268b7dd09280396f1784ea4eeaa2a", .pack_bytes = 31_859_444_053, .has_shared_companions = true },
         .{ .name = "Qwen4-35B-A3B-HINT8-E5-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E5-P4", .rev = "1a55f0241ae08e93a86e020f49bf0232deb8a4b5", .pack_bytes = 27_832_794_552, .has_shared_companions = true },
         .{ .name = "Qwen4-35B-A3B-HINT8-E4-P4", .repo = "OpensourceWTF/Qwen4-35B-A3B-HINT8-E4-P4", .rev = "951b82ce2a7571938b63b17fbb8461137d8c3778", .pack_bytes = 23_806_188_982, .has_shared_companions = true },
@@ -601,6 +606,7 @@ test "recipe_contract: #482 optional Metal weight packs, recipe serve.weight lis
 
     // Retired pre-quickpack.yaml HF revisions must not linger in README.md or quickpack.yaml.
     const retired_revs = [_][]const u8{
+        "4132d660c075b73da88725980f35269bf9a6d6a1",
         "079217480b682c3eca2f890efc8b9d639494fba8",
         "3331e3f58cceb328142d3118116b4259376ecc60",
         "afca1cd1b0638bc652f1fed06256f9a12c2b0061",

@@ -35,6 +35,7 @@ const ple_storage = @import("../shared/ple_storage.zig");
 const spec_tree = @import("../shared/spec_tree.zig");
 const spec_decode = @import("../shared/spec_decode.zig");
 const step_kernels = @import("../shared/step_kernels.zig");
+const step_lists = @import("../shared/step_lists.zig");
 const drafter_mtp = @import("../shared/drafter_mtp.zig");
 const gpu_token_ids = @import("../shared/gpu_token_ids.zig");
 const forward_plan = @import("forward_plan.zig");
@@ -376,6 +377,11 @@ fn unservedValue(cfg: config.Config) ?VerifyRefusal {
     } };
 }
 
+const context_window_refusal = std.fmt.comptimePrint(
+    "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
+    .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
+);
+
 /// oQ4e-specific verify readiness check (isolated from HINT8 `verifyReady`).
 /// Linear MTP verify is proved row-exact (`M = 2..8` vs `M = 1`); branching tree stays refused on oQ4e.
 pub fn verifyReadyOq4e(
@@ -397,7 +403,7 @@ pub fn verifyReadyOq4e(
         return .{ .unsupported = .{ .kind = .unsupported_route, .detail = "oQ4e verify requires Q6-G64 lm_head" } };
     }
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (65536 blocks / 262144 tokens)" } };
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = context_window_refusal } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
@@ -456,13 +462,7 @@ pub fn verifyReady(
     }
     if (unservedValue(cfg)) |refusal| return .{ .unsupported = refusal };
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{
-            .kind = .unsupported_context_window,
-            .detail = comptime std.fmt.comptimePrint(
-                "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
-                .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
-            ),
-        } };
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = context_window_refusal } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
@@ -552,6 +552,233 @@ pub const QsaPoolBinding = struct {
     qsa_k_raw_tails: []const qs.Tensor,
 };
 
+/// Rows that one request can have in a GDN check for many requests.
+pub const GDN_ROUND_ROWS: u32 = 4;
+
+comptime {
+    std.debug.assert(GDN_ROUND_ROWS == step_kernels.BatchGroupPolicy.GROUP_DRAFT_MAX_ROWS);
+}
+
+/// The work buffers of the GDN check for many requests (turbonax `LazyVerifyPoolRot`), for all places of one pool.
+///
+/// Such a check first brings the state of every request forward by the rows that the last round accepted, and then
+/// checks the new rows without storing their state. So between two rounds the state of a request is behind by
+/// `acc[place]` rows, and its conv history is in the bank that the next check reads, not in `gdn_conv_states`.
+pub const GdnRounds = struct {
+    /// `[layers, layer_places * ...]`.
+    const Bank = struct { pk: qs.Tensor, pv: qs.Tensor, pg: qs.Tensor, conv_in: qs.Tensor };
+
+    places: i32,
+    /// Backing place stride between adjacent layers in `banks[*]` (`== places` for full rounds,
+    /// or the parent `GroupCaptures` count for a `prefixView` / `singleView`).
+    layer_places: i32,
+    /// Starting place offset inside each layer (`0` for full or `prefixView`, `idx` for `singleView`).
+    place_offset: i32 = 0,
+    banks: [2]Bank,
+    /// `[places]` i32, written by the host between two steps.
+    acc: qs.Tensor,
+    /// `[places, GDN_ROUND_ROWS]` i32. The kernel binds it, but does not read it: all drafts are chains.
+    path: qs.Tensor,
+
+    pub fn init(sink: anytype, layers: usize, places: u32) !GdnRounds {
+        const l: i32 = @intCast(layers);
+        const p: i32 = @intCast(places);
+        const rows: i32 = GDN_ROUND_ROWS;
+        var out: GdnRounds = undefined;
+        out.places = p;
+        out.layer_places = p;
+        out.place_offset = 0;
+        for (&out.banks) |*bank| {
+            bank.pk = try sink.allocTensor(&.{ l, p * rows * 16 * 128 }, .bfloat16);
+            bank.pv = try sink.allocTensor(&.{ l, p * rows * 32 * 128 }, .bfloat16);
+            bank.pg = try sink.allocTensor(&.{ l, p * rows * 32 * 2 }, .float32);
+            bank.conv_in = try sink.allocTensor(&.{ l, p * (3 + rows) * 8192 }, .bfloat16);
+        }
+        out.acc = try sink.allocTensor(&.{p}, .int32);
+        out.path = try sink.allocTensor(&.{ p, rows }, .int32);
+        return out;
+    }
+
+    /// Zero-copy prefix view over places `0..k-1` so pooled slots in a `PoolBlock` whose
+    /// `place_idx < k` share one launch per layer with matching `state_in[0..k]` shape.
+    pub fn prefixView(self: GdnRounds, k: u32) qs.Error!GdnRounds {
+        if (k == 0 or self.place_offset != 0 or @as(i32, @intCast(k)) > self.layer_places) return error.InvalidShape;
+        const ki: i32 = @intCast(k);
+        return .{
+            .places = ki,
+            .layer_places = self.layer_places,
+            .place_offset = 0,
+            .banks = self.banks,
+            .acc = try viewAs(self.acc, &.{ki}, .int32),
+            .path = try viewAs(self.path, &.{ ki, GDN_ROUND_ROWS }, .int32),
+        };
+    }
+
+    /// Zero-copy 1-place view at index `idx` for non-pooled (Block 0) or overflow slots.
+    pub fn singleView(self: GdnRounds, idx: u32) qs.Error!GdnRounds {
+        if (self.place_offset != 0 or @as(i32, @intCast(idx)) >= self.layer_places) return error.InvalidShape;
+        const i_u: usize = idx;
+        return .{
+            .places = 1,
+            .layer_places = self.layer_places,
+            .place_offset = @intCast(idx),
+            .banks = self.banks,
+            .acc = try viewAs(try self.acc.advanceBytes(i_u * 4), &.{1}, .int32),
+            .path = try viewAs(try self.path.advanceBytes(i_u * GDN_ROUND_ROWS * 4), &.{ 1, GDN_ROUND_ROWS }, .int32),
+        };
+    }
+
+    fn layer(self: *const GdnRounds, bank: u1, gdn_idx: usize) qs.Error!Bank {
+        const b = &self.banks[bank];
+        if (gdn_idx >= @as(usize, @intCast(b.pk.shape[0]))) return error.InvalidShape;
+        const rows: i32 = GDN_ROUND_ROWS;
+        const rows_u: usize = GDN_ROUND_ROWS;
+        const base_place: usize = gdn_idx * @as(usize, @intCast(self.layer_places)) + @as(usize, @intCast(self.place_offset));
+        return .{
+            .pk = try viewAs(try b.pk.advanceBytes(base_place * rows_u * 16 * 128 * 2), &.{ self.places, rows, 16, 128 }, .bfloat16),
+            .pv = try viewAs(try b.pv.advanceBytes(base_place * rows_u * 32 * 128 * 2), &.{ self.places, rows, 32, 128 }, .bfloat16),
+            .pg = try viewAs(try b.pg.advanceBytes(base_place * rows_u * 32 * 2 * 4), &.{ self.places, rows, 32, 2 }, .float32),
+            .conv_in = try viewAs(try b.conv_in.advanceBytes(base_place * (3 + rows_u) * 8192 * 2), &.{ self.places, 3 + rows, 8192 }, .bfloat16),
+        };
+    }
+};
+
+/// The part of a request in the GDN rounds of its pool.
+pub const GdnRoundPlace = struct {
+    rounds: GdnRounds,
+    /// Identity of the pool.
+    block: usize,
+    place: u32,
+    /// The states and conv states of all places, by side (`gdn_buf_idx`) and layer. Null for a request outside the pool
+    /// blocks, which is a pool with one place.
+    pools: ?struct { states: [2][]const qs.Tensor, convs: [2][]const qs.Tensor } = null,
+    /// The bank that the next check reads.
+    bank: u1 = 0,
+    entered: bool = false,
+
+    /// Rows that the next check, or the replay, still has to bring into the state.
+    pub fn owe(self: *const GdnRoundPlace, rows: u32) void {
+        self.rounds.acc.hostSlice(i32).?[self.place] = @intCast(rows);
+    }
+
+    /// After a check, when the GPU has finished: the next one reads what this one wrote. Until a commit says otherwise,
+    /// nothing of it is accepted.
+    pub fn checked(self: *GdnRoundPlace) void {
+        self.bank ^= 1;
+        self.owe(0);
+    }
+
+    pub fn reset(self: *GdnRoundPlace) void {
+        self.entered = false;
+        self.owe(0);
+    }
+};
+
+/// Lets a request take part in GDN checks for many requests. Only between two steps, and on the host. Until
+/// `encodeGdnRoundsReplay` and `GdnRoundPlace.reset`, every other step refuses the request.
+pub fn enterGdnRounds(sl: *SlotDataflowState) qs.Error!void {
+    const r = if (sl.gdn_round) |*r| r else return error.InvalidShape;
+    if (r.entered) return;
+    const n: usize = 3 * 8192;
+    for (0..sl.gdn_states.len) |gi| {
+        const conv = if (sl.gdnBufIdx(gi) == 1) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi];
+        const bank = try r.rounds.layer(r.bank, gi);
+        const at = @as(usize, r.place) * (3 + GDN_ROUND_ROWS) * 8192;
+        @memcpy(bank.conv_in.hostSlice(u16).?[at..][0..n], conv.hostSlice(u16).?[0..n]);
+    }
+    r.owe(0);
+    r.entered = true;
+}
+
+/// Requests of one layer that fit into one launch: they have the same pool, side and bank.
+const GdnLaunch = struct {
+    state: qs.Tensor,
+    conv: qs.Tensor,
+    round: *const GdnRoundPlace,
+    requests: []const turbonax_gdn.request_table.Request = &.{},
+
+    /// The launch that starts with request `i`, or null if an earlier request has it. `group` has the rows of each
+    /// request in the packed tensors. `buf` holds the requests of the launch until the next one.
+    fn startingAt(slots: []const *SlotDataflowState, i: usize, gdn_idx: usize, group: *const GroupRows, buf: []turbonax_gdn.request_table.Request) qs.Error!?GdnLaunch {
+        const own = &slots[i].gdn_round.?;
+        const side = slots[i].gdnBufIdx(gdn_idx);
+        const Same = struct {
+            fn as(sl: *const SlotDataflowState, r: *const GdnRoundPlace, s: u1, gi: usize) bool {
+                const o = &sl.gdn_round.?;
+                return o.block == r.block and o.bank == r.bank and sl.gdnBufIdx(gi) == s;
+            }
+        };
+        for (slots[0..i]) |sl| if (Same.as(sl, own, side, gdn_idx)) return null;
+        const sl = slots[i];
+        var out: GdnLaunch = if (own.pools) |p| blk_p: {
+            const st = p.states[side][gdn_idx];
+            const cv = p.convs[side][gdn_idx];
+            break :blk_p .{
+                .state = try viewAs(st, &.{ own.rounds.places, st.shape[1], st.shape[2], st.shape[3] }, st.dtype),
+                .conv = try viewAs(cv, &.{ own.rounds.places, cv.shape[1], cv.shape[2] }, cv.dtype),
+                .round = own,
+            };
+        } else .{
+            .state = if (side == 1) sl.gdn_states_alt.?[gdn_idx].raw else sl.gdn_states[gdn_idx].raw,
+            .conv = try viewAs(if (side == 1) sl.gdn_conv_states_alt.?[gdn_idx] else sl.gdn_conv_states[gdn_idx], &.{ 1, 3, 8192 }, .bfloat16),
+            .round = own,
+        };
+        var n: usize = 0;
+        for (slots[i..], i..) |other, oi| {
+            if (!Same.as(other, own, side, gdn_idx)) continue;
+            buf[n] = .{ .place = other.gdn_round.?.place, .row0 = group.first[oi], .rows = group.rows[oi], .pos = other.kv_pos };
+            n += 1;
+        }
+        out.requests = buf[0..n];
+        return out;
+    }
+};
+
+pub fn inGdnRounds(sl: *const SlotDataflowState) bool {
+    return if (sl.gdn_round) |*r| r.entered else false;
+}
+
+/// Brings the states and conv states of requests in the GDN rounds up to date, in place, so that they can leave. The
+/// caller calls `GdnRoundPlace.reset` when the GPU has finished. `work` is an arena.
+pub fn encodeGdnRoundsReplay(dev: qs.Device, pcache: fc_dispatch.FcCache, enc: *qs.Encoder, scratch: *qs.Arena, work: std.mem.Allocator, slots: []const *SlotDataflowState) DataflowError!void {
+    if (slots.len == 0 or slots.len > step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS) return error.InvalidShape;
+    const requests = try work.alloc(turbonax_gdn.request_table.Request, slots.len);
+    const first = try work.alloc(u32, slots.len);
+    const rows = try work.alloc(u32, slots.len);
+    for (slots, first, rows, 0..) |sl, *at, *n, i| {
+        if (!inGdnRounds(sl)) return error.InvalidShape;
+        at.* = @intCast(i * GDN_ROUND_ROWS);
+        n.* = GDN_ROUND_ROWS;
+    }
+    const group: GroupRows = .{ .first = first, .rows = rows, .total = @intCast(slots.len * GDN_ROUND_ROWS) };
+    const path = try scratch.allocTensor(&.{@intCast(slots.len * GDN_ROUND_ROWS)}, .int32);
+    @memset(path.hostSlice(i32).?, 0);
+    for (0..slots[0].gdn_states.len) |gi| {
+        for (0..slots.len) |i| {
+            const launch = try GdnLaunch.startingAt(slots, i, gi, &group, requests) orelse continue;
+            const n: i32 = @intCast(launch.requests.len);
+            const acc = try scratch.allocTensor(&.{n}, .int32);
+            const owed = launch.round.rounds.acc.hostSlice(i32).?;
+            for (acc.hostSlice(i32).?[0..launch.requests.len], launch.requests) |*a, r| a.* = owed[r.place];
+            const bank = try launch.round.rounds.layer(launch.round.bank, gi);
+            try fc_dispatch.encodeGdnDecodeReplayPool(dev, pcache, enc, .{
+                .state_in = launch.state,
+                .pk = bank.pk,
+                .pv = bank.pv,
+                .pg = bank.pg,
+                .conv_in = bank.conv_in,
+                .req_table = try scratch.allocTensor(&.{ n, 4 }, .uint32),
+                .acc_lens = acc,
+                .path = path,
+                .state_out = launch.state,
+                .conv_out = launch.conv,
+                .requests = launch.requests,
+                .linear_path = true,
+            });
+        }
+    }
+}
+
 pub const SlotDataflowState = struct {
     pub const MAX_GDN_LAYERS: usize = route_types.MAX_GDN_LAYERS;
 
@@ -632,6 +859,8 @@ pub const SlotDataflowState = struct {
     /// Optional pool-block backing tensors for places inside an extra `PoolBlock` (`k >= 1`),
     /// enabling single-launch many-requests QSA commit/score/select (`turbonax#368`, `#372`).
     qsa_pool: ?QsaPoolBinding = null,
+    /// Null without drafts for groups.
+    gdn_round: ?GdnRoundPlace = null,
 
     pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
         return if (gdn_layer_idx < self.gdn_buf_idx.len) self.gdn_buf_idx[gdn_layer_idx] else 0;
@@ -1759,70 +1988,79 @@ pub fn encodeHcReadFused(
         const up_w = if (hq == .hint8) hc.up_jhs_q.? else hc.up.hint_v2.w_q;
         const up_ms: ?qs.Tensor = if (hq == .hint8) null else hc.up.hint_v2.w_m;
         const up_s = if (hq == .hint8) hc.up_jhs_s.? else hc.up.hint_v2.w_s;
-        var row_off: u32 = 0;
-        while (row_off < m_u32) {
-            const bm_u32: u32 = @min(HC_DEC_ROUND_ROWS, m_u32 - row_off);
-            const bm_i: i32 = @intCast(bm_u32);
-            const h_off_b: usize = @as(usize, row_off) * 4 * 2048 * 2;
-            const m_off_b: usize = @as(usize, row_off) * 2048 * 2;
-            const i_off_b: usize = @as(usize, row_off) * 4 * 2;
-            const h_sl = if (row_off == 0 and bm_u32 == m_u32)
-                h_stream
-            else
-                try viewAs(try h_stream.advanceBytes(h_off_b), &.{ bm_i, 4, 2048 }, .bfloat16);
-            const mixed_sl = if (row_off == 0 and bm_u32 == m_u32)
-                mixed_out
-            else
-                try viewAs(try mixed_out.advanceBytes(m_off_b), &.{ bm_i, 2048 }, .bfloat16);
-            const inj_sl: ?qs.Tensor = if (inj_out) |io| (if (row_off == 0 and bm_u32 == m_u32)
-                io
-            else
-                try viewAs(try io.advanceBytes(i_off_b), &.{ bm_i, 4 }, .bfloat16)) else null;
-            const prev_out_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
-                d.prev_out
-            else
-                try viewAs(try d.prev_out.advanceBytes(m_off_b), &.{ bm_i, 2048 }, .bfloat16)) else null;
-            const prev_inj_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
-                d.prev_inj
-            else
-                try viewAs(try d.prev_inj.advanceBytes(i_off_b), &.{ bm_i, 4 }, .bfloat16)) else null;
-            const h_next_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
-                d.h_next
-            else
-                try viewAs(try d.h_next.advanceBytes(h_off_b), &.{ bm_i, 4, 2048 }, .bfloat16)) else null;
-            const n4_v = try viewAs(sc.n4.?, &.{ bm_i, 4, 2048 }, .bfloat16);
-            const dp_v = try viewAs(sc.down_part_f32.?, &.{ bm_i, 4, 256 }, .float32);
-            const ip_v = try viewAs(sc.inj_part_f32.?, &.{ bm_i, 4, 4 }, .float32);
-            _ = try fc_dispatch.encodeHcL1Unified(dev, cache, enc, .{
-                .quant = hq,
-                .h_in = h_sl,
-                .norm_w = hc.hc_norm,
-                .down_w = down_w,
-                .down_ms = down_ms,
-                .down_s = down_s,
-                .inj_w = if (inj_sl != null) hc.inject_t.?.raw else null,
-                .prev_out = prev_out_sl,
-                .prev_inj = prev_inj_sl,
-                .h_next = h_next_sl,
-                .n4_out = n4_v,
-                .down_part = dp_v,
-                .inj_part = ip_v,
-                .eps = eps,
-            });
+        const Round = struct {
+            h: qs.Tensor,
+            mixed: qs.Tensor,
+            inj: ?qs.Tensor,
+            def: ?DeferredHcWrite,
+            n4: qs.Tensor,
+            down_part: qs.Tensor,
+            inj_part: qs.Tensor,
+        };
+        const h_row_b: usize = 4 * 2048 * 2;
+        const m_row_b: usize = 2048 * 2;
+        const i_row_b: usize = 4 * 2;
+        // Rounds that have their own rows of the scratch run side by side.
+        const wave_rows: u32 = @intCast(sc.down_part_f32.?.shape[0]);
+        var row: u32 = 0;
+        while (row < m_u32) {
+            const wave_start = row;
+            const wave_end = @min(m_u32, wave_start + wave_rows);
+            var buf: [HC_DEC_MAX_M / HC_DEC_ROUND_ROWS]Round = undefined;
+            var n: usize = 0;
+            while (row < wave_end) : (n += 1) {
+                const rows = @min(HC_DEC_ROUND_ROWS, wave_end - row);
+                const m_i: i32 = @intCast(rows);
+                const at: usize = row;
+                const sc_at: usize = row - wave_start;
+                buf[n] = .{
+                    .h = try viewAs(try h_stream.advanceBytes(at * h_row_b), &.{ m_i, 4, 2048 }, .bfloat16),
+                    .mixed = try viewAs(try mixed_out.advanceBytes(at * m_row_b), &.{ m_i, 2048 }, .bfloat16),
+                    .inj = if (inj_out) |io| try viewAs(try io.advanceBytes(at * i_row_b), &.{ m_i, 4 }, .bfloat16) else null,
+                    .def = if (deferred) |d| .{
+                        .prev_out = try viewAs(try d.prev_out.advanceBytes(at * m_row_b), &.{ m_i, 2048 }, .bfloat16),
+                        .prev_inj = try viewAs(try d.prev_inj.advanceBytes(at * i_row_b), &.{ m_i, 4 }, .bfloat16),
+                        .h_next = try viewAs(try d.h_next.advanceBytes(at * h_row_b), &.{ m_i, 4, 2048 }, .bfloat16),
+                    } else null,
+                    .n4 = try viewAs(try sc.n4.?.advanceBytes(sc_at * h_row_b), &.{ m_i, 4, 2048 }, .bfloat16),
+                    .down_part = try viewAs(try sc.down_part_f32.?.advanceBytes(sc_at * 4 * 256 * 4), &.{ m_i, 4, 256 }, .float32),
+                    .inj_part = try viewAs(try sc.inj_part_f32.?.advanceBytes(sc_at * 4 * 4 * 4), &.{ m_i, 4, 4 }, .float32),
+                };
+                row += rows;
+            }
+            for (buf[0..n]) |r| {
+                _ = try fc_dispatch.encodeHcL1Unified(dev, cache, enc, .{
+                    .quant = hq,
+                    .h_in = r.h,
+                    .norm_w = hc.hc_norm,
+                    .down_w = down_w,
+                    .down_ms = down_ms,
+                    .down_s = down_s,
+                    .inj_w = if (r.inj != null) hc.inject_t.?.raw else null,
+                    .prev_out = if (r.def) |d| d.prev_out else null,
+                    .prev_inj = if (r.def) |d| d.prev_inj else null,
+                    .h_next = if (r.def) |d| d.h_next else null,
+                    .n4_out = r.n4,
+                    .down_part = r.down_part,
+                    .inj_part = r.inj_part,
+                    .eps = eps,
+                });
+            }
             enc.memoryBarrierBuffers();
-            _ = try fc_dispatch.encodeHcL2Unified(dev, cache, enc, .{
-                .quant = hq,
-                .down_part = dp_v,
-                .up_w = up_w,
-                .up_ms = up_ms,
-                .up_s = up_s,
-                .n4 = n4_v,
-                .inj_part = if (inj_sl != null) ip_v else null,
-                .mixed = mixed_sl,
-                .inj = inj_sl,
-            });
+            for (buf[0..n]) |r| {
+                _ = try fc_dispatch.encodeHcL2Unified(dev, cache, enc, .{
+                    .quant = hq,
+                    .down_part = r.down_part,
+                    .up_w = up_w,
+                    .up_ms = up_ms,
+                    .up_s = up_s,
+                    .n4 = r.n4,
+                    .inj_part = if (r.inj != null) r.inj_part else null,
+                    .mixed = r.mixed,
+                    .inj = r.inj,
+                });
+            }
             enc.memoryBarrierBuffers();
-            row_off += bm_u32;
         }
         return;
     }
@@ -2403,6 +2641,50 @@ pub fn selectInlineHint4lStage2Variant(m_u32: u32) turbonax_nax_int8.moe_coop_b2
     return if (m_u32 <= HINT4L_INLINE_S2_BM32_MAX_M) .bm32 else .bm64;
 }
 
+/// The row count that chooses the kernels of the router and the experts. A batch goes by the rows of one launch: from
+/// 17 rows on, the row count of the step would choose the prompt kernels, whose bits depend on the other rows.
+fn moeLaunchRows(regime: forward_plan.ExecRegime, rows: u32) u32 {
+    return if (regime == .decode_batch and rows <= step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS) step_kernels.BatchGroupPolicy.launchRows(rows) else rows;
+}
+
+test "forward_dataflow: a batch of 17 to 32 rows plans the step kernels for all its rows, a prompt piece does not" {
+    const testing = std.testing;
+    const cfg = served_model.withServedSizes(.{ .vocab_size = 248320, .num_hidden_layers = 40, .has_ple = true });
+    for ([_]u32{ 16, 17, 24, 32 }) |rows| {
+        for ([_]forward_plan.ExecRegime{ .decode_batch, .prefill }) |regime| {
+            const sp = buildScratchBufferPlan(.{
+                .cfg = cfg,
+                .active_route = .hint8,
+                .regime = regime,
+                .tokens_in_step = rows,
+                .qsa_nb = 8192,
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = 512,
+                .ple_emb_dim = 2048,
+                .ple_k_size = 6,
+                .has_ple = true,
+                .ple_n_heads = 16,
+                .ple_ngram_size = 5,
+                .emit_logits = true,
+                .fast_caps = FastWeightCaps.all_fast,
+            });
+            const slots = sp.plan.slots;
+            const steps = regime == .decode_batch or rows == 16;
+            try testing.expectEqual(steps, slots[sp.r_logits_bf16].enabled);
+            try testing.expectEqual(steps, slots[sp.moe_u_act].enabled);
+            try testing.expectEqual(!steps, slots[sp.hyb_y2].enabled);
+            if (regime != .decode_batch) continue;
+            const per_row: u64 = 8 * 512 + 512;
+            try testing.expectEqual(rows * per_row * 2, slots[sp.moe_u_act].elemBytes());
+            try testing.expectEqual(rows * per_row * 4, slots[sp.moe_u_sw_f32].elemBytes());
+            try testing.expectEqual(@as(u64, rows) * 4 * 256 * 4, slots[sp.hc_down_part_f32].elemBytes());
+            try testing.expect(slots[sp.oq4e_sdpa_maxs].enabled);
+        }
+    }
+}
+
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
@@ -2772,6 +3054,8 @@ pub const StepScratchTensors = struct {
     batched_qsa_commit_table: ?qs.Tensor,
     batched_qsa_score_table: ?qs.Tensor,
     batched_qsa_extra_table: ?qs.Tensor,
+    batched_qsa_ancestors: ?qs.Tensor,
+    batched_gdn_table: ?qs.Tensor,
     batched_qsa_acc_lens: ?qs.Tensor,
     batched_qsa_path: ?qs.Tensor,
     batched_qsa_vflags: ?qs.Tensor,
@@ -2986,6 +3270,8 @@ pub const StepScratchPlan = struct {
     batched_qsa_commit_table: usize,
     batched_qsa_score_table: usize,
     batched_qsa_extra_table: usize,
+    batched_qsa_ancestors: usize,
+    batched_gdn_table: usize,
     batched_qsa_acc_lens: usize,
     batched_qsa_path: usize,
     batched_qsa_vflags: usize,
@@ -3259,6 +3545,8 @@ pub const StepScratchPlan = struct {
             .batched_qsa_commit_table = slots[self.batched_qsa_commit_table],
             .batched_qsa_score_table = slots[self.batched_qsa_score_table],
             .batched_qsa_extra_table = slots[self.batched_qsa_extra_table],
+            .batched_qsa_ancestors = slots[self.batched_qsa_ancestors],
+            .batched_gdn_table = slots[self.batched_gdn_table],
             .batched_qsa_acc_lens = slots[self.batched_qsa_acc_lens],
             .batched_qsa_path = slots[self.batched_qsa_path],
             .batched_qsa_vflags = slots[self.batched_qsa_vflags],
@@ -3355,13 +3643,16 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const has_affine_hc_pre = has_affine_hc and
         spec.tokens_in_step > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
     const hc_affine_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M) m else 1;
-    const hc_m_dec: i32 = if (spec.tokens_in_step <= HC_DEC_MAX_M)
+    const is_batched_decode = spec.regime == .decode_batch and spec.tokens_in_step >= 2 and spec.tokens_in_step <= step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS;
+    const moe_rows = moeLaunchRows(spec.regime, spec.tokens_in_step);
+    const hc_m_dec: i32 = if (is_batched_decode)
+        m
+    else if (spec.tokens_in_step <= HC_DEC_MAX_M)
         @intCast(@min(spec.tokens_in_step, HC_DEC_ROUND_ROWS))
     else
         1;
     const need_lin_rot = spec.tokens_in_step <= step_kernels.DENSE_GEMV_MAX_ROWS or
         (spec.active_route == .hint8 and spec.tokens_in_step < HINT4L_UNPACK_MIN_M);
-    const is_batched_decode = spec.regime == .decode_batch and spec.tokens_in_step >= 2 and spec.tokens_in_step <= MAX_BATCHED_DECODE_SLOTS;
     const has_tnx_gdn_dec_1disp = spec.active_route == .hint8 and
         (is_batched_decode or
             turbonax_gdn.gdn_unified.isServedDecodeTl(@intCast(spec.tokens_in_step)) or
@@ -3390,12 +3681,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const need_legacy_attn_qkv = !fast_l267_qkv_prep;
     const fast_shared_s1 = spec.active_route == .hint8 and
         spec.fast_caps.joined_shared_gu and
-        spec.tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        moe_rows > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         spec.tokens_in_step <= turbonax_nax_int8.moe_dense_stage1.MAX_M and
         spec.sh_inter == turbonax_nax_int8.moe_dense_stage1.INTER_DIM;
     const unpack_min_m = if (spec.hint4l_thresholds) |t| t.unpack_min_m else configuredUnpackMinM();
     const eff_coop_min_m = effectiveHint4CoopMinM(spec.fast_caps.hint4v2_experts, unpack_min_m);
-    const has_coop = hasCoopB256Moe(spec.active_route, spec.tokens_in_step, spec.cfg) and
+    const has_coop = hasCoopB256Moe(spec.active_route, moe_rows, spec.cfg) and
         (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= eff_coop_min_m);
     const fast_coop = has_coop and spec.fast_caps.coop_moe;
     const has_oq4e_compact_moe = hasOq4eCompactMoe(spec.active_route, spec.tokens_in_step, spec.cfg);
@@ -3447,7 +3738,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const packed_rows = if (spec.fast_caps.packed_trunk) spec.tokens_in_step else 0;
     // Without the fused kernels the hyper connections go through `encodeLinear`.
     const unpacks_hc = trunkIsUnpacked(.hyper_connection, packed_rows) or (need_legacy_hc and linear_dispatch.trunkLinearNeedsUnpack(packed_rows));
-    const unpacks_shared = trunkIsUnpacked(.shared_expert, packed_rows);
+    const unpacks_shared = spec.fast_caps.packed_trunk and trunkIsUnpacked(.shared_expert, moe_rows);
     const trunk_i8: TrunkUnpackSlots(usize) = .{
         .gdn = plan.addInPhase("trunk_i8_gdn", &.{ TrunkUnpackRows.GDN, h }, .int8, trunkIsUnpacked(.gdn, packed_rows), PHASE_GDN) catch unreachable,
         .attn = plan.addInPhase("trunk_i8_attn", &.{ TrunkUnpackRows.ATTN, h }, .int8, trunkIsUnpacked(.attn, packed_rows), PHASE_ATTN) catch unreachable,
@@ -3530,7 +3821,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const attn_v_raw = plan.addInPhase("attn_v_raw", &.{ m, hkv, hd }, .bfloat16, need_legacy_attn_qkv, PHASE_ATTN) catch unreachable;
     const attn_sdpa_dedicated = plan.addInPhase("attn_sdpa", &.{ 1, hq, m, hd }, .bfloat16, fast_l267_qkv_prep, PHASE_ATTN) catch unreachable;
     const has_unified_dense_sdpa = (spec.active_route == .oq4e or spec.active_route == .hint8) and
-        spec.tokens_in_step <= turbonax_qsa.MAX_SLICED_PROMPT_M;
+        (is_batched_decode or spec.tokens_in_step <= turbonax_qsa.MAX_SLICED_PROMPT_M);
     const dense_sdpa_m: i32 = if (is_batched_decode)
         m
     else if (has_unified_dense_sdpa)
@@ -3602,12 +3893,15 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const n_full_layers_i32: i32 = @intCast(@max(n_full_layers_u32, 1));
     const qsa_req_words: i32 = @intCast(turbonax_qsa.many_requests.REQUEST_WORDS);
     const batched_qsa_commit_table = plan.addInPhase("batched_qsa_commit_table", &.{ n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
-    const batched_qsa_score_table = plan.addInPhase("batched_qsa_score_table", &.{ n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
-    const batched_qsa_extra_table = plan.addInPhase("batched_qsa_extra_table", &.{n_full_layers_i32 * m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    // Two lists for each layer: `encodeBlockQsaShared` has one for the attention and one for the scores.
+    const batched_qsa_score_table = plan.addInPhase("batched_qsa_score_table", &.{ 2 * n_full_layers_i32 * m, qsa_req_words }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_extra_table = plan.addInPhase("batched_qsa_extra_table", &.{2 * n_full_layers_i32 * m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_gdn_table = plan.addInPhase("batched_gdn_table", &.{ @max(@as(i32, @intCast(spec.cfg.num_hidden_layers - n_full_layers_u32)), 1) * m, 4 }, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_ancestors = plan.addInPhase("batched_qsa_ancestors", &.{m}, .uint32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
     const batched_qsa_acc_lens = plan.addInPhase("batched_qsa_acc_lens", &.{m}, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
     const batched_qsa_path = plan.addInPhase("batched_qsa_path", &.{m}, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
-    const batched_qsa_vflags = plan.addInPhase("batched_qsa_vflags", &.{ m, 1 }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
-    const batched_qsa_gids = plan.addInPhase("batched_qsa_gids", &.{ m, 1, 4 }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_vflags = plan.addInPhase("batched_qsa_vflags", &.{ m, QSA_MAX_NEW_BLOCKS }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
+    const batched_qsa_gids = plan.addInPhase("batched_qsa_gids", &.{ m, QSA_MAX_NEW_BLOCKS, 4 }, .int32, is_batched_decode, PHASE_PERSISTENT) catch unreachable;
 
     // ── PHASE_PLE (4): Per-Layer Embedding injection (layer 2 only) ──
     const lin_ple: ?LinearScratchIds = if (spec.has_ple and ple_emb_d != h)
@@ -3640,13 +3934,13 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         0;
     const router_splitk_scratch = plan.addInPhase("router_splitk_scratch", &.{@max(router_splitk_elems, 1)}, .float32, router_splitk_elems > 0, PHASE_MOE) catch unreachable;
     const has_tnx_router_dec = spec.active_route == .hint8 and
-        spec.tokens_in_step <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        moe_rows <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         !is_non_35b_router;
     const r_logits_bf16 = plan.addInPhase("r_logits_bf16", &.{ m, 256 }, .bfloat16, has_tnx_router_dec, PHASE_MOE) catch unreachable;
-    const has_moe_unified = (spec.active_route == .hint8 and step_kernels.experts(.hint4l, spec.tokens_in_step) == .hint4l_unified) or
-        (spec.active_route == .oq4e and step_kernels.experts(.oq4e, spec.tokens_in_step) == .oq4e_unified);
+    const has_moe_unified = (spec.active_route == .hint8 and step_kernels.experts(.hint4l, moe_rows) == .hint4l_unified) or
+        (spec.active_route == .oq4e and step_kernels.experts(.oq4e, moe_rows) == .oq4e_unified);
     const moe_u_pack: turbonax_nax_int8.moe_unified.Pack = if (spec.active_route == .oq4e) .oq4e else .hint8;
-    const moe_u_m: u32 = @intCast(@min(spec.tokens_in_step, turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M));
+    const moe_u_m: u32 = if (has_moe_unified) spec.tokens_in_step else 1;
     const moe_u_sh: u32 = @max(spec.sh_inter, 1);
     const moe_u_sw_elems: i32 = if (has_moe_unified and spec.active_route != .oq4e)
         @intCast(turbonax_nax_int8.moe_unified.verifySwScratchElems(moe_u_pack, moe_u_m, spec.cfg.moe_intermediate_size, moe_u_sh))
@@ -3669,7 +3963,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     ));
     const oq4e_moe_h = plan.addInPhase("oq4e_moe_h", &.{ m, oq4e_moe_stride }, .bfloat16, has_oq4e_dec_moe, PHASE_MOE) catch unreachable;
     const has_hint4l_smallm_moe = spec.active_route == .hint8 and
-        step_kernels.experts(.hint4l, spec.tokens_in_step) == null and
+        step_kernels.experts(.hint4l, moe_rows) == null and
         spec.tokens_in_step >= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MIN_M and
         spec.tokens_in_step <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
         !is_non_35b_router;
@@ -3683,7 +3977,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const hyb_inv_pair = plan.addInPhase("hyb_inv_pair", &.{@intCast(hyb_ta_u32)}, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const hyb_hot_tiles = plan.addInPhase("hyb_hot_tiles", &.{ hyb_max_ht, 4 }, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const hyb_hot_meta = plan.addInPhase("hyb_hot_meta", &.{2}, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
-    const has_hint8_dec_moe = isHint8SmallMMoeShape(spec.active_route, spec.tokens_in_step, spec.cfg);
+    const has_hint8_dec_moe = isHint8SmallMMoeShape(spec.active_route, moe_rows, spec.cfg);
     const hyb_y2 = plan.addInPhase("hyb_y2", &.{ @intCast(hyb_ta_u32), h }, .bfloat16, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const moe_offs = plan.addInPhase("moe_offs", &.{@intCast(spec.cfg.num_experts + 1)}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_toks = plan.addInPhase("moe_toks", &.{ta}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
@@ -3949,6 +4243,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .batched_qsa_commit_table = batched_qsa_commit_table,
         .batched_qsa_score_table = batched_qsa_score_table,
         .batched_qsa_extra_table = batched_qsa_extra_table,
+        .batched_qsa_ancestors = batched_qsa_ancestors,
+        .batched_gdn_table = batched_gdn_table,
         .batched_qsa_acc_lens = batched_qsa_acc_lens,
         .batched_qsa_path = batched_qsa_path,
         .batched_qsa_vflags = batched_qsa_vflags,
@@ -4139,6 +4435,9 @@ pub const ScratchExtras = struct {
     after_verify: u64 = 0,
     /// Behind the kept buffers of a prompt step.
     after_prefill: u64 = 0,
+    /// Maximum rows of a fused 1-wait group round (`draftStepRows`, `0` when group drafts are off).
+    /// Only `.decode_batch` steps up to `fused_group_rows` allocate Wave 1-3 behind `exactBytes`.
+    fused_group_rows: u32 = 0,
 };
 
 /// The most scratch that one step takes. It sizes every row count that a step can have, because a kernel that starts
@@ -4163,9 +4462,18 @@ pub const ScratchPeak = struct {
         var self: ScratchPeak = .{ .base = base, .extras = extras };
         _ = self.add(.decode_batch, 1, 0);
         if (base.max_decode_batch > 1) {
-            const max_b = @min(base.max_decode_batch, @as(u32, @intCast(MAX_BATCHED_DECODE_SLOTS)));
-            for (2..max_b + 1) |b| {
-                _ = self.add(.decode_batch, @intCast(b), 0);
+            for (2..base.max_decode_batch + 1) |b| {
+                const b_u32: u32 = @intCast(b);
+                if (extras.after_verify > 0 and b_u32 <= extras.fused_group_rows) {
+                    // Fused 1-wait group rounds (`submitCommitDraftAndVerifyGroupGreedy`) start their
+                    // Wave 1-3 `ScratchCursor` after `prepareGroupStepWithDeviceIds` allocates the full
+                    // batched-decode plan (`exactBytes`), not just `persistentBytes` (`qwen4#492` N6).
+                    const end = self.addFull(.decode_batch, b_u32, extras.before_verify);
+                    self.verify_kept = @max(self.verify_kept, end);
+                } else {
+                    const kept = self.add(.decode_batch, b_u32, extras.before_verify);
+                    if (extras.after_verify > 0) self.verify_kept = @max(self.verify_kept, kept);
+                }
             }
         }
         for (1..max_step_tokens + 1) |rows| {
@@ -4203,7 +4511,7 @@ pub const ScratchPeak = struct {
         return alignUp4096(self.needBytes() + MARGIN);
     }
 
-    /// Returns where the buffers of the drafter behind this step start.
+    /// Returns where the buffers of the drafter behind this step start (after persistent slots).
     fn add(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64) u64 {
         var spec = self.base;
         spec.regime = regime;
@@ -4211,6 +4519,17 @@ pub const ScratchPeak = struct {
         const plan = buildScratchBufferPlan(spec).plan;
         self.step_bytes = @max(self.step_bytes, alignUp4096(before + plan.exactBytes()));
         return before + std.mem.alignForward(u64, plan.persistentBytes(), qs.arena.ARENA_ALIGN);
+    }
+
+    /// Returns where Wave 1-3 temporary buffers start when allocated after `plan.exactBytes()`.
+    fn addFull(self: *ScratchPeak, regime: forward_plan.ExecRegime, rows: u32, before: u64) u64 {
+        var spec = self.base;
+        spec.regime = regime;
+        spec.tokens_in_step = rows;
+        const plan = buildScratchBufferPlan(spec).plan;
+        const end = before + std.mem.alignForward(u64, plan.exactBytes(), qs.arena.ARENA_ALIGN);
+        self.step_bytes = @max(self.step_bytes, alignUp4096(end));
+        return end;
     }
 };
 
@@ -5589,7 +5908,57 @@ fn encodeGemvChunked(
     }
 }
 
-/// Single-owner 5-wave small-M (`1 <= M <= ROUTER_MAX_M`) HINT8 MoE trunk encoder.
+/// `encodeMoeRotRouterGateEk` for `m` rows, more than 16 of them in two launches side by side.
+fn encodeRotRouterGateRows(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.moe_route_gate.RotRouterGateSpec,
+    m: u32,
+) DataflowError!void {
+    const first = step_kernels.BatchGroupPolicy.launchRows(m);
+    var row: u32 = 0;
+    while (row < m) : (row += first) {
+        const at: i32 = @intCast(row);
+        const rows: i32 = @intCast(@min(first, m - row));
+        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
+            .x_in = try rowsAs(spec.x_in, at, &.{ rows, spec.x_in.shape[1] }, .bfloat16),
+            .w_r = spec.w_r,
+            .w_sg = spec.w_sg,
+            .x_rot = try rowsAs(spec.x_rot, at, &.{ rows, spec.x_rot.shape[1] }, .bfloat16),
+            .r_logits = try rowsAs(spec.r_logits, at, &.{ rows, spec.r_logits.shape[1] }, .bfloat16),
+            .sg_logit = try rowsAs(spec.sg_logit, at, &.{rows}, .bfloat16),
+        });
+    }
+}
+
+/// `encodeMoeRouterSoftmax` for `m` rows, more than 16 of them in two launches side by side.
+fn encodeRouterSoftmaxRows(
+    dev: qs.Device,
+    pcache: fc_dispatch.FcCache,
+    enc: *qs.Encoder,
+    logits: qs.Tensor,
+    inds: qs.Tensor,
+    scores: qs.Tensor,
+    m: u32,
+) DataflowError!void {
+    const topk: i32 = @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK);
+    const inds_2d = try viewAs(inds, &.{ @intCast(m), topk }, .uint32);
+    const scores_2d = try viewAs(scores, &.{ @intCast(m), topk }, .bfloat16);
+    const first = step_kernels.BatchGroupPolicy.launchRows(m);
+    var row: u32 = 0;
+    while (row < m) : (row += first) {
+        const at: i32 = @intCast(row);
+        const rows: i32 = @intCast(@min(first, m - row));
+        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
+            .logits = try rowsAs(logits, at, &.{ rows, logits.shape[1] }, .bfloat16),
+            .inds = try rowsAs(inds_2d, at, &.{ rows, topk }, .uint32),
+            .scores = try rowsAs(scores_2d, at, &.{ rows, topk }, .bfloat16),
+        });
+    }
+}
+
+/// Single-owner 5-wave small-M (`1 <= M <= ROUTER_MAX_M`, a batch up to twice that) HINT8 MoE trunk encoder.
 /// Shared by `encodeForwardStepIntoEncoder` and block-level GPU parity tests so test
 /// coverage exercises the exact production wave sequence (router -> shared+S1 -> SwiGLU+Rot
 /// -> shared_down -> S2 weighted sum + shared).
@@ -5617,22 +5986,18 @@ pub fn encodeHint8SmallMMoe(
     const has_sgu_h8 = moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8;
     const use_sh_gemv = has_sgu_h8 and sc.sh_gu != null;
 
-    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
+    try encodeRotRouterGateRows(dev, pcache, enc, .{
         .x_in = mixed,
         .w_r = wr_t,
         .w_sg = wsg_t,
         .x_rot = sc.x_rot_m,
         .r_logits = sc.r_logits_bf16,
         .sg_logit = sc.r_sg,
-    });
+    }, @intCast(m));
     moe_cache.x_rot_bf16 = sc.x_rot_m;
     enc.memoryBarrierBuffers();
 
-    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
-        .logits = sc.r_logits_bf16,
-        .inds = try viewAs(sc.r_inds, &.{ m, @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK) }, .uint32),
-        .scores = try viewAs(sc.r_scores, &.{ m, @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK) }, .bfloat16),
-    });
+    try encodeRouterSoftmaxRows(dev, pcache, enc, sc.r_logits_bf16, sc.r_inds, sc.r_scores, @intCast(m));
     if (use_sh_gemv) {
         const sgu = moe.shared_gate_up.?.hint8;
         try encodeGemvChunked(dev, pcache, enc, sc.x_rot_m, sgu.w_q, sgu.w_s, sc.sh_gu.?);
@@ -6131,7 +6496,7 @@ pub const Q2LmHeadScratch = struct {
 var g_q2_rerank_k32_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=k16, 2=k32 (default)
 
 /// Returns `true` when Q2 Pass-2 rerank should use exact Top-32 (`q2_rerank_blk_lse_bundle`,
-/// matching plugin `q2Pass2GreedyK() == 32` default); set `MLX_SERVE_QWEN4_Q2_RERANK_K=16` for Top-16.
+/// matching plugin `q2Pass2GreedyK() == 32` code default; H4 env sets `16`). Set `MLX_SERVE_QWEN4_Q2_RERANK_K=16` for Top-16.
 pub fn q2RerankK32Enabled() bool {
     const cached = g_q2_rerank_k32_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -6184,7 +6549,7 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
 ) DataflowError!void {
     if (x_bf16.ndim != 2 or x_bf16.dtype != .bfloat16) return error.InvalidShape;
     const m_i32: i32 = x_bf16.shape[0];
-    if (m_i32 < 1 or m_i32 > 16) return error.InvalidShape;
+    if (m_i32 < 1 or m_i32 > @as(i32, @intCast(step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS))) return error.InvalidShape;
     const m_u32: u32 = @intCast(m_i32);
     const k_u32: u32 = q2.k_dim;
     if (x_bf16.shape[1] != @as(i32, @intCast(k_u32)) or k_u32 < 256 or (k_u32 % 256) != 0) {
@@ -6192,8 +6557,8 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
     }
     const need_lse = use_k32 and sc.out_max != null and sc.out_sum != null and sc.top_lps != null;
     // Single-owner Pass-1 cap from `step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, need_lse)`
-    // (`8` with LSE / `12` without LSE). For batched decode `B > max_chunk_m`, split into
-    // `<= max_chunk_m` chunks reusing `sc` (0 extra barriers when `m <= max_chunk_m`).
+    // (`64`, routing `<= 8/12` to `Q2G64NaxSmallMCore` and `9/13..64` to `Q2G64WideNaxCore`).
+    // For batches above 64 rows, split into `<= 64` chunks reusing `sc`.
     const max_chunk_m: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.hint, need_lse);
     if (m_u32 <= max_chunk_m) {
         return encodeQ2LmHeadGreedyArgmaxSingleChunk(dev, pcache, enc, x_bf16, lm_head_in, q2, dst_top_ids, nonfinite_flag, sc, use_k32);
@@ -6253,12 +6618,12 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
     _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, q2_rot_spec);
     enc.memoryBarrierBuffers();
 
-    const use_gemv = m_u32 == 1 and k_u32 <= 2048;
-    const bn: u32 = if (use_gemv) 128 else 64;
-    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    const need_lse = use_k32 and sc.out_max != null and sc.out_sum != null and sc.top_lps != null;
+    const kernel = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(.hint, m_u32, k_u32, need_lse) orelse return error.InvalidShape;
+    const bn: u32 = step_kernels.Q2LmHeadPolicy.bnForKernel(kernel);
+    const num_tgs: u32 = q2m.numTgsForPass1Kernel(kernel, vocab);
     if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
 
-    const need_lse = use_k32 and sc.out_max != null and sc.out_sum != null and sc.top_lps != null;
     const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
     const out_i = try viewAs(sc.out_i, &.{ m_i32, @intCast(num_tgs), 4 }, .int32);
     const out_max_opt: ?qs.Tensor = if (need_lse) try viewAs(sc.out_max.?, &.{ m_i32, @intCast(num_tgs) }, .float32) else null;
@@ -6273,17 +6638,16 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
         .has_mask = q2.has_suppress_mask,
         .need_lse = need_lse,
     };
-    if (use_gemv) {
-        qwen4_model.kernel_hook.emit(.{ .kernel = if (need_lse) "q2_g64_gemv_top32_lse1+rerank_k32" else "q2_g64_gemv_top32_lse0+rerank_k16", .stage = "lm_head", .m_rows = m_u32 });
-        const bundle = try q2m.q2GemvBundleFor(m_u32, need_lse);
-        const pso = try pcache.raw.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
-    } else {
-        qwen4_model.kernel_hook.emit(.{ .kernel = if (need_lse) "q2_g64_nax_smallm_lse1+rerank_k32" else "q2_g64_nax_smallm_lse0+rerank_k16", .stage = "lm_head", .m_rows = m_u32 });
-        const bundle = if (need_lse) q2m.q2_nax_smallm_lse1_bundle else q2m.q2_nax_smallm_lse0_bundle;
-        const pso = try pcache.raw.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
-    }
+    const hook_name: []const u8 = switch (kernel) {
+        .gemv_bm1 => if (need_lse) "q2_g64_gemv_top32_lse1+rerank_k32" else "q2_g64_gemv_top32_lse0+rerank_k16",
+        .nax_smallm => if (need_lse) "q2_g64_nax_smallm_lse1+rerank_k32" else "q2_g64_nax_smallm_lse0+rerank_k16",
+        .wide_nax => if (need_lse) "q2_g64_wide_nax_lse1+rerank_k32" else "q2_g64_wide_nax_lse0+rerank_k16",
+        .wide_nax_m128_bn64 => unreachable,
+    };
+    qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
+    const p1_bundle = q2m.q2Pass1BundleFor(kernel, need_lse);
+    const pso = try pcache.raw.getOrCompileBundle(dev, p1_bundle);
+    try q2m.encodeQ2Pass1WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
     enc.memoryBarrierBuffers();
 
     // Pass 2: Top-32 (`lse`, default matching plugin) or Top-16 (`nolse_k16`) HINT8/HINTv2 rerank -> `dst_top_ids [m]`
@@ -6387,7 +6751,7 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
     // Concurrently in the same wave (zero critical-path latency): scan `out_v` for NaN/Inf.
     if (nonfinite_flag) |nf| {
         const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
-            (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+            (if (bn == 128) q2.out_v_mask_gemv else q2.out_v_mask_nax)
         else
             null;
         if (ov_mask_opt) |ov_mask| {
@@ -6458,7 +6822,7 @@ fn encodeQ2LmHeadGreedyArgmaxSingleChunk(
 ///   4. Concurrently scans Pass-1 `out_v` via `encodeArgmaxFiniteF32Stage1` into `nonfinite_flag`.
 ///
 pub const OQ4E_Q2_LM_HEAD_MAX_M: u32 = step_kernels.Q2LmHeadPolicy.maxPass1Rows(.oq4e, false);
-pub const OQ4E_Q2_LM_HEAD_BATCH_MAX_M: u32 = MAX_BATCHED_DECODE_SLOTS;
+pub const OQ4E_Q2_LM_HEAD_BATCH_MAX_M: u32 = step_kernels.Q2LmHeadPolicy.MAX_CHUNKED_BATCH_ROWS;
 
 /// NOTE: Used on the speculative draft proposal path and batched greedy decode (`1..16` rows,
 /// chunked at `<= OQ4E_Q2_LM_HEAD_MAX_M` = 12 for `13..16`). Verification always runs exact
@@ -6524,9 +6888,9 @@ fn encodeOq4eQ2LmHeadGreedyArgmaxChunk(
     });
     enc.memoryBarrierBuffers();
 
-    const use_gemv = m_u32 == 1 and k_u32 <= 2048;
-    const bn: u32 = if (use_gemv) 128 else 64;
-    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    const kernel = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(.oq4e, m_u32, k_u32, false) orelse return error.InvalidShape;
+    const bn: u32 = step_kernels.Q2LmHeadPolicy.bnForKernel(kernel);
+    const num_tgs: u32 = q2m.numTgsForPass1Kernel(kernel, vocab);
     if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
 
     const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
@@ -6539,16 +6903,16 @@ fn encodeOq4eQ2LmHeadGreedyArgmaxChunk(
         .has_mask = q2.has_suppress_mask,
         .need_lse = false,
     };
-    if (use_gemv) {
-        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_gemv_top32_lse0+rerank_q6_g64", .stage = "lm_head", .m_rows = m_u32 });
-        const bundle = try q2m.q2GemvBundleFor(m_u32, false);
-        const pso = try pcache.raw.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, null, null);
-    } else {
-        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_nax_smallm_lse0+rerank_q6_g64", .stage = "lm_head", .m_rows = m_u32 });
-        const pso = try pcache.raw.getOrCompileBundle(dev, q2m.q2_nax_smallm_lse0_bundle);
-        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, null, null);
-    }
+    const hook_name: []const u8 = switch (kernel) {
+        .gemv_bm1 => "q2_g64_gemv_top32_lse0+rerank_q6_g64",
+        .nax_smallm => "q2_g64_nax_smallm_lse0+rerank_q6_g64",
+        .wide_nax => "q2_g64_wide_nax_lse0+rerank_q6_g64",
+        .wide_nax_m128_bn64 => unreachable,
+    };
+    qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
+    const p1_bundle = q2m.q2Pass1BundleFor(kernel, false);
+    const pso = try pcache.raw.getOrCompileBundle(dev, p1_bundle);
+    try q2m.encodeQ2Pass1WithPso(enc, pso, p1_spec, x_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, null, null);
     enc.memoryBarrierBuffers();
 
     // Pass 2: exact Q6-G64 Top-32 rescore -> `dst_top_ids [m]` + rescored non-finite guard.
@@ -6565,7 +6929,7 @@ fn encodeOq4eQ2LmHeadGreedyArgmaxChunk(
 
     // Concurrently in the same wave: scan Pass-1 `out_v` for NaN/Inf.
     const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
-        (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+        (if (bn == 128) q2.out_v_mask_gemv else q2.out_v_mask_nax)
     else
         null;
     if (ov_mask_opt) |ov_mask| {
@@ -6705,9 +7069,9 @@ pub fn encodeQ2LmHeadTopKWithOverlap(
     enc.memoryBarrierBuffers();
     if (hooks.before_pass1) |f| try f(hooks.ctx.?, enc);
 
-    const use_gemv = m_u32 == 1 and k_u32 <= 2048;
-    const bn: u32 = if (use_gemv) 128 else 64;
-    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    const kernel = step_kernels.Q2LmHeadPolicy.selectPass1Kernel(.hint, m_u32, k_u32, true) orelse return error.InvalidShape;
+    const bn: u32 = step_kernels.Q2LmHeadPolicy.bnForKernel(kernel);
+    const num_tgs: u32 = q2m.numTgsForPass1Kernel(kernel, vocab);
     if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
 
     const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
@@ -6723,16 +7087,16 @@ pub fn encodeQ2LmHeadTopKWithOverlap(
         .has_mask = q2.has_suppress_mask,
         .need_lse = true,
     };
-    if (use_gemv) {
-        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_gemv_top32_lse1+rerank_topk", .stage = "lm_head", .m_rows = m_u32 });
-        const bundle = try q2m.q2GemvBundleFor(m_u32, true);
-        const pso = try pcache.raw.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max, out_sum);
-    } else {
-        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_nax_smallm_lse1+rerank_topk", .stage = "lm_head", .m_rows = m_u32 });
-        const pso = try pcache.raw.getOrCompileBundle(dev, q2m.q2_nax_smallm_lse1_bundle);
-        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max, out_sum);
-    }
+    const hook_name: []const u8 = switch (kernel) {
+        .gemv_bm1 => "q2_g64_gemv_top32_lse1+rerank_topk",
+        .nax_smallm => "q2_g64_nax_smallm_lse1+rerank_topk",
+        .wide_nax => "q2_g64_wide_nax_lse1+rerank_topk",
+        .wide_nax_m128_bn64 => unreachable,
+    };
+    qwen4_model.kernel_hook.emit(.{ .kernel = hook_name, .stage = "lm_head", .m_rows = m_u32 });
+    const p1_bundle = q2m.q2Pass1BundleFor(kernel, true);
+    const pso = try pcache.raw.getOrCompileBundle(dev, p1_bundle);
+    try q2m.encodeQ2Pass1WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max, out_sum);
     enc.memoryBarrierBuffers();
 
     switch (lm_lin) {
@@ -6797,7 +7161,7 @@ pub fn encodeQ2LmHeadTopKWithOverlap(
 
     if (nonfinite_flag) |nf| {
         const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
-            (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+            (if (bn == 128) q2.out_v_mask_gemv else q2.out_v_mask_nax)
         else
             null;
         if (ov_mask_opt) |ov_mask| {
@@ -7275,6 +7639,7 @@ fn prepareForwardStepImpl(
 ) DataflowError!PreparedForwardStep {
     // The open checks this too, but a step can be called without one.
     if (served_model.firstUnserved(&cfg) != null) return error.ModelValueNotServed;
+    if (inGdnRounds(slot_state)) return error.VerifyUnsupported;
     const m_u32: u32 = if (verify_tree_opt) |vt|
         vt.len
     else if (tokens_opt) |toks|
@@ -11123,6 +11488,7 @@ fn encodeBlockMoe(
     lin_sc_sh.trunk_i8 = sc.trunk_i8.shared_dn;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
+    const moe_rows = moeLaunchRows(bctx.regime, m_u32);
     const h_u32 = bctx.h_u32;
     const h = bctx.h;
     const topk = bctx.topk;
@@ -11158,7 +11524,7 @@ fn encodeBlockMoe(
     };
     const wsg_t: ?qs.Tensor = if (profile.usesOq4eAffine()) null else try fusedGateOperand(moe, h);
     const use_prefill_router_i8 = weights.prefill_router == .int8 and
-        m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        moe_rows > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         m_u32 <= turbonax_nax_int8.prefill_router_i8.PREFILL_MAX_M and
         num_e == turbonax_nax_int8.prefill_router_i8.E_DIM and
         r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
@@ -11166,14 +11532,14 @@ fn encodeBlockMoe(
         lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null;
     const use_prefill_router_bf16 = profile.usesHint8Nax() and
         weights.prefill_router == .bf16 and
-        m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        moe_rows > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         r_logits_mlx != null and
         num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM;
 
     // Single-owner unified MoE resolver: fails closed with `error.UnifiedMoePreconditionFailed`
     // for HINT4L (`M = 1..16`) and served HINT8 (`M = 1..4`) if ANY precondition is missing —
     // never silently falls through to `encodeHint8SmallMMoe` or hybrid (`M >= 17`).
-    const unified_moe_pack = try resolveValidatedUnifiedMoePack(moe, cfg, m_u32, sh_inter, .{
+    const unified_moe_pack = try resolveValidatedUnifiedMoePack(moe, cfg, moe_rows, sh_inter, .{
         .has_moe_u_act = sc.moe_u_act != null,
         .has_moe_u_sw_f32 = sc.moe_u_sw_f32 != null,
         .has_rot_bf16 = lin_sc_h.rot_bf16 != null,
@@ -11192,28 +11558,24 @@ fn encodeBlockMoe(
         //   - Form 1 (oQ4e): `M = 1` Router Top-8 folded into `DecodeS1FusedRouter -> DecodeS2` (skipping
         //     standalone `encodeMoeRouterTopkMlx` + barrier); `M = 2..16` standalone `encodeMoeRouterTopkMlx`
         //     -> verbatim `nax_bf16.moe_decode` (2 launches).
-        const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, m_u32);
+        const fuse_router_s1 = MoeServingPolicy.useFusedRouterInS1(u_pack, moe_rows);
         var fused_r_logits: ?qs.Tensor = null;
         const x_for_moe: qs.Tensor = switch (u_pack) {
             .hint8, .hint4l, .hint2v2_g8m5, .hint3v2_s16d16, .hint4v2_s16d16, .hint5v2_s16d16, .hint6v2_s16d16 => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
-                _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGateEk(dev, pcache.raw, enc, .{
+                try encodeRotRouterGateRows(dev, pcache, enc, .{
                     .x_in = mixed,
                     .w_r = wr_t,
                     .w_sg = wsg_t.?,
                     .x_rot = x_rot_m,
                     .r_logits = r_logits_bf16.?,
                     .sg_logit = r_sg,
-                });
+                }, m_u32);
                 enc.memoryBarrierBuffers();
                 if (fuse_router_s1) {
                     fused_r_logits = r_logits_bf16.?;
                 } else {
-                    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache.raw, enc, .{
-                        .logits = r_logits_bf16.?,
-                        .inds = try viewAs(r_inds, &.{ m, 8 }, .uint32),
-                        .scores = try viewAs(r_scores, &.{ m, 8 }, .bfloat16),
-                    });
+                    try encodeRouterSoftmaxRows(dev, pcache, enc, r_logits_bf16.?, r_inds, r_scores, m_u32);
                     enc.memoryBarrierBuffers();
                 }
                 telemetry.record(.moe_router);
@@ -11284,7 +11646,7 @@ fn encodeBlockMoe(
         }
         telemetry.record(.moe_stage1);
         telemetry.record(.moe_stage2);
-    } else if (isHint8SmallMMoeShape(active_route, m_u32, cfg) and
+    } else if (isHint8SmallMMoeShape(active_route, moe_rows, cfg) and
             r_logits_bf16 != null and
             moe_y1 != null and sh_act != null and
             sh_g != null and sh_u != null and
@@ -12270,16 +12632,18 @@ pub fn encodeServedLmHead(
     const oq4e_q6_direct = lm_head_kind == .oq4e_q6_g64 and
         lm_rows >= 1 and lm_rows <= 16 and
         model_weights.isAffineQ6G64(lm_head);
-    // The direct BF16 head is always one launch, because each launch reads the whole head. A step of one request uses
-    // it for up to 8 rows, a batch for up to 16; `isServedLmHeadPair` refuses 2 and 3. Other row counts run FP32.
-    const hint8_bf16_served = isHintTrunkLinear(lm_head) and
-        lm_rows >= 1 and
-        lm_rows_u32 <= step_kernels.bf16HeadMaxRows(lin_final.stepKind()) and
-        turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_rows_u32, n_lm, h_u32, .bfloat16);
     const hint8_f32_max_m: i32 = if (lin_final.force_hint8_gemv_chunked)
-        @intCast(MAX_BATCHED_DECODE_SLOTS)
+        @intCast(step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS)
     else
         @intCast(step_kernels.DENSE_GEMV_MAX_ROWS);
+    // Each launch reads the whole head, so the BF16 head takes as few as it can. A step of one request uses it for up
+    // to 8 rows, a batch for up to 16 rows in one launch and for more in two halves; `isServedLmHeadPair` refuses 2
+    // and 3. Other row counts run FP32.
+    const bf16_launch_rows = linear_dispatch.lmHeadCheckRows(.bfloat16, lin_final.stepKind(), lm_rows_u32);
+    const hint8_bf16_served = isHintTrunkLinear(lm_head) and
+        lm_rows >= 1 and
+        bf16_launch_rows <= step_kernels.bf16HeadMaxRows(lin_final.stepKind()) and
+        turbonax_nax_int8.dispatch.isServedLmHeadPair(bf16_launch_rows, n_lm, h_u32, .bfloat16);
     const hint8_f32_served = !hint8_bf16_served and
         lm_rows > 1 and
         isHintTrunkLinear(lm_head) and
@@ -12796,7 +13160,11 @@ pub fn executeForwardStepTree(
     );
 }
 
-pub const MAX_BATCHED_DECODE_SLOTS: usize = step_kernels.MAX_BATCH_SLOTS;
+comptime {
+    const most = step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS;
+    std.debug.assert(most == turbonax_gdn.request_table.MAX_REQUESTS);
+    std.debug.assert(most == turbonax_qsa.many_requests.MAX_REQUESTS);
+}
 
 pub const BatchedDecodeLmMode = union(enum) {
     /// Writes full `[B, vocab]` F32 logits into `dst_logits`.
@@ -12820,22 +13188,22 @@ pub const BatchedDecodeLmMode = union(enum) {
 /// Which rows of a step for several requests belong to which request. A request with one row decodes, one with more
 /// checks a chain of drafts: that only reads its state and fills its verify capture.
 pub const GroupRows = struct {
-    first: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(0),
-    rows: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(0),
-    count: usize = 0,
-    total: u32 = 0,
+    /// One entry for each request. The lists belong to the caller of `init`.
+    first: []const u32,
+    rows: []const u32,
+    total: u32,
 
-    pub fn init(rows: []const u32) error{InvalidShape}!GroupRows {
-        if (rows.len < 2 or rows.len > MAX_BATCHED_DECODE_SLOTS) return error.InvalidShape;
-        var out: GroupRows = .{ .count = rows.len };
-        for (rows, 0..) |n, i| {
+    /// Writes the first row of each request into `first`. `group_rows`: the most rows of a step (`MetalExecutor.groupRows`).
+    pub fn init(first: []u32, rows: []const u32, group_rows: u32) error{InvalidShape}!GroupRows {
+        if (rows.len < 2 or rows.len > step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS or rows.len > first.len) return error.InvalidShape;
+        var total: u32 = 0;
+        for (rows, first[0..rows.len]) |n, *at| {
             if (n == 0 or n > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
-            out.first[i] = out.total;
-            out.rows[i] = n;
-            out.total += n;
+            at.* = total;
+            total += n;
         }
-        if (out.total > MAX_BATCHED_DECODE_SLOTS) return error.InvalidShape;
-        return out;
+        if (total > group_rows) return error.InvalidShape;
+        return .{ .first = first[0..rows.len], .rows = rows, .total = total };
     }
 
     pub fn checks(self: *const GroupRows, i: usize) bool {
@@ -12843,8 +13211,14 @@ pub const GroupRows = struct {
     }
 
     pub fn anyChecks(self: *const GroupRows) bool {
-        return self.total > self.count;
+        return self.total > self.rows.len;
     }
+};
+
+pub const GroupDeviceIdsInput = struct {
+    ids_i32: qs.Tensor,
+    ple_prev_hist: ?qs.Tensor,
+    uniform_w: u32,
 };
 
 pub const PreparedBatchedDecodeStep = struct {
@@ -12852,6 +13226,12 @@ pub const PreparedBatchedDecodeStep = struct {
     group: GroupRows,
     /// Set by the caller if DFlash2 needs the target layers of this step.
     dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
+    /// Set by the caller if `sharesQsaRows` holds for this step.
+    qsa_rows: ?GroupQsaRows = null,
+    /// Set by the caller: all requests of the step are in the GDN rounds.
+    gdn_rounds: bool = false,
+    /// Set by `prepareGroupStepWithDeviceIds` for 1-wait fused Draft+Verify CBs.
+    device_ids_opt: ?GroupDeviceIdsInput = null,
     sc: StepScratchTensors,
     gdn_hv: u32,
     gdn_hk: u32,
@@ -12862,71 +13242,105 @@ pub const PreparedBatchedDecodeStep = struct {
     qsa_nb: i32,
     active_ple_bind: ?gpu_step.PleStepBinding,
     ple_zero_state_hoisted: ?qs.Tensor,
-    ple_prev_updated: [MAX_BATCHED_DECODE_SLOTS]bool,
-    ple_next_prev_toks: [MAX_BATCHED_DECODE_SLOTS][8]u32,
+    /// One entry for each request: `BatchedDecodeMeta.requests` of the encoded step.
+    batched_meta: []BatchedRequestMeta,
+    lists: GroupStepLists,
     hint4l_thresholds: Hint4lThresholds,
 };
 
-pub const BatchedDecodeMeta = struct {
-    batch_size: usize = 0,
-    gdn_count: usize = 0,
-    full_count: usize = 0,
-    gdn_wrote_alt: [MAX_BATCHED_DECODE_SLOTS][SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(@splat(false)),
-    ple_conv_updated: [MAX_BATCHED_DECODE_SLOTS]bool = @splat(false),
-    ple_conv_wrote_alt: [MAX_BATCHED_DECODE_SLOTS]bool = @splat(false),
-    ple_prev_updated: [MAX_BATCHED_DECODE_SLOTS]bool = @splat(false),
-    ple_next_prev_toks: [MAX_BATCHED_DECODE_SLOTS][8]u32 = @splat(@splat(0)),
-    pending_qsa_nb: [MAX_BATCHED_DECODE_SLOTS][128]u32 = @splat(@splat(0)),
-    pending_qsa_rem: [MAX_BATCHED_DECODE_SLOTS][128]u32 = @splat(@splat(0)),
-    pending_qsa_q_len: [MAX_BATCHED_DECODE_SLOTS][128]u32 = @splat(@splat(0)),
-    qsa_commit_requests_launches: u32 = 0,
-    qsa_score_select_requests_launches: u32 = 0,
+/// What a group step changes in one request. Its cursors move when the GPU has finished.
+pub const BatchedRequestMeta = struct {
+    gdn_wrote_alt: [SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(false),
+    ple_conv_updated: bool = false,
+    ple_conv_wrote_alt: bool = false,
+    ple_prev_updated: bool = false,
+    ple_next_prev_toks: [8]u32 = @splat(0),
+    pending_qsa_nb: [MAX_QSA_LAYERS]u32 = @splat(0),
+    pending_qsa_rem: [MAX_QSA_LAYERS]u32 = @splat(0),
+    pending_qsa_q_len: [MAX_QSA_LAYERS]u32 = @splat(0),
+
+    const MAX_QSA_LAYERS = 128;
 };
 
-/// Prepares a `B = 2..16` batched Metal decode step inside an already-reset `scratch` arena
-/// BEFORE `beginCommandBuffer`. Zero new kernel text; every slot may sit at an independent `kv_pos`.
-pub fn prepareBatchedDecodeStep(
-    dev: qs.Device,
-    scratch: *qs.Arena,
-    weights: *const model_weights.LoadedQwen4Weights,
-    cfg: config.Config,
-    active_route: route.ActiveRoute,
-    tokens: []const u32,
-    slots: []const *SlotDataflowState,
-    cached_ple_disk: ?*ple_storage.PleDiskTable,
-    ple_ngram: ?*const ple_hash.NgramHash,
-    hint4l_thresholds_opt: ?Hint4lThresholds,
-) DataflowError!PreparedBatchedDecodeStep {
-    if (slots.len != tokens.len or slots.len > MAX_BATCHED_DECODE_SLOTS) return error.InvalidShape;
-    const one_each: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(1);
-    return prepareGroupStep(dev, scratch, weights, cfg, active_route, tokens, one_each[0..slots.len], slots, cached_ple_disk, ple_ngram, hint4l_thresholds_opt);
-}
+pub const BatchedDecodeMeta = struct {
+    /// The `batched_meta` of `prepareGroupStep`.
+    requests: []const BatchedRequestMeta,
+    gdn_count: usize = 0,
+    full_count: usize = 0,
+    qsa_commit_requests_launches: u32 = 0,
+    qsa_score_select_requests_launches: u32 = 0,
+    qsa_attention_requests_launches: u32 = 0,
+    gdn_round_launches: u32 = 0,
+};
 
-/// The same with `rows[i]` tokens for `slots[i]`, one request after the other in `tokens`: its next token and the
-/// drafts that follow it. The caller checks that no request goes over the change to sparse attention.
-/// Refuses a group step that is not possible. It changes nothing, so a caller asks before its first change.
-pub fn checkGroupStep(
-    cfg: *const config.Config,
-    active_route: route.ActiveRoute,
-    tokens: usize,
-    group: *const GroupRows,
-    slots: []const *SlotDataflowState,
-) DataflowError!void {
-    if (served_model.firstUnserved(cfg) != null) return error.ModelValueNotServed;
-    if (tokens != group.total or slots.len != group.count) return error.InvalidShape;
-    // DFlash2 is off on oQ4e, and MTP drafts only for one request alone.
-    if (group.anyChecks() and active_route != .hint8) return error.VerifyUnsupported;
-    for (slots, 0..) |sl, bi| {
-        // The same place twice would write its KV and GDN state twice.
-        for (slots[bi + 1 ..]) |other| if (sl == other) return error.InvalidShape;
-        if (sl.kv_k_caches.len > 0) {
-            const cap: u32 = @intCast(sl.kv_k_caches[0].shape[2]);
-            if (sl.kv_pos + group.rows[bi] > cap) return error.ContextOverflow;
-        }
-        if (group.checks(bi) and sl.verify_capture == null) return error.NoActiveVerifyCapture;
+/// Host lists of a group step, with one entry for each request. They are made before the step changes anything, so that
+/// no layer allocates. Every layer fills them again.
+pub const GroupStepLists = struct {
+    gdn_requests: []turbonax_gdn.request_table.Request,
+    pools: []QsaLayerPools,
+    attn_reqs: []turbonax_qsa.many_requests.Request,
+    attn_extras: []u32,
+    attn_specs: []turbonax_qsa.many_requests.AttentionRequestsSpec,
+    score_reqs: []turbonax_qsa.many_requests.Request,
+    score_extras: []u32,
+    score_specs: []turbonax_qsa.many_requests.ScoreSelectRequestsSpec,
+    commit_reqs: []turbonax_qsa.many_requests.Request,
+    commit_specs: []turbonax_qsa.many_requests.CommitRequestsSpec,
+    infos: []SlotAttnInfo,
+    score_groups: []ScoreGroup,
+    can_score: []bool,
+    in_score_group: []bool,
+    solo_score_off: []usize,
+    dec_plans: []turbonax_qsa.QsaDecodeSplitPlan,
+    check_splits: []u32,
+
+    const SlotAttnInfo = struct {
+        kv_pos: u32,
+        total_kv: u32,
+        tail_len: u32,
+        nb_cached: u32,
+        n_new: u32,
+        rem: u32,
+        n_new_clamped: u32,
+        nb_after: u32,
+        use_sparse: bool,
+        block_topk: u32,
+        pool_k_dispatch: QsaServingPolicy.PoolKDispatch,
+        direct_tail_write: bool,
+        use_unified_dense: bool,
+    };
+
+    /// Requests of one pool block whose scores take one launch.
+    const ScoreGroup = struct {
+        idx_pool: qs.Tensor,
+        raw_tail: qs.Tensor,
+        reqs: []const turbonax_qsa.many_requests.Request,
+        extras: []const u32,
+        max_nb: u32,
+    };
+
+    /// `work` is an arena.
+    pub fn init(work: std.mem.Allocator, requests: usize) error{OutOfMemory}!GroupStepLists {
+        return step_lists.alloc(GroupStepLists, work, requests);
     }
+};
+
+/// Refuses a group step for which this model has no kernels. What each request needs is checked before, in
+/// `MetalExecutor.planGroupStep`.
+pub fn checkGroupKernels(cfg: *const config.Config, active_route: route.ActiveRoute, rows: usize, requests: usize) DataflowError!void {
+    if (served_model.firstUnserved(cfg) != null) return error.ModelValueNotServed;
+    // Only the HINT packs have kernels for the second launch.
+    const Policy = step_kernels.BatchGroupPolicy;
+    if (rows > @as(usize, if (active_route == .hint8) Policy.SERVED_STEP_ROWS else Policy.A1_MAX_GROUP_ROWS)) return error.InvalidShape;
+    // DFlash2 is off on oQ4e, and MTP drafts only for one request alone.
+    if (rows > requests and active_route != .hint8) return error.VerifyUnsupported;
 }
 
+/// Prepares a batched Metal step inside an already-reset `scratch` arena BEFORE `beginCommandBuffer`. Zero new kernel
+/// text; every slot may sit at an independent `kv_pos`. Request `i` has `group.rows[i]` tokens, one request after the
+/// other in `tokens`: its next token and the drafts that follow it. The caller has checked each request
+/// (`MetalExecutor.planGroupStep`). `group`, `batched_meta` and `lists` must stay until the step is encoded, and
+/// `batched_meta` until its cursors have moved.
 pub fn prepareGroupStep(
     dev: qs.Device,
     scratch: *qs.Arena,
@@ -12934,16 +13348,65 @@ pub fn prepareGroupStep(
     cfg: config.Config,
     active_route: route.ActiveRoute,
     tokens: []const u32,
-    rows: []const u32,
+    group: GroupRows,
     slots: []const *SlotDataflowState,
+    batched_meta: []BatchedRequestMeta,
+    lists: GroupStepLists,
     cached_ple_disk: ?*ple_storage.PleDiskTable,
     ple_ngram: ?*const ple_hash.NgramHash,
     hint4l_thresholds_opt: ?Hint4lThresholds,
 ) DataflowError!PreparedBatchedDecodeStep {
-    const group = try GroupRows.init(rows);
-    try checkGroupStep(&cfg, active_route, tokens.len, &group, slots);
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, tokens, null, 0, group, slots, batched_meta, lists, cached_ple_disk, ple_ngram, hint4l_thresholds_opt);
+}
 
-    const m_u32: u32 = @intCast(tokens.len);
+/// Prepares a uniform-width batched verify step whose `[B * uniform_w] i32` token IDs are produced
+/// directly on GPU earlier in the same CommandBuffer (`encodeDraftBlockBatch` -> `draft_ids_gpu`),
+/// using `encodeEmbedTakeTile` + `encodePleGatherDevice` (`PleDeviceIdsHashLoader`, `[B, W]`) so
+/// Draft + Verify run in ONE async CommandBuffer with ZERO host readbacks between them.
+pub fn prepareGroupStepWithDeviceIds(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    device_ids_i32: qs.Tensor,
+    uniform_w: u32,
+    group: GroupRows,
+    slots: []const *SlotDataflowState,
+    batched_meta: []BatchedRequestMeta,
+    lists: GroupStepLists,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+) DataflowError!PreparedBatchedDecodeStep {
+    if (uniform_w < 2 or slots.len != group.rows.len) return error.InvalidShape;
+    for (group.rows) |r| if (r != uniform_w) return error.InvalidShape;
+    if (device_ids_i32.dtype != .int32 or device_ids_i32.elemCount() < group.total) return error.InvalidShape;
+    return prepareGroupStepImpl(dev, scratch, weights, cfg, active_route, &.{}, device_ids_i32, uniform_w, group, slots, batched_meta, lists, null, ple_ngram, hint4l_thresholds_opt);
+}
+
+fn prepareGroupStepImpl(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    tokens: []const u32,
+    device_ids_i32_opt: ?qs.Tensor,
+    device_uniform_w: u32,
+    group: GroupRows,
+    slots: []const *SlotDataflowState,
+    batched_meta: []BatchedRequestMeta,
+    lists: GroupStepLists,
+    cached_ple_disk: ?*ple_storage.PleDiskTable,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    hint4l_thresholds_opt: ?Hint4lThresholds,
+) DataflowError!PreparedBatchedDecodeStep {
+    const total_toks: usize = if (device_ids_i32_opt != null) @as(usize, group.total) else tokens.len;
+    if (total_toks != group.total or slots.len != group.rows.len) return error.InvalidShape;
+    try checkGroupKernels(&cfg, active_route, total_toks, slots.len);
+    if (batched_meta.len != slots.len or lists.infos.len < slots.len) return error.InvalidShape;
+
+    const m_u32: u32 = @intCast(total_toks);
     const m: i32 = @intCast(m_u32);
     const h_u32: u32 = cfg.hidden_size;
     const h: i32 = @intCast(h_u32);
@@ -13027,31 +13490,34 @@ pub fn prepareGroupStep(
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
-    // Stage embeddings for all B rows.
-    const v_u: usize = @intCast(vocab);
-    switch (weights.embed_tokens) {
-        .affine => {
-            const dst_toks = sc.embed_tok_u32.?.hostSlice(u32).?;
-            for (tokens, 0..) |raw_tok, r| dst_toks[r] = @intCast(raw_tok % v_u);
-        },
-        .bf16 => |emb_t| {
-            if (sc.embed_tok_i32) |tok_i32| {
-                const dst_ids = tok_i32.hostSlice(i32).?;
-                for (tokens, 0..) |raw_tok, r| dst_ids[r] = @intCast(raw_tok % v_u);
-            } else {
-                const emb_s = emb_t.hostSlice(u16).?;
-                const ha_s = sc.h_a.hostSlice(u16).?;
-                const h_u: usize = @intCast(h_u32);
-                for (tokens, 0..) |raw_tok, r| {
-                    const tid: usize = @intCast(raw_tok % v_u);
-                    const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
-                    for (0..hc_u32) |si| {
-                        const dst_off = (r * hc_u32 + si) * h_u;
-                        @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+    // Stage embeddings for all B rows (skipped when `device_ids_i32_opt != null` since Wave 0 reads
+    // `draft_ids_gpu` directly on GPU via `encodeEmbedTakeTile`).
+    if (device_ids_i32_opt == null) {
+        const v_u: usize = @intCast(vocab);
+        switch (weights.embed_tokens) {
+            .affine => {
+                const dst_toks = sc.embed_tok_u32.?.hostSlice(u32).?;
+                for (tokens, 0..) |raw_tok, r| dst_toks[r] = @intCast(raw_tok % v_u);
+            },
+            .bf16 => |emb_t| {
+                if (sc.embed_tok_i32) |tok_i32| {
+                    const dst_ids = tok_i32.hostSlice(i32).?;
+                    for (tokens, 0..) |raw_tok, r| dst_ids[r] = @intCast(raw_tok % v_u);
+                } else {
+                    const emb_s = emb_t.hostSlice(u16).?;
+                    const ha_s = sc.h_a.hostSlice(u16).?;
+                    const h_u: usize = @intCast(h_u32);
+                    for (tokens, 0..) |raw_tok, r| {
+                        const tid: usize = @intCast(raw_tok % v_u);
+                        const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
+                        for (0..hc_u32) |si| {
+                            const dst_off = (r * hc_u32 + si) * h_u;
+                            @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+                        }
                     }
                 }
-            }
-        },
+            },
+        }
     }
 
     if (sc.ones_lr) |ol| @memset(ol.hostSlice(u16).?, qs.f32ToBf16(1.0));
@@ -13062,9 +13528,8 @@ pub fn prepareGroupStep(
     }
 
     var active_ple_bind: ?gpu_step.PleStepBinding = null;
-    var ple_prev_updated: [MAX_BATCHED_DECODE_SLOTS]bool = @splat(false);
-    var ple_next_prev_toks: [MAX_BATCHED_DECODE_SLOTS][8]u32 = @splat(@splat(0));
-    for (slots, 0..) |sl, bi| ple_next_prev_toks[bi] = sl.ple_prev_toks;
+    var device_ple_prev_hist: ?qs.Tensor = null;
+    for (slots, batched_meta) |sl, *rm| rm.* = .{ .ple_next_prev_toks = sl.ple_prev_toks };
     const ple_zero_state_hoisted: ?qs.Tensor = if (any_ple_cold) blk_pz: {
         const z = sc.ple_zero_state.?;
         @memset(z.hostSlice(u16).?, 0);
@@ -13082,48 +13547,22 @@ pub fn prepareGroupStep(
             const ple_params = sc.ple_params.?;
             const ple_out = sc.ple_out.?;
             const ctx_len: usize = @intCast(nsz - 1);
-            const toks_s = ple_toks.hostSlice(u32).?;
-            for (slots, 0..) |sl, bi| {
-                var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
-                if (sl.ple_prev_valid) {
-                    for (0..ctx_len) |k| prev_ctx[k] = sl.ple_prev_toks[k];
-                }
-                const own = tokens[group.first[bi]..][0..group.rows[bi]];
-                for (0..own.len) |ti| {
-                    const base_w = (group.first[bi] + ti) * @as(usize, @intCast(nsz));
-                    ple_hash.buildLinearWindow(prev_ctx[0..ctx_len], own, ti, toks_s[base_w .. base_w + @as(usize, @intCast(nsz))]);
-                }
-                if (group.checks(bi)) continue;
-                ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], own, ple_next_prev_toks[bi][0..ctx_len]);
-                ple_prev_updated[bi] = true;
-            }
             const ple_fmt: qwen4_model.dispatch.PleRowFormat = @fromBackingInt(@intCast(@backingInt(weights.ple_format)));
-            if (use_cached_ple) {
-                const ple_out_s = ple_out.hostSlice(u16) orelse return error.InvalidShape;
-                const need_u16: usize = @as(usize, m_u32) * @as(usize, n_heads) * @as(usize, ple_head_dim);
-                if (ple_out_s.len < need_u16) return error.InvalidShape;
-                try cached_ple_disk.?.gatherWindows(
-                    nh,
-                    toks_s[0 .. @as(usize, m_u32) * @as(usize, nsz)],
-                    m_u32,
-                    ple_head_dim,
-                    ple_out_s[0..need_u16],
-                );
-                active_ple_bind = .{
-                    .table = null,
-                    .toks = ple_toks,
-                    .params_i64 = ple_params,
-                    .out = ple_out,
-                    .total_tokens = m_u32,
-                    .n_heads = n_heads,
-                    .dim = ple_head_dim,
-                    .ngram_sz = nsz,
-                    .format = ple_fmt,
-                    .pregathered_host = true,
-                };
-            } else {
+            if (device_ids_i32_opt != null) {
+                if (weights.ple_table == null) return error.VerifyUnsupported;
+                const prev_hist = try scratch.allocTensor(&.{ @intCast(slots.len), @intCast(ctx_len) }, .uint32);
+                const ph_s = prev_hist.hostSlice(u32).?;
+                for (slots, 0..) |sl, bi| {
+                    const base = bi * ctx_len;
+                    for (0..ctx_len) |k| {
+                        ph_s[base + k] = if (sl.ple_prev_valid) sl.ple_prev_toks[k] else nh.eos;
+                    }
+                }
+                device_ple_prev_hist = prev_hist;
                 const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
-                fillPleParamsI64(ple_params.hostSlice(i64).?, m, nh, ple_head_dim, row_bytes, ple_fmt);
+                const ps = ple_params.hostSlice(i64).?;
+                fillPleParamsI64(ps, m, nh, ple_head_dim, row_bytes, ple_fmt);
+                ps[80] = @intCast(device_uniform_w);
                 active_ple_bind = .{
                     .table = weights.ple_table.?,
                     .toks = ple_toks,
@@ -13136,6 +13575,61 @@ pub fn prepareGroupStep(
                     .format = ple_fmt,
                     .pregathered_host = false,
                 };
+            } else {
+                const toks_s = ple_toks.hostSlice(u32).?;
+                for (slots, 0..) |sl, bi| {
+                    var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
+                    if (sl.ple_prev_valid) {
+                        for (0..ctx_len) |k| prev_ctx[k] = sl.ple_prev_toks[k];
+                    }
+                    const own = tokens[group.first[bi]..][0..group.rows[bi]];
+                    for (0..own.len) |ti| {
+                        const base_w = (group.first[bi] + ti) * @as(usize, @intCast(nsz));
+                        ple_hash.buildLinearWindow(prev_ctx[0..ctx_len], own, ti, toks_s[base_w .. base_w + @as(usize, @intCast(nsz))]);
+                    }
+                    if (group.checks(bi)) continue;
+                    ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], own, batched_meta[bi].ple_next_prev_toks[0..ctx_len]);
+                    batched_meta[bi].ple_prev_updated = true;
+                }
+                if (use_cached_ple) {
+                    const ple_out_s = ple_out.hostSlice(u16) orelse return error.InvalidShape;
+                    const need_u16: usize = @as(usize, m_u32) * @as(usize, n_heads) * @as(usize, ple_head_dim);
+                    if (ple_out_s.len < need_u16) return error.InvalidShape;
+                    try cached_ple_disk.?.gatherWindows(
+                        nh,
+                        toks_s[0 .. @as(usize, m_u32) * @as(usize, nsz)],
+                        m_u32,
+                        ple_head_dim,
+                        ple_out_s[0..need_u16],
+                    );
+                    active_ple_bind = .{
+                        .table = null,
+                        .toks = ple_toks,
+                        .params_i64 = ple_params,
+                        .out = ple_out,
+                        .total_tokens = m_u32,
+                        .n_heads = n_heads,
+                        .dim = ple_head_dim,
+                        .ngram_sz = nsz,
+                        .format = ple_fmt,
+                        .pregathered_host = true,
+                    };
+                } else {
+                    const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
+                    fillPleParamsI64(ple_params.hostSlice(i64).?, m, nh, ple_head_dim, row_bytes, ple_fmt);
+                    active_ple_bind = .{
+                        .table = weights.ple_table.?,
+                        .toks = ple_toks,
+                        .params_i64 = ple_params,
+                        .out = ple_out,
+                        .total_tokens = m_u32,
+                        .n_heads = n_heads,
+                        .dim = ple_head_dim,
+                        .ngram_sz = nsz,
+                        .format = ple_fmt,
+                        .pregathered_host = false,
+                    };
+                }
             }
         }
     }
@@ -13169,11 +13663,25 @@ pub fn prepareGroupStep(
             const t = try groupScoreTables(&sc, &group, bi, n_new, blk_sz);
             drafter_mtp.fillLinearScoreExtraTables(t.gids.hostSlice(i32).?, t.vflags.hostSlice(i32).?, n, tail_len, n_new, blk_sz);
         }
+        // The same tables for `encodeBlockQsaShared`, which takes the rows without drafts too.
+        if (blk_sz == 4) for (slots, 0..) |sl, bi| {
+            const n = group.rows[bi];
+            const first: usize = group.first[bi];
+            for (sc.batched_qsa_ancestors.?.hostSlice(u32).?[first..][0..n], 1..) |*seen, r| seen.* = (@as(u32, 1) << @intCast(r)) - 1;
+            const n_new = (sl.kv_pos % 4 + n) / 4;
+            const at = first * QSA_MAX_NEW_BLOCKS;
+            drafter_mtp.fillLinearScoreExtraTables(sc.batched_qsa_gids.?.hostSlice(i32).?[at * 4 ..], sc.batched_qsa_vflags.?.hostSlice(i32).?[at..], n, sl.kv_pos % 4, n_new, 4);
+        };
     }
 
     return .{
         .m_u32 = m_u32,
         .group = group,
+        .device_ids_opt = if (device_ids_i32_opt) |dids| .{
+            .ids_i32 = dids,
+            .ple_prev_hist = device_ple_prev_hist,
+            .uniform_w = device_uniform_w,
+        } else null,
         .sc = sc,
         .gdn_hv = gdn_hv,
         .gdn_hk = gdn_hk,
@@ -13184,8 +13692,8 @@ pub fn prepareGroupStep(
         .qsa_nb = qsa_nb,
         .active_ple_bind = active_ple_bind,
         .ple_zero_state_hoisted = ple_zero_state_hoisted,
-        .ple_prev_updated = ple_prev_updated,
-        .ple_next_prev_toks = ple_next_prev_toks,
+        .batched_meta = batched_meta,
+        .lists = lists,
         .hint4l_thresholds = hint4l_thresholds,
     };
 }
@@ -13221,7 +13729,6 @@ fn encodeBlockPleBatched(
     st: *BlockLoopState,
     prep_b: *const PreparedBatchedDecodeStep,
     slots: []const *SlotDataflowState,
-    meta: *BatchedDecodeMeta,
     pw: model_weights.PleLayerTensors,
 ) DataflowError!void {
     const p = prep_b.active_ple_bind orelse return;
@@ -13248,12 +13755,23 @@ fn encodeBlockPleBatched(
     const ple_g_sig = sc.ple_g_sig.?;
 
     if (!p.pregathered_host and !bctx.ple_gather_hoisted) {
-        _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
-            .table = p.table.?,
-            .toks = p.toks,
-            .params_i64 = p.params_i64,
-            .out = p.out,
-        }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+        if (prep_b.device_ids_opt) |dev_in| {
+            const prev_hist = dev_in.ple_prev_hist orelse return error.InvalidShape;
+            _ = try qwen4_model.dispatch.encodePleGatherDevice(dev, pcache.raw, enc, .{
+                .table = p.table.?,
+                .ids_2d = try viewAs(dev_in.ids_i32, &.{ @intCast(slots.len), @intCast(dev_in.uniform_w) }, .int32),
+                .prev_hist = prev_hist,
+                .params_i64 = p.params_i64,
+                .out = p.out,
+            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = dev_in.uniform_w, .format = p.format });
+        } else {
+            _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
+                .table = p.table.?,
+                .toks = p.toks,
+                .params_i64 = p.params_i64,
+                .out = p.out,
+            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+        }
         enc.memoryBarrierBuffers();
     }
     telemetry.record(.ple_gather);
@@ -13322,8 +13840,8 @@ fn encodeBlockPleBatched(
                 .new_state = dst_pcs,
             });
             if (checks) continue;
-            meta.ple_conv_updated[bi] = true;
-            meta.ple_conv_wrote_alt[bi] = can_pp;
+            prep_b.batched_meta[bi].ple_conv_updated = true;
+            prep_b.batched_meta[bi].ple_conv_wrote_alt = can_pp;
         }
         try encodeGroupPleCapture(bctx, prep_b, slots, ple_tmp_c);
     } else {
@@ -13396,22 +13914,91 @@ fn encodeBlockPleBatched(
                 .dilation = ple_dilation,
                 .has_prev = has_prev,
             });
-            meta.ple_conv_updated[bi] = true;
-            meta.ple_conv_wrote_alt[bi] = can_pp;
+            prep_b.batched_meta[bi].ple_conv_updated = true;
+            prep_b.batched_meta[bi].ple_conv_wrote_alt = can_pp;
         }
     }
     enc.memoryBarrierBuffers();
     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
 }
 
+/// `encodeBlockGdnBatched` for a step whose requests are all in the GDN rounds: one launch for each pool, side and bank. Rows
+/// without drafts are checks with one row.
+fn encodeBlockGdnRounds(
+    bctx: *const BlockEncodeCtx,
+    st: *BlockLoopState,
+    prep_b: *const PreparedBatchedDecodeStep,
+    slots: []const *SlotDataflowState,
+    meta: *BatchedDecodeMeta,
+    g: *const model_weights.GdnTensorBlock,
+) DataflowError!void {
+    const dev = bctx.dev;
+    const pcache = bctx.pcache;
+    const enc = bctx.enc;
+    const weights = bctx.weights;
+    const sc = bctx.sc;
+    const m = bctx.m;
+    if (!layerSupportsVerifyGdn(bctx.active_route, bctx.cfg, weights, g)) return error.VerifyUnsupported;
+    const qkvz = sc.gdn_qkvz.?;
+    const x_rot = try viewAs(sc.lin_sc_gdn.rot_bf16 orelse return error.MissingActScratch, &.{ m, 4096 }, .bfloat16);
+
+    var attn_cache: linear_dispatch.ActCache = .{};
+    try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, g.in_proj_qkvz.?, qkvz, &attn_cache, sc.lin_sc_h);
+    enc.memoryBarrierBuffers();
+    var table_row = st.gdn_idx * slots.len;
+    for (0..slots.len) |i| {
+        const launch = try GdnLaunch.startingAt(slots, i, st.gdn_idx, &prep_b.group, prep_b.lists.gdn_requests) orelse continue;
+        const rounds = &launch.round.rounds;
+        const last = try rounds.layer(launch.round.bank, st.gdn_idx);
+        const now = try rounds.layer(launch.round.bank ^ 1, st.gdn_idx);
+        try fc_dispatch.encodeGdnLazyVerifyPoolRot(dev, pcache, enc, .{
+            .qkv = qkvz,
+            .x_in = sc.mixed,
+            .w_ab = g.in_proj_ab_t.?.raw,
+            .state_in = launch.state,
+            .prev_pk = last.pk,
+            .prev_pv = last.pv,
+            .prev_pg = last.pg,
+            .prev_conv_in = last.conv_in,
+            .prev_acc = rounds.acc,
+            .prev_path = rounds.path,
+            .conv_w = g.conv1d_w,
+            .a_log = g.a_log_bf16.?,
+            .dt_bias = g.dt_bias,
+            .q_scale = weights.gdn_q_scale_bf16.?,
+            .k_scale = weights.gdn_k_scale_bf16.?,
+            .z_buf = qkvz,
+            .norm_w = g.norm_w,
+            .req_table = try rowsAs(sc.batched_gdn_table.?, @intCast(table_row), &.{ @intCast(launch.requests.len), 4 }, .uint32),
+            .state_out = launch.state,
+            .cur_pk = now.pk,
+            .cur_pv = now.pv,
+            .cur_pg = now.pg,
+            .cur_conv_in = now.conv_in,
+            .x_rot = x_rot,
+            .requests = launch.requests,
+            .eps = bctx.cfg.rms_norm_eps,
+            .linear_prev_path = true,
+            .verify_shape = .linear,
+        });
+        table_row += launch.requests.len;
+        meta.gdn_round_launches += 1;
+    }
+    bctx.telemetry.record(.gdn_step);
+    enc.memoryBarrierBuffers();
+    try encodeHintOutProjGemv(dev, pcache, enc, x_rot, g.out_proj, sc.br_out);
+    enc.memoryBarrierBuffers();
+    st.gdn_idx += 1;
+}
+
 fn encodeBlockGdnBatched(
     bctx: *const BlockEncodeCtx,
     st: *BlockLoopState,
-    group: *const GroupRows,
+    prep_b: *const PreparedBatchedDecodeStep,
     slots: []const *SlotDataflowState,
-    meta: *BatchedDecodeMeta,
     g_ptr: *const model_weights.GdnTensorBlock,
 ) DataflowError!void {
+    const group = &prep_b.group;
     const dev = bctx.dev;
     const pcache = bctx.pcache;
     const enc = bctx.enc;
@@ -13512,7 +14099,7 @@ fn encodeBlockGdnBatched(
                 .z_off = 8192,
                 .eps = cfg.rms_norm_eps,
             });
-            meta.gdn_wrote_alt[bi][gdn_idx] = true;
+            prep_b.batched_meta[bi].gdn_wrote_alt[gdn_idx] = true;
         }
         telemetry.record(.gdn_step);
         enc.memoryBarrierBuffers();
@@ -13571,7 +14158,7 @@ fn encodeBlockGdnBatched(
                 .out = gated_bi,
                 .eps = cfg.rms_norm_eps,
             });
-            meta.gdn_wrote_alt[bi][gdn_idx] = true;
+            prep_b.batched_meta[bi].gdn_wrote_alt[gdn_idx] = true;
         }
         telemetry.record(.gdn_step);
         telemetry.record(.sigtab_gate);
@@ -13622,14 +14209,297 @@ pub fn selectRequestsLocalIdsView(
     );
 }
 
+/// Blocks that one request can complete in a check: three waiting keys and `MAX_VERIFY_TOKENS` rows.
+const QSA_MAX_NEW_BLOCKS: u32 = (3 + spec_decode.MAX_VERIFY_TOKENS) / 4;
+
+/// The new keys, values and block keys of all rows of a check step, one set for each full attention layer. The check
+/// writes them and the commit of every request reads its rows, so they must outlive the scratch of the step.
+pub const GroupQsaRows = struct {
+    /// `[layers, 2 * max_rows * 256]` bf16.
+    k_new: qs.Tensor,
+    v_new: qs.Tensor,
+    /// `[layers, max_rows * 128]` bf16.
+    k_raw: qs.Tensor,
+    max_rows: i32,
+
+    pub const Layer = struct { k_new: qs.Tensor, v_new: qs.Tensor, k_raw: qs.Tensor };
+
+    /// The set of layer `full_idx` for a step with `rows` rows. Check and commit must ask with the same number.
+    pub fn layer(self: GroupQsaRows, full_idx: usize, rows: i32) qs.Error!Layer {
+        if (rows < 1 or rows > self.max_rows or full_idx >= @as(usize, @intCast(self.k_new.shape[0]))) return error.InvalidShape;
+        const at: i32 = @intCast(full_idx);
+        return .{
+            .k_new = try rowsAs(self.k_new, at, &.{ 1, 2, rows, 256 }, .bfloat16),
+            .v_new = try rowsAs(self.v_new, at, &.{ 1, 2, rows, 256 }, .bfloat16),
+            .k_raw = try rowsAs(self.k_raw, at, &.{ rows, 128 }, .bfloat16),
+        };
+    }
+};
+
+/// The pools of one full attention layer that hold a request, and its place in them.
+pub const QsaLayerPools = struct {
+    block: usize,
+    place: u32,
+    k: qs.Tensor,
+    v: qs.Tensor,
+    idx: qs.Tensor,
+    tail: qs.Tensor,
+
+    /// A request outside the pool blocks is a pool with one place.
+    pub fn of(sl: *const SlotDataflowState, full_idx: usize) qs.Error!QsaLayerPools {
+        if (sl.qsa_pool) |pb| return .{
+            .block = pb.block_id,
+            .place = pb.place,
+            .k = pb.kv_k_pools[full_idx],
+            .v = pb.kv_v_pools[full_idx],
+            .idx = pb.qsa_k_pools[full_idx],
+            .tail = pb.qsa_k_raw_tails[full_idx],
+        };
+        const idx = sl.qsa_k_pools[full_idx];
+        const tail = sl.qsa_k_raw_tails[full_idx];
+        return .{
+            .block = @intFromPtr(sl),
+            .place = 0,
+            .k = sl.kv_k_caches[full_idx],
+            .v = sl.kv_v_caches[full_idx],
+            .idx = try viewAs(idx, &.{ 1, idx.shape[0], idx.shape[1] }, .bfloat16),
+            .tail = try viewAs(tail, &.{ 1, tail.shape[0], tail.shape[1] }, .bfloat16),
+        };
+    }
+
+    /// Whether request `i` is the first one of its block. So each block is a part of one flat list.
+    pub fn startsBlock(pools: []const QsaLayerPools, i: usize) bool {
+        for (pools[0..i]) |before| if (before.block == pools[i].block) return false;
+        return true;
+    }
+};
+
+/// Whether all requests of a check step go through the QSA launches for many requests (`encodeBlockQsaShared`). It is
+/// all of them in all layers or none, so that the commit finds the new keys of a request in one place.
+pub fn sharesQsaRows(cfg: *const config.Config, group: *const GroupRows, slots: []const *SlotDataflowState) bool {
+    const mr = turbonax_qsa.many_requests;
+    const ratio = @max(cfg.qsa.compress_ratio, 1);
+    const topk: u32 = @intCast(turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk);
+    if (!group.anyChecks() or !canUseManyRequestsQsa(ratio, @min(@max(cfg.qsa.head_dim, 128), cfg.rotaryDims()))) return false;
+    if (cfg.qsa.budget / ratio != topk) return false;
+    for (slots, group.rows[0..slots.len]) |sl, rows| {
+        const nb = sl.kv_pos / ratio;
+        const nb_after = nb + (sl.kv_pos % ratio + rows) / ratio;
+        // `nb`, not `nb_after`: the first row sees none of the new blocks.
+        if (nb < topk or nb_after > turbonax_qsa.verify_score_decode.MAX_NB_HIST) return false;
+        if (!useSparseQsaForChunk(cfg.qsa.budget, ratio, sl.kv_pos + rows, nb_after)) return false;
+        const layers = sl.kv_k_caches.len;
+        if (sl.qsa_nb_cached.len != layers or sl.qsa_k_tail_lens.len != layers) return false;
+        for (0..layers) |fi| {
+            if (sl.qsa_nb_cached[fi] != nb or sl.qsa_k_tail_lens[fi] != sl.kv_pos % ratio) return false;
+            if (sl.kv_pos + rows > @as(u32, @intCast(sl.kv_k_caches[fi].shape[2]))) return false;
+            if (nb_after > @as(u32, @intCast(sl.qsa_k_pools[fi].shape[0])) or sl.qsa_k_raw_tails[fi].shape[0] < ratio) return false;
+            if (sl.qsa_pool) |pb| if (pb.kv_k_pools[fi].shape[0] > mr.MAX_REQUESTS) return false;
+        }
+    }
+    return true;
+}
+
+/// `encodeBlockFullAttnBatched` for a check step in which `sharesQsaRows` holds: one launch per stage and pool block,
+/// not one per request. The rows without drafts take the same launches, and their keys go into the pools here.
+fn encodeBlockQsaShared(
+    bctx: *const BlockEncodeCtx,
+    st: *BlockLoopState,
+    prep_b: *const PreparedBatchedDecodeStep,
+    slots: []const *SlotDataflowState,
+    meta: *BatchedDecodeMeta,
+    f: *const model_weights.FullAttnTensorBlock,
+    rows: GroupQsaRows,
+) DataflowError!void {
+    const group = &prep_b.group;
+    const mr = turbonax_qsa.many_requests;
+    const dev = bctx.dev;
+    const pcache = bctx.pcache;
+    const enc = bctx.enc;
+    const cfg = bctx.cfg;
+    const sc = bctx.sc;
+    const m = bctx.m;
+    const full_idx = st.full_idx;
+    if (!layerSupportsVerifyFullAttn(bctx.active_route, cfg, f) or full_idx >= BatchedRequestMeta.MAX_QSA_LAYERS) return error.VerifyUnsupported;
+    const step = try rows.layer(full_idx, m);
+    const q = sc.batched_attn_oq_bhsd.?;
+    const qkvi = sc.attn_qkvi.?;
+    const x_rot = sc.lin_sc_attn.rot_bf16 orelse return error.MissingActScratch;
+
+    var attn_cache: linear_dispatch.ActCache = .{};
+    try linear_dispatch.encodeLinear(dev, pcache, enc, sc.mixed, f.joined_qkvi.?, qkvi, &attn_cache, sc.lin_sc_h);
+    enc.memoryBarrierBuffers();
+    _ = try fc_dispatch.encodeQsaAttnPrepJoinedDirectKv(dev, pcache, enc, .{
+        .j_all = qkvi,
+        .qw = f.q_norm,
+        .kw = f.k_norm,
+        .iqw = f.idx_q_norm,
+        .angles = sc.attn_rope_angles.?,
+        .oq = q,
+        .kv_k_cache = step.k_new,
+        .kv_v_cache = step.v_new,
+        .ok_raw = step.k_raw,
+        .oq_idx = sc.qsa_q_rot,
+        .kv_write_off = 0,
+        .eps = cfg.rms_norm_eps,
+    });
+    enc.memoryBarrierBuffers();
+
+    // The score and commit lists are parts of the attention lists. All lists keep the order of the rows.
+    const attn_reqs = prep_b.lists.attn_reqs;
+    const attn_extras = prep_b.lists.attn_extras;
+    const attn_specs = prep_b.lists.attn_specs;
+    const score_reqs = prep_b.lists.score_reqs;
+    const score_extras = prep_b.lists.score_extras;
+    const score_specs = prep_b.lists.score_specs;
+    const commit_specs = prep_b.lists.commit_specs;
+    var n_attn: usize = 0;
+    var n_score: usize = 0;
+    var n_blocks: usize = 0;
+    var n_score_specs: usize = 0;
+    var n_commits: usize = 0;
+    var score_bytes: usize = 0;
+
+    const pools = prep_b.lists.pools[0..slots.len];
+    for (slots, pools) |sl, *p| p.* = try .of(sl, full_idx);
+    const table_row = 2 * full_idx * slots.len;
+    for (0..slots.len) |bi| {
+        const own = pools[bi];
+        if (QsaLayerPools.startsBlock(pools, bi)) {
+            const attn_from = n_attn;
+            for (slots, pools, 0..) |sl, p, i| {
+                if (p.block != own.block) continue;
+                attn_reqs[n_attn] = .{ .place = p.place, .row0 = group.first[i], .rows = group.rows[i], .pos = sl.kv_pos };
+                attn_extras[n_attn] = (sl.kv_pos % 4 + group.rows[i]) / 4;
+                n_attn += 1;
+            }
+            const block_reqs = attn_reqs[attn_from..n_attn];
+            const block_extras = attn_extras[attn_from..n_attn];
+            attn_specs[n_blocks] = .{
+                .requests = block_reqs,
+                .extra_blocks = block_extras,
+                .table = try rowsAs(sc.batched_qsa_score_table.?, @intCast(table_row + attn_from), &.{ @intCast(block_reqs.len), mr.REQUEST_WORDS }, .uint32),
+                .extra_table = try rowsAs(sc.batched_qsa_extra_table.?, @intCast(table_row + attn_from), &.{@intCast(block_reqs.len)}, .uint32),
+                .q = q,
+                .k_new = step.k_new,
+                .v_new = step.v_new,
+                .k_pool = own.k,
+                .v_pool = own.v,
+                .ids = try viewAs(sc.qsa_ids, &.{ m, sc.qsa_ids.shape[1] }, .int32),
+                .ancestors = sc.batched_qsa_ancestors.?,
+                .pacc = sc.verify_qsa_pacc.?,
+                .pml = sc.verify_qsa_pml.?,
+                .scale = bctx.sdpa_scale,
+            };
+            n_blocks += 1;
+
+            // One launch for each number of rows: `scores` has the same number of rows for all requests of a launch,
+            // so together they need no more than one line for each row of the step.
+            for (1..spec_decode.MAX_VERIFY_TOKENS + 1) |w| {
+                const from = n_score;
+                var nb_max: u32 = 0;
+                for (block_reqs, block_extras) |r, extra| {
+                    if (r.rows != w) continue;
+                    score_reqs[n_score] = r;
+                    score_extras[n_score] = extra;
+                    n_score += 1;
+                    nb_max = @max(nb_max, r.pos / 4 + extra);
+                }
+                const reqs = score_reqs[from..n_score];
+                if (reqs.len == 0) continue;
+                const extras = score_extras[from..n_score];
+                const n: i32 = @intCast(reqs.len);
+                const at: i32 = @intCast(table_row + slots.len + from);
+                nb_max = std.mem.alignForward(u32, nb_max, 4);
+                score_specs[n_score_specs] = .{
+                    .requests = reqs,
+                    .extra_blocks = extras,
+                    .table = try rowsAs(sc.batched_qsa_score_table.?, at, &.{ n, mr.REQUEST_WORDS }, .uint32),
+                    .extra_table = try rowsAs(sc.batched_qsa_extra_table.?, at, &.{n}, .uint32),
+                    .q = sc.qsa_q_rot,
+                    .k_raw = step.k_raw,
+                    .norm_w = f.idx_k_norm,
+                    .idx_pool = own.idx,
+                    .raw_tail = own.tail,
+                    .vflags = sc.batched_qsa_vflags.?,
+                    .gids = sc.batched_qsa_gids.?,
+                    .scores = try viewAs(try sc.verify_scores_f32.?.advanceBytes(score_bytes), &.{ n, @intCast(w), @intCast(nb_max) }, .float32),
+                    .ids = attn_specs[n_blocks - 1].ids,
+                    .local_ids = try selectRequestsLocalIdsView(reqs, extras, m, sc.qsa_select_split_local),
+                    .rope_dims = bctx.qsa_rope_dim,
+                    .eps = cfg.rms_norm_eps,
+                    .rope_theta = cfg.rope_theta,
+                };
+                n_score_specs += 1;
+                score_bytes += reqs.len * w * nb_max * @sizeOf(f32);
+                if (w > 1) continue;
+                commit_specs[n_commits] = .{
+                    .requests = reqs,
+                    .table = try rowsAs(sc.batched_qsa_commit_table.?, @intCast(full_idx * slots.len + from), &.{ n, mr.REQUEST_WORDS }, .uint32),
+                    .acc_lens = sc.batched_qsa_acc_lens.?,
+                    .path = sc.batched_qsa_path.?,
+                    .k_new = step.k_new,
+                    .v_new = step.v_new,
+                    .k_raw = step.k_raw,
+                    .norm_w = f.idx_k_norm,
+                    .k_pool = own.k,
+                    .v_pool = own.v,
+                    .idx_pool = own.idx,
+                    .raw_tail = own.tail,
+                    .eps = cfg.rms_norm_eps,
+                    .rope_theta = cfg.rope_theta,
+                };
+                n_commits += 1;
+            }
+        }
+    }
+
+    for (score_specs[0..n_score_specs]) |spec| try fc_dispatch.encodeQsaScoreRequests(dev, pcache, enc, spec);
+    enc.memoryBarrierBuffers();
+    for (score_specs[0..n_score_specs]) |spec| try fc_dispatch.encodeQsaSelectRequests(dev, pcache, enc, spec);
+    enc.memoryBarrierBuffers();
+    for (attn_specs[0..n_blocks]) |spec| try fc_dispatch.encodeQsaAttentionRequests(dev, pcache, enc, spec);
+    enc.memoryBarrierBuffers();
+    _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
+        .pacc = sc.verify_qsa_pacc.?,
+        .pml = sc.verify_qsa_pml.?,
+        .gate_in = qkvi,
+        .x_rot = x_rot,
+        .epilogue = .fwht256_rot,
+        .gate_mode = .raw_exact_exp,
+        .many_requests = true,
+    });
+    // After the attention: it reads the history, and the score reads the tail that a commit changes.
+    for (commit_specs[0..n_commits]) |spec| try fc_dispatch.encodeQsaCommitRequests(dev, pcache, enc, spec);
+    for (slots, 0..) |sl, bi| {
+        if (group.checks(bi)) continue;
+        const rm = &prep_b.batched_meta[bi];
+        rm.pending_qsa_nb[full_idx] = (sl.kv_pos + 1) / 4;
+        rm.pending_qsa_rem[full_idx] = (sl.kv_pos + 1) % 4;
+        if (full_idx < sl.qsa_k_pool_q_len.len) rm.pending_qsa_q_len[full_idx] = @min(sl.qsa_k_pool_q_len[full_idx], sl.kv_pos / 4);
+    }
+    meta.qsa_score_select_requests_launches += @intCast(n_score_specs);
+    meta.qsa_commit_requests_launches += @intCast(n_commits);
+    meta.qsa_attention_requests_launches += @intCast(n_blocks);
+    bctx.telemetry.record(.kv_append);
+    bctx.telemetry.record(.qsa_attn);
+    enc.memoryBarrierBuffers();
+
+    try encodeHintOutProjGemv(dev, pcache, enc, x_rot, f.o_proj, sc.br_out);
+    enc.memoryBarrierBuffers();
+    st.full_idx += 1;
+}
+
 fn encodeBlockFullAttnBatched(
     bctx: *const BlockEncodeCtx,
     st: *BlockLoopState,
-    group: *const GroupRows,
+    prep_b: *const PreparedBatchedDecodeStep,
     slots: []const *SlotDataflowState,
     meta: *BatchedDecodeMeta,
     f_ptr: *const model_weights.FullAttnTensorBlock,
 ) DataflowError!void {
+    const group = &prep_b.group;
+    const lists = &prep_b.lists;
     const dev = bctx.dev;
     const pcache = bctx.pcache;
     const enc = bctx.enc;
@@ -13669,22 +14539,7 @@ fn encodeBlockFullAttnBatched(
     const batched_sdpa = sc.batched_attn_sdpa orelse return error.MissingActScratch;
     const nb_cap: u32 = @intCast(qsa_nb);
 
-    const SlotAttnInfo = struct {
-        kv_pos: u32,
-        total_kv: u32,
-        tail_len: u32,
-        nb_cached: u32,
-        n_new: u32,
-        rem: u32,
-        n_new_clamped: u32,
-        nb_after: u32,
-        use_sparse: bool,
-        block_topk: u32,
-        pool_k_dispatch: QsaServingPolicy.PoolKDispatch,
-        direct_tail_write: bool,
-        use_unified_dense: bool,
-    };
-    var infos: [MAX_BATCHED_DECODE_SLOTS]SlotAttnInfo = undefined;
+    const infos = lists.infos;
     var any_sparse = false;
     var any_sparse_pool_new = false;
     var any_dense_legacy = false;
@@ -13727,11 +14582,12 @@ fn encodeBlockFullAttnBatched(
         const rem: u32 = cat_len % qsa_blk_sz;
         const n_new_clamped: u32 = if (nb_cached < nb_cap) @min(n_new, nb_cap - nb_cached) else 0;
         const nb_after: u32 = nb_cached + n_new_clamped;
-        if (full_idx < meta.pending_qsa_nb[bi].len) {
-            meta.pending_qsa_nb[bi][full_idx] = nb_after;
-            meta.pending_qsa_rem[bi][full_idx] = rem;
+        if (full_idx < BatchedRequestMeta.MAX_QSA_LAYERS) {
+            const rm = &prep_b.batched_meta[bi];
+            rm.pending_qsa_nb[full_idx] = nb_after;
+            rm.pending_qsa_rem[full_idx] = rem;
             if (full_idx < sl.qsa_k_pool_q_len.len) {
-                meta.pending_qsa_q_len[bi][full_idx] = @min(sl.qsa_k_pool_q_len[full_idx], nb_cached);
+                rm.pending_qsa_q_len[full_idx] = @min(sl.qsa_k_pool_q_len[full_idx], nb_cached);
             }
         }
         const use_sparse = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, total_kv, nb_after);
@@ -13797,26 +14653,6 @@ fn encodeBlockFullAttnBatched(
     const req_words = turbonax_qsa.many_requests.REQUEST_WORDS;
     const req_row_bytes: usize = req_words * @sizeOf(u32);
     const can_many_qsa_dims = canUseManyRequestsQsa(qsa_blk_sz, qsa_rope_dim);
-    const CommitGroup = struct {
-        block_id: usize = 0,
-        k_pool: qs.Tensor = undefined,
-        v_pool: qs.Tensor = undefined,
-        idx_pool: qs.Tensor = undefined,
-        raw_tail: qs.Tensor = undefined,
-        reqs: [MAX_BATCHED_DECODE_SLOTS]turbonax_qsa.many_requests.Request = undefined,
-        count: usize = 0,
-    };
-    const ScoreGroup = struct {
-        block_id: usize = 0,
-        idx_pool: qs.Tensor = undefined,
-        raw_tail: qs.Tensor = undefined,
-        reqs: [MAX_BATCHED_DECODE_SLOTS]turbonax_qsa.many_requests.Request = undefined,
-        extras: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(0),
-        members: [MAX_BATCHED_DECODE_SLOTS]usize = undefined,
-        count: usize = 0,
-        max_nb: u32 = 0,
-        eligible: bool = true,
-    };
     var has_any_check = false;
     for (0..slots.len) |bi| {
         if (group.checks(bi) or group.rows[bi] != 1) {
@@ -13824,8 +14660,6 @@ fn encodeBlockFullAttnBatched(
             break;
         }
     }
-    var commit_groups: [MAX_BATCHED_DECODE_SLOTS]CommitGroup = undefined;
-    var n_commit_groups: usize = 0;
     var all_commit_eligible = !has_any_check and can_many_qsa_dims and is_hint_attn and
         sc.batched_attn_oq_bhsd != null and sc.batched_qsa_k_new != null and sc.batched_qsa_v_new != null and
         sc.batched_qsa_commit_table != null and sc.batched_qsa_acc_lens != null and sc.batched_qsa_path != null and
@@ -13860,60 +14694,22 @@ fn encodeBlockFullAttnBatched(
                     all_commit_eligible = false;
                     break;
                 }
-                var found: ?usize = null;
-                for (0..n_commit_groups) |gi| {
-                    if (commit_groups[gi].block_id == pb.block_id) {
-                        found = gi;
-                        break;
-                    }
-                }
-                const gi = found orelse blk_cg: {
-                    const idx = n_commit_groups;
-                    n_commit_groups += 1;
-                    commit_groups[idx] = .{
-                        .block_id = pb.block_id,
-                        .k_pool = pb.kv_k_pools[full_idx],
-                        .v_pool = pb.kv_v_pools[full_idx],
-                        .idx_pool = pb.qsa_k_pools[full_idx],
-                        .raw_tail = pb.qsa_k_raw_tails[full_idx],
-                        .count = 0,
-                    };
-                    break :blk_cg idx;
-                };
-                commit_groups[gi].reqs[commit_groups[gi].count] = .{
-                    .place = pb.place,
-                    .row0 = @intCast(bi),
-                    .rows = 1,
-                    .pos = info.kv_pos,
-                };
-                commit_groups[gi].count += 1;
-                if (commit_groups[gi].count >= 2) has_multi_commit_block = true;
-            } else {
-                const idx = n_commit_groups;
-                n_commit_groups += 1;
-                const tail_cap_i: i32 = sl.qsa_k_raw_tails[full_idx].shape[0];
-                commit_groups[idx] = .{
-                    .block_id = 0,
-                    .k_pool = sl.kv_k_caches[full_idx],
-                    .v_pool = sl.kv_v_caches[full_idx],
-                    .idx_pool = try viewAs(sl.qsa_k_pools[full_idx], &.{ 1, @intCast(pool_cap_u), @intCast(qsa_hd) }, .bfloat16),
-                    .raw_tail = try viewAs(sl.qsa_k_raw_tails[full_idx], &.{ 1, tail_cap_i, @intCast(qsa_hd) }, .bfloat16),
-                    .count = 1,
-                };
-                commit_groups[idx].reqs[0] = .{
-                    .place = 0,
-                    .row0 = @intCast(bi),
-                    .rows = 1,
-                    .pos = info.kv_pos,
-                };
             }
+        }
+    }
+    const pools = lists.pools[0..slots.len];
+    if (all_commit_eligible) {
+        for (slots, pools) |sl, *p| p.* = try .of(sl, full_idx);
+        for (0..slots.len) |bi| {
+            if (!QsaLayerPools.startsBlock(pools, bi)) has_multi_commit_block = true;
         }
     }
     const use_commit_requests = all_commit_eligible and has_multi_commit_block;
 
-    var score_groups: [MAX_BATCHED_DECODE_SLOTS]ScoreGroup = undefined;
-    var n_score_groups: usize = 0;
-    var slot_in_score_group: [MAX_BATCHED_DECODE_SLOTS]bool = @splat(false);
+    const can_score = lists.can_score[0..slots.len];
+    const slot_in_score_group = lists.in_score_group[0..slots.len];
+    @memset(can_score, false);
+    @memset(slot_in_score_group, false);
     const can_score_requests = can_many_qsa_dims and
         sc.qsa_ids.shape[1] == @as(i32, @intCast(turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk)) and
         sc.batched_qsa_score_table != null and sc.batched_qsa_extra_table != null and
@@ -13936,54 +14732,50 @@ fn encodeBlockFullAttnBatched(
             {
                 continue;
             }
-            var found: ?usize = null;
-            for (0..n_score_groups) |gi| {
-                if (score_groups[gi].block_id == pb.block_id) {
-                    found = gi;
-                    break;
-                }
-            }
-            const gi = found orelse blk_sg: {
-                const idx = n_score_groups;
-                n_score_groups += 1;
-                score_groups[idx] = .{
-                    .block_id = pb.block_id,
-                    .idx_pool = idx_pool,
-                    .raw_tail = raw_tail,
-                    .count = 0,
-                    .max_nb = 0,
-                    .eligible = true,
-                };
-                break :blk_sg idx;
-            };
-            const k = score_groups[gi].count;
-            score_groups[gi].reqs[k] = .{
-                .place = pb.place,
-                .row0 = @intCast(group.first[bi]),
+            can_score[bi] = true;
+        }
+    }
+    var n_score_groups: usize = 0;
+    var n_score_reqs: usize = 0;
+    for (slots, 0..) |sl, bi| {
+        if (!can_score[bi]) continue;
+        const own = sl.qsa_pool.?;
+        const from = n_score_reqs;
+        var max_nb: u32 = 0;
+        for (slots[bi..], bi..) |other, i| {
+            if (!can_score[i] or other.qsa_pool.?.block_id != own.block_id) continue;
+            can_score[i] = false;
+            slot_in_score_group[i] = true;
+            lists.score_reqs[n_score_reqs] = .{
+                .place = other.qsa_pool.?.place,
+                .row0 = group.first[i],
                 .rows = 1,
-                .pos = info.nb_after * 4,
+                .pos = infos[i].nb_after * 4,
             };
-            score_groups[gi].extras[k] = 0;
-            score_groups[gi].members[k] = bi;
-            score_groups[gi].count = k + 1;
-            score_groups[gi].max_nb = @max(score_groups[gi].max_nb, info.nb_after);
+            lists.score_extras[n_score_reqs] = 0;
+            max_nb = @max(max_nb, infos[i].nb_after);
+            n_score_reqs += 1;
         }
-    }
-    var any_score_group = false;
-    for (0..n_score_groups) |gi| {
-        const sg = &score_groups[gi];
-        const needs_split = sg.count >= 2 and sg.eligible and
-            turbonax_qsa.many_requests.selectRequestsSplit(sg.reqs[0..sg.count], sg.extras[0..sg.count]);
-        if (needs_split and sc.qsa_select_split_local == null) return error.InvalidShape;
-        if (sg.count >= 2 and sg.eligible) {
-            any_score_group = true;
-            for (sg.members[0..sg.count]) |bi| {
-                slot_in_score_group[bi] = true;
-            }
-        } else {
-            sg.eligible = false;
+        // One request alone in its block takes the launches for one request.
+        if (n_score_reqs - from < 2) {
+            slot_in_score_group[bi] = false;
+            n_score_reqs = from;
+            continue;
         }
+        const reqs = lists.score_reqs[from..n_score_reqs];
+        const extras = lists.score_extras[from..n_score_reqs];
+        if (turbonax_qsa.many_requests.selectRequestsSplit(reqs, extras) and sc.qsa_select_split_local == null) return error.InvalidShape;
+        lists.score_groups[n_score_groups] = .{
+            .idx_pool = own.qsa_k_pools[full_idx],
+            .raw_tail = own.qsa_k_raw_tails[full_idx],
+            .reqs = reqs,
+            .extras = extras,
+            .max_nb = max_nb,
+        };
+        n_score_groups += 1;
     }
+    const any_score_group = n_score_groups > 0;
+    const score_specs = lists.score_specs[0..n_score_groups];
     var any_solo_sparse = false;
     for (slots, 0..) |_, bi| {
         if (infos[bi].use_sparse and !slot_in_score_group[bi]) {
@@ -14122,16 +14914,23 @@ fn encodeBlockFullAttnBatched(
             const qsa_q_dst = try viewAs(batched_qsa_q, &.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
             try qs_ops.ops.copyStrided(dev, pcache.raw, enc, qsa_q_src, qsa_q_dst);
         }
-        var table_row_off: usize = full_idx * slots.len;
-        for (commit_groups[0..n_commit_groups]) |*cg| {
+        var n_commit: usize = 0;
+        for (pools, 0..) |own, bi| {
+            if (!QsaLayerPools.startsBlock(pools, bi)) continue;
+            const from = n_commit;
+            for (pools[bi..], bi..) |p, i| {
+                if (p.block != own.block) continue;
+                lists.commit_reqs[n_commit] = .{ .place = p.place, .row0 = @intCast(i), .rows = 1, .pos = infos[i].kv_pos };
+                n_commit += 1;
+            }
+            const reqs = lists.commit_reqs[from..n_commit];
             const tbl_g = try viewAs(
-                try sc.batched_qsa_commit_table.?.advanceBytes(table_row_off * req_row_bytes),
-                &.{ @intCast(cg.count), @intCast(req_words) },
+                try sc.batched_qsa_commit_table.?.advanceBytes((full_idx * slots.len + from) * req_row_bytes),
+                &.{ @intCast(reqs.len), @intCast(req_words) },
                 .uint32,
             );
-            table_row_off += cg.count;
             try fc_dispatch.encodeQsaCommitRequests(dev, pcache, enc, .{
-                .requests = cg.reqs[0..cg.count],
+                .requests = reqs,
                 .table = tbl_g,
                 .acc_lens = sc.batched_qsa_acc_lens.?,
                 .path = sc.batched_qsa_path.?,
@@ -14139,10 +14938,10 @@ fn encodeBlockFullAttnBatched(
                 .v_new = sc.batched_qsa_v_new.?,
                 .k_raw = sc.qsa_k_raw,
                 .norm_w = f.idx_k_norm,
-                .k_pool = cg.k_pool,
-                .v_pool = cg.v_pool,
-                .idx_pool = cg.idx_pool,
-                .raw_tail = cg.raw_tail,
+                .k_pool = own.k,
+                .v_pool = own.v,
+                .idx_pool = own.idx,
+                .raw_tail = own.tail,
                 .eps = cfg.rms_norm_eps,
                 .rope_theta = cfg.rope_theta,
             });
@@ -14212,42 +15011,35 @@ fn encodeBlockFullAttnBatched(
 
     // Assign disjoint, 16-byte-aligned score buffer slices inside `verify_scores_f32` (`[1, B, qsa_nb + 8]`).
     var score_byte_cursor: usize = 0;
-    var score_specs: [MAX_BATCHED_DECODE_SLOTS]turbonax_qsa.many_requests.ScoreSelectRequestsSpec = undefined;
     var score_table_row_off: usize = full_idx * slots.len;
     if (any_score_group) {
         const qsa_q_4d = try viewAs(sc.qsa_q_rot, &.{ 1, 4, m, 128 }, .bfloat16);
         const k_raw_2d_qsa = try viewAs(sc.qsa_k_raw, &.{ m, 128 }, .bfloat16);
         const ids_2d = try viewAs(sc.qsa_ids, &.{ m, @intCast(turbonax_qsa.graphs.SELECT_F32_T512_K512_D11.topk) }, .int32);
-        for (0..n_score_groups) |gi| {
-            const sg = &score_groups[gi];
-            if (!sg.eligible) continue;
+        for (lists.score_groups[0..n_score_groups], score_specs) |*sg, *spec| {
+            const count = sg.reqs.len;
             const nb_max_g: u32 = (sg.max_nb + 3) & ~@as(u32, 3);
             const scores_g = try viewAs(
                 try sc.verify_scores_f32.?.advanceBytes(score_byte_cursor),
-                &.{ @intCast(sg.count), 1, @intCast(nb_max_g) },
+                &.{ @intCast(count), 1, @intCast(nb_max_g) },
                 .float32,
             );
-            score_byte_cursor += sg.count * @as(usize, nb_max_g) * @sizeOf(f32);
+            score_byte_cursor += count * @as(usize, nb_max_g) * @sizeOf(f32);
             const tbl_g = try viewAs(
                 try sc.batched_qsa_score_table.?.advanceBytes(score_table_row_off * req_row_bytes),
-                &.{ @intCast(sg.count), @intCast(req_words) },
+                &.{ @intCast(count), @intCast(req_words) },
                 .uint32,
             );
             const ext_g = try viewAs(
                 try sc.batched_qsa_extra_table.?.advanceBytes(score_table_row_off * @sizeOf(u32)),
-                &.{@intCast(sg.count)},
+                &.{@intCast(count)},
                 .uint32,
             );
-            score_table_row_off += sg.count;
-            const local_ids_g = try selectRequestsLocalIdsView(
-                sg.reqs[0..sg.count],
-                sg.extras[0..sg.count],
-                m,
-                sc.qsa_select_split_local,
-            );
-            score_specs[gi] = .{
-                .requests = sg.reqs[0..sg.count],
-                .extra_blocks = sg.extras[0..sg.count],
+            score_table_row_off += count;
+            const local_ids_g = try selectRequestsLocalIdsView(sg.reqs, sg.extras, m, sc.qsa_select_split_local);
+            spec.* = .{
+                .requests = sg.reqs,
+                .extra_blocks = sg.extras,
                 .table = tbl_g,
                 .extra_table = ext_g,
                 .q = qsa_q_4d,
@@ -14266,7 +15058,7 @@ fn encodeBlockFullAttnBatched(
             };
         }
     }
-    var solo_score_off: [MAX_BATCHED_DECODE_SLOTS]usize = @splat(0);
+    const solo_score_off = lists.solo_score_off;
     for (slots, 0..) |_, bi| {
         if (infos[bi].use_sparse and !slot_in_score_group[bi]) {
             solo_score_off[bi] = score_byte_cursor;
@@ -14376,12 +15168,7 @@ fn encodeBlockFullAttnBatched(
             });
         }
     }
-    if (any_score_group) {
-        for (0..n_score_groups) |gi| {
-            if (!score_groups[gi].eligible) continue;
-            try fc_dispatch.encodeQsaScoreRequests(dev, pcache, enc, score_specs[gi]);
-        }
-    }
+    for (score_specs) |spec| try fc_dispatch.encodeQsaScoreRequests(dev, pcache, enc, spec);
 
     if (any_dense_legacy or any_sparse) {
         enc.memoryBarrierBuffers();
@@ -14430,20 +15217,17 @@ fn encodeBlockFullAttnBatched(
                 });
             }
         }
-        if (any_score_group) {
-            for (0..n_score_groups) |gi| {
-                if (!score_groups[gi].eligible) continue;
-                try fc_dispatch.encodeQsaSelectRequests(dev, pcache, enc, score_specs[gi]);
-                meta.qsa_score_select_requests_launches += 1;
-            }
+        for (score_specs) |spec| {
+            try fc_dispatch.encodeQsaSelectRequests(dev, pcache, enc, spec);
+            meta.qsa_score_select_requests_launches += 1;
         }
     }
 
     if (any_sparse) {
         enc.memoryBarrierBuffers();
         // Sub-wave C3: Sparse DecodeParts concurrently across all sparse slots.
-        var dec_plans: [MAX_BATCHED_DECODE_SLOTS]turbonax_qsa.QsaDecodeSplitPlan = undefined;
-        var check_splits: [MAX_BATCHED_DECODE_SLOTS]u32 = @splat(0);
+        const dec_plans = lists.dec_plans;
+        const check_splits = lists.check_splits;
         for (slots, 0..) |sl, bi| {
             const info = infos[bi];
             if (!info.use_sparse) continue;
@@ -14548,7 +15332,7 @@ fn encodeBlockFullAttnBatched(
     st.full_idx += 1;
 }
 
-/// Encodes a `B = 2..16` batched Metal decode step into an active encoder:
+/// Encodes a batched Metal decode step for 2 or more requests into an active encoder:
 /// - Shared weights run ONCE at `M = B` (`HINT8`/`HINTv2` dense trunk chunks `13..16` at `<= 12`).
 /// - Per-slot `PLE`, `GDN`, and `Full-Attn/QSA` launch `B` concurrent 1-row dispatches with zero
 ///   inter-slot barriers, supporting independent `kv_pos` (including mixed dense + sparse slots).
@@ -14570,7 +15354,7 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     if (step_opt) |stp| {
         if (enc != &stp.enc) return error.InvalidShape;
     }
-    if (slots.len != prep_b.group.count) return error.InvalidShape;
+    if (slots.len != prep_b.group.rows.len) return error.InvalidShape;
 
     const m_u32 = prep_b.m_u32;
     const m: i32 = @intCast(m_u32);
@@ -14623,12 +15407,23 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
     if (shouldHoistPleGatherToWave0(m_u32)) {
         if (prep_b.active_ple_bind) |p| {
             if (!p.pregathered_host) {
-                _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
-                    .table = p.table.?,
-                    .toks = p.toks,
-                    .params_i64 = p.params_i64,
-                    .out = p.out,
-                }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+                if (prep_b.device_ids_opt) |dev_in| {
+                    const prev_hist = dev_in.ple_prev_hist orelse return error.InvalidShape;
+                    _ = try qwen4_model.dispatch.encodePleGatherDevice(dev, pcache.raw, enc, .{
+                        .table = p.table.?,
+                        .ids_2d = try viewAs(dev_in.ids_i32, &.{ @intCast(slots.len), @intCast(dev_in.uniform_w) }, .int32),
+                        .prev_hist = prev_hist,
+                        .params_i64 = p.params_i64,
+                        .out = p.out,
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = dev_in.uniform_w, .format = p.format });
+                } else {
+                    _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache.raw, enc, .{
+                        .table = p.table.?,
+                        .toks = p.toks,
+                        .params_i64 = p.params_i64,
+                        .out = p.out,
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+                }
                 ple_gather_hoisted = true;
                 wave0_launched = true;
             }
@@ -14647,10 +15442,18 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         }
     }
     if (weights.embed_tokens == .affine) {
-        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, sc.embed_tok_u32.?, sc.h_a, hc_u32, sc.mixed);
+        const emb_toks = if (prep_b.device_ids_opt) |dev_in|
+            try viewAs(dev_in.ids_i32, &.{m}, .uint32)
+        else
+            sc.embed_tok_u32.?;
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, emb_toks, sc.h_a, hc_u32, sc.mixed);
         wave0_launched = true;
-    } else if (weights.embed_tokens == .bf16 and sc.embed_tok_i32 != null) {
-        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, sc.embed_tok_i32.?, sc.h_a, hc_u32, null);
+    } else if (weights.embed_tokens == .bf16 and (prep_b.device_ids_opt != null or sc.embed_tok_i32 != null)) {
+        const emb_toks = if (prep_b.device_ids_opt) |dev_in|
+            try viewAs(dev_in.ids_i32, &.{m}, .int32)
+        else
+            sc.embed_tok_i32.?;
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache.raw, enc, weights, emb_toks, sc.h_a, hc_u32, null);
         wave0_launched = true;
     }
     if (wave0_launched) enc.memoryBarrierBuffers();
@@ -14765,23 +15568,23 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
         .inj_nxt = sc.inj_b,
         .vc_gdn_full_accept = false,
     };
-    var meta: BatchedDecodeMeta = .{
-        .batch_size = slots.len,
-        .ple_prev_updated = prep_b.ple_prev_updated,
-        .ple_next_prev_toks = prep_b.ple_next_prev_toks,
-    };
+    var meta: BatchedDecodeMeta = .{ .requests = prep_b.batched_meta };
 
     for (weights.layers, 0..) |lw, li| {
         const is_full = cfg.isFullAttnLayer(@intCast(li));
         if (lw.ple) |pw| {
-            try encodeBlockPleBatched(&bctx, &st, prep_b, slots, &meta, pw);
+            try encodeBlockPleBatched(&bctx, &st, prep_b, slots, pw);
         }
         try encodeBlockHcRead(&bctx, &st, lw.hc_attn, li);
         var unpack: LayerUnpackOverlap = .{};
-        if (!is_full) {
-            try encodeBlockGdnBatched(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.linear);
+        if (!is_full and prep_b.gdn_rounds) {
+            try encodeBlockGdnRounds(&bctx, &st, prep_b, slots, &meta, &lw.attn.linear);
+        } else if (!is_full) {
+            try encodeBlockGdnBatched(&bctx, &st, prep_b, slots, &lw.attn.linear);
+        } else if (prep_b.qsa_rows) |rows| {
+            try encodeBlockQsaShared(&bctx, &st, prep_b, slots, &meta, &lw.attn.full, rows);
         } else {
-            try encodeBlockFullAttnBatched(&bctx, &st, &prep_b.group, slots, &meta, &lw.attn.full);
+            try encodeBlockFullAttnBatched(&bctx, &st, prep_b, slots, &meta, &lw.attn.full);
         }
         try encodeBlockPostAttnHcRead(&bctx, &st, lw.hc_mlp, li);
         try encodeBlockMoe(&bctx, &lw.moe, &unpack, li);
@@ -14885,18 +15688,19 @@ pub fn encodeBatchedDecodeStepIntoEncoder(
 /// NaN isolation so healthy slots commit while a non-finite row is dropped and reset).
 /// Delegates directly to `SlotDataflowState.applyStepCursors` (single cursor owner, `hunt-1231ms`).
 pub fn advanceBatchedSlotCursorOne(sl: *SlotDataflowState, meta: *const BatchedDecodeMeta, bi: usize) void {
+    const rm = &meta.requests[bi];
     sl.dirty = true;
     sl.applyStepCursors(.{
         .next_kv_pos = sl.kv_pos + 1,
-        .gdn_wrote_alt = meta.gdn_wrote_alt[bi][0..meta.gdn_count],
+        .gdn_wrote_alt = rm.gdn_wrote_alt[0..meta.gdn_count],
         .qsa = .{
-            .nb_cached = meta.pending_qsa_nb[bi][0..meta.full_count],
-            .tail_lens = meta.pending_qsa_rem[bi][0..meta.full_count],
-            .pool_q_len = meta.pending_qsa_q_len[bi][0..meta.full_count],
+            .nb_cached = rm.pending_qsa_nb[0..meta.full_count],
+            .tail_lens = rm.pending_qsa_rem[0..meta.full_count],
+            .pool_q_len = rm.pending_qsa_q_len[0..meta.full_count],
         },
-        .ple_conv_updated = meta.ple_conv_updated[bi],
-        .ple_conv_wrote_alt = meta.ple_conv_updated[bi] and meta.ple_conv_wrote_alt[bi],
-        .ple_prev_toks = if (meta.ple_prev_updated[bi]) meta.ple_next_prev_toks[bi] else null,
+        .ple_conv_updated = rm.ple_conv_updated,
+        .ple_conv_wrote_alt = rm.ple_conv_updated and rm.ple_conv_wrote_alt,
+        .ple_prev_toks = if (rm.ple_prev_updated) rm.ple_next_prev_toks else null,
     });
 }
 
@@ -15110,6 +15914,7 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         // Strictly READ-ONLY verify: live `kv_pos`, `gdn_buf_idx`, QSA pool/tail, and PLE cursors
         // remain UNTOUCHED; only the capture descriptor is populated for `commitSpeculativeRound`.
         const vc = &slot_state.verify_capture.?;
+        vc.qsa_group_rows = null;
         vc.active_len = m_u32;
         vc.active_kv_pos = slot_state.kv_pos;
         @memcpy(vc.active_tokens[0..eff_tokens.len], eff_tokens);
@@ -15946,7 +16751,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
     };
     defer alloc.free(base_w.layers);
 
-    // Baseline: shipped HINT4L pack is verify-ready up to MAX_NB_HIST blocks (262,144 tokens).
+    // Baseline: shipped HINT4L pack is verify-ready up to MAX_NB_HIST blocks.
     try testing.expect(verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST) == .ready);
 
     // B1: QSA indexer budget != 2048 -> refused naming the value.
@@ -15964,6 +16769,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         const r = verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST + 1);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.unsupported_context_window, r.unsupported.kind);
+        try testing.expectEqualStrings("QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (262144 blocks / 1048576 tokens)", r.unsupported.detail);
     }
 
     // Weight-derived GDN geometry mismatch (non-blocking 1): non-32 in_proj_a -> refused even if cfg has hq=16.
@@ -16104,7 +16910,12 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         oq4e_w.attn_rope_inv_freq_f32 = f32_inv;
         oq4e_w.lm_head = makeAffine(248320, 2048, 6, 64);
 
-        try testing.expect(verifyReady(.oq4e, oq4e_cfg, &oq4e_w, 8192) == .ready);
+        try testing.expect(verifyReady(.oq4e, oq4e_cfg, &oq4e_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST) == .ready);
+
+        const r_ctx = verifyReady(.oq4e, oq4e_cfg, &oq4e_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST + 1);
+        try testing.expect(r_ctx == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.unsupported_context_window, r_ctx.unsupported.kind);
+        try testing.expectEqualStrings("QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (262144 blocks / 1048576 tokens)", r_ctx.unsupported.detail);
 
         // Missing F32 Q-norm -> refused naming layer 3.
         oq4e_layers[3].attn.full.q_norm_f32 = null;
@@ -17004,7 +17815,7 @@ test "forward_dataflow: encodeBlockMoe call-site fails closed before GPU dispatc
         .shared_expert_gate = .{ .bf16 = dummy.t(dummy_buf, &.{ 1, 2048 }, .bfloat16) },
     };
 
-    var weights: model_weights.LoadedQwen4Weights = undefined;
+    var weights: model_weights.LoadedQwen4Weights = .forTest(.hint8);
     weights.prefill_router = .bf16;
 
     // Deliberately leave `dev`/`pcache`/`enc` undefined: any attempt to encode a GPU command
@@ -17607,6 +18418,199 @@ test "forward_dataflow: QSA many-requests predicate & #374 split local_ids borde
     const split_slot = plan.plan.slots[plan.qsa_select_split_local];
     try testing.expect(split_slot.enabled);
     try testing.expectEqual(@as(u64, 4 * @as(u64, mr.SELECT_LOCAL_IDS) * @sizeOf(i32)), split_slot.elemBytes());
+}
+
+test "forward_dataflow: only a check step of long requests shares the QSA launches" {
+    const testing = std.testing;
+    const cfg = try config.parseConfigJson(testing.allocator,
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":512,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":4096,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    );
+    const Case = struct { pos: u32, tail: ?u32 = null, rows: u32 = 2, other_rows: u32 = 1, shares: bool };
+    for ([_]Case{
+        .{ .pos = 2600, .shares = true },
+        .{ .pos = 2052, .shares = true },
+        .{ .pos = 2600, .rows = 8, .other_rows = 8, .shares = true },
+        .{ .pos = 4092, .rows = 4, .shares = true },
+        .{ .pos = 2600, .rows = 1, .shares = false }, // no drafts
+        .{ .pos = 2047, .rows = 8, .shares = false }, // 511 blocks before the step
+        .{ .pos = 2600, .tail = 1, .shares = false }, // cursors that do not match the tokens
+        .{ .pos = 4092, .rows = 5, .shares = false }, // past the cache
+    }) |c| {
+        var k = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 2, 4096, 256 }, .bfloat16)};
+        var pool = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 1024, 128 }, .bfloat16)};
+        var tail = [_]qs.Tensor{try qs.Tensor.initContiguous(null, 0, null, &.{ 4, 128 }, .bfloat16)};
+        var states: [2]SlotDataflowState = undefined;
+        var nb: [2][1]u32 = undefined;
+        var tails: [2][1]u32 = undefined;
+        for (&states, &nb, &tails, [_]u32{ 2600, c.pos }, [_]?u32{ null, c.tail }) |*sl, *n, *t, pos, bad_tail| {
+            n.* = .{pos / 4};
+            t.* = .{bad_tail orelse pos % 4};
+            sl.kv_pos = pos;
+            sl.kv_k_caches = &k;
+            sl.qsa_k_pools = &pool;
+            sl.qsa_k_raw_tails = &tail;
+            sl.qsa_nb_cached = n;
+            sl.qsa_k_tail_lens = t;
+            sl.qsa_pool = null;
+        }
+        var first_rows: [2]u32 = undefined;
+        const group = try GroupRows.init(&first_rows, &.{ c.other_rows, c.rows }, 16);
+        try testing.expectEqual(c.shares, sharesQsaRows(&cfg, &group, &.{ &states[0], &states[1] }));
+    }
+
+    // The sets of two layers do not overlap, and a step cannot take more rows than there are.
+    const memory = try testing.allocator.alloc(u16, 2 * 2 * 16 * 256);
+    defer testing.allocator.free(memory);
+    const host: [*]u8 = @ptrCast(memory.ptr);
+    const rows: GroupQsaRows = .{
+        .k_new = try qs.Tensor.initContiguous(null, 0, host, &.{ 2, 2 * 16 * 256 }, .bfloat16),
+        .v_new = try qs.Tensor.initContiguous(null, 0, host, &.{ 2, 2 * 16 * 256 }, .bfloat16),
+        .k_raw = try qs.Tensor.initContiguous(null, 0, host, &.{ 2, 16 * 128 }, .bfloat16),
+        .max_rows = 16,
+    };
+    const first = try rows.layer(0, 16);
+    const second = try rows.layer(1, 16);
+    try testing.expectEqual(first.k_new.hostPtr().? + first.k_new.nbytes(), second.k_new.hostPtr().?);
+    try testing.expectEqual(first.k_raw.hostPtr().? + first.k_raw.nbytes(), second.k_raw.hostPtr().?);
+    try testing.expectError(error.InvalidShape, rows.layer(0, 17));
+    try testing.expectError(error.InvalidShape, rows.layer(2, 1));
+}
+
+test "forward_dataflow: a group step takes the rows of the run-time limit" {
+    const testing = std.testing;
+    var first: [5]u32 = undefined;
+    const rows = [_]u32{ 8, 1, 4, 4 };
+    try testing.expectError(error.InvalidShape, GroupRows.init(&first, &rows, 16));
+    const group = try GroupRows.init(&first, &rows, 32);
+    try testing.expectEqual(17, group.total);
+    try testing.expectEqualSlices(u32, &.{ 0, 8, 9, 13 }, group.first);
+    try testing.expectError(error.InvalidShape, GroupRows.init(first[0..3], &rows, 32));
+    try testing.expectError(error.InvalidShape, GroupRows.init(&first, &.{1}, 32));
+}
+
+test "forward_dataflow: the lists of a group step report a failed allocation" {
+    const Once = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var work: std.heap.ArenaAllocator = .init(gpa);
+            defer work.deinit();
+            const lists = try GroupStepLists.init(work.allocator(), 256);
+            try std.testing.expectEqual(256, lists.score_specs.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Once.run, .{});
+}
+
+test "forward_dataflow (#489 B2): GdnRounds prefixView + singleView keep Block 1 grouped in 1 launch/layer" {
+    const testing = std.testing;
+    const HostSink = struct {
+        gpa: std.mem.Allocator,
+        bufs: std.ArrayListUnmanaged([]u8) = .empty,
+        fn allocTensor(self: *@This(), dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+            var elems: usize = 1;
+            for (dims) |d| elems *= @intCast(d);
+            const nb = elems * dtype.byteSize();
+            const raw = self.gpa.alloc(u8, nb) catch return error.OutOfMemory;
+            @memset(raw, 0);
+            self.bufs.append(self.gpa, raw) catch {
+                self.gpa.free(raw);
+                return error.OutOfMemory;
+            };
+            return qs.Tensor.initContiguous(null, 0, raw.ptr, dims, dtype);
+        }
+        fn deinit(self: *@This()) void {
+            for (self.bufs.items) |b| self.gpa.free(b);
+            self.bufs.deinit(self.gpa);
+        }
+    };
+    var sink: HostSink = .{ .gpa = testing.allocator };
+    defer sink.deinit();
+
+    // 4 drafting requests (`P_gdn = 4`) across 2 GDN layers; Block 1 has 8 places (`k = min(8, 4) = 4`).
+    const base = try GdnRounds.init(&sink, 2, 4);
+    const pfx = try base.prefixView(4);
+    const s3 = try base.singleView(3);
+
+    // Non-overlapping host slices for `acc` and `conv_in` between places 0..2 and singleView(3).
+    const l0_pfx = try pfx.layer(0, 0);
+    const l0_s3 = try s3.layer(0, 0);
+    const l1_pfx = try pfx.layer(0, 1);
+    const l1_s3 = try s3.layer(0, 1);
+    const conv_place_bytes: usize = (3 + GDN_ROUND_ROWS) * 8192 * 2;
+    try testing.expectEqual(l0_pfx.conv_in.hostPtr().? + 3 * conv_place_bytes, l0_s3.conv_in.hostPtr().?);
+    try testing.expectEqual(l1_pfx.conv_in.hostPtr().? + 3 * conv_place_bytes, l1_s3.conv_in.hostPtr().?);
+    try testing.expectEqual(pfx.acc.hostPtr().? + 3 * 4, s3.acc.hostPtr().?);
+    try testing.expectEqual(@as(i32, 4), l0_pfx.pk.shape[0]);
+    try testing.expectEqual(@as(i32, 1), l0_s3.pk.shape[0]);
+
+    // Build 4 slots: slot 0 in Block 0 (`singleView(3)`), slots 1..3 in Block 1 (`prefixView(4)`).
+    const blk1_state = [_]qs.Tensor{
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 32, 128, 128 }, .bfloat16),
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 32, 128, 128 }, .bfloat16),
+    };
+    const blk1_conv = [_]qs.Tensor{
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 3, 8192 }, .bfloat16),
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 8, 3, 8192 }, .bfloat16),
+    };
+    const solo_state = [_]quickweights.GdnStateDvDk{
+        .{ .raw = try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 32, 128, 128 }, .bfloat16) },
+        .{ .raw = try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 32, 128, 128 }, .bfloat16) },
+    };
+    const solo_conv = [_]qs.Tensor{
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 3, 8192 }, .bfloat16),
+        try qs.Tensor.initContiguous(null, 0, null, &.{ 3, 8192 }, .bfloat16),
+    };
+    const blk1_id: usize = 0xB10C_0001;
+    var slots: [4]SlotDataflowState = @splat(.{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        // Not read here.
+        .logits_f32 = blk1_state[0],
+    });
+    slots[0].gdn_states = @constCast(&solo_state);
+    slots[0].gdn_conv_states = @constCast(&solo_conv);
+    slots[0].gdn_round = .{ .rounds = s3, .block = 0x5010_0003, .place = 0, .pools = null, .entered = true };
+    for (1..4) |i| {
+        slots[i].gdn_states = @constCast(&solo_state);
+        slots[i].gdn_conv_states = @constCast(&solo_conv);
+        slots[i].gdn_round = .{
+            .rounds = pfx,
+            .block = blk1_id,
+            .place = @intCast(i - 1),
+            .pools = .{ .states = .{ &blk1_state, &blk1_state }, .convs = .{ &blk1_conv, &blk1_conv } },
+            .entered = true,
+        };
+    }
+    const ptrs = [_]*SlotDataflowState{ &slots[0], &slots[1], &slots[2], &slots[3] };
+    var first_rows: [4]u32 = undefined;
+    const group = try GroupRows.init(&first_rows, &.{ 4, 4, 4, 4 }, 16);
+    var req_buf: [4]turbonax_gdn.request_table.Request = undefined;
+
+    // 4 drafting requests -> exactly 2 launches/layer (1 solo Block 0 + 1 grouped Block 1 with 3 requests).
+    var launches: usize = 0;
+    for (0..4) |i| {
+        const launch = try GdnLaunch.startingAt(&ptrs, i, 0, &group, &req_buf) orelse continue;
+        launches += 1;
+        if (i == 0) {
+            try testing.expectEqual(@as(usize, 1), launch.requests.len);
+            try testing.expectEqual(@as(i32, 1), launch.state.shape[0]);
+            try testing.expectEqual(@as(u32, 0), launch.requests[0].place);
+        } else {
+            try testing.expectEqual(@as(usize, 3), launch.requests.len);
+            try testing.expectEqual(@as(i32, 4), launch.state.shape[0]);
+            try testing.expectEqual(@as(i32, 4), launch.conv.shape[0]);
+            try testing.expectEqual(@as(u32, 0), launch.requests[0].place);
+            try testing.expectEqual(@as(u32, 1), launch.requests[1].place);
+            try testing.expectEqual(@as(u32, 2), launch.requests[2].place);
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), launches);
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

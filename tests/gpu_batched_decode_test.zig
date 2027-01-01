@@ -23,17 +23,26 @@ const fd = qwen4.routes.forward_dataflow;
 const metal_exec = qwen4.metal_executor;
 const fc_dispatch = qwen4.fc_dispatch;
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 const VOCAB: u64 = 1024;
 const CTX_WIN: u32 = 4096;
-const BATCH_SIZES = [_]usize{ 2, 4, 8, 9, 12, 13, 16 };
+/// The sizes above 16 run only on a model that takes them (`MetalExecutor.groupRows`).
+const BATCH_SIZES = [_]usize{ 2, 4, 8, 9, 12, 13, 16, 17, 18, 24, 31, 32 };
+const MAX_B = qwen4.step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS;
 /// Heterogeneous per-slot `kv_pos` mixing cold `kv_pos=0`, dense (`< 2052`), exact
 /// dense-to-sparse transition (`2051 -> 2052`), sparse (`>= 2052`), and all four QSA
 /// tail residues (`0, 1, 2, 3`) within every batch!
-const SLOT_POSITIONS = [16]u32{
+const SLOT_POSITIONS = [MAX_B]u32{
     0,    2052, 2051, 2055,
     514,  2100, 1027, 2501,
     199,  2053, 888,  2054,
     1500, 3000, 2047, 2056,
+    2057, 700,  2050, 3001,
+    801,  2058, 0,    2502,
+    2059, 1201, 2051, 330,
+    3002, 2052, 1026, 2103,
 };
 
 fn runtimeCompileCount(dev: qs.Device) u64 {
@@ -78,12 +87,30 @@ fn fillHeadHintV2Mscales(bytes: []u8, row_bytes: usize) void {
     }
 }
 
-fn fillHintEntry(e: layout.Entry, bytes: []u8, r: std.Random) void {
+fn fillHintEntry(e: layout.Entry, bytes: []u8, r: std.Random, nh: ?*const qwen4.ple_hash.NgramHash, packed_expert: bool) void {
     const has = struct {
         fn f(name: []const u8, part: []const u8) bool {
             return std.mem.indexOf(u8, name, part) != null;
         }
     }.f;
+    if (std.mem.eql(u8, e.dtype, "I64")) {
+        if (nh) |h| {
+            if (has(e.name, "layer_multipliers")) {
+                @memcpy(bytes, std.mem.sliceAsBytes(h.multipliers[0..h.ngram_size]));
+                return;
+            }
+            if (has(e.name, "ngram_heads_offsets")) {
+                @memcpy(bytes, std.mem.sliceAsBytes(h.offsets[0..h.n_heads]));
+                return;
+            }
+            if (has(e.name, "ngram_heads_vocab_sizes")) {
+                @memcpy(bytes, std.mem.sliceAsBytes(h.vocab[0..h.n_heads]));
+                return;
+            }
+        }
+        @memset(bytes, 0);
+        return;
+    }
     if (std.mem.eql(u8, e.dtype, "F32")) {
         const v: []align(1) f32 = std.mem.bytesAsSlice(f32, bytes);
         if (has(e.name, "A_log")) {
@@ -91,7 +118,7 @@ fn fillHintEntry(e: layout.Entry, bytes: []u8, r: std.Random) void {
         } else if (has(e.name, "lm_head")) {
             for (v, 0..) |*x, i| x.* = if (isLive(i % VOCAB)) 0.008 else 1e-6;
         } else {
-            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
+            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and packed_expert) 0.0015 else 0.0006;
             for (v) |*x| x.* = scale;
         }
         return;
@@ -109,14 +136,33 @@ fn fillHintEntry(e: layout.Entry, bytes: []u8, r: std.Random) void {
         }
         return;
     }
+    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
+    if (has(e.name, "A_log")) {
+        for (v) |*x| x.* = qs.f32ToBf16(-2.0 + (r.float(f32) - 0.5) * 2.0);
+        return;
+    }
     const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
     const amp: f32 = if (has(e.name, "norm")) 0.2 else if (has(e.name, "embed_tokens") or has(e.name, "dt_bias")) 0.25 else if (has(e.name, "block_inject_weight")) 0.02 else if (has(e.name, "conv1d")) 0.15 else if (has(e.name, "ple_embedding")) 0.3 else if (has(e.name, "mlp.gate.weight")) 0.15 else 0.04;
-    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
     for (v) |*x| x.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
 }
 
 fn writeHintPack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout.Pack, seed: u64) !void {
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+    var nh_opt: ?qwen4.ple_hash.NgramHash = null;
+    if (qwen4.config.parseConfigJson(a, pack.config_json)) |cfg| {
+        if (cfg.has_ple) {
+            nh_opt = try qwen4.ple_hash.NgramHash.init(
+                cfg.vocab_size,
+                cfg.ple.ngram_size,
+                cfg.ple.heads_per_ngram,
+                cfg.ple.ngram_vocab_size_base,
+                cfg.ple.divisible_by,
+                cfg.ple.seed,
+                0,
+                cfg.ngram_eos,
+            );
+        }
+    } else |_| {}
     var prng = std.Random.DefaultPrng.init(seed);
     var f = try dir.createFile(io, "model.safetensors", .{ .truncate = true });
     defer f.close(io);
@@ -126,7 +172,7 @@ fn writeHintPack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout
     const buf = try a.alloc(u8, @intCast(largest));
     for (pack.entries) |e| {
         const n: usize = @intCast(layout.byteLen(e));
-        fillHintEntry(e, buf[0..n], prng.random());
+        fillHintEntry(e, buf[0..n], prng.random(), if (nh_opt) |*h| h else null, layout.hasSiblingMscales(pack.entries, e.name));
         try f.writeStreamingAll(io, buf[0..n]);
     }
 }
@@ -375,11 +421,12 @@ fn verifyExecutorBatchedParity(
     try std.testing.expect(has_mask);
     exec.setSlotDFlash2TapEnabled(0, false);
     exec.setSlotMtpObserveEnabled(0, false);
-    var toks16: [16]u32 = undefined;
-    var refs: [16]SlotSnap = undefined;
-    var solo_greedy_toks: [16]u32 = undefined;
-    var solo_bf16_logits: [16][]u16 = undefined;
-    for (0..16) |si| {
+    const group_rows: usize = exec.groupRows();
+    var toks16: [MAX_B]u32 = undefined;
+    var refs: [MAX_B]SlotSnap = undefined;
+    var solo_greedy_toks: [MAX_B]u32 = undefined;
+    var solo_bf16_logits: [MAX_B][]u16 = undefined;
+    for (0..group_rows) |si| {
         toks16[si] = @intCast((si * 67 + 19) % vocab);
         seedSlotState(&exec.slot_states[0], SLOT_POSITIONS[si], 0x5107_0000 + si);
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
@@ -418,7 +465,7 @@ fn verifyExecutorBatchedParity(
     const late0 = fc_dispatch.lateFcSpecializations();
     const rt0 = runtimeCompileCount(exec.ctx.dev);
 
-    const out_logits = try sa.alloc(f32, 16 * vocab);
+    const out_logits = try sa.alloc(f32, MAX_B * vocab);
     var total_state_diff: usize = 0;
     var total_logit_diff: usize = 0;
     var total_bf16_logit_diff: usize = 0;
@@ -426,7 +473,8 @@ fn verifyExecutorBatchedParity(
     var max_logit_abs: f32 = 0.0;
 
     for (BATCH_SIZES) |b| {
-        var slot_ids: [16]u32 = undefined;
+        if (b > group_rows) continue;
+        var slot_ids: [MAX_B]u32 = undefined;
         for (0..b) |bi| {
             slot_ids[bi] = @intCast(bi);
             seedSlotState(exec.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x5107_0000 + bi);
@@ -461,7 +509,7 @@ fn verifyExecutorBatchedParity(
         // identical to solo plain greedy) and assert EVERY batched greedy token AND every raw BF16
         // logit bit matches the served solo plain-greedy path!
         for (0..b) |bi| seedSlotState(exec.slotStatePtr(@intCast(bi)).?, SLOT_POSITIONS[bi], 0x5107_0000 + bi);
-        var greedy_toks: [16]u32 = @splat(0);
+        var greedy_toks: [MAX_B]u32 = @splat(0);
         var tel_g: qwen4.call_telemetry.CallTelemetry = .{};
         _ = try exec.runBatchedDecodeGreedyStep(slot_ids[0..b], toks16[0..b], nh, &tel_g, greedy_toks[0..b]);
         const batch_bf16 = exec.last_bf16_logits_for_test.?;
@@ -517,8 +565,8 @@ fn verifyExecutorBatchedParity(
 
     const late1 = fc_dispatch.lateFcSpecializations();
     const rt1 = runtimeCompileCount(exec.ctx.dev);
-    std.debug.print("[batched-decode] {s}: B={{2,4,8,9,12,13,16}} state_diff={d} logit_diff={d} bf16_logit_diff={d} max_abs={e:.3} greedy_diff={d} late_fc={d} rt_jit={d}\n", .{
-        label, total_state_diff, total_logit_diff, total_bf16_logit_diff, max_logit_abs, total_greedy_diff, late1 - late0, rt1 -| rt0,
+    std.debug.print("[batched-decode] {s}: B=2..{d} state_diff={d} logit_diff={d} bf16_logit_diff={d} max_abs={e:.3} greedy_diff={d} late_fc={d} rt_jit={d}\n", .{
+        label, group_rows, total_state_diff, total_logit_diff, total_bf16_logit_diff, max_logit_abs, total_greedy_diff, late1 - late0, rt1 -| rt0,
     });
     try std.testing.expectEqual(late0, late1);
     if (qwen4.metal_executor.served_aot.enabled) try std.testing.expectEqual(rt0, rt1);
@@ -559,6 +607,9 @@ fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.Exp
 
     var mask: [VOCAB]bool = @splat(false);
     mask[0] = true;
+    const option = "MLX_SERVE_QWEN4_GROUP_ROWS";
+    _ = setenv(option, "32", 1);
+    defer _ = unsetenv(option);
     var exec = try metal_exec.MetalExecutor.initWithOptions(
         alloc,
         model_dir,
@@ -570,7 +621,7 @@ fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.Exp
         64,
         .bf16,
         false,
-        16,
+        MAX_B,
         0,
         &nh,
         &mask,
@@ -579,6 +630,7 @@ fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.Exp
     );
     defer exec.deinit();
     exec.step_log_count = 1000;
+    try std.testing.expectEqual(MAX_B, exec.groupRows());
     try verifyExecutorBatchedParity(label, &exec, &nh);
 }
 
