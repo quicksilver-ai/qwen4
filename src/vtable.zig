@@ -1382,10 +1382,11 @@ pub fn groupRows(model: *anyopaque) u32 {
     return if (h.gpu) |*g| g.groupRows() else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
 }
 
-/// Single-owner maximum active rows in one batched check/draft step for this opened engine.
-pub fn draftGroupRows(model: *anyopaque) u32 {
+/// Single-owner maximum active rows in one batched check/draft step for this opened engine
+/// (`MetalExecutor.draftStepRows`, matching the exact ceiling enforced by executor submit).
+pub fn draftStepRows(model: *anyopaque) u32 {
     const h: *const Handle = @ptrCast(@alignCast(model));
-    return if (h.gpu) |*g| g.draftGroupRows() else step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS;
+    return if (h.gpu) |*g| g.draftStepRows() else 0;
 }
 
 /// The most requests of a step (`MetalExecutor.groupRequests`).
@@ -3489,7 +3490,7 @@ pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
     const left = gpu.leaveGdnRoundsDetailed(slots) catch |err| {
         std.log.err("qwen4 metal leaveGdnRounds failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
-        const code: engine_abi.ErrCode = if (err == error.GroupStepRunning) .busy else .failed;
+        const code: Verdict.Code = if (err == error.GroupStepRunning) .busy else .failed;
         return Verdict.named(code, @errorName(err));
     };
     if (left) h.publishSnapshots();

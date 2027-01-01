@@ -504,8 +504,10 @@ pub const Qwen4EngineRuntime = struct {
     step_demand: u32 = std.math.maxInt(u32),
     /// Logs batched-draft fallback to per-lane drafting at most once per engine lifetime (N4).
     batched_draft_fallback_logged: bool = false,
-    /// Cached once at `initScheduler` (`!PluginGroupDepths.autoPlannerEnabled()`) to avoid per-step `getenv`.
+    /// Cached once at `initScheduler` to avoid per-step `getenv` (N4).
     cached_use_plugin_table: bool = true,
+    cached_ragged_pad: bool = true,
+    cached_plugin_widths: [group_drafts_mod.PluginGroupDepths.NUM_BUCKETS]u32 = .{ 4, 4, 4, 4, 4, 4, 4, 2 },
 
     sampler_scratch: SamplerScratch = .{},
     prompt_logits_dump_path: ?[]u8 = null,
@@ -811,13 +813,17 @@ pub const Qwen4EngineRuntime = struct {
         );
         self.scheduler = try quickbatch.Scheduler.initWithLedger(self.allocator, cfg, ledger);
         self.has_pool_blocks = vtable_mod.hasExtraPoolBlocks(self.model_handle);
+        const pack_family = vtable_mod.groupPackFamily(self.model_handle);
         self.cached_use_plugin_table = !group_drafts_mod.PluginGroupDepths.autoPlannerEnabled();
+        self.cached_ragged_pad = group_drafts_mod.PluginGroupDepths.raggedPadEnabled();
+        self.cached_plugin_widths = group_drafts_mod.PluginGroupDepths.loadConfiguredWidths(pack_family);
         self.group_drafts = .{
             .max_requests = vtable_mod.groupDraftRequests(self.model_handle),
             .max_group_rows = vtable_mod.groupRows(self.model_handle),
-            .draft_group_max_rows = vtable_mod.draftGroupRows(self.model_handle),
-            .pack_family = vtable_mod.groupPackFamily(self.model_handle),
+            .draft_group_max_rows = vtable_mod.draftStepRows(self.model_handle),
+            .pack_family = pack_family,
             .use_plugin_table = self.cached_use_plugin_table,
+            .cached_widths = self.cached_plugin_widths,
         };
         if (self.has_pool_blocks) {
             self.setSchedulerReadyPlaces(vtable_mod.readyPlacesCount(self.model_handle), "initScheduler");
@@ -4107,9 +4113,10 @@ pub const Qwen4EngineRuntime = struct {
         // 0 also when the block worker found no memory for the captures.
         self.group_drafts.max_requests = vtable_mod.groupDraftRequests(self.model_handle);
         self.group_drafts.max_group_rows = vtable_mod.groupRows(self.model_handle);
-        self.group_drafts.draft_group_max_rows = vtable_mod.draftGroupRows(self.model_handle);
+        self.group_drafts.draft_group_max_rows = vtable_mod.draftStepRows(self.model_handle);
         self.group_drafts.pack_family = vtable_mod.groupPackFamily(self.model_handle);
         self.group_drafts.use_plugin_table = self.cached_use_plugin_table;
+        self.group_drafts.cached_widths = self.cached_plugin_widths;
         if (self.concurrentDemand() < 2) {
             self.flushPendingGroupCommit();
             // What is left of a group decodes without drafts, so its steps do no work for the drafter.
@@ -5442,7 +5449,7 @@ pub const Qwen4EngineRuntime = struct {
         return self.group_drafts.max_group_rows;
     }
 
-    /// Single-owner maximum rows in one batched verify step WITH drafts (`BatchGroupPolicy.configuredDraftGroupRows`).
+    /// Single-owner maximum rows in one batched verify step WITH drafts (`MetalExecutor.draftStepRows`).
     fn draftGroupMaxRows(self: *const Qwen4EngineRuntime) u32 {
         return self.group_drafts.activeDraftMaxRows();
     }
@@ -5729,8 +5736,7 @@ pub const Qwen4EngineRuntime = struct {
             const row_toks: []u32 = @ptrCast(lists.row_toks);
             const pad_trees = lists.trees;
             var max_orig_w: u32 = 1;
-            var can_ragged_pad = batch_mode == .greedy and ask > 1 and g_len >= 2 and
-                group_drafts_mod.PluginGroupDepths.raggedPadEnabled();
+            var can_ragged_pad = batch_mode == .greedy and ask > 1 and g_len >= 2 and self.cached_ragged_pad;
             const step_cap: u32 = self.draftGroupMaxRows();
             const base_step_rows: u32 = @as(u32, @intCast(g_len)) * ask;
             var copy_slack: u32 = step_cap -| base_step_rows;
@@ -6079,7 +6085,7 @@ pub const Qwen4EngineRuntime = struct {
             var any_next_copy = false;
             if (drafts_next and self.test_drafts_hook == null) {
                 const max_copy_w = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(next_w);
-                const max_copy_d: u32 = max_copy_w -| 1;
+                const next_max_copy_d: u32 = max_copy_w -| 1;
                 const base_rows: u32 = @as(u32, @intCast(n_checked)) * next_w;
                 var slack_rows: u32 = self.draftGroupMaxRows() -| base_rows;
                 for (checked[0..n_checked], 0..) |*c, ci| {
@@ -6091,7 +6097,7 @@ pub const Qwen4EngineRuntime = struct {
                     self.recordLaneCopyTokens(lane, committed, next_kv);
                     const next_em = lane.emitted + c.emit_cnt;
                     const room = if (lane.tg_state.isForcing()) 0 else nextSpecDraftLimit(next_em, lane.req.max_tokens, next_kv, ctx_win, self.maxDraftAt(next_kv));
-                    const lane_max_d: u32 = @min(max_copy_d, (next_w -| 1) + slack_rows);
+                    const lane_max_d: u32 = @min(next_max_copy_d, (next_w -| 1) + slack_rows);
                     const produced = self.tryFillCopyDraftForLane(lane, c.verdict.bonus_token, next_kv, room, lane_max_d);
                     if (produced > 0) {
                         if (1 + produced > next_w) slack_rows -|= (1 + produced) - next_w;
@@ -11649,27 +11655,121 @@ test "engine_entry (#hunt-1231su): solo request never allocates copy_lookup, and
     try testing.expectEqualSlices(u32, l0.drafts[0..l0.draft_count], l2.drafts[0..l2.draft_count]);
 }
 
-test "engine_entry (#489 B3): copy drafts never exceed draftGroupMaxRows across 5 drafting requests" {
+test "engine_entry (#489 B3): copy drafts respect draftGroupMaxRows under both default and uncapped copy width" {
     const testing = std.testing;
-    // Example from PR #489 review B3: 5 drafting requests with ask=3 under 16-row drafting ceiling.
-    // Unclamped copy drafts on lanes 0 & 1 (3 drafts = 4 rows each) plus 3 lanes of 3 rows = 17 > 16.
+    const prev = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(-1);
+    defer _ = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev);
+
     const step_cap: u32 = 16;
     const g_len: u32 = 5;
     const ask: u32 = 3;
-    const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
-    var copy_slack: u32 = step_cap -| (g_len * ask); // 1 slack row
-    var rem_budget: u32 = step_cap -| g_len; // 11 draft rows total
     const is_copy = [_]bool{ true, true, false, false, false };
     const ready = [_]usize{ 3, 3, 2, 2, 2 };
-    var total_rows: u32 = 0;
-    var got_w: [5]u32 = undefined;
-    for (is_copy, ready, 0..) |cp, rlen, i| {
-        const d = Qwen4EngineRuntime.clampLaneStepDrafts(cp, rlen, ask, 7, max_copy_d, &copy_slack, &rem_budget);
-        got_w[i] = 1 + d;
-        total_rows += got_w[i];
+
+    // 1. Default copy width (`groupMaxCopyW(3) == 3`): each lane capped at 3 rows -> total 15 <= 16.
+    {
+        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+        var copy_slack: u32 = step_cap -| (g_len * ask);
+        var rem_budget: u32 = step_cap -| g_len;
+        var total_rows: u32 = 0;
+        var got_w: [5]u32 = undefined;
+        for (is_copy, ready, 0..) |cp, rlen, i| {
+            const d = Qwen4EngineRuntime.clampLaneStepDrafts(cp, rlen, ask, 7, max_copy_d, &copy_slack, &rem_budget);
+            got_w[i] = 1 + d;
+            total_rows += got_w[i];
+        }
+        try testing.expectEqual(@as(u32, 15), total_rows);
+        try testing.expectEqualSlices(u32, &.{ 3, 3, 3, 3, 3 }, &got_w);
     }
-    try testing.expectEqual(@as(u32, 16), total_rows);
-    try testing.expectEqualSlices(u32, &.{ 4, 3, 3, 3, 3 }, &got_w);
-    try testing.expectEqual(@as(u32, 0), copy_slack);
-    try testing.expectEqual(@as(u32, 0), rem_budget);
+
+    // 2. Uncapped copy width (`MLX_SERVE_QWEN4_GROUP_MAX_COPY_W=0`): 5 requests with ask=3 under 16-row
+    //    cap consume the 1 slack row on lane 0 and clamp lane 1 so total is 16 (never 17).
+    _ = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(0);
+    {
+        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+        var copy_slack: u32 = step_cap -| (g_len * ask);
+        var rem_budget: u32 = step_cap -| g_len;
+        var total_rows: u32 = 0;
+        var got_w: [5]u32 = undefined;
+        for (is_copy, ready, 0..) |cp, rlen, i| {
+            const d = Qwen4EngineRuntime.clampLaneStepDrafts(cp, rlen, ask, 7, max_copy_d, &copy_slack, &rem_budget);
+            got_w[i] = 1 + d;
+            total_rows += got_w[i];
+        }
+        try testing.expectEqual(@as(u32, 16), total_rows);
+        try testing.expectEqualSlices(u32, &.{ 4, 3, 3, 3, 3 }, &got_w);
+        try testing.expectEqual(@as(u32, 0), copy_slack);
+        try testing.expectEqual(@as(u32, 0), rem_budget);
+    }
+}
+
+test "engine_entry (#489 B3/B4): engine drafting cap equals executor draftStepRows across full policy grid" {
+    const testing = std.testing;
+    const Policy = step_kernels.BatchGroupPolicy;
+    const prev = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(0);
+    defer _ = group_drafts_mod.PluginGroupDepths.setGroupMaxCopyWOverrideForTest(prev);
+
+    for ([_]u32{ 16, 32 }) |group_rows| {
+        for ([_]u32{ 16, 24, 32 }) |raw_draft_rows| {
+            const draft_group_rows = @min(raw_draft_rows, group_rows);
+            for ([_]u32{ 1, 2, 4, 6, 8, 10, 16, 32 }) |max_conc| {
+                for ([_]u32{ 0, 1, 2, 4, 8, 16 }) |draft_reqs| {
+                    const exec_cap = Policy.draftStepRows(draft_group_rows, max_conc, draft_reqs);
+                    var gd: group_drafts_mod.GroupDrafts = .{
+                        .max_requests = @min(max_conc, draft_reqs),
+                        .max_group_rows = group_rows,
+                        .draft_group_max_rows = exec_cap,
+                        .pack_family = .hint8,
+                        .use_plugin_table = true,
+                        .cached_widths = .{ 4, 4, 4, 4, 4, 4, 4, 2 },
+                    };
+                    // Single-owner invariant: engine cap == executor draftStepRows.
+                    try testing.expectEqual(exec_cap, gd.activeDraftMaxRows());
+
+                    // Even with uncapped 8-row copy matches on every lane, total clamped rows <= exec_cap.
+                    const n_max = @min(max_conc, draft_reqs);
+                    if (n_max < 2) {
+                        try testing.expectEqual(@as(u32, 0), exec_cap);
+                        try testing.expectEqual(@as(u32, 1), gd.rows(2));
+                        continue;
+                    }
+                    var n: u32 = 2;
+                    while (n <= n_max) : (n += 1) {
+                        const ask = gd.rows(n);
+                        if (ask < 2) continue;
+                        const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+                        var copy_slack: u32 = exec_cap -| (n * ask);
+                        var rem_budget: u32 = exec_cap -| n;
+                        var total: u32 = 0;
+                        for (0..n) |_| {
+                            const d = Qwen4EngineRuntime.clampLaneStepDrafts(true, 7, ask, 7, max_copy_d, &copy_slack, &rem_budget);
+                            total += 1 + d;
+                        }
+                        try testing.expect(total <= exec_cap);
+                    }
+                }
+            }
+        }
+    }
+
+    // Exact review reproducer: MAX_COPY_W=0, max_concurrent=4, draft_requests=2, two 8-row copy lanes.
+    // Executor draftStepRows(16, 4, 2) == 8; engine clamps total to 8 (never 16).
+    const exec_cap = Policy.draftStepRows(16, 4, 2);
+    try testing.expectEqual(@as(u32, 8), exec_cap);
+    var gd: group_drafts_mod.GroupDrafts = .{
+        .max_requests = 2,
+        .max_group_rows = 16,
+        .draft_group_max_rows = exec_cap,
+        .pack_family = .hint8,
+        .use_plugin_table = true,
+        .cached_widths = .{ 4, 4, 4, 4, 4, 4, 4, 2 },
+    };
+    const ask = gd.rows(2);
+    try testing.expectEqual(@as(u32, 4), ask);
+    const max_copy_d: u32 = group_drafts_mod.PluginGroupDepths.groupMaxCopyW(ask) -| 1;
+    var copy_slack: u32 = gd.activeDraftMaxRows() -| (2 * ask);
+    var rem_budget: u32 = gd.activeDraftMaxRows() -| 2;
+    const w0 = 1 + Qwen4EngineRuntime.clampLaneStepDrafts(true, 7, ask, 7, max_copy_d, &copy_slack, &rem_budget);
+    const w1 = 1 + Qwen4EngineRuntime.clampLaneStepDrafts(true, 7, ask, 7, max_copy_d, &copy_slack, &rem_budget);
+    try testing.expectEqual(@as(u32, 8), w0 + w1);
 }
