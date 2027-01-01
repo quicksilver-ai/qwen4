@@ -2690,7 +2690,6 @@ pub const MetalExecutor = struct {
 
         /// Groups do not draft: plans the steps again without the rows for it.
         fn dropGroupDrafts(self: *OpenPlan, max_concurrent: u32) ExecutorError!void {
-            std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
             self.state_spec.draft_requests = 0;
             var base = self.scratch_peak.base;
             base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(max_concurrent, 0);
@@ -2933,6 +2932,9 @@ pub const MetalExecutor = struct {
         );
     }
 
+    /// The smallest context that the startup line names as one with room for the draft model.
+    const MIN_CONTEXT_HINT: u32 = 4096;
+
     /// `planOpenWithOptions` with an optional `drafter_window` cap (`null` or `0` = drafter config's
     /// `sliding_window`, non-zero = `@min(drafter_window, config.sliding_window)`). Shared single owner
     /// for both `load_bytes` and `open`.
@@ -2989,7 +2991,8 @@ pub const MetalExecutor = struct {
 
         // The budget check includes the drafter and the PLE cache, and comes before any allocation
         // or weight read (P09, P10, R3).
-        if (!plan.memory.fits(memory_budget_bytes) and plan.state_spec.draft_requests > 0) try plan.dropGroupDrafts(max_concurrent);
+        const group_drafts = plan.state_spec.draft_requests > 0;
+        if (!plan.memory.fits(memory_budget_bytes) and group_drafts) try plan.dropGroupDrafts(max_concurrent);
         if (plan.memory.fits(memory_budget_bytes)) {
             // The captures of the requests that draft together come with the first extra block. If there is no room for
             // both, a second request is worth more than its drafts.
@@ -3006,9 +3009,58 @@ pub const MetalExecutor = struct {
                     0,
                     if (spec.draft_requests > 0) try GroupCaptures.planBytes(allocator, spec.*) else 0,
                 );
-                if (spec.draft_requests == 0 or plan.memory_contract.extra_block_count > 0) return plan;
+                if (spec.draft_requests == 0 or plan.memory_contract.extra_block_count > 0) {
+                    if (group_drafts and spec.draft_requests == 0) std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
+                    return plan;
+                }
                 try plan.dropGroupDrafts(max_concurrent);
             }
+        }
+
+        // If only the draft model is too much, the model opens without it, and the startup line says why.
+        if (plan.df2_plan != null) {
+            if (planOpenWithDrafterWindow(
+                allocator,
+                model_dir,
+                cfg,
+                active_route,
+                ple_mode_opt,
+                ple_cache_mb_opt,
+                context_window,
+                prefill_chunk,
+                prefill_router,
+                prompt_reuse,
+                max_concurrent,
+                memory_budget_bytes,
+                device_memory_limit_bytes,
+                ple_ngram,
+                device_profile_opt,
+                supports_nax,
+                null,
+                drafter_window,
+                null,
+            )) |opened| {
+                var without = opened;
+                errdefer without.deinit();
+                // The smallest plan for each context: the table on disk if the engine may choose that.
+                const smallest: ple_storage.PleMode = if (requested == .auto and plan.ple_table_bytes > 0) .cached else first;
+                var smaller = args;
+                smaller[args.len - 1] = null;
+                var context = context_window / 2;
+                const fits = while (context >= MIN_CONTEXT_HINT) : (context /= 2) {
+                    smaller[5] = context;
+                    var with = try @call(.auto, planOpenForPleMode, .{smallest} ++ smaller);
+                    defer with.deinit();
+                    if (with.state_spec.draft_requests > 0) try with.dropGroupDrafts(max_concurrent);
+                    if (with.memory.fits(memory_budget_bytes)) break true;
+                } else false;
+                without.df2_unsupported_reason = if (fits)
+                    try std.fmt.allocPrint(allocator, "no memory for it; --context {d} fits", .{context})
+                else
+                    try allocator.dupe(u8, "no memory for it");
+                plan.deinit();
+                return without;
+            } else |err| if (err != error.MemoryBudgetExceeded) return err;
         }
 
         // Name the setting of the user that makes the load too large, with a value that fits.

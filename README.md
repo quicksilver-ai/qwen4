@@ -205,10 +205,11 @@ The start line that contains `qwen4 route=` shows the result:
 | --- | --- |
 | `drafter=dflash2 (<folder>)` | The draft model is in use. |
 | `drafter=none (draft_model not found: <folder>)` | The folder is missing. The server works without drafts. |
+| `drafter=none (dflash2: no memory for it; --context 16384 fits)` | The draft model does not fit beside the pack. The server works without drafts. With the smaller context that the line names, it fits. |
 
 If the folder exists but its files are damaged, the server does not start, and the message names the folder. If you keep the draft model in another place, pass its full path: `--engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'`. To turn drafts off, pass `--engine-options '{"draft_model":""}'`.
 
-The draft model takes memory too. By our calculation, the HINT8-E5-P4 pack with the draft model does not fit on a Mac with 32 GB at the default context, and the server does not start. Add `--context 16384`, or turn drafts off. This is calculated from the planned sizes, not measured on a Mac with 32 GB.
+The draft model takes memory too. By our calculation, the HINT8-E5-P4 pack with the draft model does not fit on a Mac with 32 GB at the default context. The server then starts without drafts. To have them, add `--context 16384`. This is calculated from the planned sizes, not measured on a Mac with 32 GB.
 
 On an M5 Mac it works in the same way without `--variant`. An oQ4e pack does not use this model: it drafts with the MTP head that is in the pack. Without `--variant`, its start line then also says that the folder is missing, or that the route does not use it.
 
