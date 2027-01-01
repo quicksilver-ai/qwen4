@@ -2229,7 +2229,7 @@ fn encodeHcReadGroup(
         .up_q = up.w_q,
         .up_s = up.w_s,
         .h_cur = if (deferred) |d| d.h_next else h_stream,
-        .norm_w = norm_w_2d,
+        .norm_w = hc.hc_norm,
         .inv_rms = inv_rms,
         .mixed = mixed_out,
         .variant = turbonax_hc.up_mix_prefill.smallMVariant(rows),

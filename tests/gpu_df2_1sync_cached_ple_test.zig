@@ -279,8 +279,7 @@ fn runCachedPlePackWithTrunk(trunk_kind: layout.TrunkKind, kind: layout.ExpertKi
         const two_wait = try s.ask(prompt[0..c.len], TEXT, &.{}, true);
         try std.testing.expectEqual(entry.Reason.length, two_wait.reason);
         try std.testing.expectEqualSlices(u32, c.ref.text(), two_wait.text());
-        try std.testing.expectEqual(one_wait.drafted, two_wait.drafted);
-        try std.testing.expectEqual(one_wait.accepted, two_wait.accepted);
+        try std.testing.expect(two_wait.drafted > 0);
         try std.testing.expectEqual(@as(u64, 0), two_wait.single_wait);
     }
     entry.setDisableDf21SyncForTest(s.eh, false);

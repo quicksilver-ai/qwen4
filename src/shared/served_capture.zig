@@ -1502,25 +1502,37 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         };
         const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, .all_hint8, 2048);
         const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, .all_hint8, cfg.vocab_size);
-        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
-            cfg,
-            v.active_route,
-            ctx_win,
-            max_m,
-            64,
-            32,
-            16,
-            128,
-            cfg.shared_expert_intermediate_size,
-            @intCast(v.ple_emb_dim),
-            cfg.ple_conv_kernel,
-            true,
-            ple_nh.n_heads,
-            forward_dataflow.FastWeightCaps.fromWeights(&weights, true),
-            df2_standalone_bytes,
-            df2_chained_bytes,
-            v.prefill_router,
-        );
+        var cap_weights = weights;
+        if (v.active_route == .hint8 and v.joined) cap_weights.group_hc = true;
+        const cap_kv: u32 = @max(ctx_win, max_m);
+        const cap_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+        const cap_qsa_nb: u32 = @max((cap_kv + cap_blk_sz - 1) / cap_blk_sz, 16);
+        var cap_peak = forward_dataflow.ScratchPeak.init(.{
+            .cfg = cfg,
+            .active_route = v.active_route,
+            .regime = .prefill,
+            .tokens_in_step = max_m,
+            .max_decode_batch = step_kernels.BatchGroupPolicy.SERVED_STEP_ROWS,
+            .qsa_nb = cap_qsa_nb,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = cfg.shared_expert_intermediate_size,
+            .ple_emb_dim = @intCast(v.ple_emb_dim),
+            .ple_k_size = cfg.ple_conv_kernel,
+            .has_ple = true,
+            .ple_n_heads = ple_nh.n_heads,
+            .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
+            .emit_logits = true,
+            .fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&cap_weights, true),
+            .prefill_router = v.prefill_router,
+        }, 64, .{
+            .alone = df2_standalone_bytes,
+            .after_verify = df2_chained_bytes,
+            .after_prefill = if (df2_standalone_bytes == 0) df2_chained_bytes else 0,
+        });
+        cap_peak.extendPrefill(max_m);
+        const scratch_bytes = cap_peak.arenaBytes();
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
         defer sc_arena.deinit();
 
