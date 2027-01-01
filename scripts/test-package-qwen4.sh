@@ -171,8 +171,8 @@ __attribute__((used)) static const uint8_t hsaco_1[64] = AMDGPU_ELF;
 __attribute__((used)) static const uint8_t hsaco_2[64] = AMDGPU_ELF;
 #endif
 #ifdef NEW_GLIBC
-/* Puts the name of a symbol version that no glibc has into the dynamic string table. */
-int new_glibc(void) __asm__("GLIBC_2.999");
+/* Puts the name of a symbol version into the dynamic string table. */
+int new_glibc(void) __asm__(NEW_GLIBC);
 int new_glibc(void) { return 0; }
 #endif
 int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
@@ -187,11 +187,18 @@ int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_writte
 }
 EOF
 
-  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_ok.so" "$FIXTURES/stub.c"
-  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=2 -o "$FIXTURES/libqwen4_no_hsaco.so" "$FIXTURES/stub.c"
-  /usr/bin/cc -shared -fPIC -DENGINE_VERSION=1 -DWITH_HSACO -o "$FIXTURES/libqwen4_bad_abi.so" "$FIXTURES/stub.c"
-  /usr/bin/cc -shared -fPIC -Wl,-rpath,/opt/forbidden -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_bad_rpath.so" "$FIXTURES/stub.c"
-  /usr/bin/cc -shared -fPIC -DNEW_GLIBC -DENGINE_VERSION=2 -DWITH_HSACO -o "$FIXTURES/libqwen4_new_glibc.so" "$FIXTURES/stub.c"
+  # Some distributions switch on packed relocations, which need glibc 2.36.
+  stub() { # <library> <options of the compiler...>
+    local lib="$1"
+    shift
+    /usr/bin/cc -shared -fPIC -Wl,-z,nopack-relative-relocs "$@" -o "$FIXTURES/$lib" "$FIXTURES/stub.c"
+  }
+  stub libqwen4_ok.so -DENGINE_VERSION=2 -DWITH_HSACO
+  stub libqwen4_no_hsaco.so -DENGINE_VERSION=2
+  stub libqwen4_bad_abi.so -DENGINE_VERSION=1 -DWITH_HSACO
+  stub libqwen4_bad_rpath.so -Wl,-rpath,/opt/forbidden -DENGINE_VERSION=2 -DWITH_HSACO
+  stub libqwen4_new_glibc.so '-DNEW_GLIBC="GLIBC_2.999"' -DENGINE_VERSION=2 -DWITH_HSACO
+  stub libqwen4_glibc_marker.so '-DNEW_GLIBC="GLIBC_ABI_DT_RELR"' -DENGINE_VERSION=2 -DWITH_HSACO
 
   python3 - "$FIXTURES" <<'PY'
 import json, pathlib, sys
@@ -274,7 +281,8 @@ SH
     "L4:$FIXTURES/libqwen4_bad_abi.so:$FIXTURES/rdna_aot_ok.json:Engine.version=1, expected 2" \
     "L5:$FIXTURES/libqwen4_bad_rpath.so:$FIXTURES/rdna_aot_ok.json:forbidden DT_RPATH/DT_RUNPATH" \
     "L6:$FIXTURES/libqwen4_ok.so:$FIXTURES/rdna_aot_disabled.json:AOT RDNA HSACO precompilation must be enabled" \
-    "L8:$FIXTURES/libqwen4_new_glibc.so:$FIXTURES/rdna_aot_ok.json:needs glibc 2.999, newer than 2.31"
+    "L8:$FIXTURES/libqwen4_new_glibc.so:$FIXTURES/rdna_aot_ok.json:needs glibc 2.999, newer than 2.31" \
+    "L9:$FIXTURES/libqwen4_glibc_marker.so:$FIXTURES/rdna_aot_ok.json:needs GLIBC_ABI_DT_RELR, newer than glibc 2.31"
   do
     IFS=':' read -r label so_path aot_path want_msg <<< "$pair"
     OUT_NEG="$TMP/out-$label"

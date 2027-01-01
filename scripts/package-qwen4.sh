@@ -485,6 +485,14 @@ for o in rpath_offs:
 glibc_min = tuple(int(n) for n in sys.argv[2].split("."))
 dynstr = data[strtab_off : strtab_off + strsz] if strtab_off is not None else b""
 glibc_used = max((tuple(int(n) for n in m.groups()) for m in re.finditer(rb"(?<=\x00)GLIBC_(\d+)\.(\d+)", dynstr)), default=(0, 0))
+if glibc_used == (0, 0):
+    print(f"package-qwen4: {sys.argv[1]} names no glibc version", file=sys.stderr)
+    sys.exit(1)
+# A marker without a number, such as GLIBC_ABI_DT_RELR, is new in glibc 2.36 or later.
+marker = re.search(rb"(?<=\x00)GLIBC_ABI_\w+", dynstr)
+if marker:
+    print(f"package-qwen4: {sys.argv[1]} needs {marker.group().decode()}, newer than glibc {sys.argv[2]}", file=sys.stderr)
+    sys.exit(1)
 if glibc_used > glibc_min:
     print(f"package-qwen4: {sys.argv[1]} needs glibc {glibc_used[0]}.{glibc_used[1]}, newer than {sys.argv[2]}", file=sys.stderr)
     sys.exit(1)
