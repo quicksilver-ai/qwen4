@@ -1455,7 +1455,9 @@ test "group drafts (#492): real enterGdnRounds groups Block 1 in 1 launch/layer,
     const slots = [_]u32{ 0, 1, 2, 3 };
     var prompts: [slots.len][]u32 = undefined;
     for (slots, 0..) |slot, i| {
-        prompts[i] = try a.alloc(u32, 32 + 17 * i);
+        // Lengths >= 65 all take the WY prefill + 1b decode path so every slot starts on the
+        // same `gdn_buf_idx` side (`0`), isolating Block 1 pool + late-joiner `bank` grouping.
+        prompts[i] = try a.alloc(u32, 66 + 17 * i);
         makePrompt(prompts[i], 0x4920 + @as(u64, i));
         try m.read(slot, prompts[i], prompts[i].len);
     }
@@ -1569,6 +1571,7 @@ test "group drafts (#492 N3): non-finite draft flag aborts fused round cleanly a
     const ds1 = m.exec.dflash2Slot(1).?;
     for (ds1.k_rings) |kr| @memset(kr.hostSlice(u16).?, 0x7FC0);
 
+    for (slots) |s| try m.exec.lendVerifyCapture(s);
     try m.exec.submitCommitDraftAndVerifyGroupGreedy(&.{}, &slots, &anchors, 4, &m.hash, &m.tel);
     const res = try m.exec.finishBatchedDecodeGreedy(&m.tel);
     try testing.expect(res.draft_aborted);
