@@ -1,7 +1,7 @@
 recipe:
   schema: 2
   extends: default
-  description: "Qwen4 NVIDIA RTX 5090 (sm_120, Blackwell, 32 GiB discrete) CUDA Graph NVFP4 serving recipe"
+  description: "Qwen4 NVIDIA RTX 5090 (sm_120, Blackwell, 32 GiB discrete) CUDA serving recipe"
 
 target:
   vendor: nvidia
@@ -14,6 +14,6 @@ target:
 
 serve:
   context: 32768
-  max_concurrent: 8
+  max_concurrent: 1
   engine_options:
     route: cuda
