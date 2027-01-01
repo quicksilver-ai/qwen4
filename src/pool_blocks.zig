@@ -1276,7 +1276,8 @@ pub const PoolRegistry = struct {
     }
 
     /// Selects the lowest-index unallocated extra block to build when demand warrants it.
-    /// M1: never builds while completely idle (`activePlaces() == 0 && pending_count == 0`).
+    /// `pending_count` are the requests without a place. The first block comes only when they are more than the free
+    /// places, so a request alone takes no memory for others. Then the next block is built while one place is free.
     /// M5: single retry owner after OS refusal — retries once after a request ends OR after
     /// `os_refusal_retry_after_ns`, never on every step, and counts every retry.
     pub fn nextBlockToAllocate(self: *PoolRegistry, pending_count: usize) ?u32 {
@@ -1285,8 +1286,9 @@ pub const PoolRegistry = struct {
     }
 
     pub fn nextBlockToAllocateAt(self: *PoolRegistry, pending_count: usize, now_ns: i128) ?u32 {
-        const has_demand = (pending_count > 0) or (self.activePlaces() > 0 and self.freeReadyPlaces() <= 1);
-        if (!has_demand) return null;
+        const free = self.freeReadyPlaces();
+        const ahead = self.ready_places > 1 and self.activePlaces() > 0 and free <= 1;
+        if (pending_count <= free and !ahead) return null;
         var candidate: ?u32 = null;
         for (self.extra_blocks, 0..) |eb, ei| {
             if (!eb.ready) {
@@ -1536,7 +1538,7 @@ test "pool_blocks: middle-block trim (block 1 of 3) and admit P+1 never lands in
     for (admitted) |h| reg.releasePlace(h);
 }
 
-test "pool_blocks (M1): idle step after trim builds nothing; active request builds ahead" {
+test "pool_blocks (#468): a request alone builds no block, a second one does, and then blocks come ahead" {
     const testing = std.testing;
     const page: u64 = 16384;
     const spec = sampleHint8Spec(16_384);
@@ -1562,11 +1564,20 @@ test "pool_blocks (M1): idle step after trim builds nothing; active request buil
     // Idle step after trim (0 active, 0 pending): MUST NOT rebuild block 1!
     try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(0));
 
-    // Running 1 request on Block 0 (active=1, free=0) OR pending > 0 builds ahead.
+    // One request, before it has its place and while it runs: no block. A second one: the block.
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(1));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocate(2));
     try testing.expect(reg.acquirePlace(0));
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocate(0));
-    reg.releasePlace(0);
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(0));
     try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocate(1));
+
+    // With the first block, the second one comes when one place is left, before a request waits for it.
+    _ = reg.publishReadyBlock(0, full_b);
+    for (1..p) |h| {
+        try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocate(0));
+        try testing.expect(reg.acquirePlace(@intCast(h)));
+    }
+    try testing.expectEqual(@as(?u32, 1), reg.nextBlockToAllocate(0));
 }
 
 test "pool_blocks (M4): FailingAllocator sweep over partial block place+df2 build has zero double-free or leak" {
@@ -1619,15 +1630,15 @@ test "pool_blocks (M5 + M6): OS refusal on Block 1 retries after cooldown or req
     try testing.expectEqual(@as(u64, 0), reg.osRefusalRetries());
 
     // Cooldown elapsed -> retries once and increments retry counter.
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(1, t0 + 30 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2, t0 + 30 * std.time.ns_per_s));
     try testing.expectEqual(@as(u64, 1), reg.osRefusalRetries());
 
     // Second refusal -> request completion arms one retry without waiting for cooldown.
     reg.recordOsRefusalAt(t0 + 31 * std.time.ns_per_s);
     try testing.expectEqual(@as(u64, 2), reg.osAllocRefusals());
-    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocateAt(1, t0 + 32 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, null), reg.nextBlockToAllocateAt(2, t0 + 32 * std.time.ns_per_s));
     reg.onRequestEnded();
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(1, t0 + 32 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2, t0 + 32 * std.time.ns_per_s));
     try testing.expectEqual(@as(u64, 2), reg.osRefusalRetries());
 
     // Trim & budget change still clear the latch as well.
@@ -1637,8 +1648,8 @@ test "pool_blocks (M5 + M6): OS refusal on Block 1 retries after cooldown or req
     try testing.expectEqual(@as(u64, 0), reg.buildingBytes());
     reg.recordOsRefusalAt(t0 + 40 * std.time.ns_per_s);
     try testing.expectEqual(full_b, reg.trimExtraBlock(0));
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(1, t0 + 41 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2, t0 + 41 * std.time.ns_per_s));
     reg.recordOsRefusalAt(t0 + 42 * std.time.ns_per_s);
     reg.onBudgetChanged();
-    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(1, t0 + 43 * std.time.ns_per_s));
+    try testing.expectEqual(@as(?u32, 0), reg.nextBlockToAllocateAt(2, t0 + 43 * std.time.ns_per_s));
 }

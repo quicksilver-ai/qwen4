@@ -2297,6 +2297,8 @@ pub const MetalExecutor = struct {
     weights_arena: qs.Arena,
     ple_arena: ?qs.Arena = null,
     ple_mode: ple_storage.PleMode = .cached,
+    ple_choice: ?load_policy.Choice = null,
+    context_choice: load_policy.ContextChoice = .{},
     ple_disk: ?*ple_storage.PleDiskTable = null,
     ple_prefetch_buf: []u16 = &.{},
     ple_prefetch_hits: u64 = 0,
@@ -2541,6 +2543,7 @@ pub const MetalExecutor = struct {
         active_route: route.ActiveRoute,
         resolved_ple_mode: ple_storage.PleMode = .cached,
         ple_choice: ?load_policy.Choice = null,
+        context_choice: load_policy.ContextChoice = .{},
         /// The prefill chunk that `memory` is sized for. `setChunk` is the only writer.
         resolved_chunk: u32,
         /// The largest chunk whose row counts all have a kernel in this pack.
@@ -2764,11 +2767,19 @@ pub const MetalExecutor = struct {
             if (pack_fs.pleTableLookupPaths(allocator, model_dir, dir)) |paths| {
                 defer paths.deinit(allocator);
                 if (cfg.pleTableRepo()) |repo| {
-                    model_weights.Refusal.setOpt(
-                        refusal_out,
-                        "PLE table '{s}' not found in '{s}' or '{s}'; download '{s}' as '{s}' beside the model folder, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
-                        .{ dir, paths.inside, paths.beside, repo, dir },
-                    );
+                    if (std.mem.eql(u8, repo, load_policy.PINNED_NGRAM_HINT4_REPO)) {
+                        model_weights.Refusal.setOpt(
+                            refusal_out,
+                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --revision {s} --local-dir {s}` or `qpk add -g hf://{s}@{s} --name {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                            .{ dir, paths.inside, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, paths.beside, repo, load_policy.PINNED_NGRAM_HINT4_REV, dir },
+                        );
+                    } else {
+                        model_weights.Refusal.setOpt(
+                            refusal_out,
+                            "PLE table '{s}' not found in '{s}' or '{s}'; run `hf download {s} --local-dir {s}`, or set MLX_SERVE_QWEN4_NGRAM_TABLE",
+                            .{ dir, paths.inside, paths.beside, repo, paths.beside },
+                        );
+                    }
                 } else {
                     model_weights.Refusal.setOpt(
                         refusal_out,
@@ -2935,8 +2946,339 @@ pub const MetalExecutor = struct {
 
     /// `planOpenWithOptions` with an optional `drafter_window` cap (`null` or `0` = drafter config's
     /// `sliding_window`, non-zero = `@min(drafter_window, config.sliding_window)`). Shared single owner
-    /// for both `load_bytes` and `open`.
+    /// for both `load_bytes`, `context_for`, and `open`.
+    ///
+    /// When `context_window == 0`, chooses the largest context on `memory_plan.AUTO_CONTEXT_LADDER`
+    /// (up to `memory_plan.autoContextCap(cfg)`) that fits `max_concurrent` slots within the memory
+    /// limit without moving a resident PLE table to disk or lowering `prefill_chunk`.
     pub fn planOpenWithDrafterWindow(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: ?u32,
+        prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        drafter_window: ?u32,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
+        if (context_window > 0) {
+            var plan = try planOpenFixedContext(
+                allocator,
+                model_dir,
+                cfg,
+                active_route,
+                ple_mode_opt,
+                ple_cache_mb_opt,
+                context_window,
+                prefill_chunk,
+                prefill_router,
+                prompt_reuse,
+                max_concurrent,
+                memory_budget_bytes,
+                device_memory_limit_bytes,
+                ple_ngram,
+                device_profile_opt,
+                supports_nax,
+                draft_model_path,
+                drafter_window,
+                refusal_out,
+            );
+            plan.context_choice = .{ .context = plan.context_window, .auto = false, .why = .explicit };
+            return plan;
+        }
+
+        const baseline_ctx: u32 = memory_plan.quickplan.contextLength(0, cfg.max_position_embeddings);
+        const auto_cap: u32 = memory_plan.autoContextCap(cfg);
+        const limit: load_policy.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
+        if (limit.bytes == 0) {
+            var plan = try planOpenFixedContext(
+                allocator,
+                model_dir,
+                cfg,
+                active_route,
+                ple_mode_opt,
+                ple_cache_mb_opt,
+                baseline_ctx,
+                prefill_chunk,
+                prefill_router,
+                prompt_reuse,
+                max_concurrent,
+                memory_budget_bytes,
+                device_memory_limit_bytes,
+                ple_ngram,
+                device_profile_opt,
+                supports_nax,
+                draft_model_path,
+                drafter_window,
+                refusal_out,
+            );
+            plan.context_choice = .{ .context = plan.context_window, .auto = true, .why = .no_limit };
+            return plan;
+        }
+
+        // Step 1: Plan at the baseline context (32K, or model_max if smaller) without throwing on
+        // budget yet, so we can step down if 32K is too large or grow up to `auto_cap` while keeping
+        // the baseline `(ple_mode, prefill_chunk)` untouched.
+        var plan = try planOpenFixedContext(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
+            baseline_ctx,
+            prefill_chunk,
+            prefill_router,
+            prompt_reuse,
+            max_concurrent,
+            0,
+            limit.bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            drafter_window,
+            refusal_out,
+        );
+        errdefer plan.deinit();
+
+        const base_fits = plan.memory.loadBytes() <= limit.bytes and plan.memory.fits(memory_budget_bytes);
+        if (!base_fits) {
+            // Try stepping down below baseline_ctx (16K, 8K, 4K, 2K) from largest to smallest.
+            var idx_rev: usize = memory_plan.AUTO_CONTEXT_LADDER.len;
+            var smallest_plan: ?OpenPlan = null;
+            errdefer if (smallest_plan) |*sp| sp.deinit();
+            while (idx_rev > 0) {
+                idx_rev -= 1;
+                const cand_ctx = memory_plan.AUTO_CONTEXT_LADDER[idx_rev];
+                if (cand_ctx >= baseline_ctx) continue;
+                var cand = planOpenFixedContext(
+                    allocator,
+                    model_dir,
+                    cfg,
+                    active_route,
+                    ple_mode_opt,
+                    ple_cache_mb_opt,
+                    cand_ctx,
+                    prefill_chunk,
+                    prefill_router,
+                    prompt_reuse,
+                    max_concurrent,
+                    0,
+                    limit.bytes,
+                    ple_ngram,
+                    device_profile_opt,
+                    supports_nax,
+                    draft_model_path,
+                    drafter_window,
+                    null,
+                ) catch continue;
+                if (cand.memory.loadBytes() <= limit.bytes and cand.memory.fits(memory_budget_bytes)) {
+                    try finalizeMemoryContract(allocator, &cand, max_concurrent, memory_budget_bytes, device_memory_limit_bytes);
+                    cand.context_choice = .{
+                        .context = cand.context_window,
+                        .auto = true,
+                        .why = .{ .step_down = .{ .need = cand.memory.loadBytes(), .limit = limit } },
+                    };
+                    if (smallest_plan) |*sp| sp.deinit();
+                    plan.deinit();
+                    return cand;
+                }
+                if (smallest_plan) |*sp| sp.deinit();
+                smallest_plan = cand;
+            }
+            if (memory_budget_bytes > 0) {
+                if (smallest_plan) |*sp| sp.deinit();
+                plan.deinit();
+                return planOpenFixedContext(
+                    allocator,
+                    model_dir,
+                    cfg,
+                    active_route,
+                    ple_mode_opt,
+                    ple_cache_mb_opt,
+                    baseline_ctx,
+                    prefill_chunk,
+                    prefill_router,
+                    prompt_reuse,
+                    max_concurrent,
+                    memory_budget_bytes,
+                    device_memory_limit_bytes,
+                    ple_ngram,
+                    device_profile_opt,
+                    supports_nax,
+                    draft_model_path,
+                    drafter_window,
+                    refusal_out,
+                );
+            }
+            // No explicit budget (e.g. `load_bytes` preflight): return the smallest stepped-down plan
+            // so the caller sees the minimum load bytes needed.
+            if (smallest_plan) |*sp| {
+                plan.deinit();
+                sp.context_choice = .{
+                    .context = sp.context_window,
+                    .auto = true,
+                    .why = .{ .step_down = .{ .need = sp.memory.loadBytes(), .limit = limit } },
+                };
+                return sp.*;
+            }
+            plan.context_choice = .{
+                .context = plan.context_window,
+                .auto = true,
+                .why = .{ .step_down = .{ .need = plan.memory.loadBytes(), .limit = limit } },
+            };
+            return plan;
+        }
+
+        try finalizeMemoryContract(allocator, &plan, max_concurrent, memory_budget_bytes, device_memory_limit_bytes);
+        const ledger_cap_base: u32 = @intCast(@min(
+            @as(u64, pool_blocks.MAX_CONCURRENT_HARD_CAP),
+            @as(u64, std.math.maxInt(i32)) / @as(u64, @max(baseline_ctx, 1)),
+        ));
+        const target_conc: u32 = if (max_concurrent == 0) 1 else @min(max_concurrent, @max(ledger_cap_base, 1));
+        if (target_conc > 1 and plan.memory_contract.num_pages < target_conc) {
+            // Requested concurrency did not fit at baseline 32K: keep 32K and let memory_contract
+            // lower max_concurrent as today.
+            plan.context_choice = .{
+                .context = plan.context_window,
+                .auto = true,
+                .why = .{ .concurrency_floor = .{
+                    .requested = target_conc,
+                    .fitted = plan.memory_contract.num_pages,
+                    .limit = limit,
+                } },
+            };
+            return plan;
+        }
+
+        // Lock `(ple_mode, prefill_chunk)` from the 32K baseline so growing context never evicts a
+        // resident PLE table to disk or lowers prefill_chunk.
+        const locked_ple_opt: ple_storage.PleModeOption = if (plan.resolved_ple_mode == .resident) .resident else .cached;
+        const locked_chunk: u32 = plan.resolved_chunk;
+        const fit_ceiling: u64 = limit.bytes -| route.PREFILL_CHUNK_RESERVE_BYTES;
+
+        var candidates: [memory_plan.AUTO_CONTEXT_LADDER.len + 1]u32 = undefined;
+        var cand_len: usize = 0;
+        for (memory_plan.AUTO_CONTEXT_LADDER) |c| {
+            if (c > baseline_ctx and c <= auto_cap) {
+                candidates[cand_len] = c;
+                cand_len += 1;
+            }
+        }
+        if (auto_cap > baseline_ctx and (cand_len == 0 or candidates[cand_len - 1] < auto_cap)) {
+            candidates[cand_len] = auto_cap;
+            cand_len += 1;
+        }
+
+        for (candidates[0..cand_len]) |cand_ctx| {
+            var cand = planOpenFixedContext(
+                allocator,
+                model_dir,
+                cfg,
+                active_route,
+                locked_ple_opt,
+                ple_cache_mb_opt,
+                cand_ctx,
+                locked_chunk,
+                prefill_router,
+                prompt_reuse,
+                max_concurrent,
+                0,
+                fit_ceiling,
+                ple_ngram,
+                device_profile_opt,
+                supports_nax,
+                draft_model_path,
+                drafter_window,
+                null,
+            ) catch break;
+            // Never silently drop speculative decoding or shrink prefill_chunk when growing context.
+            if ((plan.df2_plan != null and cand.df2_plan == null) or
+                (plan.state_spec.has_mtp and !cand.state_spec.has_mtp) or
+                cand.resolved_chunk < locked_chunk)
+            {
+                cand.deinit();
+                break;
+            }
+            const load_b = cand.memory.loadBytes();
+            const extra_b = if (target_conc > 1) cand.memory_contract.totalExtraBlockBytes() else 0;
+            const slots_ok = (target_conc <= 1) or (cand.memory_contract.num_pages >= target_conc);
+            const total_b = std.math.add(u64, load_b, extra_b) catch std.math.maxInt(u64);
+            const fits_budget = (memory_budget_bytes == 0) or cand.memory.fits(memory_budget_bytes);
+            if (!slots_ok or total_b > fit_ceiling or !fits_budget) {
+                cand.deinit();
+                break;
+            }
+            // Recompute memory_contract under the real server ceiling (while preserving baseline ple_choice).
+            finalizeMemoryContract(allocator, &cand, max_concurrent, memory_budget_bytes, device_memory_limit_bytes) catch {
+                cand.deinit();
+                break;
+            };
+            cand.ple_choice = plan.ple_choice;
+            plan.deinit();
+            plan = cand;
+        }
+
+        const final_total = plan.memory.loadBytes() +| (if (target_conc > 1) plan.memory_contract.totalExtraBlockBytes() else 0);
+        if (plan.context_window == auto_cap) {
+            if (cfg.max_position_embeddings > 0 and cfg.max_position_embeddings < memory_plan.AUTO_MAX_CONTEXT) {
+                plan.context_choice = .{ .context = plan.context_window, .auto = true, .why = .{ .model_cap = cfg.max_position_embeddings } };
+            } else {
+                plan.context_choice = .{ .context = plan.context_window, .auto = true, .why = .{ .auto_cap = .{
+                    .cap = auto_cap,
+                    .need = final_total,
+                    .limit = limit,
+                    .slots = plan.memory_contract.num_pages,
+                } } };
+            }
+        } else {
+            plan.context_choice = .{ .context = plan.context_window, .auto = true, .why = .{ .memory_fit = .{
+                .need = final_total,
+                .limit = limit,
+                .slots = plan.memory_contract.num_pages,
+            } } };
+        }
+        return plan;
+    }
+
+    fn finalizeMemoryContract(
+        allocator: Allocator,
+        plan: *OpenPlan,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+    ) ExecutorError!void {
+        const spec = &plan.state_spec;
+        while (true) {
+            plan.memory_contract = pool_blocks.planQuickbatchMemoryContract(
+                spec.toPoolPlaceSpec(),
+                plan.memory.loadBytes(),
+                plan.memory.plan.page,
+                memory_budget_bytes,
+                device_memory_limit_bytes,
+                0,
+                max_concurrent,
+                0,
+                if (spec.draft_requests > 0) try GroupCaptures.planBytes(allocator, spec.*) else 0,
+            );
+            if (spec.draft_requests == 0 or plan.memory_contract.extra_block_count > 0) return;
+            try plan.dropGroupDrafts(max_concurrent);
+        }
+    }
+
+    fn planOpenFixedContext(
         allocator: Allocator,
         model_dir: []const u8,
         cfg: config.Config,
@@ -2993,22 +3335,8 @@ pub const MetalExecutor = struct {
         if (plan.memory.fits(memory_budget_bytes)) {
             // The captures of the requests that draft together come with the first extra block. If there is no room for
             // both, a second request is worth more than its drafts.
-            const spec = &plan.state_spec;
-            while (true) {
-                plan.memory_contract = pool_blocks.planQuickbatchMemoryContract(
-                    spec.toPoolPlaceSpec(),
-                    plan.memory.loadBytes(),
-                    plan.memory.plan.page,
-                    memory_budget_bytes,
-                    device_memory_limit_bytes,
-                    0,
-                    max_concurrent,
-                    0,
-                    if (spec.draft_requests > 0) try GroupCaptures.planBytes(allocator, spec.*) else 0,
-                );
-                if (spec.draft_requests == 0 or plan.memory_contract.extra_block_count > 0) return plan;
-                try plan.dropGroupDrafts(max_concurrent);
-            }
+            try finalizeMemoryContract(allocator, &plan, max_concurrent, memory_budget_bytes, device_memory_limit_bytes);
+            return plan;
         }
 
         // Name the setting of the user that makes the load too large, with a value that fits.
@@ -3021,7 +3349,7 @@ pub const MetalExecutor = struct {
         }) |t| {
             if (t.drop_mode and ple_mode_opt != .resident) continue;
             if (t.drop_chunk and prefill_chunk == null) continue;
-            var fitting = planOpenWithDrafterWindow(
+            var fitting = planOpenFixedContext(
                 allocator,
                 model_dir,
                 cfg,
@@ -3053,9 +3381,27 @@ pub const MetalExecutor = struct {
         }
         const gib: f64 = 1024.0 * 1024.0 * 1024.0;
         const needed_bytes = plan.memory.loadBytes();
+        var pack_hint_buf: [160]u8 = undefined;
+        var pack_hint: []const u8 = "";
+        if (advice.len == 0) {
+            const ple_in_weights = (active_route == .oq4e) or (plan.ext_ple_index == null and plan.ple_table_bytes > 0 and plan.resolved_ple_mode == .resident);
+            const non_weight = needed_bytes -| plan.memory.bytes(.weights);
+            if (load_policy.suggestSmallerPack(
+                plan.memory.bytes(.weights),
+                non_weight,
+                ple_in_weights,
+                plan.ple_table_bytes,
+                ple_mode_opt == .resident,
+                memory_budget_bytes,
+            )) |smaller| {
+                pack_hint = std.fmt.bufPrint(&pack_hint_buf, "; try smaller pack {s} (qpk install -g --weight {s})", .{ smaller.name, smaller.name }) catch "";
+            } else if (needed_bytes >= (@as(u64, 10) << 30)) {
+                pack_hint = "; even the smallest pack (Qwen4-35B-A3B-HINT4-E2-P4) needs more memory";
+            }
+        }
         model_weights.Refusal.setOpt(
             refusal_out,
-            "memory budget exceeded for ctx={d} slots={d} chunk={d}{s}: needed={d} ({d:.2} GiB; {f}) > budget={d} ({d:.2} GiB)",
+            "memory budget exceeded for ctx={d} slots={d} chunk={d}{s}: needed={d} ({d:.2} GiB; {f}) > budget={d} ({d:.2} GiB){s}",
             .{
                 context_window,
                 max_concurrent,
@@ -3066,6 +3412,7 @@ pub const MetalExecutor = struct {
                 plan.memory,
                 memory_budget_bytes,
                 @as(f64, @floatFromInt(memory_budget_bytes)) / gib,
+                pack_hint,
             },
         );
         return error.MemoryBudgetExceeded;
@@ -3354,7 +3701,11 @@ pub const MetalExecutor = struct {
                 }
             } else |err| switch (err) {
                 error.NotFound => {
-                    df2_missing_path_owned = df2_dir;
+                    if (active_route == .oq4e) {
+                        allocator.free(df2_dir);
+                    } else {
+                        df2_missing_path_owned = df2_dir;
+                    }
                     df2_path_owned = null;
                 },
                 error.OutOfMemory => return error.OutOfMemory,
@@ -3705,6 +4056,7 @@ pub const MetalExecutor = struct {
             refusal_out,
         );
         defer open_plan.deinit();
+        if (open_plan.context_choice.auto) std.debug.print("qwen4[context]: {f}\n", .{open_plan.context_choice});
         if (open_plan.ple_table_bytes > 0) std.debug.print("qwen4[ple]: {f}\n", .{open_plan.ple_choice.?});
 
         const resolved_chunk = open_plan.resolved_chunk;
@@ -4019,7 +4371,7 @@ pub const MetalExecutor = struct {
             .allocator = allocator,
             .cfg = resolved_cfg,
             .active_route = active_route,
-            .context_window = context_window,
+            .context_window = open_plan.context_window,
             .prefill_chunk = resolved_chunk,
             .max_concurrent = open_plan.memory_contract.num_pages,
             .ctx = ctx,
@@ -4027,6 +4379,8 @@ pub const MetalExecutor = struct {
             .weights_arena = weights_arena,
             .ple_arena = ple_arena_opt,
             .ple_mode = open_plan.resolved_ple_mode,
+            .ple_choice = open_plan.ple_choice,
+            .context_choice = open_plan.context_choice,
             .ple_disk = ple_disk_opt,
             .ple_prefetch_buf = ple_prefetch_buf,
             .ple_emb_dim = ple_emb_dim,
@@ -4514,8 +4868,7 @@ pub const MetalExecutor = struct {
         changed: bool = false,
     };
 
-    /// Requests off-step creation of the next unallocated extra pool block when `pending_count > 0`
-    /// or (`activePlaces() > 0 && freeReadyPlaces() <= 1`), never retrying per step after refusal.
+    /// Starts the block that `PoolRegistry.nextBlockToAllocate` asks for, off the step thread.
     pub fn requestPoolBlockIfNeededDetailed(
         self: *MetalExecutor,
         pending_count: usize,

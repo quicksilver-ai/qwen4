@@ -2387,7 +2387,7 @@ test "gpu-batched-decode (N1 + N2 + S1): alternating solo keeps draft & resume, 
         );
         defer exec.deinit();
         const peak0 = exec.liveMemoryStats(false).peak;
-        try std.testing.expect(exec.requestPoolBlockIfNeeded(1, null, null));
+        try std.testing.expect(exec.requestPoolBlockIfNeeded(2, null, null));
         try std.testing.expectEqual(@as(u32, 1), exec.poolBuildingBlockIdx());
         const peak_building = exec.liveMemoryStats(false).peak;
         try std.testing.expect(peak_building > peak0);

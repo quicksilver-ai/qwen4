@@ -624,6 +624,32 @@ test "group serve: a request that comes during the first token of another ends i
     try testing.expectEqual(before, appends.load(.monotonic));
 }
 
+test "group serve: requests one after the other take no memory for more of them, two at once do" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 4, "1");
+    defer s.close();
+    const gpu = vt.executorForTest(entry.modelForTest(s.eh).?);
+    const contract = gpu.memory_contract;
+    try testing.expectEqual(@as(u32, 1), contract.extra_block_count);
+    const block_bytes = contract.bytesInExtraBlock(0);
+    try testing.expect(block_bytes > 0);
+    const opened = gpu.liveMemoryStats(false).active;
+
+    var want: [2]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+    try testing.expectEqual(@as(u32, 1), gpu.readyPlacesCount());
+    try testing.expectEqual(opened, gpu.liveMemoryStats(false).active);
+
+    var got: [2]Answer = @splat(.{});
+    var ids: [2]u64 = undefined;
+    try s.together(&.{ .{ .prompt = 0 }, .{ .prompt = 1 } }, &got, &ids);
+    for (&got, &want, 0..) |*g, *w, i| try expectText("two at once, request", i, w.text(), .length, g);
+    try testing.expectEqual(@as(u32, 4), gpu.readyPlacesCount());
+    try testing.expectEqual(opened + block_bytes, gpu.liveMemoryStats(false).active);
+}
+
 test "group serve: without drafts no step does work for the drafter" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;

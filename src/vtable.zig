@@ -37,7 +37,7 @@ const TurnSnapshot = quickcache.TurnSnapshot;
 const LEDGER_QUEUE_ID: u64 = 1;
 
 pub const model_abi_version = model_vtable.model_abi_version;
-pub const qwen4_version = "0.1.1";
+pub const qwen4_version = "0.2.0";
 pub const qwen4_name = "qwen4";
 
 pub const MAX_VERDICT_WHY_BYTES = engine_abi.MAX_VERDICT_WHY_BYTES;
@@ -618,9 +618,10 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             dev_profile = .fromDevice(&dev);
             device_limit = gpu_device.memoryLimitBytes(dev);
         }
-        // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
-        // and the prefill chunk here, as in `open`; it does not refuse the plan.
+        // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto,
+        // `context` auto (`0`), and the prefill chunk here, as in `open`; it does not refuse the plan.
         const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
+        const plan_ctx: u32 = if (eng.context_requested == 0) 0 else ctx_win;
         var plan = metal_exec.MetalExecutor.planOpenWithDrafterWindow(
             alloc,
             model_dir,
@@ -628,7 +629,7 @@ fn loadBytesImpl(o: *const Open, clamp_to_route_max: bool, bytes: *u64) Verdict 
             active,
             eng.ple_mode,
             eng.ple_cache_mb,
-            ctx_win,
+            plan_ctx,
             eng.prefill_chunk_requested,
             eng.prefill_router,
             eng.prompt_reuse,
@@ -662,12 +663,61 @@ fn sizeUnknown() Verdict {
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
     var refusal: model_weights.Refusal = .{};
     const alloc = std.heap.page_allocator;
-    var cfg_diag: pack_config.PackConfigDiag = .{};
+    var cfg_diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
     var loaded = pack_config.loadPackConfig(alloc, o.model_dir.slice(), o.config_json.slice(), &cfg_diag) catch |err| {
         if (cfg_diag.refusal().len > 0) refusal.setFmt("{s}", .{cfg_diag.refusal()});
         return verdictFromOpenError(err, &refusal);
     };
     defer loaded.deinit(alloc);
+    if (o.context == 0 and o.model_dir.slice().len > 0) {
+        const model_dir = o.model_dir.slice();
+        const has_weights = checkpoint_loader.probeSafetensorsWeights(alloc, model_dir) catch false;
+        if (has_weights) {
+            var host_verdict: Verdict = Verdict.ok;
+            var host_diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
+            if (openHostPart(alloc, o, true, &host_diag, &host_verdict)) |eng_val| {
+                var eng = eng_val;
+                defer eng.close();
+                if (eng.active_route != .rdna_gguf) {
+                    var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
+                    var device_limit: u64 = 0;
+                    if (gpu_device.openDefaultDevice(&refusal) catch null) |dev_val| {
+                        var dev = dev_val;
+                        defer dev.deinit();
+                        dev_profile = .fromDevice(&dev);
+                        device_limit = gpu_device.memoryLimitBytes(dev);
+                    }
+                    const auto_limit: load_policy.MemoryLimit = .of(o.memory_budget, device_limit);
+                    if (metal_exec.MetalExecutor.planOpenWithDrafterWindow(
+                        alloc,
+                        model_dir,
+                        eng.cfg,
+                        eng.active_route,
+                        eng.ple_mode,
+                        eng.ple_cache_mb,
+                        0,
+                        eng.prefill_chunk_requested,
+                        eng.prefill_router,
+                        eng.prompt_reuse,
+                        eng.max_concurrent,
+                        0,
+                        auto_limit.bytes,
+                        if (eng.ple_ngram) |*nh| nh else null,
+                        dev_profile,
+                        true,
+                        eng.draft_model,
+                        eng.drafter_window,
+                        null,
+                    )) |plan_val| {
+                        var plan = plan_val;
+                        defer plan.deinit();
+                        out.* = plan.context_window;
+                        return Verdict.ok;
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
+    }
     out.* = memory_plan.contextLength(loaded.cfg, o.context) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
@@ -863,6 +913,19 @@ fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?me
     };
 }
 
+const MISSING_DRAFT_STARTUP_NOTE = " (answers slower; hf download " ++ load_policy.PINNED_DFLASH2_REPO;
+
+fn logMissingDraftModel(o: *const Open, path: []const u8) void {
+    var dm_log_buf: [512]u8 = undefined;
+    const dm_log = config_refusal.printCut(
+        &dm_log_buf,
+        "qwen4: draft model not found ({s}); answers will be slower without it. Download with: hf download " ++ load_policy.PINNED_DFLASH2_REPO ++ " --revision " ++ load_policy.PINNED_DFLASH2_REV ++ " --local-dir {s}",
+        .{ path, path },
+    );
+    const log_msg = LogMsg.from(1, dm_log);
+    o.host.log(o.host.ctx, &log_msg);
+}
+
 fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque {
     const handle = openHandleWithAllocator(std.heap.smp_allocator, o, false, out_info, out_verdict) catch return null;
     return @ptrCast(handle);
@@ -915,6 +978,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 return error.ModelHasNoWeights;
             }
             const ple_mut = if (e.ple_ngram) |*p| p else null;
+            const plan_ctx: u32 = if (e.context_requested == 0) 0 else e.context_window;
             const gpu = metal_exec.MetalExecutor.initWithDrafterWindow(
                 self.alloc,
                 self.o.model_dir.slice(),
@@ -922,7 +986,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 e.active_route,
                 e.ple_mode,
                 e.ple_cache_mb,
-                e.context_window,
+                plan_ctx,
                 e.prefill_chunk_requested,
                 e.prefill_router,
                 e.prompt_reuse,
@@ -950,6 +1014,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                     return err;
                 },
             };
+            e.context_window = gpu.context_window;
             e.prefill_chunk = gpu.prefill_chunk;
             var gpu_mut = gpu;
             errdefer gpu_mut.deinit();
@@ -995,10 +1060,29 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
         return error.OutOfMemory;
     };
     @memset(handle.slot_poisoned, false);
-    if (handle.gpu) |*g| if (model_weights.missingMtpLine(&g.weights, handle.engine.cfg)) |line| {
-        const log_msg = LogMsg.from(1, line);
-        o.host.log(o.host.ctx, &log_msg);
-    };
+    if (handle.gpu) |*g| {
+        if (model_weights.missingMtpLine(&g.weights, handle.engine.cfg)) |line| {
+            const log_msg = LogMsg.from(1, line);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+        if (g.context_choice.auto) {
+            var ctx_log_buf: [512]u8 = undefined;
+            const ctx_log = config_refusal.printCut(&ctx_log_buf, "qwen4: {f}", .{g.context_choice});
+            const log_msg = LogMsg.from(0, ctx_log);
+            o.host.log(o.host.ctx, &log_msg);
+        }
+        if (g.ple_mode == .cached and g.ple_table_bytes > 0) {
+            if (g.ple_choice) |pc| {
+                var ple_log_buf: [512]u8 = undefined;
+                const ple_log = config_refusal.printCut(&ple_log_buf, "qwen4: {f}", .{pc});
+                const log_msg = LogMsg.from(1, ple_log);
+                o.host.log(o.host.ctx, &log_msg);
+            }
+        }
+        if (g.dflash2_missing_path) |mp| {
+            logMissingDraftModel(o, mp);
+        }
+    }
 
     const has_gguf = handle.engine.active_route == .rdna_gguf and
         (gguf_weights.probeGgufWeights(alloc, o.model_dir.slice()) catch |err| {
@@ -1066,9 +1150,16 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
     else
         0;
     const has_hint_experts = handle.engine.cfg.pack_format == .hint8 and handle.engine.cfg.hint8.expert_format != .unspecified;
+    const ple_slower_tag: []const u8 = if (handle.gpu) |*g| (if (g.ple_mode == .cached and g.ple_table_bytes > 0) " (disk, slower)" else "") else "";
+    // Only the text about the drafter can be long. It is shortened to what the fields before and after it leave.
+    var tail_buf: [96]u8 = undefined;
+    const tail = std.fmt.bufPrint(&tail_buf, " ple_mode={s}{s} ple_cache_mb={d:.1} prefill_interleave={s}", .{
+        handle.pleModeName(), ple_slower_tag, ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave),
+    }) catch "";
+    const ctx_auto_tag: []const u8 = if (handle.gpu) |*g| (if (g.context_choice.auto) "(auto)" else "") else "";
     const prefix = std.fmt.bufPrint(
-        startup_buf[0..max_startup_len],
-        "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
+        startup_buf[0 .. max_startup_len - tail.len],
+        "qwen4 route={s} pack={s}{s}{s} layers={d} ctx={d}{s} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
@@ -1076,13 +1167,14 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             if (has_hint_experts) handle.engine.cfg.hint8.expert_format.jsonName() else "",
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
+            ctx_auto_tag,
             handle.engine.prefill_chunk,
             handle.engine.max_concurrent,
             if (handle.gpu != null) "metal4-kgdag" else if (handle.rdna_gpu) |*r| r.startupTag() else "config-only",
             router_tag,
         },
     ) catch "";
-    const rem_cap: usize = max_startup_len -| prefix.len;
+    const rem_cap: usize = max_startup_len - tail.len - prefix.len;
     const formatTailCapped = struct {
         fn run(dst: []u8, lead: []const u8, val: []const u8, tail_str: []const u8) []const u8 {
             const fixed = lead.len + tail_str.len;
@@ -1159,10 +1251,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
                 const lead = std.fmt.bufPrint(&lead_buf, "{s} (dflash2: ", .{active_name}) catch "none (dflash2: ";
                 break :blk_dr formatHeadCapped(rem_slice, lead, reason, ")");
             }
-            if (g.dflash2_missing_path) |mp| {
-                var lead_buf: [48]u8 = undefined;
-                const lead = std.fmt.bufPrint(&lead_buf, "{s} (draft_model not found: ", .{active_name}) catch "none (draft_model not found: ";
-                break :blk_dr formatTailCapped(rem_slice, lead, mp, ")");
+            if (g.dflash2_missing_path != null) {
+                break :blk_dr formatHeadCapped(rem_slice, active_name, MISSING_DRAFT_STARTUP_NOTE, ")");
             }
             if (g.mtp_unsupported_reason) |reason| break :blk_dr formatHeadCapped(rem_slice, "none (mtp: ", reason, ")");
             const n = @min(rem_slice.len, active_name.len);
@@ -1185,18 +1275,23 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
             @memcpy(rem_slice[0..n], none_s[0..n]);
             break :blk_dr rem_slice[0..n];
         }
-        if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
-            defer alloc.free(dm);
-            if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
-                var draft_pack = opened;
-                draft_pack.deinit();
-                const msg = "none (draft_model ignored: no Metal NAX)";
-                const n = @min(rem_slice.len, msg.len);
-                @memcpy(rem_slice[0..n], msg[0..n]);
-                break :blk_dr rem_slice[0..n];
-            } else |err| switch (err) {
-                error.NotFound => break :blk_dr formatTailCapped(rem_slice, "none (draft_model not found: ", dm, ")"),
-                else => break :blk_dr formatTailCapped(rem_slice, "none (draft_model unreadable: ", dm, ")"),
+        if (handle.engine.active_route != .oq4e) {
+            if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
+                defer alloc.free(dm);
+                if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
+                    var draft_pack = opened;
+                    draft_pack.deinit();
+                    const msg = "none (draft_model ignored: no Metal NAX)";
+                    const n = @min(rem_slice.len, msg.len);
+                    @memcpy(rem_slice[0..n], msg[0..n]);
+                    break :blk_dr rem_slice[0..n];
+                } else |err| switch (err) {
+                    error.NotFound => {
+                        logMissingDraftModel(o, dm);
+                        break :blk_dr formatHeadCapped(rem_slice, "none", MISSING_DRAFT_STARTUP_NOTE, ")");
+                    },
+                    else => break :blk_dr formatTailCapped(rem_slice, "none (draft_model unreadable: ", dm, ")"),
+                }
             }
         }
         const none_s = "none";
@@ -1204,16 +1299,9 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, clamp_to_ro
         @memcpy(rem_slice[0..n], none_s[0..n]);
         break :blk_dr rem_slice[0..n];
     };
-    var startup_len: usize = prefix.len + drafter_desc.len;
-    if (startup_len < max_startup_len) {
-        const ple_tail = std.fmt.bufPrint(
-            startup_buf[startup_len..max_startup_len],
-            " ple_mode={s} ple_cache_mb={d:.1} prefill_interleave={s}",
-            .{ handle.pleModeName(), ple_cache_mb_disp, @tagName(handle.engine.prefill_interleave) },
-        ) catch "";
-        startup_len += ple_tail.len;
-    }
-    const startup = startup_buf[0..startup_len];
+    const tail_at = prefix.len + drafter_desc.len;
+    @memcpy(startup_buf[tail_at..][0..tail.len], tail);
+    const startup = startup_buf[0 .. tail_at + tail.len];
 
     out_info.* = .{
         .name = encodeStrTrunc(MAX_INFO_NAME_BYTES, qwen4_name),
