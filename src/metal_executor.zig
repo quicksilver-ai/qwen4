@@ -9673,6 +9673,7 @@ pub const MetalExecutor = struct {
                     .raw_tail = sl.qsa_k_raw_tails[idx_f],
                     .k_raw = kraw_list[idx_f],
                     .norm_w = full_layers[idx_f].idx_k_norm,
+                    .norm_add = full_layers[idx_f].idx_norm_add,
                     .n_path = out_n_path,
                     .k_pool = sl.qsa_k_pools[idx_f],
                     .t_len = sl.qsa_k_tail_lens[idx_f],
@@ -9743,6 +9744,7 @@ pub const MetalExecutor = struct {
                             .raw_tail = c.sl.qsa_k_raw_tails[idx_f],
                             .k_raw = c.kraw_list[idx_f],
                             .norm_w = c.full_layers[idx_f].idx_k_norm,
+                            .norm_add = c.full_layers[idx_f].idx_norm_add,
                             .n_path = c.out_n_path,
                             .k_pool = c.sl.qsa_k_pools[idx_f],
                             .t_len = c.sl.qsa_k_tail_lens[idx_f],
@@ -10556,6 +10558,7 @@ pub const MetalExecutor = struct {
                         .v_new = layer_rows.v_new,
                         .k_raw = layer_rows.k_raw,
                         .norm_w = full_layers[fi].idx_k_norm,
+                        .norm_add = full_layers[fi].idx_norm_add,
                         .k_pool = pools.k,
                         .v_pool = pools.v,
                         .idx_pool = pools.idx,
@@ -10661,11 +10664,15 @@ pub const MetalExecutor = struct {
                         qsa_cat = cat_buf;
                     }
                     if (st.qsa_nnew[fi] > 0) {
-                        _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
-                            .k_cat = qsa_cat,
+                        // The joined rows as one input without a tail: the pool gets whole blocks only.
+                        _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, fc_cache, enc, .{
+                            .raw_tail = st.sl.qsa_k_raw_tails[fi],
+                            .k_raw = qsa_cat,
                             .norm_w = full_layers[fi].idx_k_norm,
+                            .norm_add = full_layers[fi].idx_norm_add,
                             .k_pool = st.sl.qsa_k_pools[fi],
-                            .n_blocks = st.qsa_nnew[fi],
+                            .t_len = 0,
+                            .k_commit = st.qsa_nnew[fi] * ratio,
                             .ratio = ratio,
                             .nb_cached = st.sl.qsa_nb_cached[fi],
                             .rope_dims = qsa_rope_dim,
@@ -11132,6 +11139,7 @@ pub const MetalExecutor = struct {
                             .v_new = layer_rows.v_new,
                             .k_raw = layer_rows.k_raw,
                             .norm_w = full_layers[fi].idx_k_norm,
+                            .norm_add = full_layers[fi].idx_norm_add,
                             .k_pool = pools.k,
                             .v_pool = pools.v,
                             .idx_pool = pools.idx,
@@ -11221,11 +11229,15 @@ pub const MetalExecutor = struct {
                                 qsa_cat = cat_buf;
                             }
                             if (st.qsa_nnew[fi] > 0) {
-                                _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
-                                    .k_cat = qsa_cat,
+                                // The joined rows as one input without a tail: the pool gets whole blocks only.
+                                _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, fc_cache, enc, .{
+                                    .raw_tail = st.sl.qsa_k_raw_tails[fi],
+                                    .k_raw = qsa_cat,
                                     .norm_w = full_layers[fi].idx_k_norm,
+                                    .norm_add = full_layers[fi].idx_norm_add,
                                     .k_pool = st.sl.qsa_k_pools[fi],
-                                    .n_blocks = st.qsa_nnew[fi],
+                                    .t_len = 0,
+                                    .k_commit = st.qsa_nnew[fi] * ratio,
                                     .ratio = ratio,
                                     .nb_cached = st.sl.qsa_nb_cached[fi],
                                     .rope_dims = qsa_rope_dim,
@@ -11670,6 +11682,7 @@ pub const MetalExecutor = struct {
                     .raw_tail = sl.qsa_k_raw_tails[idx_f],
                     .k_raw = kraw_list[idx_f],
                     .norm_w = full_layers[idx_f].idx_k_norm,
+                    .norm_add = full_layers[idx_f].idx_norm_add,
                     .k_pool = sl.qsa_k_pools[idx_f],
                     .t_len = t_len,
                     .k_commit = k_commit,
@@ -13136,11 +13149,15 @@ pub const MetalExecutor = struct {
             for (0..n_full) |idx_f| {
                 const nn_u = qsa_nnew_list[idx_f];
                 if (nn_u == 0) continue;
-                _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
-                    .k_cat = qsa_cat_list[idx_f],
+                // The joined rows as one input without a tail: the pool gets whole blocks only.
+                _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, fc_cache, enc, .{
+                    .raw_tail = sl.qsa_k_raw_tails[idx_f],
+                    .k_raw = qsa_cat_list[idx_f],
                     .norm_w = full_layers[idx_f].idx_k_norm,
+                    .norm_add = full_layers[idx_f].idx_norm_add,
                     .k_pool = sl.qsa_k_pools[idx_f],
-                    .n_blocks = nn_u,
+                    .t_len = 0,
+                    .k_commit = nn_u * ratio,
                     .ratio = ratio,
                     .nb_cached = sl.qsa_nb_cached[idx_f],
                     .rope_dims = qsa_rope_dim,

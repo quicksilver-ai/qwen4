@@ -2249,6 +2249,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         const iq_spec_rt: turbonax_qsa.prep.PrepIdxQSpec = .{
             .qk = qk_in,
             .q_norm = q_norm,
+            .norm_add = 0.0,
             .pos = pos,
             .out = iq_rt,
             .rope_dims = 64,

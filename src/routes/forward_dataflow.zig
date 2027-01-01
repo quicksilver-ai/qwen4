@@ -1131,7 +1131,7 @@ pub const HcScratch = struct {
     down_part_f32: ?qs.Tensor = null, // [M_dec, 4, 256] f32
     inj_part_f32: ?qs.Tensor = null, // [M_dec, 4, 4] f32
     affine_parts_f32: ?qs.Tensor = null, // [M_dec, 4, 260] f32 (affine Q8-G64 decode L1/L2)
-    sigtab_bf16: ?qs.Tensor = null, // [65536] bf16 (affine Q8-G64 prefill Norm+UpMix)
+    sigtab_once_bf16: ?qs.Tensor = null, // [65536] bf16 (affine Q8-G64 prefill Norm+UpMix)
     inv_rms_f32: ?qs.Tensor = null, // [M, 4] f32 (prefill)
     down_part_f16: ?qs.Tensor = null, // [4, M, 256] f16 (prefill)
     inj_part_pf_f32: ?qs.Tensor = null, // [4, M, 4] f32 (prefill)
@@ -1227,7 +1227,7 @@ pub fn encodeHcRead(
     try qs_ops.ops.rmsNorm(dev, cache.raw, enc, h_2d, null, n4u_2d, eps, .mlx);
     enc.memoryBarrierBuffers();
 
-    const norm_3d = try viewAs(hc.hc_norm, &.{ 1, hc_cnt, h_dim }, .bfloat16);
+    const norm_3d = try viewAs(try model_weights.normScale(hc.hc_norm, hc.hc_norm_add), &.{ 1, hc_cnt, h_dim }, .bfloat16);
     try qs_ops.ops.elemwiseBroadcast(dev, cache.raw, enc, n4_unit, norm_3d, n4, .mul);
     enc.memoryBarrierBuffers();
 
@@ -1884,12 +1884,10 @@ pub fn encodeHcReadFused(
         const mi: i32 = @intCast(m_u32);
         const n4_v = try viewAs(sc.n4.?, &.{ mi, 4, 2048 }, .bfloat16);
         const parts_v = try viewAs(sc.affine_parts_f32.?, &.{ mi, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32);
-        const norm_w = hc.hc_norm_raw orelse hc.hc_norm;
-        const norm_add: f32 = if (hc.hc_norm_raw != null) 1.0 else 0.0;
         _ = try fc_dispatch.encodeHcL1Unified(dev, cache, enc, .{
             .quant = .q8g64,
             .h_in = h_stream,
-            .norm_w = norm_w,
+            .norm_w = hc.hc_norm,
             .down_w = hc.down.affine.w_q,
             .down_s = hc.down.affine.scales,
             .down_b = hc.down.affine.biases,
@@ -1903,7 +1901,7 @@ pub fn encodeHcReadFused(
             .down_part = parts_v,
             .inj_part = null,
             .eps = eps,
-            .norm_add = norm_add,
+            .norm_add = hc.hc_norm_add,
         });
         enc.memoryBarrierBuffers();
         _ = try fc_dispatch.encodeHcL2Unified(dev, cache, enc, .{
@@ -1929,7 +1927,7 @@ pub fn encodeHcReadFused(
     //   4. `encodeHcAffineQ8G64PrefillUpMix` (NAX affine Q8-G64 up + `sigtab` + `* xn` + 4-stream BF16 mean -> `[M, 2048]`)
     // Drops 9 unfused launches and avoids materializing `[M, 8192]` `n4_unit`, `up`, `mix`, `prod`, and `add4`.
     if (affine_q8_ok and m_u32 > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M and
-        sc.n4 != null and sc.down != null and sc.act != null and sc.ones_lr != null and sc.sigtab_bf16 != null)
+        sc.n4 != null and sc.down != null and sc.act != null and sc.ones_lr != null and sc.sigtab_once_bf16 != null)
     {
         const mi: i32 = @intCast(m_u32);
         const n4_v = try viewAs(sc.n4.?, &.{ mi, 4, 2048 }, .bfloat16);
@@ -1937,10 +1935,11 @@ pub fn encodeHcReadFused(
         const down_v = try viewAs(sc.down.?, &.{ mi, 256 }, .bfloat16);
         const act_v = try viewAs(sc.act.?, &.{ mi, 256 }, .bfloat16);
         const ones_v = try viewAs(sc.ones_lr.?, &.{ mi, 256 }, .bfloat16);
-        const sigtab = sc.sigtab_bf16.?;
+        const sigtab = sc.sigtab_once_bf16.?;
         _ = try turbonax_hc.encodeHcAffineQ8G64PrefillNorm(dev, cache.raw, enc, .{
             .h_in = h_stream,
             .norm_w = hc.hc_norm,
+            .norm_add = hc.hc_norm_add,
             .inject_w = if (inj_out != null) hc.inject.?.affine.w_q else null,
             .inject_s = if (inj_out != null) hc.inject.?.affine.scales else null,
             .inject_b = if (inj_out != null) hc.inject.?.affine.biases else null,
@@ -2040,7 +2039,7 @@ pub fn encodeHcReadFused(
                 _ = try fc_dispatch.encodeHcL1Unified(dev, cache, enc, .{
                     .quant = hq,
                     .h_in = r.h,
-                    .norm_w = hc.hc_norm,
+                    .norm_w = try model_weights.normScale(hc.hc_norm, hc.hc_norm_add),
                     .down_w = down_w,
                     .down_ms = down_ms,
                     .down_s = down_s,
@@ -2082,7 +2081,7 @@ pub fn encodeHcReadFused(
         if (down_i8.unpacked or up_i8.unpacked) enc.memoryBarrierBuffers();
         _ = try turbonax_hc.encodeHcPrefillDown(dev, cache.raw, enc, .{
             .h_in = h_stream,
-            .norm_w = hc.hc_norm,
+            .norm_w = try model_weights.normScale(hc.hc_norm, hc.hc_norm_add),
             .down_q = down_i8.w_q,
             .down_s = down_i8.w_s,
             .inj_w = if (inj_out != null) hc.inject_t.?.raw else null,
@@ -2108,7 +2107,7 @@ pub fn encodeHcReadFused(
             .up_q = up_i8.w_q,
             .up_s = up_i8.w_s,
             .h_cur = if (deferred) |d| d.h_next else h_stream,
-            .norm_w = hc.hc_norm,
+            .norm_w = try model_weights.normScale(hc.hc_norm, hc.hc_norm_add),
             .inv_rms = sc.inv_rms_f32.?,
             .mixed = mixed_out,
             .variant = .bn128_swz1,
@@ -8113,7 +8112,7 @@ pub fn encodeForwardStepIntoEncoder(
     const mixed = sc.mixed;
     const br_out = sc.br_out;
     var hc_sc = sc.hc_sc;
-    hc_sc.sigtab_bf16 = weights.sigtab_bf16;
+    hc_sc.sigtab_once_bf16 = weights.sigtab_once_bf16;
 
     const profile = decoder_profile.DecoderProfile.resolve(active_route, cfg, weights);
     const has_tnx_gdn = m_u32 >= turbonax_gdn.wy_prep.MIN_SEQ_LEN;
@@ -8562,6 +8561,68 @@ fn encodeBlockHcWrite(
     try encodeHcWrite(bctx.dev, bctx.pcache.raw, bctx.enc, h_in, branch_out, inj, h_out, add4_scratch);
 }
 
+/// The PLE gate without a joined key/value matrix, for every row count: reads the key in `ple_tmp_a` and the value in
+/// `br_out`, writes the norm of the gated value into `ple_tmp_c` and returns the gated value `[m, hc, h]`. Ends with a
+/// buffer barrier.
+fn encodePleGateSeparate(bctx: *const BlockEncodeCtx, pw: model_weights.PleLayerTensors, stream_in: qs.Tensor) DataflowError!qs.Tensor {
+    const dev = bctx.dev;
+    const pcache = bctx.pcache;
+    const enc = bctx.enc;
+    const sc = bctx.sc;
+    const m = bctx.m;
+    const h = bctx.h;
+    const hc = bctx.hc;
+    const eps = bctx.cfg.rms_norm_eps;
+    const ple_tmp_a = sc.ple_tmp_a.?;
+    const ple_tmp_b = sc.ple_tmp_b.?;
+    const ple_tmp_c = sc.ple_tmp_c.?;
+    if (pw.norm_add != 0.0) {
+        // The rounding of the stock model.
+        _ = try turbonax_hc.encodePleGateNormStock(dev, pcache.raw, enc, .{
+            .key = ple_tmp_a,
+            .value = try viewAs(sc.br_out, &.{ m, h }, .bfloat16),
+            .stream_in = stream_in,
+            .norm_key = pw.norm_key,
+            .norm_query = pw.norm_query,
+            .norm_conv = pw.norm_conv,
+            .norm_add = pw.norm_add,
+            .gv = ple_tmp_b,
+            .gvn = ple_tmp_c,
+            .eps = eps,
+        });
+        enc.memoryBarrierBuffers();
+        return ple_tmp_b;
+    }
+
+    // key4 = hcGroupNorm(key_raw, norm_key) -> ple_tmp_c, query4 = hcGroupNorm(stream_in, norm_query) -> ple_tmp_a
+    try encodeHcGroupNorm(dev, pcache.raw, enc, ple_tmp_a, pw.norm_key, eps, ple_tmp_b, ple_tmp_c);
+    try encodeHcGroupNorm(dev, pcache.raw, enc, stream_in, pw.norm_query, eps, ple_tmp_b, ple_tmp_a);
+
+    // gate = sum_d(key4 * query4) / sqrt(h), g_sig = sigmoid(sign(gate) * sqrt(max(|gate|, 1e-6)))
+    const ple_gate_sum = sc.ple_gate_sum.?;
+    const ple_g_sig = sc.ple_g_sig.?;
+    try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, ple_tmp_c, ple_tmp_a, ple_tmp_b, .mul);
+    enc.memoryBarrierBuffers();
+    try qs_ops.ops.reduceAxis(dev, pcache.raw, enc, ple_tmp_b, ple_gate_sum, 2, .sum, .mlx);
+    enc.memoryBarrierBuffers();
+    _ = try qwen4_model.dispatch.encodePleGateSig(dev, pcache.raw, enc, .{
+        .gate_sum = ple_gate_sum,
+        .g_sig_out = ple_g_sig,
+        .inv_sqrt_h = 1.0 / @sqrt(@as(f32, @floatFromInt(bctx.h_u32))),
+    });
+    enc.memoryBarrierBuffers();
+
+    // gv = reshape(g_sig * reshape(val, [m, 1, h]), [m, hc*h]) -> ple_tmp_a
+    const g_sig_3d = try viewAs(ple_g_sig, &.{ m, hc, 1 }, .bfloat16);
+    const val_3d = try viewAs(sc.br_out, &.{ m, 1, h }, .bfloat16);
+    try qs_ops.ops.elemwiseBroadcast(dev, pcache.raw, enc, g_sig_3d, val_3d, ple_tmp_a, .mul);
+    enc.memoryBarrierBuffers();
+
+    // gvn = reshape(hcGroupNorm(gv, norm_conv), [m, hc*h]) -> ple_tmp_c
+    try encodeHcGroupNorm(dev, pcache.raw, enc, ple_tmp_a, pw.norm_conv, eps, ple_tmp_b, ple_tmp_c);
+    return ple_tmp_a;
+}
+
 /// Canonical Block 0: Per-Layer Embedding (PLE) injection driven by `bctx.profile.ple_kind`.
 fn encodeBlockPle(
     bctx: *const BlockEncodeCtx,
@@ -8581,7 +8642,6 @@ fn encodeBlockPle(
     const sc = bctx.sc;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
-    const h_u32 = bctx.h_u32;
     const h = bctx.h;
     const hc = bctx.hc;
     const kh = bctx.kh;
@@ -8597,10 +8657,7 @@ fn encodeBlockPle(
     const check_kernels = bctx.check_kernels;
     if (active_ple_bind) |p| {
                 const ple_tmp_a = sc.ple_tmp_a.?;
-                const ple_tmp_b = sc.ple_tmp_b.?;
                 const ple_tmp_c = sc.ple_tmp_c.?;
-                const ple_gate_sum = sc.ple_gate_sum.?;
-                const ple_g_sig = sc.ple_g_sig.?;
 
                 if (!p.pregathered_host and !bctx.ple_gather_hoisted) {
                     if (prep.device_ids_opt) |dev_in| {
@@ -8675,7 +8732,7 @@ fn encodeBlockPle(
                     _ = try turbonax_hc.encodePleGateNormConvAddV2(dev, pcache.raw, enc, .{
                         .j_out = pkv,
                         .stream_in = st.h_cur,
-                        .norm_key = pw.norm_key,
+                        .norm_key = try model_weights.normScale(pw.norm_key, pw.norm_add),
                         .norm_query = pw.norm_query,
                         .norm_conv = pw.norm_conv,
                         .conv_w = pw.conv_w,
@@ -8694,7 +8751,7 @@ fn encodeBlockPle(
                         _ = try turbonax_hc.encodePleGateNormConvAddV2(dev, pcache.raw, enc, .{
                             .j_out = try rowsAs(pkv, first, &.{ n, 10240 }, .bfloat16),
                             .stream_in = try rowsAs(st.h_cur, first, &.{ n, hc, h }, .bfloat16),
-                            .norm_key = pw.norm_key,
+                            .norm_key = try model_weights.normScale(pw.norm_key, pw.norm_add),
                             .norm_query = pw.norm_query,
                             .norm_conv = pw.norm_conv,
                             .conv_w = pw.conv_w,
@@ -8731,7 +8788,7 @@ fn encodeBlockPle(
                     _ = try turbonax_hc.encodePleGateNormJoined(dev, pcache.raw, enc, .{
                         .j_out = pkv,
                         .stream_in = st.h_cur,
-                        .norm_key = pw.norm_key,
+                        .norm_key = try model_weights.normScale(pw.norm_key, pw.norm_add),
                         .norm_query = pw.norm_query,
                         .norm_conv = pw.norm_conv,
                         .gv = ple_tmp_a,
@@ -8837,33 +8894,10 @@ fn encodeBlockPle(
                         enc.memoryBarrierBuffers();
                     }
 
-                    // 2) key4 = hcGroupNorm(key_raw, norm_key) -> ple_tmp_c, query4 = hcGroupNorm(h_cur, norm_query) -> ple_tmp_a
-                    try encodeHcGroupNorm(dev, pcache.raw, enc, ple_tmp_a, pw.norm_key, cfg.rms_norm_eps, ple_tmp_b, ple_tmp_c);
-                    try encodeHcGroupNorm(dev, pcache.raw, enc, st.h_cur, pw.norm_query, cfg.rms_norm_eps, ple_tmp_b, ple_tmp_a);
+                    // 2) gate the value; `ple_tmp_c` holds its norm.
+                    const ple_gv = try encodePleGateSeparate(bctx, pw, st.h_cur);
 
-                    // 3) gate = sum_d(key4 * query4) / sqrt(h), g_sig = sigmoid(sign(gate) * sqrt(max(|gate|, 1e-6)))
-                    try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, ple_tmp_c, ple_tmp_a, ple_tmp_b, .mul);
-                    enc.memoryBarrierBuffers();
-                    try qs_ops.ops.reduceAxis(dev, pcache.raw, enc, ple_tmp_b, ple_gate_sum, 2, .sum, .mlx);
-                    enc.memoryBarrierBuffers();
-                    const inv_sqrt_h: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(h_u32)));
-                    _ = try qwen4_model.dispatch.encodePleGateSig(dev, pcache.raw, enc, .{
-                        .gate_sum = ple_gate_sum,
-                        .g_sig_out = ple_g_sig,
-                        .inv_sqrt_h = inv_sqrt_h,
-                    });
-                    enc.memoryBarrierBuffers();
-
-                    // 4) gv = reshape(g_sig * reshape(val, [m, 1, h]), [m, hc*h]) -> ple_tmp_a
-                    const g_sig_3d = try viewAs(ple_g_sig, &.{ m, hc, 1 }, .bfloat16);
-                    const val_3d = try viewAs(br_out, &.{ m, 1, h }, .bfloat16);
-                    try qs_ops.ops.elemwiseBroadcast(dev, pcache.raw, enc, g_sig_3d, val_3d, ple_tmp_a, .mul);
-                    enc.memoryBarrierBuffers();
-
-                    // 5) gvn = reshape(hcGroupNorm(gv, norm_conv), [m, hc*h]) -> ple_tmp_c
-                    try encodeHcGroupNorm(dev, pcache.raw, enc, ple_tmp_a, pw.norm_conv, cfg.rms_norm_eps, ple_tmp_b, ple_tmp_c);
-
-                    // 6) Dilated causal depthwise Conv1D + SiLU + residual combine (`h_nxt = h_cur + gv + silu(conv(gvn))`)
+                    // 3) Dilated causal depthwise Conv1D + SiLU + residual combine (`h_nxt = h_cur + gv + silu(conv(gvn))`)
                     const ple_prev_state_fb: qs.Tensor = if (active_pcs) |pcs|
                         pcs
                     else
@@ -8886,7 +8920,7 @@ fn encodeBlockPle(
                             .conv_cat = pcat_2d,
                             .conv_w = pw.conv_w,
                             .tap_idx = prep.tree_ple_taps.?,
-                            .gv = try viewAs(ple_tmp_a, &.{ m, kh }, .bfloat16),
+                            .gv = try viewAs(ple_gv, &.{ m, kh }, .bfloat16),
                             .stream_in = try viewAs(st.h_cur, &.{ m, kh }, .bfloat16),
                             .out = try viewAs(st.h_nxt, &.{ m, kh }, .bfloat16),
                             .src_rows = state_len + m_u32,
@@ -8923,7 +8957,7 @@ fn encodeBlockPle(
                             .gvn_in = try viewAs(ple_tmp_c, &.{ 1, m, kh }, .bfloat16),
                             .prev_state = fb_prev_in,
                             .conv_w = pw.conv_w,
-                            .gv_in = try viewAs(ple_tmp_a, &.{ 1, m, kh }, .bfloat16),
+                            .gv_in = try viewAs(ple_gv, &.{ 1, m, kh }, .bfloat16),
                             .stream_in = try viewAs(st.h_cur, &.{ 1, m, kh }, .bfloat16),
                             .out = try viewAs(st.h_nxt, &.{ 1, m, kh }, .bfloat16),
                             .next_state = fb_next_out,
@@ -10253,6 +10287,7 @@ fn encodeBlockFullAttn(
                     _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
                         .qk = try viewAs(idx_qk_v, &.{ 1, m, qsa_qk_dim }, .bfloat16),
                         .q_norm = f.idx_q_norm,
+                        .norm_add = f.idx_norm_add,
                         .pos = qsa_pos_i32.?,
                         .out = qsa_q_rot,
                         .rope_dims = 64,
@@ -10300,6 +10335,7 @@ fn encodeBlockFullAttn(
                             .tail = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ 1, @intCast(@max(tail_len, 1)), 128 }, .bfloat16),
                             .kraw = try viewAs(cand_kraw, &.{ 1, m, 128 }, .bfloat16),
                             .knorm = f.idx_k_norm,
+                            .norm_add = f.idx_norm_add,
                             .gids = gids_v,
                             .vflags = vflags_v,
                             .out = scores_f32,
@@ -10417,7 +10453,7 @@ fn encodeBlockFullAttn(
                     .j_all = qkvi_buf,
                     .qw = f.q_norm,
                     .kw = f.k_norm,
-                    .iqw = f.idx_q_norm,
+                    .iqw = try model_weights.normScale(f.idx_q_norm, f.idx_norm_add),
                     .angles = ang,
                     .oq = q_rot_v,
                     .kv_k_cache = cand_k,
@@ -10477,6 +10513,7 @@ fn encodeBlockFullAttn(
                             .tail = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ 1, @intCast(@max(tail_len, 1)), 128 }, .bfloat16),
                             .kraw = try viewAs(cand_kraw, &.{ 1, m, 128 }, .bfloat16),
                             .knorm = f.idx_k_norm,
+                            .norm_add = f.idx_norm_add,
                             .gids = gids_v,
                             .vflags = vflags_v,
                             .out = scores_f32,
@@ -10605,6 +10642,12 @@ fn encodeBlockFullAttn(
                 weights.attn_rope_inv_freq_f32 != null and
                 attn_q_full != null and attn_k_raw != null and attn_v_raw != null and
                 attn_q_rot != null and attn_q_gate != null and attn_mhd != null;
+            // Longer steps keep their projections and SDPA; only Q/K and the gate come from the same kernel.
+            const oq4e_prompt_qk = !use_oq4e_attn_dec and !use_joined_qkvi and
+                profile.qsa_kind == .oq4e_group4_q8 and
+                hq == 16 and hkv == 2 and hd == 256 and rotary_dim == 64 and
+                f.q_norm_f32 != null and f.k_norm_f32 != null and
+                weights.attn_rope_inv_freq_f32 != null;
             var did_oq4e_prep_qk = false;
             var did_oq4e_dense_sdpa = false;
             var qsa_qk_src = qsa_qk_raw;
@@ -10651,6 +10694,7 @@ fn encodeBlockFullAttn(
                     _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
                         .qk = try viewAs(idx_qk_src, &.{ 1, m, qsa_qk_dim }, .bfloat16),
                         .q_norm = f.idx_q_norm,
+                        .norm_add = f.idx_norm_add,
                         .pos = qsa_pos_i32.?,
                         .out = qsa_q_rot,
                         .rope_dims = 64,
@@ -10681,7 +10725,7 @@ fn encodeBlockFullAttn(
                     .j_all = qkvi_buf,
                     .qw = f.q_norm,
                     .kw = f.k_norm,
-                    .iqw = f.idx_q_norm,
+                    .iqw = try model_weights.normScale(f.idx_q_norm, f.idx_norm_add),
                     .angles = sc.attn_rope_angles.?,
                     .oq = attn_q_rot.?,
                     .kv_k_cache = kv_k_dst,
@@ -10784,10 +10828,29 @@ fn encodeBlockFullAttn(
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
                     enc.memoryBarrierBuffers();
 
-                    // Split interleaved [M*HQ, 2, D] -> q_raw [M, HQ, D] and q_gate [M, HQ, D]
-                    // concurrently with `idx_qk` tail/query slices.
-                    try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, attn_q_full_t, attn_q_raw_t, m_u32 * hq, 2, 0, 1, hd);
-                    try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, attn_q_full_t, attn_q_gate_t, m_u32 * hq, 2, 1, 1, hd);
+                    if (oq4e_prompt_qk) {
+                        // The kernel of the short steps: same rounding and angles for every row count.
+                        _ = try turbonax_qsa.encodeOq4ePrepQk(dev, pcache.raw, enc, .{
+                            .q_proj = try viewAs(attn_q_full_t, &.{ m, 2 * q_tot }, .bfloat16),
+                            .k_proj = try viewAs(attn_k_raw_t, &.{ m, kv_tot }, .bfloat16),
+                            .v_proj = try viewAs(attn_v_raw_t, &.{ m, kv_tot }, .bfloat16),
+                            .q_scale = f.q_norm_f32.?,
+                            .k_scale = f.k_norm_f32.?,
+                            .inv_freq = weights.attn_rope_inv_freq_f32.?,
+                            .queries = attn_q_rot_t,
+                            .kv_k_cache = kv_k_dst,
+                            .kv_v_cache = kv_v_dst,
+                            .gate_sig = try viewAs(attn_q_gate_t, &.{ m, q_tot }, .bfloat16),
+                            .kv_pos = slot_state.kv_pos,
+                            .eps = cfg.rms_norm_eps,
+                        });
+                        telemetry.record(.kv_append);
+                    } else {
+                        // Split interleaved [M*HQ, 2, D] -> q_raw [M, HQ, D] and q_gate [M, HQ, D]
+                        // concurrently with `idx_qk` tail/query slices.
+                        try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, attn_q_full_t, attn_q_raw_t, m_u32 * hq, 2, 0, 1, hd);
+                        try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, attn_q_full_t, attn_q_gate_t, m_u32 * hq, 2, 1, 1, hd);
+                    }
                     if (use_sparse_qsa and !use_tnx_qsa_fast) {
                         if (qsa_q_raw) |qqr| {
                             try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
@@ -10797,23 +10860,25 @@ fn encodeBlockFullAttn(
                     enc.memoryBarrierBuffers();
                 }
 
-                // Q/K RMSNorm (effective 1+w already applied at load time; `.fast_lossless` matches plugin `QSA_KERNEL==26` `T((xf*inv)*float(w))`)
-                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(attn_q_raw_t, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(attn_q_norm_t, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
-                try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(attn_k_raw_t, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(attn_k_norm_t, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
-                enc.memoryBarrierBuffers();
+                if (!oq4e_prompt_qk) {
+                    // Q/K RMSNorm (effective 1+w already applied at load time; `.fast_lossless` matches plugin `QSA_KERNEL==26` `T((xf*inv)*float(w))`)
+                    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(attn_q_raw_t, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(attn_q_norm_t, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                    try qs_ops.ops.rmsNorm(dev, pcache.raw, enc, try viewAs(attn_k_raw_t, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(attn_k_norm_t, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                    enc.memoryBarrierBuffers();
 
-                // Partial RoPE (reads strided [1, H, M, D] directly -> writes contiguous [1, H, M, D])
-                const q_bhsd = viewBhsdFromMhd(attn_q_norm_t, m, @intCast(hq), @intCast(hd));
-                const k_bhsd = viewBhsdFromMhd(attn_k_norm_t, m, @intCast(hkv), @intCast(hd));
-                const v_bhsd = viewBhsdFromMhd(attn_v_raw_t, m, @intCast(hkv), @intCast(hd));
-                try qs_ops.ops.rope(dev, pcache.raw, enc, q_bhsd, attn_q_rot_t, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-                try qs_ops.ops.rope(dev, pcache.raw, enc, k_bhsd, attn_k_rot_t, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-                enc.memoryBarrierBuffers();
+                    // Partial RoPE (reads strided [1, H, M, D] directly -> writes contiguous [1, H, M, D])
+                    const q_bhsd = viewBhsdFromMhd(attn_q_norm_t, m, @intCast(hq), @intCast(hd));
+                    const k_bhsd = viewBhsdFromMhd(attn_k_norm_t, m, @intCast(hkv), @intCast(hd));
+                    const v_bhsd = viewBhsdFromMhd(attn_v_raw_t, m, @intCast(hkv), @intCast(hd));
+                    try qs_ops.ops.rope(dev, pcache.raw, enc, q_bhsd, attn_q_rot_t, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                    try qs_ops.ops.rope(dev, pcache.raw, enc, k_bhsd, attn_k_rot_t, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                    enc.memoryBarrierBuffers();
 
-                // Append K+V directly into persistent per-slot cache at `slot_state.kv_pos`
-                try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, attn_k_rot_t, v_bhsd, kv_k_dst, kv_v_dst, slot_state.kv_pos);
-                telemetry.record(.kv_append);
-                enc.memoryBarrierBuffers();
+                    // Append K+V directly into persistent per-slot cache at `slot_state.kv_pos`
+                    try qs_ops.ops.kvAppendPairBf16(dev, pcache.raw, enc, attn_k_rot_t, v_bhsd, kv_k_dst, kv_v_dst, slot_state.kv_pos);
+                    telemetry.record(.kv_append);
+                    enc.memoryBarrierBuffers();
+                }
             }
 
             // Pool newly completed QSA blocks and maintain persistent raw tail (`qsa_k_raw_tails[full_idx]`):
@@ -10828,6 +10893,7 @@ fn encodeBlockFullAttn(
                         .raw_tail = slot_state.qsa_k_raw_tails[full_idx],
                         .k_raw = qsa_k_raw,
                         .norm_w = f.idx_k_norm,
+                        .norm_add = f.idx_norm_add,
                         .k_pool = slot_state.qsa_k_pools[full_idx],
                         .t_len = tail_len,
                         .k_commit = m_u32,
@@ -10859,11 +10925,15 @@ fn encodeBlockFullAttn(
                     }
 
                     if (n_new_clamped > 0) {
-                        _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache.raw, enc, .{
-                            .k_cat = cat_k_view,
+                        // The joined rows as one input without a tail: the pool gets whole blocks only.
+                        _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
+                            .raw_tail = slot_state.qsa_k_raw_tails[full_idx],
+                            .k_raw = cat_k_view,
                             .norm_w = f.idx_k_norm,
+                            .norm_add = f.idx_norm_add,
                             .k_pool = slot_state.qsa_k_pools[full_idx],
-                            .n_blocks = n_new_clamped,
+                            .t_len = 0,
+                            .k_commit = n_new_clamped * qsa_blk_sz,
                             .ratio = qsa_blk_sz,
                             .nb_cached = nb_cached,
                             .rope_dims = qsa_rope_dim,
@@ -10949,25 +11019,26 @@ fn encodeBlockFullAttn(
                 });
                 did_fused_sdpa_gate = true;
             } else if (use_sparse_qsa) {
+                // `encodeIndexQueryNormRope` below cannot take a norm as stored (a Mac without tensor units on oQ4e).
+                if (!did_prep_idx_q and (use_tnx_qsa_fast or f.idx_norm_add != 0.0)) {
+                    _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
+                        .qk = try viewAs(qsa_qk_src, &.{ 1, m, qsa_qk_dim }, .bfloat16),
+                        .q_norm = f.idx_q_norm,
+                        .norm_add = f.idx_norm_add,
+                        .pos = qsa_pos_i32.?,
+                        .out = qsa_q_rot,
+                        .rope_dims = 64,
+                        .rope_theta = cfg.rope_theta,
+                        .eps = cfg.rms_norm_eps,
+                        .use_offset = true,
+                        .offset = @intCast(slot_state.kv_pos),
+                    });
+                    enc.memoryBarrierBuffers();
+                    did_prep_idx_q = true;
+                }
                 if (use_tnx_qsa_fast) {
                     const k_pool_active_3d = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ 1, @intCast(nb_after), 128 }, .bfloat16);
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk) }, .int32);
-
-                    if (!did_prep_idx_q) {
-                        _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
-                            .qk = try viewAs(qsa_qk_src, &.{ 1, m, qsa_qk_dim }, .bfloat16),
-                            .q_norm = f.idx_q_norm,
-                            .pos = qsa_pos_i32.?,
-                            .out = qsa_q_rot,
-                            .rope_dims = 64,
-                            .rope_theta = cfg.rope_theta,
-                            .eps = cfg.rms_norm_eps,
-                            .use_offset = true,
-                            .offset = @intCast(slot_state.kv_pos),
-                        });
-                        enc.memoryBarrierBuffers();
-                        did_prep_idx_q = true;
-                    }
 
                     if (m_u32 == 1 and nb_after <= turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
                         // Plugin-exact BF16 decode scoring (`encodeScoreDecode` + single-owner
@@ -11164,7 +11235,7 @@ fn encodeBlockFullAttn(
                             try qs_ops.ops.stridedSliceCopyBf16(dev, pcache.raw, enc, qsa_qk_raw, try viewAs(qsa_q_raw_t, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                             enc.memoryBarrierBuffers();
                         }
-                        try encodeIndexQueryNormRope(dev, pcache.raw, enc, qsa_q_raw_t, f.idx_q_norm, qsa_q_norm_t, qsa_q_rot, m, @intCast(qsa_nh), @intCast(qsa_hd), qsa_rope_dim, cfg.rope_theta, cfg.rms_norm_eps, @intCast(slot_state.kv_pos));
+                        try encodeIndexQueryNormRope(dev, pcache.raw, enc, qsa_q_raw_t, try model_weights.normScale(f.idx_q_norm, f.idx_norm_add), qsa_q_norm_t, qsa_q_rot, m, @intCast(qsa_nh), @intCast(qsa_hd), qsa_rope_dim, cfg.rope_theta, cfg.rms_norm_eps, @intCast(slot_state.kv_pos));
                         enc.memoryBarrierBuffers();
                     }
                     const k_pool_active = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
@@ -11362,14 +11433,19 @@ fn encodeBlockFullAttn(
 
                 const attn_2d = try viewAs(attn_mhd_t, &.{ m, q_tot }, .bfloat16);
                 const gate_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
-                if (profile.usesOq4eAffine() and weights.sigtab_bf16 != null) {
-                    _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache.raw, enc, .{
-                        .x = attn_2d,
-                        .gate = gate_2d,
-                        .sigtab = weights.sigtab_bf16.?,
-                        .y_out = attn_gated_t,
-                        .group_size = 1,
-                    });
+                if (oq4e_prompt_qk or (profile.usesOq4eAffine() and weights.sigtab_bf16 != null)) {
+                    if (oq4e_prompt_qk) {
+                        // `encodeOq4ePrepQk` already wrote the sigmoid.
+                        try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, attn_2d, gate_2d, attn_gated_t, .mul);
+                    } else {
+                        _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache.raw, enc, .{
+                            .x = attn_2d,
+                            .gate = gate_2d,
+                            .sigtab = weights.sigtab_bf16.?,
+                            .y_out = attn_gated_t,
+                            .group_size = 1,
+                        });
+                    }
                     telemetry.record(.sigtab_gate);
                     enc.memoryBarrierBuffers();
                     var o_cache: linear_dispatch.ActCache = .{};
@@ -12763,7 +12839,7 @@ fn encodeFinalLmHead(
             .down_part_f32 = hc_sc.down_part_f32,
             .inj_part_f32 = hc_sc.inj_part_f32,
             .affine_parts_f32 = hc_sc.affine_parts_f32,
-            .sigtab_bf16 = hc_sc.sigtab_bf16,
+            .sigtab_once_bf16 = hc_sc.sigtab_once_bf16,
         };
         lin_final = .{
             .rot_bf16 = if (lin_sc_h.rot_bf16) |t| try viewAs(t, &.{ 1, h }, .bfloat16) else null,
@@ -13741,17 +13817,13 @@ fn encodeBlockPleBatched(
     const sc = bctx.sc;
     const m_u32 = bctx.m_u32;
     const m = bctx.m;
-    const h_u32 = bctx.h_u32;
     const h = bctx.h;
     const hc = bctx.hc;
     const kh = bctx.kh;
     const br_out = sc.br_out;
     const ple_dilation = bctx.ple_dilation_hoisted;
     const ple_tmp_a = sc.ple_tmp_a.?;
-    const ple_tmp_b = sc.ple_tmp_b.?;
     const ple_tmp_c = sc.ple_tmp_c.?;
-    const ple_gate_sum = sc.ple_gate_sum.?;
-    const ple_g_sig = sc.ple_g_sig.?;
 
     if (!p.pregathered_host and !bctx.ple_gather_hoisted) {
         if (prep_b.device_ids_opt) |dev_in| {
@@ -13805,7 +13877,7 @@ fn encodeBlockPleBatched(
         _ = try turbonax_hc.encodePleGateNormJoined(dev, pcache.raw, enc, .{
             .j_out = pkv,
             .stream_in = st.h_cur,
-            .norm_key = pw.norm_key,
+            .norm_key = try model_weights.normScale(pw.norm_key, pw.norm_add),
             .norm_query = pw.norm_query,
             .norm_conv = pw.norm_conv,
             .gv = ple_tmp_a,
@@ -13872,24 +13944,7 @@ fn encodeBlockPleBatched(
             try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.value_proj, br_out, &ple_emb_cache, lin_sc_ple);
             enc.memoryBarrierBuffers();
         }
-        try encodeHcGroupNorm(dev, pcache.raw, enc, ple_tmp_a, pw.norm_key, cfg.rms_norm_eps, ple_tmp_b, ple_tmp_c);
-        try encodeHcGroupNorm(dev, pcache.raw, enc, st.h_cur, pw.norm_query, cfg.rms_norm_eps, ple_tmp_b, ple_tmp_a);
-        try qs_ops.ops.elemwiseBf16(dev, pcache.raw, enc, ple_tmp_c, ple_tmp_a, ple_tmp_b, .mul);
-        enc.memoryBarrierBuffers();
-        try qs_ops.ops.reduceAxis(dev, pcache.raw, enc, ple_tmp_b, ple_gate_sum, 2, .sum, .mlx);
-        enc.memoryBarrierBuffers();
-        const inv_sqrt_h: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(h_u32)));
-        _ = try qwen4_model.dispatch.encodePleGateSig(dev, pcache.raw, enc, .{
-            .gate_sum = ple_gate_sum,
-            .g_sig_out = ple_g_sig,
-            .inv_sqrt_h = inv_sqrt_h,
-        });
-        enc.memoryBarrierBuffers();
-        const g_sig_3d = try viewAs(ple_g_sig, &.{ m, hc, 1 }, .bfloat16);
-        const val_3d = try viewAs(br_out, &.{ m, 1, h }, .bfloat16);
-        try qs_ops.ops.elemwiseBroadcast(dev, pcache.raw, enc, g_sig_3d, val_3d, ple_tmp_a, .mul);
-        enc.memoryBarrierBuffers();
-        try encodeHcGroupNorm(dev, pcache.raw, enc, ple_tmp_a, pw.norm_conv, cfg.rms_norm_eps, ple_tmp_b, ple_tmp_c);
+        const ple_gv = try encodePleGateSeparate(bctx, pw, st.h_cur);
         // Per-slot concurrent 1-row dilated conv (ZERO inter-slot barriers!).
         for (slots, 0..) |sl, bi| {
             const active_pcs = sl.activePleConvState() orelse return error.InvalidShape;
@@ -13899,7 +13954,7 @@ fn encodeBlockPleBatched(
             const prev_in = if (has_prev) active_pcs else prep_b.ple_zero_state_hoisted.?;
             const dst_pcs = if (can_pp) next_pcs.? else active_pcs;
             const gvn_bi = try viewAs(try ple_tmp_c.advanceBytes(bi * row_kh_bytes), &.{ 1, 1, kh }, .bfloat16);
-            const gv_bi = try viewAs(try ple_tmp_a.advanceBytes(bi * row_kh_bytes), &.{ 1, 1, kh }, .bfloat16);
+            const gv_bi = try viewAs(try ple_gv.advanceBytes(bi * row_kh_bytes), &.{ 1, 1, kh }, .bfloat16);
             const h_cur_bi = try viewAs(try st.h_cur.advanceBytes(bi * row_kh_bytes), &.{ 1, 1, kh }, .bfloat16);
             const h_nxt_bi = try viewAs(try st.h_nxt.advanceBytes(bi * row_kh_bytes), &.{ 1, 1, kh }, .bfloat16);
             _ = try turbonax_hc.encodePleConv(dev, pcache.raw, enc, .{
@@ -14332,7 +14387,7 @@ fn encodeBlockQsaShared(
         .j_all = qkvi,
         .qw = f.q_norm,
         .kw = f.k_norm,
-        .iqw = f.idx_q_norm,
+        .iqw = try model_weights.normScale(f.idx_q_norm, f.idx_norm_add),
         .angles = sc.attn_rope_angles.?,
         .oq = q,
         .kv_k_cache = step.k_new,
@@ -14418,6 +14473,7 @@ fn encodeBlockQsaShared(
                     .q = sc.qsa_q_rot,
                     .k_raw = step.k_raw,
                     .norm_w = f.idx_k_norm,
+                    .norm_add = f.idx_norm_add,
                     .idx_pool = own.idx,
                     .raw_tail = own.tail,
                     .vflags = sc.batched_qsa_vflags.?,
@@ -14441,6 +14497,7 @@ fn encodeBlockQsaShared(
                     .v_new = step.v_new,
                     .k_raw = step.k_raw,
                     .norm_w = f.idx_k_norm,
+                    .norm_add = f.idx_norm_add,
                     .k_pool = own.k,
                     .v_pool = own.v,
                     .idx_pool = own.idx,
@@ -14809,7 +14866,7 @@ fn encodeBlockFullAttnBatched(
             .j_all = sc.attn_qkvi.?,
             .qw = f.q_norm,
             .kw = f.k_norm,
-            .iqw = f.idx_q_norm,
+            .iqw = try model_weights.normScale(f.idx_q_norm, f.idx_norm_add),
             .angles = sc.attn_rope_angles.?,
             .oq = sc.batched_attn_oq_bhsd.?,
             .kv_k_cache = sc.batched_qsa_k_new.?,
@@ -14845,7 +14902,7 @@ fn encodeBlockFullAttnBatched(
                     .j_all = qkvi_bi,
                     .qw = f.q_norm,
                     .kw = f.k_norm,
-                    .iqw = f.idx_q_norm,
+                    .iqw = try model_weights.normScale(f.idx_q_norm, f.idx_norm_add),
                     .angles = ang_bi,
                     .oq = q_rot_bi,
                     .kv_k_cache = kv_k_dst,
@@ -14879,6 +14936,7 @@ fn encodeBlockFullAttnBatched(
                     _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
                         .qk = try viewAs(idx_qk_bi, &.{ 1, 1, qsa_qk_dim }, .bfloat16),
                         .q_norm = f.idx_q_norm,
+                        .norm_add = f.idx_norm_add,
                         .pos = sc.qsa_pos_i32.?,
                         .out = qsa_q_bi,
                         .rope_dims = 64,
@@ -14937,6 +14995,7 @@ fn encodeBlockFullAttnBatched(
                 .v_new = sc.batched_qsa_v_new.?,
                 .k_raw = sc.qsa_k_raw,
                 .norm_w = f.idx_k_norm,
+                .norm_add = f.idx_norm_add,
                 .k_pool = own.k,
                 .v_pool = own.v,
                 .idx_pool = own.idx,
@@ -14958,6 +15017,7 @@ fn encodeBlockFullAttnBatched(
                         .raw_tail = sl.qsa_k_raw_tails[full_idx],
                         .k_raw = k_raw_bi,
                         .norm_w = f.idx_k_norm,
+                        .norm_add = f.idx_norm_add,
                         .k_pool = sl.qsa_k_pools[full_idx],
                         .t_len = info.tail_len,
                         .k_commit = 1,
@@ -15044,6 +15104,7 @@ fn encodeBlockFullAttnBatched(
                 .q = qsa_q_4d,
                 .k_raw = k_raw_2d_qsa,
                 .norm_w = f.idx_k_norm,
+                .norm_add = f.idx_norm_add,
                 .idx_pool = sg.idx_pool,
                 .raw_tail = sg.raw_tail,
                 .vflags = sc.batched_qsa_vflags.?,
@@ -15145,6 +15206,7 @@ fn encodeBlockFullAttnBatched(
                     .tail = try viewAs(sl.qsa_k_raw_tails[full_idx], &.{ 1, @intCast(@max(info.tail_len, 1)), 128 }, .bfloat16),
                     .kraw = try viewAs(cand.?.attn_cand_kraw[full_idx], &.{ 1, n, 128 }, .bfloat16),
                     .knorm = f.idx_k_norm,
+                    .norm_add = f.idx_norm_add,
                     .gids = t.gids,
                     .vflags = t.vflags,
                     .out = scores_bi,
@@ -17276,11 +17338,11 @@ test "forward_dataflow: plan-vs-encoder mismatch fails closed with VerifyUnsuppo
         .down = makeT(&.{ 65, 256 }, .bfloat16),
         .act = makeT(&.{ 65, 256 }, .bfloat16),
         .ones_lr = makeT(&.{ 65, 256 }, .bfloat16),
-        .sigtab_bf16 = makeT(&.{65536}, .bfloat16),
+        .sigtab_once_bf16 = makeT(&.{65536}, .bfloat16),
     };
     try testing.expectError(error.VerifyUnsupported, LegacyHcScratch.from(affine_only_hc_sc));
 
-    // Falling through `encodeHcReadFused` (e.g. non-affine weight or missing `sigtab_bf16`)
+    // Falling through `encodeHcReadFused` (e.g. non-affine weight or missing `sigtab_once_bf16`)
     // must return `error.VerifyUnsupported` rather than panicking on `sc.n4_unit.?` / `sc.add4.?`.
     const bf16_hc: model_weights.HcTensorBlock = .{
         .hc_norm = makeT(&.{ 4, 2048 }, .bfloat16),
@@ -17308,7 +17370,7 @@ test "forward_dataflow: plan-vs-encoder mismatch fails closed with VerifyUnsuppo
         encodeHcReadFused(dummy_dev, fc_dispatch.FcCache.runtimeOnly(&dummy_cache), &dummy_enc, h_in, bf16_hc, 1e-6, mixed_out, inj_out, deferred, affine_only_hc_sc),
     );
     var missing_sigtab_hc_sc = affine_only_hc_sc;
-    missing_sigtab_hc_sc.sigtab_bf16 = null;
+    missing_sigtab_hc_sc.sigtab_once_bf16 = null;
     try testing.expectError(
         error.VerifyUnsupported,
         encodeHcReadFused(dummy_dev, fc_dispatch.FcCache.runtimeOnly(&dummy_cache), &dummy_enc, h_in, good_hc, 1e-6, mixed_out, inj_out, deferred, missing_sigtab_hc_sc),

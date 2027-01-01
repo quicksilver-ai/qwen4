@@ -1021,6 +1021,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                 .tail = hist_tail,
                 .kraw = cand_kraw,
                 .knorm = knorm,
+                .norm_add = 0.0,
                 .gids = gids,
                 .vflags = vflags,
                 .out = ver_scores,

@@ -87,17 +87,12 @@ test "oq4e decode reference: hyper-connection step has stock's bits, 1 to 16 row
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    // As the loader stores this block: 1 + delta in hc_norm, raw delta in hc_norm_raw (so fused
-    // oQ4e decode computes 1 + delta in F32), and down and inject divided by HC.
-    const norm_raw = try arena.allocTensor(&.{ HC, H }, .bfloat16);
-    fx.hyper.normDelta(norm_raw.hostSlice(u16).?[0 .. fx.HC * fx.H]);
+    // As the loader stores this block: the norm as in the checkpoint, and down and inject divided by HC.
     const norm = try arena.allocTensor(&.{ HC, H }, .bfloat16);
-    for (norm.hostSlice(u16).?, norm_raw.hostSlice(u16).?) |*v, raw| {
-        v.* = qs.f32ToBf16(1.0 + @as(f32, @bitCast(@as(u32, raw) << 16)));
-    }
+    fx.hyper.normDelta(norm.hostSlice(u16).?[0 .. fx.HC * fx.H]);
     const hc: weights.HcTensorBlock = .{
         .hc_norm = norm,
-        .hc_norm_raw = norm_raw,
+        .hc_norm_add = 1.0,
         .down = try affine(&arena, fx.hyper.down),
         .up = try affine(&arena, fx.hyper.up),
         .inject = try affine(&arena, fx.hyper.inject),
@@ -245,19 +240,20 @@ test "oq4e prefill HC: encodeHcReadFused (M=65, 129) matches unfused 0-ULP on h_
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    const norm_raw = try arena.allocTensor(&.{ HC, H }, .bfloat16);
-    fx.hyper.normDelta(norm_raw.hostSlice(u16).?[0 .. fx.HC * fx.H]);
-    const norm = try arena.allocTensor(&.{ HC, H }, .bfloat16);
-    for (norm.hostSlice(u16).?, norm_raw.hostSlice(u16).?) |*dst, raw| {
-        dst.* = qs.f32ToBf16(1.0 + @as(f32, @bitCast(@as(u32, raw) << 16)));
-    }
+    // The unfused path rounds before the scale and the fused one does not. With a scale of 1 both are equal.
+    const zeros = try arena.allocTensor(&.{ HC, H }, .bfloat16);
+    @memset(zeros.hostSlice(u16).?, 0);
     const hc: weights.HcTensorBlock = .{
-        .hc_norm = norm,
-        .hc_norm_raw = norm_raw,
+        .hc_norm = zeros,
+        .hc_norm_add = 1.0,
         .down = try affine(&arena, fx.hyper.down),
         .up = try affine(&arena, fx.hyper.up),
         .inject = try affine(&arena, fx.hyper.inject),
     };
+    var hc_ref = hc;
+    hc_ref.hc_norm = try arena.allocTensor(&.{ HC, H }, .bfloat16);
+    hc_ref.hc_norm_add = 0.0;
+    @memset(hc_ref.hc_norm.hostSlice(u16).?, 0x3F80);
     for ([_]weights.LinearTensor{ hc.down, hc.inject.? }) |l| {
         for ([_]qs.Tensor{ l.affine.scales, l.affine.biases }) |t| {
             for (t.hostSlice(u16).?) |*v| v.* -= 2 << 7;
@@ -310,14 +306,15 @@ test "oq4e prefill HC: encodeHcReadFused (M=65, 129) matches unfused 0-ULP on h_
     const ref_mixed = try arena.allocTensor(&.{ MAX_M, H }, .bfloat16);
     const ref_inj = try arena.allocTensor(&.{ MAX_M, HC }, .bfloat16);
 
-    // Fused prefill scratch has ONLY n4, down, act, ones_lr, sigtab_bf16, lin_scratch_kh (all 8 legacy slabs null!).
+    // Fused prefill scratch has ONLY n4, down, act, ones_lr, sigtab_once_bf16, lin_scratch_kh (all 8 legacy slabs null!).
     const fused_sc: flow.HcScratch = .{
         .n4 = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
         .down = try arena.allocTensor(&.{ MAX_M, LR }, .bfloat16),
         .act = try arena.allocTensor(&.{ MAX_M, LR }, .bfloat16),
         .ones_lr = ones,
         .lin_scratch_kh = lin,
-        .sigtab_bf16 = sigtab,
+        // The table of the unfused path's sigmoid, so that both can be compared.
+        .sigtab_once_bf16 = sigtab,
     };
     const legacy_sc: flow.HcScratch = .{
         .n4_unit = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
@@ -350,7 +347,7 @@ test "oq4e prefill HC: encodeHcReadFused (M=65, 129) matches unfused 0-ULP on h_
 
                 var ls = legacy_sc;
                 inline for (comptime std.meta.fieldNames(flow.HcScratch)) |name| {
-                    if (comptime @FieldType(flow.HcScratch, name) == ?qs.Tensor and !std.mem.eql(u8, name, "two_s") and !std.mem.eql(u8, name, "sigtab_bf16")) {
+                    if (comptime @FieldType(flow.HcScratch, name) == ?qs.Tensor and !std.mem.eql(u8, name, "two_s") and !std.mem.eql(u8, name, "sigtab_once_bf16")) {
                         if (@field(legacy_sc, name)) |t| @field(ls, name) = firstRows(t, m);
                     }
                 }
@@ -383,7 +380,7 @@ test "oq4e prefill HC: encodeHcReadFused (M=65, 129) matches unfused 0-ULP on h_
                     qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &enc,
                     if (with_write) firstRows(ref_next, m) else firstRows(stream, m),
-                    hc,
+                    hc_ref,
                     fx.EPS,
                     firstRows(ref_mixed, m),
                     if (with_inj) firstRows(ref_inj, m) else null,
