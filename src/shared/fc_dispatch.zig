@@ -112,6 +112,18 @@ pub fn encodeGemv(
     };
 }
 
+pub fn encodeW8A16B256PreRotated(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.W8A16B256Spec,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    const before = cache.raw.count();
+    const res = try turbonax_nax_int8.encodeW8A16B256PreRotated(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "w8a16_b256_pre_rotated");
+    return res;
+}
+
 pub fn encodeHintGemv(
     dev: qs.Device,
     cache: FcCache,

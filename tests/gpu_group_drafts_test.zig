@@ -610,6 +610,79 @@ fn expectOwnStepResults(most_rows: u32, lens: [8]usize, shares: bool) !void {
     try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
 }
 
+/// 0 for equal logits, about 1.4 for those of two unrelated requests.
+fn relativeError(want: []const f32, got: []const f32) f64 {
+    var diff: f64 = 0;
+    var size: f64 = 0;
+    for (want, got) |w, g| {
+        diff += (@as(f64, w) - g) * (@as(f64, w) - g);
+        size += @as(f64, w) * w;
+    }
+    return @sqrt(diff / size);
+}
+
+/// One step that checks drafts. The requests give the drafts up, so the next one starts from the same state.
+fn checkStep(m: *Model, slots: []const u32, tokens: []const u32, rows: []const u32, out: []f32) !void {
+    defer for (slots) |slot| m.exec.returnVerifyCapture(slot);
+    for (slots) |slot| try m.exec.lendVerifyCapture(slot);
+    spoilCaptures(m);
+    try m.exec.submitGroupGreedy(slots, tokens, rows, &m.hash, &m.tel);
+    _ = try m.exec.finishBatchedDecodeGreedy(&m.tel);
+    for (m.exec.last_bf16_logits_for_test.?[0..out.len], out) |x, *y| y.* = qs.bf16ToF32(x);
+}
+
+test "group drafts: a step with drafts runs the dense layers in each form" {
+    const option = "MLX_SERVE_QWEN4_GROUP_DENSE";
+    _ = unsetenv(option);
+    defer _ = unsetenv(option);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dirs = [2]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var m = try Model.openRows(a, &dirs, STEP_ROWS) orelse return error.SkipZigTest;
+    defer m.exec.deinit();
+
+    const rows: [8]u32 = @splat(4);
+    const slots = [rows.len]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    for (slots, [rows.len]usize{ 2300, 2061, 101, 2603, 20, 2450, 762, 2099 }) |slot, len| {
+        const prompt = try a.alloc(u32, len);
+        makePrompt(prompt, 0xDE50 + @as(u64, slot));
+        try m.read(slot, prompt, len);
+    }
+    var tokens: [STEP_ROWS]u32 = undefined;
+    makePrompt(&tokens, 0xDE5E);
+    const default = try a.alloc(f32, STEP_ROWS * VOCAB);
+    const got = try a.alloc(f32, STEP_ROWS * VOCAB);
+
+    const compiled = m.exec.ctx.dev.runtimeCompileCount();
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+    for ([_][*:0]const u8{ "1", "2" }) |setting| {
+        for ([_]usize{ 3, 4, 6, 8 }) |requests| {
+            const total = requests * 4;
+            const n = total * VOCAB;
+            _ = unsetenv(option);
+            try checkStep(&m, slots[0..requests], tokens[0..total], rows[0..requests], default[0..n]);
+            _ = setenv(option, setting, 1);
+            try checkStep(&m, slots[0..requests], tokens[0..total], rows[0..requests], got[0..n]);
+            if (total == 12) {
+                try testing.expectEqualSlices(f32, default[0..n], got[0..n]);
+                continue;
+            }
+            var sum: f64 = 0;
+            for (0..total) |r| sum += relativeError(default[r * VOCAB ..][0..VOCAB], got[r * VOCAB ..][0..VOCAB]);
+            const average = sum / @as(f64, @floatFromInt(total));
+            const unrelated = relativeError(default[0..VOCAB], default[4 * VOCAB ..][0..VOCAB]);
+            std.debug.print("[group drafts] dense {s}, {d} rows: relative error {d:.5} on average, of two requests {d:.5}\n", .{ setting, total, average, unrelated });
+            // 0 means that the setting does not reach the layers.
+            try testing.expect(average > 0);
+            try testing.expect(average < 0.25 * unrelated);
+        }
+    }
+    try testing.expectEqual(compiled, m.exec.ctx.dev.runtimeCompileCount());
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
 /// While a step for several requests runs, every other step is refused, for `inside` and for a request that is not in it,
 /// and trim keeps the step.
 fn expectOnlyFinishEnds(m: *Model, inside: u32) !void {

@@ -660,8 +660,8 @@ fn buildSyntheticWeights(
     };
 }
 
-/// Encodes one decode step for each group size that needs two launches of the shared layers, as `submitGroupGreedy` does.
-/// The requests share the tensors of `first`: nothing runs on the GPU here.
+/// Encodes one decode step for each group size that needs two launches of the shared layers, and one for each other
+/// form of the dense layers.
 fn driveWideGroupSteps(
     allocator: Allocator,
     ctx: *qs.Context,
@@ -673,57 +673,93 @@ fn driveWideGroupSteps(
     ple_nh: *const ple_hash.NgramHash,
 ) !void {
     const Policy = step_kernels.BatchGroupPolicy;
-    var work: std.heap.ArenaAllocator = .init(allocator);
-    defer work.deinit();
     for (Policy.A1_MAX_GROUP_ROWS + 1..Policy.SERVED_STEP_ROWS + 1) |rows| {
-        _ = work.reset(.retain_capacity);
-        var states: [Policy.SERVED_STEP_ROWS]forward_dataflow.SlotDataflowState = @splat(first.*);
-        var slots: [Policy.SERVED_STEP_ROWS]*forward_dataflow.SlotDataflowState = undefined;
-        for (&slots, &states) |*slot, *state| slot.* = state;
-        const tokens: [Policy.SERVED_STEP_ROWS]u32 = @splat(3);
-        const ones: [Policy.SERVED_STEP_ROWS]u32 = @splat(1);
-        var first_rows: [Policy.SERVED_STEP_ROWS]u32 = undefined;
-        const group = try forward_dataflow.GroupRows.init(&first_rows, ones[0..rows], Policy.SERVED_STEP_ROWS);
-        var meta: [Policy.SERVED_STEP_ROWS]forward_dataflow.BatchedRequestMeta = undefined;
-        const lists = try forward_dataflow.GroupStepLists.init(work.allocator(), rows);
-        const n: i32 = @intCast(rows);
-
-        try scratch.reset();
-        const prep = try forward_dataflow.prepareGroupStep(ctx.dev, scratch, weights, cfg, active_route, tokens[0..rows], group, slots[0..rows], meta[0..rows], lists, null, ple_nh, null);
-        const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
-            .k_req = 1,
-            .out_idx = try scratch.allocTensor(&.{ n, 1 }, .int32),
-            .out_val = try scratch.allocTensor(&.{ n, 1 }, .float32),
-            .part_val = try scratch.allocTensor(&.{ n, 64 }, .float32),
-            .part_idx = try scratch.allocTensor(&.{ n, 64 }, .int32),
-            .nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32),
-            .scratch_logits_f32 = first.logits_f32,
-        } };
-        var cb = try ctx.beginCommandBuffer(false);
-        defer cb.release();
-        var enc = try cb.beginComputeConcurrent();
-        var tel: telemetry_mod.CallTelemetry = .{};
-        _ = forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
-            ctx.dev,
-            fc_dispatch.FcContext.runtimeOnly(ctx).cache(),
-            &enc,
-            null,
-            null,
-            scratch,
-            &prep,
-            weights,
-            cfg,
-            active_route,
-            slots[0..rows],
-            head,
-            &tel,
-        ) catch |err| {
-            std.debug.print("served_capture: the group step of {d} rows failed: {s}\n", .{ rows, @errorName(err) });
-            return err;
-        };
-        enc.end();
-        _ = try cb.commitAndWait();
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, rows, .pieces);
     }
+    for ([_]step_kernels.GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
+        try driveGroupStep(allocator, ctx, scratch, weights, cfg, active_route, first, ple_nh, Policy.A1_MAX_GROUP_ROWS, dense);
+    }
+}
+
+/// As `submitGroupGreedy` does. The requests share the tensors of `first`: nothing runs on the GPU here.
+fn driveGroupStep(
+    allocator: Allocator,
+    ctx: *qs.Context,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    first: *const forward_dataflow.SlotDataflowState,
+    ple_nh: *const ple_hash.NgramHash,
+    rows: usize,
+    dense: step_kernels.GroupDense,
+) !void {
+    var host = std.heap.ArenaAllocator.init(allocator);
+    defer host.deinit();
+    const a = host.allocator();
+    const states = try a.alloc(forward_dataflow.SlotDataflowState, rows);
+    const slots = try a.alloc(*forward_dataflow.SlotDataflowState, rows);
+    for (slots, states) |*slot, *state| {
+        state.* = first.*;
+        slot.* = state;
+    }
+    const tokens = try a.alloc(u32, rows);
+    @memset(tokens, 3);
+    const one_each = try a.alloc(u32, rows);
+    @memset(one_each, 1);
+    const group: forward_dataflow.GroupRows = try .init(try a.alloc(u32, rows), one_each, @intCast(rows));
+    const n: i32 = @intCast(rows);
+
+    try scratch.reset();
+    var prep = try forward_dataflow.prepareGroupStep(
+        ctx.dev,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        tokens,
+        group,
+        slots,
+        try a.alloc(forward_dataflow.BatchedRequestMeta, rows),
+        try .init(a, rows),
+        null,
+        ple_nh,
+        null,
+    );
+    prep.group_dense = dense;
+    const head: forward_dataflow.BatchedDecodeLmMode = .{ .topk = .{
+        .k_req = 1,
+        .out_idx = try scratch.allocTensor(&.{ n, 1 }, .int32),
+        .out_val = try scratch.allocTensor(&.{ n, 1 }, .float32),
+        .part_val = try scratch.allocTensor(&.{ n, 64 }, .float32),
+        .part_idx = try scratch.allocTensor(&.{ n, 64 }, .int32),
+        .nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32),
+        .scratch_logits_f32 = first.logits_f32,
+    } };
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    var tel: telemetry_mod.CallTelemetry = .{};
+    _ = forward_dataflow.encodeBatchedDecodeStepIntoEncoder(
+        ctx.dev,
+        fc_dispatch.FcContext.runtimeOnly(ctx).cache(),
+        &enc,
+        null,
+        null,
+        scratch,
+        &prep,
+        weights,
+        cfg,
+        active_route,
+        slots,
+        head,
+        &tel,
+    ) catch |err| {
+        std.debug.print("served_capture: the group step of {d} rows ({s}) failed: {s}\n", .{ rows, @tagName(dense), @errorName(err) });
+        return err;
+    };
+    enc.end();
+    _ = try cb.commitAndWait();
 }
 
 fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute) !void {

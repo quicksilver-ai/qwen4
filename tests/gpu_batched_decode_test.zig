@@ -595,6 +595,139 @@ fn runHintPack(label: []const u8, trunk_kind: layout.TrunkKind, kind: layout.Exp
     exec.step_log_count = 1000;
     try std.testing.expectEqual(MAX_B, exec.groupRows());
     try verifyExecutorBatchedParity(label, &exec, &nh);
+    if (trunk_kind == .hint8 and kind == .hint4v2_s16d16) {
+        try verifyGroupDenseLayers(&exec);
+        try verifyGroupDense(&exec, &nh);
+    }
+}
+
+fn relativeError(want: []const f32, got: []const f32) f64 {
+    var diff: f64 = 0;
+    var size: f64 = 0;
+    for (want, got) |w, g| {
+        diff += (@as(f64, w) - g) * (@as(f64, w) - g);
+        size += @as(f64, w) * w;
+    }
+    return @sqrt(diff / size);
+}
+
+/// Each dense layer alone, in each form, against the pieces. Above 12 rows a prompt runs the INT8 form.
+fn verifyGroupDenseLayers(exec: *metal_exec.MetalExecutor) !void {
+    const ld = qwen4.linear_dispatch;
+    var arena = try exec.ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+    const rows = 16;
+    for (exec.weights.layers) |*layer| {
+        const Layer = struct { name: []const u8, w: @TypeOf(layer.attn.full.o_proj) };
+        const layers: [2]Layer = switch (layer.attn) {
+            .linear => |g| .{ .{ .name = "GDN in", .w = g.in_proj_qkvz.? }, .{ .name = "GDN out", .w = g.out_proj } },
+            .full => |f| .{ .{ .name = "attention in", .w = f.joined_qkvi.? }, .{ .name = "attention out", .w = f.o_proj } },
+        };
+        for (layers) |l| {
+            const n = l.w.hint8.w_q.shape[0];
+            const k = l.w.hint8.w_q.shape[1];
+            // The step gives the output layers rotated inputs.
+            if (k != 2048) continue;
+            try arena.reset();
+            const x = try arena.allocTensor(&.{ rows, k }, .bfloat16);
+            var prng = std.Random.DefaultPrng.init(0xDE45E);
+            for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(prng.random().floatNorm(f32) * 0.3);
+            var want: ?[]f32 = null;
+            defer if (want) |v| alloc.free(v);
+            for (std.enums.values(qwen4.step_kernels.GroupDense)) |dense| {
+                const y = try arena.allocTensor(&.{ rows, n }, .bfloat16);
+                var cache: ld.ActCache = .{};
+                var cb = try exec.ctx.beginCommandBuffer(false);
+                var enc = try cb.beginComputeConcurrent();
+                try ld.encodeLinear(exec.ctx.dev, exec.fcCache(), &enc, x, l.w, y, &cache, .{
+                    .rot_bf16 = try arena.allocTensor(&.{ rows, k }, .bfloat16),
+                    .quant_i8 = try arena.allocTensor(&.{ rows, k }, .int8),
+                    .quant_s = try arena.allocTensor(&.{ @divExact(k, 256), rows }, .float32),
+                    .force_hint8_gemv_chunked = true,
+                    .group_dense = dense,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+                const got = try alloc.alloc(f32, y.elemCount());
+                for (got, y.hostSlice(u16).?) |*g, bits| g.* = qs.bf16ToF32(bits);
+                if (want) |v| {
+                    defer alloc.free(got);
+                    const e = relativeError(v, got);
+                    std.debug.print("[group dense] {s}, {s}: relative error {d:.5}\n", .{ l.name, @tagName(dense), e });
+                    try std.testing.expect(e < @as(f64, if (dense == .one_launch) 0.0001 else 0.02));
+                } else want = got;
+            }
+        }
+    }
+}
+
+/// `MLX_SERVE_QWEN4_GROUP_DENSE`: up to 12 rows nothing changes. Above, the logits differ a little from the default, each
+/// request gets the same bits in every row of the step and beside other requests, and no kernel is made late.
+fn verifyGroupDense(exec: *metal_exec.MetalExecutor, nh: *const qwen4.ple_hash.NgramHash) !void {
+    const option = "MLX_SERVE_QWEN4_GROUP_DENSE";
+    defer _ = unsetenv(option);
+    const vocab: usize = @intCast(exec.cfg.vocab_size);
+    const logits = try alloc.alloc(f32, 4 * MAX_B * vocab);
+    defer alloc.free(logits);
+    const Run = struct {
+        /// Row `i` of the step holds request `(i * 7 + turn) % rows`; its logits go to the line of the request.
+        fn step(ex: *metal_exec.MetalExecutor, hash: *const qwen4.ple_hash.NgramHash, rows: usize, turn: usize, line: usize, out: []f32) !void {
+            var ids: [MAX_B]u32 = undefined;
+            var toks: [MAX_B]u32 = undefined;
+            for (0..rows) |i| {
+                const r = (i * 7 + turn) % rows;
+                ids[i] = @intCast(r);
+                toks[i] = @intCast((r * 67 + 19) % VOCAB);
+                seedSlotState(ex.slotStatePtr(ids[i]).?, SLOT_POSITIONS[r], 0x5107_0000 + r);
+            }
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            const raw = try alloc.alloc(f32, rows * line);
+            defer alloc.free(raw);
+            _ = try ex.runBatchedDecodeStep(ids[0..rows], toks[0..rows], hash, &tel, raw);
+            for (ids[0..rows], 0..) |r, i| @memcpy(out[r * line ..][0..line], raw[i * line ..][0..line]);
+        }
+    };
+    const default = logits[0 .. MAX_B * vocab];
+    const got = logits[MAX_B * vocab ..][0 .. MAX_B * vocab];
+    const turned = logits[2 * MAX_B * vocab ..][0 .. MAX_B * vocab];
+    const fewer = logits[3 * MAX_B * vocab ..][0 .. MAX_B * vocab];
+    const late = fc_dispatch.lateFcSpecializations();
+    const compiled = runtimeCompileCount(exec.ctx.dev);
+    for ([_][*:0]const u8{ "1", "2" }) |setting| {
+        for ([_]usize{ 12, 16, 24, 32 }) |rows| {
+            const n = rows * vocab;
+            _ = unsetenv(option);
+            try Run.step(exec, nh, rows, 0, vocab, default);
+            _ = setenv(option, setting, 1);
+            try Run.step(exec, nh, rows, 0, vocab, got);
+            try Run.step(exec, nh, rows, 3, vocab, turned);
+            try std.testing.expectEqualSlices(f32, got[0..n], turned[0..n]);
+            // The error of a request against its default logits: 0 for equal ones, about 1.4 for unrelated ones.
+            var most: f64 = 0;
+            var sum: f64 = 0;
+            for (0..rows) |r| {
+                const e = relativeError(default[r * vocab ..][0..vocab], got[r * vocab ..][0..vocab]);
+                most = @max(most, e);
+                sum += e;
+            }
+            const unrelated = relativeError(default[0..vocab], default[vocab..][0..vocab]);
+            std.debug.print("[group dense {s}] {d} rows: relative error {d:.5} on average, {d:.5} at most; of two requests {d:.5}\n", .{ setting, rows, sum / @as(f64, @floatFromInt(rows)), most, unrelated });
+            if (rows == 12) {
+                try std.testing.expectEqualSlices(f32, default[0..n], got[0..n]);
+                continue;
+            }
+            // Equal logits would mean that the setting does not reach the layers.
+            try std.testing.expect(most > 0);
+            // A pack of random weights makes small differences large, so only the average has a limit here. The strict
+            // one is that of `verifyGroupDenseLayers`.
+            try std.testing.expect(sum / @as(f64, @floatFromInt(rows)) < 0.25 * unrelated);
+            // The first 13 requests without the others.
+            try Run.step(exec, nh, 13, 0, vocab, fewer);
+            try std.testing.expectEqualSlices(f32, got[0 .. 13 * vocab], fewer[0 .. 13 * vocab]);
+        }
+    }
+    try std.testing.expectEqual(late, fc_dispatch.lateFcSpecializations());
+    if (metal_exec.served_aot.enabled) try std.testing.expectEqual(compiled, runtimeCompileCount(exec.ctx.dev));
 }
 
 fn verifyPromptTailInvariance(

@@ -389,6 +389,50 @@ pub fn forceChunkedDenseGemv(kind: StepDispatchKind) bool {
     return kind == .batched_decode;
 }
 
+/// How a step for several requests runs its HINT8 dense layers above `DENSE_GEMV_MAX_ROWS` rows. `pieces` gives each
+/// request the bits that it has alone; the others do not. Packed trunks always run `pieces`.
+pub const GroupDense = enum {
+    /// Launches of up to `DENSE_GEMV_MAX_ROWS` rows.
+    pieces,
+    /// One launch with the same BF16 inputs.
+    one_launch,
+    /// The same, but the input layers of GDN and attention read INT8 inputs, as in a prompt.
+    one_launch_i8,
+
+    /// From `MLX_SERVE_QWEN4_GROUP_DENSE` (0, 1, 2). The default stays until a server test shows that another is faster.
+    pub fn configured() GroupDense {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DENSE") orelse return .pieces;
+        return fromText(std.mem.span(raw));
+    }
+
+    fn fromText(text: []const u8) GroupDense {
+        const n = std.fmt.parseInt(u8, std.mem.trim(u8, text, " \t\r\n"), 10) catch return .pieces;
+        return switch (n) {
+            1 => .one_launch,
+            2 => .one_launch_i8,
+            else => .pieces,
+        };
+    }
+
+    pub fn inOneLaunch(self: GroupDense, rows: u32) bool {
+        return self != .pieces and rows > DENSE_GEMV_MAX_ROWS and rows <= turbonax_nax_int8.w8a16.B256_MAX_M;
+    }
+};
+
+test "step_kernels: MLX_SERVE_QWEN4_GROUP_DENSE changes only dense layers of more rows than one piece" {
+    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("0"));
+    try std.testing.expectEqual(GroupDense.one_launch, GroupDense.fromText(" 1\n"));
+    try std.testing.expectEqual(GroupDense.one_launch_i8, GroupDense.fromText("2"));
+    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("3"));
+    try std.testing.expectEqual(GroupDense.pieces, GroupDense.fromText("yes"));
+    for ([_]GroupDense{ .one_launch, .one_launch_i8 }) |dense| {
+        try std.testing.expect(!dense.inOneLaunch(DENSE_GEMV_MAX_ROWS));
+        try std.testing.expect(dense.inOneLaunch(DENSE_GEMV_MAX_ROWS + 1));
+        try std.testing.expect(dense.inOneLaunch(BatchGroupPolicy.SERVED_STEP_ROWS));
+    }
+    try std.testing.expect(!GroupDense.pieces.inOneLaunch(16));
+}
+
 /// Most rows of one launch of the BF16 LM head. A batch of more rows takes two launches (`launchRows`), any other step
 /// runs the FP32 head in launches of up to 8.
 pub fn bf16HeadMaxRows(kind: StepDispatchKind) u32 {
