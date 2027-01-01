@@ -2,12 +2,13 @@
 //! HINT8 and HINT4L packs with a DFlash2 drafter, opened and served by the engine. The answers with drafts must be the
 //! answers without: tokens, length and reason, also when the answer ends inside a draft.
 //!
-//! The packs are small and random (`hint_pack_layout.zig`). Only eight tokens can come out, so that random drafts hit.
+//! The packs are small and random (`hint_pack_write.zig`). Only eight tokens can come out, so that random drafts hit.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 const layout = @import("hint_pack_layout.zig");
+const writePack = @import("hint_pack_write.zig").writePack;
 
 const vt = qwen4.vtable;
 const entry = qwen4.engine_entry;
@@ -15,118 +16,9 @@ const Span = vt.Span(u32);
 const alloc = std.testing.allocator;
 
 const VOCAB = 1024;
-const LIVE = 8;
-/// The tokens that can come out: 7, 135, 263, ...
-fn isLive(token: usize) bool {
-    return token % (VOCAB / LIVE) == 7;
-}
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-
-/// The check step picks its best token from a short list that a 2-bit copy of the head makes. With these rows the copy
-/// is exact. They come in pairs of opposite sign, so that one live logit is always above zero; all others are almost zero.
-fn fillHead(bytes: []u8) void {
-    const levels = [4]i8{ -96, -32, 32, 96 };
-    for (bytes) |*x| x.* = @bitCast(levels[x.* & 3]);
-    const row = 2048;
-    for (0..VOCAB / 2) |t| {
-        if (!isLive(t)) continue;
-        for (bytes[t * row ..][0..row], bytes[(t + VOCAB / 2) * row ..][0..row]) |x, *y| y.* = @bitCast(-@as(i8, @bitCast(x)));
-    }
-}
-
-/// Packed-trunk HINTv2 equivalent of `fillHead`: each 256-block repeats plane 0 across all `bits`
-/// planes so every entry is two-level (`0` or `(1<<bits)-1`, exact under Q2), and live rows come in
-/// bitwise-inverted opposite-sign pairs `(t, t + VOCAB/2)` with identical `mscales`.
-fn fillHeadHintV2Weight(bytes: []u8, row_bytes: usize) void {
-    const blocks_per_row: usize = 2048 / 256;
-    const block_bytes: usize = row_bytes / blocks_per_row;
-    const planes: usize = block_bytes / 32;
-    for (0..VOCAB) |t| {
-        const row = bytes[t * row_bytes ..][0..row_bytes];
-        for (0..blocks_per_row) |b| {
-            const blk = row[b * block_bytes ..][0..block_bytes];
-            for (1..planes) |p| {
-                @memcpy(blk[p * 32 ..][0..32], blk[0..32]);
-            }
-        }
-    }
-    for (0..VOCAB / 2) |t| {
-        if (!isLive(t)) continue;
-        for (bytes[t * row_bytes ..][0..row_bytes], bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes]) |x, *y| y.* = ~x;
-    }
-}
-
-fn fillHeadHintV2Mscales(bytes: []u8, row_bytes: usize) void {
-    for (0..VOCAB / 2) |t| {
-        if (!isLive(t)) continue;
-        @memcpy(bytes[(t + VOCAB / 2) * row_bytes ..][0..row_bytes], bytes[t * row_bytes ..][0..row_bytes]);
-    }
-}
-
-/// Fills one tensor. The sizes keep the outputs of every layer near 1.
-fn fill(e: layout.Entry, bytes: []u8, r: std.Random) void {
-    const has = struct {
-        fn f(name: []const u8, part: []const u8) bool {
-            return std.mem.indexOf(u8, name, part) != null;
-        }
-    }.f;
-    if (std.mem.eql(u8, e.dtype, "F32")) {
-        const v: []align(1) f32 = std.mem.bytesAsSlice(f32, bytes);
-        if (has(e.name, "A_log")) {
-            for (v) |*x| x.* = -2.0 + (r.float(f32) - 0.5) * 2.0;
-        } else if (has(e.name, "lm_head")) {
-            for (v, 0..) |*x, i| x.* = if (isLive(i % VOCAB)) 0.008 else 1e-6;
-        } else {
-            const scale: f32 = if (has(e.name, "input_mix_weight_down")) 0.0005 else if (has(e.name, "input_mix_weight_up")) 0.002 else if (has(e.name, "experts") and e.shape[1] > e.shape[2]) 0.0015 else 0.0006;
-            for (v) |*x| x.* = scale;
-        }
-        return;
-    }
-    if (!std.mem.eql(u8, e.dtype, "BF16")) {
-        r.bytes(bytes);
-        if (has(e.name, "lm_head")) {
-            if (std.mem.eql(u8, e.dtype, "I8")) {
-                fillHead(bytes);
-            } else if (std.mem.endsWith(u8, e.name, ".weight") and e.shape.len == 2) {
-                fillHeadHintV2Weight(bytes, @intCast(e.shape[1]));
-            } else if (std.mem.endsWith(u8, e.name, ".mscales") and e.shape.len == 2) {
-                fillHeadHintV2Mscales(bytes, @intCast(e.shape[1]));
-            }
-        }
-        return;
-    }
-    const center: f32 = if (has(e.name, "norm")) 1.0 else 0.0;
-    const amp: f32 = if (has(e.name, "norm")) 0.2 //
-        else if (has(e.name, "embed_tokens") or has(e.name, "dt_bias")) 0.25 //
-        else if (has(e.name, "block_inject_weight")) 0.02 //
-        else if (has(e.name, "conv1d")) 0.15 //
-        else if (has(e.name, "ple_embedding")) 0.3 //
-        else if (has(e.name, "mlp.gate.weight") or has(e.name, "codebook")) 0.15 //
-        else if (has(e.name, "base_kernel")) 0.1 //
-        else if (has(e.name, "hidden_projection")) 0.08 //
-        else 0.04;
-    const v: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
-    for (v) |*x| x.* = qs.f32ToBf16(center + (r.float(f32) - 0.5) * 2.0 * amp);
-}
-
-fn writePack(io: std.Io, dir: std.Io.Dir, a: std.mem.Allocator, pack: layout.Pack, seed: u64) !void {
-    try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
-    var prng = std.Random.DefaultPrng.init(seed);
-    var f = try dir.createFile(io, "model.safetensors", .{ .truncate = true });
-    defer f.close(io);
-    try f.writeStreamingAll(io, try layout.header(a, pack.entries));
-    var largest: u64 = 0;
-    for (pack.entries) |e| largest = @max(largest, layout.byteLen(e));
-    const buf = try alloc.alloc(u8, @intCast(largest));
-    defer alloc.free(buf);
-    for (pack.entries) |e| {
-        const bytes = buf[0..@intCast(layout.byteLen(e))];
-        fill(e, bytes, prng.random());
-        try f.writeStreamingAll(io, bytes);
-    }
-}
 
 const Answer = struct {
     mu: std.Io.Mutex = .init,
@@ -528,7 +420,7 @@ test "DFlash2 through the engine: answers with drafts are the answers without, H
     try runPackWithTrunk(.hint6v2_s16d16, .hint4v2_s16d16);
 }
 
-test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-bit" {
+test "packed HINTv2 248K lm_head decode_batch at 9..16 rows and M=64 matches M=1 bit-for-bit" {
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -646,9 +538,24 @@ test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-
         @memcpy(ref_bf16, logits_bf16.hostSlice(u16).?);
     }
 
-    // Verify decode_batch M=13 (chunks 8+5) and M=64 (8x8) with trunk_i8=null match M=1 0-ULP!
+    // A batch of 9 to 16 rows runs one BF16 launch. Outside a batch, more than 8 rows run FP32 launches of up to 8.
     var nonzero: usize = 0;
-    for ([_]i32{ 13, 64 }) |rows| {
+    for ([_]struct { rows: i32, batch: bool, f32_launches: bool }{
+        .{ .rows = 9, .batch = true, .f32_launches = false },
+        .{ .rows = 10, .batch = true, .f32_launches = false },
+        .{ .rows = 11, .batch = true, .f32_launches = false },
+        .{ .rows = 12, .batch = true, .f32_launches = false },
+        .{ .rows = 13, .batch = true, .f32_launches = false },
+        .{ .rows = 14, .batch = true, .f32_launches = false },
+        .{ .rows = 15, .batch = true, .f32_launches = false },
+        .{ .rows = 16, .batch = true, .f32_launches = false },
+        .{ .rows = 8, .batch = false, .f32_launches = false },
+        .{ .rows = 9, .batch = false, .f32_launches = true },
+        .{ .rows = 12, .batch = false, .f32_launches = true },
+        .{ .rows = 13, .batch = false, .f32_launches = true },
+        .{ .rows = 64, .batch = false, .f32_launches = true },
+    }) |case| {
+        const rows = case.rows;
         const elems: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(N));
         @memset(logits_f32.hostSlice(f32).?[0..elems], @bitCast(@as(u32, 0x7FC00000)));
         @memset(logits_bf16.hostSlice(u16).?[0..elems], 0xDEAD);
@@ -668,13 +575,13 @@ test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-
             x_m,
             bf16_m,
             logits_f32,
-            .{ .rot_bf16 = rot_m, .trunk_i8 = null },
+            .{ .rot_bf16 = rot_m, .trunk_i8 = null, .force_hint8_gemv_chunked = case.batch },
             rows,
             N,
             @intCast(K),
             .f32_host,
         );
-        try std.testing.expect(used_f32);
+        try std.testing.expectEqual(case.f32_launches, used_f32);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -692,7 +599,7 @@ test "packed HINTv2 248K lm_head decode_batch M=13 and M=64 matches M=1 bit-for-
         }
     }
     try std.testing.expect(nonzero > 1000);
-    std.debug.print("[hintv2 lm_head] decode_batch M=13 and M=64 (N=248320, K=2048, trunk_i8=null) 0-ULP bit-identical to M=1 ({d} nonzero logits)\n", .{nonzero});
+    std.debug.print("[hintv2 lm_head] decode_batch M=9..16 and M=64 (N=248320, K=2048, trunk_i8=null) 0-ULP bit-identical to M=1 ({d} nonzero logits)\n", .{nonzero});
 }
 
 test "DFlash2 through the engine: answers with drafts are the answers without, HINT5-E3-P4" {

@@ -981,10 +981,11 @@ fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
         .act_q_i8 = try arena.allocTensor(&.{ m_tot, 256 }, .int8),
         .act_s_f32 = try arena.allocTensor(&.{m_tot}, .float32),
     };
+    const round_rows = qwen4.routes.forward_dataflow.HC_DEC_ROUND_ROWS;
     const sc_ref: qwen4.routes.forward_dataflow.HcScratch = .{
-        .n4 = try arena.allocTensor(&.{ 8, 4, 2048 }, .bfloat16),
-        .down_part_f32 = try arena.allocTensor(&.{ 8, 4, 256 }, .float32),
-        .inj_part_f32 = try arena.allocTensor(&.{ 8, 4, 4 }, .float32),
+        .n4 = try arena.allocTensor(&.{ round_rows, 4, 2048 }, .bfloat16),
+        .down_part_f32 = try arena.allocTensor(&.{ round_rows, 4, 256 }, .float32),
+        .inj_part_f32 = try arena.allocTensor(&.{ round_rows, 4, 4 }, .float32),
     };
 
     var cb = try ctx.beginCommandBuffer(false);
@@ -2423,6 +2424,7 @@ const SlotN = struct {
     qtl: [MAX_LAYERS]u32,
     qnb: [MAX_LAYERS]u32,
     ple_cs: ?qs.Tensor,
+    ple_cs_alt: ?qs.Tensor,
     logits: qs.Tensor,
 
     fn init(a: *qs.Arena, n_gdn: usize, n_full: usize, has_ple: bool, cw: u32, v_sz: usize) !@This() {
@@ -2441,6 +2443,7 @@ const SlotN = struct {
             .qtl = @splat(0),
             .qnb = @splat(0),
             .ple_cs = if (has_ple) try a.allocTensor(&.{ 1, 9, 8192 }, .bfloat16) else null,
+            .ple_cs_alt = if (has_ple) try a.allocTensor(&.{ 1, 9, 8192 }, .bfloat16) else null,
             .logits = try a.allocTensor(&.{ 1, @intCast(v_sz) }, .float32),
         };
         for (0..n_gdn) |i| {
@@ -2474,6 +2477,7 @@ const SlotN = struct {
             self.qnb[i] = 0;
         }
         if (self.ple_cs) |pcs| @memset(pcs.hostSlice(u16).?, 0);
+        if (self.ple_cs_alt) |pcs| @memset(pcs.hostSlice(u16).?, 0);
         @memset(self.logits.hostSlice(f32).?, 0.0);
         return .{
             .gdn_states = self.gdn_st[0..self.n_gdn],
@@ -2488,6 +2492,8 @@ const SlotN = struct {
             .qsa_k_tail_lens = self.qtl[0..self.n_full],
             .qsa_nb_cached = self.qnb[0..self.n_full],
             .ple_conv_state = self.ple_cs,
+            .ple_conv_state_alt = self.ple_cs_alt,
+            .ple_conv_buf_idx = 0,
             .ple_conv_valid = false,
             .ple_prev_toks = @splat(0),
             .ple_prev_valid = false,
@@ -3209,8 +3215,10 @@ const PleCaseHash = struct {
     ple_state_sha256: *const [64]u8,
 };
 
-/// Trunk (`77a2dba9`) 0-ULP bit-exact SHA-256 hashes for `P = 216` across 1-chunk (`1x216`),
-/// 2-chunk (`2x108`), and 3-chunk (`3x72`) prefill (`M > 64` per chunk, direct & `tail_decode_one`).
+/// 0-ULP bit-exact SHA-256 hashes for `P = 216` across 1-chunk (`1x216`), 2-chunk (`2x108`),
+/// and 3-chunk (`3x72`) prefill (`M > 64` per chunk, direct & `tail_decode_one`).
+/// `c1_*` (`1x216`, cold chunk 0) retains trunk (`77a2dba9`) bits unchanged; `c2_*` and `c3_*`
+/// run fused `PleGateNormConvAddV2` (`has_prev = 1`, #423) on continuation chunks.
 /// Pinning both `logits_f32` and final `ple_conv_state` catches any 1-ULP continuation drift
 /// (such as non-exact head repair on rows `0..8`) or chunk-boundary state loss immediately.
 const PleContGolden = struct {
@@ -3232,20 +3240,20 @@ const TRUNK_GOLDEN_4L_HINT8: PleContGolden = .{
         .ple_state_sha256 = "03fa3dacb3d6bd003ec1cd077329a8161e00b6b57d2be3e84d639ef157f9ae5c",
     },
     .c2_dir = .{
-        .logits_sha256 = "929d7fc2bf2b7fb63df8f6e5b81d913bc10c3d881c1a59ed0222d40d2fcceb46",
-        .ple_state_sha256 = "3b7d0a3b5b126bfc7ce706bf8941fdad63e3b2aa1260f6910caee13bcc6a3663",
+        .logits_sha256 = "61b48ac60cb98aeca5261c1861df7f55504f1cc1856adc0061b5fab417a99f06",
+        .ple_state_sha256 = "965d87c674619c50be86d1f4373411aa757b47e47b7516c689a7a7c40dbfb352",
     },
     .c2_t1 = .{
-        .logits_sha256 = "835210cfe985763a98a96e0e00a55c1794595882a79a1ec126940f88cad70939",
-        .ple_state_sha256 = "cfaf41be38fcf96c82e4cae9db2cc6cfec35da0fadc02e63e6c4a07ef1861e94",
+        .logits_sha256 = "613e2e3031d9791a770e553d5c7f973eaec4471ec8a4557c9ab76ec429539375",
+        .ple_state_sha256 = "ae1304d04f95e6beef20a6e7b5afa68a4cfbdfa14f55cb256f92e676306c275e",
     },
     .c3_dir = .{
-        .logits_sha256 = "d048c7b78787f3fe28aad1aa11406ef420e59577ef6ab31828b106591391b3a5",
-        .ple_state_sha256 = "713aad439f23cf884432f0c7efb88e6823c1752358784e844e92de441cb8bd99",
+        .logits_sha256 = "a2b01040f9209568c44d59e7cba0af514d4c4eedc17c3fe8baf4d8ff3be55da7",
+        .ple_state_sha256 = "35f569af54f11f76664fcce5141865a9ac5ee54f9a8e47b981bb01f6935f6cf0",
     },
     .c3_t1 = .{
-        .logits_sha256 = "7219435fefa9ac9c14ea80ded36aaa707c0c55c7aaa068f479d46fdefdb73087",
-        .ple_state_sha256 = "cd02b2879cbcf9221bdd1b062814f6bc00f1ae4a69a36e3c53de4c402d560129",
+        .logits_sha256 = "69afee66be814e40182147284b8ac44a3f55f9dab6da6dc1b938bb95ca7b5eb2",
+        .ple_state_sha256 = "decece8a82316e5422fe6e9731c35dc764ddd0b8249bebd8387177e97e2fcd77",
     },
 };
 
@@ -3259,20 +3267,20 @@ const TRUNK_GOLDEN_4L_HINT4L: PleContGolden = .{
         .ple_state_sha256 = "1d97697568b08a8f5c28bfaf025f2297bd574eb1a0790bab29117e577623c11f",
     },
     .c2_dir = .{
-        .logits_sha256 = "90acc4ec06d02fc1ad69af1394a48da214aaeedb0741337095bdb34f3b842d24",
-        .ple_state_sha256 = "702e0607dd74162400902bdf7bf6da62d04f2354cc3ef7552a0249ca27e53617",
+        .logits_sha256 = "b30d1b58a9a9b25d133eb18623d22335d3f61135ba3c0bbc4934c220d542ca16",
+        .ple_state_sha256 = "3dd37c40bedb17bb977a1e18c8a7b3054c74296b1b6aa6593b65444e406d20f2",
     },
     .c2_t1 = .{
-        .logits_sha256 = "2252e673870570d6ff0ec124cb4882d423b891b0fd3ce30ce3eb0330f07aae45",
-        .ple_state_sha256 = "6d871b39c13dd9070666cd16c0267835614e5e756c5ecd342c75f6ab61db7599",
+        .logits_sha256 = "68749702010fbd0f946d1ed51b0c5438d8b2e8de89ecfb83bff975ae774386c0",
+        .ple_state_sha256 = "ff5bfbb84c7a5bbaa4e0938de3aed2dbb882d0ba98838452ae9bb4756984718c",
     },
     .c3_dir = .{
-        .logits_sha256 = "4b151e17cb92ad1dead7d0e78e50ec0a04b1ec8a5d14800fa55dfe904fac70cd",
-        .ple_state_sha256 = "9adb24488a0ca387e5a3fbc845ffd5a99a8ec967dbe25d123a6905b695177c7d",
+        .logits_sha256 = "382c76aaf5c9f4bf746fa5e5ac646dd0bd277740031c6d840152fcf4d85bd20d",
+        .ple_state_sha256 = "238ff773575538e9b37b8a9ffe5a7d2e8cb671bc732308dca192cd08e5d13423",
     },
     .c3_t1 = .{
-        .logits_sha256 = "10f1146ebd6580cf4da8e2b57b5c0990bf8a8bf5a1a3822ebd8a9774d9ed98f0",
-        .ple_state_sha256 = "fcc7ea12d887c76235022ff5b41d1565753df20b6bf8fad323ab8f2cff2c13e8",
+        .logits_sha256 = "3dbc3b99f60624413a35d190971a28008f7d52c571070274ceb75c8757e3c3aa",
+        .ple_state_sha256 = "f82d85a65dd401360598a6bad92d1cd6bda8f488b63b14ee79371a677403802a",
     },
 };
 
@@ -3339,10 +3347,12 @@ fn runPromptChunkedWithPle(
     chunk_sz: usize,
     tail_decode_one: bool,
     drop_ple_before_chunk: ?usize,
+    use_ple_alt: bool,
     out_logits: []f32,
     out_ple_state: []u16,
 ) !void {
     var slot = slot_b.reset();
+    if (!use_ple_alt) slot.ple_conv_state_alt = null;
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
     const prefix_len: usize = if (tail_decode_one and prompt.len > 1) prompt.len - 1 else prompt.len;
     var pos: usize = 0;
@@ -3350,7 +3360,7 @@ fn runPromptChunkedWithPle(
     while (pos < prefix_len) {
         if (drop_ple_before_chunk) |drop_idx| {
             if (chunk_idx == drop_idx) {
-                if (slot.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
+                if (slot.activePleConvState()) |pcs| @memset(pcs.hostSlice(u16).?, 0);
                 slot.ple_conv_valid = false;
             }
         }
@@ -3392,7 +3402,7 @@ fn runPromptChunkedWithPle(
         );
     }
     @memcpy(out_logits, slot.logits_f32.hostSlice(f32).?[0..out_logits.len]);
-    @memcpy(out_ple_state, slot.ple_conv_state.?.hostSlice(u16).?[0..out_ple_state.len]);
+    @memcpy(out_ple_state, slot.activePleConvState().?.hostSlice(u16).?[0..out_ple_state.len]);
 }
 
 /// Direct PLE continuation kernel 0-ULP proof (`encodePleConv` with `has_prev = true`, `M > 64`):
@@ -3614,16 +3624,16 @@ fn runPleContinuationChecks(
     defer alloc.free(tmp_ple);
 
     // 1) 1-chunk reference: 1 x 216 (direct) and 215 + 1 (tail_decode_one)
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 216, false, null, ref_dir_logits, ref_dir_ple);
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 216, true, null, ref_t1_logits, ref_t1_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 216, false, null, true, ref_dir_logits, ref_dir_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 216, true, null, true, ref_t1_logits, ref_t1_ple);
 
     // 2) 2 chunks > 64: 2 x 108 (direct) and 108 + 107 + 1 (tail_decode_one)
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, null, c2_dir_logits, c2_dir_ple);
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, true, null, c2_t1_logits, c2_t1_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, null, true, c2_dir_logits, c2_dir_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, true, null, true, c2_t1_logits, c2_t1_ple);
 
     // 3) 3 chunks > 64: 3 x 72 (direct) and 72 + 72 + 71 + 1 (tail_decode_one)
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, null, c3_dir_logits, c3_dir_ple);
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, true, null, c3_t1_logits, c3_t1_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, null, true, c3_dir_logits, c3_dir_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, true, null, true, c3_t1_logits, c3_t1_ple);
 
     const cases = .{
         .{ "1x216_dir", ref_dir_logits, ref_dir_ple, ref_dir_logits, ref_dir_ple, golden.c1_dir },
@@ -3671,29 +3681,69 @@ fn runPleContinuationChecks(
         };
     }
 
-    // 4) Strict 0-ULP repeatability on both 2x108 and 3x72 (logits AND ple_conv_state)
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, null, tmp_logits, tmp_ple);
+    // 4) Strict 0-ULP repeatability on 2x108 (with and without ple_conv_state_alt) and 3x72
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, null, true, tmp_logits, tmp_ple);
     try expectBitExactF32(label_prefix ++ "_2x108_dir_repeat_logits", tmp_logits, c2_dir_logits);
     try expectBitExactU16Slice(label_prefix ++ "_2x108_dir_repeat_ple_state", tmp_ple, c2_dir_ple);
 
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, null, tmp_logits, tmp_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, null, false, tmp_logits, tmp_ple);
+    try expectBitExactF32(label_prefix ++ "_2x108_no_alt_vs_pingpong_logits", tmp_logits, c2_dir_logits);
+    try expectBitExactU16Slice(label_prefix ++ "_2x108_no_alt_vs_pingpong_ple_state", tmp_ple, c2_dir_ple);
+
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, null, true, tmp_logits, tmp_ple);
     try expectBitExactF32(label_prefix ++ "_3x72_dir_repeat_logits", tmp_logits, c3_dir_logits);
     try expectBitExactU16Slice(label_prefix ++ "_3x72_dir_repeat_ple_state", tmp_ple, c3_dir_ple);
 
     // 5) Planted PLE-state-only drop defect rejections (GDN & KV caches untouched!):
     //    - Defect A: drop ple_conv_state between chunk 0 and chunk 1 in 2x108
     //    - Defect B: drop ple_conv_state between chunk 1 and chunk 2 in 3x72
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, 1, tmp_logits, tmp_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 108, false, 1, true, tmp_logits, tmp_ple);
     const def_c01 = maxAbsF32(tmp_logits, c2_dir_logits);
     const def_c01_sha = sha256Hex(std.mem.sliceAsBytes(tmp_logits));
     std.debug.print("ple-cont[{s} defect_drop_ple_c01]: l_diff={d:.6} sha_changed={}\n", .{ label_prefix, def_c01, !std.mem.eql(u8, &def_c01_sha, golden.c2_dir.logits_sha256) });
     if (!(def_c01 >= 0.005) or std.mem.eql(u8, &def_c01_sha, golden.c2_dir.logits_sha256)) return error.PleDropC01Undetected;
 
-    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, 2, tmp_logits, tmp_ple);
+    try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, &prompt216, 72, false, 2, true, tmp_logits, tmp_ple);
     const def_c12 = maxAbsF32(tmp_logits, c3_dir_logits);
     const def_c12_sha = sha256Hex(std.mem.sliceAsBytes(tmp_logits));
     std.debug.print("ple-cont[{s} defect_drop_ple_c12]: l_diff={d:.6} sha_changed={}\n", .{ label_prefix, def_c12, !std.mem.eql(u8, &def_c12_sha, golden.c3_dir.logits_sha256) });
     if (!(def_c12 >= 0.005) or std.mem.eql(u8, &def_c12_sha, golden.c3_dir.logits_sha256)) return error.PleDropC12Undetected;
+
+    // 6) 2-piece prompt with trailing piece < 9 rows (`128 + 5` vs monolithic `133`):
+    //    chunk 0 (M=128) runs V2 -> chunk 1 (M=5 < 9) runs `can_ple_joined` + `encodePleDilatedConvAdd`
+    //    with ping-pong `prev_state` handoff, plus planted drop-between-pieces rejection.
+    {
+        const p133 = prompt216[0..133];
+        try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, p133, 133, false, null, true, ref_dir_logits, ref_dir_ple);
+        try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, p133, 128, false, null, true, c2_dir_logits, c2_dir_ple);
+        const l_diff = maxAbsF32(c2_dir_logits, ref_dir_logits);
+        const l_mag = maxAbsSlice(ref_dir_logits);
+        const p_stat = maxAbsU16Slice(c2_dir_ple, ref_dir_ple);
+        const p_mag = @max(maxMagU16Slice(ref_dir_ple), 1e-3);
+        const top_eq = argmaxSlice(c2_dir_logits).idx == argmaxSlice(ref_dir_logits).idx;
+        // Cross-regime bound: chunk 0 (`M=128`) & monolithic (`M=133`) use W8A8/INT8-HC prefill,
+        // while trailing chunk 1 (`M=5`) uses W8A16/FP32-HC small-M decode + `can_ple_joined`.
+        const l_tol = derivedModelBound(cfg.num_hidden_layers, l_mag, false);
+        const p_tol = 6.0 * BF16_ULP * p_mag;
+        std.debug.print(
+            "ple-cont[{s} 128+5_dir]: l_diff={d:.6} (bound={d:.6}) top_eq={} p_diff={d:.6} (mm={d}/{d} bound={d:.6})\n",
+            .{ label_prefix, l_diff, l_tol, top_eq, p_stat.max_abs, p_stat.mismatches, ple_st_elems, p_tol },
+        );
+        expectClose(label_prefix ++ "_128+5_dir_logits", l_diff, l_tol, top_eq) catch |e| {
+            if (first_err == null) first_err = e;
+        };
+        expectClose(label_prefix ++ "_128+5_dir_ple_state", p_stat.max_abs, p_tol, true) catch |e| {
+            if (first_err == null) first_err = e;
+        };
+        try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, p133, 128, false, null, true, tmp_logits, tmp_ple);
+        try expectBitExactF32(label_prefix ++ "_128+5_dir_repeat_logits", tmp_logits, c2_dir_logits);
+        try expectBitExactU16Slice(label_prefix ++ "_128+5_dir_repeat_ple_state", tmp_ple, c2_dir_ple);
+
+        try runPromptChunkedWithPle(ctx, sc_arena, weights, cfg, ple_nh_opt, slot_b, p133, 128, false, 1, true, tmp_logits, tmp_ple);
+        const def_short = maxAbsF32(tmp_logits, c2_dir_logits);
+        std.debug.print("ple-cont[{s} defect_drop_ple_128+5]: l_diff={d:.6}\n", .{ label_prefix, def_short });
+        if (!(def_short >= 0.005)) return error.PleDropShortTailUndetected;
+    }
 
     if (first_err) |e| return e;
 }

@@ -13,7 +13,7 @@ const served_model = @import("../../shared/served_model.zig");
 const types = @import("../types.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = 512;
-/// Supported RDNA prefill chunk ladder for `route.selectAutoPrefillChunk` (`prefill_chunk = 0`).
+/// The RDNA prefill chunks that `load_policy.choose` picks from (`prefill_chunk = 0`), smallest first.
 pub const PREFILL_CHUNKS = [_]u32{ MAX_PREFILL_CHUNK };
 pub const MAX_DECODE_BATCH: u32 = 8;
 pub const QSA_POOL_STRIDE: u32 = 4;
@@ -84,7 +84,7 @@ comptime {
         .{ GDN_CONV_HISTORY, served_model.GDN_CONV_TAPS - 1 },
     }) |pair| if (pair[0] != pair[1]) @compileError(std.fmt.comptimePrint("the RDNA kernels are built for {d}, served_model says {d}", .{ pair[0], pair[1] }));
 }
-/// Built-in RoPE base frequency inside Wave 1B `k_qsa_qk_rope_kv16` (`gfx1151`).
+/// Built-in RoPE base frequency inside the AMD RDNA QSA rotary kernels (`gfx1151` and `gfx1201`).
 pub const WAVE1_QK_ROPE_THETA: f32 = 10_000_000.0;
 /// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
 pub const EINFO_BYTES: u64 = 65_536;
@@ -97,7 +97,7 @@ pub fn usesWave1Prefill(chip: TargetChip) bool {
 }
 
 /// Fail-closed check that `cfg.rope_theta` matches the built-in `1e7` frequency of
-/// `k_qsa_qk_rope_kv16` before `gfx1151` Wave 1 QSA KV16 execution is selected.
+/// the AMD RDNA QSA rotary kernels (`gfx1151` and `gfx1201`).
 pub fn isWave1RopeThetaSupported(rope_theta: f32) bool {
     return rope_theta == WAVE1_QK_ROPE_THETA;
 }
@@ -106,23 +106,26 @@ fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
-/// Single-owner geometry predicate shared between `validateAndSummarize` and `gguf_weights`.
-/// The values that the kernels serve are those of `served_model`; the RDNA kernels take exactly 256 experts.
+/// Single-owner geometry predicate shared between `validateAndSummarize`, `load_bytes`, and `open`.
+/// The values that the kernels serve are those of `served_model`; the RDNA kernels take exactly
+/// 256 experts and built-in `rope_theta = 1e7`.
 pub fn isSupportedGeometry(cfg: config.Config) bool {
     return cfg.num_hidden_layers > 0 and
         cfg.vocab_size > 0 and
         served_model.firstUnserved(&cfg) == null and
         cfg.num_experts == SUPPORTED_MOE_EXPERTS and
-        std.math.isFinite(cfg.rope_theta) and
-        cfg.rope_theta > 0.0;
+        isWave1RopeThetaSupported(cfg.rope_theta);
 }
 
 /// The value that makes `isSupportedGeometry` false, as text in `buf`. Empty if it is none of the served values.
 pub fn unsupportedValue(cfg: config.Config, buf: []u8) []const u8 {
+    const file = cfg.fileName();
     if (cfg.num_experts != SUPPORTED_MOE_EXPERTS)
-        return std.fmt.bufPrint(buf, "num_experts is {d}, the AMD kernels serve {d}", .{ cfg.num_experts, SUPPORTED_MOE_EXPERTS }) catch "";
+        return std.fmt.bufPrint(buf, "{s}: {s} is {d}, the AMD kernels serve {d}", .{ file, cfg.keyName("num_experts"), cfg.num_experts, SUPPORTED_MOE_EXPERTS }) catch "";
+    if (!isWave1RopeThetaSupported(cfg.rope_theta))
+        return std.fmt.bufPrint(buf, "{s}: {s} is {d}, the AMD kernels serve {d}", .{ file, cfg.keyName("rope_theta"), cfg.rope_theta, WAVE1_QK_ROPE_THETA }) catch "";
     const value = served_model.firstUnserved(&cfg) orelse return "";
-    return std.fmt.bufPrint(buf, "{f}", .{value}) catch "";
+    return std.fmt.bufPrint(buf, "{s}: {f}", .{ file, value }) catch "";
 }
 
 /// Single-owner per-slot GPU state breakdown of `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`): F32 KV, QSA
@@ -591,4 +594,25 @@ test "routes/rdna/plan (#108): sparse budget <= 2048 accepted, > 2048 refused be
     cfg.qsa.budget = MAX_QSA_SPARSE_BUDGET + 1;
     try std.testing.expect(!isSupportedGeometry(cfg));
     try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg));
+}
+
+test "routes/rdna/plan (#389): rope_theta != 10000000 refused with single-owner message" {
+    var cfg = served_model.withServedSizes(.{
+        .pack_format = .rdna_gguf,
+        .from_gguf = true,
+        .num_hidden_layers = 4,
+        .vocab_size = 248_320,
+        .full_attention_interval = 4,
+    });
+    try std.testing.expect(isSupportedGeometry(cfg));
+    _ = try validateAndSummarize(cfg);
+
+    cfg.rope_theta = 500_000.0;
+    try std.testing.expect(!isSupportedGeometry(cfg));
+    try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg));
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "the GGUF metadata: qwen4exp.rope.freq_base is 500000, the AMD kernels serve 10000000",
+        unsupportedValue(cfg, &buf),
+    );
 }

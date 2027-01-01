@@ -17,6 +17,7 @@ const qwen4_model = @import("qwen4_model");
 const model_weights = @import("model_weights.zig");
 const fc_dispatch = @import("fc_dispatch.zig");
 const fallback_guard = @import("fallback_guard.zig");
+const step_kernels = @import("step_kernels.zig");
 
 pub const DispatchError = qs.Error ||
     turbonax_nax_bf16.dispatch.DispatchError ||
@@ -106,19 +107,34 @@ pub const LinearScratch = struct {
     trunk_i8: ?qs.Tensor = null,
     /// Test-only flag to force `q4_row_inv` on `M = 2..16`, as the reference of the parity test.
     q4_force_row_inv: bool = false,
+    /// When true (batched Metal decode `B = 13..16`), keep `.hint8` and `.hint_v2` dense trunk
+    /// linears on chunked BF16-act GEMV (`12 + (B - 12)`) instead of switching to INT8-act NAX
+    /// GEMM or transient `trunk_i8` unpack. Never set on prefill.
+    force_hint8_gemv_chunked: bool = false,
     /// Optional split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`).
     affine_splitk_scratch: ?qs.Tensor = null,
+
+    pub fn stepKind(self: LinearScratch) step_kernels.StepDispatchKind {
+        return if (self.force_hint8_gemv_chunked) .batched_decode else .prompt_or_verify;
+    }
 };
 
 /// Single-owner border: whether a packed HINTv2 linear matrix of `rows` rows must unpack to INT8
-/// before running served HINT8 dense kernels (`rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM`).
+/// before running served HINT8 dense kernels (`rows > step_kernels.DENSE_GEMV_MAX_ROWS`).
 pub fn trunkLinearNeedsUnpack(rows: u32) bool {
-    return rows > turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+    return rows > step_kernels.DENSE_GEMV_MAX_ROWS;
+}
+
+/// Most rows of one GEMV launch. A BF16 LM head is never cut: `isServedLmHeadPair` accepted all its rows, but it can
+/// refuse the rows of a remainder (2 and 3).
+fn gemvLaunchRows(is_lm_head: bool, out_dtype: qs.DType) u32 {
+    if (out_dtype == .float32) return turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM;
+    return if (is_lm_head) turbonax_nax_int8.dispatch.MAX_COMPILED_BM else step_kernels.DENSE_GEMV_MAX_ROWS;
 }
 
 /// Single-owner decision for `.hint_v2` `encodeLinear`: whether `(m, n, k, out_dtype)` dispatches
 /// directly to `encodeHintGemv` (chunked when `m > max_chunk`) instead of unpacking into `trunk_i8`.
-/// F32 LM-head bypasses the `MAX_COMPILED_BM` unpack border and chunks in `<= MAX_COMPILED_F32_BM`
+/// F32 LM-head bypasses the `DENSE_GEMV_MAX_ROWS` unpack border and chunks in `<= MAX_COMPILED_F32_BM`
 /// (8)-row slices so `M = 13..64` `decode_batch` never requires a ~485 MiB trunk unpack scratch.
 pub fn hintV2UsesMainGemv(m: u32, n: u32, k: u32, out_dtype: qs.DType) bool {
     const is_large_n_lm = n > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
@@ -461,7 +477,11 @@ pub fn encodeLinear(
             else
                 m_u32;
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
-            const use_main_gemv = hintV2UsesMainGemv(m_u32, n_u32, k_u32, y_out.dtype);
+            const is_large_n_lm_v2 = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
+            const use_main_gemv = hintV2UsesMainGemv(m_u32, n_u32, k_u32, y_out.dtype) or
+                (scratch.force_hint8_gemv_chunked and m_u32 <= 16 and
+                    n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
+                    (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm_v2)));
             if (use_main_gemv) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
@@ -478,10 +498,7 @@ pub fn encodeLinear(
                     break :blk dst;
                 };
                 qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_hint_gemv", .stage = "linear", .m_rows = m_u32 });
-                const max_chunk: u32 = if (y_out.dtype == .float32 or is_lm_head)
-                    turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM
-                else
-                    turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+                const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype);
                 if (m_u32 <= max_chunk) {
                     _ = try fc_dispatch.encodeHintGemv(dev, cache, enc, .{
                         .format = pfmt,
@@ -555,13 +572,17 @@ pub fn encodeLinear(
             const k_u32: u32 = @intCast(k_in);
             const is_large_n_lm = n_u32 > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N;
             // F32 LM-head accepts all `1..MAX_COMPILED_F32_BM` chunks; BF16 LM-head is non-contiguous
-            // (`{1, 4..8}`, keeping `2, 3` on F32) so only unchunked exact-`m_u32` pairs take direct BF16.
+            // (`{1, 4..16}`, keeping `2, 3` on F32) so only unchunked exact-`m_u32` pairs take direct BF16.
             const lm_head_check_m: u32 = if (y_out.dtype == .float32)
                 @min(m_u32, turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM)
             else
                 m_u32;
             const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
-            const use_main_gemv = m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+            const max_gemv_m: u32 = if (scratch.force_hint8_gemv_chunked)
+                16
+            else
+                step_kernels.DENSE_GEMV_MAX_ROWS;
+            const use_main_gemv = m_u32 <= max_gemv_m and
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and !is_large_n_lm));
             if (use_main_gemv or m <= 4) {
@@ -581,12 +602,7 @@ pub fn encodeLinear(
                 };
                 if (use_main_gemv) {
                     qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
-                    // Large-N LM-head GEMV (both `.float32` and `.bfloat16`) chunks at `<= MAX_COMPILED_F32_BM` (`8`)
-                    // because F32 `bm9..bm12` are retired and large-N BF16 LM-head serves `bm1..bm8`.
-                    const max_chunk: u32 = if (y_out.dtype == .float32 or is_lm_head)
-                        turbonax_nax_int8.dispatch.MAX_COMPILED_F32_BM
-                    else
-                        turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+                    const max_chunk = gemvLaunchRows(is_lm_head, y_out.dtype);
                     if (m_u32 <= max_chunk) {
                         const gemv_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
                             .x_in = x_rot,
@@ -650,11 +666,9 @@ test "linear_dispatch: compiles cleanly against turbonax nax_bf16, nax_int8, and
 
 test "linear_dispatch (#349): packed-trunk unpack border and served trunk formats stay single-owner" {
     const testing = std.testing;
-    const max_bm = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
-    try testing.expectEqual(@as(u32, 12), max_bm);
     try testing.expect(!trunkLinearNeedsUnpack(1));
-    try testing.expect(!trunkLinearNeedsUnpack(max_bm));
-    try testing.expect(trunkLinearNeedsUnpack(max_bm + 1));
+    try testing.expect(!trunkLinearNeedsUnpack(12));
+    try testing.expect(trunkLinearNeedsUnpack(13));
     try testing.expect(trunkLinearNeedsUnpack(64));
 
     const EF = @import("../config.zig").Hint8ExpertFormat;

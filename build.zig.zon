@@ -1,6 +1,6 @@
 .{
     .name = .qwen4,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x60ae1d105ac94385,
     .minimum_zig_version = "0.17.1",
     .paths = .{
@@ -21,15 +21,16 @@
         "README.md",
     },
     .dependencies = .{
-        // One quicksilver for this package and turbonax: main 0c16a248 (batch 77).
+        // One quicksilver for this package and turbonax: batch/97 41e723f7 (quickbatch ABI 7 / quickdraft ABI 5).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/0c16a2486eca8568569a67ab03798da016c388c7.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSMwjHOAPQlO-ROWEVEcyH7RLaOpkw-YlZGEXG-Uzr",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/41e723f7db78a858e8ffdf0a2247e4f8c37afee7.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM9x2VAMKTjqjxtq9bN8hh2KhZwTuguJ6ESbjA265",
         },
-        // turbonax batch 42 (5be6c4b0).
+        // turbonax main 84b2d65d + #386 (l2MaxKernelRows = 8, side-by-side 8-row HC L2 for M=9..16) + #388 (the same
+        // quicksilver).
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/5be6c4b019b998058b25af3c03e7313c6b6f7580.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxFz2dgIMRg6v3QJWuyvNqQdJPjqzbHSQhTS1z03U",
+            .url = "https://github.com/davidtai/turbonax/archive/d0014b78b259c6eedba076367bf4733e496f575e.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxEVDhAJQXGG6TneqosRPROI_oY2CfPV1FlrYUtEk",
         },
     },
 }

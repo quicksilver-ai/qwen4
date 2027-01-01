@@ -500,10 +500,10 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
             var cs: u32 = 0;
             const hint: qwen4.vtable.CacheHint = .{};
             const pspan = qwen4.vtable.Span(u32).of(prompt_buf[0..tc.kv]);
-            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1000 + ci * 2), pspan, &hint, &sl_plain, &cp).isOk());
-            defer vt.free_slot.?(h, sl_plain, 0, 0);
-            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1001 + ci * 2), pspan, &hint, &sl_spec, &cs).isOk());
+            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1000 + ci * 2), pspan, &hint, &sl_spec, &cs).isOk());
             defer vt.free_slot.?(h, sl_spec, 0, 0);
+            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1001 + ci * 2), pspan, &hint, &sl_plain, &cp).isOk());
+            defer vt.free_slot.?(h, sl_plain, 0, 0);
 
             try prefillExact(vt, h, sl_plain, prompt_buf[0..tc.kv]);
             try prefillExact(vt, h, sl_spec, prompt_buf[0..tc.kv]);
@@ -833,7 +833,7 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
         .model_type = qwen4.vtable.Str.of("qwen4_moe"),
         .config_json = qwen4.vtable.Str.of(cfg_json),
         .context = 3072,
-        .max_concurrent = 3,
+        .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
         .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
@@ -889,17 +889,29 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
     var new_prompt: [2060]u32 = undefined;
     for (&new_prompt, 0..) |*t, i| t.* = @intCast((i * 29 + 5) % VOCAB);
 
-    // One reused slot and, for each prompt length, a slot that no earlier step has touched.
-    var slots: [3]u64 = undefined;
+    // One reused slot on `h` and, for each prompt length, a fresh `max_concurrent=1` handle
+    // whose slot no earlier step has touched (independent shared-1x drafter ownership).
+    var reused: u64 = 0;
     const hint: qwen4.vtable.CacheHint = .{};
-    for (&slots, 0..) |*s, i| {
+    {
         var cached: u32 = 0;
-        try std.testing.expect(vt.alloc_slot.?(h, @intCast(1 + i), qwen4.vtable.Span(u32).of(&old_prompt), &hint, s, &cached).isOk());
+        try std.testing.expect(vt.alloc_slot.?(h, 1, qwen4.vtable.Span(u32).of(&old_prompt), &hint, &reused, &cached).isOk());
     }
-    defer for (slots) |s| vt.free_slot.?(h, s, 0, 0);
-    const reused = slots[0];
+    defer vt.free_slot.?(h, reused, 0, 0);
 
-    for ([_]usize{ 2060, 64 }, slots[1..]) |len, unused| {
+    for ([_]usize{ 2060, 64 }, 0..) |len, iter| {
+        var info_u: qwen4.vtable.QsModelInfo = .{};
+        var ov_u: qwen4.vtable.Verdict = .{};
+        const h_u = vt.open.?(&open_req, &info_u, &ov_u) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h_u);
+        const run_u: Run = .{ .vt = vt, .h = h_u };
+        var unused: u64 = 0;
+        {
+            var cached_u: u32 = 0;
+            try std.testing.expect(vt.alloc_slot.?(h_u, @intCast(10 + iter), qwen4.vtable.Span(u32).of(&old_prompt), &hint, &unused, &cached_u).isOk());
+        }
+        defer vt.free_slot.?(h_u, unused, 0, 0);
+
         // Fill the sparse attention pools, their tails and the draft overlay, and commit a round.
         try run.prefill(reused, &old_prompt);
         const old = try run.draft(reused);
@@ -908,18 +920,18 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
         try std.testing.expect(vt.rewind_slot.?(h, reused, 0).isOk());
 
         try run.prefill(reused, new_prompt[0..len]);
-        try run.prefill(unused, new_prompt[0..len]);
+        try run_u.prefill(unused, new_prompt[0..len]);
         const got = try run.draft(reused);
-        try std.testing.expectEqual(try run.draft(unused), got);
+        try std.testing.expectEqual(try run_u.draft(unused), got);
 
         // The check step of the reused slot against plain decode of the same tokens.
         const seq = [_]u32{Run.ROOT} ++ got.drafts;
         try std.testing.expect(qwen4.vtable.commitSpeculative(h, @intCast(reused), 4, &seq).isOk());
         for (seq, got.argmax) |token, want| {
-            const row = try run.decode(unused, token);
+            const row = try run_u.decode(unused, token);
             try std.testing.expectEqual(std.mem.findMax(f32, &row), want);
         }
-        const plain = try run.decode(unused, 211);
+        const plain = try run_u.decode(unused, 211);
         const after = try run.decode(reused, 211);
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&plain), std.mem.asBytes(&after));
         try std.testing.expect(vt.rewind_slot.?(h, reused, 0).isOk());
@@ -1137,6 +1149,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
             &refusal,
         );
         defer exec.deinit();
+        const sl1 = try exec.ensureTestSlotState(1);
 
         const KV_POS: usize = 8194;
         const prompt_buf = try alloc.alloc(u32, KV_POS);
@@ -1161,19 +1174,21 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                 _ = try exec.runForwardStep(slot, prompt_buf[pos .. pos + take], .prefill, pos + take == KV_POS, &ple_nh, &tel);
                 pos += take;
             }
-            try std.testing.expectEqual(@as(u32, KV_POS), exec.slot_states[slot].kv_pos);
-            try std.testing.expectEqual(@as(u32, 2048), exec.slot_states[slot].qsa_nb_cached[0]);
-            try std.testing.expectEqual(@as(u32, 2), exec.slot_states[slot].qsa_k_tail_lens[0]);
+            const sl = exec.slotStateConstPtr(slot).?;
+            try std.testing.expectEqual(@as(u32, KV_POS), sl.kv_pos);
+            try std.testing.expectEqual(@as(u32, 2048), sl.qsa_nb_cached[0]);
+            try std.testing.expectEqual(@as(u32, 2), sl.qsa_k_tail_lens[0]);
         }
 
         // Shape the historical QSA key pool identically on both slots: blocks 0..511 = +0.5,
         // blocks 512..2047 = 0.0, and tail = +32.0 so block 2048 completed by row 1 beats blocks
         // 0..511 and enters top-512 on rows 1..7 (and is invisible to row 0).
         for ([_]u32{ 0, 1 }) |slot| {
-            const pool_u16 = exec.slot_states[slot].qsa_k_pools[0].hostSlice(u16).?;
+            const sl = exec.slotStatePtr(slot).?;
+            const pool_u16 = sl.qsa_k_pools[0].hostSlice(u16).?;
             @memset(pool_u16[0 .. 512 * 128], qs.f32ToBf16(0.5));
             @memset(pool_u16[512 * 128 .. 2048 * 128], qs.f32ToBf16(0.0));
-            const tail_u16 = exec.slot_states[slot].qsa_k_raw_tails[0].hostSlice(u16).?;
+            const tail_u16 = sl.qsa_k_raw_tails[0].hostSlice(u16).?;
             @memset(tail_u16[0 .. 2 * 128], qs.f32ToBf16(32.0));
         }
 
@@ -1185,7 +1200,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
 
         for (0..8) |ri| {
             _ = try exec.runForwardStep(1, &.{seq[ri]}, .decode_batch, true, &ple_nh, &tel);
-            const pl = exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB];
+            const pl = sl1.logits_f32.hostSlice(f32).?[0..VOCAB];
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(pl), std.mem.sliceAsBytes(&ver_logits_a[ri]));
         }
 
@@ -1237,7 +1252,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         .oq4e,
         3072,
         2048,
-        2,
+        1,
         0,
         null,
         null,
@@ -1245,8 +1260,24 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         &refusal,
     );
     defer exec.deinit();
+    var exec_ref = try qwen4.metal_executor.MetalExecutor.initWithSuppressMask(
+        alloc,
+        dir_path,
+        cfg,
+        .oq4e,
+        3072,
+        2048,
+        1,
+        0,
+        null,
+        null,
+        null,
+        &refusal,
+    );
+    defer exec_ref.deinit();
 
     const mtp_w = &exec.weights.mtp.?;
+    const mtp_w_ref = &exec_ref.weights.mtp.?;
     try std.testing.expect(mtp_w.idx_k != null);
     try std.testing.expect(exec.weights.layers[0].attn == .linear);
     try std.testing.expectEqual(@as(i32, 128), switch (mtp_w.idx_k.?) {
@@ -1276,20 +1307,21 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         const s_len: usize = 5; // 4 observe pairs = 1 full QSA block (ratio=4)
         const h_in = try exec.scratch_arena.allocTensor(&.{ @intCast(s_len), @intCast(kh) }, .bfloat16);
         fillDeterministicBf16(h_in.hostSlice(u16).?, 0x67040001, 0.25);
+        const h_in_ref = try exec_ref.scratch_arena.allocTensor(&.{ @intCast(s_len), @intCast(kh) }, .bfloat16);
+        @memcpy(h_in_ref.hostSlice(u16).?, h_in.hostSlice(u16).?);
         const obs_toks = [_]u32{ 11, 22, 33, 44, 55 };
 
-        var mtp_w_full = mtp_w.*;
+        var mtp_w_full = mtp_w_ref.*;
         mtp_w_full.idx_k = null;
 
         const runObs = struct {
             fn go(
                 ex: *qwen4.metal_executor.MetalExecutor,
                 mw_ptr: *const qwen4.model_weights.MtpTensorBlock,
-                sl_idx: usize,
                 h_stream: qs.Tensor,
                 toks: []const u32,
             ) !qwen4.spec_decode.MtpCursorState {
-                var st = &ex.slot_states[sl_idx].mtp.?;
+                var st = &ex.slot_states[0].mtp.?;
                 st.reset();
                 const before = st.cursorState();
 
@@ -1328,15 +1360,15 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
             }
         }.go;
 
-        const cur_sliced = try runObs(&exec, mtp_w, 0, h_in, &obs_toks);
-        const cur_full = try runObs(&exec, &mtp_w_full, 1, h_in, &obs_toks);
+        const cur_sliced = try runObs(&exec, mtp_w, h_in, &obs_toks);
+        const cur_full = try runObs(&exec_ref, &mtp_w_full, h_in_ref, &obs_toks);
         try std.testing.expectEqual(cur_full, cur_sliced);
         try std.testing.expectEqual(@as(u32, 4), cur_sliced.head_seq_offset);
         try std.testing.expectEqual(@as(u32, 1), cur_sliced.qsa_nb_cached);
         try std.testing.expectEqual(@as(u32, 0), cur_sliced.qsa_tail_len);
 
         const st0 = &exec.slot_states[0].mtp.?;
-        const st1 = &exec.slot_states[1].mtp.?;
+        const st1 = &exec_ref.slot_states[0].mtp.?;
         // 0-ULP bit-exact parity across live MTP K/V caches, QSA pool, and last_stream!
         const kv_row_elems: usize = 4 * 256;
         const k_stride: usize = @intCast(st0.k_cache.shape[2] * 256);
@@ -1356,7 +1388,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         const nb_init: u32 = live_len / 4; // 512
         const tail_init: u32 = live_len % 4; // 3
         const st0 = &exec.slot_states[0].mtp.?;
-        const st1 = &exec.slot_states[1].mtp.?;
+        const st1 = &exec_ref.slot_states[0].mtp.?;
         st0.reset();
         st1.reset();
 
@@ -1367,7 +1399,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         fillDeterministicBf16(st0.qsa_k_raw_tail.hostSlice(u16).?[0 .. tail_init * 128], 0x67020004, 0.25);
         fillDeterministicBf16(st0.last_stream.hostSlice(u16).?[0..kh], 0x67020005, 0.25);
 
-        // Clone exact initial state to slot 1 (reference sequential path).
+        // Clone exact initial state to `exec_ref` slot 0 (reference sequential path).
         @memcpy(st1.k_cache.hostSlice(u16).?, st0.k_cache.hostSlice(u16).?);
         @memcpy(st1.v_cache.hostSlice(u16).?, st0.v_cache.hostSlice(u16).?);
         @memcpy(st1.qsa_k_pool.hostSlice(u16).?[0 .. nb_init * 128], st0.qsa_k_pool.hostSlice(u16).?[0 .. nb_init * 128]);
@@ -1416,19 +1448,19 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         // live `st1` KV + QSA via `encodeMtpCommit(..., accepted=0)` after each step!
         var seq_toks: [5]u32 = @splat(0);
         var cur_tok: u32 = root_tok;
-        var cm_arena = try exec.ctx.createArena(32 * 1024 * 1024);
+        var cm_arena = try exec_ref.ctx.createArena(32 * 1024 * 1024);
         defer cm_arena.deinit();
         for (0..5) |di| {
             var one: [1]u32 = @splat(0);
             const n1 = try qwen4.drafter_mtp.runMtpDraftStep(
-                exec.fcCtx(),
-                &exec.scratch_arena,
-                &exec.weights,
-                mtp_w,
-                exec.cfg,
-                exec.active_route,
+                exec_ref.fcCtx(),
+                &exec_ref.scratch_arena,
+                &exec_ref.weights,
+                mtp_w_ref,
+                exec_ref.cfg,
+                exec_ref.active_route,
                 st1,
-                exec.slot_states[1].logits_f32,
+                exec_ref.slot_states[0].logits_f32,
                 cur_tok,
                 1,
                 &one,
@@ -1441,20 +1473,20 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                     .tok_ids = try cm_arena.allocTensor(&.{2}, .int32),
                 };
                 var cm_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&cm_arena);
-                var cb = try exec.ctx.beginCommandBuffer(false);
+                var cb = try exec_ref.ctx.beginCommandBuffer(false);
                 errdefer cb.release();
                 var enc = try cb.beginComputeConcurrent();
                 errdefer enc.end();
                 const base_pos = st1.draft_pos0;
                 const next_c = try qwen4.drafter_mtp.encodeMtpCommit(
-                    exec.ctx.dev,
-                    exec.fcCache(),
+                    exec_ref.ctx.dev,
+                    exec_ref.fcCache(),
                     &enc,
                     &cm_cur,
                     cm_host,
-                    &exec.weights,
-                    mtp_w,
-                    exec.cfg,
+                    &exec_ref.weights,
+                    mtp_w_ref,
+                    exec_ref.cfg,
                     st1,
                     0,
                     &.{cur_tok},

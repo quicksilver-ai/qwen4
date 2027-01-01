@@ -120,7 +120,7 @@ fn plantBf16NearTie(wq_t: qs.Tensor, ws_t: qs.Tensor, win: usize, win_val: f32) 
     return .{ .lo = lo, .hi = hi };
 }
 
-test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 plain decode 0 diffs (+ unrounded mutant)" {
+test "LM-head #84: direct HINT8 M=2,3,4,8,9,12,13,16 BF16-rounded logits match M=1 plain decode 0 diffs (+ unrounded mutant)" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
@@ -132,11 +132,11 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 pla
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const ROWS: usize = 64;
-    const MAX_M: usize = 12;
+    const MAX_M: usize = 16;
 
     var w_arena = try ctx.createArena(640 * 1024 * 1024);
     defer w_arena.deinit();
-    var sc_arena = try ctx.createArena(64 * 1024 * 1024);
+    var sc_arena = try ctx.createArena(96 * 1024 * 1024);
     defer sc_arena.deinit();
 
     const w_q = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED) }, .int8);
@@ -239,9 +239,10 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 pla
         ref_ids[r] = cpu_id;
     }
 
-    // 2. Direct served HINT8 BF16-rounded (`encodeHint8LmHeadDirectF32Rounded`) at M=2, 3, 4, 8, 9, 12.
-    // M=9 and M=12 exercise `linear_dispatch`'s <=8-row F32 GEMV chunking (8+1 and 8+4).
-    for ([_]usize{ 2, 3, 4, 8, 9, 12 }) |m| {
+    // 2. Direct served HINT8 BF16-rounded (`encodeHint8LmHeadDirectF32Rounded`) at M=2, 3, 4, 8, 9, 12, 13, 16.
+    // M=9..12 exercise `linear_dispatch`'s <=8-row F32 GEMV chunking; M=13, 16 exercise batched-decode
+    // `forceChunkedDenseGemv(.batched_decode)` (8+5 and 8+8) while prompt/verify stays untouched.
+    for ([_]usize{ 2, 3, 4, 8, 9, 12, 13, 16 }) |m| {
         var diffs_cpu: usize = 0;
         var diffs_argmax: usize = 0;
         var diffs_topk1: usize = 0;
@@ -261,6 +262,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 pla
                 .rot_bf16 = try sliceRows(rot_bf16, 0, m, K_SERVED, .bfloat16),
                 .quant_i8 = try sliceRows(quant_i8, 0, m, K_SERVED, .int8),
                 .quant_s = try qs.Tensor.initContiguous(quant_s.mtlBuf(), quant_s.byteOffset(), quant_s.hostPtr(), &.{ @intCast(GROUPS_K), @intCast(m) }, .float32),
+                .force_hint8_gemv_chunked = qwen4.step_kernels.forceChunkedDenseGemv(if (m > 12) .batched_decode else .prompt_or_verify),
             };
             nf_flag.hostSlice(u32).?[0] = 0;
 
@@ -336,6 +338,42 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 pla
         try std.testing.expectEqual(@as(usize, 0), diffs_cpu);
         try std.testing.expectEqual(@as(usize, 0), diffs_argmax);
         try std.testing.expectEqual(@as(usize, 0), diffs_topk1);
+    }
+
+    // 2b. F3 control (#415): with `.prompt_or_verify` (`force_hint8_gemv_chunked = false`),
+    // M=13 and M=16 MUST keep the INT8-activation prompt path (never silently switched to BF16-act GEMV).
+    for ([_]usize{ 13, 16 }) |m| {
+        const xm = try sliceRows(x_all, 0, m, K_SERVED, .bfloat16);
+        const lbm = try sliceRows(logits_bf16, 0, m, V_SERVED, .bfloat16);
+        const lfm = try sliceRows(logits_f32, 0, m, V_SERVED, .float32);
+        const lin_sc: linear_dispatch.LinearScratch = .{
+            .rot_bf16 = try sliceRows(rot_bf16, 0, m, K_SERVED, .bfloat16),
+            .quant_i8 = try sliceRows(quant_i8, 0, m, K_SERVED, .int8),
+            .quant_s = try qs.Tensor.initContiguous(quant_s.mtlBuf(), quant_s.byteOffset(), quant_s.hostPtr(), &.{ @intCast(GROUPS_K), @intCast(m) }, .float32),
+            .force_hint8_gemv_chunked = qwen4.step_kernels.forceChunkedDenseGemv(.prompt_or_verify),
+        };
+        var act_cache: linear_dispatch.ActCache = .{};
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xm, lm_head, lbm, &act_cache, lin_sc);
+        enc.memoryBarrierBuffers();
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, lbm, lfm);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        var int8_prompt_diffs: usize = 0;
+        const got_f32 = lfm.hostSlice(f32).?;
+        for (0..m) |r| {
+            const ref_row = ref_logits_bf16[r * V_SERVED .. (r + 1) * V_SERVED];
+            const got_row = got_f32[r * V_SERVED .. (r + 1) * V_SERVED];
+            for (0..V_SERVED) |j| {
+                if (@as(u32, @bitCast(got_row[j])) != @as(u32, @bitCast(qs.bf16ToF32(ref_row[j])))) {
+                    int8_prompt_diffs += 1;
+                }
+            }
+        }
+        try std.testing.expect(int8_prompt_diffs > 0);
     }
 
     // 3. Mutant control: unrounded direct F32 at M=4 MUST diverge from M=1 on the planted near-tie.
@@ -1197,7 +1235,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
     _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
     const rt_before = ctx.dev.runtimeCompileCount();
 
-    const MAX_M: usize = 10;
+    const MAX_M: usize = 16;
     const cfg = qwen4.served_model.withServedSizes(.{
         .vocab_size = @intCast(V_SERVED),
         .hidden_size = @intCast(K_SERVED),
@@ -1555,11 +1593,11 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
 
     // 3. Non-circular real-shape oracle (V=248320, K=2048): compare direct BF16 LM-head (+ single bf16->f32 cast)
     //    against today's `encodeHint8LmHeadDirectF32Rounded` (F32 GEMV -> f32->bf16 -> bf16->f32) across every
-    //    served BF16 width `M in {4, 5, 6, 7, 8}` (M=1 uses F32 fast1_m1_f32 oracle in turbonax#263).
+    //    served BF16 width `M in {4..16}` (M=1 uses F32 fast1_m1_f32 oracle in turbonax#263).
     {
-        const x_direct = try slot_arena.allocTensor(&.{ 10, @intCast(K_SERVED) }, .bfloat16);
+        const x_direct = try slot_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(K_SERVED) }, .bfloat16);
         for (x_direct.hostSlice(u16).?) |*p| p.* = qs.f32ToBf16(randUniformF32(&seed, -1.0, 1.0));
-        for ([_]usize{ 4, 5, 6, 7, 8 }) |m| {
+        for (4..MAX_M + 1) |m| {
             try sc_arena.reset();
             const xm = try sliceRows(x_direct, 0, m, K_SERVED, .bfloat16);
             const rot_buf = try sc_arena.allocTensor(&.{ @intCast(m), @intCast(K_SERVED) }, .bfloat16);
@@ -1581,7 +1619,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
                     f32_ref,
                     bf16_ref,
                     &ac_ref,
-                    .{ .rot_bf16 = rot_buf },
+                    .{ .rot_bf16 = rot_buf, .force_hint8_gemv_chunked = m > 8 },
                 );
                 enc.memoryBarrierBuffers();
                 var ac_new: qwen4.linear_dispatch.ActCache = .{};
@@ -1593,7 +1631,7 @@ test "LM-head Item 3: HINT8 M in {1..8} .bf16_only matches .f32_host 0-ULP + M=2
                     weights.lm_head,
                     bf16_new,
                     &ac_new,
-                    .{ .rot_bf16 = rot_buf },
+                    .{ .rot_bf16 = rot_buf, .force_hint8_gemv_chunked = m > 8 },
                 );
                 enc.memoryBarrierBuffers();
                 try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, bf16_new, f32_new);

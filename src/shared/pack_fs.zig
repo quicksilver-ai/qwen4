@@ -255,7 +255,10 @@ pub fn openPleTable(allocator: Allocator, model_dir: []const u8, name: []const u
 fn parentPath(allocator: Allocator, model_dir: []const u8) Error![]u8 {
     const leaf = std.fs.path.basename(model_dir);
     if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) {
-        const real = fsopen.canonicalPath(allocator, model_dir) catch |err| return report(model_dir, "", err);
+        const real = fsopen.canonicalPath(allocator, model_dir) catch |err| switch (err) {
+            error.PathTooLong => return report(model_dir, "", error.Io),
+            else => |e| return report(model_dir, "", e),
+        };
         defer allocator.free(real);
         return allocator.dupe(u8, std.fs.path.dirname(real) orelse "/");
     }

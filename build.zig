@@ -103,6 +103,7 @@ pub fn build(b: *std.Build) void {
     const quickformats_mod = qs_mod.import_table.get("quickformats").?;
     const quickgroup_llm_mod = qs_dep.module("quickgroup_llm");
     const quickcache_mod = qs_dep.module("quickcache");
+    const quickbatch_mod = qs_dep.module("quickbatch");
     const quickgroup_rdna_attn_mod = qs_dep.module("quickgroup_rdna_attn");
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
@@ -113,8 +114,8 @@ pub fn build(b: *std.Build) void {
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/close_contract.zig"), "close_contract.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
-    const abi_root = abi_wf.add(
-        "abi_root.zig",
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/sampler.zig"), "sampler.zig");
+    const abi_root = abi_wf.add("abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
         \\pub const ModelSlot = @import("model_slot.zig").ModelSlot;
@@ -122,6 +123,7 @@ pub fn build(b: *std.Build) void {
         \\pub const CloseContract = @import("close_contract.zig").CloseContract;
         \\pub const logits_dump = @import("logits_dump.zig");
         \\pub const options_schema = @import("options_schema.zig");
+        \\pub const sampler = @import("sampler.zig");
         \\
     );
     const abi_qsyaml_mod = quickformats_mod.import_table.get("qsyaml").?;
@@ -341,6 +343,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_rdna_attn", .module = quickgroup_rdna_attn_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickcache", .module = quickcache_mod },
+            .{ .name = "quickbatch", .module = quickbatch_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
@@ -656,8 +659,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const lock_qd_wf = b.addWriteFiles();
-    const lock_qd_root = lock_qd_wf.add(
-        "quickdevice_devmatch.zig",
+    const lock_qd_root = lock_qd_wf.add("quickdevice_devmatch.zig",
         \\pub const devmatch = @import("devmatch");
         \\
     );
@@ -817,6 +819,24 @@ pub fn build(b: *std.Build) void {
     run_step_row_invariance.setCwd(b.path("."));
     gpu_step.dependOn(&run_step_row_invariance.step);
     b.step("gpu-step-row-invariance-parity", "The logits of a verify step against plain decode of the same tokens").dependOn(&run_step_row_invariance.step);
+
+    const batched_decode_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-batched-decode-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_batched_decode_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+    });
+    const run_batched_decode = addGpuTestRun(batched_decode_test);
+    run_batched_decode.setCwd(b.path("."));
+    gpu_step.dependOn(&run_batched_decode.step);
+    b.step("gpu-batched-decode-parity", "Batched Metal decode B=2..16 bit-for-bit parity vs M=1 across all 7 HINT packs and oQ4e").dependOn(&run_batched_decode.step);
 
     // Issue #1: chunk-size invariance across 1, 12, 16, 32, 64, 82, 128 on full-geometry HINT4L/HINT8.
     const issue1_chunk_test = addStrictTest(b, runner, .{
@@ -1340,6 +1360,43 @@ pub fn build(b: *std.Build) void {
     run_dflash2_engine.setCwd(b.path("."));
     gpu_step.dependOn(&run_dflash2_engine.step);
 
+    // DFlash2 drafts of several requests, each with its state in its own place.
+    const group_drafts_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-group-drafts-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_group_drafts_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_group_drafts = addGpuTestRun(group_drafts_test);
+    run_group_drafts.setCwd(b.path("."));
+    gpu_step.dependOn(&run_group_drafts.step);
+    b.step("gpu-group-drafts-parity", "DFlash2 drafts in every place of a pool block against place 0 alone").dependOn(&run_group_drafts.step);
+    b.step("gpu-group-drafts-compile", "Build gpu-group-drafts-parity without running it").dependOn(&b.addInstallArtifact(group_drafts_test, .{}).step);
+
+    // The same through the engine: requests that come, draft together, end and are cancelled.
+    const group_serve_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-group-serve-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_group_serve_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_group_serve = addGpuTestRun(group_serve_test);
+    run_group_serve.setCwd(b.path("."));
+    gpu_step.dependOn(&run_group_serve.step);
+    b.step("gpu-group-serve-parity", "Serve several requests with DFlash2 drafts: each answer is the one the request gets alone").dependOn(&run_group_serve.step);
+
     // Issue #207 item 2: Single-wait greedy DFlash2 rounds with cached PLE (`ple_mode="cached"`).
     const df2_1sync_cached_ple_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-df2-1sync-cached-ple-test",
@@ -1377,6 +1434,8 @@ pub fn build(b: *std.Build) void {
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(group_drafts_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(group_serve_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(df2_1sync_cached_ple_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
@@ -1408,6 +1467,8 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
     b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance-parity without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
+    b.step("gpu-batched-decode-compile", "Build gpu-batched-decode-parity without running it").dependOn(&b.addInstallArtifact(batched_decode_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(batched_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue80_prompt_reuse_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);

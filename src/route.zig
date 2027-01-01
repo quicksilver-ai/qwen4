@@ -15,7 +15,12 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ple_storage = @import("shared/ple_storage.zig");
+const step_kernels = @import("shared/step_kernels.zig");
 pub const options_schema = @import("quickengine_abi").options_schema;
+
+/// Maximum concurrent request ceiling matching `quickbatch.MAX_BATCH_SIZE` without pulling the
+/// scheduler module into `served_capture` / `qwen4-aot-metallib`. Checked at comptime in `engine_entry.zig`.
+pub const MAX_CONCURRENT_LIMIT: u32 = 65_534;
 
 fn enumChoiceNames(comptime E: type) []const []const u8 {
     const field_names = @typeInfo(E).@"enum".field_names;
@@ -55,12 +60,19 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .help = "Expert selection scores while reading the prompt. int8 is faster with several requests; bf16 is closer to the unquantized model.",
     },
     .{
+        .name = "prefill_interleave",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DEFAULT_PREFILL_INTERLEAVE)}),
+        .choices = enumChoiceNames(PrefillInterleave),
+        .help = "What running answers get while new prompts are read. balanced gives them about a quarter of the time; burst reads waiting prompts faster, and running answers are slower meanwhile.",
+    },
+    .{
         .name = "ple_mode",
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleModeOption.auto)}),
         .choices = enumChoiceNames(ple_storage.PleModeOption),
         .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is resident if the model with the table fits the memory budget (or the device's limit without a budget), otherwise cached.",
+        .help = "Where the per-layer embedding table lives: resident loads all of it into GPU memory, cached reads rows from disk. auto is cached if the model with the table does not fit the memory budget (or the device's limit without a budget), or if beside the table there is room only for a prefill chunk below 2048 and without it for a larger one; otherwise resident.",
     },
     .{
         .name = "ple_cache_mb",
@@ -199,14 +211,21 @@ pub const ActiveRoute = enum {
     /// Single owner of per-route serving settings (concurrency ceiling, KV format, GDN state dtype).
     pub fn settings(self: ActiveRoute) RouteSettings {
         return switch (self) {
-            .hint8 => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = false },
-            .oq4e => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
+            .hint8 => .{ .max_concurrent = MAX_CONCURRENT_LIMIT, .kv_cache = .bf16, .gdn_state_f32 = false },
+            .oq4e => .{ .max_concurrent = MAX_CONCURRENT_LIMIT, .kv_cache = .bf16, .gdn_state_f32 = true },
             .rdna_gguf => .{ .max_concurrent = 1, .kv_cache = .bf16, .gdn_state_f32 = true },
         };
     }
 
     pub fn maxConcurrent(self: ActiveRoute) u32 {
         return self.settings().max_concurrent;
+    }
+
+    /// Single owner for resolving requested concurrency against this route's ceiling.
+    /// `requested == 0` resolves to `1`; when `clamp_to_route_max` is true, clamps to `maxConcurrent()`.
+    pub fn effectiveMaxConcurrent(self: ActiveRoute, requested: u32, clamp_to_route_max: bool) u32 {
+        const req: u32 = if (requested > 0) requested else 1;
+        return if (clamp_to_route_max) @min(req, self.maxConcurrent()) else req;
     }
 };
 
@@ -221,12 +240,11 @@ pub const PackFormat = enum {
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 
 /// The sizes that auto-chunking (`prefill_chunk = 0`, default) tries, smallest first. A large chunk
-/// reads a long prompt faster, but needs more scratch memory (`selectAutoPrefillChunk`,
-/// `MetalExecutor.OpenPlan.growChunk`).
+/// reads a long prompt faster, but needs more scratch memory (`load_policy.choose`).
 pub const PREFILL_CHUNKS = [_]u32{ DEFAULT_PREFILL_CHUNK, 2048, 4096, 8192, 18432 };
 
 /// A chunk above the smallest one must leave this much of the memory limit free, because a running
-/// server takes more memory than its load plan says.
+/// server takes more memory than its load plan says. A first value (#314), not measured.
 pub const PREFILL_CHUNK_RESERVE_BYTES: u64 = 1 << 30;
 
 /// The largest chunk that a load plan picks if no memory limit is known.
@@ -251,6 +269,15 @@ pub const PrefillRouter = enum {
 };
 
 pub const DEFAULT_PREFILL_ROUTER: PrefillRouter = .bf16;
+
+/// What running answers get while new prompts are read (`serve.engine_options.prefill_interleave`).
+pub const PrefillInterleave = enum {
+    balanced,
+    /// The order of the plugin `qwen4_hint8` on mlx-serve with `--prefill-decode-share 0`.
+    burst,
+};
+
+pub const DEFAULT_PREFILL_INTERLEAVE: PrefillInterleave = .burst;
 
 /// Orthogonal prefill compute/activation precision switch (`serve.engine_options.prefill_precision`).
 pub const PrefillPrecision = enum {
@@ -343,6 +370,8 @@ pub const EngineOptions = struct {
     /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
     /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
     prefill_router: ?PrefillRouter = null,
+    /// Concurrent prefill/decode interleaving policy (defaults to `balanced`).
+    prefill_interleave: PrefillInterleave = DEFAULT_PREFILL_INTERLEAVE,
     /// Orthogonal precision switches (`auto` preserves each pack's canonical default; explicit
     /// non-`auto` values are validated fail-closed by `DecoderProfile.validatePrecisionOptions`).
     prefill_precision: PrefillPrecision = .auto,
@@ -387,6 +416,7 @@ pub const ParseError = error{
     InvalidPromptLogitsDumpValue,
     InvalidCopyTraceValue,
     InvalidPrefillRouterValue,
+    InvalidPrefillInterleaveValue,
     InvalidPromptReuseValue,
     InvalidPrefillPrecisionValue,
     InvalidKvCacheValue,
@@ -414,39 +444,12 @@ pub const ResolveError = error{
 };
 
 /// Resolves the effective prefill chunk size from an optional requested chunk and `context_window`.
-/// `null` (auto) starts at `DEFAULT_PREFILL_CHUNK` (`512`) so a backend load plan (`growChunk` /
-/// `selectAutoPrefillChunk`) can grow it up to the largest size that fits available memory. A chunk
+/// `null` (auto) starts at `DEFAULT_PREFILL_CHUNK` (`512`), and `load_policy.choose` may take a larger one. A chunk
 /// larger than `context_window` is clamped to `context_window` (never refused as an error).
 pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     const raw = requested orelse DEFAULT_PREFILL_CHUNK;
     const ctx = @max(context_window, 1);
     return @min(raw, ctx);
-}
-
-/// Platform-agnostic auto prefill chunk selector shared across all backends (`prefill_chunk = 0`).
-/// Starts at `initial_chunk` and climbs `candidates` (ascending) while each size is served by the
-/// pack (`<= largest_served_chunk`) and fits within `limit_bytes` with `PREFILL_CHUNK_RESERVE_BYTES`
-/// to spare (or up to `PREFILL_CHUNK_WITHOUT_LIMIT` when `limit_bytes == 0`).
-pub fn selectAutoPrefillChunk(
-    candidates: []const u32,
-    initial_chunk: u32,
-    context_window: u32,
-    largest_served_chunk: u32,
-    limit_bytes: u64,
-    ctx: anytype,
-    comptime loadBytesForChunk: anytype,
-) !u32 {
-    var chosen: u32 = initial_chunk;
-    for (candidates) |size| {
-        if (limit_bytes == 0 and size > PREFILL_CHUNK_WITHOUT_LIMIT) break;
-        const chunk = resolvePrefillChunk(size, context_window);
-        if (chunk <= chosen) continue;
-        if (chunk > largest_served_chunk) break;
-        const load_bytes = try loadBytesForChunk(ctx, chunk);
-        if (limit_bytes > 0 and load_bytes +| PREFILL_CHUNK_RESERVE_BYTES > limit_bytes) break;
-        chosen = chunk;
-    }
-    return chosen;
 }
 
 /// Resolves the effective drafter KV/attention window from an optional user cap
@@ -536,6 +539,7 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "route")) return error.InvalidRouteValue;
             if (std.mem.eql(u8, bad_key, "prefill_chunk")) return error.InvalidPrefillChunkValue;
             if (std.mem.eql(u8, bad_key, "prefill_router")) return error.InvalidPrefillRouterValue;
+            if (std.mem.eql(u8, bad_key, "prefill_interleave")) return error.InvalidPrefillInterleaveValue;
             if (std.mem.eql(u8, bad_key, "prefill_precision")) return error.InvalidPrefillPrecisionValue;
             if (std.mem.eql(u8, bad_key, "kv_cache")) return error.InvalidKvCacheValue;
             if (std.mem.eql(u8, bad_key, "decode_precision")) return error.InvalidDecodePrecisionValue;
@@ -574,6 +578,8 @@ pub fn parseOptionsJsonWithDiag(
             opts.ple_cache_mb = std.math.cast(u32, v.integer) orelse return error.InvalidPleCacheMbValue;
         } else if (std.mem.eql(u8, k, "prefill_router")) {
             opts.prefill_router = PrefillRouter.parse(v.string) orelse return error.InvalidPrefillRouterValue;
+        } else if (std.mem.eql(u8, k, "prefill_interleave")) {
+            opts.prefill_interleave = std.meta.stringToEnum(PrefillInterleave, v.string) orelse return error.InvalidPrefillInterleaveValue;
         } else if (std.mem.eql(u8, k, "prefill_precision")) {
             opts.prefill_precision = PrefillPrecision.parse(v.string) orelse return error.InvalidPrefillPrecisionValue;
         } else if (std.mem.eql(u8, k, "kv_cache")) {
@@ -672,8 +678,8 @@ pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat, backend: Backen
 pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     return switch (pack) {
         .hint8 => switch (requested) {
-            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)",
-            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)",
+            .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
@@ -848,10 +854,10 @@ test "route: resolveRoute enforces auto selection, backend matrix, per-route set
     }
 
     // Per-route settings owned by ActiveRoute.
-    try testing.expectEqual(@as(u32, 1), ActiveRoute.hint8.maxConcurrent());
+    try testing.expectEqual(MAX_CONCURRENT_LIMIT, ActiveRoute.hint8.maxConcurrent());
     try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.hint8.settings().kv_cache);
     try testing.expect(!ActiveRoute.hint8.settings().gdn_state_f32);
-    try testing.expectEqual(@as(u32, 1), ActiveRoute.oq4e.maxConcurrent());
+    try testing.expectEqual(MAX_CONCURRENT_LIMIT, ActiveRoute.oq4e.maxConcurrent());
     try testing.expectEqual(KvCachePrecision.bf16, ActiveRoute.oq4e.settings().kv_cache);
     try testing.expect(ActiveRoute.oq4e.settings().gdn_state_f32);
     try testing.expectEqual(@as(u32, 1), ActiveRoute.rdna_gguf.maxConcurrent());
@@ -863,8 +869,8 @@ test "route: mismatchReason names the route, the pack and what to use for every 
     const testing = std.testing;
     const Case = struct { requested: RequestedRoute, pack: PackFormat, reason: []const u8 };
     const cases = [_]Case{
-        .{ .requested = .oq4e, .pack = .hint8, .reason = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8 or hint4l, or route=auto)" },
-        .{ .requested = .rdna_gguf, .pack = .hint8, .reason = "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8 or hint4l)" },
+        .{ .requested = .oq4e, .pack = .hint8, .reason = "qwen4: route=oq4e refused HINT8/HINT4L/HINT4v2 pack (use --variant hint8, or route=auto)" },
+        .{ .requested = .rdna_gguf, .pack = .hint8, .reason = "qwen4: route=rdna_gguf refused HINT8/HINT4L/HINT4v2 pack (AMD GPUs need a GGUF pack; on a Mac use --variant hint8)" },
         .{ .requested = .hint8, .pack = .oq4e, .reason = "qwen4: route=hint8 refused oQ4e/BF16 pack (use --variant oq4e, or route=auto)" },
         .{ .requested = .rdna_gguf, .pack = .oq4e, .reason = "qwen4: route=rdna_gguf refused oQ4e/BF16 pack (AMD GPUs need a GGUF pack; on a Mac use --variant oq4e)" },
         .{ .requested = .hint8, .pack = .rdna_gguf, .reason = "qwen4: route=hint8 refused GGUF pack (on an AMD GPU use route=auto; a Mac needs a HINT8, HINT4L, or HINT4v2 pack)" },
@@ -1002,31 +1008,6 @@ test "route: DET5 coop_y2_acc SLC diagnostic reports footprint without altering 
     try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
 }
 
-test "route: selectAutoPrefillChunk climbs candidates within memory reserve and clamps to context and largest_served_chunk" {
-    const testing = std.testing;
-    const FakeModel = struct {
-        base_bytes: u64,
-        bytes_per_tok: u64,
-        fn loadBytes(self: @This(), chunk: u32) !u64 {
-            return self.base_bytes + @as(u64, chunk) * self.bytes_per_tok;
-        }
-    };
-    const model = FakeModel{ .base_bytes = 22 << 30, .bytes_per_tok = 128 << 10 }; // ~128 KiB/tok
-    const ladder = [_]u32{ 512, 2048, 4096, 8192, 16384 };
-
-    // Generous 96 GiB limit -> reaches full 16384.
-    try testing.expectEqual(@as(u32, 16384), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 96 << 30, model, FakeModel.loadBytes));
-    // Tight 24 GiB limit (22 GiB base + 1 GiB reserve leaves 1 GiB -> 8192 needs 1 GiB, fits; 16384 needs 2 GiB, stops at 8192).
-    try testing.expectEqual(@as(u32, 8192), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 24 << 30, model, FakeModel.loadBytes));
-    // Very tight 23 GiB limit -> stops at floor 512.
-    try testing.expectEqual(@as(u32, 512), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 23 << 30, model, FakeModel.loadBytes));
-    // Unknown limit (0) -> stops at PREFILL_CHUNK_WITHOUT_LIMIT (2048).
-    try testing.expectEqual(@as(u32, PREFILL_CHUNK_WITHOUT_LIMIT), try selectAutoPrefillChunk(&ladder, 512, 131072, 16384, 0, model, FakeModel.loadBytes));
-    // Small context (4096) clamps candidate; largest_served_chunk (3000) stops before unserved 4096 (keeping 2048).
-    try testing.expectEqual(@as(u32, 4096), try selectAutoPrefillChunk(&ladder, 512, 4096, 16384, 96 << 30, model, FakeModel.loadBytes));
-    try testing.expectEqual(@as(u32, 2048), try selectAutoPrefillChunk(&ladder, 512, 131072, 3000, 96 << 30, model, FakeModel.loadBytes));
-}
-
 test "route: drafter_window parses, defaults to 0 (null), caps at config_window, and refuses invalid values" {
     const testing = std.testing;
     const def = try parseOptionsJson(testing.allocator, "{}");
@@ -1065,4 +1046,22 @@ test "route: drafter_window parses, defaults to 0 (null), caps at config_window,
     try testing.expectEqualStrings("drafter_window", diag.key());
     try testing.expectError(error.InvalidDrafterWindowValue, parseOptionsJsonWithDiag(testing.allocator, "{\"drafter_window\":4294967296}", &diag));
     try testing.expectEqualStrings("drafter_window", diag.key());
+}
+
+test "route: prefill_interleave defaults to burst, parses both, and refuses invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(PrefillInterleave.burst, def.prefill_interleave);
+
+    for ([_]PrefillInterleave{ .balanced, .burst }) |mode| {
+        var buf: [64]u8 = undefined;
+        const opts = try parseOptionsJson(testing.allocator, try std.fmt.bufPrint(&buf, "{{\"prefill_interleave\":\"{s}\"}}", .{@tagName(mode)}));
+        try testing.expectEqual(mode, opts.prefill_interleave);
+    }
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidPrefillInterleaveValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_interleave\":\"fast\"}", &diag));
+    try testing.expectEqualStrings("prefill_interleave", diag.key());
+    try testing.expectError(error.InvalidPrefillInterleaveValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_interleave\":1}", &diag));
+    try testing.expectEqualStrings("prefill_interleave", diag.key());
 }
