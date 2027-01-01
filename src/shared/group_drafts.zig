@@ -83,6 +83,36 @@ pub const PluginGroupDepths = struct {
         };
     }
 
+    pub const NUM_BUCKETS: usize = 8;
+
+    fn bucketIndex(bucket: u32) usize {
+        return switch (bucket) {
+            2 => 0,
+            4 => 1,
+            8 => 2,
+            16 => 3,
+            32 => 4,
+            64 => 5,
+            128 => 6,
+            256 => 7,
+            else => unreachable,
+        };
+    }
+
+    /// Reads all 8 bucket width overrides once at engine open so per-step planning never calls `getenv`.
+    pub fn loadConfiguredWidths(family: PackFamily) [NUM_BUCKETS]u32 {
+        return .{
+            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W2", rawDefaultWidth(2, family)),
+            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W4", rawDefaultWidth(4, family)),
+            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W8", rawDefaultWidth(8, family)),
+            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W16", rawDefaultWidth(16, family)),
+            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W32", rawDefaultWidth(32, family)),
+            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W64", rawDefaultWidth(64, family)),
+            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W128", rawDefaultWidth(128, family)),
+            parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W256", rawDefaultWidth(256, family)),
+        };
+    }
+
     /// Environment-overridable plugin width table (`MLX_SERVE_QWEN4_GROUP_W2..W256`), using the
     /// exact power-of-two round-up bucket rule and pack-family default.
     pub fn configuredWidth(n_lanes: u32, family: PackFamily) u32 {
@@ -99,6 +129,11 @@ pub const PluginGroupDepths = struct {
             256 => parseEnvWidth("MLX_SERVE_QWEN4_GROUP_W256", def),
             else => unreachable,
         };
+    }
+
+    pub fn cachedWidth(n_lanes: u32, widths: [NUM_BUCKETS]u32) u32 {
+        const bucket = bucketForLanes(n_lanes) orelse return 1;
+        return widths[bucketIndex(bucket)];
     }
 
     /// Clamps a target per-request width `raw_w` so `n_lanes * w <= max_group_rows` when a step
@@ -216,6 +251,8 @@ pub const GroupDrafts = struct {
     pack_family: PluginGroupDepths.PackFamily = .hint8,
     /// When true, uses `PluginGroupDepths` static table; when false, uses `SplashGroupPlanner`.
     use_plugin_table: bool = false,
+    /// Optional width table cached once at engine open (avoids per-step `getenv`).
+    cached_widths: ?[PluginGroupDepths.NUM_BUCKETS]u32 = null,
     /// The rows of the last round, for each number of requests.
     last: [PluginGroupDepths.MAX_SUPPORTED_REQUESTS + 1]u8 = @splat(0),
     /// For tests: always so many rows, where the limit allows it. Measured times change from run to run.
@@ -248,7 +285,12 @@ pub const GroupDrafts = struct {
         const most = self.maxRowsPerRequest(requests);
         if (most < 2) return 1;
         if (self.use_plugin_table) {
-            const target = if (self.fixed > 0) self.fixed else PluginGroupDepths.configuredWidth(requests, self.pack_family);
+            const target = if (self.fixed > 0)
+                self.fixed
+            else if (self.cached_widths) |cw|
+                PluginGroupDepths.cachedWidth(requests, cw)
+            else
+                PluginGroupDepths.configuredWidth(requests, self.pack_family);
             const w = PluginGroupDepths.clampToGroupRows(requests, target, self.activeDraftMaxRows());
             self.last[requests] = @intCast(w);
             return w;

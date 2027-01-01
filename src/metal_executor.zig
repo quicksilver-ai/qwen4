@@ -1463,9 +1463,14 @@ pub const GroupCaptures = struct {
     taps: Taps,
     /// The new keys and values of all rows of the last check step, if `sharesQsaRows` held for it.
     qsa_rows: forward_dataflow.GroupQsaRows,
-    /// Single-place GDN round sets, lent on demand (`count(spec)` sets total, not one per pool place).
-    gdn_rounds: []forward_dataflow.GdnRounds,
-    gdn_lent_to: []?u32,
+    /// Shared GDN round arena (`count(spec)` places total, not one per pool place). Pooled slots
+    /// in the same `PoolBlock` whose `place_idx < count(spec)` borrow `prefixView` and share one
+    /// GDN launch per layer; Block 0 and overflow slots borrow a disjoint `singleView(idx)`.
+    gdn_rounds: ?forward_dataflow.GdnRounds = null,
+    gdn_lent_to: []?u32 = &.{},
+    gdn_lent_shared: []bool = &.{},
+    gdn_shared_block: ?usize = null,
+    gdn_shared_count: usize = 0,
 
     const Taps = [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor;
 
@@ -1516,8 +1521,9 @@ pub const GroupCaptures = struct {
         freeCaptures(allocator, try build(allocator, &sink, spec));
         _ = try buildTaps(&sink, spec);
         _ = try buildQsaRows(&sink, spec);
-        if (spec.hasGdnRounds()) {
-            for (0..count(spec)) |_| _ = try forward_dataflow.GdnRounds.init(&sink, spec.gdn_layers, 1);
+        const n_gdn: u32 = if (spec.hasGdnRounds()) @intCast(count(spec)) else 0;
+        if (n_gdn > 0) {
+            _ = try forward_dataflow.GdnRounds.init(&sink, spec.gdn_layers, n_gdn);
         }
         return sink.plan;
     }
@@ -1534,21 +1540,34 @@ pub const GroupCaptures = struct {
         const taps = try buildTaps(&sink, spec);
         const qsa_rows = try buildQsaRows(&sink, spec);
         const n_gdn: usize = if (spec.hasGdnRounds()) count(spec) else 0;
-        const gdn_rounds = try allocator.alloc(forward_dataflow.GdnRounds, n_gdn);
-        errdefer allocator.free(gdn_rounds);
-        for (gdn_rounds) |*gr| gr.* = try forward_dataflow.GdnRounds.init(&sink, spec.gdn_layers, 1);
+        const gdn_rounds: ?forward_dataflow.GdnRounds = if (n_gdn > 0)
+            try forward_dataflow.GdnRounds.init(&sink, spec.gdn_layers, @intCast(n_gdn))
+        else
+            null;
         const gdn_lent_to = try allocator.alloc(?u32, n_gdn);
         errdefer allocator.free(gdn_lent_to);
         @memset(gdn_lent_to, null);
+        const gdn_lent_shared = try allocator.alloc(bool, n_gdn);
+        errdefer allocator.free(gdn_lent_shared);
+        @memset(gdn_lent_shared, false);
         _ = arena.buf.wire();
-        return .{ .arena = arena, .captures = captures, .lent_to = lent_to, .taps = taps, .qsa_rows = qsa_rows, .gdn_rounds = gdn_rounds, .gdn_lent_to = gdn_lent_to };
+        return .{
+            .arena = arena,
+            .captures = captures,
+            .lent_to = lent_to,
+            .taps = taps,
+            .qsa_rows = qsa_rows,
+            .gdn_rounds = gdn_rounds,
+            .gdn_lent_to = gdn_lent_to,
+            .gdn_lent_shared = gdn_lent_shared,
+        };
     }
 
     fn deinit(self: *GroupCaptures, allocator: Allocator) void {
         freeCaptures(allocator, self.captures);
         allocator.free(self.lent_to);
-        allocator.free(self.gdn_rounds);
         allocator.free(self.gdn_lent_to);
+        allocator.free(self.gdn_lent_shared);
         self.arena.deinit();
     }
 };
@@ -4538,10 +4557,42 @@ pub const MetalExecutor = struct {
             sl.gdn_round = null;
         }
         if (self.group_captures) |gc| {
-            for (gc.gdn_lent_to) |*lent| {
-                if (lent.* == slot) lent.* = null;
+            for (gc.gdn_lent_to, gc.gdn_lent_shared) |*lent, *shared| {
+                if (lent.* == slot) {
+                    lent.* = null;
+                    if (shared.*) {
+                        shared.* = false;
+                        gc.gdn_shared_count -|= 1;
+                        if (gc.gdn_shared_count == 0) gc.gdn_shared_block = null;
+                    }
+                }
             }
         }
+    }
+
+    const PooledGdnInfo = struct {
+        block_id: usize,
+        places_cap: u32,
+        place_idx: u32,
+        states: [2][]const qs.Tensor,
+        convs: [2][]const qs.Tensor,
+    };
+
+    fn pooledGdnInfo(self: *const MetalExecutor, slot: u32) ?PooledGdnInfo {
+        const reg = &(self.pool_registry orelse return null);
+        const c = reg.coordForHandle(slot) orelse return null;
+        if (c.block_idx == 0 or c.block_idx > self.extra_blocks.len) return null;
+        const blk = &(self.extra_blocks[c.block_idx - 1] orelse return null);
+        if (c.place_idx >= blk.places_cap) return null;
+        if (blk.gdn_state_pools.len == 0 or blk.gdn_state_alt_pools.len != blk.gdn_state_pools.len) return null;
+        if (blk.gdn_conv_pools.len != blk.gdn_state_pools.len or blk.gdn_conv_alt_pools.len != blk.gdn_conv_pools.len) return null;
+        return .{
+            .block_id = @intFromPtr(blk.gdn_state_pools.ptr),
+            .places_cap = blk.places_cap,
+            .place_idx = c.place_idx,
+            .states = .{ blk.gdn_state_pools, blk.gdn_state_alt_pools },
+            .convs = .{ blk.gdn_conv_pools, blk.gdn_conv_alt_pools },
+        };
     }
 
     pub fn supportsGdnRounds(self: *const MetalExecutor) bool {
@@ -4563,6 +4614,8 @@ pub const MetalExecutor = struct {
         if (!self.supportsGdnRounds()) return error.VerifyUnsupported;
         try self.refuseInGroupStep();
         const gc = try self.groupCaptures();
+        const base_rounds = gc.gdn_rounds orelse return error.VerifyUnsupported;
+        const p_gdn: u32 = @intCast(gc.gdn_lent_to.len);
         // Fail-closed validation BEFORE mutating any slot so no group is ever left half-entered.
         var needed: usize = 0;
         for (slots, 0..) |slot, i| {
@@ -4578,23 +4631,59 @@ pub const MetalExecutor = struct {
             free_cnt += 1;
         };
         if (free_cnt < needed) return error.VerifyUnsupported;
+        var entered_here: [step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS]u32 = undefined;
+        var entered_n: usize = 0;
+        errdefer for (entered_here[0..entered_n]) |s| self.releaseGdnRound(s);
+
+        // Pass 1: direct-index pooled slots in the shared extra PoolBlock (`place_idx < p_gdn`)
+        // so all requests in that block share one GDN launch per layer (`0 B` extra pool memory).
         for (slots) |slot| {
             const sl = self.slotStatePtr(slot).?;
             if (forward_dataflow.inGdnRounds(sl)) continue;
-            const idx = for (gc.gdn_lent_to, 0..) |lent, gi| {
-                if (lent == null) break gi;
-            } else unreachable;
-            gc.gdn_lent_to[idx] = slot;
+            const info = self.pooledGdnInfo(slot) orelse continue;
+            if (info.place_idx >= p_gdn) continue;
+            if (gc.gdn_shared_block) |sb| {
+                if (sb != info.block_id) continue;
+            }
+            if (gc.gdn_lent_to[info.place_idx] != null) continue;
+            const k: u32 = @min(info.places_cap, p_gdn);
+            const view = try base_rounds.prefixView(k);
+            gc.gdn_lent_to[info.place_idx] = slot;
+            gc.gdn_lent_shared[info.place_idx] = true;
+            gc.gdn_shared_block = info.block_id;
+            gc.gdn_shared_count += 1;
             sl.gdn_round = .{
-                .rounds = gc.gdn_rounds[idx],
+                .rounds = view,
+                .block = info.block_id,
+                .place = info.place_idx,
+                .pools = .{ .states = info.states, .convs = info.convs },
+            };
+            entered_here[entered_n] = slot;
+            entered_n += 1;
+            try forward_dataflow.enterGdnRounds(sl);
+        }
+
+        // Pass 2: Block 0 and any remaining slots borrow a 1-place view from the top of `base_rounds`
+        // (searching downward so Block 0 takes `p_gdn - 1` and stays out of Block 1's low indices).
+        for (slots) |slot| {
+            const sl = self.slotStatePtr(slot).?;
+            if (forward_dataflow.inGdnRounds(sl)) continue;
+            var rev: usize = gc.gdn_lent_to.len;
+            const idx: usize = while (rev > 0) {
+                rev -= 1;
+                if (gc.gdn_lent_to[rev] == null) break rev;
+            } else unreachable;
+            const view = try base_rounds.singleView(@intCast(idx));
+            gc.gdn_lent_to[idx] = slot;
+            gc.gdn_lent_shared[idx] = false;
+            sl.gdn_round = .{
+                .rounds = view,
                 .block = @intFromPtr(gc) + idx,
                 .place = 0,
             };
-            forward_dataflow.enterGdnRounds(sl) catch |err| {
-                sl.gdn_round = null;
-                gc.gdn_lent_to[idx] = null;
-                return err;
-            };
+            entered_here[entered_n] = slot;
+            entered_n += 1;
+            try forward_dataflow.enterGdnRounds(sl);
         }
     }
 
@@ -13942,6 +14031,8 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     exec.pending_plain_len = 0;
     exec.pending_mtp_lazy = null;
     exec.turn_plan = null;
+    exec.pending_batched = null;
+    exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 
@@ -14336,6 +14427,8 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
     exec.pending_plain = .{ null, null };
     exec.pending_plain_len = 0;
     exec.pending_mtp_lazy = null;
+    exec.pending_batched = null;
+    exec.group_captures = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &.{};
 
