@@ -40,7 +40,7 @@ const TurnSnapshot = quickcache.TurnSnapshot;
 const LEDGER_QUEUE_ID: u64 = 1;
 
 pub const model_abi_version = model_vtable.model_abi_version;
-pub const qwen4_version = "0.1.0";
+pub const qwen4_version = "0.1.1";
 pub const qwen4_name = "qwen4";
 
 pub const MAX_VERDICT_WHY_BYTES = engine_abi.MAX_VERDICT_WHY_BYTES;
@@ -1367,10 +1367,17 @@ pub fn ledgerPtr(model: *anyopaque) *quickcache.Ledger {
     return &h.engine.ledger;
 }
 
-/// Single-owner maximum active rows in one batched decode/verify step for this opened engine.
+/// Single-owner maximum active rows in one plain batched decode step for this opened engine.
 pub fn groupRows(model: *anyopaque) u32 {
     const h: *const Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.groupRows() else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+}
+
+/// Single-owner maximum active rows in one batched check/draft step for this opened engine
+/// (`MetalExecutor.draftStepRows`, matching the exact ceiling enforced by executor submit).
+pub fn draftStepRows(model: *anyopaque) u32 {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.draftStepRows() else 0;
 }
 
 /// The most requests of a step (`MetalExecutor.groupRequests`).
@@ -2116,7 +2123,8 @@ pub fn submitGroup(
         return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (slots.len > gpu.groupRequests() or total > gpu.groupRows()) {
+    const row_cap = if (total > slots.len) gpu.draftStepRows() else gpu.groupRows();
+    if (slots.len > gpu.groupRequests() or total > row_cap) {
         return Verdict.refuse(.failed, "metal submit_batch_greedy invalid batch shape");
     }
 
@@ -3496,7 +3504,7 @@ pub fn leaveGdnRounds(model: *anyopaque, slots: []const u32) Verdict {
     const left = gpu.leaveGdnRoundsDetailed(slots) catch |err| {
         std.log.err("qwen4 metal leaveGdnRounds failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
+        return Verdict.named(if (err == error.GroupStepRunning) .busy else .failed, @errorName(err));
     };
     if (left) h.publishSnapshots();
     return Verdict.ok;

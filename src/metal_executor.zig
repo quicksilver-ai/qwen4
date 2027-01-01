@@ -1268,8 +1268,10 @@ pub const SlotStateSpec = struct {
     df2_num_taps: u32 = 0,
     /// Requests that may draft while they decode together. 0: groups do not draft.
     draft_requests: u32 = 0,
-    /// The most rows of a step for several requests, fixed when the model opens (`MetalExecutor.groupRows`).
+    /// The most rows of a plain step WITHOUT drafts, fixed when the model opens (`MetalExecutor.groupRows`).
     group_rows: u32 = step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS,
+    /// The most rows of a drafting/check step WITH drafts, fixed when the model opens (`MetalExecutor.draftGroupRows`).
+    draft_group_rows: u32 = step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS,
     hc_count: u32 = 4,
     hc_lowrank: u32 = 256,
     num_experts_per_tok: u32 = 8,
@@ -1306,7 +1308,6 @@ pub const SlotStateSpec = struct {
             .df2_sliding_window = self.df2_sliding_window,
             .hc_lowrank = self.hc_lowrank,
             .num_experts_per_tok = self.num_experts_per_tok,
-            .gdn_rounds = self.hasGdnRounds(),
         };
     }
 
@@ -1364,7 +1365,7 @@ pub const PerSlotStateParams = struct {
 pub fn perSlotStateParams(spec: SlotStateSpec, slot_idx: usize) PerSlotStateParams {
     // The logits of place 0 take the rows of a step for several requests. As if all could draft: the plan can drop
     // `draft_requests` after this layout is made (`OpenPlan.dropGroupDrafts`).
-    const step_rows = step_kernels.BatchGroupPolicy.stepRows(spec.group_rows, spec.max_concurrent, spec.max_concurrent);
+    const step_rows = step_kernels.BatchGroupPolicy.stepRows(spec.group_rows, spec.draft_group_rows, spec.max_concurrent, spec.max_concurrent);
     return .{
         .include_shared_drafter = !spec.shared_drafter_once or (slot_idx == 0),
         .logits_rows = if (slot_idx == 0) @max(MAX_STEP_TOKENS, step_rows) else spec_decode.MAX_VERIFY_TOKENS,
@@ -1468,14 +1469,20 @@ pub const GroupCaptures = struct {
     taps: Taps,
     /// The new keys and values of all rows of the last check step, if `sharesQsaRows` held for it.
     qsa_rows: forward_dataflow.GroupQsaRows,
-    /// For place 0, which is in no pool block.
-    gdn_rounds: ?forward_dataflow.GdnRounds,
+    /// Shared GDN round arena (`count(spec)` places total, not one per pool place). Pooled slots
+    /// in the same `PoolBlock` whose `place_idx < count(spec)` borrow `prefixView` and share one
+    /// GDN launch per layer; Block 0 and overflow slots borrow a disjoint `singleView(idx)`.
+    gdn_rounds: ?forward_dataflow.GdnRounds = null,
+    gdn_lent_to: []?u32 = &.{},
+    gdn_lent_shared: []bool = &.{},
+    gdn_shared_block: ?usize = null,
+    gdn_shared_count: usize = 0,
 
     const Taps = [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor;
 
     fn buildQsaRows(sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError!forward_dataflow.GroupQsaRows {
         const layers: i32 = @intCast(@max(spec.full_attn_layers, 1));
-        const rows: i32 = @intCast(spec.group_rows);
+        const rows: i32 = @intCast(spec.draft_group_rows);
         return .{
             .k_new = try sink.allocTensor(&.{ layers, 2 * rows * 256 }, .bfloat16),
             .v_new = try sink.allocTensor(&.{ layers, 2 * rows * 256 }, .bfloat16),
@@ -1492,9 +1499,9 @@ pub const GroupCaptures = struct {
         return taps;
     }
 
-    /// A request with a draft has at least 2 rows.
+    /// A request with a draft has at least 2 rows, bounded by `draft_group_rows`.
     pub fn count(spec: SlotStateSpec) usize {
-        return @min(spec.draft_requests, spec.group_rows / 2);
+        return @min(spec.draft_requests, spec.draft_group_rows / 2);
     }
 
     fn build(allocator: Allocator, sink: *StateArenaSink, spec: SlotStateSpec) ExecutorError![]spec_decode.VerifyCaptureState {
@@ -1520,7 +1527,10 @@ pub const GroupCaptures = struct {
         freeCaptures(allocator, try build(allocator, &sink, spec));
         _ = try buildTaps(&sink, spec);
         _ = try buildQsaRows(&sink, spec);
-        if (spec.hasGdnRounds()) _ = try forward_dataflow.GdnRounds.init(&sink, spec.gdn_layers, 1);
+        const n_gdn: u32 = if (spec.hasGdnRounds()) @intCast(count(spec)) else 0;
+        if (n_gdn > 0) {
+            _ = try forward_dataflow.GdnRounds.init(&sink, spec.gdn_layers, n_gdn);
+        }
         return sink.plan;
     }
 
@@ -1535,14 +1545,35 @@ pub const GroupCaptures = struct {
         @memset(lent_to, null);
         const taps = try buildTaps(&sink, spec);
         const qsa_rows = try buildQsaRows(&sink, spec);
-        const gdn_rounds: ?forward_dataflow.GdnRounds = if (spec.hasGdnRounds()) try .init(&sink, spec.gdn_layers, 1) else null;
+        const n_gdn: usize = if (spec.hasGdnRounds()) count(spec) else 0;
+        const gdn_rounds: ?forward_dataflow.GdnRounds = if (n_gdn > 0)
+            try forward_dataflow.GdnRounds.init(&sink, spec.gdn_layers, @intCast(n_gdn))
+        else
+            null;
+        const gdn_lent_to = try allocator.alloc(?u32, n_gdn);
+        errdefer allocator.free(gdn_lent_to);
+        @memset(gdn_lent_to, null);
+        const gdn_lent_shared = try allocator.alloc(bool, n_gdn);
+        errdefer allocator.free(gdn_lent_shared);
+        @memset(gdn_lent_shared, false);
         _ = arena.buf.wire();
-        return .{ .arena = arena, .captures = captures, .lent_to = lent_to, .taps = taps, .qsa_rows = qsa_rows, .gdn_rounds = gdn_rounds };
+        return .{
+            .arena = arena,
+            .captures = captures,
+            .lent_to = lent_to,
+            .taps = taps,
+            .qsa_rows = qsa_rows,
+            .gdn_rounds = gdn_rounds,
+            .gdn_lent_to = gdn_lent_to,
+            .gdn_lent_shared = gdn_lent_shared,
+        };
     }
 
     fn deinit(self: *GroupCaptures, allocator: Allocator) void {
         freeCaptures(allocator, self.captures);
         allocator.free(self.lent_to);
+        allocator.free(self.gdn_lent_to);
+        allocator.free(self.gdn_lent_shared);
         self.arena.deinit();
     }
 };
@@ -2912,7 +2943,7 @@ pub const MetalExecutor = struct {
             full_attn_layers: u32,
             has_ple_layer: bool,
             ple_k_size: u32,
-            group_rows: u32,
+            draft_group_rows: u32,
             max_concurrent: u32,
             draft_requests: u32,
             has_lm_head_q2: bool,
@@ -2930,14 +2961,14 @@ pub const MetalExecutor = struct {
                 kraw_keep + drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size),
             );
             if (draft_requests >= 2) {
-                const grp_rows = step_kernels.BatchGroupPolicy.stepRows(group_rows, max_concurrent, draft_requests);
+                const grp_rows = step_kernels.BatchGroupPolicy.draftStepRows(draft_group_rows, max_concurrent, draft_requests);
                 const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows, has_lm_head_q2);
                 const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
                 const grp_commit_scratch = @as(u64, draft_requests) * planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config);
                 chained = @max(chained, grp_commit_scratch + @max(grp_append_scratch, grp_draft_scratch));
             }
             // The host tables of the commits and the draft in the same step: 1 MiB for 16 rows.
-            const grp_stage: u64 = if (draft_requests >= 2) 64 * 1024 * @as(u64, group_rows) else 0;
+            const grp_stage: u64 = if (draft_requests >= 2) 64 * 1024 * @as(u64, draft_group_rows) else 0;
             return .{
                 .chained_bytes = chained,
                 .extras = .{
@@ -2953,7 +2984,7 @@ pub const MetalExecutor = struct {
             std.log.warn("qwen4: no memory for the drafts of several requests, they decode without", .{});
             self.state_spec.draft_requests = 0;
             var base = self.scratch_peak.base;
-            base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(self.state_spec.group_rows, max_concurrent, 0);
+            base.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(self.state_spec.group_rows, self.state_spec.draft_group_rows, max_concurrent, 0);
             var extras = self.scratch_peak.extras;
             if (self.df2_plan) |dp| {
                 const sp = planDFlash2Scratch(
@@ -2964,7 +2995,7 @@ pub const MetalExecutor = struct {
                     @intCast(self.state_spec.full_attn_layers),
                     self.has_ple_layer,
                     self.ple_k_size,
-                    self.state_spec.group_rows,
+                    self.state_spec.draft_group_rows,
                     max_concurrent,
                     0,
                     self.has_lm_head_q2,
@@ -3659,6 +3690,7 @@ pub const MetalExecutor = struct {
 
         // 7. Compute exact state arena + scratch arena (including verify P31 + drafter P27).
         const group_rows = step_kernels.BatchGroupPolicy.configuredGroupRows(active_route);
+        const draft_group_rows = step_kernels.BatchGroupPolicy.configuredDraftGroupRows(group_rows);
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
             .active_route = active_route,
@@ -3692,10 +3724,11 @@ pub const MetalExecutor = struct {
             .df2_num_taps = if (df2_plan_opt) |dp| @intCast(dp.config.num_target_layers) else 0,
             .draft_requests = blk: {
                 if (df2_plan_opt == null or active_route != .hint8) break :blk 0;
-                const n = @min(drafter_dflash2.configuredGroupDrafts(group_rows), max_concurrent);
+                const n = @min(drafter_dflash2.configuredGroupDrafts(draft_group_rows), max_concurrent);
                 break :blk if (n < 2) 0 else n;
             },
             .group_rows = group_rows,
+            .draft_group_rows = draft_group_rows,
             .hc_count = resolved_cfg.hc_count,
             .hc_lowrank = resolved_cfg.hc_lowrank,
             .num_experts_per_tok = resolved_cfg.num_experts_per_tok,
@@ -3727,7 +3760,7 @@ pub const MetalExecutor = struct {
                 counts.full_attn_layers,
                 has_ple_layer,
                 ple_k_size,
-                group_rows,
+                draft_group_rows,
                 max_concurrent,
                 state_spec.draft_requests,
                 has_lm_head_q2,
@@ -3782,7 +3815,7 @@ pub const MetalExecutor = struct {
         for (0..MTP_DRAFT_ARENAS) |_| try memory.add(.mtp_draft, mtp_draft_one_raw);
 
         var batched_prefill_spec = prefill_spec;
-        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, max_concurrent, state_spec.draft_requests);
+        batched_prefill_spec.max_decode_batch = step_kernels.BatchGroupPolicy.stepRows(state_spec.group_rows, state_spec.draft_group_rows, max_concurrent, state_spec.draft_requests);
         var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
@@ -4552,10 +4585,50 @@ pub const MetalExecutor = struct {
 
     fn useGroupCaptures(self: *MetalExecutor, gc: *GroupCaptures) void {
         self.group_captures = gc;
-        if (gc.gdn_rounds) |rounds| {
-            self.slot_states[0].gdn_round = .{ .rounds = rounds, .block = @intFromPtr(gc), .place = 0 };
-            self.slot_states[0].gdn_round.?.reset();
+    }
+
+    fn releaseGdnRound(self: *MetalExecutor, slot: u32) void {
+        if (self.slotStatePtr(slot)) |sl| {
+            if (sl.gdn_round) |*gr| gr.reset();
+            sl.gdn_round = null;
         }
+        if (self.group_captures) |gc| {
+            for (gc.gdn_lent_to, gc.gdn_lent_shared) |*lent, *shared| {
+                if (lent.* == slot) {
+                    lent.* = null;
+                    if (shared.*) {
+                        shared.* = false;
+                        gc.gdn_shared_count -|= 1;
+                        if (gc.gdn_shared_count == 0) gc.gdn_shared_block = null;
+                    }
+                }
+            }
+        }
+    }
+
+    const PooledGdnInfo = struct {
+        block_id: usize,
+        places_cap: u32,
+        place_idx: u32,
+        states: [2][]const qs.Tensor,
+        convs: [2][]const qs.Tensor,
+    };
+
+    fn pooledGdnInfo(self: *const MetalExecutor, slot: u32) ?PooledGdnInfo {
+        const reg = &(self.pool_registry orelse return null);
+        const c = reg.coordForHandle(slot) orelse return null;
+        if (c.block_idx == 0 or c.block_idx > self.extra_blocks.len) return null;
+        const blk = &(self.extra_blocks[c.block_idx - 1] orelse return null);
+        if (c.place_idx >= blk.places_cap) return null;
+        if (blk.gdn_state_pools.len == 0 or blk.gdn_state_alt_pools.len != blk.gdn_state_pools.len) return null;
+        if (blk.gdn_conv_pools.len != blk.gdn_state_pools.len or blk.gdn_conv_alt_pools.len != blk.gdn_conv_pools.len) return null;
+        return .{
+            .block_id = @intFromPtr(blk.gdn_state_pools.ptr),
+            .places_cap = blk.places_cap,
+            .place_idx = c.place_idx,
+            .states = .{ blk.gdn_state_pools, blk.gdn_state_alt_pools },
+            .convs = .{ blk.gdn_conv_pools, blk.gdn_conv_alt_pools },
+        };
     }
 
     pub fn supportsGdnRounds(self: *const MetalExecutor) bool {
@@ -4576,13 +4649,78 @@ pub const MetalExecutor = struct {
     pub fn enterGdnRounds(self: *MetalExecutor, slots: []const u32) ExecutorError!void {
         if (!self.supportsGdnRounds()) return error.VerifyUnsupported;
         try self.refuseInGroupStep();
-        _ = try self.groupCaptures();
+        const gc = try self.groupCaptures();
+        const base_rounds = gc.gdn_rounds orelse return error.VerifyUnsupported;
+        const p_gdn: u32 = @intCast(gc.gdn_lent_to.len);
         // Fail-closed validation BEFORE mutating any slot so no group is ever left half-entered.
-        for (slots) |slot| {
+        var needed: usize = 0;
+        for (slots, 0..) |slot, i| {
+            for (slots[0..i]) |prev| if (prev == slot) return error.InvalidShape;
             const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
-            if (sl.gdn_round == null) return error.InvalidShape;
+            if (!forward_dataflow.inGdnRounds(sl)) {
+                if (sl.verify_capture) |vc| if (vc.active_len > 0) return error.GroupStepNotCommitted;
+                needed += 1;
+            }
         }
-        for (slots) |slot| try forward_dataflow.enterGdnRounds(self.slotStatePtr(slot).?);
+        var free_cnt: usize = 0;
+        for (gc.gdn_lent_to) |lent| if (lent == null) {
+            free_cnt += 1;
+        };
+        if (free_cnt < needed) return error.VerifyUnsupported;
+        var entered_here: [step_kernels.BatchGroupPolicy.MAX_STEP_REQUESTS]u32 = undefined;
+        var entered_n: usize = 0;
+        errdefer for (entered_here[0..entered_n]) |s| self.releaseGdnRound(s);
+
+        // Pass 1: direct-index pooled slots in the shared extra PoolBlock (`place_idx < p_gdn`)
+        // so all requests in that block share one GDN launch per layer (`0 B` extra pool memory).
+        for (slots) |slot| {
+            const sl = self.slotStatePtr(slot).?;
+            if (forward_dataflow.inGdnRounds(sl)) continue;
+            const info = self.pooledGdnInfo(slot) orelse continue;
+            if (info.place_idx >= p_gdn) continue;
+            if (gc.gdn_shared_block) |sb| {
+                if (sb != info.block_id) continue;
+            }
+            if (gc.gdn_lent_to[info.place_idx] != null) continue;
+            const k: u32 = @min(info.places_cap, p_gdn);
+            const view = try base_rounds.prefixView(k);
+            gc.gdn_lent_to[info.place_idx] = slot;
+            gc.gdn_lent_shared[info.place_idx] = true;
+            gc.gdn_shared_block = info.block_id;
+            gc.gdn_shared_count += 1;
+            sl.gdn_round = .{
+                .rounds = view,
+                .block = info.block_id,
+                .place = info.place_idx,
+                .pools = .{ .states = info.states, .convs = info.convs },
+            };
+            entered_here[entered_n] = slot;
+            entered_n += 1;
+            try forward_dataflow.enterGdnRounds(sl);
+        }
+
+        // Pass 2: Block 0 and any remaining slots borrow a 1-place view from the top of `base_rounds`
+        // (searching downward so Block 0 takes `p_gdn - 1` and stays out of Block 1's low indices).
+        for (slots) |slot| {
+            const sl = self.slotStatePtr(slot).?;
+            if (forward_dataflow.inGdnRounds(sl)) continue;
+            var rev: usize = gc.gdn_lent_to.len;
+            const idx: usize = while (rev > 0) {
+                rev -= 1;
+                if (gc.gdn_lent_to[rev] == null) break rev;
+            } else unreachable;
+            const view = try base_rounds.singleView(@intCast(idx));
+            gc.gdn_lent_to[idx] = slot;
+            gc.gdn_lent_shared[idx] = false;
+            sl.gdn_round = .{
+                .rounds = view,
+                .block = @intFromPtr(gc) + idx,
+                .place = 0,
+            };
+            entered_here[entered_n] = slot;
+            entered_n += 1;
+            try forward_dataflow.enterGdnRounds(sl);
+        }
     }
 
     /// Brings the states of those `slots` that are in the GDN rounds up to date, in a step of its own.
@@ -4590,13 +4728,16 @@ pub const MetalExecutor = struct {
     /// snapshot publication on no-op `N = 1` / non-GDN-round paths, preserving S1).
     pub fn leaveGdnRoundsDetailed(self: *MetalExecutor, slots: []const u32) ExecutorError!bool {
         try self.refuseInGroupStep();
-        const any = for (slots) |slot| {
-            if (forward_dataflow.inGdnRounds(self.slotStatePtr(slot) orelse return error.InvalidSlot)) break true;
-        } else false;
+        var any = false;
+        for (slots, 0..) |slot, i| {
+            for (slots[0..i]) |prev| if (prev == slot) return error.InvalidShape;
+            if (forward_dataflow.inGdnRounds(self.slotStatePtr(slot) orelse return error.InvalidSlot)) any = true;
+        }
         if (!any) return false;
         const memory = self.group_memory orelse return error.VerifyUnsupported;
         const work = memory.startWork();
         const inside = try work.alloc(*forward_dataflow.SlotDataflowState, slots.len);
+        const inside_slots = try work.alloc(u32, slots.len);
         var n: usize = 0;
         for (slots) |slot| {
             const sl = self.slotStatePtr(slot) orelse return error.InvalidSlot;
@@ -4606,6 +4747,7 @@ pub const MetalExecutor = struct {
                 if (vc.active_len > 0 and vc.gdn_in_rounds) return error.GroupStepNotCommitted;
             }
             inside[n] = sl;
+            inside_slots[n] = slot;
             n += 1;
         }
         try self.scratch_arena.reset();
@@ -4613,7 +4755,7 @@ pub const MetalExecutor = struct {
         errdefer step.abort();
         try forward_dataflow.encodeGdnRoundsReplay(self.ctx.dev, self.fcCache(), &step.enc, &self.scratch_arena, work, inside[0..n]);
         _ = try step.commitAndWait();
-        for (inside[0..n]) |sl| sl.gdn_round.?.reset();
+        for (inside_slots[0..n]) |slot| self.releaseGdnRound(slot);
         return true;
     }
 
@@ -4657,9 +4799,20 @@ pub const MetalExecutor = struct {
         self.allocator.destroy(built);
     }
 
-    /// Single-owner maximum active rows in one batched decode/verify step for this opened model.
+    /// Single-owner maximum active rows in one plain batched decode step WITHOUT drafts for this opened model.
     pub fn groupRows(self: *const MetalExecutor) u32 {
         return if (self.state_spec) |spec| spec.group_rows else step_kernels.BatchGroupPolicy.A1_MAX_GROUP_ROWS;
+    }
+
+    /// Single-owner maximum active rows in one batched check/draft step WITH drafts for this opened model.
+    pub fn draftGroupRows(self: *const MetalExecutor) u32 {
+        return if (self.state_spec) |spec| spec.draft_group_rows else step_kernels.BatchGroupPolicy.DRAFT_GROUP_MAX_ROWS;
+    }
+
+    /// Single-owner maximum total rows of a check/draft step sized for this opened model's scratch and captures.
+    pub fn draftStepRows(self: *const MetalExecutor) u32 {
+        const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
+        return step_kernels.BatchGroupPolicy.draftStepRows(self.draftGroupRows(), self.max_concurrent, draft_requests);
     }
 
     /// The most requests of a step: those of `groupRows` with one row each.
@@ -4727,6 +4880,27 @@ pub const MetalExecutor = struct {
         if (self.slot_states[0].verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
         for (gc.lent_to) |lent| {
             const sl = self.slotStatePtr(lent orelse continue) orelse continue;
+            if (sl.verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
+        }
+        return false;
+    }
+
+    /// Whether any slot NOT committed by `commits` still holds shared group taps/QSA rows from a prior group step.
+    fn holdsGroupTapsOutside(self: *MetalExecutor, commits: []const GroupCommitItem) bool {
+        const gc = self.group_captures orelse return false;
+        const isCommitting = struct {
+            fn check(list: []const GroupCommitItem, slot: u32) bool {
+                for (list) |cm| if (cm.slot == slot) return true;
+                return false;
+            }
+        }.check;
+        if (!isCommitting(commits, 0)) {
+            if (self.slot_states[0].verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
+        }
+        for (gc.lent_to) |lent| {
+            const slot = lent orelse continue;
+            if (isCommitting(commits, slot)) continue;
+            const sl = self.slotStatePtr(slot) orelse continue;
             if (sl.verify_capture) |*vc| if (vc.holdsGroupRows()) return true;
         }
         return false;
@@ -5342,12 +5516,14 @@ pub const MetalExecutor = struct {
                     if (c.block_idx > 0) {
                         self.dropTurnPlan(slot);
                         self.returnVerifyCapture(slot);
+                        self.releaseGdnRound(slot);
                         self.resetPoolPlace(c.block_idx, c.place_idx, force);
                         return;
                     }
                 }
             }
         }
+        self.releaseGdnRound(slot);
         const sl = self.slotStatePtr(slot) orelse return;
         if (force or sl.dirty or sl.kv_pos != 0 or sl.plain_pipe_discarded) {
         self.dropTurnPlan(slot);
@@ -6099,8 +6275,8 @@ pub const MetalExecutor = struct {
         if (group.anyChecks()) {
             const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
             if (!self.verify_ready or draft_requests == 0) return error.VerifyUnsupported;
-            // Scratch and kernels are only there for so many rows.
-            if (group.total > step_kernels.BatchGroupPolicy.stepRows(self.groupRows(), self.max_concurrent, draft_requests)) return error.InvalidShape;
+            // Scratch, captures and kernels for check steps are sized by `draftStepRows`.
+            if (group.total > self.draftStepRows()) return error.InvalidShape;
         }
 
         const work = memory.startWork();
@@ -6313,6 +6489,9 @@ pub const MetalExecutor = struct {
         // the bank and resets `prev_acc` to 0 for Round N.
         if (pb.fused_commits.len > 0) {
             for (pb.fused_commits) |*fc| {
+                // Each commit is of a request in this step. One that has left has a new state.
+                const bi = std.mem.indexOfScalar(u32, pb.slots[0..pb.count], fc.slot) orelse continue;
+                if (pb.gone[bi]) continue;
                 const sl = self.slotStatePtr(fc.slot) orelse continue;
                 const vc = if (sl.verify_capture) |*v| v else continue;
                 try finalizeCommitSlotCursors(
@@ -6331,14 +6510,6 @@ pub const MetalExecutor = struct {
                     fc.verified_tokens[0..fc.k_commit],
                     false,
                 );
-                var reused = false;
-                for (pb.slots[0..pb.count], pb.gone[0..pb.count]) |s2, gone2| {
-                    if (!gone2 and s2 == fc.slot) {
-                        reused = true;
-                        break;
-                    }
-                }
-                if (!reused) self.returnVerifyCapture(fc.slot);
             }
             self.fused_commit_draft_rounds += 1;
         }
@@ -9777,7 +9948,7 @@ pub const MetalExecutor = struct {
         const per = lists.per_request;
         if (slots.len < 2 or anchors.len != slots.len or per.rings.len != slots.len) return error.InvalidShape;
         if (uniform_w < 2 or uniform_w > drafter_dflash2.MAX_BLOCK_SIZE) return error.InvalidShape;
-        if (slots.len * @as(usize, uniform_w) > self.groupRows()) return error.InvalidShape;
+        if (slots.len * @as(usize, uniform_w) > self.draftStepRows()) return error.InvalidShape;
         const total_rows: u32 = @intCast(slots.len * @as(usize, uniform_w));
         const layers: usize = cfg.num_hidden_layers;
 
@@ -9898,7 +10069,7 @@ pub const MetalExecutor = struct {
         if (b_cnt < 2 or anchors.len != b_cnt or out_drafts.len < b_cnt or out_lens.len < b_cnt) {
             return error.InvalidShape;
         }
-        if (uniform_w < 2 or uniform_w > drafter_dflash2.MAX_BLOCK_SIZE or b_cnt * @as(usize, uniform_w) > self.groupRows()) {
+        if (uniform_w < 2 or uniform_w > drafter_dflash2.MAX_BLOCK_SIZE or b_cnt * @as(usize, uniform_w) > self.draftStepRows()) {
             return error.InvalidShape;
         }
         for (slots, 0..) |sl_idx, bi| {
@@ -9996,7 +10167,7 @@ pub const MetalExecutor = struct {
             if (draft_anchors.len != draft_slots.len or
                 out_drafts.len < draft_slots.len or out_lens.len < draft_slots.len or
                 draft_uniform_w > drafter_dflash2.MAX_BLOCK_SIZE or
-                draft_slots.len * @as(usize, draft_uniform_w) > self.groupRows())
+                draft_slots.len * @as(usize, draft_uniform_w) > self.draftStepRows())
             {
                 return error.InvalidShape;
             }
@@ -10489,8 +10660,7 @@ pub const MetalExecutor = struct {
         const b_cnt = slots.len;
         if (b_cnt < 2 or anchors.len != b_cnt or commits.len > b_cnt) return error.InvalidShape;
         if (uniform_w < 2 or uniform_w > drafter_dflash2.MAX_BLOCK_SIZE) return error.InvalidShape;
-        const draft_requests = if (self.state_spec) |s| s.draft_requests else 0;
-        if (b_cnt * @as(usize, uniform_w) > step_kernels.BatchGroupPolicy.stepRows(self.groupRows(), self.max_concurrent, draft_requests)) return error.InvalidShape;
+        if (b_cnt * @as(usize, uniform_w) > self.draftStepRows()) return error.InvalidShape;
         const total_rows: u32 = @intCast(b_cnt * @as(usize, uniform_w));
 
         const work = memory.startWork();
@@ -10518,18 +10688,12 @@ pub const MetalExecutor = struct {
             };
             if (!in_slots) return error.InvalidShape;
         }
-        // Only slots with an active commit may still hold group taps/QSA rows from the prior step.
+        // Refuse if ANY slot (in `slots` or outside `slots`) still holds uncommitted shared group
+        // taps/QSA rows from a prior step that are not being committed by `commits`.
+        if (self.holdsGroupTapsOutside(commits)) return error.GroupStepNotCommitted;
         for (slots) |sl_idx| {
             const sl = self.slotStatePtr(sl_idx) orelse return error.InvalidSlot;
             if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
-            if (sl.verify_capture.?.holdsGroupRows()) {
-                var is_committing = false;
-                for (commits) |cm| if (cm.slot == sl_idx) {
-                    is_committing = true;
-                    break;
-                };
-                if (!is_committing) return error.GroupStepNotCommitted;
-            }
         }
 
         const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);

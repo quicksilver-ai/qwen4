@@ -35,6 +35,8 @@ const Answer = struct {
     toks: [TEXT]u32 = @splat(0),
     len: usize = 0,
     accepted: u64 = 0,
+    logprobs: [TEXT]f32 = @splat(0),
+    n_logprobs: usize = 0,
     /// The most tokens that came at once.
     longest: usize = 0,
     /// The engine waits at this token until `go`, so that the test can do something at a known place in the answer.
@@ -50,6 +52,10 @@ const Answer = struct {
         defer self.mu.unlock(io);
         switch (ev.kind) {
             .tokens => {
+                for (ev.logprobsSlice()) |lp| {
+                    if (self.n_logprobs < self.logprobs.len) self.logprobs[self.n_logprobs] = lp.logprob;
+                    self.n_logprobs += 1;
+                }
                 self.longest = @max(self.longest, ev.tokensSlice().len);
                 for (ev.tokensSlice()) |t| {
                     if (self.len < self.toks.len) self.toks[self.len] = t;
@@ -115,6 +121,7 @@ const Ask = struct {
     top_k: u32 = 0,
     top_p: f32 = 1,
     seed: u64 = 1,
+    logprobs: u8 = 0,
     gate: ?*const entry.ToolGate = null,
 };
 
@@ -240,6 +247,7 @@ const Server = struct {
             .prompt = Span.of(prompt_toks),
             .max_tokens = ask.max_tokens,
             .no_drafts = !ask.drafts,
+            .logprobs = ask.logprobs,
             .eos = Span.of(ask.end),
             .tool_gate = ask.gate,
             .cache = .{ .keep = false, .cold = true },
@@ -842,7 +850,43 @@ test "group serve: without drafts no step does work for the drafter" {
     try expectText("alone after that", 0, want[0].text(), .length, &solo);
 }
 
-test "group serve: a partner that comes during tree rounds drafts too, and one that cannot draft ends the drafts" {
+test "group serve: one that cannot draft beside three that do takes one row, and the three keep their drafts" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    qwen4.fallback_guard.setFallbackDebugModeForTest(.strict);
+    defer qwen4.fallback_guard.setFallbackDebugModeForTest(null);
+    var s = try Server.open(&pack, 4, "4");
+    defer s.close();
+    var want: [4]Answer = undefined;
+    for (&want, 0..) |*w, i| w.* = try s.alone(.{ .prompt = i });
+    const with_logprobs = try s.alone(.{ .prompt = 1, .logprobs = 3 });
+    const late = qwen4.fc_dispatch.lateFcSpecializations();
+
+    for ([_]Ask{ .{ .prompt = 1, .logprobs = 3 }, .{ .prompt = 1, .drafts = false }, .{ .prompt = 1, .drafts = false, .temperature = 0.9, .top_k = 0 } }) |plain| {
+        for ([_]f32{ 0, 0.9 }) |temperature| {
+            var asks: [4]Ask = undefined;
+            for (&asks, 0..) |*q, i| q.* = .{ .prompt = i, .temperature = if (i == 2) temperature else 0, .top_k = 20 };
+            asks[1] = plain;
+            var got: [4]Answer = @splat(.{});
+            var ids: [4]u64 = undefined;
+            try s.together(&asks, &got, &ids);
+            for (&got, ids, 0..) |*g, id, i| {
+                if (asks[i].temperature == 0) try expectText("beside one that cannot draft, request", i, want[i].text(), .length, g);
+                try testing.expectEqual(i != 1, s.draftRounds(id) > 0);
+                try testing.expectEqual(i != 1, g.drafted > 0);
+                try testing.expectEqual(@as(usize, TEXT), g.len);
+            }
+            if (plain.logprobs == 0) continue;
+            try testing.expectEqual(@as(usize, TEXT), got[1].n_logprobs);
+            // The row of a step for several requests has the same bits as the row of one.
+            try testing.expectEqualSlices(f32, &with_logprobs.logprobs, &got[1].logprobs);
+        }
+    }
+    try testing.expectEqual(late, qwen4.fc_dispatch.lateFcSpecializations());
+}
+
+test "group serve: a partner that comes during tree rounds drafts too, and one that cannot draft leaves the first its drafts" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;
     defer pack.drop();
@@ -864,9 +908,9 @@ test "group serve: a partner that comes during tree rounds drafts too, and one t
             for (&got) |*g| g.waitDone();
             try expectText("first, partner came at", at, first.text(), .length, &got[0]);
             if (partner.temperature == 0) try expectText("partner that came at", at, second.text(), .length, &got[1]);
-            const drafts = partner.drafts;
-            for (ids) |id| try testing.expectEqual(drafts, s.draftRounds(id) > 0);
-            try testing.expectEqual(!drafts, s.record(ids[0]).spec_disabled_conc);
+            try testing.expect(s.draftRounds(ids[0]) > 0);
+            try testing.expectEqual(partner.drafts, s.draftRounds(ids[1]) > 0);
+            try testing.expect(!s.record(ids[0]).spec_disabled_conc);
         }
     }
 }

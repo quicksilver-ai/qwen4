@@ -40,8 +40,9 @@ pub const BatchGroupPolicy = struct {
     }
 
     /// The most rows of a step WITH drafts, owned here alongside `configuredGroupRows`. Defaults to
-    /// `DRAFT_GROUP_MAX_ROWS = 16` (5..8 requests stay at `<= 16` rows, 9+ decode plain);
-    /// `MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS` overrides up to `plain_group_rows` for wide-kernel cells.
+    /// `DRAFT_GROUP_MAX_ROWS = 16` (5..8 requests stay at `<= 16` rows, 9+ decode plain).
+    /// `MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS` is a test-only override up to `plain_group_rows` for
+    /// wide-kernel cells (`served_capture` only captures plain 17..32 steps by default).
     pub fn configuredDraftGroupRows(plain_group_rows: u32) u32 {
         const cap = @max(A1_MAX_GROUP_ROWS, plain_group_rows);
         const raw = std.c.getenv("MLX_SERVE_QWEN4_GROUP_DRAFT_ROWS") orelse return @min(DRAFT_GROUP_MAX_ROWS, cap);
@@ -88,12 +89,19 @@ pub const BatchGroupPolicy = struct {
         return std.math.clamp(group_rows / requests, 2, GROUP_DRAFT_MAX_ROWS);
     }
 
-    /// The most rows of a step for several requests: one for each, or those of the requests that draft. Dispatch, scratch
-    /// and the kernels made at load all ask here. `draft_requests` is 0 without a drafter for groups.
-    pub fn stepRows(group_rows: u32, max_concurrent: u32, draft_requests: u32) u32 {
+    /// Single-owner maximum rows of a step WITH drafts (check or draft). Bounded by `draft_group_rows`,
+    /// never by the wider plain `group_rows`. Returns 0 when fewer than 2 requests may draft.
+    pub fn draftStepRows(draft_group_rows: u32, max_concurrent: u32, draft_requests: u32) u32 {
         const drafting = @min(max_concurrent, draft_requests);
-        const with_drafts = if (drafting < 2) 0 else @min(drafting *| GROUP_DRAFT_MAX_ROWS, group_rows);
-        return @max(maxGroupRows(group_rows, max_concurrent), with_drafts);
+        if (drafting < 2) return 0;
+        const with_drafts = @min(drafting *| GROUP_DRAFT_MAX_ROWS, draft_group_rows);
+        return @max(maxGroupRows(draft_group_rows, max_concurrent), with_drafts);
+    }
+
+    /// The most rows of a step for several requests: plain steps up to `group_rows`, or drafting steps
+    /// up to `draft_group_rows`. Dispatch, scratch and load-time prewarm all ask here.
+    pub fn stepRows(group_rows: u32, draft_group_rows: u32, max_concurrent: u32, draft_requests: u32) u32 {
+        return @max(maxGroupRows(group_rows, max_concurrent), draftStepRows(draft_group_rows, max_concurrent, draft_requests));
     }
 
     pub fn groupCount(total_rows: u32, group_cap: u32) u32 {
@@ -496,21 +504,27 @@ test "step_kernels: only a few requests draft while they decode together" {
         .{ 1, limit, 1 }, .{ 2, limit, 8 }, .{ 4, limit, 8 }, .{ 9, limit, 9 }, .{ 16, limit, 16 }, .{ 64, limit, 16 },
         .{ 2, 0, 2 },     .{ 4, 0, 4 },     .{ 2, 4, 8 },     .{ 3, 4, 12 },    .{ 4, 4, 16 },      .{ 64, 16, 16 },
     }) |c| {
-        try std.testing.expectEqual(c[2], P.stepRows(default, c[0], c[1]));
+        try std.testing.expectEqual(c[2], P.stepRows(default, default, c[0], c[1]));
     }
-    // The option for the rows raises both: { group_rows, max_concurrent, requests that may draft, rows }
+    // Plain option raises plain steps; draft limit keeps drafting steps bounded unless raised too.
     for ([_][4]u32{
         .{ 32, 24, limit, 24 }, .{ 32, 4, 4, 16 },      .{ 32, 64, 8, 32 },     .{ 32, 64, 16, 32 },
         .{ 64, 64, 2, 64 },     .{ 512, 8, 0, 8 },      .{ 512, 128, 128, 512 }, .{ 512, 1024, 0, 256 },
         .{ 512, 1024, 256, 512 },
     }) |c| {
-        try std.testing.expectEqual(c[3], P.stepRows(c[0], c[1], c[2]));
+        try std.testing.expectEqual(c[3], P.stepRows(c[0], c[0], c[1], c[2]));
     }
+    // Two-limit check: plain=32, draft=16 -> drafting steps stay capped at 16 while plain steps take 32.
+    try std.testing.expectEqual(@as(u32, 16), P.draftStepRows(16, 32, 8));
+    try std.testing.expectEqual(@as(u32, 32), P.stepRows(32, 16, 32, 8));
+    try std.testing.expectEqual(@as(u32, 8), P.draftStepRows(16, 2, 2));
+    try std.testing.expectEqual(@as(u32, 10), P.draftStepRows(16, 10, 2));
+    try std.testing.expectEqual(@as(u32, 0), P.draftStepRows(16, 10, 0));
     // No group that may form has more rows than the step was planned for.
     for ([_]u32{ default, 24, 32, 64, 512 }) |group_rows| {
         for ([_]u32{ 2, 3, 4, 9, 16, 64, 256, 1024 }) |max_concurrent| {
             for ([_]u32{ 0, 2, 4, 8, 16, 256 }) |draft_requests| {
-                const most = P.stepRows(group_rows, max_concurrent, draft_requests);
+                const most = P.stepRows(group_rows, group_rows, max_concurrent, draft_requests);
                 try std.testing.expect(most <= group_rows);
                 for (2..@min(max_concurrent, group_rows / 2, P.MAX_STEP_REQUESTS) + 1) |n| {
                     const requests: u32 = @intCast(n);

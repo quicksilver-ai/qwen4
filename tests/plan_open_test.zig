@@ -6095,7 +6095,7 @@ test "planOpen (drafts of several requests): without room for them the plan is t
         var without = try open.plan(requests, LARGE, false);
         defer without.deinit();
         try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with.state_spec.draft_requests);
-        try testing.expectEqual(Policy.stepRows(with.state_spec.group_rows, requests, 2), with.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(Policy.stepRows(with.state_spec.group_rows, with.state_spec.draft_group_rows, requests, 2), with.scratch_peak.base.max_decode_batch);
         try testing.expect(with.memory_contract.first_extra_block_fixed_bytes > 0);
         try testing.expectEqual(@as(u32, 0), without.state_spec.draft_requests);
         try testing.expectEqual(requests, without.scratch_peak.base.max_decode_batch);
@@ -6133,6 +6133,37 @@ test "planOpen (drafts of several requests): without room for them the plan is t
     defer alone.deinit();
     try testing.expectEqual(@as(u32, 0), alone.state_spec.draft_requests);
     try testing.expectEqual(@as(u32, 1), alone.scratch_peak.base.max_decode_batch);
+
+    // B2: at max_concurrent=16, GDN round buffers live in GroupCaptures (draft_requests sets, NOT
+    // one per pool place), so extra pool blocks carry zero per-place GDN-round overhead.
+    {
+        var with16 = try open.plan(16, LARGE, true);
+        defer with16.deinit();
+        var without16 = try open.plan(16, LARGE, false);
+        defer without16.deinit();
+        try testing.expectEqual(Policy.GROUP_DRAFT_MAX_REQUESTS, with16.state_spec.draft_requests);
+        try testing.expectEqual(@as(u32, 0), without16.state_spec.draft_requests);
+        // Per-place extra pool block size is identical with vs without group drafts (0 B/place GDN-round tax).
+        try testing.expectEqual(without16.memory_contract.bytes_per_page, with16.memory_contract.bytes_per_page);
+        try testing.expectEqual(without16.memory_contract.extra_block_count, with16.memory_contract.extra_block_count);
+        const fixed_diff = with16.memory_contract.first_extra_block_fixed_bytes;
+        try testing.expect(fixed_diff > 0);
+        // GroupCaptures holds only `draft_requests = 2` sets (well below 16 places * ~9.4 MiB = ~150 MiB).
+        try testing.expect(fixed_diff < 64 * 1024 * 1024);
+    }
+
+    // B4: with MLX_SERVE_QWEN4_GROUP_ROWS=32 and default draft cap 16, plain steps plan for 32 rows
+    // while draft_group_rows stays 16 (single owner in BatchGroupPolicy / SlotStateSpec).
+    {
+        _ = c_env.setenv(rows_option, "32", 1);
+        defer _ = c_env.unsetenv(rows_option);
+        var wide32 = try open.plan(32, LARGE, true);
+        defer wide32.deinit();
+        try testing.expectEqual(@as(u32, 32), wide32.state_spec.group_rows);
+        try testing.expectEqual(@as(u32, 16), wide32.state_spec.draft_group_rows);
+        try testing.expectEqual(@as(u32, 32), wide32.scratch_peak.base.max_decode_batch);
+        try testing.expectEqual(@as(u32, 16), Policy.draftStepRows(wide32.state_spec.draft_group_rows, 32, wide32.state_spec.draft_requests));
+    }
 
     // The rows of a step: the default is 16, and a smaller value or no number is the default.
     for ([_][2]u32{ .{ 1, 1 }, .{ 2, 8 }, .{ 8, 8 }, .{ 16, 16 }, .{ 64, 16 } }) |c| {
