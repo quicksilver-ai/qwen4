@@ -1009,11 +1009,12 @@ pub const DFlash2Drafter = struct {
         try ce.launch(.{ @intCast((t * N_EMBD + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
     }
 
-    /// Encode DFlash2 tap commit (`cnt` rows) directly into an active `CondGraphRunner.Recorder`
-    /// so it overlaps on Lane 3 with target layers 36-39 inside `verify_plain[t-1]`.
-    pub fn encodeCommitBodyRec(self: *const DFlash2Drafter, enc: *qs.Encoder, raw_rec: *cond_graph.Recorder, tap_ptr: u64, cpos_dev: u64, cnt: usize) qs.Error!void {
+    /// Encode DFlash2 tap commit (`cnt` rows) directly into an active verify graph
+    /// (`CondGraphRunner.Recorder` when `raw_rec != null`, or `qs.ReplayGraph` via `enc`)
+    /// so it overlaps on Lane 3 with target layers 36-39 inside verify.
+    pub fn encodeCommitBodyRec(self: *const DFlash2Drafter, enc: *qs.Encoder, raw_rec: ?*cond_graph.Recorder, tap_ptr: u64, cpos_dev: u64, cnt: usize) qs.Error!void {
         const ticket = try validateDf2Contract(self.work_buf.raw, self.wo.total);
-        const ce = Df2Enc.initRecorder(enc, ticket, raw_rec);
+        const ce = if (raw_rec) |r| Df2Enc.initRecorder(enc, ticket, r) else Df2Enc.init(enc, ticket);
         try self.encodeCommitBody(ce, tap_ptr, cpos_dev, cnt);
     }
 

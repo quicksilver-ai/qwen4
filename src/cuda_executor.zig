@@ -4141,7 +4141,6 @@ pub const CudaExecutor = struct {
                     out_tokens[row] = try self.spinWaitRunner(vr, &hio_i32[self.hio_out_tok / 4 + row]);
                 }
             }
-            self.last_verify_committed_df2 = (self.df2_drafter != null);
         } else if (use_gpu_sampler) {
             if (self.commit_cmd != null) {
                 try self.commit_done_ev.waitOnStream(self.stream);
@@ -4217,6 +4216,7 @@ pub const CudaExecutor = struct {
 
         const plan_err_ptr = &self.plan_err_buf.sliceAs(u32, 1).?[0];
         if (@atomicLoad(u32, plan_err_ptr, .acquire) != 0) return error.InvalidShape;
+        self.last_verify_committed_df2 = (self.df2_drafter != null);
 
         if (out_logits_opt) |lg| {
             const bytes = t * N_VOCAB * @sizeOf(f32);
@@ -4477,20 +4477,18 @@ pub const CudaExecutor = struct {
             if (df2.tapSlotForLayer(l)) |tap_k| {
                 try df2.encodeCaptureVerifyTap(enc, raw_rec, self.wptr(self.wo.mixed), t, tap_k);
                 if (tap_k == cuda_dflash2.N_TAPS - 1) {
-                    if (raw_rec) |r| {
-                        if (df2_commit_span_out) |out_sp| {
-                            const df2_fork: u32 = ce.cmdCount(g);
-                            try df2.encodeCommitBodyRec(enc, r, df2.tap_base, self.wptr(self.wo.step), t);
-                            const df2_end: u32 = ce.cmdCount(g);
-                            out_sp.* = .{
-                                .fork_before_cmd = df2_fork,
-                                .start_cmd = df2_fork,
-                                .end_cmd = df2_end,
-                                .join_before_cmd = df2_end,
-                                .lane = 3,
-                                .disable_pdl = true,
-                            };
-                        }
+                    if (df2_commit_span_out) |out_sp| {
+                        const df2_fork: u32 = ce.cmdCount(g);
+                        try df2.encodeCommitBodyRec(enc, raw_rec, df2.tap_base, self.wptr(self.wo.step), t);
+                        const df2_end: u32 = ce.cmdCount(g);
+                        out_sp.* = .{
+                            .fork_before_cmd = df2_fork,
+                            .start_cmd = df2_fork,
+                            .end_cmd = df2_end,
+                            .join_before_cmd = df2_end,
+                            .lane = 3,
+                            .disable_pdl = true,
+                        };
                     }
                 }
             }
