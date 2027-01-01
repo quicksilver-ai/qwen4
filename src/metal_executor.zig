@@ -2584,11 +2584,12 @@ pub const MetalExecutor = struct {
     /// Zero-copy view into the step's scratch arena — valid only until the next step, tests only
     /// (never expose on `engine` or `vtable`).
     last_bf16_logits_for_test: ?[]const u16 = null,
-    /// Counters of `#368` commit-requests and `#372` score/select-requests launches from the most
-    /// recent batched decode step (tests only).
+    /// Counters of `#368` commit-requests, `#372` score/select-requests, `#378` attention-requests,
+    /// and `#376` GDN round launches from the most recent batched decode step (tests only).
     last_qsa_commit_requests_launches: u32 = 0,
     last_qsa_score_select_requests_launches: u32 = 0,
     last_qsa_attention_requests_launches: u32 = 0,
+    last_gdn_round_launches: u32 = 0,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -2967,8 +2968,10 @@ pub const MetalExecutor = struct {
                 drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
                 kraw_keep + drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size),
             );
+            var fused_group_rows: u32 = 0;
             if (draft_requests >= 2) {
                 const grp_rows = step_kernels.BatchGroupPolicy.draftStepRows(draft_group_rows, max_concurrent, draft_requests);
+                fused_group_rows = grp_rows;
                 const grp_draft_scratch = drafter_dflash2.maxDraftBatchScratchBytes(dp.config, dp.scratch_forms, cfg.vocab_size, grp_rows, has_lm_head_q2);
                 const grp_append_scratch = drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, grp_rows);
                 const grp_commit_scratch = @as(u64, draft_requests) * planDFlash2CommitBytes(cfg, active_route, gdn_layers, full_attn_layers, dp.config);
@@ -2982,6 +2985,7 @@ pub const MetalExecutor = struct {
                     .alone = stage + chained,
                     .before_verify = stage + grp_stage,
                     .after_verify = chained,
+                    .fused_group_rows = fused_group_rows,
                 },
             };
         }
@@ -4680,6 +4684,21 @@ pub const MetalExecutor = struct {
 
         // Pass 1: direct-index pooled slots in the shared extra PoolBlock (`place_idx < p_gdn`)
         // so all requests in that block share one GDN launch per layer (`0 B` extra pool memory).
+        // Align a late joiner's starting bank to any already-entered peer in `gdn_shared_block`
+        // so the block never splits into two launches/layer (`qwen4#492`).
+        var shared_bank: u1 = 0;
+        if (gc.gdn_shared_count > 0) {
+            for (gc.gdn_lent_to, gc.gdn_lent_shared) |lent_opt, is_shared| {
+                if (!is_shared) continue;
+                const peer_slot = lent_opt orelse continue;
+                if (self.slotStateConstPtr(peer_slot)) |peer_sl| {
+                    if (peer_sl.gdn_round) |pr| if (pr.entered) {
+                        shared_bank = pr.bank;
+                        break;
+                    };
+                }
+            }
+        }
         for (slots) |slot| {
             const sl = self.slotStatePtr(slot).?;
             if (forward_dataflow.inGdnRounds(sl)) continue;
@@ -4700,6 +4719,7 @@ pub const MetalExecutor = struct {
                 .block = info.block_id,
                 .place = info.place_idx,
                 .pools = .{ .states = info.states, .convs = info.convs },
+                .bank = shared_bank,
             };
             entered_here[entered_n] = slot;
             entered_n += 1;
@@ -4962,12 +4982,23 @@ pub const MetalExecutor = struct {
         }
     }
 
-    /// Takes back the captures of places whose block is gone, so that a block made again there starts without loans.
+    /// Takes back the captures and GDN round leases of places whose block is gone, so that a
+    /// block made again there starts without loans (`qwen4#492`).
     fn returnCapturesOfFreedBlocks(self: *MetalExecutor) void {
         const gc = self.group_captures orelse return;
         for (gc.lent_to) |*lent| {
             if (lent.*) |slot| if (self.slotStatePtr(slot) == null) {
                 lent.* = null;
+            };
+        }
+        for (gc.gdn_lent_to, gc.gdn_lent_shared) |*lent, *shared| {
+            if (lent.*) |slot| if (self.slotStatePtr(slot) == null) {
+                lent.* = null;
+                if (shared.*) {
+                    shared.* = false;
+                    gc.gdn_shared_count -|= 1;
+                    if (gc.gdn_shared_count == 0) gc.gdn_shared_block = null;
+                }
             };
         }
     }
@@ -6561,6 +6592,7 @@ pub const MetalExecutor = struct {
                 self.last_qsa_commit_requests_launches = pb.fused_qsa_commit_launches + pb.meta.qsa_commit_requests_launches;
                 self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
                 self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+                self.last_gdn_round_launches = pb.meta.gdn_round_launches;
                 return out_res;
             }
             @memcpy(pb.tokens[0..pb.group.total], out_res.draft_tokens[0..pb.group.total]);
@@ -6636,6 +6668,7 @@ pub const MetalExecutor = struct {
         self.last_qsa_commit_requests_launches = pb.fused_qsa_commit_launches + pb.meta.qsa_commit_requests_launches;
         self.last_qsa_score_select_requests_launches = pb.meta.qsa_score_select_requests_launches;
         self.last_qsa_attention_requests_launches = pb.meta.qsa_attention_requests_launches;
+        self.last_gdn_round_launches = pb.meta.gdn_round_launches;
         const kv0 = if (self.slotStateConstPtr(pb.slots[0])) |s0| s0.kv_pos -| 1 else 0;
         self.logStepTiming(if (pb.draft_ids_gpu != null) "group_1wait" else if (pb.group.anyChecks()) "group_check" else "batch_greedy", pb.group.total, kv0, true, out_res.receipt, pb.rt0);
         return out_res;
