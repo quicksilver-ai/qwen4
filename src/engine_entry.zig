@@ -535,6 +535,8 @@ pub const Qwen4EngineRuntime = struct {
     test_prefill_all_logits_ctx: ?*anyopaque = null,
     test_leave_gdn_rounds_hook: ?TestLeaveGdnRoundsHook = null,
     test_leave_gdn_rounds_ctx: ?*anyopaque = null,
+    test_group_call_hook: ?TestGroupCallHook = null,
+    test_group_call_ctx: *anyopaque = undefined,
     test_idle_hook: ?TestIdleHook = null,
     test_idle_hook_ctx: ?*anyopaque = null,
     test_idle_hook_done: bool = false,
@@ -553,6 +555,16 @@ pub const Qwen4EngineRuntime = struct {
         ctx: ?*anyopaque,
         gpu_slots: []const u32,
     ) Verdict;
+    /// A call for several requests: a step, a step that also commits the last round and drafts, or a commit.
+    pub const GroupCall = enum { step, commit_and_step, commit };
+    /// Runs on the engine's thread just before a call for the requests in `slots`. It may damage one of them.
+    pub const TestGroupCallHook = *const fn (ctx: *anyopaque, call: GroupCall, model: *anyopaque, slots: []const u32) void;
+
+    fn beforeGroupCall(self: *Qwen4EngineRuntime, call: GroupCall, slots: []const u32) void {
+        if (comptime !@import("builtin").is_test) return;
+        const hook = self.test_group_call_hook orelse return;
+        if (vtable_mod.hasMetalGpu(self.model_handle)) hook(self.test_group_call_ctx, call, self.model_handle, slots);
+    }
 
     fn mapDumpOpenError(err: anyerror) Verdict {
         return switch (err) {
@@ -4383,6 +4395,7 @@ pub const Qwen4EngineRuntime = struct {
             cnt += 1;
         }
         if (cnt == 0) return;
+        self.beforeGroupCall(.commit, &.{specs[0].slot});
         const cv = vtable_mod.commitAndDraftGroupGreedy(self.model_handle, specs[0..cnt], &.{}, &.{}, 1, &.{}, &.{});
         if (cv.isOk()) {
             self.commitDeferredSchedDecode(pgc);
@@ -5803,6 +5816,7 @@ pub const Qwen4EngineRuntime = struct {
                         c_cnt += 1;
                     }
                 }
+                self.beforeGroupCall(.commit_and_step, g_gpu);
                 const fv = vtable_mod.submitCommitDraftAndVerifyGroupGreedy(
                     self.model_handle,
                     c_specs[0..c_cnt],
@@ -5825,10 +5839,13 @@ pub const Qwen4EngineRuntime = struct {
                     self.flushPendingGroupCommit();
                 }
                 break :blk_f1w fv;
-            } else switch (batch_mode) {
-                .greedy => vtable_mod.submitGroupGreedy(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], &lease),
-                .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, &lease),
-                .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease),
+            } else blk_step: {
+                self.beforeGroupCall(.step, g_gpu);
+                break :blk_step switch (batch_mode) {
+                    .greedy => vtable_mod.submitGroupGreedy(self.model_handle, g_gpu, row_toks[0..total], rows[0..g_len], &lease),
+                    .topk => |k_req| vtable_mod.submitBatchDecodeTopK(self.model_handle, g_gpu, g_tok, k_req, &lease),
+                    .full_logits => vtable_mod.submitBatchDecode(self.model_handle, g_gpu, g_tok, &lease),
+                };
             };
             if (!sub_v.isOk()) {
                 self.failGroup(g_sidx, sub_v);
@@ -6183,6 +6200,7 @@ pub const Qwen4EngineRuntime = struct {
                 const out_drafts = next_drafts.drafts;
                 const out_lens = next_drafts.lens;
                 @memset(out_lens, 0);
+                self.beforeGroupCall(.commit, g_gpu);
                 const cv = vtable_mod.commitAndDraftGroupGreedy(
                     self.model_handle,
                     c_specs[0..n_checked],
@@ -6618,6 +6636,16 @@ pub fn setDraftsHookForTest(handle: *anyopaque, hook: Qwen4EngineRuntime.TestDra
     defer rt.mu.unlock(io);
     rt.test_drafts_ctx = ctx;
     rt.test_drafts_hook = hook;
+}
+
+/// Test-only: `hook` runs before each call for several requests. Set it while no request runs; null takes it away.
+pub fn setGroupCallHookForTest(handle: *anyopaque, hook: ?Qwen4EngineRuntime.TestGroupCallHook, ctx: *anyopaque) void {
+    const rt = EngineHandles.acquireLive(handle) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    rt.test_group_call_ctx = ctx;
+    rt.test_group_call_hook = hook;
 }
 
 /// Returns the `fused_commit_draft_rounds` count recorded by the most recent request on `handle`.

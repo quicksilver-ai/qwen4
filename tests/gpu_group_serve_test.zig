@@ -755,6 +755,143 @@ test "group serve: a partner that comes during tree rounds drafts too, and one t
     }
 }
 
+/// Damages one request just before a call for several, once.
+const Damage = struct {
+    const Call = entry.Qwen4EngineRuntime.GroupCall;
+    at: Call,
+    /// The calls of this kind that pass first.
+    after: u32 = 3,
+    seen: u32 = 0,
+    slot: ?u32 = null,
+
+    fn hook(ctx: *anyopaque, call: Call, model: *anyopaque, slots: []const u32) void {
+        const self: *Damage = @ptrCast(@alignCast(ctx));
+        if (call != self.at or self.slot != null) return;
+        self.seen += 1;
+        if (self.seen <= self.after) return;
+        const victim = slots[slots.len / 2];
+        const state = vt.executorForTest(model).slotStatePtr(victim).?;
+        switch (call) {
+            // The executor and the ledger disagree about the length of this request.
+            .step => state.kv_pos += 1,
+            // What the last step kept for the commit of this request is not usable.
+            .commit_and_step, .commit => {
+                const capture = if (state.verify_capture) |*vc| vc else return;
+                if (capture.active_len == 0 or !capture.gdn_replay_valid) return;
+                capture.gdn_replay_valid = false;
+            },
+        }
+        self.slot = victim;
+    }
+};
+
+test "group serve: a request that cannot take part in a call for several ends alone" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+
+    const Case = struct { call: Damage.Call, temperature: f32 = 0 };
+    var wrong: usize = 0;
+    // With a temperature a step gives the best tokens of each request instead of one.
+    for ([_]Case{ .{ .call = .step }, .{ .call = .step, .temperature = 0.7 }, .{ .call = .commit_and_step }, .{ .call = .commit } }) |case| {
+        const call = case.call;
+        var s = try Server.open(&pack, 3, "3");
+        defer s.close();
+        var asks: [3]Ask = undefined;
+        // The second ends early, so that the three also commit in a call of their own.
+        for (&asks, 0..) |*q, i| q.* = .{ .prompt = i, .drafts = call != .step, .max_tokens = if (i == 1 and call == .commit) 24 else TEXT, .temperature = case.temperature };
+        var want: [3]Answer = undefined;
+        for (&want, asks) |*w, q| w.* = try s.alone(q);
+
+        var damage: Damage = .{ .at = call, .after = if (call == .commit) 0 else 3 };
+        entry.setGroupCallHookForTest(s.eh, Damage.hook, &damage);
+        var got: [3]Answer = @splat(.{});
+        var ids: [3]u64 = undefined;
+        try s.together(&asks, &got, &ids);
+        // Without it the case tests nothing.
+        try testing.expect(damage.slot != null);
+
+        var failed: usize = 0;
+        for (&got, &want, 0..) |*g, *w, i| {
+            if (g.reason == .failed) {
+                failed += 1;
+                try testing.expect(g.len < w.len);
+                try testing.expectEqualSlices(u32, w.text()[0..g.len], g.text());
+            } else {
+                try expectText("beside a request that fails", i, w.text(), .length, g);
+            }
+        }
+        std.debug.print("[group serve] {s}, temperature {d}: {d} of 3 requests failed\n", .{ @tagName(call), case.temperature, failed });
+        if (failed != 1) wrong += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+/// Three sequences through the C ABI on the engine's thread. The state of the second is not finite.
+const OneBadRow = struct {
+    prompts: [3][]const u32,
+    result: anyerror!void = error.DidNotRun,
+
+    fn hook(ctx: *anyopaque, model: *anyopaque) void {
+        const self: *OneBadRow = @ptrCast(@alignCast(ctx));
+        self.result = self.run(model);
+    }
+
+    fn run(self: *const OneBadRow, model: *anyopaque) !void {
+        const table = vt.loadVtableV3();
+        const executor = vt.executorForTest(model);
+        try executor.materializeExtraBlocksSync();
+        var logits: [3 * VOCAB]f32 = undefined;
+        var written: usize = 0;
+        var seqs: [3]u64 = undefined;
+        var made: usize = 0;
+        defer for (seqs[0..made]) |s| table.free_slot.?(model, s, 0, 0);
+        for (self.prompts, &seqs, 0..) |prompt, *s, i| {
+            const hint: vt.CacheHint = .{ .cold = true };
+            var cached: u32 = 0;
+            try testing.expect(table.alloc_slot.?(model, 100 + i, Span.of(prompt), &hint, s, &cached).isOk());
+            made += 1;
+            try testing.expect(table.prefill.?(model, s.*, Span.of(prompt), 0, true, &logits, VOCAB, &written).isOk());
+        }
+
+        const bad: u32 = @intCast(seqs[1]);
+        const state = executor.slotStatePtr(bad).?;
+        for (state.gdn_states) |t| @memset(t.raw.hostSlice(u16).?, 0x7FC0);
+        if (state.gdn_states_alt) |alt| for (alt) |t| @memset(t.raw.hostSlice(u16).?, 0x7FC0);
+
+        const next = [_]u32{ 7, 135, 263 };
+        const step = table.decode_step.?(model, vt.Span(u64).of(&seqs), Span.of(&next), &logits, logits.len, &written);
+        // The host has to hear that a row is bad.
+        try testing.expect(!step.isOk());
+        try testing.expect(!vt.slotPositionSnapshotForTest(model, bad).usable);
+        var usable: usize = 0;
+        for ([_]usize{ 0, 2 }) |i| {
+            const place = vt.slotPositionSnapshotForTest(model, @intCast(seqs[i]));
+            std.debug.print("[group serve] C ABI, good sequence {d}: usable {}, {d} tokens in the ledger, {d} in the executor\n", .{ i, place.usable, place.seq_len, place.kv_pos.? });
+            if (place.usable and place.seq_len == place.kv_pos.?) usable += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), usable);
+
+        // They go on together.
+        const good = [_]u64{ seqs[0], seqs[2] };
+        try testing.expect(table.decode_step.?(model, vt.Span(u64).of(&good), Span.of(next[0..2]), &logits, 2 * VOCAB, &written).isOk());
+        try testing.expectEqual(@as(usize, 2 * VOCAB), written);
+        for (logits[0 .. 2 * VOCAB]) |x| try testing.expect(std.math.isFinite(x));
+    }
+};
+
+test "group serve: a bad row in a step through the C ABI ends alone" {
+    var pack: Pack = undefined;
+    if (!try pack.make()) return error.SkipZigTest;
+    defer pack.drop();
+    var s = try Server.open(&pack, 3, "0");
+    defer s.close();
+    var three: OneBadRow = .{ .prompts = undefined };
+    for (&three.prompts, 0..) |*p, i| p.* = pack.prompt[i..][0..LENGTHS[i]];
+    try testing.expect(entry.runIdleHookWaitForTest(s.eh, OneBadRow.hook, &three, 10 * std.time.ns_per_s));
+    try three.result;
+}
+
 test "group serve (#hunt-1231qz): ragged pad obeys maxDraftAt when one request crosses 2048..2051 while peer drafts" {
     var pack: Pack = undefined;
     if (!try pack.make()) return error.SkipZigTest;
