@@ -10896,42 +10896,69 @@ pub const MetalExecutor = struct {
         }
     };
 
-    /// Returns the shared check-step row count when all `commits` can use the pooled `#368` QSA commit launch,
-    /// or `null` to fall back to per-slot commit. Enforces every `turbonax_qsa.many_requests` `request_table.check`
-    /// precondition against the full `active_len` span so non-linear accepted paths stay valid.
-    fn sharedQsaCommitStepRows(
-        self: *MetalExecutor,
+    const SharedQsaCommitRefusal = enum {
+        disabled,
+        missing_group_rows,
+        step_rows_mismatch,
+        invalid_active_len,
+        row_span_oob,
+        pool_state_mismatch,
+        pool_places_oob,
+        duplicate_place,
+        block_rows_unordered,
+    };
+
+    const SharedQsaCommitCheck = union(enum) {
+        ok: u32,
+        refused: SharedQsaCommitRefusal,
+    };
+
+    /// Pure check matching `turbonax_qsa.many_requests` (`request_table.check` per pool block) against the full
+    /// `active_len` span so non-linear accepted paths stay valid and per-block row ordering is preserved.
+    fn checkSharedQsaCommit(
+        slots: []const *const forward_dataflow.SlotDataflowState,
         commits: []const GroupCommitItem,
         n_full: usize,
         ratio: u32,
         qsa_rope_dim: u32,
-    ) ExecutorError!?u32 {
-        if (self.group_captures == null or commits.len == 0 or n_full == 0 or
+    ) SharedQsaCommitCheck {
+        const mr = turbonax_qsa.many_requests;
+        if (commits.len == 0 or slots.len != commits.len or n_full == 0 or
             !forward_dataflow.canUseManyRequestsQsa(ratio, qsa_rope_dim))
         {
-            return null;
+            return .{ .refused = .disabled };
         }
         var step_rows: u32 = 0;
-        var prev_end: u32 = 0;
-        for (commits, 0..) |cm, ci| {
-            const sl = self.slotStatePtr(cm.slot) orelse return error.InvalidSlot;
-            const vc = &sl.verify_capture.?;
-            const gr = vc.qsa_group_rows orelse return null;
+        for (slots, commits, 0..) |sl, cm, ci| {
+            const vc = if (sl.verify_capture) |*v| v else return .{ .refused = .missing_group_rows };
+            const gr = vc.qsa_group_rows orelse return .{ .refused = .missing_group_rows };
             if (ci == 0) {
                 step_rows = gr.step_rows;
             } else if (gr.step_rows != step_rows) {
-                return null;
+                return .{ .refused = .step_rows_mismatch };
             }
             const k_commit: u32 = cm.accepted + 1;
             const active_len: u32 = vc.active_len;
             const base_pos: u32 = vc.active_kv_pos;
-            if (active_len == 0 or active_len > turbonax_qsa.many_requests.MAX_ROWS or k_commit > active_len) {
-                return null;
+            if (active_len == 0 or active_len > mr.MAX_ROWS or k_commit > active_len) {
+                return .{ .refused = .invalid_active_len };
             }
-            if (gr.first < prev_end or gr.first > step_rows or active_len > step_rows - gr.first) {
-                return null;
+            if (gr.first > step_rows or active_len > step_rows - gr.first) {
+                return .{ .refused = .row_span_oob };
             }
-            prev_end = gr.first + active_len;
+            if (sl.kv_k_caches.len < n_full or sl.qsa_k_pools.len < n_full or
+                sl.qsa_nb_cached.len < n_full or sl.qsa_k_tail_lens.len < n_full or
+                sl.qsa_k_raw_tails.len < n_full)
+            {
+                return .{ .refused = .pool_state_mismatch };
+            }
+            if (sl.qsa_pool) |pb| {
+                if (pb.kv_k_pools.len < n_full or pb.kv_v_pools.len < n_full or
+                    pb.qsa_k_pools.len < n_full or pb.qsa_k_raw_tails.len < n_full)
+                {
+                    return .{ .refused = .pool_state_mismatch };
+                }
+            }
             for (0..n_full) |fi| {
                 const kv_cap_u: u32 = @intCast(sl.kv_k_caches[fi].shape[2]);
                 const pool_cap_u: u32 = @intCast(sl.qsa_k_pools[fi].shape[0]);
@@ -10942,11 +10969,72 @@ pub const MetalExecutor = struct {
                     active_len > cap_eff - base_pos or
                     sl.qsa_k_raw_tails[fi].shape[0] < @as(i32, @intCast(ratio)))
                 {
-                    return null;
+                    return .{ .refused = .pool_state_mismatch };
                 }
             }
         }
-        return step_rows;
+        // Per-pool-block invariants (`places <= MAX_REQUESTS`, unique `place`, ascending non-overlapping
+        // `[row0, row0 + active_len)` within each block).
+        for (slots, 0..) |sl_i, ci| {
+            const own = forward_dataflow.QsaLayerPools.of(sl_i, 0) catch return .{ .refused = .pool_state_mismatch };
+            var seen_block = false;
+            for (slots[0..ci]) |prev_sl| {
+                const prev = forward_dataflow.QsaLayerPools.of(prev_sl, 0) catch return .{ .refused = .pool_state_mismatch };
+                if (prev.block == own.block) {
+                    seen_block = true;
+                    break;
+                }
+            }
+            if (seen_block) continue;
+            const places_i32 = own.k.shape[0];
+            if (places_i32 <= 0 or places_i32 > @as(i32, @intCast(mr.MAX_REQUESTS))) {
+                return .{ .refused = .pool_places_oob };
+            }
+            const places: u32 = @intCast(places_i32);
+            var used: std.StaticBitSet(mr.MAX_REQUESTS) = .empty;
+            var rows_end: u32 = 0;
+            for (slots[ci..]) |sl_j| {
+                const p = forward_dataflow.QsaLayerPools.of(sl_j, 0) catch return .{ .refused = .pool_state_mismatch };
+                if (p.block != own.block) continue;
+                if (p.place >= places) return .{ .refused = .pool_places_oob };
+                if (used.isSet(p.place)) return .{ .refused = .duplicate_place };
+                used.set(p.place);
+                const vc_j = &sl_j.verify_capture.?;
+                const first_j = vc_j.qsa_group_rows.?.first;
+                if (first_j < rows_end) return .{ .refused = .block_rows_unordered };
+                rows_end = first_j + vc_j.active_len;
+            }
+        }
+        return .{ .ok = step_rows };
+    }
+
+    /// Returns the shared check-step row count when all `commits` can use the pooled `#368` QSA commit launch,
+    /// or `null` to fall back to per-slot commit.
+    fn sharedQsaCommitStepRows(
+        self: *MetalExecutor,
+        commits: []const GroupCommitItem,
+        n_full: usize,
+        ratio: u32,
+        qsa_rope_dim: u32,
+    ) ExecutorError!?u32 {
+        if (self.group_captures == null or commits.len == 0 or n_full == 0) return null;
+        var slot_ptrs: [turbonax_qsa.many_requests.MAX_REQUESTS]*const forward_dataflow.SlotDataflowState = undefined;
+        if (commits.len > slot_ptrs.len) {
+            std.log.debug("qwen4: shared QSA commit fell back ({s})", .{@tagName(SharedQsaCommitRefusal.pool_places_oob)});
+            return null;
+        }
+        for (commits, slot_ptrs[0..commits.len]) |cm, *dst| {
+            dst.* = self.slotStatePtr(cm.slot) orelse return error.InvalidSlot;
+        }
+        switch (checkSharedQsaCommit(slot_ptrs[0..commits.len], commits, n_full, ratio, qsa_rope_dim)) {
+            .ok => |step_rows| return step_rows,
+            .refused => |reason| {
+                if (reason != .disabled and reason != .missing_group_rows) {
+                    std.log.debug("qwen4: shared QSA commit fell back ({s})", .{@tagName(reason)});
+                }
+                return null;
+            },
+        }
     }
 
     /// The requests of a fused step as they will be after its commits, with one entry for each.
@@ -15906,4 +15994,135 @@ test "CommitLists.stageQsaGroups preserves active_len in r.rows and k_commit in 
     try testing.expectEqualSlices(i32, &.{ 0, 3 }, path[0..2]);
     try testing.expectEqualSlices(i32, &.{0}, path[4..5]);
     try testing.expectEqualSlices(i32, &.{ 0, 1 }, path[7..9]);
+}
+
+test "MetalExecutor.checkSharedQsaCommit enforces per-block ordering, place uniqueness, and active_len bounds" {
+    const testing = std.testing;
+    const dummyTensor = struct {
+        fn make(shape: []const i32, dt: qs.DType) qs.Tensor {
+            return qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, shape, dt) catch unreachable;
+        }
+    }.make;
+
+    var kv_k = [_]qs.Tensor{dummyTensor(&.{ 1, 2, 128, 256 }, .bfloat16)};
+    var kv_v = [_]qs.Tensor{dummyTensor(&.{ 1, 2, 128, 256 }, .bfloat16)};
+    var idx_p = [_]qs.Tensor{dummyTensor(&.{ 32, 128 }, .bfloat16)};
+    var tail_p = [_]qs.Tensor{dummyTensor(&.{ 4, 128 }, .bfloat16)};
+    var nb_cached_0 = [_]u32{25}; // pos 100 / 4
+    var tail_len_0 = [_]u32{0}; // pos 100 % 4
+    var nb_cached_1 = [_]u32{26}; // pos 105 / 4
+    var tail_len_1 = [_]u32{1}; // pos 105 % 4
+
+    const blk_a_k = [_]qs.Tensor{dummyTensor(&.{ 4, 2, 128, 256 }, .bfloat16)};
+    const blk_a_v = [_]qs.Tensor{dummyTensor(&.{ 4, 2, 128, 256 }, .bfloat16)};
+    const blk_a_idx = [_]qs.Tensor{dummyTensor(&.{ 4, 32, 128 }, .bfloat16)};
+    const blk_a_tail = [_]qs.Tensor{dummyTensor(&.{ 4, 4, 128 }, .bfloat16)};
+
+    const blk_b_k = [_]qs.Tensor{dummyTensor(&.{ 2, 2, 128, 256 }, .bfloat16)};
+    const blk_b_v = [_]qs.Tensor{dummyTensor(&.{ 2, 2, 128, 256 }, .bfloat16)};
+    const blk_b_idx = [_]qs.Tensor{dummyTensor(&.{ 2, 32, 128 }, .bfloat16)};
+    const blk_b_tail = [_]qs.Tensor{dummyTensor(&.{ 2, 4, 128 }, .bfloat16)};
+
+    const baseSlot = forward_dataflow.SlotDataflowState{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &kv_k,
+        .kv_v_caches = &kv_v,
+        .qsa_k_pools = &idx_p,
+        .qsa_k_raw_tails = &tail_p,
+        .qsa_nb_cached = &nb_cached_0,
+        .qsa_k_tail_lens = &tail_len_0,
+        .logits_f32 = dummyTensor(&.{ 1, 1 }, .float32),
+        .qsa_pool = .{
+            .block_id = 0xA000,
+            .place = 0,
+            .kv_k_pools = &blk_a_k,
+            .kv_v_pools = &blk_a_v,
+            .qsa_k_pools = &blk_a_idx,
+            .qsa_k_raw_tails = &blk_a_tail,
+        },
+        .verify_capture = .{
+            .active_len = 4,
+            .active_kv_pos = 100,
+            .qsa_group_rows = .{ .first = 4, .step_rows = 12 },
+        },
+    };
+
+    // Interleaved blocks: Block A (row0=4), Block B (row0=0), Block A (row0=8).
+    // Globally out of row order, but ascending per block -> MUST be accepted.
+    var sl_a0 = baseSlot;
+    var sl_b0 = baseSlot;
+    sl_b0.qsa_nb_cached = &nb_cached_1;
+    sl_b0.qsa_k_tail_lens = &tail_len_1;
+    sl_b0.qsa_pool = .{
+        .block_id = 0xB000,
+        .place = 1,
+        .kv_k_pools = &blk_b_k,
+        .kv_v_pools = &blk_b_v,
+        .qsa_k_pools = &blk_b_idx,
+        .qsa_k_raw_tails = &blk_b_tail,
+    };
+    sl_b0.verify_capture = .{
+        .active_len = 4,
+        .active_kv_pos = 105,
+        .qsa_group_rows = .{ .first = 0, .step_rows = 12 },
+    };
+    var sl_a1 = baseSlot;
+    sl_a1.qsa_pool.?.place = 2;
+    sl_a1.verify_capture = .{
+        .active_len = 4,
+        .active_kv_pos = 100,
+        .qsa_group_rows = .{ .first = 8, .step_rows = 12 },
+    };
+
+    const p2 = [_]u32{ 0, 1 };
+    const commits_ok = [_]MetalExecutor.GroupCommitItem{
+        .{ .slot = 0, .accepted = 1, .verified_tokens = &.{ 1, 2 }, .accepted_path = &p2 },
+        .{ .slot = 1, .accepted = 0, .verified_tokens = &.{3}, .accepted_path = p2[0..1] },
+        .{ .slot = 2, .accepted = 1, .verified_tokens = &.{ 4, 5 }, .accepted_path = &p2 },
+    };
+    try testing.expectEqual(
+        MetalExecutor.SharedQsaCommitCheck{ .ok = 12 },
+        MetalExecutor.checkSharedQsaCommit(&.{ &sl_a0, &sl_b0, &sl_a1 }, &commits_ok, 1, 4, 64),
+    );
+
+    // Refused: per-block rows unordered (Block A row0=8 before row0=4).
+    try testing.expectEqual(
+        MetalExecutor.SharedQsaCommitCheck{ .refused = .block_rows_unordered },
+        MetalExecutor.checkSharedQsaCommit(&.{ &sl_a1, &sl_a0 }, commits_ok[0..2], 1, 4, 64),
+    );
+
+    // Refused: duplicate place in same pool block.
+    var sl_dup = sl_a1;
+    sl_dup.qsa_pool.?.place = 0;
+    try testing.expectEqual(
+        MetalExecutor.SharedQsaCommitCheck{ .refused = .duplicate_place },
+        MetalExecutor.checkSharedQsaCommit(&.{ &sl_a0, &sl_dup }, commits_ok[0..2], 1, 4, 64),
+    );
+
+    // Refused: `base_pos + active_len > cap_eff` (125 + 4 = 129 > 128), even though `base_pos + k_commit = 126 <= 128`.
+    var nb_edge = [_]u32{31}; // 125 / 4
+    var tl_edge = [_]u32{1}; // 125 % 4
+    var sl_cap = sl_a0;
+    sl_cap.qsa_nb_cached = &nb_edge;
+    sl_cap.qsa_k_tail_lens = &tl_edge;
+    sl_cap.verify_capture.?.active_kv_pos = 125;
+    try testing.expectEqual(
+        MetalExecutor.SharedQsaCommitCheck{ .refused = .pool_state_mismatch },
+        MetalExecutor.checkSharedQsaCommit(&.{&sl_cap}, commits_ok[1..2], 1, 4, 64),
+    );
+
+    // Refused: `active_len > MAX_ROWS` and `gr.first + active_len > step_rows`.
+    var sl_wide = sl_a0;
+    sl_wide.verify_capture.?.active_len = turbonax_qsa.many_requests.MAX_ROWS + 1;
+    try testing.expectEqual(
+        MetalExecutor.SharedQsaCommitCheck{ .refused = .invalid_active_len },
+        MetalExecutor.checkSharedQsaCommit(&.{&sl_wide}, commits_ok[0..1], 1, 4, 64),
+    );
+    var sl_oob = sl_a1;
+    sl_oob.verify_capture.?.qsa_group_rows.?.first = 9; // 9 + 4 = 13 > 12
+    try testing.expectEqual(
+        MetalExecutor.SharedQsaCommitCheck{ .refused = .row_span_oob },
+        MetalExecutor.checkSharedQsaCommit(&.{&sl_oob}, commits_ok[0..1], 1, 4, 64),
+    );
 }
